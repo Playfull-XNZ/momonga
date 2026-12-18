@@ -18,7 +18,15 @@ jobs:
           uname -m
           xcodebuild -version
           swift --version
+      - name: Fetch the pinned Squirrel runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/octet-stream' \
+            repos/rime/squirrel/releases/assets/798835418 > "$RUNNER_TEMP/Squirrel.pkg"
       - name: Build input method and companion
+        env:
+          MOMONGA_SQUIRREL_PKG: ${{ runner.temp }}/Squirrel.pkg
         run: |
           bash build-and-deploy.sh
           bash SquirrelStudio/build-studio.sh
