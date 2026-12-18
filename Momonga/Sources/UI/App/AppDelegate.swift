@@ -95,14 +95,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       suspensionBehavior: .deliverImmediately
     )
 
-    // The input method may launch after the companion at login.
-    NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
-      .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
-      .filter { $0.bundleIdentifier == "app.momonga.inputmethod.Momonga" }
-      .sink { [weak self] _ in self?.checkBuiltInTerms() }
-      .store(in: &cancellables)
-    checkBuiltInTerms()
-
     // Run throttled (24h) silent update check shortly after startup if enabled.
     let initialSettings = coordinator.settings
     Task { @MainActor in
@@ -127,17 +119,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       claimMenuToggle(args[index + 1])
     }
     TrustedUpdate.acknowledgeLaunch()
-  }
-
-  private func checkBuiltInTerms() {
-    let manager = RimeConfigManager.shared
-    guard coordinator.settings.hasCompletedOnboarding, manager.inputMethodPID() != nil else { return }
-    Task {
-      do { try await manager.installMissingBuiltInTerms() }
-      catch {
-        coordinator.storageError = L("内置词部署失败，请重新同步词典", "Could not deploy built-in terms. Try syncing the dictionary.")
-      }
-    }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

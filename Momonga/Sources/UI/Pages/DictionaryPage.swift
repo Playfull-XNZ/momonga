@@ -6,16 +6,16 @@ struct DictionaryPage: View {
   @State private var query = ""
   @State private var syncing = false
   @State private var syncResult: (ok: Bool, text: String)?
-  @State private var confirmClear = false
+  @State private var confirmReset = false
   @FocusState private var fieldFocused: Bool
 
   private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   var body: some View {
-    let terms = coordinator.settings.customTerms
+    let terms = coordinator.settings.dictationTerms()
     let search = trimmedQuery
     let filtered = search.isEmpty ? terms : terms.filter { $0.localizedCaseInsensitiveContains(search) }
-    let exists = AppSettings.isSuppliedTerm(search) || terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
+    let exists = terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
     Page(
       title: L("个人词典", "Personal Dictionary"),
       subtitle: terms.isEmpty ? L("用于语音听写与拼音候选", "Used for dictation and Pinyin") : L(
@@ -23,12 +23,11 @@ struct DictionaryPage: View {
         "\(terms.count) \(terms.count == 1 ? "term" : "terms") · Used for dictation and Pinyin"
       )
     ) {
-      if !terms.isEmpty {
-        Button(L("清空", "Clear All")) {
-          confirmClear = true
-        }
-        .controlSize(.small)
+      Button(L("恢复默认", "Reset")) {
+        confirmReset = true
       }
+      .controlSize(.small)
+      .disabled(terms == AppSettings.defaultPersonalTerms)
     } content: {
       Card {
         HStack(spacing: 10) {
@@ -73,7 +72,9 @@ struct DictionaryPage: View {
 
         Group {
           if filtered.isEmpty {
-            Text(emptyMessage(exists: exists))
+            Text(search.isEmpty
+                 ? L("输入常用的人名或术语，按回车添加", "Type a name or term above and press Return")
+                 : L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add"))
               .font(.system(size: 12.5))
               .foregroundStyle(.secondary)
               .frame(maxWidth: .infinity, minHeight: 96)
@@ -123,25 +124,19 @@ struct DictionaryPage: View {
         .frame(height: 48)
       }
     }
-    .alert(L("清空个人词典？", "Clear Personal Dictionary?"), isPresented: $confirmClear) {
+    .alert(L("恢复默认词典？", "Reset Personal Dictionary?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("清空", "Clear All"), role: .destructive) {
-        coordinator.updateSettings { $0.clearCustomTerms() }
+      Button(L("恢复默认", "Reset"), role: .destructive) {
+        coordinator.updateSettings { $0.personalTerms = AppSettings.defaultPersonalTerms }
         query = ""
         syncResult = nil
       }
     } message: {
       Text(L(
-        "将移除你添加的全部 \(terms.count) 个词条。",
-        "All \(terms.count) of your custom terms will be removed."
+        "将用默认示例词替换当前词典，你添加的词条会被移除。",
+        "This replaces the current dictionary with the default examples and removes your own terms."
       ))
     }
-  }
-
-  private func emptyMessage(exists: Bool) -> String {
-    if trimmedQuery.isEmpty { return L("输入常用的人名或术语，按回车添加", "Type a name or term above and press Return") }
-    if exists { return L("无需重复添加", "No need to add this word again") }
-    return L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add")
   }
 
   private func matches(_ saved: String, _ term: String) -> Bool {

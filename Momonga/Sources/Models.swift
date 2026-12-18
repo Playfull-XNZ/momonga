@@ -818,17 +818,11 @@ struct AppSettings: Codable, Equatable {
     !usesLocalRecognition || isLocalPolish || allowCloudPolishForLocalASR
   }
 
-  static let builtInTerms = [
-    (word: "小飞鼠", code: "xiao fei shu"),
-    (word: "Momonga", code: "momonga")
-  ]
-
-  // Keep built-in spellings ahead of provider limits and out of the saved personal dictionary.
   func dictationTerms(limit: Int = .max) -> [String] {
-    var terms = Self.builtInTerms.prefix(limit).map(\.word)
-    var seen = Set(terms.map { $0.lowercased() })
+    var terms = [String]()
+    var seen = Set<String>()
     for raw in personalTerms {
-      if terms.count == limit { break }
+      if terms.count >= limit { break }
       let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
       if !term.isEmpty && seen.insert(term.lowercased()).inserted {
         terms.append(term)
@@ -933,22 +927,8 @@ struct AppSettings: Codable, Equatable {
   }
 
   static let defaultPersonalTerms: [String] = [
-    "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"
+    "小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"
   ]
-
-  private static let suppliedTerms = Set((defaultPersonalTerms + builtInTerms.map(\.word)).map { $0.lowercased() })
-
-  static func isSuppliedTerm(_ term: String) -> Bool {
-    suppliedTerms.contains(term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-  }
-
-  var customTerms: [String] {
-    dictationTerms().filter { !Self.isSuppliedTerm($0) }
-  }
-
-  mutating func clearCustomTerms() {
-    personalTerms = personalTerms.filter(Self.isSuppliedTerm)
-  }
 
   static let defaultLightPrompt = """
 你是一个语音听写文字整理助手。请对用户口述的语音识别原文做轻度整理：

@@ -25,13 +25,13 @@ static int check_candidates(RimeApi *api, RimeSessionId session, const char *inp
       ++matches_expected;
       selected = iterator.index;
     }
-    if (control && !strcmp(text, control)) ++control_count;
+    if (!strcmp(text, control)) ++control_count;
   }
   printf("\n");
   api->candidate_list_end(&iterator);
   // The control word must survive deletion. An empty or broken dictionary
   // would otherwise appear to pass the absence check.
-  if ((control && control_count != 1) || matches_expected != present) return 0;
+  if (control_count != 1 || matches_expected != present) return 0;
   if (!present) return 1;
   if (selected != 0 || !api->select_candidate(session, (size_t)selected)) return 0;
   RIME_STRUCT(RimeCommit, commit);
@@ -67,9 +67,10 @@ int main(int argc, char **argv) {
   RimeSessionId session = api->create_session();
   int success = 0;
   if (session && api->select_schema(session, "wanxiang")) {
-    success = check_candidates(api, session, "lantingceshi", "蓝汀测试", "兰亭测试", !strcmp(argv[2], "present"))
-           && check_candidates(api, session, "xiaofeishu", "小飞鼠", NULL, 1)
-           && check_candidates(api, session, "momonga", "Momonga", NULL, 1);
+    const int present = !strcmp(argv[2], "present");
+    success = check_candidates(api, session, "lantingceshi", "蓝汀测试", "兰亭测试", present)
+           && check_candidates(api, session, "xiaofeishu", "小飞鼠", "小飞书", present)
+           && check_candidates(api, session, "momonga", "Momonga", "MomongaTest", present);
   }
   if (session) api->destroy_session(session);
   api->finalize();

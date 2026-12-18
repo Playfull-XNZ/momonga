@@ -41,7 +41,7 @@ struct SettingsStore {
 }
 struct RimeConfigManager {
   static let shared = Self()
-  static func integrateWanxiang(at root: URL) throws {
+  func integrateWanxiang(at root: URL) throws {
     let personal = root.appendingPathComponent("personal.dict.yaml")
     if !FileManager.default.fileExists(atPath: personal.path) {
       try Data("personal".utf8).write(to: personal, options: .withoutOverwriting)

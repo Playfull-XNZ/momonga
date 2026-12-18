@@ -62,26 +62,34 @@ enum ProviderTests {
       return words["hotwords"]?.compactMap { $0["word"] } ?? []
     }
 
-    let builtIns = ["小飞鼠", "Momonga"]
-    var initial = AppSettings()
-    precondition(initial.customTerms.isEmpty)
-    precondition(initial.dictationTerms() == builtIns + AppSettings.defaultPersonalTerms)
-    initial.personalTerms += ["林沐", "  MoMoNga ", "小飞鼠", "GitHub", "林沐", "Project A"]
-    precondition(initial.customTerms == ["林沐", "Project A"])
-    precondition(AppSettings.isSuppliedTerm("  MACos ") && !AppSettings.isSuppliedTerm("macOS App"))
-    initial.clearCustomTerms()
-    precondition(initial.customTerms.isEmpty)
-    precondition(initial.dictationTerms() == builtIns + AppSettings.defaultPersonalTerms)
-    let decoder = JSONDecoder()
-    var settings = try decoder.decode(AppSettings.self, from: Data(#"{"personalTerms":[]}"#.utf8))
-    precondition(settings.dictationTerms() == builtIns && settings.personalTerms.isEmpty)
-    let personal = ["  MoMoNgA ", "小飞鼠", " ", " Example ", "example"] + (1...100).map { "Term\($0)" }
+    func reload(_ settings: AppSettings) throws -> AppSettings {
+      try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    }
+
+    let defaults = ["小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"]
+    var settings = AppSettings()
+    precondition(settings.personalTerms == defaults && settings.dictationTerms() == defaults)
+    for term in defaults {
+      var edited = settings
+      edited.personalTerms.removeAll { $0 == term }
+      edited.allowCloudVocabulary = true
+      let saved = try reload(edited)
+      let remaining = defaults.filter { $0 != term }
+      precondition(saved.personalTerms == remaining && saved.dictationTerms() == remaining)
+      let words = try doubaoWords(saved)
+      precondition(words == remaining)
+    }
+    settings.personalTerms.removeAll()
+    settings = try reload(settings)
+    precondition(settings.personalTerms.isEmpty && settings.dictationTerms().isEmpty)
+
+    let personal = [" 小飞鼠 ", "Momonga", "  MoMoNgA ", "小飞鼠", " ", " Example ", "example"] + (1...100).map { "Term\($0)" }
     settings.personalTerms = personal
-    let expected = builtIns + ["Example"] + (1...100).map { "Term\($0)" }
+    let expected = ["小飞鼠", "Momonga", "Example"] + (1...100).map { "Term\($0)" }
     for limit in [30, 40, 50, 100] {
       precondition(settings.dictationTerms(limit: limit) == Array(expected.prefix(limit)))
     }
-    let saved = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    let saved = try reload(settings)
     precondition(saved.personalTerms == personal)
 
     settings.llmProvider = .appleIntelligence

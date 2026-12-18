@@ -362,7 +362,7 @@ final class RimeConfigManager: Sendable {
 
   static let emptyPersonal = "---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n"
 
-  private static func importingPersonal(_ source: String) throws -> String {
+  static func integratedDictionary(_ source: String) throws -> String {
     let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     guard let end = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "..." }),
           let imports = lines[..<end].firstIndex(where: { $0.hasPrefix("import_tables:") }) else {
@@ -377,42 +377,19 @@ final class RimeConfigManager: Sendable {
     return result
   }
 
-  static func integratedDictionary(_ source: String) throws -> String {
-    // The main dictionary is reinstalled with the schema. Keep product names
-    // here so clearing the personal dictionary or replacing daily tables is safe.
-    var result = try importingPersonal(source)
-    let newline = source.contains("\r\n") ? "\r\n" : "\n"
-    for term in AppSettings.builtInTerms {
-      let entry = "\(term.word)\t\(term.code)"
-      if result.split(whereSeparator: \.isNewline).contains(where: { $0 == entry || $0.hasPrefix(entry + "\t") }) {
-        continue
-      }
-      if result.last?.isNewline != true { result += newline }
-      result += entry + "\t1000" + newline
-    }
-    return result
-  }
-
-  func installMissingBuiltInTerms() async throws {
-    try await RimeMutations.shared.run {
-      // Only update a Wanxiang installation already integrated with Momonga.
-      guard self.isWanxiangInstalled() else { return }
-      let file = self.rimeDir.appendingPathComponent("wanxiang.dict.yaml")
-      let source = try String(contentsOf: file, encoding: .utf8)
-      let updated = try Self.integratedDictionary(source)
-      guard updated != source else { return }
-      try await self.commit([file: Data(updated.utf8)])
-    }
-  }
-
-  static func integrateWanxiang(at root: URL) throws {
+  func integrateWanxiang(at root: URL) throws {
+    guard root.standardizedFileURL.path == rimeDir.standardizedFileURL.path else { throw CocoaError(.fileWriteNoPermission) }
     let personal = root.appendingPathComponent("personal.dict.yaml")
     if !FileManager.default.fileExists(atPath: personal.path) {
-      try Data(emptyPersonal.utf8).write(to: personal, options: .withoutOverwriting)
+      // Honour edits made before installing Wanxiang, including an intentionally empty list.
+      let settings = FileManager.default.fileExists(atPath: settingsFile.path)
+        ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsFile)) : AppSettings()
+      let initial = try personalDictionary(settings.dictationTerms(), existing: nil)
+      try Data(initial.text.utf8).write(to: personal, options: .withoutOverwriting)
     }
     let file = root.appendingPathComponent("wanxiang.dict.yaml")
     let text = try String(contentsOf: file, encoding: .utf8)
-    let result = try integratedDictionary(text)
+    let result = try Self.integratedDictionary(text)
     if text != result { try result.write(to: file, atomically: true, encoding: .utf8) }
   }
 
@@ -433,6 +410,17 @@ final class RimeConfigManager: Sendable {
   private func writeTerms(_ terms: [String]) async throws -> Int {
     let existingOnDisk = FileManager.default.fileExists(atPath: personalDictURL.path)
       ? try String(contentsOf: personalDictURL, encoding: .utf8) : nil
+    let output = try personalDictionary(terms, existing: existingOnDisk)
+    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+    let text = try String(contentsOf: main, encoding: .utf8)
+    let integrated = try Self.integratedDictionary(text)
+    if output.text != existingOnDisk || integrated != text {
+      try await commit([main: Data(integrated.utf8), personalDictURL: Data(output.text.utf8)])
+    }
+    return output.count
+  }
+
+  private func personalDictionary(_ terms: [String], existing existingOnDisk: String?) throws -> (text: String, count: Int) {
     let baseText = existingOnDisk ?? Self.emptyPersonal
 
     var rawLines = baseText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
@@ -474,28 +462,9 @@ final class RimeConfigManager: Sendable {
     }
 
     guard beginIdx == nil || endIdx != nil else { throw CocoaError(.fileReadCorruptFile) }
-    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
-    let text = try String(contentsOf: main, encoding: .utf8)
-    let integrated = try Self.integratedDictionary(text)
-    if !hasManagedBlock && managedEntries.isEmpty && existingOnDisk != nil && terms.isEmpty {
-      if integrated != text { try await commit([main: Data(integrated.utf8)]) }
-      return 0
-    }
-
-    let newLines: [String]
-    if hasManagedBlock {
-      if managedEntries.isEmpty {
-        newLines = prefixLines + suffixLines
-      } else {
-        newLines = prefixLines + [Self.managedBlockBegin] + managedEntries + [Self.managedBlockEnd] + suffixLines
-      }
-    } else {
-      newLines = prefixLines + [Self.managedBlockBegin] + managedEntries + [Self.managedBlockEnd]
-    }
-
-    let out = newLines.joined(separator: "\n") + "\n"
-    try await commit([main: Data(integrated.utf8), personalDictURL: Data(out.utf8)])
-    return managedEntries.count
+    if !hasManagedBlock && managedEntries.isEmpty { return (baseText, 0) }
+    let block = managedEntries.isEmpty ? [] : [Self.managedBlockBegin] + managedEntries + [Self.managedBlockEnd]
+    return ((prefixLines + block + suffixLines).joined(separator: "\n") + "\n", managedEntries.count)
   }
 
   private func configuredSyncDirPath() -> String? {
@@ -848,7 +817,7 @@ final class RimeConfigManager: Sendable {
     guard let text = try? String(contentsOf: main, encoding: .utf8), !text.isEmpty,
           fm.fileExists(atPath: rimeDir.appendingPathComponent("custom_phrase.dict.yaml").path),
           fm.fileExists(atPath: personalDictURL.path),
-          (try? Self.importingPersonal(text)) == text else { return false }
+          (try? Self.integratedDictionary(text)) == text else { return false }
     return items.contains { $0.hasSuffix(".dict.yaml") }
   }
 

@@ -137,7 +137,7 @@ struct WanxiangInstall: Sendable {
     if hasSchema {
       let personal = root.appendingPathComponent("personal.dict.yaml")
       if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
-      try RimeConfigManager.integrateWanxiang(at: root)
+      try RimeConfigManager.shared.integrateWanxiang(at: root)
     }
     var hashes = [String: String]()
     if nightlyDate != nil {
