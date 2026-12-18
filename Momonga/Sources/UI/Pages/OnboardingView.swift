@@ -160,7 +160,7 @@ struct OnboardingView: View {
         heading(L("欢迎使用小飞鼠", "Welcome to Momonga"),
                 L("完成输入法启用与拼音方案选择，并按需配置语音听写。",
                   "Enable the input method, choose a Pinyin scheme, and optionally set up voice dictation."))
-        CandidatePreview(snap: .init(capsulePlacement: "inline_right")).frame(height: 112)
+        CandidatePreview(snap: .init(capsulePlacement: "inline_right"), loops: true).frame(height: 112)
       }
     case .inputMethod: inputMethod
     case .pinyin: pinyin

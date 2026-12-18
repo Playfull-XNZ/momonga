@@ -681,7 +681,8 @@ struct AppSettings: Codable, Equatable {
   var priceOverrides: [String: CustomUnitPrice] = [:]
 
   // Onboarding & Updates
-  static let defaultMomongaReleaseRepo = "XNZ-xnz/momonga"
+  static let defaultMomongaReleaseRepo = "Playfull-XNZ/momonga"
+  private static let legacyMomongaReleaseRepo = "xnz-xnz/momonga"
 
   var hasCompletedOnboarding: Bool = false
   var autoCheckUpdates: Bool = true
@@ -758,7 +759,12 @@ struct AppSettings: Codable, Equatable {
     hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? true
     autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     autoUpdateWanxiangDicts = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateWanxiangDicts) ?? false
-    momongaReleaseRepo = try c.decodeIfPresent(String.self, forKey: .momongaReleaseRepo) ?? AppSettings.defaultMomongaReleaseRepo
+    let decodedRepo = try c.decodeIfPresent(String.self, forKey: .momongaReleaseRepo) ?? AppSettings.defaultMomongaReleaseRepo
+    if decodedRepo.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == AppSettings.legacyMomongaReleaseRepo {
+      momongaReleaseRepo = AppSettings.defaultMomongaReleaseRepo
+    } else {
+      momongaReleaseRepo = decodedRepo
+    }
 
     personalTerms = try c.decodeIfPresent([String].self, forKey: .personalTerms) ?? AppSettings.defaultPersonalTerms
     allowCloudVocabulary = try c.decodeIfPresent(Bool.self, forKey: .allowCloudVocabulary) ?? false

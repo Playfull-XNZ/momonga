@@ -8,7 +8,7 @@
   不用手改配置，无需授权控制 Mac。听写模型自己选，也能全程离线。
 </p>
 <p align="center">
-  <a href="https://github.com/XNZ-xnz/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
+  <a href="https://github.com/Playfull-XNZ/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
   <a href="docs/guide.md">使用指南</a>　·　
   <a href="docs/guide.md#构建与测试">从源码构建</a>
 </p>
@@ -107,7 +107,7 @@
 
 ## 安装与更新
 
-[下载最新版](https://github.com/XNZ-xnz/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入“应用程序”，打开后跟着向导完成设置。以后在“通用”里就能更新。
+[下载最新版](https://github.com/Playfull-XNZ/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入“应用程序”，打开后跟着向导完成设置。以后在“通用”里就能更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [快捷键](docs/guide.md#用快捷键听写) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 

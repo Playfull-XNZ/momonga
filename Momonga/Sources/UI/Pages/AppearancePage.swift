@@ -186,6 +186,7 @@ struct AppearancePage: View {
 
 struct CandidatePreview: View {
   let snap: RimeSettingsSnapshot
+  var loops: Bool = false
   @State private var containerWidth: CGFloat = Metrics.column
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -262,10 +263,17 @@ struct CandidatePreview: View {
     .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: snap)
     .task(id: reduceMotion) {
       guard !reduceMotion else { return }
-      visibleLength = 1
-      for length in 2...Self.pinyin.count where Self.pinyin.prefix(length).last != " " {
-        do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
-        visibleLength = length
+      while !Task.isCancelled {
+        visibleLength = 1
+        if loops {
+          do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+        }
+        for length in 2...Self.pinyin.count where Self.pinyin.prefix(length).last != " " {
+          do { try await Task.sleep(for: .milliseconds(115)) } catch { return }
+          visibleLength = length
+        }
+        guard loops else { return }
+        do { try await Task.sleep(for: .seconds(4.5)) } catch { return }
       }
     }
   }
