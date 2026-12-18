@@ -12,4 +12,4 @@ The comparison baseline is [Squirrel 1.1.2, 2026-11-27](https://github.com/rime/
 - The input method reports deployment results, validates YAML, handles update health checks and coordinates optional iCloud dictionary sync.
 - The root build scripts compile the modified Swift frontend and stage it with pinned runtime components. The upstream build and packaging files in this directory are retained for reference.
 
-See the [project README](../README.md) for build instructions and [third-party notices](../THIRD_PARTY_NOTICES.md) for runtime versions, sources and licenses.
+See the [build guide](../docs/guide.md#构建与测试) for build instructions and [third-party notices](../THIRD_PARTY_NOTICES.md) for runtime versions, sources and licenses.

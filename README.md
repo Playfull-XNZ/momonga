@@ -1,15 +1,18 @@
 <p align="center">
-  <img src="docs/images/momonga.png" width="112" alt="小飞鼠图标">
+  <img src="docs/images/momonga.png" width="104" alt="小飞鼠图标">
 </p>
-<h1 align="center">小飞鼠</h1>
-<p align="center"><strong>在 Mac 上，用拼音打字，也能按住快捷键说话。</strong></p>
+<h1 align="center">小飞鼠 Momonga</h1>
+<p align="center"><strong>打字和说话，共用一本词典。</strong></p>
 <p align="center">
-  <a href="https://github.com/XNZ-xnz/momonga/releases/latest"><strong>下载最新版</strong></a>　·　
-  <a href="#安装与更新">安装与更新</a>　·　
-  <a href="#用快捷键听写">听写</a>　·　
-  <a href="#隐私">隐私</a>　·　
-  <a href="#构建与测试">从源码构建</a>
+  一款开源的 macOS 原生中文输入法。用万象拼音打字，按住快捷键说话。<br>
+  听写和整理用什么模型，由你决定。录音和文字都可以留在 Mac 上。
 </p>
+<p align="center">
+  <a href="https://github.com/XNZ-xnz/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
+  <a href="docs/guide.md">使用指南</a>　·　
+  <a href="docs/guide.md#构建与测试">从源码构建</a>
+</p>
+<p align="center"><sub>macOS 15 及以上　·　Apple 芯片与 Intel　·　已通过 Apple 公证</sub></p>
 
 <p align="center">
   <picture>
@@ -19,67 +22,44 @@
     <img src="docs/images/pinyin-light.png" width="708" alt="在「就决定是你了，」后输入 xiao fei shu，候选栏首选「小飞鼠」">
   </picture>
 </p>
-
-- **拼音输入**　基于 [Rime](https://rime.im)，可搭配[万象拼音](https://github.com/amzxyz/rime-wanxiang)。候选栏可跟随光标、显示在文字右侧或下方，也能展开成多行。
-- **语音听写**　可选 Apple 本地听写、MLX 本地模型、豆包、阿里云百炼或兼容 OpenAI 的服务。保留原文，或让 AI 帮你整理。
-- **个人词典**　在同一个窗口管理常用词、听写记录和万象更新，按需开启 iCloud 云盘同步。
-
-## 安装与更新
-
-支持 **macOS 15 及以上版本**。打开苹果菜单 →「关于本机」，按「芯片」或「处理器」选择[下载包](https://github.com/XNZ-xnz/momonga/releases/latest)。
-
-| 你的 Mac | 下载文件名结尾 | 本地听写 |
-| --- | --- | --- |
-| Apple 芯片（M 系列） | `arm64.tar.gz` | MLX 模型、Apple 本地听写 |
-| Intel 处理器 | `x86_64.tar.gz` | Apple 本地听写 |
-
-Apple 本地听写和系统玻璃效果需要 macOS 26 或更高版本。Apple 智能还需要受支持的设备、语言和已下载的模型。
-
-1. 解压下载包，把「小飞鼠」拖到「应用程序」文件夹。
-2. 打开「小飞鼠」，按提示安装内置输入法。在「系统设置 → 键盘 → 输入法」中添加小飞鼠。
-3. 切换到小飞鼠，试着打出「就决定是你了，小飞鼠！」。
-
-**从 1.2.1 及以后的正式版升级**　打开「通用 → 检查更新」，点小飞鼠旁的「更新」。应用会验证安装包，同时更新应用和输入法，再在后台重启。无需重启 Mac。
-
-<details>
-<summary>从 1.2.0 或开发版手动升级，以及如何回退</summary>
-
-1. 切换到其他输入源，退出小飞鼠应用和输入法。备份原来的两个程序、`~/Library/Rime` 和 `~/Library/Application Support/Momonga`。
-2. 用同一下载包中的两个程序分别替换 `/Applications/小飞鼠.app` 和 `~/Library/Input Methods/Momonga.app`。
-3. 打开小飞鼠。如果系统仍显示旧输入法，请注销后重新登录。使用过旧版 MLX 的用户需重新安装一次运行环境，校验通过的模型可继续使用。
-4. 如需回退，先退出两个程序，再一起恢复原来的版本，必要时恢复配置备份。
-
-请避免让小飞鼠和其他 Rime 前端同时写入同一个用户词库。
-
-</details>
-
-## 用快捷键听写
-
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dictation-dark.png">
-    <img src="docs/images/dictation-light.png" width="364" alt="听写浮窗显示录音波形、时长和实时识别结果「今天下午三点，我们在楼下见。」">
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/dictation-dark.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/dictation-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/speech-dark.png">
+    <img src="docs/images/speech-light.png" width="364" alt="听写浮窗里，声波随语音起伏，逐字显示「今天下午三点，我们在楼下见。」">
   </picture>
 </p>
 
-在「语音识别」里打开「启用听写」，选好麦克风和识别服务，允许小飞鼠使用麦克风。到「快捷键 → 开始听写」添加一组或多组按键。比如用笔记本自带键盘时按 <kbd>Fn</kbd>，换到外接键盘时按 <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>D</kbd>。
+## 一个名字，只记一次
+
+同事叫「林沐」，读起来和「林木」一样。把「林沐」加进个人词典，打 `linmu` 时就有了这个候选。说「明天请林沐看一下稿子」时，Apple 本地听写也能参考这个写法。
+
+[万象拼音](https://github.com/amzxyz/rime-wanxiang)搭配 [Rime](https://rime.im) 引擎，在 Mac 上学习你的选词习惯。更新词库，自己加的词和学过的词都还在。
+
+## 像 Mac 上原本就有的那样
+
+在浏览器地址栏和 Spotlight 里，候选栏优先贴着拼音右侧展开，把下方留给搜索建议。空间不够时自动换位置。macOS 26 起使用原生 Liquid Glass，跟随系统切换深浅色。
+
+用英文键盘写代码，也能按住快捷键说一句中文。选「填入时切输入法」，文字落到光标处，键盘就切回英文。
+
+<details>
+<summary>笔记本用 Fn，外接键盘用另一组快捷键</summary>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/shortcuts-dark.png">
-    <img src="docs/images/shortcuts-light.png" width="760" alt="小飞鼠快捷键设置示例，按 Control、Option 和 D 的组合键或单独按 Fn 均可开始听写">
+    <img src="docs/images/shortcuts-light.png" width="760" alt="按 Control、Option 和 D 的组合键或单独按 Fn 均可开始听写">
   </picture>
 </p>
 
-- **智能模式**　长按说话，松开结束。轻按可锁定录音，再按任一听写快捷键结束。按 <kbd>Esc</kbd> 取消。
-- **更换按键**　点键帽重新录制，或用「移除」删掉一组。某组快捷键被占用时，其他组仍可使用。
-- **单独使用右侧修饰键**　右 <kbd>⌘</kbd> 和右 <kbd>⌥</kbd> 只支持按住说话，按住 0.3 秒开始，松开结束。<kbd>Fn</kbd> 和组合键遵循所选触发方式。
+</details>
 
-关闭「启用听写」后，语音识别、快捷键和 AI 整理设置会变灰，仍可查看听写记录。
+## 听写和整理，模型分开选
 
-## 语音识别与听写记录
+在 macOS 26 及以上版本，用 **Apple 本地听写** 就能离线转写。Apple 芯片还可以用 **MLX** 运行 Qwen3-ASR 或 Whisper。想用云端，可以选豆包、阿里云百炼，或填入自己的 OpenAI 兼容服务地址和模型名。
 
-在「语音识别」中可以查看音频和转写文本会发往哪里。开启「AI 整理」后，还能在「听写记录」里展开原文，对照整理前后的内容。
+说完可以直接填入原话，也可以让本机运行的 Ollama 把读书会的时间、地点和要带的书整理成清单。打开听写记录，随时对照原文。
 
 <table>
   <tr>
@@ -106,37 +86,20 @@ Apple 本地听写和系统玻璃效果需要 macOS 26 或更高版本。Apple �
   </tr>
 </table>
 
-## 隐私
+## 词典留在本机，听写也可以
 
-如果希望语音和识别结果留在本机，请选本地听写，搭配「原样输出」或本地整理，并关闭云端词典。iCloud 同步、更新检查和模型下载可单独控制。各项功能会发送哪些数据、文件存放位置及漏洞报告方式，见[安全与数据处理](SECURITY.md)。
+小飞鼠通过 macOS 输入法框架把文字填到光标处，**无需辅助功能、输入监控或屏幕录制权限**。拼音在本机处理。听写默认关闭，用时再授权麦克风。
 
-## 构建与测试
+选「本地离线」，搭配原样输出或本地整理，录音和转写就留在 Mac 上。向云端发送个人词典、把本地转写交给云端整理，各有独立开关，默认都关闭。[查看模型要求与数据去向](docs/guide.md#模型与隐私)
 
-安装 Xcode 和 macOS 26 或更新的 SDK，在仓库根目录执行以下命令。两个程序使用同一个签名身份，默认使用 Apple 开发证书。只需编译和测试时，可先执行 `export MOMONGA_SIGN_ID=-`。
+## 安装与更新
 
-```bash
-export MOMONGA_STAGE="$(mktemp -d)"
-bash build-and-deploy.sh
-bash Momonga/build.sh
-bash Tests/run.sh
-```
+[下载最新版](https://github.com/XNZ-xnz/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入「应用程序」，按向导启用输入法、一键下载万象拼音和语法模型，无需手改配置文件。以后在「通用」里就能更新。
 
-<details>
-<summary>构建选项与发布流程</summary>
+[安装与回退](docs/guide.md#安装与更新) · [快捷键](docs/guide.md#用快捷键听写) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
-- 默认构建当前架构。交叉编译时设置 `MOMONGA_ARCH=arm64` 或 `MOMONGA_ARCH=x86_64`，为每个架构使用独立的空目录，并在对应机型运行完整测试。
-- 未设置 `MOMONGA_STAGE` 时，产物写入 `dist/stage`。构建不会替换已安装的程序或修改系统服务。
-- 脚本下载指定版本的鼠须管安装包，核验 SHA-256 后直接提取运行库。离线构建时，将 `MOMONGA_SQUIRREL_PKG` 指向[对应安装包](THIRD_PARTY_NOTICES.md)。
-- 如需使用「中」字输入源图标，在构建前设置 `MOMONGA_ICON=zhong`。图标随应用一起签名。
+---
 
-测试、签名、公证和打包流程见[贡献指南](CONTRIBUTING.md)。
+小飞鼠独立维护，输入法前端基于 [Rime 鼠须管](https://github.com/rime/squirrel) 修改。感谢鼠须管、Rime 和万象拼音的开发者与贡献者。
 
-</details>
-
-## 项目来源与许可
-
-小飞鼠是独立维护的开源项目。**输入法前端是 [Rime 鼠须管](https://github.com/rime/squirrel) 的衍生版本**，具体改动见[前端修改记录](MomongaIME/MODIFICATIONS.md)。感谢鼠须管、Rime 和万象拼音的开发者与贡献者。
-
-小飞鼠应用、构建脚本、测试及本项目对前端的修改采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限该版本，`GPL-3.0-only`）。[鼠须管前端](MomongaIME/LICENSE.txt)保留上游许可声明。引擎、插件、词库和模型等分别遵循[第三方许可](THIRD_PARTY_NOTICES.md)。
-
-你可以使用、修改和再分发这些代码，包括商业用途。分发修改版时，请保留许可声明、标注修改内容和日期，并按许可证要求向接收者提供相应源码。软件不附带担保，许可不授予项目名称或标识的商标权。
+[GPL-3.0-only](LICENSE) · [前端修改记录](MomongaIME/MODIFICATIONS.md) · [上游许可证](MomongaIME/LICENSE.txt) · [第三方许可](THIRD_PARTY_NOTICES.md)
