@@ -78,6 +78,15 @@ struct PinyinSchemeRow: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           Spacer(minLength: 0)
+          if !needsApply && selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil {
+            Button(L("安装语法模型", "Install Grammar Model")) {
+              feedback = nil
+              updater.startUpdate(.wanxiangGrammar)
+            }
+            .controlSize(guided ? .large : .regular)
+            .fixedSize()
+            .disabled(!canApply || updater.isBusy || updater.isChecking)
+          }
           applyButton.controlSize(guided ? .large : .regular)
         }
         .frame(minHeight: 48)

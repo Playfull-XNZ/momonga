@@ -181,7 +181,7 @@ struct GuideSpeechDemo: View {
           .frame(width: 7, height: 7)
           .opacity(playing && !reduceMotion ? (count.isMultiple(of: 2) ? 1.0 : 0.38) : 1.0)
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: count)
-        Text("0:0\(5 * count / max(1, text.count))").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
+        Text("0:0\(2 * count / max(1, text.count))").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
       }
       .font(.system(size: 16.5, weight: .semibold))
       .padding(.horizontal, 21)
@@ -213,7 +213,7 @@ struct GuideSpeechDemo: View {
       let target = sample.count
       length = 0
       for i in 1...max(1, target) {
-        do { try await Task.sleep(for: .milliseconds(5000 / max(1, target))) } catch { return }
+        do { try await Task.sleep(for: .milliseconds(2200 / max(1, target))) } catch { return }
         length = i
       }
     }

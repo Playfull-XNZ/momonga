@@ -121,7 +121,8 @@ extension AppSettings {
   }
 
   var transcriptDestination: String {
-    if polishMode == .raw || llmProvider == .asrBuiltIn || !canSendPolish || isLocalPolish { return localDestination }
+    if polishMode == .raw || !canSendPolish || isLocalPolish { return localDestination }
+    if llmProvider == .asrBuiltIn { return audioDestination }
     if llmProvider == .openai && openAIAuthMode == .chatGPTOAuth { return "https://api.openai.com:443" }
     return ServiceEndpoint(effectiveLLMBaseURL)?.origin ?? invalidDestination
   }

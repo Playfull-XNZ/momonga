@@ -289,5 +289,14 @@ enum CoreTests {
     freshEnabled.dictationEnabled = true
     let appliedAgain = draft.applying(to: freshEnabled)
     precondition(appliedAgain.polishMode == .raw)
+
+    // Doubao built-in polish runs on Doubao's server, not on-device.
+    var doubaoBuiltIn = AppSettings()
+    doubaoBuiltIn.asrProvider = .doubao
+    doubaoBuiltIn.polishMode = .light
+    doubaoBuiltIn.llmProvider = .asrBuiltIn
+    precondition(doubaoBuiltIn.transcriptDestination == doubaoBuiltIn.audioDestination)
+    doubaoBuiltIn.polishMode = .raw
+    precondition(doubaoBuiltIn.transcriptDestination != doubaoBuiltIn.audioDestination)
   }
 }

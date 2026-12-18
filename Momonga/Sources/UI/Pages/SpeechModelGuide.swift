@@ -189,9 +189,17 @@ struct SpeechModelGuide: View {
   }
 
   private func privacySummary(for proposal: AppSettings) -> some View {
-    let polishValue = proposal.polishMode == .raw ? L("关闭", "Off") : proposal.transcriptDestination
+    let polishValue: String = {
+      if proposal.polishMode == .raw || !proposal.canSendPolish {
+        return L("关闭", "Off")
+      }
+      if proposal.llmProvider == .asrBuiltIn {
+        return L("随豆包云端整理", "Doubao Cloud")
+      }
+      return proposal.transcriptDestination
+    }()
     let historyValue = proposal.persistHistoryToDisk ? L("保存在本机", "Saved on this Mac") : L("仅本次运行保留", "This session only")
-    return HStack(spacing: 16) {
+    return HStack(spacing: 14) {
       summaryItem(L("音频处理", "Audio"), proposal.audioDestination)
       Divider().frame(height: 14)
       summaryItem(L("文本整理", "Polish"), polishValue)
@@ -210,10 +218,12 @@ struct SpeechModelGuide: View {
       Text(label)
         .font(.system(size: 11.5))
         .foregroundStyle(.secondary)
+        .fixedSize()
       Text(value)
         .font(.system(size: 11.5, weight: .medium))
         .foregroundStyle(.primary)
         .lineLimit(1)
+        .truncationMode(.middle)
     }
   }
 
@@ -323,33 +333,37 @@ private struct SpeechServiceOptions: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 10) {
+      HStack(spacing: 8) {
         Picker(L("服务", "Service"), selection: $draft.provider) {
           Text(ASRProviderKind.doubao.title).tag(ASRProviderKind.doubao)
           Text(ASRProviderKind.dashscopeRealtime.title).tag(ASRProviderKind.dashscopeRealtime)
           Text("\(settings.openAIASRPreset.shortName) · \(ASRProviderKind.openAICompatible.title)")
             .tag(ASRProviderKind.openAICompatible)
         }
-        .fixedSize()
+        .frame(maxWidth: 215, alignment: .leading)
         if draft.provider == .doubao {
           Picker(L("认证方式", "Credentials"), selection: $draft.doubaoAuthMode) {
             ForEach(DoubaoAuthMode.allCases) { mode in Text(mode.title).tag(mode) }
           }
           .labelsHidden()
-          .fixedSize()
+          .frame(width: 126)
         }
-        Spacer(minLength: 0)
+        Spacer(minLength: 4)
         if keysConfigured && editing != accounts {
           StatusPill(text: L("已配置", "Configured"), color: .ok, symbol: "checkmark")
+            .fixedSize()
         }
         Button(
           editing == accounts
             ? L("收起密钥", accounts.count == 1 ? "Hide Key" : "Hide Keys")
-            : L("配置密钥", accounts.count == 1 ? "Set Up Key" : "Set Up Keys")
+            : (keysConfigured
+               ? L("修改密钥", accounts.count == 1 ? "Edit Key" : "Edit Keys")
+               : L("配置密钥", accounts.count == 1 ? "Set Up Key" : "Set Up Keys"))
         ) {
           editing = editing == accounts ? nil : accounts
           refreshConfigured()
         }
+        .fixedSize()
         .disabled(accounts.contains(.invalid))
       }
 
