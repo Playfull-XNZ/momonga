@@ -137,7 +137,11 @@ struct VoicePage: View {
             icon: "doc.on.clipboard",
             isOn: coordinator.binding(\.autoCopyOnFallback)
           )
-          RowDivider(leading: 54)
+        }
+      }
+
+      FormSection(L("浮窗与反馈", "Overlay & Feedback")) {
+        Card {
           SettingRow(
             title: L("浮窗位置", "Overlay Display"),
             detail: L("多显示器环境下听写浮窗的显示位置", "Choose which display shows the dictation overlay"),
@@ -146,19 +150,15 @@ struct VoicePage: View {
             SegmentedControl(
               selection: coordinator.binding(\.hudScreenPlacement),
               options: [
-                SegmentOption(.mouseScreen, L("跟随指针", "Pointer")),
-                SegmentOption(.mainScreen, L("主屏幕", "Main")),
+                SegmentOption(.mouseScreen, L("跟随指针", "Cursor Screen")),
+                SegmentOption(.mainScreen, L("主屏幕", "Main Screen")),
               ],
               size: .compact,
               distribution: .fill
             )
-            .frame(width: 164)
+            .frame(width: 196)
           }
-        }
-      }
-
-      FormSection(L("听写反馈", "Dictation Feedback")) {
-        Card {
+          RowDivider(leading: 54)
           ToggleRow(
             title: L("提示音与触感", "Sound & Haptics"),
             detail: L("开始、结束或取消听写时给出反馈", "Play feedback when starting, finishing, or canceling dictation"),

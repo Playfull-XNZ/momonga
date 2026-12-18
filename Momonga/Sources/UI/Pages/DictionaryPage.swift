@@ -12,16 +12,22 @@ struct DictionaryPage: View {
   private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   var body: some View {
-    let terms = coordinator.settings.dictationTerms()
+    let settings = coordinator.settings
+    let terms = settings.dictationTerms()
     let search = trimmedQuery
     let filtered = search.isEmpty ? terms : terms.filter { $0.localizedCaseInsensitiveContains(search) }
     let exists = terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
+    let showCloudVocab = settings.dictationEnabled && (settings.hasCloudVocabularyConsumer || settings.allowCloudVocabulary)
+    let pageSubtitle: String = {
+      let scope = settings.dictationEnabled
+        ? L("用于拼音候选与语音听写", "For Pinyin & dictation")
+        : L("用于拼音候选", "For Pinyin candidates")
+      if terms.isEmpty { return scope }
+      return L("\(terms.count) 个词条 · \(scope)", "\(terms.count) \(terms.count == 1 ? "term" : "terms") · \(scope)")
+    }()
     Page(
       title: L("个人词典", "Personal Dictionary"),
-      subtitle: terms.isEmpty ? L("用于拼音候选，并可按需用于语音听写", "Used for Pinyin candidates and optionally for dictation") : L(
-        "\(terms.count) 个词条 · 用于拼音候选，并可按需用于语音听写",
-        "\(terms.count) \(terms.count == 1 ? "term" : "terms") · Used for Pinyin candidates and optionally for dictation"
-      )
+      subtitle: pageSubtitle
     ) {
       Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
@@ -122,6 +128,24 @@ struct DictionaryPage: View {
         }
         .padding(.horizontal, Metrics.rowInset)
         .frame(height: 48)
+      }
+
+      if showCloudVocab {
+        FormSection(L("云端听写", "Cloud Dictation")) {
+          Card {
+            ToggleRow(
+              title: L("允许向云服务发送个人词典", "Share Personal Dictionary with Cloud Services"),
+              detail: settings.vocabularyDestination,
+              icon: "cloud",
+              isOn: coordinator.binding(\.allowCloudVocabulary)
+            )
+          }
+        }
+      } else if settings.dictationEnabled {
+        Text(L("本机语音识别与整理会自动使用以上词条，无需上传云端。", "On-device speech recognition and polish use these terms locally without uploading."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 4)
       }
     }
     .alert(L("恢复默认词典？", "Reset Personal Dictionary?"), isPresented: $confirmReset) {

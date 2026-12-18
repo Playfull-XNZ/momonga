@@ -32,10 +32,6 @@ enum AIPolishService {
       return PolishResult(text: trimmed, usedLLM: false, error: nil, usage: nil)
     }
 
-    guard settings.canSendPolish else {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("本地听写已关闭云端整理。", "Cloud polish is disabled for local dictation."), usage: nil)
-    }
-
     if settings.llmProvider == .asrBuiltIn {
       guard activeMode == .light else {
         return PolishResult(
@@ -242,7 +238,7 @@ enum AIPolishService {
     }
   }
 
-  static func fetchOllamaModels(baseURL: String, allowRemote: Bool = true) async -> Result<[String], Error> {
+  static func fetchOllamaModels(baseURL: String) async -> Result<[String], Error> {
     let rawBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
     let effective = rawBase.isEmpty ? LLMProviderPreset.ollama.defaultBaseURL : rawBase
     let normalizedBase = effective.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -252,13 +248,6 @@ enum AIPolishService {
         domain: "AIPolishService",
         code: -1,
         userInfo: [NSLocalizedDescriptionKey: L("无效的 Ollama 地址", "Invalid Ollama URL")]
-      ))
-    }
-    if !allowRemote && !modelsEndpoint.isLoopback {
-      return .failure(NSError(
-        domain: "AIPolishService",
-        code: -5,
-        userInfo: [NSLocalizedDescriptionKey: L("当前仅允许本机 Ollama 地址", "Only loopback Ollama URLs are allowed while cloud polish is off")]
       ))
     }
 
@@ -284,8 +273,7 @@ enum AIPolishService {
       rootBase = normalizedBase
     }
 
-    if let tagsEndpoint = ServiceEndpoint("\(rootBase)/api/tags"),
-       (allowRemote || tagsEndpoint.isLoopback) {
+    if let tagsEndpoint = ServiceEndpoint("\(rootBase)/api/tags") {
       do {
         let names = try await requestModelList(endpoint: tagsEndpoint, parser: parseOllamaTags(from:))
         return .success(names)

@@ -151,6 +151,37 @@ final class DictationCoordinator: ObservableObject {
 
   var isRimeDraftDirty: Bool { rimeDraft != rimeSnapshot }
 
+  var isAppearanceAtDefault: Bool {
+    let def = RimeSettingsSnapshot()
+    let cur = rimeDraft
+    return cur.capsuleEnabled == def.capsuleEnabled
+      && cur.capsulePlacement == def.capsulePlacement
+      && cur.capsuleWidth == def.capsuleWidth
+      && cur.capsuleHeight == def.capsuleHeight
+      && cur.fontFace == def.fontFace
+      && cur.fontPoint == def.fontPoint
+      && cur.pageSize == def.pageSize
+      && cur.capsuleShowChevron == def.capsuleShowChevron
+      && cur.hideMenuStatusIcon == def.hideMenuStatusIcon
+      && cur.hideStatusPopup == def.hideStatusPopup
+  }
+
+  var isInputMethodAtDefault: Bool {
+    let def = RimeSettingsSnapshot()
+    let cur = rimeDraft
+    return cur.shiftLAction == def.shiftLAction
+      && cur.shiftRAction == def.shiftRAction
+      && cur.capsLockAction == def.capsLockAction
+      && cur.pagingKeyPreset == def.pagingKeyPreset
+      && cur.emojiEnabled == def.emojiEnabled
+      && cur.backtickMiddleDot == def.backtickMiddleDot
+      && cur.contextualSuggestions == def.contextualSuggestions
+      && cur.enableCorrection == def.enableCorrection
+      && cur.contextReorderEnabled == def.contextReorderEnabled
+      && cur.userDictGuardMinCommits == def.userDictGuardMinCommits
+      && cur.asciiModeApps == def.asciiModeApps
+  }
+
   func refreshSystemStatus() {
     micAuthStatus = AudioRecorder.authorizationStatus()
     let fresh = RimeConfigManager.shared.loadSnapshot()
@@ -320,14 +351,16 @@ final class DictationCoordinator: ObservableObject {
     let oldTerms = settings.personalTerms
     let oldProvider = settings.asrProvider
     let oldQwenModel = settings.qwenModelID
-    let wasLocalOnly = settings.usesLocalOnlyPolishProfiles
+    let wasLocalASR = settings.usesLocalRecognition
     let previous = settings
     mutate(&settings)
-    settings.normalizeProviders()
-    // Preserve saved cloud polish profiles when transitioning between local-only and cloud-allowed buckets.
-    if wasLocalOnly == settings.usesLocalOnlyPolishProfiles {
+    // Switching from cloud to on-device ASR automatically turns off cloud polish so transcripts never leak silently.
+    if !wasLocalASR && settings.usesLocalRecognition && settings.polishMode != .raw && !settings.isLocalPolish {
       settings.saveCurrentPolishModeProfile()
+      settings.polishMode = .raw
     }
+    settings.normalizeProviders()
+    settings.saveCurrentPolishModeProfile()
     guard SettingsStore.shared.saveSettings(settings) else {
       settings = previous
       storageError = L("无法保存设置，请检查文件权限", "Could not save settings. Check file permissions.")
@@ -1253,6 +1286,7 @@ final class DictationCoordinator: ObservableObject {
       title: title,
       isError: false,
       canRetryInsert: canRetry,
+      alreadyCopied: shouldCopy,
       placement: settings.hudScreenPlacement
     )
   }

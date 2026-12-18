@@ -33,6 +33,7 @@ struct InputMethodPage: View {
         confirmReset = true
       }
       .controlSize(.small)
+      .disabled(coordinator.isInputMethodAtDefault)
     } content: {
       statusCard
 
@@ -110,13 +111,14 @@ struct InputMethodPage: View {
               detail: L("按语境调整候选顺序", "Reorder candidates based on surrounding context"),
               isOn: $coordinator.rimeDraft.contextReorderEnabled
             )
-            RowDivider()
-            SettingRow(
-              title: L("新词保护", "New Word Guard"),
-              detail: coordinator.rimeSupportsWordGuard ? L("同一词语输入达到指定次数后再记入用户词库；在候选栏按 ⌃⇧⌫ 可移除误记词条", "Saves new words after repeated use; press ⌃⇧⌫ on a candidate to remove it") : L("当前拼音方案未启用新词保护扩展", "The current Pinyin scheme does not have the New Word Guard extension enabled")
-            ) {
-              ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
-                .disabled(!coordinator.rimeSupportsWordGuard)
+            if coordinator.rimeSupportsWordGuard {
+              RowDivider()
+              SettingRow(
+                title: L("新词保护", "New Word Guard"),
+                detail: L("同一词语输入达到指定次数后再记入用户词库；在候选栏按 ⌃⇧⌫ 可移除误记词条", "Saves new words after repeated use; press ⌃⇧⌫ on a candidate to remove it")
+              ) {
+                ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
+              }
             }
           }
         }
@@ -138,8 +140,11 @@ struct InputMethodPage: View {
             Text(L("尚未添加应用。切换至列表中的应用时，将自动使用英文输入。", "No apps added. Momonga automatically switches to English mode when these apps are active."))
               .font(.rowDetail)
               .foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity)
-              .frame(height: 52)
+              .multilineTextAlignment(.center)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.horizontal, Metrics.rowInset)
+              .padding(.vertical, 16)
+              .frame(maxWidth: .infinity, minHeight: 52)
           } else {
             ForEach(Array(coordinator.rimeDraft.asciiModeApps.enumerated()), id: \.element) { index, bundleID in
               if index > 0 {
@@ -162,6 +167,7 @@ struct InputMethodPage: View {
           revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
           deploy: deploy
         )
+        .disabled(updater.isBusy || updater.isChecking)
         .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
@@ -194,7 +200,9 @@ struct InputMethodPage: View {
       Text(
         updater.activeScheme == .ice
           ? L("此操作将把 Shift / Caps Lock、翻页键、Emoji 候选及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Emoji candidates, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
-          : L("此操作将把 Shift / Caps Lock、翻页键、万象拼音选项及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Wanxiang options, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
+          : (updater.activeScheme == .wanxiang
+             ? L("此操作将把 Shift / Caps Lock、翻页键、万象拼音选项及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Wanxiang options, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
+             : L("此操作将把 Shift / Caps Lock 及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected."))
       )
     }
   }
@@ -236,17 +244,19 @@ struct InputMethodPage: View {
         Spacer(minLength: 12)
 
         HStack(spacing: 8) {
-          Button {
+          ToolbarIconButton(
+            symbol: "folder",
+            help: L("打开本地配置文件夹", "Open Local Configuration Folder"),
+            size: .compact
+          ) {
             RimeConfigManager.shared.openRimeDirectory()
-          } label: {
-            ToolbarMenuIcon(symbol: "folder", size: .compact)
           }
-          .buttonStyle(.plain)
-          .help(L("打开本地配置文件夹", "Open Local Configuration Folder"))
 
-          Button(L("重新部署", "Redeploy")) { deploy() }
-            .controlSize(.small)
-            .disabled(updater.isBusy || updater.isChecking)
+          if !isDirty {
+            Button(L("重新部署", "Redeploy")) { deploy() }
+              .controlSize(.small)
+              .disabled(imePID == nil || updater.isBusy || updater.isChecking)
+          }
         }
       }
       .padding(16)

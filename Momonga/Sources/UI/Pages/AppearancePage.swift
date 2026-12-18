@@ -4,8 +4,8 @@ import SwiftUI
 struct AppearancePage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
+  @ObservedObject private var updater = WanxiangUpdateManager.shared
   @State private var fontOptions: [RimeFontOption] = []
-  @State private var externalIconStyle: ExternalIMEIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
   @State private var deployFeedback: (ok: Bool, text: String)?
   @State private var confirmReset = false
 
@@ -15,13 +15,14 @@ struct AppearancePage: View {
   var body: some View {
     Page(
       title: L("外观", "Appearance"),
-      subtitle: L("候选栏样式与系统显示图标", "Candidate bar style and system icons"),
+      subtitle: L("候选栏样式与状态提示", "Candidate bar style and status indicators"),
       bottomPadding: isDirty ? 96 : Metrics.pageBottom
     ) {
       Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
       }
       .controlSize(.small)
+      .disabled(coordinator.isAppearanceAtDefault)
     } content: {
       FormSection(title: L("候选栏", "Candidate Bar")) {
         Text(L("实际尺寸预览", "Actual Size Preview"))
@@ -37,21 +38,20 @@ struct AppearancePage: View {
               isOn: $coordinator.rimeDraft.capsuleEnabled
             )
             RowDivider()
-            FieldRow(title: L("位置", "Placement"), controlWidth: 210) {
-              SegmentedControl(
-                selection: $coordinator.rimeDraft.capsulePlacement,
-                options: [
-                  SegmentOption("auto", L("自动", "Auto")),
-                  SegmentOption("below", L("下方", "Below")),
-                  SegmentOption("inline_right", L("右侧", "Right")),
-                ],
-                size: .compact,
-                distribution: .fill
-              )
-            }
-            .disabled(!capsuleOn)
-            RowDivider()
             Group {
+              FieldRow(title: L("位置", "Placement"), controlWidth: 210) {
+                SegmentedControl(
+                  selection: $coordinator.rimeDraft.capsulePlacement,
+                  options: [
+                    SegmentOption("auto", L("自动", "Auto")),
+                    SegmentOption("below", L("下方", "Below")),
+                    SegmentOption("inline_right", L("右侧", "Right")),
+                  ],
+                  size: .compact,
+                  distribution: .fill
+                )
+              }
+              RowDivider()
               FieldRow(title: L("宽度", "Width"), controlWidth: 250) {
                 HStack(spacing: 12) {
                   Slider(value: Binding(
@@ -70,6 +70,8 @@ struct AppearancePage: View {
               SettingRow(title: L("高度", "Height")) {
                 ValueStepper(value: $coordinator.rimeDraft.capsuleHeight, range: 22...48, unit: "pt")
               }
+              RowDivider()
+              ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $coordinator.rimeDraft.capsuleShowChevron)
             }
             .opacity(capsuleOn ? 1 : 0.45)
             .disabled(!capsuleOn)
@@ -90,29 +92,12 @@ struct AppearancePage: View {
             SettingRow(title: L("每页候选", "Candidates per Page")) {
               ValueStepper(value: $coordinator.rimeDraft.pageSize, range: 3...10, unit: L("个", ""))
             }
-            RowDivider()
-            ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $coordinator.rimeDraft.capsuleShowChevron)
-              .opacity(capsuleOn ? 1 : 0.45)
-              .disabled(!capsuleOn)
-            if let deployFeedback {
-              RowDivider(leading: 0)
-              ResultLine(ok: deployFeedback.ok, text: deployFeedback.text)
-                .padding(.horizontal, Metrics.rowInset)
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            }
           }
         }
       }
 
-      FormSection(L("系统显示", "System Display")) {
+      FormSection(L("状态提示", "Status Indicators")) {
         Card {
-          SettingRow(
-            title: L("输入法图标", "Input Source Icon"),
-            detail: L("随签名版输入法内置，不可单独更改", "Bundled with the signed input method")
-          ) {
-            Text(externalIconStyle.label).foregroundStyle(.secondary)
-          }
-          RowDivider()
           ToggleRow(
             title: L("菜单栏中英文图标", "Menu Bar Mode Indicator"),
             detail: L("在系统菜单栏显示当前中英文输入状态", "Show the current Chinese or English input mode in the menu bar"),
@@ -132,6 +117,11 @@ struct AppearancePage: View {
           )
         }
       }
+
+      if let deployFeedback {
+        ResultLine(ok: deployFeedback.ok, text: deployFeedback.text)
+          .padding(.horizontal, 4)
+      }
     }
     .overlay(alignment: .bottom) {
       if isDirty {
@@ -140,18 +130,16 @@ struct AppearancePage: View {
           deploy: {
             Task {
               let ok = await coordinator.deployRimeDraft()
-              flashDeploy(ok, ok ? L("外观设置已保存并重新部署", "Appearance settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
+              flashDeploy(ok, ok ? L("输入法设置已保存并重新部署", "Input method settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
             }
           }
         )
+        .disabled(updater.isBusy || updater.isChecking)
         .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
     .animation(.snappy(duration: 0.25), value: isDirty)
     .onAppear(perform: refresh)
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      externalIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
-    }
     .onChange(of: coordinator.rimeDraft.fontFace) { _, newFace in
       fontOptions = RimeConfigManager.shared.availableCandidateFonts(including: newFace)
     }
@@ -170,7 +158,6 @@ struct AppearancePage: View {
 
   private func refresh() {
     coordinator.refreshSystemStatus()
-    externalIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
     fontOptions = RimeConfigManager.shared.availableCandidateFonts(including: coordinator.rimeDraft.fontFace)
   }
 
@@ -187,7 +174,7 @@ struct AppearancePage: View {
 struct CandidatePreview: View {
   let snap: RimeSettingsSnapshot
   var loops: Bool = false
-  @State private var containerWidth: CGFloat = Metrics.column
+  @State private var containerWidth: CGFloat = 460
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var visibleLength = 1
@@ -237,7 +224,7 @@ struct CandidatePreview: View {
         }
         .padding(.horizontal, inset)
         .padding(.vertical, 24)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
       } else {
         VStack(alignment: .leading, spacing: spacing) {
           compositionLine
@@ -246,11 +233,10 @@ struct CandidatePreview: View {
         }
         .padding(.horizontal, inset)
         .padding(.vertical, 24)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
       }
     }
-    .frame(minHeight: max(112, barHeight + 78))
-    .frame(maxWidth: .infinity)
+    .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(112, barHeight + 78), alignment: .leading)
     .onGeometryChange(for: CGFloat.self) { proxy in
       proxy.size.width
     } action: { newWidth in

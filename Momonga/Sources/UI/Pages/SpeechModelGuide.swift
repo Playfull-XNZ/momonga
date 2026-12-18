@@ -22,8 +22,9 @@ struct SpeechGuideDraft: Equatable {
     case .doubao: result.doubaoAuthMode = doubaoAuthMode
     case .dashscopeRealtime, .openAICompatible: break
     }
-    if result.usesLocalRecognition && !settings.usesLocalRecognition {
-      result.allowCloudPolishForLocalASR = false
+    if result.usesLocalRecognition && !settings.usesLocalRecognition && result.polishMode != .raw && !result.isLocalPolish {
+      result.saveCurrentPolishModeProfile()
+      result.polishMode = .raw
     }
     // First-time setup (or re-enabling dictation from off) keeps post-processing local/off until explicitly configured.
     if (!settings.dictationEnabled || !settings.hasCompletedOnboarding) && !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
@@ -71,7 +72,7 @@ private enum SpeechChoice: CaseIterable {
   var title: String {
     switch self {
     case .apple: return L("Apple 本地听写", "Apple Dictation")
-    case .mlx: return L("本地 MLX", "Local MLX")
+    case .mlx: return L("本地模型", "On-Device Models")
     case .service: return L("云端服务", "Cloud")
     }
   }
@@ -183,50 +184,8 @@ struct SpeechModelGuide: View {
         let phase = mlx.installPhase.isEmpty ? L("正在安装…", "Installing…") : mlx.installPhase
         downloadProgress("\(name) · \(phase)", progress: mlx.installProgress, cancel: mlx.cancelInstall)
       }
-
-      privacySummary(for: proposal)
     }
     .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: choice)
-  }
-
-  private func privacySummary(for proposal: AppSettings) -> some View {
-    let polishValue: String = {
-      if proposal.polishMode == .raw || !proposal.canSendPolish {
-        return L("关闭", "Off")
-      }
-      if proposal.llmProvider == .asrBuiltIn {
-        let isOfficial = proposal.doubaoService?.origin == ServiceEndpoint(AppSettings.defaultDoubaoEndpoint, webSocket: true)?.origin
-        return isOfficial ? L("随豆包云端整理", "Doubao Cloud") : proposal.transcriptDestination
-      }
-      return proposal.transcriptDestination
-    }()
-    let historyValue = proposal.persistHistoryToDisk ? L("保存在本机", "Saved on this Mac") : L("仅本次运行保留", "This session only")
-    return HStack(spacing: 14) {
-      summaryItem(L("音频处理", "Audio"), proposal.audioDestination)
-      Divider().frame(height: 14)
-      summaryItem(L("文本整理", "Polish"), polishValue)
-      Divider().frame(height: 14)
-      summaryItem(L("听写记录", "History"), historyValue)
-    }
-    .padding(.horizontal, 14)
-    .padding(.vertical, 9)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.fillSubtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.hairline))
-  }
-
-  private func summaryItem(_ label: String, _ value: String) -> some View {
-    HStack(spacing: 5) {
-      Text(label)
-        .font(.system(size: 11.5))
-        .foregroundStyle(.secondary)
-        .fixedSize()
-      Text(value)
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(.primary)
-        .lineLimit(1)
-        .truncationMode(.middle)
-    }
   }
 
   private func select(_ option: SpeechChoice) {
@@ -253,13 +212,12 @@ struct SpeechModelGuide: View {
         Spacer(minLength: 0)
         if apple.isInstalled(draft.localeID) {
           installed
-        } else {
+        } else if apple.activeInstallLocaleID == nil {
           Button(L("安装语言包", "Install Language Pack")) {
             requestedLocale = draft.localeID
             apple.install(localeID: draft.localeID)
           }
           .buttonStyle(.borderedProminent)
-          .disabled(apple.activeInstallLocaleID != nil)
         }
       }
       if let error = apple.lastError, requestedLocale == draft.localeID {
@@ -292,10 +250,10 @@ struct SpeechModelGuide: View {
         Spacer(minLength: 0)
         if mlx.isInstalled(draft.modelID) {
           installed
-        } else {
+        } else if mlx.activeInstallModelID == nil {
           Button(L("下载并安装", "Download & Install")) { mlx.install(modelID: draft.modelID) }
             .buttonStyle(.borderedProminent)
-            .disabled(QwenModelOption.option(for: draft.modelID) == nil || mlx.activeInstallModelID != nil)
+            .disabled(QwenModelOption.option(for: draft.modelID) == nil)
         }
       }
       if let error = mlx.lastError, error.modelID == draft.modelID {
@@ -355,13 +313,13 @@ private struct SpeechServiceOptions: View {
           Text("\(settings.openAIASRPreset.shortName) · \(ASRProviderKind.openAICompatible.title)")
             .tag(ASRProviderKind.openAICompatible)
         }
-        .frame(maxWidth: 235, alignment: .leading)
+        .frame(maxWidth: 260, alignment: .leading)
         if draft.provider == .doubao {
           Picker(L("认证方式", "Credentials"), selection: $draft.doubaoAuthMode) {
             ForEach(DoubaoAuthMode.allCases) { mode in Text(mode.title).tag(mode) }
           }
           .labelsHidden()
-          .frame(width: 126)
+          .frame(width: 152)
         }
         Spacer(minLength: 4)
         if keysConfigured && editing != accounts {
@@ -387,8 +345,15 @@ private struct SpeechServiceOptions: View {
         HStack(spacing: 12) {
           ForEach(Array(accounts.enumerated()), id: \.element) { index, account in
             let label = accounts.count == 1 ? "API Key" : (index == 0 ? "App Key" : "Access Key")
-            SecretField(placeholder: label, account: account, onChange: { refreshConfigured() })
-              .accessibilityLabel(label)
+            VStack(alignment: .leading, spacing: 4) {
+              if accounts.count > 1 {
+                Text(label)
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(.secondary)
+              }
+              SecretField(placeholder: label, account: account, onChange: { refreshConfigured() })
+                .accessibilityLabel(label)
+            }
           }
         }
         Text(L("密钥将立即保存至 macOS 钥匙串，退出向导后仍会保留。",
@@ -396,10 +361,15 @@ private struct SpeechServiceOptions: View {
           .font(.rowDetail).foregroundStyle(.secondary)
       }
     }
-    .onAppear { refreshConfigured() }
-    .onChange(of: accounts) { _, _ in
-      editing = nil
+    .onAppear {
       refreshConfigured()
+      if !keysConfigured && !accounts.isEmpty && !accounts.contains(.invalid) {
+        editing = accounts
+      }
+    }
+    .onChange(of: accounts) { _, _ in
+      refreshConfigured()
+      editing = (!keysConfigured && !accounts.isEmpty && !accounts.contains(.invalid)) ? accounts : nil
     }
   }
 

@@ -19,7 +19,7 @@ enum StudioPage: String, CaseIterable, Identifiable, Hashable {
     case .inputMethod: return L("拼音与按键", "Pinyin & Keys")
     case .dictionary: return L("个人词典", "Personal Dictionary")
     case .home: return L("听写记录", "History")
-    case .voice: return L("快捷键", "Shortcuts")
+    case .voice: return L("快捷键与输入", "Shortcuts & Input")
     case .recognition: return L("语音识别", "Speech Recognition")
     case .polish: return L("AI 整理", "AI Polish")
     case .general: return L("通用", "General")

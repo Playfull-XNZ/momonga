@@ -160,6 +160,10 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     Task { @MainActor [weak self] in
       guard let self, let coordinator = self.coordinator, !coordinator.applyingConfiguration,
             await IMKBridgeClient.claimMenuToggle(id), !coordinator.applyingConfiguration else { return }
+      if !coordinator.settings.dictationEnabled && AudioRecorder.authorizationStatus() != .authorized {
+        self.openMainWindow(page: .recognition)
+        return
+      }
       coordinator.updateSettings { $0.dictationEnabled.toggle() }
     }
   }
@@ -183,7 +187,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   private static let defaultWindowSize = NSSize(width: 980, height: 680)
-  private static let minWindowSize = NSSize(width: 740, height: 520)
+  private static let minWindowSize = NSSize(width: 780, height: 540)
 
   private func makeWindow() -> NSWindow {
     let initialSize = Self.defaultWindowSize

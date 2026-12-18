@@ -19,7 +19,12 @@ struct PolishPage: View {
       coordinator: coordinator, nav: nav, page: .polish,
       subtitle: L("填入前自动整理口语与标点", "Clean up speech and punctuation before inserting")
     ) {
-      FormSection(L("模式", "Mode")) {
+      FormSection(
+        L("模式", "Mode"),
+        footer: isRaw
+          ? L("直接输出语音识别原文，不经 AI 处理，不向整理服务发送文本。", "Inserts the raw transcript directly without AI processing or uploading text.")
+          : nil
+      ) {
         HStack(spacing: 12) {
           ForEach(PolishMode.allCases) { mode in
             ChoiceTile(
@@ -35,33 +40,11 @@ struct PolishPage: View {
         }
       }
 
-      if !isRaw && settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
-        HStack(spacing: 6) {
-          Text(L("当前仅使用本机整理。如需使用云端整理服务，请在“语音识别”中启用。", "Polish stays on this Mac. Allow cloud polish under Speech Recognition."))
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-          Button(L("前往设置", "Open Settings")) { nav.showDictationSettings() }
-            .buttonStyle(.plain)
-            .font(.rowDetail)
-            .foregroundStyle(Color.accentColor)
-        }
-      }
-      if isRaw {
-        FormSection(L("输出方式", "Output")) {
-          Card {
-            SettingRow(
-              title: L("原样填入", "Direct Output"),
-              detail: L("直接输出语音识别原文，不经 AI 处理", "Insert raw transcript without AI processing")
-            ) {
-              StatusPill(text: L("跳过整理", "Direct"), color: .ok, symbol: "checkmark")
-            }
-          }
-        }
-      } else {
+      if !isRaw {
         PolishModelSection(coordinator: coordinator, urlDraftFlusher: urlDraftFlusher)
 
         if !isASRBuiltIn {
-          PromptSection(coordinator: coordinator)
+          PromptSection(coordinator: coordinator, nav: nav)
           PolishTester(coordinator: coordinator, urlDraftFlusher: urlDraftFlusher)
         }
       }
@@ -94,10 +77,11 @@ private struct PolishModelSection: View {
 
   private var settings: AppSettings { coordinator.settings }
   private var preset: LLMProviderPreset { settings.llmProvider }
+  private var isOpenAIOAuth: Bool { preset == .openai && settings.openAIAuthMode == .chatGPTOAuth }
 
   var body: some View {
     FormSection(
-      title: L("\(settings.polishMode.shortTitle)模式 · 独立模型配置", "\(settings.polishMode.shortTitle) Mode · Model"),
+      title: L("\(settings.polishMode.shortTitle)模式 · 模型", "\(settings.polishMode.shortTitle) Mode · Model"),
       footer: sectionFooter
     ) {
       Text(PricingCatalog.llmReferencePriceLabel(settings: settings))
@@ -108,13 +92,14 @@ private struct PolishModelSection: View {
       Card {
         FieldRow(title: L("服务商", "Provider"), controlWidth: 230) {
           Picker("", selection: providerBinding) {
-            ForEach(LLMProviderPreset.allCases.filter { option in
-              if option == .asrBuiltIn { return settings.asrProvider == .doubao }
-              if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
-                return option == .appleIntelligence || option == .ollama || option == .custom
-              }
-              return true
-            }) { item in
+            if settings.asrProvider == .doubao {
+              Text(LLMProviderPreset.asrBuiltIn.displayName).tag(LLMProviderPreset.asrBuiltIn)
+              Divider()
+            }
+            Text(LLMProviderPreset.appleIntelligence.displayName).tag(LLMProviderPreset.appleIntelligence)
+            Text(LLMProviderPreset.ollama.displayName).tag(LLMProviderPreset.ollama)
+            Divider()
+            ForEach([LLMProviderPreset.openai, .deepseek, .dashscope, .gemini, .volcArk, .openrouter, .custom]) { item in
               Text(item.displayName).tag(item)
             }
           }
@@ -258,9 +243,7 @@ private struct PolishModelSection: View {
                 RowDivider()
                 FieldRow(title: L("接口地址", "Base URL")) {
                   InputField(
-                    placeholder: (settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR)
-                      ? "http://localhost:1234/v1"
-                      : "https://api.openai.com/v1",
+                    placeholder: "https://api.openai.com/v1",
                     text: $urlDraft,
                     monospaced: true,
                     onSubmit: { _ = commitURLDraft() },
@@ -278,7 +261,7 @@ private struct PolishModelSection: View {
           }
         }
 
-        if preset != .asrBuiltIn {
+        if preset != .asrBuiltIn && !isOpenAIOAuth {
           RowDivider()
 
           Button {
@@ -452,7 +435,6 @@ private struct PolishModelSection: View {
   }
 
   @ViewBuilder private var advancedRows: some View {
-    let isOpenAIOAuth = (preset == .openai && settings.openAIAuthMode == .chatGPTOAuth)
     if preset != .custom && preset != .ollama && preset != .appleIntelligence && !isOpenAIOAuth {
       FieldRow(title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default")) {
         InputField(
@@ -490,31 +472,25 @@ private struct PolishModelSection: View {
       RowDivider()
       LLMPriceOverrideRow(coordinator: coordinator)
     }
-
-    if isOpenAIOAuth {
-      SettingRow(
-        title: L("账号与授权", "Account & Access"),
-        detail: L("可在 ChatGPT 设置中查看用量或撤销授权", "Manage usage or revoke access in ChatGPT settings")
-      ) {
-        StatusPill(text: L("官方授权", "Official OAuth"), color: .secondary)
-      }
-    }
   }
 
   // MARK: Helpers & bindings
 
   private var sectionFooter: String {
     if preset == .asrBuiltIn {
-      return L("仅支持轻度模式；各模式配置独立保存。", "Available in Light mode only. Each mode saves its own configuration.")
+      return L("仅支持轻度模式，随豆包语音同步整理；各模式配置独立保存。", "Available in Light mode only, handled by Doubao Speech. Each mode saves its own configuration.")
     }
     if preset == .appleIntelligence {
       return L(
-        "在设备端运行，数据不上传；各模式配置独立保存，整理失败时保留原文。",
+        "在本机运行，转写文本不上传；各模式配置独立保存，整理失败时保留原文。",
         "Runs on-device with no data uploaded. Each mode saves its own settings; falls back to raw text on error."
       )
     }
     if preset == .openai && settings.openAIAuthMode == .chatGPTOAuth {
-      return L("内容不留存于云端历史；各模式配置独立保存。", "Not saved to cloud chat history. Each mode saves its own configuration.")
+      return L(
+        "转写文本发送至 OpenAI (api.openai.com)，不留存于云端对话历史；可在 ChatGPT 设置中管理授权。各模式配置独立保存。",
+        "Transcripts are sent to OpenAI (api.openai.com) and excluded from cloud chat history. Manage access in ChatGPT settings. Each mode saves its own configuration."
+      )
     }
     if preset == .ollama {
       if ServiceEndpoint(settings.effectiveLLMBaseURL) == nil {
@@ -522,9 +498,15 @@ private struct PolishModelSection: View {
       }
       return settings.isLocalPolish
         ? L("转写文本仅在本机处理；各模式配置独立保存，整理失败时保留原文。", "Transcripts stay on this Mac. Each mode saves its own configuration; falls back to raw text on error.")
-        : L("转写文本将发送至 \(settings.transcriptDestination)；各模式配置独立保存。", "Transcripts are sent to \(settings.transcriptDestination). Each mode saves its own configuration.")
+        : L("转写文本将发送至 \(settings.transcriptDestinationDisplay)；各模式配置独立保存，整理失败时保留原文。", "Transcripts are sent to \(settings.transcriptDestinationDisplay). Each mode saves its own configuration; falls back to raw text on error.")
     }
-    return L("各模式配置独立保存，整理失败时保留原文。", "Each mode saves its own configuration; falls back to raw text on error.")
+    if settings.isLocalPolish {
+      return L("转写文本仅在本机处理；各模式配置独立保存，整理失败时保留原文。", "Transcripts stay on this Mac. Each mode saves its own configuration; falls back to raw text on error.")
+    }
+    return L(
+      "转写文本将发送至 \(settings.transcriptDestinationDisplay)；各模式配置独立保存，整理失败时保留原文。",
+      "Transcripts are sent to \(settings.transcriptDestinationDisplay). Each mode saves its own configuration; falls back to raw text on error."
+    )
   }
 
   private var apiKeyDetail: String {
@@ -617,8 +599,6 @@ private struct PolishModelSection: View {
           s.llmModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
           if newPreset == .ollama {
             s.llmBaseURL = newPreset.defaultBaseURL
-          } else if newPreset == .custom && s.usesLocalRecognition && !s.allowCloudPolishForLocalASR {
-            s.llmBaseURL = "http://localhost:1234/v1"
           } else {
             s.llmBaseURL = ""
           }
@@ -687,21 +667,6 @@ private struct PolishModelSection: View {
   @discardableResult
   private func commitURLDraft() -> Bool {
     guard preset == .ollama || preset == .custom else { return true }
-    let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    let candidate = trimmed.isEmpty ? preset.defaultBaseURL : trimmed
-    if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
-      if candidate.isEmpty {
-        urlError = L("请填写本机服务地址（如 http://localhost:1234/v1）", "Enter a loopback server URL (such as http://localhost:1234/v1).")
-        return false
-      }
-      guard ServiceEndpoint(candidate)?.isLoopback == true else {
-        urlError = L(
-          "当前仅允许本机地址（如 localhost 或 127.0.0.1）；如需远端整理，请在“语音识别”中启用云端整理。",
-          "Only loopback addresses (such as localhost or 127.0.0.1) are allowed while cloud polish is off. Allow cloud polish under Speech Recognition for remote servers."
-        )
-        return false
-      }
-    }
     urlError = nil
     if settings.llmBaseURL != urlDraft {
       coordinator.updateSettings { $0.llmBaseURL = urlDraft }
@@ -710,24 +675,17 @@ private struct PolishModelSection: View {
   }
 
   private func refreshOllamaModels(silent: Bool) {
-    let allowRemote = !settings.usesLocalRecognition || settings.allowCloudPolishForLocalASR
     let token = UUID()
     ollamaFetchToken = token
     let trimmedDraft = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     let baseURL = trimmedDraft.isEmpty ? settings.effectiveLLMBaseURL : trimmedDraft
     let isLocal = ServiceEndpoint(baseURL)?.isLoopback == true
-    if !allowRemote && !isLocal {
-      if !silent {
-        ollamaNotice = L("当前仅允许本机 Ollama 地址", "Only loopback Ollama URLs are allowed while cloud polish is off")
-      }
-      return
-    }
     if !silent {
       fetchingOllama = true
       ollamaNotice = nil
     }
     Task {
-      let res = await AIPolishService.fetchOllamaModels(baseURL: baseURL, allowRemote: allowRemote)
+      let res = await AIPolishService.fetchOllamaModels(baseURL: baseURL)
       guard ollamaFetchToken == token else { return }
       fetchingOllama = false
       switch res {
@@ -870,6 +828,7 @@ private struct LLMPriceOverrideRow: View {
 
 private struct PromptSection: View {
   @ObservedObject var coordinator: DictationCoordinator
+  let nav: NavigationModel
   @State private var showBuiltIn = false
   @State private var confirmOverwritePrompt = false
   @State private var confirmResetTemplate = false
@@ -888,12 +847,14 @@ private struct PromptSection: View {
   }
 
   var body: some View {
-    FormSection(
-      title: L("风格与提示词", "Style & Prompt"),
-      footer: coordinator.settings.isLocalPolish || coordinator.settings.allowCloudVocabulary
-        ? L("个人词典用于提供拼写参考。", "Personal Dictionary terms are used as spelling hints.")
-        : L("未向整理服务发送个人词典。", "Personal Dictionary terms are excluded from cloud polish.")
-    ) {
+    let usesVocab = coordinator.settings.isLocalPolish || coordinator.settings.allowCloudVocabulary
+    VStack(alignment: .leading, spacing: 6) {
+      FormSection(
+        title: L("风格与提示词", "Style & Prompt"),
+        footer: usesVocab
+          ? L("个人词典用于提供拼写参考。", "Personal Dictionary terms are used as spelling hints.")
+          : nil
+      ) {
       if mode == .custom {
         Button(L("恢复默认模板", "Reset to Default")) {
           if hasCustomPromptEdits {
@@ -983,6 +944,21 @@ private struct PromptSection: View {
               .transition(.opacity)
           }
         }
+      }
+      }
+      if !usesVocab {
+        HStack(spacing: 6) {
+          Text(L("未向云端整理服务发送个人词典。", "Personal Dictionary terms are excluded from cloud polish."))
+            .font(.rowDetail)
+            .foregroundStyle(.secondary)
+          Button(L("前往个人词典", "Open Personal Dictionary")) {
+            nav.selection = .dictionary
+          }
+          .buttonStyle(.plain)
+          .font(.rowDetail)
+          .foregroundStyle(Color.accentColor)
+        }
+        .padding(.horizontal, 4)
       }
     }
     .alert(L("覆盖现有自定义提示词？", "Replace Custom Prompt?"), isPresented: $confirmOverwritePrompt) {

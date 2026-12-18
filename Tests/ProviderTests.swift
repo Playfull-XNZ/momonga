@@ -149,20 +149,14 @@ enum ProviderTests {
     let frame = try probe.buildFullClientRequestFrame()
     precondition(!String(decoding: frame.dropFirst(8), as: UTF8.self).contains("SyntheticVocabulary"))
 
-    settings.asrProvider = .openAICompatible
-    settings.openAIASRBaseURL = "http://localhost:1234/v1"
-    precondition(!settings.canSendPolish)
-    settings.allowCloudPolishForLocalASR = true
-    precondition(settings.canSendPolish)
-    settings.allowCloudPolishForLocalASR = false
     settings.asrProvider = .appleSpeech
+    settings.polishMode = .raw
     let local = await AIPolishService.polish(rawText: "original", settings: settings)
     precondition(local.text == "original" && !local.usedLLM)
-    settings.normalizeProviders()
-    precondition(settings.polishMode == .raw)
     settings.llmProvider = .asrBuiltIn
     settings.polishMode = .light
     settings.switchPolishMode(to: .light)
+    settings.normalizeProviders()
     precondition(settings.polishMode == .raw && settings.llmProvider != .asrBuiltIn)
     settings.llmProvider = .asrBuiltIn
     settings.polishMode = .light
@@ -171,12 +165,13 @@ enum ProviderTests {
 
     var portable = AppSettings()
     portable.asrProvider = .qwenMLX
-    portable.allowCloudPolishForLocalASR = true
+    portable.polishMode = .light
+    portable.llmProvider = .openai
     let imported = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(portable))
     #if arch(arm64)
     precondition(imported.asrProvider == .qwenMLX)
     #else
-    precondition(imported.asrProvider == .appleSpeech && !imported.allowCloudPolishForLocalASR)
+    precondition(imported.asrProvider == .appleSpeech && imported.polishMode == .raw)
     #endif
   }
 

@@ -20,11 +20,11 @@ struct Page<Accessory: View, Content: View>: View {
             .id("__pageTop")
           content()
         }
-        .frame(maxWidth: Metrics.column, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: Metrics.column, alignment: .leading)
         .padding(.horizontal, Metrics.pageHorizontal)
         .padding(.top, Metrics.pageTop)
         .padding(.bottom, bottomPadding)
-        .frame(maxWidth: .infinity)
+        .frame(minWidth: 0, maxWidth: .infinity)
       }
       .scrollIndicators(.automatic)
       .background(Color.canvas)
@@ -69,7 +69,8 @@ struct PageHeader<Accessory: View>: View {
           Text(subtitle)
             .font(.pageSubtitle)
             .foregroundStyle(.secondary)
-            .lineLimit(1)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       Spacer(minLength: 16)
@@ -871,7 +872,8 @@ struct ChoiceTile: View {
           Text(caption)
             .font(.rowDetail)
             .foregroundStyle(.secondary)
-            .lineLimit(1)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .padding(.horizontal, 14)

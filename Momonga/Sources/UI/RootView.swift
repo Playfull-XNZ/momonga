@@ -22,9 +22,11 @@ struct StudioRootView: View {
         .ignoresSafeArea(.all, edges: .top)
 
       detail
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
         .background(Color.canvas.ignoresSafeArea())
     }
+    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .leading)
     .buttonBorderShape(.capsule)
     .disabled(coordinator.applyingConfiguration)
     .overlay {
@@ -216,6 +218,7 @@ private struct SidebarStatus: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
   @Environment(\.displayScale) private var displayScale
+  @State private var hovering = false
 
   private var state: (text: String, color: Color, glow: Bool) {
     if !coordinator.settings.dictationEnabled { return (L("听写已关闭", "Dictation Off"), .secondary.opacity(0.45), false) }
@@ -223,7 +226,6 @@ private struct SidebarStatus: View {
     if coordinator.isProcessing {
       let polishes = coordinator.settings.polishMode != .raw
         && coordinator.settings.llmProvider != .asrBuiltIn
-        && coordinator.settings.canSendPolish
       return (polishes ? L("正在整理…", "Polishing…") : L("正在识别…", "Transcribing…"), .accentColor, true)
     }
     if !coordinator.hotKeyConflicts.isEmpty {
@@ -249,12 +251,20 @@ private struct SidebarStatus: View {
         StatusDot(color: s.color, size: 6, glow: false)
         Text(s.text)
           .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(coordinator.isRecording || coordinator.isProcessing ? Color.primary : Color.secondary)
+          .foregroundStyle(coordinator.isRecording || coordinator.isProcessing || hovering ? Color.primary : Color.secondary)
           .lineLimit(1)
         Spacer(minLength: 8)
+        Image(systemName: "chevron.right")
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(.tertiary)
+          .opacity(hovering ? 1 : 0.45)
       }
       .padding(.horizontal, 16)
       .frame(height: 40)
+      .background(hovering ? Color.fillSubtle : Color.clear)
+    }
+    .onHover { over in
+      withAnimation(.easeOut(duration: 0.12)) { hovering = over }
     }
     .animation(.easeOut(duration: 0.2), value: s.text)
   }

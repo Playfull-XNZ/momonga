@@ -390,12 +390,12 @@ final class SquirrelInputController: IMKInputController {
     let studio = NSMenuItem(
       title: app.menuLocalized("menu_settings", en: "Settings…", zhHans: "设置…", appLanguage: lang),
       action: #selector(openCompanion),
-      keyEquivalent: ","
+      keyEquivalent: ""
     )
     studio.target = self
 
     let deploy = NSMenuItem(
-      title: app.menuLocalized("Deploy", en: "Deploy", zhHans: "重新部署", appLanguage: lang),
+      title: app.menuLocalized("Deploy", en: "Redeploy", zhHans: "重新部署", appLanguage: lang),
       action: #selector(deploy),
       keyEquivalent: "`"
     )
@@ -403,7 +403,7 @@ final class SquirrelInputController: IMKInputController {
     deploy.keyEquivalentModifierMask = [.control, .option]
 
     let sync = NSMenuItem(
-      title: app.menuLocalized("Sync user data", en: "Sync User Data", zhHans: "立即同步", appLanguage: lang),
+      title: app.menuLocalized("Sync user data", en: "Sync Now", zhHans: "立即同步", appLanguage: lang),
       action: #selector(syncUserData),
       keyEquivalent: ""
     )
@@ -418,10 +418,10 @@ final class SquirrelInputController: IMKInputController {
 
     let menu = NSMenu()
     menu.addItem(studio)
+    menu.addItem(dictionary)
     menu.addItem(.separator())
     menu.addItem(dictation)
     menu.addItem(history)
-    menu.addItem(dictionary)
     menu.addItem(.separator())
     menu.addItem(deploy)
     menu.addItem(sync)

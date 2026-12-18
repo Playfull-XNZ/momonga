@@ -4,6 +4,7 @@ import Foundation
 struct ServiceEndpoint {
   let url: URL
   let origin: String
+  let displayHost: String
   let isLoopback: Bool
 
   init?(_ address: String, webSocket: Bool = false) {
@@ -23,6 +24,7 @@ struct ServiceEndpoint {
     let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
     self.url = url
     self.origin = "\(scheme)://\(formattedHost):\(port)"
+    self.displayHost = port == (secure ? 443 : 80) ? formattedHost : "\(formattedHost):\(port)"
     self.isLoopback = loopback
   }
 
@@ -147,32 +149,78 @@ extension AppSettings {
     }
   }
 
+  var audioDestinationDisplay: String {
+    switch asrProvider {
+    case .appleSpeech, .qwenMLX: return localDestination
+    case .doubao:
+      guard let svc = doubaoService else { return invalidDestination }
+      if svc.isLoopback { return localDestination }
+      let isOfficial = svc.origin == ServiceEndpoint(Self.defaultDoubaoEndpoint, webSocket: true)?.origin
+      return isOfficial ? L("豆包语音（\(svc.displayHost)）", "Doubao Speech (\(svc.displayHost))") : svc.displayHost
+    case .dashscopeRealtime:
+      guard let svc = dashscopeService else { return invalidDestination }
+      if svc.isLoopback { return localDestination }
+      let isOfficial = svc.origin == ServiceEndpoint(Self.defaultDashscopeEndpoint, webSocket: true)?.origin
+      return isOfficial ? L("阿里云百炼（\(svc.displayHost)）", "Alibaba DashScope (\(svc.displayHost))") : svc.displayHost
+    case .openAICompatible:
+      guard let svc = ServiceEndpoint(effectiveOpenAIASRBaseURL) else { return invalidDestination }
+      if svc.isLoopback { return localDestination }
+      let isOfficial = openAIASRPreset != .custom && svc.origin == ServiceEndpoint(openAIASRPreset.defaultBaseURL)?.origin
+      return isOfficial ? "\(openAIASRPreset.shortName) (\(svc.displayHost))" : svc.displayHost
+    }
+  }
+
   var transcriptDestination: String {
-    if polishMode == .raw || !canSendPolish || isLocalPolish { return localDestination }
+    if polishMode == .raw || isLocalPolish { return localDestination }
     if llmProvider == .asrBuiltIn { return audioDestination }
     if llmProvider == .openai && openAIAuthMode == .chatGPTOAuth { return "https://api.openai.com:443" }
     return ServiceEndpoint(effectiveLLMBaseURL)?.origin ?? invalidDestination
   }
 
+  var transcriptDestinationDisplay: String {
+    if polishMode == .raw || isLocalPolish { return localDestination }
+    if llmProvider == .asrBuiltIn { return audioDestinationDisplay }
+    if llmProvider == .openai && openAIAuthMode == .chatGPTOAuth { return "OpenAI (api.openai.com)" }
+    guard let svc = ServiceEndpoint(effectiveLLMBaseURL) else { return invalidDestination }
+    if svc.isLoopback { return localDestination }
+    let isOfficial = llmProvider != .custom && llmProvider != .ollama && svc.origin == ServiceEndpoint(llmProvider.defaultBaseURL)?.origin
+    return isOfficial ? "\(llmProvider.displayName) (\(svc.displayHost))" : svc.displayHost
+  }
+
+  var cloudASRSupportsVocabulary: Bool {
+    guard !usesLocalRecognition else { return false }
+    return asrProvider == .doubao || (asrProvider == .openAICompatible &&
+      (openAIASRPreset.supportsPromptHotwords || openAIASRPreset == .dashscope))
+  }
+
+  var cloudPolishUsesVocabulary: Bool {
+    polishMode != .raw && !isLocalPolish && llmProvider != .asrBuiltIn
+  }
+
+  var hasCloudVocabularyConsumer: Bool {
+    cloudASRSupportsVocabulary || cloudPolishUsesVocabulary
+  }
+
   var vocabularyDestination: String {
     guard allowCloudVocabulary else { return L("不发送给云服务", "Excluded from cloud requests") }
     var targets = [String]()
-    if asrProvider == .doubao || (asrProvider == .openAICompatible &&
-      (openAIASRPreset.supportsPromptHotwords || openAIASRPreset == .dashscope)) {
-      let audioDest = audioDestination
-      if audioDest != localDestination && audioDest != invalidDestination {
-        targets.append(audioDest)
+    if cloudASRSupportsVocabulary {
+      let dest = audioDestinationDisplay
+      if dest != localDestination && dest != invalidDestination {
+        targets.append(dest)
       }
     }
-    let transcriptDest = transcriptDestination
-    if transcriptDest != localDestination && transcriptDest != invalidDestination && !targets.contains(transcriptDest) {
-      targets.append(transcriptDest)
+    if cloudPolishUsesVocabulary {
+      let dest = transcriptDestinationDisplay
+      if dest != localDestination && dest != invalidDestination && !targets.contains(dest) {
+        targets.append(dest)
+      }
     }
     if targets.isEmpty {
       return usesLocalRecognition
-        ? localDestination
-        : L("当前识别与整理配置未发送个人词典", "Not sent by the current recognition and polish configuration")
+        ? L("已开启；当前使用本地识别，不会上传云端", "Enabled; nothing is uploaded while using on-device recognition")
+        : L("当前识别与整理配置未发送个人词典", "Not sent by the current recognition and polish setup")
     }
-    return targets.joined(separator: " · ")
+    return L("随请求发送至：\(targets.joined(separator: "、"))", "Sent with requests to: \(targets.joined(separator: ", "))")
   }
 }

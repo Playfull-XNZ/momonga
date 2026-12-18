@@ -673,7 +673,6 @@ struct AppSettings: Codable, Equatable {
   var contextAwarePolish: Bool = true
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
   var polishModeProfiles: [String: PolishModeProfile] = [:]
-  var localPolishModeProfiles: [String: PolishModeProfile] = [:]
 
   // Billing & Cost Display Settings
   var displayCurrency: BillingCurrency = .cny
@@ -692,7 +691,6 @@ struct AppSettings: Codable, Equatable {
   // Personal Code-switching Dictionary
   var personalTerms: [String] = AppSettings.defaultPersonalTerms
   var allowCloudVocabulary = false
-  var allowCloudPolishForLocalASR = false
 
   init() {}
 
@@ -749,7 +747,6 @@ struct AppSettings: Codable, Equatable {
     contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true
     customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt) ?? AppSettings.defaultLightPrompt
     polishModeProfiles = try c.decodeIfPresent([String: PolishModeProfile].self, forKey: .polishModeProfiles) ?? [:]
-    localPolishModeProfiles = try c.decodeIfPresent([String: PolishModeProfile].self, forKey: .localPolishModeProfiles) ?? [:]
 
     displayCurrency = try c.decodeIfPresent(BillingCurrency.self, forKey: .displayCurrency) ?? .cny
     usdToCnyRate = try c.decodeIfPresent(Double.self, forKey: .usdToCnyRate) ?? 7.25
@@ -768,11 +765,9 @@ struct AppSettings: Codable, Equatable {
 
     personalTerms = try c.decodeIfPresent([String].self, forKey: .personalTerms) ?? AppSettings.defaultPersonalTerms
     allowCloudVocabulary = try c.decodeIfPresent(Bool.self, forKey: .allowCloudVocabulary) ?? false
-    allowCloudPolishForLocalASR = try c.decodeIfPresent(Bool.self, forKey: .allowCloudPolishForLocalASR) ?? false
     guard (0...100_000).contains(maxHistoryCount), (0.001...1_000).contains(usdToCnyRate),
           (0...2).contains(llmTemperature), (0...1440).contains(qwenIdleUnloadMinutes),
           polishModeProfiles.values.allSatisfy({ (0...2).contains($0.llmTemperature) }),
-          localPolishModeProfiles.values.allSatisfy({ (0...2).contains($0.llmTemperature) }),
           priceOverrides.values.allSatisfy({ (0...1_000_000).contains($0.primaryRate) &&
             (0...1_000_000).contains($0.secondaryRate ?? 0) }) else {
       throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Settings outside supported range"))
@@ -791,18 +786,14 @@ struct AppSettings: Codable, Equatable {
     asrProvider == .doubao && polishMode == .light && llmProvider == .asrBuiltIn
   }
 
-  var usesLocalOnlyPolishProfiles: Bool {
-    usesLocalRecognition && !allowCloudPolishForLocalASR
-  }
-
-  /// Snapshots the active polish mode's provider/model/temperature/style settings into the appropriate profile map.
+  /// Snapshots the active polish mode's provider/model/temperature/style settings into the profile map.
   mutating func saveCurrentPolishModeProfile() {
     guard polishMode != .raw else { return }
     let cleanModel = llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     if !cleanModel.isEmpty {
       llmProviderModels[llmProvider.rawValue] = cleanModel
     }
-    let profile = PolishModeProfile(
+    polishModeProfiles[polishMode.rawValue] = PolishModeProfile(
       llmProvider: llmProvider,
       openAIAuthMode: openAIAuthMode,
       llmBaseURL: llmBaseURL,
@@ -810,13 +801,6 @@ struct AppSettings: Codable, Equatable {
       llmTemperature: llmTemperature,
       contextAwarePolish: contextAwarePolish
     )
-    if usesLocalOnlyPolishProfiles {
-      if isLocalPolish {
-        localPolishModeProfiles[polishMode.rawValue] = profile
-      }
-    } else {
-      polishModeProfiles[polishMode.rawValue] = profile
-    }
   }
 
   var isLocalPolish: Bool {
@@ -836,10 +820,6 @@ struct AppSettings: Codable, Equatable {
     case .doubao: return doubaoService?.isLoopback == true
     case .dashscopeRealtime: return dashscopeService?.isLoopback == true
     }
-  }
-
-  var canSendPolish: Bool {
-    !usesLocalRecognition || isLocalPolish || allowCloudPolishForLocalASR
   }
 
   func dictationTerms(limit: Int = .max) -> [String] {
@@ -865,20 +845,22 @@ struct AppSettings: Codable, Equatable {
     return probe
   }
 
-  /// Switching recognition engines must never select a new cloud provider.
+  /// Switching recognition engines must never silently send transcripts to an unrelated cloud provider.
   mutating func normalizeProviders() {
     if asrProvider == .qwenMLX && !ASRProviderKind.supportsMLX {
       // Keep imported on-device preferences local even if Apple Speech is unavailable.
       asrProvider = .appleSpeech
-      allowCloudPolishForLocalASR = false
+      if polishMode != .raw && !isLocalPolish {
+        saveCurrentPolishModeProfile()
+        polishMode = .raw
+      }
     }
     if llmProvider == .asrBuiltIn && (asrProvider != .doubao || polishMode != .light) {
       polishMode = .raw
-      llmProvider = .appleIntelligence
+      llmProvider = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
       llmModel = llmProvider.defaultModel
-      llmBaseURL = ""
+      llmBaseURL = llmProvider == .ollama ? llmProvider.defaultBaseURL : ""
     }
-    if !canSendPolish { polishMode = .raw }
   }
 
   mutating func switchPolishMode(to newMode: PolishMode) {
@@ -888,24 +870,26 @@ struct AppSettings: Codable, Equatable {
     polishMode = newMode
     guard newMode != .raw else { return }
 
-    let saved = usesLocalOnlyPolishProfiles
-      ? localPolishModeProfiles[newMode.rawValue]
-      : polishModeProfiles[newMode.rawValue]
-
-    if let saved {
+    if let saved = polishModeProfiles[newMode.rawValue] {
       llmProvider = saved.llmProvider
       openAIAuthMode = saved.openAIAuthMode
       llmBaseURL = saved.llmBaseURL
       llmModel = saved.llmModel
       llmTemperature = saved.llmTemperature
       contextAwarePolish = saved.contextAwarePolish
-    } else if !usesLocalOnlyPolishProfiles && newMode == .light && asrProvider == .doubao {
+    } else if usesLocalRecognition {
+      let preferredLocal: LLMProviderPreset = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
+      llmProvider = preferredLocal
+      let remembered = llmProviderModels[preferredLocal.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
+      llmModel = (remembered?.isEmpty == false) ? remembered! : preferredLocal.defaultModel
+      llmBaseURL = preferredLocal == .ollama ? preferredLocal.defaultBaseURL : ""
+    } else if newMode == .light && asrProvider == .doubao {
       llmProvider = .asrBuiltIn
       llmModel = llmProvider.defaultModel
       llmBaseURL = ""
     }
 
-    if !canSendPolish || (llmProvider == .asrBuiltIn && (asrProvider != .doubao || newMode != .light)) {
+    if llmProvider == .asrBuiltIn && (asrProvider != .doubao || newMode != .light) {
       let preferredLocal: LLMProviderPreset = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
       llmProvider = preferredLocal
       let remembered = llmProviderModels[preferredLocal.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)

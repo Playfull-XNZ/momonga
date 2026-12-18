@@ -22,13 +22,14 @@ struct DictationHUDView: View {
         if let mode = pillMode {
           VoicePill(mode: mode, wave: vm.wave, isPresented: vm.isPresented)
             .transition(.opacity)
-        } else if case .fallback(let id, let text, let title, let isError, let canRetryInsert) = vm.state {
+        } else if case .fallback(let id, let text, let title, let isError, let canRetryInsert, let alreadyCopied) = vm.state {
           FallbackCard(
             id: id,
             text: text,
             title: title,
             isError: isError,
             canRetryInsert: canRetryInsert,
+            alreadyCopied: alreadyCopied,
             onCopy: { vm.onCopyFallback?(text, id) },
             onRetry: { vm.onRetryFallback?() },
             onHistory: { vm.onOpenHistory?() },
@@ -215,13 +216,39 @@ private struct FallbackCard: View {
   let title: String
   let isError: Bool
   let canRetryInsert: Bool
+  let alreadyCopied: Bool
   let onCopy: () -> Void
   let onRetry: () -> Void
   let onHistory: () -> Void
   let onDismiss: () -> Void
-  @State private var copied = false
+  @State private var copied: Bool
   @State private var hoverRetry = false
   @Environment(\.colorScheme) private var scheme
+
+  init(
+    id: UUID,
+    text: String,
+    title: String,
+    isError: Bool,
+    canRetryInsert: Bool,
+    alreadyCopied: Bool = false,
+    onCopy: @escaping () -> Void,
+    onRetry: @escaping () -> Void,
+    onHistory: @escaping () -> Void,
+    onDismiss: @escaping () -> Void
+  ) {
+    self.id = id
+    self.text = text
+    self.title = title
+    self.isError = isError
+    self.canRetryInsert = canRetryInsert
+    self.alreadyCopied = alreadyCopied
+    self.onCopy = onCopy
+    self.onRetry = onRetry
+    self.onHistory = onHistory
+    self.onDismiss = onDismiss
+    self._copied = State(initialValue: alreadyCopied)
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {

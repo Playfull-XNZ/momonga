@@ -57,8 +57,8 @@ struct GuideChoiceCard: View {
         }
         Text(audience)
           .font(.system(size: compact ? 13 : 14, weight: .semibold))
-          .lineLimit(compact ? 1 : 2)
-          .minimumScaleFactor(0.85)
+          .lineLimit(2)
+          .minimumScaleFactor(0.88)
           .fixedSize(horizontal: false, vertical: true)
         VStack(alignment: .leading, spacing: compact ? 6 : 7) {
           feature("checkmark", benefit)

@@ -910,7 +910,9 @@ final class RimeConfigManager: Sendable {
     if hasAppSettings {
       var next = try decodedBackupSettings(at: src)
       next.allowCloudVocabulary = false
-      next.allowCloudPolishForLocalASR = false
+      if next.usesLocalRecognition && next.polishMode != .raw && !next.isLocalPolish {
+        next.polishMode = .raw
+      }
       next.normalizeProviders()
       for (label, before, after) in [
         (L("音频", "Audio"), current.audioDestination, next.audioDestination),
@@ -927,11 +929,6 @@ final class RimeConfigManager: Sendable {
         let afterP = next.polishModeProfiles[mode.rawValue].flatMap(profileOrigin)
         if beforeP != afterP, let afterP {
           details.append("\(mode.title)  \(beforeP ?? "—") → \(afterP)")
-        }
-        let beforeL = current.localPolishModeProfiles[mode.rawValue].flatMap(profileOrigin)
-        let afterL = next.localPolishModeProfiles[mode.rawValue].flatMap(profileOrigin)
-        if beforeL != afterL, let afterL {
-          details.append("\(mode.title)  \(beforeL ?? "—") → \(afterL)")
         }
       }
       if next.momongaReleaseRepo != current.momongaReleaseRepo {
@@ -980,8 +977,10 @@ final class RimeConfigManager: Sendable {
         if fm.fileExists(atPath: src.path) {
           var imported = try self.decodedBackupSettings(at: src)
           imported.allowCloudVocabulary = false
-          imported.allowCloudPolishForLocalASR = false
           imported.dictationEnabled = false
+          if imported.usesLocalRecognition && imported.polishMode != .raw && !imported.isLocalPolish {
+            imported.polishMode = .raw
+          }
           let current = fm.fileExists(atPath: self.settingsFile.path)
             ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: self.settingsFile)) : AppSettings()
           imported.autoCopyOnFallback = current.autoCopyOnFallback

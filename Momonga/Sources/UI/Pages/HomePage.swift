@@ -938,68 +938,90 @@ private struct ReadyPage: View {
       CostSummaryButton(coordinator: coordinator, ledger: ledger)
     } content: {
       VStack(alignment: .leading, spacing: 20) {
-        hero
-
-        FormSection(title: L("最近记录", "Recent")) {
-          Menu {
-            Button {
-              coordinator.updateSettings { $0.persistHistoryToDisk = true }
-            } label: {
-              if settings.persistHistoryToDisk {
-                Label(L("保存在本机", "Stored Locally"), systemImage: "checkmark")
-              } else {
-                Text(L("保存在本机", "Stored Locally"))
-              }
-            }
-            Button {
-              coordinator.updateSettings { $0.persistHistoryToDisk = false }
-            } label: {
-              if !settings.persistHistoryToDisk {
-                Label(L("退出后清空", "Cleared on Quit"), systemImage: "checkmark")
-              } else {
-                Text(L("退出后清空", "Cleared on Quit"))
-              }
-            }
-          } label: {
-            HStack(spacing: 4) {
-              Text(settings.persistHistoryToDisk ? L("保存在本机", "Stored Locally") : L("退出后清空", "Cleared on Quit"))
-              Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 9, weight: .medium))
-            }
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-          }
-          .menuStyle(.borderlessButton)
-          .fixedSize()
-        } content: {
+        if !settings.dictationEnabled {
           Card {
-            VStack(spacing: 8) {
-              Image(systemName: "waveform")
-                .font(.system(size: 18, weight: .light))
-                .foregroundStyle(.tertiary)
-              Text(L("暂无听写记录", "No Dictation History"))
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-              Text(L("听写后的内容会显示在这里", "Your dictated text will appear here"))
-                .font(.rowDetail)
-                .foregroundStyle(.tertiary)
+            SettingRow(
+              title: L("听写已关闭", "Dictation is Off"),
+              detail: L("启用语音听写后，识别记录与用量统计会显示在这里", "Enable voice dictation to see your transcripts and usage here"),
+              icon: "mic.slash"
+            ) {
+              if coordinator.micAuthStatus == .authorized {
+                Button(L("启用听写", "Enable Dictation")) {
+                  coordinator.updateSettings { $0.dictationEnabled = true }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+              } else {
+                Button(L("前往语音识别", "Open Speech Recognition")) {
+                  nav.showDictationSettings()
+                }
+                .controlSize(.small)
+              }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 20)
-            .padding(.horizontal, 16)
           }
-        }
+        } else {
+          hero
 
-        FormSection(L("状态", "Status")) {
-          HStack(spacing: 12) {
-            micTile.dictationSetting(settings.dictationEnabled)
-            StatusTile(
-              symbol: "keyboard",
-              title: L("小飞鼠输入法", "Momonga Input Method"),
-              value: inputMethodRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
-              color: inputMethodRunning ? .ok : .warn
-            ) { nav.selection = .inputMethod }
-            StatusTile(symbol: "checkmark.shield", title: L("辅助功能权限", "Accessibility"), value: L("无需授权", "Not Required"), color: .ok, action: nil)
+          FormSection(title: L("最近记录", "Recent")) {
+            Menu {
+              Button {
+                coordinator.updateSettings { $0.persistHistoryToDisk = true }
+              } label: {
+                if settings.persistHistoryToDisk {
+                  Label(L("保存在本机", "Stored Locally"), systemImage: "checkmark")
+                } else {
+                  Text(L("保存在本机", "Stored Locally"))
+                }
+              }
+              Button {
+                coordinator.updateSettings { $0.persistHistoryToDisk = false }
+              } label: {
+                if !settings.persistHistoryToDisk {
+                  Label(L("退出后清空", "Cleared on Quit"), systemImage: "checkmark")
+                } else {
+                  Text(L("退出后清空", "Cleared on Quit"))
+                }
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Text(settings.persistHistoryToDisk ? L("保存在本机", "Stored Locally") : L("退出后清空", "Cleared on Quit"))
+                Image(systemName: "chevron.up.chevron.down")
+                  .font(.system(size: 9, weight: .medium))
+              }
+              .font(.rowDetail)
+              .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+          } content: {
+            Card {
+              VStack(spacing: 8) {
+                Image(systemName: "waveform")
+                  .font(.system(size: 18, weight: .light))
+                  .foregroundStyle(.tertiary)
+                Text(L("暂无听写记录", "No Dictation History"))
+                  .font(.system(size: 13, weight: .medium))
+                  .foregroundStyle(.secondary)
+                Text(L("听写后的内容会显示在这里", "Your dictated text will appear here"))
+                  .font(.rowDetail)
+                  .foregroundStyle(.tertiary)
+              }
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 20)
+              .padding(.horizontal, 16)
+            }
+          }
+
+          FormSection(L("状态", "Status")) {
+            HStack(spacing: 12) {
+              micTile
+              StatusTile(
+                symbol: "keyboard",
+                title: L("小飞鼠输入法", "Momonga Input Method"),
+                value: inputMethodRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
+                color: inputMethodRunning ? .ok : .warn
+              ) { nav.selection = .inputMethod }
+            }
           }
         }
       }
@@ -1033,6 +1055,8 @@ private struct ReadyPage: View {
           Text(settings.dictationEnabled ? settings.effectiveTrigger(for: coordinator.preferredHotKey).caption : L("听写已关闭", "Dictation Off"))
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 12)
         }
         .opacity(settings.dictationEnabled ? 1 : 0.5)
         .frame(minWidth: 180, idealWidth: 224, maxWidth: 244, minHeight: 145, maxHeight: 145)

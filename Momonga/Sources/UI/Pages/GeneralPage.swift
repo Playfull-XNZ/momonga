@@ -46,7 +46,9 @@ struct GeneralPage: View {
           RowDivider(leading: 54)
           SettingRow(
             title: L("登录时启动听写", "Start Dictation at Login"),
-            detail: L("登录时在后台运行以监听听写快捷键；拼音输入法由系统自动管理", "Runs in the background at login to listen for dictation shortcuts; the Pinyin input method is managed automatically by macOS"),
+            detail: (coordinator.settings.dictationEnabled || launchAtLogin)
+              ? L("登录时在后台运行以监听听写快捷键；拼音输入法由系统自动管理", "Runs in the background at login to listen for dictation shortcuts; the Pinyin input method is managed automatically by macOS")
+              : L("启用语音听写后生效；拼音输入法由系统自动管理", "Available when dictation is enabled; the Pinyin input method is managed automatically by macOS"),
             icon: "power"
           ) {
             Toggle(L("登录时启动听写", "Start Dictation at Login"), isOn: $launchAtLogin)
@@ -65,19 +67,10 @@ struct GeneralPage: View {
           RowDivider(leading: 54)
           ToggleRow(
             title: L("菜单栏听写图标", "Dictation Menu Bar Icon"),
-            detail: L("在菜单栏显示听写图标，便于拷贝识别结果和切换整理模式", "Show a dictation menu in the menu bar to copy results and switch polish modes"),
+            detail: L("在菜单栏显示听写图标，便于开关听写、拷贝结果和切换整理模式", "Show a dictation menu in the menu bar to toggle dictation, copy results, and switch polish modes"),
             icon: "menubar.rectangle",
             isOn: coordinator.binding(\.showMenuBarIcon)
           )
-          .dictationSetting(coordinator.settings.dictationEnabled || coordinator.settings.showMenuBarIcon)
-          RowDivider(leading: 54)
-          SettingRow(
-            title: L("系统权限", "Permissions"),
-            detail: L("无需辅助功能、输入监控或屏幕录制权限", "Does not require Accessibility, Input Monitoring, or Screen Recording permissions"),
-            icon: "checkmark.shield"
-          ) {
-            StatusPill(text: L("无需授权", "Not Required"), color: .ok, symbol: "checkmark")
-          }
           RowDivider(leading: 54)
           SettingRow(
             title: L("设置向导", "Setup Guide"),
@@ -157,78 +150,82 @@ struct GeneralPage: View {
           }
         }
       } content: {
-        Card {
-          coreVersionRow
-          if updater.wanxiangInstalled {
-            let wanxiangInactive = updater.activeScheme != nil && updater.activeScheme != .wanxiang
-            RowDivider(leading: 54)
+        VStack(spacing: 12) {
+          Card {
+            coreVersionRow
+            if updater.wanxiangInstalled {
+              let wanxiangInactive = updater.activeScheme != nil && updater.activeScheme != .wanxiang
+              if wanxiangInactive {
+                RowDivider(leading: 54)
+                inactiveWanxiangRow
+              } else {
+                RowDivider(leading: 54)
 
-            updateItemRow(
-              kind: .wanxiangDicts,
-              icon: "books.vertical",
-              detail: dictsDetail(inactive: wanxiangInactive),
-              hasUpdate: !wanxiangInactive && updater.hasDictsUpdate,
-              remoteAvailable: updater.remoteDicts != nil,
-              sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
-              isInactive: wanxiangInactive
-            )
-            RowDivider(leading: 54)
+                updateItemRow(
+                  kind: .wanxiangDicts,
+                  icon: "books.vertical",
+                  detail: dictsDetail(inactive: false),
+                  hasUpdate: updater.hasDictsUpdate,
+                  remoteAvailable: updater.remoteDicts != nil,
+                  sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+                )
+                RowDivider(leading: 54)
 
-            updateItemRow(
-              kind: .wanxiangSchema,
-              icon: "doc.text",
-              detail: schemaDetail(inactive: wanxiangInactive),
-              hasUpdate: !wanxiangInactive && updater.hasSchemaUpdate,
-              remoteAvailable: updater.remoteSchema != nil,
-              sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
-              isInactive: wanxiangInactive,
-              onUninstall: wanxiangInactive ? { confirmUninstallScheme = .wanxiang } : nil
-            )
-            RowDivider(leading: 54)
+                updateItemRow(
+                  kind: .wanxiangSchema,
+                  icon: "doc.text",
+                  detail: schemaDetail(inactive: false),
+                  hasUpdate: updater.hasSchemaUpdate,
+                  remoteAvailable: updater.remoteSchema != nil,
+                  sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+                )
+                RowDivider(leading: 54)
 
-            updateItemRow(
-              kind: .wanxiangGrammar,
-              icon: "brain",
-              detail: grammarDetail(inactive: wanxiangInactive),
-              hasUpdate: !wanxiangInactive && updater.hasGrammarUpdate,
-              remoteAvailable: updater.remoteGrammar != nil,
-              sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
-              isInactive: wanxiangInactive,
-              onUninstall: updater.localGrammarDate != nil ? { confirmUninstallGrammar = true } : nil
-            )
+                updateItemRow(
+                  kind: .wanxiangGrammar,
+                  icon: "brain",
+                  detail: grammarDetail(inactive: false),
+                  hasUpdate: updater.hasGrammarUpdate,
+                  remoteAvailable: updater.remoteGrammar != nil,
+                  sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
+                  onUninstall: updater.localGrammarDate != nil ? { confirmUninstallGrammar = true } : nil
+                )
+              }
+            }
+
+            if updater.iceInstalled {
+              RowDivider(leading: 54)
+              iceVersionRow
+            }
+
+            if let err = updater.checkError {
+              RowDivider(leading: 0)
+              ResultLine(ok: false, text: err)
+                .padding(.horizontal, Metrics.rowInset)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            } else if let fb = updater.lastActionFeedback {
+              RowDivider(leading: 0)
+              ResultLine(ok: fb.ok, text: fb.text)
+                .padding(.horizontal, Metrics.rowInset)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            }
           }
-
-          if updater.iceInstalled {
-            RowDivider(leading: 54)
-            iceVersionRow
-          }
-
-          if let err = updater.checkError {
-            RowDivider(leading: 0)
-            ResultLine(ok: false, text: err)
-              .padding(.horizontal, Metrics.rowInset)
-              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-          } else if let fb = updater.lastActionFeedback {
-            RowDivider(leading: 0)
-            ResultLine(ok: fb.ok, text: fb.text)
-              .padding(.horizontal, Metrics.rowInset)
-              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-          }
-        }
-        Card {
-          ToggleRow(
-            title: L("每日检查更新", "Check for Updates Daily"),
-            icon: "arrow.triangle.2.circlepath",
-            isOn: coordinator.binding(\.autoCheckUpdates)
-          )
-          if updater.wanxiangInstalled && updater.activeScheme == .wanxiang {
-            RowDivider(leading: 54)
+          Card {
             ToggleRow(
-              title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
-              icon: "arrow.down.circle",
-              isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
+              title: L("每日检查更新", "Check for Updates Daily"),
+              icon: "arrow.triangle.2.circlepath",
+              isOn: coordinator.binding(\.autoCheckUpdates)
             )
-            .disabled(!coordinator.settings.autoCheckUpdates)
+            if updater.wanxiangInstalled && updater.activeScheme == .wanxiang {
+              RowDivider(leading: 54)
+              ToggleRow(
+                title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
+                icon: "arrow.down.circle",
+                isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
+              )
+              .opacity(coordinator.settings.autoCheckUpdates ? 1 : 0.45)
+              .disabled(!coordinator.settings.autoCheckUpdates)
+            }
           }
         }
       }
@@ -277,7 +274,17 @@ struct GeneralPage: View {
                 .controlSize(.small)
             }
           }
-          RowDivider(leading: 54)
+          if let backupFeedback {
+            RowDivider(leading: 0)
+            ResultLine(ok: backupFeedback.ok, text: backupFeedback.text)
+              .padding(.horizontal, Metrics.rowInset)
+              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+          }
+        }
+      }
+
+      FormSection(L("重置", "Reset")) {
+        Card {
           SettingRow(
             title: L("恢复默认设置", "Reset All Settings"),
             detail: L("还原输入法与听写偏好设置；密钥、登录状态、词典、听写记录与本地模型将保持不变", "Resets input method and dictation preferences; keys, sign-in status, dictionaries, history, and local models are preserved"),
@@ -287,12 +294,6 @@ struct GeneralPage: View {
               confirmResetAll = true
             }
             .controlSize(.small)
-          }
-          if let backupFeedback {
-            RowDivider(leading: 0)
-            ResultLine(ok: backupFeedback.ok, text: backupFeedback.text)
-              .padding(.horizontal, Metrics.rowInset)
-              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
           }
         }
       }
@@ -322,8 +323,8 @@ struct GeneralPage: View {
       Text(
         (pendingImport?.hasAppSettings == true
           ? L(
-            "请仅导入来源可信的备份文件。导入应用设置将替换现有服务地址，并自动关闭语音听写、本地识别下的云端整理与云端词典共享，请在核对服务地址后再重新启用。本机密钥、更新源、记录保存偏好及设备标识将被保留。",
-            "Only restore backups from trusted sources. Importing app settings replaces existing service URLs and disables dictation, cloud polish for local recognition, and cloud vocabulary sharing; verify the URLs before re-enabling them. Local keys, update source, history preferences, and device identity will remain on this Mac."
+            "请仅导入来源可信的备份文件。导入应用设置将替换现有服务地址，并自动关闭语音听写与云端词典共享（本地识别模式将同步关闭云端整理），请在核对服务地址后再重新启用。本机密钥、更新源、记录保存偏好及设备标识将被保留。",
+            "Only restore backups from trusted sources. Importing app settings replaces existing service URLs and disables dictation and cloud vocabulary sharing (cloud polish is turned off for local recognition); verify the URLs before re-enabling them. Local keys, update source, history preferences, and device identity will remain on this Mac."
           )
           : L(
             "将还原此备份中的输入法配置文件并重新部署，不会改动当前应用偏好与听写设置。",
@@ -358,10 +359,13 @@ struct GeneralPage: View {
       }
     } message: {
       if let scheme = confirmUninstallScheme {
-        Text(L(
-          "将移除\(scheme.title)的方案与词库文件并重新部署。当前正在使用的拼音方案、个人词典与学习记录均会保留。",
-          "Removes \(scheme.title) scheme and dictionary files and redeploys. Your active Pinyin scheme, personal dictionary, and learned words are preserved."
-        ))
+        Text(
+          scheme == .wanxiang && updater.localGrammarDate != nil
+            ? L("将移除万象拼音的方案、词库及语法模型文件并重新部署。当前正在使用的拼音方案、个人词典与学习记录均会保留。",
+                "Removes Wanxiang scheme, dictionary, and grammar model files and redeploys. Your active Pinyin scheme, personal dictionary, and learned words are preserved.")
+            : L("将移除\(scheme.title)的方案与词库文件并重新部署。当前正在使用的拼音方案、个人词典与学习记录均会保留。",
+                "Removes \(scheme.title) scheme and dictionary files and redeploys. Your active Pinyin scheme, personal dictionary, and learned words are preserved.")
+        )
       }
     }
     .alert(L("恢复全部默认设置？", "Reset All Settings to Defaults?"), isPresented: $confirmResetAll) {
@@ -486,6 +490,47 @@ struct GeneralPage: View {
           }
         }
       }
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .padding(.vertical, 10)
+    .frame(minHeight: 54)
+  }
+
+  private var inactiveWanxiangRow: some View {
+    let isBusyElsewhere = updater.isChecking || updater.isBusy
+    let detail: String = {
+      var parts = [String]()
+      if !updater.localSchemaVersion.isEmpty {
+        parts.append("v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))")
+      }
+      if updater.localGrammarDate != nil {
+        parts.append(L("含语法模型", "Includes grammar model"))
+      }
+      if parts.isEmpty {
+        return L("已下载于本机，可在“拼音与按键”中切换启用", "Installed on this Mac; switch to it in Pinyin & Keys")
+      }
+      return parts.joined(separator: " · ") + L(" · 可在“拼音与按键”中切换启用", " · Switch in Pinyin & Keys")
+    }()
+    return HStack(alignment: .center, spacing: 12) {
+      RowIcon(symbol: "doc.text")
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(L("万象拼音", "Wanxiang Pinyin"))
+            .font(.rowTitle)
+            .foregroundStyle(.primary)
+          StatusPill(text: L("未使用", "Inactive"), color: .secondary)
+        }
+        Text(detail)
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 10)
+      Button(L("卸载", "Uninstall")) {
+        confirmUninstallScheme = .wanxiang
+      }
+      .controlSize(.small)
+      .disabled(isBusyElsewhere)
     }
     .padding(.horizontal, Metrics.rowInset)
     .padding(.vertical, 10)

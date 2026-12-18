@@ -292,7 +292,9 @@ enum CoreTests {
     var imported = AppSettings()
     imported.dictationEnabled = true
     imported.allowCloudVocabulary = true
-    imported.allowCloudPolishForLocalASR = true
+    imported.asrProvider = .appleSpeech
+    imported.polishMode = .light
+    imported.llmProvider = .openai
     imported.doubaoEndpoint = "wss://example.test/service"
     imported.momongaReleaseRepo = "example/test"
     imported.polishModeProfiles[PolishMode.smart.rawValue] = PolishModeProfile(
@@ -325,7 +327,7 @@ enum CoreTests {
     let result = try await manager.restoreBackup(preview).get()
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
-    precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && !restored.allowCloudPolishForLocalASR)
+    precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .raw)
     precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":"XNZ-xnz/momonga"}"#.utf8))
     precondition(migrated.momongaReleaseRepo == AppSettings.defaultMomongaReleaseRepo)
@@ -407,13 +409,11 @@ enum CoreTests {
     fresh.asrProvider = .doubao
     fresh.polishMode = .light
     fresh.llmProvider = .openai
-    fresh.allowCloudPolishForLocalASR = true
     var draft = SpeechGuideDraft(settings: fresh)
     draft.provider = .appleSpeech
     draft.localeID = "zh_CN"
     let applied = draft.applying(to: fresh)
     precondition(applied.asrProvider == .appleSpeech)
-    precondition(!applied.allowCloudPolishForLocalASR)
     precondition(applied.polishMode == .raw)
     precondition(fresh.asrProvider == .doubao && fresh.polishMode == .light)
 
@@ -432,19 +432,12 @@ enum CoreTests {
     completedOff.dictationEnabled = false
     precondition(draft.applying(to: completedOff).polishMode == .raw)
 
-    // Switching polish modes while on Local ASR preserves saved cloud polishModeProfiles.
-    var localSwitch = AppSettings()
-    localSwitch.asrProvider = .doubao
-    localSwitch.polishMode = .smart
-    localSwitch.llmProvider = .openai
-    localSwitch.llmModel = "gpt-4.1-mini"
-    localSwitch.saveCurrentPolishModeProfile()
-    localSwitch.asrProvider = .appleSpeech
-    localSwitch.allowCloudPolishForLocalASR = false
-    localSwitch.polishMode = .raw
-    localSwitch.switchPolishMode(to: .smart)
-    precondition(localSwitch.isLocalPolish)
-    precondition(localSwitch.polishModeProfiles[PolishMode.smart.rawValue]?.llmProvider == .openai)
+    // First-time enabling a polish mode while on Local ASR defaults to a local provider.
+    var localFirst = AppSettings()
+    localFirst.asrProvider = .appleSpeech
+    localFirst.polishMode = .raw
+    localFirst.switchPolishMode(to: .smart)
+    precondition(localFirst.isLocalPolish)
 
     // Vocabulary destination accurately reports when cloud ASR does not support hotwords and polish is off.
     var dashRaw = AppSettings()
@@ -452,6 +445,7 @@ enum CoreTests {
     dashRaw.allowCloudVocabulary = true
     dashRaw.polishMode = .raw
     precondition(!dashRaw.vocabularyDestination.contains("dashscope.aliyuncs.com"))
+    precondition(!dashRaw.hasCloudVocabularyConsumer)
 
     // Doubao built-in polish runs on Doubao's server, not on-device.
     var doubaoBuiltIn = AppSettings()

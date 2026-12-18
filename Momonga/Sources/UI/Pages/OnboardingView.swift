@@ -264,12 +264,20 @@ struct OnboardingView: View {
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .disabled(!canProceed)
-      if step == .pinyin && updater.activeScheme == nil && !locked && !updater.isBusy {
-        Button((updater.wanxiangInstalled || updater.iceInstalled) ? L("暂不更改", "Skip for Now") : L("暂不下载", "Skip for Now")) {
-          route.advance()
+      if step == .pinyin && !locked && !updater.isBusy {
+        if updater.activeScheme == nil {
+          Button((updater.wanxiangInstalled || updater.iceInstalled) ? L("暂不更改", "Skip for Now") : L("暂不下载", "Skip for Now")) {
+            route.advance()
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
+        } else if schemePending {
+          Button(L("保持当前方案并继续", "Keep Current Scheme")) {
+            route.advance()
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
       } else if step == .dictation {
         Button(settings.dictationEnabled ? L("保留当前设置并跳过", "Keep Current Settings") : L("暂不启用，仅使用拼音", "Not Now, Use Pinyin Only")) {
           route.advance(skipDictation: true)
@@ -327,7 +335,7 @@ struct OnboardingView: View {
       }
     case .pinyin: return L("继续", "Continue")
     case .dictation:
-      return settings.dictationEnabled ? L("重新配置听写", "Reconfigure Dictation") : L("启用语音听写", "Enable Voice Dictation")
+      return settings.dictationEnabled ? L("重新配置听写", "Reconfigure Dictation") : L("配置语音听写", "Set Up Voice Dictation")
     case .microphone:
       switch coordinator.micAuthStatus {
       case .authorized: return L("继续", "Continue")
@@ -338,7 +346,7 @@ struct OnboardingView: View {
     case .models:
       return settings.dictationEnabled ? L("应用并继续", "Apply and Continue") : L("确认并启用听写", "Confirm and Enable Dictation")
     case .shortcuts: return L("继续", "Continue")
-    case .practice: return L("开始使用小飞鼠", "Start Using Momonga")
+    case .practice: return settings.hasCompletedOnboarding ? L("完成", "Done") : L("开始使用小飞鼠", "Start Using Momonga")
     }
   }
 
@@ -567,19 +575,15 @@ struct OnboardingView: View {
   }
 
   private var practiceDictationSummary: String {
-    var parts = [settings.activeASRDisplayName, settings.audioDestination]
-    if settings.polishMode != .raw && settings.canSendPolish {
-      let polishText: String
-      if settings.llmProvider == .asrBuiltIn {
-        let isOfficial = settings.doubaoService?.origin == ServiceEndpoint(AppSettings.defaultDoubaoEndpoint, webSocket: true)?.origin
-        polishText = isOfficial ? L("随豆包云端整理", "Doubao Cloud polish") : settings.transcriptDestination
-      } else {
-        polishText = L("整理：\(settings.transcriptDestination)", "Polish: \(settings.transcriptDestination)")
-      }
-      parts.append(polishText)
+    var parts = [settings.activeASRDisplayName]
+    if !settings.usesLocalRecognition {
+      parts.append(settings.audioDestinationDisplay)
+    } else {
+      parts.append(L("本机离线识别", "On-device recognition"))
     }
-    let history = settings.persistHistoryToDisk ? L("记录保存在本机", "History saved locally") : L("记录仅本次运行保留", "History kept for this session only")
-    parts.append(history)
+    if settings.polishMode != .raw {
+      parts.append(L("整理：\(settings.transcriptDestinationDisplay)", "Polish: \(settings.transcriptDestinationDisplay)"))
+    }
     return parts.joined(separator: " · ")
   }
 

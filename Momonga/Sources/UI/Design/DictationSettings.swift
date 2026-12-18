@@ -34,7 +34,15 @@ struct DictationSettingsPage<Content: View>: View {
             Label(L("听写已关闭", "Dictation is off"), systemImage: "mic.slash")
               .foregroundStyle(.secondary)
             Spacer()
-            Button(L("前往语音识别", "Open Speech Recognition")) { nav.showDictationSettings() }
+            if coordinator.micAuthStatus == .authorized {
+              Button(L("启用听写", "Enable Dictation")) {
+                coordinator.updateSettings { $0.dictationEnabled = true }
+              }
+              .controlSize(.small)
+            } else {
+              Button(L("前往语音识别", "Open Speech Recognition")) { nav.showDictationSettings() }
+                .controlSize(.small)
+            }
           }
           .padding(.horizontal, Metrics.rowInset)
           .frame(minHeight: 52)

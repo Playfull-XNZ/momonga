@@ -7,7 +7,7 @@ enum HUDVisualState: Equatable {
   case hidden
   case recording(partialText: String, isHandsFreeLocked: Bool, startedAt: Date)
   case polishing(label: String?)
-  case fallback(id: UUID, text: String, title: String, isError: Bool, canRetryInsert: Bool)
+  case fallback(id: UUID, text: String, title: String, isError: Bool, canRetryInsert: Bool, alreadyCopied: Bool)
 }
 
 enum HUDMetrics {
@@ -155,13 +155,14 @@ final class DictationHUDPanel: NSPanel {
     title: String? = nil,
     isError: Bool = false,
     canRetryInsert: Bool = false,
+    alreadyCopied: Bool = false,
     placement: HUDScreenPlacement = .mouseScreen,
     autoDismissSeconds: TimeInterval? = nil
   ) -> UUID {
     ignoresMouseEvents = false
     let fallbackID = UUID()
     let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Unable to Insert"))
-    present(.fallback(id: fallbackID, text: text, title: effectiveTitle, isError: isError, canRetryInsert: canRetryInsert), placement: placement)
+    present(.fallback(id: fallbackID, text: text, title: effectiveTitle, isError: isError, canRetryInsert: canRetryInsert, alreadyCopied: alreadyCopied), placement: placement)
     let dismissAfter = autoDismissSeconds ?? (isError ? 4.5 : nil)
     if let delay = dismissAfter {
       let token = generation
@@ -174,7 +175,7 @@ final class DictationHUDPanel: NSPanel {
   }
 
   func hideIfFallback(id: UUID) {
-    guard case .fallback(let currentID, _, _, _, _) = viewModel.state, currentID == id else { return }
+    guard case .fallback(let currentID, _, _, _, _, _) = viewModel.state, currentID == id else { return }
     hide()
   }
 
@@ -186,6 +187,12 @@ final class DictationHUDPanel: NSPanel {
     guard isVisible else {
       viewModel.state = .hidden
       viewModel.isPresented = false
+      return
+    }
+    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      viewModel.isPresented = false
+      self.orderOut(nil)
+      self.viewModel.state = .hidden
       return
     }
     withAnimation(.easeOut(duration: 0.14)) {
@@ -200,6 +207,7 @@ final class DictationHUDPanel: NSPanel {
 
   private func present(_ state: HUDVisualState, placement: HUDScreenPlacement) {
     generation += 1
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     let wasFallback: Bool = {
       if case .fallback = viewModel.state { return true }
       return false
@@ -209,8 +217,12 @@ final class DictationHUDPanel: NSPanel {
       return false
     }()
     if isVisible && viewModel.isPresented && !(wasFallback && isNewRecording) {
-      withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+      if reduceMotion {
         viewModel.state = state
+      } else {
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+          viewModel.state = state
+        }
       }
       return
     }
@@ -218,13 +230,14 @@ final class DictationHUDPanel: NSPanel {
     t.disablesAnimations = true
     withTransaction(t) {
       viewModel.state = state
-      viewModel.isPresented = false
+      viewModel.isPresented = reduceMotion
     }
     guard positionOnScreen(placement: placement) else {
       viewModel.state = .hidden
       return
     }
     orderFrontRegardless()
+    guard !reduceMotion else { return }
     let token = generation
     DispatchQueue.main.async { [weak self] in
       guard let self, self.generation == token else { return }

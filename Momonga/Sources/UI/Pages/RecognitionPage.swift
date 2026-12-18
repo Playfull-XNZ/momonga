@@ -13,7 +13,8 @@ struct RecognitionPage: View {
 
   var body: some View {
     DictationSettingsPage(
-      coordinator: coordinator, nav: nav, page: .recognition
+      coordinator: coordinator, nav: nav, page: .recognition,
+      subtitle: L("配置云端或本地语音转写引擎", "Configure cloud or on-device speech engines")
     ) {
       FormSection(title: L("引擎", "Engine")) {
         Button {
@@ -56,7 +57,6 @@ struct RecognitionPage: View {
               let useMLX = ASRProviderKind.supportsMLX &&
                 (lastLocalProvider == .qwenMLX || !AppleSpeechModelManager.shared.isOSSupported)
               coordinator.updateSettings {
-                $0.allowCloudPolishForLocalASR = false
                 $0.asrProvider = useMLX ? .qwenMLX : .appleSpeech
               }
             }
@@ -65,34 +65,12 @@ struct RecognitionPage: View {
         }
       }
 
-      FormSection(L("听写隐私", "Dictation Privacy")) {
-        Card {
-          SettingRow(title: L("音频", "Audio"), detail: settings.audioDestination) { EmptyView() }
-          RowDivider()
-          SettingRow(title: L("转写文本", "Transcript"), detail: settings.transcriptDestination) { EmptyView() }
-          if settings.usesLocalRecognition {
-            RowDivider()
-            ToggleRow(
-              title: L("允许本地识别后使用云端整理", "Allow Cloud Polish After Local Recognition"),
-              detail: L("关闭后，小飞鼠不向云端整理服务发送转写文本。", "When off, Momonga does not send transcripts to cloud polish services."),
-              isOn: coordinator.binding(\.allowCloudPolishForLocalASR)
-            )
-          }
-          RowDivider()
-          ToggleRow(
-            title: L("允许向云服务发送个人词典", "Share Personal Dictionary with Cloud Services"),
-            detail: settings.vocabularyDestination,
-            isOn: coordinator.binding(\.allowCloudVocabulary)
-          )
-        }
-      }
-
       if settings.asrProvider.isLocal {
         if ASRProviderKind.onDeviceUnavailableReason == nil {
           LocalASRSettings(coordinator: coordinator)
         }
       } else {
-        CloudASRSettings(coordinator: coordinator)
+        CloudASRSettings(coordinator: coordinator, nav: nav)
       }
     }
     .animation(.snappy(duration: 0.22), value: settings.asrProvider)
@@ -130,6 +108,7 @@ private struct CloudASRSettings: View {
   private static let customModelTag = "__custom_asr_model__"
 
   @ObservedObject var coordinator: DictationCoordinator
+  let nav: NavigationModel
   @State private var showAdvanced = false
   @State private var customASRModelOpen = false
   @State private var testing = false
@@ -158,8 +137,19 @@ private struct CloudASRSettings: View {
     "fun-asr-realtime",
   ]
 
+  private var cloudSectionFooter: String {
+    let base = L("音频将发送至 \(settings.audioDestinationDisplay)。", "Audio is sent to \(settings.audioDestinationDisplay).")
+    if settings.cloudASRSupportsVocabulary {
+      let vocab = settings.allowCloudVocabulary
+        ? L("已允许发送个人词典热词（可在“个人词典”中调整）。", "Personal dictionary terms are included (manage in Personal Dictionary).")
+        : L("默认不发送个人词典，可在“个人词典”中开启。", "Personal dictionary is excluded by default; manage in Personal Dictionary.")
+      return base + L("", " ") + vocab
+    }
+    return base
+  }
+
   var body: some View {
-    FormSection(title: L("云端服务", "Cloud Service")) {
+    FormSection(title: L("云端服务", "Cloud Service"), footer: cloudSectionFooter) {
       Text(PricingCatalog.asrReferencePriceLabel(settings: settings))
         .font(.rowDetail)
         .foregroundStyle(.tertiary)
@@ -221,7 +211,7 @@ private struct CloudASRSettings: View {
           if let result {
             ResultLine(ok: result.ok, text: result.text)
           } else {
-            Text(testHint + L(" · 不发送个人词典", " · No vocabulary sent"))
+            Text(testHint)
               .font(.rowDetail)
               .foregroundStyle(.secondary)
           }
@@ -892,7 +882,11 @@ private struct LocalASRSettings: View {
     }
 
     if isAppleActive {
-      FormSection(L("语言与运行", "Language & Runtime")) {
+      let needsDownloadRow = !appleSpeech.isInstalled(selectedAppleLocale) || appleSpeech.activeInstallLocaleID != nil
+      FormSection(
+        L("识别语言", "Language"),
+        footer: needsDownloadRow ? nil : L("语言包与内存由 macOS 自动管理。", "Language packs and memory are managed automatically by macOS.")
+      ) {
         Card {
           FieldRow(
             title: L("识别语言", "Language"),
@@ -910,23 +904,23 @@ private struct LocalASRSettings: View {
             .labelsHidden()
             .disabled(appleSpeech.activeInstallLocaleID != nil)
           }
-          RowDivider()
-          SettingRow(
-            title: L("运行状态", "Status"),
-            detail: appleRuntimeDetail
-          ) {
-            if appleSpeech.activeInstallLocaleID != nil {
-              Button(L("取消", "Cancel")) {
-                appleSpeech.cancelInstall()
+          if needsDownloadRow {
+            RowDivider()
+            SettingRow(
+              title: L("语言包", "Language Pack"),
+              detail: appleRuntimeDetail
+            ) {
+              if appleSpeech.activeInstallLocaleID != nil {
+                Button(L("取消", "Cancel")) {
+                  appleSpeech.cancelInstall()
+                }
+                .controlSize(.small)
+              } else {
+                Button(L("下载语言包", "Download")) {
+                  appleSpeech.install(localeID: selectedAppleLocale)
+                }
+                .controlSize(.small)
               }
-              .controlSize(.small)
-            } else if appleSpeech.isInstalled(selectedAppleLocale) {
-              StatusPill(text: L("系统自动管理", "System Managed"), color: .ok, symbol: "checkmark")
-            } else {
-              Button(L("下载语言包", "Download")) {
-                appleSpeech.install(localeID: selectedAppleLocale)
-              }
-              .controlSize(.small)
             }
           }
         }

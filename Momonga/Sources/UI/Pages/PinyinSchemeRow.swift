@@ -41,6 +41,14 @@ struct PinyinSchemeRow: View {
     return scheme == .ice ? L("需下载约 16 MB", "About 16 MB download") : L("需下载约 48 MB", "About 48 MB download")
   }
 
+  private var isSchemeBusy: Bool {
+    updater.switchingTo != nil || (updater.isBusy && updater.activeUpdateKind != .momongaApp)
+  }
+
+  private var canInstallGrammar: Bool {
+    !needsApply && selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil
+  }
+
   private func select(_ scheme: PinyinScheme) {
     choice = scheme
     feedback = nil
@@ -60,7 +68,7 @@ struct PinyinSchemeRow: View {
         .transition(reduceMotion ? .identity : .opacity)
       }
 
-      if updater.switchingTo != nil || updater.isBusy {
+      if isSchemeBusy {
         HStack(spacing: 16) {
           VStack(alignment: .leading, spacing: 5) {
             Text(progressDetail).font(.rowDetail).foregroundStyle(.secondary)
@@ -70,6 +78,7 @@ struct PinyinSchemeRow: View {
           }
           if updater.switchingTo != nil || updater.activeUpdateKind == .wanxiangGrammar {
             Button(L("取消", "Cancel")) { updater.cancelUpdate() }
+              .controlSize(guided ? .regular : .small)
               .disabled(updater.isCommitting)
           }
         }
@@ -85,19 +94,8 @@ struct PinyinSchemeRow: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           Spacer(minLength: 0)
-          if !needsApply && selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil {
-            Button(L("安装语法模型", "Install Grammar Model")) {
-              feedback = nil
-              initiatedGrammar = true
-              updater.startUpdate(.wanxiangGrammar)
-              if !updater.isBusy {
-                initiatedGrammar = false
-                feedback = updater.lastActionFeedback
-              }
-            }
-            .controlSize(guided ? .large : .regular)
-            .fixedSize()
-            .disabled(!canApply || updater.isBusy || updater.isChecking)
+          if canInstallGrammar {
+            installGrammarButton.controlSize(guided ? .large : .regular)
           }
           applyButton.controlSize(guided ? .large : .regular)
         }
@@ -251,17 +249,40 @@ struct PinyinSchemeRow: View {
   @ViewBuilder private var controls: some View {
     if !compare {
       HStack(spacing: 10) {
-        Picker(L("拼音方案", "Pinyin Scheme"), selection: Binding(get: { selection }, set: select)) {
-          Text(L("万象", "Wanxiang")).tag(PinyinScheme.wanxiang)
-          Text(L("雾凇", "Rime Ice")).tag(PinyinScheme.ice)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        SegmentedControl(
+          selection: Binding(get: { selection }, set: select),
+          options: [
+            SegmentOption(PinyinScheme.wanxiang, L("万象", "Wanxiang")),
+            SegmentOption(PinyinScheme.ice, L("雾凇", "Rime Ice")),
+          ],
+          size: .compact,
+          distribution: .fill
+        )
         .frame(width: 156)
         .disabled(updater.isBusy)
-        if updater.switchingTo == nil && !updater.isBusy { applyButton.controlSize(.small) }
+        if !isSchemeBusy {
+          if canInstallGrammar {
+            installGrammarButton.controlSize(.small)
+          }
+          applyButton.controlSize(.small)
+        }
       }
     }
+  }
+
+  private var installGrammarButton: some View {
+    Button(L("安装语法模型", "Install Grammar Model")) {
+      feedback = nil
+      initiatedGrammar = true
+      updater.startUpdate(.wanxiangGrammar)
+      if !updater.isBusy {
+        initiatedGrammar = false
+        feedback = updater.lastActionFeedback
+      }
+    }
+    .fixedSize()
+    .disabled(!canApply || updater.isBusy || updater.isChecking)
+    .help(applyDisabledHelp)
   }
 
   @ViewBuilder private var applyButton: some View {
