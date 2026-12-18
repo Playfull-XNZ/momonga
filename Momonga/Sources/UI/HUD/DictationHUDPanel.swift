@@ -7,7 +7,7 @@ enum HUDVisualState: Equatable {
   case hidden
   case recording(partialText: String, isHandsFreeLocked: Bool, startedAt: Date)
   case polishing(label: String?)
-  case fallback(text: String, title: String, isError: Bool, canRetryInsert: Bool)
+  case fallback(id: UUID, text: String, title: String, isError: Bool, canRetryInsert: Bool)
 }
 
 enum HUDMetrics {
@@ -40,10 +40,10 @@ final class HUDViewModel: ObservableObject {
   var fallbackCardSize: CGSize = CGSize(width: HUDMetrics.cardWidth, height: 148)
   let wave = WaveformModel()
 
-  var onCopyFallback: (() -> Void)?
+  var onCopyFallback: ((String, UUID) -> Void)?
   var onRetryFallback: (() -> Void)?
   var onOpenHistory: (() -> Void)?
-  var onDismissFallback: (() -> Void)?
+  var onDismissFallback: ((UUID?) -> Void)?
 }
 
 // MARK: - Waveform model (display-synced, frame-rate independent smoothing)
@@ -149,6 +149,7 @@ final class DictationHUDPanel: NSPanel {
     present(.polishing(label: label), placement: placement)
   }
 
+  @discardableResult
   func showFallback(
     text: String,
     title: String? = nil,
@@ -156,10 +157,11 @@ final class DictationHUDPanel: NSPanel {
     canRetryInsert: Bool = false,
     placement: HUDScreenPlacement = .mouseScreen,
     autoDismissSeconds: TimeInterval? = nil
-  ) {
+  ) -> UUID {
     ignoresMouseEvents = false
-    let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Couldn't Insert"))
-    present(.fallback(text: text, title: effectiveTitle, isError: isError, canRetryInsert: canRetryInsert), placement: placement)
+    let fallbackID = UUID()
+    let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Unable to Insert"))
+    present(.fallback(id: fallbackID, text: text, title: effectiveTitle, isError: isError, canRetryInsert: canRetryInsert), placement: placement)
     let dismissAfter = autoDismissSeconds ?? (isError ? 4.5 : nil)
     if let delay = dismissAfter {
       let token = generation
@@ -168,6 +170,12 @@ final class DictationHUDPanel: NSPanel {
         self.hide()
       }
     }
+    return fallbackID
+  }
+
+  func hideIfFallback(id: UUID) {
+    guard case .fallback(let currentID, _, _, _, _) = viewModel.state, currentID == id else { return }
+    hide()
   }
 
   /// Success path: a near-instant, silent exit.
@@ -192,7 +200,15 @@ final class DictationHUDPanel: NSPanel {
 
   private func present(_ state: HUDVisualState, placement: HUDScreenPlacement) {
     generation += 1
-    if isVisible && viewModel.isPresented {
+    let wasFallback: Bool = {
+      if case .fallback = viewModel.state { return true }
+      return false
+    }()
+    let isNewRecording: Bool = {
+      if case .recording = state { return true }
+      return false
+    }()
+    if isVisible && viewModel.isPresented && !(wasFallback && isNewRecording) {
       withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
         viewModel.state = state
       }
@@ -204,7 +220,10 @@ final class DictationHUDPanel: NSPanel {
       viewModel.state = state
       viewModel.isPresented = false
     }
-    positionOnScreen(placement: placement)
+    guard positionOnScreen(placement: placement) else {
+      viewModel.state = .hidden
+      return
+    }
     orderFrontRegardless()
     let token = generation
     DispatchQueue.main.async { [weak self] in
@@ -215,21 +234,23 @@ final class DictationHUDPanel: NSPanel {
     }
   }
 
-  private func positionOnScreen(placement: HUDScreenPlacement) {
-    let screen: NSScreen
+  private func positionOnScreen(placement: HUDScreenPlacement) -> Bool {
+    let screen: NSScreen?
     switch placement {
     case .mainScreen:
-      screen = NSScreen.screens.first ?? NSScreen.main ?? NSScreen.screens[0]
+      screen = NSScreen.screens.first ?? NSScreen.main
     case .mouseScreen:
       let mouse = NSEvent.mouseLocation
-      screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens[0]
+      screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
     }
+    guard let screen else { return false }
     let vf = screen.visibleFrame
     let origin = NSPoint(
       x: round(vf.midX - HUDMetrics.canvas.width / 2),
       y: round(vf.minY + HUDMetrics.screenGap - HUDMetrics.bottomInset)
     )
     setFrame(NSRect(origin: origin, size: HUDMetrics.canvas), display: false)
+    return true
   }
 }
 

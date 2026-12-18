@@ -33,12 +33,46 @@ enum KeychainAccount: Hashable {
   }
 }
 
+enum KeychainReadResult: Equatable {
+  case value(String)
+  case notFound
+  case error(OSStatus)
+}
+
 enum KeychainStore {
   private static let service = "app.momonga.studio"
   private static let lock = NSLock()
+  private static var cache: [KeychainAccount: String] = [:]
 
   static func get(_ account: KeychainAccount) -> String {
-    lock.withLock { credential(for: account, read: readRaw) }
+    switch readStatus(account) {
+    case .value(let val): return val
+    case .notFound, .error: return ""
+    }
+  }
+
+  static func readStatus(_ account: KeychainAccount) -> KeychainReadResult {
+    guard account != .invalid else { return .notFound }
+    return lock.withLock {
+      if let cached = cache[account] {
+        return .value(cached)
+      }
+      do {
+        if let hit = try readRaw(account) {
+          cache[account] = hit
+          return .value(hit)
+        }
+        if account == .llmApiKey("openai") {
+          if let legacy = try readRaw(.legacyLLMApiKey) {
+            cache[account] = legacy
+            return .value(legacy)
+          }
+        }
+        return .notFound
+      } catch let err as NSError {
+        return .error(OSStatus(err.code))
+      }
+    }
   }
 
   static func credential(for account: KeychainAccount, read: (KeychainAccount) throws -> String?) -> String {
@@ -60,7 +94,13 @@ enum KeychainStore {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return delete(account) }
     return lock.withLock {
-      writeRaw(trimmed, for: account) && (try? readRaw(account)) == trimmed
+      let ok = writeRaw(trimmed, for: account) && (try? readRaw(account)) == trimmed
+      if ok {
+        cache[account] = trimmed
+      } else {
+        cache.removeValue(forKey: account)
+      }
+      return ok
     }
   }
 
@@ -89,8 +129,12 @@ enum KeychainStore {
   static func delete(_ account: KeychainAccount) -> Bool {
     guard account != .invalid else { return false }
     return lock.withLock {
+      cache.removeValue(forKey: account)
       // Remove the fallback first so a failed deletion cannot revive an old credential.
-      if account == .llmApiKey("openai") && !deleteRaw(.legacyLLMApiKey) { return false }
+      if account == .llmApiKey("openai") {
+        cache.removeValue(forKey: .legacyLLMApiKey)
+        if !deleteRaw(.legacyLLMApiKey) { return false }
+      }
       return deleteRaw(account)
     }
   }

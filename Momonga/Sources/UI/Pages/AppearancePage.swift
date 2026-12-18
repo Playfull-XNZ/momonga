@@ -37,20 +37,21 @@ struct AppearancePage: View {
               isOn: $coordinator.rimeDraft.capsuleEnabled
             )
             RowDivider()
+            FieldRow(title: L("位置", "Placement"), controlWidth: 210) {
+              SegmentedControl(
+                selection: $coordinator.rimeDraft.capsulePlacement,
+                options: [
+                  SegmentOption("auto", L("自动", "Auto")),
+                  SegmentOption("below", L("下方", "Below")),
+                  SegmentOption("inline_right", L("右侧", "Right")),
+                ],
+                size: .compact,
+                distribution: .fill
+              )
+            }
+            .disabled(!capsuleOn)
+            RowDivider()
             Group {
-              FieldRow(title: L("位置", "Placement"), controlWidth: 210) {
-                SegmentedControl(
-                  selection: $coordinator.rimeDraft.capsulePlacement,
-                  options: [
-                    SegmentOption("auto", L("自动", "Auto")),
-                    SegmentOption("below", L("下方", "Below")),
-                    SegmentOption("inline_right", L("右侧", "Right")),
-                  ],
-                  size: .compact,
-                  distribution: .fill
-                )
-              }
-              RowDivider()
               FieldRow(title: L("宽度", "Width"), controlWidth: 250) {
                 HStack(spacing: 12) {
                   Slider(value: Binding(
@@ -90,7 +91,7 @@ struct AppearancePage: View {
               ValueStepper(value: $coordinator.rimeDraft.pageSize, range: 3...10, unit: L("个", ""))
             }
             RowDivider()
-            ToggleRow(title: L("翻页箭头", "Paging Arrow"), isOn: $coordinator.rimeDraft.capsuleShowChevron)
+            ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $coordinator.rimeDraft.capsuleShowChevron)
               .opacity(capsuleOn ? 1 : 0.45)
               .disabled(!capsuleOn)
             if let deployFeedback {
@@ -148,6 +149,9 @@ struct AppearancePage: View {
     }
     .animation(.snappy(duration: 0.25), value: isDirty)
     .onAppear(perform: refresh)
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      externalIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
+    }
     .onChange(of: coordinator.rimeDraft.fontFace) { _, newFace in
       fontOptions = RimeConfigManager.shared.availableCandidateFonts(including: newFace)
     }
@@ -160,7 +164,7 @@ struct AppearancePage: View {
         }
       }
     } message: {
-      Text(L("此操作将把候选栏样式、尺寸、字体与状态提示还原为默认设置并重新部署，不会影响输入法图标及其他页面的未部署更改。", "Resets the candidate bar style, size, font, and indicators to their defaults and redeploys. Your input source icon and undeployed changes on other pages will not be affected."))
+      Text(L("此操作将把候选栏样式、尺寸、字体与状态提示还原为默认设置并重新部署，不会影响其他页面的未部署更改。", "Resets the candidate bar style, size, font, and indicators to their defaults and redeploys. Undeployed changes on other pages will not be affected."))
     }
   }
 
@@ -211,8 +215,11 @@ struct CandidatePreview: View {
   }
 
   var body: some View {
-    let isRight = snap.capsulePlacement == "inline_right" || snap.capsulePlacement == "right"
-    let barHeight = CGFloat(snap.capsuleHeight)
+    let isRight = snap.capsuleEnabled && (snap.capsulePlacement == "inline_right" || snap.capsulePlacement == "right")
+    let fs = CGFloat(snap.fontPoint)
+    let barHeight = snap.capsuleEnabled
+      ? max(CGFloat(snap.capsuleHeight), fs + 8)
+      : max(fs + 12, 28)
     let availableColumn = containerWidth > 0 ? min(containerWidth, Metrics.column) : Metrics.column
     let inset: CGFloat = 28
     let spacing: CGFloat = 10
@@ -285,7 +292,10 @@ struct CandidatePreview: View {
 
   private func candidateBar(width: CGFloat) -> some View {
     let fs = CGFloat(snap.fontPoint)
-    let h = CGFloat(snap.capsuleHeight)
+    let h = snap.capsuleEnabled
+      ? max(CGFloat(snap.capsuleHeight), fs + 8)
+      : max(fs + 12, 28)
+    let showChevron = snap.capsuleEnabled && snap.capsuleShowChevron
     let inset: CGFloat = 3
     let pillHeight = max(18, h - inset * 2)
     let outerShape = RoundedRectangle(
@@ -302,7 +312,7 @@ struct CandidatePreview: View {
       ? .custom(snap.fontFace, size: fs)
       : .system(size: fs, weight: .regular)
 
-    let chevronReserve: CGFloat = snap.capsuleShowChevron ? 28 : 10
+    let chevronReserve: CGFloat = showChevron ? 28 : 10
     let stripWidth = max(40, width - inset - chevronReserve)
 
     return HStack(spacing: 0) {
@@ -337,15 +347,15 @@ struct CandidatePreview: View {
         }
       )
 
-      if snap.capsuleShowChevron {
-        Image(systemName: "chevron.right")
+      if showChevron {
+        Image(systemName: "chevron.down")
           .font(.system(size: max(9.5, fs * 0.62), weight: .semibold))
           .foregroundStyle(.secondary.opacity(0.7))
           .frame(width: chevronReserve, height: h, alignment: .center)
       }
     }
     .padding(.leading, inset)
-    .padding(.trailing, snap.capsuleShowChevron ? 0 : 10)
+    .padding(.trailing, showChevron ? 0 : 10)
     .frame(width: width, height: h, alignment: .leading)
     .background {
       outerShape.fill(

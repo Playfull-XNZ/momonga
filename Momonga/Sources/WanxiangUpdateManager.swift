@@ -83,7 +83,7 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published var lastSchemeFeedback: (ok: Bool, text: String)?
 
   var isBusy: Bool {
-    activeUpdateKind != nil || isUpdatingAll
+    activeUpdateKind != nil || isUpdatingAll || isCommitting
   }
 
   private var activeDownloadTask: Task<Void, Never>?
@@ -273,14 +273,22 @@ final class WanxiangUpdateManager: ObservableObject {
       assetName: "wanxiang-lts-zh-hans.gram"
     ) : nil
 
-    let cleanRepo = Self.cleanRepoSlug(momongaRepo)
+    let rawRepo = momongaRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanRepo = Self.cleanRepoSlug(rawRepo)
     if !checkWanxiang && cleanRepo.isEmpty {
       isChecking = false
       remoteMomongaRelease = nil
-      checkError = nil
+      meta.remoteMomongaRelease = nil
+      meta.releaseRepo = ""
+      saveMeta()
+      checkError = (!silent && !rawRepo.isEmpty)
+        ? L("更新源格式无效，请使用 owner/repo 格式", "Invalid update source. Use owner/repo format.")
+        : nil
       return
     }
-    var momongaError: String?
+    var momongaError: String? = (!rawRepo.isEmpty && cleanRepo.isEmpty)
+      ? L("更新源格式无效，请使用 owner/repo 格式", "Invalid update source. Use owner/repo format.")
+      : nil
     async let momongaResult: Result<CoreReleaseInfo, Error>? = {
       guard !cleanRepo.isEmpty else { return nil }
       do {
@@ -366,7 +374,10 @@ final class WanxiangUpdateManager: ObservableObject {
     guard !isBusy, let first = queue.first else { return }
     let localOrPinned = queue.allSatisfy { $0 == .switchScheme || $0 == .icePinyin }
     guard !isChecking || localOrPinned else {
-      if !silent { lastActionFeedback = (false, L("正在检查更新，请稍后重试", "Update check in progress. Try again shortly.")) }
+      if !silent {
+        let fb = (false, L("正在检查更新，请稍后重试", "Update check in progress. Try again shortly."))
+        if selection != nil { lastSchemeFeedback = fb } else { lastActionFeedback = fb }
+      }
       return
     }
     let id = UUID()
@@ -429,25 +440,27 @@ final class WanxiangUpdateManager: ObservableObject {
     isCommitting = true
     defer { isCommitting = false }
     let root = rimeDir
-    let result: Result<Void, Error> = await RimeMutations.shared.run {
+    let result: Result<Bool, Error> = await RimeMutations.shared.run {
       do {
         try await Task.detached { try WanxiangInstall.removeGrammar(at: root) }.value
-        if PinyinScheme.deployed(at: root) == .wanxiang {
-          _ = await RimeConfigManager.shared.deploy()
-        }
-        return .success(())
+        let deployed = (PinyinScheme.deployed(at: root) == .wanxiang)
+          ? await RimeConfigManager.shared.deploy()
+          : true
+        return .success(deployed)
       } catch {
         return .failure(error)
       }
     }
     switch result {
-    case .success:
+    case .success(let deployed):
       meta.grammarAssetUpdatedAt = nil
       saveMeta()
       refreshLocalInfo()
-      lastActionFeedback = (true, L("已卸载万象语法模型", "Wanxiang Grammar Model removed"))
+      lastActionFeedback = deployed
+        ? (true, L("已卸载万象语法模型", "Wanxiang Grammar Model uninstalled"))
+        : (false, L("语法模型已移除，但输入法未确认部署，请手动重新部署。", "Grammar model removed, but deployment was not confirmed. Redeploy manually."))
     case .failure(let err):
-      lastActionFeedback = (false, L("卸载失败：\(err.localizedDescription)", "Failed to remove: \(err.localizedDescription)"))
+      lastActionFeedback = (false, L("卸载失败：\(err.localizedDescription)", "Uninstall failed: \(err.localizedDescription)"))
     }
   }
 
@@ -456,30 +469,35 @@ final class WanxiangUpdateManager: ObservableObject {
     isCommitting = true
     defer { isCommitting = false }
     let root = rimeDir
-    let result: Result<Void, Error> = await RimeMutations.shared.run {
+    let result: Result<Bool, Error> = await RimeMutations.shared.run {
       do {
         try await Task.detached { try WanxiangInstall.removeInactiveScheme(scheme, at: root) }.value
-        if PinyinScheme.deployed(at: root) != nil {
-          _ = await RimeConfigManager.shared.deploy()
-        }
-        return .success(())
+        let deployed = (PinyinScheme.deployed(at: root) != nil)
+          ? await RimeConfigManager.shared.deploy()
+          : true
+        return .success(deployed)
       } catch {
         return .failure(error)
       }
     }
     switch result {
-    case .success:
+    case .success(let deployed):
       if scheme == .wanxiang {
         meta.dictAssetUpdatedAt = nil
         meta.tableDigests = nil
         meta.grammarAssetUpdatedAt = nil
+        meta.remoteDicts = nil
+        meta.remoteSchema = nil
+        meta.remoteGrammar = nil
         remoteDicts = nil
         remoteSchema = nil
         remoteGrammar = nil
         saveMeta()
       }
       refreshLocalInfo()
-      lastActionFeedback = (true, L("已卸载\(scheme.title)", "Uninstalled \(scheme.title)"))
+      lastActionFeedback = deployed
+        ? (true, L("已卸载\(scheme.title)", "Uninstalled \(scheme.title)"))
+        : (false, L("已移除\(scheme.title)文件，但输入法未确认部署，请手动重新部署。", "Removed \(scheme.title) files, but deployment was not confirmed. Redeploy manually."))
     case .failure(let err):
       lastActionFeedback = (false, L("卸载失败：\(err.localizedDescription)", "Uninstall failed: \(err.localizedDescription)"))
     }
@@ -568,12 +586,12 @@ final class WanxiangUpdateManager: ObservableObject {
       } catch {
         do {
           try await Task.detached { try rollback.restore() }.value
-          if !rollback.backups.isEmpty, !(await RimeConfigManager.shared.deploy()) {
-            throw Self.makeError(L("旧版文件已还原，请重新部署", "Files restored. Redeploy the previous version."))
-          }
         } catch {
           preserveBackup = true
           throw Self.makeError("\(error.localizedDescription) (\(stage.path))")
+        }
+        if !rollback.backups.isEmpty, !(await RimeConfigManager.shared.deploy()) {
+          throw Self.makeError(L("旧版文件已还原，请重新部署", "Files restored. Redeploy the previous version."))
         }
         throw error
       }
@@ -674,25 +692,47 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     try Task.checkCancellation()
     defer { activeSessionDownload = nil }
-    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-      let delegate = UpdateDownloadDelegate(destURL: dest, fallbackTotal: expectedSize,
-        onProgress: { [weak self] written, total in
-          Task { @MainActor [weak self] in
-            guard let self, self.activeRunID == id, self.activeSessionDownload != nil,
-                  !self.isCommitting, self.activeDownloadTask?.isCancelled == false else { return }
-            self.activeProgress = min(0.99, Double(written) / Double(total))
-            self.activePhase = L("正在下载", "Downloading") + " · \(Self.formatBytes(written)) / \(Self.formatBytes(total))"
-          }
-        }, onComplete: { cont.resume(with: $0) })
-      let config = URLSessionConfiguration.ephemeral
-      config.timeoutIntervalForRequest = 30
-      config.timeoutIntervalForResource = 1800
-      let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-      var req = URLRequest(url: url)
-      req.setValue("Momonga", forHTTPHeaderField: "User-Agent")
-      let task = session.downloadTask(with: req)
-      activeSessionDownload = task
-      task.resume()
+    final class CancelBox: @unchecked Sendable {
+      let lock = NSLock()
+      var task: URLSessionDownloadTask?
+      var cancelled = false
+    }
+    let cancelBox = CancelBox()
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+        let delegate = UpdateDownloadDelegate(destURL: dest, fallbackTotal: expectedSize,
+          onProgress: { [weak self] written, total in
+            Task { @MainActor [weak self] in
+              guard let self, self.activeRunID == id, self.activeSessionDownload != nil,
+                    !self.isCommitting, self.activeDownloadTask?.isCancelled == false else { return }
+              self.activeProgress = min(0.99, Double(written) / Double(total))
+              self.activePhase = L("正在下载", "Downloading") + " · \(Self.formatBytes(written)) / \(Self.formatBytes(total))"
+            }
+          }, onComplete: { cont.resume(with: $0) })
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 1800
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        var req = URLRequest(url: url)
+        req.setValue("Momonga", forHTTPHeaderField: "User-Agent")
+        let task = session.downloadTask(with: req)
+        let shouldCancel: Bool = cancelBox.lock.withLock {
+          cancelBox.task = task
+          return cancelBox.cancelled
+        }
+        activeSessionDownload = task
+        if shouldCancel {
+          task.cancel()
+        } else {
+          task.resume()
+        }
+      }
+    } onCancel: {
+      let taskToCancel: URLSessionDownloadTask? = cancelBox.lock.withLock {
+        cancelBox.cancelled = true
+        return cancelBox.task
+      }
+      taskToCancel?.cancel()
     }
     activeSessionDownload = nil
     try Task.checkCancellation()
@@ -824,19 +864,34 @@ final class WanxiangUpdateManager: ObservableObject {
     return 0
   }
 
-  static func formatDate(_ date: Date?) -> String {
-    guard let date else { return L("未知", "Unknown") }
+  private static let dateFormatterZH: DateFormatter = {
     let f = DateFormatter()
-    f.locale = L10n.shared.locale
-    f.dateFormat = L10n.shared.isEnglish ? "MMM d, yyyy" : "yyyy-MM-dd"
-    return f.string(from: date)
-  }
+    f.locale = Locale(identifier: "zh_Hans")
+    f.dateFormat = "yyyy-MM-dd"
+    return f
+  }()
 
-  static func formatBytes(_ bytes: Int64) -> String {
+  private static let dateFormatterEN: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "MMM d, yyyy"
+    return f
+  }()
+
+  private static let byteFormatter: ByteCountFormatter = {
     let f = ByteCountFormatter()
     f.countStyle = .file
     f.allowedUnits = [.useMB, .useGB]
-    return f.string(fromByteCount: max(0, bytes))
+    return f
+  }()
+
+  static func formatDate(_ date: Date?) -> String {
+    guard let date else { return L("未知", "Unknown") }
+    return (L10n.shared.isEnglish ? dateFormatterEN : dateFormatterZH).string(from: date)
+  }
+
+  static func formatBytes(_ bytes: Int64) -> String {
+    byteFormatter.string(fromByteCount: max(0, bytes))
   }
 
   private nonisolated static func makeError(_ message: String) -> NSError {
@@ -943,6 +998,8 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
       } else {
         finish(.failure(error), session: session)
       }
+    } else {
+      finish(.failure(UpdateArchive.error(L("下载未完成", "Download did not complete"))), session: session)
     }
   }
 }

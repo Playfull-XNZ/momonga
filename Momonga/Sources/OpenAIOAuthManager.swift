@@ -64,9 +64,21 @@ final class OpenAIOAuthManager: ObservableObject {
   private convenience init() {
     self.init(session: Self.loadSessionFromKeychain(),
               save: Self.saveSessionToKeychain,
-              remove: { KeychainStore.delete(.openAIOAuthSession) },
+              remove: {
+                let ok = KeychainStore.delete(.openAIOAuthSession)
+                if ok { _ = KeychainStore.delete(.openAIOAuthClientID) }
+                return ok
+              },
               refresh: Self.refreshAccessToken,
               revoke: { await Self.revokeToken($0.refreshToken, clientID: $0.clientID) })
+  }
+
+  /// Re-checks Keychain if no session is loaded (e.g., if macOS Keychain was locked at launch).
+  func reloadFromKeychainIfNeeded() {
+    guard session == nil, !isSigningIn else { return }
+    if let loaded = Self.loadSessionFromKeychain() {
+      session = loaded
+    }
   }
 
   init(session: OpenAIOAuthSession?,
@@ -94,9 +106,13 @@ final class OpenAIOAuthManager: ObservableObject {
     signInTask = Task { [weak self] in
       guard let self else { return }
       do {
+        let verifier = try Self.randomBase64URL(byteCount: 48)
+        let challenge = Self.sha256Base64URL(verifier)
+        let state = try Self.randomBase64URL(byteCount: 24)
         let listener = try LoopbackHTTPListener(
           preferredPort: Self.preferredCallbackPort,
-          expectedPath: Self.callbackPath
+          expectedPath: Self.callbackPath,
+          expectedState: state
         )
         guard self.activeSignInID == runID else {
           listener.stop()
@@ -111,9 +127,6 @@ final class OpenAIOAuthManager: ObservableObject {
         }
 
         let redirectURI = "http://127.0.0.1:\(listener.boundPort)\(Self.callbackPath)"
-        let verifier = try Self.randomBase64URL(byteCount: 48)
-        let challenge = Self.sha256Base64URL(verifier)
-        let state = try Self.randomBase64URL(byteCount: 24)
         let hostID = try Self.loadOrCreateHostID()
         let savedClientID = KeychainStore.get(.openAIOAuthClientID).trimmingCharacters(in: .whitespacesAndNewlines)
         let isInitialDynamic = savedClientID.isEmpty
@@ -142,16 +155,18 @@ final class OpenAIOAuthManager: ObservableObject {
           throw Self.makeError(L("无法生成授权地址", "Unable to create sign-in URL"))
         }
 
-        NSWorkspace.shared.open(authURL)
+        guard NSWorkspace.shared.open(authURL) else {
+          throw Self.makeError(L("无法打开浏览器完成登录", "Unable to open browser for sign-in"))
+        }
 
         let callback = try await listener.waitForCallback(timeoutSeconds: 180)
         guard self.activeSignInID == runID else { return }
+        guard callback["state"] == state else {
+          throw Self.makeError(L("授权校验未通过，请重新登录", "Authorization verification failed. Please sign in again."))
+        }
         if let err = callback["error"], !err.isEmpty {
           let desc = callback["error_description"] ?? err
           throw Self.makeError(L("授权未完成：\(desc)", "Sign-in incomplete: \(desc)"))
-        }
-        guard callback["state"] == state else {
-          throw Self.makeError(L("授权校验未通过，请重新登录", "Authorization verification failed. Please sign in again."))
         }
         guard let code = callback["code"], !code.isEmpty else {
           throw Self.makeError(L("未收到授权码", "No authorization code received"))
@@ -227,16 +242,23 @@ final class OpenAIOAuthManager: ObservableObject {
   }
 
   static func validAccessToken() async throws -> String {
-    try await shared.accessToken()
+    try await shared.accessToken(forceRefresh: false)
+  }
+
+  static func forceRefreshAccessToken() async throws -> String {
+    try await shared.accessToken(forceRefresh: true)
   }
 
   // Sign-out and refresh commits share the main actor. Network I/O suspends the actor.
-  func accessToken() async throws -> String {
+  func accessToken(forceRefresh: Bool = false) async throws -> String {
     guard let current = session else {
       throw Self.makeError(L("请先登录 ChatGPT 账号", "Sign in to ChatGPT first."))
     }
-    if Date() < current.expiresAt.addingTimeInterval(-90) { return current.accessToken }
+    if !forceRefresh && Date() < current.expiresAt.addingTimeInterval(-90) { return current.accessToken }
     guard !current.refreshToken.isEmpty else {
+      _ = removeSession()
+      session = nil
+      availableModels = []
       throw Self.makeError(L("ChatGPT 登录已过期，请重新登录", "ChatGPT session expired. Please sign in again."))
     }
     let generation = sessionGeneration
@@ -246,11 +268,23 @@ final class OpenAIOAuthManager: ObservableObject {
     } else {
       task = Task { @MainActor in
         defer { if self.sessionGeneration == generation { self.refreshTask = nil } }
-        let refreshed = try await self.refresh(current)
-        guard self.sessionGeneration == generation, !Task.isCancelled else { throw CancellationError() }
-        guard self.saveSession(refreshed) else { throw Self.keychainError }
-        self.session = refreshed
-        return refreshed.accessToken
+        do {
+          let refreshed = try await self.refresh(current)
+          guard self.sessionGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+          guard self.saveSession(refreshed) else { throw Self.keychainError }
+          self.session = refreshed
+          return refreshed.accessToken
+        } catch {
+          if self.sessionGeneration == generation,
+             let oauthErr = error as NSError?,
+             oauthErr.domain == "OpenAIOAuth",
+             oauthErr.code == -401 {
+            _ = self.removeSession()
+            self.session = nil
+            self.availableModels = []
+          }
+          throw error
+        }
       }
       refreshTask = task
     }
@@ -265,8 +299,14 @@ final class OpenAIOAuthManager: ObservableObject {
     isFetchingModels = true
     defer { isFetchingModels = false }
     do {
-      let token = try await Self.validAccessToken()
-      let models = try await Self.fetchAvailableModels(accessToken: token)
+      let token = try await self.accessToken(forceRefresh: false)
+      let models: [String]
+      do {
+        models = try await Self.fetchAvailableModels(accessToken: token)
+      } catch let err as NSError where err.domain == "OpenAIOAuth" && err.code == 401 {
+        let refreshedToken = try await self.accessToken(forceRefresh: true)
+        models = try await Self.fetchAvailableModels(accessToken: refreshedToken)
+      }
       guard sessionGeneration == generation else { return }
       availableModels = models
       if !silent { lastError = nil }
@@ -326,6 +366,18 @@ final class OpenAIOAuthManager: ObservableObject {
     }
     guard (200...299).contains(http.statusCode) else {
       let detail = extractOAuthError(from: data) ?? L("状态码 \(http.statusCode)", "HTTP \(http.statusCode)")
+      let lower = detail.lowercased()
+      let isPermanentAuthFailure = http.statusCode == 401
+        || lower.contains("invalid_grant")
+        || lower.contains("invalid_client")
+        || lower.contains("refresh_token")
+      if existingSession != nil && isPermanentAuthFailure {
+        throw NSError(
+          domain: "OpenAIOAuth",
+          code: -401,
+          userInfo: [NSLocalizedDescriptionKey: L("ChatGPT 登录已失效，请重新登录（\(detail)）", "ChatGPT session expired. Please sign in again (\(detail)).")]
+        )
+      }
       throw makeError(L("登录失败：\(detail)", "Sign-in failed: \(detail)"))
     }
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -336,7 +388,11 @@ final class OpenAIOAuthManager: ObservableObject {
 
     let refreshToken = (obj["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       ?? existingSession?.refreshToken ?? ""
-    let expiresIn = (obj["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+    let expiresIn: Double = {
+      guard let num = obj["expires_in"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return 3600 }
+      let v = num.doubleValue
+      return v.isFinite ? max(120, v) : 3600
+    }()
     let returnedClientID = (obj["client_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       ?? fallbackClientID
 
@@ -347,7 +403,7 @@ final class OpenAIOAuthManager: ObservableObject {
     return OpenAIOAuthSession(
       accessToken: accessToken,
       refreshToken: refreshToken,
-      expiresAt: Date().addingTimeInterval(max(60, expiresIn)),
+      expiresAt: Date().addingTimeInterval(expiresIn),
       clientID: returnedClientID,
       email: email,
       displayName: name
@@ -376,7 +432,11 @@ final class OpenAIOAuthManager: ObservableObject {
     let (data, resp) = try await ServiceTransport.session.data(for: req)
     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
       let code = (resp as? HTTPURLResponse)?.statusCode
-      throw makeError(code.map { L("服务暂不可用（\($0)）", "Service unavailable (\($0))") } ?? L("网络连接异常", "Network error"))
+      throw NSError(
+        domain: "OpenAIOAuth",
+        code: code ?? -1,
+        userInfo: [NSLocalizedDescriptionKey: code.map { L("服务暂不可用（\($0)）", "Service unavailable (\($0))") } ?? L("网络连接异常", "Network error")]
+      )
     }
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       return []
@@ -484,13 +544,17 @@ final class OpenAIOAuthManager: ObservableObject {
 private final class LoopbackHTTPListener: @unchecked Sendable {
   let boundPort: UInt16
   private let expectedPath: String
+  private let expectedState: String
   private var listenFD: Int32 = -1
+  private var wakeReadFD: Int32 = -1
+  private var wakeWriteFD: Int32 = -1
   private let lock = NSLock()
   private var stopped = false
   private var acceptLoopRunning = false
 
-  init(preferredPort: UInt16, expectedPath: String) throws {
+  init(preferredPort: UInt16, expectedPath: String, expectedState: String) throws {
     self.expectedPath = expectedPath
+    self.expectedState = expectedState
     let fd = try Self.createBoundSocket(port: preferredPort)
       ?? Self.createBoundSocket(port: 0)
     guard let validFD = fd else {
@@ -507,6 +571,15 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
       close(validFD)
       throw NSError(domain: "OpenAIOAuth", code: -11, userInfo: [NSLocalizedDescriptionKey: L("无法初始化本机登录回调", "Unable to initialize local sign-in callback")])
     }
+    var pipeFDs: [Int32] = [-1, -1]
+    if pipe(&pipeFDs) == 0 {
+      _ = fcntl(pipeFDs[0], F_SETFL, O_NONBLOCK)
+      _ = fcntl(pipeFDs[1], F_SETFL, O_NONBLOCK)
+      _ = fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
+      _ = fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
+      self.wakeReadFD = pipeFDs[0]
+      self.wakeWriteFD = pipeFDs[1]
+    }
     self.listenFD = validFD
     self.boundPort = UInt16(bigEndian: addr.sin_port)
   }
@@ -516,17 +589,25 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
   }
 
   func stop() {
-    // Only close listenFD immediately if the accept thread is not currently polling it;
-    // otherwise let the accept thread exit its 200ms poll() loop and close the FD safely.
-    let fdToClose: Int32 = lock.withLock {
+    let (fdToClose, wakeW, wakeR): (Int32, Int32, Int32) = lock.withLock {
       stopped = true
+      let w = wakeWriteFD
       if acceptLoopRunning {
-        return -1
+        return (-1, w, -1)
       }
       let fd = listenFD
       listenFD = -1
-      return fd
+      let r = wakeReadFD
+      wakeReadFD = -1
+      wakeWriteFD = -1
+      return (fd, w, r)
     }
+    if wakeW >= 0 {
+      var byte: UInt8 = 1
+      _ = write(wakeW, &byte, 1)
+      if wakeR >= 0 { close(wakeW) }
+    }
+    if wakeR >= 0 { close(wakeR) }
     if fdToClose >= 0 {
       shutdown(fdToClose, SHUT_RDWR)
       close(fdToClose)
@@ -555,10 +636,10 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
           resolve(.failure(NSError(domain: "OpenAIOAuth", code: -12, userInfo: [NSLocalizedDescriptionKey: L("登录超时，请重试", "Sign-in timed out. Please try again.")])))
         }
 
-        let fdOpt: Int32? = self.lock.withLock {
-          guard !self.stopped, self.listenFD >= 0 else { return nil }
+        let (fdOpt, wakeR): (Int32?, Int32) = self.lock.withLock {
+          guard !self.stopped, self.listenFD >= 0 else { return (nil, -1) }
           self.acceptLoopRunning = true
-          return self.listenFD
+          return (self.listenFD, self.wakeReadFD)
         }
         guard let ownedFD = fdOpt else {
           resolve(.failure(CancellationError()))
@@ -567,14 +648,20 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
           defer {
-            let shouldClose: Bool = self?.lock.withLock {
+            let (shouldClose, wR, wW): (Bool, Int32, Int32) = self?.lock.withLock {
               self?.acceptLoopRunning = false
+              let r = self?.wakeReadFD ?? -1
+              let w = self?.wakeWriteFD ?? -1
+              self?.wakeReadFD = -1
+              self?.wakeWriteFD = -1
               if self?.listenFD == ownedFD {
                 self?.listenFD = -1
-                return true
+                return (true, r, w)
               }
-              return false
-            } ?? true
+              return (false, r, w)
+            } ?? (true, -1, -1)
+            if wR >= 0 { close(wR) }
+            if wW >= 0 { close(wW) }
             if shouldClose && ownedFD >= 0 {
               shutdown(ownedFD, SHUT_RDWR)
               close(ownedFD)
@@ -590,8 +677,10 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
               return
             }
 
-            var pfd = pollfd(fd: ownedFD, events: Int16(POLLIN), revents: 0)
-            let pollRC = poll(&pfd, 1, 200)
+            var pfds = wakeR >= 0
+              ? [pollfd(fd: ownedFD, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeR, events: Int16(POLLIN), revents: 0)]
+              : [pollfd(fd: ownedFD, events: Int16(POLLIN), revents: 0)]
+            let pollRC = poll(&pfds, nfds_t(pfds.count), 500)
             if pollRC == 0 {
               continue
             }
@@ -603,6 +692,11 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
                 : NSError(domain: "OpenAIOAuth", code: -13, userInfo: [NSLocalizedDescriptionKey: L("登录连接已中断，请重试", "Sign-in connection interrupted. Please try again.")])))
               return
             }
+            if self.lock.withLock({ self.stopped }) {
+              resolve(.failure(CancellationError()))
+              return
+            }
+            guard (pfds[0].revents & Int16(POLLIN)) != 0 else { continue }
 
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -632,6 +726,19 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
     }
   }
 
+  private static func sendAll(_ fd: Int32, bytes: [UInt8]) {
+    var offset = 0
+    bytes.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return }
+      while offset < raw.count {
+        let sent = send(fd, base.advanced(by: offset), raw.count - offset, 0)
+        if sent < 0 && errno == EINTR { continue }
+        guard sent > 0 else { return }
+        offset += sent
+      }
+    }
+  }
+
   private func handleClient(_ clientFD: Int32) -> [String: String]? {
     defer { close(clientFD) }
     var noSigPipe: Int32 = 1
@@ -640,29 +747,55 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
     setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-    var buf = [UInt8](repeating: 0, count: 8192)
-    let n = recv(clientFD, &buf, buf.count, 0)
-    guard n > 0, let requestText = String(bytes: buf[0..<n], encoding: .utf8) else {
-      return nil
+    // Read only until CRLF (request line) so non-UTF8 body bytes or fragmented TCP packets cannot break parsing.
+    var rawBytes: [UInt8] = []
+    rawBytes.reserveCapacity(1024)
+    var chunk = [UInt8](repeating: 0, count: 2048)
+    var lineEnd: Int? = nil
+    while rawBytes.count < 8192 {
+      let n = recv(clientFD, &chunk, chunk.count, 0)
+      if n < 0 && errno == EINTR { continue }
+      guard n > 0 else { break }
+      rawBytes.append(contentsOf: chunk[0..<n])
+      if let idx = (0..<max(0, rawBytes.count - 1)).first(where: { rawBytes[$0] == 13 && rawBytes[$0 + 1] == 10 }) {
+        lineEnd = idx
+        break
+      }
     }
-    guard let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first else {
+    let slice = lineEnd.map { rawBytes[0..<$0] } ?? rawBytes[...]
+    guard !slice.isEmpty, let firstLine = String(bytes: slice, encoding: .utf8) else {
       return nil
     }
     let parts = firstLine.split(separator: " ")
-    guard parts.count >= 2 else { return nil }
-    let rawTarget = String(parts[1])
-    guard let comps = URLComponents(string: "http://127.0.0.1\(rawTarget)") else {
+    guard parts.count >= 2, parts[0] == "GET" else {
+      Self.sendAll(clientFD, bytes: Array("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
       return nil
     }
+    let rawTarget = String(parts[1])
+    let comps: URLComponents?
+    if rawTarget.hasPrefix("http://") || rawTarget.hasPrefix("https://") {
+      comps = URLComponents(string: rawTarget)
+    } else if rawTarget.hasPrefix("/") {
+      comps = URLComponents(string: "http://127.0.0.1\(rawTarget)")
+    } else {
+      comps = nil
+    }
+    guard let comps else { return nil }
     guard comps.path == expectedPath else {
-      let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-      _ = notFound.withCString { send(clientFD, $0, strlen($0), 0) }
+      Self.sendAll(clientFD, bytes: Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
       return nil
     }
 
     var params: [String: String] = [:]
     for item in comps.queryItems ?? [] {
       params[item.name] = item.value ?? ""
+    }
+
+    // Reject stray or spoofed local requests whose `state` does not match this sign-in attempt,
+    // keeping the listener alive for the real OAuth callback.
+    guard params["state"] == expectedState else {
+      Self.sendAll(clientFD, bytes: Array("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+      return nil
     }
 
     let ok = (params["error"] == nil && !(params["code"] ?? "").isEmpty)
@@ -688,12 +821,8 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
     """
     let bodyBytes = Array(html.utf8)
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
-    _ = header.withCString { send(clientFD, $0, strlen($0), 0) }
-    bodyBytes.withUnsafeBytes { ptr in
-      if let base = ptr.baseAddress {
-        _ = send(clientFD, base, ptr.count, 0)
-      }
-    }
+    Self.sendAll(clientFD, bytes: Array(header.utf8))
+    Self.sendAll(clientFD, bytes: bodyBytes)
     return params
   }
 

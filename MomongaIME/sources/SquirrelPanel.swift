@@ -13,9 +13,13 @@ final class SquirrelPanel: NSPanel {
   private let capsuleView: SquirrelCapsuleView
   private let capsuleBack: NSView
   private var isShowingCapsule = false
+  private var capsuleUsesGlobalIndices = true
   private var wasCapsuleExpanded = false
   private var pressedCapsuleTarget: SquirrelCapsuleView.HitTarget?
-  var inputController: SquirrelInputController?
+  weak var inputController: SquirrelInputController?
+  private var cachedPlacementKey: (bundleID: String, caretBandY: Int)?
+  private var cachedInlineRightResult = false
+  private var cachedPlacementTime: TimeInterval = 0
 
   var position: NSRect
   var endPosition: NSRect = .zero
@@ -95,7 +99,11 @@ final class SquirrelPanel: NSPanel {
         if let target, target == pressedCapsuleTarget {
           switch target {
           case .candidate(_, _, let globalIndex):
-            _ = inputController?.selectGlobalCandidate(globalIndex)
+            if capsuleUsesGlobalIndices {
+              _ = inputController?.selectGlobalCandidate(globalIndex)
+            } else {
+              _ = inputController?.selectCandidate(globalIndex)
+            }
           case .chevron:
             inputController?.toggleCapsuleExpand()
           }
@@ -229,6 +237,7 @@ final class SquirrelPanel: NSPanel {
     statusTimer?.invalidate()
     statusTimer = nil
     wasCapsuleExpanded = false
+    cachedPlacementKey = nil
     orderOut(nil)
     maxHeight = 0
   }
@@ -257,6 +266,7 @@ final class SquirrelPanel: NSPanel {
 
     let theme = view.currentTheme
     currentScreen()
+    capsuleUsesGlobalIndices = true
     capsuleView.configureDynamic(
       theme: theme,
       rows: rows,
@@ -304,6 +314,7 @@ final class SquirrelPanel: NSPanel {
     currentScreen()
 
     if theme.capsule && theme.linear && !theme.vertical && preedit.isEmpty && !candidates.isEmpty {
+      capsuleUsesGlobalIndices = false
       let items = candidates.enumerated().map { idx, text in
         CapsuleCandidateItem(globalIndex: idx, text: text, comment: idx < comments.count ? comments[idx] : "")
       }
@@ -511,6 +522,13 @@ private extension SquirrelPanel {
         return true
       }
 
+      let now = ProcessInfo.processInfo.systemUptime
+      let caretBandY = Int((endPos.midY / 12.0).rounded())
+      if let key = cachedPlacementKey, key.bundleID == clientBundleID, key.caretBandY == caretBandY,
+         now - cachedPlacementTime < 0.8 {
+        return cachedInlineRightResult
+      }
+
       let primaryHeight = (NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first)?.frame.height ?? 0
       guard primaryHeight > 0 else { return false }
 
@@ -562,24 +580,25 @@ private extension SquirrelPanel {
         }
       }
 
-      if hasPopupBelowCaret {
-        return true
-      }
-
+      var placeRight = hasPopupBelowCaret
       // Browser address bar band at the top of the browser window (tabs + toolbar).
-      if browserClient, let hostRect = hostWindowRect {
+      if !placeRight, browserClient, let hostRect = hostWindowRect {
         let offsetFromTop = caretQuartzMidY - hostRect.minY
         if offsetFromTop >= 12 && offsetFromTop <= 108 {
-          return true
+          placeRight = true
         }
       }
 
-      return false
+      cachedPlacementKey = (clientBundleID, caretBandY)
+      cachedInlineRightResult = placeRight
+      cachedPlacementTime = now
+      return placeRight
     }
   }
 
   func showCapsule(theme: SquirrelTheme, expanded: Bool = false, animated: Bool = false) {
     currentScreen()
+    guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
     let wasVisible = isVisible && isShowingCapsule
     let expandToggled = (wasCapsuleExpanded != expanded)
     wasCapsuleExpanded = expanded
@@ -590,12 +609,16 @@ private extension SquirrelPanel {
       self.appearance = NSAppearance(named: .aqua)
     }
 
-    let panelSize = capsuleView.fittedSize
+    let screenPad: CGFloat = 6.0
+    let rawSize = capsuleView.fittedSize
+    let panelSize = NSSize(
+      width: min(rawSize.width, max(120, screenRect.width - 2 * screenPad)),
+      height: min(rawSize.height, max(24, screenRect.height - 2 * screenPad))
+    )
     let startPos = position
     let endPos = endPosition.height > 0 ? endPosition : position
 
     let inlineGap: CGFloat = 4.0
-    let screenPad: CGFloat = 6.0
     var placedInlineRight = false
     var placedAbove = false
     var panelOrigin = NSPoint.zero
@@ -670,10 +693,10 @@ private extension SquirrelPanel {
       }
     } else {
       self.setFrame(panelRect, display: true)
-      contentView!.frame = NSRect(origin: .zero, size: panelSize)
-      contentView!.bounds = NSRect(origin: .zero, size: panelSize)
-      contentView!.boundsRotation = 0
-      contentView!.setBoundsOrigin(.zero)
+      contentView.frame = NSRect(origin: .zero, size: panelSize)
+      contentView.bounds = NSRect(origin: .zero, size: panelSize)
+      contentView.boundsRotation = 0
+      contentView.setBoundsOrigin(.zero)
       capsuleBack.frame = NSRect(origin: .zero, size: panelSize)
       capsuleView.frame = NSRect(origin: .zero, size: panelSize)
     }
@@ -710,6 +733,7 @@ private extension SquirrelPanel {
   // swiftlint:disable:next cyclomatic_complexity
   func show() {
     currentScreen()
+    guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
     let theme = view.currentTheme
     if theme.native || view.darkTheme.available {
       self.appearance = NSApp.effectiveAppearance
@@ -795,7 +819,8 @@ private extension SquirrelPanel {
 
       maxHeight = 0
     } else {
-      if theme.memorizeSize && (vertical && position.midY / screenRect.height < 0.5) ||
+      let relMidY = (position.midY - screenRect.minY) / screenRect.height
+      if theme.memorizeSize && (vertical && relMidY < 0.5) ||
           (vertical && position.minX + max(contentRect.width, maxHeight) + theme.edgeInset.width * 2 > screenRect.maxX) {
         if contentRect.width >= maxHeight {
           maxHeight = contentRect.width
@@ -813,7 +838,7 @@ private extension SquirrelPanel {
 
       if vertical {
         // Anchor vertical panels on one side of the cursor to avoid jumping while typing.
-        if position.midY / screenRect.height >= 0.5 {
+        if relMidY >= 0.5 {
           panelRect.origin.y = position.minY - SquirrelTheme.offsetHeight - panelRect.height + theme.pagingOffset
         } else {
           panelRect.origin.y = position.maxY + SquirrelTheme.offsetHeight
@@ -839,22 +864,22 @@ private extension SquirrelPanel {
     self.setFrame(panelRect, display: true)
 
     // Keep the window frame at the scaled physical size while drawing in natural coordinates through bounds.
-    contentView!.frame = NSRect(origin: .zero, size: panelRect.size)
-    contentView!.bounds = NSRect(origin: .zero, size: naturalPanelSize)
+    contentView.frame = NSRect(origin: .zero, size: panelRect.size)
+    contentView.bounds = NSRect(origin: .zero, size: naturalPanelSize)
 
     if vertical {
-      contentView!.boundsRotation = -90
-      contentView!.setBoundsOrigin(NSPoint(x: 0, y: naturalPanelSize.width))
+      contentView.boundsRotation = -90
+      contentView.setBoundsOrigin(NSPoint(x: 0, y: naturalPanelSize.width))
     } else {
-      contentView!.boundsRotation = 0
-      contentView!.setBoundsOrigin(.zero)
+      contentView.boundsRotation = 0
+      contentView.setBoundsOrigin(.zero)
     }
 
     view.textView.boundsRotation = 0
     view.textView.setBoundsOrigin(.zero)
 
     // Subviews must read the post-rotation bounds; Cocoa adjusts the origin and swaps dimensions in vertical mode.
-    let subviewFrame = contentView!.bounds
+    let subviewFrame = contentView.bounds
     view.frame = subviewFrame
 
     var textFrame = subviewFrame
@@ -884,11 +909,15 @@ private extension SquirrelPanel {
       capsuleView.configureStatus(theme: theme, message: message)
       showCapsule(theme: theme)
       statusTimer?.invalidate()
-      statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { _ in
-        self.hide()
+      statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { [weak self] _ in
+        self?.hide()
       }
       return
     }
+    isShowingCapsule = false
+    capsuleBack.isHidden = true
+    view.isHidden = false
+    view.textView.isHidden = false
     let text = NSMutableAttributedString(string: message, attributes: theme.attrs)
     text.addAttribute(.paragraphStyle, value: theme.paragraphStyle, range: NSRange(location: 0, length: text.length))
     view.textContentStorage.attributedString = text
@@ -898,8 +927,8 @@ private extension SquirrelPanel {
     show()
 
     statusTimer?.invalidate()
-    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { _ in
-      self.hide()
+    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { [weak self] _ in
+      self?.hide()
     }
   }
 

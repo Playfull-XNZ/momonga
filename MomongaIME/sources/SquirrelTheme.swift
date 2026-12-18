@@ -11,7 +11,7 @@ final class SquirrelTheme {
   static let offsetHeight: CGFloat = 5
   static let defaultFontSize: CGFloat = NSFont.systemFontSize
   static let showStatusDuration: Double = 1.2
-  static let defaultFont = NSFont.userFont(ofSize: defaultFontSize)!
+  static let defaultFont = NSFont.userFont(ofSize: defaultFontSize) ?? NSFont.systemFont(ofSize: defaultFontSize)
 
   enum StatusMessageType: String {
     case long, short, mix
@@ -396,14 +396,20 @@ private extension SquirrelTheme {
   }
 
   func blendColor(foregroundColor: NSColor, backgroundColor: NSColor?) -> NSColor {
-    let foregroundColor = foregroundColor.usingColorSpace(NSColorSpace.deviceRGB)!
-    let backgroundColor = (backgroundColor ?? NSColor.gray).usingColorSpace(NSColorSpace.deviceRGB)!
+    var fg: NSColor?
+    var bg: NSColor?
+    NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+      fg = foregroundColor.usingColorSpace(.sRGB) ?? foregroundColor.usingColorSpace(.deviceRGB)
+      let rawBg = backgroundColor ?? NSColor.gray
+      bg = rawBg.usingColorSpace(.sRGB) ?? rawBg.usingColorSpace(.deviceRGB)
+    }
+    guard let fg, let bg else { return foregroundColor }
     func blend(foreground: CGFloat, background: CGFloat) -> CGFloat {
       return (foreground * 2 + background) / 3
     }
-    return NSColor(deviceRed: blend(foreground: foregroundColor.redComponent, background: backgroundColor.redComponent),
-                   green: blend(foreground: foregroundColor.greenComponent, background: backgroundColor.greenComponent),
-                   blue: blend(foreground: foregroundColor.blueComponent, background: backgroundColor.blueComponent),
-                   alpha: blend(foreground: foregroundColor.alphaComponent, background: backgroundColor.alphaComponent))
+    return NSColor(srgbRed: blend(foreground: fg.redComponent, background: bg.redComponent),
+                   green: blend(foreground: fg.greenComponent, background: bg.greenComponent),
+                   blue: blend(foreground: fg.blueComponent, background: bg.blueComponent),
+                   alpha: blend(foreground: fg.alphaComponent, background: bg.alphaComponent))
   }
 }

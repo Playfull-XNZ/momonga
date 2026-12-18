@@ -15,11 +15,13 @@ final class SquirrelDictationBridge {
     weak var controller: SquirrelInputController?
     var clientID: ObjectIdentifier?
     var switched = false
+    var bounceSourceID: String?
     var prepared = false
     var committing = false
     var lastPreview: TimeInterval = 0
     var focusLost = false
     var expiry: DispatchWorkItem?
+    var pendingReply: Reply?
 
     init(_ request: IMKRequest, previousSource: String) {
       self.request = request
@@ -100,6 +102,10 @@ final class SquirrelDictationBridge {
     callback?(controller)
   }
 
+  func controllerDidLoseFocus(_ controller: SquirrelInputController) {
+    if session?.controller === controller { session?.focusLost = true }
+  }
+
   private func end(_ s: Session) {
     guard session === s else { return }
     session = nil
@@ -107,12 +113,16 @@ final class SquirrelDictationBridge {
     activationCallback = nil
     activationTimer?.cancel()
     activationTimer = nil
-    if let ctrl = s.controller, ctrl === activeController, ctrl.dictationClientIdentity == s.clientID {
+    if let pending = s.pendingReply {
+      s.pendingReply = nil
+      pending(.failure("focus_changed"))
+    }
+    if let ctrl = s.controller, ctrl.dictationClientIdentity == s.clientID {
       ctrl.clearDictationMarkedText()
     }
     let current = currentInputSourceID() ?? ""
     if s.switched, !s.previousSource.isEmpty, current != s.previousSource,
-       current.hasPrefix(Self.momongaPrefix) || current == Self.abcID {
+       current.hasPrefix(Self.momongaPrefix) || current == Self.abcID || (s.bounceSourceID != nil && current == s.bounceSourceID) {
       _ = selectInputSource(id: s.previousSource)
     }
   }
@@ -163,7 +173,8 @@ final class SquirrelDictationBridge {
       DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: expiry)
       if let failure = focusFailure(s) { end(s); reply(.failure(failure)); return }
       if !req.switchNow {
-        if s.previousSource.hasPrefix(Self.momongaPrefix), let ctrl = activeController, ctrl.hasActiveClient {
+        if s.previousSource.hasPrefix(Self.momongaPrefix),
+           let ctrl = activeController, ctrl.hasActiveClient, ctrl.activeClientBundleID == s.request.bundle {
           if let failure = focusFailure(s, ctrl) { end(s); reply(.failure(failure)); return }
           s.bind(ctrl)
           _ = ctrl.prepareForDictation()
@@ -201,11 +212,23 @@ final class SquirrelDictationBridge {
   }
 
   private func acquire(_ s: Session, request: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
+    s.pendingReply = reply
+    let sendReply: Reply = { response in
+      if s.pendingReply != nil {
+        s.pendingReply = nil
+        reply(response)
+      }
+    }
+    let fail: (String) -> Void = { [weak self] reason in
+      s.pendingReply = nil
+      self?.end(s)
+      reply(.failure(reason))
+    }
     let finish: (SquirrelInputController?) -> Void = { [weak self] controller in
       guard let self, self.session === s else { return }
-      guard request.valid, socket.connected else { self.end(s); return }
-      guard let controller else { self.end(s); reply(.failure("no_client")); return }
-      if let failure = self.focusFailure(s, controller) { self.end(s); reply(.failure(failure)); return }
+      guard request.valid, socket.connected else { s.pendingReply = nil; self.end(s); return }
+      guard let controller else { fail("no_client"); return }
+      if let failure = self.focusFailure(s, controller) { fail(failure); return }
       if s.clientID == nil {
         s.bind(controller)
         _ = controller.prepareForDictation()
@@ -213,27 +236,41 @@ final class SquirrelDictationBridge {
       let activationMs = Int((ProcessInfo.processInfo.systemUptime - request.issued) * 1000)
       if request.operation == .prepare {
         s.prepared = true
-        reply(IMKReply(previousInputSource: s.previousSource, activationMs: activationMs))
+        sendReply(IMKReply(previousInputSource: s.previousSource, activationMs: activationMs))
         return
       }
       // Preparing composition and selecting a source can both re-enter IMK.
       // Check again immediately before submitting the dictated text.
-      if let failure = self.focusFailure(s, controller) { self.end(s); reply(.failure(failure)); return }
-      guard request.valid, socket.connected else { self.end(s); return }
+      if let failure = self.focusFailure(s, controller) { fail(failure); return }
+      guard request.valid, socket.connected else { s.pendingReply = nil; self.end(s); return }
       var failure: String?
       let result = controller.insertDictationText(request.text) {
         failure = self.focusFailure(s, controller)
         return failure == nil && request.valid && socket.connected
       }
-      if let failure { self.end(s); reply(.failure(failure)); return }
+      if let failure { fail(failure); return }
       let editable = result.rangeBefore.location != NSNotFound || result.rangeAfter.location != NSNotFound
       let ok = result.inserted && editable && result.clientBundleID != "com.apple.UserNotificationCenter"
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-        self?.end(s)
-        reply(IMKReply(ok: ok, reason: ok ? "inserted" : "non_editable", activationMs: activationMs))
+      // Clear marked text and close the session synchronously before replying, then restore
+      // the previous input source after a brief delay so the target app finishes committing.
+      let restoreSource: String? = (s.switched && !s.previousSource.isEmpty) ? s.previousSource : nil
+      let bounceSource = s.bounceSourceID
+      s.switched = false
+      s.pendingReply = nil
+      self.end(s)
+      reply(IMKReply(ok: ok, reason: ok ? "inserted" : "non_editable", activationMs: activationMs))
+      if let previous = restoreSource {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+          guard let self, self.session == nil else { return }
+          let current = self.currentInputSourceID() ?? ""
+          if current != previous,
+             current.hasPrefix(Self.momongaPrefix) || current == Self.abcID || (bounceSource != nil && current == bounceSource) {
+            _ = self.selectInputSource(id: previous)
+          }
+        }
       }
     }
-    if s.clientID != nil || activeController?.hasActiveClient == true {
+    if s.clientID != nil || (activeController?.hasActiveClient == true && activeController?.activeClientBundleID == s.request.bundle) {
       finish(activeController)
       return
     }
@@ -253,7 +290,9 @@ final class SquirrelDictationBridge {
   private func bounce(_ s: Session, request: IMKRequest, socket: IMKSocket,
                       finish: @escaping (SquirrelInputController?) -> Void) {
     guard focusFailure(s) == nil, request.valid, socket.connected else { finish(nil); return }
-    _ = selectInputSource(id: Self.abcID)
+    if let target = selectNonMomongaInputSource(preferred: s.previousSource) {
+      s.bounceSourceID = target
+    }
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.session === s else { return }
       guard self.focusFailure(s) == nil, request.valid, socket.connected else { finish(nil); return }
@@ -274,11 +313,33 @@ final class SquirrelDictationBridge {
   #if IMK_BRIDGE_TESTS
   private func currentInputSourceID() -> String? { Self.abcID }
   private func selectInputSource(id: String) -> OSStatus { noErr }
+  private func selectNonMomongaInputSource(preferred: String) -> String? { Self.abcID }
   private func selectBestMomongaInputSource() -> OSStatus {
     IMKTestEnvironment.activate?()
     return noErr
   }
   #else
+  private func selectNonMomongaInputSource(preferred: String) -> String? {
+    if !preferred.isEmpty, !preferred.hasPrefix(Self.momongaPrefix), selectInputSource(id: preferred) == noErr {
+      return preferred
+    }
+    if selectInputSource(id: Self.abcID) == noErr {
+      return Self.abcID
+    }
+    let filter = [kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource] as CFDictionary
+    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
+      return nil
+    }
+    for src in list {
+      guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
+      let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+      if !id.hasPrefix(Self.momongaPrefix), TISSelectInputSource(src) == noErr {
+        return id
+      }
+    }
+    return nil
+  }
+
   private func selectBestMomongaInputSource() -> OSStatus {
     // Prefer enabled Hans mode, but fall back cleanly to any enabled Momonga mode (e.g. Hant-only users).
     if selectInputSource(id: Self.squirrelHansID) == noErr {

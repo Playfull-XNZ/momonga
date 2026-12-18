@@ -46,13 +46,15 @@ enum ReleaseVerifier {
     task.standardError = FileHandle.nullDevice
     try task.run()
     task.waitUntilExit()
-    guard task.terminationStatus == 0 else { throw rejected("Release validation failed (\(command))") }
+    guard task.terminationStatus == 0 else {
+      throw rejected(L("发布校验失败（\(command)）", "Release validation failed (\(command))"))
+    }
   }
 
   static func verify(_ app: URL, ime: Bool, allowDevelopment: Bool = false, assess: Bool = true,
                      architecture: Architecture = .current) throws -> Identity {
     let expectedID = ime ? imeID : studioID
-    let invalid = rejected("Invalid publisher, permissions or bundle format (\(expectedID))")
+    let invalid = rejected(L("发布者签名、权限或应用包格式无效（\(expectedID)）", "Invalid publisher, permissions or bundle format (\(expectedID))"))
     var staticCode: SecStaticCode?
     var details: CFDictionary?
     let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
@@ -92,7 +94,9 @@ enum ReleaseVerifier {
 
   static func publicKey(in app: URL) throws -> Curve25519.Signing.PublicKey {
     guard let encoded = Bundle(url: app)?.infoDictionary?["MomongaUpdatePublicKey"] as? String,
-          let key = Data(base64Encoded: encoded) else { throw rejected("Missing update verification key") }
+          let key = Data(base64Encoded: encoded) else {
+      throw rejected(L("缺少更新校验公钥", "Missing update verification key"))
+    }
     return try Curve25519.Signing.PublicKey(rawRepresentation: key)
   }
 
@@ -111,7 +115,7 @@ enum ReleaseVerifier {
     try run("/usr/bin/tar", ["-xzf", archive.path, "--no-same-owner", "--no-same-permissions",
                              "--no-acls", "--no-fflags", "--no-xattrs", "--no-mac-metadata", "-C", directory.path])
     guard Set(try fm.contentsOfDirectory(atPath: directory.path)) == ["小飞鼠.app", "Momonga.app"] else {
-      throw rejected("Expected the companion and input method at the release archive root")
+      throw rejected(L("发布压缩包根目录缺少小飞鼠应用或输入法组件", "Expected the companion and input method at the release archive root"))
     }
   }
 
@@ -122,7 +126,7 @@ enum ReleaseVerifier {
     try run("/usr/bin/ditto", ["-xk", archive.path, directory.path])
     let ime = directory.appendingPathComponent("Momonga.app")
     guard try verify(ime, ime: true, allowDevelopment: identity.development, architecture: identity.architecture) == identity else {
-      throw rejected("Embedded input method does not match the companion app")
+      throw rejected(L("内置输入法与应用签名版本不一致", "Embedded input method does not match the companion app"))
     }
     return ime
   }
@@ -131,7 +135,9 @@ enum ReleaseVerifier {
     let app = folder.appendingPathComponent("小飞鼠.app")
     let ime = folder.appendingPathComponent("Momonga.app")
     let identity = try verify(app, ime: false, architecture: architecture)
-    guard try verify(ime, ime: true, architecture: architecture) == identity else { throw rejected("Mismatched release bundles") }
+    guard try verify(ime, ime: true, architecture: architecture) == identity else {
+      throw rejected(L("发布包中的应用与输入法组件不匹配", "Mismatched release bundles"))
+    }
     let embedded = try extractIME(from: app, identity: identity, to: scratch)
     try run("/usr/bin/diff", ["-qr", ime.path, embedded.path])
     return identity

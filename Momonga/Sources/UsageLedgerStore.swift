@@ -43,12 +43,13 @@ final class UsageLedgerStore: ObservableObject {
     let f = DateFormatter()
     f.calendar = Calendar(identifier: .gregorian)
     f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = .autoupdatingCurrent
     f.dateFormat = "yyyy-MM-dd"
     return f
   }()
 
-  private init() {
-    url = SettingsStore.shared.ledgerURL
+  init(url: URL = SettingsStore.shared.ledgerURL) {
+    self.url = url
     load()
   }
 
@@ -58,11 +59,12 @@ final class UsageLedgerStore: ObservableObject {
     b.sessions += 1
 
     var isSubscriptionSession = false
+    var isUnpricedSession = false
     if let asr = usage.asr {
       b.audioMs += asr.billedAudioMs ?? asr.recordedAudioMs
       if let cny = usage.asrCostMicros(in: .cny) { b.asrCostCNYMicros += cny }
       if let usd = usage.asrCostMicros(in: .usd) { b.asrCostUSDMicros += usd }
-      if asr.accuracy == .unknown { b.unpricedCount += 1 }
+      if asr.accuracy == .unknown { isUnpricedSession = true }
       if asr.accuracy == .subscription { isSubscriptionSession = true }
     }
     if let llm = usage.llm {
@@ -70,9 +72,10 @@ final class UsageLedgerStore: ObservableObject {
       b.llmCompletionTokens += llm.completionTokens
       if let cny = usage.llmCostMicros(in: .cny) { b.llmCostCNYMicros += cny }
       if let usd = usage.llmCostMicros(in: .usd) { b.llmCostUSDMicros += usd }
-      if llm.accuracy == .unknown { b.unpricedCount += 1 }
+      if llm.accuracy == .unknown { isUnpricedSession = true }
       if llm.accuracy == .subscription { isSubscriptionSession = true }
     }
+    if isUnpricedSession { b.unpricedCount += 1 }
     if isSubscriptionSession { b.subscriptionCount += 1 }
 
     buckets[key] = b
@@ -91,6 +94,7 @@ final class UsageLedgerStore: ObservableObject {
     if llm.accuracy == .unknown { b.unpricedCount += 1 }
     if llm.accuracy == .subscription { b.subscriptionCount += 1 }
     buckets[key] = b
+    pruneOldBuckets()
     save()
   }
 
@@ -158,11 +162,15 @@ final class UsageLedgerStore: ObservableObject {
   }
 
   private func load() {
-    guard let data = try? Data(contentsOf: url),
-          let decoded = try? JSONDecoder().decode([String: DailyBucket].self, from: data) else {
+    do {
+      let data = try Data(contentsOf: url)
+      buckets = try JSONDecoder().decode([String: DailyBucket].self, from: data)
+    } catch CocoaError.fileReadNoSuchFile {
       return
+    } catch {
+      let backup = url.deletingLastPathComponent().appendingPathComponent("usage_ledger-unreadable-\(UUID().uuidString).json")
+      try? FileManager.default.copyItem(at: url, to: backup)
     }
-    buckets = decoded
   }
 
   private func save() {

@@ -10,16 +10,19 @@ struct ServiceEndpoint {
     let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let url = URL(string: input, encodingInvalidCharacters: false),
           let scheme = url.scheme?.lowercased(),
+          let rawHost = url.host(percentEncoded: true)?.lowercased(), !rawHost.isEmpty,
           let host = url.host?.lowercased(), !host.isEmpty,
           url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-          !host.contains("%"), !host.contains("\\") else { return nil }
+          !rawHost.contains("%"), !rawHost.contains("\\"), !rawHost.contains("/"), !rawHost.contains("@"),
+          rawHost.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else { return nil }
     let loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)
     let secure = scheme == (webSocket ? "wss" : "https")
     guard secure || (loopback && scheme == (webSocket ? "ws" : "http")) else { return nil }
     let port = url.port ?? (secure ? 443 : 80)
     guard (1...65535).contains(port) else { return nil }
+    let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
     self.url = url
-    self.origin = "\(scheme)://\(host):\(port)"
+    self.origin = "\(scheme)://\(formattedHost):\(port)"
     self.isLoopback = loopback
   }
 
@@ -33,6 +36,27 @@ struct ServiceEndpoint {
 /// Authenticated requests must never forward credentials or dictation on redirects.
 class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   static let session = URLSession(configuration: .ephemeral, delegate: ServiceTransport(), delegateQueue: nil)
+  /// Proxy-free session for loopback endpoints (Ollama, LM Studio, local Whisper/vLLM) so
+  /// system HTTP/SOCKS proxies never intercept or break 127.0.0.1 / localhost traffic.
+  static let loopbackSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.connectionProxyDictionary = [:]
+    cfg.waitsForConnectivity = false
+    return URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
+  }()
+
+  static func session(for endpoint: ServiceEndpoint) -> URLSession {
+    endpoint.isLoopback ? loopbackSession : session
+  }
+
+  static func ephemeralConfiguration(for endpoint: ServiceEndpoint) -> URLSessionConfiguration {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.waitsForConnectivity = false
+    if endpoint.isLoopback {
+      cfg.connectionProxyDictionary = [:]
+    }
+    return cfg
+  }
 
   private final class PendingSend: @unchecked Sendable {
     private let lock = NSLock()
@@ -135,10 +159,14 @@ extension AppSettings {
     var targets = [String]()
     if asrProvider == .doubao || (asrProvider == .openAICompatible &&
       (openAIASRPreset.supportsPromptHotwords || openAIASRPreset == .dashscope)) {
-      targets.append(audioDestination)
+      let audioDest = audioDestination
+      if audioDest != localDestination && audioDest != invalidDestination {
+        targets.append(audioDest)
+      }
     }
-    if transcriptDestination != localDestination && !targets.contains(transcriptDestination) {
-      targets.append(transcriptDestination)
+    let transcriptDest = transcriptDestination
+    if transcriptDest != localDestination && transcriptDest != invalidDestination && !targets.contains(transcriptDest) {
+      targets.append(transcriptDest)
     }
     if targets.isEmpty {
       return usesLocalRecognition

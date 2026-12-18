@@ -41,6 +41,7 @@ if [[ "${MOMONGA_RELEASE:-0}" == 1 ]] || \
   cat > "$work/main.swift" <<'SWIFT'
 import CryptoKit
 import Foundation
+func L(_ zh: String, _ en: String) -> String { en }
 let stage = URL(fileURLWithPath: CommandLine.arguments[1])
 let app = stage.appendingPathComponent("小飞鼠.app")
 // A staging build may still be awaiting notarization. Packaging performs the full policy check.
@@ -62,6 +63,7 @@ SWIFT
 elif codesign -dvv "$studio" 2>&1 | grep '^Authority=Apple Development:' >/dev/null; then
   cat > "$work/main.swift" <<'SWIFT'
 import Foundation
+func L(_ zh: String, _ en: String) -> String { en }
 let stage = URL(fileURLWithPath: CommandLine.arguments[1])
 let arch = ReleaseVerifier.Architecture(rawValue: CommandLine.arguments[2])!
 let studio = try ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, allowDevelopment: true, architecture: arch)

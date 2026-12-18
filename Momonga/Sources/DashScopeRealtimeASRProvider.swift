@@ -4,6 +4,7 @@ import Foundation
 // Endpoint: wss://dashscope.aliyuncs.com/api-ws/v1/inference
 final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessionWebSocketDelegate, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
+  var onError: ((Error) -> Void)?
 
   private let settings: AppSettings
   private let apiKey: String
@@ -19,6 +20,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
   private var isTaskStarted = false
   private var isFinished = false
   private var isCancelled = false
+  private var receiveLoopActive = false
   private var taskFailedError: Error?
 
   private var committedSegments: [String] = []
@@ -44,9 +46,10 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       )
     }
 
-    guard let url = settings.dashscopeService?.url else {
+    guard let service = settings.dashscopeService else {
       throw URLError(.badURL)
     }
+    let url = service.url
 
     let model = settings.dashscopeASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else {
@@ -68,8 +71,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     req.timeoutInterval = 15
     req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.waitsForConnectivity = false
+    let cfg = ServiceTransport.ephemeralConfiguration(for: service)
     let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     let wsTask = urlSession.webSocketTask(with: req)
 
@@ -161,19 +163,39 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
 
   func finish(finalChunk: Data) async throws -> ASRResult {
     defer { cleanup() }
-    try lock.withLock {
+    let earlyResult: ASRResult? = try lock.withLock {
       if isCancelled { throw CancellationError() }
       if let error = taskFailedError { throw error }
-      if isFinished { throw URLError(.networkConnectionLost) }
+      if isFinished {
+        return ASRResult(
+          text: combinedTextLocked().trimmingCharacters(in: .whitespacesAndNewlines),
+          serverAudioDurationMs: resolvedDurationMsLocked()
+        )
+      }
+      return nil
     }
+    if let earlyResult { return earlyResult }
 
-    if !finalChunk.isEmpty { try await send(.data(finalChunk), using: lock.withLock { task }) }
-    try await send(.string(buildFinishTaskJSON()), using: lock.withLock { task })
+    let wsTask = lock.withLock { task }
+    if !finalChunk.isEmpty {
+      let chunkSize = 6400
+      if finalChunk.count > chunkSize {
+        var offset = 0
+        while offset < finalChunk.count {
+          let end = min(finalChunk.count, offset + chunkSize)
+          try await send(.data(Data(finalChunk[offset..<end])), using: wsTask)
+          offset = end
+        }
+      } else {
+        try await send(.data(finalChunk), using: wsTask)
+      }
+    }
+    try await send(.string(buildFinishTaskJSON()), using: wsTask)
 
     return try await waitForFinal()
   }
 
-  func waitForFinal(timeout: TimeInterval = 6) async throws -> ASRResult {
+  func waitForFinal(timeout: TimeInterval = 15) async throws -> ASRResult {
     let result: ASRResult = try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { cont in
         enum FinishState {
@@ -273,8 +295,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     )
     resolveOpen(error: closeErr)
     resolveTaskStarted(error: closeErr)
-
-    resolveFinal(error: closeErr)
+    resolveTransportClosure(error: closeErr)
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -296,7 +317,18 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       )
       resolveOpen(error: closedErr)
       resolveTaskStarted(error: closedErr)
-      resolveFinal(error: closedErr)
+      resolveTransportClosure(error: closedErr)
+    }
+  }
+
+  private func resolveTransportClosure(error: Error) {
+    let activeLoop = lock.withLock { receiveLoopActive && !isFinished && !isCancelled }
+    if activeLoop {
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) { [weak self] in
+        self?.resolveFinal(error: error)
+      }
+    } else {
+      resolveFinal(error: error)
     }
   }
 
@@ -351,12 +383,16 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
   // MARK: - Receive Loop & Event Handling
 
   private func startReceiveLoop() {
-    let wsTask = lock.withLock { task }
+    let wsTask = lock.withLock { () -> URLSessionWebSocketTask? in
+      receiveLoopActive = (task != nil)
+      return task
+    }
 
     wsTask?.receive { [weak self] result in
       guard let self = self else { return }
       switch result {
       case .failure(let err):
+        self.lock.withLock { self.receiveLoopActive = false }
         self.resolveTaskStarted(error: err)
         self.resolveFinal(error: err)
       case .success(let message):
@@ -370,7 +406,11 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
         @unknown default:
           break
         }
-        let shouldContinue = self.lock.withLock { !self.isCancelled && !self.isFinished }
+        let shouldContinue = self.lock.withLock { () -> Bool in
+          let cont = !self.isCancelled && !self.isFinished
+          if !cont { self.receiveLoopActive = false }
+          return cont
+        }
         if shouldContinue {
           self.startReceiveLoop()
         }
@@ -442,12 +482,15 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
             currentPartial = trimmed
           }
         }
+        if !currentPartial.isEmpty {
+          committedSegments.append(currentPartial)
+          currentPartial = ""
+        }
         if let durationMs = Self.extractUsageDurationMs(from: payload) {
           finalUsageDurationMs = durationMs
         }
       }
-      let hasPartial = lock.withLock { !currentPartial.isEmpty }
-      resolveFinal(error: hasPartial ? URLError(.cannotParseResponse) : nil)
+      resolveFinal(error: nil)
 
     case "task-failed":
       let codeStr = (header["error_code"] as? String) ?? "unknown"
@@ -557,17 +600,23 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
   }
 
   private func resolveFinal(error: Error?) {
-    let (cont, finalStr, durationMs) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?) in
-      guard !isFinished else { return (nil, "", nil) }
+    let (cont, finalStr, durationMs, notifyError) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?, Bool) in
+      guard !isFinished else { return (nil, "", nil, false) }
       isFinished = true
       taskFailedError = error
       let c = finalContinuation
       finalContinuation = nil
       let str = combinedTextLocked().trimmingCharacters(in: .whitespacesAndNewlines)
-      return (c, str, resolvedDurationMsLocked())
+      let shouldNotify = (error != nil && c == nil && !isCancelled && !(error is CancellationError))
+      return (c, str, resolvedDurationMsLocked(), shouldNotify)
     }
     if let err = error {
       cont?.resume(throwing: err)
+      if notifyError {
+        DispatchQueue.main.async { [weak self] in
+          self?.onError?(err)
+        }
+      }
     } else {
       cont?.resume(returning: ASRResult(text: finalStr, serverAudioDurationMs: durationMs))
     }

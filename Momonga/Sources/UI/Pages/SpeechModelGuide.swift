@@ -195,8 +195,8 @@ struct SpeechModelGuide: View {
         return L("关闭", "Off")
       }
       if proposal.llmProvider == .asrBuiltIn {
-        let hasCustomEndpoint = !proposal.doubaoEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasCustomEndpoint ? proposal.transcriptDestination : L("随豆包云端整理", "Doubao Cloud")
+        let isOfficial = proposal.doubaoService?.origin == ServiceEndpoint(AppSettings.defaultDoubaoEndpoint, webSocket: true)?.origin
+        return isOfficial ? L("随豆包云端整理", "Doubao Cloud") : proposal.transcriptDestination
       }
       return proposal.transcriptDestination
     }()

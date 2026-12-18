@@ -197,77 +197,117 @@ struct WanxiangInstall: Sendable {
   /// Removes only files owned by the optional Wanxiang grammar model and patches `wanxiang.custom.yaml`.
   static func removeGrammar(at root: URL) throws {
     let fm = FileManager.default
+    func ensureRegularOrMissing(_ url: URL) throws {
+      var st = stat()
+      if lstat(url.path, &st) == 0 {
+        guard st.st_mode & S_IFMT == S_IFREG else {
+          throw UpdateArchive.error(L("更新目标含有链接或无效文件", "Linked or invalid target file"))
+        }
+      } else if errno != ENOENT {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      }
+    }
+
     let gram = root.appendingPathComponent(grammarName)
+    let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
+    try ensureRegularOrMissing(gram)
+    try ensureRegularOrMissing(customURL)
+
+    // Patch wanxiang.custom.yaml BEFORE removing the grammar file so a YAML error never leaves a broken state.
+    if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
+      let existed = fm.fileExists(atPath: customURL.path)
+      let before = existed ? try String(contentsOf: customURL, encoding: .utf8) : ""
+      let after = try PinyinScheme.configuringGrammar(in: before, installed: false)
+      if before != after {
+        let previousMtime = existed
+          ? (try? customURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+          : nil
+        try after.write(to: customURL, atomically: true, encoding: .utf8)
+        if let previousMtime,
+           previousMtime.timeIntervalSince1970.rounded(.down) >= Date().timeIntervalSince1970.rounded(.down) {
+          try? fm.setAttributes([.modificationDate: previousMtime.addingTimeInterval(1)], ofItemAtPath: customURL.path)
+        }
+      }
+    }
+
     if fm.fileExists(atPath: gram.path) {
       try fm.removeItem(at: gram)
     }
-    let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
-    if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
-      let before = (try? String(contentsOf: customURL, encoding: .utf8)) ?? ""
-      let after = try PinyinScheme.configuringGrammar(in: before, installed: false)
-      if before != after {
-        try after.write(to: customURL, atomically: true, encoding: .utf8)
-      }
-    }
   }
 
-  /// Removes an inactive scheme's managed data/build files without touching shared `personal.dict.yaml` or `*.userdb`.
+  /// Removes an inactive scheme's managed data/build files without touching user customizations,
+  /// `custom_phrase.dict.yaml`, `personal.dict.yaml`, `predict.userdb.txt`, `Custom_*`, or `*.userdb`.
   static func removeInactiveScheme(_ scheme: PinyinScheme, at root: URL) throws {
     let fm = FileManager.default
-    guard PinyinScheme.deployed(at: root) != scheme else {
+    guard let active = PinyinScheme.deployed(at: root), active != scheme else {
       throw UpdateArchive.error(L("请先切换至其他拼音方案后再卸载。", "Switch to another Pinyin scheme before uninstalling."))
     }
-    func removeIfPresent(_ relPath: String) {
+    func removeIfPresent(_ relPath: String) throws {
       let url = root.appendingPathComponent(relPath)
-      guard let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-            vals.isSymbolicLink != true else { return }
-      try? fm.removeItem(at: url)
+      var st = stat()
+      guard lstat(url.path, &st) == 0 else {
+        if errno == ENOENT { return }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      }
+      if st.st_mode & S_IFMT == S_IFLNK { return }
+      try fm.removeItem(at: url)
     }
     func removeEmptyDir(_ relPath: String) {
       let url = root.appendingPathComponent(relPath)
+      var st = stat()
+      guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { return }
       if let items = try? fm.contentsOfDirectory(atPath: url.path), items.isEmpty {
         try? fm.removeItem(at: url)
       }
     }
     switch scheme {
     case .ice:
-      for path in IcePinyin.ownedPaths { removeIfPresent(path) }
-      removeIfPresent("momonga_ice")
-      removeIfPresent("momonga_ice.custom.yaml")
+      for path in IcePinyin.ownedPaths { try removeIfPresent(path) }
+      try removeIfPresent("momonga_ice")
       removeEmptyDir("opencc")
       let buildDir = root.appendingPathComponent("build")
       if let items = try? fm.contentsOfDirectory(atPath: buildDir.path) {
         for item in items where item.hasPrefix("momonga_ice") {
-          removeIfPresent("build/" + item)
+          try removeIfPresent("build/" + item)
         }
       }
     case .wanxiang:
-      removeIfPresent("version.txt")
-      removeIfPresent("default.yaml")
-      removeIfPresent("custom_phrase.dict.yaml")
-      removeIfPresent(grammarName)
-      removeIfPresent("wanxiang.custom.yaml")
+      try removeIfPresent("version.txt")
+      try removeIfPresent("default.yaml")
+      try removeIfPresent(grammarName)
       if let top = try? fm.contentsOfDirectory(atPath: root.path) {
-        for item in top where item.hasPrefix("wanxiang") && item.hasSuffix(".yaml") {
-          removeIfPresent(item)
+        for item in top where item.hasPrefix("wanxiang") && item.hasSuffix(".yaml") && !item.hasSuffix(".custom.yaml") {
+          try removeIfPresent(item)
         }
       }
-      for table in tables { removeIfPresent("dicts/" + table) }
+      for table in tables { try removeIfPresent("dicts/" + table) }
       removeEmptyDir("dicts")
-      removeIfPresent("lua/wanxiang")
-      removeIfPresent("lua/data")
+      try removeIfPresent("lua/wanxiang")
+      let luaDataDir = root.appendingPathComponent("lua/data")
+      if let items = try? fm.contentsOfDirectory(atPath: luaDataDir.path) {
+        for item in items where item != "predict.userdb.txt" {
+          try removeIfPresent("lua/data/" + item)
+        }
+      }
+      removeEmptyDir("lua/data")
       removeEmptyDir("lua")
-      removeIfPresent("opencc/wanxiang")
+      let openccWanxiangDir = root.appendingPathComponent("opencc/wanxiang")
+      if let items = try? fm.contentsOfDirectory(atPath: openccWanxiangDir.path) {
+        for item in items where !item.hasPrefix("Custom_") {
+          try removeIfPresent("opencc/wanxiang/" + item)
+        }
+      }
+      removeEmptyDir("opencc/wanxiang")
       if let openccItems = try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("opencc").path) {
         for item in openccItems where item.hasPrefix("wanxiang_") && item.hasSuffix(".json") {
-          removeIfPresent("opencc/" + item)
+          try removeIfPresent("opencc/" + item)
         }
       }
       removeEmptyDir("opencc")
       let buildDir = root.appendingPathComponent("build")
       if let items = try? fm.contentsOfDirectory(atPath: buildDir.path) {
         for item in items where item.hasPrefix("wanxiang") {
-          removeIfPresent("build/" + item)
+          try removeIfPresent("build/" + item)
         }
       }
     }

@@ -137,6 +137,21 @@ enum CoreTests {
     precondition(defaults.components(separatedBy: "Momonga\tmomonga\t1000\n").count == 2)
     let windows = try RimeConfigManager.integratedDictionary(base.replacingOccurrences(of: "\n", with: "\r\n"))
     precondition(windows == integrated.replacingOccurrences(of: "\n", with: "\r\n"))
+    let flow = try RimeConfigManager.integratedDictionary("---\nname: wanxiang\nimport_tables: [dicts/zi]\n...")
+    precondition(flow == "---\nname: wanxiang\nimport_tables: [dicts/zi, personal]\n...")
+    let flowAgain = try RimeConfigManager.integratedDictionary(flow)
+    precondition(flowAgain == flow)
+    // Verify Mandarin ü -> v normalization in personal dictionary codes and CRLF asciiModeApps loading.
+    let umlautCount = await manager.syncTermsToPersonalDict(["旅游", "绿联", "女士"])
+    precondition(umlautCount == 3)
+    let umlautDict = try String(contentsOf: dict, encoding: .utf8)
+    precondition(umlautDict.contains("旅游\tlv you\t1000\n"))
+    precondition(umlautDict.contains("绿联\tlv lian\t1000\n"))
+    precondition(umlautDict.contains("女士\tnv shi\t1000\n"))
+    let savedThemeBeforeCRLF = try Data(contentsOf: theme)
+    try Data("patch:\r\n  app_options/com.apple.Terminal/ascii_mode: true\r\n".utf8).write(to: theme)
+    precondition(manager.loadSnapshot().asciiModeApps == ["com.apple.Terminal"])
+    try savedThemeBeforeCRLF.write(to: theme)
     let existing = base + "\nMomonga\tmomonga\t400\n"
     let customized = try RimeConfigManager.integratedDictionary(existing)
     precondition(customized.contains("Momonga\tmomonga\t400\n") && !customized.contains("Momonga\tmomonga\t1000"))
@@ -211,7 +226,7 @@ enum CoreTests {
     precondition(iceDeleted == 0 && (try? Data(contentsOf: dict)) == empty)
     precondition(!FileManager.default.fileExists(atPath: main.path))
 
-    // Verify grammar removal and inactive scheme uninstall preserve personal.dict.yaml.
+    // Verify grammar removal and inactive scheme uninstall preserve personal.dict.yaml and user customizations.
     try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: root.appendingPathComponent("wanxiang.schema.yaml"))
     try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
     try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
@@ -221,13 +236,43 @@ enum CoreTests {
     precondition(!FileManager.default.fileExists(atPath: gram.path))
     let afterGrammarRemove = try String(contentsOf: schema, encoding: .utf8)
     precondition(afterGrammarRemove.contains("grammar/language: null"))
+    // Re-enabling grammar semantically strips edited null patches while preserving custom grammar models.
+    let editedNull = "patch:\n  grammar/language: null   # user note\n"
+    let strippedNull = try PinyinScheme.configuringGrammar(in: editedNull, installed: true)
+    precondition(strippedNull == "patch: {}\n")
+    let customModel = "patch:\n  grammar/language: custom-lts\n"
+    let keptCustom = try PinyinScheme.configuringGrammar(in: customModel, installed: true)
+    precondition(keptCustom == customModel)
 
-    // Refuses to remove the currently active scheme; allows removing inactive Ice while keeping personal.dict.yaml.
+    // Refuses to remove the currently active scheme; allows removing inactive Ice while keeping momonga_ice.custom.yaml and personal.dict.yaml.
     var rejectedActive = false
     do { try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root) } catch { rejectedActive = true }
     precondition(rejectedActive)
     try WanxiangInstall.removeInactiveScheme(.ice, at: root)
     precondition(!FileManager.default.fileExists(atPath: iceSchema.path))
+    precondition(FileManager.default.fileExists(atPath: iceCustom.path))
+
+    // Removing inactive Wanxiang preserves custom_phrase.dict.yaml, wanxiang.custom.yaml, predict.userdb.txt, and Custom_* files.
+    try Data("schema_list:\n  - schema: momonga_ice\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
+    try Data("schema:\n  schema_id: momonga_ice\n".utf8).write(to: buildDir.appendingPathComponent("momonga_ice.schema.yaml"))
+    let customPhrase = root.appendingPathComponent("custom_phrase.dict.yaml")
+    let luaDataDir = root.appendingPathComponent("lua/data", isDirectory: true)
+    let openccWxDir = root.appendingPathComponent("opencc/wanxiang", isDirectory: true)
+    try FileManager.default.createDirectory(at: luaDataDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: openccWxDir, withIntermediateDirectories: true)
+    try Data("user phrase".utf8).write(to: customPhrase)
+    try Data("user predict".utf8).write(to: luaDataDir.appendingPathComponent("predict.userdb.txt"))
+    try Data("managed data".utf8).write(to: luaDataDir.appendingPathComponent("managed.bin"))
+    try Data("user custom".utf8).write(to: openccWxDir.appendingPathComponent("Custom_t2s.txt"))
+    try Data("managed ocd2".utf8).write(to: openccWxDir.appendingPathComponent("managed.ocd2"))
+    try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root)
+    precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path))
+    precondition(FileManager.default.fileExists(atPath: customPhrase.path))
+    precondition(FileManager.default.fileExists(atPath: schema.path))
+    precondition(FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("predict.userdb.txt").path))
+    precondition(!FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("managed.bin").path))
+    precondition(FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("Custom_t2s.txt").path))
+    precondition(!FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("managed.ocd2").path))
     precondition(!FileManager.default.fileExists(atPath: ice.path))
     precondition(FileManager.default.fileExists(atPath: dict.path))
 

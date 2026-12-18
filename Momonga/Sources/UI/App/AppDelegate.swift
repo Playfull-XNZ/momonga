@@ -138,6 +138,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
   func applicationWillTerminate(_ notification: Notification) {
     DistributedNotificationCenter.default().removeObserver(self)
+    coordinator?.prepareForTermination()
     QwenLocalModelManager.shared.cancelInstall()
     QwenMLXWorkerManager.shared.unloadNow()
   }
@@ -403,7 +404,8 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
 
     let micAuthorized = AudioRecorder.authorizationStatus() == .authorized
     let devices = (coordinator.settings.dictationEnabled && micAuthorized) ? AudioRecorder.availableInputDevices() : []
-    let selectedDisconnected = coordinator.settings.audioInputPreference == .specific
+    let selectedDisconnected = micAuthorized
+      && coordinator.settings.audioInputPreference == .specific
       && !coordinator.settings.preferredMicUID.isEmpty
       && !devices.contains(where: { $0.id == coordinator.settings.preferredMicUID })
     if !devices.isEmpty || selectedDisconnected {

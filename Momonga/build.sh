@@ -36,7 +36,7 @@ swiftc -Osize \
   -Xlinker -weak_framework -Xlinker FoundationModels \
   -lz -larchive "${sources[@]}" -o "$BIN"
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/zh-Hans.lproj" "$APP/Contents/Resources/en.lproj"
+mkdir -p "$APP/Contents/Resources/zh-Hans.lproj" "$APP/Contents/Resources/en.lproj"
 cat > "$APP/Contents/Info.plist" << PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -76,7 +76,7 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
   <key>NSHumanReadableCopyright</key>
   <string>小飞鼠 Momonga</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>用于听写：启用听写时录音。本地模型可能使用临时音频文件。</string>
+  <string>用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSSupportsAutomaticTermination</key>

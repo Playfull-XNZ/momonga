@@ -203,7 +203,7 @@ struct HomePage: View {
       Spacer(minLength: 8)
 
       Menu {
-        ForEach(1...totalPages, id: \.self) { p in
+        ForEach(Self.paginationMenuPages(current: page, total: totalPages), id: \.self) { p in
           Button {
             goToPage(p, totalPages: totalPages)
           } label: {
@@ -262,11 +262,14 @@ struct HomePage: View {
   private var feedWarning: FeedWarning? {
     guard coordinator.settings.dictationEnabled else { return nil }
     if coordinator.micAuthStatus == .denied || coordinator.micAuthStatus == .restricted {
+      let restricted = coordinator.micAuthStatus == .restricted
       return FeedWarning(
         symbol: "mic.slash",
         tint: .danger,
-        title: L("麦克风未授权", "Microphone Access Denied"),
-        detail: L("请在“系统设置”中允许小飞鼠访问麦克风", "Allow Momonga to access the microphone in System Settings"),
+        title: restricted ? L("麦克风访问受限", "Microphone Access Restricted") : L("麦克风未授权", "Microphone Access Denied"),
+        detail: restricted
+          ? L("系统策略限制了麦克风访问，请检查“屏幕使用时间”或设备管理设置", "Microphone access is restricted by system policy. Check Screen Time or device management.")
+          : L("请在“系统设置”中允许小飞鼠访问麦克风", "Allow Momonga to access the microphone in System Settings"),
         actionTitle: L("打开系统设置", "Open System Settings"),
         action: { SystemLinks.openMicrophonePrivacy() }
       )
@@ -329,19 +332,40 @@ struct HomePage: View {
     return groups
   }
 
+  private static let dayFormatterZH: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.timeZone = .autoupdatingCurrent
+    f.dateFormat = "M月d日 EEEE"
+    return f
+  }()
+
+  private static let dayFormatterEN: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US")
+    f.timeZone = .autoupdatingCurrent
+    f.dateFormat = "EEE, MMM d"
+    return f
+  }()
+
+  private static func paginationMenuPages(current: Int, total: Int) -> [Int] {
+    if total <= 25 { return Array(1...total) }
+    var pages = Set<Int>([1, total])
+    for p in max(1, current - 5)...min(total, current + 5) { pages.insert(p) }
+    let step = max(10, total / 10)
+    var p = step
+    while p < total {
+      pages.insert(p)
+      p += step
+    }
+    return pages.sorted()
+  }
+
   private static func dayTitle(_ date: Date) -> String {
     let cal = Calendar.current
     if cal.isDateInToday(date) { return L("今天", "Today") }
     if cal.isDateInYesterday(date) { return L("昨天", "Yesterday") }
-    let f = DateFormatter()
-    if L10n.shared.isEnglish {
-      f.locale = Locale(identifier: "en_US")
-      f.dateFormat = "EEE, MMM d"
-    } else {
-      f.locale = Locale(identifier: "zh_CN")
-      f.dateFormat = "M月d日 EEEE"
-    }
-    return f.string(from: date)
+    return (L10n.shared.isEnglish ? dayFormatterEN : dayFormatterZH).string(from: date)
   }
 }
 
@@ -395,13 +419,19 @@ private struct RecordRow: View {
       parts.append(PricingCatalog.formatDuration(ms))
     }
     if let usage = record.usage {
+      let hasSubscription = usage.asr?.accuracy == .subscription || usage.llm?.accuracy == .subscription
+      let hasUnknown = usage.asr?.accuracy == .unknown || usage.llm?.accuracy == .unknown
       if usage.isAllLocalFree {
         parts.append(L("免费", "Free"))
-      } else if let totalMicros = usage.totalCostMicros(in: currency) {
+      } else if let totalMicros = usage.totalCostMicros(in: currency), totalMicros > 0 {
         let isExact = (usage.asr?.accuracy == .exact) && (usage.llm == nil || usage.llm?.accuracy == .exact)
         parts.append(PricingCatalog.formatCost(micros: totalMicros, currency: currency, prefixApprox: !isExact))
-      } else if usage.asr?.accuracy == .subscription || usage.llm?.accuracy == .subscription {
+      } else if hasSubscription {
         parts.append(L("订阅/并发包", "Plan"))
+      } else if hasUnknown {
+        parts.append(L("未设单价", "Unpriced"))
+      } else if let totalMicros = usage.totalCostMicros(in: currency) {
+        parts.append(PricingCatalog.formatCost(micros: totalMicros, currency: currency, prefixApprox: false))
       }
     }
     return parts.joined(separator: " · ")
@@ -466,10 +496,17 @@ private struct RecordRow: View {
         lines.append(line)
       }
       if let total = usage.totalCostMicros(in: currency) {
-        let totalStr = usage.isAllLocalFree
-          ? L("免费", "Free")
-          : PricingCatalog.formatCost(micros: total, currency: currency, prefixApprox: true)
-        lines.append(L("合计：\(totalStr)", "Total: \(totalStr)"))
+        let hasSubscription = usage.asr?.accuracy == .subscription || usage.llm?.accuracy == .subscription
+        let hasUnknown = usage.asr?.accuracy == .unknown || usage.llm?.accuracy == .unknown
+        if usage.isAllLocalFree {
+          lines.append(L("合计：免费", "Total: Free"))
+        } else if total == 0 && (hasSubscription || hasUnknown) {
+          let label = hasSubscription ? L("订阅/并发包", "Plan") : L("未设单价", "Unpriced")
+          lines.append(L("合计：\(label)", "Total: \(label)"))
+        } else {
+          let totalStr = PricingCatalog.formatCost(micros: total, currency: currency, prefixApprox: true)
+          lines.append(L("合计：\(totalStr)", "Total: \(totalStr)"))
+        }
       }
     } else {
       var base = record.providerName.isEmpty ? L("听写记录", "Dictation") : record.providerName
@@ -958,7 +995,7 @@ private struct ReadyPage: View {
             micTile.dictationSetting(settings.dictationEnabled)
             StatusTile(
               symbol: "keyboard",
-              title: L("小飞鼠输入法", "Momonga Input"),
+              title: L("小飞鼠输入法", "Momonga Input Method"),
               value: inputMethodRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
               color: inputMethodRunning ? .ok : .warn
             ) { nav.selection = .inputMethod }
@@ -975,6 +1012,7 @@ private struct ReadyPage: View {
       switch status {
       case .authorized: return (L("已授权", "Allowed"), .ok)
       case .notDetermined: return (L("点按授权", "Click to Allow"), .warn)
+      case .restricted: return (L("受限制", "Restricted"), .danger)
       default: return (L("未授权", "Denied"), .danger)
       }
     }()
@@ -1238,12 +1276,12 @@ private struct CostSummaryButton: View {
       HStack(spacing: 8) {
         metricWell(
           title: L("今日", "Today"),
-          value: PricingCatalog.formatSummaryCost(micros: today.totalCostMicros, currency: currency),
+          value: summaryWellValue(for: today),
           detail: L("\(today.sessions) 次", today.sessions == 1 ? "1 session" : "\(today.sessions) sessions")
         )
         metricWell(
           title: L("本月", "This Month"),
-          value: PricingCatalog.formatSummaryCost(micros: month.totalCostMicros, currency: currency),
+          value: summaryWellValue(for: month),
           detail: L("\(month.sessions) 次", month.sessions == 1 ? "1 session" : "\(month.sessions) sessions")
         )
       }
@@ -1310,6 +1348,18 @@ private struct CostSummaryButton: View {
     } message: {
       Text(L("将清零所有已累计的时长、Token 与费用估算统计，不会删除听写记录。", "Clears all accumulated duration, token, and cost totals. Your dictation history will not be deleted."))
     }
+  }
+
+  private func summaryWellValue(for summary: UsageLedgerStore.PeriodSummary) -> String {
+    if summary.totalCostMicros == 0 && !summary.isEmpty {
+      if summary.subscriptionCount > 0 && summary.unpricedCount == 0 {
+        return L("订阅/并发包", "Plan")
+      }
+      if summary.unpricedCount > 0 {
+        return L("未设单价", "Unpriced")
+      }
+    }
+    return PricingCatalog.formatSummaryCost(micros: summary.totalCostMicros, currency: currency)
   }
 
   private func metricWell(title: String, value: String, detail: String) -> some View {

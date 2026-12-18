@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Reentrant actor methods may suspend across the IME reply. Keep the whole
@@ -21,6 +22,7 @@ actor RimeMutations {
 @MainActor
 private final class DeployReceipt {
   var observer: NSObjectProtocol?
+  var termObserver: NSObjectProtocol?
   var timeout: Task<Void, Never>?
   var reply: CheckedContinuation<Bool, Never>?
 
@@ -31,10 +33,12 @@ private final class DeployReceipt {
     timeout = nil
     if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
     observer = nil
+    if let termObserver { NSWorkspace.shared.notificationCenter.removeObserver(termObserver) }
+    termObserver = nil
     pending.resume(returning: ok)
   }
 
-  func send() async -> Bool {
+  func send(targetPID: Int32) async -> Bool {
     await withCheckedContinuation { continuation in
       reply = continuation
       let id = UUID().uuidString
@@ -43,11 +47,25 @@ private final class DeployReceipt {
         let ok = note.userInfo?["success"] as? Bool == true
         Task { @MainActor in finish(ok) }
       }
+      // Fail fast if MomongaIME exits or crashes while deploying instead of hanging 90 seconds.
+      termObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didTerminateApplicationNotification,
+        object: nil,
+        queue: .main
+      ) { [self] note in
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           app.processIdentifier == targetPID || app.bundleIdentifier == "app.momonga.inputmethod.Momonga" {
+          Task { @MainActor in finish(false) }
+        }
+      }
       timeout = Task {
         try? await Task.sleep(for: .seconds(90))
         if !Task.isCancelled { finish(false) }
       }
       center.postNotificationName(.init("MomongaReloadNotification"), object: id, userInfo: nil, deliverImmediately: true)
+      if kill(targetPID, 0) != 0 && errno == ESRCH {
+        finish(false)
+      }
     }
   }
 }
@@ -55,7 +73,7 @@ private final class DeployReceipt {
 extension RimeConfigManager {
   @MainActor
   static func requestDeployment() async -> Bool {
-    guard shared.inputMethodPID() != nil else { return false }
-    return await DeployReceipt().send()
+    guard let pid = shared.inputMethodPID() else { return false }
+    return await DeployReceipt().send(targetPID: Int32(pid))
   }
 }

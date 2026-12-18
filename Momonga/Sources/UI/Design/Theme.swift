@@ -70,8 +70,8 @@ extension Color {
   static let controlBorderHover = Color(light: rgb(0, 0, 0, 0.18), dark: rgb(255, 255, 255, 0.18))
   static let sidebarWell = Color(light: rgb(0, 0, 0, 0.045), dark: rgb(255, 255, 255, 0.065))
 
-  static let ok = Color(light: rgb(34, 148, 70), dark: rgb(72, 212, 118))
-  static let warn = Color(light: rgb(198, 122, 0), dark: rgb(255, 184, 64))
+  static let ok = Color(light: rgb(22, 128, 56), dark: rgb(72, 212, 118))
+  static let warn = Color(light: rgb(164, 96, 0), dark: rgb(255, 184, 64))
   static let danger = Color(light: rgb(214, 48, 49), dark: rgb(255, 105, 97))
 }
 
@@ -185,12 +185,17 @@ extension TriggerMode {
 
 @MainActor
 enum AppIconCache {
-  private static var cache: [String: NSImage] = [:]
+  private static var cache: [String: NSImage?] = [:]
+  private static let maxEntries = 128
 
   static func icon(for bundleID: String) -> NSImage? {
     guard !bundleID.isEmpty else { return nil }
     if let hit = cache[bundleID] { return hit }
-    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+    if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
+    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+      cache[bundleID] = .some(nil)
+      return nil
+    }
     let img = NSWorkspace.shared.icon(forFile: url.path)
     cache[bundleID] = img
     return img

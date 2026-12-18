@@ -76,6 +76,7 @@ private struct PolishModelSection: View {
   @State private var showAdvanced = false
   @State private var customModelFieldOpen = false
   @State private var urlDraft = ""
+  @State private var nonCustomURLDraft = ""
   @State private var urlError: String?
   @State private var ollamaModels: [String] = []
   @State private var fetchingOllama = false
@@ -190,7 +191,7 @@ private struct PolishModelSection: View {
                     size: .compact,
                     isBusy: fetchingOllama
                   ) {
-                    commitURLDraft()
+                    guard commitURLDraft() else { return }
                     refreshOllamaModels(silent: false)
                   }
                   .disabled(fetchingOllama)
@@ -229,8 +230,8 @@ private struct PolishModelSection: View {
                   placeholder: "http://localhost:11434/v1",
                   text: $urlDraft,
                   monospaced: true,
-                  onSubmit: commitURLDraft,
-                  onBlur: commitURLDraft
+                  onSubmit: { _ = commitURLDraft() },
+                  onBlur: { _ = commitURLDraft() }
                 )
               }
               if let urlError {
@@ -254,8 +255,8 @@ private struct PolishModelSection: View {
                       : "https://api.openai.com/v1",
                     text: $urlDraft,
                     monospaced: true,
-                    onSubmit: commitURLDraft,
-                    onBlur: commitURLDraft
+                    onSubmit: { _ = commitURLDraft() },
+                    onBlur: { _ = commitURLDraft() }
                   )
                 }
                 if let urlError {
@@ -299,16 +300,24 @@ private struct PolishModelSection: View {
         }
       }
     }
-    .onAppear { syncURLDraft() }
+    .onAppear {
+      syncURLDraft()
+      openAIOAuth.reloadFromKeychainIfNeeded()
+    }
     .onChange(of: settings.polishMode) { _, _ in syncURLDraft() }
     .onChange(of: settings.llmBaseURL) { _, newValue in
       if urlDraft != newValue {
         urlDraft = newValue
         urlError = nil
       }
+      let displayNonCustom = (newValue.trimmingCharacters(in: .whitespacesAndNewlines) == preset.defaultBaseURL) ? "" : newValue
+      if nonCustomURLDraft != displayNonCustom {
+        nonCustomURLDraft = displayNonCustom
+      }
     }
     .onChange(of: settings.dictationEnabled, initial: true) { _, enabled in
       guard enabled else { return }
+      openAIOAuth.reloadFromKeychainIfNeeded()
       appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
       if preset == .ollama && ollamaModels.isEmpty {
         refreshOllamaModels(silent: true)
@@ -318,6 +327,7 @@ private struct PolishModelSection: View {
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      openAIOAuth.reloadFromKeychainIfNeeded()
       if preset == .appleIntelligence {
         appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
       }
@@ -341,7 +351,8 @@ private struct PolishModelSection: View {
       }
     }
     .onDisappear {
-      commitURLDraft()
+      _ = commitURLDraft()
+      commitNonCustomURLDraft()
       guard settings.dictationEnabled else { return }
       if preset != .custom && preset != .asrBuiltIn && preset != .appleIntelligence && settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         let fallback = effectiveModelOptions.first ?? preset.defaultModel
@@ -425,8 +436,10 @@ private struct PolishModelSection: View {
       FieldRow(title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default")) {
         InputField(
           placeholder: preset.defaultBaseURL,
-          text: nonCustomBaseURLBinding,
-          monospaced: true
+          text: $nonCustomURLDraft,
+          monospaced: true,
+          onSubmit: commitNonCustomURLDraft,
+          onBlur: commitNonCustomURLDraft
         )
       }
       RowDivider()
@@ -608,55 +621,64 @@ private struct PolishModelSection: View {
     )
   }
 
-  private var nonCustomBaseURLBinding: Binding<String> {
-    Binding(
-      get: {
-        let raw = settings.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw == settings.llmProvider.defaultBaseURL { return "" }
-        return settings.llmBaseURL
-      },
-      set: { value in
-        coordinator.updateSettings { $0.llmBaseURL = value }
-      }
-    )
-  }
-
   private func syncURLDraft() {
     urlDraft = settings.llmBaseURL
+    let trimmed = settings.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonCustomURLDraft = (trimmed == preset.defaultBaseURL) ? "" : settings.llmBaseURL
     urlError = nil
   }
 
-  private func commitURLDraft() {
-    guard preset == .ollama || preset == .custom else { return }
+  private func commitNonCustomURLDraft() {
+    guard preset != .custom && preset != .ollama && preset != .appleIntelligence && preset != .asrBuiltIn else { return }
+    if settings.llmBaseURL != nonCustomURLDraft {
+      coordinator.updateSettings { $0.llmBaseURL = nonCustomURLDraft }
+    }
+  }
+
+  @discardableResult
+  private func commitURLDraft() -> Bool {
+    guard preset == .ollama || preset == .custom else { return true }
     let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     let candidate = trimmed.isEmpty ? preset.defaultBaseURL : trimmed
     if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
+      if candidate.isEmpty {
+        urlError = L("请填写本机服务地址（如 http://localhost:1234/v1）", "Enter a loopback server URL (such as http://localhost:1234/v1).")
+        return false
+      }
       guard ServiceEndpoint(candidate)?.isLoopback == true else {
         urlError = L(
           "当前仅允许本机地址（如 localhost 或 127.0.0.1）；如需远端整理，请在“语音识别”中启用云端整理。",
           "Only loopback addresses (such as localhost or 127.0.0.1) are allowed while cloud polish is off. Allow cloud polish under Speech Recognition for remote servers."
         )
-        return
+        return false
       }
     }
     urlError = nil
     if settings.llmBaseURL != urlDraft {
       coordinator.updateSettings { $0.llmBaseURL = urlDraft }
     }
+    return true
   }
 
   private func refreshOllamaModels(silent: Bool) {
+    let allowRemote = !settings.usesLocalRecognition || settings.allowCloudPolishForLocalASR
     let token = UUID()
     ollamaFetchToken = token
     let trimmedDraft = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     let baseURL = trimmedDraft.isEmpty ? settings.effectiveLLMBaseURL : trimmedDraft
     let isLocal = ServiceEndpoint(baseURL)?.isLoopback == true
+    if !allowRemote && !isLocal {
+      if !silent {
+        ollamaNotice = L("当前仅允许本机 Ollama 地址", "Only loopback Ollama URLs are allowed while cloud polish is off")
+      }
+      return
+    }
     if !silent {
       fetchingOllama = true
       ollamaNotice = nil
     }
     Task {
-      let res = await AIPolishService.fetchOllamaModels(baseURL: baseURL)
+      let res = await AIPolishService.fetchOllamaModels(baseURL: baseURL, allowRemote: allowRemote)
       guard ollamaFetchToken == token else { return }
       fetchingOllama = false
       switch res {
@@ -683,6 +705,7 @@ private struct LLMPriceOverrideRow: View {
   @State private var currency: BillingCurrency = .cny
   @State private var inputRateText: String = ""
   @State private var outputRateText: String = ""
+  @State private var isSyncing = false
 
   private var settings: AppSettings { coordinator.settings }
 
@@ -744,6 +767,8 @@ private struct LLMPriceOverrideRow: View {
   }
 
   private func syncFromSettings() {
+    isSyncing = true
+    defer { DispatchQueue.main.async { isSyncing = false } }
     if let ov = settings.priceOverrides[overrideKey] {
       currency = ov.currency
       inputRateText = PricingCatalog.trimRate(ov.primaryRate)
@@ -756,7 +781,7 @@ private struct LLMPriceOverrideRow: View {
   }
 
   private func commitIfNeeded() {
-    guard settings.dictationEnabled else { return }
+    guard !isSyncing, settings.dictationEnabled else { return }
     let inTrim = inputRateText.trimmingCharacters(in: .whitespacesAndNewlines)
     let outTrim = outputRateText.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -948,6 +973,7 @@ private struct PolishTester: View {
   @State private var elapsedMs: Int?
   @State private var usage: LLMUsage?
   @State private var running = false
+  @State private var runToken = UUID()
   @FocusState private var editorFocused: Bool
 
   var body: some View {
@@ -1027,6 +1053,18 @@ private struct PolishTester: View {
         }
       }
     }
+    .onChange(of: coordinator.settings.polishMode) { _, _ in invalidateTest() }
+    .onChange(of: coordinator.settings.llmProvider) { _, _ in invalidateTest() }
+    .onChange(of: coordinator.settings.llmModel) { _, _ in invalidateTest() }
+  }
+
+  private func invalidateTest() {
+    runToken = UUID()
+    running = false
+    output = nil
+    note = nil
+    elapsedMs = nil
+    usage = nil
   }
 
   private var resultMetricsSummary: String {
@@ -1077,6 +1115,8 @@ private struct PolishTester: View {
   }
 
   private func run() {
+    let token = UUID()
+    runToken = token
     running = true
     note = nil
     usage = nil
@@ -1085,6 +1125,7 @@ private struct PolishTester: View {
     let started = Date()
     Task {
       let r = await AIPolishService.polish(rawText: text, settings: settings)
+      guard runToken == token else { return }
       running = false
       elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
       usage = r.usage

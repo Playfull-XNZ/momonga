@@ -12,6 +12,7 @@ struct AudioInputDevice: Identifiable, Hashable {
   let name: String
   let isBuiltIn: Bool
   let isBluetooth: Bool
+  let isVirtual: Bool
 }
 
 struct AudioStopResult {
@@ -109,20 +110,25 @@ final class AudioRecorder {
         transport == kAudioDeviceTransportTypeBluetooth ||
         transport == kAudioDeviceTransportTypeBluetoothLE
       )
+      let isVirtual = (
+        transport == kAudioDeviceTransportTypeVirtual ||
+        transport == kAudioDeviceTransportTypeAggregate
+      )
       devices.append(
         AudioInputDevice(
           id: uid,
           deviceID: devID,
           name: name,
           isBuiltIn: isBuiltIn,
-          isBluetooth: isBluetooth
+          isBluetooth: isBluetooth,
+          isVirtual: isVirtual
         )
       )
     }
 
     devices.sort { lhs, rhs in
-      let lRank = lhs.isBuiltIn ? 0 : (lhs.isBluetooth ? 2 : 1)
-      let rRank = rhs.isBuiltIn ? 0 : (rhs.isBluetooth ? 2 : 1)
+      let lRank = lhs.isBuiltIn ? 0 : (lhs.isBluetooth ? 2 : (lhs.isVirtual ? 3 : 1))
+      let rRank = rhs.isBuiltIn ? 0 : (rhs.isBluetooth ? 2 : (rhs.isVirtual ? 3 : 1))
       if lRank != rRank { return lRank < rRank }
       return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
     }
@@ -180,8 +186,9 @@ final class AudioRecorder {
       if let defaultDev {
         if defaultDev.isBluetooth {
           // Keep AirPods / Bluetooth headphones in crisp A2DP mode by routing mic capture
-          // to the built-in mic (or a non-Bluetooth desk mic if no built-in mic exists).
+          // to the built-in mic (or a physical non-Bluetooth desk mic, skipping virtual loopback devices).
           return devices.first(where: { $0.isBuiltIn })
+            ?? devices.first(where: { !$0.isBluetooth && !$0.isVirtual })
             ?? devices.first(where: { !$0.isBluetooth })
             ?? defaultDev
         }
@@ -230,13 +237,39 @@ final class AudioRecorder {
       sampleRate: 16000,
       channels: 1,
       interleaved: true
-    ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+    ) else {
       throw NSError(
         domain: "AudioRecorder",
         code: -2,
         userInfo: [NSLocalizedDescriptionKey: L("无法初始化 16kHz PCM 转换器", "Unable to initialize audio converter")]
       )
     }
+    let directConverter = AVAudioConverter(from: inputFormat, to: targetFormat)
+    let monoIntermediateFormat: AVAudioFormat?
+    let converter: AVAudioConverter
+    if let directConverter {
+      monoIntermediateFormat = nil
+      converter = directConverter
+    } else if let mono = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: inputFormat.sampleRate,
+      channels: 1,
+      interleaved: false
+    ), let monoConverter = AVAudioConverter(from: mono, to: targetFormat) {
+      // Multi-channel audio interfaces (>2 ch) without standard channel layouts may fail direct
+      // conversion to mono; mix down to mono Float32 first, then resample to 16kHz Int16.
+      monoIntermediateFormat = mono
+      converter = monoConverter
+    } else {
+      throw NSError(
+        domain: "AudioRecorder",
+        code: -2,
+        userInfo: [NSLocalizedDescriptionKey: L("无法初始化 16kHz PCM 转换器", "Unable to initialize audio converter")]
+      )
+    }
+
+    let levelCallback = self.onLevel
+    let chunkCallback = self.onPCMChunk
 
     queue.sync {
       pcmBuffer.removeAll(keepingCapacity: true)
@@ -250,11 +283,20 @@ final class AudioRecorder {
       guard let self = self else { return }
       let rms = Self.computeRMS(buffer: buffer)
       DispatchQueue.main.async { [weak self] in
-        self?.onLevel?(rms)
+        guard self != nil else { return }
+        levelCallback?(rms)
       }
 
-      let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-      let capacity = max(256, AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64)
+      let sourceBuffer: AVAudioPCMBuffer
+      if let monoFormat = monoIntermediateFormat {
+        guard let mixed = Self.downmixToMonoFloat(buffer, targetFormat: monoFormat) else { return }
+        sourceBuffer = mixed
+      } else {
+        sourceBuffer = buffer
+      }
+
+      let ratio = targetFormat.sampleRate / sourceBuffer.format.sampleRate
+      let capacity = max(256, AVAudioFrameCount(Double(sourceBuffer.frameLength) * ratio) + 64)
       guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
 
       var provided = false
@@ -266,7 +308,7 @@ final class AudioRecorder {
         }
         provided = true
         outStatus.pointee = .haveData
-        return buffer
+        return sourceBuffer
       }
       guard status != .error, outBuf.frameLength > 0, let int16Ptr = outBuf.int16ChannelData?[0] else { return }
       let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
@@ -285,7 +327,7 @@ final class AudioRecorder {
         while self.pcmBuffer.count >= self.chunkByteSize {
           let chunk = self.pcmBuffer.prefix(self.chunkByteSize)
           self.pcmBuffer.removeFirst(self.chunkByteSize)
-          self.onPCMChunk?(Data(chunk))
+          chunkCallback?(Data(chunk))
         }
       }
     }
@@ -484,21 +526,115 @@ final class AudioRecorder {
         }
       }
     } else if let int16Data = buffer.int16ChannelData {
-      let ptr = int16Data[0]
-      let totalSamples = buffer.format.isInterleaved ? frameCount * channelCount : frameCount
-      var sum: Float = 0
       let scale: Float = 1.0 / 32768.0
-      var i = 0
-      while i < totalSamples {
-        let s = Float(ptr[i]) * scale
-        sum += s * s
-        i += 1
+      if buffer.format.isInterleaved {
+        let ptr = int16Data[0]
+        let totalSamples = frameCount * channelCount
+        var sum: Float = 0
+        var i = 0
+        while i < totalSamples {
+          let s = Float(ptr[i]) * scale
+          sum += s * s
+          i += 1
+        }
+        bestRMS = sqrt(sum / Float(totalSamples))
+      } else {
+        let channelsToInspect = min(channelCount, 4)
+        for ch in 0..<channelsToInspect {
+          let ptr = int16Data[ch]
+          var sum: Float = 0
+          var i = 0
+          while i < frameCount {
+            let s = Float(ptr[i]) * scale
+            sum += s * s
+            i += 1
+          }
+          let chRMS = sqrt(sum / Float(frameCount))
+          if chRMS > bestRMS { bestRMS = chRMS }
+        }
       }
-      bestRMS = sqrt(sum / Float(totalSamples))
+    } else if let int32Data = buffer.int32ChannelData {
+      let scale: Float = 1.0 / 2147483648.0
+      if buffer.format.isInterleaved {
+        let ptr = int32Data[0]
+        let totalSamples = frameCount * channelCount
+        var sum: Float = 0
+        var i = 0
+        while i < totalSamples {
+          let s = Float(ptr[i]) * scale
+          sum += s * s
+          i += 1
+        }
+        bestRMS = sqrt(sum / Float(totalSamples))
+      } else {
+        let channelsToInspect = min(channelCount, 4)
+        for ch in 0..<channelsToInspect {
+          let ptr = int32Data[ch]
+          var sum: Float = 0
+          var i = 0
+          while i < frameCount {
+            let s = Float(ptr[i]) * scale
+            sum += s * s
+            i += 1
+          }
+          let chRMS = sqrt(sum / Float(frameCount))
+          if chRMS > bestRMS { bestRMS = chRMS }
+        }
+      }
     }
 
     // Map natural speech RMS (~0.005..0.15) smoothly to 0..1
     return min(1.0, max(0.0, (bestRMS - 0.003) * 10.0))
+  }
+
+  private static func downmixToMonoFloat(_ buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
+    let frameCount = Int(buffer.frameLength)
+    guard frameCount > 0,
+          let mono = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: buffer.frameLength),
+          let dst = mono.floatChannelData?[0] else {
+      return nil
+    }
+    mono.frameLength = buffer.frameLength
+    let chCount = max(1, Int(buffer.format.channelCount))
+    let invCh = 1.0 / Float(chCount)
+    if let floatData = buffer.floatChannelData {
+      if buffer.format.isInterleaved {
+        let src = floatData[0]
+        for f in 0..<frameCount {
+          var sum: Float = 0
+          let base = f * chCount
+          for c in 0..<chCount { sum += src[base + c] }
+          dst[f] = sum * invCh
+        }
+      } else {
+        for f in 0..<frameCount { dst[f] = 0 }
+        for c in 0..<chCount {
+          let src = floatData[c]
+          for f in 0..<frameCount { dst[f] += src[f] * invCh }
+        }
+      }
+      return mono
+    }
+    if let int16Data = buffer.int16ChannelData {
+      let scale = invCh / 32768.0
+      if buffer.format.isInterleaved {
+        let src = int16Data[0]
+        for f in 0..<frameCount {
+          var sum: Float = 0
+          let base = f * chCount
+          for c in 0..<chCount { sum += Float(src[base + c]) }
+          dst[f] = sum * scale
+        }
+      } else {
+        for f in 0..<frameCount { dst[f] = 0 }
+        for c in 0..<chCount {
+          let src = int16Data[c]
+          for f in 0..<frameCount { dst[f] += Float(src[f]) * scale }
+        }
+      }
+      return mono
+    }
+    return nil
   }
 }
 
@@ -679,6 +815,22 @@ final class VolumeDucker {
     }
   }
 
+  /// Synchronously snaps any ducked or mid-ramp volume back to its pre-duck level (used on app termination).
+  func restoreImmediately() {
+    queue.sync {
+      cancelRampLocked()
+      if isDucked && duckedDeviceID != kAudioObjectUnknown {
+        _ = Self.setOutputVolume(originalVolume, on: duckedDeviceID)
+        isDucked = false
+        duckedDeviceID = kAudioObjectUnknown
+      }
+      if let pending = pendingRestore {
+        _ = Self.setOutputVolume(pending.volume, on: pending.deviceID)
+        pendingRestore = nil
+      }
+    }
+  }
+
   private func duckLocked() {
     guard !isDucked else { return }
     guard let deviceID = Self.defaultOutputDeviceID(),
@@ -686,11 +838,18 @@ final class VolumeDucker {
       return
     }
 
-    // If a previous restore ramp is still mid-flight on the same device,
-    // preserve the true pre-duck volume instead of capturing a mid-ramp value.
+    // If a previous restore ramp is still mid-flight:
+    // - same device: preserve the true pre-duck volume instead of capturing a mid-ramp value.
+    // - different device: finish restoring the previous output device immediately so it is not stranded ducked.
     let baseline: Float32
-    if let pending = pendingRestore, pending.deviceID == deviceID {
-      baseline = pending.volume
+    if let pending = pendingRestore {
+      if pending.deviceID == deviceID {
+        baseline = pending.volume
+      } else {
+        cancelRampLocked()
+        _ = Self.setOutputVolume(pending.volume, on: pending.deviceID)
+        baseline = current
+      }
       pendingRestore = nil
     } else {
       baseline = current

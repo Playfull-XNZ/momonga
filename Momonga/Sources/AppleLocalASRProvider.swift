@@ -21,6 +21,18 @@ struct AppleSpeechLocaleOption: Identifiable, Hashable, Sendable {
   static func normalizedKey(_ raw: String) -> String {
     raw.replacingOccurrences(of: "-", with: "_").lowercased()
   }
+
+  static func matchesLocale(_ localeID: String, in set: Set<String>) -> Bool {
+    let key = normalizedKey(localeID)
+    if set.contains(key) { return true }
+    if key == "zh_cn" && set.contains("zh_hans_cn") { return true }
+    if key == "zh_hans_cn" && set.contains("zh_cn") { return true }
+    if key == "zh_tw" && set.contains("zh_hant_tw") { return true }
+    if key == "zh_hant_tw" && set.contains("zh_tw") { return true }
+    if key == "zh_hk" && set.contains("zh_hant_hk") { return true }
+    if key == "zh_hant_hk" && set.contains("zh_hk") { return true }
+    return false
+  }
 }
 
 // MARK: - Apple Speech Asset Manager (macOS 26+ SpeechAnalyzer / DictationTranscriber)
@@ -48,23 +60,14 @@ final class AppleSpeechModelManager: ObservableObject {
     refresh()
   }
 
-  private func matchesLocale(_ localeID: String, in set: Set<String>) -> Bool {
-    let key = AppleSpeechLocaleOption.normalizedKey(localeID)
-    if set.contains(key) { return true }
-    if key == "zh_cn" && set.contains("zh_hans_cn") { return true }
-    if key == "zh_tw" && set.contains("zh_hant_tw") { return true }
-    if key == "zh_hk" && set.contains("zh_hant_hk") { return true }
-    return false
-  }
-
   func isInstalled(_ localeID: String) -> Bool {
-    matchesLocale(localeID, in: installedLocaleKeys)
+    AppleSpeechLocaleOption.matchesLocale(localeID, in: installedLocaleKeys)
   }
 
   func isSupported(_ localeID: String) -> Bool {
     guard isOSSupported else { return false }
     if supportedLocaleKeys.isEmpty { return true }
-    return matchesLocale(localeID, in: supportedLocaleKeys)
+    return AppleSpeechLocaleOption.matchesLocale(localeID, in: supportedLocaleKeys)
   }
 
   func refresh() {
@@ -86,7 +89,7 @@ final class AppleSpeechModelManager: ObservableObject {
   func install(localeID: String, onComplete: (() -> Void)? = nil) {
     guard activeInstallLocaleID == nil else { return }
     guard #available(macOS 26.0, *) else {
-      lastError = L("Apple 本地听写需要 macOS 26 或更新版本", "Apple Dictation requires macOS 26 or later")
+      lastError = L("Apple 本地听写需要 macOS 26 或更高版本", "Apple Dictation requires macOS 26 or later")
       return
     }
     lastError = nil
@@ -123,7 +126,8 @@ final class AppleSpeechModelManager: ObservableObject {
         let status = await AssetInventory.status(forModules: [transcriber])
         if status == .installed {
           guard self.activeInstallID == runID else { return }
-          self.refresh()
+          let installed = await DictationTranscriber.installedLocales
+          self.installedLocaleKeys = Set(installed.map { AppleSpeechLocaleOption.normalizedKey($0.identifier) })
           onComplete?()
           return
         }
@@ -186,6 +190,7 @@ final class AppleLocalASRSession: ASRSession {
 
   private let settings: AppSettings
   private let lock = NSLock()
+  private let feedQueue = DispatchQueue(label: "app.momonga.studio.appleASR.feed")
   private var isCancelled = false
   private var isStarted = false
   private var pendingChunks: [Data] = []
@@ -199,12 +204,16 @@ final class AppleLocalASRSession: ASRSession {
     self.settings = settings
   }
 
+  deinit {
+    cancel()
+  }
+
   func start() async throws {
     guard #available(macOS 26.0, *) else {
       throw NSError(
         domain: "MomongaAppleASR",
         code: -1,
-        userInfo: [NSLocalizedDescriptionKey: L("Apple 本地听写需要 macOS 26 或更新版本", "Apple On-Device Dictation requires macOS 26 or later")]
+        userInfo: [NSLocalizedDescriptionKey: L("Apple 本地听写需要 macOS 26 或更高版本", "Apple Dictation requires macOS 26 or later")]
       )
     }
     try await startModernSession()
@@ -224,7 +233,9 @@ final class AppleLocalASRSession: ASRSession {
     }
     let feeder = feedChunkClosure
     lock.unlock()
-    feeder?(pcm16kMono)
+    if let feeder {
+      feedQueue.async { feeder(pcm16kMono) }
+    }
   }
 
   func finish(finalChunk: Data) async throws -> ASRResult {
@@ -253,6 +264,12 @@ final class AppleLocalASRSession: ASRSession {
 
   @available(macOS 26.0, *)
   private func startModernSession() async throws {
+    func checkNotCancelled() throws {
+      if Task.isCancelled || lock.withLock({ isCancelled }) {
+        throw CancellationError()
+      }
+    }
+    try checkNotCancelled()
     let localeID = settings.appleSpeechLocale.isEmpty ? "zh_CN" : settings.appleSpeechLocale
     guard let resolvedLocale = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: localeID)) else {
       throw NSError(
@@ -261,6 +278,7 @@ final class AppleLocalASRSession: ASRSession {
         userInfo: [NSLocalizedDescriptionKey: L("当前系统不支持该语言 (\(localeID))", "Unsupported language (\(localeID)) on this Mac")]
       )
     }
+    try checkNotCancelled()
 
     let transcriber = DictationTranscriber(
       locale: resolvedLocale,
@@ -275,13 +293,13 @@ final class AppleLocalASRSession: ASRSession {
     // Checking `installedLocales` and `assetInstallationRequest == nil` accurately reflects
     // whether the on-device speech assets are ready right now.
     let installedLocales = await DictationTranscriber.installedLocales
-    let resolvedKey = AppleSpeechLocaleOption.normalizedKey(resolvedLocale.identifier)
-    let isPreinstalled = installedLocales.contains {
-      AppleSpeechLocaleOption.normalizedKey($0.identifier) == resolvedKey
-    }
+    try checkNotCancelled()
+    let installedSet = Set(installedLocales.map { AppleSpeechLocaleOption.normalizedKey($0.identifier) })
+    let isPreinstalled = AppleSpeechLocaleOption.matchesLocale(resolvedLocale.identifier, in: installedSet)
+      || AppleSpeechLocaleOption.matchesLocale(localeID, in: installedSet)
     if !isPreinstalled {
       if let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-        _ = req
+        req.progress.cancel()
         throw NSError(
           domain: "MomongaAppleASR",
           code: -3,
@@ -289,12 +307,14 @@ final class AppleLocalASRSession: ASRSession {
         )
       }
     }
+    try checkNotCancelled()
 
     let srcFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     let compatibleFormats = await transcriber.availableCompatibleAudioFormats
+    try checkNotCancelled()
     let targetFormat: AVAudioFormat
-    if compatibleFormats.contains(where: { $0.sampleRate == 16000 && $0.channelCount == 1 && $0.commonFormat == .pcmFormatInt16 }) {
-      targetFormat = srcFormat
+    if let exact = compatibleFormats.first(where: { $0.sampleRate == 16000 && $0.channelCount == 1 && $0.commonFormat == .pcmFormatInt16 }) {
+      targetFormat = exact
     } else if let best = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: srcFormat) {
       targetFormat = best
     } else {
@@ -324,8 +344,10 @@ final class AppleLocalASRSession: ASRSession {
       ctx.contextualStrings[.general] = terms
       try? await analyzer.setContext(ctx)
     }
+    try checkNotCancelled()
 
     try await analyzer.prepareToAnalyze(in: targetFormat)
+    try checkNotCancelled()
 
     let (inputStream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
 
@@ -393,48 +415,76 @@ final class AppleLocalASRSession: ASRSession {
       }
     }
 
+    let queue = self.feedQueue
     let finisher: (Data) async throws -> ASRResult = { finalChunk in
-      if !finalChunk.isEmpty {
-        yieldPCM(finalChunk)
+      await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        queue.async {
+          if !finalChunk.isEmpty {
+            yieldPCM(finalChunk)
+          }
+          continuation.finish()
+          done.resume()
+        }
       }
-      continuation.finish()
-      do {
-        try await analyzer.finalizeAndFinishThroughEndOfInput()
-      } catch {
-        readerTask.cancel()
-        throw error
+      let text = try await withThrowingTaskGroup(of: String.self) { group in
+        group.addTask {
+          do {
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+          } catch {
+            readerTask.cancel()
+            throw error
+          }
+          return try await readerTask.value
+        }
+        group.addTask {
+          try await Task.sleep(for: .seconds(15))
+          readerTask.cancel()
+          await analyzer.cancelAndFinishNow()
+          throw URLError(.timedOut)
+        }
+        guard let first = try await group.next() else {
+          throw URLError(.timedOut)
+        }
+        group.cancelAll()
+        return first
       }
-      let text = try await readerTask.value
       return ASRResult(text: text)
     }
 
     let canceller: () -> Void = {
-      continuation.finish()
+      queue.async {
+        continuation.finish()
+      }
       readerTask.cancel()
       Task {
         await analyzer.cancelAndFinishNow()
       }
     }
 
-    let buffered: [Data]? = lock.withLock {
-      if isCancelled {
-        return nil
+    let accepted: Bool = lock.withLock {
+      if isCancelled || Task.isCancelled {
+        return false
       }
       feedChunkClosure = yieldPCM
       finishClosure = finisher
       cancelClosure = canceller
       let chunks = pendingChunks
       pendingChunks.removeAll()
+      // Enqueue buffered chunks BEFORE releasing `lock` so strict FIFO order is guaranteed
+      // relative to any live `sendAudioChunk` calls that start immediately after unlock.
+      if !chunks.isEmpty {
+        queue.async {
+          for chunk in chunks {
+            yieldPCM(chunk)
+          }
+        }
+      }
       isStarted = true
-      return chunks
+      return true
     }
-    guard let buffered else {
+    if !accepted {
       canceller()
-      return
-    }
-
-    for chunk in buffered {
-      yieldPCM(chunk)
+      throw CancellationError()
     }
   }
 }

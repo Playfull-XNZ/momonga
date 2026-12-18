@@ -5,29 +5,35 @@ import Foundation
 /// Tracks a right-side modifier without collecting ordinary key identities.
 struct RightModifierGesture {
   enum Action { case none, press, release, cancel }
-  private enum Phase { case idle, pending(TimeInterval), recording(TimeInterval), suppressed }
+  private enum Phase { case idle, pending(TimeInterval, Bool), recording(TimeInterval), suppressed }
   private var phase: Phase = .idle
   static let delay: TimeInterval = 0.3
 
-  mutating func update(held: Bool, otherFlags: Bool, now: TimeInterval, keyIdle: TimeInterval) -> Action {
+  mutating func reset() { phase = .idle }
+
+  mutating func update(held: Bool, otherFlags: Bool, now: TimeInterval, keyIdle: TimeInterval, eventDriven: Bool = true) -> Action {
     let prior = phase
     if !held { phase = .idle }
     switch prior {
     case .idle:
-      if held { phase = otherFlags ? .suppressed : .pending(now) }
-    case .pending(let since), .recording(let since):
-      let wasRecording: Bool
-      if case .recording = prior { wasRecording = true } else { wasRecording = false }
-      // The 25 ms poll can observe a modifier just after its companion key.
-      if otherFlags || keyIdle <= now - since + 0.035 || !keyIdle.isFinite {
+      if held { phase = otherFlags ? .suppressed : .pending(now, eventDriven) }
+    case .pending(let since, let fromEvent):
+      let slop: TimeInterval = fromEvent ? 0 : 0.028
+      if otherFlags || keyIdle < now - since + slop || !keyIdle.isFinite {
         if held { phase = .suppressed }
-        return wasRecording ? .cancel : .none
+        return .none
       }
-      if !held { return wasRecording ? .release : .none }
-      if !wasRecording && now - since >= Self.delay {
+      if !held { return .none }
+      if now - since >= Self.delay {
         phase = .recording(since)
         return .press
       }
+    case .recording(let since):
+      if otherFlags || keyIdle < now - since || !keyIdle.isFinite {
+        if held { phase = .suppressed }
+        return .cancel
+      }
+      if !held { return .release }
     case .suppressed: break
     }
     return .none
@@ -48,6 +54,17 @@ private struct StandaloneShortcut {
 
   mutating func suppressHeldKey() {
     if held { usedInShortcut = true }
+  }
+
+  mutating func reset() -> HotKeyRouter.Event? {
+    let wasActive = fnPressed || (held && !spec.isStandaloneFn)
+    held = false
+    right.reset()
+    fnPressTime = nil
+    fnPressed = false
+    fnOwnedByEvent = false
+    usedInShortcut = false
+    return wasActive ? .cancel(spec) : nil
   }
 
   // Device-dependent masks from IOKit/hidsystem/IOLLEvent.h. NSEvent and CGEvent
@@ -98,7 +115,7 @@ private struct StandaloneShortcut {
     }
 
     held = down
-    switch right.update(held: down, otherFlags: combined, now: now, keyIdle: keyIdle) {
+    switch right.update(held: down, otherFlags: combined, now: now, keyIdle: keyIdle, eventDriven: source == .event) {
     case .press: return [.press(spec)]
     case .release: return [.release(spec)]
     case .cancel: return [.cancel(spec)]
@@ -149,6 +166,16 @@ struct HotKeyRouter {
     modifiers.removeAll()
     defer { down.removeAll() }
     return down.map(Event.cancel)
+  }
+
+  mutating func resetTransientState() -> [Event] {
+    escapeHeld = false
+    for index in modifiers.indices {
+      _ = modifiers[index].reset()
+    }
+    let cancelled = Array(down)
+    down.removeAll()
+    return cancelled.map(Event.cancel)
   }
 
   mutating func registerEscape() -> UInt32 {
@@ -210,7 +237,7 @@ final class HotKeyManager {
   private var globalModifierMonitor: Any?
   private var resignActiveObserver: NSObjectProtocol?
   private var modifierPollTimer: DispatchSourceTimer?
-  private var unverifiedModifiers = Set<UInt32>()
+  private var globalMonitorInstalled = false
 
   init() { installHandler() }
 
@@ -233,10 +260,56 @@ final class HotKeyManager {
       return status
     }
     if router.hasModifiers {
-      unverifiedModifiers = Set(specs.filter(\.isStandaloneModifier).map(\.keyCode))
       startStandaloneModifierMonitors()
     }
     return failures
+  }
+
+  func resetTransientState() {
+    modifierPollTimer?.cancel()
+    modifierPollTimer = nil
+    deliver(router.resetTransientState())
+  }
+
+  /// Checks enabled macOS system shortcuts (Spotlight, Input Sources, Screenshots, etc.) that may
+  /// conflict with a user-selected key combination even if Carbon registration succeeds.
+  static func systemConflictName(for spec: HotKeySpec) -> String? {
+    guard !spec.isStandaloneModifier else { return nil }
+    guard let defaults = UserDefaults(suiteName: "com.apple.symbolichotkeys"),
+          let table = defaults.dictionary(forKey: "AppleSymbolicHotKeys") else {
+      return nil
+    }
+    var targetCocoaMods: Int = 0
+    if spec.carbonModifiers & UInt32(shiftKey) != 0 { targetCocoaMods |= Int(NSEvent.ModifierFlags.shift.rawValue) }
+    if spec.carbonModifiers & UInt32(controlKey) != 0 { targetCocoaMods |= Int(NSEvent.ModifierFlags.control.rawValue) }
+    if spec.carbonModifiers & UInt32(optionKey) != 0 { targetCocoaMods |= Int(NSEvent.ModifierFlags.option.rawValue) }
+    if spec.carbonModifiers & UInt32(cmdKey) != 0 { targetCocoaMods |= Int(NSEvent.ModifierFlags.command.rawValue) }
+    let relevantMask = Int(NSEvent.ModifierFlags([.shift, .control, .option, .command]).rawValue)
+
+    for (rawID, rawEntry) in table {
+      guard let entry = rawEntry as? [String: Any],
+            (entry["enabled"] as? Bool) == true,
+            let value = entry["value"] as? [String: Any],
+            (value["type"] as? String) == "standard",
+            let params = value["parameters"] as? [Any],
+            params.count >= 3,
+            let keyCode = (params[1] as? NSNumber)?.intValue,
+            let cocoaMods = (params[2] as? NSNumber)?.intValue else {
+        continue
+      }
+      if keyCode == Int(spec.keyCode) && (cocoaMods & relevantMask) == targetCocoaMods {
+        switch rawID {
+        case "60", "61": return L("系统切换输入法", "macOS Input Source Switching")
+        case "64", "65": return L("聚焦搜索 (Spotlight)", "Spotlight")
+        case "28", "29", "30", "31", "184": return L("系统截屏", "macOS Screenshot")
+        case "32", "33", "34", "35", "36", "37": return L("调度中心", "Mission Control")
+        case "79", "80", "81", "82": return L("切换桌面空间", "Switch Desktop Space")
+        case "164", "190": return L("系统听写 / Siri", "macOS Dictation / Siri")
+        default: return L("系统快捷键", "a macOS system shortcut")
+        }
+      }
+    }
+    return nil
   }
 
   func unregisterMain() {
@@ -279,9 +352,7 @@ final class HotKeyManager {
 
   private func startStandaloneModifierMonitors() {
     let current = generation
-    // Ignore shortcuts that were already held when the recorder handed control back.
-    sampleModifiers(source: .poll, suppress: true)
-    localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+    localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .systemDefined]) { [weak self] event in
       guard let self, generation == current else { return event }
       if event.type == .flagsChanged {
         sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .event)
@@ -291,11 +362,18 @@ final class HotKeyManager {
       return event
     }
 
-    globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+    globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .systemDefined]) { [weak self] event in
       guard let self, generation == current else { return }
-      unverifiedModifiers.remove(UInt32(event.keyCode))
-      sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .event)
+      if event.type == .flagsChanged {
+        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .event)
+      } else if router.holdingModifier {
+        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .poll, suppress: true)
+      }
     }
+    globalMonitorInstalled = (globalModifierMonitor != nil)
+
+    // Ignore shortcuts that were already held when the recorder handed control back.
+    sampleModifiers(source: .poll, suppress: true)
 
     resignActiveObserver = NotificationCenter.default.addObserver(
       forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
@@ -312,21 +390,45 @@ final class HotKeyManager {
     localModifierMonitor = nil
     if let globalModifierMonitor { NSEvent.removeMonitor(globalModifierMonitor) }
     globalModifierMonitor = nil
+    globalMonitorInstalled = false
     if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
     resignActiveObserver = nil
-    unverifiedModifiers.removeAll()
   }
 
   private func sampleModifiers(flags: CGEventFlags = CGEventSource.flagsState(.combinedSessionState),
                                source: HotKeyRouter.Source, suppress: Bool = false) {
-    // Detect combinations in other apps using only idle durations, never key identities.
-    let idle = router.holdingModifier
-      ? min(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
-            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyUp))
-      : TimeInterval.greatestFiniteMagnitude
+    // If macOS enters Secure Event Input (e.g. password field), drop held modifier ownership so Fn cannot stick.
+    let effectiveSource: HotKeyRouter.Source = (source == .poll && router.holdingModifier && IsSecureEventInputEnabled()) ? .resign : source
+    let effectiveSuppress = suppress || (effectiveSource == .resign && source == .poll)
+
+    // Detect keyboard & mouse/scroll combinations in other apps using only idle durations, never key identities.
+    let idle: TimeInterval
+    if router.holdingModifier {
+      let src = CGEventSourceStateID.combinedSessionState
+      let keyIdle = min(
+        CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown),
+        CGEventSource.secondsSinceLastEventType(src, eventType: .keyUp)
+      )
+      let pointerIdle = min(
+        min(
+          CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDown),
+          CGEventSource.secondsSinceLastEventType(src, eventType: .rightMouseDown)
+        ),
+        min(
+          CGEventSource.secondsSinceLastEventType(src, eventType: .otherMouseDown),
+          CGEventSource.secondsSinceLastEventType(src, eventType: .scrollWheel)
+        )
+      )
+      idle = min(keyIdle, pointerIdle)
+    } else {
+      idle = .greatestFiniteMagnitude
+    }
+
     let events = router.update(flags: flags, now: ProcessInfo.processInfo.systemUptime,
-                               keyIdle: idle, source: source, suppress: suppress)
-    if unverifiedModifiers.isEmpty && !router.holdingModifier {
+                               keyIdle: idle, source: effectiveSource, suppress: effectiveSuppress)
+    // Only poll while a standalone modifier is actively held (or if the global monitor could not be installed).
+    let needsPoll = router.holdingModifier || !globalMonitorInstalled
+    if !needsPoll {
       modifierPollTimer?.cancel()
       modifierPollTimer = nil
     } else if modifierPollTimer == nil {

@@ -276,6 +276,7 @@ struct OnboardingView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
+        .disabled(locked)
       } else if step == .microphone && !requestingMic {
         if settings.dictationEnabled {
           if coordinator.micAuthStatus == .denied || coordinator.micAuthStatus == .restricted {
@@ -285,12 +286,14 @@ struct OnboardingView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .disabled(locked)
           } else {
             Button(L("保留当前设置并跳过", "Keep Current Settings")) {
               route.advance(skipDictation: true)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .disabled(locked)
           }
         } else {
           Button(L("暂不启用听写", "Skip Dictation")) {
@@ -298,6 +301,7 @@ struct OnboardingView: View {
           }
           .buttonStyle(.plain)
           .foregroundStyle(.secondary)
+          .disabled(locked)
         }
       }
     }
@@ -504,6 +508,7 @@ struct OnboardingView: View {
       Toggle(L("登录时在后台启动，保持听写快捷键可用", "Launch in the background at login so dictation shortcuts stay ready"), isOn: $launchAtLogin)
         .toggleStyle(.checkbox)
         .onChange(of: launchAtLogin) { _, enabled in
+          guard enabled != LaunchAgentHelper.isEnabled() else { return }
           if !LaunchAgentHelper.setEnabled(enabled) {
             launchAtLogin = LaunchAgentHelper.isEnabled()
             error = L("无法更新登录启动项，请检查文件权限。", "Could not update login item. Check file permissions.")

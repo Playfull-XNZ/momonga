@@ -407,9 +407,10 @@ final class SquirrelCapsuleView: NSView {
   private func layoutExpanded(rows: [CapsuleRowLayout]) {
     let textAttrs: [NSAttributedString.Key: Any] = [.font: theme.font]
     let labelAttrs: [NSAttributedString.Key: Any] = [.font: theme.labelFont]
-    let maxLabelWidth = ceil(("8" as NSString).size(withAttributes: labelAttrs).width)
+    let showLabels = theme.candidateFormat.contains("[label]")
+    let maxLabelWidth: CGFloat = showLabels ? ceil(("8" as NSString).size(withAttributes: labelAttrs).width) : 0
     let padX = theme.capsuleItemPaddingX
-    let labelGap = theme.capsuleLabelGap
+    let labelGap: CGFloat = showLabels ? theme.capsuleLabelGap : 0
     let maxVisible = max(2, theme.capsuleExpandRows)
     let visCount = min(maxVisible, max(1, rows.count))
     self.visibleRowCount = visCount
@@ -437,7 +438,7 @@ final class SquirrelCapsuleView: NSView {
 
       if row.isSingleCharGrid {
         for (col, item) in row.items.enumerated() {
-          let label = isRowActive ? "\(col + 1)" : ""
+          let label = (showLabels && isRowActive) ? "\(col + 1)" : ""
           let text = item.text.precomposedStringWithCanonicalMapping
           let labelSize = label.isEmpty ? .zero : (label as NSString).size(withAttributes: labelAttrs)
           let textSize = (text as NSString).size(withAttributes: textAttrs)
@@ -472,7 +473,7 @@ final class SquirrelCapsuleView: NSView {
         var cursorX = expandedPaddingX
         let spacing = max(8.0, theme.capsuleItemSpacing + 4.0)
         for (col, item) in row.items.enumerated() {
-          let label = isRowActive ? "\(col + 1)" : ""
+          let label = (showLabels && isRowActive) ? "\(col + 1)" : ""
           let text = item.text.precomposedStringWithCanonicalMapping
           let labelSize = label.isEmpty ? .zero : (label as NSString).size(withAttributes: labelAttrs)
           let textSize = (text as NSString).size(withAttributes: textAttrs)

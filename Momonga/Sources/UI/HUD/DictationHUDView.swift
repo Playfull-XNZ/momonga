@@ -20,19 +20,21 @@ struct DictationHUDView: View {
       Spacer(minLength: 0)
       Group {
         if let mode = pillMode {
-          VoicePill(mode: mode, wave: vm.wave)
+          VoicePill(mode: mode, wave: vm.wave, isPresented: vm.isPresented)
             .transition(.opacity)
-        } else if case .fallback(let text, let title, let isError, let canRetryInsert) = vm.state {
+        } else if case .fallback(let id, let text, let title, let isError, let canRetryInsert) = vm.state {
           FallbackCard(
+            id: id,
             text: text,
             title: title,
             isError: isError,
             canRetryInsert: canRetryInsert,
-            onCopy: { vm.onCopyFallback?() },
+            onCopy: { vm.onCopyFallback?(text, id) },
             onRetry: { vm.onRetryFallback?() },
             onHistory: { vm.onOpenHistory?() },
-            onDismiss: { vm.onDismissFallback?() }
+            onDismiss: { vm.onDismissFallback?(id) }
           )
+          .id(id)
           .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
             if newSize.width > 0 && newSize.height > 0 {
               vm.fallbackCardSize = newSize
@@ -60,6 +62,7 @@ struct VoicePill: View {
 
   let mode: Mode
   let wave: WaveformModel
+  var isPresented: Bool = true
 
   private var text: String {
     switch mode {
@@ -80,19 +83,20 @@ struct VoicePill: View {
 
   var body: some View {
     let hasTrailingContent = !text.isEmpty || handsFreeInfo != nil
+    let textMaxWidth = handsFreeInfo != nil ? max(80, HUDMetrics.maxTextWidth - 52) : HUDMetrics.maxTextWidth
     HStack(spacing: 0) {
       ZStack {
-        WaveformBars(wave: wave)
+        WaveformBars(wave: wave, active: isPresented && !thinking)
           .opacity(thinking ? 0 : 1)
           .scaleEffect(thinking ? 0.6 : 1)
-        ThinkingDots()
+        ThinkingDots(active: isPresented && thinking)
           .opacity(thinking ? 1 : 0)
           .scaleEffect(thinking ? 1 : 0.6)
       }
       .frame(width: HUDMetrics.waveWidth, height: HUDMetrics.barMaxHeight + 2)
 
       if !text.isEmpty {
-        TailText(text: text, maxWidth: HUDMetrics.maxTextWidth, isSecondary: thinking)
+        TailText(text: text, maxWidth: textMaxWidth, isSecondary: thinking)
           .padding(.leading, HUDMetrics.textGap)
           .transition(.opacity)
       }
@@ -134,10 +138,14 @@ private struct HandsFreeBadge: View {
 
 private struct WaveformBars: View {
   let wave: WaveformModel
+  let active: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    TimelineView(.animation) { ctx in
-      let bars = wave.sample(at: ctx.date.timeIntervalSinceReferenceDate)
+    TimelineView(.animation(paused: !active || reduceMotion)) { ctx in
+      let bars = reduceMotion
+        ? [CGFloat](repeating: max(0.2, min(1.0, CGFloat(wave.inputLevel))), count: HUDMetrics.barCount)
+        : wave.sample(at: ctx.date.timeIntervalSinceReferenceDate)
       HStack(alignment: .center, spacing: HUDMetrics.barGap) {
         ForEach(0..<bars.count, id: \.self) { i in
           Capsule()
@@ -150,17 +158,20 @@ private struct WaveformBars: View {
 }
 
 private struct ThinkingDots: View {
+  let active: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
   var body: some View {
-    TimelineView(.animation) { ctx in
+    TimelineView(.animation(paused: !active || reduceMotion)) { ctx in
       let t = ctx.date.timeIntervalSinceReferenceDate
       HStack(spacing: 5) {
         ForEach(0..<3, id: \.self) { i in
-          let p = 0.5 + 0.5 * sin(t * 4.2 - Double(i) * 0.9)
+          let p = reduceMotion ? 0.65 : (0.5 + 0.5 * sin(t * 4.2 - Double(i) * 0.9))
           Circle()
             .fill(.primary)
             .frame(width: 5, height: 5)
             .opacity(0.28 + 0.72 * p)
-            .scaleEffect(0.78 + 0.32 * p)
+            .scaleEffect(reduceMotion ? 1.0 : (0.78 + 0.32 * p))
         }
       }
     }
@@ -199,6 +210,7 @@ private struct TailText: View {
 // MARK: - Fallback card
 
 private struct FallbackCard: View {
+  let id: UUID
   let text: String
   let title: String
   let isError: Bool
@@ -225,7 +237,7 @@ private struct FallbackCard: View {
         if !isError {
           HUDIconButton(symbol: "clock.arrow.circlepath", help: L("查看听写记录", "View Dictation History"), action: onHistory)
         }
-        HUDIconButton(symbol: "xmark", help: L("关闭（Esc）", "Dismiss (Esc)"), action: onDismiss)
+        HUDIconButton(symbol: "xmark", help: L("关闭", "Dismiss"), action: onDismiss)
       }
 
       Text(text)
@@ -264,8 +276,9 @@ private struct FallbackCard: View {
           }
 
           Button {
+            guard !copied else { return }
             copied = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { onCopy() }
+            onCopy()
           } label: {
             HStack(spacing: 5) {
               Image(systemName: copied ? "checkmark" : "doc.on.doc")
@@ -308,6 +321,7 @@ private struct HUDIconButton: View {
     }
     .buttonStyle(.plain)
     .help(help)
+    .accessibilityLabel(help)
     .onHover { hovering = $0 }
   }
 }

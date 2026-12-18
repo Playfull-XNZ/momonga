@@ -785,7 +785,7 @@ struct AppSettings: Codable, Equatable {
     asrProvider == .doubao && polishMode == .light && llmProvider == .asrBuiltIn
   }
 
-  private var usesLocalOnlyPolishProfiles: Bool {
+  var usesLocalOnlyPolishProfiles: Bool {
     usesLocalRecognition && !allowCloudPolishForLocalASR
   }
 
@@ -816,6 +816,7 @@ struct AppSettings: Codable, Equatable {
   var isLocalPolish: Bool {
     switch llmProvider {
     case .appleIntelligence: return true
+    case .asrBuiltIn: return doubaoService?.isLoopback == true
     case .openai where openAIAuthMode == .chatGPTOAuth: return false
     case .ollama, .custom: return ServiceEndpoint(effectiveLLMBaseURL)?.isLoopback == true
     default: return false
@@ -1022,7 +1023,7 @@ struct AppSettings: Codable, Equatable {
       }
     }
 
-    let cleanedTerms = isLocalPolish ? dictationTerms() : cloudTerms
+    let cleanedTerms = isLocalPolish ? dictationTerms(limit: 100) : Array(cloudTerms.prefix(100))
     if !cleanedTerms.isEmpty {
       parts.append("常用中英专有名词与大小写参考（如语音中有对应词请优先使用以下拼写）：\n" + cleanedTerms.joined(separator: ", "))
     }
@@ -1095,11 +1096,16 @@ final class SettingsStore {
   }
 
   func loadHistory() -> [DictationRecord] {
-    guard let data = try? Data(contentsOf: historyURL),
-          let decoded = try? JSONDecoder().decode([DictationRecord].self, from: data) else {
+    do {
+      let data = try Data(contentsOf: historyURL)
+      return try JSONDecoder().decode([DictationRecord].self, from: data)
+    } catch CocoaError.fileReadNoSuchFile {
+      return []
+    } catch {
+      let backup = appSupportDir.appendingPathComponent("history-unreadable-\(UUID().uuidString).json")
+      try? FileManager.default.copyItem(at: historyURL, to: backup)
       return []
     }
-    return decoded
   }
 
   @discardableResult

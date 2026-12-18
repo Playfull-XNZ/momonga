@@ -13,9 +13,16 @@ enum TrustedUpdate {
   }
 
   static func canSelfUpdate() async -> Bool {
+    let fm = FileManager.default
     let app = Bundle.main.bundleURL
+    let ime = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/Momonga.app")
+    guard fm.isWritableFile(atPath: app.deletingLastPathComponent().path),
+          fm.isWritableFile(atPath: ime.deletingLastPathComponent().path) else {
+      return false
+    }
     return (try? ReleaseVerifier.publicKey(in: app)) != nil
       && (try? ReleaseVerifier.verify(app, ime: false, assess: false)) != nil
+      && (try? ReleaseVerifier.verify(ime, ime: true, assess: false)) != nil
   }
 
   static func extractEmbeddedIME(to directory: URL) throws -> URL {
@@ -70,7 +77,7 @@ enum TrustedUpdate {
       try fm.copyItem(at: newIME, to: nextIME)
       guard try ReleaseVerifier.verify(nextApp, ime: false) == identity,
             try ReleaseVerifier.verify(nextIME, ime: true) == identity else {
-        throw ReleaseVerifier.rejected("Staged application verification failed")
+        throw ReleaseVerifier.rejected(L("暂存安装包校验失败", "Staged application verification failed"))
       }
       try Task.checkCancellation()
       return swap
@@ -113,9 +120,17 @@ enum TrustedUpdate {
       let journal = appStage.appendingPathComponent("transaction.plist")
       let record = ["application": app.path, "inputMethod": ime.path, "inputMethodStage": imeStage.path]
       try PropertyListEncoder().encode(record).write(to: journal, options: .atomic)
+      // Clear any pre-update IME crash-loop marker so the updated bundle starts cleanly.
+      try? FileManager.default.removeItem(
+        at: FileManager.default.temporaryDirectory.appendingPathComponent("momonga_ime_launch.json")
+      )
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/bin/sh")
-      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": FileManager.default.homeDirectoryForCurrentUser.path]
+      process.environment = [
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+        "TMPDIR": NSTemporaryDirectory(),
+      ]
       process.arguments = ["-c", Self.script, "momonga-swap", app.path, ime.path, appStage.path,
                            imeStage.path, id.uuidString, String(getpid()), String(pid)]
       process.standardInput = FileHandle.nullDevice
@@ -170,9 +185,10 @@ enum TrustedUpdate {
       exit 1
     }
     state prepared
+    trap 'rm -rf "$i" "$a"' EXIT
+    trap 'exit 1' INT TERM HUP
     wait_exit "$parent"
     trap rollback EXIT
-    trap 'exit 1' INT TERM HUP
     if [ "$oldime" -gt 1 ] && kill -0 "$oldime" 2>/dev/null; then
       kill "$oldime"
       wait_exit "$oldime"

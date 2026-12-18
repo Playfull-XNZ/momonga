@@ -227,7 +227,7 @@ struct ToggleRow: View {
 
   var body: some View {
     SettingRow(title: title, detail: detail, icon: icon) {
-      Toggle("", isOn: $isOn)
+      Toggle(title, isOn: $isOn)
         .toggleStyle(.switch)
         .controlSize(.small)
         .labelsHidden()
@@ -329,10 +329,16 @@ struct SecretField: View {
   @State private var value: String = ""
   @State private var lastLoadedValue: String = ""
   @State private var loadedAccount: KeychainAccount?
+  @State private var loadFailed = false
   @State private var saveFailed = false
   @State private var revealed = false
   @State private var loaded = false
+  @State private var saveDebounceTask: Task<Void, Never>?
   @FocusState private var focused: Bool
+
+  private var hasNonEmptyValue: Bool {
+    !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
 
   var body: some View {
     HStack(spacing: 6) {
@@ -346,14 +352,17 @@ struct SecretField: View {
       .textFieldStyle(.plain)
       .font(.system(size: 12, design: .monospaced))
       .focused($focused)
+      .onSubmit { flushSave() }
 
-      if saveFailed || account == .invalid {
+      if saveFailed || loadFailed || account == .invalid {
         Image(systemName: "exclamationmark.triangle.fill")
           .foregroundStyle(Color.warn)
           .help(account == .invalid
             ? L("请先输入有效的安全服务地址", "Enter a valid, secure endpoint first")
-            : L("未能更新钥匙串，请检查权限", "Keychain update failed. Check permissions."))
-      } else if !value.isEmpty {
+            : (loadFailed && !saveFailed
+              ? L("无法读取钥匙串，请检查系统钥匙串权限", "Unable to read from Keychain. Check Keychain permissions.")
+              : L("未能更新钥匙串，请检查权限", "Keychain update failed. Check permissions.")))
+      } else if hasNonEmptyValue {
         Image(systemName: "checkmark.seal.fill")
           .font(.system(size: 11))
           .foregroundStyle(Color.ok)
@@ -370,6 +379,7 @@ struct SecretField: View {
       }
       .buttonStyle(.plain)
       .help(revealed ? L("隐藏", "Hide") : L("显示", "Show"))
+      .accessibilityLabel(revealed ? L("隐藏", "Hide") : L("显示", "Show"))
     }
     .padding(.leading, 13)
     .padding(.trailing, 10)
@@ -378,6 +388,7 @@ struct SecretField: View {
     .disabled(account == .invalid)
     .onChange(of: isEnabled, initial: true) { _, enabled in
       guard enabled else {
+        flushSave()
         revealed = false
         focused = false
         return
@@ -386,24 +397,74 @@ struct SecretField: View {
       loadSecret(for: account)
     }
     .onChange(of: account) { _, newAccount in
-      if isEnabled { loadSecret(for: newAccount) }
+      flushSave()
+      if isEnabled {
+        loadSecret(for: newAccount)
+      } else {
+        value = ""
+        lastLoadedValue = ""
+        loadedAccount = nil
+        loadFailed = false
+        saveFailed = false
+        loaded = false
+      }
+    }
+    .onChange(of: focused) { wasFocused, isFocused in
+      if wasFocused && !isFocused {
+        flushSave()
+      }
     }
     .onChange(of: value) { _, newValue in
       guard loaded, loadedAccount == account else { return }
       guard newValue != lastLoadedValue else { return }
-      saveFailed = !KeychainStore.set(newValue, for: account)
-      if !saveFailed {
-        lastLoadedValue = newValue
-        onChange?()
+      saveDebounceTask?.cancel()
+      let targetAccount = account
+      saveDebounceTask = Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(350))
+        guard !Task.isCancelled else { return }
+        commitSecret(newValue, for: targetAccount)
       }
+    }
+    .onDisappear {
+      flushSave()
+    }
+  }
+
+  private func flushSave() {
+    saveDebounceTask?.cancel()
+    saveDebounceTask = nil
+    guard loaded, let target = loadedAccount, value != lastLoadedValue else { return }
+    commitSecret(value, for: target)
+  }
+
+  private func commitSecret(_ candidate: String, for target: KeychainAccount) {
+    let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+    let ok = KeychainStore.set(trimmed, for: target)
+    saveFailed = !ok
+    if ok {
+      loadFailed = false
+      lastLoadedValue = candidate
+      onChange?()
     }
   }
 
   private func loadSecret(for target: KeychainAccount) {
+    saveDebounceTask?.cancel()
+    saveDebounceTask = nil
     loaded = false
+    loadFailed = false
     saveFailed = false
     revealed = false
-    let fetched = KeychainStore.get(target)
+    let fetched: String
+    switch KeychainStore.readStatus(target) {
+    case .value(let val):
+      fetched = val
+    case .notFound:
+      fetched = ""
+    case .error:
+      fetched = ""
+      loadFailed = true
+    }
     lastLoadedValue = fetched
     loadedAccount = target
     value = fetched
@@ -964,6 +1025,7 @@ struct SegmentedControl<Value: Hashable>: View {
   @Environment(\.colorScheme) private var scheme
   @Environment(\.displayScale) private var displayScale
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var px: CGFloat { 1 / max(displayScale, 1) }
 
@@ -1019,7 +1081,7 @@ struct SegmentedControl<Value: Hashable>: View {
 
     Button {
       guard selection != option.value else { return }
-      withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
+      withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.0)) {
         selection = option.value
       }
     } label: {
@@ -1096,14 +1158,15 @@ private struct EqualWidthHStack: Layout {
     guard !subviews.isEmpty else { return .zero }
     let maxW = max(minItemWidth, subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0)
     let maxH = subviews.map { $0.sizeThatFits(.unspecified).height }.max() ?? 0
-    let totalW = maxW * CGFloat(subviews.count) + spacing * CGFloat(max(0, subviews.count - 1))
-    return CGSize(width: totalW, height: proposal.height ?? maxH)
+    let naturalW = maxW * CGFloat(subviews.count) + spacing * CGFloat(max(0, subviews.count - 1))
+    let finalW = proposal.width.map { min(naturalW, $0) } ?? naturalW
+    return CGSize(width: max(0, finalW), height: proposal.height ?? maxH)
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
     guard !subviews.isEmpty else { return }
     let totalSpacing = spacing * CGFloat(max(0, subviews.count - 1))
-    let cellW = (bounds.width - totalSpacing) / CGFloat(subviews.count)
+    let cellW = max(0, (bounds.width - totalSpacing) / CGFloat(subviews.count))
     var x = bounds.minX
     for view in subviews {
       view.place(
@@ -1166,6 +1229,7 @@ struct ToolbarIconButton: View {
     }
     .buttonStyle(.plain)
     .help(help)
+    .accessibilityLabel(help)
     .onHover { hovering = $0 }
   }
 }
@@ -1207,6 +1271,7 @@ struct IconButton: View {
     }
     .buttonStyle(.plain)
     .help(help)
+    .accessibilityLabel(help)
     .onHover { hovering = $0 }
     .animation(.easeOut(duration: 0.12), value: hovering)
   }

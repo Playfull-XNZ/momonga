@@ -1,5 +1,11 @@
 import sys, json, os, contextlib
-proto_out = sys.stdout
+
+# Reserve a dedicated protocol stream on a duplicated stdout FD and redirect
+# POSIX FD 1 -> FD 2 so native C++/Metal/Rust library output cannot corrupt JSON framing.
+_proto_fd = os.dup(1)
+os.dup2(2, 1)
+proto_out = os.fdopen(_proto_fd, "w", encoding="utf-8", buffering=1)
+sys.stdout = sys.stderr
 
 def emit(obj):
     print(json.dumps(obj, ensure_ascii=False), file=proto_out, flush=True)

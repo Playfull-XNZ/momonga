@@ -113,10 +113,10 @@ struct InputMethodPage: View {
             RowDivider()
             SettingRow(
               title: L("新词保护", "New Word Guard"),
-              detail: RimeConfigManager.shared.supportsWordGuard ? L("同一词语输入达到指定次数后再记入用户词库；在候选栏按 ⌃⇧⌫ 可移除误记词条", "Saves new words after repeated use; press ⌃⇧⌫ on a candidate to remove it") : L("当前拼音方案未启用新词保护扩展", "The current Pinyin scheme does not have the New Word Guard extension enabled")
+              detail: coordinator.rimeSupportsWordGuard ? L("同一词语输入达到指定次数后再记入用户词库；在候选栏按 ⌃⇧⌫ 可移除误记词条", "Saves new words after repeated use; press ⌃⇧⌫ on a candidate to remove it") : L("当前拼音方案未启用新词保护扩展", "The current Pinyin scheme does not have the New Word Guard extension enabled")
             ) {
               ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
-                .disabled(!RimeConfigManager.shared.supportsWordGuard)
+                .disabled(!coordinator.rimeSupportsWordGuard)
             }
           }
         }
@@ -385,10 +385,14 @@ private struct AsciiAppOption: Identifiable, Hashable {
 
 @MainActor
 private enum AppNameCache {
-  private static var cache: [String: String] = [:]
+  private static var cache: [String: String?] = [:]
+  private static let maxEntries = 128
 
   static func displayName(for bundleID: String, fallbackMap: [String: String]) -> String {
-    if let hit = cache[bundleID] { return hit }
+    if let hit = cache[bundleID] {
+      return hit ?? fallbackMap[bundleID] ?? bundleID
+    }
+    if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
     if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
        let localized = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
        !localized.isEmpty {
@@ -403,6 +407,7 @@ private enum AppNameCache {
         return cleaned
       }
     }
+    cache[bundleID] = .some(nil)
     if let preset = fallbackMap[bundleID] {
       return preset
     }

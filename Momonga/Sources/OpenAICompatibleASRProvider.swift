@@ -20,7 +20,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   }
 
   func start() async throws {
-    _ = try resolveEndpointURL()
+    _ = try resolveEndpoint()
 
     let model = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else {
@@ -71,11 +71,14 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       return (false, snapshot)
     }
 
-    if cancelled || pcm.isEmpty {
+    if cancelled {
+      throw CancellationError()
+    }
+    if pcm.isEmpty {
       return ASRResult(text: "")
     }
 
-    let endpoint = try resolveEndpointURL()
+    let endpoint = try resolveEndpoint()
     let model = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else {
       throw NSError(
@@ -87,7 +90,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     let wavData = WAVEncoder.encode(pcm16kMono: pcm)
 
-    var req = URLRequest(url: endpoint)
+    var req = URLRequest(url: endpoint.url)
     req.httpMethod = "POST"
     req.timeoutInterval = 30.0
     req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -106,11 +109,11 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     let data: Data
     let response: URLResponse
     do {
-      (data, response) = try await performRequest(req)
+      (data, response) = try await performRequest(req, endpoint: endpoint)
     } catch {
       let cancelled = lock.withLock { isCancelled }
       if cancelled {
-        return ASRResult(text: "")
+        throw CancellationError()
       }
       throw error
     }
@@ -176,7 +179,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     settings.openAIASRPreset == .dashscope
   }
 
-  private func resolveEndpointURL() throws -> URL {
+  private func resolveEndpoint() throws -> ServiceEndpoint {
     let base = settings.effectiveOpenAIASRBaseURL
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -193,14 +196,14 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     } else {
       endpointString = base.hasSuffix("/audio/transcriptions") ? base : "\(base)/audio/transcriptions"
     }
-    guard let url = ServiceEndpoint(endpointString)?.url else {
+    guard let endpoint = ServiceEndpoint(endpointString) else {
       throw NSError(
         domain: "OpenAICompatibleASR",
         code: -1,
         userInfo: [NSLocalizedDescriptionKey: L("接口地址无效：\(base)", "Invalid endpoint URL: \(base)")]
       )
     }
-    return url
+    return endpoint
   }
 
   private func buildDashScopeChatAudioBody(wavData: Data, model: String) throws -> Data {
@@ -319,9 +322,8 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     return body
   }
 
-  private func performRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.waitsForConnectivity = false
+  private func performRequest(_ request: URLRequest, endpoint: ServiceEndpoint) async throws -> (Data, URLResponse) {
+    let cfg = ServiceTransport.ephemeralConfiguration(for: endpoint)
     let session = URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
     defer {
       session.finishTasksAndInvalidate()
@@ -329,8 +331,8 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data, URLResponse), Error>) in
-        let taskToStart: URLSessionDataTask? = lock.withLock {
-          if isCancelled { return nil }
+        let started: Bool = lock.withLock {
+          if isCancelled { return false }
           activeSession = session
           let task = session.dataTask(with: request) { [weak self] data, response, error in
             self?.lock.withLock {
@@ -350,11 +352,10 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
             }
           }
           activeTask = task
-          return task
-        }
-        if let task = taskToStart {
           task.resume()
-        } else {
+          return true
+        }
+        if !started {
           cont.resume(throwing: CancellationError())
         }
       }

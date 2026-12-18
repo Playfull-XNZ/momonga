@@ -49,7 +49,7 @@ struct GeneralPage: View {
             detail: L("登录时在后台运行以监听听写快捷键；拼音输入法由系统自动管理", "Runs in the background at login to listen for dictation shortcuts; the Pinyin input method is managed automatically by macOS"),
             icon: "power"
           ) {
-            Toggle("", isOn: $launchAtLogin)
+            Toggle(L("登录时启动听写", "Start Dictation at Login"), isOn: $launchAtLogin)
               .toggleStyle(.switch)
               .controlSize(.small)
               .labelsHidden()
@@ -57,7 +57,7 @@ struct GeneralPage: View {
                 guard on != LaunchAgentHelper.isEnabled() else { return }
                 if !LaunchAgentHelper.setEnabled(on) {
                   launchAtLogin = LaunchAgentHelper.isEnabled()
-                  flashApp(false, L("无法更新登录启动项，请确认应用已安装至“应用程序”文件夹。", "Unable to update login item. Ensure Momonga is installed in Applications."))
+                  flashApp(false, L("无法更新登录启动项，请检查文件权限。", "Unable to update login item. Check file permissions."))
                 }
               }
           }
@@ -160,23 +160,24 @@ struct GeneralPage: View {
         Card {
           coreVersionRow
           if updater.wanxiangInstalled {
-            let wanxiangInactive = updater.activeScheme != .wanxiang
+            let wanxiangInactive = updater.activeScheme != nil && updater.activeScheme != .wanxiang
             RowDivider(leading: 54)
 
             updateItemRow(
               kind: .wanxiangDicts,
               icon: "books.vertical",
-              detail: dictsDetail,
+              detail: dictsDetail(inactive: wanxiangInactive),
               hasUpdate: !wanxiangInactive && updater.hasDictsUpdate,
               remoteAvailable: updater.remoteDicts != nil,
-              sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+              sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
+              isInactive: wanxiangInactive
             )
             RowDivider(leading: 54)
 
             updateItemRow(
               kind: .wanxiangSchema,
               icon: "doc.text",
-              detail: schemaDetail,
+              detail: schemaDetail(inactive: wanxiangInactive),
               hasUpdate: !wanxiangInactive && updater.hasSchemaUpdate,
               remoteAvailable: updater.remoteSchema != nil,
               sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
@@ -188,10 +189,11 @@ struct GeneralPage: View {
             updateItemRow(
               kind: .wanxiangGrammar,
               icon: "brain",
-              detail: grammarDetail,
+              detail: grammarDetail(inactive: wanxiangInactive),
               hasUpdate: !wanxiangInactive && updater.hasGrammarUpdate,
               remoteAvailable: updater.remoteGrammar != nil,
               sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
+              isInactive: wanxiangInactive,
               onUninstall: updater.localGrammarDate != nil ? { confirmUninstallGrammar = true } : nil
             )
           }
@@ -330,9 +332,9 @@ struct GeneralPage: View {
         ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? "")
       )
     }
-    .alert(L("卸载万象语法模型？", "Remove Wanxiang Grammar Model?"), isPresented: $confirmUninstallGrammar) {
+    .alert(L("卸载万象语法模型？", "Uninstall Wanxiang Grammar Model?"), isPresented: $confirmUninstallGrammar) {
       Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("卸载", "Remove"), role: .destructive) {
+      Button(L("卸载", "Uninstall"), role: .destructive) {
         Task { await updater.uninstallGrammar() }
       }
     } message: {
@@ -493,7 +495,7 @@ struct GeneralPage: View {
   private var iceVersionRow: some View {
     let isUpdatingIce = updater.activeUpdateKind == .icePinyin
     let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingIce)
-    let isInactive = updater.activeScheme != .ice
+    let isInactive = updater.activeScheme != nil && updater.activeScheme != .ice
 
     return HStack(alignment: .center, spacing: 12) {
       RowIcon(symbol: "snowflake")
@@ -728,22 +730,23 @@ struct GeneralPage: View {
                   latest: updater.hasMomongaAppUpdate ? updater.remoteMomongaRelease?.latestTag : nil)
   }
 
-  private var dictsDetail: String {
-    dateDetail(updater.localDictsDate, latest: updater.hasDictsUpdate ? updater.remoteDicts?.updatedAt : nil)
+  private func dictsDetail(inactive: Bool) -> String {
+    dateDetail(updater.localDictsDate, latest: (!inactive && updater.hasDictsUpdate) ? updater.remoteDicts?.updatedAt : nil)
   }
 
-  private var schemaDetail: String {
-    versionDetail(updater.localSchemaVersion, latest: updater.hasSchemaUpdate ? updater.remoteSchema?.versionLabel : nil)
+  private func schemaDetail(inactive: Bool) -> String {
+    versionDetail(updater.localSchemaVersion, latest: (!inactive && updater.hasSchemaUpdate) ? updater.remoteSchema?.versionLabel : nil)
   }
 
-  private var grammarDetail: String {
+  private func grammarDetail(inactive: Bool) -> String {
     if updater.localGrammarDate == nil {
       let size = updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
         ?? L("约 384 MB", "About 384 MB")
       return L("可选 · \(size)", "Optional · \(size)")
     }
-    let date = dateDetail(updater.localGrammarDate, latest: updater.hasGrammarUpdate ? updater.remoteGrammar?.updatedAt : nil)
-    guard !updater.hasGrammarUpdate, updater.localGrammarSizeBytes > 0 else { return date }
+    let showUpdate = !inactive && updater.hasGrammarUpdate
+    let date = dateDetail(updater.localGrammarDate, latest: showUpdate ? updater.remoteGrammar?.updatedAt : nil)
+    guard !showUpdate, updater.localGrammarSizeBytes > 0 else { return date }
     return "\(date) · \(WanxiangUpdateManager.formatBytes(updater.localGrammarSizeBytes))"
   }
 
@@ -764,11 +767,16 @@ struct GeneralPage: View {
     panel.nameFieldStringValue = "Momonga-Backup-\(df.string(from: Date())).zip"
     panel.title = L("导出配置备份", "Export Configuration Backup")
     guard panel.runModal() == .OK, let url = panel.url else { return }
-    switch RimeConfigManager.shared.exportBackup(to: url) {
-    case .success(let count):
-      flashBackup(true, L("已导出 \(count) 项配置文件", count == 1 ? "Exported 1 configuration file" : "Exported \(count) configuration files"))
-    case .failure(let err):
-      flashBackup(false, L("导出失败：\(err.localizedDescription)", "Export failed: \(err.localizedDescription)"))
+    Task {
+      let result = await Task.detached(priority: .userInitiated) {
+        RimeConfigManager.shared.exportBackup(to: url)
+      }.value
+      switch result {
+      case .success(let count):
+        flashBackup(true, L("已导出 \(count) 项配置文件", count == 1 ? "Exported 1 configuration file" : "Exported \(count) configuration files"))
+      case .failure(let err):
+        flashBackup(false, L("导出失败：\(err.localizedDescription)", "Export failed: \(err.localizedDescription)"))
+      }
     }
   }
 

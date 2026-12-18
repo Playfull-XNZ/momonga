@@ -48,6 +48,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   var statusItem: NSStatusItem?
   var iCloudSync: SquirrelICloudSync?
   var dictationBridge: SquirrelDictationBridge?
+  private var workspaceObservers: [NSObjectProtocol] = []
+  private var distributedObservers: [NSObjectProtocol] = []
 #if canImport(Sparkle)
   let updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
   var supportsGentleScheduledUpdateReminders: Bool {
@@ -101,6 +103,14 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     dictationBridge = nil
     iCloudSync?.stop()
     iCloudSync = nil
+    for token in workspaceObservers {
+      NSWorkspace.shared.notificationCenter.removeObserver(token)
+    }
+    workspaceObservers.removeAll()
+    for token in distributedObservers {
+      DistributedNotificationCenter.default().removeObserver(token)
+    }
+    distributedObservers.removeAll()
     // swiftlint:disable:next notification_center_detachment
     NotificationCenter.default.removeObserver(self)
     DistributedNotificationCenter.default().removeObserver(self)
@@ -122,7 +132,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   private func beginDeployment(id: String?) {
-    guard deploymentID == nil, !rimeAPI.is_maintenance_mode(), iCloudSync?.isAwaitingCompletion != true else {
+    guard deploymentID == nil, !rimeAPI.is_maintenance_mode(), iCloudSync?.isLibrimeSyncActive != true else {
       if let id { sendDeploymentResult(id, false) }
       return
     }
@@ -175,12 +185,26 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     let lang = obj["appLanguage"] as? String ?? "system"
     let isEn = resolveMenuIsEnglish(appLanguage: lang)
     let hotKeyStr: String
+    var formattedKeys: [String] = []
     if let hk = obj["hotKey"] as? [String: Any],
        let keyCode = hk["keyCode"] as? Int,
        let mods = hk["carbonModifiers"] as? Int {
-      hotKeyStr = Self.formatHotKey(keyCode: keyCode, carbonModifiers: mods, isEnglish: isEn)
-    } else {
+      let s = Self.formatHotKey(keyCode: keyCode, carbonModifiers: mods, isEnglish: isEn)
+      if !s.isEmpty { formattedKeys.append(s) }
+    }
+    if let extra = obj["additionalHotKeys"] as? [[String: Any]] {
+      for hk in extra {
+        if let keyCode = hk["keyCode"] as? Int,
+           let mods = hk["carbonModifiers"] as? Int {
+          let s = Self.formatHotKey(keyCode: keyCode, carbonModifiers: mods, isEnglish: isEn)
+          if !s.isEmpty && !formattedKeys.contains(s) { formattedKeys.append(s) }
+        }
+      }
+    }
+    if formattedKeys.isEmpty {
       hotKeyStr = "⌃⌥D"
+    } else {
+      hotKeyStr = formattedKeys.prefix(2).joined(separator: " / ") + (formattedKeys.count > 2 ? "…" : "")
     }
     return CompanionState(dictationEnabled: enabled, hotKeyDisplay: hotKeyStr, appLanguage: lang)
   }
@@ -275,7 +299,16 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     case kVK_ANSI_Comma: keyName = ","
     case kVK_ANSI_Period: keyName = "."
     case kVK_ANSI_Slash: keyName = "/"
-    default: keyName = ""
+    case kVK_ForwardDelete: keyName = "⌦"
+    case kVK_Home: keyName = "↖"
+    case kVK_End: keyName = "↘"
+    case kVK_PageUp: keyName = "⇞"
+    case kVK_PageDown: keyName = "⇟"
+    case kVK_LeftArrow: keyName = "←"
+    case kVK_RightArrow: keyName = "→"
+    case kVK_DownArrow: keyName = "↓"
+    case kVK_UpArrow: keyName = "↑"
+    default: keyName = "Key(\(keyCode))"
     }
     if !keyName.isEmpty { parts.append(keyName) }
     return parts.joined()
@@ -352,25 +385,34 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   static func showMessage(msgText: String?) {
     let center = UNUserNotificationCenter.current()
-    center.requestAuthorization(options: [.alert, .provisional]) { _, error in
-      if let error = error {
-        print("User notification authorization error: \(error.localizedDescription)")
+    func deliver() {
+      let content = UNMutableNotificationContent()
+      content.title = NSLocalizedString("Squirrel", comment: "")
+      if let msgText = msgText {
+        content.subtitle = msgText
+      }
+      content.interruptionLevel = .active
+      let request = UNNotificationRequest(identifier: Self.notificationIdentifier, content: content, trigger: nil)
+      center.add(request) { error in
+        if let error = error {
+          print("User notification request error: \(error.localizedDescription)")
+        }
       }
     }
     center.getNotificationSettings { settings in
-      if (settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional) && settings.alertSetting == .enabled {
-        let content = UNMutableNotificationContent()
-        content.title = NSLocalizedString("Squirrel", comment: "")
-        if let msgText = msgText {
-          content.subtitle = msgText
-        }
-        content.interruptionLevel = .active
-        let request = UNNotificationRequest(identifier: Self.notificationIdentifier, content: content, trigger: nil)
-        center.add(request) { error in
+      switch settings.authorizationStatus {
+      case .notDetermined:
+        center.requestAuthorization(options: [.alert, .provisional]) { granted, error in
           if let error = error {
-            print("User notification request error: \(error.localizedDescription)")
+            print("User notification authorization error: \(error.localizedDescription)")
+          } else if granted {
+            deliver()
           }
         }
+      case .authorized, .provisional:
+        if settings.alertSetting == .enabled { deliver() }
+      default:
+        break
       }
     }
   }
@@ -386,13 +428,15 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     // swiftlint:enable identifier_name
     rimeAPI.set_notification_handler(notification_handler, context_object)
 
+    guard let sharedSupportPath = Bundle.main.sharedSupportPath else { return }
+    let bundleVersion = Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as? String ?? "0.0.0"
     var traits = RimeTraits.rimeStructInit()
-    traits.setCString(Bundle.main.sharedSupportPath!, to: \.shared_data_dir)
+    traits.setCString(sharedSupportPath, to: \.shared_data_dir)
     traits.setCString(SquirrelApp.userDir.path(), to: \.user_data_dir)
     traits.setCString(SquirrelApp.logDir.path(), to: \.log_dir)
     traits.setCString("Momonga", to: \.distribution_code_name)
     traits.setCString("小飞鼠", to: \.distribution_name)
-    traits.setCString(Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as! String, to: \.distribution_version)
+    traits.setCString(bundleVersion, to: \.distribution_version)
     traits.setCString("rime.momonga", to: \.app_name)
     rimeAPI.setup(&traits)
   }
@@ -472,20 +516,24 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   func addObservers() {
     let center = NSWorkspace.shared.notificationCenter
-    center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil, using: workspaceWillPowerOff)
+    workspaceObservers.append(
+      center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main, using: workspaceWillPowerOff)
+    )
 
     let notifCenter = DistributedNotificationCenter.default()
-    notifCenter.addObserver(forName: .init("MomongaHealthCheck"), object: nil, queue: .main) { [weak self] note in
-      guard let self, self.config?.isOpen == true, !self.rimeAPI.is_maintenance_mode(),
-            let nonce = note.object as? String, UUID(uuidString: nonce) != nil,
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
-      DistributedNotificationCenter.default().postNotificationName(.init("MomongaHealthReply"), object: nonce,
-        userInfo: ["version": version], deliverImmediately: true)
-    }
-    notifCenter.addObserver(forName: .init("MomongaReloadNotification"), object: nil, queue: .main, using: rimeNeedsReload)
-    notifCenter.addObserver(forName: .init("MomongaSyncNotification"), object: nil, queue: nil, using: rimeNeedsSync)
-    notifCenter.addObserver(forName: .init("MomongaToggleASCIIModeNotification"), object: nil, queue: nil, using: rimeToggleASCIIMode)
-    notifCenter.addObserver(forName: .init("MomongaGetASCIIModeNotification"), object: nil, queue: nil, using: rimeGetASCIIMode)
+    distributedObservers.append(
+      notifCenter.addObserver(forName: .init("MomongaHealthCheck"), object: nil, queue: .main) { [weak self] note in
+        guard let self, self.config?.isOpen == true, !self.rimeAPI.is_maintenance_mode(),
+              let nonce = note.object as? String, UUID(uuidString: nonce) != nil,
+              let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
+        DistributedNotificationCenter.default().postNotificationName(.init("MomongaHealthReply"), object: nonce,
+          userInfo: ["version": version], deliverImmediately: true)
+      }
+    )
+    distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaReloadNotification"), object: nil, queue: .main, using: rimeNeedsReload))
+    distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaSyncNotification"), object: nil, queue: .main, using: rimeNeedsSync))
+    distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaToggleASCIIModeNotification"), object: nil, queue: .main, using: rimeToggleASCIIMode))
+    distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaGetASCIIModeNotification"), object: nil, queue: .main, using: rimeGetASCIIMode))
     // Suspension behavior matters: the default coalescing holds notifications
     // back while the process is inactive, which is exactly the state Squirrel
     // enters when the user switches away — the icon would fail to hide until
@@ -541,7 +589,8 @@ fileprivate final class DeploymentEvents: @unchecked Sendable {
 }
 
 private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessionId: RimeSessionId, messageTypeC: UnsafePointer<CChar>?, messageValueC: UnsafePointer<CChar>?) {
-  let delegate: SquirrelApplicationDelegate = Unmanaged<SquirrelApplicationDelegate>.fromOpaque(contextObject!).takeUnretainedValue()
+  guard let contextObject else { return }
+  let delegate: SquirrelApplicationDelegate = Unmanaged<SquirrelApplicationDelegate>.fromOpaque(contextObject).takeUnretainedValue()
 
   let messageType = messageTypeC.map { String(cString: $0) }
   let messageValue = messageValueC.map { String(cString: $0) }
@@ -571,19 +620,15 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
     }
     if let optionName = optionName {
       optionName.withCString { name in
-        func shortLabel() -> String? {
-          let stateLabelShort = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, true)
-          return stateLabelShort.asString
-        }
-        func longLabel() -> String? {
-          let stateLabelLong = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, false)
-          return stateLabelLong.asString
-        }
+        let short = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, true).asString
+        let long = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, false).asString
         if optionName == "ascii_mode" {
-          delegate.updateStatusIcon(asciiMode: state, schemaLabel: shortLabel())
+          delegate.updateStatusIcon(asciiMode: state, schemaLabel: short)
         }
-        if delegate.enableNotifications {
-          delegate.showStatusMessage(msgTextLong: longLabel(), msgTextShort: shortLabel())
+        DispatchQueue.main.async {
+          if delegate.enableNotifications {
+            delegate.showStatusMessage(msgTextLong: long, msgTextShort: short)
+          }
         }
       }
     }
@@ -602,11 +647,14 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
     return
   }
 
-  if delegate.enableNotifications {
-    if messageType == "schema", let messageValue = messageValue, let schemaName = try? /^[^\/]*\/(.*)$/.firstMatch(in: messageValue)?.output.1 {
-      delegate.showStatusMessage(msgTextLong: String(schemaName), msgTextShort: String(schemaName))
-      return
+  if messageType == "schema", let messageValue = messageValue, let schemaName = try? /^[^\/]*\/(.*)$/.firstMatch(in: messageValue)?.output.1 {
+    let name = String(schemaName)
+    DispatchQueue.main.async {
+      if delegate.enableNotifications {
+        delegate.showStatusMessage(msgTextLong: name, msgTextShort: name)
+      }
     }
+    return
   }
 }
 

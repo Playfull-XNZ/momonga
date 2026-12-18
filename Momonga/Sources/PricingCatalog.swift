@@ -100,32 +100,41 @@ enum PricingCatalog {
       return LLMPricingRule(inputPerMillion: 0, cachedInputPerMillion: nil, outputPerMillion: 0, currency: .cny, isFree: true)
     }
     let m = modelID.lowercased()
-    if m.contains("gpt-4.1-nano") {
-      return LLMPricingRule(inputPerMillion: 0.10, cachedInputPerMillion: 0.025, outputPerMillion: 0.40, currency: .usd, isFree: false)
-    }
-    if m.contains("gpt-4.1-mini") {
-      return LLMPricingRule(inputPerMillion: 0.40, cachedInputPerMillion: 0.10, outputPerMillion: 1.60, currency: .usd, isFree: false)
-    }
-    if m.contains("gpt-4o-mini") {
-      return LLMPricingRule(inputPerMillion: 0.15, cachedInputPerMillion: 0.075, outputPerMillion: 0.60, currency: .usd, isFree: false)
-    }
-    if m.contains("deepseek-chat") {
-      return LLMPricingRule(inputPerMillion: 2.0, cachedInputPerMillion: 0.5, outputPerMillion: 8.0, currency: .cny, isFree: false)
-    }
-    if m.contains("qwen-turbo") || m.contains("qwen-flash") {
-      return LLMPricingRule(inputPerMillion: 0.3, cachedInputPerMillion: 0.12, outputPerMillion: 0.6, currency: .cny, isFree: false)
-    }
-    if m.contains("qwen-plus") {
-      return LLMPricingRule(inputPerMillion: 0.8, cachedInputPerMillion: 0.32, outputPerMillion: 2.0, currency: .cny, isFree: false)
-    }
-    if m.contains("gemini-2.5-flash-lite") {
-      return LLMPricingRule(inputPerMillion: 0.10, cachedInputPerMillion: 0.025, outputPerMillion: 0.40, currency: .usd, isFree: false)
-    }
-    if m.contains("gemini-2.5-flash") {
-      return LLMPricingRule(inputPerMillion: 0.30, cachedInputPerMillion: 0.075, outputPerMillion: 2.50, currency: .usd, isFree: false)
-    }
-    if m.contains("doubao-seed-1-6-flash") || m.contains("doubao-1-5-lite") {
-      return LLMPricingRule(inputPerMillion: 0.15, cachedInputPerMillion: 0.03, outputPerMillion: 1.50, currency: .cny, isFree: false)
+    switch provider {
+    case .openai:
+      if m.contains("gpt-4.1-nano") {
+        return LLMPricingRule(inputPerMillion: 0.10, cachedInputPerMillion: 0.025, outputPerMillion: 0.40, currency: .usd, isFree: false)
+      }
+      if m.contains("gpt-4.1-mini") {
+        return LLMPricingRule(inputPerMillion: 0.40, cachedInputPerMillion: 0.10, outputPerMillion: 1.60, currency: .usd, isFree: false)
+      }
+      if m.contains("gpt-4o-mini") {
+        return LLMPricingRule(inputPerMillion: 0.15, cachedInputPerMillion: 0.075, outputPerMillion: 0.60, currency: .usd, isFree: false)
+      }
+    case .deepseek:
+      if m.contains("deepseek-chat") {
+        return LLMPricingRule(inputPerMillion: 2.0, cachedInputPerMillion: 0.5, outputPerMillion: 8.0, currency: .cny, isFree: false)
+      }
+    case .dashscope:
+      if m.contains("qwen-turbo") || m.contains("qwen-flash") {
+        return LLMPricingRule(inputPerMillion: 0.3, cachedInputPerMillion: 0.12, outputPerMillion: 0.6, currency: .cny, isFree: false)
+      }
+      if m.contains("qwen-plus") {
+        return LLMPricingRule(inputPerMillion: 0.8, cachedInputPerMillion: 0.32, outputPerMillion: 2.0, currency: .cny, isFree: false)
+      }
+    case .gemini:
+      if m.contains("gemini-2.5-flash-lite") {
+        return LLMPricingRule(inputPerMillion: 0.10, cachedInputPerMillion: 0.025, outputPerMillion: 0.40, currency: .usd, isFree: false)
+      }
+      if m.contains("gemini-2.5-flash") {
+        return LLMPricingRule(inputPerMillion: 0.30, cachedInputPerMillion: 0.075, outputPerMillion: 2.50, currency: .usd, isFree: false)
+      }
+    case .volcArk:
+      if m.contains("doubao-seed-1-6-flash") || m.contains("doubao-1-5-lite") {
+        return LLMPricingRule(inputPerMillion: 0.15, cachedInputPerMillion: 0.03, outputPerMillion: 1.50, currency: .cny, isFree: false)
+      }
+    case .openrouter, .custom, .asrBuiltIn, .ollama, .appleIntelligence:
+      break
     }
     return nil
   }
@@ -156,6 +165,9 @@ enum PricingCatalog {
     if let ov = settings.priceOverrides[key] {
       let out = ov.secondaryRate ?? ov.primaryRate
       return "\(ov.currency.symbol)\(trimRate(ov.primaryRate)) / \(ov.currency.symbol)\(trimRate(out)) \(L("每百万 Token", "per 1M tokens"))"
+    }
+    if settings.isLocalPolish {
+      return L("免费", "Free")
     }
     return builtInLLMRule(provider: settings.llmProvider, modelID: settings.llmModel)?.referenceLabel ?? L("未设单价", "Unpriced")
   }
@@ -335,6 +347,20 @@ enum PricingCatalog {
       )
     }
 
+    if settings.isLocalPolish {
+      return LLMUsage(
+        providerID: providerID,
+        modelID: modelID,
+        promptTokens: promptTokens,
+        cachedPromptTokens: cachedPromptTokens,
+        completionTokens: completionTokens,
+        isEstimatedTokens: isEstimatedTokens,
+        costMicros: 0,
+        currency: settings.displayCurrency,
+        accuracy: .exact
+      )
+    }
+
     guard let rule = builtInLLMRule(provider: settings.llmProvider, modelID: modelID) else {
       return LLMUsage(
         providerID: providerID,
@@ -431,9 +457,16 @@ enum PricingCatalog {
   }
 
   static func trimRate(_ value: Double) -> String {
-    if value == floor(value) { return String(format: "%.0f", value) }
-    if (value * 10) == floor(value * 10) { return String(format: "%.1f", value) }
-    if (value * 100) == floor(value * 100) { return String(format: "%.2f", value) }
-    return String(format: "%.3f", value)
+    guard value.isFinite else { return "0" }
+    let eps = 1e-9
+    if abs(value - value.rounded()) < eps { return String(format: "%.0f", value) }
+    if abs(value * 10 - (value * 10).rounded()) < eps { return String(format: "%.1f", value) }
+    if abs(value * 100 - (value * 100).rounded()) < eps { return String(format: "%.2f", value) }
+    if abs(value * 1000 - (value * 1000).rounded()) < eps { return String(format: "%.3f", value) }
+    var str = String(format: "%.4f", value)
+    while str.contains(".") && (str.hasSuffix("0") || str.hasSuffix(".")) {
+      str.removeLast()
+    }
+    return str
   }
 }

@@ -5,6 +5,7 @@ import Foundation
 // Resource IDs: volc.seedasr.sauc.duration (hourly) / volc.seedasr.sauc.concurrent (concurrent)
 final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketDelegate, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
+  var onError: ((Error) -> Void)?
 
   private let settings: AppSettings
   private let apiKey: String
@@ -20,6 +21,7 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   private var terminalError: Error?
   private var isFinished = false
   private var isCancelled = false
+  private var receiveLoopActive = false
   private let lock = NSLock()
 
   init(settings: AppSettings, credential: (KeychainAccount) -> String = KeychainStore.get) {
@@ -31,9 +33,10 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   }
 
   func start() async throws {
-    guard let url = settings.doubaoService?.url else {
+    guard let service = settings.doubaoService else {
       throw NSError(domain: "DoubaoASR", code: -1, userInfo: [NSLocalizedDescriptionKey: L("豆包语音服务地址无效", "Invalid Doubao Speech endpoint URL")])
     }
+    let url = service.url
 
     var req = URLRequest(url: url)
     req.timeoutInterval = 15
@@ -54,8 +57,7 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
       req.setValue(accessKey, forHTTPHeaderField: "X-Api-Access-Key")
     }
 
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.waitsForConnectivity = false
+    let cfg = ServiceTransport.ephemeralConfiguration(for: service)
     let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     let wsTask = urlSession.webSocketTask(with: req)
 
@@ -101,18 +103,39 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
 
   func finish(finalChunk: Data) async throws -> ASRResult {
     defer { cleanup() }
-    try lock.withLock {
+    let earlyResult: ASRResult? = try lock.withLock {
       if isCancelled { throw CancellationError() }
       if let error = terminalError { throw error }
-      if isFinished { throw URLError(.networkConnectionLost) }
+      if isFinished {
+        return ASRResult(
+          text: latestText.trimmingCharacters(in: .whitespacesAndNewlines),
+          serverAudioDurationMs: serverAudioDurationMs
+        )
+      }
+      return nil
     }
+    if let earlyResult { return earlyResult }
 
-    try await send(.data(buildAudioFrame(pcm: finalChunk, isLast: true)), using: lock.withLock { task })
+    // Chunk oversized pre-buffer audio into 6400B (200ms) packets so SAUC v3 never rejects a large final frame.
+    let chunkSize = 6400
+    let wsTask = lock.withLock { task }
+    if finalChunk.count > chunkSize {
+      var offset = 0
+      while offset + chunkSize < finalChunk.count {
+        let slice = Data(finalChunk[offset..<(offset + chunkSize)])
+        try await send(.data(buildAudioFrame(pcm: slice, isLast: false)), using: wsTask)
+        offset += chunkSize
+      }
+      let tail = Data(finalChunk[offset..<finalChunk.count])
+      try await send(.data(buildAudioFrame(pcm: tail, isLast: true)), using: wsTask)
+    } else {
+      try await send(.data(buildAudioFrame(pcm: finalChunk, isLast: true)), using: wsTask)
+    }
 
     return try await waitForFinal()
   }
 
-  func waitForFinal(timeout: TimeInterval = 6) async throws -> ASRResult {
+  func waitForFinal(timeout: TimeInterval = 15) async throws -> ASRResult {
     let result: ASRResult = try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { cont in
         enum FinishState {
@@ -192,6 +215,24 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
     resolveOpen(error: nil)
   }
 
+  func urlSession(
+    _ session: URLSession,
+    webSocketTask: URLSessionWebSocketTask,
+    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+    reason: Data?
+  ) {
+    let reasonText = reason.flatMap { String(data: $0, encoding: .utf8) }?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffix = (reasonText?.isEmpty == false) ? L("：\(reasonText!)", ": \(reasonText!)") : ""
+    let closeErr = NSError(
+      domain: "DoubaoASR",
+      code: Int(closeCode.rawValue),
+      userInfo: [NSLocalizedDescriptionKey: L("识别连接已关闭（\(closeCode.rawValue)）\(suffix)", "Recognition connection closed (\(closeCode.rawValue))\(suffix)")]
+    )
+    resolveOpen(error: closeErr)
+    resolveTransportClosure(error: closeErr)
+  }
+
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     if let err = error {
       var detail = err.localizedDescription
@@ -204,7 +245,19 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
       resolveFinal(text: nil, error: wrapped)
     } else {
       resolveOpen(error: NSError(domain: "DoubaoASR", code: -3, userInfo: [NSLocalizedDescriptionKey: L("服务连接提前断开", "Connection closed unexpectedly")]))
-      resolveFinal(text: nil, error: URLError(.networkConnectionLost))
+      resolveTransportClosure(error: URLError(.networkConnectionLost))
+    }
+  }
+
+  private func resolveTransportClosure(error: Error) {
+    // If a receive() loop is active, allow buffered final frames to drain briefly before failing.
+    let activeLoop = lock.withLock { receiveLoopActive && !isFinished && !isCancelled }
+    if activeLoop {
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) { [weak self] in
+        self?.resolveFinal(text: nil, error: error)
+      }
+    } else {
+      resolveFinal(text: nil, error: error)
     }
   }
 
@@ -218,7 +271,7 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
       "enable_ddc": settings.shouldEnableDoubaoDDC,
       "show_utterances": true
     ]
-    if settings.doubaoEnableNonstream && settings.doubaoEndpoint.contains("bigmodel_async") {
+    if settings.doubaoEnableNonstream && (settings.doubaoService?.url.path ?? "").contains("bigmodel_async") {
       requestObj["enable_nonstream"] = true
     }
 
@@ -280,11 +333,15 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   // MARK: - Receive Loop & Frame Decoding
 
   private func startReceiveLoop() {
-    let wsTask = lock.withLock { task }
+    let wsTask = lock.withLock { () -> URLSessionWebSocketTask? in
+      receiveLoopActive = (task != nil)
+      return task
+    }
     wsTask?.receive { [weak self] result in
       guard let self = self else { return }
       switch result {
       case .failure(let err):
+        self.lock.withLock { self.receiveLoopActive = false }
         self.resolveFinal(text: nil, error: err)
       case .success(let message):
         switch message {
@@ -297,7 +354,11 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
         @unknown default:
           break
         }
-        let shouldContinue = self.lock.withLock { !self.isCancelled && !self.isFinished }
+        let shouldContinue = self.lock.withLock { () -> Bool in
+          let cont = !self.isCancelled && !self.isFinished
+          if !cont { self.receiveLoopActive = false }
+          return cont
+        }
         if shouldContinue {
           self.startReceiveLoop()
         }
@@ -308,11 +369,11 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   private func handleServerBinaryFrame(_ data: Data) {
     guard data.count >= 4 else { return }
     let headerSizeBytes = Int(data[0] & 0x0F) * 4
+    guard headerSizeBytes >= 4, headerSizeBytes <= data.count else { return }
     let msgType = (data[1] >> 4) & 0x0F
     let flags = data[1] & 0x0F
     let compression = data[2] & 0x0F
     var offset = headerSizeBytes
-    guard offset <= data.count else { return }
 
     if msgType == 0x0F {
       // Server error frame: [4B error code][4B msg size][utf8 msg]
@@ -343,7 +404,11 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
     let slice = Data(data[offset..<(offset + payloadLen)])
     let jsonData: Data
     if compression == 0x01 {
-      jsonData = GzipCodec.decompress(slice) ?? slice
+      guard let decompressed = GzipCodec.decompress(slice) else {
+        if isLast { resolveFinal(text: nil, error: URLError(.cannotDecodeContentData)) }
+        return
+      }
+      jsonData = decompressed
     } else {
       jsonData = slice
     }
@@ -422,18 +487,24 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   }
 
   private func resolveFinal(text: String?, error: Error?) {
-    let (cont, finalStr, durationMs) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?) in
-      guard !isFinished else { return (nil, "", nil) }
+    let (cont, finalStr, durationMs, notifyError) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?, Bool) in
+      guard !isFinished else { return (nil, "", nil, false) }
       isFinished = true
       terminalError = error
       if let text { latestText = text }
       let c = finalContinuation
       finalContinuation = nil
       let str = (text ?? latestText).trimmingCharacters(in: .whitespacesAndNewlines)
-      return (c, str, serverAudioDurationMs)
+      let shouldNotify = (error != nil && c == nil && !isCancelled && !(error is CancellationError))
+      return (c, str, serverAudioDurationMs, shouldNotify)
     }
     if let err = error {
       cont?.resume(throwing: err)
+      if notifyError {
+        DispatchQueue.main.async { [weak self] in
+          self?.onError?(err)
+        }
+      }
     } else {
       cont?.resume(returning: ASRResult(text: finalStr, serverAudioDurationMs: durationMs))
     }

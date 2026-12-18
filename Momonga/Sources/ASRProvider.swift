@@ -28,10 +28,18 @@ struct ASRResult {
 
 protocol ASRSession: AnyObject {
   var onPartialText: ((String) -> Void)? { get set }
+  var onError: ((Error) -> Void)? { get set }
   func start() async throws
   func sendAudioChunk(_ pcm16kMono: Data)
   func finish(finalChunk: Data) async throws -> ASRResult
   func cancel()
+}
+
+extension ASRSession {
+  var onError: ((Error) -> Void)? {
+    get { nil }
+    set {}
+  }
 }
 
 enum WAVEncoder {

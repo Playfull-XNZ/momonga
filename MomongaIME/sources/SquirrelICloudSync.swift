@@ -121,7 +121,9 @@ struct RimeSyncSnapshot {
     for dir in try entries(location.syncDir) {
       let peer = dir.lastPathComponent
       if peer.hasPrefix(".") && !peer.hasSuffix(".icloud") { continue }
-      guard try ready(dir), try isDirectory(dir) else { continue }
+      guard try ready(dir) else { continue }
+      // Skip non-directory or symlinked unrelated files placed in RimeSync.
+      guard (try? isDirectory(dir)) == true else { continue }
       let own = peer == location.installationId
       for file in try entries(dir) {
         let name = file.lastPathComponent
@@ -194,6 +196,8 @@ final class SquirrelICloudSync {
   private var deployment: Deployment?
   private(set) var progress = RimeSyncProgress()
   var isAwaitingCompletion: Bool { deployment != nil }
+  /// True only while librime itself is executing maintenance/sync, not while waiting for iCloud upload.
+  var isLibrimeSyncActive: Bool { deployment == .awaitingStart || deployment == .running }
 
   init(delegate: SquirrelApplicationDelegate, timeout: TimeInterval = 20,
        idle: @escaping () -> Bool = {
@@ -309,6 +313,7 @@ final class SquirrelICloudSync {
   }
 
   private func scan(_ location: RimeSyncLocation, id: UUID, waitingFor before: RimeSyncSnapshot? = nil,
+                    pendingRetries: Int = 0,
                     then: @escaping (SquirrelICloudSync, RimeSyncSnapshot) -> Void) {
     DispatchQueue.global(qos: .utility).async { [weak self] in
       let result = Result { try RimeSyncSnapshot.read(location) }
@@ -318,6 +323,12 @@ final class SquirrelICloudSync {
         case .success(let snapshot): then(self, snapshot)
         case .failure(RimeSyncSnapshot.ScanError.pending) where before != nil:
           if let before { self.poll(id, before: before) }
+        case .failure(RimeSyncSnapshot.ScanError.pending) where before == nil && pendingRetries < 4:
+          // Peer .icloud placeholders just triggered download; re-check briefly instead of escalating to 5-60m backoff.
+          DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, self.checkID == id else { return }
+            self.scan(location, id: id, waitingFor: nil, pendingRetries: pendingRetries + 1, then: then)
+          }
         case .failure: self.fail()
         }
       }
@@ -357,7 +368,28 @@ final class SquirrelICloudSync {
   }
 
   private func parseYAMLStringValue(_ raw: String) -> String {
-    var s = raw.trimmingCharacters(in: .whitespaces)
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    var endIndex = raw.endIndex
+    var idx = raw.startIndex
+    while idx < raw.endIndex {
+      let ch = raw[idx]
+      if escaped {
+        escaped = false
+      } else if ch == "\\" && inDouble {
+        escaped = true
+      } else if ch == "'" && !inDouble {
+        inSingle.toggle()
+      } else if ch == "\"" && !inSingle {
+        inDouble.toggle()
+      } else if ch == "#" && !inSingle && !inDouble {
+        endIndex = idx
+        break
+      }
+      idx = raw.index(after: idx)
+    }
+    var s = String(raw[..<endIndex]).trimmingCharacters(in: .whitespaces)
     if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
       if s.count >= 2 { s = String(s.dropFirst().dropLast()) }
     }

@@ -106,5 +106,21 @@ enum HotKeyManagerTests {
     precondition(sample(6.35, option) == [.press(.rightOptionSpec)])
     precondition(router.unregister() == [.cancel(.rightOptionSpec)])
     precondition(!router.holdingModifier && sample(6.5, []).isEmpty)
+
+    // Fast-typing right after releasing an alphanumeric key (10ms before press) must NOT suppress
+    // event-driven right-modifier hold, whereas a keystroke AFTER the press MUST suppress it.
+    precondition(router.register([.rightOptionSpec]) { _, _ in noErr }.isEmpty)
+    precondition(sample(10.0, option, .event, idle: 0.01).isEmpty)
+    precondition(sample(10.35, option, .poll, idle: 0.36) == [.press(.rightOptionSpec)])
+    precondition(sample(10.5, [], .event, idle: 0.51) == [.release(.rightOptionSpec)])
+    // Keystroke after press (`idle: 0.05` at `t=11.35` => last key at 11.30 > press at 11.0) suppresses.
+    precondition(sample(11.0, option, .event, idle: 1.0).isEmpty)
+    precondition(sample(11.35, option, .poll, idle: 0.05).isEmpty)
+    precondition(sample(11.5, [], .event, idle: 0.2).isEmpty)
+    // Sleep/wake transient reset clears held state cleanly.
+    precondition(sample(12.0, option, .event, idle: 1.0).isEmpty)
+    precondition(router.holdingModifier)
+    precondition(router.resetTransientState().isEmpty)
+    precondition(!router.holdingModifier)
   }
 }

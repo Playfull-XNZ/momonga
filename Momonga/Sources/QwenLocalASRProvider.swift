@@ -157,17 +157,21 @@ struct LocalASRModel: Decodable, Sendable {
       }
   }
 
-  func checkFiles(_ directory: URL, hashing: Bool) throws {
+  func checkFiles(_ directory: URL, hashing: Bool, isCancelled: (() -> Bool)? = nil) throws {
     guard valid, LocalASRRuntime.directory(directory) else { throw LocalASRRuntime.invalid }
     let names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
     let allowed = Set(files.map(\.path)).union([".installed.json", "README.md", "LICENSE", ".gitattributes", ".DS_Store"])
     guard names.isSubset(of: allowed) else { throw LocalASRRuntime.invalid }
     for file in files {
       try Task.checkCancellation()
+      if isCancelled?() == true { throw CancellationError() }
       let url = directory.appendingPathComponent(file.path)
       guard LocalASRRuntime.regularFile(url),
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == file.size else { throw LocalASRRuntime.invalid }
-      if hashing { try UpdateArchive.verify(url, size: file.size, digest: "sha256:" + file.sha256) }
+      if hashing {
+        try UpdateArchive.verify(url, size: file.size, digest: "sha256:" + file.sha256)
+        if isCancelled?() == true { throw CancellationError() }
+      }
     }
   }
 
@@ -247,6 +251,7 @@ final class QwenLocalModelManager: ObservableObject {
   }
 
   private var installTask: Task<Void, Never>?
+  private var activeInstallRunID: UUID?
   private var activeProcess: Process?
   private var activeDownloader: StreamingFileDownloader?
 
@@ -323,6 +328,8 @@ final class QwenLocalModelManager: ObservableObject {
       return
     }
     lastError = nil
+    let runID = UUID()
+    activeInstallRunID = runID
     activeInstallModelID = modelID
     installPhase = L("准备安装…", "Preparing install…")
     installProgress = nil
@@ -330,7 +337,9 @@ final class QwenLocalModelManager: ObservableObject {
     installTask = Task { [weak self] in
       guard let self = self else { return }
       do {
-        try await self.performInstall(modelID: modelID)
+        try await self.performInstall(modelID: modelID, runID: runID)
+        guard self.activeInstallRunID == runID else { return }
+        self.activeInstallRunID = nil
         self.activeInstallModelID = nil
         self.installPhase = ""
         self.installProgress = nil
@@ -338,27 +347,41 @@ final class QwenLocalModelManager: ObservableObject {
         self.refresh()
         onCompleted?()
       } catch is CancellationError {
-        self.activeInstallModelID = nil
-        self.installPhase = ""
-        self.installProgress = nil
-        self.installTask = nil
+        if self.activeInstallRunID == runID {
+          self.activeInstallRunID = nil
+          self.activeInstallModelID = nil
+          self.installPhase = ""
+          self.installProgress = nil
+          self.installTask = nil
+        }
         self.refresh()
       } catch {
-        self.activeInstallModelID = nil
-        self.installPhase = ""
-        self.installProgress = nil
-        self.installTask = nil
-        self.lastError = (modelID, error.localizedDescription)
+        if self.activeInstallRunID == runID {
+          self.activeInstallRunID = nil
+          self.activeInstallModelID = nil
+          self.installPhase = ""
+          self.installProgress = nil
+          self.installTask = nil
+          self.lastError = (modelID, error.localizedDescription)
+        }
         self.refresh()
       }
     }
   }
 
   func cancelInstall() {
+    activeInstallRunID = nil
+    activeInstallModelID = nil
+    installPhase = ""
+    installProgress = nil
     activeDownloader?.cancel()
     activeDownloader = nil
     if let proc = activeProcess, proc.isRunning {
       proc.terminate()
+      let pid = proc.processIdentifier
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+        if proc.isRunning { _ = kill(pid, SIGKILL) }
+      }
     }
     activeProcess = nil
     installTask?.cancel()
@@ -373,30 +396,32 @@ final class QwenLocalModelManager: ObservableObject {
     if activeInstallModelID == modelID {
       cancelInstall()
     }
-    QwenMLXWorkerManager.shared.unloadNow()
     lastError = nil
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      await QwenMLXWorkerManager.shared.unloadAndWait()
+      let fm = FileManager.default
+      try? fm.removeItem(at: self.modelDir(for: modelID))
+      try? fm.removeItem(at: self.stagingDir(for: modelID))
 
-    let fm = FileManager.default
-    try? fm.removeItem(at: modelDir(for: modelID))
-    try? fm.removeItem(at: stagingDir(for: modelID))
+      if let remaining = try? fm.contentsOfDirectory(atPath: self.modelsDir.path),
+         remaining.isEmpty && self.activeInstallModelID == nil {
+        try? fm.removeItem(at: self.rootDir)
+      }
 
-    if let remaining = try? fm.contentsOfDirectory(atPath: modelsDir.path),
-       remaining.isEmpty && activeInstallModelID == nil {
-      try? fm.removeItem(at: rootDir)
+      self.refresh()
     }
-
-    refresh()
   }
 
   // MARK: - Install Pipeline
 
-  private func performInstall(modelID: String) async throws {
+  private func performInstall(modelID: String, runID: UUID) async throws {
     guard let model = LocalASRModel.catalog[modelID], let family = QwenModelOption.option(for: modelID)?.family
     else { throw LocalASRRuntime.invalid }
     let fm = FileManager.default
     try LocalASRRuntime.privateDirectory(rootDir)
     try LocalASRRuntime.privateDirectory(modelsDir)
-    if !hasRuntimeMarker(for: family) { try await installRuntime(for: family) }
+    if !hasRuntimeMarker(for: family) { try await installRuntime(for: family, runID: runID) }
     try Task.checkCancellation()
 
     installPhase = L("校验模型…", "Verifying model…")
@@ -424,7 +449,7 @@ final class QwenLocalModelManager: ObservableObject {
       let base = completed
       try await downloadFile(from: url, to: staging.appendingPathComponent(file.path), size: file.size) { [weak self] written, _ in
         Task { @MainActor in
-          guard let self, self.activeInstallModelID == modelID else { return }
+          guard let self, self.activeInstallRunID == runID else { return }
           let current = base + written
           self.installProgress = min(0.99, Double(current) / Double(totalBytes))
           self.installPhase = L(
@@ -441,7 +466,7 @@ final class QwenLocalModelManager: ObservableObject {
     installProgress = 1
   }
 
-  private func installRuntime(for family: LocalMLXFamily) async throws {
+  private func installRuntime(for family: LocalMLXFamily, runID: UUID) async throws {
     for dir in [binDir, pythonDir, uvCacheDir] { try LocalASRRuntime.privateDirectory(dir) }
     let fm = FileManager.default
     let staging = rootDir.appendingPathComponent(".venv-\(family.rawValue).installing")
@@ -451,7 +476,7 @@ final class QwenLocalModelManager: ObservableObject {
       try? fm.removeItem(at: uvCacheDir)
     }
     let lock = try LocalASRRuntime.resource(family.rawValue + ".txt")
-    let uv = try await resolveOrDownloadUV()
+    let uv = try await resolveOrDownloadUV(runID: runID)
     try Task.checkCancellation()
     var env = Self.baseProcessEnvironment()
     env["UV_PYTHON_INSTALL_DIR"] = pythonDir.path
@@ -488,7 +513,7 @@ final class QwenLocalModelManager: ObservableObject {
     try LocalASRRuntime.publish(staging, to: venvDir(for: family))
   }
 
-  private func resolveOrDownloadUV() async throws -> String {
+  private func resolveOrDownloadUV(runID: UUID) async throws -> String {
     let fm = FileManager.default
     if fm.isExecutableFile(atPath: uvBinaryURL.path), (try? LocalASRRuntime.verifyUV(uvBinaryURL)) != nil {
       return uvBinaryURL.path
@@ -505,7 +530,8 @@ final class QwenLocalModelManager: ObservableObject {
     let archive = stage.appendingPathComponent("uv.tar.gz")
     try await downloadFile(from: url, to: archive, size: LocalASRRuntime.archiveSize) { [weak self] written, _ in
       Task { @MainActor in
-        self?.installProgress = Double(written) / Double(LocalASRRuntime.archiveSize)
+        guard let self, self.activeInstallRunID == runID else { return }
+        self.installProgress = Double(written) / Double(LocalASRRuntime.archiveSize)
       }
     }
     try UpdateArchive.verify(archive, size: LocalASRRuntime.archiveSize, digest: LocalASRRuntime.archiveHash)
@@ -562,6 +588,10 @@ final class QwenLocalModelManager: ObservableObject {
       }
       if let proc, proc.isRunning {
         proc.terminate()
+        let pid = proc.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+          if proc.isRunning { _ = kill(pid, SIGKILL) }
+        }
       }
     }
   }
@@ -816,6 +846,8 @@ private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegat
       } else {
         finish(.failure(error))
       }
+    } else {
+      finish(.failure(LocalASRRuntime.invalid))
     }
   }
 }
@@ -890,6 +922,7 @@ final class LocalASRWorker {
   private var stopped = false
   private let input = Pipe()
   private let output = Pipe()
+  private var pendingOutput = Data()
   private var readFD: Int32 { output.fileHandleForReading.fileDescriptor }
   private var writeFD: Int32 { input.fileHandleForWriting.fileDescriptor }
   var running: Bool { process.isRunning }
@@ -899,7 +932,7 @@ final class LocalASRWorker {
   }
 
   init(python: String, script: URL, path: String, family: LocalMLXFamily,
-       request: LocalASRRequest, timeout: TimeInterval = 45) throws {
+       request: LocalASRRequest, timeout: TimeInterval = 45, onExit: (() -> Void)? = nil) throws {
     try request.check()
     process.executableURL = URL(fileURLWithPath: python)
     process.arguments = ["-I", "-u", script.path, path, family.rawValue]
@@ -909,6 +942,9 @@ final class LocalASRWorker {
     process.standardInput = input
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
+    if let onExit {
+      process.terminationHandler = { _ in onExit() }
+    }
     guard fcntl(writeFD, F_SETNOSIGPIPE, 1) == 0, fcntl(writeFD, F_SETFL, O_NONBLOCK) == 0,
           fcntl(readFD, F_SETFL, O_NONBLOCK) == 0 else { throw Self.exited }
     try process.run()
@@ -922,22 +958,23 @@ final class LocalASRWorker {
   }
 
   private func read(_ request: LocalASRRequest, deadline: TimeInterval) throws -> [String: Any] {
-    var data = Data()
     var buffer = [UInt8](repeating: 0, count: 8192)
-    while data.count < 1024 * 1024 {
-      try request.wait(readFD, for: POLLIN, until: deadline)
-      let count = Darwin.read(readFD, &buffer, buffer.count)
-      if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-      guard count > 0 else { throw Self.exited }
-      data.append(buffer, count: count)
-      if buffer.prefix(count).contains(10) {
-        guard data.last == 10, let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    while true {
+      if let nlIdx = pendingOutput.firstIndex(of: 10) {
+        let line = Data(pendingOutput[..<nlIdx])
+        pendingOutput.removeSubrange(...nlIdx)
+        guard let response = try JSONSerialization.jsonObject(with: line) as? [String: Any]
         else { throw LocalASRRuntime.invalid }
         if let message = response["error"] as? String { throw UpdateArchive.error(String(message.prefix(512))) }
         return response
       }
+      guard pendingOutput.count < 1024 * 1024 else { throw LocalASRRuntime.invalid }
+      try request.wait(readFD, for: POLLIN, until: deadline)
+      let count = Darwin.read(readFD, &buffer, buffer.count)
+      if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+      guard count > 0 else { throw Self.exited }
+      pendingOutput.append(buffer, count: count)
     }
-    throw LocalASRRuntime.invalid
   }
 
   func transcribe(_ file: URL, context: String, request: LocalASRRequest,
@@ -990,6 +1027,18 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
     }
   }
 
+  func unloadAndWait() async {
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      lock.withLock {
+        for request in pending.values { request.cancel() }
+        queue.async { [weak self] in
+          self?.terminateLocked()
+          cont.resume()
+        }
+      }
+    }
+  }
+
   func transcribe(wavURL: URL, settings: AppSettings, request: LocalASRRequest) async throws -> String {
     guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     let id = settings.qwenModelID
@@ -1014,11 +1063,19 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
             self.idleTimer?.cancel()
             if self.worker?.running != true || self.loadedModelPath != path {
               self.terminateLocked()
-              try model.checkFiles(URL(fileURLWithPath: path), hashing: true)
+              try model.checkFiles(URL(fileURLWithPath: path), hashing: true) {
+                (try? request.check()) == nil
+              }
               try request.check()
+              let loadedPath = path
               self.worker = try LocalASRWorker(
                 python: python, script: LocalASRRuntime.resource("worker.py"), path: path,
-                family: family, request: request
+                family: family, request: request, onExit: { [weak self] in
+                  self?.queue.async { [weak self] in
+                    guard let self, self.loadedModelPath == loadedPath, self.worker?.running != true else { return }
+                    self.terminateLocked()
+                  }
+                }
               )
               self.loadedModelPath = path
               DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(true) }

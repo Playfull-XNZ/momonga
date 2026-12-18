@@ -139,7 +139,9 @@ struct FlowLayout: Layout {
     var lineHeight: CGFloat = 0
     var widest: CGFloat = 0
     for view in subviews {
-      let size = view.sizeThatFits(.unspecified)
+      let raw = view.sizeThatFits(ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil))
+      let w = min(raw.width, maxWidth)
+      let size = CGSize(width: w, height: raw.height)
       if x > 0 && x + size.width > maxWidth {
         y += lineHeight + lineSpacing
         x = 0
@@ -157,7 +159,8 @@ struct FlowLayout: Layout {
     var y = bounds.minY
     var lineHeight: CGFloat = 0
     for view in subviews {
-      let size = view.sizeThatFits(.unspecified)
+      let raw = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+      let size = CGSize(width: min(raw.width, bounds.width), height: raw.height)
       if x > bounds.minX && x + size.width > bounds.maxX {
         y += lineHeight + lineSpacing
         x = bounds.minX

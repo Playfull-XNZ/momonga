@@ -232,6 +232,7 @@ struct HotKeyRecorderCard: View {
   @State private var pendingStandaloneModifier: StandaloneModifierKind = .none
   @State private var liveModifiers: [String] = []
   @State private var fnSystemUsage = Self.readAppleFnUsageType()
+  @State private var systemShortcutConflict: (HotKeySpec, String)?
 
   private var shortcuts: [HotKeySpec] { coordinator.settings.hotKeys }
   private var recording: Bool { target != nil }
@@ -334,6 +335,27 @@ struct HotKeyRecorderCard: View {
       .frame(minHeight: 44)
       .disabled(!canEdit)
 
+      if let (conflictKey, conflictTarget) = systemShortcutConflict,
+         !coordinator.hotKeyConflicts.contains(conflictKey) {
+        RowDivider(leading: 0)
+        HStack(spacing: 10) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 12))
+            .foregroundStyle(Color.warn)
+          Text(L("\(conflictKey.displayString) 与\(conflictTarget)冲突，建议更改其中之一",
+                 "\(conflictKey.displayString) conflicts with \(conflictTarget). Change one to avoid interference."))
+            .font(.rowDetail)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 8)
+          Button(L("键盘设置", "Keyboard Settings")) { SystemLinks.openKeyboardSettings() }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+      }
+
       if shortcuts.contains(.fnSpec) && fnSystemUsage != 0 {
         RowDivider(leading: 0)
         HStack(spacing: 10) {
@@ -353,15 +375,22 @@ struct HotKeyRecorderCard: View {
         .frame(minHeight: 44)
       }
     }
-    .onAppear { fnSystemUsage = Self.readAppleFnUsageType() }
+    .onAppear {
+      fnSystemUsage = Self.readAppleFnUsageType()
+      refreshSystemShortcutConflict()
+    }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       fnSystemUsage = Self.readAppleFnUsageType()
+      refreshSystemShortcutConflict()
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in stop() }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
       if let window = note.object as? NSWindow, window.windowNumber == recordingWindow { stop() }
     }
-    .onChange(of: shortcuts) { _, _ in stop() }
+    .onChange(of: shortcuts) { _, _ in
+      stop()
+      refreshSystemShortcutConflict()
+    }
     .onChange(of: coordinator.settings.dictationEnabled) { _, enabled in
       if !enabled { stop() }
     }
@@ -587,6 +616,13 @@ struct HotKeyRecorderCard: View {
       hint = nil
       coordinator.resumeHotKeyAfterRecording()
     }
+  }
+
+  private func refreshSystemShortcutConflict() {
+    systemShortcutConflict = shortcuts.lazy.compactMap { spec -> (HotKeySpec, String)? in
+      guard let name = HotKeyManager.systemConflictName(for: spec) else { return nil }
+      return (spec, name)
+    }.first
   }
 
   private static func readAppleFnUsageType() -> Int {

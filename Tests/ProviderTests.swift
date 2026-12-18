@@ -192,6 +192,38 @@ enum ProviderTests {
     stream.consume(delta)
     stream.consume(#"data: {"type":"response.completed","response":{"output":[{"content":[{"text":"full"}]}]}}"#)
     precondition(stream.completedText == "full")
+    // Skip reasoning items/parts while keeping output_text, handle [DONE], and surface response.failed errors.
+    var reasoningStream = AIPolishService.ResponseStream()
+    reasoningStream.consume("data: ")
+    reasoningStream.consume(#"data: {"type":"response.completed","response":{"output":[{"type":"reasoning","content":[{"type":"summary_text","text":"hidden"}]},{"type":"message","content":[{"type":"output_text","text":"visible"}]}]}}"#)
+    reasoningStream.consume("data: [DONE]")
+    precondition(reasoningStream.completedText == "visible")
+    var doneOnlyStream = AIPolishService.ResponseStream()
+    doneOnlyStream.consume("data: [DONE]")
+    precondition(doneOnlyStream.ended && doneOnlyStream.completedText == nil)
+    var failedStream = AIPolishService.ResponseStream()
+    failedStream.consume(#"data: {"type":"response.failed","response":{"error":{"message":"rate limit"}}}"#)
+    precondition(failedStream.completedText == nil && failedStream.errorMessage == "rate limit")
+    // stripThinkingTags handles paired tags, orphan leading </think>, and preserves mid-sentence literal <think>.
+    precondition(AIPolishService.stripThinkingTags("<think>draft</think>hello") == "hello")
+    precondition(AIPolishService.stripThinkingTags("draft reasoning</think>hello") == "hello")
+    precondition(AIPolishService.stripThinkingTags("Use <think> tag in XML") == "Use <think> tag in XML")
+    // ServiceEndpoint rejects percent-encoded host tricks and brackets IPv6 hosts in origin.
+    precondition(ServiceEndpoint("https://example.com%2f@evil.test/v1") == nil)
+    precondition(ServiceEndpoint("http://[::1]:11434/v1")?.origin == "http://[::1]:11434")
+    // PricingCatalog scopes built-in LLM rules by provider, marks local custom as free, and formats rates cleanly.
+    precondition(PricingCatalog.builtInLLMRule(provider: .openrouter, modelID: "deepseek-chat") == nil)
+    precondition(PricingCatalog.builtInLLMRule(provider: .deepseek, modelID: "deepseek-chat") != nil)
+    var localCustom = AppSettings()
+    localCustom.llmProvider = .custom
+    localCustom.llmBaseURL = "http://127.0.0.1:11434/v1"
+    localCustom.llmModel = "qwen3:8b"
+    let localUsage = PricingCatalog.computeLLMUsage(
+      settings: localCustom, promptTokens: 100, cachedPromptTokens: nil,
+      completionTokens: 50, isEstimatedTokens: false, reportedCostUSD: nil
+    )
+    precondition(localUsage.costMicros == 0 && localUsage.accuracy == .exact)
+    precondition(PricingCatalog.trimRate(0.07) == "0.07" && PricingCatalog.trimRate(0.0004) == "0.0004")
     for reason in ["length", "content_filter", "", "stop"] {
       let object: [String: Any] = ["choices": [["finish_reason": reason, "message": ["content": "text"]]]]
       precondition(AIPolishService.completedChatText(object) == (reason == "stop" ? "text" : nil))
@@ -268,5 +300,23 @@ enum ProviderTests {
     continuation?.resume(returning: session)
     let token = try? await refresh.value
     precondition(token == nil && !manager.isSignedIn && !saved)
+
+    // UsageLedgerStore deduplicates unpricedCount per session when both ASR and LLM are unpriced.
+    let ledgerFile = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-ledger-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: ledgerFile) }
+    let ledger = UsageLedgerStore(url: ledgerFile)
+    let unknownASR = ASRUsage(
+      providerID: "custom", modelID: "m1", recordedAudioMs: 1000, billedAudioMs: 1000,
+      audioInputTokens: nil, textInputTokens: nil, textOutputTokens: nil,
+      costMicros: nil, currency: .usd, accuracy: .unknown
+    )
+    let unknownLLM = LLMUsage(
+      providerID: "custom", modelID: "m2", promptTokens: 10, cachedPromptTokens: nil,
+      completionTokens: 5, isEstimatedTokens: false,
+      costMicros: nil, currency: .usd, accuracy: .unknown
+    )
+    ledger.record(UsageMetrics(asr: unknownASR, llm: unknownLLM, fxRateUSDToCNY: 7.2))
+    let today = ledger.todaySummary(in: .cny)
+    precondition(today.sessions == 1 && today.unpricedCount == 1)
   }
 }

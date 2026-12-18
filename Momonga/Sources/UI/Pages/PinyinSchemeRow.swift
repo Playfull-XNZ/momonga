@@ -90,6 +90,10 @@ struct PinyinSchemeRow: View {
               feedback = nil
               initiatedGrammar = true
               updater.startUpdate(.wanxiangGrammar)
+              if !updater.isBusy {
+                initiatedGrammar = false
+                feedback = updater.lastActionFeedback
+              }
             }
             .controlSize(guided ? .large : .regular)
             .fixedSize()

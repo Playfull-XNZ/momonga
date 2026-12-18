@@ -20,7 +20,7 @@ struct RecognitionPage: View {
           withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { showModelGuide.toggle() }
         } label: {
           HStack(spacing: 4) {
-            Text(showModelGuide ? L("收起对比", "Hide comparison") : L("方案对比", "Compare Options"))
+            Text(showModelGuide ? L("收起对比", "Hide Comparison") : L("方案对比", "Compare Options"))
             Image(systemName: "chevron.down")
               .font(.system(size: 10, weight: .semibold))
               .rotationEffect(.degrees(showModelGuide ? 180 : 0))
@@ -135,6 +135,9 @@ private struct CloudASRSettings: View {
   @State private var testing = false
   @State private var testToken = UUID()
   @State private var result: (ok: Bool, text: String)?
+  @State private var doubaoEndpointDraft = ""
+  @State private var dashscopeEndpointDraft = ""
+  @State private var openAIASRBaseURLDraft = ""
 
   private var settings: AppSettings { coordinator.settings }
 
@@ -232,10 +235,24 @@ private struct CloudASRSettings: View {
         .frame(minHeight: 48)
       }
     }
-    .onChange(of: settings.asrProvider) { _, _ in resetTestState() }
+    .onAppear { syncEndpointDrafts() }
+    .onChange(of: settings.asrProvider) { _, _ in
+      resetTestState()
+      syncEndpointDrafts()
+    }
     .onChange(of: settings.audioDestination) { _, _ in resetTestState() }
-    .onChange(of: settings.openAIASRPreset) { _, _ in resetTestState() }
+    .onChange(of: settings.openAIASRPreset) { _, _ in
+      resetTestState()
+      syncEndpointDrafts()
+    }
+    .onChange(of: settings.doubaoEndpoint) { _, v in if doubaoEndpointDraft != v { doubaoEndpointDraft = v } }
+    .onChange(of: settings.dashscopeASREndpoint) { _, v in if dashscopeEndpointDraft != v { dashscopeEndpointDraft = v } }
+    .onChange(of: settings.openAIASRBaseURL) { _, v in
+      let expected = (settings.openAIASRPreset != .custom && v.trimmingCharacters(in: .whitespacesAndNewlines) == settings.openAIASRPreset.defaultBaseURL) ? "" : v
+      if openAIASRBaseURLDraft != expected { openAIASRBaseURLDraft = expected }
+    }
     .onDisappear {
+      commitEndpointDrafts()
       let preset = settings.openAIASRPreset
       if preset != .custom && settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         coordinator.updateSettings { $0.openAIASRModel = preset.defaultModel }
@@ -362,8 +379,10 @@ private struct CloudASRSettings: View {
       FieldRow(title: L("接口地址", "Base URL")) {
         InputField(
           placeholder: "https://api.example.com/v1",
-          text: coordinator.binding(\.openAIASRBaseURL),
-          monospaced: true
+          text: $openAIASRBaseURLDraft,
+          monospaced: true,
+          onSubmit: commitEndpointDrafts,
+          onBlur: commitEndpointDrafts
         )
       }
     }
@@ -399,8 +418,10 @@ private struct CloudASRSettings: View {
       FieldRow(title: L("服务地址", "Endpoint")) {
         InputField(
           placeholder: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
-          text: coordinator.binding(\.doubaoEndpoint),
-          monospaced: true
+          text: $doubaoEndpointDraft,
+          monospaced: true,
+          onSubmit: commitEndpointDrafts,
+          onBlur: commitEndpointDrafts
         )
       }
 
@@ -408,8 +429,10 @@ private struct CloudASRSettings: View {
       FieldRow(title: L("服务地址", "Endpoint")) {
         InputField(
           placeholder: "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
-          text: coordinator.binding(\.dashscopeASREndpoint),
-          monospaced: true
+          text: $dashscopeEndpointDraft,
+          monospaced: true,
+          onSubmit: commitEndpointDrafts,
+          onBlur: commitEndpointDrafts
         )
       }
 
@@ -419,8 +442,10 @@ private struct CloudASRSettings: View {
         FieldRow(title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default")) {
           InputField(
             placeholder: preset.defaultBaseURL,
-            text: openAINonCustomBaseURLBinding,
-            monospaced: true
+            text: $openAIASRBaseURLDraft,
+            monospaced: true,
+            onSubmit: commitEndpointDrafts,
+            onBlur: commitEndpointDrafts
           )
         }
         RowDivider()
@@ -523,17 +548,27 @@ private struct CloudASRSettings: View {
     )
   }
 
-  private var openAINonCustomBaseURLBinding: Binding<String> {
-    Binding(
-      get: {
-        let raw = settings.openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw == settings.openAIASRPreset.defaultBaseURL { return "" }
-        return settings.openAIASRBaseURL
-      },
-      set: { value in
-        coordinator.updateSettings { $0.openAIASRBaseURL = value }
+  private func syncEndpointDrafts() {
+    doubaoEndpointDraft = settings.doubaoEndpoint
+    dashscopeEndpointDraft = settings.dashscopeASREndpoint
+    let raw = settings.openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if settings.openAIASRPreset != .custom && raw == settings.openAIASRPreset.defaultBaseURL {
+      openAIASRBaseURLDraft = ""
+    } else {
+      openAIASRBaseURLDraft = settings.openAIASRBaseURL
+    }
+  }
+
+  private func commitEndpointDrafts() {
+    if settings.doubaoEndpoint != doubaoEndpointDraft ||
+       settings.dashscopeASREndpoint != dashscopeEndpointDraft ||
+       settings.openAIASRBaseURL != openAIASRBaseURLDraft {
+      coordinator.updateSettings { s in
+        s.doubaoEndpoint = doubaoEndpointDraft
+        s.dashscopeASREndpoint = dashscopeEndpointDraft
+        s.openAIASRBaseURL = openAIASRBaseURLDraft
       }
-    )
+    }
   }
 
   private var doubaoResourceOptions: [ResourceOption] {
@@ -568,6 +603,7 @@ private struct CloudASRSettings: View {
   }
 
   private func runTest() {
+    commitEndpointDrafts()
     let token = UUID()
     testToken = token
     testing = true
@@ -605,6 +641,7 @@ private struct ASRPriceOverrideRow: View {
   @ObservedObject var coordinator: DictationCoordinator
   @State private var currency: BillingCurrency = .cny
   @State private var rateText: String = ""
+  @State private var isSyncing = false
 
   private var settings: AppSettings { coordinator.settings }
 
@@ -670,6 +707,8 @@ private struct ASRPriceOverrideRow: View {
   }
 
   private func syncFromSettings() {
+    isSyncing = true
+    defer { DispatchQueue.main.async { isSyncing = false } }
     if let ov = settings.priceOverrides[overrideKey] {
       currency = ov.currency
       rateText = PricingCatalog.trimRate(ov.primaryRate)
@@ -680,7 +719,7 @@ private struct ASRPriceOverrideRow: View {
   }
 
   private func commitIfNeeded() {
-    guard settings.dictationEnabled else { return }
+    guard !isSyncing, settings.dictationEnabled else { return }
     let trimmed = rateText.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty {
       if settings.priceOverrides[overrideKey] != nil {

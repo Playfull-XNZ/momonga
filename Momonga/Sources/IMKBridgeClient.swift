@@ -74,11 +74,15 @@ final class IMKBridgeClient {
     )
   }
 
-  func updateMarkedText(_ text: String, prep: IMKPrepareResult) {
+  func updateMarkedText(_ text: String, prep: IMKPrepareResult, onResult: ((Bool) -> Void)? = nil) {
     guard prep.ok, currentSession == prep.session, !prep.deferred else { return }
     preview?.cancel()
     let request = IMKRequest(operation: .preview, session: prep.session, text: text)
-    preview = Task { _ = await Self.exchange(request) }
+    preview = Task {
+      let reply = await Self.exchange(request)
+      guard !Task.isCancelled else { return }
+      onResult?(reply.ok)
+    }
   }
 
   func restore(_ prep: IMKPrepareResult) {
@@ -88,6 +92,17 @@ final class IMKBridgeClient {
     }
     let request = IMKRequest(operation: .restore, session: prep.session)
     Task { _ = await Self.exchange(request) }
+  }
+
+  /// Synchronous best-effort restore used during app termination so the previous input source
+  /// is restored before the process exits.
+  func restoreSyncBestEffort(_ prep: IMKPrepareResult) {
+    if currentSession == prep.session {
+      preview?.cancel()
+      currentSession = nil
+    }
+    let request = IMKRequest(operation: .restore, session: prep.session)
+    _ = try? IMKSocket().exchange(request, timeout: 0.35)
   }
 
   private nonisolated static func exchange(_ request: IMKRequest) async -> IMKReply {

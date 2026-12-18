@@ -25,9 +25,17 @@ enum LaunchAgentHelper {
     FileManager.default.fileExists(atPath: plistURL.path)
   }
 
+  private static func xmlEscaped(_ value: String) -> String {
+    value
+      .replacingOccurrences(of: "&", with: "&amp;")
+      .replacingOccurrences(of: "<", with: "&lt;")
+      .replacingOccurrences(of: ">", with: "&gt;")
+  }
+
   static func refreshExecutablePathIfNeeded() {
+    let expected = "<string>\(xmlEscaped(executablePath))</string>"
     if let existing = try? String(contentsOf: plistURL, encoding: .utf8),
-       !existing.contains(executablePath) {
+       !existing.contains(expected) {
       _ = writePlist()
     }
   }
@@ -37,7 +45,8 @@ enum LaunchAgentHelper {
     if enabled {
       return writePlist()
     } else {
-      runLaunchctlAsync(["bootout", "gui/\(getuid())/\(label)"])
+      // Remove only the plist instead of calling `launchctl bootout`, which
+      // would SIGTERM the current process if this instance was launched by launchd.
       do {
         if FileManager.default.fileExists(atPath: plistURL.path) {
           try FileManager.default.removeItem(at: plistURL)
@@ -52,10 +61,7 @@ enum LaunchAgentHelper {
   /// launchd picks the agent up at next login. We deliberately do not bootstrap it now,
   /// which would spawn a second instance next to the one already running.
   private static func writePlist() -> Bool {
-    let escapedPath = executablePath
-      .replacingOccurrences(of: "&", with: "&amp;")
-      .replacingOccurrences(of: "<", with: "&lt;")
-      .replacingOccurrences(of: ">", with: "&gt;")
+    let escapedPath = xmlEscaped(executablePath)
     let plist = """
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -83,18 +89,6 @@ enum LaunchAgentHelper {
       return true
     } catch {
       return false
-    }
-  }
-
-  private static func runLaunchctlAsync(_ args: [String]) {
-    DispatchQueue.global(qos: .utility).async {
-      let p = Process()
-      p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-      p.arguments = args
-      p.standardOutput = FileHandle.nullDevice
-      p.standardError = FileHandle.nullDevice
-      try? p.run()
-      p.waitUntilExit()
     }
   }
 }
