@@ -2,6 +2,16 @@ import AppKit
 import CryptoKit
 
 enum TrustedUpdate {
+  // 1.2.1 passes the transaction ID without the background flag.
+  static func launchesInBackground(_ arguments: [String]) -> Bool {
+    arguments.contains("--background") || transactionID(arguments) != nil
+  }
+
+  private static func transactionID(_ arguments: [String]) -> UUID? {
+    guard let i = arguments.firstIndex(of: "--momonga-update"), i + 1 < arguments.count else { return nil }
+    return UUID(uuidString: arguments[i + 1])
+  }
+
   static func canSelfUpdate() async -> Bool {
     let app = Bundle.main.bundleURL
     return (try? ReleaseVerifier.publicKey(in: app)) != nil
@@ -73,9 +83,7 @@ enum TrustedUpdate {
   // Only acknowledge the transaction that launched this process. A flag
   // supplies a UUID, never an arbitrary file name.
   static func acknowledgeLaunch() {
-    let args = CommandLine.arguments
-    guard let i = args.firstIndex(of: "--momonga-update"), i + 1 < args.count,
-          let id = UUID(uuidString: args[i + 1]) else { return }
+    guard let id = transactionID(CommandLine.arguments) else { return }
     let stage = Swap.directory(for: Bundle.main.bundleURL, id: id)
     let receipt = stage.appendingPathComponent("ready")
     guard let marker = try? String(contentsOf: stage.appendingPathComponent("state"), encoding: .utf8),
@@ -155,7 +163,7 @@ enum TrustedUpdate {
       if [ "$ok" = 1 ]; then
         state rolled-back
         open -g "$ime"
-        open "$app"
+        open -g "$app" --args --background
       else
         state recovery-required
       fi
@@ -184,7 +192,7 @@ enum TrustedUpdate {
       [ "$n" -le 8 ] || exit 1
       sleep 0.5
     done
-    open "$app" --args --momonga-update "$id"
+    open -g "$app" --args --background --momonga-update "$id"
     n=0
     until [ -s "$a/ready" ]; do
       n=$((n+1))

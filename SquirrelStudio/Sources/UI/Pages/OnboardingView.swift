@@ -478,24 +478,24 @@ struct OnboardingView: View {
         ChoiceTile(
           symbol: "cpu",
           title: L("本地离线", "On-Device"),
-          caption: appleSpeech.isOSSupported
+          caption: ASRProviderKind.onDeviceUnavailableReason ?? (appleSpeech.isOSSupported
             ? L("免费隐私 · 支持系统内置听写", "Free & private · Built-in Apple Speech")
-            : L("免费隐私 · 音频不上传", "Free & private · Stays on Mac"),
+            : L("免费隐私 · 音频不上传", "Free & private · Stays on Mac")),
           selected: settings.asrProvider.isLocal
         ) {
           if !settings.asrProvider.isLocal {
-            coordinator.updateSettings { $0.allowCloudPolishForLocalASR = false }
-            if appleSpeech.isOSSupported && appleSpeech.isInstalled(settings.appleSpeechLocale) {
-              coordinator.updateSettings { $0.asrProvider = .appleSpeech }
-            } else {
-              coordinator.updateSettings { $0.asrProvider = .qwenMLX }
+            let useApple = !ASRProviderKind.supportsMLX || appleSpeech.isInstalled(settings.appleSpeechLocale)
+            coordinator.updateSettings {
+              $0.allowCloudPolishForLocalASR = false
+              $0.asrProvider = useApple ? .appleSpeech : .qwenMLX
             }
           }
         }
+        .disabled(ASRProviderKind.onDeviceUnavailableReason != nil)
       }
 
       if settings.asrProvider.isLocal {
-        localEngineCard
+        if ASRProviderKind.onDeviceUnavailableReason == nil { localEngineCard }
       } else {
         cloudEngineCard
       }
@@ -568,50 +568,11 @@ struct OnboardingView: View {
             .controlSize(.small)
           }
         }
-        RowDivider(leading: 54)
       }
 
-      let qwenID = "mlx-community/Qwen3-ASR-1.7B-4bit"
-      let qwenInstalled = qwenModels.isInstalled(qwenID)
-      let qwenSelected = settings.asrProvider == .qwenMLX && settings.qwenModelID == qwenID
-      SettingRow(
-        title: "Qwen3-ASR 1.7B (4-bit)",
-        detail: qwenModels.activeInstallModelID == qwenID
-          ? (qwenModels.installPhase.isEmpty ? L("正在安装…", "Installing…") : qwenModels.installPhase)
-          : L("中英混输高精度 · 约 1.6 GB", "High-accuracy bilingual ZH/EN · ~1.6 GB"),
-        icon: "cpu"
-      ) {
-        if qwenModels.activeInstallModelID == qwenID {
-          HStack(spacing: 8) {
-            ProgressView(value: qwenModels.installProgress ?? 0)
-              .progressViewStyle(.linear)
-              .frame(width: 68)
-            Button(L("取消", "Cancel")) { qwenModels.cancelInstall() }
-              .controlSize(.small)
-          }
-        } else if qwenInstalled {
-          if qwenSelected {
-            StatusPill(text: L("使用中", "Active"), color: .ok, symbol: "checkmark")
-          } else {
-            Button(L("选用", "Use")) {
-              coordinator.updateSettings {
-                $0.asrProvider = .qwenMLX
-                $0.qwenModelID = qwenID
-              }
-            }
-            .controlSize(.small)
-          }
-        } else {
-          Button(L("安装", "Install")) {
-            qwenModels.install(modelID: qwenID) {
-              coordinator.updateSettings {
-                $0.asrProvider = .qwenMLX
-                $0.qwenModelID = qwenID
-              }
-            }
-          }
-          .controlSize(.small)
-        }
+      if ASRProviderKind.supportsMLX {
+        if appleSpeech.isOSSupported { RowDivider(leading: 54) }
+        qwenEngineRow
       }
 
       if let err = appleSpeech.lastError {
@@ -626,19 +587,64 @@ struct OnboardingView: View {
         .padding(.horizontal, Metrics.rowInset)
         .padding(.vertical, 9)
       }
+    }
+  }
 
-      if let err = qwenModels.lastError {
-        RowDivider(leading: 0)
+  @ViewBuilder private var qwenEngineRow: some View {
+    let qwenID = "mlx-community/Qwen3-ASR-1.7B-4bit"
+    let qwenInstalled = qwenModels.isInstalled(qwenID)
+    let qwenSelected = settings.asrProvider == .qwenMLX && settings.qwenModelID == qwenID
+    SettingRow(
+      title: "Qwen3-ASR 1.7B (4-bit)",
+      detail: qwenModels.activeInstallModelID == qwenID
+        ? (qwenModels.installPhase.isEmpty ? L("正在安装…", "Installing…") : qwenModels.installPhase)
+        : L("中英混输高精度 · 约 1.6 GB", "High-accuracy bilingual ZH/EN · ~1.6 GB"),
+      icon: "cpu"
+    ) {
+      if qwenModels.activeInstallModelID == qwenID {
         HStack(spacing: 8) {
-          ResultLine(ok: false, text: err.message)
-          Spacer(minLength: 6)
-          IconButton(symbol: "xmark", help: L("关闭提示", "Dismiss")) {
-            qwenModels.lastError = nil
+          ProgressView(value: qwenModels.installProgress ?? 0)
+            .progressViewStyle(.linear)
+            .frame(width: 68)
+          Button(L("取消", "Cancel")) { qwenModels.cancelInstall() }
+            .controlSize(.small)
+        }
+      } else if qwenInstalled {
+        if qwenSelected {
+          StatusPill(text: L("使用中", "Active"), color: .ok, symbol: "checkmark")
+        } else {
+          Button(L("选用", "Use")) {
+            coordinator.updateSettings {
+              $0.asrProvider = .qwenMLX
+              $0.qwenModelID = qwenID
+            }
+          }
+          .controlSize(.small)
+        }
+      } else {
+        Button(L("安装", "Install")) {
+          qwenModels.install(modelID: qwenID) {
+            coordinator.updateSettings {
+              $0.asrProvider = .qwenMLX
+              $0.qwenModelID = qwenID
+            }
           }
         }
-        .padding(.horizontal, Metrics.rowInset)
-        .padding(.vertical, 9)
+        .controlSize(.small)
       }
+    }
+
+    if let err = qwenModels.lastError {
+      RowDivider(leading: 0)
+      HStack(spacing: 8) {
+        ResultLine(ok: false, text: err.message)
+        Spacer(minLength: 6)
+        IconButton(symbol: "xmark", help: L("关闭提示", "Dismiss")) {
+          qwenModels.lastError = nil
+        }
+      }
+      .padding(.horizontal, Metrics.rowInset)
+      .padding(.vertical, 9)
     }
   }
 

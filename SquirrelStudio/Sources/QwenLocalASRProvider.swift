@@ -75,6 +75,10 @@ struct QwenModelOption: Identifiable, Hashable, Sendable {
 // MARK: - Versioned runtime and model assets
 
 enum LocalASRRuntime {
+  static var unsupported: NSError {
+    UpdateArchive.error(L("MLX 模型需要 Apple 芯片", "MLX models require Apple silicon."))
+  }
+
   static let python = "3.12.16"
   static let uvVersion = "0.14.0"
   static let archiveSize: Int64 = 14_761_448
@@ -291,6 +295,7 @@ final class QwenLocalModelManager: ObservableObject {
   }
 
   func refresh() {
+    guard ASRProviderKind.supportsMLX else { return }
     let families: [LocalMLXFamily] = [.qwen3ASR, .mlxWhisper]
     installedRuntimeFamilies = Set(families.filter { hasRuntimeMarker(for: $0) })
     runtimeInstalled = !installedRuntimeFamilies.isEmpty
@@ -308,6 +313,10 @@ final class QwenLocalModelManager: ObservableObject {
   // MARK: - Explicit User-Triggered Install
 
   func install(modelID: String, onCompleted: (() -> Void)? = nil) {
+    guard ASRProviderKind.supportsMLX else {
+      lastError = (modelID, LocalASRRuntime.unsupported.localizedDescription)
+      return
+    }
     guard activeInstallModelID == nil else { return }
     guard LocalASRModel.catalog[modelID] != nil else {
       lastError = (modelID, LocalASRRuntime.invalid.localizedDescription)
@@ -982,6 +991,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
   }
 
   func transcribe(wavURL: URL, settings: AppSettings, request: LocalASRRequest) async throws -> String {
+    guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     let id = settings.qwenModelID
     guard let family = QwenModelOption.option(for: id)?.family,
           let model = LocalASRModel.catalog[id] else { throw LocalASRRuntime.invalid }
@@ -1054,6 +1064,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
   }
 
   func start() async throws {
+    guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     // Fail fast before recording if user has not explicitly installed the local model.
     let modelID = settings.qwenModelID
     let displayTitle = QwenModelOption.option(for: modelID)?.title ?? L("本地模型", "Local Model")

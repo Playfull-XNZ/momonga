@@ -6,6 +6,12 @@ work="$(mktemp -d /private/tmp/momonga-bundles.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 studio="$stage/小飞鼠.app"
 ime="$stage/Momonga.app"
+arch="${MOMONGA_ARCH:-$(uname -m)}"
+[[ "$(lipo -archs "$studio/Contents/MacOS/Momonga")" = "$arch" ]]
+[[ "$(lipo -archs "$ime/Contents/MacOS/MomongaIME")" = "$arch" ]]
+for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
+  lipo "$component" -verify_arch "$arch"
+done
 for app in "$studio" "$ime"; do
   codesign --verify --deep --strict "$app"
   codesign -d -v "$app" 2>&1 | grep 'flags=.*runtime' >/dev/null
@@ -37,8 +43,12 @@ import Foundation
 let stage = URL(fileURLWithPath: CommandLine.arguments[1])
 let app = stage.appendingPathComponent("小飞鼠.app")
 // A staging build may still be awaiting notarization. Packaging performs the full policy check.
-let studio = try ReleaseVerifier.verify(app, ime: false, assess: false)
-let ime = try ReleaseVerifier.verify(stage.appendingPathComponent("Momonga.app"), ime: true, assess: false)
+let arch = ReleaseVerifier.Architecture(rawValue: CommandLine.arguments[2])!
+let studio = try ReleaseVerifier.verify(app, ime: false, assess: false, architecture: arch)
+let ime = try ReleaseVerifier.verify(stage.appendingPathComponent("Momonga.app"), ime: true, assess: false, architecture: arch)
+let other: ReleaseVerifier.Architecture = arch == .arm64 ? .x86_64 : .arm64
+let mismatch = try? ReleaseVerifier.verify(app, ime: false, assess: false, architecture: other)
+precondition(mismatch == nil)
 precondition(studio == ime && !studio.development)
 let key = try ReleaseVerifier.publicKey(in: app)
 if let expected = ProcessInfo.processInfo.environment["MOMONGA_UPDATE_PUBLIC_KEY"] {
@@ -47,19 +57,20 @@ if let expected = ProcessInfo.processInfo.environment["MOMONGA_UPDATE_PUBLIC_KEY
 print("Developer ID signatures, timestamps, matching team and update key passed")
 SWIFT
   swiftc "$work/main.swift" SquirrelStudio/Sources/ReleaseVerifier.swift -o "$work/verify"
-  "$work/verify" "$stage"
+  "$work/verify" "$stage" "$arch"
 elif codesign -dvv "$studio" 2>&1 | grep '^Authority=Apple Development:' >/dev/null; then
   cat > "$work/main.swift" <<'SWIFT'
 import Foundation
 let stage = URL(fileURLWithPath: CommandLine.arguments[1])
-let studio = try ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, allowDevelopment: true)
-let ime = try ReleaseVerifier.verify(stage.appendingPathComponent("Momonga.app"), ime: true, allowDevelopment: true)
+let arch = ReleaseVerifier.Architecture(rawValue: CommandLine.arguments[2])!
+let studio = try ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, allowDevelopment: true, architecture: arch)
+let ime = try ReleaseVerifier.verify(stage.appendingPathComponent("Momonga.app"), ime: true, allowDevelopment: true, architecture: arch)
 precondition(studio == ime && studio.development)
-let release = try? ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, assess: false)
+let release = try? ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, assess: false, architecture: arch)
 precondition(release == nil)
 print("Development identities match and cannot pass the distribution check")
 SWIFT
   swiftc "$work/main.swift" SquirrelStudio/Sources/ReleaseVerifier.swift -o "$work/verify"
-  "$work/verify" "$stage"
+  "$work/verify" "$stage" "$arch"
 fi
 echo "Bundle signatures, resources, versions and embedded input method passed"

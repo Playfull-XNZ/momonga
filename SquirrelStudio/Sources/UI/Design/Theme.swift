@@ -116,7 +116,7 @@ extension ASRProviderKind {
     case .dashscopeRealtime: return "Paraformer / Fun-ASR"
     case .openAICompatible: return L("Groq / OpenAI / 硅基流动 / 自定义", "Groq / OpenAI / SiliconFlow / Custom")
     case .qwenMLX: return L("Qwen3-ASR / Whisper · 离线运行", "Qwen3-ASR / Whisper · Offline")
-    case .appleSpeech: return L("macOS 原生神经引擎 · 实时流式", "macOS Neural Engine · Live streaming")
+    case .appleSpeech: return L("macOS 内置 · 实时听写", "Built into macOS · Live dictation")
     }
   }
   var symbol: String {

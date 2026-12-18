@@ -29,29 +29,20 @@ struct RecognitionPage: View {
           ChoiceTile(
             symbol: "cpu",
             title: L("本地离线", "On-Device"),
-            caption: L("本机端运行，音频不上传", "Runs locally, audio stays on Mac"),
+            caption: ASRProviderKind.onDeviceUnavailableReason ?? L("音频不上传", "Audio stays on this Mac"),
             selected: settings.asrProvider.isLocal
           ) {
             if !settings.asrProvider.isLocal {
               lastCloudProvider = settings.asrProvider
-              let fallbackLocal: ASRProviderKind = {
-                if lastLocalProvider.isLocal {
-                  if lastLocalProvider == .appleSpeech && !AppleSpeechModelManager.shared.isOSSupported {
-                    return .qwenMLX
-                  }
-                  return lastLocalProvider
-                }
-                if AppleSpeechModelManager.shared.isOSSupported && !QwenLocalModelManager.shared.isInstalled(settings.qwenModelID) {
-                  return .appleSpeech
-                }
-                return .qwenMLX
-              }()
+              let useMLX = ASRProviderKind.supportsMLX &&
+                (lastLocalProvider == .qwenMLX || !AppleSpeechModelManager.shared.isOSSupported)
               coordinator.updateSettings {
                 $0.allowCloudPolishForLocalASR = false
-                $0.asrProvider = fallbackLocal
+                $0.asrProvider = useMLX ? .qwenMLX : .appleSpeech
               }
             }
           }
+          .disabled(ASRProviderKind.onDeviceUnavailableReason != nil)
         }
       }
 
@@ -78,7 +69,9 @@ struct RecognitionPage: View {
       }
 
       if settings.asrProvider.isLocal {
-        LocalASRSettings(coordinator: coordinator)
+        if ASRProviderKind.onDeviceUnavailableReason == nil {
+          LocalASRSettings(coordinator: coordinator)
+        }
       } else {
         CloudASRSettings(coordinator: coordinator)
       }
@@ -751,11 +744,11 @@ private struct LocalASRSettings: View {
               appleSpeech.cancelInstall()
             }
           )
-          RowDivider(leading: 44)
         }
 
-        ForEach(Array(QwenModelOption.catalog.enumerated()), id: \.element.id) { index, option in
-          if index > 0 { RowDivider(leading: 44) }
+        let models = ASRProviderKind.supportsMLX ? QwenModelOption.catalog : []
+        ForEach(Array(models.enumerated()), id: \.element.id) { index, option in
+          if appleSpeech.isOSSupported || index > 0 { RowDivider(leading: 44) }
           QwenModelRow(
             option: option,
             isSelected: !isAppleActive && selectedModelID == option.id,
@@ -856,7 +849,7 @@ private struct LocalASRSettings: View {
           }
         }
       }
-    } else {
+    } else if ASRProviderKind.supportsMLX {
       FormSection(L("内存与运行", "Memory & Runtime")) {
         Card {
           FieldRow(
@@ -936,7 +929,7 @@ private struct LocalASRSettings: View {
       return L("正在下载系统语音包…", "Downloading macOS speech language pack…")
     }
     if appleSpeech.isInstalled(selectedAppleLocale) {
-      return L("由 macOS 神经引擎运行并自动管理内存", "Managed automatically by the macOS Neural Engine")
+      return L("由 macOS 管理语言包与内存", "Language packs and memory are managed by macOS.")
     }
     return L("所选语言包尚未下载，点击右侧下载即可离线使用", "Download the selected language pack to use offline")
   }
@@ -1003,8 +996,8 @@ private struct AppleDictationRow: View {
               .padding(.trailing, 8)
             } else {
               Text(isInstalled
-                ? L("macOS 神经引擎 · 实时流式 · 无需额外下载", "macOS Neural Engine · Live streaming · Ready offline")
-                : L("macOS 神经引擎 · 实时流式 · 需下载语言包", "macOS Neural Engine · Live streaming · Language pack required"))
+                ? L("实时听写 · 可离线使用", "Live dictation · Ready offline")
+                : L("实时听写 · 需下载语言包", "Live dictation · Language pack required"))
                 .font(.rowDetail)
                 .foregroundStyle(.secondary)
             }

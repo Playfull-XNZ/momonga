@@ -498,6 +498,7 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   private var awaitingRelaunch = false
+  var restartBlocked: () -> Bool = { false }
 
   private func updateApp(repo: String) async throws {
     let slug = Self.cleanRepoSlug(repo)
@@ -506,12 +507,14 @@ final class WanxiangUpdateManager: ObservableObject {
     guard let previous = remoteMomongaRelease, previous == release else {
       throw Self.makeError(L("发布源或版本已变化，请重新检查更新", "Release changed. Check for updates again."))
     }
+    try Task.checkCancellation()
     guard let url = release.downloadURL, let sigURL = release.signatureURL,
           let size = release.assetSizeBytes, let sigSize = release.signatureSize,
-          sigSize == 64, await TrustedUpdate.canSelfUpdate() else {
-      try Task.checkCancellation()
-      if let page = URL(string: "https://github.com/\(slug)/releases/tag/\(release.latestTag)") { NSWorkspace.shared.open(page) }
-      throw Self.makeError(L("请从 GitHub 发布页手动安装经公证的正式版", "Install a notarized build manually from GitHub Releases."))
+          sigSize == 64 else {
+      throw Self.makeError(L("缺少完整的签名更新包，请稍后重新检查", "Signed update unavailable. Check again later."))
+    }
+    guard await TrustedUpdate.canSelfUpdate() else {
+      throw Self.makeError(L("当前安装不支持更新，请先安装签名正式版", "Install a signed release to enable in-app updates."))
     }
     let stage = try Self.temporaryStage()
     defer { try? FileManager.default.removeItem(at: stage) }
@@ -524,9 +527,13 @@ final class WanxiangUpdateManager: ObservableObject {
     activeProgress = nil
     let plan = try await TrustedUpdate.prepare(archive: archive, signature: signature, release: release, stage: stage)
     do {
+      while restartBlocked() {
+        activePhase = L("等待当前操作结束后重启…", "Waiting for current work to finish…")
+        try await Task.sleep(for: .milliseconds(300))
+      }
       try Task.checkCancellation()
       isCommitting = true
-      activePhase = L("正在切换版本，暂不可取消…", "Switching versions, cancellation unavailable…")
+      activePhase = L("正在后台重启…", "Restarting in the background…")
       try plan.start()
       awaitingRelaunch = true
       try? FileManager.default.removeItem(at: stage)

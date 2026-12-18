@@ -211,6 +211,20 @@ enum ASRProviderKind: String, Codable, CaseIterable, Identifiable {
   var isLocal: Bool { self == .qwenMLX || self == .appleSpeech }
   var isStreaming: Bool { self == .doubao || self == .dashscopeRealtime || self == .appleSpeech }
 
+  static var supportsMLX: Bool {
+    #if arch(arm64)
+    true
+    #else
+    false
+    #endif
+  }
+
+  static var onDeviceUnavailableReason: String? {
+    if supportsMLX { return nil }
+    if #available(macOS 26.0, *) { return nil }
+    return L("本地听写需 macOS 26 或更高版本", "On-device dictation requires macOS 26 or later")
+  }
+
   var title: String {
     switch self {
     case .doubao: return L("豆包语音", "Doubao Speech")
@@ -816,6 +830,11 @@ struct AppSettings: Codable, Equatable {
 
   /// Switching recognition engines must never select a new cloud provider.
   mutating func normalizeProviders() {
+    if asrProvider == .qwenMLX && !ASRProviderKind.supportsMLX {
+      // Keep imported on-device preferences local even if Apple Speech is unavailable.
+      asrProvider = .appleSpeech
+      allowCloudPolishForLocalASR = false
+    }
     if llmProvider == .asrBuiltIn && (asrProvider != .doubao || polishMode != .light) {
       polishMode = .raw
       llmProvider = .appleIntelligence

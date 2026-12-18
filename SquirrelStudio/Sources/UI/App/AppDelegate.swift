@@ -28,7 +28,7 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     let bundleID = Bundle.main.bundleIdentifier ?? "app.momonga.studio"
     if let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
       .first(where: { $0.processIdentifier != me }) {
-      if !args.contains("--background") {
+      if !TrustedUpdate.launchesInBackground(args) {
         DistributedNotificationCenter.default().postNotificationName(
           openWindowNotification, object: nil, userInfo: nil, deliverImmediately: true
         )
@@ -51,6 +51,9 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     LaunchAgentHelper.migrateLegacyIfNeeded()
 
     coordinator = DictationCoordinator()
+    WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
+      coordinator?.isBusyForRestart == true
+    }
     coordinator.onRequestOpenHistory = { [weak self] in
       self?.openMainWindow(page: .home)
     }
@@ -99,7 +102,7 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
       WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: initialSettings)
     }
 
-    if !args.contains("--background") {
+    if !TrustedUpdate.launchesInBackground(args) {
       var page: StudioPage = .appearance
       if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let p = StudioPage(rawValue: args[i + 1]) {
         page = p

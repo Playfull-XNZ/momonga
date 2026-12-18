@@ -103,6 +103,11 @@ final class DictationCoordinator: ObservableObject {
   private var isRecordingSessionActive: Bool { shortcutSession != .idle }
   private var capturingShortcut = false
 
+  var isBusyForRestart: Bool {
+    isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
+      isFallbackVisible || applyingConfiguration || termWriter != nil || capturingShortcut
+  }
+
   init() {
     var loadedSettings = SettingsStore.shared.loadSettings()
     if !loadedSettings.asrProvider.isStreaming && loadedSettings.inlineLivePreview {

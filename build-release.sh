@@ -24,7 +24,9 @@ done
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INPUT/小飞鼠.app/Contents/Info.plist")"
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || { echo "Invalid version" >&2; exit 1; }
-NAME="Momonga-v${VERSION}-macOS-arm64.tar.gz"
+ARCH="$(lipo -archs "$INPUT/小飞鼠.app/Contents/MacOS/Momonga")"
+[[ "$ARCH" = arm64 || "$ARCH" = x86_64 ]] || { echo "Unexpected architecture: $ARCH" >&2; exit 1; }
+NAME="Momonga-v${VERSION}-macOS-${ARCH}.tar.gz"
 if [[ -e "$DIST/$NAME" || -e "$DIST/$NAME.sig" ]]; then
   echo "Release already exists in dist. Use a new version or move the prior artifacts first." >&2
   exit 1
@@ -46,8 +48,11 @@ func sign() throws {
   let archive = work.appendingPathComponent(args[4])
   let input = work.appendingPathComponent("unpacked")
   try ReleaseVerifier.extractRelease(archive, to: input)
-  let identity = try ReleaseVerifier.verifyPair(at: input, scratch: work.appendingPathComponent("embedded"))
-  guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version) else {
+  guard let arch = ReleaseVerifier.Architecture(rawValue: args[5]) else {
+    throw ReleaseVerifier.rejected("Unsupported release architecture")
+  }
+  let identity = try ReleaseVerifier.verifyPair(at: input, scratch: work.appendingPathComponent("embedded"), architecture: arch)
+  guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version, architecture: arch) else {
     throw ReleaseVerifier.rejected("Archive name does not match the release version")
   }
   for name in ["小飞鼠.app", "Momonga.app"] {
@@ -64,7 +69,7 @@ func sign() throws {
   }
   let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
   let digest = try UpdateArchive.sha256(archive)
-  let message = ReleaseVerifier.manifest(version: identity.version, digest: digest)
+  let message = ReleaseVerifier.manifest(version: identity.version, digest: digest, architecture: arch)
   let sig = try key.signature(for: message)
   guard publicKey.isValidSignature(sig, for: message) else {
     throw ReleaseVerifier.rejected("Signing key does not match the embedded update public key")
@@ -77,7 +82,7 @@ catch { fputs("Release refused: \(error.localizedDescription)\n", stderr); exit(
 SWIFT
 /usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/SquirrelStudio/Sources/ReleaseVerifier.swift" \
   "$ROOT/SquirrelStudio/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
-"$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME"
+"$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH"
 mv "$WORK/$NAME.sig" "$DIST/$NAME.sig"
 mv "$WORK/$NAME" "$DIST/$NAME"
 printf 'Publish together:\n%s\n%s\n' "$DIST/$NAME" "$DIST/$NAME.sig"

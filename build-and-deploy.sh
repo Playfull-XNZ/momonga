@@ -41,7 +41,7 @@ echo "==> Compiling $EXEC_NAME (module-name: $EXEC_NAME)..."
 swiftc -O \
   -module-name "$EXEC_NAME" \
   -enable-bare-slash-regex \
-  -target arm64-apple-macos15.0 \
+  -target "$MOMONGA_ARCH-apple-macos15.0" \
   -sdk "$(xcrun --show-sdk-path)" \
   -import-objc-header "$SRC/Squirrel-Bridging-Header.h" \
   -I "$INC" \
@@ -258,6 +258,7 @@ plutil -replace menu_open_config_folder -string "Open Config Folder" "$APP/Conte
 
 source "$ROOT/scripts/signed-runtime.sh"
 for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/rime_*; do
+  lipo "$component" -verify_arch "$MOMONGA_ARCH"
   if reuse_signed_component "$component"; then
     echo "Reused verified signature: ${component##*/}"
   else

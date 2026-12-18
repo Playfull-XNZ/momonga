@@ -867,6 +867,7 @@ private struct ReadyPage: View {
 
   private var readySubtitle: String {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
+    if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
     if coordinator.micAuthStatus != .authorized { return L("需授权麦克风", "Microphone Required") }
     if !squirrelRunning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")

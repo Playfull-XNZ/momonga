@@ -108,6 +108,16 @@ enum ProviderTests {
     settings.polishMode = .light
     let restored = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
     precondition(restored.polishMode == .raw && restored.llmProvider != .asrBuiltIn)
+
+    var portable = AppSettings()
+    portable.asrProvider = .qwenMLX
+    portable.allowCloudPolishForLocalASR = true
+    let imported = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(portable))
+    #if arch(arm64)
+    precondition(imported.asrProvider == .qwenMLX)
+    #else
+    precondition(imported.asrProvider == .appleSpeech && !imported.allowCloudPolishForLocalASR)
+    #endif
   }
 
   private static func verifyPolish() {

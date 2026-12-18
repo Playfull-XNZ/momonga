@@ -94,12 +94,23 @@ try undo.restore()
 precondition(read(table) == read("schema/dicts/jichu.dict.yaml"))
 
 let archive = file("release.tar.gz")
+let transactionID = UUID().uuidString
+precondition(TrustedUpdate.launchesInBackground(["Momonga", "--momonga-update", transactionID]))
+precondition(TrustedUpdate.launchesInBackground(["Momonga", "--background", "--momonga-update", transactionID]))
+precondition(TrustedUpdate.launchesInBackground(["Momonga", "--background"]))
+precondition(!TrustedUpdate.launchesInBackground(["Momonga", "--tab", "general"]))
+precondition(!TrustedUpdate.launchesInBackground(["Momonga", "--momonga-update", "invalid"]))
+precondition(!TrustedUpdate.launchesInBackground(["Momonga", "--momonga-update"]))
 let digest = try UpdateArchive.sha256(archive)
 let key = Curve25519.Signing.PrivateKey()
 let manifest = ReleaseVerifier.manifest(version: "1.3.0", digest: digest)
 let signature = try key.signature(for: manifest)
-let name = "Momonga-v1.3.0-macOS-arm64.tar.gz"
-let legacyName = "Momonga-v1.3.0-macOS-arm64.zip"
+let arch = ReleaseVerifier.Architecture.current
+let otherArch: ReleaseVerifier.Architecture = arch == .arm64 ? .x86_64 : .arm64
+let name = "Momonga-v1.3.0-macOS-\(arch.rawValue).tar.gz"
+let otherName = ReleaseVerifier.archiveName(version: "1.3.0", architecture: otherArch)
+let legacyName = "Momonga-v1.3.0-macOS-\(arch.rawValue).zip"
+precondition(!key.publicKey.isValidSignature(signature, for: ReleaseVerifier.manifest(version: "1.3.0", digest: digest, architecture: otherArch)))
 precondition(manifest == Data("\(name)\n\(digest)\n".utf8))
 precondition(!key.publicKey.isValidSignature(signature, for: Data("\(legacyName)\n\(digest)\n".utf8)))
 precondition(!key.publicKey.isValidSignature(signature, for: ReleaseVerifier.manifest(version: "1.2.0", digest: digest)))
@@ -114,11 +125,13 @@ func releaseInfo(_ names: [String], prefix: String = baseURL) throws -> CoreRele
   let data = try JSONSerialization.data(withJSONObject: ["tag_name": "v1.3.0", "assets": assets])
   return try WanxiangUpdateManager.parseGitHubRelease(data, apiURL: apiURL)
 }
-let release = try releaseInfo([legacyName, name + ".sig", name])
+let release = try releaseInfo([otherName, otherName + ".sig", legacyName, name + ".sig", name])
 precondition(release.downloadURL?.absoluteString == baseURL + name && release.assetSizeBytes == 1234)
 precondition(release.signatureURL?.absoluteString == baseURL + name + ".sig" && release.signatureSize == 64)
 let legacy = try releaseInfo([legacyName, legacyName + ".sig"])
 precondition(legacy.downloadURL == nil && legacy.signatureURL == nil)
+let wrongCPU = try releaseInfo([otherName, otherName + ".sig"])
+precondition(wrongCPU.downloadURL == nil && wrongCPU.signatureURL == nil)
 let otherRepo = try releaseInfo([name, name + ".sig"], prefix: "https://github.com/example/other/releases/download/v1.3.0/")
 precondition(otherRepo.downloadURL == nil && otherRepo.signatureURL == nil)
 
@@ -151,11 +164,20 @@ for kind in success failure; do
   printf '#!/bin/sh\nexit 0\n' > "$probe"
   if [[ "$kind" = failure ]]; then printf '#!/bin/sh\nexit 1\n' > "$probe"; fi
   chmod +x "$probe"
-  if /bin/sh -c 'open() { if [ "$1" = "$app" ]; then echo "$$" > "$a/ready"; fi; }
+  if /bin/sh -c 'open() {
+      if [ "$1" != -g ]; then echo "Unexpected foreground launch" >&2; exit 2; fi
+      if [ "$2" = "$app" ]; then
+        if [ "$3" != --args ] || [ "$4" != --background ]; then exit 2; fi
+        if [ "$#" = 6 ] && [ "$5" = --momonga-update ] && [ "$6" = "$id" ]; then
+          echo "$$" > "$a/ready"
+        elif [ "$#" != 4 ]; then exit 2; fi
+        echo "$#" > "$app/relaunch"
+      fi
+    }
     . "$8"' fixture "$stage/app" "$stage/ime" "$stage/a" "$stage/i" sample 99999999 0 "$TMP/swap.sh"; then
-    [[ "$kind" = success && ! -e "$stage/app/old" && ! -e "$stage/ime/old" && ! -d "$stage/a" && ! -d "$stage/i" ]]
+    [[ "$kind" = success && "$(cat "$stage/app/relaunch")" = 6 && ! -e "$stage/app/old" && ! -e "$stage/ime/old" && ! -d "$stage/a" && ! -d "$stage/i" ]]
   else
-    [[ "$kind" = failure && -e "$stage/app/old" && -e "$stage/ime/old" && "$(cat "$stage/a/state")" = rolled-back ]]
+    [[ "$kind" = failure && "$(cat "$stage/app/relaunch")" = 4 && -e "$stage/app/old" && -e "$stage/ime/old" && "$(cat "$stage/a/state")" = rolled-back ]]
   fi
 done
 echo "Joint installer success and rollback tests passed"

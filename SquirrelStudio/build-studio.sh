@@ -9,6 +9,9 @@ APP="$WORK/小飞鼠.app"
 IME_APP="$STAGE/Momonga.app"
 [[ ! -e "$STAGE/小飞鼠.app" ]] || { echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1; }
 codesign --verify --strict --deep "$IME_APP"
+[[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {
+  echo "Input method architecture does not match MOMONGA_ARCH." >&2; exit 1
+}
 EXEC_NAME="Momonga"
 BUNDLE_ID="app.momonga.studio"
 BIN="$APP/Contents/MacOS/$EXEC_NAME"
@@ -18,7 +21,7 @@ mkdir -p "$APP/Contents/MacOS"
 swiftc -O \
   -module-name Momonga \
   -parse-as-library \
-  -target arm64-apple-macos15.0 \
+  -target "$MOMONGA_ARCH-apple-macos15.0" \
   -sdk "$(xcrun --show-sdk-path)" \
   -framework AppKit \
   -framework SwiftUI \

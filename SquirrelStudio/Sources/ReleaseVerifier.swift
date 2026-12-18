@@ -7,11 +7,31 @@ enum ReleaseVerifier {
   static let studioID = "app.momonga.studio"
   static let imeID = "app.momonga.inputmethod.Momonga"
 
+  enum Architecture: String, CaseIterable {
+    case arm64, x86_64
+
+    #if arch(arm64)
+    static let current = Self.arm64
+    #elseif arch(x86_64)
+    static let current = Self.x86_64
+    #else
+    #error("Unsupported macOS architecture")
+    #endif
+
+    var cpuType: Int {
+      switch self {
+      case .arm64: return Int(CPU_TYPE_ARM64)
+      case .x86_64: return Int(CPU_TYPE_X86_64)
+      }
+    }
+  }
+
   struct Identity: Equatable {
     let team: String
     let version: String
     let build: Int
     let development: Bool
+    let architecture: Architecture
   }
 
   static func rejected(_ reason: String) -> NSError {
@@ -29,7 +49,8 @@ enum ReleaseVerifier {
     guard task.terminationStatus == 0 else { throw rejected("Release validation failed (\(command))") }
   }
 
-  static func verify(_ app: URL, ime: Bool, allowDevelopment: Bool = false, assess: Bool = true) throws -> Identity {
+  static func verify(_ app: URL, ime: Bool, allowDevelopment: Bool = false, assess: Bool = true,
+                     architecture: Architecture = .current) throws -> Identity {
     let expectedID = ime ? imeID : studioID
     let invalid = rejected("Invalid publisher, permissions or bundle format (\(expectedID))")
     var staticCode: SecStaticCode?
@@ -57,7 +78,7 @@ enum ReleaseVerifier {
     guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess,
           SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess,
           let bundle = Bundle(url: app), bundle.bundleIdentifier == expectedID,
-          bundle.executableArchitectures?.map({ $0.intValue }) == [Int(CPU_TYPE_ARM64)],
+          bundle.executableArchitectures?.map({ $0.intValue }) == [architecture.cpuType],
           let executable = bundle.executableURL,
           executable.lastPathComponent == (ime ? "MomongaIME" : "Momonga"),
           FileManager.default.isExecutableFile(atPath: executable.path),
@@ -66,7 +87,7 @@ enum ReleaseVerifier {
           let raw = bundle.infoDictionary?["CFBundleVersion"] as? String,
           let build = Int(raw), build > 0 else { throw invalid }
     if !development && assess { try run("/usr/bin/syspolicy_check", ["distribution", app.path]) }
-    return Identity(team: team, version: version, build: build, development: development)
+    return Identity(team: team, version: version, build: build, development: development, architecture: architecture)
   }
 
   static func publicKey(in app: URL) throws -> Curve25519.Signing.PublicKey {
@@ -75,12 +96,12 @@ enum ReleaseVerifier {
     return try Curve25519.Signing.PublicKey(rawRepresentation: key)
   }
 
-  static func archiveName(version: String) -> String {
-    "Momonga-v\(version)-macOS-arm64.tar.gz"
+  static func archiveName(version: String, architecture: Architecture = .current) -> String {
+    "Momonga-v\(version)-macOS-\(architecture.rawValue).tar.gz"
   }
 
-  static func manifest(version: String, digest: String) -> Data {
-    Data("\(archiveName(version: version))\n\(digest)\n".utf8)
+  static func manifest(version: String, digest: String, architecture: Architecture = .current) -> Data {
+    Data("\(archiveName(version: version, architecture: architecture))\n\(digest)\n".utf8)
   }
 
   /// For locally built archives or downloads whose detached signature has passed.
@@ -100,17 +121,17 @@ enum ReleaseVerifier {
     let archive = app.appendingPathComponent("Contents/Resources/MomongaIME.zip")
     try run("/usr/bin/ditto", ["-xk", archive.path, directory.path])
     let ime = directory.appendingPathComponent("Momonga.app")
-    guard try verify(ime, ime: true, allowDevelopment: identity.development) == identity else {
+    guard try verify(ime, ime: true, allowDevelopment: identity.development, architecture: identity.architecture) == identity else {
       throw rejected("Embedded input method does not match the companion app")
     }
     return ime
   }
 
-  static func verifyPair(at folder: URL, scratch: URL) throws -> Identity {
+  static func verifyPair(at folder: URL, scratch: URL, architecture: Architecture = .current) throws -> Identity {
     let app = folder.appendingPathComponent("小飞鼠.app")
     let ime = folder.appendingPathComponent("Momonga.app")
-    let identity = try verify(app, ime: false)
-    guard try verify(ime, ime: true) == identity else { throw rejected("Mismatched release bundles") }
+    let identity = try verify(app, ime: false, architecture: architecture)
+    guard try verify(ime, ime: true, architecture: architecture) == identity else { throw rejected("Mismatched release bundles") }
     let embedded = try extractIME(from: app, identity: identity, to: scratch)
     try run("/usr/bin/diff", ["-qr", ime.path, embedded.path])
     return identity
