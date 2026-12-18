@@ -27,8 +27,8 @@ enum TrustedUpdate {
 
   static func extractEmbeddedIME(to directory: URL) throws -> URL {
     let app = Bundle.main.bundleURL
-    let identity = try ReleaseVerifier.verify(app, ime: false, allowDevelopment: true)
-    return try ReleaseVerifier.extractIME(from: app, identity: identity, to: directory)
+    let identity = try ReleaseVerifier.verify(app, ime: false, allowDevelopment: true, assess: false)
+    return try ReleaseVerifier.extractIME(from: app, identity: identity, to: directory, assess: false)
   }
 
   static func extractUpdate(_ archive: URL, to directory: URL, release: CoreReleaseInfo,

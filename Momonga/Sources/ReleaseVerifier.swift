@@ -119,13 +119,13 @@ enum ReleaseVerifier {
     }
   }
 
-  static func extractIME(from app: URL, identity: Identity, to directory: URL) throws -> URL {
+  static func extractIME(from app: URL, identity: Identity, to directory: URL, assess: Bool = true) throws -> URL {
     // The enclosing app has already passed static-code validation. Its
     // resource seal covers every byte of this embedded archive.
     let archive = app.appendingPathComponent("Contents/Resources/MomongaIME.zip")
     try run("/usr/bin/ditto", ["-xk", archive.path, directory.path])
     let ime = directory.appendingPathComponent("Momonga.app")
-    guard try verify(ime, ime: true, allowDevelopment: identity.development, architecture: identity.architecture) == identity else {
+    guard try verify(ime, ime: true, allowDevelopment: identity.development, assess: assess, architecture: identity.architecture) == identity else {
       throw rejected(L("内置输入法与应用签名版本不一致", "Embedded input method does not match the companion app"))
     }
     return ime
