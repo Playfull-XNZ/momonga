@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 struct GuideWelcomeArt: View {
@@ -221,14 +222,17 @@ struct GuideSpeechDemo: View {
 }
 
 struct GuideMicArt: View {
-  let authorized: Bool
+  let status: AVAuthorizationStatus
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.appearsActive) private var appearsActive
   @State private var startedAt = Date()
 
+  private var authorized: Bool { status == .authorized }
+  private var blocked: Bool { status == .denied || status == .restricted }
+
   var body: some View {
-    let tint: Color = authorized ? .ok : .accentColor
-    let animateRipples = !reduceMotion && !authorized && appearsActive
+    let tint: Color = authorized ? .ok : (blocked ? .warn : .accentColor)
+    let animateRipples = !reduceMotion && status == .notDetermined && appearsActive
     ZStack {
       if animateRipples {
         TimelineView(.animation) { timeline in
@@ -246,7 +250,7 @@ struct GuideMicArt: View {
             }
           }
         }
-      } else if authorized {
+      } else if authorized || blocked {
         Circle()
           .stroke(tint.opacity(0.22), lineWidth: 1.5)
           .frame(width: 96, height: 96)
@@ -254,7 +258,7 @@ struct GuideMicArt: View {
       Circle()
         .fill(tint.opacity(0.11))
         .frame(width: 76, height: 76)
-      Image(systemName: authorized ? "mic.fill" : "mic")
+      Image(systemName: authorized ? "mic.fill" : (blocked ? "mic.slash.fill" : "mic"))
         .font(.system(size: 34, weight: .medium))
         .foregroundStyle(tint)
         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))

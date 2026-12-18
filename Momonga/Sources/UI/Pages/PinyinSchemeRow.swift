@@ -11,6 +11,7 @@ struct PinyinSchemeRow: View {
   @State private var compare = false
   @State private var includeGrammar = false
   @State private var feedback: (ok: Bool, text: String)?
+  @State private var initiatedGrammar = false
 
   private var expanded: Bool { guided || compare }
   private var selection: PinyinScheme {
@@ -26,9 +27,15 @@ struct PinyinSchemeRow: View {
     selection == .wanxiang && !installed(selection) && updater.localGrammarDate == nil
   }
 
-  private func status(_ scheme: PinyinScheme) -> String {
+  private func status(_ scheme: PinyinScheme, collapsed: Bool = false) -> String {
     if installed(scheme) {
-      return scheme == updater.activeScheme ? L("使用中", "In Use") : L("已下载", "Downloaded")
+      if scheme == updater.activeScheme {
+        if collapsed && scheme == .wanxiang && updater.localGrammarDate == nil {
+          return L("使用中 · 未装语法模型", "In Use · No Grammar Model")
+        }
+        return L("使用中", "In Use")
+      }
+      return L("已下载", "Downloaded")
     }
     // The Wanxiang base and daily tables are separate downloads.
     return scheme == .ice ? L("需下载约 16 MB", "About 16 MB download") : L("需下载约 48 MB", "About 48 MB download")
@@ -61,7 +68,7 @@ struct PinyinSchemeRow: View {
               .progressViewStyle(.linear)
               .controlSize(.small)
           }
-          if updater.switchingTo != nil {
+          if updater.switchingTo != nil || updater.activeUpdateKind == .wanxiangGrammar {
             Button(L("取消", "Cancel")) { updater.cancelUpdate() }
               .disabled(updater.isCommitting)
           }
@@ -81,6 +88,7 @@ struct PinyinSchemeRow: View {
           if !needsApply && selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil {
             Button(L("安装语法模型", "Install Grammar Model")) {
               feedback = nil
+              initiatedGrammar = true
               updater.startUpdate(.wanxiangGrammar)
             }
             .controlSize(guided ? .large : .regular)
@@ -111,7 +119,13 @@ struct PinyinSchemeRow: View {
     .onChange(of: needsApply, initial: true) { _, value in pending.wrappedValue = value }
     .onChange(of: updater.activeScheme) { _, _ in choice = nil }
     .onChange(of: updater.switchingTo) { _, target in
-      feedback = target == nil ? updater.lastActionFeedback : nil
+      if target == nil { feedback = updater.lastSchemeFeedback } else { feedback = nil }
+    }
+    .onChange(of: updater.isBusy) { _, busy in
+      if !busy && initiatedGrammar {
+        initiatedGrammar = false
+        feedback = updater.lastActionFeedback
+      }
     }
   }
 
@@ -159,19 +173,26 @@ struct PinyinSchemeRow: View {
   }
 
   private var schemeHint: String {
+    if installed(selection) && selection != updater.activeScheme {
+      return guided
+        ? L("已安装于本机，点按右侧“切换”即可生效，或重新选择当前方案继续。",
+            "Installed on this Mac. Click Switch to activate it, or select your active scheme to continue.")
+        : L("已安装于本机，点按右侧“切换”即可生效。",
+            "Installed on this Mac. Click Switch to activate it.")
+    }
     if selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil {
-      return L("万象拼音已就绪，尚未安装语法模型。如需使用，可随时在“通用”中下载。",
-               "Wanxiang Pinyin is ready without the grammar model. You can download it anytime in General.")
+      return L("万象拼音已就绪，尚未安装语法模型。可直接安装或稍后在“通用”中下载。",
+               "Wanxiang Pinyin is ready without the grammar model. Install it now or later in General.")
     }
     if installed(selection) {
-      if selection != updater.activeScheme {
-        return L("已安装于本机，点按右侧“切换”即可生效，或重新选择当前方案继续。",
-                 "Installed on this Mac. Click Switch to activate it, or select your active scheme to continue.")
-      }
       return selection == .wanxiang
         ? L("万象拼音及语法模型均已安装，可离线使用。",
             "Wanxiang Pinyin and the grammar model are installed for offline use.")
-        : L("已安装于本机，切换时无需重新下载。", "Installed on this Mac. No download is required to switch.")
+        : L("雾凇拼音已就绪，可离线使用。", "Rime Ice is ready for offline use.")
+    }
+    if guided && updater.activeScheme != nil {
+      return L("点按右侧“下载并使用”以切换，或重新选择当前方案继续。",
+               "Click Download & Use to switch, or select your active scheme to continue.")
     }
     return L("完成首次下载后即可离线使用。", "Available offline after the initial download.")
   }
@@ -183,6 +204,9 @@ struct PinyinSchemeRow: View {
     }
     if updater.activeUpdateKind == .switchScheme && !updater.isCommitting {
       return L("正在切换…", "Switching…")
+    }
+    if updater.switchingTo == nil, let title = updater.activeUpdateKind?.title {
+      return "\(title) · \(phase)"
     }
     return phase
   }
@@ -214,7 +238,7 @@ struct PinyinSchemeRow: View {
           .font(.rowDetail)
         }
         if !compare {
-          Text(status(selection)).font(.rowDetail).foregroundStyle(.secondary)
+          Text(status(selection, collapsed: true)).font(.rowDetail).foregroundStyle(.secondary)
         }
       }
     }
@@ -241,13 +265,23 @@ struct PinyinSchemeRow: View {
       Button(installed(selection) ? L("切换", "Switch") : L("下载并使用", "Download & Use")) {
         feedback = nil
         updater.useScheme(selection, includeGrammar: offerGrammar && includeGrammar)
-        if updater.switchingTo == nil { feedback = updater.lastActionFeedback }
+        if updater.switchingTo == nil { feedback = updater.lastSchemeFeedback ?? updater.lastActionFeedback }
       }
       .buttonStyle(.borderedProminent)
       .fixedSize()
-      .disabled(!canApply || updater.isBusy || updater.isChecking)
-      .help(canApply ? "" : L("请先部署或还原未保存的输入法更改，并确保小飞鼠输入法正在运行。",
-                              "Deploy or revert unsaved input method changes and ensure Momonga Input Method is running."))
+      .disabled(!canApply || updater.isBusy || (updater.isChecking && !installed(selection) && selection == .wanxiang))
+      .help(applyDisabledHelp)
     }
+  }
+
+  private var applyDisabledHelp: String {
+    if !canApply {
+      return L("请先部署或还原未保存的输入法更改，并确保小飞鼠输入法正在运行。",
+               "Deploy or revert unsaved input method changes and ensure Momonga Input Method is running.")
+    }
+    if updater.isChecking && !installed(selection) && selection == .wanxiang {
+      return L("正在检查更新，请稍候。", "Checking for updates. Please wait.")
+    }
+    return ""
   }
 }

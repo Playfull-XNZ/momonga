@@ -48,21 +48,23 @@ final class AppleSpeechModelManager: ObservableObject {
     refresh()
   }
 
-  func isInstalled(_ localeID: String) -> Bool {
+  private func matchesLocale(_ localeID: String, in set: Set<String>) -> Bool {
     let key = AppleSpeechLocaleOption.normalizedKey(localeID)
-    if installedLocaleKeys.contains(key) { return true }
-    // Handle variants like zh_hans_cn vs zh_cn
-    if key == "zh_cn" && installedLocaleKeys.contains("zh_hans_cn") { return true }
-    if key == "zh_tw" && installedLocaleKeys.contains("zh_hant_tw") { return true }
-    if key == "zh_hk" && installedLocaleKeys.contains("zh_hant_hk") { return true }
+    if set.contains(key) { return true }
+    if key == "zh_cn" && set.contains("zh_hans_cn") { return true }
+    if key == "zh_tw" && set.contains("zh_hant_tw") { return true }
+    if key == "zh_hk" && set.contains("zh_hant_hk") { return true }
     return false
+  }
+
+  func isInstalled(_ localeID: String) -> Bool {
+    matchesLocale(localeID, in: installedLocaleKeys)
   }
 
   func isSupported(_ localeID: String) -> Bool {
     guard isOSSupported else { return false }
     if supportedLocaleKeys.isEmpty { return true }
-    let key = AppleSpeechLocaleOption.normalizedKey(localeID)
-    return supportedLocaleKeys.contains(key)
+    return matchesLocale(localeID, in: supportedLocaleKeys)
   }
 
   func refresh() {
@@ -84,7 +86,7 @@ final class AppleSpeechModelManager: ObservableObject {
   func install(localeID: String, onComplete: (() -> Void)? = nil) {
     guard activeInstallLocaleID == nil else { return }
     guard #available(macOS 26.0, *) else {
-      lastError = L("Apple 本地听写需要 macOS 26 或更新版本", "Apple On-Device Dictation requires macOS 26 or later")
+      lastError = L("Apple 本地听写需要 macOS 26 或更新版本", "Apple Dictation requires macOS 26 or later")
       return
     }
     lastError = nil

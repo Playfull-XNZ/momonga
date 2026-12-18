@@ -33,7 +33,7 @@ struct RimeSyncSnapshot {
   private static let ignoredDBFiles: Set<String> = ["LOCK", "LOG", "LOG.old"]
   private static let watchedYAMLs: Set<String> = [
     "personal.dict.yaml", "custom_phrase.dict.yaml", "squirrel.custom.yaml",
-    "wanxiang.custom.yaml", "default.custom.yaml"
+    "wanxiang.custom.yaml", "momonga_ice.custom.yaml", "default.custom.yaml"
   ]
 
   func confirmsExport(after before: Self) -> Bool {

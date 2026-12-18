@@ -25,8 +25,8 @@ struct SpeechGuideDraft: Equatable {
     if result.usesLocalRecognition && !settings.usesLocalRecognition {
       result.allowCloudPolishForLocalASR = false
     }
-    // First-time setup keeps post-processing local/off until explicitly configured.
-    if !settings.hasCompletedOnboarding && !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
+    // First-time setup (or re-enabling dictation from off) keeps post-processing local/off until explicitly configured.
+    if (!settings.dictationEnabled || !settings.hasCompletedOnboarding) && !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
       result.polishMode = .raw
     }
     result.normalizeProviders()
@@ -118,7 +118,7 @@ struct SpeechModelComparison: View {
           VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
               Text(option.title).font(.rowTitle)
-              Text("· \(option.audience)（\(option.requirement)）")
+              Text("· \(option.audience)\(L("（\(option.requirement)）", " (\(option.requirement))"))")
                 .font(.rowDetail)
                 .foregroundStyle(.secondary)
             }
@@ -147,20 +147,21 @@ struct SpeechModelGuide: View {
   @State private var requestedLocale: String?
 
   private var choice: SpeechChoice { SpeechChoice(draft.provider) }
+  private var isDownloading: Bool { apple.activeInstallLocaleID != nil || mlx.activeInstallModelID != nil }
 
   var body: some View {
     let proposal = draft.applying(to: settings)
     VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 10) {
         ForEach(SpeechChoice.allCases, id: \.self) { option in
-          let inUse = settings.hasCompletedOnboarding && settings.dictationEnabled && SpeechChoice(settings.asrProvider) == option
+          let inUse = settings.dictationEnabled && SpeechChoice(settings.asrProvider) == option
           GuideChoiceCard(
             symbol: option.symbol, title: option.title,
             status: inUse ? L("当前设置", "Current") : option.requirement, inUse: inUse,
             audience: option.audience, benefit: option.benefit, tradeoff: option.tradeoff,
             selected: choice == option, compact: true
           ) { select(option) }
-          .disabled((option == .apple && !apple.isOSSupported) || (option == .mlx && !ASRProviderKind.supportsMLX))
+          .disabled(isDownloading || (option == .apple && !apple.isOSSupported) || (option == .mlx && !ASRProviderKind.supportsMLX))
         }
       }
       .fixedSize(horizontal: false, vertical: true)
@@ -194,7 +195,8 @@ struct SpeechModelGuide: View {
         return L("关闭", "Off")
       }
       if proposal.llmProvider == .asrBuiltIn {
-        return L("随豆包云端整理", "Doubao Cloud")
+        let hasCustomEndpoint = !proposal.doubaoEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasCustomEndpoint ? proposal.transcriptDestination : L("随豆包云端整理", "Doubao Cloud")
       }
       return proposal.transcriptDestination
     }()
@@ -247,6 +249,7 @@ struct SpeechModelGuide: View {
           ForEach(AppleSpeechLocaleOption.catalog) { item in Text(item.title).tag(item.id) }
         }
         .fixedSize()
+        .disabled(apple.activeInstallLocaleID != nil)
         Spacer(minLength: 0)
         if apple.isInstalled(draft.localeID) {
           installed
@@ -255,11 +258,15 @@ struct SpeechModelGuide: View {
             requestedLocale = draft.localeID
             apple.install(localeID: draft.localeID)
           }
+          .buttonStyle(.borderedProminent)
           .disabled(apple.activeInstallLocaleID != nil)
         }
       }
       if let error = apple.lastError, requestedLocale == draft.localeID {
         ResultLine(ok: false, text: error)
+      } else if !apple.isInstalled(draft.localeID) && apple.activeInstallLocaleID == nil {
+        detail(L("请先安装所选语言包后继续。普通话语音建议选择“简体中文”，同时支持识别常用英文词汇。",
+                 "Install the selected language pack to continue. Choose Chinese (Simplified) for Mandarin; common English terms are also recognized."))
       } else {
         detail(L("普通话语音建议选择“简体中文”，同时支持识别常用英文词汇。",
                  "Choose Chinese (Simplified) for Mandarin; common English terms are also recognized."))
@@ -281,20 +288,28 @@ struct SpeechModelGuide: View {
           }
         }
         .fixedSize()
+        .disabled(mlx.activeInstallModelID != nil)
         Spacer(minLength: 0)
         if mlx.isInstalled(draft.modelID) {
           installed
         } else {
           Button(L("下载并安装", "Download & Install")) { mlx.install(modelID: draft.modelID) }
+            .buttonStyle(.borderedProminent)
             .disabled(QwenModelOption.option(for: draft.modelID) == nil || mlx.activeInstallModelID != nil)
         }
       }
       if let error = mlx.lastError, error.modelID == draft.modelID {
         ResultLine(ok: false, text: error.message)
       } else if let model = QwenModelOption.option(for: draft.modelID) {
+        let base = (model.spec.hasSuffix("。") || model.spec.hasSuffix(".")) ? String(model.spec.dropLast()) : model.spec
         let runtime = mlx.isRuntimeInstalled(for: model.family) ? "" :
-          L("；首次安装将同时下载本地运行环境。", ". First-time installation also downloads the local runtime.")
-        detail(model.spec + runtime)
+          L("；首次安装将同时下载本地运行环境", "; first-time installation also downloads the local runtime")
+        let suffix = (!mlx.isInstalled(draft.modelID) && mlx.activeInstallModelID == nil)
+          ? L("。请先下载并安装所选模型后继续。", ". Download and install the selected model to continue.")
+          : L("。", ".")
+        detail(base + runtime + suffix)
+      } else {
+        detail(L("请从上方列表选择一个本地模型并完成安装后继续。", "Choose a local model above and install it to continue."))
       }
     } else {
       detail(L("本地 MLX 模型需要 Apple 芯片。", "Local MLX models require Apple silicon."))
@@ -340,7 +355,7 @@ private struct SpeechServiceOptions: View {
           Text("\(settings.openAIASRPreset.shortName) · \(ASRProviderKind.openAICompatible.title)")
             .tag(ASRProviderKind.openAICompatible)
         }
-        .frame(maxWidth: 215, alignment: .leading)
+        .frame(maxWidth: 235, alignment: .leading)
         if draft.provider == .doubao {
           Picker(L("认证方式", "Credentials"), selection: $draft.doubaoAuthMode) {
             ForEach(DoubaoAuthMode.allCases) { mode in Text(mode.title).tag(mode) }
@@ -372,11 +387,10 @@ private struct SpeechServiceOptions: View {
         HStack(spacing: 12) {
           ForEach(Array(accounts.enumerated()), id: \.element) { index, account in
             let label = accounts.count == 1 ? "API Key" : (index == 0 ? "App Key" : "Access Key")
-            SecretField(placeholder: label, account: account)
+            SecretField(placeholder: label, account: account, onChange: { refreshConfigured() })
               .accessibilityLabel(label)
           }
         }
-        .onTapGesture { onCredentialChange() }
         Text(L("密钥将立即保存至 macOS 钥匙串，退出向导后仍会保留。",
                "Keys are saved to macOS Keychain immediately and kept if you exit setup."))
           .font(.rowDetail).foregroundStyle(.secondary)
@@ -406,11 +420,15 @@ private struct SpeechServiceOptions: View {
       return L("支持实时流式转写，与通义千问共用同一 API Key。",
                "Supports live streaming transcription via DashScope. Shares the same API key as Qwen.")
     case .openAICompatible:
+      let model = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
+      if model.isEmpty {
+        return L("请先在“语音识别”中填写模型名称后再继续。", "Enter a model name in Speech Recognition before continuing.")
+      }
       return settings.openAIASRPreset == .custom
-        ? L("使用已配置的自定义接口，录音结束后一次性转写。若服务无需认证，密钥可留空。",
-            "Uses your configured endpoint and transcribes after recording ends. Leave the API key blank if not required.")
-        : L("使用 \(settings.openAIASRModel) 模型，录音结束后一次性转写。可在“语音识别”中切换其他兼容服务。",
-            "Transcribes with \(settings.openAIASRModel) after recording ends. Choose other compatible services in Speech Recognition.")
+        ? L("使用已配置的自定义接口（\(model)），录音结束后一次性转写。若服务无需认证，密钥可留空。",
+            "Uses your configured endpoint (\(model)) and transcribes after recording ends. Leave the API key blank if not required.")
+        : L("使用 \(model) 模型，录音结束后一次性转写。可在“语音识别”中切换其他兼容服务。",
+            "Transcribes with \(model) after recording ends. Choose other compatible services in Speech Recognition.")
     case .appleSpeech, .qwenMLX: return ""
     }
   }

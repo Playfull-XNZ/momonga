@@ -273,6 +273,7 @@ struct InputField: View {
   @Binding var text: String
   var monospaced: Bool = false
   var onSubmit: (() -> Void)? = nil
+  var onBlur: (() -> Void)? = nil
   @FocusState private var focused: Bool
 
   var body: some View {
@@ -281,6 +282,9 @@ struct InputField: View {
       .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 13))
       .focused($focused)
       .onSubmit { onSubmit?() }
+      .onChange(of: focused) { wasFocused, isFocused in
+        if wasFocused && !isFocused { onBlur?() }
+      }
       .padding(.horizontal, 13)
       .frame(height: 30)
       .fieldChrome(focused: focused)
@@ -321,6 +325,7 @@ struct SecretField: View {
   @Environment(\.isEnabled) private var isEnabled
   let placeholder: String
   let account: KeychainAccount
+  var onChange: (() -> Void)? = nil
   @State private var value: String = ""
   @State private var lastLoadedValue: String = ""
   @State private var loadedAccount: KeychainAccount?
@@ -387,7 +392,10 @@ struct SecretField: View {
       guard loaded, loadedAccount == account else { return }
       guard newValue != lastLoadedValue else { return }
       saveFailed = !KeychainStore.set(newValue, for: account)
-      if !saveFailed { lastLoadedValue = newValue }
+      if !saveFailed {
+        lastLoadedValue = newValue
+        onChange?()
+      }
     }
   }
 

@@ -29,10 +29,16 @@ struct PolishPage: View {
         }
       }
 
-      if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
-        Text(L("当前仅使用本机整理。如需使用云端整理服务，请在“语音识别”中启用。", "Polish stays on this Mac. You can allow cloud polish under Speech Recognition."))
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
+      if !isRaw && settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
+        HStack(spacing: 6) {
+          Text(L("当前仅使用本机整理。如需使用云端整理服务，请在“语音识别”中启用。", "Polish stays on this Mac. Allow cloud polish under Speech Recognition."))
+            .font(.rowDetail)
+            .foregroundStyle(.secondary)
+          Button(L("前往设置", "Open Settings")) { nav.showDictationSettings() }
+            .buttonStyle(.plain)
+            .font(.rowDetail)
+            .foregroundStyle(Color.accentColor)
+        }
       }
       if isRaw {
         FormSection(L("输出方式", "Output")) {
@@ -69,6 +75,8 @@ private struct PolishModelSection: View {
 
   @State private var showAdvanced = false
   @State private var customModelFieldOpen = false
+  @State private var urlDraft = ""
+  @State private var urlError: String?
   @State private var ollamaModels: [String] = []
   @State private var fetchingOllama = false
   @State private var ollamaNotice: String?
@@ -94,7 +102,7 @@ private struct PolishModelSection: View {
             ForEach(LLMProviderPreset.allCases.filter { option in
               if option == .asrBuiltIn { return settings.asrProvider == .doubao }
               if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
-                return option == .appleIntelligence || option == .ollama || (option == .custom && preset == .custom && settings.isLocalPolish)
+                return option == .appleIntelligence || option == .ollama || option == .custom
               }
               return true
             }) { item in
@@ -178,10 +186,11 @@ private struct PolishModelSection: View {
                 if preset == .ollama {
                   ToolbarIconButton(
                     symbol: "arrow.clockwise",
-                    help: L("刷新本地 Ollama 模型列表", "Refresh Ollama models"),
+                    help: L("刷新 Ollama 模型列表", "Refresh Ollama models"),
                     size: .compact,
                     isBusy: fetchingOllama
                   ) {
+                    commitURLDraft()
                     refreshOllamaModels(silent: false)
                   }
                   .disabled(fetchingOllama)
@@ -218,9 +227,17 @@ private struct PolishModelSection: View {
               FieldRow(title: L("服务地址", "Server URL")) {
                 InputField(
                   placeholder: "http://localhost:11434/v1",
-                  text: coordinator.binding(\.llmBaseURL),
-                  monospaced: true
+                  text: $urlDraft,
+                  monospaced: true,
+                  onSubmit: commitURLDraft,
+                  onBlur: commitURLDraft
                 )
+              }
+              if let urlError {
+                RowDivider(leading: 0)
+                ResultLine(ok: false, text: urlError)
+                  .padding(.horizontal, Metrics.rowInset)
+                  .padding(.vertical, 8)
               }
             } else {
               FieldRow(title: "API Key", detail: apiKeyDetail) {
@@ -232,10 +249,20 @@ private struct PolishModelSection: View {
                 RowDivider()
                 FieldRow(title: L("接口地址", "Base URL")) {
                   InputField(
-                    placeholder: "https://api.openai.com/v1",
-                    text: coordinator.binding(\.llmBaseURL),
-                    monospaced: true
+                    placeholder: (settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR)
+                      ? "http://localhost:1234/v1"
+                      : "https://api.openai.com/v1",
+                    text: $urlDraft,
+                    monospaced: true,
+                    onSubmit: commitURLDraft,
+                    onBlur: commitURLDraft
                   )
+                }
+                if let urlError {
+                  RowDivider(leading: 0)
+                  ResultLine(ok: false, text: urlError)
+                    .padding(.horizontal, Metrics.rowInset)
+                    .padding(.vertical, 8)
                 }
               }
             }
@@ -272,6 +299,14 @@ private struct PolishModelSection: View {
         }
       }
     }
+    .onAppear { syncURLDraft() }
+    .onChange(of: settings.polishMode) { _, _ in syncURLDraft() }
+    .onChange(of: settings.llmBaseURL) { _, newValue in
+      if urlDraft != newValue {
+        urlDraft = newValue
+        urlError = nil
+      }
+    }
     .onChange(of: settings.dictationEnabled, initial: true) { _, enabled in
       guard enabled else { return }
       appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
@@ -288,6 +323,7 @@ private struct PolishModelSection: View {
       }
     }
     .onChange(of: settings.llmProvider) { _, newValue in
+      syncURLDraft()
       guard settings.dictationEnabled else { return }
       ollamaNotice = nil
       customModelFieldOpen = false
@@ -305,6 +341,7 @@ private struct PolishModelSection: View {
       }
     }
     .onDisappear {
+      commitURLDraft()
       guard settings.dictationEnabled else { return }
       if preset != .custom && preset != .asrBuiltIn && preset != .appleIntelligence && settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         let fallback = effectiveModelOptions.first ?? preset.defaultModel
@@ -446,6 +483,9 @@ private struct PolishModelSection: View {
       return L("内容不留存于云端历史；各模式配置独立保存。", "Not saved to cloud chat history. Each mode saves its own configuration.")
     }
     if preset == .ollama {
+      if ServiceEndpoint(settings.effectiveLLMBaseURL) == nil {
+        return L("当前服务地址无效，请检查后重试。", "The current server URL is invalid. Check the address and try again.")
+      }
       return settings.isLocalPolish
         ? L("转写文本仅在本机处理；各模式配置独立保存，整理失败时保留原文。", "Transcripts stay on this Mac. Each mode saves its own configuration; falls back to raw text on error.")
         : L("转写文本将发送至 \(settings.transcriptDestination)；各模式配置独立保存。", "Transcripts are sent to \(settings.transcriptDestination). Each mode saves its own configuration.")
@@ -466,7 +506,9 @@ private struct PolishModelSection: View {
       if let ollamaNotice { return ollamaNotice }
       if !ollamaModels.isEmpty {
         let count = ollamaModels.count
-        return L("已发现 \(count) 个本地模型", count == 1 ? "1 local model found" : "\(count) local models found")
+        return settings.isLocalPolish
+          ? L("已发现 \(count) 个本地模型", count == 1 ? "1 local model found" : "\(count) local models found")
+          : L("已发现 \(count) 个可用模型", count == 1 ? "1 model found" : "\(count) models found")
       }
     } else if preset == .openai && settings.openAIAuthMode == .chatGPTOAuth && !openAIOAuth.availableModels.isEmpty {
       let count = openAIOAuth.availableModels.count
@@ -541,6 +583,8 @@ private struct PolishModelSection: View {
           s.llmModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
           if newPreset == .ollama {
             s.llmBaseURL = newPreset.defaultBaseURL
+          } else if newPreset == .custom && s.usesLocalRecognition && !s.allowCloudPolishForLocalASR {
+            s.llmBaseURL = "http://localhost:1234/v1"
           } else {
             s.llmBaseURL = ""
           }
@@ -577,10 +621,36 @@ private struct PolishModelSection: View {
     )
   }
 
+  private func syncURLDraft() {
+    urlDraft = settings.llmBaseURL
+    urlError = nil
+  }
+
+  private func commitURLDraft() {
+    guard preset == .ollama || preset == .custom else { return }
+    let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    let candidate = trimmed.isEmpty ? preset.defaultBaseURL : trimmed
+    if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
+      guard ServiceEndpoint(candidate)?.isLoopback == true else {
+        urlError = L(
+          "当前仅允许本机地址（如 localhost 或 127.0.0.1）；如需远端整理，请在“语音识别”中启用云端整理。",
+          "Only loopback addresses (such as localhost or 127.0.0.1) are allowed while cloud polish is off. Allow cloud polish under Speech Recognition for remote servers."
+        )
+        return
+      }
+    }
+    urlError = nil
+    if settings.llmBaseURL != urlDraft {
+      coordinator.updateSettings { $0.llmBaseURL = urlDraft }
+    }
+  }
+
   private func refreshOllamaModels(silent: Bool) {
     let token = UUID()
     ollamaFetchToken = token
-    let baseURL = settings.effectiveLLMBaseURL
+    let trimmedDraft = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    let baseURL = trimmedDraft.isEmpty ? settings.effectiveLLMBaseURL : trimmedDraft
+    let isLocal = ServiceEndpoint(baseURL)?.isLoopback == true
     if !silent {
       fetchingOllama = true
       ollamaNotice = nil
@@ -594,8 +664,8 @@ private struct PolishModelSection: View {
         ollamaModels = models
         if !silent {
           ollamaNotice = models.isEmpty
-            ? L("已连接 Ollama，但未找到本地模型", "Connected to Ollama, but no local models found")
-            : L("已发现 \(models.count) 个本地模型", models.count == 1 ? "1 local model found" : "\(models.count) local models found")
+            ? (isLocal ? L("已连接 Ollama，但未找到本地模型", "Connected to Ollama, but no local models found") : L("已连接 Ollama，但未找到可用模型", "Connected to Ollama, but no models found"))
+            : (isLocal ? L("已发现 \(models.count) 个本地模型", models.count == 1 ? "1 local model found" : "\(models.count) local models found") : L("已发现 \(models.count) 个可用模型", models.count == 1 ? "1 model found" : "\(models.count) models found"))
         }
       case .failure(let err):
         if !silent {
@@ -985,8 +1055,8 @@ private struct PolishTester: View {
     if usage.providerID == LLMProviderPreset.appleIntelligence.rawValue {
       return L("本机 · 免费", "On-Device · Free")
     }
-    if usage.providerID == LLMProviderPreset.ollama.rawValue {
-      return L("本地 · 免费", "Local · Free")
+    if usage.providerID == LLMProviderPreset.ollama.rawValue && usage.costMicros == 0 && usage.accuracy == .exact {
+      return coordinator.settings.isLocalPolish ? L("本地 · 免费", "Local · Free") : L("免费", "Free")
     }
     if usage.costMicros == 0 && usage.accuracy == .exact {
       return L("免费", "Free")

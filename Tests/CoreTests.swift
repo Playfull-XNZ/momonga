@@ -172,9 +172,37 @@ enum CoreTests {
 
     // An Ice-only installation can add and delete shared terms without seeding Wanxiang.
     let ice = root.appendingPathComponent("momonga_ice.dict.yaml")
+    let iceSchema = root.appendingPathComponent("momonga_ice.schema.yaml")
+    let iceCustom = root.appendingPathComponent("momonga_ice.custom.yaml")
+    let buildDir = root.appendingPathComponent("build")
     try FileManager.default.removeItem(at: main)
+    try? FileManager.default.removeItem(at: schema)
+    try? FileManager.default.removeItem(at: root.appendingPathComponent("default.custom.yaml"))
     let iceBase = base.replacingOccurrences(of: "name: wanxiang", with: "name: momonga_ice")
     try Data(iceBase.utf8).write(to: ice)
+    try Data("schema:\n  schema_id: momonga_ice\n".utf8).write(to: iceSchema)
+    try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+    try Data("schema_list:\n  - schema: momonga_ice\nmenu:\n  page_size: 8\nascii_composer:\n  switch_key:\n    Shift_L: commit_code\n".utf8)
+      .write(to: buildDir.appendingPathComponent("default.yaml"))
+    try Data("schema:\n  schema_id: momonga_ice\n".utf8)
+      .write(to: buildDir.appendingPathComponent("momonga_ice.schema.yaml"))
+    // Verify Ice-only loadSnapshot reads compiled defaults and writes momonga_ice.custom.yaml without creating wanxiang.custom.yaml.
+    var iceSnap = manager.loadSnapshot()
+    precondition(iceSnap.pageSize == 8 && iceSnap.shiftLAction == .commitCode)
+    iceSnap.emojiEnabled = false
+    iceSnap.pagingKeyPreset = .commaPeriod
+    let savedIce = await manager.saveAndReload(iceSnap)
+    precondition(savedIce)
+    precondition(FileManager.default.fileExists(atPath: iceCustom.path))
+    precondition(!FileManager.default.fileExists(atPath: schema.path))
+    let reloadedIce = manager.loadSnapshot()
+    precondition(!reloadedIce.emojiEnabled && reloadedIce.pagingKeyPreset == .commaPeriod)
+
+    // Verify 2-space and 4-space schema_list YAML parsing.
+    precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
+    precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n    - schema: wanxiang\n") == .wanxiang)
+    precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n    - schema: momonga_ice\n    - schema: wanxiang\n") == nil)
+
     try manager.integratePinyin(at: root, scheme: .ice)
     let iceAdded = await manager.syncTermsToPersonalDict(["小飞鼠", "Momonga"])
     let text = try String(contentsOf: dict, encoding: .utf8)
@@ -182,8 +210,31 @@ enum CoreTests {
     let iceDeleted = await manager.syncTermsToPersonalDict([])
     precondition(iceDeleted == 0 && (try? Data(contentsOf: dict)) == empty)
     precondition(!FileManager.default.fileExists(atPath: main.path))
+
+    // Verify grammar removal and inactive scheme uninstall preserve personal.dict.yaml.
+    try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: root.appendingPathComponent("wanxiang.schema.yaml"))
+    try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
+    try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
+    let gram = root.appendingPathComponent(WanxiangInstall.grammarName)
+    try Data("stub".utf8).write(to: gram)
+    try WanxiangInstall.removeGrammar(at: root)
+    precondition(!FileManager.default.fileExists(atPath: gram.path))
+    let afterGrammarRemove = try String(contentsOf: schema, encoding: .utf8)
+    precondition(afterGrammarRemove.contains("grammar/language: null"))
+
+    // Refuses to remove the currently active scheme; allows removing inactive Ice while keeping personal.dict.yaml.
+    var rejectedActive = false
+    do { try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root) } catch { rejectedActive = true }
+    precondition(rejectedActive)
+    try WanxiangInstall.removeInactiveScheme(.ice, at: root)
+    precondition(!FileManager.default.fileExists(atPath: iceSchema.path))
+    precondition(!FileManager.default.fileExists(atPath: ice.path))
+    precondition(FileManager.default.fileExists(atPath: dict.path))
+
     try Data(integrated.utf8).write(to: main)
-    try FileManager.default.removeItem(at: ice)
+    try? FileManager.default.removeItem(at: iceCustom)
+    try? FileManager.default.removeItem(at: root.appendingPathComponent("wanxiang.schema.yaml"))
+    try? FileManager.default.removeItem(at: buildDir)
   }
 
   private static func verifyBackup(_ home: URL) async throws {
@@ -199,6 +250,14 @@ enum CoreTests {
     imported.allowCloudPolishForLocalASR = true
     imported.doubaoEndpoint = "wss://example.test/service"
     imported.momongaReleaseRepo = "example/test"
+    imported.polishModeProfiles[PolishMode.smart.rawValue] = PolishModeProfile(
+      llmProvider: .custom,
+      openAIAuthMode: .apiKey,
+      llmBaseURL: "https://hidden-profile.example.test/v1",
+      llmModel: "test-model",
+      llmTemperature: 0.2,
+      contextAwarePolish: true
+    )
     precondition(store.saveSettings(imported))
     _ = try manager.exportBackup(to: archive).get()
     let check = home.appendingPathComponent("verify")
@@ -208,7 +267,8 @@ enum CoreTests {
     current.persistHistoryToDisk = false
     precondition(store.saveSettings(current))
     let preview = try manager.previewBackup(from: archive, current: current)
-    precondition(preview.details.contains("example.test") && preview.details.contains(current.momongaReleaseRepo))
+    precondition(preview.hasAppSettings)
+    precondition(preview.details.contains("example.test") && preview.details.contains("hidden-profile.example.test") && preview.details.contains(current.momongaReleaseRepo))
     let blocked = store.appSupportDir.appendingPathComponent("Backups")
     try Data().write(to: blocked)
     if case .success = await manager.restoreBackup(preview) { preconditionFailure("Missing safety backup") }
@@ -242,7 +302,31 @@ enum CoreTests {
     if case .success = await manager.restoreBackup(preview) { preconditionFailure("Changed archive accepted") }
     try Data("malformed".utf8).write(to: store.settingsURL)
     let safe = store.loadSettings()
-    precondition(store.settingsLoadError != nil && !safe.dictationEnabled && !safe.persistHistoryToDisk)
+    precondition(store.settingsLoadError != nil && !safe.dictationEnabled && !safe.persistHistoryToDisk && safe.hasCompletedOnboarding && safe.polishMode == .raw)
+
+    // Restoring a backup selecting an uninstalled scheme sanitizes default.custom.yaml cleanly:
+    // (a) when another scheme is deployed, preserves the deployed scheme;
+    // (b) when no managed scheme is installed/deployed, strips schema_list into a valid empty patch map.
+    let rimeRoot = home.appendingPathComponent("Library/Rime")
+    let rimeBuild = rimeRoot.appendingPathComponent("build")
+    try FileManager.default.createDirectory(at: rimeBuild, withIntermediateDirectories: true)
+    try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: rimeBuild.appendingPathComponent("default.yaml"))
+    try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: rimeBuild.appendingPathComponent("wanxiang.schema.yaml"))
+    let schemeZip = home.appendingPathComponent("scheme-mismatch.zip")
+    let schemeStage = home.appendingPathComponent("scheme-stage")
+    try FileManager.default.createDirectory(at: schemeStage.appendingPathComponent("rime"), withIntermediateDirectories: true)
+    try Data("patch:\n  schema_list:\n    - schema: momonga_ice\n".utf8)
+      .write(to: schemeStage.appendingPathComponent("rime/default.custom.yaml"))
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", schemeStage.path, schemeZip.path])
+    let schemePreview = try manager.previewBackup(from: schemeZip, current: current)
+    precondition(!schemePreview.hasAppSettings)
+    _ = try await manager.restoreBackup(schemePreview).get()
+    let sanitizedDefault = try String(contentsOf: rimeRoot.appendingPathComponent("default.custom.yaml"), encoding: .utf8)
+    precondition(PinyinScheme.selectedInPatch(sanitizedDefault) == .wanxiang)
+    try? FileManager.default.removeItem(at: rimeBuild)
+    _ = try await manager.restoreBackup(schemePreview).get()
+    let strippedDefault = try String(contentsOf: rimeRoot.appendingPathComponent("default.custom.yaml"), encoding: .utf8)
+    precondition(PinyinScheme.selectedInPatch(strippedDefault) == nil && strippedDefault.contains("patch: {}"))
   }
 
   private static func verifyOnboardingGuide() {
@@ -289,6 +373,36 @@ enum CoreTests {
     freshEnabled.dictationEnabled = true
     let appliedAgain = draft.applying(to: freshEnabled)
     precondition(appliedAgain.polishMode == .raw)
+
+    // Default settings start with polish off (.raw) so skipped onboarding never arms unconfigured cloud LLM.
+    precondition(AppSettings().polishMode == .raw)
+
+    // Re-enabling dictation from off after onboarding still resets unconfigured cloud polish to .raw.
+    var completedOff = fresh
+    completedOff.hasCompletedOnboarding = true
+    completedOff.dictationEnabled = false
+    precondition(draft.applying(to: completedOff).polishMode == .raw)
+
+    // Switching polish modes while on Local ASR preserves saved cloud polishModeProfiles.
+    var localSwitch = AppSettings()
+    localSwitch.asrProvider = .doubao
+    localSwitch.polishMode = .smart
+    localSwitch.llmProvider = .openai
+    localSwitch.llmModel = "gpt-4.1-mini"
+    localSwitch.saveCurrentPolishModeProfile()
+    localSwitch.asrProvider = .appleSpeech
+    localSwitch.allowCloudPolishForLocalASR = false
+    localSwitch.polishMode = .raw
+    localSwitch.switchPolishMode(to: .smart)
+    precondition(localSwitch.isLocalPolish)
+    precondition(localSwitch.polishModeProfiles[PolishMode.smart.rawValue]?.llmProvider == .openai)
+
+    // Vocabulary destination accurately reports when cloud ASR does not support hotwords and polish is off.
+    var dashRaw = AppSettings()
+    dashRaw.asrProvider = .dashscopeRealtime
+    dashRaw.allowCloudVocabulary = true
+    dashRaw.polishMode = .raw
+    precondition(!dashRaw.vocabularyDestination.contains("dashscope.aliyuncs.com"))
 
     // Doubao built-in polish runs on Doubao's server, not on-device.
     var doubaoBuiltIn = AppSettings()

@@ -3,6 +3,7 @@ import Foundation
 /// The stable archive contains several front ends and executable Lua extensions.
 /// Install only the full-pinyin data under names owned by Momonga.
 enum IcePinyin {
+  static let version = "2026.06.30"
   static let url = URL(string: "https://github.com/iDvel/rime-ice/releases/download/2026.06.30/full.zip")!
   static let size: Int64 = 16_050_491
   static let digest = "sha256:675d23b070be00e1b800f9a6db033ef98f4493cd5b568ed8aa3b3541769c46ac"
@@ -27,6 +28,8 @@ enum IcePinyin {
     "opencc/emoji.txt": "opencc/momonga_ice_emoji.txt",
     "opencc/others.txt": "opencc/momonga_ice_others.txt",
   ]
+
+  static var ownedPaths: [String] { Array(manifest.values) }
 
   static func isInstalled(at root: URL) -> Bool {
     (Array(manifest.values) + ["personal.dict.yaml"]).allSatisfy { path in

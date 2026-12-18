@@ -19,7 +19,7 @@
     <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/candidate-right-dark.png">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/candidate-right-light.png">
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/pinyin-dark.png">
-    <img src="docs/images/pinyin-light.png" width="708" alt="在「就决定是你了，」后输入 xiao fei shu，候选栏首选「小飞鼠」">
+    <img src="docs/images/pinyin-light.png" width="708" alt="在“就决定是你了，”后输入 xiao fei shu，候选栏首选“小飞鼠”">
   </picture>
 </p>
 <p align="center">
@@ -27,7 +27,7 @@
     <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/dictation-dark.png">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/dictation-light.png">
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/speech-dark.png">
-    <img src="docs/images/speech-light.png" width="364" alt="听写浮窗里，声波随语音起伏，逐字显示「今天下午三点，我们在楼下见。」">
+    <img src="docs/images/speech-light.png" width="364" alt="听写浮窗里，声波随语音起伏，逐字显示“今天下午三点，我们在楼下见。”">
   </picture>
 </p>
 
@@ -35,7 +35,7 @@
 
 写正文时，候选栏在文字下方。到了浏览器地址栏或 Spotlight，它会优先排在拼音右侧，把下方留给搜索建议。空间不够时自动换位置。
 
-圆润的胶囊候选栏跟随系统切换深浅色，从 macOS 26 起使用原生 Liquid Glass。想换字体、调宽度或固定位置，在「外观」里边调边看。
+圆润的胶囊候选栏跟随系统切换深浅色，从 macOS 26 起使用原生 Liquid Glass。想换字体、调宽度或固定位置，在“外观”里边调边看。
 
 <p align="center">
   <picture>
@@ -48,13 +48,13 @@
 
 正式版 1.2.2 在向导里一键安装[万象拼音](https://github.com/amzxyz/rime-wanxiang)、词库和语法模型。[Rime](https://rime.im) 在本机学习你的选词习惯。
 
-**当前源码**还支持[雾凇全拼](https://github.com/iDvel/rime-ice)。在「拼音与按键」里选一个下载，装好后随时切换。两个方案共用个人词典，各自学习选词。万象的语法模型也可以等需要时再装。[了解两种方案](docs/guide.md#拼音方案)
+**当前源码**还支持[雾凇拼音](https://github.com/iDvel/rime-ice)。在“拼音与按键”里选一个下载，装好后随时切换。两个方案共用个人词典，各自学习选词。万象的语法模型也可以等需要时再装。[了解两种方案](docs/guide.md#拼音方案)
 
 ## 一个名字，只记一次
 
-同事叫「林沐」，读起来和「林木」一样。把「林沐」加进个人词典，打 `linmu` 时就有了这个候选。说「明天请林沐看一下稿子」时，Apple 本地听写也能参考这个写法。
+同事叫“林沐”，读起来和“林木”一样。把“林沐”加进个人词典，打 `linmu` 时就有了这个候选。说“明天请林沐看一下稿子”时，Apple 本地听写也能参考这个写法。
 
-用英文键盘写代码，也能按住快捷键说一句中文。选「填入时切输入法」，文字落到光标处，键盘就切回英文。
+用英文键盘写代码，也能按住快捷键说一句中文。选“填入时切换输入法”，文字落到光标处，键盘就切回英文。
 
 <details>
 <summary>笔记本用 Fn，外接键盘用另一组快捷键</summary>
@@ -101,13 +101,13 @@
 
 ## 听写，无需把 Mac 的控制权交给输入法
 
-小飞鼠通过 macOS 输入法框架把文字填到光标处。**无需辅助功能、输入监控或屏幕录制权限**，也不申请 macOS 27.3 的[「系统与 App 保护覆盖」或「完全磁盘访问权限」](https://developer.apple.com/cn/news/?id=oqng0zjk)。
+小飞鼠通过 macOS 输入法框架把文字填到光标处。**无需辅助功能、输入监控或屏幕录制权限**，也不申请 macOS 27.3 的[“系统与 App 保护覆盖”或“完全磁盘访问权限”](https://developer.apple.com/cn/news/?id=oqng0zjk)。
 
-拼音在本机处理。听写默认关闭，用时再授权麦克风。选「本地离线」，搭配原样输出或本地整理，录音和转写就留在 Mac 上。向云端发送个人词典、把本地转写交给云端整理，各有独立开关，默认都关闭。[查看模型要求与数据去向](docs/guide.md#模型与隐私)
+拼音在本机处理。听写默认关闭，用时再授权麦克风。选“本地离线”，搭配原样输出或本地整理，录音和转写就留在 Mac 上。向云端发送个人词典、把本地转写交给云端整理，各有独立开关，默认都关闭。[查看模型要求与数据去向](docs/guide.md#模型与隐私)
 
 ## 安装与更新
 
-[下载最新版](https://github.com/XNZ-xnz/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入「应用程序」，打开后跟着向导完成设置。以后在「通用」里就能更新。
+[下载最新版](https://github.com/XNZ-xnz/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入“应用程序”，打开后跟着向导完成设置。以后在“通用”里就能更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [快捷键](docs/guide.md#用快捷键听写) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 

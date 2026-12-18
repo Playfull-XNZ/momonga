@@ -132,6 +132,7 @@ struct HomePage: View {
                       onDelete: { withAnimation(.snappy) { coordinator.deleteRecord(record) } },
                       onRepolish: { mode in _ = await coordinator.repolishRecord(record.id, mode: mode) },
                       onRestoreOriginal: { coordinator.restoreOriginalText(for: record.id) },
+                      onDismissPolishError: { coordinator.clearPolishError(for: record.id) },
                       onAddTerm: { term in coordinator.addPersonalTerm(term, syncToRime: true) }
                     )
                   }
@@ -260,7 +261,7 @@ struct HomePage: View {
 
   private var feedWarning: FeedWarning? {
     guard coordinator.settings.dictationEnabled else { return nil }
-    if coordinator.micAuthStatus == .denied {
+    if coordinator.micAuthStatus == .denied || coordinator.micAuthStatus == .restricted {
       return FeedWarning(
         symbol: "mic.slash",
         tint: .danger,
@@ -355,6 +356,7 @@ private struct RecordRow: View {
   let onDelete: () -> Void
   let onRepolish: (PolishMode) async -> Void
   let onRestoreOriginal: () -> Void
+  let onDismissPolishError: () -> Void
   let onAddTerm: (String) -> Bool
 
   @State private var hovering = false
@@ -398,8 +400,8 @@ private struct RecordRow: View {
       } else if let totalMicros = usage.totalCostMicros(in: currency) {
         let isExact = (usage.asr?.accuracy == .exact) && (usage.llm == nil || usage.llm?.accuracy == .exact)
         parts.append(PricingCatalog.formatCost(micros: totalMicros, currency: currency, prefixApprox: !isExact))
-      } else if usage.asr?.accuracy == .subscription {
-        parts.append(L("并发包", "Plan"))
+      } else if usage.asr?.accuracy == .subscription || usage.llm?.accuracy == .subscription {
+        parts.append(L("订阅/并发包", "Plan"))
       }
     }
     return parts.joined(separator: " · ")
@@ -456,6 +458,8 @@ private struct RecordRow: View {
             ? L("免费", "Free")
             : PricingCatalog.formatCost(micros: c, currency: currency, prefixApprox: llm.accuracy != .exact)
           line += " · \(costStr)"
+        } else if llm.accuracy == .subscription {
+          line += L(" · 订阅额度", " · Subscription")
         } else {
           line += L(" · 未设单价", " · Unpriced")
         }
@@ -663,6 +667,16 @@ private struct RecordRow: View {
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
             .lineLimit(2)
+          Spacer(minLength: 4)
+          Button(action: onDismissPolishError) {
+            Image(systemName: "xmark")
+              .font(.system(size: 9, weight: .semibold))
+              .foregroundStyle(.tertiary)
+              .frame(width: 16, height: 16)
+              .contentShape(Circle())
+          }
+          .buttonStyle(.plain)
+          .help(L("关闭提示", "Dismiss"))
         }
         .padding(.top, 2)
       }
@@ -840,6 +854,7 @@ private struct ReadyPage: View {
   @ObservedObject var ledger: UsageLedgerStore
   let inputMethodRunning: Bool
   @ObservedObject private var qwenModels = QwenLocalModelManager.shared
+  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
   @State private var practice = ""
   @FocusState private var practiceFocused: Bool
 
@@ -862,6 +877,10 @@ private struct ReadyPage: View {
       }
       return L("本地 Qwen3-ASR", "Local Qwen3-ASR")
     case .appleSpeech:
+      let locale = settings.appleSpeechLocale.isEmpty ? "zh_CN" : settings.appleSpeechLocale
+      if !appleSpeech.isInstalled(locale) {
+        return L("Apple 本地听写 · 未下载", "Apple Dictation · Not Downloaded")
+      }
       return L("Apple 本地听写", "Apple Dictation")
     }
   }
@@ -882,7 +901,7 @@ private struct ReadyPage: View {
       CostSummaryButton(coordinator: coordinator, ledger: ledger)
     } content: {
       VStack(alignment: .leading, spacing: 20) {
-        hero.dictationSetting(settings.dictationEnabled)
+        hero
 
         FormSection(title: L("最近记录", "Recent")) {
           Menu {
@@ -1041,6 +1060,7 @@ private struct ReadyPage: View {
       .padding(.horizontal, 16)
       .padding(.vertical, 10)
       .frame(minHeight: 46)
+      .dictationSetting(settings.dictationEnabled)
     }
   }
 }
@@ -1135,6 +1155,7 @@ private struct CostSummaryButton: View {
   @ObservedObject var ledger: UsageLedgerStore
   @State private var showPopover = false
   @State private var hovering = false
+  @State private var confirmResetUsage = false
   @Environment(\.displayScale) private var displayScale
 
   private var currency: BillingCurrency { coordinator.settings.displayCurrency }
@@ -1154,7 +1175,7 @@ private struct CostSummaryButton: View {
     }
     if month.totalCostMicros == 0 {
       if month.subscriptionCount > 0 && month.unpricedCount == 0 {
-        return L("本月 · 并发包", "Month · Plan")
+        return L("本月 · 订阅/并发包", "Month · Plan")
       }
       if month.unpricedCount > 0 {
         return L("本月 · 未设单价", "Month · Unpriced")
@@ -1253,7 +1274,7 @@ private struct CostSummaryButton: View {
             return "Excludes \(notes.joined(separator: ", "))"
           } else {
             let notes = [
-              month.subscriptionCount > 0 ? "\(month.subscriptionCount) 次并发包" : nil,
+              month.subscriptionCount > 0 ? "\(month.subscriptionCount) 次订阅/并发包" : nil,
               month.unpricedCount > 0 ? "\(month.unpricedCount) 次未设单价" : nil
             ].compactMap { $0 }
             return "另含 \(notes.joined(separator: "、"))，未计入合计"
@@ -1267,13 +1288,13 @@ private struct CostSummaryButton: View {
       RowDivider(leading: 0)
 
       HStack(alignment: .center, spacing: 8) {
-        Text(L("费用仅供参考，用量统计不保存听写文本", "Cost estimates only · Transcript text is not stored"))
+        Text(L("费用仅供参考，用量统计不保存听写文本", "Cost estimates only · Usage stats do not store transcript text"))
           .font(.system(size: 10.5))
           .foregroundStyle(.tertiary)
           .fixedSize(horizontal: false, vertical: true)
         Spacer(minLength: 4)
         Button(L("重置", "Reset")) {
-          ledger.reset()
+          confirmResetUsage = true
         }
         .controlSize(.small)
         .disabled(ledger.buckets.isEmpty)
@@ -1281,6 +1302,14 @@ private struct CostSummaryButton: View {
     }
     .padding(14)
     .frame(width: 286)
+    .alert(L("重置用量统计？", "Reset Usage Statistics?"), isPresented: $confirmResetUsage) {
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("重置", "Reset"), role: .destructive) {
+        ledger.reset()
+      }
+    } message: {
+      Text(L("将清零所有已累计的时长、Token 与费用估算统计，不会删除听写记录。", "Clears all accumulated duration, token, and cost totals. Your dictation history will not be deleted."))
+    }
   }
 
   private func metricWell(title: String, value: String, detail: String) -> some View {

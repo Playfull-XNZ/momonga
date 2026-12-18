@@ -41,6 +41,27 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
                           "A custom schema list was preserved. Check default.custom.yaml."))
   }
 
+  /// Returns the single managed PinyinScheme selected in a `default.custom.yaml` patch, if any.
+  static func selectedInPatch(_ source: String) -> Self? {
+    guard let patch = try? Patch(source) else { return nil }
+    let list = patch.lines.indices.filter { patch.key($0).hasPrefix("schema_list") }
+    guard list.count == 1, let i = list.first else { return nil }
+    let key = patch.key(i)
+    let row: Int
+    if key == "schema_list:" {
+      let nested = patch.lines.indices.dropFirst(i + 1).prefix {
+        patch.key($0).isEmpty || patch.lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("- ")
+      }.filter { !patch.key($0).isEmpty }
+      guard nested.count == 1, let j = nested.first else { return nil }
+      row = j
+    } else {
+      row = i
+    }
+    return Self.allCases.first {
+      patch.key(row) == (row == i ? "schema_list: [{schema: \($0.id)}]" : "- schema: \($0.id)")
+    }
+  }
+
   /// Preserve comments, order and unrelated settings. Refuse to flatten a custom list.
   func selecting(in source: String) throws -> String {
     var patch = try Patch(source)
@@ -51,7 +72,7 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
       let row: Int
       if key == "schema_list:" {
         let nested = patch.lines.indices.dropFirst(i + 1).prefix {
-          patch.key($0).isEmpty || patch.lines[$0].hasPrefix("    ")
+          patch.key($0).isEmpty || patch.lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("- ")
         }.filter { !patch.key($0).isEmpty }
         guard nested.count == 1, let j = nested.first else { throw Self.conflict }
         row = j

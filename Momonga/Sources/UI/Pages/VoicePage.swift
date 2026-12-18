@@ -13,6 +13,19 @@ struct VoicePage: View {
   private var supportsStreaming: Bool { settings.asrProvider.isStreaming }
   private var effectiveInlineLive: Bool { supportsStreaming && settings.inlineLivePreview }
 
+  private var unsupportedEngineName: String {
+    if settings.asrProvider == .openAICompatible {
+      return L("OpenAI 兼容 · \(settings.openAIASRPreset.shortName)", "OpenAI-Compatible · \(settings.openAIASRPreset.shortName)")
+    }
+    return settings.activeASRDisplayName
+  }
+
+  private var streamingEnginesDescription: String {
+    AppleSpeechModelManager.shared.isOSSupported
+      ? L("豆包语音、阿里云百炼（实时流式）与 Apple 本地听写", "Doubao Speech, Alibaba DashScope (Realtime), and Apple Dictation")
+      : L("豆包语音与阿里云百炼（实时流式）", "Doubao Speech and Alibaba DashScope (Realtime)")
+  }
+
   var body: some View {
     DictationSettingsPage(
       coordinator: coordinator, nav: nav, page: .voice,
@@ -56,7 +69,7 @@ struct VoicePage: View {
           } else {
             SettingRow(
               title: L("光标处实时显示", "Live Preview at Cursor"),
-              detail: L("当前引擎（\(settings.activeASRDisplayName)）不支持实时流式显示", "\(settings.activeASRDisplayName) does not support live streaming"),
+              detail: L("当前引擎（\(unsupportedEngineName)）不支持实时流式显示", "\(unsupportedEngineName) does not support live streaming"),
               icon: "text.cursor"
             ) {
               Toggle("", isOn: .constant(false))
@@ -78,8 +91,8 @@ struct VoicePage: View {
                       .font(.system(size: 12, weight: .semibold))
                       .foregroundStyle(.primary)
                     Text(L(
-                      "“\(settings.activeASRDisplayName)”在录音结束后一次性完成识别；仅豆包语音、阿里云百炼与 Apple 本地听写支持光标处实时显示。",
-                      "\(settings.activeASRDisplayName) transcribes after recording ends. Use Doubao Speech, Alibaba DashScope, or Apple Dictation for live preview at the cursor."
+                      "“\(unsupportedEngineName)”在录音结束后一次性完成识别；仅\(streamingEnginesDescription)支持光标处实时显示。",
+                      "\(unsupportedEngineName) transcribes after recording ends. Use \(streamingEnginesDescription) for live preview at the cursor."
                     ))
                     .font(.rowDetail)
                     .foregroundStyle(.secondary)

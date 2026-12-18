@@ -95,12 +95,22 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       suspensionBehavior: .deliverImmediately
     )
 
-    // Run throttled (24h) silent update check shortly after startup if enabled.
-    let initialSettings = coordinator.settings
-    Task { @MainActor in
+    // Run throttled (24h) silent update check shortly after startup if enabled, deferring while setup is open.
+    Task { @MainActor [weak self] in
       try? await Task.sleep(for: .seconds(4))
-      WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: initialSettings)
+      guard let self, !self.nav.showOnboarding else { return }
+      WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: self.coordinator.settings)
     }
+    nav.$showOnboarding
+      .dropFirst()
+      .removeDuplicates()
+      .filter { !$0 }
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        guard let self else { return }
+        WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: self.coordinator.settings)
+      }
+      .store(in: &cancellables)
 
     if !TrustedUpdate.launchesInBackground(args) {
       var page: StudioPage = .appearance
@@ -335,9 +345,15 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     menu.autoenablesItems = false
     menu.removeAllItems()
 
+    let isBusy = coordinator.applyingConfiguration
+
     // 1. Copy latest dictation
     if let last = coordinator.history.first {
-      let preview = String(last.finalText.prefix(18)) + (last.finalText.count > 18 ? "…" : "")
+      let singleLine = last.finalText
+        .components(separatedBy: .whitespacesAndNewlines)
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+      let preview = String(singleLine.prefix(18)) + (singleLine.count > 18 ? "…" : "")
       let copyItem = NSMenuItem(title: L("拷贝上一条：\(preview)", "Copy Last: \(preview)"), action: #selector(copyLatest), keyEquivalent: "")
       copyItem.target = self
       menu.addItem(copyItem)
@@ -354,6 +370,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     let toggleTitle = names.isEmpty ? L("听写", "Dictation") : L("听写（\(names)）", "Dictation (\(names))")
     let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
     toggleItem.target = self
+    toggleItem.isEnabled = !isBusy
     toggleItem.state = coordinator.settings.dictationEnabled ? .on : .off
     menu.addItem(toggleItem)
 
@@ -367,7 +384,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
       item.state = coordinator.settings.polishMode == mode ? .on : .off
       polishMenu.addItem(item)
     }
-    polishParent.isEnabled = coordinator.settings.dictationEnabled
+    polishParent.isEnabled = coordinator.settings.dictationEnabled && !isBusy
     polishParent.submenu = polishMenu
     menu.addItem(polishParent)
 
@@ -384,8 +401,12 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     sysDefault.state = coordinator.settings.audioInputPreference == .systemDefault ? .on : .off
     micMenu.addItem(sysDefault)
 
-    let devices = coordinator.settings.dictationEnabled ? AudioRecorder.availableInputDevices() : []
-    if !devices.isEmpty {
+    let micAuthorized = AudioRecorder.authorizationStatus() == .authorized
+    let devices = (coordinator.settings.dictationEnabled && micAuthorized) ? AudioRecorder.availableInputDevices() : []
+    let selectedDisconnected = coordinator.settings.audioInputPreference == .specific
+      && !coordinator.settings.preferredMicUID.isEmpty
+      && !devices.contains(where: { $0.id == coordinator.settings.preferredMicUID })
+    if !devices.isEmpty || selectedDisconnected {
       micMenu.addItem(.separator())
       for dev in devices {
         let item = NSMenuItem(title: dev.name, action: #selector(selectSpecificMic(_:)), keyEquivalent: "")
@@ -394,8 +415,14 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
         item.state = (coordinator.settings.audioInputPreference == .specific && coordinator.settings.preferredMicUID == dev.id) ? .on : .off
         micMenu.addItem(item)
       }
+      if selectedDisconnected {
+        let missing = NSMenuItem(title: L("所选设备未连接", "Disconnected Device"), action: nil, keyEquivalent: "")
+        missing.isEnabled = false
+        missing.state = .on
+        micMenu.addItem(missing)
+      }
     }
-    micParent.isEnabled = coordinator.settings.dictationEnabled
+    micParent.isEnabled = coordinator.settings.dictationEnabled && !isBusy
     micParent.submenu = micMenu
     menu.addItem(micParent)
 
@@ -417,17 +444,18 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func toggleDictation() {
+    guard !coordinator.applyingConfiguration else { return }
     coordinator.updateSettings { $0.dictationEnabled.toggle() }
   }
 
   @objc private func selectPolishMode(_ sender: NSMenuItem) {
-    guard coordinator.settings.dictationEnabled else { return }
+    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
     guard let raw = sender.representedObject as? String, let mode = PolishMode(rawValue: raw) else { return }
     coordinator.updateSettings { $0.switchPolishMode(to: mode) }
   }
 
   @objc private func selectMicBuiltIn() {
-    guard coordinator.settings.dictationEnabled else { return }
+    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
     coordinator.updateSettings {
       $0.audioInputPreference = .preferBuiltIn
       $0.preferredMicUID = ""
@@ -435,7 +463,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func selectMicSystem() {
-    guard coordinator.settings.dictationEnabled else { return }
+    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
     coordinator.updateSettings {
       $0.audioInputPreference = .systemDefault
       $0.preferredMicUID = ""
@@ -443,7 +471,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func selectSpecificMic(_ sender: NSMenuItem) {
-    guard coordinator.settings.dictationEnabled else { return }
+    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
     guard let uid = sender.representedObject as? String else { return }
     coordinator.updateSettings {
       $0.audioInputPreference = .specific

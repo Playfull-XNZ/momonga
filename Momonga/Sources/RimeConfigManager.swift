@@ -96,6 +96,7 @@ final class RimeConfigManager: Sendable {
   private let frontendConfigURL: URL
   private let defaultCustomURL: URL
   private let wanxiangCustomURL: URL
+  private let iceCustomURL: URL
   private let installationYAMLURL: URL
   private let personalDictURL: URL
   private let imeAppURL: URL
@@ -113,6 +114,7 @@ final class RimeConfigManager: Sendable {
     frontendConfigURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
     wanxiangCustomURL = rimeDir.appendingPathComponent("wanxiang.custom.yaml")
+    iceCustomURL = rimeDir.appendingPathComponent("momonga_ice.custom.yaml")
     installationYAMLURL = rimeDir.appendingPathComponent("installation.yaml")
     personalDictURL = rimeDir.appendingPathComponent("personal.dict.yaml")
     imeAppURL = home.appendingPathComponent("Library/Input Methods/Momonga.app", isDirectory: true)
@@ -123,7 +125,10 @@ final class RimeConfigManager: Sendable {
     var snap = RimeSettingsSnapshot()
     let sqText = (try? String(contentsOf: frontendConfigURL, encoding: .utf8)) ?? ""
     let defText = (try? String(contentsOf: defaultCustomURL, encoding: .utf8)) ?? ""
+    let buildDefText = (try? String(contentsOf: rimeDir.appendingPathComponent("build/default.yaml"), encoding: .utf8)) ?? ""
+    let activeScheme = PinyinScheme.deployed(at: rimeDir)
     let wxText = (try? String(contentsOf: wanxiangCustomURL, encoding: .utf8)) ?? ""
+    let iceText = (try? String(contentsOf: iceCustomURL, encoding: .utf8)) ?? ""
 
     if let v = readYAMLValue(in: sqText, key: "status_icon/show") {
       snap.hideMenuStatusIcon = (v == "false")
@@ -163,24 +168,26 @@ final class RimeConfigManager: Sendable {
     }
     snap.asciiModeApps = asciiAppStates.compactMap { $0.value ? $0.key : nil }.sorted()
 
-    if let v = readYAMLValue(in: defText, key: "menu/page_size"), let n = Int(v) {
+    if let v = readYAMLValue(in: defText, key: "menu/page_size") ?? readCompiledYAMLValue(in: buildDefText, section: "menu", key: "page_size"),
+       let n = Int(v) {
       snap.pageSize = max(3, min(10, n))
     }
-    if let v = readYAMLValue(in: defText, key: "ascii_composer/switch_key/Shift_L"),
+    if let v = readYAMLValue(in: defText, key: "ascii_composer/switch_key/Shift_L") ?? readCompiledYAMLValue(in: buildDefText, section: "switch_key", key: "Shift_L"),
        let a = AsciiSwitchAction(rawValue: v.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))) {
       snap.shiftLAction = a
     }
-    if let v = readYAMLValue(in: defText, key: "ascii_composer/switch_key/Shift_R"),
+    if let v = readYAMLValue(in: defText, key: "ascii_composer/switch_key/Shift_R") ?? readCompiledYAMLValue(in: buildDefText, section: "switch_key", key: "Shift_R"),
        let a = AsciiSwitchAction(rawValue: v.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))) {
       snap.shiftRAction = a
     }
-    if let v = readYAMLValue(in: defText, key: "ascii_composer/switch_key/Caps_Lock"),
+    if let v = readYAMLValue(in: defText, key: "ascii_composer/switch_key/Caps_Lock") ?? readCompiledYAMLValue(in: buildDefText, section: "switch_key", key: "Caps_Lock"),
        let a = AsciiSwitchAction(rawValue: v.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))) {
       snap.capsLockAction = a
     }
 
-    snap.pagingKeyPreset = detectPagingPreset(in: wxText)
-    if let v = readYAMLValue(in: wxText, key: "switches/@3/reset") {
+    let schemeText = (activeScheme == .ice) ? iceText : wxText
+    snap.pagingKeyPreset = detectPagingPreset(in: schemeText)
+    if let v = readYAMLValue(in: schemeText, key: "switches/@3/reset") {
       snap.emojiEnabled = (v == "1")
     }
     if let v = readYAMLValue(in: wxText, key: "switches/@5/reset") {
@@ -204,10 +211,10 @@ final class RimeConfigManager: Sendable {
     return snap
   }
 
-  func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil) async -> Bool {
+  func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil, resetAllSchemes: Bool = false) async -> Bool {
     await RimeMutations.shared.run {
       do {
-        var files = try self.patchedFiles(snap)
+        var files = try self.patchedFiles(snap, resetAllSchemes: resetAllSchemes)
         if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
         try await self.commit(files)
         return true
@@ -220,7 +227,37 @@ final class RimeConfigManager: Sendable {
     return try String(contentsOf: url, encoding: .utf8)
   }
 
-  private func patchedFiles(_ snap: RimeSettingsSnapshot) throws -> [URL:Data] {
+  private func readCompiledYAMLValue(in text: String, section: String, key: String) -> String? {
+    guard !text.isEmpty else { return nil }
+    var inSection = false
+    var sectionIndent = -1
+    for line in text.components(separatedBy: .newlines) {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+      let indent = line.prefix { $0 == " " }.count
+      if inSection && indent <= sectionIndent {
+        inSection = false
+      }
+      if !inSection {
+        if trimmed == "\(section):" {
+          inSection = true
+          sectionIndent = indent
+        }
+        continue
+      }
+      let prefix = "\(key):"
+      if trimmed.hasPrefix(prefix) {
+        let rest = String(trimmed.dropFirst(prefix.count))
+        let noComment = rest.components(separatedBy: "#").first ?? rest
+        let clean = noComment.trimmingCharacters(in: .whitespaces)
+        if !clean.isEmpty { return clean }
+      }
+    }
+    return nil
+  }
+
+  private func patchedFiles(_ snap: RimeSettingsSnapshot, resetAllSchemes: Bool = false) throws -> [URL:Data] {
+    let fm = FileManager.default
 
     // 1. Patch squirrel.custom.yaml cleanly preserving all color schemes & comments
     var sqText = try readText(frontendConfigURL, fallback: "patch:\n")
@@ -248,41 +285,60 @@ final class RimeConfigManager: Sendable {
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Shift_R", value: snap.shiftRAction.rawValue)
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Caps_Lock", value: snap.capsLockAction.rawValue)
 
-    if PinyinScheme.deployed(at: rimeDir) == .ice {
-      return [frontendConfigURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8)]
+    var result: [URL: Data] = [frontendConfigURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8)]
+    let activeScheme = PinyinScheme.deployed(at: rimeDir)
+
+    // 3. Patch momonga_ice.custom.yaml when Rime Ice is active (or during full reset if present)
+    if activeScheme == .ice || (resetAllSchemes && (fm.fileExists(atPath: iceCustomURL.path) || IcePinyin.isInstalled(at: rimeDir))) {
+      var iceText = try readText(iceCustomURL, fallback: "patch:\n")
+      iceText = upsertPatchKey(in: iceText, key: "switches/@3/reset", value: snap.emojiEnabled ? "1" : "0")
+      iceText = syncPagingBindings(in: iceText, preset: snap.pagingKeyPreset)
+      result[iceCustomURL] = Data(iceText.utf8)
     }
 
-    // 3. Patch wanxiang.custom.yaml cleanly
-    var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
-    wxText = upsertPatchKey(in: wxText, key: "switches/@3/reset", value: snap.emojiEnabled ? "1" : "0")
-    wxText = upsertPatchKey(in: wxText, key: "switches/@5/reset", value: snap.contextReorderEnabled ? "1" : "0")
-    wxText = upsertPatchKey(in: wxText, key: "translator/enable_correction", value: snap.enableCorrection ? "true" : "false")
-    wxText = upsertPatchKey(in: wxText, key: "translator/contextual_suggestions", value: snap.contextualSuggestions ? "true" : "false")
-    if supportsWordGuard {
-      wxText = upsertPatchKey(in: wxText, key: "user_dict_guard/min_commits", value: "\(snap.userDictGuardMinCommits)")
+    // 4. Patch wanxiang.custom.yaml only when Wanxiang is active/present (or during full reset if present)
+    let hasWanxiangCustom = fm.fileExists(atPath: wanxiangCustomURL.path)
+    let shouldPatchWanxiang = activeScheme == .wanxiang
+      || (activeScheme == nil && (isWanxiangInstalled() || hasWanxiangCustom))
+      || (resetAllSchemes && (isWanxiangInstalled() || hasWanxiangCustom))
+    if shouldPatchWanxiang {
+      var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
+      wxText = upsertPatchKey(in: wxText, key: "switches/@3/reset", value: snap.emojiEnabled ? "1" : "0")
+      wxText = upsertPatchKey(in: wxText, key: "switches/@5/reset", value: snap.contextReorderEnabled ? "1" : "0")
+      wxText = upsertPatchKey(in: wxText, key: "translator/enable_correction", value: snap.enableCorrection ? "true" : "false")
+      wxText = upsertPatchKey(in: wxText, key: "translator/contextual_suggestions", value: snap.contextualSuggestions ? "true" : "false")
+      if supportsWordGuard {
+        wxText = upsertPatchKey(in: wxText, key: "user_dict_guard/min_commits", value: "\(snap.userDictGuardMinCommits)")
+      }
+      let oldDot = readYAMLValue(in: wxText, key: "'punctuator/half_shape/`'")?.contains("·") ?? false
+      if snap.backtickMiddleDot != oldDot {
+        let source = try readText(rimeDir.appendingPathComponent("wanxiang.schema.yaml"), fallback: "")
+        let alphabet = (readYAMLValue(in: wxText, key: "speller/alphabet")
+          ?? readYAMLValue(in: source, key: "alphabet")
+          ?? "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA1234567890`;/\\")
+          .trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+        let value = alphabet.replacingOccurrences(of: "`", with: "") + (snap.backtickMiddleDot ? "" : "`")
+        wxText = upsertPatchKey(in: wxText, key: "speller/alphabet", value: "'" + value.replacingOccurrences(of: "'", with: "''") + "'")
+      }
+      if snap.backtickMiddleDot {
+        wxText = upsertPatchKey(in: wxText, key: "'punctuator/half_shape/`'", value: "'·'")
+        wxText = upsertPatchKey(in: wxText, key: "'punctuator/full_shape/`'", value: "'·'")
+        wxText = upsertPatchKey(in: wxText, key: "recognizer/patterns/wanxiang_reverse", value: "\"\"")
+      } else if oldDot {
+        wxText = removePatchKey(in: wxText, key: "'punctuator/half_shape/`'")
+        wxText = removePatchKey(in: wxText, key: "'punctuator/full_shape/`'")
+        wxText = removePatchKey(in: wxText, key: "recognizer/patterns/wanxiang_reverse")
+      }
+      wxText = syncPagingBindings(in: wxText, preset: snap.pagingKeyPreset)
+      if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {
+        if let patched = try? PinyinScheme.configuringGrammar(in: wxText, installed: false) {
+          wxText = patched
+        }
+      }
+      result[wanxiangCustomURL] = Data(wxText.utf8)
     }
-    let oldDot = readYAMLValue(in: wxText, key: "'punctuator/half_shape/`'")?.contains("·") ?? false
-    if snap.backtickMiddleDot != oldDot {
-      let source = try readText(rimeDir.appendingPathComponent("wanxiang.schema.yaml"), fallback: "")
-      let alphabet = (readYAMLValue(in: wxText, key: "speller/alphabet")
-        ?? readYAMLValue(in: source, key: "alphabet")
-        ?? "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA1234567890`;/\\")
-        .trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-      let value = alphabet.replacingOccurrences(of: "`", with: "") + (snap.backtickMiddleDot ? "" : "`")
-      wxText = upsertPatchKey(in: wxText, key: "speller/alphabet", value: "'" + value.replacingOccurrences(of: "'", with: "''") + "'")
-    }
-    if snap.backtickMiddleDot {
-      wxText = upsertPatchKey(in: wxText, key: "'punctuator/half_shape/`'", value: "'·'")
-      wxText = upsertPatchKey(in: wxText, key: "'punctuator/full_shape/`'", value: "'·'")
-      wxText = upsertPatchKey(in: wxText, key: "recognizer/patterns/wanxiang_reverse", value: "\"\"")
-    } else if oldDot {
-      wxText = removePatchKey(in: wxText, key: "'punctuator/half_shape/`'")
-      wxText = removePatchKey(in: wxText, key: "'punctuator/full_shape/`'")
-      wxText = removePatchKey(in: wxText, key: "recognizer/patterns/wanxiang_reverse")
-    }
-    wxText = syncPagingBindings(in: wxText, preset: snap.pagingKeyPreset)
 
-    return [frontendConfigURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8), wanxiangCustomURL: Data(wxText.utf8)]
+    return result
   }
 
   func deploy() async -> Bool { await request() }
@@ -614,6 +670,7 @@ final class RimeConfigManager: Sendable {
     "squirrel.custom.yaml",
     "default.custom.yaml",
     "wanxiang.custom.yaml",
+    "momonga_ice.custom.yaml",
     "personal.dict.yaml",
   ]
 
@@ -685,6 +742,58 @@ final class RimeConfigManager: Sendable {
     let url: URL
     let digest: String
     let details: String
+    let hasAppSettings: Bool
+  }
+
+  private func isSchemeInstalled(_ scheme: PinyinScheme) -> Bool {
+    switch scheme {
+    case .wanxiang: return isWanxiangInstalled()
+    case .ice: return IcePinyin.isInstalled(at: rimeDir)
+    }
+  }
+
+  private func profileOrigin(_ profile: PolishModeProfile) -> String? {
+    if profile.llmProvider == .asrBuiltIn || profile.llmProvider == .appleIntelligence { return nil }
+    if profile.llmProvider == .openai && profile.openAIAuthMode == .chatGPTOAuth { return "https://api.openai.com:443" }
+    let trimmed = profile.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    let raw = trimmed.isEmpty ? profile.llmProvider.defaultBaseURL : trimmed
+    return ServiceEndpoint(raw)?.origin
+  }
+
+  private func sanitizeBackupDefaultCustom(_ text: String) -> String {
+    guard let backupScheme = PinyinScheme.selectedInPatch(text),
+          !isSchemeInstalled(backupScheme) else {
+      return text
+    }
+    let fallbackScheme = PinyinScheme.deployed(at: rimeDir)
+      ?? PinyinScheme.allCases.first(where: isSchemeInstalled)
+    if let fallbackScheme,
+       let rewritten = try? fallbackScheme.selecting(in: text) {
+      return rewritten
+    }
+    // Strip schema_list so Rime keeps the local default schema instead of an uninstalled one.
+    var out = [String]()
+    var skippingNested = false
+    for line in text.components(separatedBy: .newlines) {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if skippingNested {
+        if trimmed.isEmpty || trimmed.hasPrefix("- ") { continue }
+        skippingNested = false
+      }
+      if trimmed.hasPrefix("schema_list:") {
+        if trimmed == "schema_list:" { skippingNested = true }
+        continue
+      }
+      out.append(line)
+    }
+    let hasPatchContent = out.contains { line in
+      let t = line.trimmingCharacters(in: .whitespaces)
+      return !t.isEmpty && !t.hasPrefix("#") && !isPatchHeaderLine(line)
+    }
+    if !hasPatchContent, let patchIdx = out.firstIndex(where: { isPatchHeaderLine($0) }) {
+      out[patchIdx] = out[patchIdx].replacingOccurrences(of: "patch:", with: "patch: {}")
+    }
+    return out.joined(separator: "\n")
   }
 
   private func decodedBackupSettings(at url: URL) throws -> AppSettings {
@@ -705,26 +814,50 @@ final class RimeConfigManager: Sendable {
     try UpdateArchive.extractBackup(url, to: unpack, allowedPaths: Self.backupPaths)
     guard try UpdateArchive.sha256(url) == digest else { throw CocoaError(.fileReadCorruptFile) }
     let src = unpack.appendingPathComponent("app/settings.json")
+    let hasAppSettings = fm.fileExists(atPath: src.path)
     var details = [String]()
-    if fm.fileExists(atPath: src.path) {
+    let defSrc = unpack.appendingPathComponent("rime/default.custom.yaml")
+    if let defText = try? String(contentsOf: defSrc, encoding: .utf8),
+       let backupScheme = PinyinScheme.selectedInPatch(defText),
+       !isSchemeInstalled(backupScheme) {
+      details.append(L(
+        "备份中的拼音方案（\(backupScheme.title)）尚未安装，导入时将保留当前拼音方案",
+        "Backup Pinyin scheme (\(backupScheme.title)) is not installed; keeping your current scheme"
+      ))
+    }
+    if hasAppSettings {
       var next = try decodedBackupSettings(at: src)
       next.allowCloudVocabulary = false
       next.allowCloudPolishForLocalASR = false
+      next.normalizeProviders()
       for (label, before, after) in [
-        (L("识别", "Audio"), current.audioDestination, next.audioDestination),
-        (L("整理", "Text"), current.transcriptDestination, next.transcriptDestination),
-        ("Doubao", current.doubaoService?.origin, next.doubaoService?.origin),
-        ("DashScope", current.dashscopeService?.origin, next.dashscopeService?.origin),
-        ("ASR", ServiceEndpoint(current.effectiveOpenAIASRBaseURL)?.origin, ServiceEndpoint(next.effectiveOpenAIASRBaseURL)?.origin),
-        ("LLM", ServiceEndpoint(current.effectiveLLMBaseURL)?.origin, ServiceEndpoint(next.effectiveLLMBaseURL)?.origin)
+        (L("音频", "Audio"), current.audioDestination, next.audioDestination),
+        (L("转写文本", "Transcript"), current.transcriptDestination, next.transcriptDestination),
+        (L("豆包语音", "Doubao"), current.doubaoService?.origin, next.doubaoService?.origin),
+        (L("阿里云百炼", "DashScope"), current.dashscopeService?.origin, next.dashscopeService?.origin),
+        (L("OpenAI 兼容识别", "OpenAI-Compatible ASR"), ServiceEndpoint(current.effectiveOpenAIASRBaseURL)?.origin, ServiceEndpoint(next.effectiveOpenAIASRBaseURL)?.origin),
+        (L("AI 整理服务", "AI Polish"), ServiceEndpoint(current.effectiveLLMBaseURL)?.origin, ServiceEndpoint(next.effectiveLLMBaseURL)?.origin)
       ] where before != after {
         details.append("\(label)  \(before ?? "—") → \(after ?? "—")")
       }
+      for mode in PolishMode.allCases where mode != .raw {
+        let beforeP = current.polishModeProfiles[mode.rawValue].flatMap(profileOrigin)
+        let afterP = next.polishModeProfiles[mode.rawValue].flatMap(profileOrigin)
+        if beforeP != afterP, let afterP {
+          details.append("\(mode.title)  \(beforeP ?? "—") → \(afterP)")
+        }
+        let beforeL = current.localPolishModeProfiles[mode.rawValue].flatMap(profileOrigin)
+        let afterL = next.localPolishModeProfiles[mode.rawValue].flatMap(profileOrigin)
+        if beforeL != afterL, let afterL {
+          details.append("\(mode.title)  \(beforeL ?? "—") → \(afterL)")
+        }
+      }
       if next.momongaReleaseRepo != current.momongaReleaseRepo {
-        details.append(L("将忽略备份中的更新源，保留 ", "Keep existing release source ") + current.momongaReleaseRepo)
+        let kept = current.momongaReleaseRepo.isEmpty ? L("空", "(none)") : current.momongaReleaseRepo
+        details.append(L("将忽略备份中的更新源，保留 ", "Keep existing release source ") + kept)
       }
     }
-    return BackupPreview(url: url, digest: digest, details: details.joined(separator: "\n"))
+    return BackupPreview(url: url, digest: digest, details: details.joined(separator: "\n"), hasAppSettings: hasAppSettings)
   }
 
   func restoreBackup(_ preview: BackupPreview) async -> Result<(filesRestored: Int, restoredAppSettings: Bool), Error> {
@@ -748,7 +881,13 @@ final class RimeConfigManager: Sendable {
         var files = [URL:Data]()
         for name in Self.backupRimeFilenames {
           let src = unpack.appendingPathComponent("rime/" + name)
-          if fm.fileExists(atPath: src.path) { files[self.rimeDir.appendingPathComponent(name)] = try Data(contentsOf: src) }
+          if fm.fileExists(atPath: src.path) {
+            if name == "default.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
+              files[self.rimeDir.appendingPathComponent(name)] = Data(self.sanitizeBackupDefaultCustom(raw).utf8)
+            } else {
+              files[self.rimeDir.appendingPathComponent(name)] = try Data(contentsOf: src)
+            }
+          }
         }
         // Never import device identity, absolute sync paths, or network consent.
         let src = unpack.appendingPathComponent("app/settings.json")
@@ -786,6 +925,7 @@ final class RimeConfigManager: Sendable {
 
   private static let imkBundleID = "app.momonga.inputmethod.Momonga"
   private static let imkHansID = "app.momonga.inputmethod.Momonga.Hans"
+  private static let imkHantID = "app.momonga.inputmethod.Momonga.Hant"
 
   static func runOnMainSync<T>(_ work: () -> T) -> T {
     if Thread.isMainThread { return work() }
@@ -802,12 +942,14 @@ final class RimeConfigManager: Sendable {
       return .notInstalled
     }
     return Self.runOnMainSync {
-      let filter: [String: Any] = [kTISPropertyInputSourceID as String: Self.imkHansID]
-      if let list = TISCreateInputSourceList(filter as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource],
-         let src = list.first,
-         let enPtr = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsEnabled),
-         CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(enPtr).takeUnretainedValue()) {
-        return .ready
+      for id in [Self.imkHansID, Self.imkHantID] {
+        let filter: [String: Any] = [kTISPropertyInputSourceID as String: id]
+        if let list = TISCreateInputSourceList(filter as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource],
+           let src = list.first,
+           let enPtr = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsEnabled),
+           CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(enPtr).takeUnretainedValue()) {
+          return .ready
+        }
       }
       return .installedDisabled
     }

@@ -3,7 +3,18 @@ import Foundation
 /// Launch at login via a per-user LaunchAgent (no extra entitlements, no helper app).
 enum LaunchAgentHelper {
   static let label = "app.momonga.studio"
-  static let executablePath = "/Applications/小飞鼠.app/Contents/MacOS/Momonga"
+  private static let defaultExecutablePath = "/Applications/小飞鼠.app/Contents/MacOS/Momonga"
+
+  static var executablePath: String {
+    if let path = Bundle.main.executablePath,
+       !path.isEmpty,
+       !path.contains("/AppTranslocation/"),
+       !path.hasPrefix("/private/tmp/"),
+       !path.hasPrefix("/tmp/") {
+      return path
+    }
+    return defaultExecutablePath
+  }
 
   private static var agentsDir: URL {
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
@@ -17,22 +28,34 @@ enum LaunchAgentHelper {
   static func refreshExecutablePathIfNeeded() {
     if let existing = try? String(contentsOf: plistURL, encoding: .utf8),
        !existing.contains(executablePath) {
-      writePlist()
+      _ = writePlist()
     }
   }
 
-  static func setEnabled(_ enabled: Bool) {
+  @discardableResult
+  static func setEnabled(_ enabled: Bool) -> Bool {
     if enabled {
-      writePlist()
+      return writePlist()
     } else {
-      runLaunchctl(["bootout", "gui/\(getuid())/\(label)"])
-      try? FileManager.default.removeItem(at: plistURL)
+      runLaunchctlAsync(["bootout", "gui/\(getuid())/\(label)"])
+      do {
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+          try FileManager.default.removeItem(at: plistURL)
+        }
+        return true
+      } catch {
+        return false
+      }
     }
   }
 
   /// launchd picks the agent up at next login. We deliberately do not bootstrap it now,
   /// which would spawn a second instance next to the one already running.
-  private static func writePlist() {
+  private static func writePlist() -> Bool {
+    let escapedPath = executablePath
+      .replacingOccurrences(of: "&", with: "&amp;")
+      .replacingOccurrences(of: "<", with: "&lt;")
+      .replacingOccurrences(of: ">", with: "&gt;")
     let plist = """
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,7 +65,7 @@ enum LaunchAgentHelper {
   <string>\(label)</string>
   <key>ProgramArguments</key>
   <array>
-    <string>\(executablePath)</string>
+    <string>\(escapedPath)</string>
     <string>--background</string>
   </array>
   <key>RunAtLoad</key>
@@ -54,17 +77,24 @@ enum LaunchAgentHelper {
 </dict>
 </plist>
 """
-    try? FileManager.default.createDirectory(at: agentsDir, withIntermediateDirectories: true)
-    try? plist.write(to: plistURL, atomically: true, encoding: .utf8)
+    do {
+      try FileManager.default.createDirectory(at: agentsDir, withIntermediateDirectories: true)
+      try plist.write(to: plistURL, atomically: true, encoding: .utf8)
+      return true
+    } catch {
+      return false
+    }
   }
 
-  private static func runLaunchctl(_ args: [String]) {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    p.arguments = args
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    try? p.run()
-    p.waitUntilExit()
+  private static func runLaunchctlAsync(_ args: [String]) {
+    DispatchQueue.global(qos: .utility).async {
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+      p.arguments = args
+      p.standardOutput = FileHandle.nullDevice
+      p.standardError = FileHandle.nullDevice
+      try? p.run()
+      p.waitUntilExit()
+    }
   }
 }

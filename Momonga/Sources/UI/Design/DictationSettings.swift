@@ -59,7 +59,7 @@ private struct DictationControls: View {
     }
     let key = coordinator.preferredHotKey
     guard !coordinator.hotKeyConflicts.contains(key) else {
-      return L("快捷键已被占用，请在“快捷键与行为”中更换", "Choose an available shortcut in Shortcuts & Behavior.")
+      return L("快捷键已被占用，请在“快捷键”中更换", "Choose an available shortcut in Shortcuts.")
     }
     switch coordinator.settings.effectiveTrigger(for: key) {
     case .hold:

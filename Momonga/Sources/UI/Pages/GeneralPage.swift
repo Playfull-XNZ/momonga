@@ -8,12 +8,15 @@ struct GeneralPage: View {
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @State private var launchAtLogin = LaunchAgentHelper.isEnabled()
+  @State private var appFeedback: (ok: Bool, text: String)?
   @State private var iCloudEnabled = false
   @State private var iCloudDisplayPath = ""
   @State private var backupFeedback: (ok: Bool, text: String)?
   @State private var showReleaseRepoPopover = false
   @State private var repoDraft = ""
   @State private var confirmResetAll = false
+  @State private var confirmUninstallGrammar = false
+  @State private var confirmUninstallScheme: PinyinScheme?
   @State private var pendingImport: RimeConfigManager.BackupPreview?
 
   var body: some View {
@@ -50,9 +53,15 @@ struct GeneralPage: View {
               .toggleStyle(.switch)
               .controlSize(.small)
               .labelsHidden()
-              .onChange(of: launchAtLogin) { _, on in LaunchAgentHelper.setEnabled(on) }
+              .onChange(of: launchAtLogin) { _, on in
+                guard on != LaunchAgentHelper.isEnabled() else { return }
+                if !LaunchAgentHelper.setEnabled(on) {
+                  launchAtLogin = LaunchAgentHelper.isEnabled()
+                  flashApp(false, L("无法更新登录启动项，请确认应用已安装至“应用程序”文件夹。", "Unable to update login item. Ensure Momonga is installed in Applications."))
+                }
+              }
           }
-          .dictationSetting(coordinator.settings.dictationEnabled)
+          .dictationSetting(coordinator.settings.dictationEnabled || launchAtLogin)
           RowDivider(leading: 54)
           ToggleRow(
             title: L("菜单栏听写图标", "Dictation Menu Bar Icon"),
@@ -60,7 +69,7 @@ struct GeneralPage: View {
             icon: "menubar.rectangle",
             isOn: coordinator.binding(\.showMenuBarIcon)
           )
-          .dictationSetting(coordinator.settings.dictationEnabled)
+          .dictationSetting(coordinator.settings.dictationEnabled || coordinator.settings.showMenuBarIcon)
           RowDivider(leading: 54)
           SettingRow(
             title: L("系统权限", "Permissions"),
@@ -81,6 +90,12 @@ struct GeneralPage: View {
             }
             .controlSize(.small)
           }
+          if let appFeedback {
+            RowDivider(leading: 0)
+            ResultLine(ok: appFeedback.ok, text: appFeedback.text)
+              .padding(.horizontal, Metrics.rowInset)
+              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+          }
         }
       }
 
@@ -88,7 +103,9 @@ struct GeneralPage: View {
         title: L("更新", "Updates"),
         footer: updater.wanxiangInstalled
           ? L("更新万象拼音组件时，个人词典、学习记录及现有设置均会保留。", "Updating Wanxiang components preserves your personal dictionary, learned words, and settings.")
-          : nil
+          : (updater.iceInstalled
+             ? L("重新安装雾凇拼音时，个人词典、学习记录及现有设置均会保留。", "Reinstalling Rime Ice preserves your personal dictionary, learned words, and settings.")
+             : nil)
       ) {
         HStack(spacing: 10) {
           if updater.isUpdatingAll {
@@ -143,13 +160,14 @@ struct GeneralPage: View {
         Card {
           coreVersionRow
           if updater.wanxiangInstalled {
+            let wanxiangInactive = updater.activeScheme != .wanxiang
             RowDivider(leading: 54)
 
             updateItemRow(
               kind: .wanxiangDicts,
               icon: "books.vertical",
               detail: dictsDetail,
-              hasUpdate: updater.hasDictsUpdate,
+              hasUpdate: !wanxiangInactive && updater.hasDictsUpdate,
               remoteAvailable: updater.remoteDicts != nil,
               sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
             )
@@ -159,9 +177,11 @@ struct GeneralPage: View {
               kind: .wanxiangSchema,
               icon: "doc.text",
               detail: schemaDetail,
-              hasUpdate: updater.hasSchemaUpdate,
+              hasUpdate: !wanxiangInactive && updater.hasSchemaUpdate,
               remoteAvailable: updater.remoteSchema != nil,
-              sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+              sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
+              isInactive: wanxiangInactive,
+              onUninstall: wanxiangInactive ? { confirmUninstallScheme = .wanxiang } : nil
             )
             RowDivider(leading: 54)
 
@@ -169,10 +189,16 @@ struct GeneralPage: View {
               kind: .wanxiangGrammar,
               icon: "brain",
               detail: grammarDetail,
-              hasUpdate: updater.hasGrammarUpdate,
+              hasUpdate: !wanxiangInactive && updater.hasGrammarUpdate,
               remoteAvailable: updater.remoteGrammar != nil,
-              sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+              sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
+              onUninstall: updater.localGrammarDate != nil ? { confirmUninstallGrammar = true } : nil
             )
+          }
+
+          if updater.iceInstalled {
+            RowDivider(leading: 54)
+            iceVersionRow
           }
 
           if let err = updater.checkError {
@@ -193,7 +219,7 @@ struct GeneralPage: View {
             icon: "arrow.triangle.2.circlepath",
             isOn: coordinator.binding(\.autoCheckUpdates)
           )
-          if updater.wanxiangInstalled {
+          if updater.wanxiangInstalled && updater.activeScheme == .wanxiang {
             RowDivider(leading: 54)
             ToggleRow(
               title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
@@ -291,10 +317,50 @@ struct GeneralPage: View {
         performImportBackup(preview)
       }
     } message: {
+      Text(
+        (pendingImport?.hasAppSettings == true
+          ? L(
+            "请仅导入来源可信的备份文件。导入应用设置将替换现有服务地址，并自动关闭语音听写、本地识别下的云端整理与云端词典共享，请在核对服务地址后再重新启用。本机密钥、更新源、记录保存偏好及设备标识将被保留。",
+            "Only restore backups from trusted sources. Importing app settings replaces existing service URLs and disables dictation, cloud polish for local recognition, and cloud vocabulary sharing; verify the URLs before re-enabling them. Local keys, update source, history preferences, and device identity will remain on this Mac."
+          )
+          : L(
+            "将还原此备份中的输入法配置文件并重新部署，不会改动当前应用偏好与听写设置。",
+            "Restores the input method configuration files from this backup and redeploys. Your current app preferences and dictation settings will not be changed."
+          )
+        ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? "")
+      )
+    }
+    .alert(L("卸载万象语法模型？", "Remove Wanxiang Grammar Model?"), isPresented: $confirmUninstallGrammar) {
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("卸载", "Remove"), role: .destructive) {
+        Task { await updater.uninstallGrammar() }
+      }
+    } message: {
       Text(L(
-        "请仅导入来源可信的备份文件。导入应用设置将替换现有服务地址，并自动关闭语音听写与云端词典共享，请在核对服务地址后再重新启用。本机密钥、更新源、记录保存偏好及设备标识将被保留。",
-        "Only restore backups from trusted sources. Importing app settings replaces existing service URLs and disables dictation and cloud vocabulary sharing; verify the URLs before re-enabling them. Local keys, update source, history preferences, and device identity will remain on this Mac."
-      ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? ""))
+        "将移除约 384 MB 的语法模型文件并重新部署。万象基础方案、个人词典及学习记录均会保留，稍后可随时重新下载。",
+        "Removes the ~384 MB grammar model file and redeploys. Wanxiang base Pinyin, your personal dictionary, and learned words are preserved, and you can download it again anytime."
+      ))
+    }
+    .alert(
+      L("卸载\(confirmUninstallScheme?.title ?? "")？", "Uninstall \(confirmUninstallScheme?.title ?? "")?"),
+      isPresented: Binding(
+        get: { confirmUninstallScheme != nil },
+        set: { if !$0 { confirmUninstallScheme = nil } }
+      )
+    ) {
+      Button(L("取消", "Cancel"), role: .cancel) { confirmUninstallScheme = nil }
+      Button(L("卸载", "Uninstall"), role: .destructive) {
+        guard let scheme = confirmUninstallScheme else { return }
+        confirmUninstallScheme = nil
+        Task { await updater.uninstallInactiveScheme(scheme) }
+      }
+    } message: {
+      if let scheme = confirmUninstallScheme {
+        Text(L(
+          "将移除\(scheme.title)的方案与词库文件并重新部署。当前正在使用的拼音方案、个人词典与学习记录均会保留。",
+          "Removes \(scheme.title) scheme and dictionary files and redeploys. Your active Pinyin scheme, personal dictionary, and learned words are preserved."
+        ))
+      }
     }
     .alert(L("恢复全部默认设置？", "Reset All Settings to Defaults?"), isPresented: $confirmResetAll) {
       Button(L("取消", "Cancel"), role: .cancel) {}
@@ -322,7 +388,9 @@ struct GeneralPage: View {
     detail: String,
     hasUpdate: Bool,
     remoteAvailable: Bool,
-    sizeText: String?
+    sizeText: String?,
+    isInactive: Bool = false,
+    onUninstall: (() -> Void)? = nil
   ) -> some View {
     let isUpdatingThis = updater.activeUpdateKind == kind
     let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingThis)
@@ -335,6 +403,9 @@ struct GeneralPage: View {
           Text(kind.title)
             .font(.rowTitle)
             .foregroundStyle(.primary)
+          if isInactive {
+            StatusPill(text: L("未使用", "Inactive"), color: .secondary)
+          }
           if hasUpdate && !isUpdatingThis && !optionalDownload {
             Circle()
               .fill(Color.danger)
@@ -375,34 +446,113 @@ struct GeneralPage: View {
         }
         .disabled(updater.isCommitting)
         .controlSize(.small)
-      } else if optionalDownload {
-        Button(L("下载", "Download")) {
-          updater.startUpdate(kind)
-        }
-        .controlSize(.small)
-        .disabled(isBusyElsewhere)
-      } else if hasUpdate {
-        Button(sizeText != nil ? L("更新 (\(sizeText!))", "Update (\(sizeText!))") : L("更新", "Update")) {
-          updater.startUpdate(kind)
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .disabled(isBusyElsewhere)
-      } else if remoteAvailable {
+      } else {
         HStack(spacing: 8) {
-          StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
+          if optionalDownload {
+            Button(L("下载", "Download")) {
+              updater.startUpdate(kind)
+            }
+            .controlSize(.small)
+            .disabled(isBusyElsewhere)
+          } else if hasUpdate {
+            Button(sizeText != nil ? L("更新 (\(sizeText!))", "Update (\(sizeText!))") : L("更新", "Update")) {
+              updater.startUpdate(kind)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(isBusyElsewhere)
+          } else if remoteAvailable {
+            if !isInactive {
+              StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
+            }
+            Button(L("重新安装", "Reinstall")) {
+              updater.startUpdate(kind)
+            }
+            .controlSize(.small)
+            .disabled(isBusyElsewhere)
+          } else {
+            Button(L("更新", "Update")) {
+              updater.startUpdate(kind)
+            }
+            .controlSize(.small)
+            .disabled(isBusyElsewhere)
+          }
+          if let onUninstall {
+            Button(L("卸载", "Uninstall"), action: onUninstall)
+              .controlSize(.small)
+              .disabled(isBusyElsewhere)
+          }
+        }
+      }
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .padding(.vertical, 10)
+    .frame(minHeight: 54)
+  }
+
+  private var iceVersionRow: some View {
+    let isUpdatingIce = updater.activeUpdateKind == .icePinyin
+    let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingIce)
+    let isInactive = updater.activeScheme != .ice
+
+    return HStack(alignment: .center, spacing: 12) {
+      RowIcon(symbol: "snowflake")
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(L("雾凇拼音", "Rime Ice"))
+            .font(.rowTitle)
+            .foregroundStyle(.primary)
+          if isInactive {
+            StatusPill(text: L("未使用", "Inactive"), color: .secondary)
+          }
+        }
+        if isUpdatingIce {
+          VStack(alignment: .leading, spacing: 5) {
+            Text(updater.activePhase)
+              .font(.rowDetail)
+              .foregroundStyle(.secondary)
+              .monospacedDigit()
+              .lineLimit(1)
+            if let prog = updater.activeProgress {
+              ProgressView(value: prog)
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+            } else {
+              ProgressView()
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+            }
+          }
+          .padding(.trailing, 8)
+        } else {
+          Text(L("\(IcePinyin.version) · 固定版本", "\(IcePinyin.version) · Fixed version"))
+            .font(.rowDetail)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      Spacer(minLength: 10)
+      if isUpdatingIce {
+        Button(L("取消", "Cancel")) {
+          updater.cancelUpdate()
+        }
+        .disabled(updater.isCommitting)
+        .controlSize(.small)
+      } else {
+        HStack(spacing: 8) {
           Button(L("重新安装", "Reinstall")) {
-            updater.startUpdate(kind)
+            updater.startUpdate(.icePinyin)
           }
           .controlSize(.small)
           .disabled(isBusyElsewhere)
+          if isInactive {
+            Button(L("卸载", "Uninstall")) {
+              confirmUninstallScheme = .ice
+            }
+            .controlSize(.small)
+            .disabled(isBusyElsewhere)
+          }
         }
-      } else {
-        Button(L("更新", "Update")) {
-          updater.startUpdate(kind)
-        }
-        .controlSize(.small)
-        .disabled(isBusyElsewhere)
       }
     }
     .padding(.horizontal, Metrics.rowInset)
@@ -412,7 +562,7 @@ struct GeneralPage: View {
 
   private var coreVersionRow: some View {
     let isUpdatingSelf = updater.activeUpdateKind == .momongaApp
-    let isBusyElsewhere = updater.isBusy && !isUpdatingSelf
+    let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingSelf)
     let hasRepo = !coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
     return HStack(alignment: .center, spacing: 12) {
@@ -648,6 +798,13 @@ struct GeneralPage: View {
       case .failure(let err):
         flashBackup(false, L("还原失败：\(err.localizedDescription)", "Restore failed: \(err.localizedDescription)"))
       }
+    }
+  }
+
+  private func flashApp(_ ok: Bool, _ text: String) {
+    withAnimation(.snappy) { appFeedback = (ok, text) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+      if appFeedback?.text == text { withAnimation(.snappy) { appFeedback = nil } }
     }
   }
 

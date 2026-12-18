@@ -1,5 +1,8 @@
 import Carbon
 import Foundation
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 
 // MARK: - HotKey Model
 
@@ -40,8 +43,8 @@ struct HotKeySpec: Codable, Hashable {
   var requiresHold: Bool { standaloneModifierKind.requiresHold }
 
   var holdHint: String {
-    L("单独按住右 ⌥ 或右 ⌘ 0.3 秒后开始录音，松开结束。按下其他键将取消录音。",
-      "Hold Right ⌥ or Right ⌘ alone for 0.3 seconds to record. Release to finish. Other keys cancel recording.")
+    L("右 ⌥ 或右 ⌘ 仅支持按住模式：单独按住 0.3 秒后开始录音，松开结束，按下其他键取消。",
+      "Right ⌥ and Right ⌘ support Hold mode only: hold alone for 0.3 seconds to record, release to finish, or press another key to cancel.")
   }
 
   var isStandaloneFn: Bool { standaloneModifierKind == .fn }
@@ -660,7 +663,7 @@ struct AppSettings: Codable, Equatable {
   var appleSpeechLocale: String = "zh_CN"
 
   // AI Polish Settings
-  var polishMode: PolishMode = .light
+  var polishMode: PolishMode = .raw
   var llmProvider: LLMProviderPreset = .openai
   var openAIAuthMode: OpenAIAuthMode = .apiKey
   var llmBaseURL: String = "https://api.openai.com/v1"
@@ -670,6 +673,7 @@ struct AppSettings: Codable, Equatable {
   var contextAwarePolish: Bool = true
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
   var polishModeProfiles: [String: PolishModeProfile] = [:]
+  var localPolishModeProfiles: [String: PolishModeProfile] = [:]
 
   // Billing & Cost Display Settings
   var displayCurrency: BillingCurrency = .cny
@@ -734,7 +738,7 @@ struct AppSettings: Codable, Equatable {
     qwenIdleUnloadMinutes = try c.decodeIfPresent(Int.self, forKey: .qwenIdleUnloadMinutes) ?? 5
     appleSpeechLocale = try c.decodeIfPresent(String.self, forKey: .appleSpeechLocale) ?? "zh_CN"
 
-    polishMode = try c.decodeIfPresent(PolishMode.self, forKey: .polishMode) ?? .light
+    polishMode = try c.decodeIfPresent(PolishMode.self, forKey: .polishMode) ?? .raw
     llmProvider = try c.decodeIfPresent(LLMProviderPreset.self, forKey: .llmProvider) ?? .openai
     openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
     llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
@@ -744,6 +748,7 @@ struct AppSettings: Codable, Equatable {
     contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true
     customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt) ?? AppSettings.defaultLightPrompt
     polishModeProfiles = try c.decodeIfPresent([String: PolishModeProfile].self, forKey: .polishModeProfiles) ?? [:]
+    localPolishModeProfiles = try c.decodeIfPresent([String: PolishModeProfile].self, forKey: .localPolishModeProfiles) ?? [:]
 
     displayCurrency = try c.decodeIfPresent(BillingCurrency.self, forKey: .displayCurrency) ?? .cny
     usdToCnyRate = try c.decodeIfPresent(Double.self, forKey: .usdToCnyRate) ?? 7.25
@@ -761,6 +766,7 @@ struct AppSettings: Codable, Equatable {
     guard (0...100_000).contains(maxHistoryCount), (0.001...1_000).contains(usdToCnyRate),
           (0...2).contains(llmTemperature), (0...1440).contains(qwenIdleUnloadMinutes),
           polishModeProfiles.values.allSatisfy({ (0...2).contains($0.llmTemperature) }),
+          localPolishModeProfiles.values.allSatisfy({ (0...2).contains($0.llmTemperature) }),
           priceOverrides.values.allSatisfy({ (0...1_000_000).contains($0.primaryRate) &&
             (0...1_000_000).contains($0.secondaryRate ?? 0) }) else {
       throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Settings outside supported range"))
@@ -779,14 +785,18 @@ struct AppSettings: Codable, Equatable {
     asrProvider == .doubao && polishMode == .light && llmProvider == .asrBuiltIn
   }
 
-  /// Snapshots the active polish mode's provider/model/temperature/style settings into `polishModeProfiles`.
+  private var usesLocalOnlyPolishProfiles: Bool {
+    usesLocalRecognition && !allowCloudPolishForLocalASR
+  }
+
+  /// Snapshots the active polish mode's provider/model/temperature/style settings into the appropriate profile map.
   mutating func saveCurrentPolishModeProfile() {
     guard polishMode != .raw else { return }
     let cleanModel = llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     if !cleanModel.isEmpty {
       llmProviderModels[llmProvider.rawValue] = cleanModel
     }
-    polishModeProfiles[polishMode.rawValue] = PolishModeProfile(
+    let profile = PolishModeProfile(
       llmProvider: llmProvider,
       openAIAuthMode: openAIAuthMode,
       llmBaseURL: llmBaseURL,
@@ -794,6 +804,13 @@ struct AppSettings: Codable, Equatable {
       llmTemperature: llmTemperature,
       contextAwarePolish: contextAwarePolish
     )
+    if usesLocalOnlyPolishProfiles {
+      if isLocalPolish {
+        localPolishModeProfiles[polishMode.rawValue] = profile
+      }
+    } else {
+      polishModeProfiles[polishMode.rawValue] = profile
+    }
   }
 
   var isLocalPolish: Bool {
@@ -864,25 +881,41 @@ struct AppSettings: Codable, Equatable {
     polishMode = newMode
     guard newMode != .raw else { return }
 
-    if let saved = polishModeProfiles[newMode.rawValue] {
+    let saved = usesLocalOnlyPolishProfiles
+      ? localPolishModeProfiles[newMode.rawValue]
+      : polishModeProfiles[newMode.rawValue]
+
+    if let saved {
       llmProvider = saved.llmProvider
       openAIAuthMode = saved.openAIAuthMode
       llmBaseURL = saved.llmBaseURL
       llmModel = saved.llmModel
       llmTemperature = saved.llmTemperature
       contextAwarePolish = saved.contextAwarePolish
-    } else if newMode == .light && asrProvider == .doubao {
+    } else if !usesLocalOnlyPolishProfiles && newMode == .light && asrProvider == .doubao {
       llmProvider = .asrBuiltIn
       llmModel = llmProvider.defaultModel
       llmBaseURL = ""
     }
 
     if !canSendPolish || (llmProvider == .asrBuiltIn && (asrProvider != .doubao || newMode != .light)) {
-      llmProvider = .appleIntelligence
-      llmModel = llmProvider.defaultModel
-      llmBaseURL = ""
+      let preferredLocal: LLMProviderPreset = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
+      llmProvider = preferredLocal
+      let remembered = llmProviderModels[preferredLocal.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
+      llmModel = (remembered?.isEmpty == false) ? remembered! : preferredLocal.defaultModel
+      llmBaseURL = preferredLocal == .ollama ? preferredLocal.defaultBaseURL : ""
     }
     saveCurrentPolishModeProfile()
+  }
+
+  private static var isAppleIntelligenceAvailable: Bool {
+    #if canImport(FoundationModels)
+    if #available(macOS 26.0, *) {
+      let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+      if case .available = model.availability { return true }
+    }
+    #endif
+    return false
   }
 
   var effectiveLLMBaseURL: String {
@@ -1041,6 +1074,7 @@ final class SettingsStore {
         settingsLoadError = L("无法读取或备份设置。已暂停保存，请检查文件权限。", "Could not read or back up settings. Saving is paused. Check file permissions.")
       }
       var safe = AppSettings()
+      safe.hasCompletedOnboarding = true
       safe.persistHistoryToDisk = false
       safe.polishMode = .raw
       safe.asrProvider = .appleSpeech

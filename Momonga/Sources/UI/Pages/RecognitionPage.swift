@@ -746,13 +746,7 @@ private struct LocalASRSettings: View {
             isInstalling: appleSpeech.activeInstallLocaleID != nil,
             installProgress: appleSpeech.installProgress,
             onSelect: {
-              if appleSpeech.isInstalled(selectedAppleLocale) {
-                coordinator.updateSettings { $0.asrProvider = .appleSpeech }
-              } else {
-                appleSpeech.install(localeID: selectedAppleLocale) {
-                  coordinator.updateSettings { $0.asrProvider = .appleSpeech }
-                }
-              }
+              coordinator.updateSettings { $0.asrProvider = .appleSpeech }
             },
             onInstall: {
               appleSpeech.install(localeID: selectedAppleLocale) {
@@ -841,11 +835,15 @@ private struct LocalASRSettings: View {
             controlWidth: 210
           ) {
             Picker("", selection: coordinator.binding(\.appleSpeechLocale)) {
+              if !AppleSpeechLocaleOption.catalog.contains(where: { $0.id == selectedAppleLocale }) {
+                Text(selectedAppleLocale).tag(selectedAppleLocale)
+              }
               ForEach(AppleSpeechLocaleOption.catalog) { opt in
                 Text(opt.title).tag(opt.id)
               }
             }
             .labelsHidden()
+            .disabled(appleSpeech.activeInstallLocaleID != nil)
           }
           RowDivider()
           SettingRow(
@@ -980,8 +978,8 @@ private struct AppleDictationRow: View {
     HStack(alignment: .center, spacing: 12) {
       Button(action: onSelect) {
         HStack(alignment: .center, spacing: 12) {
-          SelectionMark(selected: isInstalled && isSelected)
-            .opacity(isInstalled ? 1 : 0.35)
+          SelectionMark(selected: isSelected)
+            .opacity(isSelected || isInstalled ? 1 : 0.45)
 
           VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {

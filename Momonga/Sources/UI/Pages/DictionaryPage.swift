@@ -18,9 +18,9 @@ struct DictionaryPage: View {
     let exists = terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
     Page(
       title: L("个人词典", "Personal Dictionary"),
-      subtitle: terms.isEmpty ? L("用于语音听写与拼音候选", "Used for dictation and Pinyin") : L(
-        "\(terms.count) 个词条 · 用于语音听写与拼音候选",
-        "\(terms.count) \(terms.count == 1 ? "term" : "terms") · Used for dictation and Pinyin"
+      subtitle: terms.isEmpty ? L("用于拼音候选，并可按需用于语音听写", "Used for Pinyin candidates and optionally for dictation") : L(
+        "\(terms.count) 个词条 · 用于拼音候选，并可按需用于语音听写",
+        "\(terms.count) \(terms.count == 1 ? "term" : "terms") · Used for Pinyin candidates and optionally for dictation"
       )
     ) {
       Button(L("恢复默认…", "Reset…")) {

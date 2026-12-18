@@ -58,6 +58,7 @@ struct OnboardingView: View {
   @State private var running = false
   @State private var installingIMK = false
   @State private var installError: String?
+  @State private var installNotice: String?
   @State private var schemePending = true
   @State private var requestingMic = false
   @State private var error: String?
@@ -80,7 +81,7 @@ struct OnboardingView: View {
   private var downloadingModel: Bool {
     appleSpeech.activeInstallLocaleID != nil || qwenModels.activeInstallModelID != nil
   }
-  private var locked: Bool { installingIMK || requestingMic || updater.switchingTo != nil || downloadingModel }
+  private var locked: Bool { installingIMK || requestingMic || updater.isBusy || downloadingModel || inSession }
   private var hasTypedText: Bool { !tryItText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   private var activeKey: HotKeySpec? {
     settings.hotKeys.first { !coordinator.hotKeyConflicts.contains($0) }
@@ -116,15 +117,18 @@ struct OnboardingView: View {
     }
     .buttonBorderShape(.capsule)
     .environment(\.locale, l10n.locale)
-    .interactiveDismissDisabled(locked || step == .practice)
+    .interactiveDismissDisabled(true)
     .onAppear {
       refreshStatuses()
-      if !settings.dictationEnabled && !settings.hasCompletedOnboarding && settings.asrProvider == .doubao {
+      if !settings.dictationEnabled && settings.asrProvider == .doubao {
         if appleSpeech.isSupported(draft.localeID) {
           draft.provider = .appleSpeech
         } else if ASRProviderKind.supportsMLX {
           draft.provider = .qwenMLX
         }
+      } else if (draft.provider == .appleSpeech && !appleSpeech.isOSSupported)
+                  || (draft.provider == .qwenMLX && !ASRProviderKind.supportsMLX) {
+        draft.provider = .doubao
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -230,7 +234,7 @@ struct OnboardingView: View {
         Spacer()
         if step != .practice {
           Button(settings.hasCompletedOnboarding ? L("关闭", "Close") : L("稍后设置", "Set Up Later")) {
-            finishOnboarding()
+            dismissLater()
           }
           .help(L("稍后可在“通用”中重新打开设置向导。", "You can reopen the setup guide later in General."))
         }
@@ -261,7 +265,7 @@ struct OnboardingView: View {
       .controlSize(.large)
       .disabled(!canProceed)
       if step == .pinyin && updater.activeScheme == nil && !locked && !updater.isBusy {
-        Button(L("暂不下载", "Skip for Now")) {
+        Button((updater.wanxiangInstalled || updater.iceInstalled) ? L("暂不更改", "Skip for Now") : L("暂不下载", "Skip for Now")) {
           route.advance()
         }
         .buttonStyle(.plain)
@@ -273,11 +277,28 @@ struct OnboardingView: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
       } else if step == .microphone && !requestingMic {
-        Button(L("暂不启用听写", "Skip Dictation")) {
-          route.advance(skipDictation: true)
+        if settings.dictationEnabled {
+          if coordinator.micAuthStatus == .denied || coordinator.micAuthStatus == .restricted {
+            Button(L("关闭听写并跳过", "Disable Dictation & Skip")) {
+              coordinator.updateSettings { $0.dictationEnabled = false }
+              route.advance(skipDictation: true)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+          } else {
+            Button(L("保留当前设置并跳过", "Keep Current Settings")) {
+              route.advance(skipDictation: true)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+          }
+        } else {
+          Button(L("暂不启用听写", "Skip Dictation")) {
+            route.advance(skipDictation: true)
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
       }
     }
     .padding(.horizontal, 36)
@@ -307,6 +328,7 @@ struct OnboardingView: View {
       switch coordinator.micAuthStatus {
       case .authorized: return L("继续", "Continue")
       case .notDetermined: return L("授权麦克风权限", "Allow Microphone Access")
+      case .restricted: return L("权限受系统限制", "Restricted by System")
       default: return L("打开系统设置", "Open System Settings")
       }
     case .models:
@@ -321,7 +343,7 @@ struct OnboardingView: View {
     switch step {
     case .inputMethod: return imkState != .notInstalled || RimeConfigManager.shared.hasEmbeddedIMKArchive()
     case .pinyin: return imkState == .ready && running && !schemePending && updater.activeScheme != nil && !updater.isBusy
-    case .microphone: return !inSession
+    case .microphone: return !inSession && coordinator.micAuthStatus != .restricted
     case .models: return localModelAvailable && !inSession
     case .shortcuts: return activeKey != nil && !inSession
     case .practice: return !inSession
@@ -351,6 +373,8 @@ struct OnboardingView: View {
       .frame(maxWidth: 535)
       if let installError {
         ResultLine(ok: false, text: installError)
+      } else if let installNotice {
+        hint("keyboard", installNotice)
       } else {
         hint("checkmark.shield", L("拼音输入无需辅助功能、输入监控或麦克风权限。",
                                   "Pinyin typing does not require Accessibility, Input Monitoring, or Microphone permissions."))
@@ -395,7 +419,7 @@ struct OnboardingView: View {
 
   private var microphone: some View {
     VStack(spacing: 15) {
-      GuideMicArt(authorized: coordinator.micAuthStatus == .authorized)
+      GuideMicArt(status: coordinator.micAuthStatus)
       heading(L("麦克风权限与隐私", "Microphone Access & Privacy"),
               L("语音听写需要访问麦克风。仅在触发快捷键时开始录音，结束听写后立即停止。",
                 "Dictation requires microphone access. Recording starts only when you trigger your shortcut and stops immediately when dictation ends."))
@@ -411,7 +435,7 @@ struct OnboardingView: View {
         }
         RowDivider(leading: 16)
         VStack(spacing: 10) {
-          privacyRow(L("录音时机", "Recording"), L("仅在听写期间录音，不保存原始音频", "Only while dictating; raw audio is not stored"))
+          privacyRow(L("录音时机", "Recording"), L("仅听写时录音，不留存音频（本地模型临时文件用后即删）", "Only while dictating; recordings are not kept (local temp files are deleted immediately)"))
           privacyRow(L("辅助功能权限", "Accessibility"), L("无需授权", "Not Required"))
           privacyRow(L("输入监控与录屏", "Input Monitoring & Screen"), L("无需授权", "Not Required"))
         }
@@ -419,9 +443,12 @@ struct OnboardingView: View {
         .padding(.vertical, 14)
       }
       .frame(maxWidth: 520)
-      if coordinator.micAuthStatus == .denied || coordinator.micAuthStatus == .restricted {
-        hint("mic.slash", L("请在“系统设置” → “隐私与安全性” → “麦克风”中允许小飞鼠访问。",
-                            "Allow Momonga in System Settings → Privacy & Security → Microphone."))
+      if coordinator.micAuthStatus == .restricted {
+        hint("mic.slash", L("当前设备的屏幕使用时间或管理策略限制了麦克风访问。",
+                            "Microphone access is restricted by Screen Time or device management."))
+      } else if coordinator.micAuthStatus == .denied {
+        hint("mic.slash", L("请在“系统设置” → “隐私与安全性” → “麦克风”中允许小飞鼠访问（开启后如提示，请重新打开小飞鼠）。",
+                            "Allow Momonga in System Settings → Privacy & Security → Microphone (reopen Momonga if prompted)."))
       } else {
         hint("checkmark.shield", L("授权后，下一步可自由选择本地离线或云端识别引擎。",
                                    "Next, you can choose between offline on-device models or a cloud provider."))
@@ -435,6 +462,8 @@ struct OnboardingView: View {
       return L("已获得麦克风权限，可继续选择语音识别引擎。", "Microphone access is granted. Proceed to choose a speech recognition engine.")
     case .notDetermined:
       return L("点按下方按钮请求系统麦克风授权。", "Click below to request macOS microphone permission.")
+    case .restricted:
+      return L("麦克风访问受系统策略限制，无法在应用内开启。", "Microphone access is restricted by system policy.")
     default:
       return L("麦克风权限已被拒绝，请在系统设置中重新允许。", "Microphone access is currently denied. Re-enable it in System Settings.")
     }
@@ -474,7 +503,14 @@ struct OnboardingView: View {
       if let holdHint = settings.hotKeys.first(where: \.requiresHold)?.holdHint { hint("keyboard", holdHint) }
       Toggle(L("登录时在后台启动，保持听写快捷键可用", "Launch in the background at login so dictation shortcuts stay ready"), isOn: $launchAtLogin)
         .toggleStyle(.checkbox)
-        .onChange(of: launchAtLogin) { _, enabled in LaunchAgentHelper.setEnabled(enabled) }
+        .onChange(of: launchAtLogin) { _, enabled in
+          if !LaunchAgentHelper.setEnabled(enabled) {
+            launchAtLogin = LaunchAgentHelper.isEnabled()
+            error = L("无法更新登录启动项，请检查文件权限。", "Could not update login item. Check file permissions.")
+          } else {
+            error = nil
+          }
+        }
     }
   }
 
@@ -512,16 +548,34 @@ struct OnboardingView: View {
         if hasTypedText {
           StatusPill(text: L("输入正常，已准备就绪", "Input Working — Ready to Use"), color: .ok, symbol: "checkmark")
             .transition(.opacity.combined(with: .scale(scale: 0.96)))
-        } else if settings.dictationEnabled {
-          let history = settings.persistHistoryToDisk ? L("记录保存在本机", "History saved locally") : L("记录仅本次运行保留", "History kept for this session only")
-          Text("\(settings.activeASRDisplayName) · \(settings.audioDestination) · \(history)")
+        }
+        if settings.dictationEnabled {
+          Text(practiceDictationSummary)
             .font(.rowDetail).foregroundStyle(.secondary)
+            .lineLimit(2)
         }
       }
       .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: hasTypedText)
       .frame(maxWidth: 556)
       hint("arrow.counterclockwise", L("如需重新配置，可随时在“通用”中打开设置向导。", "You can reopen the setup guide at any time in General."))
     }
+  }
+
+  private var practiceDictationSummary: String {
+    var parts = [settings.activeASRDisplayName, settings.audioDestination]
+    if settings.polishMode != .raw && settings.canSendPolish {
+      let polishText: String
+      if settings.llmProvider == .asrBuiltIn {
+        let isOfficial = settings.doubaoService?.origin == ServiceEndpoint(AppSettings.defaultDoubaoEndpoint, webSocket: true)?.origin
+        polishText = isOfficial ? L("随豆包云端整理", "Doubao Cloud polish") : settings.transcriptDestination
+      } else {
+        polishText = L("整理：\(settings.transcriptDestination)", "Polish: \(settings.transcriptDestination)")
+      }
+      parts.append(polishText)
+    }
+    let history = settings.persistHistoryToDisk ? L("记录保存在本机", "History saved locally") : L("记录仅本次运行保留", "History kept for this session only")
+    parts.append(history)
+    return parts.joined(separator: " · ")
   }
 
   private var practiceSubtitle: String {
@@ -570,7 +624,9 @@ struct OnboardingView: View {
     case .models:
       let proposal = draft.applying(to: settings)
       let accounts = proposal.requiredSpeechAccounts
-      if accounts.contains(.invalid) {
+      if proposal.asrProvider == .openAICompatible && proposal.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        error = L("尚未填写模型名称，请先在“语音识别”中填写。", "No model name configured. Enter a model under Speech Recognition first.")
+      } else if accounts.contains(.invalid) {
         error = L("服务地址无效，请先在“语音识别”中修改。", "The service URL is invalid. Update it in Speech Recognition first.")
       } else if accounts.contains(where: { KeychainStore.get($0).isEmpty }) {
         error = L("未读取到服务密钥，请填写密钥或检查钥匙串访问权限。", "No service key found. Enter your key or check Keychain access.")
@@ -584,6 +640,9 @@ struct OnboardingView: View {
 
   private func enableDictation(with baseProposal: AppSettings) {
     guard nav.showOnboarding, step == .models, canProceed else { return }
+    if settings.asrProvider == .qwenMLX && (baseProposal.asrProvider != .qwenMLX || baseProposal.qwenModelID != settings.qwenModelID) {
+      QwenMLXWorkerManager.shared.unloadNow()
+    }
     var proposal = baseProposal
     proposal.dictationEnabled = true
     coordinator.updateSettings { $0 = proposal }
@@ -597,13 +656,17 @@ struct OnboardingView: View {
   private func refreshInputMethod() {
     imkState = RimeConfigManager.shared.imkInstallState()
     running = RimeConfigManager.shared.inputMethodPID() != nil
-    if imkState == .ready && running { installError = nil }
+    if imkState == .ready && running {
+      installError = nil
+      installNotice = nil
+    }
   }
 
   private func refreshStatuses() {
     refreshInputMethod()
     updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()
+    launchAtLogin = LaunchAgentHelper.isEnabled()
     if step == .models || step == .microphone {
       qwenModels.refresh()
       appleSpeech.refresh()
@@ -614,35 +677,48 @@ struct OnboardingView: View {
     guard !installingIMK else { return }
     installingIMK = true
     installError = nil
-    DispatchQueue.global(qos: .userInitiated).async {
-      let res = RimeConfigManager.shared.installAndEnableEmbeddedIMK()
-      DispatchQueue.main.async {
-        installingIMK = false
-        switch res {
-        case .success(let state):
-          imkState = state
-          refreshInputMethod()
-          if state != .ready {
-            installError = L("请点按“系统设置”，在“键盘”的输入法列表中添加小飞鼠。",
-                             "Click System Settings to add Momonga under Keyboard Input Sources.")
-          } else if !running {
-            installError = L("已启用输入法。请点按屏幕右上角的输入法菜单，手动切换至“小飞鼠”。",
-                             "Input method enabled. Select Momonga from the Input menu in the menu bar to start it.")
+    installNotice = nil
+    Task {
+      let res = await Task.detached(priority: .userInitiated) {
+        RimeConfigManager.shared.installAndEnableEmbeddedIMK()
+      }.value
+      switch res {
+      case .success(let state):
+        imkState = state
+        if state == .ready {
+          for _ in 0..<8 {
+            refreshInputMethod()
+            if running { break }
+            try? await Task.sleep(for: .milliseconds(200))
           }
-        case .failure(let err):
-          installError = err.localizedDescription
+        } else {
+          refreshInputMethod()
         }
+        installingIMK = false
+        if state != .ready {
+          installNotice = L("请点按“系统设置”，在“键盘”的输入法列表中添加小飞鼠。",
+                            "Click System Settings to add Momonga under Keyboard Input Sources.")
+        } else if !running {
+          installNotice = L("已启用输入法。请点按屏幕右上角的输入法菜单，手动切换至“小飞鼠”。",
+                            "Input method enabled. Select Momonga from the Input menu in the menu bar to start it.")
+        }
+      case .failure(let err):
+        installingIMK = false
+        installError = err.localizedDescription
       }
     }
+  }
+
+  private func dismissLater() {
+    if !settings.hasCompletedOnboarding && imkState != .notInstalled {
+      coordinator.updateSettings { $0.hasCompletedOnboarding = true }
+    }
+    nav.showOnboarding = false
   }
 
   private func finishOnboarding() {
     if !settings.hasCompletedOnboarding {
       coordinator.updateSettings { $0.hasCompletedOnboarding = true }
-      guard settings.hasCompletedOnboarding else {
-        error = coordinator.storageError
-        return
-      }
     }
     nav.showOnboarding = false
   }

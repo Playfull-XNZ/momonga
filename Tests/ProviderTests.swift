@@ -92,6 +92,7 @@ enum ProviderTests {
     let saved = try reload(settings)
     precondition(saved.personalTerms == personal)
 
+    settings.polishMode = .light
     settings.llmProvider = .appleIntelligence
     precondition(settings.effectiveSystemPrompt().contains("小飞鼠, Momonga, Example"))
     precondition(settings.effectiveSystemPrompt(mode: .raw).isEmpty)
@@ -140,6 +141,7 @@ enum ProviderTests {
     settings.llmBaseURL = "https://example.test/v1"
     precondition(settings.compatibleASRAccount != .asrApiKey("groq"))
     precondition(settings.polishAccount != .llmApiKey("openai"))
+    settings.polishMode = .light
     precondition(!settings.effectiveSystemPrompt().contains("SyntheticVocabulary"))
     settings.allowCloudVocabulary = true
     precondition(settings.effectiveSystemPrompt().contains("SyntheticVocabulary"))

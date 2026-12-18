@@ -80,6 +80,7 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var batchIndex: Int = 0
   @Published private(set) var batchTotal: Int = 0
   @Published var lastActionFeedback: (ok: Bool, text: String)?
+  @Published var lastSchemeFeedback: (ok: Bool, text: String)?
 
   var isBusy: Bool {
     activeUpdateKind != nil || isUpdatingAll
@@ -203,7 +204,7 @@ final class WanxiangUpdateManager: ObservableObject {
 
   var availableUpdateKinds: [CloudUpdateKind] {
     var list: [CloudUpdateKind] = []
-    if wanxiangInstalled {
+    if wanxiangInstalled && (activeScheme == .wanxiang || activeScheme == nil) {
       if hasSchemaUpdate { list.append(.wanxiangSchema) }
       if hasDictsUpdate { list.append(.wanxiangDicts) }
       if localGrammarDate != nil && hasGrammarUpdate { list.append(.wanxiangGrammar) }
@@ -233,7 +234,7 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     Task {
       await checkAll(momongaRepo: settings.momongaReleaseRepo, silent: true)
-      if settings.autoUpdateWanxiangDicts, wanxiangInstalled, hasDictsUpdate, activeUpdateKind == nil {
+      if settings.autoUpdateWanxiangDicts, wanxiangInstalled, activeScheme == .wanxiang, hasDictsUpdate, activeUpdateKind == nil {
         startUpdate(.wanxiangDicts, silent: true)
       }
     }
@@ -273,6 +274,12 @@ final class WanxiangUpdateManager: ObservableObject {
     ) : nil
 
     let cleanRepo = Self.cleanRepoSlug(momongaRepo)
+    if !checkWanxiang && cleanRepo.isEmpty {
+      isChecking = false
+      remoteMomongaRelease = nil
+      checkError = nil
+      return
+    }
     var momongaError: String?
     async let momongaResult: Result<CoreReleaseInfo, Error>? = {
       guard !cleanRepo.isEmpty else { return nil }
@@ -357,7 +364,8 @@ final class WanxiangUpdateManager: ObservableObject {
 
   private func run(_ queue: [CloudUpdateKind], repo: String, silent: Bool, selection: PinyinScheme? = nil) {
     guard !isBusy, let first = queue.first else { return }
-    guard !isChecking else {
+    let localOrPinned = queue.allSatisfy { $0 == .switchScheme || $0 == .icePinyin }
+    guard !isChecking || localOrPinned else {
       if !silent { lastActionFeedback = (false, L("正在检查更新，请稍后重试", "Update check in progress. Try again shortly.")) }
       return
     }
@@ -368,7 +376,9 @@ final class WanxiangUpdateManager: ObservableObject {
     isUpdatingAll = queue.count > 1
     batchTotal = queue.count
     activePhase = L("准备下载…", "Preparing download…")
-    if !silent { lastActionFeedback = nil }
+    if !silent {
+      if selection != nil { lastSchemeFeedback = nil } else { lastActionFeedback = nil }
+    }
     activeDownloadTask = Task {
       defer {
         if !self.awaitingRelaunch {
@@ -390,8 +400,13 @@ final class WanxiangUpdateManager: ObservableObject {
         if !dataQueue.isEmpty {
           try await self.updateData(dataQueue, selection: selection)
           if let selection {
-            self.lastActionFeedback = (true, L("已切换至", "Switched to ") + selection.title)
-          } else if !silent { self.lastActionFeedback = (true, L("万象拼音更新已安装", "Wanxiang updates installed")) }
+            self.lastSchemeFeedback = (true, L("已切换至", "Switched to ") + selection.title)
+          } else if !silent {
+            let msg = dataQueue == [.icePinyin]
+              ? L("雾凇拼音已重新安装", "Rime Ice reinstalled")
+              : L("万象拼音更新已安装", "Wanxiang updates installed")
+            self.lastActionFeedback = (true, msg)
+          }
         }
         if queue.contains(.momongaApp) {
           self.batchIndex = queue.count
@@ -399,14 +414,81 @@ final class WanxiangUpdateManager: ObservableObject {
           try await self.updateApp(repo: repo)
         }
       } catch is CancellationError {
-        if !silent { self.lastActionFeedback = nil }
+        if !silent {
+          if selection != nil { self.lastSchemeFeedback = nil } else { self.lastActionFeedback = nil }
+        }
       } catch {
-        self.lastActionFeedback = (false, L("更新失败：\(error.localizedDescription)", "Update failed: \(error.localizedDescription)"))
+        let fb = (false, L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)"))
+        if selection != nil { self.lastSchemeFeedback = fb } else { self.lastActionFeedback = fb }
       }
     }
   }
 
+  func uninstallGrammar() async {
+    guard !isBusy, !isChecking else { return }
+    isCommitting = true
+    defer { isCommitting = false }
+    let root = rimeDir
+    let result: Result<Void, Error> = await RimeMutations.shared.run {
+      do {
+        try await Task.detached { try WanxiangInstall.removeGrammar(at: root) }.value
+        if PinyinScheme.deployed(at: root) == .wanxiang {
+          _ = await RimeConfigManager.shared.deploy()
+        }
+        return .success(())
+      } catch {
+        return .failure(error)
+      }
+    }
+    switch result {
+    case .success:
+      meta.grammarAssetUpdatedAt = nil
+      saveMeta()
+      refreshLocalInfo()
+      lastActionFeedback = (true, L("已卸载万象语法模型", "Wanxiang Grammar Model removed"))
+    case .failure(let err):
+      lastActionFeedback = (false, L("卸载失败：\(err.localizedDescription)", "Failed to remove: \(err.localizedDescription)"))
+    }
+  }
+
+  func uninstallInactiveScheme(_ scheme: PinyinScheme) async {
+    guard !isBusy, !isChecking else { return }
+    isCommitting = true
+    defer { isCommitting = false }
+    let root = rimeDir
+    let result: Result<Void, Error> = await RimeMutations.shared.run {
+      do {
+        try await Task.detached { try WanxiangInstall.removeInactiveScheme(scheme, at: root) }.value
+        if PinyinScheme.deployed(at: root) != nil {
+          _ = await RimeConfigManager.shared.deploy()
+        }
+        return .success(())
+      } catch {
+        return .failure(error)
+      }
+    }
+    switch result {
+    case .success:
+      if scheme == .wanxiang {
+        meta.dictAssetUpdatedAt = nil
+        meta.tableDigests = nil
+        meta.grammarAssetUpdatedAt = nil
+        remoteDicts = nil
+        remoteSchema = nil
+        remoteGrammar = nil
+        saveMeta()
+      }
+      refreshLocalInfo()
+      lastActionFeedback = (true, L("已卸载\(scheme.title)", "Uninstalled \(scheme.title)"))
+    case .failure(let err):
+      lastActionFeedback = (false, L("卸载失败：\(err.localizedDescription)", "Uninstall failed: \(err.localizedDescription)"))
+    }
+  }
+
   private func updateData(_ queue: [CloudUpdateKind], selection: PinyinScheme?) async throws {
+    guard RimeConfigManager.shared.inputMethodPID() != nil else {
+      throw Self.makeError(L("小飞鼠输入法未运行，请先切换至小飞鼠后再试。", "Momonga Input Method is not running. Switch to Momonga and try again."))
+    }
     let stage = try Self.temporaryStage()
     var preserveBackup = false
     defer { if !preserveBackup { try? FileManager.default.removeItem(at: stage) } }
@@ -446,7 +528,7 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         remoteGrammar = asset
       case .icePinyin:
-        asset = RemoteAssetInfo(versionLabel: "2026.06.30", updatedAt: nil, downloadURL: IcePinyin.url,
+        asset = RemoteAssetInfo(versionLabel: IcePinyin.version, updatedAt: nil, downloadURL: IcePinyin.url,
                                 sizeBytes: IcePinyin.size, releasePageURL: nil, digest: IcePinyin.digest)
       case .momongaApp, .switchScheme: continue
       }

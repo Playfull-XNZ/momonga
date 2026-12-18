@@ -64,7 +64,7 @@ struct InputMethodPage: View {
             }
             .labelsHidden()
           }
-          if updater.activeScheme == .wanxiang {
+          if updater.activeScheme == .wanxiang || updater.activeScheme == .ice {
             RowDivider()
             FieldRow(
               title: L("翻页键", "Paging Keys"),
@@ -122,6 +122,14 @@ struct InputMethodPage: View {
         }
       }
 
+      if updater.activeScheme == .ice {
+        FormSection(L("雾凇拼音", "Rime Ice")) {
+          Card {
+            ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $coordinator.rimeDraft.emojiEnabled)
+          }
+        }
+      }
+
       FormSection(title: L("默认使用英文的应用", "Default to English in Apps")) {
         asciiAppAddMenu
       } content: {
@@ -159,6 +167,9 @@ struct InputMethodPage: View {
     }
     .animation(.snappy(duration: 0.25), value: isDirty)
     .onAppear(perform: refresh)
+    .onChange(of: updater.activeScheme) { _, _ in
+      coordinator.refreshSystemStatus()
+    }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       runningApps = Self.loadRunningApps()
       imePID = RimeConfigManager.shared.inputMethodPID()
@@ -180,7 +191,11 @@ struct InputMethodPage: View {
         }
       }
     } message: {
-      Text(L("此操作将把 Shift / Caps Lock、翻页键、万象拼音选项及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Wanxiang options, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected."))
+      Text(
+        updater.activeScheme == .ice
+          ? L("此操作将把 Shift / Caps Lock、翻页键、Emoji 候选及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Emoji candidates, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
+          : L("此操作将把 Shift / Caps Lock、翻页键、万象拼音选项及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Wanxiang options, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
+      )
     }
   }
 
@@ -207,6 +222,8 @@ struct InputMethodPage: View {
                 .foregroundStyle(.tertiary)
               if active == .wanxiang && !updater.localSchemaVersion.isEmpty {
                 Text("\(active.title) v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))")
+              } else if active == .ice {
+                Text("\(active.title) \(IcePinyin.version)")
               } else {
                 Text(active.title)
               }
@@ -229,13 +246,13 @@ struct InputMethodPage: View {
 
           Button(L("重新部署", "Redeploy")) { deploy() }
             .controlSize(.small)
-            .disabled(updater.switchingTo != nil)
+            .disabled(updater.isBusy || updater.isChecking)
         }
       }
       .padding(16)
 
       RowDivider(leading: 54)
-      PinyinSchemeRow(canApply: !isDirty && !coordinator.isRecording && !coordinator.isProcessing)
+      PinyinSchemeRow(canApply: imePID != nil && !isDirty && !coordinator.isRecording && !coordinator.isProcessing)
 
       if let feedback {
         RowDivider(leading: 0)

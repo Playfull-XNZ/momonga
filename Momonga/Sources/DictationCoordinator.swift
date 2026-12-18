@@ -109,10 +109,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   init() {
-    var loadedSettings = SettingsStore.shared.loadSettings()
-    if !loadedSettings.asrProvider.isStreaming && loadedSettings.inlineLivePreview {
-      loadedSettings.inlineLivePreview = false
-    }
+    let loadedSettings = SettingsStore.shared.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
     self.settings = loadedSettings
     self.history = loadedSettings.persistHistoryToDisk ? SettingsStore.shared.loadHistory() : []
@@ -241,7 +238,7 @@ final class DictationCoordinator: ObservableObject {
     fresh.momongaReleaseRepo = settings.momongaReleaseRepo
     fresh.persistHistoryToDisk = settings.persistHistoryToDisk
     let manager = RimeConfigManager.shared
-    guard manager.createSafetyBackup(), await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh) else { return false }
+    guard manager.createSafetyBackup(), await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetAllSchemes: true) else { return false }
     updateSettings { $0 = fresh }
     rimeSnapshot = manager.loadSnapshot()
     rimeDraft = rimeSnapshot
@@ -267,18 +264,18 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func reloadSettingsFromDisk() {
-    var loaded = SettingsStore.shared.loadSettings()
+    let loaded = SettingsStore.shared.loadSettings()
     if let error = SettingsStore.shared.settingsLoadError {
       storageError = error
       return
-    }
-    if !loaded.asrProvider.isStreaming && loaded.inlineLivePreview {
-      loaded.inlineLivePreview = false
     }
     L10n.shared.apply(preference: loaded.appLanguage)
     let previousHistory = settings.persistHistoryToDisk
     cancelActiveSession()
     settings = loaded
+    if !loaded.dictationEnabled {
+      QwenMLXWorkerManager.shared.unloadNow()
+    }
     if !loaded.persistHistoryToDisk {
       volatileHistory.formUnion(history.map(\.id))
       clearHistoryFile()
@@ -300,9 +297,6 @@ final class DictationCoordinator: ObservableObject {
     let previous = settings
     mutate(&settings)
     settings.normalizeProviders()
-    if !settings.asrProvider.isStreaming && settings.inlineLivePreview {
-      settings.inlineLivePreview = false
-    }
     settings.saveCurrentPolishModeProfile()
     guard SettingsStore.shared.saveSettings(settings) else {
       settings = previous
@@ -402,6 +396,14 @@ final class DictationCoordinator: ObservableObject {
     return true
   }
 
+  func clearPolishError(for recordID: UUID) {
+    guard let idx = history.firstIndex(where: { $0.id == recordID }) else { return }
+    history[idx].polishError = nil
+    if settings.persistHistoryToDisk {
+      persistHistory()
+    }
+  }
+
   func restoreOriginalText(for recordID: UUID) {
     guard let idx = history.firstIndex(where: { $0.id == recordID }) else { return }
     history[idx].finalText = history[idx].rawText
@@ -457,28 +459,18 @@ final class DictationCoordinator: ObservableObject {
         showFallbackAndSave(
           raw: testText, final: testText, prep: prep,
           reason: prep.reason, polishError: nil, provider: testProvider,
-          durationMs: 0, audioDurationMs: 0, usage: nil
+          polishMode: .raw, durationMs: 0, audioDurationMs: 0, usage: nil
         )
         return
       }
       let res = await imkBridge.commit(text: testText, prep: prep)
       if res.ok {
-        appendHistory(DictationRecord(
-          rawText: testText,
-          finalText: testText,
-          appName: prep.frontAppName.isEmpty ? prep.frontApp : prep.frontAppName,
-          appBundleID: prep.frontApp,
-          delivered: true,
-          providerName: testProvider,
-          polishMode: .raw,
-          durationMs: res.activationMs
-        ))
         dismissFallbackAndHideHUD()
       } else {
         showFallbackAndSave(
           raw: testText, final: testText, prep: prep,
           reason: res.reason, polishError: nil, provider: testProvider,
-          durationMs: 0, audioDurationMs: 0, usage: nil
+          polishMode: .raw, durationMs: 0, audioDurationMs: 0, usage: nil
         )
       }
     }
@@ -953,7 +945,7 @@ final class DictationCoordinator: ObservableObject {
         if !initialPartial.isEmpty {
           self.showFallbackAndSave(raw: initialPartial, final: initialPartial, prep: prep,
             reason: "incomplete", polishError: nil, provider: providerDisplay,
-            durationMs: Int(Date().timeIntervalSince(startedAt) * 1000),
+            polishMode: .raw, durationMs: Int(Date().timeIntervalSince(startedAt) * 1000),
             audioDurationMs: stopRes.audioDurationMs, usage: nil)
         } else {
           self.hud.showFallback(text: error.localizedDescription, title: L("语音识别失败", "Recognition Failed"),
@@ -1010,8 +1002,8 @@ final class DictationCoordinator: ObservableObject {
         self.showFallbackAndSave(
           raw: rawText, final: finalText, prep: prep,
           reason: prep.reason, polishError: polished.error,
-          provider: providerDisplay, durationMs: elapsedMs,
-          audioDurationMs: stopRes.audioDurationMs, usage: usage
+          provider: providerDisplay, polishMode: currentSettings.polishMode,
+          durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs, usage: usage
         )
         return
       }
@@ -1039,8 +1031,8 @@ final class DictationCoordinator: ObservableObject {
         self.showFallbackAndSave(
           raw: rawText, final: finalText, prep: prep,
           reason: commitRes.reason, polishError: polished.error,
-          provider: providerDisplay, durationMs: elapsedMs,
-          audioDurationMs: stopRes.audioDurationMs, usage: usage
+          provider: providerDisplay, polishMode: currentSettings.polishMode,
+          durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs, usage: usage
         )
       }
     }
@@ -1124,6 +1116,7 @@ final class DictationCoordinator: ObservableObject {
     reason: String,
     polishError: String?,
     provider: String,
+    polishMode: PolishMode,
     durationMs: Int,
     audioDurationMs: Int,
     usage: UsageMetrics?
@@ -1138,7 +1131,7 @@ final class DictationCoordinator: ObservableObject {
       failReason: reason,
       polishError: polishError,
       providerName: provider,
-      polishMode: settings.polishMode,
+      polishMode: polishMode,
       durationMs: durationMs,
       audioDurationMs: audioDurationMs,
       usage: usage

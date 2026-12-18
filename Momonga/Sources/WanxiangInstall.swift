@@ -177,7 +177,8 @@ struct WanxiangInstall: Sendable {
     if hasSchema || installingIce {
       let personal = root.appendingPathComponent("personal.dict.yaml")
       if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
-      try manager.integratePinyin(at: root, scheme: installingIce ? .ice : .wanxiang)
+      if hasSchema { try manager.integratePinyin(at: root, scheme: .wanxiang) }
+      if installingIce { try manager.integratePinyin(at: root, scheme: .ice) }
     }
     var hashes = [String: String]()
     if nightlyDate != nil {
@@ -191,5 +192,84 @@ struct WanxiangInstall: Sendable {
       }
     }
     return hashes
+  }
+
+  /// Removes only files owned by the optional Wanxiang grammar model and patches `wanxiang.custom.yaml`.
+  static func removeGrammar(at root: URL) throws {
+    let fm = FileManager.default
+    let gram = root.appendingPathComponent(grammarName)
+    if fm.fileExists(atPath: gram.path) {
+      try fm.removeItem(at: gram)
+    }
+    let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
+    if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
+      let before = (try? String(contentsOf: customURL, encoding: .utf8)) ?? ""
+      let after = try PinyinScheme.configuringGrammar(in: before, installed: false)
+      if before != after {
+        try after.write(to: customURL, atomically: true, encoding: .utf8)
+      }
+    }
+  }
+
+  /// Removes an inactive scheme's managed data/build files without touching shared `personal.dict.yaml` or `*.userdb`.
+  static func removeInactiveScheme(_ scheme: PinyinScheme, at root: URL) throws {
+    let fm = FileManager.default
+    guard PinyinScheme.deployed(at: root) != scheme else {
+      throw UpdateArchive.error(L("请先切换至其他拼音方案后再卸载。", "Switch to another Pinyin scheme before uninstalling."))
+    }
+    func removeIfPresent(_ relPath: String) {
+      let url = root.appendingPathComponent(relPath)
+      guard let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
+            vals.isSymbolicLink != true else { return }
+      try? fm.removeItem(at: url)
+    }
+    func removeEmptyDir(_ relPath: String) {
+      let url = root.appendingPathComponent(relPath)
+      if let items = try? fm.contentsOfDirectory(atPath: url.path), items.isEmpty {
+        try? fm.removeItem(at: url)
+      }
+    }
+    switch scheme {
+    case .ice:
+      for path in IcePinyin.ownedPaths { removeIfPresent(path) }
+      removeIfPresent("momonga_ice")
+      removeIfPresent("momonga_ice.custom.yaml")
+      removeEmptyDir("opencc")
+      let buildDir = root.appendingPathComponent("build")
+      if let items = try? fm.contentsOfDirectory(atPath: buildDir.path) {
+        for item in items where item.hasPrefix("momonga_ice") {
+          removeIfPresent("build/" + item)
+        }
+      }
+    case .wanxiang:
+      removeIfPresent("version.txt")
+      removeIfPresent("default.yaml")
+      removeIfPresent("custom_phrase.dict.yaml")
+      removeIfPresent(grammarName)
+      removeIfPresent("wanxiang.custom.yaml")
+      if let top = try? fm.contentsOfDirectory(atPath: root.path) {
+        for item in top where item.hasPrefix("wanxiang") && item.hasSuffix(".yaml") {
+          removeIfPresent(item)
+        }
+      }
+      for table in tables { removeIfPresent("dicts/" + table) }
+      removeEmptyDir("dicts")
+      removeIfPresent("lua/wanxiang")
+      removeIfPresent("lua/data")
+      removeEmptyDir("lua")
+      removeIfPresent("opencc/wanxiang")
+      if let openccItems = try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("opencc").path) {
+        for item in openccItems where item.hasPrefix("wanxiang_") && item.hasSuffix(".json") {
+          removeIfPresent("opencc/" + item)
+        }
+      }
+      removeEmptyDir("opencc")
+      let buildDir = root.appendingPathComponent("build")
+      if let items = try? fm.contentsOfDirectory(atPath: buildDir.path) {
+        for item in items where item.hasPrefix("wanxiang") {
+          removeIfPresent("build/" + item)
+        }
+      }
+    }
   }
 }

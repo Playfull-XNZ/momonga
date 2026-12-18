@@ -81,7 +81,10 @@ extension AppSettings {
   static let defaultDoubaoEndpoint = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
   static let defaultDashscopeEndpoint = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 
-  var doubaoService: ServiceEndpoint? { ServiceEndpoint(doubaoEndpoint, webSocket: true) }
+  var doubaoService: ServiceEndpoint? {
+    let endpoint = doubaoEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+    return ServiceEndpoint(endpoint.isEmpty ? Self.defaultDoubaoEndpoint : endpoint, webSocket: true)
+  }
 
   func doubaoAccount(_ base: KeychainAccount) -> KeychainAccount {
     doubaoService?.account(base, official: Self.defaultDoubaoEndpoint, webSocket: true) ?? .invalid
@@ -137,6 +140,11 @@ extension AppSettings {
     if transcriptDestination != localDestination && !targets.contains(transcriptDestination) {
       targets.append(transcriptDestination)
     }
-    return targets.isEmpty ? localDestination : targets.joined(separator: " · ")
+    if targets.isEmpty {
+      return usesLocalRecognition
+        ? localDestination
+        : L("当前识别与整理配置未发送个人词典", "Not sent by the current recognition and polish configuration")
+    }
+    return targets.joined(separator: " · ")
   }
 }
