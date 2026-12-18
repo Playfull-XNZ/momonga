@@ -9,20 +9,15 @@ struct DictionaryPage: View {
   @State private var confirmReset = false
   @FocusState private var fieldFocused: Bool
 
-  private var terms: [String] { coordinator.settings.personalTerms }
+  private var personalTerms: [String] { coordinator.settings.personalTerms }
 
   private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-  private var filtered: [String] {
-    guard !trimmedQuery.isEmpty else { return terms }
-    return terms.filter { $0.localizedCaseInsensitiveContains(trimmedQuery) }
-  }
-
-  private var exists: Bool {
-    terms.contains { $0.caseInsensitiveCompare(trimmedQuery) == .orderedSame }
-  }
-
   var body: some View {
+    let terms = coordinator.settings.dictationTerms()
+    let search = trimmedQuery
+    let filtered = search.isEmpty ? terms : terms.filter { $0.localizedCaseInsensitiveContains(search) }
+    let exists = !search.isEmpty && terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
     Page(
       title: L("个人词典", "Personal Dictionary"),
       subtitle: L(
@@ -34,11 +29,11 @@ struct DictionaryPage: View {
         confirmReset = true
       }
       .controlSize(.small)
-      .disabled(terms == AppSettings.defaultPersonalTerms)
+      .disabled(personalTerms == AppSettings.defaultPersonalTerms)
     } content: {
       Card {
         HStack(spacing: 10) {
-          Image(systemName: trimmedQuery.isEmpty || exists ? "magnifyingglass" : "plus")
+          Image(systemName: search.isEmpty || exists ? "magnifyingglass" : "plus")
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(.secondary)
             .frame(width: 18)
@@ -57,7 +52,7 @@ struct DictionaryPage: View {
             .help(L("清除", "Clear"))
             .accessibilityLabel(L("清除搜索", "Clear search"))
           }
-          if !trimmedQuery.isEmpty {
+          if !search.isEmpty {
             if exists {
               Text(L("已存在", "Already added")).font(.rowDetail).foregroundStyle(.tertiary)
             } else {
@@ -79,14 +74,14 @@ struct DictionaryPage: View {
 
         Group {
           if filtered.isEmpty {
-            Text(terms.isEmpty ? L("暂无词条", "No terms yet") : L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add"))
+            Text(L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add"))
               .font(.system(size: 12.5))
               .foregroundStyle(.secondary)
               .frame(maxWidth: .infinity, minHeight: 96)
           } else {
             FlowLayout(spacing: 6, lineSpacing: 7) {
               ForEach(filtered, id: \.self) { term in
-                TermChip(term: term) { remove(term) }
+                termChip(term)
               }
             }
             .padding(.horizontal, Metrics.rowInset)
@@ -98,7 +93,7 @@ struct DictionaryPage: View {
         RowDivider(leading: 0)
 
         HStack(spacing: 12) {
-          if !trimmedQuery.isEmpty {
+          if !search.isEmpty {
             Text(L(
               "显示 \(filtered.count) / \(terms.count) 个词条",
               "Showing \(filtered.count) of \(terms.count) \(terms.count == 1 ? "term" : "terms")"
@@ -137,40 +132,44 @@ struct DictionaryPage: View {
       }
     } message: {
       Text(L(
-        "将覆盖当前的 \(terms.count) 个词条，自定义词条不会保留。",
-        "This will replace your current \(terms.count) \(terms.count == 1 ? "term" : "terms") with the defaults. Custom terms will be removed."
+        "自定义词条将被默认词条替换，内置词条会保留。",
+        "Your custom terms will be replaced with the defaults. Built-in terms will stay."
       ))
     }
   }
 
+  private func termChip(_ term: String) -> some View {
+    let builtIn = AppSettings.builtInTerms.contains { $0.word == term }
+    let removable = !builtIn || personalTerms.contains { matches($0, term) }
+    return TermChip(term: term, builtIn: builtIn, onRemove: removable ? { remove(term) } : nil)
+  }
+
+  private func matches(_ saved: String, _ term: String) -> Bool {
+    saved.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == term.lowercased()
+  }
+
   private func add() {
-    let term = trimmedQuery
-    guard !term.isEmpty, !exists else { return }
-    withAnimation(.snappy) {
-      coordinator.updateSettings { $0.personalTerms.append(term) }
-    }
+    let added = withAnimation(.snappy) { coordinator.addPersonalTerm(trimmedQuery) }
+    guard added else { return }
     query = ""
     syncResult = nil
   }
 
   private func remove(_ term: String) {
     withAnimation(.snappy) {
-      coordinator.updateSettings { $0.personalTerms.removeAll { $0 == term } }
+      coordinator.updateSettings { $0.personalTerms.removeAll { matches($0, term) } }
     }
     syncResult = nil
   }
 
   private func sync() {
     syncing = true
-    let list = terms
     Task {
       let count = await coordinator.syncTermsNow()
       syncing = false
       withAnimation(.snappy) {
-        if count == 0 && list.isEmpty {
-          syncResult = (true, L("词典已清空并同步到小飞鼠输入法", "Dictionary cleared and synced"))
-        } else if count > 0 {
-          syncResult = (true, L("已同步 \(count) 个词条到小飞鼠输入法", "Synced \(count) \(count == 1 ? "term" : "terms")"))
+        if count >= 0 {
+          syncResult = (true, L("已同步到小飞鼠输入法", "Synced to Momonga Input Method"))
         } else {
           syncResult = (false, L("同步失败，请检查配置目录", "Sync failed"))
         }
@@ -182,7 +181,8 @@ struct DictionaryPage: View {
 
 private struct TermChip: View {
   let term: String
-  let onRemove: () -> Void
+  let builtIn: Bool
+  let onRemove: (() -> Void)?
   @State private var hovering = false
   @State private var hoveringRemove = false
   @Environment(\.displayScale) private var displayScale
@@ -195,24 +195,31 @@ private struct TermChip: View {
         .foregroundStyle(.primary.opacity(0.88))
         .lineLimit(1)
 
-      Button(action: onRemove) {
-        Image(systemName: "xmark")
-          .font(.system(size: 8.5, weight: .bold))
-          .foregroundStyle(
-            hoveringRemove
-              ? HierarchicalShapeStyle.primary
-              : (hovering ? .secondary : .tertiary)
-          )
-          .frame(width: 20, height: 20)
-          .contentShape(Circle())
+      if builtIn {
+        Text(onRemove == nil ? L("内置", "Built-in") : L("内置 · 个人", "Built-in · Personal"))
+          .font(.caption)
+          .foregroundStyle(.secondary)
       }
-      .buttonStyle(.plain)
-      .onHover { hoveringRemove = $0 }
-      .help(L("移除", "Remove"))
-      .accessibilityLabel(L("移除 \(term)", "Remove \(term)"))
+      if let onRemove {
+        Button(action: onRemove) {
+          Image(systemName: "xmark")
+            .font(.system(size: 8.5, weight: .bold))
+            .foregroundStyle(
+              hoveringRemove
+                ? HierarchicalShapeStyle.primary
+                : (hovering ? .secondary : .tertiary)
+            )
+            .frame(width: 20, height: 20)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringRemove = $0 }
+        .help(builtIn ? L("仅移除个人词条，保留内置词条", "Remove the personal copy and keep the built-in term") : L("移除", "Remove"))
+        .accessibilityLabel(removeLabel)
+      }
     }
     .padding(.leading, 10)
-    .padding(.trailing, 4)
+    .padding(.trailing, onRemove == nil ? 10 : 4)
     .frame(height: 26)
     .background(Capsule(style: .circular).fill(Color.controlSurface))
     .overlay(
@@ -225,7 +232,14 @@ private struct TermChip: View {
     .animation(.easeOut(duration: 0.12), value: hovering)
     .animation(.easeOut(duration: 0.12), value: hoveringRemove)
     .contextMenu {
-      Button(L("移除「\(term)」", "Remove “\(term)”"), role: .destructive, action: onRemove)
+      if let onRemove {
+        Button(removeLabel, role: .destructive, action: onRemove)
+      }
     }
+  }
+
+  private var removeLabel: String {
+    builtIn ? L("移除「\(term)」的个人副本", "Remove personal copy of “\(term)”")
+      : L("移除「\(term)」", "Remove “\(term)”")
   }
 }

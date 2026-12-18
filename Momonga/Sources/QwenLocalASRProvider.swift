@@ -1000,7 +1000,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
       guard let path = manager.installedLocalPath(for: id) else { throw LocalASRRuntime.invalid }
       return (manager.pythonURL(for: family).path, path)
     }
-    let terms = settings.personalTerms.prefix(100).map { String($0.prefix(128)) }.joined(separator: ", ")
+    let terms = settings.dictationTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
     let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
 
     try request.check()

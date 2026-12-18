@@ -608,10 +608,7 @@ enum AIPolishService {
     }
 
     // Keep context concise for the 4K-token on-device model
-    let terms = settings.personalTerms
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-      .prefix(30)
+    let terms = settings.dictationTerms(limit: 30)
     if !terms.isEmpty {
       parts.append("专有名词拼写参考：" + terms.joined(separator: ", "))
     }

@@ -124,12 +124,37 @@ enum CoreTests {
     let invalid = await manager.saveAndReload(settings)
     precondition(!invalid)
     try good.write(to: theme)
-    try Data("---\nname: wanxiang\nimport_tables:\n  - dicts/zi\n...\n".utf8).write(to: main)
+    let base = "---\nname: wanxiang\nimport_tables:\n  - dicts/zi\n..."
+    try Data(base.utf8).write(to: main)
     try RimeConfigManager.integrateWanxiang(at: root)
     try RimeConfigManager.integrateWanxiang(at: root)
     let integrated = try String(contentsOf: main, encoding: .utf8)
     precondition(integrated.components(separatedBy: "- personal").count == 2)
+    precondition(integrated.components(separatedBy: "小飞鼠\txiao fei shu\t1000\n").count == 2)
+    precondition(integrated.components(separatedBy: "Momonga\tmomonga\t1000\n").count == 2)
+    let windows = try RimeConfigManager.integratedDictionary(base.replacingOccurrences(of: "\n", with: "\r\n"))
+    precondition(windows == integrated.replacingOccurrences(of: "\n", with: "\r\n"))
+    let existing = base + "\nMomonga\tmomonga\t400\n"
+    let customized = try RimeConfigManager.integratedDictionary(existing)
+    precondition(customized.contains("Momonga\tmomonga\t400\n") && !customized.contains("Momonga\tmomonga\t1000"))
     let original = try Data(contentsOf: dict)
+    precondition(original == Data(RimeConfigManager.emptyPersonal.utf8))
+    let tables = root.appendingPathComponent("dicts")
+    try FileManager.default.createDirectory(at: tables, withIntermediateDirectories: true)
+    for file in ["dicts/zi.dict.yaml", "wanxiang.schema.yaml", "custom_phrase.dict.yaml"] {
+      try Data().write(to: root.appendingPathComponent(file))
+    }
+    let managed = Data(base.replacingOccurrences(of: "  - dicts/zi", with: "  - personal\n  - dicts/zi").utf8)
+    try managed.write(to: main)
+    precondition(manager.isWanxiangInstalled())
+    do {
+      try await failing.installMissingBuiltInTerms()
+      preconditionFailure("Expected deployment failure")
+    } catch { precondition((try? Data(contentsOf: main)) == managed) }
+    try await manager.installMissingBuiltInTerms()
+    try await failing.installMissingBuiltInTerms() // Already integrated, no new deployment.
+    precondition((try? Data(contentsOf: main)) == Data(integrated.utf8))
+    precondition((try? Data(contentsOf: dict)) == original)
     let result = await manager.syncTermsToPersonalDict(["蓝汀测试", "蓝汀测试"])
     precondition(result == 1)
     let added = try Data(contentsOf: dict)
@@ -139,7 +164,8 @@ enum CoreTests {
     precondition(removed == 0 && (try? Data(contentsOf: dict)) == original)
     try added.write(to: home.appendingPathComponent("added.dict.yaml"))
     try Data(contentsOf: dict).write(to: home.appendingPathComponent("removed.dict.yaml"))
-    try Data(integrated.utf8).write(to: home.appendingPathComponent("integrated.dict.yaml"))
+    precondition((try? Data(contentsOf: main)) == Data(integrated.utf8))
+    try Data(contentsOf: main).write(to: home.appendingPathComponent("integrated.dict.yaml"))
     precondition(!manager.supportsWordGuard)
   }
 

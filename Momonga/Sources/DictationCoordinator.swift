@@ -394,7 +394,7 @@ final class DictationCoordinator: ObservableObject {
   func addPersonalTerm(_ rawTerm: String, syncToRime: Bool = true) -> Bool {
     let clean = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !clean.isEmpty else { return false }
-    if settings.personalTerms.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+    if settings.dictationTerms().contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
       return false
     }
     // `updateSettings` automatically syncs personalTerms to Rime's personal.dict.yaml

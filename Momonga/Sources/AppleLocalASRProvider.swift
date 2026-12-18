@@ -316,12 +316,10 @@ final class AppleLocalASRSession: ASRSession {
     let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
     let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
 
-    let terms = settings.personalTerms
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
+    let terms = settings.dictationTerms(limit: 100)
     if !terms.isEmpty {
       let ctx = AnalysisContext()
-      ctx.contextualStrings[.general] = Array(terms.prefix(100))
+      ctx.contextualStrings[.general] = terms
       try? await analyzer.setContext(ctx)
     }
 

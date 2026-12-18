@@ -4,6 +4,7 @@ enum ProviderTests {
   @MainActor
   static func run() async throws {
     try verifyRightModifiers()
+    try verifyDictationVocabulary()
     try await verifyDestinations()
     verifyPolish()
     try await verifyFinalResults()
@@ -47,6 +48,46 @@ enum ProviderTests {
     precondition(update(4.0) == .none)
     precondition(update(4.31) == .press)
     precondition(update(4.8, held: false) == .release)
+  }
+
+  private static func verifyDictationVocabulary() throws {
+    func doubaoWords(_ settings: AppSettings) throws -> [String] {
+      let session = DoubaoASRSession(settings: settings, credential: { _ in "" })
+      let frame = try session.buildFullClientRequestFrame()
+      let payload = try JSONSerialization.jsonObject(with: frame.dropFirst(8)) as? [String: Any]
+      let request = payload?["request"] as? [String: Any]
+      let corpus = request?["corpus"] as? [String: Any]
+      guard let context = corpus?["context"] as? String else { return [] }
+      let words = try JSONDecoder().decode([String: [[String: String]]].self, from: Data(context.utf8))
+      return words["hotwords"]?.compactMap { $0["word"] } ?? []
+    }
+
+    let builtIns = ["小飞鼠", "Momonga"]
+    let decoder = JSONDecoder()
+    var settings = try decoder.decode(AppSettings.self, from: Data(#"{"personalTerms":[]}"#.utf8))
+    precondition(settings.dictationTerms() == builtIns && settings.personalTerms.isEmpty)
+    let personal = ["  MoMoNgA ", "小飞鼠", " ", " Example ", "example"] + (1...100).map { "Term\($0)" }
+    settings.personalTerms = personal
+    let expected = builtIns + ["Example"] + (1...100).map { "Term\($0)" }
+    for limit in [30, 40, 50, 100] {
+      precondition(settings.dictationTerms(limit: limit) == Array(expected.prefix(limit)))
+    }
+    let saved = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    precondition(saved.personalTerms == personal)
+
+    settings.llmProvider = .appleIntelligence
+    precondition(settings.effectiveSystemPrompt().contains("小飞鼠, Momonga, Example"))
+    precondition(settings.effectiveSystemPrompt(mode: .raw).isEmpty)
+    settings.llmProvider = .openai
+    let disabled = try doubaoWords(settings)
+    precondition(disabled.isEmpty && settings.cloudTerms.isEmpty)
+    precondition(!settings.effectiveSystemPrompt().contains("Momonga"))
+    settings.allowCloudVocabulary = true
+    let enabled = try doubaoWords(settings)
+    precondition(enabled == Array(expected.prefix(50)))
+    precondition(settings.effectiveSystemPrompt().contains("小飞鼠, Momonga, Example"))
+    let probe = try doubaoWords(settings.connectionProbe)
+    precondition(probe.isEmpty)
   }
 
   private static func verifyDestinations() async throws {

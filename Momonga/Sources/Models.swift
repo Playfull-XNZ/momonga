@@ -818,7 +818,26 @@ struct AppSettings: Codable, Equatable {
     !usesLocalRecognition || isLocalPolish || allowCloudPolishForLocalASR
   }
 
-  var cloudTerms: [String] { allowCloudVocabulary ? personalTerms : [] }
+  static let builtInTerms = [
+    (word: "小飞鼠", code: "xiao fei shu"),
+    (word: "Momonga", code: "momonga")
+  ]
+
+  // Keep built-in spellings ahead of provider limits and out of the saved personal dictionary.
+  func dictationTerms(limit: Int = .max) -> [String] {
+    var terms = Self.builtInTerms.prefix(limit).map(\.word)
+    var seen = Set(terms.map { $0.lowercased() })
+    for raw in personalTerms {
+      if terms.count == limit { break }
+      let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !term.isEmpty && seen.insert(term.lowercased()).inserted {
+        terms.append(term)
+      }
+    }
+    return terms
+  }
+
+  var cloudTerms: [String] { allowCloudVocabulary ? dictationTerms() : [] }
 
   var connectionProbe: AppSettings {
     var probe = self
@@ -976,9 +995,7 @@ struct AppSettings: Codable, Equatable {
       }
     }
 
-    let cleanedTerms = (isLocalPolish ? personalTerms : cloudTerms)
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
+    let cleanedTerms = isLocalPolish ? dictationTerms() : cloudTerms
     if !cleanedTerms.isEmpty {
       parts.append("常用中英专有名词与大小写参考（如语音中有对应词请优先使用以下拼写）：\n" + cleanedTerms.joined(separator: ", "))
     }

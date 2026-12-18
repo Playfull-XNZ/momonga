@@ -2,10 +2,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static int check_candidates(RimeApi *api, RimeSessionId session, int present) {
-  const char *input = "lantingceshi";
-  const char *expected = "蓝汀测试";
-  const char *control = "兰亭测试";
+static int check_candidates(RimeApi *api, RimeSessionId session, const char *input,
+                            const char *expected, const char *control, int present) {
   api->clear_composition(session);
   for (const char *p = input; *p; ++p) {
     if (!api->process_key(session, *p, 0)) {
@@ -18,24 +16,24 @@ static int check_candidates(RimeApi *api, RimeSessionId session, int present) {
     fprintf(stderr, "Cannot enumerate candidates for %s\n", input);
     return 0;
   }
-  int personal_count = 0, control_count = 0, selected = -1;
+  int matches_expected = 0, control_count = 0, selected = -1;
   printf("%s:", input);
   while (api->candidate_list_next(&iterator)) {
     const char *text = iterator.candidate.text;
     printf(" [%s]", text);
     if (!strcmp(text, expected)) {
-      ++personal_count;
+      ++matches_expected;
       selected = iterator.index;
     }
-    if (!strcmp(text, control)) ++control_count;
+    if (control && !strcmp(text, control)) ++control_count;
   }
   printf("\n");
   api->candidate_list_end(&iterator);
   // The control word must survive deletion. An empty or broken dictionary
   // would otherwise appear to pass the absence check.
-  if (control_count != 1 || personal_count != present) return 0;
+  if ((control && control_count != 1) || matches_expected != present) return 0;
   if (!present) return 1;
-  if (selected < 0 || !api->select_candidate(session, (size_t)selected)) return 0;
+  if (selected != 0 || !api->select_candidate(session, (size_t)selected)) return 0;
   RIME_STRUCT(RimeCommit, commit);
   if (!api->get_commit(session, &commit)) return 0;
   int matches = commit.text && !strcmp(commit.text, expected);
@@ -69,7 +67,9 @@ int main(int argc, char **argv) {
   RimeSessionId session = api->create_session();
   int success = 0;
   if (session && api->select_schema(session, "wanxiang")) {
-    success = check_candidates(api, session, !strcmp(argv[2], "present"));
+    success = check_candidates(api, session, "lantingceshi", "蓝汀测试", "兰亭测试", !strcmp(argv[2], "present"))
+           && check_candidates(api, session, "xiaofeishu", "小飞鼠", NULL, 1)
+           && check_candidates(api, session, "momonga", "Momonga", NULL, 1);
   }
   if (session) api->destroy_session(session);
   api->finalize();

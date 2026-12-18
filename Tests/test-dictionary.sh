@@ -15,6 +15,7 @@ if [[ $# -eq 1 ]]; then
   cp "$1/integrated.dict.yaml" "$work/user/wanxiang.dict.yaml"
 else
   printf '%s\n' '---' 'name: wanxiang' 'import_tables:' '  - personal' '  - dicts/zi' '...' > "$work/user/wanxiang.dict.yaml"
+  printf '小飞鼠\txiao fei shu\t1000\nMomonga\tmomonga\t1000\n' >> "$work/user/wanxiang.dict.yaml"
   printf '%s\n' '---' 'name: personal' 'version: "1"' 'sort: by_weight' '...' > "$work/removed"
   cp "$work/removed" "$work/added"
   printf '蓝汀测试\tlan ting ce shi\t1000\n' >> "$work/added"

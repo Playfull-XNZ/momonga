@@ -362,13 +362,47 @@ final class RimeConfigManager: Sendable {
 
   static let emptyPersonal = "---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n"
 
+  private static func importingPersonal(_ source: String) throws -> String {
+    let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    guard let end = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "..." }),
+          let imports = lines[..<end].firstIndex(where: { $0.hasPrefix("import_tables:") }) else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    if lines[imports..<end].contains(where: {
+      $0.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces) == "- personal"
+    }) { return source }
+    var result = source
+    let newline = lines[imports].endIndex
+    result.insert(contentsOf: String(source[newline]) + "  - personal", at: newline)
+    return result
+  }
+
   static func integratedDictionary(_ source: String) throws -> String {
-    let lines = source.components(separatedBy: "\n")
-    guard let idx = lines.firstIndex(where: { $0.hasPrefix("import_tables:") }) else { throw CocoaError(.fileReadCorruptFile) }
-    if lines.contains(where: { $0.split(separator: "#", omittingEmptySubsequences: false).first?.trimmingCharacters(in: .whitespaces) == "- personal" }) { return source }
-    var result = lines
-    result.insert("  - personal", at: idx + 1)
-    return result.joined(separator: "\n")
+    // The main dictionary is reinstalled with the schema. Keep product names
+    // here so clearing the personal dictionary or replacing daily tables is safe.
+    var result = try importingPersonal(source)
+    let newline = source.contains("\r\n") ? "\r\n" : "\n"
+    for term in AppSettings.builtInTerms {
+      let entry = "\(term.word)\t\(term.code)"
+      if result.split(whereSeparator: \.isNewline).contains(where: { $0 == entry || $0.hasPrefix(entry + "\t") }) {
+        continue
+      }
+      if result.last?.isNewline != true { result += newline }
+      result += entry + "\t1000" + newline
+    }
+    return result
+  }
+
+  func installMissingBuiltInTerms() async throws {
+    try await RimeMutations.shared.run {
+      // Only update a Wanxiang installation already integrated with Momonga.
+      guard self.isWanxiangInstalled() else { return }
+      let file = self.rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+      let source = try String(contentsOf: file, encoding: .utf8)
+      let updated = try Self.integratedDictionary(source)
+      guard updated != source else { return }
+      try await self.commit([file: Data(updated.utf8)])
+    }
   }
 
   static func integrateWanxiang(at root: URL) throws {
@@ -440,7 +474,13 @@ final class RimeConfigManager: Sendable {
     }
 
     guard beginIdx == nil || endIdx != nil else { throw CocoaError(.fileReadCorruptFile) }
-    if !hasManagedBlock && managedEntries.isEmpty && existingOnDisk != nil && terms.isEmpty { return 0 }
+    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+    let text = try String(contentsOf: main, encoding: .utf8)
+    let integrated = try Self.integratedDictionary(text)
+    if !hasManagedBlock && managedEntries.isEmpty && existingOnDisk != nil && terms.isEmpty {
+      if integrated != text { try await commit([main: Data(integrated.utf8)]) }
+      return 0
+    }
 
     let newLines: [String]
     if hasManagedBlock {
@@ -454,9 +494,6 @@ final class RimeConfigManager: Sendable {
     }
 
     let out = newLines.joined(separator: "\n") + "\n"
-    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
-    let text = try String(contentsOf: main, encoding: .utf8)
-    let integrated = try Self.integratedDictionary(text)
     try await commit([main: Data(integrated.utf8), personalDictURL: Data(out.utf8)])
     return managedEntries.count
   }
@@ -811,7 +848,7 @@ final class RimeConfigManager: Sendable {
     guard let text = try? String(contentsOf: main, encoding: .utf8), !text.isEmpty,
           fm.fileExists(atPath: rimeDir.appendingPathComponent("custom_phrase.dict.yaml").path),
           fm.fileExists(atPath: personalDictURL.path),
-          (try? Self.integratedDictionary(text)) == text else { return false }
+          (try? Self.importingPersonal(text)) == text else { return false }
     return items.contains { $0.hasSuffix(".dict.yaml") }
   }
 
