@@ -138,6 +138,7 @@ private struct CloudASRSettings: View {
   @State private var doubaoEndpointDraft = ""
   @State private var dashscopeEndpointDraft = ""
   @State private var openAIASRBaseURLDraft = ""
+  @State private var endpointDebounceTask: Task<Void, Never>?
 
   private var settings: AppSettings { coordinator.settings }
 
@@ -251,6 +252,9 @@ private struct CloudASRSettings: View {
       let expected = (settings.openAIASRPreset != .custom && v.trimmingCharacters(in: .whitespacesAndNewlines) == settings.openAIASRPreset.defaultBaseURL) ? "" : v
       if openAIASRBaseURLDraft != expected { openAIASRBaseURLDraft = expected }
     }
+    .onChange(of: doubaoEndpointDraft) { old, new in scheduleEndpointCommit(old: old, new: new) }
+    .onChange(of: dashscopeEndpointDraft) { old, new in scheduleEndpointCommit(old: old, new: new) }
+    .onChange(of: openAIASRBaseURLDraft) { old, new in scheduleEndpointCommit(old: old, new: new) }
     .onDisappear {
       commitEndpointDrafts()
       let preset = settings.openAIASRPreset
@@ -472,6 +476,7 @@ private struct CloudASRSettings: View {
     Binding(
       get: { settings.asrProvider.isLocal ? .doubao : settings.asrProvider },
       set: { kind in
+        commitEndpointDrafts()
         resetTestState()
         coordinator.updateSettings { $0.asrProvider = kind }
       }
@@ -549,6 +554,8 @@ private struct CloudASRSettings: View {
   }
 
   private func syncEndpointDrafts() {
+    endpointDebounceTask?.cancel()
+    endpointDebounceTask = nil
     doubaoEndpointDraft = settings.doubaoEndpoint
     dashscopeEndpointDraft = settings.dashscopeASREndpoint
     let raw = settings.openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -559,7 +566,26 @@ private struct CloudASRSettings: View {
     }
   }
 
+  private func scheduleEndpointCommit(old: String, new: String) {
+    endpointDebounceTask?.cancel()
+    endpointDebounceTask = nil
+    guard settings.doubaoEndpoint != doubaoEndpointDraft ||
+          settings.dashscopeASREndpoint != dashscopeEndpointDraft ||
+          settings.openAIASRBaseURL != openAIASRBaseURLDraft else { return }
+    if new.isEmpty || abs(new.count - old.count) > 2 {
+      commitEndpointDrafts()
+      return
+    }
+    endpointDebounceTask = Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(400))
+      guard !Task.isCancelled else { return }
+      commitEndpointDrafts()
+    }
+  }
+
   private func commitEndpointDrafts() {
+    endpointDebounceTask?.cancel()
+    endpointDebounceTask = nil
     if settings.doubaoEndpoint != doubaoEndpointDraft ||
        settings.dashscopeASREndpoint != dashscopeEndpointDraft ||
        settings.openAIASRBaseURL != openAIASRBaseURLDraft {

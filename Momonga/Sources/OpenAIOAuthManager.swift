@@ -591,22 +591,23 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
   func stop() {
     let (fdToClose, wakeW, wakeR): (Int32, Int32, Int32) = lock.withLock {
       stopped = true
-      let w = wakeWriteFD
+      if wakeWriteFD >= 0 {
+        // wakeWriteFD is O_NONBLOCK; write inside the lock so the accept loop's defer cannot close/reuse it concurrently.
+        var byte: UInt8 = 1
+        _ = write(wakeWriteFD, &byte, 1)
+      }
       if acceptLoopRunning {
-        return (-1, w, -1)
+        return (-1, -1, -1)
       }
       let fd = listenFD
       listenFD = -1
       let r = wakeReadFD
+      let w = wakeWriteFD
       wakeReadFD = -1
       wakeWriteFD = -1
       return (fd, w, r)
     }
-    if wakeW >= 0 {
-      var byte: UInt8 = 1
-      _ = write(wakeW, &byte, 1)
-      if wakeR >= 0 { close(wakeW) }
-    }
+    if wakeW >= 0 { close(wakeW) }
     if wakeR >= 0 { close(wakeR) }
     if fdToClose >= 0 {
       shutdown(fdToClose, SHUT_RDWR)

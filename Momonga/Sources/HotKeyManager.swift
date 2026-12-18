@@ -237,6 +237,8 @@ final class HotKeyManager {
   private var globalModifierMonitor: Any?
   private var resignActiveObserver: NSObjectProtocol?
   private var modifierPollTimer: DispatchSourceTimer?
+  private var activePollIntervalMs: Int = 0
+  private var unverifiedModifiers = Set<UInt32>()
   private var globalMonitorInstalled = false
 
   init() { installHandler() }
@@ -260,15 +262,15 @@ final class HotKeyManager {
       return status
     }
     if router.hasModifiers {
+      unverifiedModifiers = Set(specs.filter(\.isStandaloneModifier).map(\.keyCode))
       startStandaloneModifierMonitors()
     }
     return failures
   }
 
   func resetTransientState() {
-    modifierPollTimer?.cancel()
-    modifierPollTimer = nil
     deliver(router.resetTransientState())
+    syncModifierPollTimer()
   }
 
   /// Checks enabled macOS system shortcuts (Spotlight, Input Sources, Screenshots, etc.) that may
@@ -365,6 +367,7 @@ final class HotKeyManager {
     globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .systemDefined]) { [weak self] event in
       guard let self, generation == current else { return }
       if event.type == .flagsChanged {
+        unverifiedModifiers.remove(UInt32(event.keyCode))
         sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .event)
       } else if router.holdingModifier {
         sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .poll, suppress: true)
@@ -386,6 +389,8 @@ final class HotKeyManager {
   private func stopStandaloneModifierMonitors() {
     modifierPollTimer?.cancel()
     modifierPollTimer = nil
+    activePollIntervalMs = 0
+    unverifiedModifiers.removeAll()
     if let localModifierMonitor { NSEvent.removeMonitor(localModifierMonitor) }
     localModifierMonitor = nil
     if let globalModifierMonitor { NSEvent.removeMonitor(globalModifierMonitor) }
@@ -393,6 +398,39 @@ final class HotKeyManager {
     globalMonitorInstalled = false
     if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
     resignActiveObserver = nil
+  }
+
+  private func syncModifierPollTimer() {
+    let desiredMs: Int
+    if !router.hasModifiers {
+      desiredMs = 0
+    } else if router.holdingModifier {
+      desiredMs = 25
+    } else if !globalMonitorInstalled || !unverifiedModifiers.isEmpty {
+      // Without Accessibility/Input Monitoring permissions, global flagsChanged events are not delivered;
+      // fall back to coalesced polling until a global event is observed for each modifier key.
+      let needsFastTapPoll = !globalMonitorInstalled || unverifiedModifiers.contains(HotKeySpec.fnSpec.keyCode)
+      desiredMs = needsFastTapPoll ? 35 : 55
+    } else {
+      desiredMs = 0
+    }
+
+    guard desiredMs != activePollIntervalMs || (desiredMs > 0 && modifierPollTimer == nil) else { return }
+    modifierPollTimer?.cancel()
+    modifierPollTimer = nil
+    activePollIntervalMs = desiredMs
+    guard desiredMs > 0 else { return }
+
+    let current = generation
+    let leewayMs = desiredMs <= 25 ? 5 : (desiredMs <= 35 ? 10 : 15)
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + .milliseconds(desiredMs), repeating: .milliseconds(desiredMs), leeway: .milliseconds(leewayMs))
+    timer.setEventHandler { [weak self] in
+      guard let self, generation == current else { return }
+      sampleModifiers(source: .poll)
+    }
+    modifierPollTimer = timer
+    timer.resume()
   }
 
   private func sampleModifiers(flags: CGEventFlags = CGEventSource.flagsState(.combinedSessionState),
@@ -426,22 +464,7 @@ final class HotKeyManager {
 
     let events = router.update(flags: flags, now: ProcessInfo.processInfo.systemUptime,
                                keyIdle: idle, source: effectiveSource, suppress: effectiveSuppress)
-    // Only poll while a standalone modifier is actively held (or if the global monitor could not be installed).
-    let needsPoll = router.holdingModifier || !globalMonitorInstalled
-    if !needsPoll {
-      modifierPollTimer?.cancel()
-      modifierPollTimer = nil
-    } else if modifierPollTimer == nil {
-      let current = generation
-      let timer = DispatchSource.makeTimerSource(queue: .main)
-      timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(10))
-      timer.setEventHandler { [weak self] in
-        guard let self, generation == current else { return }
-        sampleModifiers(source: .poll)
-      }
-      modifierPollTimer = timer
-      timer.resume()
-    }
+    syncModifierPollTimer()
     deliver(events)
   }
 

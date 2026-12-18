@@ -1,9 +1,14 @@
 import SwiftUI
 
+private final class PolishURLDraftFlusher {
+  var flush: (() -> Void)?
+}
+
 struct PolishPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   let nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
+  @State private var urlDraftFlusher = PolishURLDraftFlusher()
 
   private var settings: AppSettings { coordinator.settings }
   private var isRaw: Bool { settings.polishMode == .raw }
@@ -23,6 +28,7 @@ struct PolishPage: View {
               caption: mode.caption,
               selected: settings.polishMode == mode
             ) {
+              urlDraftFlusher.flush?()
               coordinator.updateSettings { $0.switchPolishMode(to: mode) }
             }
           }
@@ -52,11 +58,11 @@ struct PolishPage: View {
           }
         }
       } else {
-        PolishModelSection(coordinator: coordinator)
+        PolishModelSection(coordinator: coordinator, urlDraftFlusher: urlDraftFlusher)
 
         if !isASRBuiltIn {
           PromptSection(coordinator: coordinator)
-          PolishTester(coordinator: coordinator)
+          PolishTester(coordinator: coordinator, urlDraftFlusher: urlDraftFlusher)
         }
       }
     }
@@ -71,12 +77,14 @@ private struct PolishModelSection: View {
   private static let customModelTag = "__custom_model__"
 
   @ObservedObject var coordinator: DictationCoordinator
+  let urlDraftFlusher: PolishURLDraftFlusher
   @ObservedObject private var openAIOAuth = OpenAIOAuthManager.shared
 
   @State private var showAdvanced = false
   @State private var customModelFieldOpen = false
   @State private var urlDraft = ""
   @State private var nonCustomURLDraft = ""
+  @State private var nonCustomDebounceTask: Task<Void, Never>?
   @State private var urlError: String?
   @State private var ollamaModels: [String] = []
   @State private var fetchingOllama = false
@@ -302,9 +310,16 @@ private struct PolishModelSection: View {
     }
     .onAppear {
       syncURLDraft()
+      registerFlusher()
       openAIOAuth.reloadFromKeychainIfNeeded()
     }
-    .onChange(of: settings.polishMode) { _, _ in syncURLDraft() }
+    .onChange(of: settings.polishMode) { _, _ in
+      syncURLDraft()
+      registerFlusher()
+    }
+    .onChange(of: nonCustomURLDraft) { old, new in
+      scheduleNonCustomURLCommit(old: old, new: new)
+    }
     .onChange(of: settings.llmBaseURL) { _, newValue in
       if urlDraft != newValue {
         urlDraft = newValue
@@ -334,6 +349,7 @@ private struct PolishModelSection: View {
     }
     .onChange(of: settings.llmProvider) { _, newValue in
       syncURLDraft()
+      registerFlusher()
       guard settings.dictationEnabled else { return }
       ollamaNotice = nil
       customModelFieldOpen = false
@@ -351,8 +367,13 @@ private struct PolishModelSection: View {
       }
     }
     .onDisappear {
-      _ = commitURLDraft()
-      commitNonCustomURLDraft()
+      nonCustomDebounceTask?.cancel()
+      nonCustomDebounceTask = nil
+      urlDraftFlusher.flush = nil
+      if settings.polishMode != .raw {
+        _ = commitURLDraft()
+        commitNonCustomURLDraft()
+      }
       guard settings.dictationEnabled else { return }
       if preset != .custom && preset != .asrBuiltIn && preset != .appleIntelligence && settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         let fallback = effectiveModelOptions.first ?? preset.defaultModel
@@ -621,15 +642,43 @@ private struct PolishModelSection: View {
     )
   }
 
+  private func registerFlusher() {
+    urlDraftFlusher.flush = {
+      _ = commitURLDraft()
+      commitNonCustomURLDraft()
+    }
+  }
+
   private func syncURLDraft() {
+    nonCustomDebounceTask?.cancel()
+    nonCustomDebounceTask = nil
     urlDraft = settings.llmBaseURL
     let trimmed = settings.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
     nonCustomURLDraft = (trimmed == preset.defaultBaseURL) ? "" : settings.llmBaseURL
     urlError = nil
   }
 
-  private func commitNonCustomURLDraft() {
+  private func scheduleNonCustomURLCommit(old: String, new: String) {
+    nonCustomDebounceTask?.cancel()
+    nonCustomDebounceTask = nil
     guard preset != .custom && preset != .ollama && preset != .appleIntelligence && preset != .asrBuiltIn else { return }
+    guard settings.llmBaseURL != new else { return }
+    if new.isEmpty || abs(new.count - old.count) > 2 {
+      commitNonCustomURLDraft()
+      return
+    }
+    nonCustomDebounceTask = Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(400))
+      guard !Task.isCancelled else { return }
+      commitNonCustomURLDraft()
+    }
+  }
+
+  private func commitNonCustomURLDraft() {
+    nonCustomDebounceTask?.cancel()
+    nonCustomDebounceTask = nil
+    guard settings.polishMode != .raw,
+          preset != .custom && preset != .ollama && preset != .appleIntelligence && preset != .asrBuiltIn else { return }
     if settings.llmBaseURL != nonCustomURLDraft {
       coordinator.updateSettings { $0.llmBaseURL = nonCustomURLDraft }
     }
@@ -963,6 +1012,7 @@ private struct PromptSection: View {
 
 private struct PolishTester: View {
   @ObservedObject var coordinator: DictationCoordinator
+  let urlDraftFlusher: PolishURLDraftFlusher
   @State private var expanded = false
   @State private var input = L(
     "呃 那个我觉得今天这个会议讨论的方案 就是说 能不能先做个简单版本试试看",
@@ -1115,6 +1165,7 @@ private struct PolishTester: View {
   }
 
   private func run() {
+    urlDraftFlusher.flush?()
     let token = UUID()
     runToken = token
     running = true

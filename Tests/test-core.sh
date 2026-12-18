@@ -2,7 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d /private/tmp/momonga-core.XXXXXXXX)"
-trap 'rm -rf "$work"' EXIT
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+cleanup() {
+  if [[ -x "$LSREGISTER" && -d "$work/home/Library/Input Methods/Momonga.app" ]]; then
+    "$LSREGISTER" -u "$work/home/Library/Input Methods/Momonga.app" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 ime="${MOMONGA_STAGE:-dist/stage}/Momonga.app"
 [[ -x "$ime/Contents/MacOS/MomongaIME" ]] || { echo "Build the input method first." >&2; exit 1; }
 mkdir -p "$work/home/Library/Input Methods"

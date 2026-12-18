@@ -625,10 +625,15 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
         if optionName == "ascii_mode" {
           delegate.updateStatusIcon(asciiMode: state, schemaLabel: short)
         }
-        DispatchQueue.main.async {
+        let show = {
           if delegate.enableNotifications {
             delegate.showStatusMessage(msgTextLong: long, msgTextShort: short)
           }
+        }
+        if Thread.isMainThread {
+          show()
+        } else {
+          DispatchQueue.main.async(execute: show)
         }
       }
     }
@@ -649,10 +654,15 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
 
   if messageType == "schema", let messageValue = messageValue, let schemaName = try? /^[^\/]*\/(.*)$/.firstMatch(in: messageValue)?.output.1 {
     let name = String(schemaName)
-    DispatchQueue.main.async {
+    let show = {
       if delegate.enableNotifications {
         delegate.showStatusMessage(msgTextLong: name, msgTextShort: name)
       }
+    }
+    if Thread.isMainThread {
+      show()
+    } else {
+      DispatchQueue.main.async(execute: show)
     }
     return
   }

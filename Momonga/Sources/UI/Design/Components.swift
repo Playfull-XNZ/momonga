@@ -414,13 +414,19 @@ struct SecretField: View {
         flushSave()
       }
     }
-    .onChange(of: value) { _, newValue in
+    .onChange(of: value) { oldValue, newValue in
       guard loaded, loadedAccount == account else { return }
-      guard newValue != lastLoadedValue else { return }
       saveDebounceTask?.cancel()
+      saveDebounceTask = nil
+      guard newValue != lastLoadedValue else { return }
       let targetAccount = account
+      // Commit paste/clear immediately so subsequent button clicks never read a stale Keychain value.
+      if newValue.isEmpty || abs(newValue.count - oldValue.count) > 1 {
+        commitSecret(newValue, for: targetAccount)
+        return
+      }
       saveDebounceTask = Task { @MainActor in
-        try? await Task.sleep(for: .milliseconds(350))
+        try? await Task.sleep(for: .milliseconds(150))
         guard !Task.isCancelled else { return }
         commitSecret(newValue, for: targetAccount)
       }
@@ -438,6 +444,8 @@ struct SecretField: View {
   }
 
   private func commitSecret(_ candidate: String, for target: KeychainAccount) {
+    saveDebounceTask?.cancel()
+    saveDebounceTask = nil
     let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
     let ok = KeychainStore.set(trimmed, for: target)
     saveFailed = !ok

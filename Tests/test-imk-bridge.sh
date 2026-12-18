@@ -3,8 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(mktemp -d /private/tmp/momonga-bridge-test.XXXXXXXX)"
 server=""
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 cleanup() {
   if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; fi
+  if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -u "$root/IME.app" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$root/Studio.app" >/dev/null 2>&1 || true
+  fi
   rm -rf "$root"
 }
 trap cleanup EXIT
@@ -12,10 +17,10 @@ swiftc -D IMK_BRIDGE_TESTS MomongaIME/sources/{IMKTransport,SquirrelDictationBri
 for app in IME Studio; do
   if [[ $app == IME ]]; then
     exe=MomongaIME
-    id=app.momonga.inputmethod.Momonga
+    id=app.momonga.test.ime
   else
     exe=Momonga
-    id=app.momonga.studio
+    id=app.momonga.test.studio
   fi
   bundle="$root/$app.app"
   mkdir -p "$bundle/Contents/MacOS"

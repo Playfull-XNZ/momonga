@@ -44,7 +44,11 @@ enum IMKEndpoint {
   static let path = directory + "/v2.sock"
 
   var identifier: String {
+    #if IMK_BRIDGE_TESTS
+    self == .studio ? "app.momonga.test.studio" : "app.momonga.test.ime"
+    #else
     self == .studio ? "app.momonga.studio" : "app.momonga.inputmethod.Momonga"
+    #endif
   }
 
   var executable: URL {
