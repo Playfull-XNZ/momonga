@@ -35,6 +35,10 @@ done
 rm "$APP/Contents/SharedSupport/"{grammar.yaml,zh-hant-t-essay-bgc.gram,zh-hant-t-essay-bgw.gram}
 # The pinned runtime lists Quick5 but does not ship its schema.
 sed -i '' 's/^  - schema: quick5$/  # Momonga (2026-12-18): quick5 is not bundled./' "$APP/Contents/SharedSupport/default.yaml"
+# Default fresh installs (before downloading Wanxiang or Rime Ice) to Simplified Luna Pinyin.
+awk '{ if ($0 == "  - schema: luna_pinyin") print "  - schema: luna_pinyin_simp"; print }' \
+  "$APP/Contents/SharedSupport/default.yaml" > "$APP/Contents/SharedSupport/default.yaml.tmp" \
+  && mv "$APP/Contents/SharedSupport/default.yaml.tmp" "$APP/Contents/SharedSupport/default.yaml"
 cp "$SEED/Frameworks/librime.1.dylib" "$APP/Contents/Frameworks/"
 cp "$SEED/MacOS/rime_deployer" "$SEED/MacOS/rime_dict_manager" "$APP/Contents/MacOS/"
 cp "$ROOT/MomongaIME/data/squirrel.yaml" "$APP/Contents/SharedSupport/"

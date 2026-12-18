@@ -1099,7 +1099,7 @@ final class RimeConfigManager: Sendable {
 
       // Register & enable with Carbon TIS on main thread (HIToolbox requires main queue)
       let dirURL = URL(fileURLWithPath: imeAppURL.path, isDirectory: true)
-      Self.runOnMainSync {
+      let targetIDToRetry: String? = Self.runOnMainSync {
         _ = TISRegisterInputSource(dirURL as CFURL)
 
         func sourceFor(_ id: String) -> TISInputSource? {
@@ -1117,10 +1117,23 @@ final class RimeConfigManager: Sendable {
         let hans = sourceFor(Self.imkHansID)
         let hant = sourceFor(Self.imkHantID)
         if let hant, isEnabled(hant), hans.map({ !isEnabled($0) }) ?? true {
-          _ = TISSelectInputSource(hant)
+          return TISSelectInputSource(hant) == noErr ? nil : Self.imkHantID
         } else if let hans {
           _ = TISEnableInputSource(hans)
-          _ = TISSelectInputSource(hans)
+          return TISSelectInputSource(hans) == noErr ? nil : Self.imkHansID
+        }
+        return nil
+      }
+
+      // macOS HIToolbox updates enabled input sources asynchronously after TISEnableInputSource;
+      // retry selection once after a brief settle delay when running off the main thread.
+      if let retryID = targetIDToRetry, !Thread.isMainThread {
+        Thread.sleep(forTimeInterval: 0.25)
+        Self.runOnMainSync {
+          let q: [String: Any] = [kTISPropertyInputSourceID as String: retryID]
+          if let src = (TISCreateInputSourceList(q as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource])?.first {
+            _ = TISSelectInputSource(src)
+          }
         }
       }
 

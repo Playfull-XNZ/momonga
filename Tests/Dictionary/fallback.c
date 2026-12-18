@@ -18,7 +18,7 @@ static int check(RimeApi *api, RimeSessionId session, const char *expected) {
   if (!api->get_commit(session, &commit)) return 0;
   int ok = commit.text && !strcmp(commit.text, expected);
   api->free_commit(&commit);
-  if (ok) printf("luna_pinyin: zhongguo -> %s\n", expected);
+  if (ok) printf("luna_pinyin_simp: zhongguo -> %s\n", expected);
   return ok;
 }
 
@@ -36,10 +36,11 @@ int main(void) {
   RimeSessionId session = api->deploy() ? api->create_session() : 0;
   char current[64] = {0};
   int ok = session && api->get_current_schema(session, current, sizeof current)
-                   && !strcmp(current, "luna_pinyin") && check(api, session, "中國");
+                   && !strcmp(current, "luna_pinyin_simp") && check(api, session, "中国");
   if (ok) {
-    api->set_option(session, "zh_hans", 1);
-    ok = check(api, session, "中国");
+    api->set_option(session, "zh_hans", 0);
+    api->set_option(session, "zh_hant", 1);
+    ok = check(api, session, "中國");
   }
   if (session) api->destroy_session(session);
   api->finalize();
