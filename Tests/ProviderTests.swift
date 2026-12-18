@@ -1,0 +1,197 @@
+import Foundation
+
+enum ProviderTests {
+  @MainActor
+  static func run() async throws {
+    try verifyRightModifiers()
+    try await verifyDestinations()
+    verifyPolish()
+    try await verifyFinalResults()
+    await verifyCredentials()
+  }
+
+  private static func verifyRightModifiers() throws {
+    var settings = AppSettings()
+    settings.triggerMode = .toggle
+    for key in [HotKeySpec.rightCommandSpec, .rightOptionSpec] {
+      settings.hotKey = key
+      precondition(settings.effectiveTrigger(for: key) == .hold)
+      let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+      precondition(decoded.onlyHoldShortcuts && decoded.effectiveTrigger(for: key) == .hold)
+      precondition(decoded.triggerMode == .toggle)
+    }
+    settings.hotKey = .fnSpec
+    precondition(settings.effectiveTrigger(for: .fnSpec) == .toggle)
+    settings.hotKey = .defaultSpec
+    precondition(settings.effectiveTrigger(for: .defaultSpec) == .toggle)
+
+    var gesture = RightModifierGesture()
+    func update(_ time: TimeInterval, held: Bool = true, flags: Bool = false,
+                idle: TimeInterval = 30) -> RightModifierGesture.Action {
+      gesture.update(held: held, otherFlags: flags, now: time, keyIdle: idle)
+    }
+    precondition(update(0) == .none)
+    precondition(update(0.15, held: false) == .none)
+    precondition(update(1.0) == .none)
+    precondition(update(1.2, idle: 0.01) == .none)
+    precondition(update(1.5) == .none)
+    precondition(update(1.6, held: false) == .none)
+    precondition(update(2.0) == .none)
+    precondition(update(2.299) == .none)
+    precondition(update(2.31) == .press)
+    precondition(update(2.6, idle: 0.1) == .cancel)
+    precondition(update(2.7, held: false) == .none)
+    precondition(update(3.0, flags: true) == .none)
+    precondition(update(3.5) == .none)
+    precondition(update(3.6, held: false) == .none)
+    precondition(update(4.0) == .none)
+    precondition(update(4.31) == .press)
+    precondition(update(4.8, held: false) == .release)
+  }
+
+  private static func verifyDestinations() async throws {
+    let decoder = JSONDecoder()
+    for json in [#"{"asrProvider":"unsupported"}"#, #"{"llmProvider":"unsupported"}"#,
+                 #"{"maxHistoryCount":-1}"#] {
+      precondition((try? decoder.decode(AppSettings.self, from: Data(json.utf8))) == nil)
+    }
+    var settings = AppSettings()
+    settings.personalTerms = ["SyntheticVocabulary"]
+    precondition(settings.doubaoAccount(.doubaoApiKey) == .doubaoApiKey)
+    precondition(settings.compatibleASRAccount == .asrApiKey("groq"))
+    precondition(settings.polishAccount == .llmApiKey("openai"))
+    precondition(ServiceEndpoint("http://example.test") == nil)
+    precondition(ServiceEndpoint("https://user@example.test") == nil)
+    precondition(ServiceEndpoint("ws://example.test", webSocket: true) == nil)
+    precondition(ServiceEndpoint("http://localhost:11434/v1")?.isLoopback == true)
+
+    let official = settings.doubaoAccount(.doubaoApiKey)
+    settings.doubaoEndpoint = "wss://example.test/v1"
+    let custom = settings.doubaoAccount(.doubaoApiKey)
+    precondition(custom != .invalid && custom != official)
+    settings.doubaoEndpoint = "wss://example.test:7443/v1"
+    precondition(settings.doubaoAccount(.doubaoApiKey) != custom)
+    let changed = DoubaoASRSession(settings: settings, credential: { $0 == official ? "mock" : "" })
+    do {
+      try await changed.start()
+      preconditionFailure("A changed origin cannot use the default key")
+    } catch {
+      precondition((error as NSError).code == -2)
+    }
+    settings.openAIASRBaseURL = "https://example.test/v1"
+    settings.llmBaseURL = "https://example.test/v1"
+    precondition(settings.compatibleASRAccount != .asrApiKey("groq"))
+    precondition(settings.polishAccount != .llmApiKey("openai"))
+    precondition(!settings.effectiveSystemPrompt().contains("SyntheticVocabulary"))
+    settings.allowCloudVocabulary = true
+    precondition(settings.effectiveSystemPrompt().contains("SyntheticVocabulary"))
+    let probe = DoubaoASRSession(settings: settings.connectionProbe, credential: { _ in "" })
+    let frame = try probe.buildFullClientRequestFrame()
+    precondition(!String(decoding: frame.dropFirst(8), as: UTF8.self).contains("SyntheticVocabulary"))
+
+    settings.asrProvider = .openAICompatible
+    settings.openAIASRBaseURL = "http://localhost:1234/v1"
+    precondition(!settings.canSendPolish)
+    settings.allowCloudPolishForLocalASR = true
+    precondition(settings.canSendPolish)
+    settings.allowCloudPolishForLocalASR = false
+    settings.asrProvider = .appleSpeech
+    let local = await AIPolishService.polish(rawText: "original", settings: settings)
+    precondition(local.text == "original" && !local.usedLLM)
+    settings.normalizeProviders()
+    precondition(settings.polishMode == .raw)
+    settings.llmProvider = .asrBuiltIn
+    settings.polishMode = .light
+    settings.switchPolishMode(to: .light)
+    precondition(settings.polishMode == .raw && settings.llmProvider != .asrBuiltIn)
+    settings.llmProvider = .asrBuiltIn
+    settings.polishMode = .light
+    let restored = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    precondition(restored.polishMode == .raw && restored.llmProvider != .asrBuiltIn)
+  }
+
+  private static func verifyPolish() {
+    let delta = #"data: {"type":"response.output_text.delta","delta":"draft"}"#
+    for terminal in ["", "response.incomplete", "response.failed", "response.refusal.done", "error"] {
+      var stream = AIPolishService.ResponseStream()
+      stream.consume(delta)
+      if !terminal.isEmpty { stream.consume("data: {\"type\":\"\(terminal)\"}") }
+      precondition(stream.completedText == nil)
+    }
+    var stream = AIPolishService.ResponseStream()
+    stream.consume(delta)
+    stream.consume(#"data: {"type":"response.completed","response":{"output":[{"content":[{"text":"full"}]}]}}"#)
+    precondition(stream.completedText == "full")
+    for reason in ["length", "content_filter", "", "stop"] {
+      let object: [String: Any] = ["choices": [["finish_reason": reason, "message": ["content": "text"]]]]
+      precondition(AIPolishService.completedChatText(object) == (reason == "stop" ? "text" : nil))
+    }
+    precondition(AIPolishService.completedChatText(["choices": [["finish_reason": "stop", "message": ["content": " "]]]]) == nil)
+  }
+
+  private static func verifyFinalResults() async throws {
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let stopped = session.dataTask(with: URL(fileURLWithPath: "/dev/null"))
+    for error: Error? in [nil, URLError(.networkConnectionLost)] {
+      let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+      doubao.parseResponseJSON(Data(#"{"result":{"text":"preview"}}"#.utf8), isLastPacket: false)
+      doubao.urlSession(session, task: stopped, didCompleteWithError: error)
+      let dash = DashScopeRealtimeASRSession(settings: AppSettings(), credential: { _ in "" })
+      dash.handleServerJSON(Data(#"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"preview"}}}}"#.utf8))
+      dash.urlSession(session, task: stopped, didCompleteWithError: error)
+      let first = try? await doubao.waitForFinal()
+      let second = try? await dash.waitForFinal()
+      precondition(first == nil && second == nil)
+    }
+    for complete in [false, true] {
+      let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+      doubao.parseResponseJSON(Data(#"{"result":{"text":"preview"}}"#.utf8), isLastPacket: false)
+      let dash = DashScopeRealtimeASRSession(settings: AppSettings(), credential: { _ in "" })
+      dash.handleServerJSON(Data(#"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"preview"}}}}"#.utf8))
+      if complete {
+        doubao.parseResponseJSON(Data(#"{"result":{"text":"final"}}"#.utf8), isLastPacket: true)
+        dash.handleServerJSON(Data(#"{"header":{"event":"task-finished"},"payload":{"output":{"sentence":{"text":"final","sentence_end":true}}}}"#.utf8))
+        let first = try await doubao.waitForFinal()
+        let second = try await dash.waitForFinal()
+        precondition(first.text == "final" && second.text == "final")
+      } else {
+        let timeout = try? await doubao.waitForFinal(timeout: 0.001)
+        dash.handleServerJSON(Data(#"{"header":{"event":"task-failed"}}"#.utf8))
+        let failed = try? await dash.finish(finalChunk: Data())
+        precondition(timeout == nil && failed == nil)
+      }
+    }
+  }
+
+  @MainActor
+  private static func verifyCredentials() async {
+    var removed = false
+    for (writeOK, readBack) in [(false, "sample"), (true, "mismatch")] {
+      let result = KeychainStore.migrate("sample", write: { _ in writeOK }, readBack: { readBack },
+                                         removeOld: { removed = true; return true })
+      precondition(!result && !removed)
+    }
+    let session = OpenAIOAuthSession(accessToken: "test", refreshToken: "test", expiresAt: .distantPast, clientID: "test")
+    var saved = false
+    var mayDelete = false
+    var continuation: CheckedContinuation<OpenAIOAuthSession, Never>?
+    let manager = OpenAIOAuthManager(session: session, save: { _ in saved = true; return true },
+                                     remove: { mayDelete }, refresh: { _ in
+      await withCheckedContinuation { continuation = $0 }
+    }, revoke: { _ in })
+    manager.signOut()
+    precondition(manager.isSignedIn && manager.lastError != nil)
+    mayDelete = true
+    let refresh = Task { try await manager.accessToken() }
+    let deadline = Date().addingTimeInterval(3)
+    while continuation == nil {
+      precondition(Date() < deadline, "Refresh did not start")
+      await Task.yield()
+    }
+    manager.signOut()
+    continuation?.resume(returning: session)
+    let token = try? await refresh.value
+    precondition(token == nil && !manager.isSignedIn && !saved)
+  }
+}

@@ -1,7 +1,7 @@
 # Squirrel settings
 # encoding: utf-8
 
-config_version: '1.0'
+config_version: '1.1'
 
 # options: last | default | _custom_
 # last: the last used latin keyboard layout
@@ -13,7 +13,7 @@ keyboard_layout: last
 chord_duration: 0.1  # seconds
 
 # options: always | never | appropriate
-show_notifications_when: appropriate
+show_notifications_when: never
 
 # Menu-bar status icon.
 #   show — whether to show the icon at all; set to false for a clean menu bar.
@@ -22,7 +22,7 @@ show_notifications_when: appropriate
 # compact glyphs; otherwise the schema's `states:` value is used as-is.
 # Falls back to "中" / "Ａ" when no `states:` is defined.
 status_icon:
-  show: true
+  show: false
 
 style:
   color_scheme: native
@@ -31,7 +31,10 @@ style:
   #color_scheme_dark: solarized_dark
 
   # horizontal is Deprecated since 0.36, Squirrel 0.15, removed since 1.0.1
-  candidate_list_layout: stacked  # stacked | linear
+  capsule: true
+  capsule_height: 28
+  capsule_width: 397
+  candidate_list_layout: linear  # stacked | linear
   text_orientation: horizontal  # horizontal | vertical
   inline_preedit: true
   # Whether to embed selected candidate as text in input field
@@ -66,7 +69,7 @@ style:
 
   # adjust the base line of text
   #base_offset: 0
-  font_face: 'Avenir'
+  font_face: 'PingFangSC-Regular'
   font_point: 16
   #label_font_face: 'Avenir'
   #label_font_point: 12

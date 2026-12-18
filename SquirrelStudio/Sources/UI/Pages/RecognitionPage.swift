@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RecognitionPage: View {
   @ObservedObject var coordinator: DictationCoordinator
+  let nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @State private var lastCloudProvider: ASRProviderKind = .doubao
   @State private var lastLocalProvider: ASRProviderKind = .appleSpeech
@@ -9,7 +10,9 @@ struct RecognitionPage: View {
   private var settings: AppSettings { coordinator.settings }
 
   var body: some View {
-    Page(title: L("语音识别", "Speech Recognition"), subtitle: L("配置云端或本地语音转写引擎", "Configure cloud or on-device speech engines")) {
+    DictationSettingsPage(
+      coordinator: coordinator, nav: nav, page: .recognition
+    ) {
       FormSection(L("引擎", "Engine")) {
         HStack(spacing: 12) {
           ChoiceTile(
@@ -43,9 +46,34 @@ struct RecognitionPage: View {
                 }
                 return .qwenMLX
               }()
-              coordinator.updateSettings { $0.asrProvider = fallbackLocal }
+              coordinator.updateSettings {
+                $0.allowCloudPolishForLocalASR = false
+                $0.asrProvider = fallbackLocal
+              }
             }
           }
+        }
+      }
+
+      FormSection(L("听写隐私", "Dictation Privacy")) {
+        Card {
+          SettingRow(title: L("音频", "Audio"), detail: settings.audioDestination) { EmptyView() }
+          RowDivider()
+          SettingRow(title: L("转写文本", "Transcript"), detail: settings.transcriptDestination) { EmptyView() }
+          if settings.usesLocalRecognition {
+            RowDivider()
+            ToggleRow(
+              title: L("允许本地识别后使用云端整理", "Allow Cloud Polish After Local Recognition"),
+              detail: L("关闭后，小飞鼠不向云端整理服务发送转写文本。", "When off, Momonga does not send transcripts to cloud polish services."),
+              isOn: coordinator.binding(\.allowCloudPolishForLocalASR)
+            )
+          }
+          RowDivider()
+          ToggleRow(
+            title: L("允许向云服务发送个人词典", "Share Personal Dictionary with Cloud Services"),
+            detail: settings.vocabularyDestination,
+            isOn: coordinator.binding(\.allowCloudVocabulary)
+          )
         }
       }
 
@@ -177,7 +205,7 @@ private struct CloudASRSettings: View {
           if let result {
             ResultLine(ok: result.ok, text: result.text)
           } else {
-            Text(testHint)
+            Text(testHint + L(" · 不发送个人词典", " · No vocabulary sent"))
               .font(.rowDetail)
               .foregroundStyle(.secondary)
           }
@@ -193,6 +221,7 @@ private struct CloudASRSettings: View {
       }
     }
     .onChange(of: settings.asrProvider) { _, _ in resetTestState() }
+    .onChange(of: settings.audioDestination) { _, _ in resetTestState() }
     .onChange(of: settings.openAIASRPreset) { _, _ in resetTestState() }
     .onDisappear {
       let preset = settings.openAIASRPreset
@@ -207,18 +236,18 @@ private struct CloudASRSettings: View {
   @ViewBuilder private var doubaoEssentialRows: some View {
     if settings.doubaoAuthMode == .apiKey {
       FieldRow(title: "API Key", detail: L("保存在系统钥匙串", "Stored in macOS Keychain")) {
-        SecretField(placeholder: L("输入 API Key", "Enter API Key"), account: .doubaoApiKey)
-          .id(KeychainAccount.doubaoApiKey)
+        SecretField(placeholder: L("输入 API Key", "Enter API Key"), account: settings.doubaoAccount(.doubaoApiKey))
+          .id(settings.doubaoAccount(.doubaoApiKey))
       }
     } else {
       FieldRow(title: "App Key") {
-        SecretField(placeholder: L("输入 App Key", "Enter App Key"), account: .doubaoAppKey)
-          .id(KeychainAccount.doubaoAppKey)
+        SecretField(placeholder: L("输入 App Key", "Enter App Key"), account: settings.doubaoAccount(.doubaoAppKey))
+          .id(settings.doubaoAccount(.doubaoAppKey))
       }
       RowDivider()
       FieldRow(title: "Access Key", detail: L("保存在系统钥匙串", "Stored in macOS Keychain")) {
-        SecretField(placeholder: L("输入 Access Key", "Enter Access Key"), account: .doubaoAccessKey)
-          .id(KeychainAccount.doubaoAccessKey)
+        SecretField(placeholder: L("输入 Access Key", "Enter Access Key"), account: settings.doubaoAccount(.doubaoAccessKey))
+          .id(settings.doubaoAccount(.doubaoAccessKey))
       }
     }
     RowDivider()
@@ -240,8 +269,8 @@ private struct CloudASRSettings: View {
 
   @ViewBuilder private var dashscopeEssentialRows: some View {
     FieldRow(title: "API Key", detail: L("与通义千问共用此密钥", "Shared with Qwen")) {
-      SecretField(placeholder: "sk-…", account: .dashscopeApiKey)
-        .id(KeychainAccount.dashscopeApiKey)
+      SecretField(placeholder: "sk-…", account: settings.dashscopeAccount)
+        .id(settings.dashscopeAccount)
     }
     RowDivider()
     FieldRow(title: L("模型", "Model"), controlWidth: 250) {
@@ -310,9 +339,9 @@ private struct CloudASRSettings: View {
       ) {
         SecretField(
           placeholder: preset == .groq ? "gsk_…" : "sk-…",
-          account: preset.keychainAccount
+          account: settings.compatibleASRAccount
         )
-        .id(preset.keychainAccount)
+        .id(settings.compatibleASRAccount)
       }
     }
 
@@ -429,9 +458,7 @@ private struct CloudASRSettings: View {
           let remembered = s.openAIASRProviderModels[newPreset.rawValue]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
           s.openAIASRModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-          if newPreset != .custom {
-            s.openAIASRBaseURL = ""
-          }
+          s.openAIASRBaseURL = ""
         }
       }
     )
@@ -641,6 +668,7 @@ private struct ASRPriceOverrideRow: View {
   }
 
   private func commitIfNeeded() {
+    guard settings.dictationEnabled else { return }
     let trimmed = rateText.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty {
       if settings.priceOverrides[overrideKey] != nil {
@@ -648,7 +676,7 @@ private struct ASRPriceOverrideRow: View {
       }
       return
     }
-    guard let val = Double(trimmed), val.isFinite, val >= 0 else { return }
+    guard let val = Double(trimmed), (0...1_000_000).contains(val) else { return }
     let target = CustomUnitPrice(currency: currency, primaryRate: val, secondaryRate: nil)
     if settings.priceOverrides[overrideKey] != target {
       coordinator.updateSettings { $0.priceOverrides[overrideKey] = target }

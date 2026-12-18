@@ -1,0 +1,97 @@
+import Foundation
+
+@main
+struct LocalASRTests {
+  static func rejected(_ operation: () throws -> Void) {
+    do {
+      try operation()
+      fatalError("Expected operation to be rejected")
+    } catch {}
+  }
+
+  static func main() async throws {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: CommandLine.arguments[1])
+    let python = CommandLine.arguments[2]
+    let script = root.appendingPathComponent("fixture.py")
+    precondition(LocalASRModel.catalog.count == 4)
+    for option in QwenModelOption.catalog {
+      guard let model = LocalASRModel.catalog[option.id], model.valid else { fatalError("Invalid model catalog") }
+    }
+    let final = root.appendingPathComponent("model")
+    let stage = root.appendingPathComponent("stage")
+    try LocalASRRuntime.privateDirectory(final)
+    try LocalASRRuntime.privateDirectory(stage)
+    let name = "model.safetensors"
+    let weight = stage.appendingPathComponent(name)
+    try Data("old".utf8).write(to: final.appendingPathComponent(name))
+    try Data("new".utf8).write(to: weight)
+    let digest = String(try UpdateArchive.sha256(weight).dropFirst(7))
+    let revision = String(repeating: "a", count: 40)
+    let pinned = LocalASRModel(revision: revision, files: [.init(path: name, size: 3, sha256: digest)])
+    let traversal = LocalASRModel(revision: revision, files: [.init(path: "../" + name, size: 3, sha256: digest)])
+    precondition(!traversal.valid)
+    rejected { try pinned.checkFiles(final, hashing: true) }
+    try await pinned.verifyAndMark(stage)
+    precondition(pinned.ready(stage))
+    try LocalASRRuntime.publish(stage, to: final)
+    precondition(pinned.ready(final))
+    let old = try String(contentsOf: weight, encoding: .utf8)
+    precondition(old == "old")
+    rejected { try LocalASRRuntime.publish(root.appendingPathComponent("missing"), to: final) }
+    try pinned.checkFiles(final, hashing: true)
+    let w = final.appendingPathComponent(name)
+    try Data("bad".utf8).write(to: w)
+    rejected { try pinned.checkFiles(final, hashing: true) }
+    rejected { try LocalASRRuntime.verifyUV(w) }
+    try fm.removeItem(at: w)
+    try fm.createSymbolicLink(at: w, withDestinationURL: weight)
+    rejected { try pinned.checkFiles(final, hashing: false) }
+    print("Local ASR catalog, model hash, unsafe path, symlink and atomic swap passed")
+
+    let scratch = root.appendingPathComponent("tmp/scratch")
+    let wave = try LocalASRAudio.write(Data("audio".utf8), in: scratch)
+    let attrs = try fm.attributesOfItem(atPath: wave.path)
+    let dirAttrs = try fm.attributesOfItem(atPath: scratch.path)
+    precondition(attrs[.posixPermissions] as? Int == 0o600 && dirAttrs[.posixPermissions] as? Int == 0o700)
+    let keep = scratch.appendingPathComponent("keep.wav")
+    try Data().write(to: keep)
+    LocalASRAudio.cleanAbandonedFiles(in: scratch)
+    precondition(!fm.fileExists(atPath: wave.path) && fm.fileExists(atPath: keep.path))
+    print("Local ASR scratch permissions and stale cleanup passed")
+
+    func worker(_ scenario: String, request: LocalASRRequest = LocalASRRequest()) throws -> LocalASRWorker {
+      try LocalASRWorker(python: python, script: script, path: scenario, family: .qwen3ASR, request: request, timeout: 0.6)
+    }
+    let start = ProcessInfo.processInfo.systemUptime
+    rejected { _ = try worker("no-handshake") }
+    rejected { _ = try worker("invalid-handshake") }
+    let stuck = try worker("no-response")
+    rejected { _ = try stuck.transcribe(wave, context: "", request: LocalASRRequest(), timeout: 0.2) }
+    stuck.stop()
+    let blockedWriter = try worker("no-read")
+    rejected {
+      _ = try blockedWriter.transcribe(wave, context: String(repeating: "x", count: 512 * 1024),
+                                       request: LocalASRRequest(), timeout: 0.2)
+    }
+    blockedWriter.stop()
+    let waiting = try worker("no-response")
+    let cancelled = LocalASRRequest()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { cancelled.cancel() }
+    do {
+      _ = try waiting.transcribe(wave, context: "", request: cancelled)
+      fatalError("Cancelled invocation returned a transcript")
+    } catch is CancellationError {}
+    waiting.stop()
+    let normal = try worker("normal")
+    for _ in 0..<2 {
+      let result = try normal.transcribe(wave, context: "test", request: LocalASRRequest())
+      precondition(result == "ready")
+    }
+    normal.stop()
+    try await Task.sleep(for: .milliseconds(800))
+    precondition(!stuck.running && !blockedWriter.running && !waiting.running && !normal.running)
+    precondition(ProcessInfo.processInfo.systemUptime - start < 6)
+    print("Local ASR worker timeouts, cancellation, restart and reuse passed")
+  }
+}

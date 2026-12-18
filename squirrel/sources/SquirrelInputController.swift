@@ -1171,6 +1171,8 @@ extension SquirrelInputController {
     client != nil
   }
 
+  var dictationClientIdentity: ObjectIdentifier? { client.map { ObjectIdentifier($0) } }
+
   var activeClientBundleID: String {
     client?.bundleIdentifier() ?? ""
   }
@@ -1200,7 +1202,7 @@ extension SquirrelInputController {
   }
 
   @discardableResult
-  func updateDictationMarkedText(_ text: String) -> Bool {
+  func updateDictationMarkedText(_ text: String, allowed: () -> Bool) -> Bool {
     guard let client = client else { return false }
     if text.isEmpty {
       if dictationMarkedTextActive {
@@ -1220,6 +1222,7 @@ extension SquirrelInputController {
     } else {
       attrString.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullRange)
     }
+    guard allowed(), self.client === client else { return false }
     client.setMarkedText(
       attrString,
       selectionRange: NSRange(location: attrString.length, length: 0),
@@ -1238,19 +1241,15 @@ extension SquirrelInputController {
     preedit = ""
   }
 
-  func insertDictationText(_ text: String, useMarkedText: Bool) -> (inserted: Bool, clientBundleID: String, rangeBefore: NSRange, rangeAfter: NSRange) {
+  func insertDictationText(_ text: String, allowed: () -> Bool) -> (inserted: Bool, clientBundleID: String, rangeBefore: NSRange, rangeAfter: NSRange) {
     guard let client = client else {
       return (false, "", .empty, .empty)
     }
     let bundleID = client.bundleIdentifier() ?? ""
     let before = client.selectedRange()
-    if useMarkedText && !dictationMarkedTextActive && !text.isEmpty {
-      let marked = NSMutableAttributedString(string: text)
-      client.setMarkedText(
-        marked,
-        selectionRange: NSRange(location: marked.length, length: 0),
-        replacementRange: .empty
-      )
+    // selectedRange() is a remote call and can run the IMK event loop again.
+    guard allowed(), self.client === client else {
+      return (false, bundleID, before, before)
     }
     client.insertText(text, replacementRange: .empty)
     dictationMarkedTextActive = false

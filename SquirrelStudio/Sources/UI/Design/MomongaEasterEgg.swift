@@ -18,6 +18,9 @@ final class MomongaCinemaController: ObservableObject {
   @Published private(set) var startDate: Date = .distantPast
 
   private var hapticTasks: [Task<Void, Never>] = []
+  private var shakeTask: Task<Void, Never>?
+  private weak var shakingWindow: NSWindow?
+  private var shakeBaseOrigin: NSPoint?
   private var endTask: Task<Void, Never>?
   private var escMonitor: Any?
 
@@ -74,9 +77,57 @@ final class MomongaCinemaController: ObservableObject {
         try? await Task.sleep(for: .seconds(delay))
         guard !Task.isCancelled, let self, self.mode == .cinema else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
+        if abs(delay - 3.48) < 0.01 {
+          self.triggerWindowImpactShake()
+        }
       }
       hapticTasks.append(task)
     }
+  }
+
+  /// Brief damped physical jolt on the main settings NSWindow right when Momonga crashes into the glass.
+  private func triggerWindowImpactShake() {
+    restoreShakingWindowIfNeeded()
+    // Never fight the user if they are currently dragging a window or in fullscreen Space.
+    guard NSEvent.pressedMouseButtons == 0,
+          let win = NSApp.windows.first(where: {
+            $0.isVisible && !$0.styleMask.contains(.fullScreen) && $0.level == .normal && $0.frame.width >= 600
+          }) else { return }
+
+    let base = win.frame.origin
+    shakingWindow = win
+    shakeBaseOrigin = base
+
+    shakeTask = Task { @MainActor [weak self] in
+      let start = Date()
+      let duration = 0.36
+      while !Task.isCancelled {
+        let dt = Date().timeIntervalSince(start)
+        if dt >= duration { break }
+        if NSEvent.pressedMouseButtons != 0 {
+          self?.shakingWindow = nil
+          self?.shakeBaseOrigin = nil
+          return
+        }
+        let decay = exp(-dt * 13.5)
+        let dx = round(decay * sin(dt * 72.0) * 8.5)
+        let dy = round(decay * cos(dt * 58.0) * 5.5)
+        win.setFrameOrigin(NSPoint(x: base.x + dx, y: base.y + dy))
+        try? await Task.sleep(for: .milliseconds(8))
+      }
+      guard !Task.isCancelled else { return }
+      self?.restoreShakingWindowIfNeeded()
+    }
+  }
+
+  private func restoreShakingWindowIfNeeded() {
+    shakeTask?.cancel()
+    shakeTask = nil
+    if let win = shakingWindow, let base = shakeBaseOrigin {
+      win.setFrameOrigin(base)
+    }
+    shakingWindow = nil
+    shakeBaseOrigin = nil
   }
 
   private func installEscapeMonitor() {
@@ -101,6 +152,7 @@ final class MomongaCinemaController: ObservableObject {
   private func cancelScheduledWork() {
     for t in hapticTasks { t.cancel() }
     hapticTasks.removeAll()
+    restoreShakingWindowIfNeeded()
     endTask?.cancel()
     endTask = nil
     removeEscapeMonitor()
@@ -816,7 +868,23 @@ private struct InPlaceCatapultStage: View {
       )
     }
 
-    // 5. Impact rays and circling stars
+    // 5. Glass crack impact, shockwave, and circling dizzy stars (cracks stay fixed on glass as Momonga slides!)
+    if t >= 3.48 && t < 5.38 {
+      let crackAlpha = 1.0 - M3Math.easeInCubic(M3Math.prog(t, 4.90, 5.36))
+      if crackAlpha > 0.01 {
+        let crackGrow = M3Math.easeOutCubic(M3Math.prog(t, 3.48, 3.59))
+        let impactPt = CGPoint(x: stageCX, y: stageCY - 12.0)
+        drawGlassImpactCracks(
+          ctx: ctx,
+          center: impactPt,
+          grow: crackGrow,
+          alpha: crackAlpha,
+          shockP: M3Math.prog(t, 3.48, 3.76),
+          isDark: isDark
+        )
+      }
+    }
+
     if onGlass || (retP > 0 && dizzy > 0.04) {
       let headScreen = cam.project(xformHead(V3(x: 0, y: 0, z: 0.3 * depthFlatten)))
       let hx = Double(headScreen.x)
@@ -855,6 +923,128 @@ private struct InPlaceCatapultStage: View {
           )
         }
       }
+    }
+  }
+
+  /// Crisp native frosted-glass spiderweb fracture cracks fixed at the impact point on the sidebar glass.
+  private func drawGlassImpactCracks(
+    ctx: GraphicsContext,
+    center: CGPoint,
+    grow: Double,
+    alpha: Double,
+    shockP: Double,
+    isDark: Bool
+  ) {
+    let cx = Double(center.x)
+    let cy = Double(center.y)
+
+    // 1. Subtle glass breath/smudge halo right where Momonga's cheeks hit
+    let fogRect = CGRect(x: cx - 34, y: cy - 22, width: 68, height: 44)
+    ctx.fill(
+      Path(ellipseIn: fogRect),
+      with: .color((isDark ? Color.white : Color.black).opacity((isDark ? 0.065 : 0.045) * alpha * grow))
+    )
+
+    // 2. Fast specular impact shockwave ring
+    if shockP > 0 && shockP < 1 {
+      let se = M3Math.easeOutCubic(shockP)
+      let r = 14.0 + se * 74.0
+      let ringRect = CGRect(x: cx - r, y: cy - r * 0.84, width: r * 2, height: r * 1.68)
+      ctx.stroke(
+        Path(ellipseIn: ringRect),
+        with: .color((isDark ? Color.white : Color(nsColor: NSColor(srgbRed: 60/255, green: 75/255, blue: 95/255, alpha: 1))).opacity((1 - shockP) * 0.55)),
+        lineWidth: CGFloat(1.8 * (1 - shockP * 0.6))
+      )
+    }
+
+    // 3. Deterministic jagged radial glass-fracture rays (angle, length, jagged kink offsets)
+    let rays: [(Double, Double, Double, Double)] = [
+      (-2.72, 82,  0.14, -0.10),
+      (-1.98, 74, -0.12,  0.13),
+      (-1.12, 78,  0.11, -0.14),
+      (-0.32, 88, -0.13,  0.10),
+      ( 0.42, 84,  0.15, -0.09),
+      ( 1.38, 72, -0.11,  0.12),
+      ( 2.34, 80,  0.12, -0.13),
+    ]
+
+    func rayPoint(_ angle: Double, _ len: Double, _ k1: Double, _ k2: Double, frac: Double) -> CGPoint {
+      let f = min(max(frac, 0), 1)
+      let r = len * f
+      let jitter = f < 0.5 ? k1 * (f / 0.5) : (k1 * (1 - (f - 0.5) / 0.5) + k2 * ((f - 0.5) / 0.5))
+      let a = angle + jitter
+      return CGPoint(x: cx + cos(a) * r, y: cy + sin(a) * r * 0.90)
+    }
+
+    var crackPath = Path()
+    var innerRingPts: [CGPoint] = []
+    var outerRingPts: [CGPoint] = []
+
+    for (idx, ray) in rays.enumerated() {
+      let (ang, maxLen, k1, k2) = ray
+      let curLen = maxLen * grow
+      guard curLen > 4 else { continue }
+
+      let p0 = rayPoint(ang, curLen, k1, k2, frac: 0.14)
+      let p1 = rayPoint(ang, curLen, k1, k2, frac: 0.42)
+      let p2 = rayPoint(ang, curLen, k1, k2, frac: 0.72)
+      let p3 = rayPoint(ang, curLen, k1, k2, frac: 1.00)
+
+      crackPath.move(to: p0)
+      crackPath.addLine(to: p1)
+      crackPath.addLine(to: p2)
+      crackPath.addLine(to: p3)
+
+      innerRingPts.append(rayPoint(ang, maxLen * min(1, grow * 1.15), k1, k2, frac: 0.38))
+      outerRingPts.append(rayPoint(ang, maxLen * min(1, grow * 1.05), k1, k2, frac: 0.68))
+
+      // Subtle short secondary crystal branch on alternate rays
+      if idx % 2 == 0 && grow > 0.45 {
+        let bFrac = M3Math.prog(grow, 0.45, 1.0)
+        let bAng = ang + (idx % 4 == 0 ? 0.42 : -0.44)
+        let bLen = 20.0 * bFrac
+        crackPath.move(to: p2)
+        crackPath.addLine(to: CGPoint(x: Double(p2.x) + cos(bAng) * bLen, y: Double(p2.y) + sin(bAng) * bLen * 0.9))
+      }
+    }
+
+    // Concentric spiderweb cross-fractures between adjacent spokes
+    if grow > 0.35 && innerRingPts.count == rays.count {
+      for i in 0..<rays.count {
+        let j = (i + 1) % rays.count
+        if i != 2 && i != 5 { // Leave organic gaps so it looks like real glass, not a geometric cobweb
+          crackPath.move(to: innerRingPts[i])
+          crackPath.addLine(to: innerRingPts[j])
+        }
+        if grow > 0.68 && (i == 0 || i == 3 || i == 4 || i == 6) {
+          crackPath.move(to: outerRingPts[i])
+          crackPath.addLine(to: outerRingPts[j])
+        }
+      }
+    }
+
+    // Dual-stroke frosted glass bevel: subtle shadow offset + bright crystalline highlight core
+    var shadowCtx = ctx
+    shadowCtx.translateBy(x: 0.8, y: 0.9)
+    shadowCtx.stroke(
+      crackPath,
+      with: .color(Color.black.opacity((isDark ? 0.50 : 0.32) * alpha)),
+      style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round)
+    )
+
+    ctx.stroke(
+      crackPath,
+      with: .color((isDark ? Color.white : Color(nsColor: NSColor(srgbRed: 255/255, green: 255/255, blue: 255/255, alpha: 1))).opacity((isDark ? 0.62 : 0.92) * alpha)),
+      style: StrokeStyle(lineWidth: 0.95, lineCap: .round, lineJoin: .round)
+    )
+
+    // Extra crisp dark fracture crease in Light Mode so cracks read unmistakably on bright white glass
+    if !isDark {
+      ctx.stroke(
+        crackPath,
+        with: .color(Color(nsColor: NSColor(srgbRed: 45/255, green: 55/255, blue: 72/255, alpha: 1)).opacity(0.28 * alpha)),
+        style: StrokeStyle(lineWidth: 0.55, lineCap: .round, lineJoin: .round)
+      )
     }
   }
 

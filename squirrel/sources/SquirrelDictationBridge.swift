@@ -1,428 +1,284 @@
-//
-//  SquirrelDictationBridge.swift
-//  Squirrel
-//
-//  Lightweight IMK bridge inside Momonga.app that lets 小飞鼠.app (app.momonga.studio)
-//  commit dictated text directly into any macOS text field without Accessibility,
-//  Input Monitoring, CGEventPost, or clipboard modification.
-//
-
 import AppKit
 import Carbon
 import InputMethodKit
 
 final class SquirrelDictationBridge {
-  static let prepareRequestNotification = Notification.Name("MomongaIMKPrepareRequest")
-  static let updateMarkedRequestNotification = Notification.Name("MomongaIMKUpdateMarkedRequest")
-  static let commitRequestNotification = Notification.Name("MomongaIMKCommitRequest")
-  static let restoreRequestNotification = Notification.Name("MomongaIMKRestoreRequest")
-  static let responseNotification = Notification.Name("MomongaIMKBridgeResponse")
-
   private static let momongaPrefix = "app.momonga.inputmethod.Momonga."
   private static let squirrelHansID = "app.momonga.inputmethod.Momonga.Hans"
   private static let abcID = "com.apple.keylayout.ABC"
-  static let ipcDir = "/tmp/momonga-imk-bridge-\(getuid())"
+  private typealias Reply = (IMKReply) -> Void
 
-  weak var activeController: SquirrelInputController?
-  private(set) var lastActivationTime: Date = .distantPast
+  /// The main queue owns the previous input source and bound client identity.
+  private final class Session {
+    let request: IMKRequest
+    let previousSource: String
+    weak var controller: SquirrelInputController?
+    var clientID: ObjectIdentifier?
+    var switched = false
+    var prepared = false
+    var committing = false
+    var lastPreview: TimeInterval = 0
+    var focusLost = false
+    var expiry: DispatchWorkItem?
 
-  private weak var preparedController: SquirrelInputController?
-  private var preparedFrontBundleID: String = ""
-  private var preparedPrevSourceID: String = ""
-  private var preparedSwitchedSource: Bool = false
-  private var lastMarkedSeq: Int = 0
+    init(_ request: IMKRequest, previousSource: String) {
+      self.request = request
+      self.previousSource = previousSource
+    }
 
-  private var pendingActivationCallback: ((SquirrelInputController?) -> Void)?
-  private var pendingTimeoutWorkItem: DispatchWorkItem?
-  private var pendingBounceWorkItem: DispatchWorkItem?
+    func bind(_ controller: SquirrelInputController) {
+      self.controller = controller
+      clientID = controller.dictationClientIdentity
+    }
+  }
+
+  // Distributed notifications can wake the companion. Only the signed
+  // companion can consume a pending input menu action, once, via this socket.
+  private var menuToggle: (id: UUID, deadline: TimeInterval)?
+
+  func issueMenuToggle() -> UUID? {
+    guard listener != nil else { return nil }
+    let id = UUID()
+    menuToggle = (id, ProcessInfo.processInfo.systemUptime + 15)
+    return id
+  }
+
+  private var listener: DispatchSourceRead?
+  private var activationObserver: NSObjectProtocol?
+  private var latestPrepare: TimeInterval = 0
+  private var session: Session?
+  private(set) weak var activeController: SquirrelInputController?
+  private var activationCallback: ((SquirrelInputController?) -> Void)?
+  private var activationTimer: DispatchWorkItem?
 
   func start() {
-    try? FileManager.default.createDirectory(atPath: Self.ipcDir, withIntermediateDirectories: true)
-    let center = DistributedNotificationCenter.default()
-    center.addObserver(self, selector: #selector(handlePrepare(_:)), name: Self.prepareRequestNotification, object: nil, suspensionBehavior: .deliverImmediately)
-    center.addObserver(self, selector: #selector(handleUpdateMarked(_:)), name: Self.updateMarkedRequestNotification, object: nil, suspensionBehavior: .deliverImmediately)
-    center.addObserver(self, selector: #selector(handleCommit(_:)), name: Self.commitRequestNotification, object: nil, suspensionBehavior: .deliverImmediately)
-    center.addObserver(self, selector: #selector(handleRestore(_:)), name: Self.restoreRequestNotification, object: nil, suspensionBehavior: .deliverImmediately)
+    guard listener == nil else { return }
+    IMKEndpoint.removeLegacyFiles()
+    listener = try? IMKSocket.listenForRequests { [weak self] request, socket, reply in
+      self?.handle(request, socket: socket, reply: reply)
+    }
+    #if !IMK_BRIDGE_TESTS
+    activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+    ) { [weak self] note in
+      guard let s = self?.session,
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.processIdentifier != s.request.pid else { return }
+      s.focusLost = true
+    }
+    #endif
   }
 
   func stop() {
-    cancelPendingActivation()
-    DistributedNotificationCenter.default().removeObserver(self)
-  }
-
-  private func cancelPendingActivation() {
-    pendingBounceWorkItem?.cancel()
-    pendingBounceWorkItem = nil
-    pendingTimeoutWorkItem?.cancel()
-    pendingTimeoutWorkItem = nil
-    if let cb = pendingActivationCallback {
-      pendingActivationCallback = nil
-      cb(nil)
-    }
+    menuToggle = nil
+    if let s = session { end(s) }
+    if let observer = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    activationObserver = nil
+    listener?.cancel()
+    listener = nil
   }
 
   func controllerDidActivate(_ controller: SquirrelInputController, client: IMKTextInput?) {
     activeController = controller
-    lastActivationTime = Date()
-    if !preparedFrontBundleID.isEmpty && controller.hasActiveClient {
-      let currentFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-      let clientID = controller.activeClientBundleID
-      if currentFront == preparedFrontBundleID && (clientID.isEmpty || clientID == preparedFrontBundleID) {
-        preparedController = controller
-      }
+    if let s = session, s.clientID != nil,
+       s.controller !== controller || s.clientID != controller.dictationClientIdentity {
+      s.focusLost = true
     }
-    if let cb = pendingActivationCallback, controller.hasActiveClient {
-      pendingActivationCallback = nil
-      pendingTimeoutWorkItem?.cancel()
-      pendingTimeoutWorkItem = nil
-      cb(controller)
-    }
+    if controller.hasActiveClient { completeActivation(controller) }
   }
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
-    if activeController === controller {
-      activeController = nil
+    if session?.controller === controller { session?.focusLost = true }
+    if activeController === controller { activeController = nil }
+  }
+
+  private func completeActivation(_ controller: SquirrelInputController?) {
+    let callback = activationCallback
+    activationCallback = nil
+    activationTimer?.cancel()
+    activationTimer = nil
+    callback?(controller)
+  }
+
+  private func end(_ s: Session) {
+    guard session === s else { return }
+    session = nil
+    s.expiry?.cancel()
+    activationCallback = nil
+    activationTimer?.cancel()
+    activationTimer = nil
+    if let ctrl = s.controller, ctrl === activeController, ctrl.dictationClientIdentity == s.clientID {
+      ctrl.clearDictationMarkedText()
+    }
+    let current = currentInputSourceID() ?? ""
+    if s.switched, !s.previousSource.isEmpty, current != s.previousSource,
+       current.hasPrefix(Self.momongaPrefix) || current == Self.abcID {
+      _ = selectInputSource(id: s.previousSource)
     }
   }
 
-  // MARK: - IPC Handlers
-
-  @objc private func handlePrepare(_ notification: Notification) {
-    guard let reqID = notification.object as? String, !reqID.isEmpty else { return }
-    let req = readJSON(reqID: reqID)
-    let switchNow = (req["switchNow"] as? Bool) ?? true
-
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      self.cancelPendingActivation()
-      let frontApp = NSWorkspace.shared.frontmostApplication
-      let frontBundle = frontApp?.bundleIdentifier ?? ""
-      let frontName = frontApp?.localizedName ?? ""
-      let prevSource = self.currentInputSourceID() ?? ""
-      let secure = IsSecureEventInputEnabled()
-
-      self.preparedFrontBundleID = frontBundle
-      self.preparedPrevSourceID = prevSource
-      self.preparedSwitchedSource = false
-      self.preparedController = nil
-      self.lastMarkedSeq = 0
-
-      if secure {
-        self.sendResponse(reqID: reqID, payload: [
-          "ok": false,
-          "reason": "secure_input",
-          "frontApp": frontBundle,
-          "frontAppName": frontName,
-          "previousInputSource": prevSource
-        ])
-        return
-      }
-
-      if !switchNow {
-        // Delayed-switch mode: only snapshot frontApp & previous source now; switch at commit time.
-        if prevSource.hasPrefix("app.momonga.inputmethod.Momonga"),
-           let ctrl = self.activeController,
-           ctrl.hasActiveClient {
-          _ = ctrl.prepareForDictation()
-        }
-        self.sendResponse(reqID: reqID, payload: [
-          "ok": true,
-          "deferred": true,
-          "frontApp": frontBundle,
-          "frontAppName": frontName,
-          "previousInputSource": prevSource
-        ])
-        return
-      }
-
-      let alreadySquirrel = prevSource.hasPrefix("app.momonga.inputmethod.Momonga")
-      let needSwitch = !alreadySquirrel
-      let switchStart = Date()
-
-      self.acquireSquirrelController(expectedFrontApp: frontBundle, switchStart: switchStart) { controller, activationMs in
-        guard let controller = controller, controller.hasActiveClient else {
-          if needSwitch && !prevSource.isEmpty {
-            _ = self.selectInputSource(id: prevSource)
-          }
-          self.sendResponse(reqID: reqID, payload: [
-            "ok": false,
-            "reason": "no_client",
-            "frontApp": frontBundle,
-            "frontAppName": frontName,
-            "previousInputSource": prevSource,
-            "activationMs": activationMs
-          ])
-          return
-        }
-
-        let (hadPreedit, _) = controller.prepareForDictation()
-        self.preparedController = controller
-        self.preparedSwitchedSource = needSwitch
-        self.sendResponse(reqID: reqID, payload: [
-          "ok": true,
-          "deferred": false,
-          "frontApp": frontBundle,
-          "frontAppName": frontName,
-          "clientBundleID": controller.activeClientBundleID,
-          "previousInputSource": prevSource,
-          "hadPreedit": hadPreedit,
-          "activationMs": activationMs
-        ])
-      }
+  private func focusFailure(_ s: Session, _ controller: SquirrelInputController? = nil) -> String? {
+    if let controller {
+      guard controller.activeClientBundleID == s.request.bundle, controller === activeController,
+            let id = controller.dictationClientIdentity else { return "focus_changed" }
+      if let bound = s.clientID, bound != id || controller !== s.controller { return "focus_changed" }
     }
+    guard session === s, !s.focusLost else { return "focus_changed" }
+    #if IMK_BRIDGE_TESTS
+    let target = IMKTestEnvironment.target
+    let secure = IMKTestEnvironment.secure
+    #else
+    let app = NSWorkspace.shared.frontmostApplication
+    let target = (app?.processIdentifier ?? 0, app?.bundleIdentifier ?? "")
+    let secure = IsSecureEventInputEnabled()
+    #endif
+    if secure { return "secure_input" }
+    guard target.0 > 0, target.0 == s.request.pid, !target.1.isEmpty, target.1 == s.request.bundle
+    else { return "focus_changed" }
+    return nil
   }
 
-  @objc private func handleUpdateMarked(_ notification: Notification) {
-    let path = "\(Self.ipcDir)/marked.json"
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+  private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
+    guard listener != nil, req.valid, socket.connected else { return }
+    if req.operation == .claimMenuToggle {
+      guard let action = menuToggle, action.id == req.session,
+            ProcessInfo.processInfo.systemUptime < action.deadline else {
+        reply(.failure("invalid_action"))
+        return
+      }
+      menuToggle = nil
+      reply(IMKReply())
       return
     }
-    let text = (obj["text"] as? String) ?? ""
-    let seq = (obj["seq"] as? Int) ?? 0
-    let expectedFront = (obj["expectedFrontApp"] as? String) ?? ""
-
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      if seq > 0 && seq < self.lastMarkedSeq {
-        return
+    if req.operation == .prepare {
+      guard req.issued > latestPrepare else { reply(.failure("focus_changed")); return }
+      latestPrepare = req.issued
+      if let old = session { end(old) }
+      let s = Session(req, previousSource: currentInputSourceID() ?? "")
+      session = s
+      let expiry = DispatchWorkItem { [weak self, weak s] in
+        if let s { self?.end(s) }
       }
-      if seq > 0 {
-        self.lastMarkedSeq = seq
-      }
-      let currentFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-      let targetFront = expectedFront.isEmpty ? self.preparedFrontBundleID : expectedFront
-      if !targetFront.isEmpty && currentFront != targetFront {
-        self.preparedController?.clearDictationMarkedText()
-        return
-      }
-      guard let controller = self.activeController,
-            controller.hasActiveClient,
-            !IsSecureEventInputEnabled() else {
-        return
-      }
-      let clientID = controller.activeClientBundleID
-      if !targetFront.isEmpty && !clientID.isEmpty && clientID != targetFront {
-        return
-      }
-      self.preparedController = controller
-      _ = controller.updateDictationMarkedText(text)
-    }
-  }
-
-  @objc private func handleCommit(_ notification: Notification) {
-    guard let reqID = notification.object as? String, !reqID.isEmpty else { return }
-    let req = readJSON(reqID: reqID)
-    let text = (req["text"] as? String) ?? ""
-    let expectedFront = (req["expectedFrontApp"] as? String) ?? preparedFrontBundleID
-    let prevSource = (req["previousInputSource"] as? String) ?? preparedPrevSourceID
-    let deferred = (req["deferred"] as? Bool) ?? false
-    let useMarkedText = (req["useMarkedText"] as? Bool) ?? false
-
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      let currentFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-
-      if IsSecureEventInputEnabled() {
-        self.preparedController?.clearDictationMarkedText()
-        self.restoreIfNeeded(prevSource: prevSource)
-        self.sendResponse(reqID: reqID, payload: ["ok": false, "reason": "secure_input"])
-        return
-      }
-
-      if !expectedFront.isEmpty && currentFront != expectedFront {
-        self.preparedController?.clearDictationMarkedText()
-        self.restoreIfNeeded(prevSource: prevSource)
-        self.sendResponse(reqID: reqID, payload: [
-          "ok": false,
-          "reason": "focus_changed",
-          "expectedFrontApp": expectedFront,
-          "currentFrontApp": currentFront
-        ])
-        return
-      }
-
-      if deferred {
-        let alreadySquirrel = prevSource.hasPrefix("app.momonga.inputmethod.Momonga")
-        let needSwitch = !alreadySquirrel
-        self.preparedSwitchedSource = needSwitch
-        self.acquireSquirrelController(expectedFrontApp: currentFront, switchStart: Date()) { controller, activationMs in
-          guard let controller = controller, controller.hasActiveClient else {
-            self.restoreIfNeeded(prevSource: prevSource)
-            self.sendResponse(reqID: reqID, payload: ["ok": false, "reason": "no_client", "activationMs": activationMs])
-            return
-          }
-          _ = controller.prepareForDictation()
-          self.performInsertAndRestore(reqID: reqID, controller: controller, text: text, useMarkedText: useMarkedText, prevSource: prevSource, activationMs: activationMs)
+      s.expiry = expiry
+      DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: expiry)
+      if let failure = focusFailure(s) { end(s); reply(.failure(failure)); return }
+      if !req.switchNow {
+        if s.previousSource.hasPrefix(Self.momongaPrefix), let ctrl = activeController, ctrl.hasActiveClient {
+          if let failure = focusFailure(s, ctrl) { end(s); reply(.failure(failure)); return }
+          s.bind(ctrl)
+          _ = ctrl.prepareForDictation()
         }
+        s.prepared = true
+        reply(IMKReply(previousInputSource: s.previousSource))
         return
       }
+      acquire(s, request: req, socket: socket, reply: reply)
+      return
+    }
 
-      if let controller = self.activeController,
-         controller.hasActiveClient,
-         (expectedFront.isEmpty || controller.activeClientBundleID.isEmpty || controller.activeClientBundleID == expectedFront) {
-        self.performInsertAndRestore(reqID: reqID, controller: controller, text: text, useMarkedText: useMarkedText, prevSource: prevSource, activationMs: 0)
+    guard let s = session, s.request.session == req.session else { reply(.failure("focus_changed")); return }
+    if req.operation == .restore {
+      end(s)
+      reply(IMKReply())
+      return
+    }
+    guard s.prepared, !s.committing else { reply(.failure("focus_changed")); return }
+    if let failure = focusFailure(s) { end(s); reply(.failure(failure)); return }
+    if req.operation == .preview {
+      guard s.request.switchNow, req.issued > s.lastPreview, let controller = s.controller,
+            focusFailure(s, controller) == nil, socket.connected, req.valid
+      else { reply(.failure("focus_changed")); return }
+      s.lastPreview = req.issued
+      let updated = controller.updateDictationMarkedText(req.text) {
+        self.focusFailure(s, controller) == nil && socket.connected && req.valid && !s.committing
+      }
+      reply(updated ? IMKReply() : .failure("focus_changed"))
+      return
+    }
+
+    s.committing = true
+    acquire(s, request: req, socket: socket, reply: reply)
+  }
+
+  private func acquire(_ s: Session, request: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
+    let finish: (SquirrelInputController?) -> Void = { [weak self] controller in
+      guard let self, self.session === s else { return }
+      guard request.valid, socket.connected else { self.end(s); return }
+      guard let controller else { self.end(s); reply(.failure("no_client")); return }
+      if let failure = self.focusFailure(s, controller) { self.end(s); reply(.failure(failure)); return }
+      if s.clientID == nil {
+        s.bind(controller)
+        _ = controller.prepareForDictation()
+      }
+      let activationMs = Int((ProcessInfo.processInfo.systemUptime - request.issued) * 1000)
+      if request.operation == .prepare {
+        s.prepared = true
+        reply(IMKReply(previousInputSource: s.previousSource, activationMs: activationMs))
         return
       }
-
-      // Frontmost app is still unchanged, but Electron/Chromium may have cycled or detached its IMK
-      // controller during speech. Re-acquire Squirrel cleanly instead of returning a false focus_changed.
-      self.acquireSquirrelController(expectedFrontApp: currentFront, switchStart: Date()) { controller, activationMs in
-        guard let controller = controller, controller.hasActiveClient else {
-          self.restoreIfNeeded(prevSource: prevSource)
-          self.sendResponse(reqID: reqID, payload: ["ok": false, "reason": "no_client", "activationMs": activationMs])
-          return
-        }
-        self.performInsertAndRestore(reqID: reqID, controller: controller, text: text, useMarkedText: useMarkedText, prevSource: prevSource, activationMs: activationMs)
+      // Preparing composition and selecting a source can both re-enter IMK.
+      // Check again immediately before submitting the dictated text.
+      if let failure = self.focusFailure(s, controller) { self.end(s); reply(.failure(failure)); return }
+      guard request.valid, socket.connected else { self.end(s); return }
+      var failure: String?
+      let result = controller.insertDictationText(request.text) {
+        failure = self.focusFailure(s, controller)
+        return failure == nil && request.valid && socket.connected
+      }
+      if let failure { self.end(s); reply(.failure(failure)); return }
+      let editable = result.rangeBefore.location != NSNotFound || result.rangeAfter.location != NSNotFound
+      let ok = result.inserted && editable && result.clientBundleID != "com.apple.UserNotificationCenter"
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+        self?.end(s)
+        reply(IMKReply(ok: ok, reason: ok ? "inserted" : "non_editable", activationMs: activationMs))
       }
     }
-  }
-
-  @objc private func handleRestore(_ notification: Notification) {
-    let reqID = (notification.object as? String) ?? ""
-    let req = reqID.isEmpty ? [:] : readJSON(reqID: reqID)
-    let prevSource = (req["previousInputSource"] as? String) ?? preparedPrevSourceID
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      self.preparedController?.clearDictationMarkedText()
-      self.restoreIfNeeded(prevSource: prevSource)
-      if !reqID.isEmpty {
-        self.sendResponse(reqID: reqID, payload: ["ok": true])
-      }
-    }
-  }
-
-  private func performInsertAndRestore(
-    reqID: String,
-    controller: SquirrelInputController,
-    text: String,
-    useMarkedText: Bool,
-    prevSource: String,
-    activationMs: Int
-  ) {
-    let result = controller.insertDictationText(text, useMarkedText: useMarkedText)
-    let nonEditable = (result.rangeBefore.location == NSNotFound && result.rangeAfter.location == NSNotFound)
-      || result.clientBundleID == "com.apple.UserNotificationCenter"
-    let ok = result.inserted && !nonEditable
-
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-      guard let self = self else { return }
-      self.restoreIfNeeded(prevSource: prevSource)
-      self.sendResponse(reqID: reqID, payload: [
-        "ok": ok,
-        "reason": ok ? "inserted" : "non_editable",
-        "clientBundleID": result.clientBundleID,
-        "activationMs": activationMs
-      ])
-    }
-  }
-
-  private func restoreIfNeeded(prevSource: String) {
-    cancelPendingActivation()
-    let shouldRestore = preparedSwitchedSource && !prevSource.isEmpty && !prevSource.hasPrefix("app.momonga.inputmethod.Momonga")
-    preparedController = nil
-    preparedSwitchedSource = false
-    if shouldRestore {
-      _ = selectInputSource(id: prevSource)
-    }
-  }
-
-  private func acquireSquirrelController(
-    expectedFrontApp: String,
-    switchStart: Date,
-    completion: @escaping (SquirrelInputController?, Int) -> Void
-  ) {
-    // 1. Fast path: if Squirrel already holds an active client for the frontmost app, use it immediately.
-    if let ctrl = activeController, ctrl.hasActiveClient {
-      let clientID = ctrl.activeClientBundleID
-      if expectedFrontApp.isEmpty || clientID.isEmpty || clientID == expectedFrontApp {
-        completion(ctrl, 0)
-        return
-      }
+    if s.clientID != nil || activeController?.hasActiveClient == true {
+      finish(activeController)
+      return
     }
 
-    // 2. Inspect LIVE current input source at commit time (not stale prevSource from start of recording).
-    let liveSource = currentInputSourceID() ?? ""
-    let liveIsSquirrel = liveSource.hasPrefix("app.momonga.inputmethod.Momonga")
-
-    if liveIsSquirrel {
-      // Squirrel is already selected in TIS while activeController is nil (common in Electron/Chromium
-      // after idle or IMK restart). Bounce through ABC with 140ms settle time so HIToolbox fires activateServer.
-      bounceThroughABCAndWait(switchStart: switchStart, waitDuration: 0.90, completion: completion)
+    let alreadySelected = currentInputSourceID()?.hasPrefix(Self.momongaPrefix) == true
+    s.switched = true
+    if alreadySelected {
+      bounce(s, request: request, socket: socket, finish: finish)
     } else {
-      // Direct switch to Squirrel (fast path: 10-35ms). If Electron/HIToolbox doesn't deliver activateServer
-      // within 380ms, automatically recover with a clean ABC -> 140ms -> Squirrel bounce.
-      selectSquirrelAndWait(switchStart: switchStart, waitDuration: 0.38) { [weak self] ctrl, ms in
-        guard let self = self else {
-          completion(nil, ms)
-          return
-        }
-        if let ctrl = ctrl, ctrl.hasActiveClient {
-          completion(ctrl, ms)
-          return
-        }
-        self.bounceThroughABCAndWait(switchStart: switchStart, waitDuration: 0.85, completion: completion)
+      selectAndWait(0.38) { [weak self] controller in
+        if let controller { finish(controller) }
+        else { self?.bounce(s, request: request, socket: socket, finish: finish) }
       }
     }
   }
 
-  private func bounceThroughABCAndWait(
-    switchStart: Date,
-    waitDuration: TimeInterval,
-    completion: @escaping (SquirrelInputController?, Int) -> Void
-  ) {
-    cancelPendingActivation()
+  private func bounce(_ s: Session, request: IMKRequest, socket: IMKSocket,
+                      finish: @escaping (SquirrelInputController?) -> Void) {
+    guard focusFailure(s) == nil, request.valid, socket.connected else { finish(nil); return }
     _ = selectInputSource(id: Self.abcID)
     let work = DispatchWorkItem { [weak self] in
-      guard let self = self else {
-        completion(nil, Int(Date().timeIntervalSince(switchStart) * 1000))
-        return
-      }
-      self.pendingBounceWorkItem = nil
-      self.selectSquirrelAndWait(switchStart: switchStart, waitDuration: waitDuration, completion: completion)
+      guard let self, self.session === s else { return }
+      guard self.focusFailure(s) == nil, request.valid, socket.connected else { finish(nil); return }
+      self.selectAndWait(0.90, completion: finish)
     }
-    pendingBounceWorkItem = work
+    activationTimer = work
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
   }
 
-  private func selectSquirrelAndWait(
-    switchStart: Date,
-    waitDuration: TimeInterval,
-    completion: @escaping (SquirrelInputController?, Int) -> Void
-  ) {
-    cancelPendingActivation()
-    pendingActivationCallback = { ctrl in
-      completion(ctrl, Int(Date().timeIntervalSince(switchStart) * 1000))
-    }
-
-    let rc = selectBestMomongaInputSource()
-    if rc != noErr {
-      pendingActivationCallback = nil
-      completion(nil, Int(Date().timeIntervalSince(switchStart) * 1000))
-      return
-    }
-    if pendingActivationCallback == nil { return }
-    if let ctrl = activeController, ctrl.hasActiveClient, lastActivationTime >= switchStart {
-      pendingActivationCallback = nil
-      completion(ctrl, Int(Date().timeIntervalSince(switchStart) * 1000))
-      return
-    }
-
-    let timeout = DispatchWorkItem { [weak self] in
-      guard let self = self else { return }
-      self.pendingTimeoutWorkItem = nil
-      self.pendingActivationCallback = nil
-      let ms = Int(Date().timeIntervalSince(switchStart) * 1000)
-      if let ctrl = self.activeController, ctrl.hasActiveClient {
-        completion(ctrl, ms)
-      } else {
-        completion(nil, ms)
-      }
-    }
-    pendingTimeoutWorkItem = timeout
-    DispatchQueue.main.asyncAfter(deadline: .now() + waitDuration, execute: timeout)
+  private func selectAndWait(_ duration: TimeInterval, completion: @escaping (SquirrelInputController?) -> Void) {
+    activationCallback = completion
+    let timer = DispatchWorkItem { [weak self] in self?.completeActivation(nil) }
+    activationTimer = timer
+    DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: timer)
+    if selectBestMomongaInputSource() != noErr { completeActivation(nil) }
   }
 
+  #if IMK_BRIDGE_TESTS
+  private func currentInputSourceID() -> String? { Self.abcID }
+  private func selectInputSource(id: String) -> OSStatus { noErr }
+  private func selectBestMomongaInputSource() -> OSStatus {
+    IMKTestEnvironment.activate?()
+    return noErr
+  }
+  #else
   private func selectBestMomongaInputSource() -> OSStatus {
     // Prefer enabled Hans mode, but fall back cleanly to any enabled Momonga mode (e.g. Hant-only users).
     if selectInputSource(id: Self.squirrelHansID) == noErr {
@@ -457,26 +313,5 @@ final class SquirrelDictationBridge {
     return TISSelectInputSource(source)
   }
 
-  private func readJSON(reqID: String) -> [String: Any] {
-    let path = "\(Self.ipcDir)/req-\(reqID).json"
-    defer { try? FileManager.default.removeItem(atPath: path) }
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      return [:]
-    }
-    return obj
-  }
-
-  private func sendResponse(reqID: String, payload: [String: Any]) {
-    let path = "\(Self.ipcDir)/res-\(reqID).json"
-    if let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
-      try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
-    }
-    DistributedNotificationCenter.default().postNotificationName(
-      Self.responseNotification,
-      object: reqID,
-      userInfo: nil,
-      deliverImmediately: true
-    )
-  }
+  #endif
 }

@@ -6,8 +6,6 @@ struct AppearancePage: View {
   @ObservedObject private var l10n = L10n.shared
   @State private var fontOptions: [RimeFontOption] = []
   @State private var externalIconStyle: ExternalIMEIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
-  @State private var switchingIcon = false
-  @State private var iconFeedback: (ok: Bool, text: String)?
   @State private var deployFeedback: (ok: Bool, text: String)?
   @State private var confirmReset = false
 
@@ -109,19 +107,9 @@ struct AppearancePage: View {
         Card {
           SettingRow(
             title: L("输入法图标", "Input Source Icon"),
-            detail: L("用于菜单栏、切换浮窗与系统设置", "Shown in the menu bar, switcher HUD, and System Settings")
+            detail: L("图标随签名版本安装", "Included in the signed input method")
           ) {
-            ExternalIconPicker(
-              selection: externalIconStyle,
-              isBusy: switchingIcon,
-              onSelect: applyExternalIcon
-            )
-          }
-          if let iconFeedback {
-            RowDivider(leading: 0)
-            ResultLine(ok: iconFeedback.ok, text: iconFeedback.text)
-              .padding(.horizontal, Metrics.rowInset)
-              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            Text(externalIconStyle.label).foregroundStyle(.secondary)
           }
           RowDivider()
           ToggleRow(
@@ -149,8 +137,10 @@ struct AppearancePage: View {
         DeployBar(
           revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
           deploy: {
-            let ok = coordinator.deployRimeDraft()
-            flashDeploy(ok, ok ? L("外观配置已重新部署", "Appearance redeployed") : L("配置已保存，但未找到小飞鼠输入法", "Saved, but Momonga Input Method wasn't found"))
+            Task {
+              let ok = await coordinator.deployRimeDraft()
+              flashDeploy(ok, ok ? L("外观配置已重新部署", "Appearance redeployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+            }
           }
         )
         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -164,8 +154,10 @@ struct AppearancePage: View {
     .alert(L("恢复默认外观？", "Reset Appearance to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
-        let ok = coordinator.resetAppearanceToDefaults()
-        flashDeploy(ok, ok ? L("已恢复默认外观并重新部署", "Appearance reset and redeployed") : L("配置已恢复，但未找到小飞鼠输入法", "Reset saved, but Momonga Input Method wasn't found"))
+        Task {
+          let ok = await coordinator.resetAppearanceToDefaults()
+          flashDeploy(ok, ok ? L("已恢复默认外观并重新部署", "Appearance reset and redeployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+        }
       }
     } message: {
       Text(L("将候选栏样式、尺寸、字体与状态提示还原为默认并重新部署（不影响输入法图标及其他页面未部署的草稿）。", "Restores candidate bar style, size, font, and indicators and redeploys. Your input source icon and unsaved edits on other pages stay intact."))
@@ -176,36 +168,6 @@ struct AppearancePage: View {
     coordinator.refreshSystemStatus()
     externalIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
     fontOptions = RimeConfigManager.shared.availableCandidateFonts(including: coordinator.rimeDraft.fontFace)
-  }
-
-  private func applyExternalIcon(_ style: ExternalIMEIconStyle) {
-    guard style != externalIconStyle, !switchingIcon else { return }
-    let previous = externalIconStyle
-    withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
-      externalIconStyle = style
-    }
-    switchingIcon = true
-    Task {
-      let ok = await Task.detached(priority: .userInitiated) {
-        RimeConfigManager.shared.applyExternalIconStyle(style)
-      }.value
-      switchingIcon = false
-      if ok {
-        flashIcon(true, L("系统输入法图标已切换为「\(style.label)」", "Input source icon changed to \"\(style.label)\""))
-      } else {
-        withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
-          externalIconStyle = previous
-        }
-        flashIcon(false, L("图标切换失败，请重试", "Failed to change icon. Please try again."))
-      }
-    }
-  }
-
-  private func flashIcon(_ ok: Bool, _ text: String) {
-    withAnimation(.snappy) { iconFeedback = (ok, text) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-      if iconFeedback?.text == text { withAnimation(.snappy) { iconFeedback = nil } }
-    }
   }
 
   private func flashDeploy(_ ok: Bool, _ text: String) {
@@ -371,82 +333,5 @@ private struct CandidatePreview: View {
     }
     .shadow(color: .black.opacity(scheme == .dark ? 0.48 : 0.12), radius: 14, y: 6)
     .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 2, y: 1)
-  }
-}
-
-// MARK: - External macOS Input Source Icon Picker (Momonga / 中)
-
-private struct ExternalIconPicker: View {
-  let selection: ExternalIMEIconStyle
-  let isBusy: Bool
-  let onSelect: (ExternalIMEIconStyle) -> Void
-
-  @Namespace private var thumbNamespace
-  @State private var hovered: ExternalIMEIconStyle?
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.displayScale) private var displayScale
-
-  var body: some View {
-    let px = 1 / max(displayScale, 1)
-    HStack(spacing: 8) {
-      if isBusy {
-        ProgressView().controlSize(.mini)
-      }
-      HStack(spacing: 2) {
-        ForEach(ExternalIMEIconStyle.allCases) { style in
-          let isSelected = selection == style
-          let isHovered = hovered == style
-          Button {
-            onSelect(style)
-          } label: {
-            let fg: Color = isSelected
-              ? .primary
-              : (isHovered ? Color.primary.opacity(0.84) : .secondary)
-            Group {
-              if style == .momonga {
-                MomongaLogoShape()
-                  .fill(fg, style: FillStyle(eoFill: true))
-                  .frame(width: 16.5, height: 13.5)
-              } else {
-                Text("中")
-                  .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                  .foregroundStyle(fg)
-              }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-              if isSelected {
-                Capsule(style: .circular)
-                  .fill(Color.controlThumb)
-                  .overlay(
-                    Capsule(style: .circular).strokeBorder(
-                      scheme == .dark ? Color.white.opacity(0.10) : Color.controlThumbBorder,
-                      lineWidth: px
-                    )
-                  )
-                  .shadow(color: scheme == .light ? .black.opacity(0.06) : .clear, radius: 1.5, y: 0.5)
-                  .matchedGeometryEffect(id: "extIconThumb", in: thumbNamespace)
-              } else if isHovered {
-                Capsule(style: .circular).fill(scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035))
-              }
-            }
-            .contentShape(Capsule(style: .circular))
-          }
-          .buttonStyle(.plain)
-          .help(style == .momonga ? L("小飞鼠图标", "Momonga Icon") : L("「中」字图标", "\"中\" Character Icon"))
-          .onHover { over in
-            withAnimation(.easeOut(duration: 0.12)) {
-              hovered = over ? style : (hovered == style ? nil : hovered)
-            }
-          }
-        }
-      }
-      .padding(Metrics.controlInset)
-      .frame(width: 116, height: Metrics.controlHeightCompact)
-      .background(Capsule(style: .circular).fill(Color.controlTrack))
-      .overlay(Capsule(style: .circular).strokeBorder(Color.controlTrackBorder, lineWidth: px))
-      .disabled(isBusy)
-      .animation(.snappy(duration: 0.22), value: selection)
-    }
   }
 }

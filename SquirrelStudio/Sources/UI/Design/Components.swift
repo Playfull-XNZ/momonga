@@ -318,11 +318,13 @@ struct SearchBox: View {
 }
 
 struct SecretField: View {
+  @Environment(\.isEnabled) private var isEnabled
   let placeholder: String
   let account: KeychainAccount
   @State private var value: String = ""
   @State private var lastLoadedValue: String = ""
   @State private var loadedAccount: KeychainAccount?
+  @State private var saveFailed = false
   @State private var revealed = false
   @State private var loaded = false
   @FocusState private var focused: Bool
@@ -330,7 +332,7 @@ struct SecretField: View {
   var body: some View {
     HStack(spacing: 6) {
       Group {
-        if revealed {
+        if revealed && isEnabled {
           TextField("", text: $value, prompt: Text(placeholder).foregroundStyle(.tertiary))
         } else {
           SecureField("", text: $value, prompt: Text(placeholder).foregroundStyle(.tertiary))
@@ -340,7 +342,13 @@ struct SecretField: View {
       .font(.system(size: 12, design: .monospaced))
       .focused($focused)
 
-      if !value.isEmpty {
+      if saveFailed || account == .invalid {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .foregroundStyle(Color.warn)
+          .help(account == .invalid
+            ? L("请先输入有效的安全服务地址", "Enter a valid, secure endpoint first")
+            : L("未能更新钥匙串，请检查权限", "Keychain update failed. Check permissions."))
+      } else if !value.isEmpty {
         Image(systemName: "checkmark.seal.fill")
           .font(.system(size: 11))
           .foregroundStyle(Color.ok)
@@ -362,23 +370,31 @@ struct SecretField: View {
     .padding(.trailing, 10)
     .frame(height: 30)
     .fieldChrome(focused: focused)
-    .onAppear {
+    .disabled(account == .invalid)
+    .onChange(of: isEnabled, initial: true) { _, enabled in
+      guard enabled else {
+        revealed = false
+        focused = false
+        return
+      }
       guard !loaded || loadedAccount != account else { return }
       loadSecret(for: account)
     }
     .onChange(of: account) { _, newAccount in
-      loadSecret(for: newAccount)
+      if isEnabled { loadSecret(for: newAccount) }
     }
     .onChange(of: value) { _, newValue in
       guard loaded, loadedAccount == account else { return }
       guard newValue != lastLoadedValue else { return }
-      lastLoadedValue = newValue
-      KeychainStore.set(newValue, for: account)
+      saveFailed = !KeychainStore.set(newValue, for: account)
+      if !saveFailed { lastLoadedValue = newValue }
     }
   }
 
   private func loadSecret(for target: KeychainAccount) {
     loaded = false
+    saveFailed = false
+    revealed = false
     let fetched = KeychainStore.get(target)
     lastLoadedValue = fetched
     loadedAccount = target

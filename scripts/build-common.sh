@@ -1,0 +1,38 @@
+# Shared by both staging scripts. Keep release metadata in one place.
+MOMONGA_VERSION=1.2.1
+MOMONGA_BUILD=4
+STAGE="${MOMONGA_STAGE:-$ROOT/dist/stage}"
+mkdir -p "$STAGE"
+STAGE="$(cd "$STAGE" && pwd -P)"
+SIGN_ID="${MOMONGA_SIGN_ID:-$(security find-identity -v -p codesigning | awk '/"Apple Development:/{if (!n++) print $2}')}"
+if [[ -z "$SIGN_ID" ]]; then
+  echo "Set MOMONGA_SIGN_ID to a signing identity or '-' for a compile-only build." >&2
+  exit 1
+fi
+timestamp=--timestamp=none
+if [[ "${MOMONGA_RELEASE:-0}" == 1 ]]; then
+  : "${MOMONGA_SIGN_ID:?Set MOMONGA_SIGN_ID to a Developer ID Application identity}"
+  : "${MOMONGA_UPDATE_PUBLIC_KEY:?Missing Ed25519 update verification key}"
+  [[ "$(printf '%s' "$MOMONGA_UPDATE_PUBLIC_KEY" | base64 -D | wc -c)" -eq 32 ]] || { echo "Invalid public key" >&2; exit 1; }
+  security find-identity -v -p codesigning | grep -F -- "$SIGN_ID" | grep '"Developer ID Application:' >/dev/null || {
+    echo "A Developer ID Application identity is required for release builds." >&2; exit 1
+  }
+  timestamp=--timestamp
+fi
+WORK="$(mktemp -d "$STAGE/.build.XXXXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+sign_code() {
+  codesign --force --options runtime "$timestamp" --sign "$SIGN_ID" "$@"
+}
+stage_app() {
+  codesign --verify --deep --strict "$APP"
+  cp "$ROOT/LICENSE" "$STAGE/LICENSE"
+  mv "$APP" "$STAGE/"
+  printf 'Built %s/%s\n' "$STAGE" "${APP##*/}"
+}
+install_notices() {
+  local resources="$APP/Contents/Resources"
+  cp "$ROOT/LICENSE" "$resources/LICENSE.txt"
+  cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/squirrel/MODIFICATIONS.md" "$resources/"
+  ditto "$ROOT/licenses" "$resources/licenses"
+}

@@ -16,7 +16,7 @@ enum CloudUpdateKind: String, CaseIterable, Identifiable {
     case .wanxiangDicts: return L("万象词库", "Wanxiang Dictionaries")
     case .wanxiangSchema: return L("万象拼音方案", "Wanxiang Schema")
     case .wanxiangGrammar: return L("万象语法模型", "Wanxiang Grammar Model")
-    case .momongaApp: return L("小飞鼠应用与输入法", "Momonga App & IME")
+    case .momongaApp: return L("小飞鼠", "Momonga")
     }
   }
 }
@@ -27,6 +27,7 @@ struct RemoteAssetInfo: Equatable, Codable {
   let downloadURL: URL
   let sizeBytes: Int64
   let releasePageURL: URL?
+  var digest: String?
 }
 
 struct CoreReleaseInfo: Equatable, Codable {
@@ -35,6 +36,10 @@ struct CoreReleaseInfo: Equatable, Codable {
   let releaseURL: URL?
   var downloadURL: URL? = nil
   var assetSizeBytes: Int64? = nil
+  var digest: String?
+  var signatureURL: URL?
+  var signatureSize: Int64?
+  var signatureDigest: String?
 }
 
 /// Checks & applies cloud updates for Wanxiang dictionaries, schema, and grammar model
@@ -85,10 +90,12 @@ final class WanxiangUpdateManager: ObservableObject {
   private struct PersistedMeta: Codable {
     var lastCheckedAt: Date?
     var dictAssetUpdatedAt: Date?
+    var tableDigests: [String: String]?
     var grammarAssetUpdatedAt: Date?
     var remoteDicts: RemoteAssetInfo?
     var remoteSchema: RemoteAssetInfo?
     var remoteGrammar: RemoteAssetInfo?
+    var releaseRepo: String?
     var remoteMomongaRelease: CoreReleaseInfo?
   }
 
@@ -121,7 +128,12 @@ final class WanxiangUpdateManager: ObservableObject {
         .filter { $0.pathExtension == "yaml" }
         .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
         .max()
-      localDictsDate = (newest != nil) ? (meta.dictAssetUpdatedAt ?? newest) : nil
+      let names = Set(items.map(\.lastPathComponent))
+      if WanxiangInstall.tables.isSubset(of: names), meta.tableDigests != nil {
+        localDictsDate = meta.dictAssetUpdatedAt ?? newest
+      } else {
+        localDictsDate = nil
+      }
     } else {
       localDictsDate = nil
     }
@@ -137,7 +149,7 @@ final class WanxiangUpdateManager: ObservableObject {
     }
 
     // 4. Local Momonga App & IME versions
-    let appShort = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.0"
+    let appShort = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     localAppVersion = "v\(appShort)"
 
     let imePlist = fm.homeDirectoryForCurrentUser
@@ -183,7 +195,6 @@ final class WanxiangUpdateManager: ObservableObject {
 
   var availableUpdateKinds: [CloudUpdateKind] {
     var list: [CloudUpdateKind] = []
-    // Always apply Schema BEFORE Dicts so fresh nightly dicts aren't overwritten by older schema-bundled dicts!
     if hasSchemaUpdate { list.append(.wanxiangSchema) }
     if hasDictsUpdate { list.append(.wanxiangDicts) }
     if hasGrammarUpdate { list.append(.wanxiangGrammar) }
@@ -203,8 +214,10 @@ final class WanxiangUpdateManager: ObservableObject {
 
   func runAutoCheckIfNeeded(settings: AppSettings) {
     guard settings.autoCheckUpdates else { return }
-    let needsMomongaCheck = !Self.cleanRepoSlug(settings.momongaReleaseRepo).isEmpty && remoteMomongaRelease == nil
-    let hasCachedRemote = (remoteDicts != nil || remoteSchema != nil || remoteGrammar != nil) && !needsMomongaCheck
+    let source = Self.cleanRepoSlug(settings.momongaReleaseRepo)
+    if meta.releaseRepo != source { clearMomongaRelease() }
+    let needsMomongaCheck = !source.isEmpty && remoteMomongaRelease == nil
+    let hasCachedRemote = (remoteDicts != nil && remoteSchema != nil && remoteGrammar != nil) && !needsMomongaCheck
     if hasCachedRemote, let last = lastCheckedAt, Date().timeIntervalSince(last) < 24 * 3600 {
       return
     }
@@ -225,7 +238,7 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   func checkAll(momongaRepo: String = "", silent: Bool = false) async {
-    guard !isChecking else { return }
+    guard !isChecking, !isBusy else { return }
     isChecking = true
     if !silent {
       checkError = nil
@@ -233,16 +246,18 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     refreshLocalInfo()
 
+    let hashes = meta.tableDigests
+    async let intact = Self.matchesTables(at: rimeDir, expected: hashes)
     async let dictRes = Self.fetchGitHubAsset(
       apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/dict-nightly",
       assetName: "base-dicts.zip"
     )
     async let schemaRes = Self.fetchGitHubAsset(
-      apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/latest",
+      apiURL: WanxiangInstall.schemaAPI,
       assetName: "rime-wanxiang-base.zip"
     )
     async let gramRes = Self.fetchGitHubAsset(
-      apiURL: "https://api.github.com/repos/amzxyz/RIME-LMDG/releases/tags/LTS",
+      apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
       assetName: "wanxiang-lts-zh-hans.gram"
     )
 
@@ -258,6 +273,9 @@ final class WanxiangUpdateManager: ObservableObject {
       }
     }()
 
+    remoteDicts = nil
+    remoteSchema = nil
+    remoteGrammar = nil
     var firstError: String?
     do {
       remoteDicts = try await dictRes
@@ -286,6 +304,10 @@ final class WanxiangUpdateManager: ObservableObject {
       remoteMomongaRelease = nil
     }
 
+    if !(await intact) {
+      localDictsDate = nil
+      meta.tableDigests = nil
+    }
     isChecking = false
     if remoteDicts != nil || remoteSchema != nil || remoteGrammar != nil {
       let now = Date()
@@ -294,613 +316,277 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.remoteDicts = remoteDicts
       meta.remoteSchema = remoteSchema
       meta.remoteGrammar = remoteGrammar
+      meta.releaseRepo = cleanRepo
       meta.remoteMomongaRelease = remoteMomongaRelease
       saveMeta()
-      checkError = silent ? nil : momongaError
+      checkError = silent ? nil : (momongaError ?? firstError)
     } else if !silent {
       checkError = firstError ?? momongaError ?? L("无法连接到更新服务器", "Unable to reach update server")
     }
   }
 
-  // MARK: - Download & Safe Install
+  // MARK: - Download and installation
+
+  @Published private(set) var isCommitting = false
 
   func startUpdate(_ kind: CloudUpdateKind, momongaRepo: String = "", silent: Bool = false) {
-    guard !isBusy else { return }
-    let runID = UUID()
-    activeRunID = runID
-    activeUpdateKind = kind
-    activePhase = L("准备下载…", "Preparing download…")
-    activeProgress = 0
-    if !silent { lastActionFeedback = nil }
+    run([kind], repo: momongaRepo, silent: silent)
+  }
 
-    activeDownloadTask = Task { [weak self] in
-      guard let self else { return }
+  func startUpdateAll(momongaRepo: String = "") {
+    run(availableUpdateKinds, repo: momongaRepo, silent: false)
+  }
+
+  func startFreshWanxiangInstall() {
+    run([.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar], repo: "", silent: false)
+  }
+
+  private func run(_ queue: [CloudUpdateKind], repo: String, silent: Bool) {
+    guard !isBusy, let first = queue.first else { return }
+    guard !isChecking else {
+      if !silent { lastActionFeedback = (false, L("正在检查更新，请稍后重试", "Update check in progress. Try again shortly.")) }
+      return
+    }
+    let id = UUID()
+    activeRunID = id
+    activeUpdateKind = first
+    isUpdatingAll = queue.count > 1
+    batchTotal = queue.count
+    activePhase = L("准备下载…", "Preparing download…")
+    if !silent { lastActionFeedback = nil }
+    activeDownloadTask = Task {
+      defer {
+        if !self.awaitingRelaunch {
+          self.activeRunID = nil
+          self.activeUpdateKind = nil
+          self.activePhase = ""
+          self.activeProgress = nil
+          self.activeSessionDownload = nil
+          self.activeDownloadTask = nil
+          self.isUpdatingAll = false
+          self.isCommitting = false
+          self.batchTotal = 0
+          self.batchIndex = 0
+        }
+      }
       do {
-        let msg = try await self.performSingleUpdate(kind, momongaRepo: momongaRepo, deployAfter: true)
-        if self.activeRunID == runID, !silent, let msg {
-          self.lastActionFeedback = (true, msg)
+        let dataQueue = queue.filter { $0 != .momongaApp }
+        if !dataQueue.isEmpty {
+          try await self.updateData(dataQueue)
+          if !silent { self.lastActionFeedback = (true, L("万象更新已部署", "Wanxiang updates deployed")) }
+        }
+        if queue.contains(.momongaApp) {
+          self.batchIndex = queue.count
+          self.activeUpdateKind = .momongaApp
+          try await self.updateApp(repo: repo)
         }
       } catch is CancellationError {
-        if self.activeRunID == runID, !silent {
-          self.lastActionFeedback = nil
-        }
+        if !silent { self.lastActionFeedback = nil }
       } catch {
-        if self.activeRunID == runID, !silent {
-          self.lastActionFeedback = (
-            false,
-            L("更新失败：\(error.localizedDescription)", "Update failed: \(error.localizedDescription)")
-          )
-        }
-      }
-      if self.activeRunID == runID {
-        self.activeRunID = nil
-        self.activeUpdateKind = nil
-        self.activePhase = ""
-        self.activeProgress = nil
-        self.activeSessionDownload = nil
-        self.activeDownloadTask = nil
+        self.lastActionFeedback = (false, L("更新失败：\(error.localizedDescription)", "Update failed: \(error.localizedDescription)"))
       }
     }
   }
 
-  /// Updates all outdated components in sequence (Dicts -> Schema -> Grammar -> single Rime deploy -> Momonga App self-update).
-  func startUpdateAll(momongaRepo: String = "") {
-    guard !isBusy else { return }
-    let runID = UUID()
-    activeRunID = runID
-    isUpdatingAll = true
-    lastActionFeedback = nil
-    checkError = nil
-
-    activeDownloadTask = Task { [weak self] in
-      guard let self else { return }
-      defer {
-        if self.activeRunID == runID {
-          self.activeRunID = nil
-          self.isUpdatingAll = false
-          self.batchIndex = 0
-          self.batchTotal = 0
-          self.activeUpdateKind = nil
-          self.activePhase = ""
-          self.activeProgress = nil
-          self.activeSessionDownload = nil
-          self.activeDownloadTask = nil
-        }
-      }
-
-      if self.remoteDicts == nil && self.remoteSchema == nil && self.remoteGrammar == nil {
-        await self.checkAll(momongaRepo: momongaRepo, silent: false)
-      }
-
-      let queue = self.availableUpdateKinds
-      guard !queue.isEmpty else {
-        self.lastActionFeedback = (true, L("全部组件均已是最新版本", "Everything is already up to date"))
-        return
-      }
-
-      self.batchTotal = queue.count
-      var updatedNames: [String] = []
-      var failedNames: [String] = []
-      var needsRimeDeploy = false
-      var willRelaunchApp = false
-
-      for (idx, kind) in queue.enumerated() {
-        if Task.isCancelled { break }
-        self.batchIndex = idx + 1
-        self.activeUpdateKind = kind
-        self.activePhase = L("准备下载…", "Preparing download…")
-        self.activeProgress = 0
-
-        // Deploy Rime once BEFORE self-updating Momonga (since app update relaunches the process)
-        if kind == .momongaApp && needsRimeDeploy {
-          self.activePhase = L("正在重新部署输入法…", "Deploying input method…")
-          self.activeProgress = nil
-          _ = RimeConfigManager.shared.deploy()
-          self.refreshLocalInfo()
-          needsRimeDeploy = false
-        }
-
-        do {
-          _ = try await self.performSingleUpdate(kind, momongaRepo: momongaRepo, deployAfter: false)
-          updatedNames.append(kind.title)
-          if kind != .momongaApp {
-            needsRimeDeploy = true
-          } else if self.remoteMomongaRelease?.downloadURL != nil {
-            willRelaunchApp = true
-          }
-        } catch is CancellationError {
-          break
-        } catch {
-          failedNames.append("\(kind.title)（\(error.localizedDescription)）")
-        }
-      }
-
-      if needsRimeDeploy {
-        self.activePhase = L("正在重新部署输入法…", "Deploying input method…")
-        self.activeProgress = nil
-        _ = RimeConfigManager.shared.deploy()
-        self.refreshLocalInfo()
-      }
-
-      if willRelaunchApp {
-        return
-      }
-
-      if Task.isCancelled {
-        if !updatedNames.isEmpty {
-          self.lastActionFeedback = (
-            true,
-            L("已取消剩余更新（已完成：\(updatedNames.joined(separator: "、"))）", "Cancelled remaining updates (completed: \(updatedNames.joined(separator: ", ")))")
-          )
-        }
-      } else if failedNames.isEmpty {
-        self.lastActionFeedback = (
-          true,
-          L("全部更新完成：\(updatedNames.joined(separator: "、"))", "Updated all: \(updatedNames.joined(separator: ", "))")
-        )
-      } else if updatedNames.isEmpty {
-        self.lastActionFeedback = (
-          false,
-          L("更新失败：\(failedNames.joined(separator: "；"))", "Update failed: \(failedNames.joined(separator: "; "))")
-        )
-      } else {
-        self.lastActionFeedback = (
-          false,
-          L("已完成 \(updatedNames.joined(separator: "、"))；失败：\(failedNames.joined(separator: "；"))", "Completed \(updatedNames.joined(separator: ", ")); failed: \(failedNames.joined(separator: "; "))")
-        )
-      }
-    }
-  }
-
-  /// Downloads and installs Wanxiang Schema + Dictionaries + Grammar Model from scratch (for fresh setups),
-  /// then triggers a single Rime deploy.
-  func startFreshWanxiangInstall() {
-    guard !isBusy else { return }
-    let runID = UUID()
-    activeRunID = runID
-    isUpdatingAll = true
-    lastActionFeedback = nil
-    checkError = nil
-
-    activeDownloadTask = Task { [weak self] in
-      guard let self else { return }
-      defer {
-        if self.activeRunID == runID {
-          self.activeRunID = nil
-          self.isUpdatingAll = false
-          self.batchIndex = 0
-          self.batchTotal = 0
-          self.activeUpdateKind = nil
-          self.activePhase = ""
-          self.activeProgress = nil
-          self.activeSessionDownload = nil
-          self.activeDownloadTask = nil
-        }
-      }
-
-      let queue: [CloudUpdateKind] = [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar]
-      self.batchTotal = queue.count
-      var installedAny = false
-
-      for (idx, kind) in queue.enumerated() {
-        if Task.isCancelled { break }
-        self.batchIndex = idx + 1
-        self.activeUpdateKind = kind
-        self.activePhase = L("准备下载 \(kind.title)…", "Preparing \(kind.title)…")
-        self.activeProgress = 0
-        do {
-          _ = try await self.performSingleUpdate(kind, momongaRepo: "", deployAfter: false)
-          installedAny = true
-        } catch is CancellationError {
-          break
-        } catch {
-          self.lastActionFeedback = (
-            false,
-            L("\(kind.title) 下载失败：\(error.localizedDescription)", "\(kind.title) failed: \(error.localizedDescription)")
-          )
-          break
-        }
-      }
-
-      if installedAny {
-        self.activePhase = L("正在部署万象拼音…", "Deploying Wanxiang Pinyin…")
-        self.activeProgress = nil
-        _ = RimeConfigManager.shared.deploy()
-        self.refreshLocalInfo()
-        if self.lastActionFeedback == nil && !Task.isCancelled {
-          self.lastActionFeedback = (true, L("万象拼音与词库已安装就绪", "Wanxiang Pinyin & dictionaries ready"))
-        }
-      }
-    }
-  }
-
-  private func performSingleUpdate(_ kind: CloudUpdateKind, momongaRepo: String, deployAfter: Bool) async throws -> String? {
-    if kind == .momongaApp {
-      return try await performMomongaSelfUpdate(momongaRepo: momongaRepo)
-    }
-
-    let asset: RemoteAssetInfo
-    switch kind {
-    case .wanxiangDicts:
-      if let existing = self.remoteDicts {
-        asset = existing
-      } else {
+  private func updateData(_ queue: [CloudUpdateKind]) async throws {
+    let stage = try Self.temporaryStage()
+    var preserveBackup = false
+    defer { if !preserveBackup { try? FileManager.default.removeItem(at: stage) } }
+    var pending = WanxiangInstall(root: rimeDir, stage: stage)
+    for (index, kind) in queue.enumerated() {
+      try Task.checkCancellation()
+      activeUpdateKind = kind
+      batchIndex = index + 1
+      activePhase = L("正在检查版本…", "Checking version…")
+      activeProgress = nil
+      let asset: RemoteAssetInfo
+      switch kind {
+      case .wanxiangDicts:
         asset = try await Self.fetchGitHubAsset(
           apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/dict-nightly",
-          assetName: "base-dicts.zip"
-        )
-        self.remoteDicts = asset
-      }
-    case .wanxiangSchema:
-      if let existing = self.remoteSchema {
-        asset = existing
-      } else {
+          assetName: "base-dicts.zip")
+        if let date = asset.updatedAt, let prior = meta.dictAssetUpdatedAt, date < prior {
+          throw Self.makeError(L("拒绝安装旧版词库", "Refusing dictionary downgrade"))
+        }
+        remoteDicts = asset
+      case .wanxiangSchema:
         asset = try await Self.fetchGitHubAsset(
-          apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/latest",
-          assetName: "rime-wanxiang-base.zip"
-        )
-        self.remoteSchema = asset
-      }
-    case .wanxiangGrammar:
-      if let existing = self.remoteGrammar {
-        asset = existing
-      } else {
+          apiURL: WanxiangInstall.schemaAPI,
+          assetName: "rime-wanxiang-base.zip")
+        guard asset.digest == WanxiangInstall.schemaDigest,
+              Self.compareSemver(Self.normalizeVersion(asset.versionLabel), Self.normalizeVersion(localSchemaVersion)) >= 0 else {
+          throw Self.makeError(L("该方案版本未通过本地清单校验，已保留现有方案", "Unreviewed or older schema. Installed version retained."))
+        }
+        remoteSchema = asset
+      case .wanxiangGrammar:
         asset = try await Self.fetchGitHubAsset(
-          apiURL: "https://api.github.com/repos/amzxyz/RIME-LMDG/releases/tags/LTS",
-          assetName: "wanxiang-lts-zh-hans.gram"
-        )
-        self.remoteGrammar = asset
+          apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
+          assetName: WanxiangInstall.grammarName)
+        guard asset.digest == WanxiangInstall.grammarDigest else {
+          throw Self.makeError(L("模型不在当前校验清单内", "Unknown grammar model digest"))
+        }
+        remoteGrammar = asset
+      case .momongaApp: continue
       }
-    case .momongaApp:
-      return nil
+      let dest = stage.appendingPathComponent(asset.downloadURL.lastPathComponent)
+      try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
+      activeProgress = nil
+      activePhase = L("正在验证更新文件…", "Verifying update files…")
+      pending = try await Self.prepare(pending, kind: kind, source: dest, asset: asset)
     }
 
-    let tmpDir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("momonga-update-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-    let downloadDest = tmpDir.appendingPathComponent(asset.downloadURL.lastPathComponent)
-    try await self.downloadFile(from: asset.downloadURL, to: downloadDest, expectedSize: asset.sizeBytes)
+    // Nothing has touched Rime yet. Once writing starts, keep the lock until
+    // the deployment receipt or the completion of rollback.
     try Task.checkCancellation()
-
-    self.activeProgress = nil
-    self.activePhase = L("正在安装并保留个人配置…", "Installing while preserving custom files…")
-
-    switch kind {
-    case .wanxiangDicts:
-      let count = try await Task.detached(priority: .userInitiated) { [rimeDir = self.rimeDir] in
-        try Self.installWanxiangDictsZip(downloadDest, into: rimeDir)
+    isCommitting = true
+    defer { isCommitting = false }
+    activePhase = L("正在部署，暂不可取消…", "Deploying, cancellation unavailable…")
+    let install = pending
+    let hashes = try await RimeMutations.shared.run {
+      let (hashes, rollback, failure) = await Task.detached {
+        var undo = WanxiangInstall.Rollback()
+        do {
+          let digests = try install.commit(&undo)
+          return (digests, undo, nil as Error?)
+        } catch {
+          return ([:], undo, error as Error?)
+        }
       }.value
-      self.meta.dictAssetUpdatedAt = asset.updatedAt ?? Date()
-      self.saveMeta()
-      if deployAfter {
-        self.activePhase = L("正在重新部署…", "Deploying…")
-        _ = RimeConfigManager.shared.deploy()
+      do {
+        if let failure { throw failure }
+        guard await RimeConfigManager.shared.deploy() else {
+          throw Self.makeError(L("部署失败，已尝试恢复上个版本", "Deployment failed. Attempted to restore previous version."))
+        }
+        return hashes
+      } catch {
+        do {
+          try await Task.detached { try rollback.restore() }.value
+          if !rollback.backups.isEmpty, !(await RimeConfigManager.shared.deploy()) {
+            throw Self.makeError(L("旧版文件已还原，请重新部署", "Files restored. Redeploy the previous version."))
+          }
+        } catch {
+          preserveBackup = true
+          throw Self.makeError("\(error.localizedDescription) (\(stage.path))")
+        }
+        throw error
       }
-      self.refreshLocalInfo()
-      return L("万象词库已更新（\(count) 个词表）并重新部署", "Wanxiang dictionaries updated (\(count) files) and deployed")
-
-    case .wanxiangSchema:
-      let count = try await Task.detached(priority: .userInitiated) { [rimeDir = self.rimeDir] in
-        try Self.installWanxiangSchemaZip(downloadDest, into: rimeDir)
-      }.value
-      if deployAfter {
-        self.activePhase = L("正在重新部署…", "Deploying…")
-        _ = RimeConfigManager.shared.deploy()
-      }
-      self.refreshLocalInfo()
-      return L("万象拼音已更新至 \(asset.versionLabel)（\(count) 项文件）并重新部署", "Wanxiang schema updated to \(asset.versionLabel) (\(count) files) and deployed")
-
-    case .wanxiangGrammar:
-      try await Task.detached(priority: .userInitiated) { [rimeDir = self.rimeDir] in
-        try Self.installGrammarModel(downloadDest, into: rimeDir)
-      }.value
-      self.meta.grammarAssetUpdatedAt = asset.updatedAt ?? Date()
-      self.saveMeta()
-      if deployAfter {
-        self.activePhase = L("正在重新部署…", "Deploying…")
-        _ = RimeConfigManager.shared.deploy()
-      }
-      self.refreshLocalInfo()
-      return L("万象语法模型已更新并重新部署", "Wanxiang grammar model updated and deployed")
-
-    case .momongaApp:
-      return nil
     }
+    if let date = install.nightlyDate {
+      meta.dictAssetUpdatedAt = date
+      meta.tableDigests = hashes
+    }
+    if let date = install.grammarDate { meta.grammarAssetUpdatedAt = date }
+    saveMeta()
+    refreshLocalInfo()
   }
 
-  /// Downloads a Momonga GitHub Release `.zip`, verifies `小飞鼠.app` (and optional `Momonga.app`),
-  /// updates the input method in-place if bundled, and atomically swaps + relaunches `/Applications/小飞鼠.app`.
-  private func performMomongaSelfUpdate(momongaRepo: String) async throws -> String? {
-    var release = self.remoteMomongaRelease
-    if release == nil {
-      let slug = Self.cleanRepoSlug(momongaRepo)
-      guard !slug.isEmpty else {
-        throw Self.makeError(L("请先设置小飞鼠发布仓库", "Configure a Momonga release repo first"))
-      }
-      let fetched = try await Self.fetchGitHubReleaseTag(apiURL: "https://api.github.com/repos/\(slug)/releases/latest")
-      self.remoteMomongaRelease = fetched
-      self.meta.remoteMomongaRelease = fetched
-      self.saveMeta()
-      release = fetched
+  private nonisolated static func matchesTables(at root: URL, expected: [String: String]?) async -> Bool {
+    guard let expected, Set(expected.keys) == WanxiangInstall.tables else { return false }
+    for (name, digest) in expected {
+      let file = root.appendingPathComponent("dicts/" + name)
+      guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+            (try? UpdateArchive.sha256(file)) == digest else { return false }
     }
+    return true
+  }
 
-    guard let release else {
-      throw Self.makeError(L("未找到小飞鼠新版本", "No Momonga release found"))
+  private nonisolated static func prepare(_ initial: WanxiangInstall, kind: CloudUpdateKind, source: URL,
+                                          asset: RemoteAssetInfo) async throws -> WanxiangInstall {
+    var result = initial
+    try result.prepare(kind, download: source, asset: asset)
+    return result
+  }
+
+  private var awaitingRelaunch = false
+
+  private func updateApp(repo: String) async throws {
+    let slug = Self.cleanRepoSlug(repo)
+    guard !slug.isEmpty else { throw Self.makeError(L("更新源无效", "Invalid update source")) }
+    let release = try await Self.fetchGitHubReleaseTag(apiURL: "https://api.github.com/repos/\(slug)/releases/latest")
+    guard let previous = remoteMomongaRelease, previous == release else {
+      throw Self.makeError(L("发布源或版本已变化，请重新检查更新", "Release changed. Check for updates again."))
     }
-    guard let downloadURL = release.downloadURL else {
-      if let pageURL = release.releaseURL {
-        NSWorkspace.shared.open(pageURL)
-        return L("已打开发布页，请手动下载安装包", "Opened release page for manual download")
-      }
-      throw Self.makeError(L("该版本未提供 .zip 自动更新包", "Release has no .zip update archive"))
+    guard let url = release.downloadURL, let sigURL = release.signatureURL,
+          let size = release.assetSizeBytes, let sigSize = release.signatureSize,
+          sigSize == 64, await TrustedUpdate.canSelfUpdate() else {
+      try Task.checkCancellation()
+      if let page = URL(string: "https://github.com/\(slug)/releases/tag/\(release.latestTag)") { NSWorkspace.shared.open(page) }
+      throw Self.makeError(L("请从 GitHub 发布页手动安装经公证的正式版", "Install a notarized build manually from GitHub Releases."))
     }
-
-    let stageDir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("momonga-self-update-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-
+    let stage = try Self.temporaryStage()
+    defer { try? FileManager.default.removeItem(at: stage) }
+    let archive = stage.appendingPathComponent(url.lastPathComponent)
+    let signature = archive.appendingPathExtension("sig")
+    try await downloadFile(from: sigURL, to: signature, expectedSize: sigSize, digest: release.signatureDigest)
+    try await downloadFile(from: url, to: archive, expectedSize: size, digest: release.digest)
+    try Task.checkCancellation()
+    activePhase = L("正在校验发布者和安装包…", "Verifying publisher and packages…")
+    activeProgress = nil
+    let plan = try await TrustedUpdate.prepare(archive: archive, signature: signature, release: release, stage: stage)
     do {
-      let zipDest = stageDir.appendingPathComponent(downloadURL.lastPathComponent)
-      try await self.downloadFile(from: downloadURL, to: zipDest, expectedSize: release.assetSizeBytes ?? 0)
       try Task.checkCancellation()
-
-      self.activeProgress = nil
-      self.activePhase = L("正在校验安装包…", "Verifying update package…")
-
-      let currentIconStyle = RimeConfigManager.shared.currentExternalIconStyle()
-      let extracted = try await Task.detached(priority: .userInitiated) {
-        try Self.extractAndVerifyMomongaZip(zipDest, stageDir: stageDir)
-      }.value
-      try Task.checkCancellation()
-
-      // 1. Update bundled Momonga.app input method if included in the release zip.
-      // Pass restartIME: false because applyExternalIconStyle immediately follows and performs a single clean restart.
-      if let newIMEURL = extracted.imeAppURL {
-        self.activePhase = L("正在更新小飞鼠输入法…", "Updating Momonga Input Method…")
-        try await Task.detached(priority: .userInitiated) {
-          try Self.installUpdatedInputMethod(from: newIMEURL, restartIME: false)
-        }.value
-        _ = RimeConfigManager.shared.applyExternalIconStyle(currentIconStyle)
-      }
-
-      // 2. Atomically swap & relaunch `/Applications/小飞鼠.app` via a detached helper script
-      let targetAppURL = Self.resolveInstalledAppBundleURL()
-      self.activePhase = L("正在安装小飞鼠 \(release.latestTag) 并重启…", "Installing Momonga \(release.latestTag) and relaunching…")
-      try Self.scheduleAppSwapAndRelaunch(stagedAppURL: extracted.studioAppURL, targetAppURL: targetAppURL, stageDir: stageDir)
-
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-        NSApp.terminate(nil)
-      }
-      return L("正在重启至小飞鼠 \(release.latestTag)…", "Relaunching into Momonga \(release.latestTag)…")
+      isCommitting = true
+      activePhase = L("正在切换版本，暂不可取消…", "Switching versions, cancellation unavailable…")
+      try plan.start()
+      awaitingRelaunch = true
+      try? FileManager.default.removeItem(at: stage)
+      NSApp.terminate(nil)
     } catch {
-      try? FileManager.default.removeItem(at: stageDir)
+      plan.discard()
       throw error
     }
   }
 
+  private static func temporaryStage() throws -> URL {
+    let stage = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-update-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    return stage
+  }
+
   func cancelUpdate() {
-    activeRunID = nil
-    activeSessionDownload?.cancel()
-    activeSessionDownload = nil
+    guard !isCommitting else { return }
+    activePhase = L("正在取消…", "Cancelling…")
     activeDownloadTask?.cancel()
-    activeDownloadTask = nil
-    isUpdatingAll = false
-    batchIndex = 0
-    batchTotal = 0
-    activeUpdateKind = nil
-    activePhase = ""
-    activeProgress = nil
+    activeSessionDownload?.cancel()
   }
 
-  // MARK: - Safe Installers (Nonisolated, Preserving All User Data)
-
-  private nonisolated static func installWanxiangDictsZip(_ zipURL: URL, into rimeDir: URL) throws -> Int {
-    let fm = FileManager.default
-    let stageDir = zipURL.deletingLastPathComponent().appendingPathComponent("unzipped", isDirectory: true)
-    try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
-    try unzipWithDitto(zipURL, to: stageDir)
-
-    let targetDictsDir = rimeDir.appendingPathComponent("dicts", isDirectory: true)
-    try fm.createDirectory(at: targetDictsDir, withIntermediateDirectories: true)
-
-    // Recursively find *.dict.yaml (supports flat zip root, nested dicts/, or single wrapper folder).
-    var dictFiles: [URL] = []
-    if let enumerator = fm.enumerator(
-      at: stageDir,
-      includingPropertiesForKeys: [.isDirectoryKey],
-      options: [.skipsHiddenFiles]
-    ) {
-      for case let url as URL in enumerator {
-        if url.lastPathComponent == "__MACOSX" {
-          enumerator.skipDescendants()
-          continue
-        }
-        if url.lastPathComponent.hasSuffix(".dict.yaml") {
-          dictFiles.append(url)
-        }
-      }
+  private func downloadFile(from url: URL, to dest: URL, expectedSize: Int64, digest: String?) async throws {
+    let id = activeRunID
+    guard expectedSize > 0, expectedSize <= 1024 * 1024 * 1024, let digest,
+          digest.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil,
+          url.scheme == "https", url.host == "github.com", url.path.contains("/releases/download/"),
+          url.user == nil, url.password == nil, url.port == nil else {
+      throw Self.makeError(L("下载地址、大小或校验信息无效", "Invalid download URL, size or digest"))
     }
-    guard !dictFiles.isEmpty else {
-      throw makeError(L("词库包中未找到词表文件", "No dictionary files found in archive"))
-    }
-
-    var copied = 0
-    for src in dictFiles {
-      let dst = targetDictsDir.appendingPathComponent(src.lastPathComponent)
-      try replaceFileAtomically(from: src, to: dst)
-      copied += 1
-    }
-    return copied
-  }
-
-  private nonisolated static func installWanxiangSchemaZip(_ zipURL: URL, into rimeDir: URL) throws -> Int {
-    let fm = FileManager.default
-    try fm.createDirectory(at: rimeDir, withIntermediateDirectories: true)
-    let stageDir = zipURL.deletingLastPathComponent().appendingPathComponent("unzipped", isDirectory: true)
-    try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
-    try unzipWithDitto(zipURL, to: stageDir)
-
-    // Determine content root (handle archives wrapped in a single top folder)
-    var contentRoot = stageDir
-    if let topItems = try? fm.contentsOfDirectory(at: stageDir, includingPropertiesForKeys: [.isDirectoryKey]) {
-      let visible = topItems.filter { !$0.lastPathComponent.hasPrefix(".") && $0.lastPathComponent != "__MACOSX" }
-      if visible.count == 1,
-         let isDir = try? visible[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory,
-         isDir {
-        contentRoot = visible[0]
-      }
-    }
-
-    let protectedTopLevel: Set<String> = [
-      "installation.yaml",
-      "user.yaml",
-      "personal.dict.yaml",
-      "custom_phrase.dict.yaml",
-      "custom_dicts",
-      "custom",
-      "sync",
-      "build",
-      "__MACOSX",
-    ]
-    let preserveExistingFiles: Set<String> = [
-      "custom_phrase.txt",
-    ]
-
-    var count = 0
-    guard let enumerator = fm.enumerator(
-      at: contentRoot,
-      includingPropertiesForKeys: [.isDirectoryKey],
-      options: [.skipsHiddenFiles]
-    ) else {
-      throw makeError(L("无法读取方案压缩包", "Unable to read schema archive"))
-    }
-
-    let rootPath = contentRoot.standardizedFileURL.path
-    for case let itemURL as URL in enumerator {
-      let fullPath = itemURL.standardizedFileURL.path
-      guard fullPath.hasPrefix(rootPath + "/") else { continue }
-      let rel = String(fullPath.dropFirst(rootPath.count + 1))
-      let firstComp = rel.split(separator: "/").first.map(String.init) ?? rel
-
-      // Never overwrite user configs, custom dicts, userdbs, sync folders, or custom Lua guards
-      let isExistingPreserved = !rel.contains("/")
-        && preserveExistingFiles.contains(firstComp)
-        && fm.fileExists(atPath: rimeDir.appendingPathComponent(rel).path)
-      if protectedTopLevel.contains(firstComp)
-        || firstComp.hasSuffix(".userdb")
-        || firstComp.hasSuffix(".userdb.txt")
-        || (!rel.contains("/") && firstComp.hasSuffix(".custom.yaml"))
-        || rel == "lua/user_dict_guard.lua"
-        || isExistingPreserved {
-        if (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-          enumerator.skipDescendants()
-        }
-        continue
-      }
-
-      let isDir = (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-      let dstURL = rimeDir.appendingPathComponent(rel)
-      if isDir {
-        try fm.createDirectory(at: dstURL, withIntermediateDirectories: true)
-      } else {
-        try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try replaceFileAtomically(from: itemURL, to: dstURL)
-        count += 1
-      }
-    }
-
-    guard count > 0 else {
-      throw makeError(L("方案包中未找到可更新的文件", "No updatable files found in schema archive"))
-    }
-    return count
-  }
-
-  private nonisolated static func installGrammarModel(_ downloadedURL: URL, into rimeDir: URL) throws {
-    try FileManager.default.createDirectory(at: rimeDir, withIntermediateDirectories: true)
-    let vals = try downloadedURL.resourceValues(forKeys: [.fileSizeKey])
-    let size = Int64(vals.fileSize ?? 0)
-    guard size > 50_000_000 else {
-      throw makeError(L("下载的语法模型文件不完整", "Downloaded grammar model appears incomplete"))
-    }
-    let dst = rimeDir.appendingPathComponent("wanxiang-lts-zh-hans.gram")
-    try replaceFileAtomically(from: downloadedURL, to: dst)
-  }
-
-  private nonisolated static func replaceFileAtomically(from src: URL, to dst: URL) throws {
-    let fm = FileManager.default
-    let tmpDst = dst.deletingLastPathComponent()
-      .appendingPathComponent(".\(dst.lastPathComponent).tmp-\(UUID().uuidString)")
-    try? fm.removeItem(at: tmpDst)
-    try fm.copyItem(at: src, to: tmpDst)
-    if fm.fileExists(atPath: dst.path) {
-      _ = try fm.replaceItemAt(dst, withItemAt: tmpDst)
-    } else {
-      try fm.moveItem(at: tmpDst, to: dst)
-    }
-  }
-
-  private nonisolated static func unzipWithDitto(_ zipURL: URL, to destDir: URL) throws {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-    proc.arguments = ["-xk", zipURL.path, destDir.path]
-    let pipe = Pipe()
-    proc.standardError = pipe
-    try proc.run()
-    proc.waitUntilExit()
-    guard proc.terminationStatus == 0 else {
-      throw makeError(L("解压更新包失败", "Failed to extract update archive"))
-    }
-  }
-
-  // MARK: - Download with Progress
-
-  private func downloadFile(from url: URL, to dest: URL, expectedSize: Int64) async throws {
-    try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-        let delegate = UpdateDownloadDelegate(
-          destURL: dest,
-          fallbackTotal: expectedSize,
-          onProgress: { [weak self] written, total in
-            Task { @MainActor [weak self] in
-              guard let self else { return }
-              if total > 0 {
-                self.activeProgress = min(0.99, Double(written) / Double(total))
-                self.activePhase = L(
-                  "正在下载 · \(Self.formatBytes(written)) / \(Self.formatBytes(total))",
-                  "Downloading · \(Self.formatBytes(written)) / \(Self.formatBytes(total))"
-                )
-              } else {
-                self.activeProgress = nil
-                self.activePhase = L(
-                  "正在下载 · \(Self.formatBytes(written))",
-                  "Downloading · \(Self.formatBytes(written))"
-                )
-              }
-            }
-          },
-          onComplete: { result in
-            cont.resume(with: result)
+    try Task.checkCancellation()
+    defer { activeSessionDownload = nil }
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      let delegate = UpdateDownloadDelegate(destURL: dest, fallbackTotal: expectedSize,
+        onProgress: { [weak self] written, total in
+          Task { @MainActor [weak self] in
+            guard let self, self.activeRunID == id, self.activeSessionDownload != nil,
+                  !self.isCommitting, self.activeDownloadTask?.isCancelled == false else { return }
+            self.activeProgress = min(0.99, Double(written) / Double(total))
+            self.activePhase = L("正在下载", "Downloading") + " · \(Self.formatBytes(written)) / \(Self.formatBytes(total))"
           }
-        )
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 1800
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        var req = URLRequest(url: url)
-        req.setValue("Momonga/1.2", forHTTPHeaderField: "User-Agent")
-        let task = session.downloadTask(with: req)
-        Task { @MainActor [weak self] in
-          self?.activeSessionDownload = task
-        }
-        task.resume()
-      }
-    } onCancel: {
-      Task { @MainActor [weak self] in
-        self?.activeSessionDownload?.cancel()
-      }
+        }, onComplete: { cont.resume(with: $0) })
+      let config = URLSessionConfiguration.ephemeral
+      config.timeoutIntervalForRequest = 30
+      config.timeoutIntervalForResource = 1800
+      let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+      var req = URLRequest(url: url)
+      req.setValue("Momonga", forHTTPHeaderField: "User-Agent")
+      let task = session.downloadTask(with: req)
+      activeSessionDownload = task
+      task.resume()
     }
+    activeSessionDownload = nil
+    try Task.checkCancellation()
+    try await Self.verifyFile(dest, size: expectedSize, digest: digest)
+  }
+
+  private nonisolated static func verifyFile(_ file: URL, size: Int64, digest: String) async throws {
+    try UpdateArchive.verify(file, size: size, digest: digest)
   }
 
   // MARK: - GitHub API Helpers
@@ -925,7 +611,9 @@ final class WanxiangUpdateManager: ObservableObject {
     let htmlURL = (obj["html_url"] as? String).flatMap { URL(string: $0) }
     guard let matched = assets.first(where: { ($0["name"] as? String) == assetName }),
           let dlStr = matched["browser_download_url"] as? String,
-          let dlURL = URL(string: dlStr) else {
+          let dlURL = URL(string: dlStr), dlURL.host == "github.com",
+          dlURL.path == "/" + url.pathComponents.dropFirst(2).prefix(2).joined(separator: "/")
+            + "/releases/download/" + tag + "/" + assetName else {
       throw makeError(L("未找到更新文件 \(assetName)", "Asset \(assetName) not found"))
     }
     let size = (matched["size"] as? NSNumber)?.int64Value ?? 0
@@ -936,7 +624,8 @@ final class WanxiangUpdateManager: ObservableObject {
       updatedAt: updatedAt,
       downloadURL: dlURL,
       sizeBytes: size,
-      releasePageURL: htmlURL
+      releasePageURL: htmlURL,
+      digest: matched["digest"] as? String
     )
   }
 
@@ -948,188 +637,38 @@ final class WanxiangUpdateManager: ObservableObject {
     req.setValue("Momonga/1.2", forHTTPHeaderField: "User-Agent")
     req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
     let (data, resp) = try await URLSession.shared.data(for: req)
-    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-          let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+      throw makeError(L("检查版本失败", "Failed to check version"))
+    }
+    return try parseGitHubRelease(data, apiURL: url)
+  }
+
+  nonisolated static func parseGitHubRelease(_ data: Data, apiURL url: URL) throws -> CoreReleaseInfo {
+    guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let tag = obj["tag_name"] as? String, !tag.isEmpty else {
       throw makeError(L("检查版本失败", "Failed to check version"))
     }
     let publishedAt = (obj["published_at"] as? String).flatMap { parseISO8601($0) }
     let htmlURL = (obj["html_url"] as? String).flatMap { URL(string: $0) }
-    var zipURL: URL?
-    var zipSize: Int64?
-    if let assets = obj["assets"] as? [[String: Any]] {
-      let zipAssets = assets.filter {
-        guard let name = ($0["name"] as? String)?.lowercased() else { return false }
-        return name.hasSuffix(".zip")
-      }
-      let preferred = zipAssets.first(where: {
-        let name = ($0["name"] as? String)?.lowercased() ?? ""
-        return name.contains("momonga") || name.contains("arm64") || name.contains("macos")
-      }) ?? zipAssets.first
-      if let chosen = preferred,
-         let dlStr = chosen["browser_download_url"] as? String,
-         let dl = URL(string: dlStr) {
-        zipURL = dl
-        zipSize = (chosen["size"] as? NSNumber)?.int64Value
-      }
+    guard tag.range(of: #"^v[0-9]+(\.[0-9]+){2,3}$"#, options: .regularExpression) != nil else {
+      throw makeError(L("版本格式无效", "Invalid release version"))
     }
-    return CoreReleaseInfo(
-      latestTag: tag,
-      publishedAt: publishedAt,
-      releaseURL: htmlURL,
-      downloadURL: zipURL,
-      assetSizeBytes: zipSize
-    )
-  }
-
-  // MARK: - Momonga App & IME Self-Installer Helpers
-
-  private struct ExtractedMomongaBundles: Sendable {
-    let studioAppURL: URL
-    let imeAppURL: URL?
-  }
-
-  private nonisolated static func extractAndVerifyMomongaZip(_ zipURL: URL, stageDir: URL) throws -> ExtractedMomongaBundles {
-    let fm = FileManager.default
-    let extractDir = stageDir.appendingPathComponent("extracted", isDirectory: true)
-    try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-    proc.arguments = ["-xk", zipURL.path, extractDir.path]
-    proc.standardOutput = FileHandle.nullDevice
-    proc.standardError = FileHandle.nullDevice
-    try proc.run()
-    proc.waitUntilExit()
-    guard proc.terminationStatus == 0 else {
-      throw makeError(L("解压小飞鼠安装包失败", "Failed to extract Momonga archive"))
+    let assets = obj["assets"] as? [[String: Any]] ?? []
+    let name = ReleaseVerifier.archiveName(version: String(tag.dropFirst()))
+    let archive = assets.first { ($0["name"] as? String) == name }
+    let sig = assets.first { ($0["name"] as? String) == name + ".sig" }
+    let prefix = String(url.path.dropFirst("/repos".count).dropLast("latest".count)) + "download/" + tag + "/"
+    func download(_ entry: [String: Any]?) -> URL? {
+      guard let text = entry?["browser_download_url"] as? String,
+            let url = URL(string: text), url.host == "github.com", url.scheme == "https",
+            let filename = entry?["name"] as? String,
+            url.path == prefix + filename else { return nil }
+      return url
     }
-
-    var studioApp: URL?
-    var imeApp: URL?
-    if let enumerator = fm.enumerator(
-      at: extractDir,
-      includingPropertiesForKeys: [.isDirectoryKey],
-      options: [.skipsHiddenFiles]
-    ) {
-      for case let url as URL in enumerator {
-        guard url.pathExtension == "app" else { continue }
-        enumerator.skipDescendants()
-        let plistURL = url.appendingPathComponent("Contents/Info.plist")
-        guard let dict = NSDictionary(contentsOf: plistURL),
-              let bid = dict["CFBundleIdentifier"] as? String else { continue }
-        if bid == "app.momonga.studio",
-           fm.isExecutableFile(atPath: url.appendingPathComponent("Contents/MacOS/Momonga").path) {
-          studioApp = url
-        } else if bid == "app.momonga.inputmethod.Momonga",
-                  fm.isExecutableFile(atPath: url.appendingPathComponent("Contents/MacOS/MomongaIME").path) {
-          imeApp = url
-        }
-      }
-    }
-
-    guard let validStudio = studioApp else {
-      throw makeError(L("更新包中未找到有效的小飞鼠应用", "Valid Momonga app bundle not found in archive"))
-    }
-    return ExtractedMomongaBundles(studioAppURL: validStudio, imeAppURL: imeApp)
-  }
-
-  private nonisolated static func installUpdatedInputMethod(from newIMEURL: URL, restartIME: Bool = true) throws {
-    let fm = FileManager.default
-    let inputMethodsDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods", isDirectory: true)
-    let targetURL = inputMethodsDir.appendingPathComponent("Momonga.app", isDirectory: true)
-    let backupURL = inputMethodsDir.appendingPathComponent("Momonga.app.update-bak", isDirectory: true)
-    try fm.createDirectory(at: inputMethodsDir, withIntermediateDirectories: true)
-    try? fm.removeItem(at: backupURL)
-
-    // Remove quarantine attribute on extracted bundle if present
-    let xattr = Process()
-    xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-    xattr.arguments = ["-dr", "com.apple.quarantine", newIMEURL.path]
-    xattr.standardOutput = FileHandle.nullDevice
-    xattr.standardError = FileHandle.nullDevice
-    try? xattr.run()
-    xattr.waitUntilExit()
-
-    if fm.fileExists(atPath: targetURL.path) {
-      try fm.moveItem(at: targetURL, to: backupURL)
-    }
-    do {
-      try fm.copyItem(at: newIMEURL, to: targetURL)
-      try? fm.removeItem(at: backupURL)
-    } catch {
-      if fm.fileExists(atPath: backupURL.path) {
-        try? fm.moveItem(at: backupURL, to: targetURL)
-      }
-      throw error
-    }
-
-    let dirCFURL = URL(fileURLWithPath: targetURL.path, isDirectory: true) as CFURL
-    RimeConfigManager.runOnMainSync {
-      _ = TISRegisterInputSource(dirCFURL)
-    }
-
-    if restartIME {
-      RimeConfigManager.clearIMELaunchGuard()
-      let pkill = Process()
-      pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-      pkill.arguments = ["-x", "MomongaIME"]
-      pkill.standardOutput = FileHandle.nullDevice
-      pkill.standardError = FileHandle.nullDevice
-      try? pkill.run()
-      pkill.waitUntilExit()
-    }
-  }
-
-  private static func resolveInstalledAppBundleURL() -> URL {
-    let cur = Bundle.main.bundleURL
-    if cur.pathExtension == "app" && FileManager.default.isWritableFile(atPath: cur.deletingLastPathComponent().path) {
-      return cur
-    }
-    return URL(fileURLWithPath: "/Applications/小飞鼠.app", isDirectory: true)
-  }
-
-  private static func scheduleAppSwapAndRelaunch(stagedAppURL: URL, targetAppURL: URL, stageDir: URL) throws {
-    let pid = ProcessInfo.processInfo.processIdentifier
-    let scriptURL = stageDir.appendingPathComponent("apply_update.sh")
-    let backupPath = targetAppURL.path + ".update-bak"
-    let script = """
-    #!/bin/sh
-    TARGET="$1"
-    STAGED="$2"
-    BACKUP="$3"
-    STAGE_DIR="$4"
-    PID="$5"
-
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      kill -0 "$PID" 2>/dev/null || break
-      sleep 0.25
-    done
-
-    /usr/bin/xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
-    rm -rf "$BACKUP"
-    if [ -e "$TARGET" ]; then
-      mv "$TARGET" "$BACKUP" || exit 1
-    fi
-    if /usr/bin/ditto "$STAGED" "$TARGET"; then
-      rm -rf "$BACKUP"
-      /usr/bin/open "$TARGET"
-    else
-      rm -rf "$TARGET"
-      [ -e "$BACKUP" ] && mv "$BACKUP" "$TARGET"
-      /usr/bin/open "$TARGET"
-    fi
-    rm -rf "$STAGE_DIR"
-    """
-    try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-    proc.arguments = [scriptURL.path, targetAppURL.path, stagedAppURL.path, backupPath, stageDir.path, "\(pid)"]
-    proc.standardOutput = FileHandle.nullDevice
-    proc.standardError = FileHandle.nullDevice
-    try proc.run()
+    return CoreReleaseInfo(latestTag: tag, publishedAt: publishedAt, releaseURL: htmlURL,
+      downloadURL: download(archive), assetSizeBytes: (archive?["size"] as? NSNumber)?.int64Value,
+      digest: archive?["digest"] as? String, signatureURL: download(sig),
+      signatureSize: (sig?["size"] as? NSNumber)?.int64Value, signatureDigest: sig?["digest"] as? String)
   }
 
   private nonisolated static func parseISO8601(_ str: String) -> Date? {
@@ -1146,7 +685,8 @@ final class WanxiangUpdateManager: ObservableObject {
     if s.hasPrefix("http://github.com/") { s = String(s.dropFirst("http://github.com/".count)) }
     s = s.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     let parts = s.split(separator: "/")
-    guard parts.count >= 2 else { return "" }
+    guard parts.count == 2, parts.allSatisfy({ !$0.hasPrefix(".") && $0.utf8.count <= 100
+      && $0.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }) }) else { return "" }
     return "\(parts[0])/\(parts[1])"
   }
 
@@ -1246,8 +786,22 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
     totalBytesWritten: Int64,
     totalBytesExpectedToWrite: Int64
   ) {
-    let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : fallbackTotal
-    onProgress(totalBytesWritten, total)
+    if totalBytesWritten > fallbackTotal {
+      downloadTask.cancel()
+      finish(.failure(UpdateArchive.error(L("下载超出预期大小", "Download too large"))), session: session)
+      return
+    }
+    onProgress(totalBytesWritten, fallbackTotal)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                  newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+    let hosts = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
+    guard let url = request.url, url.scheme == "https", let host = url.host, hosts.contains(host) else {
+      completionHandler(nil)
+      return
+    }
+    completionHandler(request)
   }
 
   func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {

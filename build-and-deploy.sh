@@ -2,46 +2,38 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-APP="$HOME/Library/Input Methods/Momonga.app"
+source "$ROOT/scripts/build-common.sh"
+APP="$WORK/Momonga.app"
+[[ ! -e "$STAGE/Momonga.app" ]] || { echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1; }
 BUNDLE_ID="app.momonga.inputmethod.Momonga"
 EXEC_NAME="MomongaIME"
 CONN_NAME="${BUNDLE_ID}_Connection"
 SRC="$ROOT/squirrel/sources"
 INC="$ROOT/squirrel/include"
-OUT="$ROOT/.momonga-ime-bin"
+OUT="$WORK/MomongaIME"
 ENT="$ROOT/squirrel.entitlements"
 
-# Seed Momonga.app Frameworks & SharedSupport from an existing Squirrel.app if not yet present
-if [ ! -d "$APP/Contents/Frameworks" ]; then
-  SEED_APP=""
-  for candidate in "${LIBRIME_SEED_APP:-}" "$HOME/Library/Input Methods/Squirrel.app" "/Library/Input Methods/Squirrel.app"; do
-    if [ -n "$candidate" ] && [ -d "$candidate/Contents/Frameworks" ]; then
-      SEED_APP="$candidate"
-      break
-    fi
-  done
-  if [ -n "$SEED_APP" ]; then
-    echo "==> Seeding $APP runtime libraries from $SEED_APP..."
-    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-    ditto "$SEED_APP/Contents/Frameworks" "$APP/Contents/Frameworks"
-    rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
-    if [ -d "$SEED_APP/Contents/SharedSupport" ]; then
-      ditto "$SEED_APP/Contents/SharedSupport" "$APP/Contents/SharedSupport"
-    fi
-    if [ -d "$SEED_APP/Contents/Resources" ]; then
-      ditto "$SEED_APP/Contents/Resources" "$APP/Contents/Resources"
-    fi
-    for helper in rime_deployer rime_dict_manager rime-install; do
-      if [ -f "$SEED_APP/Contents/MacOS/$helper" ]; then
-        cp "$SEED_APP/Contents/MacOS/$helper" "$APP/Contents/MacOS/$helper"
-      fi
-    done
-    [ -f "$SEED_APP/Contents/PkgInfo" ] && cp "$SEED_APP/Contents/PkgInfo" "$APP/Contents/PkgInfo"
-  else
-    echo "ERROR: librime.1.dylib not found. Install upstream Squirrel.app or set LIBRIME_SEED_APP." >&2
-    exit 1
-  fi
+# Verify a private copy of the upstream runtime before expanding it.
+PKG="$WORK/Squirrel.pkg"
+if [[ -n "${MOMONGA_SQUIRREL_PKG:-}" ]]; then
+  cp "$MOMONGA_SQUIRREL_PKG" "$PKG"
+else
+  curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+    -H 'Accept: application/octet-stream' \
+    https://api.github.com/repos/rime/squirrel/releases/assets/798835418 -o "$PKG"
 fi
+expected=2ec51af09c108e4b1dbb04e518c114c3e652d399a184b0b5f41f31bc9d4f3346
+[[ "$(shasum -a 256 "$PKG" | cut -d ' ' -f1)" == "$expected" ]] || { echo "Squirrel runtime checksum mismatch" >&2; exit 1; }
+pkgutil --expand-full "$PKG" "$WORK/runtime"
+SEED="$WORK/runtime/Squirrel-component.pkg/Payload/Squirrel.app/Contents"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
+for dir in SharedSupport Resources Frameworks/rime-plugins; do
+  ditto "$SEED/$dir" "$APP/Contents/$dir"
+done
+cp "$SEED/Frameworks/librime.1.dylib" "$APP/Contents/Frameworks/"
+cp "$SEED/MacOS/rime_deployer" "$SEED/MacOS/rime_dict_manager" "$APP/Contents/MacOS/"
+cp "$ROOT/squirrel/data/squirrel.yaml" "$APP/Contents/SharedSupport/"
+install_notices
 
 FW="$APP/Contents/Frameworks"
 
@@ -64,25 +56,17 @@ swiftc -O \
   -o "$OUT"
 
 echo "==> Verifying ObjC controller class name matches Info.plist (${EXEC_NAME}.SquirrelInputController)..."
-if ! nm "$OUT" | grep -q "_OBJC_CLASS_\$__TtC10MomongaIME23SquirrelInputController"; then
+if ! nm "$OUT" | grep "_OBJC_CLASS_\$__TtC10MomongaIME23SquirrelInputController" >/dev/null; then
   echo "ERROR: Missing _OBJC_CLASS_\$__TtC10MomongaIME23SquirrelInputController in binary!" >&2
   exit 1
 fi
 echo "OK: _TtC10MomongaIME23SquirrelInputController verified."
 
-# Preserve current external icon style (momonga vs zhong)
-ACTIVE_ICON_FILE="rime-momonga.pdf"
-if [ -f "$APP/Contents/Info.plist" ] && grep -q "rime-zhong.pdf" "$APP/Contents/Info.plist" 2>/dev/null; then
-  ACTIVE_ICON_FILE="rime-zhong.pdf"
-fi
+case "${MOMONGA_ICON:-momonga}" in
+  momonga|zhong) ACTIVE_ICON_FILE="rime-${MOMONGA_ICON:-momonga}.pdf" ;;
+  *) echo "Unknown input source icon" >&2; exit 1 ;;
+esac
 
-echo "==> Deploying & signing $APP (icon: $ACTIVE_ICON_FILE)..."
-pkill -x "$EXEC_NAME" || true
-sleep 0.5
-
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-rm -f "$APP/Contents/MacOS/Squirrel"
-rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
 cp "$OUT" "$APP/Contents/MacOS/$EXEC_NAME"
 chmod +x "$APP/Contents/MacOS/$EXEC_NAME"
 rm -f "$OUT"
@@ -95,10 +79,8 @@ done
 if [ -f "$APP/Contents/Resources/$ACTIVE_ICON_FILE" ]; then
   cp "$APP/Contents/Resources/$ACTIVE_ICON_FILE" "$APP/Contents/Resources/rime.pdf"
 fi
-if [ -f "$ROOT/SquirrelStudio/Resources/Momonga.icns" ]; then
-  cp "$ROOT/SquirrelStudio/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
-  rm -f "$APP/Contents/Resources/Rime.icns"
-fi
+cp "$ROOT/SquirrelStudio/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
+rm -f "$APP/Contents/Resources/Rime.icns"
 
 cat > "$APP/Contents/Info.plist" << PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -128,11 +110,11 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>$MOMONGA_VERSION</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>$MOMONGA_BUILD</string>
 	<key>ComponentInputModeDict</key>
 	<dict>
 		<key>tsInputModeListKey</key>
@@ -274,74 +256,13 @@ plutil -replace menu_settings -string "Settings…" "$APP/Contents/Resources/en.
 plutil -replace "Sync user data" -string "Sync User Data" "$APP/Contents/Resources/en.lproj/Localizable.strings"
 plutil -replace menu_open_config_folder -string "Open Config Folder" "$APP/Contents/Resources/en.lproj/Localizable.strings"
 
-find "$APP" -name "*.cstemp" -delete
-rm -rf "$APP/Contents/_CodeSignature"
-codesign --force --deep --sign - --entitlements "$ENT" "$APP"
-codesign --verify --deep --strict "$APP"
-
-echo "==> Registering & activating ${BUNDLE_ID}.Hans..."
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
-CACHE_DIR="$(dirname "${TMPDIR%/}")/C"
-if ! strings "$CACHE_DIR/com.apple.IntlDataCache.le.kbdx" "$CACHE_DIR/com.apple.IntlDataCache.le" 2>/dev/null | grep -q "${BUNDLE_ID}"; then
-  # Only restart imklaunchagent on first-time registration; killing it while apps like Safari are open
-  # invalidates their cached XPC broker channel.
-  pkill -x imklaunchagent || true
-  sleep 0.5
-fi
-# IMPORTANT: CFURL MUST have isDirectory=true so macOS persists Momonga into IntlDataCache!
-/usr/bin/python3 - << 'PYEOF'
-import ctypes as c, os, sys
-cf = c.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
-hi = c.CDLL('/System/Library/Frameworks/Carbon.framework/Carbon')
-path = os.fsencode(os.path.expanduser('~/Library/Input Methods/Momonga.app'))
-cf.CFURLCreateFromFileSystemRepresentation.restype = c.c_void_p
-url = cf.CFURLCreateFromFileSystemRepresentation(None, path, c.c_long(len(path)), True)
-rc = hi.TISRegisterInputSource(c.c_void_p(url))
-print("TISRegisterInputSource:", rc)
-if rc != 0:
-    sys.exit(1)
-PYEOF
-
-swift - << 'EOF'
-import AppKit
-import Carbon
-
-_ = NSApplication.shared
-func find(_ id: String) -> TISInputSource? {
-  let list = TISCreateInputSourceList([kTISPropertyInputSourceID as String: id] as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource]
-  return list?.first
-}
-
-// Enable & select new Momonga input source
-if let p = find("app.momonga.inputmethod.Momonga") { _ = TISEnableInputSource(p) }
-if let h = find("app.momonga.inputmethod.Momonga.Hans") {
-  _ = TISEnableInputSource(h)
-  _ = TISSelectInputSource(h)
-} else {
-  fputs("ERROR: app.momonga.inputmethod.Momonga.Hans missing after registration!\n", stderr)
-  exit(1)
-}
-
-RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-if let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-   let raw = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) {
-  print("CURRENT:", Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String)
-}
-EOF
-
-rm -f "$HOME/Library/Caches/com.apple.tiswitcher.cache"
-pkill -x TextInputMenuAgent || true
-pkill -x TextInputSwitcher || true
-pkill -9 -x CursorUIViewService || true
-
-echo "==> Verifying IntlDataCache persistence..."
-CACHE_DIR="$(dirname "${TMPDIR%/}")/C"
-if ! strings "$CACHE_DIR/com.apple.IntlDataCache.le.kbdx" "$CACHE_DIR/com.apple.IntlDataCache.le" 2>/dev/null | grep -q "app.momonga.inputmethod.Momonga"; then
-  echo "ERROR: Momonga not persisted in IntlDataCache!" >&2
-  exit 1
-fi
-echo "OK: Momonga persisted in IntlDataCache."
-
-echo "==> Verifying live process & IMK Mach endpoint..."
-ps -axo pid,rss,comm | grep -E 'MomongaIME|Squirrel' | grep -v grep || true
-launchctl print "gui/$(id -u)" | grep -i "${CONN_NAME}" || true
+source "$ROOT/scripts/signed-runtime.sh"
+for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/rime_*; do
+  if reuse_signed_component "$component"; then
+    echo "Reused verified signature: ${component##*/}"
+  else
+    sign_code "$component"
+  fi
+done
+sign_code --entitlements "$ENT" "$APP"
+stage_app

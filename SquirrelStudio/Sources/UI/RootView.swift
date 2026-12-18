@@ -26,6 +26,19 @@ struct StudioRootView: View {
         .background(Color.canvas.ignoresSafeArea())
     }
     .buttonBorderShape(.capsule)
+    .disabled(coordinator.applyingConfiguration)
+    .overlay {
+      if coordinator.applyingConfiguration {
+        ProgressView(L("正在应用配置…", "Applying settings…"))
+          .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+      }
+    }
+    .alert(L("存储错误", "Storage Error"), isPresented: Binding(
+      get: { coordinator.storageError != nil },
+      set: { if !$0 { coordinator.storageError = nil } }
+    )) {
+      Button(L("好", "OK")) { coordinator.storageError = nil }
+    } message: { Text(coordinator.storageError ?? "") }
     .toolbar(removing: .title)
     .environment(\.locale, l10n.locale)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -40,9 +53,9 @@ struct StudioRootView: View {
     case .inputMethod: InputMethodPage(coordinator: coordinator)
     case .dictionary: DictionaryPage(coordinator: coordinator)
     case .home: HomePage(coordinator: coordinator, nav: nav)
-    case .voice: VoicePage(coordinator: coordinator)
-    case .recognition: RecognitionPage(coordinator: coordinator)
-    case .polish: PolishPage(coordinator: coordinator)
+    case .voice: VoicePage(coordinator: coordinator, nav: nav)
+    case .recognition: RecognitionPage(coordinator: coordinator, nav: nav)
+    case .polish: PolishPage(coordinator: coordinator, nav: nav)
     case .general: GeneralPage(coordinator: coordinator, nav: nav)
     }
   }
@@ -78,7 +91,7 @@ private struct Sidebar: View {
       ScrollView(.vertical, showsIndicators: false) {
         VStack(alignment: .leading, spacing: 18) {
           sidebarGroup(L("输入法", "Input Method"), pages: [.appearance, .inputMethod, .dictionary])
-          sidebarGroup(L("听写", "Dictation"), pages: [.home, .voice, .recognition, .polish])
+          sidebarGroup(L("听写", "Dictation"), pages: [.recognition, .voice, .polish, .home])
           sidebarGroup(L("系统", "System"), pages: [.general])
         }
         .padding(.horizontal, 10)
@@ -87,7 +100,12 @@ private struct Sidebar: View {
 
       Spacer(minLength: 0)
 
-      SidebarStatus(coordinator: coordinator)
+      Button { nav.showDictationSettings() } label: {
+        SidebarStatus(coordinator: coordinator)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help(L("前往语音识别", "Open Speech Recognition"))
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
@@ -109,9 +127,11 @@ private struct Sidebar: View {
           namespace: selectionNamespace
         ) {
           withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
-            nav.selection = page
+            if page == .recognition { nav.showDictationSettings() }
+            else { nav.selection = page }
           }
         }
+        .opacity(!coordinator.settings.dictationEnabled && (page == .voice || page == .polish) ? 0.55 : 1)
       }
     }
   }
@@ -181,7 +201,7 @@ private struct SidebarItemRow: View {
   }
 }
 
-/// Dictation status indicator and global enable toggle in the sidebar footer.
+/// Show status here and route changes to the main dictation switch.
 private struct SidebarStatus: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
@@ -191,16 +211,12 @@ private struct SidebarStatus: View {
     if !coordinator.settings.dictationEnabled { return (L("听写已关闭", "Dictation Off"), .secondary.opacity(0.45), false) }
     if coordinator.isRecording { return (L("正在听写", "Dictating…"), .danger, true) }
     if coordinator.isProcessing { return (L("正在整理", "Polishing…"), .accentColor, true) }
-    if coordinator.hotKeyStatus != noErr { return (L("快捷键冲突", "Shortcut Conflict"), .warn, true) }
+    if !coordinator.hotKeyConflicts.isEmpty {
+      let partial = coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
+      return (partial ? L("部分快捷键冲突", "Shortcut in Use") : L("快捷键冲突", "Shortcut Conflict"), .warn, true)
+    }
     if coordinator.micAuthStatus == .denied { return (L("麦克风未授权", "Mic Access Needed"), .warn, true) }
     return (L("听写已就绪", "Dictation Ready"), .ok, true)
-  }
-
-  private var enabledBinding: Binding<Bool> {
-    Binding(
-      get: { coordinator.settings.dictationEnabled },
-      set: { enabled in coordinator.updateSettings { $0.dictationEnabled = enabled } }
-    )
   }
 
   var body: some View {
@@ -219,11 +235,6 @@ private struct SidebarStatus: View {
           .foregroundStyle(coordinator.isRecording || coordinator.isProcessing ? Color.primary : Color.secondary)
           .lineLimit(1)
         Spacer(minLength: 8)
-        Toggle("", isOn: enabledBinding)
-          .toggleStyle(.switch)
-          .controlSize(.mini)
-          .labelsHidden()
-          .help(coordinator.settings.dictationEnabled ? L("关闭听写", "Turn Off Dictation") : L("开启听写", "Turn On Dictation"))
       }
       .padding(.horizontal, 16)
       .frame(height: 40)

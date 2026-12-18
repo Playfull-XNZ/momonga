@@ -101,8 +101,14 @@ final class RimeConfigManager: Sendable {
   private let squirrelAppURL: URL
   private let squirrelBinPath: String
 
-  private init() {
-    let home = FileManager.default.homeDirectoryForCurrentUser
+  private let home: URL
+  private let request: @Sendable () async -> Bool
+  private var settingsFile: URL { home.appendingPathComponent("Library/Application Support/Momonga/settings.json") }
+
+  init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+       request: @escaping @Sendable () async -> Bool = { await RimeConfigManager.requestDeployment() }) {
+    self.home = home
+    self.request = request
     rimeDir = home.appendingPathComponent("Library/Rime", isDirectory: true)
     squirrelCustomURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
@@ -198,16 +204,31 @@ final class RimeConfigManager: Sendable {
     return snap
   }
 
-  func saveAndReload(_ snap: RimeSettingsSnapshot) -> Bool {
-    try? FileManager.default.createDirectory(at: rimeDir, withIntermediateDirectories: true)
+  func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil) async -> Bool {
+    await RimeMutations.shared.run {
+      do {
+        var files = try self.patchedFiles(snap)
+        if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
+        try await self.commit(files)
+        return true
+      } catch { return false }
+    }
+  }
+
+  private func readText(_ url: URL, fallback: String) throws -> String {
+    guard FileManager.default.fileExists(atPath: url.path) else { return fallback }
+    return try String(contentsOf: url, encoding: .utf8)
+  }
+
+  private func patchedFiles(_ snap: RimeSettingsSnapshot) throws -> [URL:Data] {
 
     // 1. Patch squirrel.custom.yaml cleanly preserving all color schemes & comments
-    var sqText = (try? String(contentsOf: squirrelCustomURL, encoding: .utf8)) ?? "patch:\n"
+    var sqText = try readText(squirrelCustomURL, fallback: "patch:\n")
     sqText = upsertPatchKey(in: sqText, key: "status_icon/show", value: snap.hideMenuStatusIcon ? "false" : "true")
     sqText = upsertPatchKey(in: sqText, key: "show_notifications_when", value: snap.hideStatusPopup ? "never" : "appropriate")
     sqText = upsertPatchKey(in: sqText, key: "style/capsule", value: snap.capsuleEnabled ? "true" : "false")
     if snap.capsuleEnabled {
-      // Dynamic capsule requires linear layout & inline preedit (base squirrel.yaml defaults to stacked).
+      // Capsule layout requires linear candidates and inline preedit.
       sqText = upsertPatchKey(in: sqText, key: "style/candidate_list_layout", value: "linear")
       sqText = upsertPatchKey(in: sqText, key: "style/inline_preedit", value: "true")
     }
@@ -219,42 +240,115 @@ final class RimeConfigManager: Sendable {
     sqText = upsertPatchKey(in: sqText, key: "style/font_point", value: "\(snap.fontPoint)")
     sqText = upsertPatchKey(in: sqText, key: "style/capsule_show_chevron", value: snap.capsuleShowChevron ? "true" : "false")
     sqText = syncAsciiModeApps(in: sqText, apps: snap.asciiModeApps)
-    try? sqText.write(to: squirrelCustomURL, atomically: true, encoding: .utf8)
 
     // 2. Patch default.custom.yaml (page_size & Shift/CapsLock switch actions)
-    var defText = (try? String(contentsOf: defaultCustomURL, encoding: .utf8)) ?? "patch:\n"
+    var defText = try readText(defaultCustomURL, fallback: "patch:\n")
     defText = upsertPatchKey(in: defText, key: "menu/page_size", value: "\(snap.pageSize)")
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Shift_L", value: snap.shiftLAction.rawValue)
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Shift_R", value: snap.shiftRAction.rawValue)
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Caps_Lock", value: snap.capsLockAction.rawValue)
-    try? defText.write(to: defaultCustomURL, atomically: true, encoding: .utf8)
 
     // 3. Patch wanxiang.custom.yaml cleanly
-    var wxText = (try? String(contentsOf: wanxiangCustomURL, encoding: .utf8)) ?? "patch:\n"
+    var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
     wxText = upsertPatchKey(in: wxText, key: "switches/@3/reset", value: snap.emojiEnabled ? "1" : "0")
     wxText = upsertPatchKey(in: wxText, key: "switches/@5/reset", value: snap.contextReorderEnabled ? "1" : "0")
     wxText = upsertPatchKey(in: wxText, key: "translator/enable_correction", value: snap.enableCorrection ? "true" : "false")
     wxText = upsertPatchKey(in: wxText, key: "translator/contextual_suggestions", value: snap.contextualSuggestions ? "true" : "false")
-    wxText = upsertPatchKey(in: wxText, key: "user_dict_guard/min_commits", value: "\(snap.userDictGuardMinCommits)")
+    if supportsWordGuard {
+      wxText = upsertPatchKey(in: wxText, key: "user_dict_guard/min_commits", value: "\(snap.userDictGuardMinCommits)")
+    }
+    let oldDot = readYAMLValue(in: wxText, key: "'punctuator/half_shape/`'")?.contains("·") ?? false
+    if snap.backtickMiddleDot != oldDot {
+      let source = try readText(rimeDir.appendingPathComponent("wanxiang.schema.yaml"), fallback: "")
+      let alphabet = (readYAMLValue(in: wxText, key: "speller/alphabet")
+        ?? readYAMLValue(in: source, key: "alphabet")
+        ?? "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA1234567890`;/\\")
+        .trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+      let value = alphabet.replacingOccurrences(of: "`", with: "") + (snap.backtickMiddleDot ? "" : "`")
+      wxText = upsertPatchKey(in: wxText, key: "speller/alphabet", value: "'" + value.replacingOccurrences(of: "'", with: "''") + "'")
+    }
     if snap.backtickMiddleDot {
-      wxText = upsertPatchKey(in: wxText, key: "speller/alphabet", value: "'zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;/\\'")
       wxText = upsertPatchKey(in: wxText, key: "'punctuator/half_shape/`'", value: "'·'")
       wxText = upsertPatchKey(in: wxText, key: "'punctuator/full_shape/`'", value: "'·'")
       wxText = upsertPatchKey(in: wxText, key: "recognizer/patterns/wanxiang_reverse", value: "\"\"")
-    } else {
-      wxText = upsertPatchKey(in: wxText, key: "speller/alphabet", value: "'zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA`;/\\'")
+    } else if oldDot {
       wxText = removePatchKey(in: wxText, key: "'punctuator/half_shape/`'")
       wxText = removePatchKey(in: wxText, key: "'punctuator/full_shape/`'")
       wxText = removePatchKey(in: wxText, key: "recognizer/patterns/wanxiang_reverse")
     }
     wxText = syncPagingBindings(in: wxText, preset: snap.pagingKeyPreset)
-    try? wxText.write(to: wanxiangCustomURL, atomically: true, encoding: .utf8)
 
-    return triggerSquirrel(arg: "--reload")
+    return [squirrelCustomURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8), wanxiangCustomURL: Data(wxText.utf8)]
   }
 
-  func deploy() -> Bool {
-    triggerSquirrel(arg: "--reload")
+  func deploy() async -> Bool { await request() }
+
+  private func validateYAML(_ data: Data, for url: URL) throws {
+    guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else { throw CocoaError(.fileReadCorruptFile) }
+    let kind: String
+    let contents: Data
+    if url.lastPathComponent.hasSuffix(".dict.yaml") {
+      // Only the header is YAML. The body may contain private words.
+      let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+      guard let end = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "..." }) else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      contents = Data(lines[...end].joined(separator: "\n").utf8)
+      kind = String(url.lastPathComponent.dropLast(".dict.yaml".count))
+    } else {
+      contents = data
+      kind = "patch"
+    }
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("config.yaml")
+    try contents.write(to: file, options: .withoutOverwriting)
+    let validator = Process()
+    validator.executableURL = URL(fileURLWithPath: squirrelBinPath)
+    validator.arguments = ["--validate-yaml", file.path, kind]
+    validator.standardError = FileHandle.nullDevice
+    try validator.run()
+    validator.waitUntilExit()
+    guard validator.terminationStatus == 0 else { throw CocoaError(.fileReadCorruptFile) }
+  }
+
+  private func commit(_ files: [URL:Data]) async throws {
+    let fm = FileManager.default
+    var previous: [URL:Data] = [:]
+    for (url, data) in files {
+      if url.pathExtension == "yaml" { try validateYAML(data, for: url) }
+      if fm.fileExists(atPath: url.path) {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
+        previous[url] = try Data(contentsOf: url)
+      }
+    }
+    var written = [URL]()
+    var sent = false
+    do {
+      for (url, data) in files where previous[url] != data {
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try data.write(to: url, options: .atomic)
+        written.append(url)
+      }
+      if files.keys.contains(where: { $0.pathExtension == "yaml" }) {
+        sent = true
+        guard await deploy() else { throw UpdateArchive.error(L("输入法未确认部署", "Deployment was not confirmed")) }
+      }
+    } catch {
+      var failed = false
+      for url in written.reversed() {
+        do {
+          if let old = previous[url] { try old.write(to: url, options: .atomic) }
+          else { try fm.removeItem(at: url) }
+        } catch { failed = true }
+      }
+      if sent && !written.isEmpty { if !(await deploy()) { failed = true } }
+      if failed { throw UpdateArchive.error(L("恢复原文件失败，请检查备份", "Could not restore original files. Check your backup.")) }
+      throw error
+    }
   }
 
   func triggerSync() -> Bool {
@@ -266,10 +360,46 @@ final class RimeConfigManager: Sendable {
     NSWorkspace.shared.open(rimeDir)
   }
 
-  func syncTermsToPersonalDict(_ terms: [String]) -> Int {
-    let existingOnDisk = try? String(contentsOf: personalDictURL, encoding: .utf8)
-    let baseText = existingOnDisk
-      ?? "# 在末尾追加词语、带调拼音、词频，用 Tab 分隔。保存后重新部署。\n---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n"
+  static let emptyPersonal = "---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n"
+
+  static func integratedDictionary(_ source: String) throws -> String {
+    let lines = source.components(separatedBy: "\n")
+    guard let idx = lines.firstIndex(where: { $0.hasPrefix("import_tables:") }) else { throw CocoaError(.fileReadCorruptFile) }
+    if lines.contains(where: { $0.split(separator: "#", omittingEmptySubsequences: false).first?.trimmingCharacters(in: .whitespaces) == "- personal" }) { return source }
+    var result = lines
+    result.insert("  - personal", at: idx + 1)
+    return result.joined(separator: "\n")
+  }
+
+  static func integrateWanxiang(at root: URL) throws {
+    let personal = root.appendingPathComponent("personal.dict.yaml")
+    if !FileManager.default.fileExists(atPath: personal.path) {
+      try Data(emptyPersonal.utf8).write(to: personal, options: .withoutOverwriting)
+    }
+    let file = root.appendingPathComponent("wanxiang.dict.yaml")
+    let text = try String(contentsOf: file, encoding: .utf8)
+    let result = try integratedDictionary(text)
+    if text != result { try result.write(to: file, atomically: true, encoding: .utf8) }
+  }
+
+  var supportsWordGuard: Bool {
+    FileManager.default.fileExists(atPath: rimeDir.appendingPathComponent("lua/user_dict_guard.lua").path)
+      && ["wanxiang.custom.yaml", "wanxiang.schema.yaml"].contains { name in
+        let text = try? String(contentsOf: rimeDir.appendingPathComponent(name), encoding: .utf8)
+        return text?.split(separator: "\n").contains { $0.contains("lua_") && $0.contains("user_dict_guard") && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") } == true
+      }
+  }
+
+  func syncTermsToPersonalDict(_ terms: [String]) async -> Int {
+    await RimeMutations.shared.run {
+      do { return try await self.writeTerms(terms) } catch { return -1 }
+    }
+  }
+
+  private func writeTerms(_ terms: [String]) async throws -> Int {
+    let existingOnDisk = FileManager.default.fileExists(atPath: personalDictURL.path)
+      ? try String(contentsOf: personalDictURL, encoding: .utf8) : nil
+    let baseText = existingOnDisk ?? Self.emptyPersonal
 
     var rawLines = baseText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     if rawLines.last == "" {
@@ -303,15 +433,14 @@ final class RimeConfigManager: Sendable {
       let clean = term
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .replacingOccurrences(of: "\t", with: " ")
-      guard !clean.isEmpty, !outsideWords.contains(clean), !seenManaged.contains(clean) else { continue }
+      guard !clean.contains(where: \.isNewline), !clean.isEmpty, !outsideWords.contains(clean), !seenManaged.contains(clean) else { continue }
       guard let code = rimeCode(for: clean) else { continue }
       seenManaged.insert(clean)
       managedEntries.append("\(clean)\t\(code)\t1000")
     }
 
-    if !hasManagedBlock && managedEntries.isEmpty {
-      return 0
-    }
+    guard beginIdx == nil || endIdx != nil else { throw CocoaError(.fileReadCorruptFile) }
+    if !hasManagedBlock && managedEntries.isEmpty && existingOnDisk != nil && terms.isEmpty { return 0 }
 
     let newLines: [String]
     if hasManagedBlock {
@@ -325,11 +454,10 @@ final class RimeConfigManager: Sendable {
     }
 
     let out = newLines.joined(separator: "\n") + "\n"
-    if out != existingOnDisk {
-      try? FileManager.default.createDirectory(at: rimeDir, withIntermediateDirectories: true)
-      try? out.write(to: personalDictURL, atomically: true, encoding: .utf8)
-      _ = triggerSquirrel(arg: "--reload")
-    }
+    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+    let text = try String(contentsOf: main, encoding: .utf8)
+    let integrated = try Self.integratedDictionary(text)
+    try await commit([main: Data(integrated.utf8), personalDictURL: Data(out.utf8)])
     return managedEntries.count
   }
 
@@ -405,7 +533,7 @@ final class RimeConfigManager: Sendable {
       lines.append(newLine)
     }
     text = lines.joined(separator: "\n") + "\n"
-    try? text.write(to: installationYAMLURL, atomically: true, encoding: .utf8)
+    do { try text.write(to: installationYAMLURL, atomically: true, encoding: .utf8) } catch { return false }
     return triggerSync()
   }
 
@@ -466,106 +594,12 @@ final class RimeConfigManager: Sendable {
     return .momonga
   }
 
-  func applyExternalIconStyle(_ style: ExternalIMEIconStyle) -> Bool {
-    guard let sourcePDF = bundledIconPDFURL(for: style) else { return false }
-    guard FileManager.default.fileExists(atPath: squirrelAppURL.path) else { return false }
-
-    let resourcesDir = squirrelAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
-    let installedPDF = resourcesDir.appendingPathComponent("rime.pdf")
-    let targetFilename = style == .momonga ? "rime-momonga.pdf" : "rime-zhong.pdf"
-
-    do {
-      let data = try Data(contentsOf: sourcePDF)
-      try data.write(to: installedPDF, options: .atomic)
-      // Install both distinct PDFs inside Momonga.app so Info.plist can switch URLs cleanly,
-      // defeating any filename-keyed icon cache in TextInputMenuAgent / TextInputSwitcher / CursorUIViewService.
-      for variant in ExternalIMEIconStyle.allCases {
-        if let src = bundledIconPDFURL(for: variant),
-           let vData = try? Data(contentsOf: src) {
-          let vName = variant == .momonga ? "rime-momonga.pdf" : "rime-zhong.pdf"
-          try? vData.write(to: resourcesDir.appendingPathComponent(vName), options: .atomic)
-        }
-      }
-
-      // Point all InputMode icon keys in Momonga.app/Contents/Info.plist to the distinct filename
-      let plistURL = squirrelAppURL.appendingPathComponent("Contents/Info.plist")
-      if let plistData = try? Data(contentsOf: plistURL),
-         var plist = try? PropertyListSerialization.propertyList(from: plistData, options: .mutableContainersAndLeaves, format: nil) as? [String: Any],
-         var modeDict = plist["ComponentInputModeDict"] as? [String: Any],
-         var modeList = modeDict["tsInputModeListKey"] as? [String: Any] {
-        let iconKeys = [
-          "tsInputModeMenuIconFileKey",
-          "tsInputModeAlternateMenuIconFileKey",
-          "tsInputModePaletteIconFileKey",
-        ]
-        for modeID in ["app.momonga.inputmethod.Momonga.Hans", "app.momonga.inputmethod.Momonga.Hant"] {
-          if var entry = modeList[modeID] as? [String: Any] {
-            for k in iconKeys { entry[k] = targetFilename }
-            modeList[modeID] = entry
-          }
-        }
-        modeDict["tsInputModeListKey"] = modeList
-        plist["ComponentInputModeDict"] = modeDict
-        let out = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try out.write(to: plistURL, options: .atomic)
-      }
-    } catch {
-      return false
-    }
-
-    // Re-sign ~/Library/Input Methods/Momonga.app with bundled entitlements
-    let entURL = Bundle.main.resourceURL?.appendingPathComponent("squirrel.entitlements")
-    let signProc = Process()
-    signProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-    var signArgs = ["--force", "--deep", "--sign", "-"]
-    if let e = entURL, FileManager.default.fileExists(atPath: e.path) {
-      signArgs += ["--entitlements", e.path]
-    }
-    signArgs.append(squirrelAppURL.path)
-    signProc.arguments = signArgs
-    signProc.standardOutput = FileHandle.nullDevice
-    signProc.standardError = FileHandle.nullDevice
-    try? signProc.run()
-    signProc.waitUntilExit()
-    guard signProc.terminationStatus == 0 else { return false }
-
-    // Re-register with Carbon TIS on main thread (HIToolbox TIS* APIs require the main queue)
-    let dirURL = URL(fileURLWithPath: squirrelAppURL.path, isDirectory: true)
-    Self.runOnMainSync {
-      _ = TISRegisterInputSource(dirURL as CFURL)
-    }
-
-    // Clear squirrel_launch.json before an intentional MomongaIME restart so rapid icon toggles
-    // never trip SquirrelApplicationDelegate.problematicLaunchDetected() (<2s loop guard).
-    Self.clearIMELaunchGuard()
-
-    // Clear TextInputSwitcher cache & refresh all three macOS input indicator daemons:
-    //   - TextInputMenuAgent  (menu bar icon)
-    //   - TextInputSwitcher   (center-screen HUD)
-    //   - CursorUIViewService (cursor-attached blue bubble; XPC service ignores SIGTERM so use -9)
-    let switcherCache = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Caches/com.apple.tiswitcher.cache")
-    try? FileManager.default.removeItem(at: switcherCache)
-
-    for args in [["-x", "MomongaIME"], ["-x", "TextInputMenuAgent"], ["-x", "TextInputSwitcher"], ["-9", "-x", "CursorUIViewService"]] {
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-      proc.arguments = args
-      proc.standardOutput = FileHandle.nullDevice
-      proc.standardError = FileHandle.nullDevice
-      try? proc.run()
-      proc.waitUntilExit()
-    }
-    return true
-  }
-
-  // MARK: - One-click Config Backup & Restore (excludes Keychain secrets)
+  // Signed input source resources are immutable after packaging.
 
   private static let backupRimeFilenames: [String] = [
     "squirrel.custom.yaml",
     "default.custom.yaml",
     "wanxiang.custom.yaml",
-    "installation.yaml",
     "personal.dict.yaml",
   ]
 
@@ -577,6 +611,7 @@ final class RimeConfigManager: Sendable {
     defer { try? fm.removeItem(at: stage) }
 
     do {
+      try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       try fm.createDirectory(at: rimeStage, withIntermediateDirectories: true)
       try fm.createDirectory(at: appStage, withIntermediateDirectories: true)
 
@@ -588,89 +623,142 @@ final class RimeConfigManager: Sendable {
           count += 1
         }
       }
-      let settingsSrc = fm.homeDirectoryForCurrentUser
+      let settingsSrc = home
         .appendingPathComponent("Library/Application Support/Momonga/settings.json")
       if fm.fileExists(atPath: settingsSrc.path) {
         try fm.copyItem(at: settingsSrc, to: appStage.appendingPathComponent("settings.json"))
         count += 1
       }
 
-      if fm.fileExists(atPath: destinationZipURL.path) {
-        try fm.removeItem(at: destinationZipURL)
-      }
+      guard count > 0 else { throw CocoaError(.fileNoSuchFile) }
+      let temp = destinationZipURL.deletingLastPathComponent().appendingPathComponent(".momonga-" + UUID().uuidString + ".zip")
+      defer { try? fm.removeItem(at: temp) }
       let zipProc = Process()
       zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-      zipProc.arguments = ["-c", "-k", "--sequesterRsrc", stage.path, destinationZipURL.path]
+      zipProc.arguments = ["-c", "-k", "--sequesterRsrc", stage.path, temp.path]
       try zipProc.run()
       zipProc.waitUntilExit()
       guard zipProc.terminationStatus == 0 else {
         return .failure(NSError(domain: "MomongaBackup", code: -1, userInfo: [NSLocalizedDescriptionKey: L("无法生成备份压缩包", "Failed to create backup archive")]))
       }
+      let check = stage.appendingPathComponent("verify")
+      try UpdateArchive.extractBackup(temp, to: check, allowedPaths: Self.backupPaths)
+      for path in Self.backupPaths where fm.fileExists(atPath: stage.appendingPathComponent(path).path) {
+        guard fm.contentsEqual(atPath: stage.appendingPathComponent(path).path, andPath: check.appendingPathComponent(path).path) else { throw CocoaError(.fileReadCorruptFile) }
+      }
+      try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
+      guard rename(temp.path, destinationZipURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
       return .success(count)
     } catch {
       return .failure(error)
     }
   }
 
-  func restoreBackup(from zipURL: URL) -> Result<(filesRestored: Int, restoredAppSettings: Bool), Error> {
-    let fm = FileManager.default
-    let unpack = fm.temporaryDirectory.appendingPathComponent("momonga-restore-\(UUID().uuidString)", isDirectory: true)
-    defer { try? fm.removeItem(at: unpack) }
+  static let backupPaths = Set(backupRimeFilenames.map { "rime/" + $0 } + ["app/settings.json", "rime/installation.yaml"])
 
+  func createSafetyBackup() -> Bool {
+    let dir = settingsFile.deletingLastPathComponent().appendingPathComponent("Backups")
     do {
-      try fm.createDirectory(at: unpack, withIntermediateDirectories: true)
-      let unzipProc = Process()
-      unzipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-      unzipProc.arguments = ["-x", "-k", zipURL.path, unpack.path]
-      try unzipProc.run()
-      unzipProc.waitUntilExit()
-      guard unzipProc.terminationStatus == 0 else {
-        return .failure(NSError(domain: "MomongaBackup", code: -2, userInfo: [NSLocalizedDescriptionKey: L("无法解压所选备份文件", "Failed to extract backup archive")]))
-      }
-
-      let rimeStage = unpack.appendingPathComponent("rime", isDirectory: true)
-      let appStage = unpack.appendingPathComponent("app", isDirectory: true)
-      let hasAnyRime = Self.backupRimeFilenames.contains { fm.fileExists(atPath: rimeStage.appendingPathComponent($0).path) }
-      let hasAppSettings = fm.fileExists(atPath: appStage.appendingPathComponent("settings.json").path)
-      guard hasAnyRime || hasAppSettings else {
-        return .failure(NSError(domain: "MomongaBackup", code: -3, userInfo: [NSLocalizedDescriptionKey: L("备份包中未找到有效的配置文件", "No valid configuration files found in backup")]))
-      }
-
-      // Automatic pre-restore safety snapshot
-      let backupsDir = fm.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Momonga/Backups", isDirectory: true)
-      try? fm.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      if !([settingsFile] + Self.backupRimeFilenames.map { rimeDir.appendingPathComponent($0) }).contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return true }
       let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-      _ = exportBackup(to: backupsDir.appendingPathComponent("pre-restore-\(stamp).zip"))
+      _ = try exportBackup(to: dir.appendingPathComponent("before-\(stamp)-\(UUID().uuidString).zip")).get()
+      return true
+    } catch { return false }
+  }
 
-      var restored = 0
-      try fm.createDirectory(at: rimeDir, withIntermediateDirectories: true)
-      for name in Self.backupRimeFilenames {
-        let src = rimeStage.appendingPathComponent(name)
-        if fm.fileExists(atPath: src.path) {
-          let dst = rimeDir.appendingPathComponent(name)
-          let data = try Data(contentsOf: src)
-          try data.write(to: dst, options: .atomic)
-          restored += 1
+  struct BackupPreview: Sendable {
+    let url: URL
+    let digest: String
+    let details: String
+  }
+
+  private func decodedBackupSettings(at url: URL) throws -> AppSettings {
+    let data = try Data(contentsOf: url)
+    guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          raw["dictationEnabled"] is Bool else { throw CocoaError(.fileReadCorruptFile) }
+    return try JSONDecoder().decode(AppSettings.self, from: data)
+  }
+
+  func previewBackup(from url: URL, current: AppSettings) throws -> BackupPreview {
+    let fm = FileManager.default
+    let unpack = fm.temporaryDirectory.appendingPathComponent("momonga-preview-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: unpack) }
+    let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+    guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+          let size = attributes.fileSize, size <= 65 * 1024 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
+    let digest = try UpdateArchive.sha256(url)
+    try UpdateArchive.extractBackup(url, to: unpack, allowedPaths: Self.backupPaths)
+    guard try UpdateArchive.sha256(url) == digest else { throw CocoaError(.fileReadCorruptFile) }
+    let src = unpack.appendingPathComponent("app/settings.json")
+    var details = [String]()
+    if fm.fileExists(atPath: src.path) {
+      var next = try decodedBackupSettings(at: src)
+      next.allowCloudVocabulary = false
+      next.allowCloudPolishForLocalASR = false
+      for (label, before, after) in [
+        (L("识别", "Audio"), current.audioDestination, next.audioDestination),
+        (L("整理", "Text"), current.transcriptDestination, next.transcriptDestination),
+        ("Doubao", current.doubaoService?.origin, next.doubaoService?.origin),
+        ("DashScope", current.dashscopeService?.origin, next.dashscopeService?.origin),
+        ("ASR", ServiceEndpoint(current.effectiveOpenAIASRBaseURL)?.origin, ServiceEndpoint(next.effectiveOpenAIASRBaseURL)?.origin),
+        ("LLM", ServiceEndpoint(current.effectiveLLMBaseURL)?.origin, ServiceEndpoint(next.effectiveLLMBaseURL)?.origin)
+      ] where before != after {
+        details.append("\(label)  \(before ?? "—") → \(after ?? "—")")
+      }
+      if next.momongaReleaseRepo != current.momongaReleaseRepo {
+        details.append(L("将忽略备份中的更新源，保留 ", "Keep existing release source ") + current.momongaReleaseRepo)
+      }
+    }
+    return BackupPreview(url: url, digest: digest, details: details.joined(separator: "\n"))
+  }
+
+  func restoreBackup(_ preview: BackupPreview) async -> Result<(filesRestored: Int, restoredAppSettings: Bool), Error> {
+    await RimeMutations.shared.run {
+      let fm = FileManager.default
+      let work = fm.temporaryDirectory.appendingPathComponent("momonga-restore-" + UUID().uuidString)
+      defer { try? fm.removeItem(at: work) }
+      do {
+        try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let copy = work.appendingPathComponent("backup.zip")
+        let unpack = work.appendingPathComponent("files")
+        let info = try preview.url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink == false, let size = info.fileSize,
+              size <= 65 * 1024 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
+        try fm.copyItem(at: preview.url, to: copy)
+        guard try copy.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+              try UpdateArchive.sha256(copy) == preview.digest else {
+          throw UpdateArchive.error(L("备份已更改，请重新选择", "Backup changed. Select it again."))
         }
-      }
-
-      var restoredSettings = false
-      let appSrc = appStage.appendingPathComponent("settings.json")
-      if fm.fileExists(atPath: appSrc.path) {
-        let appDir = fm.homeDirectoryForCurrentUser
-          .appendingPathComponent("Library/Application Support/Momonga", isDirectory: true)
-        try fm.createDirectory(at: appDir, withIntermediateDirectories: true)
-        let data = try Data(contentsOf: appSrc)
-        try data.write(to: appDir.appendingPathComponent("settings.json"), options: .atomic)
-        restored += 1
-        restoredSettings = true
-      }
-
-      _ = triggerSquirrel(arg: "--reload")
-      return .success((restored, restoredSettings))
-    } catch {
-      return .failure(error)
+        try UpdateArchive.extractBackup(copy, to: unpack, allowedPaths: Self.backupPaths)
+        var files = [URL:Data]()
+        for name in Self.backupRimeFilenames {
+          let src = unpack.appendingPathComponent("rime/" + name)
+          if fm.fileExists(atPath: src.path) { files[self.rimeDir.appendingPathComponent(name)] = try Data(contentsOf: src) }
+        }
+        // Never import device identity, absolute sync paths, or network consent.
+        let src = unpack.appendingPathComponent("app/settings.json")
+        if fm.fileExists(atPath: src.path) {
+          var imported = try self.decodedBackupSettings(at: src)
+          imported.allowCloudVocabulary = false
+          imported.allowCloudPolishForLocalASR = false
+          imported.dictationEnabled = false
+          let current = fm.fileExists(atPath: self.settingsFile.path)
+            ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: self.settingsFile)) : AppSettings()
+          imported.autoCopyOnFallback = current.autoCopyOnFallback
+          imported.autoCheckUpdates = current.autoCheckUpdates
+          imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
+          imported.qwenPythonPath = current.qwenPythonPath
+          imported.momongaReleaseRepo = current.momongaReleaseRepo
+          imported.persistHistoryToDisk = current.persistHistoryToDisk
+          imported.normalizeProviders()
+          files[self.settingsFile] = try JSONEncoder().encode(imported)
+        }
+        guard !files.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        guard self.createSafetyBackup() else { throw UpdateArchive.error(L("安全备份失败，导入已取消", "Could not create a safety backup. Import cancelled.")) }
+        try await self.commit(files)
+        return .success((files.count, files[self.settingsFile] != nil))
+      } catch { return .failure(error) }
     }
   }
 
@@ -719,6 +807,11 @@ final class RimeConfigManager: Sendable {
           let items = try? fm.contentsOfDirectory(atPath: dicts.path) else {
       return false
     }
+    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+    guard let text = try? String(contentsOf: main, encoding: .utf8), !text.isEmpty,
+          fm.fileExists(atPath: rimeDir.appendingPathComponent("custom_phrase.dict.yaml").path),
+          fm.fileExists(atPath: personalDictURL.path),
+          (try? Self.integratedDictionary(text)) == text else { return false }
     return items.contains { $0.hasSuffix(".dict.yaml") }
   }
 
@@ -739,56 +832,16 @@ final class RimeConfigManager: Sendable {
   func installAndEnableEmbeddedIMK() -> Result<IMKInstallState, Error> {
     let fm = FileManager.default
     let inputMethodsDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods", isDirectory: true)
-    var freshlyInstalled = false
+
 
     do {
       try fm.createDirectory(at: inputMethodsDir, withIntermediateDirectories: true)
       if !fm.fileExists(atPath: squirrelAppURL.path) {
-        guard let zipURL = embeddedIMKArchiveURL() else {
-          throw NSError(
-            domain: "MomongaInstaller",
-            code: -1,
-            userInfo: [NSLocalizedDescriptionKey: L("未找到内置输入法安装包", "Embedded input method package not found")]
-          )
-        }
-        let stage = fm.temporaryDirectory.appendingPathComponent("momonga-ime-install-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        let stage = fm.temporaryDirectory.appendingPathComponent("momonga-ime-install-" + UUID().uuidString)
         defer { try? fm.removeItem(at: stage) }
-
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-xk", zipURL.path, stage.path]
-        unzip.standardOutput = FileHandle.nullDevice
-        unzip.standardError = FileHandle.nullDevice
-        try unzip.run()
-        unzip.waitUntilExit()
-        guard unzip.terminationStatus == 0 else {
-          throw NSError(
-            domain: "MomongaInstaller",
-            code: Int(unzip.terminationStatus),
-            userInfo: [NSLocalizedDescriptionKey: L("解压输入法失败", "Failed to extract input method bundle")]
-          )
-        }
-
-        let extractedApp = stage.appendingPathComponent("Momonga.app", isDirectory: true)
-        guard fm.fileExists(atPath: extractedApp.path) else {
-          throw NSError(
-            domain: "MomongaInstaller",
-            code: -2,
-            userInfo: [NSLocalizedDescriptionKey: L("安装包内缺少 Momonga.app", "Momonga.app missing in archive")]
-          )
-        }
-
-        let xattr = Process()
-        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattr.arguments = ["-dr", "com.apple.quarantine", extractedApp.path]
-        xattr.standardOutput = FileHandle.nullDevice
-        xattr.standardError = FileHandle.nullDevice
-        try? xattr.run()
-        xattr.waitUntilExit()
-
+        let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage)
         try fm.copyItem(at: extractedApp, to: squirrelAppURL)
-        freshlyInstalled = true
+
       }
 
       // Register with LaunchServices so imklaunchagent discovers the bundle cleanly
@@ -797,19 +850,10 @@ final class RimeConfigManager: Sendable {
       lsreg.arguments = ["-f", squirrelAppURL.path]
       lsreg.standardOutput = FileHandle.nullDevice
       lsreg.standardError = FileHandle.nullDevice
-      try? lsreg.run()
+      try lsreg.run()
       lsreg.waitUntilExit()
 
-      if freshlyInstalled {
-        let killAgent = Process()
-        killAgent.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        killAgent.arguments = ["-x", "imklaunchagent"]
-        killAgent.standardOutput = FileHandle.nullDevice
-        killAgent.standardError = FileHandle.nullDevice
-        try? killAgent.run()
-        killAgent.waitUntilExit()
-        Thread.sleep(forTimeInterval: 0.45)
-      }
+      guard lsreg.terminationStatus == 0 else { throw CocoaError(.executableLoad) }
 
       // Register & enable with Carbon TIS on main thread (HIToolbox requires main queue)
       let dirURL = URL(fileURLWithPath: squirrelAppURL.path, isDirectory: true)
@@ -826,17 +870,6 @@ final class RimeConfigManager: Sendable {
             }
           }
         }
-      }
-
-      // Refresh macOS input indicator daemons
-      for args in [["-x", "TextInputMenuAgent"], ["-x", "TextInputSwitcher"], ["-9", "-x", "CursorUIViewService"]] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
       }
 
       return .success(imkInstallState())

@@ -22,7 +22,28 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   var config: SquirrelConfig?
   var panel: SquirrelPanel?
   var enableNotifications = false
+  private var deploymentID: String?
+  nonisolated fileprivate let deploymentEvents = DeploymentEvents()
+  private var baseConfigDeployed = false
   var suppressDeployNotifications = false
+
+  private func sendDeploymentResult(_ id: String, _ success: Bool) {
+    DistributedNotificationCenter.default().postNotificationName(.init("MomongaDeploymentResult"),
+      object: id, userInfo: ["success": success], deliverImmediately: true)
+  }
+
+  fileprivate func completeRequest(_ id: String, success: Bool) {
+    guard id == deploymentID else { return }
+    finishDeployment(success)
+  }
+
+  private func finishDeployment(_ success: Bool) {
+    guard let id = deploymentID else { return }
+    deploymentID = nil
+    deploymentEvents.expect(nil)
+    loadSettings()
+    sendDeploymentResult(id, success && baseConfigDeployed && config?.isOpen == true)
+  }
   var showStatusIcon: Bool = true
   var statusItem: NSStatusItem?
   var iCloudSync: SquirrelICloudSync?
@@ -97,15 +118,32 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   func deploy() {
+    beginDeployment(id: nil)
+  }
+
+  private func beginDeployment(id: String?) {
+    guard deploymentID == nil, !rimeAPI.is_maintenance_mode(), iCloudSync?.isAwaitingCompletion != true else {
+      if let id { sendDeploymentResult(id, false) }
+      return
+    }
+    if let id {
+      deploymentID = id
+      DispatchQueue.main.asyncAfter(deadline: .now() + 85) { [weak self] in
+        guard let self, self.deploymentID == id else { return }
+        self.finishDeployment(false)
+      }
+    }
     print("Start maintenance...")
     self.shutdownRime()
-    self.startRime(fullCheck: true)
+    deploymentEvents.expect(id)
+    if !self.startRime(fullCheck: true) { finishDeployment(false) }
     self.loadSettings()
   }
 
-  func syncUserData() {
-    print("Sync user data")
-    _ = rimeAPI.sync_user_data()
+  func syncUserData(quiet: Bool = false) {
+    guard deploymentID == nil, !rimeAPI.is_maintenance_mode(), iCloudSync?.isAwaitingCompletion != true else { return }
+    suppressDeployNotifications = quiet
+    if !rimeAPI.sync_user_data() { suppressDeployNotifications = false }
   }
 
   func openLogFolder() {
@@ -279,45 +317,21 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     }
   }
 
-  /// Toggles voice dictation from the macOS input source menu.
-  /// If 小飞鼠.app is running, notifies it live; otherwise updates settings.json and
-  /// launches 小飞鼠.app in background when enabling.
   func toggleCompanionDictation() {
-    let running = NSRunningApplication.runningApplications(withBundleIdentifier: "app.momonga.studio")
-    if !running.isEmpty {
-      DistributedNotificationCenter.default().postNotificationName(
-        .init("MomongaControlNotification"),
-        object: nil,
-        userInfo: ["action": "toggleDictation"],
-        deliverImmediately: true
-      )
+    guard let id = dictationBridge?.issueMenuToggle() else {
+      openSquirrelStudio(page: "voice")
       return
     }
-
-    let url = Self.companionSettingsURL
-    let fm = FileManager.default
-    let appDir = url.deletingLastPathComponent()
-    let legacyDir = appDir.deletingLastPathComponent().appendingPathComponent("SquirrelStudio", isDirectory: true)
-    if !fm.fileExists(atPath: appDir.path), fm.fileExists(atPath: legacyDir.path) {
-      try? fm.moveItem(at: legacyDir, to: appDir)
-    }
-    let existed = fm.fileExists(atPath: url.path)
-    var obj = (try? Data(contentsOf: url))
-      .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-    let nextEnabled = !(obj["dictationEnabled"] as? Bool ?? false)
-    obj["dictationEnabled"] = nextEnabled
-    if !existed && obj["hasCompletedOnboarding"] == nil {
-      obj["hasCompletedOnboarding"] = false
-    }
-    try? fm.createDirectory(at: appDir, withIntermediateDirectories: true)
-    if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
-      try? data.write(to: url, options: .atomic)
-    }
-    if nextEnabled, let appURL = companionAppURL() {
+    if NSRunningApplication.runningApplications(withBundleIdentifier: "app.momonga.studio").isEmpty {
+      guard let app = companionAppURL() else { return }
       let config = NSWorkspace.OpenConfiguration()
       config.activates = false
-      config.arguments = ["--background"]
-      NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+      config.arguments = ["--background", "--menu-toggle", id.uuidString]
+      NSWorkspace.shared.openApplication(at: app, configuration: config)
+    } else {
+      DistributedNotificationCenter.default().postNotificationName(
+        .init("MomongaControlNotification"), object: id.uuidString, userInfo: nil, deliverImmediately: true
+      )
     }
   }
 
@@ -383,12 +397,16 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     rimeAPI.setup(&squirrelTraits)
   }
 
-  func startRime(fullCheck: Bool) {
+  @discardableResult
+  func startRime(fullCheck: Bool) -> Bool {
     print("Initializing la rime...")
     rimeAPI.initialize(nil)
+    baseConfigDeployed = false
     if rimeAPI.start_maintenance(fullCheck) {
-      _ = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
+      baseConfigDeployed = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
+      return true
     }
+    return false
   }
 
   func loadSettings() {
@@ -457,7 +475,14 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil, using: workspaceWillPowerOff)
 
     let notifCenter = DistributedNotificationCenter.default()
-    notifCenter.addObserver(forName: .init("MomongaReloadNotification"), object: nil, queue: nil, using: rimeNeedsReload)
+    notifCenter.addObserver(forName: .init("MomongaHealthCheck"), object: nil, queue: .main) { [weak self] note in
+      guard let self, self.config?.isOpen == true, !self.rimeAPI.is_maintenance_mode(),
+            let nonce = note.object as? String, UUID(uuidString: nonce) != nil,
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
+      DistributedNotificationCenter.default().postNotificationName(.init("MomongaHealthReply"), object: nonce,
+        userInfo: ["version": version], deliverImmediately: true)
+    }
+    notifCenter.addObserver(forName: .init("MomongaReloadNotification"), object: nil, queue: .main, using: rimeNeedsReload)
     notifCenter.addObserver(forName: .init("MomongaSyncNotification"), object: nil, queue: nil, using: rimeNeedsSync)
     notifCenter.addObserver(forName: .init("MomongaToggleASCIIModeNotification"), object: nil, queue: nil, using: rimeToggleASCIIMode)
     notifCenter.addObserver(forName: .init("MomongaGetASCIIModeNotification"), object: nil, queue: nil, using: rimeGetASCIIMode)
@@ -491,27 +516,47 @@ extension RimeStringSlice {
 }
 
 // swiftlint:disable:next cyclomatic_complexity
+/// Match callbacks on the librime worker before handing them to the main queue.
+/// A queued result from an earlier maintenance pass cannot complete a new request.
+fileprivate final class DeploymentEvents: @unchecked Sendable {
+  private let lock = NSLock()
+  private var pending: String?
+  private var started: String?
+
+  func expect(_ request: String?) {
+    lock.withLock { pending = request; started = nil }
+  }
+
+  func observe(_ event: String) -> String? {
+    lock.withLock {
+      if event == "start" {
+        started = pending
+        pending = nil
+      }
+      guard event == "failure" || event == "success" else { return nil }
+      defer { started = nil }
+      return started
+    }
+  }
+}
+
 private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessionId: RimeSessionId, messageTypeC: UnsafePointer<CChar>?, messageValueC: UnsafePointer<CChar>?) {
   let delegate: SquirrelApplicationDelegate = Unmanaged<SquirrelApplicationDelegate>.fromOpaque(contextObject!).takeUnretainedValue()
 
   let messageType = messageTypeC.map { String(cString: $0) }
   let messageValue = messageValueC.map { String(cString: $0) }
 
-  if messageType == "deploy" {
-    let suppressed = delegate.suppressDeployNotifications
-    if messageValue == "success" || messageValue == "failure" {
-      delegate.suppressDeployNotifications = false
-    }
-    guard !suppressed else { return }
-    switch messageValue {
-    case "start":
-      SquirrelApplicationDelegate.showMessage(msgText: NSLocalizedString("deploy_start", comment: ""))
-    case "success":
-      SquirrelApplicationDelegate.showMessage(msgText: NSLocalizedString("deploy_success", comment: ""))
-    case "failure":
-      SquirrelApplicationDelegate.showMessage(msgText: NSLocalizedString("deploy_failure", comment: ""))
-    default:
-      break
+  if messageType == "deploy", let messageValue {
+    let request = delegate.deploymentEvents.observe(messageValue)
+    DispatchQueue.main.async {
+      let suppressed = delegate.suppressDeployNotifications
+      delegate.iCloudSync?.observeDeployment(messageValue)
+      if messageValue == "success" || messageValue == "failure" {
+        delegate.suppressDeployNotifications = false
+        if let request { delegate.completeRequest(request, success: messageValue == "success") }
+      }
+      guard !suppressed, ["start", "success", "failure"].contains(messageValue) else { return }
+      SquirrelApplicationDelegate.showMessage(msgText: NSLocalizedString("deploy_" + messageValue, comment: ""))
     }
     return
   } else if messageType == "option" {
@@ -641,17 +686,13 @@ private extension SquirrelApplicationDelegate {
     self.shutdownRime()
   }
 
-  func rimeNeedsReload(_: Notification) {
-    print("Reloading rime on demand.")
-    self.deploy()
+  func rimeNeedsReload(_ notification: Notification) {
+    let id = notification.object as? String
+    beginDeployment(id: id.flatMap { UUID(uuidString: $0) == nil ? nil : $0 })
   }
 
   func rimeNeedsSync(_ notification: Notification) {
-    print("Sync rime on demand.")
-    if (notification.object as? String) == "quiet" {
-      suppressDeployNotifications = true
-    }
-    self.syncUserData()
+    syncUserData(quiet: (notification.object as? String) == "quiet")
   }
 
   func rimeToggleASCIIMode(_ notification: Notification) {

@@ -2,7 +2,9 @@ import AppKit
 import Combine
 import SwiftUI
 
+#if !MOMONGA_TESTS
 @main
+#endif
 @MainActor
 final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   /// Posted by the Momonga input method menu.
@@ -45,6 +47,7 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
   func applicationDidFinishLaunching(_ notification: Notification) {
     let args = CommandLine.arguments
 
+    LocalASRAudio.cleanAbandonedFiles()
     LaunchAgentHelper.migrateLegacyIfNeeded()
 
     coordinator = DictationCoordinator()
@@ -109,6 +112,10 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         nav.showOnboarding = true
       }
     }
+    if let index = args.firstIndex(of: "--menu-toggle"), index + 1 < args.count {
+      claimMenuToggle(args[index + 1])
+    }
+    TrustedUpdate.acknowledgeLaunch()
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -131,12 +138,15 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
   }
 
   @objc private func handleControlNotification(_ note: Notification) {
-    let action = note.userInfo?["action"] as? String
-    DispatchQueue.main.async { [weak self] in
-      guard let self, self.coordinator != nil else { return }
-      if action == "toggleDictation" {
-        self.coordinator.updateSettings { $0.dictationEnabled.toggle() }
-      }
+    if let id = note.object as? String { claimMenuToggle(id) }
+  }
+
+  private func claimMenuToggle(_ raw: String) {
+    guard let id = UUID(uuidString: raw) else { return }
+    Task { @MainActor [weak self] in
+      guard let self, let coordinator = self.coordinator, !coordinator.applyingConfiguration,
+            await IMKBridgeClient.claimMenuToggle(id), !coordinator.applyingConfiguration else { return }
+      coordinator.updateSettings { $0.dictationEnabled.toggle() }
     }
   }
 
@@ -178,7 +188,7 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     win.delegate = self
     win.collectionBehavior.insert(.fullScreenPrimary)
 
-    let host = NSHostingController(rootView: StudioRootView(coordinator: coordinator, nav: nav))
+    let host = StudioHostingController(rootView: StudioRootView(coordinator: coordinator, nav: nav))
     host.sizingOptions = []
     host.sceneBridgingOptions = [.toolbars]
     win.contentViewController = host
@@ -319,6 +329,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   func menuNeedsUpdate(_ menu: NSMenu) {
+    menu.autoenablesItems = false
     menu.removeAllItems()
 
     // 1. Copy latest dictation
@@ -335,7 +346,9 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     menu.addItem(.separator())
 
     // 2. Toggle dictation
-    let toggleTitle = L("听写 (\(coordinator.settings.hotKey.displayString))", "Dictation (\(coordinator.settings.hotKey.displayString))")
+    let shortcuts = coordinator.settings.hotKeys.filter { !coordinator.hotKeyConflicts.contains($0) }
+    let names = shortcuts.prefix(2).map(\.displayString).joined(separator: " / ") + (shortcuts.count > 2 ? "…" : "")
+    let toggleTitle = names.isEmpty ? L("听写", "Dictation") : L("听写 (\(names))", "Dictation (\(names))")
     let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
     toggleItem.target = self
     toggleItem.state = coordinator.settings.dictationEnabled ? .on : .off
@@ -351,6 +364,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
       item.state = coordinator.settings.polishMode == mode ? .on : .off
       polishMenu.addItem(item)
     }
+    polishParent.isEnabled = coordinator.settings.dictationEnabled
     polishParent.submenu = polishMenu
     menu.addItem(polishParent)
 
@@ -367,7 +381,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     sysDefault.state = coordinator.settings.audioInputPreference == .systemDefault ? .on : .off
     micMenu.addItem(sysDefault)
 
-    let devices = AudioRecorder.availableInputDevices()
+    let devices = coordinator.settings.dictationEnabled ? AudioRecorder.availableInputDevices() : []
     if !devices.isEmpty {
       micMenu.addItem(.separator())
       for dev in devices {
@@ -378,6 +392,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
         micMenu.addItem(item)
       }
     }
+    micParent.isEnabled = coordinator.settings.dictationEnabled
     micParent.submenu = micMenu
     menu.addItem(micParent)
 
@@ -403,11 +418,13 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func selectPolishMode(_ sender: NSMenuItem) {
+    guard coordinator.settings.dictationEnabled else { return }
     guard let raw = sender.representedObject as? String, let mode = PolishMode(rawValue: raw) else { return }
     coordinator.updateSettings { $0.switchPolishMode(to: mode) }
   }
 
   @objc private func selectMicBuiltIn() {
+    guard coordinator.settings.dictationEnabled else { return }
     coordinator.updateSettings {
       $0.audioInputPreference = .preferBuiltIn
       $0.preferredMicUID = ""
@@ -415,6 +432,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func selectMicSystem() {
+    guard coordinator.settings.dictationEnabled else { return }
     coordinator.updateSettings {
       $0.audioInputPreference = .systemDefault
       $0.preferredMicUID = ""
@@ -422,6 +440,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func selectSpecificMic(_ sender: NSMenuItem) {
+    guard coordinator.settings.dictationEnabled else { return }
     guard let uid = sender.representedObject as? String else { return }
     coordinator.updateSettings {
       $0.audioInputPreference = .specific

@@ -4,10 +4,10 @@ enum StudioPage: String, CaseIterable, Identifiable, Hashable {
   case appearance
   case inputMethod
   case dictionary
-  case home
-  case voice
   case recognition
+  case voice
   case polish
+  case home
   case general
 
   var id: String { rawValue }
@@ -45,5 +45,12 @@ final class NavigationModel: ObservableObject {
   @Published var selection: StudioPage? = .appearance
   @Published var showOnboarding: Bool = false
   @Published var onboardingStep: Int = 0
+  @Published private(set) var dictationScrollTrigger = 0
+
+  func showDictationSettings() {
+    if selection == .recognition { dictationScrollTrigger &+= 1 }
+    selection = .recognition
+  }
+
   let logoCinema = MomongaCinemaController()
 }

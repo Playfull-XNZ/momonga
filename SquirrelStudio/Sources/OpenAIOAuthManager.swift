@@ -47,25 +47,38 @@ final class OpenAIOAuthManager: ObservableObject {
   private var signInTask: Task<Void, Never>?
   private var activeSignInID: UUID?
 
-  private nonisolated static let refreshCoordinator = TokenRefreshCoordinator()
-  private nonisolated static let signOutGenLock = NSLock()
-  private nonisolated(unsafe) static var signOutGenValue: UInt64 = 0
+  private var refreshTask: Task<String, Error>?
+  private var sessionGeneration = UUID()
 
-  private nonisolated static func currentSignOutGeneration() -> UInt64 {
-    signOutGenLock.withLock { signOutGenValue }
-  }
-
-  private nonisolated static func bumpSignOutGeneration() -> UInt64 {
-    signOutGenLock.withLock {
-      signOutGenValue &+= 1
-      return signOutGenValue
-    }
+  private static var keychainError: NSError {
+    makeError(L("无法更新钥匙串，请检查权限后重试。", "Could not update Keychain. Check permissions and retry."))
   }
 
   var isSignedIn: Bool { session != nil }
 
-  private init() {
-    self.session = Self.loadSessionFromKeychain()
+  private let saveSession: (OpenAIOAuthSession) -> Bool
+  private let removeSession: () -> Bool
+  private let refresh: (OpenAIOAuthSession) async throws -> OpenAIOAuthSession
+  private let revoke: (OpenAIOAuthSession) async -> Void
+
+  private convenience init() {
+    self.init(session: Self.loadSessionFromKeychain(),
+              save: Self.saveSessionToKeychain,
+              remove: { KeychainStore.delete(.openAIOAuthSession) },
+              refresh: Self.refreshAccessToken,
+              revoke: { await Self.revokeToken($0.refreshToken, clientID: $0.clientID) })
+  }
+
+  init(session: OpenAIOAuthSession?,
+       save: @escaping (OpenAIOAuthSession) -> Bool,
+       remove: @escaping () -> Bool,
+       refresh: @escaping (OpenAIOAuthSession) async throws -> OpenAIOAuthSession,
+       revoke: @escaping (OpenAIOAuthSession) async -> Void) {
+    self.session = session
+    self.saveSession = save
+    self.removeSession = remove
+    self.refresh = refresh
+    self.revoke = revoke
   }
 
   // MARK: - Public Auth Flow
@@ -98,10 +111,10 @@ final class OpenAIOAuthManager: ObservableObject {
         }
 
         let redirectURI = "http://127.0.0.1:\(listener.boundPort)\(Self.callbackPath)"
-        let verifier = Self.randomBase64URL(byteCount: 48)
+        let verifier = try Self.randomBase64URL(byteCount: 48)
         let challenge = Self.sha256Base64URL(verifier)
-        let state = Self.randomBase64URL(byteCount: 24)
-        let hostID = Self.loadOrCreateHostID()
+        let state = try Self.randomBase64URL(byteCount: 24)
+        let hostID = try Self.loadOrCreateHostID()
         let savedClientID = KeychainStore.get(.openAIOAuthClientID).trimmingCharacters(in: .whitespacesAndNewlines)
         let isInitialDynamic = savedClientID.isEmpty
         let requestClientID = isInitialDynamic ? Self.dynamicEntryClientID : savedClientID
@@ -156,9 +169,10 @@ final class OpenAIOAuthManager: ObservableObject {
         guard self.activeSignInID == runID else { return }
 
         if !newSession.clientID.isEmpty && newSession.clientID != Self.dynamicEntryClientID {
-          KeychainStore.set(newSession.clientID, for: .openAIOAuthClientID)
+          guard KeychainStore.set(newSession.clientID, for: .openAIOAuthClientID) else { throw Self.keychainError }
         }
-        Self.saveSessionToKeychain(newSession)
+        guard self.saveSession(newSession) else { throw Self.keychainError }
+        self.invalidateRefresh()
         self.session = newSession
         self.isSigningIn = false
         self.activeSignInID = nil
@@ -191,46 +205,73 @@ final class OpenAIOAuthManager: ObservableObject {
 
   func signOut() {
     cancelSignIn()
-    _ = Self.bumpSignOutGeneration()
+    invalidateRefresh()
+    guard removeSession() else {
+      lastError = Self.keychainError.localizedDescription
+      return
+    }
     let old = session
     session = nil
     availableModels = []
     lastError = nil
-    KeychainStore.delete(.openAIOAuthSession)
-
-    Task {
-      await Self.refreshCoordinator.invalidateOnSignOut()
-    }
 
     if let old, !old.refreshToken.isEmpty {
-      Task.detached(priority: .utility) {
-        await Self.revokeToken(old.refreshToken, clientID: old.clientID)
-      }
+      Task { await revoke(old) }
     }
   }
 
-  /// Returns a valid non-expired Bearer access token, transparently coalescing refreshes
-  /// and refusing to resurrect sessions cleared by `signOut()`.
-  nonisolated static func validAccessToken() async throws -> String {
-    try await refreshCoordinator.validAccessToken()
+  private func invalidateRefresh() {
+    sessionGeneration = UUID()
+    refreshTask?.cancel()
+    refreshTask = nil
   }
 
-  fileprivate func applyRefreshedSession(_ refreshed: OpenAIOAuthSession, expectedGeneration: UInt64) {
-    guard Self.currentSignOutGeneration() == expectedGeneration else { return }
-    self.session = refreshed
+  static func validAccessToken() async throws -> String {
+    try await shared.accessToken()
+  }
+
+  // Sign-out and refresh commits share the main actor. Network I/O suspends the actor.
+  func accessToken() async throws -> String {
+    guard let current = session else {
+      throw Self.makeError(L("请先登录 ChatGPT 账号", "Sign in to ChatGPT first."))
+    }
+    if Date() < current.expiresAt.addingTimeInterval(-90) { return current.accessToken }
+    guard !current.refreshToken.isEmpty else {
+      throw Self.makeError(L("ChatGPT 登录已过期，请重新登录", "ChatGPT session expired. Please sign in again."))
+    }
+    let generation = sessionGeneration
+    let task: Task<String, Error>
+    if let existing = refreshTask {
+      task = existing
+    } else {
+      task = Task { @MainActor in
+        defer { if self.sessionGeneration == generation { self.refreshTask = nil } }
+        let refreshed = try await self.refresh(current)
+        guard self.sessionGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+        guard self.saveSession(refreshed) else { throw Self.keychainError }
+        self.session = refreshed
+        return refreshed.accessToken
+      }
+      refreshTask = task
+    }
+    let token = try await task.value
+    guard sessionGeneration == generation else { throw CancellationError() }
+    return token
   }
 
   func refreshModels(silent: Bool = false) async {
     guard isSignedIn else { return }
+    let generation = sessionGeneration
     isFetchingModels = true
     defer { isFetchingModels = false }
     do {
       let token = try await Self.validAccessToken()
       let models = try await Self.fetchAvailableModels(accessToken: token)
+      guard sessionGeneration == generation else { return }
       availableModels = models
       if !silent { lastError = nil }
     } catch {
-      if !silent {
+      if !silent && sessionGeneration == generation {
         lastError = L("获取模型列表失败：\(error.localizedDescription)", "Failed to load models: \(error.localizedDescription)")
       }
     }
@@ -279,7 +320,7 @@ final class OpenAIOAuthManager: ObservableObject {
     req.setValue("application/json", forHTTPHeaderField: "Accept")
     req.httpBody = formEncode(params).data(using: .utf8)
 
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await ServiceTransport.session.data(for: req)
     guard let http = resp as? HTTPURLResponse else {
       throw makeError(L("授权服务响应异常", "Unexpected authorization server response"))
     }
@@ -322,7 +363,7 @@ final class OpenAIOAuthManager: ObservableObject {
       ("token", token),
       ("client_id", clientID)
     ]).data(using: .utf8)
-    _ = try? await URLSession.shared.data(for: req)
+    _ = try? await ServiceTransport.session.data(for: req)
   }
 
   private nonisolated static func fetchAvailableModels(accessToken: String) async throws -> [String] {
@@ -332,7 +373,7 @@ final class OpenAIOAuthManager: ObservableObject {
     req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await ServiceTransport.session.data(for: req)
     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
       let code = (resp as? HTTPURLResponse)?.statusCode
       throw makeError(code.map { L("服务暂不可用（\($0)）", "Service unavailable (\($0))") } ?? L("网络连接异常", "Network error"))
@@ -369,23 +410,23 @@ final class OpenAIOAuthManager: ObservableObject {
     return try? JSONDecoder().decode(OpenAIOAuthSession.self, from: data)
   }
 
-  fileprivate nonisolated static func saveSessionToKeychain(_ session: OpenAIOAuthSession) {
+  private static func saveSessionToKeychain(_ session: OpenAIOAuthSession) -> Bool {
     guard let data = try? JSONEncoder().encode(session),
-          let str = String(data: data, encoding: .utf8) else { return }
-    KeychainStore.set(str, for: .openAIOAuthSession)
+          let str = String(data: data, encoding: .utf8) else { return false }
+    return KeychainStore.set(str, for: .openAIOAuthSession)
   }
 
-  private nonisolated static func loadOrCreateHostID() -> String {
+  private static func loadOrCreateHostID() throws -> String {
     let existing = KeychainStore.get(.openAIOAuthHostID).trimmingCharacters(in: .whitespacesAndNewlines)
     if !existing.isEmpty { return existing }
     let fresh = UUID().uuidString.lowercased()
-    KeychainStore.set(fresh, for: .openAIOAuthHostID)
+    guard KeychainStore.set(fresh, for: .openAIOAuthHostID) else { throw keychainError }
     return fresh
   }
 
-  private nonisolated static func randomBase64URL(byteCount: Int) -> String {
+  private nonisolated static func randomBase64URL(byteCount: Int) throws -> String {
     var bytes = [UInt8](repeating: 0, count: byteCount)
-    _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    guard SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes) == errSecSuccess else { throw makeError(L("无法生成登录验证参数", "Unable to generate sign-in parameters")) }
     return base64URLEncode(Data(bytes))
   }
 
@@ -436,55 +477,6 @@ final class OpenAIOAuthManager: ObservableObject {
     NSError(domain: "OpenAIOAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
   }
 
-  fileprivate nonisolated static func signOutGenerationSnapshot() -> UInt64 {
-    currentSignOutGeneration()
-  }
-}
-
-// MARK: - Single-Flight OAuth Token Refresh Coordinator
-
-private actor TokenRefreshCoordinator {
-  private var inFlightTask: Task<String, Error>?
-
-  func invalidateOnSignOut() {
-    inFlightTask?.cancel()
-    inFlightTask = nil
-  }
-
-  func validAccessToken() async throws -> String {
-    let gen = OpenAIOAuthManager.signOutGenerationSnapshot()
-    guard let current = OpenAIOAuthManager.loadSessionFromKeychain() else {
-      throw OpenAIOAuthManager.makeError(L("请先在「整理」中登录 ChatGPT 账号", "Sign in to ChatGPT in Polish first."))
-    }
-    if Date() < current.expiresAt.addingTimeInterval(-90) {
-      return current.accessToken
-    }
-    if let existing = inFlightTask {
-      return try await existing.value
-    }
-    guard !current.refreshToken.isEmpty else {
-      throw OpenAIOAuthManager.makeError(L("ChatGPT 登录已过期，请重新登录", "ChatGPT session expired. Please sign in again."))
-    }
-
-    let task = Task<String, Error> {
-      let refreshed = try await OpenAIOAuthManager.refreshAccessToken(for: current)
-      guard OpenAIOAuthManager.signOutGenerationSnapshot() == gen else {
-        throw OpenAIOAuthManager.makeError(L("已退出 ChatGPT 账号，请重新登录", "Signed out of ChatGPT. Please sign in again."))
-      }
-      OpenAIOAuthManager.saveSessionToKeychain(refreshed)
-      await MainActor.run {
-        OpenAIOAuthManager.shared.applyRefreshedSession(refreshed, expectedGeneration: gen)
-      }
-      return refreshed.accessToken
-    }
-    inFlightTask = task
-    defer {
-      if inFlightTask == task {
-        inFlightTask = nil
-      }
-    }
-    return try await task.value
-  }
 }
 
 // MARK: - Minimal POSIX 127.0.0.1 Loopback OAuth Listener

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PolishPage: View {
   @ObservedObject var coordinator: DictationCoordinator
+  let nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
 
   private var settings: AppSettings { coordinator.settings }
@@ -9,7 +10,10 @@ struct PolishPage: View {
   private var isASRBuiltIn: Bool { settings.llmProvider == .asrBuiltIn }
 
   var body: some View {
-    Page(title: L("AI 整理", "AI Polish"), subtitle: L("填入前自动整理口语与标点", "Clean up speech and punctuation before inserting")) {
+    DictationSettingsPage(
+      coordinator: coordinator, nav: nav, page: .polish,
+      subtitle: L("填入前自动整理口语与标点", "Clean up speech and punctuation before inserting")
+    ) {
       FormSection(L("模式", "Mode")) {
         HStack(spacing: 12) {
           ForEach(PolishMode.allCases) { mode in
@@ -25,6 +29,11 @@ struct PolishPage: View {
         }
       }
 
+      if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
+        Text(L("当前仅使用本机整理。如需云端整理，请在「语音识别」中开启。", "Polish stays on this Mac. You can allow cloud polish under Speech Recognition."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+      }
       if isRaw {
         FormSection(L("输出方式", "Output")) {
           Card {
@@ -82,7 +91,13 @@ private struct PolishModelSection: View {
       Card {
         FieldRow(title: L("服务商", "Provider"), controlWidth: 230) {
           Picker("", selection: providerBinding) {
-            ForEach(LLMProviderPreset.allCases) { item in
+            ForEach(LLMProviderPreset.allCases.filter { option in
+              if option == .asrBuiltIn { return settings.asrProvider == .doubao }
+              if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
+                return option == .appleIntelligence || option == .ollama || (option == .custom && preset == .custom && settings.isLocalPolish)
+              }
+              return true
+            }) { item in
               Text(item.displayName).tag(item)
             }
           }
@@ -132,8 +147,8 @@ private struct PolishModelSection: View {
               openAIOAuthRow
             } else {
               FieldRow(title: "API Key", detail: apiKeyDetail) {
-                SecretField(placeholder: "sk-…", account: preset.keychainAccount)
-                  .id(preset.keychainAccount)
+                SecretField(placeholder: "sk-…", account: settings.polishAccount)
+                  .id(settings.polishAccount)
               }
             }
 
@@ -209,8 +224,8 @@ private struct PolishModelSection: View {
               }
             } else {
               FieldRow(title: "API Key", detail: apiKeyDetail) {
-                SecretField(placeholder: "sk-…", account: preset.keychainAccount)
-                  .id(preset.keychainAccount)
+                SecretField(placeholder: "sk-…", account: settings.polishAccount)
+                  .id(settings.polishAccount)
               }
 
               if preset == .custom {
@@ -257,7 +272,8 @@ private struct PolishModelSection: View {
         }
       }
     }
-    .onAppear {
+    .onChange(of: settings.dictationEnabled, initial: true) { _, enabled in
+      guard enabled else { return }
       appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
       if preset == .ollama && ollamaModels.isEmpty {
         refreshOllamaModels(silent: true)
@@ -272,6 +288,7 @@ private struct PolishModelSection: View {
       }
     }
     .onChange(of: settings.llmProvider) { _, newValue in
+      guard settings.dictationEnabled else { return }
       ollamaNotice = nil
       customModelFieldOpen = false
       if newValue == .appleIntelligence {
@@ -281,12 +298,14 @@ private struct PolishModelSection: View {
       }
     }
     .onChange(of: settings.openAIAuthMode) { _, newMode in
+      guard settings.dictationEnabled else { return }
       customModelFieldOpen = false
       if newMode == .chatGPTOAuth && openAIOAuth.isSignedIn && openAIOAuth.availableModels.isEmpty {
         Task { await openAIOAuth.refreshModels(silent: true) }
       }
     }
     .onDisappear {
+      guard settings.dictationEnabled else { return }
       if preset != .custom && preset != .asrBuiltIn && preset != .appleIntelligence && settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         let fallback = effectiveModelOptions.first ?? preset.defaultModel
         if !fallback.isEmpty {
@@ -428,8 +447,8 @@ private struct PolishModelSection: View {
     }
     if preset == .ollama {
       return L(
-        "完全在本地运行；各模式配置独立保存，失败时保留原文。",
-        "Runs completely locally. Each mode saves its own settings; falls back to raw text on error."
+        "转写文本将发送至 " + settings.transcriptDestination,
+        "Transcript destination · " + settings.transcriptDestination
       )
     }
     return L("各模式配置独立保存，整理失败时保留原文。", "Each mode saves its own configuration; falls back to raw text on error.")
@@ -523,7 +542,7 @@ private struct PolishModelSection: View {
           s.llmModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
           if newPreset == .ollama {
             s.llmBaseURL = newPreset.defaultBaseURL
-          } else if newPreset != .custom {
+          } else {
             s.llmBaseURL = ""
           }
         }
@@ -668,6 +687,7 @@ private struct LLMPriceOverrideRow: View {
   }
 
   private func commitIfNeeded() {
+    guard settings.dictationEnabled else { return }
     let inTrim = inputRateText.trimmingCharacters(in: .whitespacesAndNewlines)
     let outTrim = outputRateText.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -681,7 +701,7 @@ private struct LLMPriceOverrideRow: View {
     let inVal: Double
     if inTrim.isEmpty {
       inVal = 0
-    } else if let parsed = Double(inTrim), parsed.isFinite, parsed >= 0 {
+    } else if let parsed = Double(inTrim), (0...1_000_000).contains(parsed) {
       inVal = parsed
     } else {
       return
@@ -690,7 +710,7 @@ private struct LLMPriceOverrideRow: View {
     let outVal: Double?
     if outTrim.isEmpty {
       outVal = nil
-    } else if let parsed = Double(outTrim), parsed.isFinite, parsed >= 0 {
+    } else if let parsed = Double(outTrim), (0...1_000_000).contains(parsed) {
       outVal = parsed
     } else {
       return
@@ -727,7 +747,9 @@ private struct PromptSection: View {
   var body: some View {
     FormSection(
       title: L("风格与提示词", "Style & Prompt"),
-      footer: L("个人词典中的词条会自动作为拼写参考。", "Terms from your Personal Dictionary are automatically used as spelling hints.")
+      footer: coordinator.settings.isLocalPolish || coordinator.settings.allowCloudVocabulary
+        ? L("个人词典用于提供拼写参考。", "Personal Dictionary terms are used as spelling hints.")
+        : L("未向整理服务发送个人词典。", "Personal Dictionary terms are excluded from cloud polish.")
     ) {
       if mode == .custom {
         Button(L("恢复默认模板", "Reset to Default")) {

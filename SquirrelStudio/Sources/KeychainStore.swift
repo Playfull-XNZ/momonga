@@ -12,6 +12,8 @@ enum KeychainAccount: Hashable {
   case openAIOAuthHostID
   case openAIOAuthClientID
   case legacyLLMApiKey
+  case scoped(String, String)
+  case invalid
 
   var rawValue: String {
     switch self {
@@ -25,6 +27,8 @@ enum KeychainAccount: Hashable {
     case .openAIOAuthHostID: return "openai_oauth_host_id"
     case .openAIOAuthClientID: return "openai_oauth_client_id"
     case .legacyLLMApiKey: return "llm_api_key"
+    case .scoped(let id, let origin): return "\(id)@\(origin)"
+    case .invalid: return ""
     }
   }
 }
@@ -33,84 +37,97 @@ enum KeychainStore {
   private static let service = "app.momonga.studio"
   private static let legacyService = "im.rime.SquirrelStudio"
 
+  private static let lock = NSLock()
+
   static func get(_ account: KeychainAccount) -> String {
-    if let hit = readRaw(account.rawValue, service: service), !hit.isEmpty {
-      return hit
-    }
-    // Seamless one-time migration from legacy im.rime.SquirrelStudio keychain service.
-    if let legacyHit = readRaw(account.rawValue, service: legacyService), !legacyHit.isEmpty {
-      set(legacyHit, for: account)
-      deleteRaw(account.rawValue, service: legacyService)
-      return legacyHit
-    }
-    // Seamless one-way fallback from single legacy llm_api_key slot to OpenAI / Custom.
-    if case .llmApiKey(let id) = account, (id == "openai" || id == "custom") {
-      if let legacy = readRaw(KeychainAccount.legacyLLMApiKey.rawValue, service: service)
-          ?? readRaw(KeychainAccount.legacyLLMApiKey.rawValue, service: legacyService),
-         !legacy.isEmpty {
-        return legacy
+    guard account != .invalid else { return "" }
+    return lock.withLock {
+      do {
+        if let hit = try readRaw(account.rawValue, service: service) { return hit }
+        if let legacyHit = try readRaw(account.rawValue, service: legacyService) {
+          _ = migrate(legacyHit,
+                      write: { writeRaw($0, for: account) },
+                      readBack: { try readRaw(account.rawValue, service: service) },
+                      removeOld: { deleteRaw(account.rawValue, service: legacyService) })
+          return legacyHit
+        }
+        // Never use an unscoped historical token on a custom origin.
+        if account == .llmApiKey("openai") {
+          let legacy = KeychainAccount.legacyLLMApiKey.rawValue
+          return try readRaw(legacy, service: service) ?? readRaw(legacy, service: legacyService) ?? ""
+        }
+      } catch {
+        // A locked or denied entry is not evidence that the credential is absent.
       }
+      return ""
     }
-    return ""
   }
 
-  static func set(_ value: String, for account: KeychainAccount) {
+  @discardableResult
+  static func set(_ value: String, for account: KeychainAccount) -> Bool {
+    guard account != .invalid else { return false }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty {
-      delete(account)
-      return
-    }
-    let data = Data(trimmed.utf8)
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account.rawValue
-    ]
-    let attrs: [String: Any] = [
-      kSecValueData as String: data
-    ]
-    let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-    if updateStatus == errSecItemNotFound {
-      var addQuery = query
-      addQuery[kSecValueData as String] = data
-      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-      _ = SecItemAdd(addQuery as CFDictionary, nil)
+    if trimmed.isEmpty { return delete(account) }
+    return lock.withLock {
+      writeRaw(trimmed, for: account) && (try? readRaw(account.rawValue, service: service)) == trimmed
     }
   }
 
-  static func delete(_ account: KeychainAccount) {
-    deleteRaw(account.rawValue, service: service)
-    deleteRaw(account.rawValue, service: legacyService)
-    if case .llmApiKey(let id) = account, (id == "openai" || id == "custom") {
-      deleteRaw(KeychainAccount.legacyLLMApiKey.rawValue, service: service)
-      deleteRaw(KeychainAccount.legacyLLMApiKey.rawValue, service: legacyService)
+  private static func query(_ account: String, service: String) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account
+    ]
+  }
+
+  static func migrate(_ value: String, write: (String) -> Bool, readBack: () throws -> String?,
+                      removeOld: () -> Bool) -> Bool {
+    guard write(value), (try? readBack()) == value else { return false }
+    return removeOld()
+  }
+
+  private static func writeRaw(_ value: String, for account: KeychainAccount) -> Bool {
+    let data = Data(value.utf8)
+    var item = query(account.rawValue, service: service)
+    let attrs = [kSecValueData as String: data]
+    var status = SecItemUpdate(item as CFDictionary, attrs as CFDictionary)
+    if status == errSecItemNotFound {
+      item[kSecValueData as String] = data
+      item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+      status = SecItemAdd(item as CFDictionary, nil)
+    }
+    return status == errSecSuccess
+  }
+
+  @discardableResult
+  static func delete(_ account: KeychainAccount) -> Bool {
+    guard account != .invalid else { return false }
+    return lock.withLock {
+      // Delete fallback slots first so a failed deletion cannot revive an old credential.
+      if account == .llmApiKey("openai") {
+        let legacy = KeychainAccount.legacyLLMApiKey.rawValue
+        guard deleteRaw(legacy, service: legacyService), deleteRaw(legacy, service: service) else { return false }
+      }
+      return deleteRaw(account.rawValue, service: legacyService) && deleteRaw(account.rawValue, service: service)
     }
   }
 
-  private static func deleteRaw(_ rawAccount: String, service: String) {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: rawAccount
-    ]
-    _ = SecItemDelete(query as CFDictionary)
+  private static func deleteRaw(_ account: String, service: String) -> Bool {
+    let status = SecItemDelete(query(account, service: service) as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
   }
 
-  private static func readRaw(_ rawAccount: String, service: String) -> String? {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: rawAccount,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitOne
-    ]
+  private static func readRaw(_ account: String, service: String) throws -> String? {
+    var request = query(account, service: service)
+    request[kSecReturnData as String] = true
+    request[kSecMatchLimit as String] = kSecMatchLimitOne
     var item: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &item)
-    guard status == errSecSuccess,
-          let data = item as? Data,
-          let str = String(data: data, encoding: .utf8) else {
-      return nil
+    let status = SecItemCopyMatching(request as CFDictionary, &item)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = item as? Data, let result = String(data: data, encoding: .utf8) else {
+      throw NSError(domain: NSOSStatusErrorDomain, code: Int(status == errSecSuccess ? errSecDecode : status))
     }
-    return str
+    return result
   }
 }

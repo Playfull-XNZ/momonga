@@ -93,25 +93,47 @@ struct SquirrelApp {
         case "--nascii":
           DistributedNotificationCenter.default().postNotificationName(.init("MomongaToggleASCIIModeNotification"), object: "nascii", userInfo: nil, deliverImmediately: true)
           return true
-        case "--getascii":
+        case "--validate-yaml":
+          guard (3...4).contains(args.count), let data = try? Data(contentsOf: URL(fileURLWithPath: args[2])),
+                let yaml = String(data: data, encoding: .utf8), !yaml.utf8.contains(0) else { exit(1) }
+          var config = RimeConfig()
+          guard rimeAPI.config_init(&config) else { exit(1) }
+          defer { _ = rimeAPI.config_close(&config) }
+          guard yaml.withCString({ rimeAPI.config_load_string(&config, $0) }) else { exit(1) }
+          if args.count == 4 {
+            if args[3] == "patch" {
+              var iterator = RimeConfigIterator()
+              guard rimeAPI.config_begin_map(&iterator, &config, "patch") else { exit(1) }
+              rimeAPI.config_end(&iterator)
+            } else {
+              guard let name = rimeAPI.config_get_cstring(&config, "name"),
+                    String(cString: name) == args[3] else { exit(1) }
+            }
+          }
+          return true
+        case "--health-check", "--getascii":
+          let health = args[1] == "--health-check"
+          let nonce = UUID().uuidString
           var responseReceived = false
           var asciiStatus = ""
           let observer = DistributedNotificationCenter.default().addObserver(
-            forName: .init("MomongaASCIIModeResponse"),
+            forName: .init(health ? "MomongaHealthReply" : "MomongaASCIIModeResponse"),
             object: nil,
             queue: .main
           ) { notification in
             if let status = notification.object as? String {
+              if health && (status != nonce || notification.userInfo?["version"] as? String != Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) { return }
               asciiStatus = status
               responseReceived = true
             }
           }
-          DistributedNotificationCenter.default().postNotificationName(.init("MomongaGetASCIIModeNotification"), object: nil, userInfo: nil, deliverImmediately: true)
+          DistributedNotificationCenter.default().postNotificationName(.init(health ? "MomongaHealthCheck" : "MomongaGetASCIIModeNotification"), object: health ? nonce : nil, userInfo: nil, deliverImmediately: true)
           let timeout = Date().addingTimeInterval(2.0)
           while !responseReceived && Date() < timeout {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
           }
           DistributedNotificationCenter.default().removeObserver(observer)
+          if health && !responseReceived { exit(1) }
           if responseReceived {
             print(asciiStatus)
           } else {

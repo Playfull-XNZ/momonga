@@ -1,0 +1,227 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+
+extension View {
+  func dictationSetting(_ enabled: Bool) -> some View {
+    disabled(!enabled)
+      .allowsHitTesting(enabled)
+      .saturation(enabled ? 1 : 0)
+      .opacity(enabled ? 1 : 0.78)
+  }
+}
+
+struct DictationSettingsPage<Content: View>: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  @ObservedObject var nav: NavigationModel
+  let page: StudioPage
+  var subtitle: String? = nil
+  @ViewBuilder var content: () -> Content
+
+  private var enabled: Bool { coordinator.settings.dictationEnabled }
+
+  var body: some View {
+    Page(
+      title: page == .recognition ? L("语音识别", "Speech Recognition") : page.label,
+      subtitle: subtitle,
+      scrollToTopTrigger: nav.dictationScrollTrigger
+    ) {
+      if page == .recognition {
+        DictationControls(coordinator: coordinator)
+      } else if !enabled {
+        Card {
+          HStack {
+            Label(L("听写已关闭", "Dictation is off"), systemImage: "mic.slash")
+              .foregroundStyle(.secondary)
+            Spacer()
+            Button(L("前往语音识别", "Open Speech Recognition")) { nav.showDictationSettings() }
+          }
+          .padding(.horizontal, Metrics.rowInset)
+          .frame(minHeight: 52)
+        }
+      }
+      VStack(alignment: .leading, spacing: Metrics.sectionGap) {
+        content()
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .dictationSetting(enabled)
+    }
+  }
+}
+
+private struct DictationControls: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  private var enabled: Bool { coordinator.settings.dictationEnabled }
+
+  private var instruction: String {
+    guard enabled else {
+      return L("开启后可用快捷键说话，文字会填入光标处", "Turn on dictation to enter text with your voice.")
+    }
+    let key = coordinator.preferredHotKey
+    guard !coordinator.hotKeyConflicts.contains(key) else {
+      return L("快捷键已被占用，请在「快捷键」中更换", "Choose an available shortcut in Shortcuts.")
+    }
+    switch coordinator.settings.effectiveTrigger(for: key) {
+    case .hold:
+      return L("按住 \(key.displayString) 说话，松开结束", "Hold \(key.displayString) to talk. Release to finish.")
+    case .toggle:
+      return L("按 \(key.displayString) 开始说话，再按一次结束", "Press \(key.displayString) to talk. Press again to finish.")
+    case .smart:
+      return L("按住 \(key.displayString) 说话，轻按可连续听写", "Hold \(key.displayString) to talk or tap for hands-free dictation.")
+    }
+  }
+
+  var body: some View {
+    Card {
+      HStack(spacing: 16) {
+        Image(systemName: enabled ? "waveform" : "mic.slash.fill")
+          .font(.system(size: 23, weight: .medium))
+          .foregroundStyle(.white)
+          .frame(width: 48, height: 48)
+          .background((enabled ? Color.accentColor : Color.gray).gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .contentTransition(.symbolEffect(.replace))
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(L("启用听写", "Enable Dictation"))
+            .font(.system(size: 18, weight: .semibold))
+          Text(instruction)
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 12)
+        Toggle(L("启用听写", "Enable Dictation"), isOn: coordinator.binding(\.dictationEnabled))
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .controlSize(.extraLarge)
+          .accessibilityHint(instruction)
+      }
+      .padding(.horizontal, 22)
+      .padding(.vertical, 20)
+
+      RowDivider(leading: 0)
+      MicrophoneSetting(coordinator: coordinator)
+        .dictationSetting(enabled)
+    }
+  }
+}
+
+private struct MicrophoneSetting: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  @State private var inputDevices: [AudioInputDevice] = []
+  private var settings: AppSettings { coordinator.settings }
+
+  var body: some View {
+    SettingRow(title: L("麦克风", "Microphone"), detail: micDetail, icon: "mic") {
+      micControl
+    }
+    .onChange(of: settings.dictationEnabled, initial: true) { _, _ in refreshDevices() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refreshDevices()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in
+      refreshDevices()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
+      refreshDevices()
+    }
+    .onChange(of: coordinator.micAuthStatus) { _, status in
+      if status == .authorized { refreshDevices() }
+    }
+  }
+
+  private func refreshDevices() {
+    let status = AudioRecorder.authorizationStatus()
+    if coordinator.micAuthStatus != status { coordinator.micAuthStatus = status }
+    inputDevices = status == .authorized ? AudioRecorder.availableInputDevices() : []
+  }
+
+  private var isSelectedMicDisconnected: Bool {
+    settings.audioInputPreference == .specific
+      && !settings.preferredMicUID.isEmpty
+      && !inputDevices.contains(where: { $0.id == settings.preferredMicUID })
+  }
+
+  private var micSelectionBinding: Binding<String> {
+    Binding(
+      get: {
+        switch settings.audioInputPreference {
+        case .preferBuiltIn:
+          return "prefer_builtin"
+        case .systemDefault:
+          return "system_default"
+        case .specific:
+          return settings.preferredMicUID.isEmpty ? "prefer_builtin" : "uid:\(settings.preferredMicUID)"
+        }
+      },
+      set: { newValue in
+        if newValue == "prefer_builtin" {
+          coordinator.updateSettings {
+            $0.audioInputPreference = .preferBuiltIn
+            $0.preferredMicUID = ""
+          }
+        } else if newValue == "system_default" {
+          coordinator.updateSettings {
+            $0.audioInputPreference = .systemDefault
+            $0.preferredMicUID = ""
+          }
+        } else if newValue.hasPrefix("uid:") {
+          let uid = String(newValue.dropFirst(4))
+          coordinator.updateSettings {
+            $0.audioInputPreference = .specific
+            $0.preferredMicUID = uid
+          }
+        }
+      }
+    )
+  }
+
+  private var micDetail: String {
+    switch coordinator.micAuthStatus {
+    case .authorized:
+      switch settings.audioInputPreference {
+      case .preferBuiltIn:
+        return L("避免蓝牙耳机切换至低音质通话模式", "Prevents Bluetooth headphones from switching to low-quality call mode")
+      case .systemDefault:
+        return L("跟随系统默认音频输入设备", "Follow macOS default audio input device")
+      case .specific:
+        return isSelectedMicDisconnected
+          ? L("所选设备未连接，听写时将改用内建麦克风", "Selected device disconnected. Using the built-in mic instead.")
+          : L("始终使用所选麦克风", "Always use the selected microphone")
+      }
+    case .notDetermined:
+      return L("首次听写前需要授权", "Required before your first dictation")
+    default:
+      return L("未获授权，请在“系统设置”中开启", "Access denied. Enable in System Settings.")
+    }
+  }
+
+  @ViewBuilder private var micControl: some View {
+    switch coordinator.micAuthStatus {
+    case .authorized:
+      Picker(L("麦克风", "Microphone"), selection: micSelectionBinding) {
+        Text(L("优先内建麦克风", "Prefer Built-in Mic")).tag("prefer_builtin")
+        Text(L("跟随系统默认", "System Default")).tag("system_default")
+        if !inputDevices.isEmpty || isSelectedMicDisconnected {
+          Divider()
+          ForEach(inputDevices) { dev in
+            Text(dev.name).tag("uid:\(dev.id)")
+          }
+          if isSelectedMicDisconnected {
+            Text(L("所选设备未连接", "Disconnected Device")).tag("uid:\(settings.preferredMicUID)")
+          }
+        }
+      }
+      .labelsHidden()
+      .pickerStyle(.menu)
+      .controlSize(.small)
+      .frame(maxWidth: 210, alignment: .trailing)
+    case .notDetermined:
+      Button(L("授权", "Allow")) { Task { await coordinator.requestMicrophonePermission() } }
+        .controlSize(.small)
+    default:
+      Button(L("打开系统设置", "Open System Settings")) { SystemLinks.openMicrophonePrivacy() }
+        .controlSize(.small)
+    }
+  }
+}

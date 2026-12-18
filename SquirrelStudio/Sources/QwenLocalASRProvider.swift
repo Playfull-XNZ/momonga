@@ -7,24 +7,10 @@ enum LocalMLXFamily: String, Codable, Hashable, Sendable {
   case qwen3ASR
   case mlxWhisper
 
-  var pipPackages: [String] {
-    switch self {
-    case .qwen3ASR: return ["qwen3-asr-mlx", "tokenizers<1.0"]
-    case .mlxWhisper: return ["mlx-whisper"]
-    }
-  }
-
   var importCheck: String {
     switch self {
     case .qwen3ASR: return "import qwen3_asr_mlx, mlx.core as mx; from tokenizers.pre_tokenizers import ByteLevel"
     case .mlxWhisper: return "import mlx_whisper, mlx.core as mx"
-    }
-  }
-
-  var runtimeMarkerFileName: String {
-    switch self {
-    case .qwen3ASR: return ".runtime-qwen3"
-    case .mlxWhisper: return ".runtime-whisper"
     }
   }
 }
@@ -86,23 +72,127 @@ struct QwenModelOption: Identifiable, Hashable, Sendable {
   }
 }
 
+// MARK: - Versioned runtime and model assets
+
+enum LocalASRRuntime {
+  static let python = "3.12.16"
+  static let uvVersion = "0.14.0"
+  static let archiveSize: Int64 = 14_761_448
+  static let archiveHash = "sha256:9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"
+  static let binarySize: Int64 = 28_655_088
+  static let binaryHash = "sha256:3442c0f9e86bdf9bbbe8f8d4cabf52162716644c322886ef75235bc216882f6a"
+
+  static func resource(_ name: String) throws -> URL {
+    guard let url = Bundle.main.resourceURL?.appendingPathComponent("Runtime").appendingPathComponent(name),
+          regularFile(url) else { throw invalid }
+    return url
+  }
+
+  static var invalid: NSError {
+    UpdateArchive.error(L("本地模型或运行环境校验失败，请重新安装", "Local model or runtime verification failed. Reinstall the model."))
+  }
+
+  static func regularFile(_ file: URL) -> Bool {
+    var info = stat()
+    return lstat(file.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+  }
+
+  static func directory(_ path: URL) -> Bool {
+    var info = stat()
+    return lstat(path.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
+  }
+
+  static func privateDirectory(_ path: URL) throws {
+    guard (mkdir(path.path, 0o700) == 0 || errno == EEXIST), directory(path),
+          chmod(path.path, 0o700) == 0 else { throw invalid }
+  }
+
+  // Staging and destination must share a filesystem. A failed exchange
+  // leaves the previous installation in place.
+  static func publish(_ staging: URL, to destination: URL) throws {
+    try Task.checkCancellation()
+    let flags = FileManager.default.fileExists(atPath: destination.path) ? RENAME_SWAP : RENAME_EXCL
+    guard renamex_np(staging.path, destination.path, UInt32(flags)) == 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+  }
+
+  static func verifyUV(_ file: URL) throws {
+    guard regularFile(file) else { throw invalid }
+    try UpdateArchive.verify(file, size: binarySize, digest: binaryHash)
+  }
+}
+
+struct LocalASRModel: Decodable, Sendable {
+  struct File: Decodable, Sendable {
+    let path: String
+    let size: Int64
+    let sha256: String
+  }
+  let revision: String
+  let files: [File]
+  var size: Int64 { files.reduce(0) { $0 + $1.size } }
+
+  static let catalog: [String: Self] = {
+    guard let url = try? LocalASRRuntime.resource("models.json"),
+          let data = try? Data(contentsOf: url),
+          let items = try? JSONDecoder().decode([String: Self].self, from: data) else { return [:] }
+    return items.filter { QwenModelOption.option(for: $0.key) != nil && $0.value.valid }
+  }()
+
+  var valid: Bool {
+    func hex(_ text: String, _ count: Int) -> Bool {
+      text.utf8.count == count && text.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+    return hex(revision, 40) && (1...128).contains(files.count)
+      && Set(files.map { $0.path.lowercased() }).count == files.count
+      && files.contains { $0.path.hasSuffix(".safetensors") }
+      && files.allSatisfy { file in
+        file.path.range(of: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,200}$", options: .regularExpression) != nil
+          && (1...8_000_000_000).contains(file.size) && hex(file.sha256, 64)
+      }
+  }
+
+  func checkFiles(_ directory: URL, hashing: Bool) throws {
+    guard valid, LocalASRRuntime.directory(directory) else { throw LocalASRRuntime.invalid }
+    let names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    let allowed = Set(files.map(\.path)).union([".installed.json", "README.md", "LICENSE", ".gitattributes", ".DS_Store"])
+    guard names.isSubset(of: allowed) else { throw LocalASRRuntime.invalid }
+    for file in files {
+      try Task.checkCancellation()
+      let url = directory.appendingPathComponent(file.path)
+      guard LocalASRRuntime.regularFile(url),
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == file.size else { throw LocalASRRuntime.invalid }
+      if hashing { try UpdateArchive.verify(url, size: file.size, digest: "sha256:" + file.sha256) }
+    }
+  }
+
+  func verifyAndMark(_ directory: URL) async throws {
+    try await verify(directory)
+    try Task.checkCancellation()
+    let marker = try JSONEncoder().encode(["revision": revision])
+    try marker.write(to: directory.appendingPathComponent(".installed.json"), options: .atomic)
+  }
+
+  func verify(_ directory: URL) async throws {
+    let job = Task.detached(priority: .userInitiated) { try self.checkFiles(directory, hashing: true) }
+    try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+  }
+
+  func ready(_ directory: URL) -> Bool {
+    let marker = directory.appendingPathComponent(".installed.json")
+    guard LocalASRRuntime.regularFile(marker), let data = try? Data(contentsOf: marker),
+          let metadata = try? JSONDecoder().decode([String: String].self, from: data),
+          metadata["revision"] == revision else { return false }
+    return (try? checkFiles(directory, hashing: false)) != nil
+  }
+}
+
 // MARK: - Self-Contained Local Model & Runtime Manager
 
 @MainActor
 final class QwenLocalModelManager: ObservableObject {
   static let shared = QwenLocalModelManager()
-
-  private struct InstallMarker: Codable {
-    let repoID: String
-    let installedAt: Date
-    let sizeBytes: Int64
-  }
-
-  private struct HFTreeEntry: Decodable {
-    let type: String
-    let path: String
-    let size: Int64?
-  }
 
   @Published private(set) var installedSizes: [String: Int64] = [:]
   @Published private(set) var installedRuntimeFamilies: Set<LocalMLXFamily> = []
@@ -117,32 +207,39 @@ final class QwenLocalModelManager: ObservableObject {
   let rootDir: URL
   let binDir: URL
   let pythonDir: URL
-  let venvDir: URL
   let modelsDir: URL
   let uvCacheDir: URL
 
   var uvBinaryURL: URL { binDir.appendingPathComponent("uv") }
-  var venvPythonURL: URL { venvDir.appendingPathComponent("bin/python") }
-  private var legacyRuntimeMarkerURL: URL { rootDir.appendingPathComponent(".runtime-ready") }
+  private func venvDir(for family: LocalMLXFamily) -> URL {
+    rootDir.appendingPathComponent("venv-" + family.rawValue)
+  }
 
-  func runtimeMarkerURL(for family: LocalMLXFamily) -> URL {
-    rootDir.appendingPathComponent(family.runtimeMarkerFileName)
+  func pythonURL(for family: LocalMLXFamily) -> URL {
+    venvDir(for: family).appendingPathComponent("bin/python")
+  }
+
+  private func managedPython(_ url: URL) -> Bool {
+    let install = pythonDir.appendingPathComponent("cpython-\(LocalASRRuntime.python)-macos-aarch64-none")
+    let bin = install.appendingPathComponent("bin")
+    let expected = bin.appendingPathComponent("python3.12")
+    return [rootDir, pythonDir, install, bin, url.deletingLastPathComponent()].allSatisfy(LocalASRRuntime.directory)
+      && LocalASRRuntime.regularFile(expected)
+      && url.resolvingSymlinksInPath() == expected.resolvingSymlinksInPath()
+      && FileManager.default.isExecutableFile(atPath: expected.path)
+  }
+
+  private func runtimeVersion(_ family: LocalMLXFamily) throws -> String {
+    let digest = try UpdateArchive.sha256(LocalASRRuntime.resource(family.rawValue + ".txt"))
+    return LocalASRRuntime.python + ":" + digest
   }
 
   private func hasRuntimeMarker(for family: LocalMLXFamily) -> Bool {
-    let fm = FileManager.default
-    if fm.fileExists(atPath: runtimeMarkerURL(for: family).path) {
-      return true
-    }
-    // Seamless backwards compatibility for installations created before per-family markers.
-    if family == .qwen3ASR && fm.fileExists(atPath: legacyRuntimeMarkerURL.path) {
-      return true
-    }
-    return false
-  }
-
-  private func hasAnyRuntimeMarker() -> Bool {
-    hasRuntimeMarker(for: .qwen3ASR) || hasRuntimeMarker(for: .mlxWhisper)
+    let dir = venvDir(for: family)
+    let marker = dir.appendingPathComponent(".verified")
+    guard LocalASRRuntime.directory(dir), LocalASRRuntime.regularFile(marker),
+          let expected = try? runtimeVersion(family), managedPython(pythonURL(for: family)) else { return false }
+    return (try? Data(contentsOf: marker)) == Data(expected.utf8)
   }
 
   private var installTask: Task<Void, Never>?
@@ -154,7 +251,6 @@ final class QwenLocalModelManager: ObservableObject {
     rootDir = base.appendingPathComponent("LocalASR", isDirectory: true)
     binDir = rootDir.appendingPathComponent("bin", isDirectory: true)
     pythonDir = rootDir.appendingPathComponent("python", isDirectory: true)
-    venvDir = rootDir.appendingPathComponent("venv", isDirectory: true)
     modelsDir = rootDir.appendingPathComponent("models", isDirectory: true)
     uvCacheDir = rootDir.appendingPathComponent("uv-cache", isDirectory: true)
     refresh()
@@ -170,10 +266,6 @@ final class QwenLocalModelManager: ObservableObject {
     return modelsDir.appendingPathComponent("\(slug).downloading", isDirectory: true)
   }
 
-  private func markerURL(for repoID: String) -> URL {
-    modelDir(for: repoID).appendingPathComponent(".installed.json")
-  }
-
   func isRuntimeInstalled(for family: LocalMLXFamily) -> Bool {
     installedRuntimeFamilies.contains(family)
   }
@@ -184,7 +276,8 @@ final class QwenLocalModelManager: ObservableObject {
   }
 
   func installedLocalPath(for repoID: String) -> String? {
-    guard isInstalled(repoID) else { return nil }
+    guard isInstalled(repoID), let family = QwenModelOption.option(for: repoID)?.family,
+          hasRuntimeMarker(for: family) else { return nil }
     return modelDir(for: repoID).path
   }
 
@@ -198,39 +291,28 @@ final class QwenLocalModelManager: ObservableObject {
   }
 
   func refresh() {
-    let fm = FileManager.default
-    let venvReady = fm.isExecutableFile(atPath: venvPythonURL.path)
-    var families = Set<LocalMLXFamily>()
-    if venvReady {
-      if hasRuntimeMarker(for: .qwen3ASR) {
-        families.insert(.qwen3ASR)
-      }
-      if hasRuntimeMarker(for: .mlxWhisper) {
-        families.insert(.mlxWhisper)
-      }
-    }
-    installedRuntimeFamilies = families
-    runtimeInstalled = !families.isEmpty
-
+    let families: [LocalMLXFamily] = [.qwen3ASR, .mlxWhisper]
+    installedRuntimeFamilies = Set(families.filter { hasRuntimeMarker(for: $0) })
+    runtimeInstalled = !installedRuntimeFamilies.isEmpty
     var sizes: [String: Int64] = [:]
-    if let entries = try? fm.contentsOfDirectory(at: modelsDir, includingPropertiesForKeys: nil) {
-      for dir in entries where !dir.lastPathComponent.hasSuffix(".downloading") {
-        let marker = dir.appendingPathComponent(".installed.json")
-        guard let data = try? Data(contentsOf: marker),
-              let info = try? JSONDecoder().decode(InstallMarker.self, from: data) else {
-          continue
-        }
-        sizes[info.repoID] = info.sizeBytes
-      }
+    for (id, model) in LocalASRModel.catalog where model.ready(modelDir(for: id)) {
+      sizes[id] = model.size
     }
     installedSizes = sizes
-    totalDiskBytes = sizes.isEmpty && !runtimeInstalled ? 0 : Self.directorySize(at: rootDir)
+    let path = rootDir
+    Task {
+      totalDiskBytes = await Task.detached(priority: .utility) { Self.directorySize(at: path) }.value
+    }
   }
 
   // MARK: - Explicit User-Triggered Install
 
   func install(modelID: String, onCompleted: (() -> Void)? = nil) {
     guard activeInstallModelID == nil else { return }
+    guard LocalASRModel.catalog[modelID] != nil else {
+      lastError = (modelID, LocalASRRuntime.invalid.localizedDescription)
+      return
+    }
     lastError = nil
     activeInstallModelID = modelID
     installPhase = L("准备安装…", "Preparing install…")
@@ -247,14 +329,12 @@ final class QwenLocalModelManager: ObservableObject {
         self.refresh()
         onCompleted?()
       } catch is CancellationError {
-        self.cleanupStaging(for: modelID)
         self.activeInstallModelID = nil
         self.installPhase = ""
         self.installProgress = nil
         self.installTask = nil
         self.refresh()
       } catch {
-        self.cleanupStaging(for: modelID)
         self.activeInstallModelID = nil
         self.installPhase = ""
         self.installProgress = nil
@@ -279,6 +359,8 @@ final class QwenLocalModelManager: ObservableObject {
   // MARK: - Clean Uninstall
 
   func uninstall(modelID: String) {
+    guard QwenModelOption.option(for: modelID) != nil,
+          LocalASRRuntime.directory(rootDir), LocalASRRuntime.directory(modelsDir) else { return }
     if activeInstallModelID == modelID {
       cancelInstall()
     }
@@ -289,10 +371,8 @@ final class QwenLocalModelManager: ObservableObject {
     try? fm.removeItem(at: modelDir(for: modelID))
     try? fm.removeItem(at: stagingDir(for: modelID))
 
-    // If no other local models remain installed (and no install is active), reclaim LocalASR.
-    let remainingInstalled = (try? fm.contentsOfDirectory(at: modelsDir, includingPropertiesForKeys: nil))?
-      .filter { fm.fileExists(atPath: $0.appendingPathComponent(".installed.json").path) } ?? []
-    if remainingInstalled.isEmpty && activeInstallModelID == nil {
+    if let remaining = try? fm.contentsOfDirectory(atPath: modelsDir.path),
+       remaining.isEmpty && activeInstallModelID == nil {
       try? fm.removeItem(at: rootDir)
     }
 
@@ -302,210 +382,142 @@ final class QwenLocalModelManager: ObservableObject {
   // MARK: - Install Pipeline
 
   private func performInstall(modelID: String) async throws {
+    guard let model = LocalASRModel.catalog[modelID], let family = QwenModelOption.option(for: modelID)?.family
+    else { throw LocalASRRuntime.invalid }
     let fm = FileManager.default
-    try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-    try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-
-    // Stage 1: Ensure isolated Python 3.12 + family-specific MLX runtime in shared venv
-    let family = QwenModelOption.family(for: modelID)
-    if !(fm.isExecutableFile(atPath: venvPythonURL.path) && hasRuntimeMarker(for: family)) {
-      try await installRuntime(for: family)
-    }
-
+    try LocalASRRuntime.privateDirectory(rootDir)
+    try LocalASRRuntime.privateDirectory(modelsDir)
+    if !hasRuntimeMarker(for: family) { try await installRuntime(for: family) }
     try Task.checkCancellation()
 
-    // Stage 2: Query HuggingFace model tree & download weights with real progress
-    installPhase = L("获取模型文件列表…", "Fetching model files…")
+    installPhase = L("校验模型…", "Verifying model…")
     installProgress = nil
-
-    let files = try await fetchModelFiles(repoID: modelID)
-    let totalBytes = files.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
-    guard !files.isEmpty else {
-      throw NSError(domain: "QwenInstall", code: -1, userInfo: [NSLocalizedDescriptionKey: L("未找到模型文件：\(modelID)", "No model files found: \(modelID)")])
+    let final = modelDir(for: modelID)
+    if LocalASRRuntime.directory(final) {
+      do {
+        // Existing pre-manifest installations can be reused after full verification.
+        try await model.verifyAndMark(final)
+        return
+      } catch is CancellationError { throw CancellationError() }
+      catch { try Task.checkCancellation() }
     }
 
     let staging = stagingDir(for: modelID)
-    try? fm.removeItem(at: staging)
-    try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-
-    var completedBytes: Int64 = 0
-    for file in files {
+    if fm.fileExists(atPath: staging.path) { try fm.removeItem(at: staging) }
+    try LocalASRRuntime.privateDirectory(staging)
+    defer { try? fm.removeItem(at: staging) }
+    let totalBytes = model.size
+    var completed: Int64 = 0
+    for file in model.files {
       try Task.checkCancellation()
-      let encodedPath = file.path
-        .split(separator: "/")
-        .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
-        .joined(separator: "/")
-      guard let url = URL(string: "https://huggingface.co/\(modelID)/resolve/main/\(encodedPath)") else {
-        continue
-      }
-      let destURL = staging.appendingPathComponent(file.path)
-      try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-      let baseBytes = completedBytes
-      let fileExpected = file.size ?? 0
-      try await downloadFile(from: url, to: destURL) { [weak self] written, expected in
-        guard let self = self else { return }
-        let current = baseBytes + written
-        let denom = max(totalBytes, baseBytes + max(expected, fileExpected), 1)
-        let frac = min(0.99, Double(current) / Double(denom))
+      guard let url = URL(string: "https://huggingface.co/\(modelID)/resolve/\(model.revision)/\(file.path)")
+      else { throw LocalASRRuntime.invalid }
+      let base = completed
+      try await downloadFile(from: url, to: staging.appendingPathComponent(file.path), size: file.size) { [weak self] written, _ in
         Task { @MainActor in
-          guard self.activeInstallModelID == modelID else { return }
-          self.installProgress = frac
+          guard let self, self.activeInstallModelID == modelID else { return }
+          let current = base + written
+          self.installProgress = min(0.99, Double(current) / Double(totalBytes))
           self.installPhase = L(
             "下载模型 · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))",
             "Downloading model · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))"
           )
         }
       }
-
-      let actualSize = (try? fm.attributesOfItem(atPath: destURL.path)[.size] as? Int64) ?? fileExpected
-      completedBytes += actualSize
-      if totalBytes > 0 {
-        installProgress = min(0.99, Double(completedBytes) / Double(totalBytes))
-        installPhase = L(
-          "下载模型 · \(Self.formatBytes(completedBytes)) / \(Self.formatBytes(totalBytes))",
-          "Downloading model · \(Self.formatBytes(completedBytes)) / \(Self.formatBytes(totalBytes))"
-        )
-      }
+      completed += file.size
     }
-
-    try Task.checkCancellation()
-    installPhase = L("校验并完成安装…", "Verifying & finishing…")
-    installProgress = 1.0
-
-    let finalDir = modelDir(for: modelID)
-    try? fm.removeItem(at: finalDir)
-    try fm.moveItem(at: staging, to: finalDir)
-
-    let marker = InstallMarker(repoID: modelID, installedAt: Date(), sizeBytes: completedBytes)
-    let markerData = try JSONEncoder().encode(marker)
-    try markerData.write(to: markerURL(for: modelID), options: .atomic)
+    installPhase = L("校验模型…", "Verifying model…")
+    try await model.verifyAndMark(staging)
+    try LocalASRRuntime.publish(staging, to: final)
+    installProgress = 1
   }
 
   private func installRuntime(for family: LocalMLXFamily) async throws {
+    for dir in [binDir, pythonDir, uvCacheDir] { try LocalASRRuntime.privateDirectory(dir) }
     let fm = FileManager.default
-    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
-    try fm.createDirectory(at: pythonDir, withIntermediateDirectories: true)
-    try fm.createDirectory(at: uvCacheDir, withIntermediateDirectories: true)
-    let markerURL = runtimeMarkerURL(for: family)
-    try? fm.removeItem(at: markerURL)
-
-    // 1. Resolve or download Astral `uv` standalone arm64 binary (~15 MB)
-    let uvPath = try await resolveOrDownloadUV()
+    let staging = rootDir.appendingPathComponent(".venv-\(family.rawValue).installing")
+    if fm.fileExists(atPath: staging.path) { try fm.removeItem(at: staging) }
+    defer {
+      try? fm.removeItem(at: staging)
+      try? fm.removeItem(at: uvCacheDir)
+    }
+    let lock = try LocalASRRuntime.resource(family.rawValue + ".txt")
+    let uv = try await resolveOrDownloadUV()
     try Task.checkCancellation()
-
     var env = Self.baseProcessEnvironment()
     env["UV_PYTHON_INSTALL_DIR"] = pythonDir.path
     env["UV_CACHE_DIR"] = uvCacheDir.path
-    env["UV_PYTHON_PREFERENCE"] = "only-managed"
-
-    // 2. Create isolated Python 3.12 virtualenv if none is initialized yet; reuse shared venv across families
-    let hasValidSharedVenv = fm.isExecutableFile(atPath: venvPythonURL.path) && hasAnyRuntimeMarker()
-    if !hasValidSharedVenv {
-      installPhase = L("配置本地运行环境…", "Setting up local runtime…")
-      installProgress = nil
-      try? fm.removeItem(at: venvDir)
-      try await runSubprocess(
-        executable: uvPath,
-        arguments: ["venv", "--python", "3.12", venvDir.path],
-        environment: env,
-        errorPrefix: L("配置本地运行环境失败", "Failed to set up local runtime")
-      )
-      try Task.checkCancellation()
-    }
-
-    // 3. Install family-specific MLX package into the shared venv on demand
-    installPhase = L("安装推理组件…", "Installing inference packages…")
+    env["UV_NO_CONFIG"] = "1"
+    env["UV_NO_PROGRESS"] = "1"
+    let python = staging.appendingPathComponent("bin/python")
+    installPhase = L("配置本地运行环境…", "Setting up local runtime…")
     installProgress = nil
     try await runSubprocess(
-      executable: uvPath,
-      arguments: ["pip", "install", "--python", venvPythonURL.path] + family.pipPackages,
+      executable: uv,
+      arguments: ["venv", "--no-config", "--managed-python", "--relocatable", "--python", LocalASRRuntime.python, staging.path],
       environment: env,
-      errorPrefix: L("安装推理组件失败", "Failed to install inference packages")
+      errorPrefix: L("配置本地运行环境失败", "Failed to set up local runtime")
     )
     try Task.checkCancellation()
-
-    // 4. Verify MLX & family package import cleanly
+    guard managedPython(python) else { throw LocalASRRuntime.invalid }
+    installPhase = L("安装推理组件…", "Installing inference packages…")
+    try await runSubprocess(
+      executable: uv,
+      arguments: ["pip", "install", "--no-config", "--python", python.path, "--require-hashes",
+                  "--no-build", "--index-url", "https://pypi.org/simple", "-r", lock.path],
+      environment: env, errorPrefix: L("安装推理组件失败", "Failed to install inference packages")
+    )
+    try Task.checkCancellation()
     installPhase = L("验证运行环境…", "Verifying runtime…")
     try await runSubprocess(
-      executable: venvPythonURL.path,
-      arguments: ["-c", "\(family.importCheck); print(mx.default_device())"],
-      environment: env,
-      errorPrefix: L("运行环境验证失败", "Runtime verification failed")
+      executable: python.path, arguments: ["-I", "-c", "\(family.importCheck); print(mx.default_device())"],
+      environment: env, errorPrefix: L("运行环境验证失败", "Runtime verification failed")
     )
-
-    // Clean temporary wheel cache so no wasted disk space remains
-    try? fm.removeItem(at: uvCacheDir)
-    try Data("ok".utf8).write(to: markerURL, options: .atomic)
+    try Task.checkCancellation()
+    let version = try runtimeVersion(family)
+    try Data(version.utf8).write(to: staging.appendingPathComponent(".verified"), options: .atomic)
+    try LocalASRRuntime.publish(staging, to: venvDir(for: family))
   }
 
   private func resolveOrDownloadUV() async throws -> String {
     let fm = FileManager.default
-    let candidates = [
-      uvBinaryURL.path,
-      "/opt/homebrew/bin/uv",
-      "/usr/local/bin/uv",
-      (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/uv"),
-      (NSHomeDirectory() as NSString).appendingPathComponent(".cargo/bin/uv"),
-    ]
-    for path in candidates where fm.isExecutableFile(atPath: path) {
-      return path
+    if fm.isExecutableFile(atPath: uvBinaryURL.path), (try? LocalASRRuntime.verifyUV(uvBinaryURL)) != nil {
+      return uvBinaryURL.path
     }
-
     installPhase = L("下载独立环境管理工具…", "Downloading runtime manager…")
     installProgress = 0
-    let uvURL = URL(string: "https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz")!
-    let tarURL = rootDir.appendingPathComponent("uv-download.tar.gz")
-    defer { try? fm.removeItem(at: tarURL) }
-
-    try await downloadFile(from: uvURL, to: tarURL) { [weak self] written, expected in
-      guard let self = self, expected > 0 else { return }
-      let frac = min(0.99, Double(written) / Double(expected))
+    let base = "https://github.com/astral-sh/uv/releases/download/\(LocalASRRuntime.uvVersion)"
+    let package = "uv-aarch64-apple-darwin"
+    guard let url = URL(string: "\(base)/\(package).tar.gz") else { throw LocalASRRuntime.invalid }
+    let stage = rootDir.appendingPathComponent(".uv-installing")
+    if fm.fileExists(atPath: stage.path) { try fm.removeItem(at: stage) }
+    try LocalASRRuntime.privateDirectory(stage)
+    defer { try? fm.removeItem(at: stage) }
+    let archive = stage.appendingPathComponent("uv.tar.gz")
+    try await downloadFile(from: url, to: archive, size: LocalASRRuntime.archiveSize) { [weak self] written, _ in
       Task { @MainActor in
-        self.installProgress = frac
-        self.installPhase = L(
-          "下载环境工具 · \(Self.formatBytes(written)) / \(Self.formatBytes(expected))",
-          "Downloading runtime tool · \(Self.formatBytes(written)) / \(Self.formatBytes(expected))"
-        )
+        self?.installProgress = Double(written) / Double(LocalASRRuntime.archiveSize)
       }
     }
-
-    try Task.checkCancellation()
-    installPhase = L("解压环境工具…", "Extracting runtime tool…")
-    installProgress = nil
+    try UpdateArchive.verify(archive, size: LocalASRRuntime.archiveSize, digest: LocalASRRuntime.archiveHash)
     try await runSubprocess(
-      executable: "/usr/bin/tar",
-      arguments: ["-xzf", tarURL.path, "--strip-components=1", "-C", binDir.path],
-      environment: Self.baseProcessEnvironment(),
-      errorPrefix: L("解压环境工具失败", "Failed to extract runtime tool")
+      executable: "/usr/bin/tar", arguments: ["-xzf", archive.path, "-C", stage.path, package + "/uv"],
+      environment: Self.baseProcessEnvironment(), errorPrefix: L("解压环境工具失败", "Failed to extract runtime tool")
     )
-    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: uvBinaryURL.path)
-    guard fm.isExecutableFile(atPath: uvBinaryURL.path) else {
-      throw NSError(domain: "QwenInstall", code: -2, userInfo: [NSLocalizedDescriptionKey: L("环境工具安装异常", "Failed to install runtime tool")])
-    }
+    let executable = stage.appendingPathComponent(package + "/uv")
+    try LocalASRRuntime.verifyUV(executable)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    try LocalASRRuntime.publish(executable, to: uvBinaryURL)
     return uvBinaryURL.path
-  }
-
-  private func fetchModelFiles(repoID: String) async throws -> [HFTreeEntry] {
-    guard let url = URL(string: "https://huggingface.co/api/models/\(repoID)/tree/main?recursive=1") else {
-      throw NSError(domain: "QwenInstall", code: -3, userInfo: [NSLocalizedDescriptionKey: L("无效的模型地址", "Invalid model URL")])
-    }
-    var req = URLRequest(url: url, timeoutInterval: 20)
-    req.setValue("Momonga/1.0", forHTTPHeaderField: "User-Agent")
-    let (data, resp) = try await URLSession.shared.data(for: req)
-    if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-      throw NSError(domain: "QwenInstall", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: L("获取模型信息失败（\(http.statusCode)）", "Failed to fetch model info (\(http.statusCode))")])
-    }
-    let entries = try JSONDecoder().decode([HFTreeEntry].self, from: data)
-    return entries.filter { $0.type == "file" && !$0.path.hasSuffix(".DS_Store") }
   }
 
   private func downloadFile(
     from url: URL,
     to destination: URL,
+    size: Int64,
     onProgress: @escaping @Sendable (Int64, Int64) -> Void
   ) async throws {
-    let downloader = StreamingFileDownloader()
+    let downloader = StreamingFileDownloader(expectedSize: size)
     activeDownloader = downloader
     defer {
       if activeDownloader === downloader { activeDownloader = nil }
@@ -575,6 +587,7 @@ final class QwenLocalModelManager: ObservableObject {
 
           do {
             try proc.run()
+            if cancelState.isCancelled && proc.isRunning { proc.terminate() }
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             cancelState.detach(proc)
@@ -612,20 +625,11 @@ final class QwenLocalModelManager: ObservableObject {
     }
   }
 
-  private func cleanupStaging(for modelID: String) {
-    let fm = FileManager.default
-    try? fm.removeItem(at: stagingDir(for: modelID))
-    try? fm.removeItem(at: rootDir.appendingPathComponent("uv-download.tar.gz"))
-    try? fm.removeItem(at: uvCacheDir)
-    if !hasAnyRuntimeMarker() && installedSizes.isEmpty {
-      try? fm.removeItem(at: rootDir)
-    }
-  }
-
   // Forward macOS system HTTP/HTTPS/SOCKS proxy settings to child CLI tools (uv / python).
   static func baseProcessEnvironment() -> [String: String] {
-    var env = ProcessInfo.processInfo.environment
-    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    var env = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+               "TMPDIR": FileManager.default.temporaryDirectory.path, "LANG": "en_US.UTF-8",
+               "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"]
     if let proxies = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
       if (proxies[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1,
          let host = proxies[kCFNetworkProxiesHTTPProxy as String] as? String,
@@ -657,7 +661,7 @@ final class QwenLocalModelManager: ObservableObject {
     return f.string(fromByteCount: bytes)
   }
 
-  private static func directorySize(at url: URL) -> Int64 {
+  nonisolated private static func directorySize(at url: URL) -> Int64 {
     let fm = FileManager.default
     guard let enumerator = fm.enumerator(
       at: url,
@@ -677,6 +681,10 @@ final class QwenLocalModelManager: ObservableObject {
 // MARK: - Native Streaming Downloader with Byte Progress & Cancellation
 
 private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+  private let expectedSize: Int64
+
+  init(expectedSize: Int64) { self.expectedSize = expectedSize }
+
   private var session: URLSession?
   private var task: URLSessionDownloadTask?
   private var destination: URL?
@@ -704,7 +712,7 @@ private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegat
           return
         }
         self.continuation = cont
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 3600
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
@@ -756,11 +764,21 @@ private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegat
     totalBytesWritten: Int64,
     totalBytesExpectedToWrite: Int64
   ) {
+    guard totalBytesWritten <= expectedSize, totalBytesExpectedToWrite <= expectedSize else {
+      downloadTask.cancel()
+      finish(.failure(LocalASRRuntime.invalid))
+      return
+    }
     onProgress?(totalBytesWritten, totalBytesExpectedToWrite)
   }
 
   func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-    if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+    guard let http = downloadTask.response as? HTTPURLResponse, http.url?.scheme == "https",
+          let size = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == expectedSize else {
+      finish(.failure(LocalASRRuntime.invalid))
+      return
+    }
+    if !(200...299).contains(http.statusCode) {
       finish(.failure(NSError(
         domain: "QwenInstall",
         code: http.statusCode,
@@ -774,7 +792,6 @@ private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegat
     }
     do {
       let fm = FileManager.default
-      try? fm.removeItem(at: dest)
       try fm.moveItem(at: location, to: dest)
       finish(.success(()))
     } catch {
@@ -794,303 +811,231 @@ private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegat
   }
 }
 
-// MARK: - On-Demand Offline MLX Inference Worker
+// MARK: - Private audio scratch space
 
-// Local offline Apple Silicon MLX ASR worker supporting Qwen3-ASR (`qwen3-asr-mlx`)
-// and Whisper (`mlx-whisper`). Strictly uses explicitly user-installed local models
-// & isolated venv — NEVER auto-downloads.
+enum LocalASRAudio {
+  static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("app.momonga.asr")
+  static let prefix = "momonga_mlx_"
+
+  static func cleanAbandonedFiles(in directory: URL = LocalASRAudio.directory) {
+    for dir in [directory, directory.deletingLastPathComponent()] where LocalASRRuntime.directory(dir) {
+      guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { continue }
+      for name in names where name.hasPrefix(prefix) && name.hasSuffix(".wav") {
+        guard UUID(uuidString: String(name.dropFirst(prefix.count).dropLast(4))) != nil else { continue }
+        let url = dir.appendingPathComponent(name)
+        if LocalASRRuntime.regularFile(url) { _ = unlink(url.path) }
+      }
+    }
+  }
+
+  static func write(_ wav: Data, in directory: URL = LocalASRAudio.directory) throws -> URL {
+    try LocalASRRuntime.privateDirectory(directory)
+    let file = directory.appendingPathComponent(prefix + UUID().uuidString + ".wav")
+    let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    do {
+      try output.write(contentsOf: wav)
+      try output.close()
+      return file
+    } catch {
+      _ = unlink(file.path)
+      throw error
+    }
+  }
+}
+
+// MARK: - Offline MLX inference worker
+
+/// A cancellation token for one recording. Checking it inside poll also
+/// interrupts a worker that never emits its ready message or final newline.
+final class LocalASRRequest: @unchecked Sendable {
+  private let lock = NSLock()
+  private var cancelled = false
+
+  func cancel() { lock.withLock { cancelled = true } }
+  func check() throws {
+    if lock.withLock({ cancelled }) { throw CancellationError() }
+  }
+
+  func wait(_ fd: Int32, for event: Int32, until deadline: TimeInterval) throws {
+    var descriptor = pollfd(fd: fd, events: Int16(event), revents: 0)
+    while true {
+      try check()
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      if remaining <= 0 {
+        throw UpdateArchive.error(L("本地模型响应超时，请重试", "The local model timed out. Please try again."))
+      }
+      let status = poll(&descriptor, 1, max(1, Int32(min(50, remaining * 1000))))
+      if status == 0 || (status < 0 && errno == EINTR) { continue }
+      guard status > 0, descriptor.revents & Int16(event) != 0 else { throw LocalASRWorker.exited }
+      return
+    }
+  }
+}
+
+/// Owned by the worker queue. Both ends of the protocol are bounded so
+/// a stalled child cannot block future recordings or unload requests.
+final class LocalASRWorker {
+  private let process = Process()
+  private var stopped = false
+  private let input = Pipe()
+  private let output = Pipe()
+  private var readFD: Int32 { output.fileHandleForReading.fileDescriptor }
+  private var writeFD: Int32 { input.fileHandleForWriting.fileDescriptor }
+  var running: Bool { process.isRunning }
+
+  static var exited: NSError {
+    UpdateArchive.error(L("本地模型进程意外退出，请重试", "The local model stopped unexpectedly. Please try again."))
+  }
+
+  init(python: String, script: URL, path: String, family: LocalMLXFamily,
+       request: LocalASRRequest, timeout: TimeInterval = 45) throws {
+    try request.check()
+    process.executableURL = URL(fileURLWithPath: python)
+    process.arguments = ["-I", "-u", script.path, path, family.rawValue]
+    process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                           "TMPDIR": FileManager.default.temporaryDirectory.path, "LANG": "en_US.UTF-8",
+                           "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "TOKENIZERS_PARALLELISM": "false"]
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    guard fcntl(writeFD, F_SETNOSIGPIPE, 1) == 0, fcntl(writeFD, F_SETFL, O_NONBLOCK) == 0,
+          fcntl(readFD, F_SETFL, O_NONBLOCK) == 0 else { throw Self.exited }
+    try process.run()
+    do {
+      let response = try read(request, deadline: ProcessInfo.processInfo.systemUptime + timeout)
+      guard response["ready"] as? Bool == true else { throw LocalASRRuntime.invalid }
+    } catch {
+      stop()
+      throw error
+    }
+  }
+
+  private func read(_ request: LocalASRRequest, deadline: TimeInterval) throws -> [String: Any] {
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    while data.count < 1024 * 1024 {
+      try request.wait(readFD, for: POLLIN, until: deadline)
+      let count = Darwin.read(readFD, &buffer, buffer.count)
+      if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+      guard count > 0 else { throw Self.exited }
+      data.append(buffer, count: count)
+      if buffer.prefix(count).contains(10) {
+        guard data.last == 10, let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw LocalASRRuntime.invalid }
+        if let message = response["error"] as? String { throw UpdateArchive.error(String(message.prefix(512))) }
+        return response
+      }
+    }
+    throw LocalASRRuntime.invalid
+  }
+
+  func transcribe(_ file: URL, context: String, request: LocalASRRequest,
+                  timeout: TimeInterval = 120) throws -> String {
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context])
+    message.append(10)
+    try message.withUnsafeBytes { raw in
+      var offset = 0
+      while offset < raw.count {
+        try request.wait(writeFD, for: POLLOUT, until: deadline)
+        let written = Darwin.write(writeFD, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+        if written < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+        guard written > 0 else { throw Self.exited }
+        offset += written
+      }
+    }
+    let result = try read(request, deadline: deadline)
+    try request.check()
+    guard let text = result["text"] as? String else { throw LocalASRRuntime.invalid }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  func stop() {
+    guard !stopped, process.isRunning else { return }
+    stopped = true
+    process.terminate()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [process] in
+      if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+    }
+  }
+  deinit { stop() }
+}
+
 final class QwenMLXWorkerManager: @unchecked Sendable {
   static let shared = QwenMLXWorkerManager()
 
-  private var process: Process?
-  private var stdinPipe: Pipe?
-  private var stdoutHandle: FileHandle?
-  private var loadedModelPath: String = ""
-  private var loadedFamily: LocalMLXFamily? = nil
-  private var idleTimer: Timer?
   private let queue = DispatchQueue(label: "app.momonga.studio.qwenmlx")
-
+  private let lock = NSLock()
+  private var pending: [ObjectIdentifier: LocalASRRequest] = [:]
+  private var worker: LocalASRWorker?
+  private var loadedModelPath = ""
+  private var idleTimer: DispatchWorkItem?
   private init() {}
 
   func unloadNow() {
-    queue.async { [weak self] in
-      self?.terminateLocked()
+    lock.withLock {
+      for request in pending.values { request.cancel() }
+      queue.async { [weak self] in self?.terminateLocked() }
     }
   }
 
-  func transcribe(wavURL: URL, settings: AppSettings) async throws -> String {
-    let family = QwenModelOption.family(for: settings.qwenModelID)
-    let displayTitle = QwenModelOption.option(for: settings.qwenModelID)?.title ?? L("本地模型", "Local Model")
-
-    let (pythonPath, localModelPath): (String, String) = try await MainActor.run {
-      let mgr = QwenLocalModelManager.shared
-      mgr.refresh()
-      guard let modelPath = mgr.installedLocalPath(for: settings.qwenModelID) else {
-        throw NSError(
-          domain: "QwenMLX",
-          code: -10,
-          userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中安装 \(displayTitle)", "Install \(displayTitle) in Recognition first.")]
-        )
-      }
-      return (mgr.venvPythonURL.path, modelPath)
+  func transcribe(wavURL: URL, settings: AppSettings, request: LocalASRRequest) async throws -> String {
+    let id = settings.qwenModelID
+    guard let family = QwenModelOption.option(for: id)?.family,
+          let model = LocalASRModel.catalog[id] else { throw LocalASRRuntime.invalid }
+    let (python, path) = try await MainActor.run {
+      let manager = QwenLocalModelManager.shared
+      guard let path = manager.installedLocalPath(for: id) else { throw LocalASRRuntime.invalid }
+      return (manager.pythonURL(for: family).path, path)
     }
+    let terms = settings.personalTerms.prefix(100).map { String($0.prefix(128)) }.joined(separator: ", ")
+    let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
 
-    let contextTerms = settings.personalTerms
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-      .joined(separator: ", ")
-
-    let contextValue: String
-    if contextTerms.isEmpty {
-      contextValue = ""
-    } else if family == .qwen3ASR {
-      contextValue = "Vocabulary: \(contextTerms)"
-    } else {
-      contextValue = contextTerms
-    }
-
+    try request.check()
     return try await withCheckedThrowingContinuation { cont in
-      queue.async { [weak self] in
-        guard let self = self else {
-          cont.resume(throwing: CancellationError())
-          return
+      lock.withLock {
+        pending[ObjectIdentifier(request)] = request
+        queue.async { [self] in
+          defer { self.lock.withLock { self.pending[ObjectIdentifier(request)] = nil } }
+          do {
+            try request.check()
+            self.idleTimer?.cancel()
+            if self.worker?.running != true || self.loadedModelPath != path {
+              self.terminateLocked()
+              try model.checkFiles(URL(fileURLWithPath: path), hashing: true)
+              try request.check()
+              self.worker = try LocalASRWorker(
+                python: python, script: LocalASRRuntime.resource("worker.py"), path: path,
+                family: family, request: request
+              )
+              self.loadedModelPath = path
+              DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(true) }
+            }
+            guard let worker = self.worker else { throw LocalASRWorker.exited }
+            let text = try worker.transcribe(wavURL, context: context, request: request)
+            if settings.qwenIdleUnloadMinutes > 0 {
+              let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
+              self.idleTimer = idle
+              self.queue.asyncAfter(deadline: .now() + Double(min(1440, settings.qwenIdleUnloadMinutes)) * 60, execute: idle)
+            }
+            cont.resume(returning: text)
+          } catch {
+            self.terminateLocked()
+            cont.resume(throwing: error)
+          }
         }
-        do {
-          try self.ensureWorkerLocked(pythonPath: pythonPath, localModelPath: localModelPath, family: family)
-          guard let stdinHandle = self.stdinPipe?.fileHandleForWriting,
-                let stdoutHandle = self.stdoutHandle else {
-            throw NSError(domain: "QwenMLX", code: -1, userInfo: [NSLocalizedDescriptionKey: L("本地模型尚未就绪", "Local model is not ready")])
-          }
-
-          let reqObj: [String: Any] = [
-            "audio": wavURL.path,
-            "context": contextValue
-          ]
-          var reqData = try JSONSerialization.data(withJSONObject: reqObj)
-          reqData.append(0x0A) // '\n'
-          try stdinHandle.write(contentsOf: reqData)
-
-          let lineData = try Self.readJSONLine(from: stdoutHandle)
-          guard let obj = try JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-            throw NSError(domain: "QwenMLX", code: -3, userInfo: [NSLocalizedDescriptionKey: L("本地模型返回格式异常", "Unexpected response from local model")])
-          }
-          if let err = obj["error"] as? String {
-            throw NSError(domain: "QwenMLX", code: -4, userInfo: [NSLocalizedDescriptionKey: err])
-          }
-          let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-          self.scheduleIdleUnload(minutes: settings.qwenIdleUnloadMinutes)
-          cont.resume(returning: text)
-        } catch {
-          self.terminateLocked()
-          cont.resume(throwing: error)
-        }
-      }
-    }
-  }
-
-  private func ensureWorkerLocked(pythonPath: String, localModelPath: String, family: LocalMLXFamily) throws {
-    if let p = process, p.isRunning, loadedModelPath == localModelPath, loadedFamily == family {
-      return
-    }
-    terminateLocked()
-
-    let script = """
-import sys, json, os, contextlib
-proto_out = sys.stdout
-
-def emit(obj):
-    print(json.dumps(obj, ensure_ascii=False), file=proto_out, flush=True)
-
-model_path = sys.argv[1]
-family = sys.argv[2] if len(sys.argv) > 2 else "qwen3ASR"
-
-if not os.path.isdir(model_path):
-    emit({"error": f"\(L("本地模型目录不存在", "Local model folder not found")): {model_path}"})
-    sys.exit(1)
-
-model = None
-mlx_whisper_mod = None
-
-if family == "qwen3ASR":
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            from pathlib import Path
-            import mlx.core as mx
-            import mlx.nn as nn
-            from qwen3_asr_mlx import Qwen3ASR
-            from qwen3_asr_mlx.config import ModelConfig
-            from qwen3_asr_mlx.encoder import AudioEncoder
-            from qwen3_asr_mlx.decoder import TextDecoder
-            from qwen3_asr_mlx.tokenizer import Tokenizer
-    except Exception as e:
-        emit({"error": f"\(L("本地运行环境缺失", "Local runtime missing")): {e}"})
-        sys.exit(1)
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            p = Path(model_path)
-            cfg_json = json.loads((p / "config.json").read_text(encoding="utf-8"))
-            q = cfg_json.get("quantization") or cfg_json.get("quantization_config")
-            if q:
-                class _QuantizedTextDecoder(TextDecoder):
-                    def __call__(self, inputs, cache=None, *, is_embeds=False):
-                        h = inputs if is_embeds else self.embed_tokens(inputs)
-                        for i, layer in enumerate(self.layers):
-                            h = layer(h, cache, layer_idx=i)
-                        h = self.norm(h)
-                        if isinstance(self.embed_tokens, nn.QuantizedEmbedding):
-                            return self.embed_tokens.as_linear(h)
-                        return h @ self.embed_tokens.weight.T
-
-                config = ModelConfig.from_pretrained(p)
-                raw = {}
-                for sf in sorted(p.glob("*.safetensors")):
-                    raw.update(mx.load(str(sf)))
-
-                def _load_q(mod, prefix):
-                    mapped = [(k[len(prefix):], v) for k, v in raw.items() if k.startswith(prefix)]
-                    key_set = {k for k, _ in mapped}
-                    nn.quantize(
-                        mod,
-                        group_size=int(q.get("group_size", 64)),
-                        bits=int(q.get("bits", 4)),
-                        class_predicate=lambda path_key, m: f"{path_key}.scales" in key_set,
-                    )
-                    mod.load_weights(mapped)
-                    mx.eval(mod.parameters())
-
-                encoder = AudioEncoder(config.audio_encoder)
-                _load_q(encoder, "audio_tower.")
-                decoder = _QuantizedTextDecoder(config.text_decoder)
-                _load_q(decoder, "model.")
-                tokenizer = Tokenizer(p)
-                model = Qwen3ASR(config, encoder, decoder, tokenizer)
-            else:
-                model = Qwen3ASR.from_pretrained(model_path)
-    except Exception as e:
-        emit({"error": f"\(L("加载本地模型失败", "Failed to load local model")): {e}"})
-        sys.exit(1)
-elif family == "mlxWhisper":
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            import mlx_whisper
-            mlx_whisper_mod = mlx_whisper
-    except Exception as e:
-        emit({"error": f"\(L("本地运行环境缺失", "Local runtime missing")): {e}"})
-        sys.exit(1)
-else:
-    emit({"error": f"\(L("不支持的本地模型类型", "Unsupported local model type")): {family}"})
-    sys.exit(1)
-
-emit({"ready": True})
-
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    try:
-        req = json.loads(raw)
-        if family == "qwen3ASR":
-            kwargs = {}
-            if req.get("context"):
-                kwargs["context"] = req["context"]
-            with contextlib.redirect_stdout(sys.stderr):
-                res = model.transcribe(req["audio"], **kwargs)
-            txt = getattr(res, "text", str(res))
-        else:
-            audio_input = req["audio"]
-            try:
-                import wave, numpy as np
-                with wave.open(req["audio"], "rb") as wf:
-                    if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
-                        pcm = wf.readframes(wf.getnframes())
-                        audio_input = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-            except Exception:
-                audio_input = req["audio"]
-            with contextlib.redirect_stdout(sys.stderr):
-                res = mlx_whisper_mod.transcribe(
-                    audio_input,
-                    path_or_hf_repo=model_path,
-                    initial_prompt=req.get("context") or None,
-                )
-            txt = res.get("text", "") if isinstance(res, dict) else str(res)
-        emit({"text": txt})
-    except Exception as e:
-        emit({"error": str(e)})
-"""
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: pythonPath)
-    proc.arguments = ["-u", "-c", script, localModelPath, family.rawValue]
-    var env = ProcessInfo.processInfo.environment
-    let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-    if !existingPath.contains("/opt/homebrew/bin") {
-      env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
-    }
-    env["HF_HUB_OFFLINE"] = "1"
-    env["TOKENIZERS_PARALLELISM"] = "false"
-    proc.environment = env
-
-    let inPipe = Pipe()
-    let outPipe = Pipe()
-    proc.standardInput = inPipe
-    proc.standardOutput = outPipe
-    proc.standardError = FileHandle.nullDevice
-    try proc.run()
-    self.process = proc
-    self.stdinPipe = inPipe
-    self.stdoutHandle = outPipe.fileHandleForReading
-    self.loadedModelPath = localModelPath
-    self.loadedFamily = family
-
-    // Wait for worker startup handshake so load errors surface cleanly before writing audio requests.
-    let handshakeData = try Self.readJSONLine(from: outPipe.fileHandleForReading)
-    if let obj = try? JSONSerialization.jsonObject(with: handshakeData) as? [String: Any],
-       let err = obj["error"] as? String {
-      throw NSError(domain: "QwenMLX", code: -5, userInfo: [NSLocalizedDescriptionKey: err])
-    }
-
-    Task { @MainActor in
-      QwenLocalModelManager.shared.setWorkerLoaded(true)
-    }
-  }
-
-  private static func readJSONLine(from handle: FileHandle) throws -> Data {
-    var lineData = Data()
-    while true {
-      let chunk = handle.readData(ofLength: 1)
-      if chunk.isEmpty {
-        throw NSError(domain: "QwenMLX", code: -2, userInfo: [NSLocalizedDescriptionKey: L("本地模型进程意外退出，请尝试重新安装模型", "Local model exited unexpectedly. Try reinstalling the model.")])
-      }
-      if chunk[0] == 0x0A { break }
-      lineData.append(chunk)
-    }
-    return lineData
-  }
-
-  private func scheduleIdleUnload(minutes: Int) {
-    DispatchQueue.main.async { [weak self] in
-      guard let manager = self else { return }
-      manager.idleTimer?.invalidate()
-      guard minutes > 0 else { return }
-      manager.idleTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: false) { [weak manager] _ in
-        manager?.unloadNow()
       }
     }
   }
 
   private func terminateLocked() {
-    DispatchQueue.main.async { [weak self] in
-      self?.idleTimer?.invalidate()
-      self?.idleTimer = nil
-      QwenLocalModelManager.shared.setWorkerLoaded(false)
-    }
-    if let p = process, p.isRunning {
-      p.terminate()
-    }
-    process = nil
-    stdinPipe = nil
-    stdoutHandle = nil
+    idleTimer?.cancel()
+    idleTimer = nil
+    worker = nil
     loadedModelPath = ""
-    loadedFamily = nil
+    DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(false) }
   }
 }
 
@@ -1100,6 +1045,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
   private let settings: AppSettings
   private let lock = NSLock()
+  private let request = LocalASRRequest()
   private var collectedPCM = Data()
   private var cancelled = false
 
@@ -1113,7 +1059,6 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     let displayTitle = QwenModelOption.option(for: modelID)?.title ?? L("本地模型", "Local Model")
     let installed = await MainActor.run {
       let mgr = QwenLocalModelManager.shared
-      mgr.refresh()
       return mgr.isInstalled(modelID)
     }
     guard installed else {
@@ -1123,9 +1068,9 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
         userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中安装 \(displayTitle)", "Install \(displayTitle) in Recognition first.")]
       )
     }
+    try request.check()
     lock.withLock {
       collectedPCM.removeAll(keepingCapacity: true)
-      cancelled = false
     }
   }
 
@@ -1153,13 +1098,11 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     }
     guard !isCancelled, !pcm.isEmpty else { return ASRResult(text: "") }
 
-    // Write temporary 16kHz mono WAV and delete immediately after inference (never retain raw audio)
-    let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("momonga_mlx_\(UUID().uuidString).wav")
-    defer { try? FileManager.default.removeItem(at: tmpURL) }
-    let wavData = WAVEncoder.encode(pcm16kMono: pcm)
-    try wavData.write(to: tmpURL, options: .atomic)
+    try request.check()
+    let tmpURL = try LocalASRAudio.write(WAVEncoder.encode(pcm16kMono: pcm))
+    defer { _ = unlink(tmpURL.path) }
     let text = try await withTaskCancellationHandler {
-      try await QwenMLXWorkerManager.shared.transcribe(wavURL: tmpURL, settings: settings)
+      try await QwenMLXWorkerManager.shared.transcribe(wavURL: tmpURL, settings: settings, request: request)
     } onCancel: { [weak self] in
       self?.cancel()
     }
@@ -1170,6 +1113,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
   }
 
   func cancel() {
+    request.cancel()
     lock.withLock {
       cancelled = true
       collectedPCM.removeAll(keepingCapacity: false)

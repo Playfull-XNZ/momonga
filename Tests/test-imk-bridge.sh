@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$(mktemp -d /private/tmp/momonga-bridge-test.XXXXXXXX)"
+server=""
+cleanup() {
+  if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; fi
+  rm -rf "$root"
+}
+trap cleanup EXIT
+swiftc -D IMK_BRIDGE_TESTS squirrel/sources/{IMKTransport,SquirrelDictationBridge}.swift Tests/IMK/BridgeTests.swift -o "$root/probe"
+for app in IME Studio; do
+  if [[ $app == IME ]]; then
+    exe=MomongaIME
+    id=app.momonga.inputmethod.Momonga
+  else
+    exe=Momonga
+    id=app.momonga.studio
+  fi
+  bundle="$root/$app.app"
+  mkdir -p "$bundle/Contents/MacOS"
+  cp "$root/probe" "$bundle/Contents/MacOS/$exe"
+  cat > "$bundle/Contents/Info.plist" <<EOF
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$id</string>
+<key>CFBundleExecutable</key><string>$exe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+EOF
+  codesign --force --sign "${MOMONGA_SIGN_ID:--}" "$bundle"
+done
+mkdir "$root/legacy"
+touch "$root/legacy/marked.json" "$root/legacy/req-00000000-0000-0000-0000-000000000001.json" "$root/legacy/keep"
+for scenario in normal different-app new-process secure reentrant cancel untrusted; do
+  echo "IMK $scenario"
+  rm -f "$root/done" "$root/ipc/v2.sock"
+  "$root/IME.app/Contents/MacOS/MomongaIME" "$root" server "$scenario" &
+  server=$!
+  for _ in {1..100}; do [[ -S "$root/ipc/v2.sock" ]] && break; sleep 0.02; done
+  [[ -S "$root/ipc/v2.sock" ]]
+  client="$root/Studio.app/Contents/MacOS/Momonga"
+  if [[ $scenario == untrusted ]]; then client="$root/probe"; fi
+  "$client" "$root" client "$scenario"
+  touch "$root/done"
+  wait "$server"
+  server=""
+done
+[[ ! -e "$root/legacy/marked.json" && ! -e "$root/legacy/req-00000000-0000-0000-0000-000000000001.json" && -e "$root/legacy/keep" ]]

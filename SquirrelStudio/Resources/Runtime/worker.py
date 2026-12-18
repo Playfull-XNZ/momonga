@@ -1,0 +1,121 @@
+import sys, json, os, contextlib
+proto_out = sys.stdout
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False), file=proto_out, flush=True)
+
+model_path = sys.argv[1]
+family = sys.argv[2] if len(sys.argv) > 2 else "qwen3ASR"
+
+if not os.path.isdir(model_path):
+    emit({"error": f"Local model folder not found: {model_path}"})
+    sys.exit(1)
+
+model = None
+mlx_whisper_mod = None
+
+if family == "qwen3ASR":
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from pathlib import Path
+            import mlx.core as mx
+            import mlx.nn as nn
+            from qwen3_asr_mlx import Qwen3ASR
+            from qwen3_asr_mlx.config import ModelConfig
+            from qwen3_asr_mlx.encoder import AudioEncoder
+            from qwen3_asr_mlx.decoder import TextDecoder
+            from qwen3_asr_mlx.tokenizer import Tokenizer
+    except Exception as e:
+        emit({"error": f"Local runtime missing: {e}"})
+        sys.exit(1)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            p = Path(model_path)
+            cfg_json = json.loads((p / "config.json").read_text(encoding="utf-8"))
+            q = cfg_json.get("quantization") or cfg_json.get("quantization_config")
+            if q:
+                class _QuantizedTextDecoder(TextDecoder):
+                    def __call__(self, inputs, cache=None, *, is_embeds=False):
+                        h = inputs if is_embeds else self.embed_tokens(inputs)
+                        for i, layer in enumerate(self.layers):
+                            h = layer(h, cache, layer_idx=i)
+                        h = self.norm(h)
+                        if isinstance(self.embed_tokens, nn.QuantizedEmbedding):
+                            return self.embed_tokens.as_linear(h)
+                        return h @ self.embed_tokens.weight.T
+
+                config = ModelConfig.from_pretrained(p)
+                raw = {}
+                for sf in sorted(p.glob("*.safetensors")):
+                    raw.update(mx.load(str(sf)))
+
+                def _load_q(mod, prefix):
+                    mapped = [(k[len(prefix):], v) for k, v in raw.items() if k.startswith(prefix)]
+                    key_set = {k for k, _ in mapped}
+                    nn.quantize(
+                        mod,
+                        group_size=int(q.get("group_size", 64)),
+                        bits=int(q.get("bits", 4)),
+                        class_predicate=lambda path_key, m: f"{path_key}.scales" in key_set,
+                    )
+                    mod.load_weights(mapped)
+                    mx.eval(mod.parameters())
+
+                encoder = AudioEncoder(config.audio_encoder)
+                _load_q(encoder, "audio_tower.")
+                decoder = _QuantizedTextDecoder(config.text_decoder)
+                _load_q(decoder, "model.")
+                tokenizer = Tokenizer(p)
+                model = Qwen3ASR(config, encoder, decoder, tokenizer)
+            else:
+                model = Qwen3ASR.from_pretrained(model_path)
+    except Exception as e:
+        emit({"error": f"Failed to load local model: {e}"})
+        sys.exit(1)
+elif family == "mlxWhisper":
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            import mlx_whisper
+            mlx_whisper_mod = mlx_whisper
+    except Exception as e:
+        emit({"error": f"Local runtime missing: {e}"})
+        sys.exit(1)
+else:
+    emit({"error": f"Unsupported local model type: {family}"})
+    sys.exit(1)
+
+emit({"ready": True})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        req = json.loads(raw)
+        if family == "qwen3ASR":
+            kwargs = {}
+            if req.get("context"):
+                kwargs["context"] = req["context"]
+            with contextlib.redirect_stdout(sys.stderr):
+                res = model.transcribe(req["audio"], **kwargs)
+            txt = getattr(res, "text", str(res))
+        else:
+            audio_input = req["audio"]
+            try:
+                import wave, numpy as np
+                with wave.open(req["audio"], "rb") as wf:
+                    if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
+                        pcm = wf.readframes(wf.getnframes())
+                        audio_input = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            except Exception:
+                audio_input = req["audio"]
+            with contextlib.redirect_stdout(sys.stderr):
+                res = mlx_whisper_mod.transcribe(
+                    audio_input,
+                    path_or_hf_repo=model_path,
+                    initial_prompt=req.get("context") or None,
+                )
+            txt = res.get("text", "") if isinstance(res, dict) else str(res)
+        emit({"text": txt})
+    except Exception as e:
+        emit({"error": str(e)})

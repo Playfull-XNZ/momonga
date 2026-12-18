@@ -2,78 +2,225 @@
 //  SquirrelICloudSync.swift
 //  Squirrel
 //
-//  Native, in-process, idle-aware background sync for Rime user data via `sync_dir`
-//  (e.g., iCloud Drive). Runs entirely inside Squirrel with zero external scripts or LaunchAgents.
-//
 
 import AppKit
 import CoreGraphics
 import Foundation
 
-final class SquirrelICloudSync {
-  private static let checkInterval: TimeInterval = 300       // Check every 5 minutes
-  private static let minLocalSyncInterval: TimeInterval = 900 // At most once per 15 min for local-only changes
-  private static let minKeyboardIdle: TimeInterval = 30      // Never run while typing
-  private static let initialDelay: TimeInterval = 45         // Wait 45s after launch before first check
+struct RimeSyncLocation: Equatable {
+  let installationId: String
+  let syncDir: URL
+  let userDir: URL
+}
 
-  private static let ignoredUserDBFiles: Set<String> = ["LOCK", "LOG", "LOG.old"]
-  private static let watchedUserYAMLs: [String] = [
-    "personal.dict.yaml",
-    "custom_phrase.dict.yaml",
-    "squirrel.custom.yaml",
-    "wanxiang.custom.yaml",
-    "default.custom.yaml"
+// Track each peer separately. A newer timestamp on one Mac must not hide a
+// replacement, deletion or delayed download from another Mac.
+struct RimeSyncSnapshot {
+  struct Stamp: Equatable {
+    let modified: Date
+    let size: Int
+    let inode: UInt64
+  }
+
+  enum ScanError: Error { case unavailable, pending, conflict }
+  enum Availability { case ready, download, uploading, conflict, unavailable }
+  let location: RimeSyncLocation
+  private(set) var local: [String: Stamp] = [:]
+  private(set) var remote: [String: Stamp] = [:]
+  private(set) var exports: [String: Stamp] = [:]
+  private var requiredExports = Set<String>()
+
+  private static let ignoredDBFiles: Set<String> = ["LOCK", "LOG", "LOG.old"]
+  private static let watchedYAMLs: Set<String> = [
+    "personal.dict.yaml", "custom_phrase.dict.yaml", "squirrel.custom.yaml",
+    "wanxiang.custom.yaml", "default.custom.yaml"
   ]
 
+  func confirmsExport(after before: Self) -> Bool {
+    guard location == before.location else { return false }
+    // A new installation without any user DB only produces installation.yaml.
+    if before.requiredExports.isEmpty { return exports["installation.yaml"] != nil }
+    return before.requiredExports.allSatisfy { name in
+      guard let current = exports[name], current.size > 0 else { return false }
+      return current != before.exports[name]
+    }
+  }
+
+  func checkpoint(afterExport after: Self) -> Self {
+    var checkpoint = self
+    // The deployer rotates LevelDB journals each time it opens a database.
+    // Absorb only that database's changes through its own confirmed export.
+    // Peer files, YAML and later writes must remain eligible for another pass.
+    for name in requiredExports.intersection(after.requiredExports) {
+      guard let exported = after.exports[name] else { continue }
+      let prefix = String(name.dropLast(".txt".count)) + "/"
+      let database = after.local.filter { $0.key.hasPrefix(prefix) }
+      guard database.values.allSatisfy({ $0.modified <= exported.modified }) else { continue }
+      checkpoint.local = checkpoint.local.filter { !$0.key.hasPrefix(prefix) }
+      checkpoint.local.merge(database) { _, next in next }
+    }
+    return checkpoint
+  }
+
+  static func read(_ location: RimeSyncLocation,
+                   download: (URL) throws -> Void = FileManager.default.startDownloadingUbiquitousItem,
+                   inspect: (URL, Bool) throws -> Availability = cloudState) throws -> Self {
+    let fm = FileManager.default
+    var snapshot = Self(location: location)
+    func entries(_ url: URL) throws -> [URL] {
+      try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    }
+    func isDirectory(_ url: URL) throws -> Bool {
+      let state = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+      guard state.isSymbolicLink != true else { throw ScanError.unavailable }
+      return state.isDirectory == true
+    }
+    func stamp(_ url: URL) throws -> Stamp {
+      let attrs = try fm.attributesOfItem(atPath: url.path)
+      guard attrs[.type] as? FileAttributeType == .typeRegular,
+            let modified = attrs[.modificationDate] as? Date,
+            let size = attrs[.size] as? NSNumber, let inode = attrs[.systemFileNumber] as? NSNumber
+      else { throw ScanError.unavailable }
+      return Stamp(modified: modified, size: size.intValue, inode: inode.uint64Value)
+    }
+    for entry in try entries(location.userDir) {
+      let name = entry.lastPathComponent
+      if entry.pathExtension == "userdb", try isDirectory(entry) {
+        snapshot.requiredExports.insert(name + ".txt")
+        for file in try entries(entry) where !ignoredDBFiles.contains(file.lastPathComponent) {
+          guard try !isDirectory(file) else { continue }
+          snapshot.local[name + "/" + file.lastPathComponent] = try stamp(file)
+        }
+      } else if watchedYAMLs.contains(name) {
+        snapshot.local[name] = try stamp(entry)
+      }
+    }
+
+    var pending = false
+    func ready(_ url: URL, ownExport: Bool = false) throws -> Bool {
+      let name = url.lastPathComponent
+      let placeholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
+      let state = try placeholder ? .download : inspect(url, ownExport)
+      switch state {
+      case .ready: return true
+      case .conflict: throw ScanError.conflict
+      case .unavailable: throw ScanError.unavailable
+      case .download:
+        try download(url)
+        pending = true
+        return false
+      case .uploading:
+        pending = true
+        return false
+      }
+    }
+
+    // A missing cloud mount is not an empty directory. Never create a local
+    // replacement for it, or treat an incomplete enumeration as a snapshot.
+    guard try ready(location.syncDir) else { throw ScanError.pending }
+    for dir in try entries(location.syncDir) {
+      let peer = dir.lastPathComponent
+      if peer.hasPrefix(".") && !peer.hasSuffix(".icloud") { continue }
+      guard try ready(dir), try isDirectory(dir) else { continue }
+      let own = peer == location.installationId
+      for file in try entries(dir) {
+        let name = file.lastPathComponent
+        guard name.hasSuffix(".userdb.txt") || name.hasSuffix(".userdb.txt.icloud") ||
+              (own && ["installation.yaml", ".installation.yaml.icloud"].contains(name)) else { continue }
+        guard try ready(file, ownExport: own) else { continue }
+        if own {
+          snapshot.exports[name] = try stamp(file)
+        } else {
+          snapshot.remote[peer + "/" + name] = try stamp(file)
+        }
+      }
+    }
+    if pending { throw ScanError.pending }
+    return snapshot
+  }
+
+  private static func cloudState(_ url: URL, ownExport: Bool) throws -> Availability {
+    let state = try url.resourceValues(forKeys: [
+      .ubiquitousItemDownloadingStatusKey, .ubiquitousItemDownloadingErrorKey,
+      .ubiquitousItemHasUnresolvedConflictsKey, .ubiquitousItemUploadingErrorKey,
+      .ubiquitousItemIsUploadedKey
+    ])
+    if state.ubiquitousItemHasUnresolvedConflicts == true { return .conflict }
+    if state.ubiquitousItemDownloadingError != nil ||
+        (ownExport && state.ubiquitousItemUploadingError != nil) { return .unavailable }
+    if ownExport && state.ubiquitousItemIsUploaded == false { return .uploading }
+    if let status = state.ubiquitousItemDownloadingStatus, status != .current { return .download }
+    return .ready
+  }
+}
+
+struct RimeSyncProgress {
+  private(set) var confirmed: RimeSyncSnapshot?
+  private(set) var completedAt: Date?
+  private(set) var retryAfter: Date?
+  private var retryDelay: TimeInterval = 300
+
+  func canCheck(at now: Date) -> Bool { retryAfter.map { now >= $0 } ?? true }
+
+  func needsSync(_ snapshot: RimeSyncSnapshot, at now: Date) -> Bool {
+    guard canCheck(at: now) else { return false }
+    guard let confirmed, let completedAt, confirmed.location == snapshot.location else { return true }
+    let elapsed = now.timeIntervalSince(completedAt)
+    return retryAfter != nil || snapshot.remote != confirmed.remote ||
+      (snapshot.local != confirmed.local && elapsed >= 900) || elapsed >= 86400
+  }
+
+  mutating func fail(at now: Date) {
+    retryAfter = now.addingTimeInterval(retryDelay)
+    retryDelay = min(retryDelay * 2, 3600)
+  }
+
+  mutating func complete(_ checkpoint: RimeSyncSnapshot, at now: Date) {
+    confirmed = checkpoint
+    completedAt = now
+    retryAfter = nil
+    retryDelay = 300
+  }
+}
+
+final class SquirrelICloudSync {
+  private enum Deployment { case awaitingStart, running, succeeded }
   private weak var delegate: SquirrelApplicationDelegate?
+  private let idle: () -> Bool
+  private let timeout: TimeInterval
   private var timer: Timer?
   private var wakeObserver: NSObjectProtocol?
-  private var isSyncing = false
+  private var checkID: UUID?
+  private var deployment: Deployment?
+  private(set) var progress = RimeSyncProgress()
+  var isAwaitingCompletion: Bool { deployment != nil }
 
-  private var lastSyncTime: Date = .distantPast
-  private var lastLocalMtime: TimeInterval = 0
-  private var lastRemoteMtime: TimeInterval = 0
-
-  init(delegate: SquirrelApplicationDelegate) {
+  init(delegate: SquirrelApplicationDelegate, timeout: TimeInterval = 20,
+       idle: @escaping () -> Bool = {
+         let keys = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+         let modifiers = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
+         return min(keys, modifiers) >= 30
+       }) {
     self.delegate = delegate
+    self.timeout = timeout
+    self.idle = idle
   }
 
   func start() {
     stop()
-    // Seed baseline from existing synced snapshot so a fresh Squirrel restart doesn't redundantly sync
-    if let cfg = readSyncConfig() {
-      let exported = cfg.syncDir
-        .appendingPathComponent(cfg.installationId, isDirectory: true)
-        .appendingPathComponent("wanxiang.userdb.txt")
-      if let attrs = try? FileManager.default.attributesOfItem(atPath: exported.path),
-         let mtime = attrs[.modificationDate] as? Date {
-        lastSyncTime = mtime
-        lastLocalMtime = mtime.timeIntervalSince1970
-        lastRemoteMtime = mtime.timeIntervalSince1970
-      }
+    // A previous export's mtime cannot prove that an interrupted sync completed.
+    let timer = Timer(timeInterval: 300, repeats: true) { [weak self] _ in self?.checkAndSyncIfNeeded() }
+    timer.tolerance = 30
+    RunLoop.main.add(timer, forMode: .common)
+    self.timer = timer
+    DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self, weak timer] in
+      if timer?.isValid == true { self?.checkAndSyncIfNeeded() }
     }
-
-    // Initial check after launch settles
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.initialDelay) { [weak self] in
-      self?.checkAndSyncIfNeeded(reasonHint: "startup")
-    }
-
-    // Periodic lightweight timer
-    let t = Timer(timeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
-      self?.checkAndSyncIfNeeded(reasonHint: "periodic")
-    }
-    t.tolerance = 30
-    RunLoop.main.add(t, forMode: .common)
-    timer = t
-
-    // Check shortly after waking from sleep to pull changes from other Macs
     wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.didWakeNotification,
-      object: nil,
-      queue: .main
-    ) { [weak self] _ in
-      DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-        self?.checkAndSyncIfNeeded(reasonHint: "wake")
+      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+    ) { [weak self, weak timer] _ in
+      DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+        if timer?.isValid == true { self?.checkAndSyncIfNeeded() }
       }
     }
   }
@@ -81,257 +228,139 @@ final class SquirrelICloudSync {
   func stop() {
     timer?.invalidate()
     timer = nil
-    if let obs = wakeObserver {
-      NSWorkspace.shared.notificationCenter.removeObserver(obs)
-      wakeObserver = nil
+    if let wakeObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+      self.wakeObserver = nil
     }
+    endCheck()
   }
 
-  deinit {
-    stop()
+  deinit { stop() }
+
+  // All state and librime interactions run on the main thread. Only filesystem
+  // scans are dispatched to a worker, and stale results are discarded by ID.
+  private func canStart() -> Bool {
+    guard let delegate else { return false }
+    return delegate.panel?.isVisible != true && !delegate.rimeAPI.is_maintenance_mode() && idle()
   }
 
-  // MARK: - Core Sync Flow
-
-  private func checkAndSyncIfNeeded(reasonHint: String) {
-    guard !isSyncing, let delegate = delegate else { return }
-
-    // Never interfere while candidate panel is open or Rime is already in maintenance
-    if delegate.panel?.isVisible == true || delegate.rimeAPI.is_maintenance_mode() {
-      return
-    }
-
-    // Never interfere while the user is typing
-    let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-    let modIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
-    guard min(keyIdle, modIdle) >= Self.minKeyboardIdle else {
-      return
-    }
-
-    guard let cfg = readSyncConfig() else {
-      return
-    }
-
-    isSyncing = true
-    DispatchQueue.global(qos: .utility).async { [weak self] in
-      guard let self = self else { return }
-      self.performBackgroundCheck(cfg: cfg, reasonHint: reasonHint)
-    }
-  }
-
-  private func performBackgroundCheck(cfg: SyncConfig, reasonHint: String) {
-    // 1. Ensure sync directory exists
-    let fm = FileManager.default
-    if !fm.fileExists(atPath: cfg.syncDir.path) {
-      try? fm.createDirectory(at: cfg.syncDir, withIntermediateDirectories: true)
-    }
-
-    // 2. Trigger native iCloud download for any `.icloud` placeholder files from other Macs
-    materializeUbiquitousFiles(in: cfg.syncDir, excluding: cfg.installationId)
-
-    // 3. Detect local or remote changes
-    let localMtime = computeLocalMtime()
-    let remoteMtime = computeRemoteMtime(in: cfg.syncDir, excluding: cfg.installationId)
-    let elapsed = Date().timeIntervalSince(lastSyncTime)
-
-    let remoteChanged = remoteMtime > lastRemoteMtime + 1.0
-    let localChanged = localMtime > lastLocalMtime + 1.0
-    let shouldSync = remoteChanged || (localChanged && elapsed >= Self.minLocalSyncInterval) || (elapsed >= 86400)
-
-    guard shouldSync else {
-      finishSyncing()
-      return
-    }
-
-    // 4. Re-check idle & trigger quiet in-process Rime sync on main thread
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self, let delegate = self.delegate else {
-        self?.finishSyncing()
+  func checkAndSyncIfNeeded() {
+    guard checkID == nil, progress.canCheck(at: Date()), canStart(),
+          let location = readSyncConfig() else { return }
+    let id = UUID()
+    checkID = id
+    scheduleTimeout(id)
+    scan(location, id: id) { sync, before in
+      guard let delegate = sync.delegate, sync.canStart(), sync.readSyncConfig() == location,
+            sync.progress.needsSync(before, at: Date()) else {
+        sync.endCheck()
         return
       }
-      let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-      guard keyIdle >= Self.minKeyboardIdle,
-            delegate.panel?.isVisible != true,
-            !delegate.rimeAPI.is_maintenance_mode() else {
-        self.finishSyncing()
-        return
-      }
-
-      let myWanxiangTxt = cfg.syncDir
-        .appendingPathComponent(cfg.installationId, isDirectory: true)
-        .appendingPathComponent("wanxiang.userdb.txt")
-      let beforeWrite = (try? fm.attributesOfItem(atPath: myWanxiangTxt.path)[.modificationDate] as? Date) ?? .distantPast
-
+      let request = UUID()
+      sync.checkID = request
+      sync.deployment = .awaitingStart
       delegate.suppressDeployNotifications = true
-      let started = delegate.rimeAPI.sync_user_data()
-      if !started {
-        delegate.suppressDeployNotifications = false
-        self.finishSyncing()
+      sync.scheduleTimeout(request)
+      guard delegate.rimeAPI.sync_user_data() else {
+        sync.fail()
         return
       }
+      sync.poll(request, before: before)
+    }
+  }
 
-      // Wait on background queue for librime deployer thread to finish so post-sync mtimes are accurate.
-      DispatchQueue.global(qos: .utility).async { [weak self] in
-        guard let self = self else { return }
-        let deadline = Date().addingTimeInterval(20)
-        while Date() < deadline {
-          if let delegate = self.delegate, !delegate.rimeAPI.is_maintenance_mode() {
-            let afterWrite = (try? fm.attributesOfItem(atPath: myWanxiangTxt.path)[.modificationDate] as? Date) ?? .distantPast
-            if afterWrite > beforeWrite {
-              break
-            }
-          }
-          Thread.sleep(forTimeInterval: 0.4)
+  func observeDeployment(_ event: String) {
+    guard let deployment else { return }
+    switch (deployment, event) {
+    case (.awaitingStart, "start"): self.deployment = .running
+    case (.running, "success"): self.deployment = .succeeded
+    case (_, "failure"), (_, "start"): fail()
+    default: break
+    }
+  }
+
+  private func scheduleTimeout(_ id: UUID) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+      guard let self, self.checkID == id else { return }
+      self.fail()
+    }
+  }
+
+  private func poll(_ id: UUID, before: RimeSyncSnapshot) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+      guard let self, self.checkID == id, let delegate = self.delegate else { return }
+      guard self.deployment == .succeeded, !delegate.rimeAPI.is_maintenance_mode() else {
+        self.poll(id, before: before)
+        return
+      }
+      self.scan(before.location, id: id, waitingFor: before) { sync, after in
+        guard sync.readSyncConfig() == before.location else {
+          sync.endCheck()
+          return
         }
-        Thread.sleep(forTimeInterval: 0.8)
+        guard after.confirmsExport(after: before) else {
+          sync.poll(id, before: before)
+          return
+        }
+        sync.progress.complete(before.checkpoint(afterExport: after), at: Date())
+        sync.endCheck()
+      }
+    }
+  }
 
-        let postLocal = self.computeLocalMtime()
-        let postRemote = self.computeRemoteMtime(in: cfg.syncDir, excluding: cfg.installationId)
-
-        DispatchQueue.main.async { [weak self] in
-          guard let self = self else { return }
-          self.delegate?.suppressDeployNotifications = false
-          self.lastSyncTime = Date()
-          self.lastLocalMtime = max(localMtime, postLocal)
-          self.lastRemoteMtime = max(remoteMtime, postRemote)
-          self.isSyncing = false
-          print("SquirrelICloudSync: synced (\(reasonHint), remote=\(remoteChanged), local=\(localChanged))")
+  private func scan(_ location: RimeSyncLocation, id: UUID, waitingFor before: RimeSyncSnapshot? = nil,
+                    then: @escaping (SquirrelICloudSync, RimeSyncSnapshot) -> Void) {
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      let result = Result { try RimeSyncSnapshot.read(location) }
+      DispatchQueue.main.async {
+        guard let self, self.checkID == id else { return }
+        switch result {
+        case .success(let snapshot): then(self, snapshot)
+        case .failure(RimeSyncSnapshot.ScanError.pending) where before != nil:
+          if let before { self.poll(id, before: before) }
+        case .failure: self.fail()
         }
       }
     }
   }
 
-  private func finishSyncing() {
-    DispatchQueue.main.async { [weak self] in
-      self?.isSyncing = false
-    }
+  private func fail() {
+    progress.fail(at: Date())
+    endCheck()
   }
 
-  // MARK: - Helpers
-
-  private struct SyncConfig {
-    let installationId: String
-    let syncDir: URL
+  private func endCheck() {
+    if isAwaitingCompletion { delegate?.suppressDeployNotifications = false }
+    deployment = nil
+    checkID = nil
   }
 
-  private func readSyncConfig() -> SyncConfig? {
+  private func readSyncConfig() -> RimeSyncLocation? {
     let yamlURL = SquirrelApp.userDir.appendingPathComponent("installation.yaml")
     guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
-
-    var installId: String?
-    var syncDirStr: String?
+    var installationId: String?
+    var syncDir: String?
     for rawLine in text.split(whereSeparator: \.isNewline) {
       let line = rawLine.trimmingCharacters(in: .whitespaces)
-      if line.hasPrefix("#") { continue }
       if line.hasPrefix("installation_id:") {
-        installId = parseYAMLStringValue(String(line.dropFirst("installation_id:".count)))
+        installationId = parseYAMLStringValue(String(line.dropFirst("installation_id:".count)))
       } else if line.hasPrefix("sync_dir:") {
-        syncDirStr = parseYAMLStringValue(String(line.dropFirst("sync_dir:".count)))
+        syncDir = parseYAMLStringValue(String(line.dropFirst("sync_dir:".count)))
       }
     }
-    guard let id = installId, !id.isEmpty, let dir = syncDirStr, !dir.isEmpty else {
-      return nil
-    }
-    let expanded = (dir as NSString).expandingTildeInPath
-    return SyncConfig(installationId: id, syncDir: URL(fileURLWithPath: expanded, isDirectory: true))
+    guard let id = installationId, !id.isEmpty, !id.hasPrefix("."), !id.contains("/"),
+          let syncDir, !syncDir.isEmpty else { return nil }
+    let expanded = (syncDir as NSString).expandingTildeInPath
+    guard expanded.hasPrefix("/"), expanded != "/" else { return nil }
+    return RimeSyncLocation(installationId: id, syncDir: URL(fileURLWithPath: expanded, isDirectory: true),
+                            userDir: SquirrelApp.userDir)
   }
 
   private func parseYAMLStringValue(_ raw: String) -> String {
     var s = raw.trimmingCharacters(in: .whitespaces)
     if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
-      if s.count >= 2 {
-        s = String(s.dropFirst().dropLast())
-      }
+      if s.count >= 2 { s = String(s.dropFirst().dropLast()) }
     }
     return s.trimmingCharacters(in: .whitespaces)
-  }
-
-  private func materializeUbiquitousFiles(in syncDir: URL, excluding myId: String) {
-    let fm = FileManager.default
-    guard let subdirs = try? fm.contentsOfDirectory(at: syncDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
-      return
-    }
-    var requested = false
-    for dir in subdirs {
-      guard dir.lastPathComponent != myId,
-            (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-        continue
-      }
-      guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-        continue
-      }
-      for item in items where item.lastPathComponent.hasPrefix(".") && item.lastPathComponent.hasSuffix(".icloud") {
-        try? fm.startDownloadingUbiquitousItem(at: item)
-        requested = true
-      }
-    }
-    if requested {
-      let deadline = Date().addingTimeInterval(10)
-      while Date() < deadline {
-        var stillPending = false
-        for dir in subdirs where dir.lastPathComponent != myId {
-          if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil),
-             items.contains(where: { $0.lastPathComponent.hasPrefix(".") && $0.lastPathComponent.hasSuffix(".icloud") }) {
-            stillPending = true
-            break
-          }
-        }
-        if !stillPending { break }
-        Thread.sleep(forTimeInterval: 0.8)
-      }
-    }
-  }
-
-  private func computeLocalMtime() -> TimeInterval {
-    let fm = FileManager.default
-    var latest: TimeInterval = 0
-    if let entries = try? fm.contentsOfDirectory(at: SquirrelApp.userDir, includingPropertiesForKeys: [.isDirectoryKey]) {
-      for entry in entries where entry.pathExtension == "userdb" {
-        guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-              let files = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]) else {
-          continue
-        }
-        for f in files {
-          if Self.ignoredUserDBFiles.contains(f.lastPathComponent) { continue }
-          if let rv = try? f.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-             rv.isRegularFile == true,
-             let mtime = rv.contentModificationDate?.timeIntervalSince1970,
-             mtime > latest {
-            latest = mtime
-          }
-        }
-      }
-    }
-    for name in Self.watchedUserYAMLs {
-      let url = SquirrelApp.userDir.appendingPathComponent(name)
-      if let attrs = try? fm.attributesOfItem(atPath: url.path),
-         let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970,
-         mtime > latest {
-        latest = mtime
-      }
-    }
-    return latest
-  }
-
-  private func computeRemoteMtime(in syncDir: URL, excluding myId: String) -> TimeInterval {
-    let fm = FileManager.default
-    var latest: TimeInterval = 0
-    guard let subdirs = try? fm.contentsOfDirectory(at: syncDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
-      return 0
-    }
-    for dir in subdirs {
-      guard dir.lastPathComponent != myId,
-            (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-            let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else {
-        continue
-      }
-      for f in files where f.lastPathComponent.hasSuffix(".userdb.txt") {
-        if let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970,
-           mtime > latest {
-          latest = mtime
-        }
-      }
-    }
-    return latest
   }
 }

@@ -44,3 +44,19 @@ squirrel/package/*.xml
 *.local
 *~
 .*.swp
+
+# Local signing and notarization material
+*.p12
+*.p8
+*.key
+*.pem
+*.provisionprofile
+*.seed
+*.ed25519
+*.certSigningRequest
+*.cer
+release-env.sh
+*.sig
+*.xcarchive/
+*.app/
+__pycache__/

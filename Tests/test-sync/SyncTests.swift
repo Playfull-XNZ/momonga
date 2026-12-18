@@ -1,0 +1,150 @@
+import Foundation
+
+enum SquirrelApp {
+  static let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+  static let userDir = root.appendingPathComponent("user", isDirectory: true)
+}
+
+final class SquirrelApplicationDelegate {
+  final class Panel { var isVisible = false }
+  final class Rime {
+    var busy = false
+    var starts = true
+    var calls = 0
+    func is_maintenance_mode() -> Bool { busy }
+    func sync_user_data() -> Bool { calls += 1; return starts }
+  }
+  var panel: Panel? = Panel()
+  let rimeAPI = Rime()
+  var suppressDeployNotifications = false
+}
+
+@main
+enum SyncTests {
+  static let fm = FileManager.default
+  static let user = SquirrelApp.userDir
+  static let directory = SquirrelApp.root.appendingPathComponent("sync", isDirectory: true)
+  static let location = RimeSyncLocation(installationId: "local", syncDir: directory, userDir: user)
+  static let export = directory.appendingPathComponent("local/wanxiang.userdb.txt")
+  static let remote = directory.appendingPathComponent("peer/wanxiang.userdb.txt")
+  static let dbFile = user.appendingPathComponent("wanxiang.userdb/000001.ldb")
+
+  static func put(_ url: URL, _ text: String = "sample") throws {
+    try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: url, options: .atomic)
+  }
+
+  static func scanTests() throws {
+    let missing = try? RimeSyncSnapshot.read(location)
+    precondition(missing == nil && !fm.fileExists(atPath: directory.path))
+    try put(directory.appendingPathComponent("local/installation.yaml"))
+    let empty = try RimeSyncSnapshot.read(location)
+    precondition(empty.confirmsExport(after: empty))
+    try put(dbFile)
+    try put(remote)
+    try put(export)
+    let placeholder = directory.appendingPathComponent("peer/.other.userdb.txt.icloud")
+    try put(placeholder)
+    var downloads: [URL] = []
+    let pending = try? RimeSyncSnapshot.read(location, download: { downloads.append($0) })
+    precondition(pending == nil && downloads.map(\.lastPathComponent) == [placeholder.lastPathComponent])
+    try fm.removeItem(at: placeholder)
+    for state: RimeSyncSnapshot.Availability in [.download, .conflict, .unavailable, .uploading] {
+      downloads.removeAll()
+      let blocked = try? RimeSyncSnapshot.read(location, download: { downloads.append($0) },
+        inspect: { url, own in
+          if state == .uploading { return own ? .uploading : .ready }
+          return url.path == remote.path ? state : .ready
+        })
+      precondition(blocked == nil && downloads.count == (state == .download ? 1 : 0))
+    }
+    let snapshot = try RimeSyncSnapshot.read(location)
+    precondition(!snapshot.confirmsExport(after: snapshot))
+    try put(export, "new export")
+    let newer = try RimeSyncSnapshot.read(location)
+    precondition(newer.confirmsExport(after: snapshot))
+    var progress = RimeSyncProgress()
+    let now = Date()
+    progress.complete(snapshot, at: now)
+    precondition(!progress.needsSync(newer, at: now))
+    try put(dbFile, "new local")
+    let local = try RimeSyncSnapshot.read(location)
+    precondition(!progress.needsSync(local, at: now))
+    precondition(progress.needsSync(local, at: now.addingTimeInterval(901)))
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(60)], ofItemAtPath: dbFile.path)
+    let later = try RimeSyncSnapshot.read(location)
+    precondition(snapshot.checkpoint(afterExport: later).local != later.local)
+    try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 12)], ofItemAtPath: dbFile.path)
+    let rotated = try RimeSyncSnapshot.read(location)
+    precondition(snapshot.checkpoint(afterExport: rotated).local == rotated.local)
+    var date = now
+    for delay: Double in [300, 600, 1200, 2400, 3600, 3600] {
+      progress.fail(at: date)
+      precondition(progress.completedAt == now && !progress.canCheck(at: date))
+      date.addTimeInterval(delay)
+      precondition(progress.retryAfter == date && progress.needsSync(newer, at: date))
+    }
+    progress.complete(newer, at: date)
+    precondition(progress.retryAfter == nil)
+    progress.fail(at: date)
+    precondition(progress.retryAfter == date.addingTimeInterval(300))
+  }
+
+  @MainActor
+  static func wait(_ condition: () -> Bool) async throws {
+    let end = Date().addingTimeInterval(3)
+    while !condition() {
+      precondition(Date() < end, "Sync test timed out")
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+  }
+
+  @MainActor
+  static func lifecycleTests() async throws {
+    for scenario in ["refused", "failure", "timeout", "no-start", "no-export", "maintenance", "stopped", "complete"] {
+      let delegate = SquirrelApplicationDelegate()
+      delegate.rimeAPI.starts = scenario != "refused"
+      let sync = SquirrelICloudSync(delegate: delegate, timeout: scenario == "complete" ? 2 : 0.6,
+                                   idle: { true })
+      sync.checkAndSyncIfNeeded()
+      try await wait { delegate.rimeAPI.calls == 1 }
+      if scenario != "refused" {
+        precondition(sync.isAwaitingCompletion && delegate.suppressDeployNotifications)
+        if scenario != "no-start" { sync.observeDeployment("start") }
+        if scenario != "no-export" { try put(export, "export " + scenario) }
+        if scenario == "maintenance" { delegate.rimeAPI.busy = true }
+        if scenario == "stopped" { sync.stop() }
+        if scenario == "complete" {
+          let late = directory.appendingPathComponent("other/late.userdb.txt")
+          try put(late, "old mtime but newly arrived")
+          try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 12)], ofItemAtPath: late.path)
+        }
+        if scenario != "timeout" { sync.observeDeployment(scenario == "failure" ? "failure" : "success") }
+      }
+      try await wait { !sync.isAwaitingCompletion }
+      precondition(!delegate.suppressDeployNotifications)
+      if scenario == "complete" {
+        precondition(sync.progress.completedAt != nil && sync.progress.retryAfter == nil)
+        let after = try RimeSyncSnapshot.read(location)
+        precondition(sync.progress.needsSync(after, at: Date()))
+      } else {
+        sync.observeDeployment("success")
+        precondition(sync.progress.completedAt == nil && sync.progress.confirmed == nil)
+        if scenario != "stopped" {
+          precondition(sync.progress.retryAfter != nil)
+          sync.checkAndSyncIfNeeded()
+          precondition(delegate.rimeAPI.calls == 1)
+        }
+      }
+    }
+  }
+
+  @MainActor
+  static func main() async throws {
+    try put(user.appendingPathComponent("installation.yaml"),
+            "installation_id: local\nsync_dir: \"\(directory.path)\"\n")
+    try scanTests()
+    try await lifecycleTests()
+    print("Sync tests passed")
+  }
+}

@@ -126,6 +126,7 @@ struct HomePage: View {
                     RecordRow(
                       record: record,
                       currency: coordinator.settings.displayCurrency,
+                      canRepolish: coordinator.settings.dictationEnabled,
                       onCopy: { coordinator.copyText(record.finalText) },
                       onCopyRaw: { coordinator.copyText(record.rawText) },
                       onDelete: { withAnimation(.snappy) { coordinator.deleteRecord(record) } },
@@ -268,12 +269,14 @@ struct HomePage: View {
         action: { SystemLinks.openMicrophonePrivacy() }
       )
     }
-    if coordinator.hotKeyStatus != noErr {
+    if let conflict = coordinator.settings.hotKeys.first(where: coordinator.hotKeyConflicts.contains) {
       return FeedWarning(
         symbol: "command",
         tint: .warn,
-        title: L("快捷键 \(coordinator.settings.hotKey.displayString) 冲突", "Shortcut \(coordinator.settings.hotKey.displayString) Conflict"),
-        detail: L("可能与其他应用冲突，请更换快捷键", "May conflict with another app — choose a different shortcut"),
+        title: L("快捷键 \(conflict.displayString) 冲突", "Shortcut \(conflict.displayString) in Use"),
+        detail: coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
+          ? L("仍可使用 \(coordinator.preferredHotKey.displayString) 开始听写", "Use \(coordinator.preferredHotKey.displayString) to dictate")
+          : L("请换用其他快捷键", "Choose another shortcut"),
         actionTitle: L("更改", "Change"),
         action: { nav.selection = .voice }
       )
@@ -345,6 +348,7 @@ struct HomePage: View {
 private struct RecordRow: View {
   let record: DictationRecord
   let currency: BillingCurrency
+  let canRepolish: Bool
   let onCopy: () -> Void
   let onCopyRaw: () -> Void
   let onDelete: () -> Void
@@ -584,9 +588,9 @@ private struct RecordRow: View {
             }
 
             Menu {
-              Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }
-              Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }
-              Button(L("自定义整理", "Custom Polish")) { triggerRepolish(.custom) }
+              Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }.disabled(!canRepolish)
+              Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }.disabled(!canRepolish)
+              Button(L("自定义整理", "Custom Polish")) { triggerRepolish(.custom) }.disabled(!canRepolish)
               if hasRaw {
                 Divider()
                 Button(L("恢复原文", "Restore Original"), action: onRestoreOriginal)
@@ -707,9 +711,9 @@ private struct RecordRow: View {
         Button(L("拷贝原文", "Copy Original")) { onCopyRaw() }
       }
       Menu(L("重新整理", "Repolish")) {
-        Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }
-        Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }
-        Button(L("自定义整理", "Custom Polish")) { triggerRepolish(.custom) }
+        Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }.disabled(!canRepolish)
+        Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }.disabled(!canRepolish)
+        Button(L("自定义整理", "Custom Polish")) { triggerRepolish(.custom) }.disabled(!canRepolish)
         if hasRaw {
           Divider()
           Button(L("恢复原文", "Restore Original"), action: onRestoreOriginal)
@@ -876,7 +880,7 @@ private struct ReadyPage: View {
       CostSummaryButton(coordinator: coordinator, ledger: ledger)
     } content: {
       VStack(alignment: .leading, spacing: 20) {
-        hero
+        hero.dictationSetting(settings.dictationEnabled)
 
         FormSection(title: L("最近记录", "Recent")) {
           Menu {
@@ -930,7 +934,7 @@ private struct ReadyPage: View {
 
         FormSection(L("状态", "Status")) {
           HStack(spacing: 12) {
-            micTile
+            micTile.dictationSetting(settings.dictationEnabled)
             StatusTile(
               symbol: "keyboard",
               title: L("小飞鼠输入法", "Momonga Input"),
@@ -966,8 +970,8 @@ private struct ReadyPage: View {
     Card {
       HStack(alignment: .center, spacing: 0) {
         VStack(spacing: 10) {
-          KeyCapsRow(parts: settings.hotKey.keyParts, size: .large)
-          Text(settings.dictationEnabled ? settings.triggerMode.caption : L("听写已关闭", "Dictation Off"))
+          KeyCapsRow(parts: coordinator.preferredHotKey.keyParts, size: .large)
+          Text(settings.dictationEnabled ? settings.effectiveTrigger(for: coordinator.preferredHotKey).caption : L("听写已关闭", "Dictation Off"))
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
         }

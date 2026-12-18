@@ -37,7 +37,7 @@ struct OnboardingView: View {
     [
       L("输入法", "Input Method"),
       L("语音听写", "Dictation"),
-      L("快捷键", "Shortcut"),
+      L("快捷键", "Shortcuts"),
       L("识别与试用", "Engine & Test"),
     ]
   }
@@ -262,6 +262,7 @@ struct OnboardingView: View {
               Button(L("取消", "Cancel")) {
                 updater.cancelUpdate()
               }
+              .disabled(updater.isCommitting)
               .controlSize(.small)
             }
           } else if wanxiangInstalled {
@@ -412,10 +413,10 @@ struct OnboardingView: View {
   private var shortcutStep: some View {
     VStack(alignment: .leading, spacing: 16) {
       VStack(alignment: .leading, spacing: 4) {
-        Text(L("录制听写快捷键", "Set Dictation Shortcut"))
+        Text(L("设置听写快捷键", "Set Dictation Shortcuts"))
           .font(.system(size: 19, weight: .semibold))
           .foregroundStyle(.primary)
-        Text(L("点击下方区域按下任意组合键，或直接单按 Fn / 右 ⌥ / 右 ⌘", "Click below and press any combo, or tap Fn / Right ⌥ / Right ⌘"))
+        Text(L("可以添加多个快捷键，任意一个都能开始听写", "Add one or more shortcuts. Any of them can start dictation."))
           .font(.rowDetail)
           .foregroundStyle(.secondary)
       }
@@ -425,15 +426,16 @@ struct OnboardingView: View {
       Card {
         FieldRow(
           title: L("触发方式", "Trigger Mode"),
-          detail: L("智能模式支持长按说话、轻按锁麦", "Smart mode supports hold-to-talk and tap-to-lock"),
+          detail: settings.hotKeys.first(where: \.requiresHold)?.holdHint ?? L("智能模式支持长按说话、轻按锁麦", "Smart mode supports hold-to-talk and tap-to-lock"),
           controlWidth: 224
         ) {
           SegmentedControl(
-            selection: coordinator.binding(\.triggerMode),
+            selection: settings.onlyHoldShortcuts ? .constant(.hold) : coordinator.binding(\.triggerMode),
             options: TriggerMode.allCases.map { SegmentOption($0, $0.shortTitle) },
             size: .compact,
             distribution: .fill
           )
+          .disabled(settings.onlyHoldShortcuts)
         }
       }
     }
@@ -441,13 +443,23 @@ struct OnboardingView: View {
 
   // MARK: - Step 4: Recognition Engine & Live Try It
 
+  private var tryShortcutHint: String {
+    guard let key = settings.hotKeys.first(where: { !coordinator.hotKeyConflicts.contains($0) }) else {
+      return L("请返回上一步更换被占用的快捷键", "Go back and choose an available shortcut.")
+    }
+    if settings.effectiveTrigger(for: key) == .toggle {
+      return L("按 \(key.displayString) 开始，再按一次结束", "Press \(key.displayString) to start and again to stop.")
+    }
+    return L("点击输入框后按住 \(key.displayString) 说话", "Click the field and hold \(key.displayString) to speak.")
+  }
+
   private var engineStep: some View {
     VStack(alignment: .leading, spacing: 14) {
       VStack(alignment: .leading, spacing: 4) {
         Text(L("选择识别引擎", "Choose Speech Engine"))
           .font(.system(size: 19, weight: .semibold))
           .foregroundStyle(.primary)
-        Text(L("选好后可在下方输入框直接按住 \(settings.hotKey.displayString) 试说一句", "Hold \(settings.hotKey.displayString) in the box below to test right away"))
+        Text(L("选好后，在下方输入框用快捷键试说一句", "Use a dictation shortcut in the field below to try it out."))
           .font(.rowDetail)
           .foregroundStyle(.secondary)
       }
@@ -472,6 +484,7 @@ struct OnboardingView: View {
           selected: settings.asrProvider.isLocal
         ) {
           if !settings.asrProvider.isLocal {
+            coordinator.updateSettings { $0.allowCloudPolishForLocalASR = false }
             if appleSpeech.isOSSupported && appleSpeech.isInstalled(settings.appleSpeechLocale) {
               coordinator.updateSettings { $0.asrProvider = .appleSpeech }
             } else {
@@ -487,6 +500,14 @@ struct OnboardingView: View {
         cloudEngineCard
       }
 
+      VStack(alignment: .leading, spacing: 4) {
+        Text(L("音频 · ", "Audio · ") + settings.audioDestination)
+        Text(L("转写文本 · ", "Transcript · ") + settings.transcriptDestination)
+        Text(L("词典 · ", "Vocabulary · ") + settings.vocabularyDestination)
+      }
+      .font(.rowDetail)
+      .foregroundStyle(.secondary)
+
       // Live interactive try-it box
       VStack(alignment: .leading, spacing: 6) {
         HStack {
@@ -494,7 +515,7 @@ struct OnboardingView: View {
             .font(.sectionTitle)
             .foregroundStyle(.secondary)
           Spacer(minLength: 8)
-          Text(L("点击输入框后按住 \(settings.hotKey.displayString) 说话", "Click box, then hold \(settings.hotKey.displayString) to speak"))
+          Text(tryShortcutHint)
             .font(.rowDetail)
             .foregroundStyle(.tertiary)
         }
@@ -691,10 +712,10 @@ struct OnboardingView: View {
 
   private var activeCloudKeychainAccount: KeychainAccount {
     switch settings.asrProvider {
-    case .doubao: return .doubaoApiKey
-    case .dashscopeRealtime: return .dashscopeApiKey
-    case .openAICompatible: return settings.openAIASRPreset.keychainAccount
-    case .qwenMLX, .appleSpeech: return .doubaoApiKey
+    case .doubao: return settings.doubaoAccount(.doubaoApiKey)
+    case .dashscopeRealtime: return settings.dashscopeAccount
+    case .openAICompatible: return settings.compatibleASRAccount
+    case .qwenMLX, .appleSpeech: return .invalid
     }
   }
 

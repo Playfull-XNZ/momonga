@@ -1,0 +1,78 @@
+# Third-party notices
+
+This inventory covers the inputs selected by the Momonga build scripts. The companion app embeds a copy of the input method in `MomongaIME.zip`. The same notices apply to both copies. The GPL v3 text is in `LICENSE` in the source tree and `LICENSE.txt` in the application resources. Other license texts are in [licenses](licenses/).
+
+## Squirrel and Rime
+
+Momonga builds a modified Squirrel frontend from the [Momonga source tree](https://github.com/XNZ-xnz/momonga). For a published build, select its matching release tag and see `squirrel/MODIFICATIONS.md` and the build scripts there. Upstream [Squirrel](https://github.com/rime/squirrel/tree/5304e300cf5c57eb25b0541440aaf3c9921168b6) is distributed under GPL v3. Its [credits](https://github.com/rime/squirrel/blob/5304e300cf5c57eb25b0541440aaf3c9921168b6/README.md) identify the contributors to the code, input schemes and artwork.
+
+The runtime comes from the [27 November 2026 nightly build](https://github.com/rime/squirrel/actions/runs/45935107718). The January stable release uses the same package name and a different checksum. The build imports the engine, plugins, two command-line tools, shared data and selected resources. It replaces the frontend, input settings, icons and localized strings. The Sparkle framework and Plum installer are excluded.
+
+| Upstream artifact | SHA-256 |
+| --- | --- |
+| [Squirrel-1.1.2.pkg, asset 798835418](https://api.github.com/repos/rime/squirrel/releases/assets/798835418) | `2ec51af09c108e4b1dbb04e518c114c3e652d399a184b0b5f41f31bc9d4f3346` |
+| [rime-33e7814-macOS-universal.tar.bz2](https://github.com/rime/librime/releases/download/1.17.0/rime-33e7814-macOS-universal.tar.bz2) | `11d8dc663c6ec06d5ccb6111ba664a9e7b631b703ac6acd07cffbac664021850` |
+| [rime-deps-33e7814-macOS-universal.tar.bz2](https://github.com/rime/librime/releases/download/1.17.0/rime-deps-33e7814-macOS-universal.tar.bz2) | `dfe6047e87be271963d7466bd1a6e3d9e660c30e5e73e4bb94e8782c0a6ac8df` |
+
+[Squirrel's dependency script](https://github.com/rime/squirrel/blob/5304e300cf5c57eb25b0541440aaf3c9921168b6/action-install.sh) identifies the two Rime archives. The first archive's `version-info.txt` records the plugin revisions. Both architecture UUIDs for each of the six Mach-O files matched across that archive and the Squirrel package. Packaging changes signatures and executable search paths. The hashes above refer to upstream downloads.
+
+| Bundled code | Source revision | License |
+| --- | --- | --- |
+| librime 1.17.0, Rime headers, `rime_deployer`, `rime_dict_manager` | [rime/librime](https://github.com/rime/librime/tree/33e78140250125871856cdc5b42ddc6a5fcd3cd4) | [BSD-3-Clause](licenses/librime.txt) |
+| Lua plugin | [hchunhui/librime-lua](https://github.com/hchunhui/librime-lua/tree/ec52e48ea18f11af37717a01c337f853215cf70b) | [BSD-3-Clause](licenses/librime-lua.txt) |
+| Lua 5.4.8 | [Lua source in the plugin dependency branch](https://github.com/hchunhui/librime-lua/tree/fa40fadd8af1e5b1fbd55703ccbd54476956d74c/lua5.4) | [MIT](licenses/Lua-5.4.8.txt) |
+| Octagram language model plugin | [lotem/librime-octagram](https://github.com/lotem/librime-octagram/tree/dfcc15115788c828d9dd7b4bff68067d3ce2ffb8) | [GPL v3](https://github.com/lotem/librime-octagram/blob/dfcc15115788c828d9dd7b4bff68067d3ce2ffb8/LICENSE) |
+| Prediction plugin | [rime/librime-predict](https://github.com/rime/librime-predict/tree/920bd41ebf6f9bf6855d14fbe80212e54e749791) | [BSD-3-Clause](licenses/librime-predict.txt) |
+
+The Lua binary reports 5.4.8. Its [build script](https://github.com/hchunhui/librime-lua/blob/ec52e48ea18f11af37717a01c337f853215cf70b/action-install.sh) fetched a moving branch. The linked snapshot contains the matching version and copyright notice. The archive records no separate Lua commit.
+
+### Native dependencies and headers
+
+The [librime build](https://github.com/rime/librime/blob/33e78140250125871856cdc5b42ddc6a5fcd3cd4/.github/workflows/macos-build.yml) and its [dependency tree](https://github.com/rime/librime/tree/33e78140250125871856cdc5b42ddc6a5fcd3cd4/deps) specify the following components. These notices cover static dependencies and headers as well as libraries. The system supplies Apple's frameworks, libarchive and zlib.
+
+| Project | License and notice |
+| --- | --- |
+| [Boost 1.89.0](https://github.com/boostorg/boost/tree/boost-1.89.0) | [Boost Software License 1.0](licenses/Boost.txt) |
+| [Darts-clone](https://github.com/rime/librime/tree/33e78140250125871856cdc5b42ddc6a5fcd3cd4/include) | [BSD-3-Clause](licenses/darts-clone.txt) |
+| [glog](https://github.com/google/glog/tree/7b134a5c82c0c0b5698bb6bf7a835b230c5638e4) | [BSD-3-Clause](licenses/glog.txt) |
+| [LevelDB](https://github.com/google/leveldb/tree/99b3c03b3284f5886f9ef9a4ef703d57373e61be) | [BSD-3-Clause](licenses/LevelDB.txt) |
+| [MARISA](https://github.com/s-yata/marisa-trie/tree/3e87d53b78e15f2f43783d5e376561a8c9722051) and [OpenCC's bundled copy](https://github.com/BYVoid/OpenCC/tree/556ed22496d650bd0b13b6c163be9814637970ae/deps/marisa-0.2.6) | BSD-2-Clause option under the [MARISA](licenses/marisa-trie.txt) and [OpenCC dependency](licenses/OpenCC-marisa.txt) terms |
+| [OpenCC 1.1.9](https://github.com/BYVoid/OpenCC/tree/556ed22496d650bd0b13b6c163be9814637970ae) by Carbo Kuo and contributors | [Apache-2.0](licenses/OpenCC.txt) |
+| [RapidJSON headers in OpenCC](https://github.com/BYVoid/OpenCC/tree/556ed22496d650bd0b13b6c163be9814637970ae/deps/rapidjson-1.1.0) | [MIT and upstream notices](licenses/RapidJSON.txt) |
+| [UTF8-CPP](https://github.com/rime/librime/blob/33e78140250125871856cdc5b42ddc6a5fcd3cd4/include/utf8.h) | [Boost Software License 1.0](licenses/UTF8-CPP.txt) |
+| [X11 keysym headers](https://github.com/rime/librime/tree/33e78140250125871856cdc5b42ddc6a5fcd3cd4/include/X11) | [The Open Group and Digital Equipment Corporation notices](licenses/X11.txt) |
+| [yaml-cpp](https://github.com/jbeder/yaml-cpp/tree/2f86d13775d119edbb69af52e5f566fd65c6953b) | [MIT](licenses/yaml-cpp.txt) |
+
+## Bundled input data
+
+The following source snapshots contain matching Git blobs for the 30 scheme, configuration and dictionary files and the two grammar models imported from Squirrel's `SharedSupport`. Each linked repository includes the [LGPL v3 text](licenses/LGPL-3.0.txt). File-level copyright, attribution and license notices remain in the data files.
+
+| Data | Matching source |
+| --- | --- |
+| Default configuration, key bindings, punctuation and symbols | [rime-prelude](https://github.com/rime/rime-prelude/tree/082425ea0684bca36474415d4a0e8db9b016487e) |
+| Essay vocabulary | [rime-essay](https://github.com/rime/rime-essay/tree/d95eeae056df429ecf993038c325a216f0b28c5b) |
+| Bopomofo, Zhuyin and Detenele | [rime-bopomofo](https://github.com/rime/rime-bopomofo/tree/6085c9a38a4a728047862b33d67eee18aa86f3b9) |
+| Cangjie 5 | [rime-cangjie](https://github.com/rime/rime-cangjie/tree/fcb3d7dd94ac1304663d575727d24d8107f6b082) |
+| Luna Pinyin and Quanpin | [rime-luna-pinyin](https://github.com/rime/rime-luna-pinyin/tree/84685a7e7793e43278ca29368977b79d74d37a03) |
+| Stroke | [rime-stroke](https://github.com/rime/rime-stroke/tree/1e8fff9b9494ddec23b0cbc526bcfd8171a6fd48) |
+| Terra Pinyin | [rime-terra-pinyin](https://github.com/rime/rime-terra-pinyin/tree/723e51bc266cf9464530c1ddedb856aa18e3da34) |
+| Octagram configuration and traditional Chinese models | [grammar.yaml](https://github.com/lotem/rime-octagram-data/tree/8ceef1b42eb77e86501382a52e85c309c0f2f04c) and [Hant model files](https://github.com/lotem/rime-octagram-data/tree/97bf55046aad163c3d1881abae5312040b1bbed9) |
+
+- Four Cangjie dictionary headers specify GPL without a version. They credit the 五倉世紀 tables, 惜緣 and 佛振. The repository also includes LGPL v3. Both statements are preserved.
+- Luna Pinyin and Terra Pinyin credit [CC-CEDICT](https://cc-cedict.org/wiki/), maintained by its contributors and published by MDBG. The Terra dictionary names [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) for that reference. Luna also credits Android Pinyin, Chewing, 三拼簡繁詞庫, OpenCC and 萌典.
+- The Stroke dictionary credits the [CNS11643 database](https://www.cns11643.gov.tw/), 北大中文論壇 and 超級筆畫. The distributed file retains the contributors' attribution.
+- All 28 conversion files in `SharedSupport/opencc` match the Rime dependency archive byte for byte. [OpenCC source data](https://github.com/BYVoid/OpenCC/tree/556ed22496d650bd0b13b6c163be9814637970ae/data) and its [Apache-2.0 license](licenses/OpenCC.txt) accompany the source references above.
+
+## Optional downloads
+
+The companion ships a Python worker, dependency lock files and a model manifest under `SquirrelStudio/Resources/Runtime`. The following downloads take place separately.
+
+| Feature | Source and terms |
+| --- | --- |
+| Wanxiang Pinyin | [Base v18.4.1](https://github.com/amzxyz/rime-wanxiang/tree/v18.4.1) and [nightly dictionaries](https://github.com/amzxyz/rime-wanxiang/releases/tag/dict-nightly) from amzxyz. The [project license](https://github.com/amzxyz/rime-wanxiang/blob/v18.4.1/LICENSE) is CC BY 4.0. During installation Momonga adds a personal dictionary reference and preserves existing user overrides. |
+| Wanxiang grammar | [LTS release](https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS) from amzxyz. The [project license](https://github.com/amzxyz/rime-wanxiang-data/blob/main/LICENSE) is CC BY 4.0. Separate upstream terms apply to third-party components. |
+| Local speech runtime | [uv 0.14.0](https://github.com/astral-sh/uv/tree/0.14.0) (MIT or Apache-2.0), [CPython 3.12.16](https://docs.python.org/3.12/license.html) and packages from PyPI. The lock files `qwen3ASR.txt` and `mlxWhisper.txt` specify versions and hashes. The recognition packages [qwen3-asr-mlx 0.1.0](https://pypi.org/project/qwen3-asr-mlx/0.1.0/) and [mlx-whisper 0.4.3](https://pypi.org/project/mlx-whisper/0.4.3/) both declare MIT. |
+| Qwen3-ASR weights | The MLX Community model cards for [0.6B 4-bit](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit/tree/313d850181767edf09f00a9c289becca70e58cd0), [1.7B 4-bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-4bit/tree/78a389c776a5483b2d0d4ea5494e11012e0d6159) and [1.7B 8-bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit/tree/a8379a2e2f9e313c9292cdf1af4055ab56d50d55) declare Apache-2.0. |
+| Whisper weights | The [original Whisper Large v3 Turbo model card](https://huggingface.co/openai/whisper-large-v3-turbo) declares MIT. The [MLX conversion card](https://huggingface.co/mlx-community/whisper-large-v3-turbo/blob/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/README.md) does not specify a separate license. |
+
+Review the upstream file-level terms before redistributing downloaded assets. The local model manifest records the revisions and checksums used for installation.

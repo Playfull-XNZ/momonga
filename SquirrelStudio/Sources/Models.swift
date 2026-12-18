@@ -8,9 +8,11 @@ enum StandaloneModifierKind: Equatable {
   case fn
   case rightOption
   case rightCommand
+
+  var requiresHold: Bool { self == .rightOption || self == .rightCommand }
 }
 
-struct HotKeySpec: Codable, Equatable {
+struct HotKeySpec: Codable, Hashable {
   var keyCode: UInt32
   var carbonModifiers: UInt32
 
@@ -35,8 +37,31 @@ struct HotKeySpec: Codable, Equatable {
     }
   }
 
+  var requiresHold: Bool { standaloneModifierKind.requiresHold }
+
+  var holdHint: String {
+    L("单独按住右 ⌥ 或右 ⌘ 0.3 秒后开始录音，松开结束。按下其他键将取消录音。",
+      "Hold Right ⌥ or Right ⌘ alone for 0.3 seconds to record. Release to finish. Other keys cancel recording.")
+  }
+
   var isStandaloneFn: Bool { standaloneModifierKind == .fn }
   var isStandaloneModifier: Bool { standaloneModifierKind != .none }
+
+  // Imported shortcuts follow the same rules as keyboard capture.
+  var isRecordable: Bool {
+    if isStandaloneModifier { return true }
+    let mask = UInt32(controlKey | optionKey | shiftKey | cmdKey)
+    guard keyCode < 128, carbonModifiers & ~mask == 0 else { return false }
+    switch Int(keyCode) {
+    case kVK_Function, kVK_Shift, kVK_RightShift, kVK_Command, kVK_RightCommand,
+         kVK_Option, kVK_RightOption, kVK_Control, kVK_RightControl, kVK_CapsLock:
+      return false
+    case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+         kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12:
+      return true
+    default: return carbonModifiers != 0
+    }
+  }
 
   var displayString: String {
     var parts: [String] = []
@@ -182,11 +207,6 @@ enum ASRProviderKind: String, Codable, CaseIterable, Identifiable {
   case qwenMLX = "qwen_mlx" // Generalized Local Apple Silicon MLX (keeps legacy rawValue)
   case appleSpeech = "apple_speech" // Native macOS 26+ SpeechAnalyzer / DictationTranscriber
 
-  init(from decoder: Decoder) throws {
-    let raw = try decoder.singleValueContainer().decode(String.self)
-    self = ASRProviderKind(rawValue: raw) ?? .doubao
-  }
-
   var id: String { rawValue }
   var isLocal: Bool { self == .qwenMLX || self == .appleSpeech }
   var isStreaming: Bool { self == .doubao || self == .dashscopeRealtime || self == .appleSpeech }
@@ -309,11 +329,6 @@ enum LLMProviderPreset: String, Codable, CaseIterable, Identifiable {
   case openrouter = "openrouter"
   case ollama = "ollama"
   case custom = "custom"
-
-  init(from decoder: Decoder) throws {
-    let raw = try decoder.singleValueContainer().decode(String.self)
-    self = LLMProviderPreset(rawValue: raw) ?? .openai
-  }
 
   var id: String { rawValue }
 
@@ -574,8 +589,21 @@ struct DictationRecord: Identifiable, Codable, Equatable {
 
 struct AppSettings: Codable, Equatable {
   var dictationEnabled: Bool = false
+  // Retain the original first shortcut for settings written by older versions.
   var hotKey: HotKeySpec = .defaultSpec
+  private var additionalHotKeys: [HotKeySpec] = []
+  var hotKeys: [HotKeySpec] {
+    get { [hotKey] + additionalHotKeys }
+    set {
+      var seen = Set<HotKeySpec>()
+      let keys = newValue.filter { $0.isRecordable && seen.insert($0).inserted }
+      hotKey = keys.first ?? .defaultSpec
+      additionalHotKeys = Array(keys.dropFirst())
+    }
+  }
+  var onlyHoldShortcuts: Bool { hotKeys.allSatisfy(\.requiresHold) }
   var triggerMode: TriggerMode = .smart
+  func effectiveTrigger(for key: HotKeySpec) -> TriggerMode { key.requiresHold ? .hold : triggerMode }
   var switchTiming: SwitchTiming = .switchLate
   var inlineLivePreview: Bool = false
   var persistHistoryToDisk: Bool = true
@@ -594,14 +622,14 @@ struct AppSettings: Codable, Equatable {
   // ASR Settings
   var asrProvider: ASRProviderKind = .doubao
   var doubaoAuthMode: DoubaoAuthMode = .apiKey
-  var doubaoEndpoint: String = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+  var doubaoEndpoint: String = AppSettings.defaultDoubaoEndpoint
   var doubaoResourceID: String = "volc.seedasr.sauc.duration"
   var doubaoBoostingTableID: String = ""
   var doubaoAutoPunctuation: Bool = true
   var doubaoEnableNonstream: Bool = true
 
   // DashScope Realtime ASR Settings
-  var dashscopeASREndpoint: String = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+  var dashscopeASREndpoint: String = AppSettings.defaultDashscopeEndpoint
   var dashscopeASRModel: String = "paraformer-realtime-v2"
 
   // OpenAI-Compatible ASR Settings
@@ -644,13 +672,17 @@ struct AppSettings: Codable, Equatable {
 
   // Personal Code-switching Dictionary
   var personalTerms: [String] = AppSettings.defaultPersonalTerms
+  var allowCloudVocabulary = false
+  var allowCloudPolishForLocalASR = false
 
   init() {}
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     dictationEnabled = try c.decodeIfPresent(Bool.self, forKey: .dictationEnabled) ?? false
-    hotKey = try c.decodeIfPresent(HotKeySpec.self, forKey: .hotKey) ?? .defaultSpec
+    let first = try c.decodeIfPresent(HotKeySpec.self, forKey: .hotKey) ?? .defaultSpec
+    let others = try c.decodeIfPresent([HotKeySpec].self, forKey: .additionalHotKeys) ?? []
+    hotKeys = [first] + others
     triggerMode = try c.decodeIfPresent(TriggerMode.self, forKey: .triggerMode) ?? .smart
     switchTiming = try c.decodeIfPresent(SwitchTiming.self, forKey: .switchTiming) ?? .switchLate
     inlineLivePreview = try c.decodeIfPresent(Bool.self, forKey: .inlineLivePreview) ?? false
@@ -668,13 +700,13 @@ struct AppSettings: Codable, Equatable {
 
     asrProvider = try c.decodeIfPresent(ASRProviderKind.self, forKey: .asrProvider) ?? .doubao
     doubaoAuthMode = try c.decodeIfPresent(DoubaoAuthMode.self, forKey: .doubaoAuthMode) ?? .apiKey
-    doubaoEndpoint = try c.decodeIfPresent(String.self, forKey: .doubaoEndpoint) ?? "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+    doubaoEndpoint = try c.decodeIfPresent(String.self, forKey: .doubaoEndpoint) ?? AppSettings.defaultDoubaoEndpoint
     doubaoResourceID = try c.decodeIfPresent(String.self, forKey: .doubaoResourceID) ?? "volc.seedasr.sauc.duration"
     doubaoBoostingTableID = try c.decodeIfPresent(String.self, forKey: .doubaoBoostingTableID) ?? ""
     doubaoAutoPunctuation = try c.decodeIfPresent(Bool.self, forKey: .doubaoAutoPunctuation) ?? true
     doubaoEnableNonstream = try c.decodeIfPresent(Bool.self, forKey: .doubaoEnableNonstream) ?? true
 
-    dashscopeASREndpoint = try c.decodeIfPresent(String.self, forKey: .dashscopeASREndpoint) ?? "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+    dashscopeASREndpoint = try c.decodeIfPresent(String.self, forKey: .dashscopeASREndpoint) ?? AppSettings.defaultDashscopeEndpoint
     dashscopeASRModel = try c.decodeIfPresent(String.self, forKey: .dashscopeASRModel) ?? "paraformer-realtime-v2"
 
     openAIASRPreset = try c.decodeIfPresent(OpenAIASRPreset.self, forKey: .openAIASRPreset) ?? .groq
@@ -691,17 +723,13 @@ struct AppSettings: Codable, Equatable {
     polishMode = try c.decodeIfPresent(PolishMode.self, forKey: .polishMode) ?? .light
     llmProvider = try c.decodeIfPresent(LLMProviderPreset.self, forKey: .llmProvider) ?? .openai
     openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
-    llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? "https://api.openai.com/v1"
+    llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
     llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? "gpt-4.1-mini"
     llmProviderModels = try c.decodeIfPresent([String: String].self, forKey: .llmProviderModels) ?? [:]
     llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? 0.2
     contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true
     customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt) ?? AppSettings.defaultLightPrompt
     polishModeProfiles = try c.decodeIfPresent([String: PolishModeProfile].self, forKey: .polishModeProfiles) ?? [:]
-
-    if llmProvider == .asrBuiltIn && (polishMode == .smart || polishMode == .custom) {
-      polishMode = .light
-    }
 
     displayCurrency = try c.decodeIfPresent(BillingCurrency.self, forKey: .displayCurrency) ?? .cny
     usdToCnyRate = try c.decodeIfPresent(Double.self, forKey: .usdToCnyRate) ?? 7.25
@@ -714,6 +742,16 @@ struct AppSettings: Codable, Equatable {
     momongaReleaseRepo = try c.decodeIfPresent(String.self, forKey: .momongaReleaseRepo) ?? AppSettings.defaultMomongaReleaseRepo
 
     personalTerms = try c.decodeIfPresent([String].self, forKey: .personalTerms) ?? AppSettings.defaultPersonalTerms
+    allowCloudVocabulary = try c.decodeIfPresent(Bool.self, forKey: .allowCloudVocabulary) ?? false
+    allowCloudPolishForLocalASR = try c.decodeIfPresent(Bool.self, forKey: .allowCloudPolishForLocalASR) ?? false
+    guard (0...100_000).contains(maxHistoryCount), (0.001...1_000).contains(usdToCnyRate),
+          (0...2).contains(llmTemperature), (0...1440).contains(qwenIdleUnloadMinutes),
+          polishModeProfiles.values.allSatisfy({ (0...2).contains($0.llmTemperature) }),
+          priceOverrides.values.allSatisfy({ (0...1_000_000).contains($0.primaryRate) &&
+            (0...1_000_000).contains($0.secondaryRate ?? 0) }) else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Settings outside supported range"))
+    }
+    normalizeProviders()
   }
 
   var effectiveOpenAIASRBaseURL: String {
@@ -744,59 +782,75 @@ struct AppSettings: Codable, Equatable {
     )
   }
 
-  /// Switches polish mode while preserving and restoring each mode's independent model settings.
+  var isLocalPolish: Bool {
+    switch llmProvider {
+    case .appleIntelligence: return true
+    case .openai where openAIAuthMode == .chatGPTOAuth: return false
+    case .ollama, .custom: return ServiceEndpoint(effectiveLLMBaseURL)?.isLoopback == true
+    default: return false
+    }
+  }
+
+  var usesLocalRecognition: Bool {
+    switch asrProvider {
+    case .appleSpeech, .qwenMLX: return true
+    case .openAICompatible: return ServiceEndpoint(effectiveOpenAIASRBaseURL)?.isLoopback == true
+    case .doubao: return doubaoService?.isLoopback == true
+    case .dashscopeRealtime: return dashscopeService?.isLoopback == true
+    }
+  }
+
+  var canSendPolish: Bool {
+    !usesLocalRecognition || isLocalPolish || allowCloudPolishForLocalASR
+  }
+
+  var cloudTerms: [String] { allowCloudVocabulary ? personalTerms : [] }
+
+  var connectionProbe: AppSettings {
+    var probe = self
+    probe.allowCloudVocabulary = false
+    probe.personalTerms = []
+    probe.doubaoBoostingTableID = ""
+    return probe
+  }
+
+  /// Switching recognition engines must never select a new cloud provider.
+  mutating func normalizeProviders() {
+    if llmProvider == .asrBuiltIn && (asrProvider != .doubao || polishMode != .light) {
+      polishMode = .raw
+      llmProvider = .appleIntelligence
+      llmModel = llmProvider.defaultModel
+      llmBaseURL = ""
+    }
+    if !canSendPolish { polishMode = .raw }
+  }
+
   mutating func switchPolishMode(to newMode: PolishMode) {
+    defer { normalizeProviders() }
     guard newMode != polishMode else { return }
     saveCurrentPolishModeProfile()
     polishMode = newMode
     guard newMode != .raw else { return }
 
-    if var saved = polishModeProfiles[newMode.rawValue] {
-      if (newMode != .light || asrProvider != .doubao) && saved.llmProvider == .asrBuiltIn {
-        let fallback = preferredExternalLLMProvider()
-        saved.llmProvider = fallback.preset
-        if fallback.preset == .openai { saved.openAIAuthMode = fallback.openAIAuth }
-        let remembered = llmProviderModels[fallback.preset.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        saved.llmModel = (remembered?.isEmpty == false) ? remembered! : fallback.preset.defaultModel
-        if fallback.preset != .custom { saved.llmBaseURL = fallback.preset.defaultBaseURL }
-      }
+    if let saved = polishModeProfiles[newMode.rawValue] {
       llmProvider = saved.llmProvider
       openAIAuthMode = saved.openAIAuthMode
       llmBaseURL = saved.llmBaseURL
       llmModel = saved.llmModel
       llmTemperature = saved.llmTemperature
       contextAwarePolish = saved.contextAwarePolish
-    } else {
-      if newMode == .light && asrProvider == .doubao {
-        llmProvider = .asrBuiltIn
-        llmModel = LLMProviderPreset.asrBuiltIn.defaultModel
-        llmBaseURL = ""
-      } else if newMode != .light && llmProvider == .asrBuiltIn {
-        let fallback = preferredExternalLLMProvider()
-        llmProvider = fallback.preset
-        if fallback.preset == .openai { openAIAuthMode = fallback.openAIAuth }
-        let remembered = llmProviderModels[fallback.preset.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        llmModel = (remembered?.isEmpty == false) ? remembered! : fallback.preset.defaultModel
-        if fallback.preset != .custom { llmBaseURL = fallback.preset.defaultBaseURL }
-      }
-      saveCurrentPolishModeProfile()
+    } else if newMode == .light && asrProvider == .doubao {
+      llmProvider = .asrBuiltIn
+      llmModel = llmProvider.defaultModel
+      llmBaseURL = ""
     }
-  }
 
-  private func preferredExternalLLMProvider() -> (preset: LLMProviderPreset, openAIAuth: OpenAIAuthMode) {
-    for key in [PolishMode.smart.rawValue, PolishMode.custom.rawValue, PolishMode.light.rawValue] {
-      if let prof = polishModeProfiles[key], prof.llmProvider != .asrBuiltIn {
-        return (prof.llmProvider, prof.openAIAuthMode)
-      }
+    if !canSendPolish || (llmProvider == .asrBuiltIn && (asrProvider != .doubao || newMode != .light)) {
+      llmProvider = .appleIntelligence
+      llmModel = llmProvider.defaultModel
+      llmBaseURL = ""
     }
-    if !KeychainStore.get(.openAIOAuthSession).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return (.openai, .chatGPTOAuth)
-    }
-    let cloudPresets: [LLMProviderPreset] = [.openai, .deepseek, .dashscope, .gemini, .volcArk, .openrouter]
-    if let configured = cloudPresets.first(where: { !KeychainStore.get($0.keychainAccount).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-      return (configured, .apiKey)
-    }
-    return (.openai, openAIAuthMode)
+    saveCurrentPolishModeProfile()
   }
 
   var effectiveLLMBaseURL: String {
@@ -903,7 +957,7 @@ struct AppSettings: Codable, Equatable {
       }
     }
 
-    let cleanedTerms = personalTerms
+    let cleanedTerms = (isLocalPolish ? personalTerms : cloudTerms)
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
     if !cleanedTerms.isEmpty {
@@ -923,35 +977,62 @@ final class SettingsStore {
   let historyURL: URL
   let ledgerURL: URL
 
-  private init() {
+  private convenience init() {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    self.init(base: base)
+  }
+
+  init(base: URL) {
     let fm = FileManager.default
-    let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     let newDir = base.appendingPathComponent("Momonga", isDirectory: true)
     let legacyDir = base.appendingPathComponent("SquirrelStudio", isDirectory: true)
     if !fm.fileExists(atPath: newDir.path), fm.fileExists(atPath: legacyDir.path) {
       try? fm.moveItem(at: legacyDir, to: newDir)
     }
     appSupportDir = newDir
-    try? fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     settingsURL = appSupportDir.appendingPathComponent("settings.json")
     historyURL = appSupportDir.appendingPathComponent("history.json")
     ledgerURL = appSupportDir.appendingPathComponent("usage_ledger.json")
   }
 
+  private(set) var settingsLoadError: String?
+  private var blockSettingsWrite = false
+
   func loadSettings() -> AppSettings {
-    guard let data = try? Data(contentsOf: settingsURL),
-          let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+    settingsLoadError = nil
+    blockSettingsWrite = false
+    do {
+      return try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsURL))
+    } catch CocoaError.fileReadNoSuchFile {
       return AppSettings()
+    } catch {
+      let copy = appSupportDir.appendingPathComponent("settings-unreadable-\(UUID().uuidString).json")
+      do {
+        try FileManager.default.copyItem(at: settingsURL, to: copy)
+        settingsLoadError = L("无法读取设置，已备份原文件并关闭听写。请重新选择识别和整理服务。", "Settings could not be read. The original file was backed up. Select speech and polish providers before enabling dictation.")
+      } catch {
+        blockSettingsWrite = true
+        settingsLoadError = L("无法读取或备份设置。已暂停保存，请检查文件权限。", "Could not read or back up settings. Saving is paused. Check file permissions.")
+      }
+      var safe = AppSettings()
+      safe.persistHistoryToDisk = false
+      safe.polishMode = .raw
+      safe.asrProvider = .appleSpeech
+      safe.autoCheckUpdates = false
+      return safe
     }
-    return decoded
   }
 
-  func saveSettings(_ settings: AppSettings) {
+  @discardableResult
+  func saveSettings(_ settings: AppSettings) -> Bool {
+    guard !blockSettingsWrite else { return false }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let data = try? encoder.encode(settings) {
-      try? data.write(to: settingsURL, options: .atomic)
-    }
+    do {
+      try encoder.encode(settings).write(to: settingsURL, options: .atomic)
+      return true
+    } catch { return false }
   }
 
   func loadHistory() -> [DictationRecord] {
@@ -962,14 +1043,21 @@ final class SettingsStore {
     return decoded
   }
 
-  func saveHistory(_ records: [DictationRecord]) {
-    let encoder = JSONEncoder()
-    if let data = try? encoder.encode(records) {
-      try? data.write(to: historyURL, options: .atomic)
-    }
+  @discardableResult
+  func saveHistory(_ records: [DictationRecord]) -> Bool {
+    do {
+      try JSONEncoder().encode(records).write(to: historyURL, options: .atomic)
+      return true
+    } catch { return false }
   }
 
-  func deletePersistedHistory() {
-    try? FileManager.default.removeItem(at: historyURL)
+  @discardableResult
+  func deletePersistedHistory() -> Bool {
+    do {
+      try FileManager.default.removeItem(at: historyURL)
+      return true
+    } catch CocoaError.fileNoSuchFile {
+      return true
+    } catch { return false }
   }
 }

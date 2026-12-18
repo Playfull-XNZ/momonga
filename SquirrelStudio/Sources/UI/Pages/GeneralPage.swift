@@ -14,12 +14,12 @@ struct GeneralPage: View {
   @State private var showReleaseRepoPopover = false
   @State private var repoDraft = ""
   @State private var confirmResetAll = false
-  @State private var pendingImportURL: URL?
+  @State private var pendingImport: RimeConfigManager.BackupPreview?
 
   var body: some View {
     Page(
       title: L("通用", "General"),
-      subtitle: L("语言、云端更新与配置备份", "Language, cloud updates, and configuration backup")
+      subtitle: L("语言、更新与备份", "Language, updates, and backups")
     ) {
       FormSection(L("应用", "App")) {
         Card {
@@ -52,6 +52,7 @@ struct GeneralPage: View {
               .labelsHidden()
               .onChange(of: launchAtLogin) { _, on in LaunchAgentHelper.setEnabled(on) }
           }
+          .dictationSetting(coordinator.settings.dictationEnabled)
           RowDivider(leading: 54)
           ToggleRow(
             title: L("菜单栏听写图标", "Dictation Menu Bar Icon"),
@@ -59,6 +60,7 @@ struct GeneralPage: View {
             icon: "menubar.rectangle",
             isOn: coordinator.binding(\.showMenuBarIcon)
           )
+          .dictationSetting(coordinator.settings.dictationEnabled)
           RowDivider(leading: 54)
           SettingRow(
             title: L("系统权限", "Permissions"),
@@ -83,8 +85,8 @@ struct GeneralPage: View {
       }
 
       FormSection(
-        title: L("云端更新", "Cloud Updates"),
-        footer: L("万象更新会自动保留个人词典、用户词库与自定义配置。", "Wanxiang updates keep your personal dictionary, userdb, and custom settings.")
+        title: L("更新", "Updates"),
+        footer: L("更新万象会保留个人词典、学习记录和设置。", "Wanxiang updates keep your dictionary, learned words, and settings.")
       ) {
         HStack(spacing: 10) {
           if updater.isUpdatingAll {
@@ -98,6 +100,7 @@ struct GeneralPage: View {
             Button(L("取消", "Cancel")) {
               updater.cancelUpdate()
             }
+            .disabled(updater.isCommitting)
             .buttonStyle(.plain)
             .font(.rowDetail)
             .foregroundStyle(Color.accentColor)
@@ -136,19 +139,7 @@ struct GeneralPage: View {
         }
       } content: {
         Card {
-          ToggleRow(
-            title: L("自动检查更新", "Automatically Check for Updates"),
-            detail: L("每日启动时检查万象词库、方案与小飞鼠更新", "Check daily for Wanxiang and Momonga updates"),
-            icon: "arrow.triangle.2.circlepath",
-            isOn: coordinator.binding(\.autoCheckUpdates)
-          )
-          RowDivider(leading: 54)
-          ToggleRow(
-            title: L("自动更新万象词库", "Auto-Update Wanxiang Dictionaries"),
-            detail: L("检测到每日词库更新时静默下载并重新部署", "Silently download daily dictionary updates and redeploy"),
-            icon: "arrow.down.circle",
-            isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
-          )
+          coreVersionRow
           RowDivider(leading: 54)
 
           updateItemRow(
@@ -179,9 +170,6 @@ struct GeneralPage: View {
             remoteAvailable: updater.remoteGrammar != nil,
             sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
           )
-          RowDivider(leading: 54)
-
-          coreVersionRow
 
           if let err = updater.checkError {
             RowDivider(leading: 0)
@@ -194,6 +182,20 @@ struct GeneralPage: View {
               .padding(.horizontal, Metrics.rowInset)
               .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
           }
+        }
+        Card {
+          ToggleRow(
+            title: L("每天检查更新", "Check for Updates Daily"),
+            icon: "arrow.triangle.2.circlepath",
+            isOn: coordinator.binding(\.autoCheckUpdates)
+          )
+          RowDivider(leading: 54)
+          ToggleRow(
+            title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
+            icon: "arrow.down.circle",
+            isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
+          )
+          .disabled(!coordinator.settings.autoCheckUpdates)
         }
       }
 
@@ -273,27 +275,29 @@ struct GeneralPage: View {
       }
     }
     .alert(L("导入配置备份？", "Restore Configuration Backup?"), isPresented: Binding(
-      get: { pendingImportURL != nil },
-      set: { if !$0 { pendingImportURL = nil } }
+      get: { pendingImport != nil },
+      set: { if !$0 { pendingImport = nil } }
     )) {
-      Button(L("取消", "Cancel"), role: .cancel) { pendingImportURL = nil }
+      Button(L("取消", "Cancel"), role: .cancel) { pendingImport = nil }
       Button(L("覆盖并导入", "Restore"), role: .destructive) {
-        guard let url = pendingImportURL else { return }
-        pendingImportURL = nil
-        performImportBackup(from: url)
+        guard let preview = pendingImport else { return }
+        pendingImport = nil
+        performImportBackup(preview)
       }
     } message: {
       Text(L(
-        "将用备份中的配置覆盖当前的输入法配置与偏好设置，并自动重新部署（不会清除钥匙串密钥与本地模型）。",
-        "This overwrites your current input method and app settings with the backup and redeploys. Keychain keys and local models are kept."
-      ))
+        "仅导入可信备份。导入应用设置会替换服务地址并关闭听写和云端词典授权。请检查地址后再启用。保留本机密钥、更新源、历史偏好和设备身份。",
+        "Use a trusted backup. Importing app settings replaces service URLs and disables dictation and cloud vocabulary. Check the URLs before enabling them. Local keys, release source, history preferences and device identity stay on this Mac."
+      ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? ""))
     }
     .alert(L("恢复全部默认设置？", "Reset All Settings to Defaults?"), isPresented: $confirmResetAll) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
-        let ok = coordinator.resetAllSettingsToDefaults()
-        refresh()
-        flashBackup(ok, ok ? L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)") : L("已恢复应用设置，但重新部署失败", "App settings restored, but IME deploy failed"))
+        Task {
+          let ok = await coordinator.resetAllSettingsToDefaults()
+          refresh()
+          flashBackup(ok, ok ? L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+        }
       }
     } message: {
       Text(L(
@@ -362,6 +366,7 @@ struct GeneralPage: View {
         Button(L("取消", "Cancel")) {
           updater.cancelUpdate()
         }
+        .disabled(updater.isCommitting)
         .controlSize(.small)
       } else if hasUpdate {
         Button(sizeText != nil ? L("更新 (\(sizeText!))", "Update (\(sizeText!))") : L("更新", "Update")) {
@@ -372,7 +377,7 @@ struct GeneralPage: View {
         .disabled(isBusyElsewhere)
       } else if remoteAvailable {
         HStack(spacing: 8) {
-          StatusPill(text: L("已最新", "Up to Date"), color: .ok, symbol: "checkmark")
+          StatusPill(text: L("最新", "Up to Date"), color: .ok, symbol: "checkmark")
           Button(L("重装", "Reinstall")) {
             updater.startUpdate(kind)
           }
@@ -398,10 +403,15 @@ struct GeneralPage: View {
     let hasRepo = !coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
     return HStack(alignment: .center, spacing: 12) {
-      RowIcon(symbol: "cpu")
+      MomongaLogoShape()
+        .fill(Color.secondary, style: FillStyle(eoFill: true))
+        .frame(width: 17, height: 14)
+        .frame(width: 26, height: 26)
+        .background(Color.fillMedium, in: Circle())
+        .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
-          Text(L("小飞鼠应用与输入法", "Momonga App & IME"))
+          Text(CloudUpdateKind.momongaApp.title)
             .font(.rowTitle)
             .foregroundStyle(.primary)
           if updater.hasMomongaAppUpdate && !isUpdatingSelf {
@@ -441,6 +451,7 @@ struct GeneralPage: View {
           Button(L("取消", "Cancel")) {
             updater.cancelUpdate()
           }
+          .disabled(updater.isCommitting)
           .controlSize(.small)
         } else if updater.hasMomongaAppUpdate {
           let sizeText = updater.remoteMomongaRelease?.assetSizeBytes.map { WanxiangUpdateManager.formatBytes($0) }
@@ -453,7 +464,7 @@ struct GeneralPage: View {
           repoConfigButton
         } else if hasRepo {
           if updater.remoteMomongaRelease != nil {
-            StatusPill(text: L("已最新", "Up to Date"), color: .ok, symbol: "checkmark")
+            StatusPill(text: L("最新", "Up to Date"), color: .ok, symbol: "checkmark")
           }
           repoConfigButton
         } else {
@@ -475,7 +486,7 @@ struct GeneralPage: View {
   }
 
   private var repoConfigButton: some View {
-    IconButton(symbol: "link", help: L("设置小飞鼠发布仓库", "Configure Momonga Release Repo")) {
+    IconButton(symbol: "link", help: L("设置更新源", "Configure Update Source")) {
       repoDraft = coordinator.settings.momongaReleaseRepo
       showReleaseRepoPopover = true
     }
@@ -486,11 +497,11 @@ struct GeneralPage: View {
 
   private var releaseRepoPopoverContent: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text(L("小飞鼠发布仓库", "Momonga Release Repo"))
+      Text(L("小飞鼠更新源", "Momonga Update Source"))
         .font(.system(size: 12.5, weight: .semibold))
         .foregroundStyle(.primary)
 
-      Text(L("填写 GitHub 仓库（默认 \(AppSettings.defaultMomongaReleaseRepo)），用于自动检测与一键更新小飞鼠本体。", "Enter a GitHub repo (default: \(AppSettings.defaultMomongaReleaseRepo)) to enable one-click self-updates for Momonga."))
+      Text(L("默认 GitHub 仓库为 \(AppSettings.defaultMomongaReleaseRepo)", "Default GitHub repository: \(AppSettings.defaultMomongaReleaseRepo)"))
         .font(.rowDetail)
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -536,54 +547,36 @@ struct GeneralPage: View {
 
   // MARK: - Formatted Details
 
-  private var dictsDetail: String {
-    let localStr = WanxiangUpdateManager.formatDate(updater.localDictsDate)
-    if let remote = updater.remoteDicts {
-      let remoteStr = WanxiangUpdateManager.formatDate(remote.updatedAt)
-      if updater.hasDictsUpdate {
-        return L("当前：\(localStr) · 云端最新：\(remoteStr)", "Installed: \(localStr) · Latest: \(remoteStr)")
-      }
-      return L("当前：\(localStr) · 每日自动同步新词热词", "Installed: \(localStr) · Daily community dictionary")
-    }
-    return L("当前：\(localStr) · 每日词库", "Installed: \(localStr) · Daily dictionary")
+  private func versionDetail(_ current: String, latest: String?) -> String {
+    let version = WanxiangUpdateManager.normalizeVersion(current)
+    let installed = version.isEmpty ? L("未知", "Unknown") : version
+    guard let latest else { return installed }
+    return "\(installed) → \(WanxiangUpdateManager.normalizeVersion(latest))"
   }
 
-  private var schemaDetail: String {
-    let localVer = updater.localSchemaVersion.isEmpty ? L("未知", "Unknown") : "v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))"
-    if let remote = updater.remoteSchema {
-      if updater.hasSchemaUpdate {
-        return L("当前：\(localVer) · 云端最新：\(remote.versionLabel)", "Installed: \(localVer) · Latest: \(remote.versionLabel)")
-      }
-      return L("当前：\(localVer) · 万象基础方案", "Installed: \(localVer) · Wanxiang Base schema")
-    }
-    return L("当前：\(localVer) · 万象基础方案与规则脚本", "Installed: \(localVer) · Wanxiang Base schema & scripts")
-  }
-
-  private var grammarDetail: String {
-    let localStr = WanxiangUpdateManager.formatDate(updater.localGrammarDate)
-    let sizeStr = updater.localGrammarSizeBytes > 0 ? " (\(WanxiangUpdateManager.formatBytes(updater.localGrammarSizeBytes)))" : ""
-    if let remote = updater.remoteGrammar {
-      let remoteStr = WanxiangUpdateManager.formatDate(remote.updatedAt)
-      if updater.hasGrammarUpdate {
-        return L("当前：\(localStr)\(sizeStr) · 云端最新：\(remoteStr)", "Installed: \(localStr)\(sizeStr) · Latest: \(remoteStr)")
-      }
-      return L("当前：\(localStr)\(sizeStr) · LTS 语法模型", "Installed: \(localStr)\(sizeStr) · LTS grammar model")
-    }
-    return L("当前：\(localStr)\(sizeStr) · 提升整句与长词推理准确率", "Installed: \(localStr)\(sizeStr) · Improves sentence fluency")
+  private func dateDetail(_ current: Date?, latest: Date?) -> String {
+    let installed = WanxiangUpdateManager.formatDate(current)
+    guard let latest else { return installed }
+    return "\(installed) → \(WanxiangUpdateManager.formatDate(latest))"
   }
 
   private var coreVersionDetail: String {
-    if let rel = updater.remoteMomongaRelease, updater.hasMomongaAppUpdate {
-      return L(
-        "当前：\(updater.localAppVersion) · 云端最新：\(rel.latestTag)",
-        "Installed: \(updater.localAppVersion) · Latest: \(rel.latestTag)"
-      )
-    }
-    let repo = coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !repo.isEmpty {
-      return L("小飞鼠 \(updater.localAppVersion) · \(repo)", "Momonga \(updater.localAppVersion) · \(repo)")
-    }
-    return L("小飞鼠 \(updater.localAppVersion) · 暂未配置发布源", "Momonga \(updater.localAppVersion) · No release source configured")
+    versionDetail(updater.localAppVersion,
+                  latest: updater.hasMomongaAppUpdate ? updater.remoteMomongaRelease?.latestTag : nil)
+  }
+
+  private var dictsDetail: String {
+    dateDetail(updater.localDictsDate, latest: updater.hasDictsUpdate ? updater.remoteDicts?.updatedAt : nil)
+  }
+
+  private var schemaDetail: String {
+    versionDetail(updater.localSchemaVersion, latest: updater.hasSchemaUpdate ? updater.remoteSchema?.versionLabel : nil)
+  }
+
+  private var grammarDetail: String {
+    let date = dateDetail(updater.localGrammarDate, latest: updater.hasGrammarUpdate ? updater.remoteGrammar?.updatedAt : nil)
+    guard !updater.hasGrammarUpdate, updater.localGrammarSizeBytes > 0 else { return date }
+    return "\(date) · \(WanxiangUpdateManager.formatBytes(updater.localGrammarSizeBytes))"
   }
 
   // MARK: - Actions
@@ -618,19 +611,25 @@ struct GeneralPage: View {
     panel.canChooseDirectories = false
     panel.title = L("选择配置备份", "Choose Configuration Backup")
     guard panel.runModal() == .OK, let url = panel.url else { return }
-    pendingImportURL = url
+    let current = coordinator.settings
+    Task {
+      do {
+        pendingImport = try await Task.detached {
+          try RimeConfigManager.shared.previewBackup(from: url, current: current)
+        }.value
+      } catch { flashBackup(false, error.localizedDescription) }
+    }
   }
 
-  private func performImportBackup(from url: URL) {
-    switch RimeConfigManager.shared.restoreBackup(from: url) {
-    case .success(let res):
-      if res.restoredAppSettings {
-        coordinator.reloadSettingsFromDisk()
+  private func performImportBackup(_ preview: RimeConfigManager.BackupPreview) {
+    Task {
+      switch await coordinator.importConfiguration(preview) {
+      case .success(let count):
+        refresh()
+        flashBackup(true, L("已还原 \(count) 项配置", "Restored \(count) configuration files"))
+      case .failure(let err):
+        flashBackup(false, L("还原失败：\(err.localizedDescription)", "Restore failed: \(err.localizedDescription)"))
       }
-      refresh()
-      flashBackup(true, L("已还原 \(res.filesRestored) 项配置并重新部署", res.filesRestored == 1 ? "Restored 1 file and redeployed" : "Restored \(res.filesRestored) files and redeployed"))
-    case .failure(let err):
-      flashBackup(false, L("还原失败：\(err.localizedDescription)", "Restore failed: \(err.localizedDescription)"))
     }
   }
 

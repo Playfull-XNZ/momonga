@@ -110,9 +110,10 @@ struct InputMethodPage: View {
           RowDivider()
           SettingRow(
             title: L("新词保护", "New Word Guard"),
-            detail: L("同一词语输入指定次数后记入词库 · 候选栏按 ⌃⇧⌫ 移除误词", "Save new words after repeated use · Press ⌃⇧⌫ on a candidate to forget it")
+            detail: RimeConfigManager.shared.supportsWordGuard ? L("同一词语输入指定次数后记入词库 · 候选栏按 ⌃⇧⌫ 移除误词", "Save new words after repeated use · Press ⌃⇧⌫ on a candidate to forget it") : L("当前方案未安装或启用新词保护扩展", "Your schema lacks an active word guard extension.")
           ) {
             ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
+              .disabled(!RimeConfigManager.shared.supportsWordGuard)
           }
         }
       }
@@ -169,8 +170,10 @@ struct InputMethodPage: View {
     .alert(L("恢复默认拼音与按键设置？", "Reset Pinyin & Keys to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
-        let ok = coordinator.resetInputMethodToDefaults()
-        flash(ok, ok ? L("已恢复默认并重新部署", "Restored defaults and deployed") : L("重新部署失败", "Deploy failed"))
+        Task {
+          let ok = await coordinator.resetInputMethodToDefaults()
+          flash(ok, ok ? L("已恢复默认并重新部署", "Restored defaults and deployed") : L("重新部署失败", "Deploy failed"))
+        }
       }
     } message: {
       Text(L("将 Shift / Caps Lock、翻页键、万象拼音选项与应用英文规则还原为默认，不会影响词库与个人词典。", "Restores key switching, paging keys, Wanxiang options, and app rules without touching dictionaries or user vocabulary."))
@@ -284,9 +287,11 @@ struct InputMethodPage: View {
   }
 
   private func deploy() {
-    let ok = coordinator.deployRimeDraft()
-    flash(ok, ok ? L("配置已保存并重新部署", "Settings saved and deployed") : L("配置已保存，但未找到小飞鼠输入法", "Settings saved, but Momonga input method wasn't found"))
-    squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+    Task {
+      let ok = await coordinator.deployRimeDraft()
+      flash(ok, ok ? L("配置已保存并重新部署", "Settings saved and deployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+      squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+    }
   }
 
   private func flash(_ ok: Bool, _ text: String) {

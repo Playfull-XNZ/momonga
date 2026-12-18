@@ -32,6 +32,10 @@ enum AIPolishService {
       return PolishResult(text: trimmed, usedLLM: false, error: nil, usage: nil)
     }
 
+    guard settings.canSendPolish else {
+      return PolishResult(text: trimmed, usedLLM: false, error: L("本地听写已关闭云端整理。", "Cloud polish is disabled for local dictation."), usage: nil)
+    }
+
     if settings.llmProvider == .asrBuiltIn {
       guard activeMode == .light else {
         return PolishResult(
@@ -79,7 +83,7 @@ enum AIPolishService {
       )
     }
 
-    let apiKey = KeychainStore.get(settings.llmProvider.keychainAccount)
+    let apiKey = KeychainStore.get(settings.polishAccount)
       .trimmingCharacters(in: .whitespacesAndNewlines)
     if settings.llmProvider.requiresAPIKey && apiKey.isEmpty {
       return PolishResult(
@@ -97,7 +101,7 @@ enum AIPolishService {
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
-    guard !base.isEmpty, let endpoint = URL(string: endpointString) else {
+    guard !base.isEmpty, let endpoint = ServiceEndpoint(endpointString)?.url else {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
@@ -149,7 +153,7 @@ enum AIPolishService {
     req.httpBody = jsonData
 
     do {
-      let (data, resp) = try await URLSession.shared.data(for: req)
+      let (data, resp) = try await ServiceTransport.session.data(for: req)
       guard let http = resp as? HTTPURLResponse else {
         return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"), usage: nil)
       }
@@ -170,14 +174,9 @@ enum AIPolishService {
         )
       }
       guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let choices = obj["choices"] as? [[String: Any]],
-            let msg = choices.first?["message"] as? [String: Any],
-            let content = msg["content"] as? String else {
-        return PolishResult(text: trimmed, usedLLM: false, error: L("服务返回内容无法识别", "Unable to read server response"), usage: nil)
+            let finalText = completedChatText(obj) else {
+        return incompleteResult(trimmed)
       }
-
-      let cleaned = stripThinkingTags(content).trimmingCharacters(in: .whitespacesAndNewlines)
-      let finalText = cleaned.isEmpty ? trimmed : cleaned
 
       let usageObj = obj["usage"] as? [String: Any]
       let parsedPrompt = jsonInt(usageObj?["prompt_tokens"])
@@ -194,9 +193,9 @@ enum AIPolishService {
       }
 
       let reportedCostUSD: Double?
-      if let cost = jsonDouble(usageObj?["cost"]) {
+      if let cost = jsonDouble(usageObj?["cost"]), (0...1_000_000).contains(cost) {
         reportedCostUSD = cost
-      } else if let costStr = usageObj?["cost"] as? String, let cost = Double(costStr) {
+      } else if let costStr = usageObj?["cost"] as? String, let cost = Double(costStr), (0...1_000_000).contains(cost) {
         reportedCostUSD = cost
       } else {
         reportedCostUSD = nil
@@ -211,7 +210,7 @@ enum AIPolishService {
         isEstimatedTokens = false
       } else {
         promptTokens = max(1, Int(Double(systemPrompt.count + trimmed.count) * 0.7))
-        completionTokens = max(1, Int(Double(cleaned.count) * 0.7))
+        completionTokens = max(1, Int(Double(finalText.count) * 0.7))
         isEstimatedTokens = true
       }
 
@@ -240,7 +239,7 @@ enum AIPolishService {
     let effective = rawBase.isEmpty ? LLMProviderPreset.ollama.defaultBaseURL : rawBase
     let normalizedBase = effective.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-    guard !normalizedBase.isEmpty, let modelsURL = URL(string: "\(normalizedBase)/models") else {
+    guard !normalizedBase.isEmpty, let modelsURL = ServiceEndpoint("\(normalizedBase)/models")?.url else {
       return .failure(NSError(
         domain: "AIPolishService",
         code: -1,
@@ -270,7 +269,7 @@ enum AIPolishService {
       rootBase = normalizedBase
     }
 
-    if let tagsURL = URL(string: "\(rootBase)/api/tags") {
+    if let tagsURL = ServiceEndpoint("\(rootBase)/api/tags")?.url {
       do {
         let names = try await requestModelList(url: tagsURL, parser: parseOllamaTags(from:))
         return .success(names)
@@ -337,7 +336,7 @@ enum AIPolishService {
     req.httpBody = jsonData
 
     do {
-      let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+      let (bytes, resp) = try await ServiceTransport.session.bytes(for: req)
       guard let http = resp as? HTTPURLResponse else {
         return PolishResult(text: trimmed, usedLLM: false, error: L("无效响应", "Invalid response"), usage: nil)
       }
@@ -363,94 +362,15 @@ enum AIPolishService {
         )
       }
 
-      var deltaBuffer = ""
-      var completedFallbackText = ""
-      var inputTokens: Int?
-      var cachedTokens: Int?
-      var outputTokens: Int?
-      var streamError: String?
-
-      for try await rawLine in bytes.lines {
-        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard line.hasPrefix("data:") else { continue }
-        let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payloadStr == "[DONE]" || payloadStr.isEmpty { continue }
-        guard let d = payloadStr.data(using: .utf8),
-              let ev = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              let evType = ev["type"] as? String else {
-          continue
-        }
-
-        switch evType {
-        case "response.output_text.delta":
-          if let delta = ev["delta"] as? String {
-            deltaBuffer += delta
-          }
-        case "response.output_text.done":
-          if deltaBuffer.isEmpty, let txt = ev["text"] as? String {
-            completedFallbackText = txt
-          }
-        case "response.completed":
-          if let responseObj = ev["response"] as? [String: Any] {
-            if let usageObj = responseObj["usage"] as? [String: Any] {
-              inputTokens = jsonInt(usageObj["input_tokens"])
-              outputTokens = jsonInt(usageObj["output_tokens"])
-              if let details = usageObj["input_tokens_details"] as? [String: Any] {
-                cachedTokens = jsonInt(details["cached_tokens"])
-              }
-            }
-            if deltaBuffer.isEmpty && completedFallbackText.isEmpty,
-               let outputs = responseObj["output"] as? [[String: Any]] {
-              var collected = ""
-              for outItem in outputs {
-                if let contentList = outItem["content"] as? [[String: Any]] {
-                  for c in contentList {
-                    if let txt = c["text"] as? String { collected += txt }
-                  }
-                }
-              }
-              completedFallbackText = collected
-            }
-          }
-        case "response.failed":
-          if let responseObj = ev["response"] as? [String: Any],
-             let errObj = responseObj["error"] as? [String: Any],
-             let msg = errObj["message"] as? String {
-            streamError = msg
-          } else {
-            streamError = L("ChatGPT 响应失败", "ChatGPT request failed")
-          }
-        case "error":
-          if let errObj = ev["error"] as? [String: Any], let msg = errObj["message"] as? String {
-            streamError = msg
-          } else if let msg = ev["message"] as? String {
-            streamError = msg
-          }
-        default:
-          break
-        }
+      var stream = ResponseStream()
+      for try await line in bytes.lines {
+        stream.consume(line)
+        if stream.ended { break }
       }
-
-      if let streamError {
-        return PolishResult(
-          text: trimmed,
-          usedLLM: false,
-          error: streamError,
-          usage: nil
-        )
-      }
-
-      let rawOut = (deltaBuffer.isEmpty ? completedFallbackText : deltaBuffer)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      if rawOut.isEmpty {
-        return PolishResult(
-          text: trimmed,
-          usedLLM: false,
-          error: L("ChatGPT 未返回有效文本", "ChatGPT returned no text"),
-          usage: nil
-        )
-      }
-
+      guard let rawOut = stream.completedText else { return incompleteResult(trimmed) }
+      let inputTokens = stream.inputTokens
+      let outputTokens = stream.outputTokens
+      let cachedTokens = stream.cachedTokens
       let pTok = inputTokens ?? max(1, Int(Double(systemPrompt.count + trimmed.count) * 0.7))
       let cTok = outputTokens ?? max(1, Int(Double(rawOut.count) * 0.7))
       let llmUsage = LLMUsage(
@@ -467,6 +387,71 @@ enum AIPolishService {
       return PolishResult(text: rawOut, usedLLM: true, error: nil, usage: llmUsage)
     } catch {
       return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
+    }
+  }
+
+  static func incompleteResult(_ original: String) -> PolishResult {
+    PolishResult(text: original, usedLLM: false, error: L("整理未完成，已保留识别原文。", "Polish was incomplete. Kept the original transcript."), usage: nil)
+  }
+
+  static func completedChatText(_ object: [String: Any]) -> String? {
+    guard let choice = (object["choices"] as? [[String: Any]])?.first,
+          choice["finish_reason"] as? String == "stop",
+          let message = choice["message"] as? [String: Any],
+          (message["refusal"] as? String ?? "").isEmpty,
+          let content = message["content"] as? String else { return nil }
+    let text = stripThinkingTags(content).trimmingCharacters(in: .whitespacesAndNewlines)
+    return text.isEmpty ? nil : text
+  }
+
+  struct ResponseStream {
+    private(set) var ended = false
+    private(set) var completedText: String?
+    private(set) var inputTokens: Int?
+    private(set) var outputTokens: Int?
+    private(set) var cachedTokens: Int?
+    private var delta = ""
+    private var done = ""
+
+    mutating func consume(_ line: String) {
+      guard !ended, line.hasPrefix("data:") else { return }
+      let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+      guard let ev = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any],
+            let type = ev["type"] as? String else { ended = true; return }
+      switch type {
+      case "response.output_text.delta":
+        delta += ev["delta"] as? String ?? ""
+      case "response.output_text.done":
+        done += ev["text"] as? String ?? ""
+      case "response.completed":
+        ended = true
+        guard let response = ev["response"] as? [String: Any],
+              (response["status"] as? String ?? "completed") == "completed" else { return }
+        var text = ""
+        if let output = response["output"] as? [[String: Any]], !output.isEmpty {
+          for item in output {
+            if let status = item["status"] as? String, status != "completed" { return }
+            for part in item["content"] as? [[String: Any]] ?? [] {
+              if part["type"] as? String == "refusal" { return }
+              if let piece = part["text"] as? String { text += piece }
+            }
+          }
+        } else {
+          text = done.isEmpty ? delta : done
+        }
+        text = stripThinkingTags(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        completedText = text
+        if let usage = response["usage"] as? [String: Any] {
+          inputTokens = jsonInt(usage["input_tokens"])
+          outputTokens = jsonInt(usage["output_tokens"])
+          cachedTokens = jsonInt((usage["input_tokens_details"] as? [String: Any])?["cached_tokens"])
+        }
+      case "response.failed", "response.incomplete", "response.cancelled", "error",
+           "response.refusal.delta", "response.refusal.done":
+        ended = true
+      default: break
+      }
     }
   }
 
@@ -562,7 +547,8 @@ enum AIPolishService {
       do {
         let response = try await session.respond(to: trimmed, options: options)
         let cleaned = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalText = cleaned.isEmpty ? trimmed : cleaned
+        guard !cleaned.isEmpty else { return incompleteResult(trimmed) }
+        let finalText = cleaned
         let promptTokens = max(1, Int(Double(instructions.count + trimmed.count) * 0.7))
         let completionTokens = max(1, Int(Double(finalText.count) * 0.7))
         let usage = LLMUsage(
@@ -655,7 +641,7 @@ enum AIPolishService {
     var req = URLRequest(url: url, timeoutInterval: 5.0)
     req.httpMethod = "GET"
     req.setValue("application/json", forHTTPHeaderField: "Accept")
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await ServiceTransport.session.data(for: req)
     guard let http = resp as? HTTPURLResponse else {
       throw NSError(domain: "AIPolishService", code: -3, userInfo: [NSLocalizedDescriptionKey: L("无效响应", "Invalid response")])
     }
@@ -697,7 +683,7 @@ enum AIPolishService {
     guard let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
       return nil
     }
-    return num.intValue
+    return (0...1_000_000_000).contains(num.doubleValue) ? num.intValue : nil
   }
 
   private static func jsonDouble(_ value: Any?) -> Double? {

@@ -13,9 +13,9 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   private var activeTask: URLSessionDataTask?
   private var activeSession: URLSession?
 
-  init(settings: AppSettings) {
+  init(settings: AppSettings, credential: (KeychainAccount) -> String = KeychainStore.get) {
     self.settings = settings
-    self.apiKey = KeychainStore.get(settings.openAIASRPreset.keychainAccount)
+    self.apiKey = credential(settings.compatibleASRAccount)
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
@@ -155,7 +155,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   // MARK: - Connection Test (used by Settings GUI)
 
   static func testConnection(settings: AppSettings) async -> Result<String, Error> {
-    let probe = OpenAICompatibleASRSession(settings: settings)
+    let probe = OpenAICompatibleASRSession(settings: settings.connectionProbe)
     do {
       try await probe.start()
       // Send 0.3s of 16kHz 16-bit mono silence (16000 * 2 * 0.3 = 9600 bytes).
@@ -193,10 +193,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     } else {
       endpointString = base.hasSuffix("/audio/transcriptions") ? base : "\(base)/audio/transcriptions"
     }
-    guard let url = URL(string: endpointString),
-          let scheme = url.scheme?.lowercased(),
-          (scheme == "http" || scheme == "https"),
-          url.host != nil else {
+    guard let url = ServiceEndpoint(endpointString)?.url else {
       throw NSError(
         domain: "OpenAICompatibleASR",
         code: -1,
@@ -208,7 +205,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
   private func buildDashScopeChatAudioBody(wavData: Data, model: String) throws -> Data {
     var messages: [[String: Any]] = []
-    let terms = settings.personalTerms
+    let terms = settings.cloudTerms
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .prefix(40)
@@ -245,6 +242,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   private func parseDashScopeChatAudioResponse(_ data: Data) throws -> ASRResult {
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let choices = obj["choices"] as? [[String: Any]],
+          choices.first?["finish_reason"] as? String == "stop",
           let message = choices.first?["message"] as? [String: Any] else {
       throw NSError(
         domain: "OpenAICompatibleASR",
@@ -264,7 +262,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     var serverAudioDurationMs: Int?
     if let usage = obj["usage"] as? [String: Any],
-       let sec = Self.parseDouble(usage["seconds"]), sec >= 0 {
+       let sec = Self.parseDouble(usage["seconds"]), (0...86_400).contains(sec) {
       serverAudioDurationMs = Int((sec * 1000.0).rounded())
     }
 
@@ -308,7 +306,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     // 5. Optional prompt hotwords (capped at 40 terms)
     if settings.openAIASRPreset.supportsPromptHotwords {
-      let terms = settings.personalTerms
+      let terms = settings.cloudTerms
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
         .prefix(40)
@@ -322,9 +320,9 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   }
 
   private func performRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
-    let cfg = URLSessionConfiguration.default
+    let cfg = URLSessionConfiguration.ephemeral
     cfg.waitsForConnectivity = false
-    let session = URLSession(configuration: cfg)
+    let session = URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
     defer {
       session.finishTasksAndInvalidate()
     }
@@ -385,7 +383,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     }
 
     var serverAudioDurationMs: Int?
-    if let durSec = Self.parseDouble(obj["duration"]), durSec >= 0 {
+    if let durSec = Self.parseDouble(obj["duration"]), (0...86_400).contains(durSec) {
       serverAudioDurationMs = Int((durSec * 1000.0).rounded())
     }
 
@@ -394,7 +392,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     var textOutputTokens: Int?
 
     if let usage = obj["usage"] as? [String: Any] {
-      if let sec = Self.parseDouble(usage["seconds"]), sec >= 0 {
+      if let sec = Self.parseDouble(usage["seconds"]), (0...86_400).contains(sec) {
         let usageMs = Int((sec * 1000.0).rounded())
         if usageMs > 0 || serverAudioDurationMs == nil {
           serverAudioDurationMs = usageMs
@@ -460,7 +458,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   }
 
   private static func parseInt(_ value: Any?) -> Int? {
-    guard let d = parseDouble(value), d >= 0 else { return nil }
+    guard let d = parseDouble(value), (0...1_000_000_000).contains(d) else { return nil }
     return Int(d.rounded())
   }
 }

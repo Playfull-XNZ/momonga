@@ -69,19 +69,19 @@ final class SquirrelTheme {
 
   private(set) var translucency = false
   private(set) var mutualExclusive = false
-  private(set) var linear = false
+  private(set) var linear = true
   private(set) var vertical = false
   private(set) var inlinePreedit = false
   private(set) var inlineCandidate = false
   private(set) var showPaging = false
-  private(set) var capsule = false
+  private(set) var capsule = true
   private(set) var capsulePlacement: CapsulePlacement = .auto
   private(set) var capsuleInset: CGFloat = 2.5
   private(set) var capsuleItemPaddingX: CGFloat = 7.0
   private(set) var capsuleItemSpacing: CGFloat = 4.0
   private(set) var capsuleLabelGap: CGFloat = 5.0
-  private(set) var capsuleHeight: CGFloat = 30.0
-  private(set) var capsuleWidth: CGFloat = 396.0
+  private(set) var capsuleHeight: CGFloat = 28.0
+  private(set) var capsuleWidth: CGFloat = 397.0
   private(set) var capsuleExpandRows: Int = 5
   private(set) var capsuleGridColumns: Int = 6
   private(set) var capsuleShowChevron = true

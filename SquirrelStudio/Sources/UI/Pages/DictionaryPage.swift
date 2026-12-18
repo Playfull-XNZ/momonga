@@ -164,10 +164,10 @@ struct DictionaryPage: View {
     syncing = true
     let list = terms
     Task {
-      let count = await Self.writeTerms(list)
+      let count = await coordinator.syncTermsNow()
       syncing = false
       withAnimation(.snappy) {
-        if list.isEmpty {
+        if count == 0 && list.isEmpty {
           syncResult = (true, L("词典已清空并同步到小飞鼠输入法", "Dictionary cleared and synced"))
         } else if count > 0 {
           syncResult = (true, L("已同步 \(count) 个词条到小飞鼠输入法", "Synced \(count) \(count == 1 ? "term" : "terms")"))
@@ -178,9 +178,6 @@ struct DictionaryPage: View {
     }
   }
 
-  private nonisolated static func writeTerms(_ list: [String]) async -> Int {
-    RimeConfigManager.shared.syncTermsToPersonalDict(list)
-  }
 }
 
 private struct TermChip: View {

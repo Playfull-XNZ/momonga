@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import Carbon
 
 struct IMKPrepareResult {
   let ok: Bool
@@ -7,6 +8,8 @@ struct IMKPrepareResult {
   let frontApp: String
   let frontAppName: String
   let previousInputSource: String
+  fileprivate let session: UUID
+  let pid: pid_t
 }
 
 struct IMKCommitResult {
@@ -16,156 +19,88 @@ struct IMKCommitResult {
   let activationMs: Int
 }
 
+@MainActor
 final class IMKBridgeClient {
-  private static let prepareNotif = Notification.Name("MomongaIMKPrepareRequest")
-  private static let updateMarkedNotif = Notification.Name("MomongaIMKUpdateMarkedRequest")
-  private static let commitNotif = Notification.Name("MomongaIMKCommitRequest")
-  private static let restoreNotif = Notification.Name("MomongaIMKRestoreRequest")
-  private static let responseNotif = Notification.Name("MomongaIMKBridgeResponse")
-  private static let ipcDir = "/tmp/momonga-imk-bridge-\(getuid())"
-
-  private var pending: [String: ([String: Any]) -> Void] = [:]
-  private var markedSeq: Int = 0
-  private let lock = NSLock()
+  private var preview: Task<Void, Never>?
+  private var currentSession: UUID?
 
   init() {
-    try? FileManager.default.createDirectory(atPath: Self.ipcDir, withIntermediateDirectories: true)
-    DistributedNotificationCenter.default().addObserver(
-      self,
-      selector: #selector(handleResponse(_:)),
-      name: Self.responseNotif,
-      object: nil,
-      suspensionBehavior: .deliverImmediately
-    )
+    IMKEndpoint.removeLegacyFiles()
   }
 
-  deinit {
-    DistributedNotificationCenter.default().removeObserver(self)
+  static func claimMenuToggle(_ id: UUID) async -> Bool {
+    let response = await exchange(IMKRequest(operation: .claimMenuToggle, session: id))
+    return response.ok
   }
 
-  func prepare(switchNow: Bool) async -> IMKPrepareResult {
-    let resp = await sendRequest(
-      name: Self.prepareNotif,
-      payload: ["switchNow": switchNow],
-      timeout: 2.0
-    )
-    return IMKPrepareResult(
-      ok: (resp["ok"] as? Bool) ?? false,
-      reason: (resp["reason"] as? String) ?? "timeout",
-      deferred: (resp["deferred"] as? Bool) ?? !switchNow,
-      frontApp: (resp["frontApp"] as? String) ?? "",
-      frontAppName: (resp["frontAppName"] as? String) ?? "",
-      previousInputSource: (resp["previousInputSource"] as? String) ?? ""
-    )
+  func prepare(switchNow: Bool, expectedPID: pid_t? = nil) async -> IMKPrepareResult {
+    let id = UUID()
+    let target = NSWorkspace.shared.frontmostApplication
+    let bundle = target?.bundleIdentifier ?? ""
+    let name = target?.localizedName ?? ""
+    let pid = target?.processIdentifier ?? 0
+    func result(_ reply: IMKReply) -> IMKPrepareResult {
+      IMKPrepareResult(
+        ok: reply.ok, reason: reply.reason, deferred: !switchNow, frontApp: bundle,
+        frontAppName: name, previousInputSource: reply.previousInputSource, session: id, pid: pid
+      )
+    }
+    guard !Task.isCancelled, pid > 0, !bundle.isEmpty else { return result(.failure("no_client")) }
+    if let expectedPID, pid != expectedPID { return result(.failure("focus_changed")) }
+    guard !IsSecureEventInputEnabled() else { return result(.failure("secure_input")) }
+    preview?.cancel()
+    currentSession = id
+    let request = IMKRequest(operation: .prepare, session: id, pid: pid, bundle: bundle, switchNow: switchNow)
+    let reply = await Self.exchange(request)
+    guard !Task.isCancelled, currentSession == id, reply.ok else {
+      restore(result(reply))
+      return result(reply.ok ? .failure("focus_changed") : reply)
+    }
+    return result(reply)
   }
 
-  func commit(text: String, expectedFrontApp: String, previousInputSource: String, deferred: Bool) async -> IMKCommitResult {
-    let resp = await sendRequest(
-      name: Self.commitNotif,
-      payload: [
-        "text": text,
-        "expectedFrontApp": expectedFrontApp,
-        "previousInputSource": previousInputSource,
-        "deferred": deferred,
-        "useMarkedText": false
-      ],
-      timeout: 2.4
-    )
+  func commit(text: String, prep: IMKPrepareResult) async -> IMKCommitResult {
+    guard prep.ok, currentSession == prep.session else {
+      return IMKCommitResult(ok: false, reason: "focus_changed", clientBundleID: "", activationMs: 0)
+    }
+    preview?.cancel()
+    let request = IMKRequest(operation: .commit, session: prep.session, text: text)
+    let reply = await Self.exchange(request)
+    if !reply.ok { restore(prep) }
+    if currentSession == prep.session { currentSession = nil }
     return IMKCommitResult(
-      ok: (resp["ok"] as? Bool) ?? false,
-      reason: (resp["reason"] as? String) ?? "timeout",
-      clientBundleID: (resp["clientBundleID"] as? String) ?? "",
-      activationMs: (resp["activationMs"] as? Int) ?? 0
+      ok: reply.ok, reason: reply.reason, clientBundleID: reply.ok ? prep.frontApp : "",
+      activationMs: reply.activationMs
     )
   }
 
-  func updateMarkedText(_ text: String, expectedFrontApp: String) {
-    let seq: Int = lock.withLock {
-      markedSeq &+= 1
-      if markedSeq <= 0 { markedSeq = 1 }
-      return markedSeq
+  func updateMarkedText(_ text: String, prep: IMKPrepareResult) {
+    guard prep.ok, currentSession == prep.session, !prep.deferred else { return }
+    preview?.cancel()
+    let request = IMKRequest(operation: .preview, session: prep.session, text: text)
+    preview = Task { _ = await Self.exchange(request) }
+  }
+
+  func restore(_ prep: IMKPrepareResult) {
+    if currentSession == prep.session {
+      preview?.cancel()
+      currentSession = nil
     }
-    let payload: [String: Any] = [
-      "text": text,
-      "seq": seq,
-      "expectedFrontApp": expectedFrontApp
-    ]
-    let path = "\(Self.ipcDir)/marked.json"
-    if let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
-      try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
-    }
-    DistributedNotificationCenter.default().postNotificationName(
-      Self.updateMarkedNotif,
-      object: "\(seq)",
-      userInfo: nil,
-      deliverImmediately: true
-    )
+    let request = IMKRequest(operation: .restore, session: prep.session)
+    Task { _ = await Self.exchange(request) }
   }
 
-  func restore(previousInputSource: String) {
-    let reqID = UUID().uuidString
-    writeRequest(reqID: reqID, payload: ["previousInputSource": previousInputSource])
-    DistributedNotificationCenter.default().postNotificationName(
-      Self.restoreNotif,
-      object: reqID,
-      userInfo: nil,
-      deliverImmediately: true
-    )
-  }
-
-  private func sendRequest(name: Notification.Name, payload: [String: Any], timeout: TimeInterval) async -> [String: Any] {
-    let reqID = UUID().uuidString
-    writeRequest(reqID: reqID, payload: payload)
-
-    return await withCheckedContinuation { continuation in
-      var completed = false
-      let finish: ([String: Any]) -> Void = { dict in
-        self.lock.lock()
-        let already = completed
-        completed = true
-        self.pending.removeValue(forKey: reqID)
-        self.lock.unlock()
-        if !already {
-          continuation.resume(returning: dict)
+  private nonisolated static func exchange(_ request: IMKRequest) async -> IMKReply {
+    guard !Task.isCancelled, let socket = try? IMKSocket() else { return .failure("bridge_timeout") }
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { cont in
+        DispatchQueue.global(qos: .userInitiated).async {
+          let result = try? socket.exchange(request)
+          cont.resume(returning: result ?? .failure("bridge_timeout"))
         }
       }
-
-      lock.lock()
-      pending[reqID] = finish
-      lock.unlock()
-
-      DistributedNotificationCenter.default().postNotificationName(
-        name,
-        object: reqID,
-        userInfo: nil,
-        deliverImmediately: true
-      )
-
-      DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-        finish(["ok": false, "reason": "bridge_timeout"])
-      }
-    }
-  }
-
-  @objc private func handleResponse(_ notification: Notification) {
-    guard let reqID = notification.object as? String else { return }
-    let path = "\(Self.ipcDir)/res-\(reqID).json"
-    defer { try? FileManager.default.removeItem(atPath: path) }
-    var dict: [String: Any] = [:]
-    if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-      dict = obj
-    }
-    lock.lock()
-    let cb = pending[reqID]
-    lock.unlock()
-    cb?(dict)
-  }
-
-  private func writeRequest(reqID: String, payload: [String: Any]) {
-    let path = "\(Self.ipcDir)/req-\(reqID).json"
-    if let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
-      try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    } onCancel: {
+      socket.cancel()
     }
   }
 }
