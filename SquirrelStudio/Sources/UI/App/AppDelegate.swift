@@ -6,7 +6,7 @@ import SwiftUI
 @main
 #endif
 @MainActor
-final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   /// Posted by the Momonga input method menu.
   static let openWindowNotification = Notification.Name("MomongaOpenWindowNotification")
   static let controlNotification = Notification.Name("MomongaControlNotification")
@@ -38,7 +38,7 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     let app = NSApplication.shared
-    let delegate = SquirrelAppDelegate()
+    let delegate = MomongaAppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
     app.run()
@@ -48,7 +48,7 @@ final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     let args = CommandLine.arguments
 
     LocalASRAudio.cleanAbandonedFiles()
-    LaunchAgentHelper.migrateLegacyIfNeeded()
+    LaunchAgentHelper.refreshExecutablePathIfNeeded()
 
     coordinator = DictationCoordinator()
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in

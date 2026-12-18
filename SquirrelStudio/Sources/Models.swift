@@ -1003,12 +1003,7 @@ final class SettingsStore {
 
   init(base: URL) {
     let fm = FileManager.default
-    let newDir = base.appendingPathComponent("Momonga", isDirectory: true)
-    let legacyDir = base.appendingPathComponent("SquirrelStudio", isDirectory: true)
-    if !fm.fileExists(atPath: newDir.path), fm.fileExists(atPath: legacyDir.path) {
-      try? fm.moveItem(at: legacyDir, to: newDir)
-    }
-    appSupportDir = newDir
+    appSupportDir = base.appendingPathComponent("Momonga", isDirectory: true)
     try? fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     settingsURL = appSupportDir.appendingPathComponent("settings.json")
     historyURL = appSupportDir.appendingPathComponent("history.json")
