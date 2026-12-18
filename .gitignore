@@ -1,0 +1,46 @@
+# macOS & Finder
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Build & packaging outputs
+dist/
+backups/
+.dmg-stage/
+.release-zip-stage/
+.momonga-ime-bin
+SquirrelStudio/.build/
+*.dmg
+*.zip
+*.pkg
+*.cstemp
+
+# Local Rime runtime state
+wanxiang.userdb/
+*.userdb/
+
+# Xcode / Swift / Squirrel build outputs
+squirrel/build/
+squirrel/build.log
+squirrel/Frameworks/*
+squirrel/download/
+squirrel/data/opencc/
+squirrel/data/plum/
+squirrel/Squirrel.xcodeproj/*.mode1v3
+squirrel/Squirrel.xcodeproj/*.pbxuser
+squirrel/Squirrel.xcodeproj/project.xcworkspace/
+squirrel/Squirrel.xcodeproj/xcuserdata/
+squirrel/package/Squirrel*.pkg
+squirrel/package/sign/*.pem
+squirrel/package/test-*
+squirrel/package/generate_keys
+squirrel/package/sign_update
+squirrel/package/*.xml
+
+# Editor / secrets
+.env
+.env.*
+*.local
+*~
+.*.swp

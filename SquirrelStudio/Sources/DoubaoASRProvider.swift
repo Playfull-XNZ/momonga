@@ -1,0 +1,483 @@
+import Foundation
+
+// Volcengine Doubao Streaming ASR 2.0 (SeedASR / SAUC v3 binary WebSocket protocol).
+// Endpoint: wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async
+// Resource IDs: volc.seedasr.sauc.duration (hourly) / volc.seedasr.sauc.concurrent (concurrent)
+final class DoubaoASRSession: NSObject, ASRSession, URLSessionWebSocketDelegate {
+  var onPartialText: ((String) -> Void)?
+
+  private let settings: AppSettings
+  private let apiKey: String
+  private let appKey: String
+  private let accessKey: String
+
+  private var session: URLSession?
+  private var task: URLSessionWebSocketTask?
+  private var openContinuation: CheckedContinuation<Void, Error>?
+  private var finalContinuation: CheckedContinuation<ASRResult, Error>?
+  private var latestText: String = ""
+  private var serverAudioDurationMs: Int?
+  private var terminalError: Error?
+  private var isFinished = false
+  private var isCancelled = false
+  private let lock = NSLock()
+
+  init(settings: AppSettings) {
+    self.settings = settings
+    self.apiKey = KeychainStore.get(.doubaoApiKey)
+    self.appKey = KeychainStore.get(.doubaoAppKey)
+    self.accessKey = KeychainStore.get(.doubaoAccessKey)
+    super.init()
+  }
+
+  func start() async throws {
+    guard let url = URL(string: settings.doubaoEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+      throw NSError(domain: "DoubaoASR", code: -1, userInfo: [NSLocalizedDescriptionKey: L("豆包语音服务地址无效", "Invalid Doubao Speech endpoint URL")])
+    }
+
+    var req = URLRequest(url: url)
+    req.timeoutInterval = 15
+    req.setValue(settings.doubaoResourceID.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "X-Api-Resource-Id")
+    req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Api-Connect-Id")
+
+    switch settings.doubaoAuthMode {
+    case .apiKey:
+      guard !apiKey.isEmpty else {
+        throw NSError(domain: "DoubaoASR", code: -2, userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中填写豆包 API Key", "Enter your Doubao API Key in Recognition first.")])
+      }
+      req.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
+    case .appAndAccessKey:
+      guard !appKey.isEmpty && !accessKey.isEmpty else {
+        throw NSError(domain: "DoubaoASR", code: -2, userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中填写 App Key 与 Access Key", "Enter your App Key and Access Key in Recognition first.")])
+      }
+      req.setValue(appKey, forHTTPHeaderField: "X-Api-App-Key")
+      req.setValue(accessKey, forHTTPHeaderField: "X-Api-Access-Key")
+    }
+
+    let cfg = URLSessionConfiguration.default
+    cfg.waitsForConnectivity = false
+    let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    let wsTask = urlSession.webSocketTask(with: req)
+
+    do {
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+          let cancelled = self.lock.withLock { () -> Bool in
+            if self.isCancelled { return true }
+            self.session = urlSession
+            self.task = wsTask
+            self.openContinuation = cont
+            return false
+          }
+          if cancelled {
+            urlSession.invalidateAndCancel()
+            cont.resume(throwing: CancellationError())
+            return
+          }
+          wsTask.resume()
+        }
+      } onCancel: { [weak self] in
+        self?.cancel()
+      }
+
+      // Send Full Client Request frame immediately after handshake
+      let initFrame = try buildFullClientRequestFrame()
+      try await sendBinary(initFrame)
+      startReceiveLoop()
+    } catch {
+      cleanup()
+      throw error
+    }
+  }
+
+  func sendAudioChunk(_ pcm16kMono: Data) {
+    let (active, wsTask) = lock.withLock { (!isCancelled && !isFinished, task) }
+    guard !pcm16kMono.isEmpty, active else { return }
+    let frame = buildAudioFrame(pcm: pcm16kMono, isLast: false)
+    wsTask?.send(.data(frame)) { _ in }
+  }
+
+  func finish(finalChunk: Data) async throws -> ASRResult {
+    let cancelled = lock.withLock { isCancelled }
+    if cancelled { return ASRResult(text: "") }
+
+    defer { cleanup() }
+
+    let lastFrame = buildAudioFrame(pcm: finalChunk, isLast: true)
+    do {
+      try await sendBinary(lastFrame)
+    } catch {
+      let (text, durationMs, err, finished) = lock.withLock {
+        (
+          latestText.trimmingCharacters(in: .whitespacesAndNewlines),
+          serverAudioDurationMs,
+          terminalError,
+          isFinished
+        )
+      }
+      if !text.isEmpty || (finished && err == nil) {
+        return ASRResult(text: text, serverAudioDurationMs: durationMs)
+      }
+      throw err ?? error
+    }
+
+    let result: ASRResult = try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { cont in
+        enum FinishState {
+          case failed(Error)
+          case finished(ASRResult)
+          case waiting
+        }
+        let state: FinishState = lock.withLock {
+          if isCancelled {
+            return .finished(ASRResult(text: ""))
+          }
+          if isFinished {
+            let trimmed = latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err = terminalError, trimmed.isEmpty {
+              return .failed(err)
+            }
+            return .finished(ASRResult(
+              text: trimmed,
+              serverAudioDurationMs: serverAudioDurationMs
+            ))
+          }
+          finalContinuation = cont
+          return .waiting
+        }
+        switch state {
+        case .failed(let err):
+          cont.resume(throwing: err)
+          return
+        case .finished(let res):
+          cont.resume(returning: res)
+          return
+        case .waiting:
+          break
+        }
+
+        // Hard timeout so UI never hangs if network stalls after final packet
+        DispatchQueue.global().asyncAfter(deadline: .now() + 6.0) { [weak self] in
+          self?.resolveFinal(text: nil, error: nil)
+        }
+      }
+    } onCancel: { [weak self] in
+      self?.cancel()
+    }
+
+    return ASRResult(
+      text: result.text.trimmingCharacters(in: .whitespacesAndNewlines),
+      serverAudioDurationMs: result.serverAudioDurationMs
+    )
+  }
+
+  func cancel() {
+    lock.withLock { isCancelled = true }
+    resolveOpen(error: CancellationError())
+    resolveFinal(text: "", error: nil)
+    cleanup()
+  }
+
+  // MARK: - Connection Test (used by Settings GUI)
+
+  static func testConnection(settings: AppSettings) async -> Result<String, Error> {
+    let probe = DoubaoASRSession(settings: settings)
+    do {
+      try await probe.start()
+      // Send 200ms silence as final packet to verify full roundtrip
+      let silence = Data(repeating: 0, count: 6400)
+      _ = try await probe.finish(finalChunk: silence)
+      return .success(L("连接成功", "Connected"))
+    } catch {
+      probe.cancel()
+      return .failure(error)
+    }
+  }
+
+  // MARK: - URLSessionWebSocketDelegate
+
+  func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+    resolveOpen(error: nil)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    if let err = error {
+      var detail = err.localizedDescription
+      if let http = task.response as? HTTPURLResponse {
+        let logID = http.value(forHTTPHeaderField: "X-Tt-Logid") ?? ""
+        detail = "HTTP \(http.statusCode)" + (logID.isEmpty ? "" : " (Logid: \(logID))") + " — \(detail)"
+      }
+      let wrapped = NSError(domain: "DoubaoASR", code: -3, userInfo: [NSLocalizedDescriptionKey: detail])
+      resolveOpen(error: wrapped)
+      let hasText = lock.withLock { !latestText.isEmpty }
+      resolveFinal(text: nil, error: hasText ? nil : wrapped)
+    } else {
+      resolveOpen(error: NSError(domain: "DoubaoASR", code: -3, userInfo: [NSLocalizedDescriptionKey: L("服务连接提前断开", "Connection closed unexpectedly")]))
+      resolveFinal(text: nil, error: nil)
+    }
+  }
+
+  // MARK: - Frame Encoding (SAUC v3 Binary Protocol)
+
+  private func buildFullClientRequestFrame() throws -> Data {
+    var requestObj: [String: Any] = [
+      "model_name": "bigmodel",
+      "enable_itn": true,
+      "enable_punc": settings.doubaoAutoPunctuation,
+      "enable_ddc": settings.shouldEnableDoubaoDDC,
+      "show_utterances": true
+    ]
+    if settings.doubaoEnableNonstream && settings.doubaoEndpoint.contains("bigmodel_async") {
+      requestObj["enable_nonstream"] = true
+    }
+
+    var corpus: [String: Any] = [:]
+    let tableID = settings.doubaoBoostingTableID.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !tableID.isEmpty {
+      corpus["boosting_table_id"] = tableID
+    }
+    let hotwords = settings.personalTerms
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+      .prefix(50)
+      .map { ["word": $0] }
+    if !hotwords.isEmpty,
+       let ctxData = try? JSONSerialization.data(withJSONObject: ["hotwords": hotwords]),
+       let ctxStr = String(data: ctxData, encoding: .utf8) {
+      corpus["context"] = ctxStr
+    }
+    if !corpus.isEmpty {
+      requestObj["corpus"] = corpus
+    }
+
+    let payloadObj: [String: Any] = [
+      "user": ["uid": "momonga_client"],
+      "audio": [
+        "format": "pcm",
+        "codec": "raw",
+        "rate": 16000,
+        "bits": 16,
+        "channel": 1
+      ],
+      "request": requestObj
+    ]
+    let jsonData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
+
+    // 4-byte header:
+    // Byte 0: 0x11 (v1, 4-byte header)
+    // Byte 1: 0x10 (Full Client Request, no sequence)
+    // Byte 2: 0x10 (JSON serialization, no compression)
+    // Byte 3: 0x00 (reserved)
+    var frame = Data([0x11, 0x10, 0x10, 0x00])
+    var lengthBE = UInt32(jsonData.count).bigEndian
+    withUnsafeBytes(of: &lengthBE) { frame.append(contentsOf: $0) }
+    frame.append(jsonData)
+    return frame
+  }
+
+  private func buildAudioFrame(pcm: Data, isLast: Bool) -> Data {
+    // Byte 1: 0x20 (audio chunk) or 0x22 (last audio chunk, no sequence)
+    // Byte 2: 0x00 (raw bytes, no compression)
+    let byte1: UInt8 = isLast ? 0x22 : 0x20
+    var frame = Data([0x11, byte1, 0x00, 0x00])
+    var lengthBE = UInt32(pcm.count).bigEndian
+    withUnsafeBytes(of: &lengthBE) { frame.append(contentsOf: $0) }
+    frame.append(pcm)
+    return frame
+  }
+
+  // MARK: - Receive Loop & Frame Decoding
+
+  private func startReceiveLoop() {
+    let wsTask = lock.withLock { task }
+    wsTask?.receive { [weak self] result in
+      guard let self = self else { return }
+      switch result {
+      case .failure(let err):
+        let hasText = self.lock.withLock { !self.latestText.isEmpty }
+        self.resolveFinal(text: nil, error: hasText ? nil : err)
+      case .success(let message):
+        switch message {
+        case .data(let data):
+          self.handleServerBinaryFrame(data)
+        case .string(let str):
+          if let d = str.data(using: .utf8) {
+            self.parseResponseJSON(d, isLastPacket: false)
+          }
+        @unknown default:
+          break
+        }
+        let shouldContinue = self.lock.withLock { !self.isCancelled && !self.isFinished }
+        if shouldContinue {
+          self.startReceiveLoop()
+        }
+      }
+    }
+  }
+
+  private func handleServerBinaryFrame(_ data: Data) {
+    guard data.count >= 4 else { return }
+    let headerSizeBytes = Int(data[0] & 0x0F) * 4
+    let msgType = (data[1] >> 4) & 0x0F
+    let flags = data[1] & 0x0F
+    let compression = data[2] & 0x0F
+    var offset = headerSizeBytes
+    guard offset <= data.count else { return }
+
+    if msgType == 0x0F {
+      // Server error frame: [4B error code][4B msg size][utf8 msg]
+      guard offset + 8 <= data.count else { return }
+      let errCode = readUInt32BE(data, at: offset)
+      offset += 4
+      let msgLen = Int(readUInt32BE(data, at: offset))
+      offset += 4
+      let end = min(data.count, offset + msgLen)
+      let raw = data[offset..<end]
+      let decoded = (compression == 0x01 ? GzipCodec.decompress(Data(raw)) : Data(raw)) ?? Data(raw)
+      let msgStr = String(data: decoded, encoding: .utf8) ?? "Server error \(errCode)"
+      let err = NSError(domain: "DoubaoASR", code: Int(errCode), userInfo: [NSLocalizedDescriptionKey: L("豆包语音错误（\(errCode)）：\(msgStr)", "Doubao Speech error (\(errCode)): \(msgStr)")])
+      resolveFinal(text: nil, error: err)
+      return
+    }
+
+    guard msgType == 0x09 else { return } // Full Server Response
+    let hasSequence = (flags & 0x01) != 0
+    let isLast = (flags & 0x02) != 0
+    if hasSequence {
+      offset += 4
+    }
+    guard offset + 4 <= data.count else { return }
+    let payloadLen = Int(readUInt32BE(data, at: offset))
+    offset += 4
+    guard offset + payloadLen <= data.count else { return }
+    let slice = Data(data[offset..<(offset + payloadLen)])
+    let jsonData: Data
+    if compression == 0x01 {
+      jsonData = GzipCodec.decompress(slice) ?? slice
+    } else {
+      jsonData = slice
+    }
+    parseResponseJSON(jsonData, isLastPacket: isLast)
+  }
+
+  private func parseResponseJSON(_ jsonData: Data, isLastPacket: Bool) {
+    guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
+
+    var parsedDurationMs: Int?
+    if let audioInfo = obj["audio_info"] as? [String: Any],
+       let ms = Self.parseDurationMs(from: audioInfo["duration"]) {
+      parsedDurationMs = ms
+    }
+    let resultObj = obj["result"] as? [String: Any]
+    if (parsedDurationMs == nil || parsedDurationMs == 0),
+       let additions = resultObj?["additions"] as? [String: Any],
+       let ms = Self.parseDurationMs(from: additions["duration"]),
+       ms > 0 || parsedDurationMs == nil {
+      parsedDurationMs = ms
+    }
+
+    if let ms = parsedDurationMs {
+      lock.withLock {
+        if ms > 0 || serverAudioDurationMs == nil {
+          serverAudioDurationMs = ms
+        }
+      }
+    }
+
+    if let text = resultObj?["text"] as? String {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty {
+        lock.withLock { latestText = trimmed }
+        DispatchQueue.main.async { [weak self] in
+          self?.onPartialText?(trimmed)
+        }
+      }
+    }
+    if isLastPacket {
+      resolveFinal(text: nil, error: nil)
+    }
+  }
+
+  private static func parseDurationMs(from value: Any?) -> Int? {
+    guard let value = value else { return nil }
+    if let num = value as? NSNumber {
+      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+      let d = num.doubleValue
+      guard d.isFinite, d >= 0 else { return nil }
+      return Int(d.rounded())
+    }
+    if let str = value as? String,
+       let d = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)),
+       d.isFinite, d >= 0 {
+      return Int(d.rounded())
+    }
+    return nil
+  }
+
+  private func sendBinary(_ data: Data) async throws {
+    let wsTask = lock.withLock { task }
+    guard let wsTask = wsTask else {
+      throw NSError(domain: "DoubaoASR", code: -4, userInfo: [NSLocalizedDescriptionKey: L("语音识别连接未建立", "Speech recognition not connected")])
+    }
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      wsTask.send(.data(data)) { err in
+        if let err = err {
+          cont.resume(throwing: err)
+        } else {
+          cont.resume()
+        }
+      }
+    }
+  }
+
+  private func resolveOpen(error: Error?) {
+    let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+      let c = openContinuation
+      openContinuation = nil
+      return c
+    }
+    if let err = error {
+      cont?.resume(throwing: err)
+    } else {
+      cont?.resume()
+    }
+  }
+
+  private func resolveFinal(text: String?, error: Error?) {
+    let (cont, finalStr, durationMs) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?) in
+      isFinished = true
+      if let err = error, terminalError == nil {
+        terminalError = err
+      }
+      let c = finalContinuation
+      finalContinuation = nil
+      let str = (text ?? latestText).trimmingCharacters(in: .whitespacesAndNewlines)
+      return (c, str, serverAudioDurationMs)
+    }
+    if let err = error {
+      cont?.resume(throwing: err)
+    } else {
+      cont?.resume(returning: ASRResult(text: finalStr, serverAudioDurationMs: durationMs))
+    }
+  }
+
+  private func cleanup() {
+    let (wsTask, urlSession) = lock.withLock { () -> (URLSessionWebSocketTask?, URLSession?) in
+      let t = task
+      let s = session
+      task = nil
+      session = nil
+      return (t, s)
+    }
+    wsTask?.cancel(with: .normalClosure, reason: nil)
+    urlSession?.invalidateAndCancel()
+  }
+
+  private func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+    let b0 = UInt32(data[offset]) << 24
+    let b1 = UInt32(data[offset + 1]) << 16
+    let b2 = UInt32(data[offset + 2]) << 8
+    let b3 = UInt32(data[offset + 3])
+    return b0 | b1 | b2 | b3
+  }
+}

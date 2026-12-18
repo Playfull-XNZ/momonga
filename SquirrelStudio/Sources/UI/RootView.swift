@@ -1,0 +1,234 @@
+import AppKit
+import Carbon
+import SwiftUI
+
+struct StudioRootView: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  @ObservedObject var nav: NavigationModel
+  @ObservedObject private var l10n = L10n.shared
+  @Environment(\.displayScale) private var displayScale
+
+  var body: some View {
+    let px = 1 / max(displayScale, 1)
+    HStack(spacing: 0) {
+      Sidebar(coordinator: coordinator, nav: nav)
+        .frame(width: 204)
+        .frame(maxHeight: .infinity)
+        .background(SidebarVibrancy().ignoresSafeArea(.all, edges: .top))
+
+      Rectangle()
+        .fill(Color.hairline)
+        .frame(width: px)
+        .ignoresSafeArea(.all, edges: .top)
+
+      detail
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.canvas.ignoresSafeArea())
+    }
+    .buttonBorderShape(.capsule)
+    .toolbar(removing: .title)
+    .environment(\.locale, l10n.locale)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .sheet(isPresented: $nav.showOnboarding) {
+      OnboardingView(coordinator: coordinator, nav: nav)
+    }
+  }
+
+  @ViewBuilder private var detail: some View {
+    switch nav.selection ?? .appearance {
+    case .appearance: AppearancePage(coordinator: coordinator)
+    case .inputMethod: InputMethodPage(coordinator: coordinator)
+    case .dictionary: DictionaryPage(coordinator: coordinator)
+    case .home: HomePage(coordinator: coordinator, nav: nav)
+    case .voice: VoicePage(coordinator: coordinator)
+    case .recognition: RecognitionPage(coordinator: coordinator)
+    case .polish: PolishPage(coordinator: coordinator)
+    case .general: GeneralPage(coordinator: coordinator, nav: nav)
+    }
+  }
+}
+
+private struct SidebarVibrancy: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSVisualEffectView {
+    let v = NSVisualEffectView()
+    v.material = .sidebar
+    v.blendingMode = .behindWindow
+    v.state = .followsWindowActiveState
+    return v
+  }
+  func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+// MARK: - Sidebar
+
+private struct Sidebar: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  @ObservedObject var nav: NavigationModel
+  @ObservedObject private var l10n = L10n.shared
+  @ObservedObject private var updater = WanxiangUpdateManager.shared
+  @Namespace private var selectionNamespace
+
+  private var activePage: StudioPage { nav.selection ?? .appearance }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      // Sidebar brand header
+      SidebarBrandLockup(cinema: nav.logoCinema)
+
+      ScrollView(.vertical, showsIndicators: false) {
+        VStack(alignment: .leading, spacing: 18) {
+          sidebarGroup(L("输入法", "Input Method"), pages: [.appearance, .inputMethod, .dictionary])
+          sidebarGroup(L("听写", "Dictation"), pages: [.home, .voice, .recognition, .polish])
+          sidebarGroup(L("系统", "System"), pages: [.general])
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 12)
+      }
+
+      Spacer(minLength: 0)
+
+      SidebarStatus(coordinator: coordinator)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  private func sidebarGroup(_ title: String, pages: [StudioPage]) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(title)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.tertiary)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 3)
+
+      ForEach(pages) { page in
+        SidebarItemRow(
+          page: page,
+          label: page.label,
+          selected: activePage == page,
+          showBadgeDot: page == .general && updater.hasAnyAvailableUpdate,
+          namespace: selectionNamespace
+        ) {
+          withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
+            nav.selection = page
+          }
+        }
+      }
+    }
+  }
+}
+
+private struct SidebarItemRow: View {
+  let page: StudioPage
+  let label: String
+  let selected: Bool
+  var showBadgeDot: Bool = false
+  let namespace: Namespace.ID
+  let action: () -> Void
+
+  @State private var hovering = false
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.displayScale) private var displayScale
+
+  var body: some View {
+    let px = 1 / max(displayScale, 1)
+    Button(action: action) {
+      HStack(spacing: 9) {
+        Image(systemName: page.symbol)
+          .font(.system(size: 13.5, weight: selected ? .medium : .regular))
+          .foregroundStyle(selected ? Color.primary : (hovering ? Color.primary.opacity(0.82) : Color.secondary))
+          .frame(width: 18, alignment: .center)
+
+        Text(label)
+          .font(.system(size: 13, weight: selected ? .medium : .regular))
+          .foregroundStyle(selected ? Color.primary : (hovering ? Color.primary.opacity(0.88) : Color.primary.opacity(0.76)))
+          .lineLimit(1)
+
+        Spacer(minLength: 0)
+
+        if showBadgeDot {
+          Circle()
+            .fill(Color.danger)
+            .frame(width: 6, height: 6)
+            .padding(.trailing, 2)
+        }
+      }
+      .padding(.horizontal, 11)
+      .frame(height: 34)
+      .background {
+        if selected {
+          Capsule(style: .circular)
+            .fill(scheme == .dark ? Color.white.opacity(0.115) : Color.white.opacity(0.86))
+            .overlay(
+              Capsule(style: .circular).strokeBorder(
+                scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.065),
+                lineWidth: px
+              )
+            )
+            .shadow(color: scheme == .light ? .black.opacity(0.045) : .clear, radius: 2, y: 0.5)
+            .matchedGeometryEffect(id: "sidebarSelection", in: namespace)
+        } else if hovering {
+          Capsule(style: .circular)
+            .fill(scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04))
+        }
+      }
+      .contentShape(Capsule(style: .circular))
+    }
+    .buttonStyle(.plain)
+    .onHover { over in
+      withAnimation(.easeOut(duration: 0.12)) { hovering = over }
+    }
+    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+  }
+}
+
+/// Dictation status indicator and global enable toggle in the sidebar footer.
+private struct SidebarStatus: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  @ObservedObject private var l10n = L10n.shared
+  @Environment(\.displayScale) private var displayScale
+
+  private var state: (text: String, color: Color, glow: Bool) {
+    if !coordinator.settings.dictationEnabled { return (L("听写已关闭", "Dictation Off"), .secondary.opacity(0.45), false) }
+    if coordinator.isRecording { return (L("正在听写", "Dictating…"), .danger, true) }
+    if coordinator.isProcessing { return (L("正在整理", "Polishing…"), .accentColor, true) }
+    if coordinator.hotKeyStatus != noErr { return (L("快捷键冲突", "Shortcut Conflict"), .warn, true) }
+    if coordinator.micAuthStatus == .denied { return (L("麦克风未授权", "Mic Access Needed"), .warn, true) }
+    return (L("听写已就绪", "Dictation Ready"), .ok, true)
+  }
+
+  private var enabledBinding: Binding<Bool> {
+    Binding(
+      get: { coordinator.settings.dictationEnabled },
+      set: { enabled in coordinator.updateSettings { $0.dictationEnabled = enabled } }
+    )
+  }
+
+  var body: some View {
+    let s = state
+    let px = 1 / max(displayScale, 1)
+    VStack(spacing: 0) {
+      Rectangle()
+        .fill(Color.hairline)
+        .frame(height: px)
+        .padding(.horizontal, 14)
+
+      HStack(spacing: 7) {
+        StatusDot(color: s.color, size: 6, glow: false)
+        Text(s.text)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(coordinator.isRecording || coordinator.isProcessing ? Color.primary : Color.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        Toggle("", isOn: enabledBinding)
+          .toggleStyle(.switch)
+          .controlSize(.mini)
+          .labelsHidden()
+          .help(coordinator.settings.dictationEnabled ? L("关闭听写", "Turn Off Dictation") : L("开启听写", "Turn On Dictation"))
+      }
+      .padding(.horizontal, 16)
+      .frame(height: 40)
+    }
+    .animation(.easeOut(duration: 0.2), value: s.text)
+  }
+}
+

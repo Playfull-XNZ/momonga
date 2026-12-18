@@ -1,0 +1,435 @@
+import AppKit
+import Combine
+import SwiftUI
+
+@main
+@MainActor
+final class SquirrelAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  /// Posted by the Momonga input method menu.
+  static let openWindowNotification = Notification.Name("MomongaOpenWindowNotification")
+  static let controlNotification = Notification.Name("MomongaControlNotification")
+  private static let windowAutosaveName = "MomongaWindow.v1"
+
+  private var coordinator: DictationCoordinator!
+  private let nav = NavigationModel()
+  private var window: NSWindow?
+  private var menuBarController: OptionalMenuBarController?
+  private var cancellables: Set<AnyCancellable> = []
+
+  static func main() {
+    // Ignore SIGPIPE so closed loopback sockets or exited worker pipes return EPIPE cleanly.
+    signal(SIGPIPE, SIG_IGN)
+    let args = CommandLine.arguments
+
+    // Single instance: hand off to the running copy instead of registering a second hotkey.
+    let me = ProcessInfo.processInfo.processIdentifier
+    let bundleID = Bundle.main.bundleIdentifier ?? "app.momonga.studio"
+    if let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+      .first(where: { $0.processIdentifier != me }) {
+      if !args.contains("--background") {
+        DistributedNotificationCenter.default().postNotificationName(
+          openWindowNotification, object: nil, userInfo: nil, deliverImmediately: true
+        )
+        other.activate()
+      }
+      exit(0)
+    }
+
+    let app = NSApplication.shared
+    let delegate = SquirrelAppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    app.run()
+  }
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    let args = CommandLine.arguments
+
+    LaunchAgentHelper.migrateLegacyIfNeeded()
+
+    coordinator = DictationCoordinator()
+    coordinator.onRequestOpenHistory = { [weak self] in
+      self?.openMainWindow(page: .home)
+    }
+
+    setupMainMenu()
+    L10n.shared.$revision
+      .dropFirst()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        self?.setupMainMenu()
+        self?.window?.title = L("小飞鼠", "Momonga")
+      }
+      .store(in: &cancellables)
+
+    menuBarController = OptionalMenuBarController(coordinator: coordinator) { [weak self] page in
+      self?.openMainWindow(page: page)
+    }
+    coordinator.$settings
+      .map(\.showMenuBarIcon)
+      .removeDuplicates()
+      .sink { [weak self] show in
+        self?.menuBarController?.setVisible(show)
+      }
+      .store(in: &cancellables)
+    menuBarController?.setVisible(coordinator.settings.showMenuBarIcon)
+
+    DistributedNotificationCenter.default().addObserver(
+      self,
+      selector: #selector(handleOpenWindowNotification(_:)),
+      name: Self.openWindowNotification,
+      object: nil,
+      suspensionBehavior: .deliverImmediately
+    )
+    DistributedNotificationCenter.default().addObserver(
+      self,
+      selector: #selector(handleControlNotification(_:)),
+      name: Self.controlNotification,
+      object: nil,
+      suspensionBehavior: .deliverImmediately
+    )
+
+    // Run throttled (24h) silent update check shortly after startup if enabled.
+    let initialSettings = coordinator.settings
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(4))
+      WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: initialSettings)
+    }
+
+    if !args.contains("--background") {
+      var page: StudioPage = .appearance
+      if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let p = StudioPage(rawValue: args[i + 1]) {
+        page = p
+      }
+      openMainWindow(page: page)
+
+      let needsInstall = RimeConfigManager.shared.imkInstallState() == .notInstalled
+      if !coordinator.settings.hasCompletedOnboarding || needsInstall {
+        nav.onboardingStep = 0
+        nav.showOnboarding = true
+      }
+    }
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    openMainWindow(page: nil)
+    return true
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    DistributedNotificationCenter.default().removeObserver(self)
+    QwenLocalModelManager.shared.cancelInstall()
+    QwenMLXWorkerManager.shared.unloadNow()
+  }
+
+  @objc private func handleOpenWindowNotification(_ note: Notification) {
+    let pageRaw = note.userInfo?["page"] as? String
+    let page = pageRaw.flatMap { StudioPage(rawValue: $0) }
+    DispatchQueue.main.async { [weak self] in
+      self?.openMainWindow(page: page)
+    }
+  }
+
+  @objc private func handleControlNotification(_ note: Notification) {
+    let action = note.userInfo?["action"] as? String
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.coordinator != nil else { return }
+      if action == "toggleDictation" {
+        self.coordinator.updateSettings { $0.dictationEnabled.toggle() }
+      }
+    }
+  }
+
+  // MARK: - Window
+
+  func openMainWindow(page: StudioPage?) {
+    guard coordinator != nil else { return }
+    if let page { nav.selection = page }
+    NSApp.setActivationPolicy(.regular)
+    coordinator.refreshSystemStatus()
+
+    let isNew = window == nil
+    let win = window ?? makeWindow()
+    window = win
+    win.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+    if isNew {
+      DispatchQueue.main.async { win.makeFirstResponder(nil) }
+    }
+  }
+
+  private static let defaultWindowSize = NSSize(width: 980, height: 680)
+  private static let minWindowSize = NSSize(width: 740, height: 520)
+
+  private func makeWindow() -> NSWindow {
+    let initialSize = Self.defaultWindowSize
+
+    let win = NSWindow(
+      contentRect: NSRect(origin: .zero, size: initialSize),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    win.title = L("小飞鼠", "Momonga")
+    win.titleVisibility = .hidden
+    win.titlebarAppearsTransparent = true
+    win.toolbarStyle = .unified
+    win.isReleasedWhenClosed = false
+    win.delegate = self
+    win.collectionBehavior.insert(.fullScreenPrimary)
+
+    let host = NSHostingController(rootView: StudioRootView(coordinator: coordinator, nav: nav))
+    host.sizingOptions = []
+    host.sceneBridgingOptions = [.toolbars]
+    win.contentViewController = host
+
+    // Set minSize / contentMinSize after attaching contentViewController so AppKit preserves them.
+    win.contentMinSize = Self.minWindowSize
+    win.minSize = Self.minWindowSize
+    win.setContentSize(initialSize)
+
+    if win.setFrameUsingName(Self.windowAutosaveName) {
+      var frame = win.frame
+      let clampedW = max(frame.width, Self.minWindowSize.width)
+      let clampedH = max(frame.height, Self.minWindowSize.height)
+      if clampedW != frame.width || clampedH != frame.height {
+        frame.origin.y -= (clampedH - frame.height)
+        frame.size = NSSize(width: clampedW, height: clampedH)
+        win.setFrame(frame, display: false)
+      }
+    } else {
+      win.center()
+    }
+    win.setFrameAutosaveName(Self.windowAutosaveName)
+    return win
+  }
+
+  func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+    NSSize(
+      width: max(frameSize.width, Self.minWindowSize.width),
+      height: max(frameSize.height, Self.minWindowSize.height)
+    )
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    NSApp.setActivationPolicy(.accessory)
+  }
+
+  // MARK: - Menu
+
+  private func setupMainMenu() {
+    let main = NSMenu()
+    let appName = L("小飞鼠", "Momonga")
+
+    let appItem = NSMenuItem()
+    let appMenu = NSMenu(title: appName)
+    appMenu.addItem(withTitle: L("关于小飞鼠", "About Momonga"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    appMenu.addItem(.separator())
+    let settingsItem = NSMenuItem(title: L("设置…", "Settings…"), action: #selector(openSettingsFromMenu), keyEquivalent: ",")
+    settingsItem.target = self
+    appMenu.addItem(settingsItem)
+    appMenu.addItem(.separator())
+    appMenu.addItem(withTitle: L("隐藏小飞鼠", "Hide Momonga"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    let hideOthers = NSMenuItem(title: L("隐藏其他", "Hide Others"), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+    hideOthers.keyEquivalentModifierMask = [.command, .option]
+    appMenu.addItem(hideOthers)
+    appMenu.addItem(.separator())
+    appMenu.addItem(withTitle: L("退出小飞鼠", "Quit Momonga"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appItem.submenu = appMenu
+    main.addItem(appItem)
+
+    let editItem = NSMenuItem()
+    let editMenu = NSMenu(title: L("编辑", "Edit"))
+    editMenu.addItem(withTitle: L("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+    editMenu.addItem(withTitle: L("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
+    editMenu.addItem(.separator())
+    editMenu.addItem(withTitle: L("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: L("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: L("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: L("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    editItem.submenu = editMenu
+    main.addItem(editItem)
+
+    let goItem = NSMenuItem()
+    let goMenu = NSMenu(title: L("前往", "Go"))
+    for (index, page) in StudioPage.allCases.enumerated() {
+      let item = NSMenuItem(title: page.label, action: #selector(goToPage(_:)), keyEquivalent: "\(index + 1)")
+      item.tag = index
+      item.target = self
+      goMenu.addItem(item)
+    }
+    goItem.submenu = goMenu
+    main.addItem(goItem)
+
+    let windowItem = NSMenuItem()
+    let windowMenu = NSMenu(title: L("窗口", "Window"))
+    windowMenu.addItem(withTitle: L("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    windowMenu.addItem(withTitle: L("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    windowItem.submenu = windowMenu
+    main.addItem(windowItem)
+    NSApp.windowsMenu = windowMenu
+
+    NSApp.mainMenu = main
+  }
+
+  @objc private func openSettingsFromMenu() {
+    openMainWindow(page: .general)
+  }
+
+  @objc private func goToPage(_ sender: NSMenuItem) {
+    let pages = StudioPage.allCases
+    guard pages.indices.contains(sender.tag) else { return }
+    openMainWindow(page: pages[sender.tag])
+  }
+}
+
+// MARK: - Optional Minimalist Menu Bar Controller (OFF by default)
+
+@MainActor
+private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
+  private let coordinator: DictationCoordinator
+  private let onOpenWindow: (StudioPage?) -> Void
+  private var statusItem: NSStatusItem?
+
+  init(coordinator: DictationCoordinator, onOpenWindow: @escaping (StudioPage?) -> Void) {
+    self.coordinator = coordinator
+    self.onOpenWindow = onOpenWindow
+    super.init()
+  }
+
+  func setVisible(_ visible: Bool) {
+    if visible {
+      guard statusItem == nil else { return }
+      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+      if let button = item.button {
+        let img = NSImage(systemSymbolName: "waveform", accessibilityDescription: L("小飞鼠听写", "Momonga Dictation"))
+        img?.isTemplate = true
+        button.image = img
+      }
+      let menu = NSMenu()
+      menu.delegate = self
+      item.menu = menu
+      statusItem = item
+    } else {
+      if let item = statusItem {
+        NSStatusBar.system.removeStatusItem(item)
+        statusItem = nil
+      }
+    }
+  }
+
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    menu.removeAllItems()
+
+    // 1. Copy latest dictation
+    if let last = coordinator.history.first {
+      let preview = String(last.finalText.prefix(18)) + (last.finalText.count > 18 ? "…" : "")
+      let copyItem = NSMenuItem(title: L("拷贝上一条：\(preview)", "Copy Last: \(preview)"), action: #selector(copyLatest), keyEquivalent: "")
+      copyItem.target = self
+      menu.addItem(copyItem)
+    } else {
+      let empty = NSMenuItem(title: L("暂无听写记录", "No Dictation History"), action: nil, keyEquivalent: "")
+      empty.isEnabled = false
+      menu.addItem(empty)
+    }
+    menu.addItem(.separator())
+
+    // 2. Toggle dictation
+    let toggleTitle = L("听写 (\(coordinator.settings.hotKey.displayString))", "Dictation (\(coordinator.settings.hotKey.displayString))")
+    let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
+    toggleItem.target = self
+    toggleItem.state = coordinator.settings.dictationEnabled ? .on : .off
+    menu.addItem(toggleItem)
+
+    // 3. Polish mode submenu
+    let polishParent = NSMenuItem(title: L("AI 整理：\(coordinator.settings.polishMode.shortTitle)", "AI Polish: \(coordinator.settings.polishMode.shortTitle)"), action: nil, keyEquivalent: "")
+    let polishMenu = NSMenu()
+    for mode in PolishMode.allCases {
+      let item = NSMenuItem(title: mode.title, action: #selector(selectPolishMode(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = mode.rawValue
+      item.state = coordinator.settings.polishMode == mode ? .on : .off
+      polishMenu.addItem(item)
+    }
+    polishParent.submenu = polishMenu
+    menu.addItem(polishParent)
+
+    // 4. Microphone submenu
+    let micParent = NSMenuItem(title: L("麦克风", "Microphone"), action: nil, keyEquivalent: "")
+    let micMenu = NSMenu()
+    let preferBuiltIn = NSMenuItem(title: L("优先内建麦克风", "Prefer Built-in Mic"), action: #selector(selectMicBuiltIn), keyEquivalent: "")
+    preferBuiltIn.target = self
+    preferBuiltIn.state = coordinator.settings.audioInputPreference == .preferBuiltIn ? .on : .off
+    micMenu.addItem(preferBuiltIn)
+
+    let sysDefault = NSMenuItem(title: L("系统默认", "System Default"), action: #selector(selectMicSystem), keyEquivalent: "")
+    sysDefault.target = self
+    sysDefault.state = coordinator.settings.audioInputPreference == .systemDefault ? .on : .off
+    micMenu.addItem(sysDefault)
+
+    let devices = AudioRecorder.availableInputDevices()
+    if !devices.isEmpty {
+      micMenu.addItem(.separator())
+      for dev in devices {
+        let item = NSMenuItem(title: dev.name, action: #selector(selectSpecificMic(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = dev.id
+        item.state = (coordinator.settings.audioInputPreference == .specific && coordinator.settings.preferredMicUID == dev.id) ? .on : .off
+        micMenu.addItem(item)
+      }
+    }
+    micParent.submenu = micMenu
+    menu.addItem(micParent)
+
+    menu.addItem(.separator())
+
+    // 5. Open window / Quit
+    let openItem = NSMenuItem(title: L("打开小飞鼠", "Open Momonga"), action: #selector(openApp), keyEquivalent: "")
+    openItem.target = self
+    menu.addItem(openItem)
+
+    let quitItem = NSMenuItem(title: L("退出小飞鼠", "Quit Momonga"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    menu.addItem(quitItem)
+  }
+
+  @objc private func copyLatest() {
+    if let text = coordinator.history.first?.finalText {
+      coordinator.copyText(text)
+    }
+  }
+
+  @objc private func toggleDictation() {
+    coordinator.updateSettings { $0.dictationEnabled.toggle() }
+  }
+
+  @objc private func selectPolishMode(_ sender: NSMenuItem) {
+    guard let raw = sender.representedObject as? String, let mode = PolishMode(rawValue: raw) else { return }
+    coordinator.updateSettings { $0.switchPolishMode(to: mode) }
+  }
+
+  @objc private func selectMicBuiltIn() {
+    coordinator.updateSettings {
+      $0.audioInputPreference = .preferBuiltIn
+      $0.preferredMicUID = ""
+    }
+  }
+
+  @objc private func selectMicSystem() {
+    coordinator.updateSettings {
+      $0.audioInputPreference = .systemDefault
+      $0.preferredMicUID = ""
+    }
+  }
+
+  @objc private func selectSpecificMic(_ sender: NSMenuItem) {
+    guard let uid = sender.representedObject as? String else { return }
+    coordinator.updateSettings {
+      $0.audioInputPreference = .specific
+      $0.preferredMicUID = uid
+    }
+  }
+
+  @objc private func openApp() {
+    onOpenWindow(nil)
+  }
+}

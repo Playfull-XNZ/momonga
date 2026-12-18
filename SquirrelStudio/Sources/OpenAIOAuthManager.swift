@@ -1,0 +1,731 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+/// Stored OpenAI "Sign in with ChatGPT" OAuth session (lives strictly in macOS Keychain).
+struct OpenAIOAuthSession: Codable, Equatable {
+  var accessToken: String
+  var refreshToken: String
+  var expiresAt: Date
+  var clientID: String
+  var email: String?
+  var displayName: String?
+
+  var accountLabel: String {
+    if let email, !email.isEmpty { return email }
+    if let displayName, !displayName.isEmpty { return displayName }
+    return L("ChatGPT 账号", "ChatGPT Account")
+  }
+}
+
+/// Official OpenAI "Sign in with ChatGPT" OAuth 2.0 + OIDC + PKCE loopback manager.
+/// Uses OpenAI's documented dynamic client registration (`dynamic_agent_client`) + loopback
+/// redirect (`http://127.0.0.1:<port>/auth/callback`) with `chatgpt.tokens.use.direct` scope.
+@MainActor
+final class OpenAIOAuthManager: ObservableObject {
+  static let shared = OpenAIOAuthManager()
+
+  private nonisolated static let authEndpoint = "https://auth.openai.com/api/accounts/authorize"
+  private nonisolated static let tokenEndpoint = "https://auth.openai.com/api/accounts/oauth/token"
+  private nonisolated static let revokeEndpoint = "https://auth.openai.com/api/accounts/oauth/revoke"
+  private nonisolated static let modelsEndpoint = "https://api.openai.com/v1/models"
+  private nonisolated static let apiResource = "https://api.openai.com/v1"
+  private nonisolated static let scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+  private nonisolated static let dynamicEntryClientID = "dynamic_agent_client"
+  private nonisolated static let preferredCallbackPort: UInt16 = 1455
+  private nonisolated static let callbackPath = "/auth/callback"
+
+  @Published private(set) var session: OpenAIOAuthSession?
+  @Published private(set) var isSigningIn = false
+  @Published private(set) var lastError: String?
+  @Published private(set) var availableModels: [String] = []
+  @Published private(set) var isFetchingModels = false
+
+  private var activeListener: LoopbackHTTPListener?
+  private var signInTask: Task<Void, Never>?
+  private var activeSignInID: UUID?
+
+  private nonisolated static let refreshCoordinator = TokenRefreshCoordinator()
+  private nonisolated static let signOutGenLock = NSLock()
+  private nonisolated(unsafe) static var signOutGenValue: UInt64 = 0
+
+  private nonisolated static func currentSignOutGeneration() -> UInt64 {
+    signOutGenLock.withLock { signOutGenValue }
+  }
+
+  private nonisolated static func bumpSignOutGeneration() -> UInt64 {
+    signOutGenLock.withLock {
+      signOutGenValue &+= 1
+      return signOutGenValue
+    }
+  }
+
+  var isSignedIn: Bool { session != nil }
+
+  private init() {
+    self.session = Self.loadSessionFromKeychain()
+  }
+
+  // MARK: - Public Auth Flow
+
+  func startSignIn() {
+    guard !isSigningIn else { return }
+    lastError = nil
+    isSigningIn = true
+    let runID = UUID()
+    activeSignInID = runID
+
+    signInTask?.cancel()
+    signInTask = Task { [weak self] in
+      guard let self else { return }
+      do {
+        let listener = try LoopbackHTTPListener(
+          preferredPort: Self.preferredCallbackPort,
+          expectedPath: Self.callbackPath
+        )
+        guard self.activeSignInID == runID else {
+          listener.stop()
+          return
+        }
+        self.activeListener = listener
+        defer {
+          listener.stop()
+          if self.activeListener === listener {
+            self.activeListener = nil
+          }
+        }
+
+        let redirectURI = "http://127.0.0.1:\(listener.boundPort)\(Self.callbackPath)"
+        let verifier = Self.randomBase64URL(byteCount: 48)
+        let challenge = Self.sha256Base64URL(verifier)
+        let state = Self.randomBase64URL(byteCount: 24)
+        let hostID = Self.loadOrCreateHostID()
+        let savedClientID = KeychainStore.get(.openAIOAuthClientID).trimmingCharacters(in: .whitespacesAndNewlines)
+        let isInitialDynamic = savedClientID.isEmpty
+        let requestClientID = isInitialDynamic ? Self.dynamicEntryClientID : savedClientID
+
+        guard var comps = URLComponents(string: Self.authEndpoint) else {
+          throw Self.makeError(L("无法构建 OpenAI 授权链接", "Unable to build OpenAI sign-in URL"))
+        }
+        var items: [URLQueryItem] = [
+          URLQueryItem(name: "response_type", value: "code"),
+          URLQueryItem(name: "client_id", value: requestClientID),
+          URLQueryItem(name: "redirect_uri", value: redirectURI),
+          URLQueryItem(name: "scope", value: Self.scopes),
+          URLQueryItem(name: "resource", value: Self.apiResource),
+          URLQueryItem(name: "state", value: state),
+          URLQueryItem(name: "code_challenge", value: challenge),
+          URLQueryItem(name: "code_challenge_method", value: "S256"),
+          URLQueryItem(name: "ext_agent_host_id", value: hostID)
+        ]
+        if isInitialDynamic {
+          items.append(URLQueryItem(name: "agent_name_hint", value: "Momonga"))
+        }
+        comps.queryItems = items
+
+        guard let authURL = comps.url else {
+          throw Self.makeError(L("无法生成授权地址", "Unable to create sign-in URL"))
+        }
+
+        NSWorkspace.shared.open(authURL)
+
+        let callback = try await listener.waitForCallback(timeoutSeconds: 180)
+        guard self.activeSignInID == runID else { return }
+        if let err = callback["error"], !err.isEmpty {
+          let desc = callback["error_description"] ?? err
+          throw Self.makeError(L("授权未完成：\(desc)", "Sign-in incomplete: \(desc)"))
+        }
+        guard callback["state"] == state else {
+          throw Self.makeError(L("授权校验未通过，请重新登录", "Authorization verification failed. Please sign in again."))
+        }
+        guard let code = callback["code"], !code.isEmpty else {
+          throw Self.makeError(L("未收到授权码", "No authorization code received"))
+        }
+
+        let issuedClientID = callback["client_id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exchangeClientID = (issuedClientID?.isEmpty == false) ? issuedClientID! : requestClientID
+
+        let newSession = try await Self.exchangeAuthorizationCode(
+          code: code,
+          codeVerifier: verifier,
+          redirectURI: redirectURI,
+          clientID: exchangeClientID
+        )
+        guard self.activeSignInID == runID else { return }
+
+        if !newSession.clientID.isEmpty && newSession.clientID != Self.dynamicEntryClientID {
+          KeychainStore.set(newSession.clientID, for: .openAIOAuthClientID)
+        }
+        Self.saveSessionToKeychain(newSession)
+        self.session = newSession
+        self.isSigningIn = false
+        self.activeSignInID = nil
+        self.lastError = nil
+
+        await self.refreshModels(silent: true)
+      } catch is CancellationError {
+        if self.activeSignInID == runID {
+          self.isSigningIn = false
+          self.activeSignInID = nil
+        }
+      } catch {
+        if self.activeSignInID == runID {
+          self.isSigningIn = false
+          self.activeSignInID = nil
+          self.lastError = error.localizedDescription
+        }
+      }
+    }
+  }
+
+  func cancelSignIn() {
+    activeSignInID = nil
+    signInTask?.cancel()
+    signInTask = nil
+    activeListener?.stop()
+    activeListener = nil
+    isSigningIn = false
+  }
+
+  func signOut() {
+    cancelSignIn()
+    _ = Self.bumpSignOutGeneration()
+    let old = session
+    session = nil
+    availableModels = []
+    lastError = nil
+    KeychainStore.delete(.openAIOAuthSession)
+
+    Task {
+      await Self.refreshCoordinator.invalidateOnSignOut()
+    }
+
+    if let old, !old.refreshToken.isEmpty {
+      Task.detached(priority: .utility) {
+        await Self.revokeToken(old.refreshToken, clientID: old.clientID)
+      }
+    }
+  }
+
+  /// Returns a valid non-expired Bearer access token, transparently coalescing refreshes
+  /// and refusing to resurrect sessions cleared by `signOut()`.
+  nonisolated static func validAccessToken() async throws -> String {
+    try await refreshCoordinator.validAccessToken()
+  }
+
+  fileprivate func applyRefreshedSession(_ refreshed: OpenAIOAuthSession, expectedGeneration: UInt64) {
+    guard Self.currentSignOutGeneration() == expectedGeneration else { return }
+    self.session = refreshed
+  }
+
+  func refreshModels(silent: Bool = false) async {
+    guard isSignedIn else { return }
+    isFetchingModels = true
+    defer { isFetchingModels = false }
+    do {
+      let token = try await Self.validAccessToken()
+      let models = try await Self.fetchAvailableModels(accessToken: token)
+      availableModels = models
+      if !silent { lastError = nil }
+    } catch {
+      if !silent {
+        lastError = L("获取模型列表失败：\(error.localizedDescription)", "Failed to load models: \(error.localizedDescription)")
+      }
+    }
+  }
+
+  // MARK: - Token & Models HTTP
+
+  private nonisolated static func exchangeAuthorizationCode(
+    code: String,
+    codeVerifier: String,
+    redirectURI: String,
+    clientID: String
+  ) async throws -> OpenAIOAuthSession {
+    let params: [(String, String)] = [
+      ("grant_type", "authorization_code"),
+      ("code", code),
+      ("redirect_uri", redirectURI),
+      ("client_id", clientID),
+      ("code_verifier", codeVerifier),
+      ("resource", apiResource)
+    ]
+    return try await requestToken(params: params, fallbackClientID: clientID, existingSession: nil)
+  }
+
+  fileprivate nonisolated static func refreshAccessToken(for existing: OpenAIOAuthSession) async throws -> OpenAIOAuthSession {
+    let params: [(String, String)] = [
+      ("grant_type", "refresh_token"),
+      ("refresh_token", existing.refreshToken),
+      ("client_id", existing.clientID),
+      ("resource", apiResource)
+    ]
+    return try await requestToken(params: params, fallbackClientID: existing.clientID, existingSession: existing)
+  }
+
+  private nonisolated static func requestToken(
+    params: [(String, String)],
+    fallbackClientID: String,
+    existingSession: OpenAIOAuthSession?
+  ) async throws -> OpenAIOAuthSession {
+    guard let url = URL(string: tokenEndpoint) else {
+      throw makeError(L("授权服务地址无效", "Invalid authorization service URL"))
+    }
+    var req = URLRequest(url: url, timeoutInterval: 20)
+    req.httpMethod = "POST"
+    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+    req.httpBody = formEncode(params).data(using: .utf8)
+
+    let (data, resp) = try await URLSession.shared.data(for: req)
+    guard let http = resp as? HTTPURLResponse else {
+      throw makeError(L("授权服务响应异常", "Unexpected authorization server response"))
+    }
+    guard (200...299).contains(http.statusCode) else {
+      let detail = extractOAuthError(from: data) ?? L("状态码 \(http.statusCode)", "HTTP \(http.statusCode)")
+      throw makeError(L("登录失败：\(detail)", "Sign-in failed: \(detail)"))
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let accessToken = obj["access_token"] as? String,
+          !accessToken.isEmpty else {
+      throw makeError(L("未能完成登录，请重试", "Could not complete sign-in. Please try again."))
+    }
+
+    let refreshToken = (obj["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      ?? existingSession?.refreshToken ?? ""
+    let expiresIn = (obj["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+    let returnedClientID = (obj["client_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      ?? fallbackClientID
+
+    let claims = decodeJWTClaims(obj["id_token"] as? String)
+    let email = (claims?["email"] as? String) ?? existingSession?.email
+    let name = (claims?["name"] as? String) ?? existingSession?.displayName
+
+    return OpenAIOAuthSession(
+      accessToken: accessToken,
+      refreshToken: refreshToken,
+      expiresAt: Date().addingTimeInterval(max(60, expiresIn)),
+      clientID: returnedClientID,
+      email: email,
+      displayName: name
+    )
+  }
+
+  private nonisolated static func revokeToken(_ token: String, clientID: String) async {
+    guard let url = URL(string: revokeEndpoint) else { return }
+    var req = URLRequest(url: url, timeoutInterval: 10)
+    req.httpMethod = "POST"
+    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    req.httpBody = formEncode([
+      ("token", token),
+      ("client_id", clientID)
+    ]).data(using: .utf8)
+    _ = try? await URLSession.shared.data(for: req)
+  }
+
+  private nonisolated static func fetchAvailableModels(accessToken: String) async throws -> [String] {
+    guard let url = URL(string: modelsEndpoint) else { return [] }
+    var req = URLRequest(url: url, timeoutInterval: 12)
+    req.httpMethod = "GET"
+    req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+    let (data, resp) = try await URLSession.shared.data(for: req)
+    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+      let code = (resp as? HTTPURLResponse)?.statusCode
+      throw makeError(code.map { L("服务暂不可用（\($0)）", "Service unavailable (\($0))") } ?? L("网络连接异常", "Network error"))
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return []
+    }
+    let list = (obj["data"] as? [[String: Any]]) ?? (obj["models"] as? [[String: Any]]) ?? []
+    var listed: [String] = []
+    var fallback: [String] = []
+    for item in list {
+      guard let id = (item["id"] as? String) ?? (item["slug"] as? String), !id.isEmpty else { continue }
+      if let vis = item["visibility"] as? String {
+        if vis == "list" { listed.append(id) }
+      } else {
+        let low = id.lowercased()
+        if low.hasPrefix("gpt-") || low.hasPrefix("o1") || low.hasPrefix("o3") || low.hasPrefix("o4") || low.contains("codex") {
+          if !low.contains("audio") && !low.contains("realtime") && !low.contains("transcribe") && !low.contains("tts") && !low.contains("image") {
+            fallback.append(id)
+          }
+        }
+      }
+    }
+    let picked = listed.isEmpty ? fallback : listed
+    var seen = Set<String>()
+    return picked.filter { seen.insert($0).inserted }
+  }
+
+  // MARK: - Keychain & Crypto Helpers
+
+  fileprivate nonisolated static func loadSessionFromKeychain() -> OpenAIOAuthSession? {
+    let raw = KeychainStore.get(.openAIOAuthSession)
+    guard !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
+    return try? JSONDecoder().decode(OpenAIOAuthSession.self, from: data)
+  }
+
+  fileprivate nonisolated static func saveSessionToKeychain(_ session: OpenAIOAuthSession) {
+    guard let data = try? JSONEncoder().encode(session),
+          let str = String(data: data, encoding: .utf8) else { return }
+    KeychainStore.set(str, for: .openAIOAuthSession)
+  }
+
+  private nonisolated static func loadOrCreateHostID() -> String {
+    let existing = KeychainStore.get(.openAIOAuthHostID).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !existing.isEmpty { return existing }
+    let fresh = UUID().uuidString.lowercased()
+    KeychainStore.set(fresh, for: .openAIOAuthHostID)
+    return fresh
+  }
+
+  private nonisolated static func randomBase64URL(byteCount: Int) -> String {
+    var bytes = [UInt8](repeating: 0, count: byteCount)
+    _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    return base64URLEncode(Data(bytes))
+  }
+
+  private nonisolated static func sha256Base64URL(_ input: String) -> String {
+    let digest = SHA256.hash(data: Data(input.utf8))
+    return base64URLEncode(Data(digest))
+  }
+
+  private nonisolated static func base64URLEncode(_ data: Data) -> String {
+    data.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+
+  private nonisolated static func formEncode(_ pairs: [(String, String)]) -> String {
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-._~")
+    return pairs.map { k, v in
+      let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
+      let ev = v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
+      return "\(ek)=\(ev)"
+    }.joined(separator: "&")
+  }
+
+  private nonisolated static func decodeJWTClaims(_ jwt: String?) -> [String: Any]? {
+    guard let jwt else { return nil }
+    let parts = jwt.split(separator: ".")
+    guard parts.count >= 2 else { return nil }
+    var b64 = String(parts[1])
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    let rem = b64.count % 4
+    if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
+    guard let data = Data(base64Encoded: b64) else { return nil }
+    return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+  }
+
+  private nonisolated static func extractOAuthError(from data: Data) -> String? {
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    if let desc = obj["error_description"] as? String, !desc.isEmpty { return desc }
+    if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String, !msg.isEmpty { return msg }
+    if let err = obj["error"] as? String, !err.isEmpty { return err }
+    return nil
+  }
+
+  fileprivate nonisolated static func makeError(_ message: String) -> NSError {
+    NSError(domain: "OpenAIOAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+  }
+
+  fileprivate nonisolated static func signOutGenerationSnapshot() -> UInt64 {
+    currentSignOutGeneration()
+  }
+}
+
+// MARK: - Single-Flight OAuth Token Refresh Coordinator
+
+private actor TokenRefreshCoordinator {
+  private var inFlightTask: Task<String, Error>?
+
+  func invalidateOnSignOut() {
+    inFlightTask?.cancel()
+    inFlightTask = nil
+  }
+
+  func validAccessToken() async throws -> String {
+    let gen = OpenAIOAuthManager.signOutGenerationSnapshot()
+    guard let current = OpenAIOAuthManager.loadSessionFromKeychain() else {
+      throw OpenAIOAuthManager.makeError(L("请先在「整理」中登录 ChatGPT 账号", "Sign in to ChatGPT in Polish first."))
+    }
+    if Date() < current.expiresAt.addingTimeInterval(-90) {
+      return current.accessToken
+    }
+    if let existing = inFlightTask {
+      return try await existing.value
+    }
+    guard !current.refreshToken.isEmpty else {
+      throw OpenAIOAuthManager.makeError(L("ChatGPT 登录已过期，请重新登录", "ChatGPT session expired. Please sign in again."))
+    }
+
+    let task = Task<String, Error> {
+      let refreshed = try await OpenAIOAuthManager.refreshAccessToken(for: current)
+      guard OpenAIOAuthManager.signOutGenerationSnapshot() == gen else {
+        throw OpenAIOAuthManager.makeError(L("已退出 ChatGPT 账号，请重新登录", "Signed out of ChatGPT. Please sign in again."))
+      }
+      OpenAIOAuthManager.saveSessionToKeychain(refreshed)
+      await MainActor.run {
+        OpenAIOAuthManager.shared.applyRefreshedSession(refreshed, expectedGeneration: gen)
+      }
+      return refreshed.accessToken
+    }
+    inFlightTask = task
+    defer {
+      if inFlightTask == task {
+        inFlightTask = nil
+      }
+    }
+    return try await task.value
+  }
+}
+
+// MARK: - Minimal POSIX 127.0.0.1 Loopback OAuth Listener
+
+private final class LoopbackHTTPListener: @unchecked Sendable {
+  let boundPort: UInt16
+  private let expectedPath: String
+  private var listenFD: Int32 = -1
+  private let lock = NSLock()
+  private var stopped = false
+  private var acceptLoopRunning = false
+
+  init(preferredPort: UInt16, expectedPath: String) throws {
+    self.expectedPath = expectedPath
+    let fd = try Self.createBoundSocket(port: preferredPort)
+      ?? Self.createBoundSocket(port: 0)
+    guard let validFD = fd else {
+      throw NSError(domain: "OpenAIOAuth", code: -10, userInfo: [NSLocalizedDescriptionKey: L("无法接收本机登录回调，请稍后重试", "Unable to listen for sign-in callback. Please try again.")])
+    }
+    var addr = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let rc = withUnsafeMutablePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getsockname(validFD, $0, &len)
+      }
+    }
+    guard rc == 0 else {
+      close(validFD)
+      throw NSError(domain: "OpenAIOAuth", code: -11, userInfo: [NSLocalizedDescriptionKey: L("无法初始化本机登录回调", "Unable to initialize local sign-in callback")])
+    }
+    self.listenFD = validFD
+    self.boundPort = UInt16(bigEndian: addr.sin_port)
+  }
+
+  deinit {
+    stop()
+  }
+
+  func stop() {
+    // Only close listenFD immediately if the accept thread is not currently polling it;
+    // otherwise let the accept thread exit its 200ms poll() loop and close the FD safely.
+    let fdToClose: Int32 = lock.withLock {
+      stopped = true
+      if acceptLoopRunning {
+        return -1
+      }
+      let fd = listenFD
+      listenFD = -1
+      return fd
+    }
+    if fdToClose >= 0 {
+      shutdown(fdToClose, SHUT_RDWR)
+      close(fdToClose)
+    }
+  }
+
+  func waitForCallback(timeoutSeconds: TimeInterval) async throws -> [String: String] {
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { cont in
+        let finishLock = NSLock()
+        var finished = false
+        let resolve: (Result<[String: String], Error>) -> Void = { result in
+          let shouldResume: Bool = finishLock.withLock {
+            if finished { return false }
+            finished = true
+            return true
+          }
+          if shouldResume {
+            cont.resume(with: result)
+          }
+        }
+
+        let deadline = DispatchTime.now() + timeoutSeconds
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline) { [weak self] in
+          self?.stop()
+          resolve(.failure(NSError(domain: "OpenAIOAuth", code: -12, userInfo: [NSLocalizedDescriptionKey: L("登录超时，请重试", "Sign-in timed out. Please try again.")])))
+        }
+
+        let fdOpt: Int32? = self.lock.withLock {
+          guard !self.stopped, self.listenFD >= 0 else { return nil }
+          self.acceptLoopRunning = true
+          return self.listenFD
+        }
+        guard let ownedFD = fdOpt else {
+          resolve(.failure(CancellationError()))
+          return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          defer {
+            let shouldClose: Bool = self?.lock.withLock {
+              self?.acceptLoopRunning = false
+              if self?.listenFD == ownedFD {
+                self?.listenFD = -1
+                return true
+              }
+              return false
+            } ?? true
+            if shouldClose && ownedFD >= 0 {
+              shutdown(ownedFD, SHUT_RDWR)
+              close(ownedFD)
+            }
+          }
+          guard let self else {
+            resolve(.failure(CancellationError()))
+            return
+          }
+          while true {
+            if self.lock.withLock({ self.stopped }) {
+              resolve(.failure(CancellationError()))
+              return
+            }
+
+            var pfd = pollfd(fd: ownedFD, events: Int16(POLLIN), revents: 0)
+            let pollRC = poll(&pfd, 1, 200)
+            if pollRC == 0 {
+              continue
+            }
+            if pollRC < 0 {
+              if errno == EINTR { continue }
+              let wasStopped = self.lock.withLock { self.stopped }
+              resolve(.failure(wasStopped
+                ? CancellationError()
+                : NSError(domain: "OpenAIOAuth", code: -13, userInfo: [NSLocalizedDescriptionKey: L("登录连接已中断，请重试", "Sign-in connection interrupted. Please try again.")])))
+              return
+            }
+
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+              $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                accept(ownedFD, $0, &clientLen)
+              }
+            }
+            if clientFD < 0 {
+              if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+              let wasStopped = self.lock.withLock { self.stopped }
+              resolve(.failure(wasStopped
+                ? CancellationError()
+                : NSError(domain: "OpenAIOAuth", code: -13, userInfo: [NSLocalizedDescriptionKey: L("登录连接已中断，请重试", "Sign-in connection interrupted. Please try again.")])))
+              return
+            }
+
+            if let query = self.handleClient(clientFD) {
+              resolve(.success(query))
+              return
+            }
+          }
+        }
+      }
+    } onCancel: { [weak self] in
+      self?.stop()
+    }
+  }
+
+  private func handleClient(_ clientFD: Int32) -> [String: String]? {
+    defer { close(clientFD) }
+    var noSigPipe: Int32 = 1
+    setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    var timeout = timeval(tv_sec: 2, tv_usec: 0)
+    setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+    var buf = [UInt8](repeating: 0, count: 8192)
+    let n = recv(clientFD, &buf, buf.count, 0)
+    guard n > 0, let requestText = String(bytes: buf[0..<n], encoding: .utf8) else {
+      return nil
+    }
+    guard let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first else {
+      return nil
+    }
+    let parts = firstLine.split(separator: " ")
+    guard parts.count >= 2 else { return nil }
+    let rawTarget = String(parts[1])
+    guard let comps = URLComponents(string: "http://127.0.0.1\(rawTarget)") else {
+      return nil
+    }
+    guard comps.path == expectedPath else {
+      let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+      _ = notFound.withCString { send(clientFD, $0, strlen($0), 0) }
+      return nil
+    }
+
+    var params: [String: String] = [:]
+    for item in comps.queryItems ?? [] {
+      params[item.name] = item.value ?? ""
+    }
+
+    let ok = (params["error"] == nil && !(params["code"] ?? "").isEmpty)
+    let title = ok ? L("已连接 ChatGPT", "Connected to ChatGPT") : L("授权未完成", "Sign-In Incomplete")
+    let subtitle = ok
+      ? L("现在可以关闭此页面，返回小飞鼠继续使用。", "You can close this tab and return to Momonga.")
+      : L("请返回小飞鼠查看详情或重试。", "Return to Momonga for details or try again.")
+    let html = """
+    <!doctype html>
+    <html lang="\(L("zh-CN", "en"))">
+    <head>
+      <meta charset="utf-8" />
+      <title>\(title) · \(L("小飞鼠", "Momonga"))</title>
+      <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #141416; color: #f5f5f7; }
+        .card { text-align: center; padding: 32px 40px; border-radius: 16px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); max-width: 360px; }
+        h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; }
+        p { font-size: 13px; color: #a1a1a6; margin: 0; line-height: 1.5; }
+      </style>
+    </head>
+    <body><div class="card"><h1>\(title)</h1><p>\(subtitle)</p></div></body>
+    </html>
+    """
+    let bodyBytes = Array(html.utf8)
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
+    _ = header.withCString { send(clientFD, $0, strlen($0), 0) }
+    bodyBytes.withUnsafeBytes { ptr in
+      if let base = ptr.baseAddress {
+        _ = send(clientFD, base, ptr.count, 0)
+      }
+    }
+    return params
+  }
+
+  private static func createBoundSocket(port: UInt16) throws -> Int32? {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+
+    let bindRC = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard bindRC == 0, listen(fd, 4) == 0 else {
+      close(fd)
+      return nil
+    }
+    return fd
+  }
+}

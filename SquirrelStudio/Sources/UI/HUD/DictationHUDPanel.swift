@@ -1,0 +1,268 @@
+import AppKit
+import SwiftUI
+
+// MARK: - State
+
+enum HUDVisualState: Equatable {
+  case hidden
+  case recording(partialText: String, isHandsFreeLocked: Bool, startedAt: Date)
+  case polishing(label: String?)
+  case fallback(text: String, title: String, isError: Bool, canRetryInsert: Bool)
+}
+
+enum HUDMetrics {
+  static let canvas = CGSize(width: 520, height: 270)
+  /// Transparent margin under the pill so the glass shadow is never clipped.
+  static let bottomInset: CGFloat = 24
+  /// Pill bottom edge above the Dock / screen edge.
+  static let screenGap: CGFloat = 28
+
+  static let pillHeight: CGFloat = 36
+  static let idleWidth: CGFloat = 88
+  static let maxPillWidth: CGFloat = 440
+
+  static let barCount = 7
+  static let barWidth: CGFloat = 3
+  static let barGap: CGFloat = 3
+  static let barMaxHeight: CGFloat = 18
+  static var waveWidth: CGFloat { CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * barGap }
+  static let textGap: CGFloat = 10
+  static let textPadding: CGFloat = 16
+  static var maxTextWidth: CGFloat { maxPillWidth - waveWidth - textGap - textPadding * 2 }
+
+  static let cardWidth: CGFloat = 384
+}
+
+@MainActor
+final class HUDViewModel: ObservableObject {
+  @Published var state: HUDVisualState = .hidden
+  @Published var isPresented = false
+  var fallbackCardSize: CGSize = CGSize(width: HUDMetrics.cardWidth, height: 148)
+  let wave = WaveformModel()
+
+  var onCopyFallback: (() -> Void)?
+  var onRetryFallback: (() -> Void)?
+  var onOpenHistory: (() -> Void)?
+  var onDismissFallback: (() -> Void)?
+}
+
+// MARK: - Waveform model (display-synced, frame-rate independent smoothing)
+
+final class WaveformModel {
+  /// Latest RMS level from the recorder, already normalised to 0…1.
+  var inputLevel: Float = 0
+
+  private var level: CGFloat = 0
+  private var bars = [CGFloat](repeating: 0, count: HUDMetrics.barCount)
+  private var lastTime: TimeInterval?
+  private let envelope: [CGFloat] = [0.48, 0.72, 0.92, 1.0, 0.9, 0.7, 0.5]
+  private let freqs: [Double] = [5.1, 6.7, 4.3, 7.9, 5.6, 6.2, 4.8]
+  private let phases: [Double] = [0.0, 1.7, 3.1, 0.6, 2.4, 4.2, 5.3]
+
+  func reset() {
+    level = 0
+    inputLevel = 0
+    lastTime = nil
+    bars = [CGFloat](repeating: 0, count: HUDMetrics.barCount)
+  }
+
+  /// Returns normalised bar heights (0…1) for the given display time.
+  func sample(at time: TimeInterval) -> [CGFloat] {
+    let dt = min(0.1, max(0, time - (lastTime ?? time)))
+    lastTime = time
+    let target = pow(CGFloat(max(0, min(1, inputLevel))), 0.62)
+    let rate: CGFloat = target > level ? 22 : 6
+    level += (target - level) * (1 - exp(-rate * CGFloat(dt)))
+
+    for i in 0..<bars.count {
+      let organic = 0.5 + 0.5 * sin(time * freqs[i] + phases[i]) * cos(time * freqs[i] * 0.37 + phases[i] * 0.5)
+      let speech = level * envelope[i] * (0.38 + 0.62 * CGFloat(organic))
+      let idle = 0.16 + 0.05 * CGFloat(0.5 + 0.5 * sin(time * 2.2 + Double(i) * 0.55))
+      let goal = max(idle, speech)
+      let k: CGFloat = goal > bars[i] ? 26 : 9
+      bars[i] += (goal - bars[i]) * (1 - exp(-k * CGFloat(dt)))
+    }
+    return bars
+  }
+}
+
+// MARK: - Panel
+
+@MainActor
+final class DictationHUDPanel: NSPanel {
+  let viewModel = HUDViewModel()
+  private var generation = 0
+
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  init() {
+    super.init(
+      contentRect: NSRect(origin: .zero, size: HUDMetrics.canvas),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    isFloatingPanel = true
+    level = .statusBar
+    isOpaque = false
+    backgroundColor = .clear
+    hasShadow = false
+    ignoresMouseEvents = true
+    hidesOnDeactivate = false
+    isReleasedWhenClosed = false
+    animationBehavior = .none
+    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+
+    let host = HUDHostingView(rootView: DictationHUDView(vm: viewModel), viewModel: viewModel)
+    host.sizingOptions = []
+    host.frame = NSRect(origin: .zero, size: HUDMetrics.canvas)
+    contentView = host
+  }
+
+  func showRecording(
+    partialText: String = "",
+    isHandsFreeLocked: Bool = false,
+    startedAt: Date = Date(),
+    placement: HUDScreenPlacement = .mouseScreen
+  ) {
+    ignoresMouseEvents = true
+    viewModel.wave.reset()
+    present(.recording(partialText: partialText, isHandsFreeLocked: isHandsFreeLocked, startedAt: startedAt), placement: placement)
+  }
+
+  func updateRecording(partialText: String? = nil, isHandsFreeLocked: Bool? = nil) {
+    guard case .recording(let curText, let curLocked, let startedAt) = viewModel.state else { return }
+    viewModel.state = .recording(
+      partialText: partialText ?? curText,
+      isHandsFreeLocked: isHandsFreeLocked ?? curLocked,
+      startedAt: startedAt
+    )
+  }
+
+  func updateAudioLevel(_ level: Float) {
+    viewModel.wave.inputLevel = level
+  }
+
+  func showPolishing(label: String? = nil, placement: HUDScreenPlacement = .mouseScreen) {
+    ignoresMouseEvents = true
+    present(.polishing(label: label), placement: placement)
+  }
+
+  func showFallback(
+    text: String,
+    title: String? = nil,
+    isError: Bool = false,
+    canRetryInsert: Bool = false,
+    placement: HUDScreenPlacement = .mouseScreen,
+    autoDismissSeconds: TimeInterval? = nil
+  ) {
+    ignoresMouseEvents = false
+    let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Couldn't Insert"))
+    present(.fallback(text: text, title: effectiveTitle, isError: isError, canRetryInsert: canRetryInsert), placement: placement)
+    let dismissAfter = autoDismissSeconds ?? (isError ? 4.5 : nil)
+    if let delay = dismissAfter {
+      let token = generation
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        guard let self, self.generation == token else { return }
+        self.hide()
+      }
+    }
+  }
+
+  /// Success path: a near-instant, silent exit.
+  func hide() {
+    generation += 1
+    let token = generation
+    ignoresMouseEvents = true
+    guard isVisible else {
+      viewModel.state = .hidden
+      viewModel.isPresented = false
+      return
+    }
+    withAnimation(.easeOut(duration: 0.14)) {
+      viewModel.isPresented = false
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+      guard let self, self.generation == token else { return }
+      self.orderOut(nil)
+      self.viewModel.state = .hidden
+    }
+  }
+
+  private func present(_ state: HUDVisualState, placement: HUDScreenPlacement) {
+    generation += 1
+    if isVisible && viewModel.isPresented {
+      withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+        viewModel.state = state
+      }
+      return
+    }
+    var t = Transaction()
+    t.disablesAnimations = true
+    withTransaction(t) {
+      viewModel.state = state
+      viewModel.isPresented = false
+    }
+    positionOnScreen(placement: placement)
+    orderFrontRegardless()
+    let token = generation
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.generation == token else { return }
+      withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+        self.viewModel.isPresented = true
+      }
+    }
+  }
+
+  private func positionOnScreen(placement: HUDScreenPlacement) {
+    let screen: NSScreen
+    switch placement {
+    case .mainScreen:
+      screen = NSScreen.screens.first ?? NSScreen.main ?? NSScreen.screens[0]
+    case .mouseScreen:
+      let mouse = NSEvent.mouseLocation
+      screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+    let vf = screen.visibleFrame
+    let origin = NSPoint(
+      x: round(vf.midX - HUDMetrics.canvas.width / 2),
+      y: round(vf.minY + HUDMetrics.screenGap - HUDMetrics.bottomInset)
+    )
+    setFrame(NSRect(origin: origin, size: HUDMetrics.canvas), display: false)
+  }
+}
+
+/// Lets the fallback card's buttons respond to the first click without activating the app,
+/// while passing clicks outside the visible card straight through to apps underneath.
+private final class HUDHostingView<Content: View>: NSHostingView<Content> {
+  private weak var viewModel: HUDViewModel?
+
+  init(rootView: Content, viewModel: HUDViewModel) {
+    self.viewModel = viewModel
+    super.init(rootView: rootView)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  @available(*, unavailable)
+  required init(rootView: Content) {
+    fatalError("init(rootView:) has not been implemented")
+  }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override var mouseDownCanMoveWindow: Bool { false }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let vm = viewModel, case .fallback = vm.state else { return nil }
+    let cardW = max(HUDMetrics.cardWidth, vm.fallbackCardSize.width)
+    let cardH = max(84, vm.fallbackCardSize.height)
+    let originX = (bounds.width - cardW) * 0.5
+    let cardRect = NSRect(x: originX, y: HUDMetrics.bottomInset, width: cardW, height: cardH)
+    guard cardRect.contains(point) else { return nil }
+    return super.hitTest(point)
+  }
+}

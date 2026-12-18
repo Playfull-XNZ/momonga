@@ -1,0 +1,334 @@
+import AppKit
+import SwiftUI
+
+struct DictationHUDView: View {
+  @ObservedObject var vm: HUDViewModel
+
+  private var pillMode: VoicePill.Mode? {
+    switch vm.state {
+    case .recording(let text, let locked, let startedAt):
+      return .listening(text: text, locked: locked, startedAt: startedAt)
+    case .polishing(let label):
+      return .thinking(label: label)
+    default:
+      return nil
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      Spacer(minLength: 0)
+      Group {
+        if let mode = pillMode {
+          VoicePill(mode: mode, wave: vm.wave)
+            .transition(.opacity)
+        } else if case .fallback(let text, let title, let isError, let canRetryInsert) = vm.state {
+          FallbackCard(
+            text: text,
+            title: title,
+            isError: isError,
+            canRetryInsert: canRetryInsert,
+            onCopy: { vm.onCopyFallback?() },
+            onRetry: { vm.onRetryFallback?() },
+            onHistory: { vm.onOpenHistory?() },
+            onDismiss: { vm.onDismissFallback?() }
+          )
+          .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+            if newSize.width > 0 && newSize.height > 0 {
+              vm.fallbackCardSize = newSize
+            }
+          }
+          .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+        }
+      }
+      .scaleEffect(vm.isPresented ? 1 : 0.8, anchor: .bottom)
+      .opacity(vm.isPresented ? 1 : 0)
+      .offset(y: vm.isPresented ? 0 : 8)
+    }
+    .padding(.bottom, HUDMetrics.bottomInset)
+    .frame(width: HUDMetrics.canvas.width, height: HUDMetrics.canvas.height)
+  }
+}
+
+// MARK: - Voice pill (listening ↔ thinking share one glass body so it morphs)
+
+struct VoicePill: View {
+  enum Mode: Equatable {
+    case listening(text: String, locked: Bool, startedAt: Date)
+    case thinking(label: String?)
+  }
+
+  let mode: Mode
+  let wave: WaveformModel
+
+  private var text: String {
+    switch mode {
+    case .listening(let t, _, _): return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    case .thinking(let label): return label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+  }
+
+  private var thinking: Bool {
+    if case .thinking = mode { return true }
+    return false
+  }
+
+  private var handsFreeInfo: Date? {
+    if case .listening(_, let locked, let startedAt) = mode, locked { return startedAt }
+    return nil
+  }
+
+  var body: some View {
+    let hasTrailingContent = !text.isEmpty || handsFreeInfo != nil
+    HStack(spacing: 0) {
+      ZStack {
+        WaveformBars(wave: wave)
+          .opacity(thinking ? 0 : 1)
+          .scaleEffect(thinking ? 0.6 : 1)
+        ThinkingDots()
+          .opacity(thinking ? 1 : 0)
+          .scaleEffect(thinking ? 1 : 0.6)
+      }
+      .frame(width: HUDMetrics.waveWidth, height: HUDMetrics.barMaxHeight + 2)
+
+      if !text.isEmpty {
+        TailText(text: text, maxWidth: HUDMetrics.maxTextWidth, isSecondary: thinking)
+          .padding(.leading, HUDMetrics.textGap)
+          .transition(.opacity)
+      }
+
+      if let startedAt = handsFreeInfo {
+        HandsFreeBadge(startedAt: startedAt)
+          .padding(.leading, text.isEmpty ? 9 : 8)
+          .transition(.opacity)
+      }
+    }
+    .padding(.horizontal, hasTrailingContent ? HUDMetrics.textPadding : (HUDMetrics.idleWidth - HUDMetrics.waveWidth) / 2)
+    .frame(height: HUDMetrics.pillHeight)
+    .hudGlass(Capsule(style: .circular))
+    .animation(.spring(response: 0.4, dampingFraction: 0.86), value: hasTrailingContent)
+    .animation(.easeInOut(duration: 0.25), value: thinking)
+  }
+}
+
+private struct HandsFreeBadge: View {
+  let startedAt: Date
+
+  var body: some View {
+    TimelineView(.periodic(from: startedAt, by: 1.0)) { ctx in
+      let sec = max(0, Int(ctx.date.timeIntervalSince(startedAt)))
+      HStack(spacing: 4) {
+        Circle()
+          .fill(Color.danger.opacity(0.9))
+          .frame(width: 5.5, height: 5.5)
+        if sec >= 3 {
+          Text(String(format: "%d:%02d", sec / 60, sec % 60))
+            .font(.system(size: 11, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
+  }
+}
+
+private struct WaveformBars: View {
+  let wave: WaveformModel
+
+  var body: some View {
+    TimelineView(.animation) { ctx in
+      let bars = wave.sample(at: ctx.date.timeIntervalSinceReferenceDate)
+      HStack(alignment: .center, spacing: HUDMetrics.barGap) {
+        ForEach(0..<bars.count, id: \.self) { i in
+          Capsule()
+            .fill(.primary.opacity(0.92))
+            .frame(width: HUDMetrics.barWidth, height: max(HUDMetrics.barWidth, bars[i] * HUDMetrics.barMaxHeight))
+        }
+      }
+    }
+  }
+}
+
+private struct ThinkingDots: View {
+  var body: some View {
+    TimelineView(.animation) { ctx in
+      let t = ctx.date.timeIntervalSinceReferenceDate
+      HStack(spacing: 5) {
+        ForEach(0..<3, id: \.self) { i in
+          let p = 0.5 + 0.5 * sin(t * 4.2 - Double(i) * 0.9)
+          Circle()
+            .fill(.primary)
+            .frame(width: 5, height: 5)
+            .opacity(0.28 + 0.72 * p)
+            .scaleEffect(0.78 + 0.32 * p)
+        }
+      }
+    }
+  }
+}
+
+/// Single line that keeps the newest words visible and softly fades the overflow on the left.
+private struct TailText: View {
+  let text: String
+  let maxWidth: CGFloat
+  var isSecondary: Bool = false
+  @State private var natural: CGFloat = 0
+
+  var body: some View {
+    let overflow = natural > maxWidth
+    Text(text)
+      .font(.system(size: isSecondary ? 12.5 : 13.5, weight: .medium))
+      .foregroundStyle(isSecondary ? .secondary : .primary)
+      .lineLimit(1)
+      .fixedSize()
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { natural = $0 }
+      .frame(width: min(max(natural, 1), maxWidth), alignment: .trailing)
+      .clipped()
+      .mask(
+        LinearGradient(
+          stops: overflow
+            ? [.init(color: .clear, location: 0), .init(color: .black, location: 0.14), .init(color: .black, location: 1)]
+            : [.init(color: .black, location: 0), .init(color: .black, location: 1)],
+          startPoint: .leading, endPoint: .trailing
+        )
+      )
+      .animation(.spring(response: 0.36, dampingFraction: 0.88), value: natural)
+  }
+}
+
+// MARK: - Fallback card
+
+private struct FallbackCard: View {
+  let text: String
+  let title: String
+  let isError: Bool
+  let canRetryInsert: Bool
+  let onCopy: () -> Void
+  let onRetry: () -> Void
+  let onHistory: () -> Void
+  let onDismiss: () -> Void
+  @State private var copied = false
+  @State private var hoverRetry = false
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 7) {
+        Circle()
+          .fill(isError ? Color.danger : Color.warn)
+          .frame(width: 6, height: 6)
+        Text(title)
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        if !isError {
+          HUDIconButton(symbol: "clock.arrow.circlepath", help: L("查看听写记录", "View Dictation History"), action: onHistory)
+        }
+        HUDIconButton(symbol: "xmark", help: L("关闭 (Esc)", "Dismiss (Esc)"), action: onDismiss)
+      }
+
+      Text(text)
+        .font(.system(size: 13.5))
+        .lineSpacing(2.5)
+        .foregroundStyle(.primary)
+        .lineLimit(5)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+      if !isError {
+        HStack(spacing: 8) {
+          Spacer()
+          if canRetryInsert {
+            Button(action: onRetry) {
+              HStack(spacing: 4) {
+                Image(systemName: "arrow.uturn.backward")
+                  .font(.system(size: 10, weight: .semibold))
+                Text(L("重试填入", "Retry Insert"))
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .foregroundStyle(scheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.84))
+              .padding(.horizontal, 12)
+              .frame(height: 28)
+              .background(
+                Capsule(style: .circular).fill(
+                  scheme == .dark
+                    ? Color.white.opacity(hoverRetry ? 0.16 : 0.10)
+                    : Color.black.opacity(hoverRetry ? 0.10 : 0.06)
+                )
+              )
+              .contentShape(Capsule(style: .circular))
+            }
+            .buttonStyle(.plain)
+            .onHover { hoverRetry = $0 }
+          }
+
+          Button {
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { onCopy() }
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 10.5, weight: .semibold))
+              Text(copied ? L("已拷贝", "Copied") : L("拷贝", "Copy"))
+                .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 13)
+            .frame(height: 28)
+            .background(Capsule(style: .circular).fill(Color.accentColor))
+            .contentShape(Capsule(style: .circular))
+          }
+          .buttonStyle(.plain)
+        }
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 12)
+    .padding(.bottom, isError ? 14 : 12)
+    .frame(width: HUDMetrics.cardWidth)
+    .hudGlass(RoundedRectangle(cornerRadius: 20, style: .continuous))
+  }
+}
+
+private struct HUDIconButton: View {
+  let symbol: String
+  let help: String
+  let action: () -> Void
+  @State private var hovering = false
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(hovering ? Color.primary : Color.secondary)
+        .frame(width: 24, height: 24)
+        .background(Circle().fill(hovering ? Color.primary.opacity(0.1) : .clear))
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .help(help)
+    .onHover { hovering = $0 }
+  }
+}
+
+// MARK: - Glass
+
+private struct HUDGlass<S: Shape>: ViewModifier {
+  let shape: S
+
+  func body(content: Content) -> some View {
+    if #available(macOS 26.0, *) {
+      content.glassEffect(.regular, in: shape)
+    } else {
+      content
+        .background(.regularMaterial, in: shape)
+        .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+    }
+  }
+}
+
+extension View {
+  fileprivate func hudGlass<S: Shape>(_ shape: S) -> some View { modifier(HUDGlass(shape: shape)) }
+}
