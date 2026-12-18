@@ -45,7 +45,7 @@ The [librime build](https://github.com/rime/librime/blob/33e78140250125871856cdc
 
 ## Bundled input data
 
-The following source snapshots contain matching Git blobs for the 30 scheme, configuration and dictionary files and the two grammar models imported from Squirrel's `SharedSupport`. Each linked repository includes the [LGPL v3 text](licenses/LGPL-3.0.txt). File-level copyright, attribution and license notices remain in the data files.
+The following source snapshots contain the original schemes, configuration and dictionary files imported from Squirrel's `SharedSupport`. Momonga removes the unavailable Quick5 entry from the staged `default.yaml` (2026-12-18). Each linked repository includes the [LGPL v3 text](licenses/LGPL-3.0.txt). File-level copyright, attribution and license notices remain in the data files.
 
 | Data | Matching source |
 | --- | --- |
@@ -56,7 +56,6 @@ The following source snapshots contain matching Git blobs for the 30 scheme, con
 | Luna Pinyin and Quanpin | [rime-luna-pinyin](https://github.com/rime/rime-luna-pinyin/tree/84685a7e7793e43278ca29368977b79d74d37a03) |
 | Stroke | [rime-stroke](https://github.com/rime/rime-stroke/tree/1e8fff9b9494ddec23b0cbc526bcfd8171a6fd48) |
 | Terra Pinyin | [rime-terra-pinyin](https://github.com/rime/rime-terra-pinyin/tree/723e51bc266cf9464530c1ddedb856aa18e3da34) |
-| Octagram configuration and traditional Chinese models | [grammar.yaml](https://github.com/lotem/rime-octagram-data/tree/8ceef1b42eb77e86501382a52e85c309c0f2f04c) and [Hant model files](https://github.com/lotem/rime-octagram-data/tree/97bf55046aad163c3d1881abae5312040b1bbed9) |
 
 - Four Cangjie dictionary headers specify GPL without a version. They credit the 五倉世紀 tables, 惜緣 and 佛振. The repository also includes LGPL v3. Both statements are preserved.
 - Luna Pinyin and Terra Pinyin credit [CC-CEDICT](https://cc-cedict.org/wiki/), maintained by its contributors and published by MDBG. The Terra dictionary names [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) for that reference. Luna also credits Android Pinyin, Chewing, 三拼簡繁詞庫, OpenCC and 萌典.

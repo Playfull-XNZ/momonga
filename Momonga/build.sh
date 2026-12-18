@@ -18,7 +18,7 @@ BIN="$APP/Contents/MacOS/$EXEC_NAME"
 sources=("$ROOT/MomongaIME/sources/IMKTransport.swift")
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find "$SRC" -name '*.swift' -print0)
 mkdir -p "$APP/Contents/MacOS"
-swiftc -O \
+swiftc -Osize \
   -module-name Momonga \
   -parse-as-library \
   -target "$MOMONGA_ARCH-apple-macos15.0" \
@@ -108,7 +108,7 @@ if [ -f "$ROOT/MomongaIME/resources/rime-zhong.pdf" ]; then
 fi
 ditto "$APP_DIR/Resources/Runtime" "$APP/Contents/Resources/Runtime"
 install_notices
-(cd "$STAGE" && /usr/bin/zip -q -X -y -r "$APP/Contents/Resources/MomongaIME.zip" Momonga.app -x '*/.DS_Store' '*/._*')
+(cd "$STAGE" && /usr/bin/zip -9 -q -X -y -r "$APP/Contents/Resources/MomongaIME.zip" Momonga.app -x '*/.DS_Store' '*/._*')
 if [[ -n "${MOMONGA_UPDATE_PUBLIC_KEY:-}" ]]; then
   plutil -insert MomongaUpdatePublicKey -string "$MOMONGA_UPDATE_PUBLIC_KEY" "$APP/Contents/Info.plist"
 fi

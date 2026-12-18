@@ -1,3 +1,13 @@
+select_runtime_arch() {
+  local binary="$1" arches
+  arches="$(lipo -archs "$binary")" || return 1
+  if [[ "$arches" != "$MOMONGA_ARCH" ]]; then
+    lipo "$binary" -thin "$MOMONGA_ARCH" -output "$WORK/runtime-slice" || return 1
+    chmod 755 "$WORK/runtime-slice" && mv -f "$WORK/runtime-slice" "$binary" || return 1
+  fi
+  [[ "$(lipo -archs "$binary")" == "$MOMONGA_ARCH" ]]
+}
+
 # Reuse only identical Rime binaries signed by the selected release identity.
 # Work on private copies so neither the reference build nor the input is stripped.
 reuse_signed_component() {
@@ -9,6 +19,8 @@ reuse_signed_component() {
   cp -X "$source" "$candidate" || return 1
   codesign --verify --all-architectures --strict \
     -R="anchor apple generic and certificate leaf = H\"$SIGN_ID\"" "$candidate" || return 1
+  select_runtime_arch "$candidate" || return 1
+  codesign --verify --strict -R="anchor apple generic and certificate leaf = H\"$SIGN_ID\"" "$candidate" || return 1
   arches=$(lipo -archs "$component") || return 1
   [[ -n "$arches" ]] || return 1
   for arch in $arches; do

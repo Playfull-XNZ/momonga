@@ -10,8 +10,9 @@ arch="${MOMONGA_ARCH:-$(uname -m)}"
 [[ "$(lipo -archs "$studio/Contents/MacOS/Momonga")" = "$arch" ]]
 [[ "$(lipo -archs "$ime/Contents/MacOS/MomongaIME")" = "$arch" ]]
 for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
-  lipo "$component" -verify_arch "$arch"
+  [[ "$(lipo -archs "$component")" == "$arch" ]]
 done
+bash scripts/check-size.sh "$stage"
 for app in "$studio" "$ime"; do
   codesign --verify --deep --strict "$app"
   codesign -d -v "$app" 2>&1 | grep 'flags=.*runtime' >/dev/null

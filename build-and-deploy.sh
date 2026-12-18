@@ -30,6 +30,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
 for dir in SharedSupport Resources Frameworks/rime-plugins; do
   ditto "$SEED/$dir" "$APP/Contents/$dir"
 done
+# The fallback schemas load grammar:/hant? only when the optional models
+# are installed. Wanxiang uses its own separately installed language model.
+rm "$APP/Contents/SharedSupport/"{grammar.yaml,zh-hant-t-essay-bgc.gram,zh-hant-t-essay-bgw.gram}
+# The pinned runtime lists Quick5 but does not ship its schema.
+sed -i '' 's/^  - schema: quick5$/  # Momonga (2026-12-18): quick5 is not bundled./' "$APP/Contents/SharedSupport/default.yaml"
 cp "$SEED/Frameworks/librime.1.dylib" "$APP/Contents/Frameworks/"
 cp "$SEED/MacOS/rime_deployer" "$SEED/MacOS/rime_dict_manager" "$APP/Contents/MacOS/"
 cp "$ROOT/MomongaIME/data/squirrel.yaml" "$APP/Contents/SharedSupport/"
@@ -38,7 +43,7 @@ install_notices
 FW="$APP/Contents/Frameworks"
 
 echo "==> Compiling $EXEC_NAME (module-name: $EXEC_NAME)..."
-swiftc -O \
+swiftc -Osize \
   -module-name "$EXEC_NAME" \
   -enable-bare-slash-regex \
   -target "$MOMONGA_ARCH-apple-macos15.0" \
@@ -258,7 +263,7 @@ plutil -replace menu_open_config_folder -string "Open Config Folder" "$APP/Conte
 
 source "$ROOT/scripts/signed-runtime.sh"
 for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/rime_*; do
-  lipo "$component" -verify_arch "$MOMONGA_ARCH"
+  select_runtime_arch "$component"
   if reuse_signed_component "$component"; then
     echo "Reused verified signature: ${component##*/}"
   else

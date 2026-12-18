@@ -37,6 +37,7 @@ fi
 COPYFILE_DISABLE=1 /usr/bin/tar -czf "$WORK/$NAME" --format=ustar \
   --uid 0 --gid 0 --numeric-owner --no-acls --no-fflags --no-xattrs --no-mac-metadata \
   --exclude '.DS_Store' --exclude '._*' -C "$INPUT" 小飞鼠.app Momonga.app
+bash "$ROOT/scripts/check-size.sh" "$INPUT" "$WORK/$NAME"
 cat > "$WORK/main.swift" <<'SWIFT'
 import CryptoKit
 import Foundation

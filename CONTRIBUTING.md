@@ -4,6 +4,8 @@ Build both components from the [repository root](docs/guide.md#构建与测试).
 
 ## Testing
 
+For each architecture, keep both the release archive and the combined app bundles below 50,000,000 bytes each. Bundle size includes the embedded input method. Separately downloaded dictionaries and models are excluded.
+
 Run `bash Tests/run.sh` with `MOMONGA_STAGE` set to the directory containing both staged apps. The suite checks bundle contents and signatures, provider responses, shortcut handling, audio ordering, local worker failure, dictionary deployment through librime, restore failures, sync checkpoints and update rollback. It uses temporary processes and simulated clients. It does not register a macOS input source.
 
 Before a release, test a clean installation and an upgrade in a separate macOS account on the minimum and current supported systems. Include both appearances, input source switching, Chrome and Spotlight, secure fields, application changes while dictating, offline operation and an iCloud merge between two devices. Test the signed upgrade and rollback with a previous release.
@@ -18,6 +20,6 @@ Before a release, test a clean installation and an upgrade in a separate macOS a
 6. Publish `Momonga-v<version>-macOS-arm64.tar.gz`, `Momonga-v<version>-macOS-x86_64.tar.gz` and their detached `.tar.gz.sig` files together with the SHA-256, release notes and corresponding source. Use tag `v<version>`. Check that the GitHub API returns the expected SHA-256 digests and sizes for both pairs, including two 64-byte signatures. Never upload a `.zip` asset. The v1.2.0 updater attempts to install any ZIP and replaces the input method signature. A tarball directs those users to the release page for manual installation.
 7. Include the exact source tree, build instructions, scripts, license notices and sources required for bundled components. Check the [dependency inventory](THIRD_PARTY_NOTICES.md) against the actual binaries and retain corresponding source archives. Keep the tag and release assets immutable.
 
-For repeat releases, set `MOMONGA_SIGNED_RUNTIME` to the path of a previously signed `Momonga.app` and use the signing certificate's 40-digit SHA-1 fingerprint as `MOMONGA_SIGN_ID`. The build verifies each nested signature against the selected certificate and compares the unsigned bytes with the pinned runtime. It signs changed or missing components and always signs both outer apps. No permanent Keychain access is required.
+For repeat releases, set `MOMONGA_SIGNED_RUNTIME` to the path of a previously signed `Momonga.app` containing the target architecture and use the signing certificate's 40-digit SHA-1 fingerprint as `MOMONGA_SIGN_ID`. The build verifies each nested signature against the selected certificate and compares the unsigned bytes for the target architecture with the pinned runtime. It signs changed or missing components and always signs both outer apps. No permanent Keychain access is required.
 
 Publish security changes with migration instructions. A change of update verification key or signing team requires a separately verified manual upgrade.
