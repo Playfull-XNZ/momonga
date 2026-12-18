@@ -42,7 +42,7 @@ struct VoicePage: View {
       FormSection(
         L("输入方式", "Input Behavior"),
         footer: effectiveInlineLive
-          ? L("开启后按下快捷键即切至小飞鼠；仅支持流式识别引擎。", "Switches to Momonga immediately on press. Requires a streaming recognition engine.")
+          ? L("启用后按下快捷键即切换至小飞鼠输入法；仅适用于支持实时流式识别的引擎。", "When enabled, Momonga switches immediately on press. Requires a streaming recognition engine.")
           : nil
       ) {
         Card {
@@ -56,7 +56,7 @@ struct VoicePage: View {
           } else {
             SettingRow(
               title: L("光标处实时显示", "Live Preview at Cursor"),
-              detail: L("当前引擎（\(settings.activeASRDisplayName)）不支持流式出字", "\(settings.activeASRDisplayName) doesn't support live streaming"),
+              detail: L("当前引擎（\(settings.activeASRDisplayName)）不支持实时流式显示", "\(settings.activeASRDisplayName) does not support live streaming"),
               icon: "text.cursor"
             ) {
               Toggle("", isOn: .constant(false))
@@ -74,12 +74,12 @@ struct VoicePage: View {
                 }
                 .popover(isPresented: $showUnsupportedStreamingTip, arrowEdge: .trailing) {
                   VStack(alignment: .leading, spacing: 4) {
-                    Text(L("当前模型不支持流式显示", "Live Preview Unavailable"))
+                    Text(L("不支持实时流式显示", "Live Preview Unavailable"))
                       .font(.system(size: 12, weight: .semibold))
                       .foregroundStyle(.primary)
                     Text(L(
-                      "「\(settings.activeASRDisplayName)」为整句离线/批量识别，需在录音结束后一次填入；仅豆包、百炼与 Apple 本地听写支持光标处实时显示。",
-                      "\(settings.activeASRDisplayName) transcribes after recording ends. Use Doubao, DashScope, or Apple Dictation for live streaming at the cursor."
+                      "“\(settings.activeASRDisplayName)”在录音结束后一次性完成识别；仅豆包语音、阿里云百炼与 Apple 本地听写支持光标处实时显示。",
+                      "\(settings.activeASRDisplayName) transcribes after recording ends. Use Doubao Speech, Alibaba DashScope, or Apple Dictation for live preview at the cursor."
                     ))
                     .font(.rowDetail)
                     .foregroundStyle(.secondary)
@@ -97,8 +97,8 @@ struct VoicePage: View {
           RowDivider(leading: 54)
           Group {
             RadioRow(
-              title: L("填入时切输入法", "Switch Input Method on Insert"),
-              detail: L("录音时保持当前输入法，填入时切至小飞鼠并自动切回", "Keep your current input source while speaking; switch to Momonga to insert, then switch back"),
+              title: L("填入时切换输入法", "Switch Input Method on Insert"),
+              detail: L("录音时保持当前输入法，填入时自动切换至小飞鼠输入法并恢复原输入法", "Keep your current input source while speaking; switch to Momonga to insert, then switch back"),
               badge: L("推荐", "Recommended"),
               leadingColumnWidth: 26,
               selected: !effectiveInlineLive && settings.switchTiming == .switchLate
@@ -107,8 +107,8 @@ struct VoicePage: View {
             }
             RowDivider(leading: 54)
             RadioRow(
-              title: L("按下时切输入法", "Switch Input Method on Press"),
-              detail: L("按下快捷键即切至小飞鼠，提前锁定输入焦点", "Switch to Momonga immediately on press to lock input focus"),
+              title: L("按下时切换输入法", "Switch Input Method on Press"),
+              detail: L("按下快捷键时立即切换至小飞鼠输入法，提前锁定输入焦点", "Switch to Momonga immediately on press to lock input focus"),
               leadingColumnWidth: 26,
               selected: effectiveInlineLive || settings.switchTiming == .switchFirst
             ) {
@@ -120,26 +120,26 @@ struct VoicePage: View {
           RowDivider(leading: 54)
           ToggleRow(
             title: L("填入失败时自动拷贝", "Copy on Insert Failure"),
-            detail: L("无可用输入焦点时，将结果拷贝到剪贴板", "Copy text to the clipboard if no text field is focused"),
+            detail: L("无法定位输入焦点时，自动将结果拷贝至剪贴板", "Copy text to the clipboard if no text field is focused"),
             icon: "doc.on.clipboard",
             isOn: coordinator.binding(\.autoCopyOnFallback)
           )
           RowDivider(leading: 54)
           SettingRow(
             title: L("浮窗位置", "Overlay Display"),
-            detail: L("多显示器下的听写浮窗屏幕", "Which display shows the dictation overlay"),
+            detail: L("多显示器环境下听写浮窗的显示位置", "Choose which display shows the dictation overlay"),
             icon: "macwindow"
           ) {
             SegmentedControl(
               selection: coordinator.binding(\.hudScreenPlacement),
               options: [
-                SegmentOption(.mouseScreen, L("鼠标屏", "Cursor")),
-                SegmentOption(.mainScreen, L("主屏", "Main")),
+                SegmentOption(.mouseScreen, L("跟随指针", "Pointer")),
+                SegmentOption(.mainScreen, L("主屏幕", "Main")),
               ],
               size: .compact,
               distribution: .fill
             )
-            .frame(width: 148)
+            .frame(width: 164)
           }
         }
       }
@@ -154,8 +154,8 @@ struct VoicePage: View {
           )
           RowDivider(leading: 54)
           ToggleRow(
-            title: L("录音时压低音量", "Duck Audio While Recording"),
-            detail: L("听写时自动降低媒体音量，结束后恢复", "Lower media volume during dictation and restore afterward"),
+            title: L("录音时降低媒体音量", "Lower Media Volume While Recording"),
+            detail: L("听写期间自动降低其他音频音量，结束后恢复", "Temporarily lower other audio during dictation and restore it afterward"),
             icon: "speaker.minus",
             isOn: coordinator.binding(\.duckVolumeWhileRecording)
           )
@@ -371,16 +371,16 @@ struct HotKeyRecorderCard: View {
     let names = conflicts.map(\.displayString).joined(separator: L("、", ", "))
     return Group {
       if !coordinator.settings.dictationEnabled {
-        Text(L("开启听写后可修改快捷键", "Turn on dictation to edit shortcuts."))
+        Text(L("启用听写后可修改快捷键", "Enable dictation to edit shortcuts."))
       } else if coordinator.isRecording {
         Text(L("听写结束后可修改快捷键", "Finish dictation to edit shortcuts."))
       } else if !conflicts.isEmpty {
-        Text(L("\(names) 已被占用，点击键帽修改", "\(names) already in use. Click to change."))
+        Text(L("\(names) 已被占用，请点按以更改", "\(names) is already in use. Click to change."))
           .foregroundStyle(Color.warn)
       } else {
         Text(shortcuts.count == 1
-             ? L("点击修改快捷键", "Click to change shortcut")
-             : L("点击键帽修改对应的快捷键", "Click a shortcut to change it"))
+             ? L("点按以更改快捷键", "Click to change shortcut")
+             : L("点按对应键位以更改快捷键", "Click a shortcut to change it"))
       }
     }
     .font(.system(size: 12, weight: .medium))
@@ -419,7 +419,7 @@ struct HotKeyRecorderCard: View {
       }
       Text(pendingStandaloneModifier != .none
         ? L("松开 \(pendingStandaloneModifier.hintLabel) 确认", "Release \(pendingStandaloneModifier.hintLabel) to confirm")
-        : (hint ?? L("按下组合键，或单按 Fn / 右 ⌥ / 右 ⌘", "Press a key combo, or tap Fn / Right ⌥ / Right ⌘")))
+        : (hint ?? L("请按下组合键，或单独按下 Fn、右 ⌥ 或右 ⌘", "Press a key combination, or tap Fn, Right ⌥, or Right ⌘")))
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(hint == nil ? Color.accentColor : Color.warn)
     }
@@ -452,7 +452,7 @@ struct HotKeyRecorderCard: View {
       return
     }
     if shortcuts.contains(spec) {
-      hint = L("\(spec.displayString) 已添加，请换一个快捷键", "\(spec.displayString) is already set. Try another shortcut.")
+      hint = L("\(spec.displayString) 已添加，请选择其他快捷键", "\(spec.displayString) is already assigned. Choose another shortcut.")
       return
     }
     var updated = shortcuts
@@ -552,8 +552,8 @@ struct HotKeyRecorderCard: View {
     let spec = HotKeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: mods)
     guard spec.isRecordable else {
       hint = wasFnHeld
-        ? L("Fn 仅支持单按，请搭配 ⌃ ⌥ ⇧ ⌘ 录制组合键", "Use Fn alone or combine a key with ⌃ ⌥ ⇧ ⌘.")
-        : L("按下组合键，或单按 Fn / 右 ⌥ / 右 ⌘", "Press a key combo, or tap Fn / Right ⌥ / Right ⌘")
+        ? L("Fn 仅支持单独使用，请使用 ⌃ ⌥ ⇧ ⌘ 录制组合键", "Fn can only be used alone. Use ⌃ ⌥ ⇧ ⌘ to record a key combination.")
+        : L("请按下组合键，或单独按下 Fn、右 ⌥ 或右 ⌘", "Press a key combination, or tap Fn, Right ⌥, or Right ⌘")
       NSSound.beep()
       return nil
     }

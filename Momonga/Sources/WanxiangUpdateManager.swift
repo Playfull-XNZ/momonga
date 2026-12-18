@@ -16,7 +16,7 @@ enum CloudUpdateKind: String, CaseIterable, Identifiable {
   var title: String {
     switch self {
     case .wanxiangDicts: return L("万象词库", "Wanxiang Dictionaries")
-    case .wanxiangSchema: return L("万象拼音方案", "Wanxiang Schema")
+    case .wanxiangSchema: return L("万象拼音方案", "Wanxiang Pinyin Scheme")
     case .wanxiangGrammar: return L("万象语法模型", "Wanxiang Grammar Model")
     case .icePinyin: return PinyinScheme.ice.title
     case .switchScheme: return L("切换拼音方案", "Switch Pinyin Scheme")
@@ -309,7 +309,7 @@ final class WanxiangUpdateManager: ObservableObject {
         remoteMomongaRelease = rel
       case .failure(let err):
         remoteMomongaRelease = nil
-        momongaError = L("小飞鼠发布源检查失败：\(err.localizedDescription)", "Momonga repo check failed: \(err.localizedDescription)")
+        momongaError = L("小飞鼠发布源检查失败：\(err.localizedDescription)", "Failed to check Momonga updates: \(err.localizedDescription)")
       }
     } else {
       remoteMomongaRelease = nil
@@ -390,8 +390,8 @@ final class WanxiangUpdateManager: ObservableObject {
         if !dataQueue.isEmpty {
           try await self.updateData(dataQueue, selection: selection)
           if let selection {
-            self.lastActionFeedback = (true, L("已切换到", "Switched to ") + selection.title)
-          } else if !silent { self.lastActionFeedback = (true, L("万象更新已部署", "Wanxiang updates deployed")) }
+            self.lastActionFeedback = (true, L("已切换至", "Switched to ") + selection.title)
+          } else if !silent { self.lastActionFeedback = (true, L("万象拼音更新已安装", "Wanxiang updates installed")) }
         }
         if queue.contains(.momongaApp) {
           self.batchIndex = queue.count
@@ -425,7 +425,7 @@ final class WanxiangUpdateManager: ObservableObject {
           apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/dict-nightly",
           assetName: "base-dicts.zip")
         if let date = asset.updatedAt, let prior = meta.dictAssetUpdatedAt, date < prior {
-          throw Self.makeError(L("拒绝安装旧版词库", "Refusing dictionary downgrade"))
+          throw Self.makeError(L("无法安装旧版词库", "Cannot install an older dictionary version"))
         }
         remoteDicts = asset
       case .wanxiangSchema:
@@ -434,7 +434,7 @@ final class WanxiangUpdateManager: ObservableObject {
           assetName: "rime-wanxiang-base.zip")
         guard asset.digest == WanxiangInstall.schemaDigest,
               Self.compareSemver(Self.normalizeVersion(asset.versionLabel), Self.normalizeVersion(localSchemaVersion)) >= 0 else {
-          throw Self.makeError(L("该方案版本未通过本地清单校验，已保留现有方案", "Unreviewed or older schema. Installed version retained."))
+          throw Self.makeError(L("该方案版本未通过本地校验，已保留现有方案", "Scheme verification failed or version is older. Kept current version."))
         }
         remoteSchema = asset
       case .wanxiangGrammar:
@@ -442,7 +442,7 @@ final class WanxiangUpdateManager: ObservableObject {
           apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
           assetName: WanxiangInstall.grammarName)
         guard asset.digest == WanxiangInstall.grammarDigest else {
-          throw Self.makeError(L("模型不在当前校验清单内", "Unknown grammar model digest"))
+          throw Self.makeError(L("语法模型未通过校验", "Grammar model failed verification"))
         }
         remoteGrammar = asset
       case .icePinyin:
@@ -480,7 +480,7 @@ final class WanxiangUpdateManager: ObservableObject {
           throw Self.makeError(L("部署失败，已尝试恢复上个版本", "Deployment failed. Attempted to restore previous version."))
         }
         if let selection, PinyinScheme.deployed(at: install.root) != selection {
-          throw Self.makeError(L("拼音方案未生效，已尝试恢复", "Schema switch was not confirmed. Attempted rollback."))
+          throw Self.makeError(L("拼音方案未生效，已尝试恢复原有配置", "Pinyin scheme switch could not be confirmed. Restored previous configuration."))
         }
         return hashes
       } catch {
@@ -577,7 +577,7 @@ final class WanxiangUpdateManager: ObservableObject {
 
   func cancelUpdate() {
     guard !isCommitting else { return }
-    activePhase = L("正在取消…", "Cancelling…")
+    activePhase = L("正在取消…", "Canceling…")
     activeDownloadTask?.cancel()
     activeSessionDownload?.cancel()
   }
@@ -588,7 +588,7 @@ final class WanxiangUpdateManager: ObservableObject {
           digest.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil,
           url.scheme == "https", url.host == "github.com", url.path.contains("/releases/download/"),
           url.user == nil, url.password == nil, url.port == nil else {
-      throw Self.makeError(L("下载地址、大小或校验信息无效", "Invalid download URL, size or digest"))
+      throw Self.makeError(L("下载地址、文件大小或校验信息无效", "Invalid download URL, file size, or checksum"))
     }
     try Task.checkCancellation()
     defer { activeSessionDownload = nil }
@@ -646,7 +646,7 @@ final class WanxiangUpdateManager: ObservableObject {
           let dlURL = URL(string: dlStr), dlURL.host == "github.com",
           dlURL.path == "/" + url.pathComponents.dropFirst(2).prefix(2).joined(separator: "/")
             + "/releases/download/" + tag + "/" + assetName else {
-      throw makeError(L("未找到更新文件 \(assetName)", "Asset \(assetName) not found"))
+      throw makeError(L("未找到更新文件 \(assetName)", "Update file \(assetName) not found"))
     }
     let size = (matched["size"] as? NSNumber)?.int64Value ?? 0
     let dateStr = (matched["updated_at"] as? String) ?? (obj["published_at"] as? String)

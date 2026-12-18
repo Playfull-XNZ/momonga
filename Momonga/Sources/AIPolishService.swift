@@ -90,8 +90,8 @@ enum AIPolishService {
         text: trimmed,
         usedLLM: false,
         error: L(
-          "请先在「整理」中填写 \(settings.llmProvider.displayName) API Key。",
-          "Enter your \(settings.llmProvider.displayName) API Key in Polish first."
+          "请先在“AI 整理”中填写 \(settings.llmProvider.displayName) API Key。",
+          "Enter your \(settings.llmProvider.displayName) API Key under AI Polish first."
         ),
         usage: nil
       )
@@ -105,7 +105,7 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在「整理」中填写有效的接口地址。", "Enter a valid endpoint URL in Polish first."),
+        error: L("请先在“AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL under AI Polish first."),
         usage: nil
       )
     }
@@ -115,7 +115,7 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在「整理」中填写模型名称。", "Enter a model name in Polish first."),
+        error: L("请先在“AI 整理”中填写模型名称。", "Enter a model name under AI Polish first."),
         usage: nil
       )
     }
@@ -478,7 +478,7 @@ enum AIPolishService {
           isAvailable: false,
           canOpenSettings: true,
           summary: L("未开启", "Not Enabled"),
-          detail: L("请在「系统设置 › Apple 智能与 Siri」中开启", "Turn on in System Settings › Apple Intelligence & Siri."),
+          detail: L("请在“系统设置”›“Apple 智能与 Siri”中启用。", "Enable in System Settings › Apple Intelligence & Siri."),
           supportsChinese: supportsZh
         )
       case .unavailable(.modelNotReady):

@@ -30,7 +30,7 @@ struct PolishPage: View {
       }
 
       if settings.usesLocalRecognition && !settings.allowCloudPolishForLocalASR {
-        Text(L("当前仅使用本机整理。如需云端整理，请在「语音识别」中开启。", "Polish stays on this Mac. You can allow cloud polish under Speech Recognition."))
+        Text(L("当前仅使用本机整理。如需使用云端整理服务，请在“语音识别”中启用。", "Polish stays on this Mac. You can allow cloud polish under Speech Recognition."))
           .font(.rowDetail)
           .foregroundStyle(.secondary)
       }
@@ -375,7 +375,7 @@ private struct PolishModelSection: View {
     } else {
       SettingRow(
         title: L("可用状态", "Status"),
-        detail: L("由豆包语音在转写时同步去除口癖，无额外耗时", "Removes filler words during transcription with zero added latency")
+        detail: L("由豆包语音在转写过程中同步去除语气词，无额外延迟", "Removes filler words during transcription with zero added latency")
       ) {
         StatusPill(text: L("已就绪", "Ready"), color: .ok, symbol: "checkmark")
       }
@@ -396,7 +396,7 @@ private struct PolishModelSection: View {
     }
 
     if !isOpenAIOAuth {
-      FieldRow(title: L("温度", "Temperature"), detail: L("越低越贴近原话", "Lower stays closer to the original wording")) {
+      FieldRow(title: L("温度", "Temperature"), detail: L("数值越低，结果越贴近原始表述", "Lower values stay closer to the original wording")) {
         HStack(spacing: 12) {
           Slider(value: Binding(
             get: { settings.llmTemperature },
@@ -446,10 +446,9 @@ private struct PolishModelSection: View {
       return L("内容不留存于云端历史；各模式配置独立保存。", "Not saved to cloud chat history. Each mode saves its own configuration.")
     }
     if preset == .ollama {
-      return L(
-        "转写文本将发送至 " + settings.transcriptDestination,
-        "Transcript destination · " + settings.transcriptDestination
-      )
+      return settings.isLocalPolish
+        ? L("转写文本仅在本机处理；各模式配置独立保存，整理失败时保留原文。", "Transcripts stay on this Mac. Each mode saves its own configuration; falls back to raw text on error.")
+        : L("转写文本将发送至 \(settings.transcriptDestination)；各模式配置独立保存。", "Transcripts are sent to \(settings.transcriptDestination). Each mode saves its own configuration.")
     }
     return L("各模式配置独立保存，整理失败时保留原文。", "Each mode saves its own configuration; falls back to raw text on error.")
   }
@@ -600,7 +599,7 @@ private struct PolishModelSection: View {
         }
       case .failure(let err):
         if !silent {
-          ollamaNotice = L("获取失败：\(err.localizedDescription)", "Failed to fetch: \(err.localizedDescription)")
+          ollamaNotice = L("获取模型列表失败：\(err.localizedDescription)", "Failed to fetch models: \(err.localizedDescription)")
         }
       }
     }
@@ -763,7 +762,7 @@ private struct PromptSection: View {
         .font(.rowDetail)
         .foregroundStyle(Color.accentColor)
       } else {
-        Button(L("基于此自定义", "Customize Prompt")) {
+        Button(L("自定义提示词", "Customize Prompt")) {
           if hasCustomPromptEdits {
             confirmOverwritePrompt = true
           } else {
@@ -811,7 +810,7 @@ private struct PromptSection: View {
                 Text(mode == .smart ? L("智能整理提示词", "Smart Polish Prompt") : L("轻度整理提示词", "Light Polish Prompt"))
                   .font(.rowTitle)
                   .foregroundStyle(.primary)
-                Text(showBuiltIn ? L("收起", "Hide") : L("查看内置规则", "View built-in instructions"))
+                Text(showBuiltIn ? L("收起", "Hide") : L("查看内置提示词", "View built-in prompt"))
                   .font(.rowDetail)
                   .foregroundStyle(.secondary)
               }
@@ -852,7 +851,7 @@ private struct PromptSection: View {
         }
       }
     } message: {
-      Text(L("将用当前内置规则替换你已编辑的自定义提示词。", "This replaces your edited custom prompt with the built-in template."))
+      Text(L("此操作将使用当前内置提示词覆盖已编辑的自定义内容。", "This replaces your custom prompt edits with the built-in prompt."))
     }
     .alert(L("恢复默认提示词模板？", "Reset Custom Prompt to Default?"), isPresented: $confirmResetTemplate) {
       Button(L("取消", "Cancel"), role: .cancel) {}
@@ -860,7 +859,7 @@ private struct PromptSection: View {
         coordinator.updateSettings { $0.customSystemPrompt = AppSettings.defaultLightPrompt }
       }
     } message: {
-      Text(L("将清空你当前的自定义修改，恢复为默认轻度整理模板。", "This discards your custom prompt edits and restores the default template."))
+      Text(L("此操作将放弃当前的自定义修改，并恢复为默认轻度整理模板。", "This discards your custom prompt edits and restores the default template."))
     }
   }
 }

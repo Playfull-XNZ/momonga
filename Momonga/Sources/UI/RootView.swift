@@ -29,7 +29,7 @@ struct StudioRootView: View {
     .disabled(coordinator.applyingConfiguration)
     .overlay {
       if coordinator.applyingConfiguration {
-        ProgressView(L("正在应用配置…", "Applying settings…"))
+        ProgressView(L("正在应用设置…", "Applying settings…"))
           .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
       }
     }
@@ -209,13 +209,15 @@ private struct SidebarStatus: View {
 
   private var state: (text: String, color: Color, glow: Bool) {
     if !coordinator.settings.dictationEnabled { return (L("听写已关闭", "Dictation Off"), .secondary.opacity(0.45), false) }
-    if coordinator.isRecording { return (L("正在听写", "Dictating…"), .danger, true) }
-    if coordinator.isProcessing { return (L("正在整理", "Polishing…"), .accentColor, true) }
+    if coordinator.isRecording { return (L("正在听写…", "Dictating…"), .danger, true) }
+    if coordinator.isProcessing { return (L("正在整理…", "Polishing…"), .accentColor, true) }
     if !coordinator.hotKeyConflicts.isEmpty {
       let partial = coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
       return (partial ? L("部分快捷键冲突", "Shortcut in Use") : L("快捷键冲突", "Shortcut Conflict"), .warn, true)
     }
-    if coordinator.micAuthStatus == .denied { return (L("麦克风未授权", "Mic Access Needed"), .warn, true) }
+    if coordinator.micAuthStatus == .denied || coordinator.micAuthStatus == .restricted {
+      return (L("需要麦克风权限", "Microphone Required"), .warn, true)
+    }
     return (L("听写已就绪", "Dictation Ready"), .ok, true)
   }
 

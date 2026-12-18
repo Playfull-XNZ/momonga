@@ -28,10 +28,10 @@ struct PinyinSchemeRow: View {
 
   private func status(_ scheme: PinyinScheme) -> String {
     if installed(scheme) {
-      return scheme == updater.activeScheme ? L("使用中", "In use") : L("已下载", "Downloaded")
+      return scheme == updater.activeScheme ? L("使用中", "In Use") : L("已下载", "Downloaded")
     }
     // The Wanxiang base and daily tables are separate downloads.
-    return scheme == .ice ? L("下载约 16 MB", "About 16 MB to download") : L("下载约 48 MB", "About 48 MB to download")
+    return scheme == .ice ? L("需下载约 16 MB", "About 16 MB download") : L("需下载约 48 MB", "About 48 MB download")
   }
 
   private func select(_ scheme: PinyinScheme) {
@@ -53,7 +53,7 @@ struct PinyinSchemeRow: View {
         .transition(reduceMotion ? .identity : .opacity)
       }
 
-      if updater.switchingTo != nil {
+      if updater.switchingTo != nil || updater.isBusy {
         HStack(spacing: 16) {
           VStack(alignment: .leading, spacing: 5) {
             Text(progressDetail).font(.rowDetail).foregroundStyle(.secondary)
@@ -61,8 +61,10 @@ struct PinyinSchemeRow: View {
               .progressViewStyle(.linear)
               .controlSize(.small)
           }
-          Button(L("取消", "Cancel")) { updater.cancelUpdate() }
-            .disabled(updater.isCommitting)
+          if updater.switchingTo != nil {
+            Button(L("取消", "Cancel")) { updater.cancelUpdate() }
+              .disabled(updater.isCommitting)
+          }
         }
         .padding(.leading, expanded ? 0 : 38)
       } else if expanded {
@@ -86,8 +88,8 @@ struct PinyinSchemeRow: View {
         ResultLine(ok: false, text: feedback.text)
           .padding(.leading, expanded ? 0 : 38)
       } else if expanded {
-        Text(L("两套方案共用个人词典，分别学习选词，随时可以切换。",
-               "Both share your personal dictionary and learn separately. Switch at any time."))
+        Text(L("两套方案共用个人词典，独立记录输入习惯，可随时切换。",
+               "Both schemes share your personal dictionary, learn independently, and can be switched at any time."))
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -118,14 +120,14 @@ struct PinyinSchemeRow: View {
       status: status(scheme),
       inUse: installed(scheme) && scheme == updater.activeScheme,
       audience: wanxiang
-        ? L("日常主力 · 越用越懂你", "Daily driver · adapts to you")
-        : L("轻量极简 · 省空间", "Lightweight · minimal"),
+        ? L("适合日常高频输入", "Recommended for daily typing")
+        : L("精简轻量，占用空间小", "Lightweight with minimal footprint"),
       benefit: wanxiang
-        ? L("自带个人上下文习惯学习、拼音纠错与每日词库更新。", "Personal context learning, typo correction, and daily dictionary updates.")
-        : L("纯原生全拼、中英混输与 Emoji，体积极小部署快。", "Pure native Pinyin with English and emoji; compact and fast."),
+        ? L("支持上下文学习、拼音纠错及每日词库更新。", "Includes contextual learning, typo correction, and daily dictionary updates.")
+        : L("支持全拼、中英混输与 Emoji，体积小巧，部署迅速。", "Supports full Pinyin, mixed English, and emoji with fast deployment."),
       tradeoff: wanxiang
-        ? L("不装模型也能打字；加装 384 MB 语法模型可强化长句预测。", "Works on its own; add the optional 384 MB grammar model for long sentences.")
-        : L("词库版本固定不按日更新，无上下文联想与语法模型。", "Fixed dictionary without daily updates, context prediction, or grammar model."),
+        ? L("基础方案可独立使用；可选安装约 384 MB 语法模型以提升长句准确度。", "Works on its own; an optional 384 MB grammar model improves long-sentence accuracy.")
+        : L("采用固定版本词库，不提供每日更新、上下文联想及语法模型。", "Uses a fixed dictionary without daily updates, contextual suggestions, or a grammar model."),
       selected: selection == scheme
     ) { select(scheme) }
   }
@@ -133,11 +135,11 @@ struct PinyinSchemeRow: View {
   private var grammarToggle: some View {
     Toggle(isOn: $includeGrammar) {
       VStack(alignment: .leading, spacing: 3) {
-        Text(L("同时加装万象语法模型（约 384 MB · 可选）", "Include Wanxiang grammar model (~384 MB · optional)"))
+        Text(L("同时安装万象语法模型（可选，约 384 MB）", "Also install Wanxiang Grammar Model (optional, ~384 MB)"))
           .font(.rowTitle)
           .fixedSize(horizontal: false, vertical: true)
-        Text(L("为万象提供整句长句预测与上下文排序，减少翻页选词；不装也能用，稍后可在「通用」补装。",
-               "Improves whole-sentence prediction and context ranking for Wanxiang. Optional—add later in General."))
+        Text(L("提升长句预测与上下文排序准确度。此项为可选项，稍后可在“通用”中下载。",
+               "Improves long-sentence prediction and contextual ranking. You can download it later in General."))
           .font(.rowDetail)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -148,27 +150,32 @@ struct PinyinSchemeRow: View {
   }
 
   private var schemeHint: String {
-    if selection == .wanxiang && updater.localGrammarDate == nil {
-      return installed(.wanxiang)
-        ? L("万象 Base 已就绪，当前未装长句语法模型；需要时可在「通用」补装。",
-            "Wanxiang Base is ready without the grammar model. Add it anytime in General.")
-        : L("不装语法模型也能打字。需要时可在「通用」中补装。",
-            "Pinyin works without the grammar model. Add it in General if needed.")
+    if selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil {
+      return L("万象拼音已就绪，尚未安装语法模型。如需使用，可随时在“通用”中下载。",
+               "Wanxiang Pinyin is ready without the grammar model. You can download it anytime in General.")
     }
     if installed(selection) {
+      if selection != updater.activeScheme {
+        return L("已安装于本机，点按右侧“切换”即可生效，或重新选择当前方案继续。",
+                 "Installed on this Mac. Click Switch to activate it, or select your active scheme to continue.")
+      }
       return selection == .wanxiang
-        ? L("万象 Base 与长句语法模型均已安装，离线即可切换使用。",
-            "Wanxiang Base and the grammar model are installed and ready offline.")
-        : L("已安装在这台 Mac 上，切换时无需重新下载。", "Installed on this Mac. No download needed to switch.")
+        ? L("万象拼音及语法模型均已安装，可离线使用。",
+            "Wanxiang Pinyin and the grammar model are installed for offline use.")
+        : L("已安装于本机，切换时无需重新下载。", "Installed on this Mac. No download is required to switch.")
     }
-    return L("首次下载后就能离线打字。", "Type offline after the first download.")
+    return L("完成首次下载后即可离线使用。", "Available offline after the initial download.")
   }
 
   private var progressDetail: String {
+    let phase = updater.activePhase.isEmpty ? L("正在处理…", "Working…") : updater.activePhase
+    if updater.batchTotal > 1 && updater.batchIndex > 0 {
+      return L("步骤 \(updater.batchIndex)/\(updater.batchTotal) · \(phase)", "Step \(updater.batchIndex)/\(updater.batchTotal) · \(phase)")
+    }
     if updater.activeUpdateKind == .switchScheme && !updater.isCommitting {
       return L("正在切换…", "Switching…")
     }
-    return updater.activePhase.isEmpty ? L("正在准备…", "Preparing…") : updater.activePhase
+    return phase
   }
 
   private var heading: some View {
@@ -191,7 +198,7 @@ struct PinyinSchemeRow: View {
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 8) {
           Text(L("拼音方案", "Pinyin Scheme")).font(.rowTitle)
-          Button(compare ? L("收起", "Hide") : L("怎么选？", "Compare")) {
+          Button(compare ? L("收起对比", "Hide Comparison") : L("方案对比", "Compare")) {
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { compare.toggle() }
           }
           .buttonStyle(.link)
@@ -215,7 +222,7 @@ struct PinyinSchemeRow: View {
         .labelsHidden()
         .frame(width: 156)
         .disabled(updater.isBusy)
-        if updater.switchingTo == nil { applyButton.controlSize(.small) }
+        if updater.switchingTo == nil && !updater.isBusy { applyButton.controlSize(.small) }
       }
     }
   }
@@ -230,6 +237,8 @@ struct PinyinSchemeRow: View {
       .buttonStyle(.borderedProminent)
       .fixedSize()
       .disabled(!canApply || updater.isBusy || updater.isChecking)
+      .help(canApply ? "" : L("请先部署或还原未保存的输入法更改，并确保小飞鼠输入法正在运行。",
+                              "Deploy or revert unsaved input method changes and ensure Momonga Input Method is running."))
     }
   }
 }

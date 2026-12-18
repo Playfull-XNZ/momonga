@@ -20,7 +20,7 @@ struct RecognitionPage: View {
           withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { showModelGuide.toggle() }
         } label: {
           HStack(spacing: 4) {
-            Text(showModelGuide ? L("收起对比", "Hide comparison") : L("怎么选？", "How to choose"))
+            Text(showModelGuide ? L("收起对比", "Hide comparison") : L("方案对比", "Compare Options"))
             Image(systemName: "chevron.down")
               .font(.system(size: 10, weight: .semibold))
               .rotationEffect(.degrees(showModelGuide ? 180 : 0))
@@ -48,7 +48,7 @@ struct RecognitionPage: View {
           ChoiceTile(
             symbol: "cpu",
             title: L("本地离线", "On-Device"),
-            caption: ASRProviderKind.onDeviceUnavailableReason ?? L("音频不上传", "Audio stays on this Mac"),
+            caption: ASRProviderKind.onDeviceUnavailableReason ?? L("音频仅在本机处理", "Audio stays on this Mac"),
             selected: settings.asrProvider.isLocal
           ) {
             if !settings.asrProvider.isLocal {
@@ -425,7 +425,7 @@ private struct CloudASRSettings: View {
         }
         RowDivider()
       }
-      FieldRow(title: L("识别语言", "Language"), detail: L("留空自动检测，支持中英混说", "Leave blank to auto-detect mixed languages")) {
+      FieldRow(title: L("识别语言", "Language"), detail: L("留空以自动检测语言，支持中英文混合语音", "Leave blank to auto-detect mixed languages")) {
         InputField(
           placeholder: L("例如 zh、en", "e.g. en, zh"),
           text: coordinator.binding(\.openAIASRLanguage),
@@ -586,7 +586,7 @@ private struct CloudASRSettings: View {
         r = .failure(NSError(
           domain: "ASRTest",
           code: -1,
-          userInfo: [NSLocalizedDescriptionKey: L("本地模型无需连接测试", "On-device models don't require a connection test")]
+          userInfo: [NSLocalizedDescriptionKey: L("本地模型无需连接测试", "On-device models do not require a connection test")]
         ))
       }
       guard testToken == token else { return }
@@ -837,7 +837,7 @@ private struct LocalASRSettings: View {
         Card {
           FieldRow(
             title: L("识别语言", "Language"),
-            detail: L("中文模式下同样支持夹杂常用英文词", "Chinese mode also recognizes common English terms"),
+            detail: L("中文模式下亦可识别常用英文词汇", "Chinese mode also recognizes common English terms"),
             controlWidth: 210
           ) {
             Picker("", selection: coordinator.binding(\.appleSpeechLocale)) {
@@ -873,7 +873,7 @@ private struct LocalASRSettings: View {
         Card {
           FieldRow(
             title: L("空闲释放内存", "Release Memory When Idle"),
-            detail: L("闲置后仅释放运行内存，不删除本地模型，下次听写自动读入", "Frees RAM after idle without deleting model files; reloads into memory on next dictation"),
+            detail: L("闲置后仅释放内存，不删除本地模型文件，下次听写时自动加载", "Releases memory when idle without deleting model files; reloads on next dictation"),
             controlWidth: 150
           ) {
             Picker("", selection: coordinator.binding(\.qwenIdleUnloadMinutes)) {
@@ -886,7 +886,7 @@ private struct LocalASRSettings: View {
           RowDivider()
           SettingRow(title: L("运行状态", "Status"), detail: runtimeStatusDetail) {
             if modelManager.workerLoaded {
-              Button(L("释放内存", "Free RAM")) {
+              Button(L("释放内存", "Release Memory")) {
                 QwenMLXWorkerManager.shared.unloadNow()
               }
               .controlSize(.small)
@@ -928,7 +928,7 @@ private struct LocalASRSettings: View {
       if let opt = pendingUninstall {
         let size = modelManager.installedSizeString(for: opt.id) ?? opt.estimatedSize
         Text(L(
-          "将删除 \(size) 的模型文件。若无其他已安装模型，将一并清理本地运行环境。",
+          "将删除 \(size) 的模型文件。若无其他已安装模型，将一并移除本地运行环境。",
           "This deletes \(size) of model files. If no other models remain, the local runtime will also be removed."
         ))
       }
@@ -945,25 +945,25 @@ private struct LocalASRSettings: View {
 
   private var appleRuntimeDetail: String {
     if appleSpeech.activeInstallLocaleID != nil {
-      return L("正在下载系统语音包…", "Downloading macOS speech language pack…")
+      return L("正在下载系统语言包…", "Downloading macOS speech language pack…")
     }
     if appleSpeech.isInstalled(selectedAppleLocale) {
       return L("由 macOS 管理语言包与内存", "Language packs and memory are managed by macOS.")
     }
-    return L("所选语言包尚未下载，点击右侧下载即可离线使用", "Download the selected language pack to use offline")
+    return L("所选语言包尚未下载，下载后即可离线使用", "Download the selected language pack to use offline.")
   }
 
   private var runtimeStatusDetail: String {
     if modelManager.activeInstallModelID != nil {
-      return L("正在下载模型并配置本地环境", "Downloading model and setting up local runtime")
+      return L("正在下载模型并配置本地运行环境", "Downloading model and setting up local runtime")
     }
     if modelManager.workerLoaded {
-      return L("模型已读入运行内存", "Model loaded in RAM")
+      return L("模型已加载至内存", "Model loaded in memory")
     }
     if modelManager.isInstalled(selectedModelID) {
-      return L("已安装，当前未占用运行内存", "Installed · Not using RAM")
+      return L("已安装，当前未占用内存", "Installed · Not using memory")
     }
-    return L("安装任意模型即可离线使用", "Install any model for offline dictation")
+    return L("安装任意模型即可离线使用", "Install a model to dictate offline")
   }
 }
 
@@ -998,7 +998,7 @@ private struct AppleDictationRow: View {
 
             if isInstalling {
               VStack(alignment: .leading, spacing: 6) {
-                Text(L("正在下载系统语音包…", "Downloading macOS speech pack…"))
+                Text(L("正在下载系统语言包…", "Downloading macOS speech language pack…"))
                   .font(.rowDetail)
                   .foregroundStyle(.secondary)
                   .lineLimit(1)

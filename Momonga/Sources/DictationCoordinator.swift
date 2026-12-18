@@ -705,8 +705,8 @@ final class DictationCoordinator: ObservableObject {
         }
         guard granted else {
           self.abortWithError(
-            L("请在「系统设置 › 隐私与安全性 › 麦克风」中允许小飞鼠访问。", "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
-            title: L("需要麦克风权限", "Microphone Access Needed")
+            L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。", "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
+            title: L("需要麦克风权限", "Microphone Access Required")
           )
           return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil, alreadyFlushedPreBuffer: false)
         }
@@ -820,7 +820,7 @@ final class DictationCoordinator: ObservableObject {
     let drained = audioGate.stopAndDrainPreBuffer()
     if drained.overflow {
       pendingStartTask?.cancel()
-      abortWithError(L("连接等待过久，录音未完整接收，请重试", "Connection took too long. Recording incomplete, please retry."))
+      abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
       return
     }
 
@@ -849,7 +849,7 @@ final class DictationCoordinator: ObservableObject {
         imkBridge.restore(p)
       }
       hud.showFallback(
-        text: L("请检查麦克风是否已静音，或确认已选择正确的输入设备。", "Check that your microphone isn't muted and the right input device is selected."),
+        text: L("请检查麦克风是否已静音，或确认已选择正确的输入设备。", "Check that your microphone is not muted and the right input device is selected."),
         title: L("未检测到声音", "No Audio Detected"),
         isError: true,
         placement: currentSettings.hudScreenPlacement,
@@ -860,7 +860,7 @@ final class DictationCoordinator: ObservableObject {
 
     // Transition HUD to processing state immediately on release (including raw mode and local MLX cold start).
     let thinkingLabel: String? = (currentSettings.asrProvider == .qwenMLX && !QwenLocalModelManager.shared.workerLoaded)
-      ? L("加载本地模型…", "Loading local model…")
+      ? L("正在加载本地模型…", "Loading local model…")
       : nil
     hud.showPolishing(label: thinkingLabel, placement: currentSettings.hudScreenPlacement)
 
@@ -1240,7 +1240,7 @@ final class DictationCoordinator: ObservableObject {
     case "no_client": return L("未找到输入光标", "No Text Cursor")
     case "bridge_timeout": return L("小飞鼠暂未响应", "Momonga Not Responding")
     case "secure_input": return L("安全输入保护", "Secure Input Active")
-    default: return L("未能自动填入", "Couldn't Insert")
+    default: return L("未能自动填入", "Unable to Insert")
     }
   }
 }

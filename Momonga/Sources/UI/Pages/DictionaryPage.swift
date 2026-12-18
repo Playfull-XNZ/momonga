@@ -23,7 +23,7 @@ struct DictionaryPage: View {
         "\(terms.count) \(terms.count == 1 ? "term" : "terms") · Used for dictation and Pinyin"
       )
     ) {
-      Button(L("恢复默认", "Reset")) {
+      Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
       }
       .controlSize(.small)
@@ -35,7 +35,7 @@ struct DictionaryPage: View {
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(.secondary)
             .frame(width: 18)
-          TextField("", text: $query, prompt: Text(L("搜索或添加词条，例如 Vision Pro", "Search or add a term, e.g. Vision Pro")).foregroundStyle(.tertiary))
+          TextField("", text: $query, prompt: Text(L("搜索或添加词条，例如 Vision Pro", "Search or add a term (e.g., Vision Pro)")).foregroundStyle(.tertiary))
             .textFieldStyle(.plain)
             .font(.system(size: 13.5))
             .focused($fieldFocused)
@@ -73,8 +73,8 @@ struct DictionaryPage: View {
         Group {
           if filtered.isEmpty {
             Text(search.isEmpty
-                 ? L("输入常用的人名或术语，按回车添加", "Type a name or term above and press Return")
-                 : L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add"))
+                 ? L("输入常用人名或专有名词，按回车键添加", "Enter a name or term above and press Return")
+                 : L("无匹配词条，按回车键即可添加", "No matching terms — press Return to add"))
               .font(.system(size: 12.5))
               .foregroundStyle(.secondary)
               .frame(maxWidth: .infinity, minHeight: 96)
@@ -133,8 +133,8 @@ struct DictionaryPage: View {
       }
     } message: {
       Text(L(
-        "将用默认示例词替换当前词典，你添加的词条会被移除。",
-        "This replaces the current dictionary with the default examples and removes your own terms."
+        "此操作将使用默认示例词条替换当前词典，您自行添加的词条将被移除。",
+        "Replaces the current dictionary with the default terms and removes any terms you have added."
       ))
     }
   }
@@ -166,7 +166,7 @@ struct DictionaryPage: View {
         if count >= 0 {
           syncResult = (true, L("已同步到小飞鼠输入法", "Synced to Momonga Input Method"))
         } else {
-          syncResult = (false, L("同步失败，请检查配置目录", "Sync failed"))
+          syncResult = (false, L("同步失败，请检查本地配置目录权限。", "Sync failed. Check the local configuration folder."))
         }
       }
     }
@@ -219,7 +219,7 @@ private struct TermChip: View {
     .animation(.easeOut(duration: 0.12), value: hovering)
     .animation(.easeOut(duration: 0.12), value: hoveringRemove)
     .contextMenu {
-      Button(L("移除「\(term)」", "Remove “\(term)”"), role: .destructive, action: onRemove)
+      Button(L("移除“\(term)”", "Remove “\(term)”"), role: .destructive, action: onRemove)
     }
   }
 }

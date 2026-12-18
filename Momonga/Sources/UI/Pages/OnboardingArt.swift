@@ -46,64 +46,117 @@ struct GuideWelcomeArt: View {
 
 struct GuideInputMenuArt: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var scheme
   @State private var selected = false
+
+  private var isMomongaSelected: Bool { selected || reduceMotion }
 
   var body: some View {
     VStack(alignment: .trailing, spacing: 6) {
-      HStack(spacing: 16) {
+      HStack(spacing: 14) {
         Spacer()
-        Image(systemName: "character.bubble")
-          .padding(.horizontal, 9).padding(.vertical, 6)
-          .background(Color.fillMedium, in: RoundedRectangle(cornerRadius: 7))
+        ZStack {
+          if isMomongaSelected {
+            MomongaLogoShape()
+              .fill(Color.primary, style: FillStyle(eoFill: true))
+              .frame(width: 19, height: 15)
+              .transition(.scale(scale: 0.85).combined(with: .opacity))
+          } else {
+            abcBadge(highlighted: false)
+              .transition(.scale(scale: 0.85).combined(with: .opacity))
+          }
+        }
+        .frame(width: 34, height: 22)
+        .background(Color.fillMedium, in: Capsule())
         Image(systemName: "wifi")
         Image(systemName: "battery.75percent")
         Image(systemName: "magnifyingglass")
         Image(systemName: "switch.2")
       }
-      .font(.system(size: 14, weight: .medium))
-      .padding(.horizontal, 16).padding(.vertical, 4)
-      .background(.regularMaterial, in: Capsule())
+      .font(.system(size: 13.5, weight: .medium))
+      .padding(.horizontal, 14)
+      .padding(.vertical, 5)
+      .background(Color.card, in: Capsule(style: .circular))
+      .clipShape(Capsule(style: .circular))
+      .overlay(Capsule(style: .circular).strokeBorder(Color.cardBorder, lineWidth: 0.75))
+
       VStack(spacing: 2) {
-        HStack(spacing: 9) {
-          Image(systemName: "a.square")
+        menuRow(checked: !isMomongaSelected, highlighted: false) {
+          abcBadge(highlighted: false)
+        } label: {
           Text("ABC")
-          Spacer()
         }
-        .padding(.horizontal, 10).frame(height: 30)
-        HStack(spacing: 9) {
-          MomongaLogoShape().fill(style: FillStyle(eoFill: true)).frame(width: 16, height: 14)
+        menuRow(checked: isMomongaSelected, highlighted: isMomongaSelected) {
+          MomongaLogoShape()
+            .fill(isMomongaSelected ? Color.white : Color.primary, style: FillStyle(eoFill: true))
+            .frame(width: 18, height: 14.5)
+        } label: {
           Text(L("小飞鼠", "Momonga"))
-          Spacer()
-          Image(systemName: "checkmark").opacity(selected || reduceMotion ? 1 : 0)
         }
-        .padding(.horizontal, 10).frame(height: 30)
-        .foregroundStyle(selected || reduceMotion ? Color.white : Color.primary)
-        .background((selected || reduceMotion ? Color.accentColor : .clear), in: RoundedRectangle(cornerRadius: 8))
       }
-      .padding(5).frame(width: 176)
-      .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
-      .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
-      .padding(.trailing, 29)
+      .padding(5)
+      .frame(width: 188)
+      .background(Color.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.cardBorder, lineWidth: 0.75))
+      .shadow(color: .black.opacity(scheme == .dark ? 0.36 : 0.10), radius: 12, y: 6)
+      .padding(.trailing, 34)
     }
-    .frame(width: 308)
+    .frame(width: 316)
     .accessibilityHidden(true)
     .task(id: reduceMotion) {
       guard !reduceMotion else { return }
-      do { try await Task.sleep(for: .milliseconds(520)) } catch { return }
-      withAnimation(.easeOut(duration: 0.25)) { selected = true }
+      do { try await Task.sleep(for: .milliseconds(560)) } catch { return }
+      withAnimation(.easeOut(duration: 0.26)) { selected = true }
     }
+  }
+
+  private func abcBadge(highlighted: Bool) -> some View {
+    Text("A")
+      .font(.system(size: 10, weight: .bold))
+      .foregroundStyle(highlighted ? Color.accentColor : (scheme == .dark ? Color.black : Color.white))
+      .frame(width: 22, height: 15)
+      .background(
+        highlighted ? Color.white : Color.primary.opacity(0.86),
+        in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+      )
+  }
+
+  private func menuRow<Icon: View, Label: View>(
+    checked: Bool,
+    highlighted: Bool,
+    @ViewBuilder icon: () -> Icon,
+    @ViewBuilder label: () -> Label
+  ) -> some View {
+    HStack(spacing: 8) {
+      Image(systemName: "checkmark")
+        .font(.system(size: 11, weight: .semibold))
+        .frame(width: 13)
+        .opacity(checked ? 1 : 0)
+      icon()
+        .frame(width: 22, alignment: .center)
+      label()
+        .font(.system(size: 13, weight: .medium))
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 8)
+    .frame(height: 29)
+    .foregroundStyle(highlighted ? Color.white : Color.primary)
+    .background(highlighted ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
   }
 }
 
 struct GuideSpeechDemo: View {
+  @ObservedObject private var l10n = L10n.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var length = 0
   @State private var replay = 0
   private var sample: String { L("今天下午三点，我们在楼下见。", "Let’s meet downstairs at three.") }
 
   var body: some View {
-    let count = reduceMotion ? sample.count : min(length, sample.count)
-    let playing = count < sample.count
+    let text = sample
+    let count = reduceMotion ? text.count : min(length, text.count)
+    let playing = count < text.count
     VStack(spacing: 22) {
       HStack(spacing: 4) {
         ForEach(0..<35, id: \.self) { index in
@@ -119,25 +172,28 @@ struct GuideSpeechDemo: View {
       .accessibilityHidden(true)
       HStack(spacing: 14) {
         Image(systemName: "waveform").foregroundStyle(.secondary)
-        Text(String(sample.prefix(count))).frame(maxWidth: .infinity, alignment: .leading)
+        Text(String(text.prefix(count)))
+          .lineLimit(1)
+          .truncationMode(.tail)
+          .frame(maxWidth: .infinity, alignment: .leading)
         Circle()
           .fill(.red)
           .frame(width: 7, height: 7)
           .opacity(playing && !reduceMotion ? (count.isMultiple(of: 2) ? 1.0 : 0.38) : 1.0)
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: count)
-        Text("0:0\(5 * count / sample.count)").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
+        Text("0:0\(5 * count / max(1, text.count))").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
       }
-      .font(.system(size: 17, weight: .semibold))
+      .font(.system(size: 16.5, weight: .semibold))
       .padding(.horizontal, 21)
-      .frame(width: 427, height: 52)
+      .frame(width: 440, height: 52)
       .background(Color.card, in: Capsule(style: .circular))
       .clipShape(Capsule(style: .circular))
       .overlay(Capsule(style: .circular).strokeBorder(Color.cardBorder, lineWidth: 0.75))
       .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
       .accessibilityElement(children: .ignore)
-      .accessibilityLabel(sample)
+      .accessibilityLabel(text)
       HStack(spacing: 10) {
-        Text(L("听写示例 · 未使用麦克风", "Demo · Microphone off"))
+        Text(L("听写演示 · 未访问麦克风", "Dictation preview · Microphone not in use"))
         if !reduceMotion {
           Button {
             replay += 1
@@ -145,18 +201,19 @@ struct GuideSpeechDemo: View {
             Image(systemName: "arrow.clockwise")
           }
           .buttonStyle(.plain)
-          .help(L("重播示例", "Replay demo"))
-          .accessibilityLabel(L("重播示例", "Replay demo"))
+          .help(L("重播演示", "Replay Preview"))
+          .accessibilityLabel(L("重播演示", "Replay Preview"))
           .disabled(playing)
         }
       }
       .font(.system(size: 12.5)).foregroundStyle(.secondary)
     }
-    .task(id: reduceMotion ? -1 : replay) {
+    .task(id: "\(reduceMotion)-\(replay)-\(l10n.revision)") {
       guard !reduceMotion else { return }
+      let target = sample.count
       length = 0
-      for i in 1...sample.count {
-        do { try await Task.sleep(for: .milliseconds(5000 / sample.count)) } catch { return }
+      for i in 1...max(1, target) {
+        do { try await Task.sleep(for: .milliseconds(5000 / max(1, target))) } catch { return }
         length = i
       }
     }
@@ -166,12 +223,14 @@ struct GuideSpeechDemo: View {
 struct GuideMicArt: View {
   let authorized: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.appearsActive) private var appearsActive
   @State private var startedAt = Date()
 
   var body: some View {
     let tint: Color = authorized ? .ok : .accentColor
+    let animateRipples = !reduceMotion && !authorized && appearsActive
     ZStack {
-      if !reduceMotion {
+      if animateRipples {
         TimelineView(.animation) { timeline in
           let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
           Canvas { ctx, size in
@@ -187,6 +246,10 @@ struct GuideMicArt: View {
             }
           }
         }
+      } else if authorized {
+        Circle()
+          .stroke(tint.opacity(0.22), lineWidth: 1.5)
+          .frame(width: 96, height: 96)
       }
       Circle()
         .fill(tint.opacity(0.11))

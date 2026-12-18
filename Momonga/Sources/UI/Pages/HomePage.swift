@@ -101,7 +101,7 @@ struct HomePage: View {
               Image(systemName: "magnifyingglass")
                 .font(.system(size: 20, weight: .light))
                 .foregroundStyle(.tertiary)
-              Text(L("找不到“\(trimmedQuery)”", "No Results for “\(trimmedQuery)”"))
+              Text(L("未找到“\(trimmedQuery)”", "No Results for “\(trimmedQuery)”"))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
             }
@@ -173,7 +173,8 @@ struct HomePage: View {
         coordinator.clearHistory()
       }
     } message: {
-      Text(L("将永久移除全部 \(coordinator.history.count) 条本地记录，用量统计不受影响。", "This permanently deletes all \(coordinator.history.count) local entries. Usage totals are kept."))
+      let count = coordinator.history.count
+      Text(L("将永久删除全部 \(count) 条本地记录，用量统计不受影响。", count == 1 ? "This permanently deletes 1 local entry. Usage totals are kept." : "This permanently deletes all \(count) local entries. Usage totals are kept."))
     }
   }
 
@@ -276,7 +277,7 @@ struct HomePage: View {
         title: L("快捷键 \(conflict.displayString) 冲突", "Shortcut \(conflict.displayString) in Use"),
         detail: coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
           ? L("仍可使用 \(coordinator.preferredHotKey.displayString) 开始听写", "Use \(coordinator.preferredHotKey.displayString) to dictate")
-          : L("请换用其他快捷键", "Choose another shortcut"),
+          : L("请更换其他快捷键", "Choose another shortcut"),
         actionTitle: L("更改", "Change"),
         action: { nav.selection = .voice }
       )
@@ -868,7 +869,7 @@ private struct ReadyPage: View {
   private var readySubtitle: String {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
     if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
-    if coordinator.micAuthStatus != .authorized { return L("需授权麦克风", "Microphone Required") }
+    if coordinator.micAuthStatus != .authorized { return L("需要麦克风权限", "Microphone Access Required") }
     if !inputMethodRunning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")
   }
@@ -942,7 +943,7 @@ private struct ReadyPage: View {
               value: inputMethodRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
               color: inputMethodRunning ? .ok : .warn
             ) { nav.selection = .inputMethod }
-            StatusTile(symbol: "checkmark.shield", title: L("系统权限", "Permissions"), value: L("免授权", "None Needed"), color: .ok, action: nil)
+            StatusTile(symbol: "checkmark.shield", title: L("辅助功能权限", "Accessibility"), value: L("无需授权", "Not Required"), color: .ok, action: nil)
           }
         }
       }
@@ -1004,7 +1005,7 @@ private struct ReadyPage: View {
             symbol: "text.cursor",
             value: (settings.inlineLivePreview && settings.asrProvider.isStreaming)
               ? L("光标处实时显示", "Live at Cursor")
-              : (settings.switchTiming == .switchLate ? L("填入时切输入法", "Switch on Insert") : L("按下时切输入法", "Switch on Press"))
+              : (settings.switchTiming == .switchLate ? L("填入时切换输入法", "Switch on Insert") : L("按下时切换输入法", "Switch on Press"))
           ) {
             nav.selection = .voice
           }
@@ -1153,12 +1154,12 @@ private struct CostSummaryButton: View {
     }
     if month.totalCostMicros == 0 {
       if month.subscriptionCount > 0 && month.unpricedCount == 0 {
-        return L("本月 并发包", "Month · Plan")
+        return L("本月 · 并发包", "Month · Plan")
       }
       if month.unpricedCount > 0 {
-        return L("本月 未设单价", "Month · Unpriced")
+        return L("本月 · 未设单价", "Month · Unpriced")
       }
-      return L("本月 免费", "Month Free")
+      return L("本月 · 免费", "Month · Free")
     }
     let formatted = PricingCatalog.formatSummaryCost(micros: month.totalCostMicros, currency: currency)
     return formatted.hasPrefix("<")
@@ -1220,7 +1221,7 @@ private struct CostSummaryButton: View {
           detail: L("\(today.sessions) 次", today.sessions == 1 ? "1 session" : "\(today.sessions) sessions")
         )
         metricWell(
-          title: L("本月", "Month"),
+          title: L("本月", "This Month"),
           value: PricingCatalog.formatSummaryCost(micros: month.totalCostMicros, currency: currency),
           detail: L("\(month.sessions) 次", month.sessions == 1 ? "1 session" : "\(month.sessions) sessions")
         )
@@ -1266,7 +1267,7 @@ private struct CostSummaryButton: View {
       RowDivider(leading: 0)
 
       HStack(alignment: .center, spacing: 8) {
-        Text(L("按参考单价估算，不含听写文本", "Estimates only · No transcript text stored"))
+        Text(L("费用仅供参考，用量统计不保存听写文本", "Cost estimates only · Transcript text is not stored"))
           .font(.system(size: 10.5))
           .foregroundStyle(.tertiary)
           .fixedSize(horizontal: false, vertical: true)

@@ -40,7 +40,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       throw NSError(
         domain: "DashScopeASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中填写阿里云百炼 API Key", "Enter your Alibaba DashScope API Key in Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写阿里云百炼 API Key。", "Enter your Alibaba DashScope API Key under Speech Recognition first.")]
       )
     }
 
@@ -53,14 +53,14 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       throw NSError(
         domain: "DashScopeASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中填写阿里云百炼模型名称", "Enter an Alibaba DashScope model name in Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写阿里云百炼模型名称。", "Enter an Alibaba DashScope model name under Speech Recognition first.")]
       )
     }
     if model.lowercased().contains("qwen3-asr") {
       throw NSError(
         domain: "DashScopeASR",
         code: -8,
-        userInfo: [NSLocalizedDescriptionKey: L("当前实时通道支持 paraformer-realtime-v2 与 fun-asr-realtime；使用 Qwen3-ASR 请在「其他云端 › 阿里云百炼」中选择 qwen3-asr-flash", "This streaming endpoint supports paraformer-realtime-v2 and fun-asr-realtime. For Qwen3-ASR, select qwen3-asr-flash under Other Cloud › DashScope.")]
+        userInfo: [NSLocalizedDescriptionKey: L("当前实时通道支持 paraformer-realtime-v2 与 fun-asr-realtime；使用 Qwen3-ASR 请在“OpenAI 兼容”的“阿里云百炼”中选择 qwen3-asr-flash。", "This streaming endpoint supports paraformer-realtime-v2 and fun-asr-realtime. For Qwen3-ASR, select qwen3-asr-flash under OpenAI-Compatible › Alibaba DashScope.")]
       )
     }
 

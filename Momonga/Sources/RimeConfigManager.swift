@@ -514,7 +514,7 @@ final class RimeConfigManager: Sendable {
   }
 
   func iCloudSyncStatus() -> String {
-    isICloudSyncEnabled() ? L("已开启", "Enabled") : L("未开启", "Off")
+    isICloudSyncEnabled() ? L("已启用", "Enabled") : L("未启用", "Off")
   }
 
   func openICloudSyncDirectory() {
@@ -769,7 +769,7 @@ final class RimeConfigManager: Sendable {
           files[self.settingsFile] = try JSONEncoder().encode(imported)
         }
         guard !files.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-        guard self.createSafetyBackup() else { throw UpdateArchive.error(L("安全备份失败，导入已取消", "Could not create a safety backup. Import cancelled.")) }
+        guard self.createSafetyBackup() else { throw UpdateArchive.error(L("安全备份失败，导入已取消", "Could not create a safety backup. Import canceled.")) }
         try await self.commit(files)
         return .success((files.count, files[self.settingsFile] != nil))
       } catch { return .failure(error) }

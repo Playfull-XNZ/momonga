@@ -1076,7 +1076,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
       throw NSError(
         domain: "QwenMLX",
         code: -10,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中安装 \(displayTitle)", "Install \(displayTitle) in Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中安装 \(displayTitle)。", "Install \(displayTitle) under Speech Recognition first.")]
       )
     }
     try request.check()

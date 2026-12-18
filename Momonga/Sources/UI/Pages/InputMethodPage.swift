@@ -29,7 +29,7 @@ struct InputMethodPage: View {
       subtitle: L("拼音方案、按键切换与应用规则", "Pinyin schemes, key switching, and app rules"),
       bottomPadding: isDirty ? 96 : Metrics.pageBottom
     ) {
-      Button(L("恢复默认", "Reset")) {
+      Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
       }
       .controlSize(.small)
@@ -68,7 +68,7 @@ struct InputMethodPage: View {
             RowDivider()
             FieldRow(
               title: L("翻页键", "Paging Keys"),
-              detail: L("- / = 始终可用，另附一组常用翻页键", "- and = always work; choose an additional pair"),
+              detail: L("- 与 = 键始终可用于翻页，可额外选择一组翻页键", "- and = always page candidates; choose an additional key pair"),
               controlWidth: 240
             ) {
               Picker("", selection: $coordinator.rimeDraft.pagingKeyPreset) {
@@ -101,7 +101,7 @@ struct InputMethodPage: View {
             RowDivider()
             ToggleRow(
               title: L("自动纠错", "Auto-Correction"),
-              detail: L("自动修正常见拼音误输", "Automatically correct common Pinyin typos"),
+              detail: L("自动修正常见拼音输入错误", "Automatically correct common Pinyin typos"),
               isOn: $coordinator.rimeDraft.enableCorrection
             )
             RowDivider()
@@ -113,7 +113,7 @@ struct InputMethodPage: View {
             RowDivider()
             SettingRow(
               title: L("新词保护", "New Word Guard"),
-              detail: RimeConfigManager.shared.supportsWordGuard ? L("同一词语输入指定次数后记入词库 · 候选栏按 ⌃⇧⌫ 移除误词", "Save new words after repeated use · Press ⌃⇧⌫ on a candidate to forget it") : L("当前方案未安装或启用新词保护扩展", "Your schema lacks an active word guard extension.")
+              detail: RimeConfigManager.shared.supportsWordGuard ? L("同一词语输入达到指定次数后再记入用户词库；在候选栏按 ⌃⇧⌫ 可移除误记词条", "Saves new words after repeated use; press ⌃⇧⌫ on a candidate to remove it") : L("当前拼音方案未启用新词保护扩展", "The current Pinyin scheme does not have the New Word Guard extension enabled")
             ) {
               ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
                 .disabled(!RimeConfigManager.shared.supportsWordGuard)
@@ -127,7 +127,7 @@ struct InputMethodPage: View {
       } content: {
         Card {
           if coordinator.rimeDraft.asciiModeApps.isEmpty {
-            Text(L("尚未添加应用 · 切换到指定应用时自动启用英文输入", "No apps added · Automatically switch to English in listed apps"))
+            Text(L("尚未添加应用。切换至列表中的应用时，将自动使用英文输入。", "No apps added. Momonga automatically switches to English mode when these apps are active."))
               .font(.rowDetail)
               .foregroundStyle(.secondary)
               .frame(maxWidth: .infinity)
@@ -176,11 +176,11 @@ struct InputMethodPage: View {
       Button(L("恢复默认", "Reset"), role: .destructive) {
         Task {
           let ok = await coordinator.resetInputMethodToDefaults()
-          flash(ok, ok ? L("已恢复默认并重新部署", "Restored defaults and deployed") : L("重新部署失败", "Deploy failed"))
+          flash(ok, ok ? L("已恢复默认设置并重新部署", "Defaults restored and deployed") : L("恢复或重新部署失败，请检查输入法状态及配置文件。", "Failed to reset or deploy. Check the input method status and configuration."))
         }
       }
     } message: {
-      Text(L("将 Shift / Caps Lock、翻页键、万象拼音选项与应用英文规则还原为默认，不会影响词库与个人词典。", "Restores key switching, paging keys, Wanxiang options, and app rules without touching dictionaries or user vocabulary."))
+      Text(L("此操作将把 Shift / Caps Lock、翻页键、万象拼音选项及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Wanxiang options, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected."))
     }
   }
 
@@ -225,7 +225,7 @@ struct InputMethodPage: View {
             ToolbarMenuIcon(symbol: "folder", size: .compact)
           }
           .buttonStyle(.plain)
-          .help(L("打开本地配置文件夹", "Open Local Config Folder"))
+          .help(L("打开本地配置文件夹", "Open Local Configuration Folder"))
 
           Button(L("重新部署", "Redeploy")) { deploy() }
             .controlSize(.small)
@@ -301,7 +301,7 @@ struct InputMethodPage: View {
   private func deploy() {
     Task {
       let ok = await coordinator.deployRimeDraft()
-      flash(ok, ok ? L("配置已保存并重新部署", "Settings saved and deployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+      flash(ok, ok ? L("设置已保存并重新部署", "Settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
       imePID = RimeConfigManager.shared.inputMethodPID()
     }
   }

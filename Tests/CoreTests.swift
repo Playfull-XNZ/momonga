@@ -246,11 +246,19 @@ enum CoreTests {
   }
 
   private static func verifyOnboardingGuide() {
-    var skipped = GuideRoute(start: GuideStep.dictation.rawValue)
-    skipped.advance(skipDictation: true)
-    precondition(skipped.step == .practice)
-    skipped.back()
-    precondition(skipped.step == .dictation)
+    precondition(GuideStep.allCases == [.welcome, .inputMethod, .pinyin, .dictation, .microphone, .models, .shortcuts, .practice])
+
+    var skippedAtChoice = GuideRoute(start: GuideStep.dictation.rawValue)
+    skippedAtChoice.advance(skipDictation: true)
+    precondition(skippedAtChoice.step == .practice)
+    skippedAtChoice.back()
+    precondition(skippedAtChoice.step == .dictation)
+
+    var skippedAtMic = GuideRoute(start: GuideStep.microphone.rawValue)
+    skippedAtMic.advance(skipDictation: true)
+    precondition(skippedAtMic.step == .practice)
+    skippedAtMic.back()
+    precondition(skippedAtMic.step == .microphone)
 
     var full = GuideRoute(start: 0)
     for expected in GuideStep.allCases.dropFirst() {
@@ -275,5 +283,11 @@ enum CoreTests {
     precondition(!applied.allowCloudPolishForLocalASR)
     precondition(applied.polishMode == .raw)
     precondition(fresh.asrProvider == .doubao && fresh.polishMode == .light)
+
+    // Re-entering models during first-run onboarding after enabling dictation still resets cloud polish cleanly.
+    var freshEnabled = fresh
+    freshEnabled.dictationEnabled = true
+    let appliedAgain = draft.applying(to: freshEnabled)
+    precondition(appliedAgain.polishMode == .raw)
   }
 }

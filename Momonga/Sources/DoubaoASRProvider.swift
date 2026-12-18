@@ -43,12 +43,12 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
     switch settings.doubaoAuthMode {
     case .apiKey:
       guard !apiKey.isEmpty else {
-        throw NSError(domain: "DoubaoASR", code: -2, userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中填写豆包 API Key", "Enter your Doubao API Key in Recognition first.")])
+        throw NSError(domain: "DoubaoASR", code: -2, userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写豆包 API Key。", "Enter your Doubao API Key under Speech Recognition first.")])
       }
       req.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
     case .appAndAccessKey:
       guard !appKey.isEmpty && !accessKey.isEmpty else {
-        throw NSError(domain: "DoubaoASR", code: -2, userInfo: [NSLocalizedDescriptionKey: L("请先在「识别」中填写 App Key 与 Access Key", "Enter your App Key and Access Key in Recognition first.")])
+        throw NSError(domain: "DoubaoASR", code: -2, userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写 App Key 与 Access Key。", "Enter your App Key and Access Key under Speech Recognition first.")])
       }
       req.setValue(appKey, forHTTPHeaderField: "X-Api-App-Key")
       req.setValue(accessKey, forHTTPHeaderField: "X-Api-Access-Key")

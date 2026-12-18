@@ -351,7 +351,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     // 2. Toggle dictation
     let shortcuts = coordinator.settings.hotKeys.filter { !coordinator.hotKeyConflicts.contains($0) }
     let names = shortcuts.prefix(2).map(\.displayString).joined(separator: " / ") + (shortcuts.count > 2 ? "…" : "")
-    let toggleTitle = names.isEmpty ? L("听写", "Dictation") : L("听写 (\(names))", "Dictation (\(names))")
+    let toggleTitle = names.isEmpty ? L("听写", "Dictation") : L("听写（\(names)）", "Dictation (\(names))")
     let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
     toggleItem.target = self
     toggleItem.state = coordinator.settings.dictationEnabled ? .on : .off

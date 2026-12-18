@@ -225,7 +225,7 @@ private struct FallbackCard: View {
         if !isError {
           HUDIconButton(symbol: "clock.arrow.circlepath", help: L("查看听写记录", "View Dictation History"), action: onHistory)
         }
-        HUDIconButton(symbol: "xmark", help: L("关闭 (Esc)", "Dismiss (Esc)"), action: onDismiss)
+        HUDIconButton(symbol: "xmark", help: L("关闭（Esc）", "Dismiss (Esc)"), action: onDismiss)
       }
 
       Text(text)
@@ -244,7 +244,7 @@ private struct FallbackCard: View {
               HStack(spacing: 4) {
                 Image(systemName: "arrow.uturn.backward")
                   .font(.system(size: 10, weight: .semibold))
-                Text(L("重试填入", "Retry Insert"))
+                Text(L("重新填入", "Retry Insert"))
                   .font(.system(size: 12, weight: .medium))
               }
               .foregroundStyle(scheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.84))

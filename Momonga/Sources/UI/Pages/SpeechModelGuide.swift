@@ -25,9 +25,8 @@ struct SpeechGuideDraft: Equatable {
     if result.usesLocalRecognition && !settings.usesLocalRecognition {
       result.allowCloudPolishForLocalASR = false
     }
-    // First-time setup grants access to the selected recognizer only.
-    if !settings.dictationEnabled && !settings.hasCompletedOnboarding &&
-        !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
+    // First-time setup keeps post-processing local/off until explicitly configured.
+    if !settings.hasCompletedOnboarding && !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
       result.polishMode = .raw
     }
     result.normalizeProviders()
@@ -71,9 +70,9 @@ private enum SpeechChoice: CaseIterable {
 
   var title: String {
     switch self {
-    case .apple: return "Apple"
-    case .mlx: return L("本地模型", "MLX")
-    case .service: return L("云服务", "Cloud")
+    case .apple: return L("Apple 本地听写", "Apple Dictation")
+    case .mlx: return L("本地 MLX", "Local MLX")
+    case .service: return L("云端服务", "Cloud")
     }
   }
 
@@ -81,31 +80,31 @@ private enum SpeechChoice: CaseIterable {
     switch self {
     case .apple: return "macOS 26+"
     case .mlx: return L("Apple 芯片", "Apple silicon")
-    case .service: return L("自备账号", "Your account")
+    case .service: return L("需服务商账号", "Provider account")
     }
   }
 
   var audience: String {
     switch self {
-    case .apple: return L("开箱即用 · 日常快记", "Built-in · quick notes")
-    case .mlx: return L("重度隐私 · 中英混说", "Private · bilingual offline")
-    case .service: return L("高精度 · 省本机空间", "High accuracy · low disk")
+    case .apple: return L("系统内置，实时离线", "Built-in live dictation")
+    case .mlx: return L("完全离线，支持中英混合", "Offline bilingual models")
+    case .service: return L("高精度识别，无需下载模型", "High accuracy, no downloads")
     }
   }
 
   var benefit: String {
     switch self {
-    case .apple: return L("系统自带实时出字，完全离线、免密钥。", "Real-time text on this Mac; offline, no API key.")
-    case .mlx: return L("音频留在本机，可选 Qwen3-ASR 或 Whisper。", "Audio stays on this Mac; choose Qwen3-ASR or Whisper.")
-    case .service: return L("豆包与百炼支持极速实时出字，不占内存。", "Fast live text with Doubao or DashScope; low memory use.")
+    case .apple: return L("由 macOS 实时离线转写，无需配置密钥。", "Live on-device macOS transcription; no API key.")
+    case .mlx: return L("音频仅在本机处理，可选 Qwen3-ASR 或 Whisper。", "Audio stays on this Mac via Qwen3-ASR or Whisper.")
+    case .service: return L("豆包语音与阿里云百炼支持低延迟实时转写，内存占用低。", "Fast live transcription via Doubao or DashScope.")
     }
   }
 
   var tradeoff: String {
     switch self {
-    case .apple: return L("需 macOS 26+，首次需安装语言包。", "Requires macOS 26+ and a language pack.")
-    case .mlx: return L("需下载本地模型，说完后整段出字。", "Requires model download; transcribes after speaking.")
-    case .service: return L("音频发给服务商，按用量可能收费。", "Sends audio to your provider; fees may apply.")
+    case .apple: return L("需 macOS 26 或更高版本，首次使用须下载语言包。", "Requires macOS 26+ and a one-time language pack.")
+    case .mlx: return L("需要下载模型文件，录音结束后一次性转写。", "Requires a download; transcribes after recording.")
+    case .service: return L("音频将发送至所选服务商，可能按用量计费。", "Audio is sent to your provider; usage fees may apply.")
     }
   }
 }
@@ -117,8 +116,13 @@ struct SpeechModelComparison: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
           Image(systemName: option.symbol).foregroundStyle(.secondary).frame(width: 18)
           VStack(alignment: .leading, spacing: 3) {
-            Text("\(option.title) · \(option.audience)").font(.rowTitle)
-            Text("\(option.benefit) · \(option.tradeoff) · \(option.requirement)")
+            HStack(spacing: 6) {
+              Text(option.title).font(.rowTitle)
+              Text("· \(option.audience)（\(option.requirement)）")
+                .font(.rowDetail)
+                .foregroundStyle(.secondary)
+            }
+            Text("\(option.benefit)\(L("", " "))\(option.tradeoff)")
               .font(.rowDetail)
               .foregroundStyle(.secondary)
               .fixedSize(horizontal: false, vertical: true)
@@ -135,6 +139,7 @@ struct SpeechModelComparison: View {
 struct SpeechModelGuide: View {
   let settings: AppSettings
   @Binding var draft: SpeechGuideDraft
+  var onCredentialChange: () -> Void = {}
   @ObservedObject private var apple = AppleSpeechModelManager.shared
   @ObservedObject private var mlx = QwenLocalModelManager.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -144,15 +149,16 @@ struct SpeechModelGuide: View {
   private var choice: SpeechChoice { SpeechChoice(draft.provider) }
 
   var body: some View {
+    let proposal = draft.applying(to: settings)
     VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 10) {
         ForEach(SpeechChoice.allCases, id: \.self) { option in
-          let inUse = settings.dictationEnabled && SpeechChoice(settings.asrProvider) == option
+          let inUse = settings.hasCompletedOnboarding && settings.dictationEnabled && SpeechChoice(settings.asrProvider) == option
           GuideChoiceCard(
             symbol: option.symbol, title: option.title,
             status: inUse ? L("当前设置", "Current") : option.requirement, inUse: inUse,
             audience: option.audience, benefit: option.benefit, tradeoff: option.tradeoff,
-            selected: choice == option
+            selected: choice == option, compact: true
           ) { select(option) }
           .disabled((option == .apple && !apple.isOSSupported) || (option == .mlx && !ASRProviderKind.supportsMLX))
         }
@@ -162,20 +168,53 @@ struct SpeechModelGuide: View {
       switch choice {
       case .apple: appleOptions
       case .mlx: modelOptions
-      case .service: SpeechServiceOptions(settings: draft.applying(to: settings), draft: $draft)
+      case .service:
+        SpeechServiceOptions(settings: proposal, draft: $draft, onCredentialChange: onCredentialChange)
       }
 
       if let locale = apple.activeInstallLocaleID {
         let language = AppleSpeechLocaleOption.catalog.first { $0.id == locale }?.title ?? locale
-        downloadProgress(L("正在安装\(language)语言包", "Installing \(language)"),
+        downloadProgress(L("正在安装\(language)语言包…", "Installing \(language) language pack…"),
                          progress: apple.installProgress, cancel: apple.cancelInstall)
       }
       if let id = mlx.activeInstallModelID {
         let name = QwenModelOption.option(for: id)?.title ?? id
-        downloadProgress("\(name) · \(mlx.installPhase)", progress: mlx.installProgress, cancel: mlx.cancelInstall)
+        let phase = mlx.installPhase.isEmpty ? L("正在安装…", "Installing…") : mlx.installPhase
+        downloadProgress("\(name) · \(phase)", progress: mlx.installProgress, cancel: mlx.cancelInstall)
       }
+
+      privacySummary(for: proposal)
     }
     .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: choice)
+  }
+
+  private func privacySummary(for proposal: AppSettings) -> some View {
+    let polishValue = proposal.polishMode == .raw ? L("关闭", "Off") : proposal.transcriptDestination
+    let historyValue = proposal.persistHistoryToDisk ? L("保存在本机", "Saved on this Mac") : L("仅本次运行保留", "This session only")
+    return HStack(spacing: 16) {
+      summaryItem(L("音频处理", "Audio"), proposal.audioDestination)
+      Divider().frame(height: 14)
+      summaryItem(L("文本整理", "Polish"), polishValue)
+      Divider().frame(height: 14)
+      summaryItem(L("听写记录", "History"), historyValue)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 9)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.fillSubtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.hairline))
+  }
+
+  private func summaryItem(_ label: String, _ value: String) -> some View {
+    HStack(spacing: 5) {
+      Text(label)
+        .font(.system(size: 11.5))
+        .foregroundStyle(.secondary)
+      Text(value)
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+    }
   }
 
   private func select(_ option: SpeechChoice) {
@@ -201,17 +240,19 @@ struct SpeechModelGuide: View {
         Spacer(minLength: 0)
         if apple.isInstalled(draft.localeID) {
           installed
-        } else if apple.activeInstallLocaleID == nil {
+        } else {
           Button(L("安装语言包", "Install Language Pack")) {
             requestedLocale = draft.localeID
             apple.install(localeID: draft.localeID)
           }
+          .disabled(apple.activeInstallLocaleID != nil)
         }
       }
       if let error = apple.lastError, requestedLocale == draft.localeID {
         ResultLine(ok: false, text: error)
       } else {
-        detail(L("主要说普通话就选简体中文，夹杂常用英文也能识别。", "Choose Simplified Chinese for Mandarin with occasional English terms."))
+        detail(L("普通话语音建议选择“简体中文”，同时支持识别常用英文词汇。",
+                 "Choose Chinese (Simplified) for Mandarin; common English terms are also recognized."))
       }
     } else {
       detail(L("Apple 本地听写需要 macOS 26 或更高版本。", "Apple Dictation requires macOS 26 or later."))
@@ -233,20 +274,20 @@ struct SpeechModelGuide: View {
         Spacer(minLength: 0)
         if mlx.isInstalled(draft.modelID) {
           installed
-        } else if mlx.activeInstallModelID == nil {
+        } else {
           Button(L("下载并安装", "Download & Install")) { mlx.install(modelID: draft.modelID) }
-            .disabled(QwenModelOption.option(for: draft.modelID) == nil)
+            .disabled(QwenModelOption.option(for: draft.modelID) == nil || mlx.activeInstallModelID != nil)
         }
       }
       if let error = mlx.lastError, error.modelID == draft.modelID {
         ResultLine(ok: false, text: error.message)
       } else if let model = QwenModelOption.option(for: draft.modelID) {
         let runtime = mlx.isRuntimeInstalled(for: model.family) ? "" :
-          L("。首次安装还会下载运行环境。", ". The first install also downloads the runtime.")
+          L("；首次安装将同时下载本地运行环境。", ". First-time installation also downloads the local runtime.")
         detail(model.spec + runtime)
       }
     } else {
-      detail(L("本地 MLX 模型需要 Apple 芯片。", "MLX models require Apple silicon."))
+      detail(L("本地 MLX 模型需要 Apple 芯片。", "Local MLX models require Apple silicon."))
     }
   }
 
@@ -272,7 +313,9 @@ struct SpeechModelGuide: View {
 private struct SpeechServiceOptions: View {
   let settings: AppSettings
   @Binding var draft: SpeechGuideDraft
+  var onCredentialChange: () -> Void
   @State private var editing: [KeychainAccount]?
+  @State private var keysConfigured = false
 
   private var accounts: [KeychainAccount] {
     settings.asrProvider == .openAICompatible ? [settings.compatibleASRAccount] : settings.requiredSpeechAccounts
@@ -289,15 +332,23 @@ private struct SpeechServiceOptions: View {
         }
         .fixedSize()
         if draft.provider == .doubao {
-          Picker(L("凭据类型", "Credentials"), selection: $draft.doubaoAuthMode) {
+          Picker(L("认证方式", "Credentials"), selection: $draft.doubaoAuthMode) {
             ForEach(DoubaoAuthMode.allCases) { mode in Text(mode.title).tag(mode) }
           }
           .labelsHidden()
           .fixedSize()
         }
         Spacer(minLength: 0)
-        Button(editing == accounts ? L("收起密钥", "Hide Keys") : L("设置密钥", "Set Up Keys")) {
+        if keysConfigured && editing != accounts {
+          StatusPill(text: L("已配置", "Configured"), color: .ok, symbol: "checkmark")
+        }
+        Button(
+          editing == accounts
+            ? L("收起密钥", accounts.count == 1 ? "Hide Key" : "Hide Keys")
+            : L("配置密钥", accounts.count == 1 ? "Set Up Key" : "Set Up Keys")
+        ) {
           editing = editing == accounts ? nil : accounts
+          refreshConfigured()
         }
         .disabled(accounts.contains(.invalid))
       }
@@ -307,30 +358,45 @@ private struct SpeechServiceOptions: View {
         HStack(spacing: 12) {
           ForEach(Array(accounts.enumerated()), id: \.element) { index, account in
             let label = accounts.count == 1 ? "API Key" : (index == 0 ? "App Key" : "Access Key")
-            SecretField(placeholder: label, account: account).accessibilityLabel(label)
+            SecretField(placeholder: label, account: account)
+              .accessibilityLabel(label)
           }
         }
-        Text(L("修改立即存入系统钥匙串，跳过引导也会保留。", "Changes are saved to Keychain immediately, even if you skip setup."))
+        .onTapGesture { onCredentialChange() }
+        Text(L("密钥将立即保存至 macOS 钥匙串，退出向导后仍会保留。",
+               "Keys are saved to macOS Keychain immediately and kept if you exit setup."))
           .font(.rowDetail).foregroundStyle(.secondary)
       }
     }
-    .onChange(of: accounts) { _, _ in editing = nil }
+    .onAppear { refreshConfigured() }
+    .onChange(of: accounts) { _, _ in
+      editing = nil
+      refreshConfigured()
+    }
+  }
+
+  private func refreshConfigured() {
+    keysConfigured = !accounts.isEmpty && !accounts.contains(.invalid) && accounts.allSatisfy { !KeychainStore.get($0).isEmpty }
+    onCredentialChange()
   }
 
   private var hint: String {
     if accounts.contains(.invalid) {
-      return L("请先在「语音识别」中设置有效的服务地址。", "Set a valid endpoint in Recognition first.")
+      return L("请先在“语音识别”中配置有效的服务地址。", "Configure a valid endpoint in Speech Recognition first.")
     }
     switch draft.provider {
     case .doubao:
-      return L("适合边说边看。按火山引擎控制台提供的密钥类型选择。", "For live text, choose the key type shown in your Volcengine console.")
+      return L("支持实时流式转写。请按火山引擎控制台中的认证方式选择密钥类型。",
+               "Supports live streaming transcription. Select the credential type shown in your Volcengine console.")
     case .dashscopeRealtime:
-      return L("适合已有百炼账号、希望实时出字的人。与通义千问共用 API Key。", "For live text with DashScope. Uses the same API key as Qwen.")
+      return L("支持实时流式转写，与通义千问共用同一 API Key。",
+               "Supports live streaming transcription via DashScope. Shares the same API key as Qwen.")
     case .openAICompatible:
       return settings.openAIASRPreset == .custom
-        ? L("使用已配置的接口，说完后整段识别。服务无需密钥时可留空。", "Transcribes after you finish. Leave the key blank if your server allows it.")
-        : L("使用 \(settings.openAIASRModel)，说完后整段识别。更多兼容服务可在「语音识别」中选择。",
-            "Uses \(settings.openAIASRModel) after you finish. Choose other compatible services in Recognition.")
+        ? L("使用已配置的自定义接口，录音结束后一次性转写。若服务无需认证，密钥可留空。",
+            "Uses your configured endpoint and transcribes after recording ends. Leave the API key blank if not required.")
+        : L("使用 \(settings.openAIASRModel) 模型，录音结束后一次性转写。可在“语音识别”中切换其他兼容服务。",
+            "Transcribes with \(settings.openAIASRModel) after recording ends. Choose other compatible services in Speech Recognition.")
     case .appleSpeech, .qwenMLX: return ""
     }
   }

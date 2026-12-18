@@ -55,11 +55,11 @@ private struct DictationControls: View {
 
   private var instruction: String {
     guard enabled else {
-      return L("开启后可用快捷键说话，文字会填入光标处", "Turn on dictation to enter text with your voice.")
+      return L("启用后可通过快捷键听写，文字将自动填入光标位置", "Enable dictation to enter text at the cursor with your voice.")
     }
     let key = coordinator.preferredHotKey
     guard !coordinator.hotKeyConflicts.contains(key) else {
-      return L("快捷键已被占用，请在「快捷键」中更换", "Choose an available shortcut in Shortcuts.")
+      return L("快捷键已被占用，请在“快捷键与行为”中更换", "Choose an available shortcut in Shortcuts & Behavior.")
     }
     switch coordinator.settings.effectiveTrigger(for: key) {
     case .hold:
@@ -192,7 +192,7 @@ private struct MicrophoneSetting: View {
     case .notDetermined:
       return L("首次听写前需要授权", "Required before your first dictation")
     default:
-      return L("未获授权，请在“系统设置”中开启", "Access denied. Enable in System Settings.")
+      return L("未获授权，请在“系统设置”中允许访问", "Access denied. Enable in System Settings.")
     }
   }
 

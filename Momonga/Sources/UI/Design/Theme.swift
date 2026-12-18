@@ -142,7 +142,7 @@ extension PolishMode {
   var caption: String {
     switch self {
     case .raw: return L("原样输出", "Raw transcript")
-    case .light: return L("去除口癖与错字", "Fix fillers & typos")
+    case .light: return L("去除语气词与错字", "Remove fillers & typos")
     case .smart: return L("优化语序与分段", "Flow & structure")
     case .custom: return L("按提示词整理", "Use custom prompt")
     }
@@ -167,7 +167,7 @@ extension TriggerMode {
   }
   var caption: String {
     switch self {
-    case .smart: return L("长按说话，轻按锁麦", "Hold to talk, tap to lock")
+    case .smart: return L("按住说话，轻按连续听写", "Hold to speak, tap for hands-free")
     case .hold: return L("按住说话，松开结束", "Hold to talk, release to finish")
     case .toggle: return L("轻按开始，再按结束", "Tap to start, tap to finish")
     }

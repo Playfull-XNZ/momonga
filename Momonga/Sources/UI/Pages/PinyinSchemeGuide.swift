@@ -18,46 +18,55 @@ struct GuideChoiceCard: View {
   let benefit: String
   let tradeoff: String
   let selected: Bool
+  var compact = false
   let action: () -> Void
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.isEnabled) private var isEnabled
   @State private var hovering = false
 
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
     Button(action: action) {
-      VStack(alignment: .leading, spacing: 14) {
-        HStack(spacing: 10) {
+      VStack(alignment: .leading, spacing: compact ? 10 : 14) {
+        HStack(spacing: compact ? 8 : 10) {
           Image(systemName: symbol)
-            .font(.system(size: 19, weight: .medium))
-            .frame(width: 38, height: 38)
+            .font(.system(size: compact ? 17 : 19, weight: .medium))
+            .frame(width: compact ? 34 : 38, height: compact ? 34 : 38)
             .foregroundStyle(selected ? Color.accentColor : .secondary)
             .background(selected ? Color.accentColor.opacity(0.11) : Color.fillMedium,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: compact ? 9.5 : 11, style: .continuous))
             .accessibilityHidden(true)
           VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 16, weight: .semibold))
+            Text(title)
+              .font(.system(size: compact ? 14.5 : 16, weight: .semibold))
+              .lineLimit(1)
+              .minimumScaleFactor(0.8)
             Text(status)
               .font(.system(size: 11.5, weight: .medium))
               .foregroundStyle(inUse ? Color.ok : .secondary)
+              .lineLimit(1)
+              .minimumScaleFactor(0.85)
           }
           Spacer(minLength: 0)
           Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 19, weight: .medium))
+            .font(.system(size: compact ? 18 : 19, weight: .medium))
             .foregroundStyle(selected ? Color.accentColor : .secondary.opacity(0.45))
             .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
             .accessibilityHidden(true)
         }
         Text(audience)
-          .font(.system(size: 14, weight: .semibold))
+          .font(.system(size: compact ? 13 : 14, weight: .semibold))
+          .lineLimit(compact ? 1 : 2)
+          .minimumScaleFactor(0.85)
           .fixedSize(horizontal: false, vertical: true)
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: compact ? 6 : 7) {
           feature("checkmark", benefit)
           feature("info.circle", tradeoff)
         }
       }
       .multilineTextAlignment(.leading)
-      .padding(18)
+      .padding(compact ? 14 : 18)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .background(shape.fill(selected ? Color.accentColor.opacity(0.06) : hovering ? Color.fillSubtle : .clear))
       .cardSurface()
@@ -66,6 +75,7 @@ struct GuideChoiceCard: View {
                            lineWidth: selected ? 1.6 : 1)
       }
       .contentShape(shape)
+      .opacity(isEnabled ? 1 : 0.48)
     }
     .buttonStyle(.plain)
     .accessibilityAddTraits(selected ? .isSelected : [])

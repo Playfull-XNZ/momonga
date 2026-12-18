@@ -42,8 +42,8 @@ struct GeneralPage: View {
           }
           RowDivider(leading: 54)
           SettingRow(
-            title: L("开机启动听写", "Start Dictation at Login"),
-            detail: L("登录时后台监听听写快捷键；打字输入法始终由系统自动运行", "Keep dictation shortcut active at login; typing always runs automatically"),
+            title: L("登录时启动听写", "Start Dictation at Login"),
+            detail: L("登录时在后台运行以监听听写快捷键；拼音输入法由系统自动管理", "Runs in the background at login to listen for dictation shortcuts; the Pinyin input method is managed automatically by macOS"),
             icon: "power"
           ) {
             Toggle("", isOn: $launchAtLogin)
@@ -56,7 +56,7 @@ struct GeneralPage: View {
           RowDivider(leading: 54)
           ToggleRow(
             title: L("菜单栏听写图标", "Dictation Menu Bar Icon"),
-            detail: L("在菜单栏显示听写快捷菜单（拷贝结果、切整理模式）", "Show quick dictation menu in the menu bar"),
+            detail: L("在菜单栏显示听写图标，便于拷贝识别结果和切换整理模式", "Show a dictation menu in the menu bar to copy results and switch polish modes"),
             icon: "menubar.rectangle",
             isOn: coordinator.binding(\.showMenuBarIcon)
           )
@@ -64,18 +64,18 @@ struct GeneralPage: View {
           RowDivider(leading: 54)
           SettingRow(
             title: L("系统权限", "Permissions"),
-            detail: L("不申请辅助功能、输入监控或屏幕录制权限", "No Accessibility, Input Monitoring, or Screen Recording needed"),
+            detail: L("无需辅助功能、输入监控或屏幕录制权限", "Does not require Accessibility, Input Monitoring, or Screen Recording permissions"),
             icon: "checkmark.shield"
           ) {
-            StatusPill(text: L("免授权", "None Needed"), color: .ok, symbol: "checkmark")
+            StatusPill(text: L("无需授权", "Not Required"), color: .ok, symbol: "checkmark")
           }
           RowDivider(leading: 54)
           SettingRow(
             title: L("设置向导", "Setup Guide"),
-            detail: L("重新检查输入法安装、词库与听写配置", "Re-run input method, dictionary, and dictation setup"),
+            detail: L("重新配置输入法安装、拼音方案与语音听写", "Review input method, Pinyin scheme, and dictation setup"),
             icon: "sparkles.rectangle.stack"
           ) {
-            Button(L("打开向导", "Open Guide")) {
+            Button(L("打开向导…", "Open Guide…")) {
               nav.onboardingStep = 0
               nav.showOnboarding = true
             }
@@ -87,7 +87,7 @@ struct GeneralPage: View {
       FormSection(
         title: L("更新", "Updates"),
         footer: updater.wanxiangInstalled
-          ? L("更新万象会保留个人词典、学习记录和设置。", "Wanxiang updates keep your dictionary, learned words, and settings.")
+          ? L("更新万象拼音组件时，个人词典、学习记录及现有设置均会保留。", "Updating Wanxiang components preserves your personal dictionary, learned words, and settings.")
           : nil
       ) {
         HStack(spacing: 10) {
@@ -189,7 +189,7 @@ struct GeneralPage: View {
         }
         Card {
           ToggleRow(
-            title: L("每天检查更新", "Check for Updates Daily"),
+            title: L("每日检查更新", "Check for Updates Daily"),
             icon: "arrow.triangle.2.circlepath",
             isOn: coordinator.binding(\.autoCheckUpdates)
           )
@@ -210,15 +210,15 @@ struct GeneralPage: View {
           SettingRow(
             title: L("iCloud 同步", "iCloud Sync"),
             detail: iCloudEnabled
-              ? L("\(iCloudDisplayPath) · 仅合并多机词库，不覆盖其他设备", "\(iCloudDisplayPath) · Merges user vocabulary across Macs")
-              : L("在 iCloud 云盘按设备目录合并用户词库并备份本机配置", "Merges user vocabulary across Macs in iCloud Drive"),
+              ? L("\(iCloudDisplayPath) · 在多台 Mac 间合并用户词库，不覆盖其他设备数据", "\(iCloudDisplayPath) · Merges user vocabulary across Macs without overwriting other devices")
+              : L("通过 iCloud 云盘按设备目录合并多台 Mac 的用户词库并备份本机配置", "Merges user vocabulary across Macs and backs up local settings in iCloud Drive"),
             icon: "icloud"
           ) {
             if iCloudEnabled {
               HStack(spacing: 8) {
                 Button(L("立即同步", "Sync Now")) {
                   let ok = RimeConfigManager.shared.triggerSync()
-                  flashBackup(ok, ok ? L("已开始同步用户词库", "User dictionary sync started") : L("未检测到小飞鼠输入法", "Momonga input method not detected"))
+                  flashBackup(ok, ok ? L("已开始同步用户词库", "User dictionary sync started") : L("小飞鼠输入法未运行", "Momonga Input Method is not running"))
                 }
                 .controlSize(.small)
                 Button(L("打开文件夹", "Open Folder")) {
@@ -227,11 +227,11 @@ struct GeneralPage: View {
                 .controlSize(.small)
               }
             } else {
-              Button(L("开启同步", "Enable Sync")) {
+              Button(L("启用同步", "Enable Sync")) {
                 let ok = RimeConfigManager.shared.enableICloudSync()
                 iCloudEnabled = RimeConfigManager.shared.isICloudSyncEnabled()
                 iCloudDisplayPath = RimeConfigManager.shared.iCloudSyncDisplayPath()
-                flashBackup(ok, ok ? L("已开启 iCloud 同步", "iCloud Sync enabled") : L("无法开启 iCloud 同步", "Failed to enable iCloud Sync"))
+                flashBackup(ok, ok ? L("已启用 iCloud 同步", "iCloud Sync enabled") : L("无法启用 iCloud 同步", "Unable to enable iCloud Sync"))
               }
               .controlSize(.small)
             }
@@ -252,7 +252,7 @@ struct GeneralPage: View {
           RowDivider(leading: 54)
           SettingRow(
             title: L("恢复默认设置", "Reset All Settings"),
-            detail: L("还原输入法与听写偏好；保留密钥、登录态、词典、词库、记录与本地模型", "Restores preferences; keeps keys, sign-in, dictionaries, history, and local models"),
+            detail: L("还原输入法与听写偏好设置；密钥、登录状态、词典、听写记录与本地模型将保持不变", "Resets input method and dictation preferences; keys, sign-in status, dictionaries, history, and local models are preserved"),
             icon: "arrow.counterclockwise"
           ) {
             Button(L("恢复默认…", "Reset…")) {
@@ -292,8 +292,8 @@ struct GeneralPage: View {
       }
     } message: {
       Text(L(
-        "仅导入可信备份。导入应用设置会替换服务地址并关闭听写和云端词典授权。请检查地址后再启用。保留本机密钥、更新源、历史偏好和设备身份。",
-        "Use a trusted backup. Importing app settings replaces service URLs and disables dictation and cloud vocabulary. Check the URLs before enabling them. Local keys, release source, history preferences and device identity stay on this Mac."
+        "请仅导入来源可信的备份文件。导入应用设置将替换现有服务地址，并自动关闭语音听写与云端词典共享，请在核对服务地址后再重新启用。本机密钥、更新源、记录保存偏好及设备标识将被保留。",
+        "Only restore backups from trusted sources. Importing app settings replaces existing service URLs and disables dictation and cloud vocabulary sharing; verify the URLs before re-enabling them. Local keys, update source, history preferences, and device identity will remain on this Mac."
       ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? ""))
     }
     .alert(L("恢复全部默认设置？", "Reset All Settings to Defaults?"), isPresented: $confirmResetAll) {
@@ -302,13 +302,13 @@ struct GeneralPage: View {
         Task {
           let ok = await coordinator.resetAllSettingsToDefaults()
           refresh()
-          flashBackup(ok, ok ? L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+          flashBackup(ok, ok ? L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
         }
       }
     } message: {
       Text(L(
-        "重置前会自动保存一份备份。你的钥匙串 API Key、ChatGPT 登录态、个人词典、用户打字词库、听写记录与已下载的本地模型都会完整保留。",
-        "A safety backup is saved first. Your Keychain API keys, ChatGPT sign-in, personal dictionary, typing userdb, dictation history, and downloaded models are preserved."
+        "重置前将自动保存一份安全备份。钥匙串中的 API Key、ChatGPT 登录状态、个人词典、用户词库、听写记录及已下载的本地模型均会完整保留。",
+        "A backup will be saved automatically before resetting. Your Keychain API keys, ChatGPT sign-in, personal dictionary, learned vocabulary, dictation history, and downloaded local models will be preserved."
       ))
     }
   }
@@ -390,8 +390,8 @@ struct GeneralPage: View {
         .disabled(isBusyElsewhere)
       } else if remoteAvailable {
         HStack(spacing: 8) {
-          StatusPill(text: L("最新", "Up to Date"), color: .ok, symbol: "checkmark")
-          Button(L("重装", "Reinstall")) {
+          StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
+          Button(L("重新安装", "Reinstall")) {
             updater.startUpdate(kind)
           }
           .controlSize(.small)
@@ -477,7 +477,7 @@ struct GeneralPage: View {
           repoConfigButton
         } else if hasRepo {
           if updater.remoteMomongaRelease != nil {
-            StatusPill(text: L("最新", "Up to Date"), color: .ok, symbol: "checkmark")
+            StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
           }
           repoConfigButton
         } else {
@@ -644,7 +644,7 @@ struct GeneralPage: View {
       switch await coordinator.importConfiguration(preview) {
       case .success(let count):
         refresh()
-        flashBackup(true, L("已还原 \(count) 项配置", "Restored \(count) configuration files"))
+        flashBackup(true, L("已还原 \(count) 项配置文件", count == 1 ? "Restored 1 configuration file" : "Restored \(count) configuration files"))
       case .failure(let err):
         flashBackup(false, L("还原失败：\(err.localizedDescription)", "Restore failed: \(err.localizedDescription)"))
       }

@@ -18,7 +18,7 @@ struct AppearancePage: View {
       subtitle: L("候选栏样式与系统显示图标", "Candidate bar style and system icons"),
       bottomPadding: isDirty ? 96 : Metrics.pageBottom
     ) {
-      Button(L("恢复默认", "Reset")) {
+      Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
       }
       .controlSize(.small)
@@ -33,7 +33,7 @@ struct AppearancePage: View {
           Card {
             ToggleRow(
               title: L("胶囊样式", "Capsule Style"),
-              detail: L("单行胶囊外观，跟随光标显示", "Single-row pill appearance following the cursor"),
+              detail: L("单行胶囊外观，跟随光标显示", "Single-row capsule bar that follows the cursor"),
               isOn: $coordinator.rimeDraft.capsuleEnabled
             )
             RowDivider()
@@ -107,14 +107,14 @@ struct AppearancePage: View {
         Card {
           SettingRow(
             title: L("输入法图标", "Input Source Icon"),
-            detail: L("图标随签名版本安装", "Included in the signed input method")
+            detail: L("随签名版输入法内置，不可单独更改", "Bundled with the signed input method")
           ) {
             Text(externalIconStyle.label).foregroundStyle(.secondary)
           }
           RowDivider()
           ToggleRow(
-            title: L("菜单栏中/英图标", "Menu Bar Mode Indicator"),
-            detail: L("在系统菜单栏显示输入法当前中/英文状态", "Show Chinese/English input mode in the menu bar"),
+            title: L("菜单栏中英文图标", "Menu Bar Mode Indicator"),
+            detail: L("在系统菜单栏显示当前中英文输入状态", "Show the current Chinese or English input mode in the menu bar"),
             isOn: Binding(
               get: { !coordinator.rimeDraft.hideMenuStatusIcon },
               set: { coordinator.rimeDraft.hideMenuStatusIcon = !$0 }
@@ -123,7 +123,7 @@ struct AppearancePage: View {
           RowDivider()
           ToggleRow(
             title: L("切换提示", "Switch Indicator"),
-            detail: L("切换中英文或输入方案时显示浮动提示", "Show a floating badge when switching input mode or schema"),
+            detail: L("切换中英文或拼音方案时显示浮动提示", "Show a floating indicator when switching input mode or Pinyin scheme"),
             isOn: Binding(
               get: { !coordinator.rimeDraft.hideStatusPopup },
               set: { coordinator.rimeDraft.hideStatusPopup = !$0 }
@@ -139,7 +139,7 @@ struct AppearancePage: View {
           deploy: {
             Task {
               let ok = await coordinator.deployRimeDraft()
-              flashDeploy(ok, ok ? L("外观配置已重新部署", "Appearance redeployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+              flashDeploy(ok, ok ? L("外观设置已保存并重新部署", "Appearance settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
             }
           }
         )
@@ -156,11 +156,11 @@ struct AppearancePage: View {
       Button(L("恢复默认", "Reset"), role: .destructive) {
         Task {
           let ok = await coordinator.resetAppearanceToDefaults()
-          flashDeploy(ok, ok ? L("已恢复默认外观并重新部署", "Appearance reset and redeployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
+          flashDeploy(ok, ok ? L("已恢复默认外观并重新部署", "Appearance reset and redeployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
         }
       }
     } message: {
-      Text(L("将候选栏样式、尺寸、字体与状态提示还原为默认并重新部署（不影响输入法图标及其他页面未部署的草稿）。", "Restores candidate bar style, size, font, and indicators and redeploys. Your input source icon and unsaved edits on other pages stay intact."))
+      Text(L("此操作将把候选栏样式、尺寸、字体与状态提示还原为默认设置并重新部署，不会影响输入法图标及其他页面的未部署更改。", "Resets the candidate bar style, size, font, and indicators to their defaults and redeploys. Your input source icon and undeployed changes on other pages will not be affected."))
     }
   }
 
