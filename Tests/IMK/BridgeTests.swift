@@ -6,6 +6,18 @@ enum IMKTestEnvironment {
   static var target: (pid_t, String) = (101, "example.first")
   static var secure = false
   static var activate: (() -> Void)?
+
+  static func signal(_ event: String) {
+    try! Data().write(to: URL(fileURLWithPath: root + "/" + event), options: .withoutOverwriting)
+  }
+
+  static func waitFor(_ event: String) {
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+    while !FileManager.default.fileExists(atPath: root + "/" + event) {
+      precondition(ProcessInfo.processInfo.systemUptime < deadline, "Timed out waiting for \(event)")
+      usleep(2_000)
+    }
+  }
 }
 
 final class SquirrelInputController {
@@ -43,6 +55,14 @@ struct BridgeTests {
       }
       let scenario = CommandLine.arguments[3]
       IMKTestEnvironment.activate = {
+        if scenario == "cancel" {
+          // Hold simulated activation until the peer has cancelled the pending commit.
+          IMKTestEnvironment.signal("activating")
+          IMKTestEnvironment.waitFor("cancelled")
+          server.controllerDidActivate(controller, client: nil)
+          IMKTestEnvironment.signal("activated")
+          return
+        }
         if scenario == "different-app" {
           IMKTestEnvironment.target = (102, "example.second")
           controller.activeClientBundleID = "example.second"
@@ -102,10 +122,15 @@ struct BridgeTests {
       let commit = IMKRequest(operation: .commit, session: id, text: "final")
       if scenario == "cancel" {
         let socket = try IMKSocket()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.015) { socket.cancel() }
+        DispatchQueue.global().async {
+          IMKTestEnvironment.waitFor("activating")
+          socket.cancel()
+          IMKTestEnvironment.signal("cancelled")
+        }
         let response = try? socket.exchange(commit)
         precondition(response == nil)
-        usleep(120_000)
+        withExtendedLifetime(socket) { IMKTestEnvironment.waitFor("activated") }
+        precondition(commit.valid, "Cancellation must be exercised before the request expires")
         return
       }
       let reply = try IMKSocket().exchange(commit)
