@@ -2,10 +2,10 @@
   <img src="docs/images/momonga.png" width="104" alt="小飞鼠图标">
 </p>
 <h1 align="center">小飞鼠 Momonga</h1>
-<p align="center"><strong>打字和说话，共用一本词典。</strong></p>
+<p align="center"><strong>熟悉的 Mac 手感，开箱即用的万象拼音。</strong></p>
 <p align="center">
-  一款开源的 macOS 原生中文输入法。用万象拼音打字，按住快捷键说话。<br>
-  听写和整理用什么模型，由你决定。录音和文字都可以留在 Mac 上。
+  小飞鼠是一款开源的 macOS 原生中文输入法。打字和说话，共用一本词典。<br>
+  不用手改配置，无需授权控制 Mac。听写模型自己选，也能全程离线。
 </p>
 <p align="center">
   <a href="https://github.com/XNZ-xnz/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
@@ -31,15 +31,26 @@
   </picture>
 </p>
 
+## 像系统拼音一样，跟着光标走
+
+写正文时，候选栏在文字下方。到了浏览器地址栏或 Spotlight，它会优先排在拼音右侧，把下方留给搜索建议。空间不够时自动换位置。
+
+圆润的胶囊候选栏跟随系统切换深浅色，从 macOS 26 起使用原生 Liquid Glass。想换字体、调宽度或固定位置，在「外观」里边调边看。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/appearance-dark.png">
+    <img src="docs/images/appearance-light.png" width="740" alt="小飞鼠外观设置，直接预览候选栏的字体、宽度和位置">
+  </picture>
+</p>
+
+## 用万象，不用研究配置文件
+
+第一次打开，按向导启用输入法，一键下载[万象拼音](https://github.com/amzxyz/rime-wanxiang)、词库和语法模型。[Rime](https://rime.im) 在本机学习你的选词习惯。更新万象时，个人词典和学习记录都会保留。
+
 ## 一个名字，只记一次
 
 同事叫「林沐」，读起来和「林木」一样。把「林沐」加进个人词典，打 `linmu` 时就有了这个候选。说「明天请林沐看一下稿子」时，Apple 本地听写也能参考这个写法。
-
-[万象拼音](https://github.com/amzxyz/rime-wanxiang)搭配 [Rime](https://rime.im) 引擎，在 Mac 上学习你的选词习惯。更新词库，自己加的词和学过的词都还在。
-
-## 像 Mac 上原本就有的那样
-
-在浏览器地址栏和 Spotlight 里，候选栏优先贴着拼音右侧展开，把下方留给搜索建议。空间不够时自动换位置。macOS 26 起使用原生 Liquid Glass，跟随系统切换深浅色。
 
 用英文键盘写代码，也能按住快捷键说一句中文。选「填入时切输入法」，文字落到光标处，键盘就切回英文。
 
@@ -86,15 +97,15 @@
   </tr>
 </table>
 
-## 词典留在本机，听写也可以
+## 听写，无需把 Mac 的控制权交给输入法
 
-小飞鼠通过 macOS 输入法框架把文字填到光标处，**无需辅助功能、输入监控或屏幕录制权限**。拼音在本机处理。听写默认关闭，用时再授权麦克风。
+小飞鼠通过 macOS 输入法框架把文字填到光标处。**无需辅助功能、输入监控或屏幕录制权限**，也不申请 macOS 27.3 的[「系统与 App 保护覆盖」或「完全磁盘访问权限」](https://developer.apple.com/cn/news/?id=oqng0zjk)。
 
-选「本地离线」，搭配原样输出或本地整理，录音和转写就留在 Mac 上。向云端发送个人词典、把本地转写交给云端整理，各有独立开关，默认都关闭。[查看模型要求与数据去向](docs/guide.md#模型与隐私)
+拼音在本机处理。听写默认关闭，用时再授权麦克风。选「本地离线」，搭配原样输出或本地整理，录音和转写就留在 Mac 上。向云端发送个人词典、把本地转写交给云端整理，各有独立开关，默认都关闭。[查看模型要求与数据去向](docs/guide.md#模型与隐私)
 
 ## 安装与更新
 
-[下载最新版](https://github.com/XNZ-xnz/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入「应用程序」，按向导启用输入法、一键下载万象拼音和语法模型，无需手改配置文件。以后在「通用」里就能更新。
+[下载最新版](https://github.com/XNZ-xnz/momonga/releases/latest)，Apple 芯片选 `arm64`，Intel 选 `x86_64`。解压后将小飞鼠拖入「应用程序」，打开后跟着向导完成设置。以后在「通用」里就能更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [快捷键](docs/guide.md#用快捷键听写) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
