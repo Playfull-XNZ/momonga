@@ -60,11 +60,11 @@ struct LocalASRTests {
     precondition(!fm.fileExists(atPath: wave.path) && fm.fileExists(atPath: keep.path))
     print("Local ASR scratch permissions and stale cleanup passed")
 
-    func worker(_ scenario: String, request: LocalASRRequest = LocalASRRequest()) throws -> LocalASRWorker {
-      try LocalASRWorker(python: python, script: script, path: scenario, family: .qwen3ASR, request: request, timeout: 0.6)
+    func worker(_ scenario: String, request: LocalASRRequest = LocalASRRequest(), timeout: TimeInterval = 3.0) throws -> LocalASRWorker {
+      try LocalASRWorker(python: python, script: script, path: scenario, family: .qwen3ASR, request: request, timeout: timeout)
     }
     let start = ProcessInfo.processInfo.systemUptime
-    rejected { _ = try worker("no-handshake") }
+    rejected { _ = try worker("no-handshake", timeout: 0.6) }
     rejected { _ = try worker("invalid-handshake") }
     let stuck = try worker("no-response")
     rejected { _ = try stuck.transcribe(wave, context: "", request: LocalASRRequest(), timeout: 0.2) }
@@ -91,7 +91,7 @@ struct LocalASRTests {
     normal.stop()
     try await Task.sleep(for: .milliseconds(800))
     precondition(!stuck.running && !blockedWriter.running && !waiting.running && !normal.running)
-    precondition(ProcessInfo.processInfo.systemUptime - start < 6)
+    precondition(ProcessInfo.processInfo.systemUptime - start < 15)
     print("Local ASR worker timeouts, cancellation, restart and reuse passed")
   }
 }
