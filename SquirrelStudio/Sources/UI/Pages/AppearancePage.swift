@@ -185,20 +185,23 @@ private struct CandidatePreview: View {
   @State private var containerWidth: CGFloat = Metrics.column
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var composition = ""
+  @State private var visibleLength = 1
 
   private static let prefix = "就决定是你了，"
-  private static let committed = "小飞鼠！"
   private static let pinyin = "xiao fei shu"
   private static let textSize: CGFloat = 15
   private static let indent = CGFloat(prefix.count) * textSize
   private static let lineWidth: CGFloat = {
     let font = NSFont.systemFont(ofSize: textSize)
-    let widest = [pinyin, committed].map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-    return indent + ceil(widest) + 4
+    let width = (pinyin as NSString).size(withAttributes: [.font: font]).width
+    return indent + ceil(width) + 4
   }()
+  private var composition: String {
+    reduceMotion ? Self.pinyin : String(Self.pinyin.prefix(visibleLength))
+  }
+
   private var candidates: [String] {
-    if composition.isEmpty || composition.contains(" s") {
+    if composition.contains(" s") {
       return ["小飞鼠", "消费数", "小飞书", "小肥鼠", "小飞", "消费", "小", "笑", "晓", "消"]
     }
     if composition.contains(" f") {
@@ -249,18 +252,14 @@ private struct CandidatePreview: View {
     }
     .clipShape(RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous))
     .cardSurface()
-    .animation(.snappy(duration: 0.24), value: snap)
+    .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: snap)
     .task(id: reduceMotion) {
-      composition = ""
       guard !reduceMotion else { return }
-      for length in 1...Self.pinyin.count {
-        let prefix = Self.pinyin.prefix(length)
-        if prefix.last == " " { continue }
-        composition = String(prefix)
-        try? await Task.sleep(for: .milliseconds(length == Self.pinyin.count ? 950 : 110))
-        if Task.isCancelled { return }
+      visibleLength = 1
+      for length in 2...Self.pinyin.count where Self.pinyin.prefix(length).last != " " {
+        do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
+        visibleLength = length
       }
-      composition = ""
     }
   }
 
@@ -268,17 +267,13 @@ private struct CandidatePreview: View {
     HStack(spacing: 0) {
       Text(Self.prefix)
         .foregroundStyle(.primary.opacity(0.68))
-      if composition.isEmpty {
-        Text(Self.committed)
-      } else {
-        Text(composition)
-          .overlay(alignment: .bottom) {
-            Rectangle()
-              .fill(Color.primary.opacity(0.42))
-              .frame(height: 1)
-              .offset(y: 1)
-          }
-      }
+      Text(composition)
+        .overlay(alignment: .bottom) {
+          Rectangle()
+            .fill(Color.primary.opacity(0.42))
+            .frame(height: 1)
+            .offset(y: 1)
+        }
       RoundedRectangle(cornerRadius: 1, style: .continuous)
         .fill(Color.accentColor)
         .frame(width: 2, height: 17)

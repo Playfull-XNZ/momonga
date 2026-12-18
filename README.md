@@ -16,7 +16,7 @@
     <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/candidate-right-dark.png">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/candidate-right-light.png">
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/pinyin-dark.png">
-    <img src="docs/images/pinyin-light.png" width="708" alt="逐字输入 xiao fei shu，选中「小飞鼠」，写下「就决定是你了，小飞鼠！」">
+    <img src="docs/images/pinyin-light.png" width="708" alt="在「就决定是你了，」后输入 xiao fei shu，候选栏首选「小飞鼠」">
   </picture>
 </p>
 
