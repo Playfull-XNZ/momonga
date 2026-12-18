@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-STUDIO_DIR="$ROOT/SquirrelStudio"
-SRC="$STUDIO_DIR/Sources"
+APP_DIR="$ROOT/Momonga"
+SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
 APP="$WORK/小飞鼠.app"
 IME_APP="$STAGE/Momonga.app"
@@ -15,7 +15,7 @@ codesign --verify --strict --deep "$IME_APP"
 EXEC_NAME="Momonga"
 BUNDLE_ID="app.momonga.studio"
 BIN="$APP/Contents/MacOS/$EXEC_NAME"
-sources=("$ROOT/squirrel/sources/IMKTransport.swift")
+sources=("$ROOT/MomongaIME/sources/IMKTransport.swift")
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find "$SRC" -name '*.swift' -print0)
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O \
@@ -98,19 +98,19 @@ cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << 'STR_EN'
 "NSMicrophoneUsageDescription" = "Used for voice dictation. Local recognition may use a temporary audio file.";
 STR_EN
 
-cp "$STUDIO_DIR/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
+cp "$APP_DIR/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
 rm -f "$APP/Contents/Resources/Rime.icns"
-if [ -f "$ROOT/squirrel/resources/rime-momonga.pdf" ]; then
-  cp "$ROOT/squirrel/resources/rime-momonga.pdf" "$APP/Contents/Resources/rime-momonga.pdf"
+if [ -f "$ROOT/MomongaIME/resources/rime-momonga.pdf" ]; then
+  cp "$ROOT/MomongaIME/resources/rime-momonga.pdf" "$APP/Contents/Resources/rime-momonga.pdf"
 fi
-if [ -f "$ROOT/squirrel/resources/rime-zhong.pdf" ]; then
-  cp "$ROOT/squirrel/resources/rime-zhong.pdf" "$APP/Contents/Resources/rime-zhong.pdf"
+if [ -f "$ROOT/MomongaIME/resources/rime-zhong.pdf" ]; then
+  cp "$ROOT/MomongaIME/resources/rime-zhong.pdf" "$APP/Contents/Resources/rime-zhong.pdf"
 fi
-ditto "$STUDIO_DIR/Resources/Runtime" "$APP/Contents/Resources/Runtime"
+ditto "$APP_DIR/Resources/Runtime" "$APP/Contents/Resources/Runtime"
 install_notices
 (cd "$STAGE" && /usr/bin/zip -q -X -y -r "$APP/Contents/Resources/MomongaIME.zip" Momonga.app -x '*/.DS_Store' '*/._*')
 if [[ -n "${MOMONGA_UPDATE_PUBLIC_KEY:-}" ]]; then
   plutil -insert MomongaUpdatePublicKey -string "$MOMONGA_UPDATE_PUBLIC_KEY" "$APP/Contents/Info.plist"
 fi
-sign_code --entitlements "$STUDIO_DIR/studio.entitlements" "$APP"
+sign_code --entitlements "$APP_DIR/Momonga.entitlements" "$APP"
 stage_app

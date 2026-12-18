@@ -33,6 +33,6 @@ jobs:
           MOMONGA_SQUIRREL_PKG: ${{ runner.temp }}/Squirrel.pkg
         run: |
           bash build-and-deploy.sh
-          bash SquirrelStudio/build-studio.sh
+          bash Momonga/build.sh
       - name: Run isolated regression tests
         run: bash Tests/run.sh

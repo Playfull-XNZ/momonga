@@ -21,14 +21,14 @@ for app in "$studio" "$ime"; do
     exit 1
   fi
   res="$app/Contents/Resources"
-  cmp SquirrelStudio/Resources/Momonga.icns "$res/Momonga.icns"
+  cmp Momonga/Resources/Momonga.icns "$res/Momonga.icns"
   cmp LICENSE "$res/LICENSE.txt"
   cmp THIRD_PARTY_NOTICES.md "$res/THIRD_PARTY_NOTICES.md"
   diff -qr licenses "$res/licenses"
-  cmp squirrel/MODIFICATIONS.md "$res/MODIFICATIONS.md"
+  cmp MomongaIME/MODIFICATIONS.md "$res/MODIFICATIONS.md"
 done
-diff -qr SquirrelStudio/Resources/Runtime "$studio/Contents/Resources/Runtime"
-cmp squirrel/data/squirrel.yaml "$ime/Contents/SharedSupport/squirrel.yaml"
+diff -qr Momonga/Resources/Runtime "$studio/Contents/Resources/Runtime"
+cmp MomongaIME/data/squirrel.yaml "$ime/Contents/SharedSupport/squirrel.yaml"
 for key in CFBundleShortVersionString CFBundleVersion; do
   value="$(plutil -extract "$key" raw "$ime/Contents/Info.plist")"
   [[ -n "$value" && "$value" == "$(plutil -extract "$key" raw "$studio/Contents/Info.plist")" ]]
@@ -56,7 +56,7 @@ if let expected = ProcessInfo.processInfo.environment["MOMONGA_UPDATE_PUBLIC_KEY
 }
 print("Developer ID signatures, timestamps, matching team and update key passed")
 SWIFT
-  swiftc "$work/main.swift" SquirrelStudio/Sources/ReleaseVerifier.swift -o "$work/verify"
+  swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
   "$work/verify" "$stage" "$arch"
 elif codesign -dvv "$studio" 2>&1 | grep '^Authority=Apple Development:' >/dev/null; then
   cat > "$work/main.swift" <<'SWIFT'
@@ -70,7 +70,7 @@ let release = try? ReleaseVerifier.verify(stage.appendingPathComponent("小飞�
 precondition(release == nil)
 print("Development identities match and cannot pass the distribution check")
 SWIFT
-  swiftc "$work/main.swift" SquirrelStudio/Sources/ReleaseVerifier.swift -o "$work/verify"
+  swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
   "$work/verify" "$stage" "$arch"
 fi
 echo "Bundle signatures, resources, versions and embedded input method passed"

@@ -14,9 +14,9 @@ if codesign -dv "$validator" 2>&1 | grep '^Signature=adhoc$' >/dev/null; then
   codesign --force --sign - --timestamp=none --options 0 "$validator"
 fi
 sources=()
-while IFS= read -r -d '' file; do sources+=("$file"); done < <(find SquirrelStudio/Sources -name '*.swift' -print0)
+while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
 swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
-  squirrel/sources/IMKTransport.swift "${sources[@]}" Tests/{ProviderTests,HotKeyManagerTests,CoreTests}.swift -o "$work/test"
+  MomongaIME/sources/IMKTransport.swift "${sources[@]}" Tests/{ProviderTests,HotKeyManagerTests,CoreTests}.swift -o "$work/test"
 "$work/test" "$work/home"
 bash Tests/test-dictionary.sh "$work/home"

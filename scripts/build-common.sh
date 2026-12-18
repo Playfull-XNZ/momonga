@@ -38,6 +38,6 @@ stage_app() {
 install_notices() {
   local resources="$APP/Contents/Resources"
   cp "$ROOT/LICENSE" "$resources/LICENSE.txt"
-  cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/squirrel/MODIFICATIONS.md" "$resources/"
+  cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/MomongaIME/MODIFICATIONS.md" "$resources/"
   ditto "$ROOT/licenses" "$resources/licenses"
 }

@@ -10,7 +10,7 @@ backups/
 .dmg-stage/
 .release-zip-stage/
 .momonga-ime-bin
-SquirrelStudio/.build/
+Momonga/.build/
 *.dmg
 *.zip
 *.pkg
@@ -21,22 +21,22 @@ wanxiang.userdb/
 *.userdb/
 
 # Xcode / Swift / Squirrel build outputs
-squirrel/build/
-squirrel/build.log
-squirrel/Frameworks/*
-squirrel/download/
-squirrel/data/opencc/
-squirrel/data/plum/
-squirrel/Squirrel.xcodeproj/*.mode1v3
-squirrel/Squirrel.xcodeproj/*.pbxuser
-squirrel/Squirrel.xcodeproj/project.xcworkspace/
-squirrel/Squirrel.xcodeproj/xcuserdata/
-squirrel/package/Squirrel*.pkg
-squirrel/package/sign/*.pem
-squirrel/package/test-*
-squirrel/package/generate_keys
-squirrel/package/sign_update
-squirrel/package/*.xml
+MomongaIME/build/
+MomongaIME/build.log
+MomongaIME/Frameworks/*
+MomongaIME/download/
+MomongaIME/data/opencc/
+MomongaIME/data/plum/
+MomongaIME/Squirrel.xcodeproj/*.mode1v3
+MomongaIME/Squirrel.xcodeproj/*.pbxuser
+MomongaIME/Squirrel.xcodeproj/project.xcworkspace/
+MomongaIME/Squirrel.xcodeproj/xcuserdata/
+MomongaIME/package/Squirrel*.pkg
+MomongaIME/package/sign/*.pem
+MomongaIME/package/test-*
+MomongaIME/package/generate_keys
+MomongaIME/package/sign_update
+MomongaIME/package/*.xml
 
 # Editor / secrets
 .env

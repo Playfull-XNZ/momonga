@@ -291,7 +291,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   /// Opens the companion app /Applications/小飞鼠.app (bundle id app.momonga.studio,
   /// executable Momonga — deliberately distinct from this IMK's "MomongaIME").
-  func openSquirrelStudio(page: String? = nil) {
+  func openCompanion(page: String? = nil) {
     let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "app.momonga.studio").isEmpty
     if isRunning {
       var userInfo: [AnyHashable: Any]? = nil
@@ -319,7 +319,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   func toggleCompanionDictation() {
     guard let id = dictationBridge?.issueMenuToggle() else {
-      openSquirrelStudio(page: "voice")
+      openCompanion(page: "voice")
       return
     }
     if NSRunningApplication.runningApplications(withBundleIdentifier: "app.momonga.studio").isEmpty {
@@ -386,15 +386,15 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     // swiftlint:enable identifier_name
     rimeAPI.set_notification_handler(notification_handler, context_object)
 
-    var squirrelTraits = RimeTraits.rimeStructInit()
-    squirrelTraits.setCString(Bundle.main.sharedSupportPath!, to: \.shared_data_dir)
-    squirrelTraits.setCString(SquirrelApp.userDir.path(), to: \.user_data_dir)
-    squirrelTraits.setCString(SquirrelApp.logDir.path(), to: \.log_dir)
-    squirrelTraits.setCString("Squirrel", to: \.distribution_code_name)
-    squirrelTraits.setCString("鼠鬚管", to: \.distribution_name)
-    squirrelTraits.setCString(Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as! String, to: \.distribution_version)
-    squirrelTraits.setCString("rime.squirrel", to: \.app_name)
-    rimeAPI.setup(&squirrelTraits)
+    var traits = RimeTraits.rimeStructInit()
+    traits.setCString(Bundle.main.sharedSupportPath!, to: \.shared_data_dir)
+    traits.setCString(SquirrelApp.userDir.path(), to: \.user_data_dir)
+    traits.setCString(SquirrelApp.logDir.path(), to: \.log_dir)
+    traits.setCString("Momonga", to: \.distribution_code_name)
+    traits.setCString("小飞鼠", to: \.distribution_name)
+    traits.setCString(Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as! String, to: \.distribution_version)
+    traits.setCString("rime.momonga", to: \.app_name)
+    rimeAPI.setup(&traits)
   }
 
   @discardableResult
@@ -444,7 +444,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   // Detect repeated launches that may indicate a bad configuration loop.
   func problematicLaunchDetected() -> Bool {
     var detected = false
-    let logFile = FileManager.default.temporaryDirectory.appendingPathComponent("squirrel_launch.json", conformingTo: .json)
+    let logFile = FileManager.default.temporaryDirectory.appendingPathComponent("momonga_ime_launch.json", conformingTo: .json)
     do {
       let archive = try Data(contentsOf: logFile, options: [.uncached])
       let decoder = JSONDecoder()
@@ -496,7 +496,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    print("Squirrel is quitting.")
+    print("Momonga input method is quitting.")
     rimeAPI.cleanup_all_sessions()
     return .terminateNow
   }

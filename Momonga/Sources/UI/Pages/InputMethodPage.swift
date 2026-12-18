@@ -6,7 +6,7 @@ struct InputMethodPage: View {
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @State private var feedback: (ok: Bool, text: String)?
-  @State private var squirrelPID: Int32?
+  @State private var imePID: Int32?
   @State private var runningApps: [AsciiAppOption] = []
   @State private var confirmReset = false
 
@@ -157,15 +157,15 @@ struct InputMethodPage: View {
     .onAppear(perform: refresh)
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       runningApps = Self.loadRunningApps()
-      squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+      imePID = RimeConfigManager.shared.inputMethodPID()
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
       runningApps = Self.loadRunningApps()
-      squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+      imePID = RimeConfigManager.shared.inputMethodPID()
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
       runningApps = Self.loadRunningApps()
-      squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+      imePID = RimeConfigManager.shared.inputMethodPID()
     }
     .alert(L("恢复默认拼音与按键设置？", "Reset Pinyin & Keys to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
@@ -195,8 +195,8 @@ struct InputMethodPage: View {
             .font(.system(size: 14, weight: .semibold))
           HStack(spacing: 10) {
             HStack(spacing: 6) {
-              StatusDot(color: squirrelPID != nil ? .ok : .warn, size: 6)
-              Text(squirrelPID != nil ? L("运行中", "Running") : L("未运行", "Not Running"))
+              StatusDot(color: imePID != nil ? .ok : .warn, size: 6)
+              Text(imePID != nil ? L("运行中", "Running") : L("未运行", "Not Running"))
             }
             if !updater.localSchemaVersion.isEmpty {
               Text("·")
@@ -281,7 +281,7 @@ struct InputMethodPage: View {
 
   private func refresh() {
     coordinator.refreshSystemStatus()
-    squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+    imePID = RimeConfigManager.shared.inputMethodPID()
     updater.refreshLocalInfo()
     runningApps = Self.loadRunningApps()
   }
@@ -290,7 +290,7 @@ struct InputMethodPage: View {
     Task {
       let ok = await coordinator.deployRimeDraft()
       flash(ok, ok ? L("配置已保存并重新部署", "Settings saved and deployed") : L("保存或部署失败，请检查输入法状态与配置", "Save or deployment failed. Check the input method and configuration."))
-      squirrelPID = RimeConfigManager.shared.squirrelRunningPID()
+      imePID = RimeConfigManager.shared.inputMethodPID()
     }
   }
 

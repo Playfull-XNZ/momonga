@@ -55,7 +55,7 @@ private final class DeployReceipt {
 extension RimeConfigManager {
   @MainActor
   static func requestDeployment() async -> Bool {
-    guard shared.squirrelRunningPID() != nil else { return false }
+    guard shared.inputMethodPID() != nil else { return false }
     return await DeployReceipt().send()
   }
 }

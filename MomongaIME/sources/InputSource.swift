@@ -43,7 +43,7 @@ final class SquirrelInstaller {
   func register() {
     let enabledInputModes = enabledModes()
     if !enabledInputModes.isEmpty {
-      print("User already registered Squirrel method(s): \(enabledInputModes.map { $0.rawValue })")
+      print("Registered Momonga input sources: \(enabledInputModes.map { $0.rawValue })")
       return
     }
     TISRegisterInputSource(SquirrelApp.appDir as CFURL)
@@ -53,7 +53,7 @@ final class SquirrelInstaller {
   func enable(modes: [InputMode] = []) {
     let enabledInputModes = enabledModes()
     if !enabledInputModes.isEmpty && modes.isEmpty {
-      print("User already enabled Squirrel method(s): \(enabledInputModes.map { $0.rawValue })")
+      print("Enabled Momonga input sources: \(enabledInputModes.map { $0.rawValue })")
       // Preserve manually enabled input modes.
       return
     }

@@ -5,7 +5,7 @@ root="$(mktemp -d /private/tmp/momonga-local-asr.XXXXXXXX)"
 trap 'rm -rf "$root"' EXIT
 mkdir "$root/tmp"
 export TMPDIR="$root/tmp/"
-cp -R SquirrelStudio/Resources/Runtime "$root/Runtime"
+cp -R Momonga/Resources/Runtime "$root/Runtime"
 python="$(xcrun --find python3)"
 "$python" -I - "$root/Runtime" <<'PY'
 import pathlib, re, sys
@@ -30,5 +30,5 @@ for line in sys.stdin:
         time.sleep(8)
     print(json.dumps({"text": "ready"}), flush=True)
 PY
-swiftc -larchive -lz SquirrelStudio/Sources/{QwenLocalASRProvider,UpdateArchive,ASRProvider,L10n,Models,KeychainStore,ServiceEndpoint}.swift Tests/test-local-asr.swift -o "$root/test"
+swiftc -larchive -lz Momonga/Sources/{QwenLocalASRProvider,UpdateArchive,ASRProvider,L10n,Models,KeychainStore,ServiceEndpoint}.swift Tests/test-local-asr.swift -o "$root/test"
 "$root/test" "$root" "$python"

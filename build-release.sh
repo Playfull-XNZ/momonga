@@ -80,8 +80,8 @@ func sign() throws {
 do { try sign() }
 catch { fputs("Release refused: \(error.localizedDescription)\n", stderr); exit(1) }
 SWIFT
-/usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/SquirrelStudio/Sources/ReleaseVerifier.swift" \
-  "$ROOT/SquirrelStudio/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
+/usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
+  "$ROOT/Momonga/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
 "$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH"
 mv "$WORK/$NAME.sig" "$DIST/$NAME.sig"
 mv "$WORK/$NAME" "$DIST/$NAME"

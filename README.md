@@ -117,7 +117,7 @@ Apple 本地听写和系统玻璃效果需要 macOS 26 或更高版本。Apple �
 ```bash
 export MOMONGA_STAGE="$(mktemp -d)"
 bash build-and-deploy.sh
-bash SquirrelStudio/build-studio.sh
+bash Momonga/build.sh
 bash Tests/run.sh
 ```
 
@@ -135,8 +135,8 @@ bash Tests/run.sh
 
 ## 项目来源与许可
 
-小飞鼠是独立维护的开源项目。**输入法前端是 [Rime 鼠须管](https://github.com/rime/squirrel) 的衍生版本**，具体改动见[前端修改记录](squirrel/MODIFICATIONS.md)。感谢鼠须管、Rime 和万象拼音的开发者与贡献者。
+小飞鼠是独立维护的开源项目。**输入法前端是 [Rime 鼠须管](https://github.com/rime/squirrel) 的衍生版本**，具体改动见[前端修改记录](MomongaIME/MODIFICATIONS.md)。感谢鼠须管、Rime 和万象拼音的开发者与贡献者。
 
-小飞鼠应用、构建脚本、测试及本项目对前端的修改采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限该版本，`GPL-3.0-only`）。[鼠须管前端](squirrel/LICENSE.txt)保留上游许可声明。引擎、插件、词库和模型等分别遵循[第三方许可](THIRD_PARTY_NOTICES.md)。
+小飞鼠应用、构建脚本、测试及本项目对前端的修改采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限该版本，`GPL-3.0-only`）。[鼠须管前端](MomongaIME/LICENSE.txt)保留上游许可声明。引擎、插件、词库和模型等分别遵循[第三方许可](THIRD_PARTY_NOTICES.md)。
 
 你可以使用、修改和再分发这些代码，包括商业用途。分发修改版时，请保留许可声明、标注修改内容和日期，并按许可证要求向接收者提供相应源码。软件不附带担保，许可不授予项目名称或标识的商标权。

@@ -35,12 +35,11 @@ struct SquirrelApp {
         switch args[1] {
         case "--quit":
           let bundleId = Bundle.main.bundleIdentifier!
-          let runningSquirrels = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-          runningSquirrels.forEach { $0.terminate() }
+          let runningInstances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+          runningInstances.forEach { $0.terminate() }
           return true
         case "--reload":
-          // Squirrel is a background app, and AppKit suspends distributed-notification delivery to inactive apps;
-          // deliverImmediately is required for these notifications to reach Squirrel while it stays in the background
+          // AppKit suspends normal notification delivery to inactive input methods.
           DistributedNotificationCenter.default().postNotificationName(.init("MomongaReloadNotification"), object: nil, userInfo: nil, deliverImmediately: true)
           return true
         case "--register-input-source", "--install":
@@ -184,7 +183,7 @@ struct SquirrelApp {
 
       if NSApp.squirrelAppDelegate.problematicLaunchDetected() {
         print("Problematic launch detected!")
-        let args = ["Problematic launch detected! Squirrel may be suffering a crash due to improper configuration. Revert previous modifications to see if the problem recurs."]
+        let args = ["Momonga restarted unexpectedly. Check your input method configuration."]
         let task = Process()
         task.executableURL = "/usr/bin/say".withCString { dir in
           URL(fileURLWithFileSystemRepresentation: dir, isDirectory: false, relativeTo: nil)
@@ -195,13 +194,13 @@ struct SquirrelApp {
         NSApp.squirrelAppDelegate.setupRime()
         NSApp.squirrelAppDelegate.startRime(fullCheck: false)
         NSApp.squirrelAppDelegate.loadSettings()
-        print("Squirrel reporting!")
+        print("Momonga input method started.")
       }
 
       withExtendedLifetime(server) {
         app.run()
       }
-      print("Squirrel is quitting...")
+      print("Momonga input method stopped.")
       rimeAPI.finalize()
     }
     return
@@ -210,7 +209,7 @@ struct SquirrelApp {
   static let helpDoc = """
 Supported arguments:
 Perform actions:
-  --quit                     quit all Squirrel process
+  --quit                     quit the Momonga input method
   --reload                   deploy
   --sync                     sync user data
   --sync-quiet               sync user data without notification banners
@@ -218,7 +217,7 @@ Perform actions:
   --ascii                    turn on ASCII mode
   --nascii                   turn off ASCII mode
   --getascii                 get current ASCII mode status
-Install Squirrel:
+Manage Momonga input sources:
   --install, --register-input-source    register input source
   --enable-input-source [source id...]  input source list optional
   --disable-input-source [source id...] input source list optional

@@ -93,13 +93,13 @@ final class RimeConfigManager: Sendable {
   private static let managedBlockEnd = "# END SQUIRREL_APP_TERMS"
 
   private let rimeDir: URL
-  private let squirrelCustomURL: URL
+  private let frontendConfigURL: URL
   private let defaultCustomURL: URL
   private let wanxiangCustomURL: URL
   private let installationYAMLURL: URL
   private let personalDictURL: URL
-  private let squirrelAppURL: URL
-  private let squirrelBinPath: String
+  private let imeAppURL: URL
+  private let imeBinPath: String
 
   private let home: URL
   private let request: @Sendable () async -> Bool
@@ -110,18 +110,18 @@ final class RimeConfigManager: Sendable {
     self.home = home
     self.request = request
     rimeDir = home.appendingPathComponent("Library/Rime", isDirectory: true)
-    squirrelCustomURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
+    frontendConfigURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
     wanxiangCustomURL = rimeDir.appendingPathComponent("wanxiang.custom.yaml")
     installationYAMLURL = rimeDir.appendingPathComponent("installation.yaml")
     personalDictURL = rimeDir.appendingPathComponent("personal.dict.yaml")
-    squirrelAppURL = home.appendingPathComponent("Library/Input Methods/Momonga.app", isDirectory: true)
-    squirrelBinPath = squirrelAppURL.appendingPathComponent("Contents/MacOS/MomongaIME").path
+    imeAppURL = home.appendingPathComponent("Library/Input Methods/Momonga.app", isDirectory: true)
+    imeBinPath = imeAppURL.appendingPathComponent("Contents/MacOS/MomongaIME").path
   }
 
   func loadSnapshot() -> RimeSettingsSnapshot {
     var snap = RimeSettingsSnapshot()
-    let sqText = (try? String(contentsOf: squirrelCustomURL, encoding: .utf8)) ?? ""
+    let sqText = (try? String(contentsOf: frontendConfigURL, encoding: .utf8)) ?? ""
     let defText = (try? String(contentsOf: defaultCustomURL, encoding: .utf8)) ?? ""
     let wxText = (try? String(contentsOf: wanxiangCustomURL, encoding: .utf8)) ?? ""
 
@@ -223,7 +223,7 @@ final class RimeConfigManager: Sendable {
   private func patchedFiles(_ snap: RimeSettingsSnapshot) throws -> [URL:Data] {
 
     // 1. Patch squirrel.custom.yaml cleanly preserving all color schemes & comments
-    var sqText = try readText(squirrelCustomURL, fallback: "patch:\n")
+    var sqText = try readText(frontendConfigURL, fallback: "patch:\n")
     sqText = upsertPatchKey(in: sqText, key: "status_icon/show", value: snap.hideMenuStatusIcon ? "false" : "true")
     sqText = upsertPatchKey(in: sqText, key: "show_notifications_when", value: snap.hideStatusPopup ? "never" : "appropriate")
     sqText = upsertPatchKey(in: sqText, key: "style/capsule", value: snap.capsuleEnabled ? "true" : "false")
@@ -278,7 +278,7 @@ final class RimeConfigManager: Sendable {
     }
     wxText = syncPagingBindings(in: wxText, preset: snap.pagingKeyPreset)
 
-    return [squirrelCustomURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8), wanxiangCustomURL: Data(wxText.utf8)]
+    return [frontendConfigURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8), wanxiangCustomURL: Data(wxText.utf8)]
   }
 
   func deploy() async -> Bool { await request() }
@@ -306,7 +306,7 @@ final class RimeConfigManager: Sendable {
     let file = dir.appendingPathComponent("config.yaml")
     try contents.write(to: file, options: .withoutOverwriting)
     let validator = Process()
-    validator.executableURL = URL(fileURLWithPath: squirrelBinPath)
+    validator.executableURL = URL(fileURLWithPath: imeBinPath)
     validator.arguments = ["--validate-yaml", file.path, kind]
     validator.standardError = FileHandle.nullDevice
     try validator.run()
@@ -352,8 +352,8 @@ final class RimeConfigManager: Sendable {
   }
 
   func triggerSync() -> Bool {
-    guard squirrelRunningPID() != nil else { return false }
-    return triggerSquirrel(arg: "--sync-quiet")
+    guard inputMethodPID() != nil else { return false }
+    return runInputMethod(arg: "--sync-quiet")
   }
 
   func openRimeDirectory() {
@@ -570,12 +570,12 @@ final class RimeConfigManager: Sendable {
        FileManager.default.fileExists(atPath: url.path) {
       return url
     }
-    let imeFallback = squirrelAppURL.appendingPathComponent("Contents/Resources/\(filename)")
+    let imeFallback = imeAppURL.appendingPathComponent("Contents/Resources/\(filename)")
     return FileManager.default.fileExists(atPath: imeFallback.path) ? imeFallback : nil
   }
 
   func currentExternalIconStyle() -> ExternalIMEIconStyle {
-    let plistURL = squirrelAppURL.appendingPathComponent("Contents/Info.plist")
+    let plistURL = imeAppURL.appendingPathComponent("Contents/Info.plist")
     if let plist = NSDictionary(contentsOf: plistURL),
        let modeDict = plist["ComponentInputModeDict"] as? [String: Any],
        let modeList = modeDict["tsInputModeListKey"] as? [String: Any],
@@ -584,7 +584,7 @@ final class RimeConfigManager: Sendable {
       if iconFile == "rime-zhong.pdf" { return .zhong }
       if iconFile == "rime-momonga.pdf" { return .momonga }
     }
-    let installedPDF = squirrelAppURL.appendingPathComponent("Contents/Resources/rime.pdf")
+    let installedPDF = imeAppURL.appendingPathComponent("Contents/Resources/rime.pdf")
     guard let liveData = try? Data(contentsOf: installedPDF) else { return .momonga }
     if let zhongURL = bundledIconPDFURL(for: .zhong),
        let zhongData = try? Data(contentsOf: zhongURL),
@@ -779,12 +779,12 @@ final class RimeConfigManager: Sendable {
   }
 
   static func clearIMELaunchGuard() {
-    let launchLog = FileManager.default.temporaryDirectory.appendingPathComponent("squirrel_launch.json")
+    let launchLog = FileManager.default.temporaryDirectory.appendingPathComponent("momonga_ime_launch.json")
     try? FileManager.default.removeItem(at: launchLog)
   }
 
   func imkInstallState() -> IMKInstallState {
-    guard FileManager.default.fileExists(atPath: squirrelAppURL.path) else {
+    guard FileManager.default.fileExists(atPath: imeAppURL.path) else {
       return .notInstalled
     }
     return Self.runOnMainSync {
@@ -836,18 +836,18 @@ final class RimeConfigManager: Sendable {
 
     do {
       try fm.createDirectory(at: inputMethodsDir, withIntermediateDirectories: true)
-      if !fm.fileExists(atPath: squirrelAppURL.path) {
+      if !fm.fileExists(atPath: imeAppURL.path) {
         let stage = fm.temporaryDirectory.appendingPathComponent("momonga-ime-install-" + UUID().uuidString)
         defer { try? fm.removeItem(at: stage) }
         let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage)
-        try fm.copyItem(at: extractedApp, to: squirrelAppURL)
+        try fm.copyItem(at: extractedApp, to: imeAppURL)
 
       }
 
       // Register with LaunchServices so imklaunchagent discovers the bundle cleanly
       let lsreg = Process()
       lsreg.executableURL = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
-      lsreg.arguments = ["-f", squirrelAppURL.path]
+      lsreg.arguments = ["-f", imeAppURL.path]
       lsreg.standardOutput = FileHandle.nullDevice
       lsreg.standardError = FileHandle.nullDevice
       try lsreg.run()
@@ -856,7 +856,7 @@ final class RimeConfigManager: Sendable {
       guard lsreg.terminationStatus == 0 else { throw CocoaError(.executableLoad) }
 
       // Register & enable with Carbon TIS on main thread (HIToolbox requires main queue)
-      let dirURL = URL(fileURLWithPath: squirrelAppURL.path, isDirectory: true)
+      let dirURL = URL(fileURLWithPath: imeAppURL.path, isDirectory: true)
       Self.runOnMainSync {
         _ = TISRegisterInputSource(dirURL as CFURL)
 
@@ -884,15 +884,15 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  func squirrelRunningPID() -> Int32? {
+  func inputMethodPID() -> Int32? {
     let apps = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "app.momonga.inputmethod.Momonga" }
     return apps.first?.processIdentifier
   }
 
-  private func triggerSquirrel(arg: String) -> Bool {
-    guard FileManager.default.isExecutableFile(atPath: squirrelBinPath) else { return false }
+  private func runInputMethod(arg: String) -> Bool {
+    guard FileManager.default.isExecutableFile(atPath: imeBinPath) else { return false }
     let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: squirrelBinPath)
+    proc.executableURL = URL(fileURLWithPath: imeBinPath)
     proc.arguments = [arg]
     do {
       try proc.run()

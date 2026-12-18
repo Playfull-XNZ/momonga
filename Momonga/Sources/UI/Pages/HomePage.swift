@@ -12,14 +12,14 @@ struct HomePage: View {
   @State private var currentPage = 1
   @State private var scrollTrigger = 0
   @State private var confirmClearHistory = false
-  @State private var squirrelRunning = RimeConfigManager.shared.squirrelRunningPID() != nil
+  @State private var inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
 
   private let pageSize = 20
 
   var body: some View {
     Group {
       if coordinator.history.isEmpty {
-        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, squirrelRunning: squirrelRunning)
+        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, inputMethodRunning: inputMethodRunning)
       } else {
         feed
       }
@@ -29,16 +29,16 @@ struct HomePage: View {
       refreshRuntimeStatus()
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
-      squirrelRunning = RimeConfigManager.shared.squirrelRunningPID() != nil
+      inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
-      squirrelRunning = RimeConfigManager.shared.squirrelRunningPID() != nil
+      inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
     }
   }
 
   private func refreshRuntimeStatus() {
     coordinator.refreshSystemStatus()
-    squirrelRunning = RimeConfigManager.shared.squirrelRunningPID() != nil
+    inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
   }
 
   // MARK: Feed
@@ -281,7 +281,7 @@ struct HomePage: View {
         action: { nav.selection = .voice }
       )
     }
-    if !squirrelRunning {
+    if !inputMethodRunning {
       return FeedWarning(
         symbol: "keyboard",
         tint: .warn,
@@ -837,7 +837,7 @@ private struct ReadyPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
   @ObservedObject var ledger: UsageLedgerStore
-  let squirrelRunning: Bool
+  let inputMethodRunning: Bool
   @ObservedObject private var qwenModels = QwenLocalModelManager.shared
   @State private var practice = ""
   @FocusState private var practiceFocused: Bool
@@ -869,7 +869,7 @@ private struct ReadyPage: View {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
     if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
     if coordinator.micAuthStatus != .authorized { return L("需授权麦克风", "Microphone Required") }
-    if !squirrelRunning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
+    if !inputMethodRunning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")
   }
 
@@ -939,8 +939,8 @@ private struct ReadyPage: View {
             StatusTile(
               symbol: "keyboard",
               title: L("小飞鼠输入法", "Momonga Input"),
-              value: squirrelRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
-              color: squirrelRunning ? .ok : .warn
+              value: inputMethodRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
+              color: inputMethodRunning ? .ok : .warn
             ) { nav.selection = .inputMethod }
             StatusTile(symbol: "checkmark.shield", title: L("系统权限", "Permissions"), value: L("免授权", "None Needed"), color: .ok, action: nil)
           }

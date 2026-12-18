@@ -8,7 +8,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-swiftc -D IMK_BRIDGE_TESTS squirrel/sources/{IMKTransport,SquirrelDictationBridge}.swift Tests/IMK/BridgeTests.swift -o "$root/probe"
+swiftc -D IMK_BRIDGE_TESTS MomongaIME/sources/{IMKTransport,SquirrelDictationBridge}.swift Tests/IMK/BridgeTests.swift -o "$root/probe"
 for app in IME Studio; do
   if [[ $app == IME ]]; then
     exe=MomongaIME

@@ -185,11 +185,11 @@ func renderAppIconPNG(size px: Int, to url: URL) {
 
 let scriptURL = URL(fileURLWithPath: #filePath).standardizedFileURL
 let root = scriptURL.deletingLastPathComponent().deletingLastPathComponent().path
-let pdfOut = "\(root)/squirrel/resources/rime-momonga.pdf"
+let pdfOut = "\(root)/MomongaIME/resources/rime-momonga.pdf"
 generateMenuBarPDF(to: pdfOut)
 print("Generated \(pdfOut)")
 
-let iconsetDir = URL(fileURLWithPath: "\(root)/SquirrelStudio/.build/Momonga.iconset", isDirectory: true)
+let iconsetDir = URL(fileURLWithPath: "\(root)/Momonga/.build/Momonga.iconset", isDirectory: true)
 try? FileManager.default.removeItem(at: iconsetDir)
 try! FileManager.default.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
 

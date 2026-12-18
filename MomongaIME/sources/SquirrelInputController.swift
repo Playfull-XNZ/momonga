@@ -361,7 +361,7 @@ final class SquirrelInputController: IMKInputController {
 
     let studio = NSMenuItem(
       title: app.menuLocalized("menu_settings", en: "Settings…", zhHans: "设置…", appLanguage: lang),
-      action: #selector(openSquirrelStudio),
+      action: #selector(openCompanion),
       keyEquivalent: ","
     )
     studio.target = self
@@ -407,15 +407,15 @@ final class SquirrelInputController: IMKInputController {
   }
 
   @objc func openDictationHistory() {
-    NSApp.squirrelAppDelegate.openSquirrelStudio(page: "home")
+    NSApp.squirrelAppDelegate.openCompanion(page: "home")
   }
 
   @objc func openPersonalDictionary() {
-    NSApp.squirrelAppDelegate.openSquirrelStudio(page: "dictionary")
+    NSApp.squirrelAppDelegate.openCompanion(page: "dictionary")
   }
 
-  @objc func openSquirrelStudio() {
-    NSApp.squirrelAppDelegate.openSquirrelStudio(page: nil)
+  @objc func openCompanion() {
+    NSApp.squirrelAppDelegate.openCompanion(page: nil)
   }
 
   @objc func deploy() {

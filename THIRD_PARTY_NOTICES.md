@@ -4,7 +4,7 @@ This inventory covers the inputs selected by the Momonga build scripts. The comp
 
 ## Squirrel and Rime
 
-Momonga builds a modified Squirrel frontend from the [Momonga source tree](https://github.com/XNZ-xnz/momonga). For a published build, select its matching release tag and see `squirrel/MODIFICATIONS.md` and the build scripts there. Upstream [Squirrel](https://github.com/rime/squirrel/tree/5304e300cf5c57eb25b0541440aaf3c9921168b6) is distributed under GPL v3. Its [credits](https://github.com/rime/squirrel/blob/5304e300cf5c57eb25b0541440aaf3c9921168b6/README.md) identify the contributors to the code, input schemes and artwork.
+Momonga builds a modified Squirrel frontend from the [Momonga source tree](https://github.com/XNZ-xnz/momonga). For a published build, select its matching release tag and see `MomongaIME/MODIFICATIONS.md` and the build scripts there. Upstream [Squirrel](https://github.com/rime/squirrel/tree/5304e300cf5c57eb25b0541440aaf3c9921168b6) is distributed under GPL v3. Its [credits](https://github.com/rime/squirrel/blob/5304e300cf5c57eb25b0541440aaf3c9921168b6/README.md) identify the contributors to the code, input schemes and artwork.
 
 The runtime comes from the [27 November 2026 nightly build](https://github.com/rime/squirrel/actions/runs/45935107718). The January stable release uses the same package name and a different checksum. The build imports the engine, plugins, two command-line tools, shared data and selected resources. It replaces the frontend, input settings, icons and localized strings. The Sparkle framework and Plum installer are excluded.
 
@@ -65,7 +65,7 @@ The following source snapshots contain matching Git blobs for the 30 scheme, con
 
 ## Optional downloads
 
-The companion ships a Python worker, dependency lock files and a model manifest under `SquirrelStudio/Resources/Runtime`. The following downloads take place separately.
+The companion ships a Python worker, dependency lock files and a model manifest under `Momonga/Resources/Runtime`. The following downloads take place separately.
 
 | Feature | Source and terms |
 | --- | --- |

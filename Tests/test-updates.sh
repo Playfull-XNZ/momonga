@@ -48,7 +48,7 @@ struct RimeConfigManager {
     }
   }
   func deploy() async -> Bool { false }
-  func squirrelRunningPID() -> Int? { nil }
+  func inputMethodPID() -> Int? { nil }
 }
 struct L10n {
   static let shared = Self()
@@ -151,7 +151,7 @@ rejects { try ReleaseVerifier.extractRelease(file("incomplete.tar.gz"), to: file
 try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encoding: .utf8)
 print("Backups, dictionaries, GitHub assets, signed tarball extraction and rollback tests passed")
 SWIFT
-swiftc -larchive SquirrelStudio/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
+swiftc -larchive Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
 # Replace LaunchServices with a shell function. The synthetic apps contain

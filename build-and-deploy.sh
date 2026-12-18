@@ -8,10 +8,10 @@ APP="$WORK/Momonga.app"
 BUNDLE_ID="app.momonga.inputmethod.Momonga"
 EXEC_NAME="MomongaIME"
 CONN_NAME="${BUNDLE_ID}_Connection"
-SRC="$ROOT/squirrel/sources"
-INC="$ROOT/squirrel/include"
+SRC="$ROOT/MomongaIME/sources"
+INC="$ROOT/MomongaIME/include"
 OUT="$WORK/MomongaIME"
-ENT="$ROOT/squirrel.entitlements"
+ENT="$ROOT/MomongaIME/resources/MomongaIME.entitlements"
 
 # Verify a private copy of the upstream runtime before expanding it.
 PKG="$WORK/Squirrel.pkg"
@@ -32,7 +32,7 @@ for dir in SharedSupport Resources Frameworks/rime-plugins; do
 done
 cp "$SEED/Frameworks/librime.1.dylib" "$APP/Contents/Frameworks/"
 cp "$SEED/MacOS/rime_deployer" "$SEED/MacOS/rime_dict_manager" "$APP/Contents/MacOS/"
-cp "$ROOT/squirrel/data/squirrel.yaml" "$APP/Contents/SharedSupport/"
+cp "$ROOT/MomongaIME/data/squirrel.yaml" "$APP/Contents/SharedSupport/"
 install_notices
 
 FW="$APP/Contents/Frameworks"
@@ -72,14 +72,14 @@ chmod +x "$APP/Contents/MacOS/$EXEC_NAME"
 rm -f "$OUT"
 
 for pdf in rime-momonga.pdf rime-zhong.pdf; do
-  if [ -f "$ROOT/squirrel/resources/$pdf" ]; then
-    cp "$ROOT/squirrel/resources/$pdf" "$APP/Contents/Resources/$pdf"
+  if [ -f "$ROOT/MomongaIME/resources/$pdf" ]; then
+    cp "$ROOT/MomongaIME/resources/$pdf" "$APP/Contents/Resources/$pdf"
   fi
 done
 if [ -f "$APP/Contents/Resources/$ACTIVE_ICON_FILE" ]; then
   cp "$APP/Contents/Resources/$ACTIVE_ICON_FILE" "$APP/Contents/Resources/rime.pdf"
 fi
-cp "$ROOT/SquirrelStudio/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
+cp "$ROOT/Momonga/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
 rm -f "$APP/Contents/Resources/Rime.icns"
 
 cat > "$APP/Contents/Info.plist" << PLIST_EOF

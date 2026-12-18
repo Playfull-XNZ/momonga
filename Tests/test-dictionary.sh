@@ -7,7 +7,7 @@ frameworks="${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks"
 [[ -f "$frameworks/librime.1.dylib" ]] || { echo "Build the input method first." >&2; exit 1; }
 frameworks="$(cd "$frameworks" && pwd)"
 mkdir -p "$work"/{shared,user/dicts,prebuilt,build,log,tmp,home}
-clang -Wall -Wextra -Werror -I squirrel/include Tests/Dictionary/probe.c \
+clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/probe.c \
   "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/probe"
 if [[ $# -eq 1 ]]; then
   cp "$1/added.dict.yaml" "$work/added"

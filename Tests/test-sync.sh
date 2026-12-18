@@ -4,5 +4,5 @@ cd "$(dirname "$0")/.."
 root="$(mktemp -d /private/tmp/momonga-sync.XXXXXXXX)"
 trap 'rm -rf "$root"' EXIT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" \
-  squirrel/sources/SquirrelICloudSync.swift Tests/test-sync/SyncTests.swift -o "$root/check"
+  MomongaIME/sources/SquirrelICloudSync.swift Tests/test-sync/SyncTests.swift -o "$root/check"
 HOME="$root" CFFIXED_USER_HOME="$root" TMPDIR="$root" "$root/check" "$root"
