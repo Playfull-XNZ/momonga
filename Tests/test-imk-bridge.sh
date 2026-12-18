@@ -27,7 +27,8 @@ for app in IME Studio; do
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 EOF
-  codesign --force --sign "${MOMONGA_SIGN_ID:--}" "$bundle"
+  # Test fixtures are local and disposable, even when run from a release shell.
+  codesign --force --sign - --timestamp=none "$bundle"
 done
 mkdir "$root/legacy"
 touch "$root/legacy/marked.json" "$root/legacy/req-00000000-0000-0000-0000-000000000001.json" "$root/legacy/keep"
