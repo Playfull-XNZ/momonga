@@ -26,7 +26,7 @@ struct InputMethodPage: View {
   var body: some View {
     Page(
       title: L("拼音与按键", "Pinyin & Keys"),
-      subtitle: L("万象拼音引擎、按键切换与应用规则", "Wanxiang Pinyin engine, key switching, and app rules"),
+      subtitle: L("拼音方案、按键切换与应用规则", "Pinyin schemes, key switching, and app rules"),
       bottomPadding: isDirty ? 96 : Metrics.pageBottom
     ) {
       Button(L("恢复默认", "Reset")) {
@@ -64,56 +64,60 @@ struct InputMethodPage: View {
             }
             .labelsHidden()
           }
-          RowDivider()
-          FieldRow(
-            title: L("翻页键", "Paging Keys"),
-            detail: L("- / = 始终可用，另附一组常用翻页键", "- and = always work; choose an additional pair"),
-            controlWidth: 240
-          ) {
-            Picker("", selection: $coordinator.rimeDraft.pagingKeyPreset) {
-              ForEach(RimePagingKeyPreset.allCases) { preset in
-                Text(preset.displayName).tag(preset)
+          if updater.activeScheme == .wanxiang {
+            RowDivider()
+            FieldRow(
+              title: L("翻页键", "Paging Keys"),
+              detail: L("- / = 始终可用，另附一组常用翻页键", "- and = always work; choose an additional pair"),
+              controlWidth: 240
+            ) {
+              Picker("", selection: $coordinator.rimeDraft.pagingKeyPreset) {
+                ForEach(RimePagingKeyPreset.allCases) { preset in
+                  Text(preset.displayName).tag(preset)
+                }
               }
+              .labelsHidden()
             }
-            .labelsHidden()
           }
         }
       }
 
-      FormSection(L("万象拼音", "Wanxiang Pinyin")) {
-        Card {
-          ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $coordinator.rimeDraft.emojiEnabled)
-          RowDivider()
-          ToggleRow(
-            title: L("按 ` 输入间隔号", "Backtick (`) Inserts Middle Dot"),
-            detail: L("按下反引号键直接输出 ·", "Press ` to insert · directly"),
-            isOn: $coordinator.rimeDraft.backtickMiddleDot
-          )
-          RowDivider()
-          ToggleRow(
-            title: L("联想建议", "Predictive Suggestions"),
-            detail: L("根据上文预测后续候选词", "Predict next words based on context"),
-            isOn: $coordinator.rimeDraft.contextualSuggestions
-          )
-          RowDivider()
-          ToggleRow(
-            title: L("自动纠错", "Auto-Correction"),
-            detail: L("自动修正常见拼音误输", "Automatically correct common Pinyin typos"),
-            isOn: $coordinator.rimeDraft.enableCorrection
-          )
-          RowDivider()
-          ToggleRow(
-            title: L("上下文调序", "Contextual Ranking"),
-            detail: L("按语境调整候选顺序", "Reorder candidates based on surrounding context"),
-            isOn: $coordinator.rimeDraft.contextReorderEnabled
-          )
-          RowDivider()
-          SettingRow(
-            title: L("新词保护", "New Word Guard"),
-            detail: RimeConfigManager.shared.supportsWordGuard ? L("同一词语输入指定次数后记入词库 · 候选栏按 ⌃⇧⌫ 移除误词", "Save new words after repeated use · Press ⌃⇧⌫ on a candidate to forget it") : L("当前方案未安装或启用新词保护扩展", "Your schema lacks an active word guard extension.")
-          ) {
-            ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
-              .disabled(!RimeConfigManager.shared.supportsWordGuard)
+      if updater.activeScheme == .wanxiang {
+        FormSection(L("万象拼音", "Wanxiang Pinyin")) {
+          Card {
+            ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $coordinator.rimeDraft.emojiEnabled)
+            RowDivider()
+            ToggleRow(
+              title: L("按 ` 输入间隔号", "Backtick (`) Inserts Middle Dot"),
+              detail: L("按下反引号键直接输出 ·", "Press ` to insert · directly"),
+              isOn: $coordinator.rimeDraft.backtickMiddleDot
+            )
+            RowDivider()
+            ToggleRow(
+              title: L("联想建议", "Predictive Suggestions"),
+              detail: L("根据上文预测后续候选词", "Predict next words based on context"),
+              isOn: $coordinator.rimeDraft.contextualSuggestions
+            )
+            RowDivider()
+            ToggleRow(
+              title: L("自动纠错", "Auto-Correction"),
+              detail: L("自动修正常见拼音误输", "Automatically correct common Pinyin typos"),
+              isOn: $coordinator.rimeDraft.enableCorrection
+            )
+            RowDivider()
+            ToggleRow(
+              title: L("上下文调序", "Contextual Ranking"),
+              detail: L("按语境调整候选顺序", "Reorder candidates based on surrounding context"),
+              isOn: $coordinator.rimeDraft.contextReorderEnabled
+            )
+            RowDivider()
+            SettingRow(
+              title: L("新词保护", "New Word Guard"),
+              detail: RimeConfigManager.shared.supportsWordGuard ? L("同一词语输入指定次数后记入词库 · 候选栏按 ⌃⇧⌫ 移除误词", "Save new words after repeated use · Press ⌃⇧⌫ on a candidate to forget it") : L("当前方案未安装或启用新词保护扩展", "Your schema lacks an active word guard extension.")
+            ) {
+              ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
+                .disabled(!RimeConfigManager.shared.supportsWordGuard)
+            }
           }
         }
       }
@@ -198,10 +202,14 @@ struct InputMethodPage: View {
               StatusDot(color: imePID != nil ? .ok : .warn, size: 6)
               Text(imePID != nil ? L("运行中", "Running") : L("未运行", "Not Running"))
             }
-            if !updater.localSchemaVersion.isEmpty {
+            if let active = updater.activeScheme {
               Text("·")
                 .foregroundStyle(.tertiary)
-              Text(L("万象 v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))", "Wanxiang v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))"))
+              if active == .wanxiang && !updater.localSchemaVersion.isEmpty {
+                Text("\(active.title) v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))")
+              } else {
+                Text(active.title)
+              }
             }
           }
           .font(.rowDetail)
@@ -221,9 +229,13 @@ struct InputMethodPage: View {
 
           Button(L("重新部署", "Redeploy")) { deploy() }
             .controlSize(.small)
+            .disabled(updater.switchingTo != nil)
         }
       }
       .padding(16)
+
+      RowDivider(leading: 54)
+      PinyinSchemeRow(canApply: !isDirty && !coordinator.isRecording && !coordinator.isProcessing)
 
       if let feedback {
         RowDivider(leading: 0)

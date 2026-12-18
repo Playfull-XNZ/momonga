@@ -41,7 +41,8 @@ struct SettingsStore {
 }
 struct RimeConfigManager {
   static let shared = Self()
-  func integrateWanxiang(at root: URL) throws {
+  func isWanxiangInstalled() -> Bool { false }
+  func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
     let personal = root.appendingPathComponent("personal.dict.yaml")
     if !FileManager.default.fileExists(atPath: personal.path) {
       try Data("personal".utf8).write(to: personal, options: .withoutOverwriting)
@@ -92,6 +93,48 @@ let table = "rime/dicts/jichu.dict.yaml"
 precondition(read(table) == read("nightly/jichu.dict.yaml"))
 try undo.restore()
 precondition(read(table) == read("schema/dicts/jichu.dict.yaml"))
+
+let ice = PinyinScheme.ice
+let wanxiang = PinyinScheme.wanxiang
+precondition(ice.steps(installed: false, downloadGrammar: true) == [.icePinyin])
+precondition(wanxiang.steps(installed: false, downloadGrammar: false) == [.wanxiangSchema, .wanxiangDicts])
+precondition(wanxiang.steps(installed: false, downloadGrammar: true) == [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar])
+for scheme in PinyinScheme.allCases {
+  precondition(scheme.steps(installed: true, downloadGrammar: true) == [.switchScheme])
+}
+let custom = "patch:\r\n  schema_list:\r\n    - schema: wanxiang  # keep\r\n  menu/page_size: 7\r\n"
+let changed = try ice.selecting(in: custom)
+let original = try wanxiang.selecting(in: changed)
+precondition(changed.contains("- schema: momonga_ice") && original == custom)
+let fromEmpty = try ice.selecting(in: "")
+let back = try wanxiang.selecting(in: fromEmpty)
+precondition(back == "patch:\n  schema_list: [{schema: wanxiang}]  # Momonga\n")
+rejects { _ = try ice.selecting(in: "patch:\n  schema_list:\n    - schema: wanxiang\n    - schema: stroke\n") }
+rejects { _ = try ice.selecting(in: "patch: {schema_list: [{schema: custom}]}\n") }
+rejects { _ = try ice.selecting(in: "patch:\n  'schema_list/@0': {schema: other}\n") }
+let ownGrammar = "patch:\n  grammar/language: local\n"
+let unchanged = try PinyinScheme.configuringGrammar(in: ownGrammar, installed: false)
+precondition(unchanged == ownGrammar)
+let disabled = try PinyinScheme.configuringGrammar(in: "patch: {}\n", installed: false)
+let enabled = try PinyinScheme.configuringGrammar(in: disabled, installed: true)
+precondition(disabled.contains("grammar/language: null") && enabled == "patch: {}\n")
+rejects { _ = try IcePinyin.prepare(archive: file("schema.zip"), at: file("invalid-ice")) }
+try Data(custom.utf8).write(to: file("rime/default.custom.yaml"))
+for ext in ["schema", "dict"] {
+  try Data("ice".utf8).write(to: file("rime/momonga_ice." + ext + ".yaml"))
+}
+var select = WanxiangInstall(root: root, stage: file(UUID().uuidString))
+select.selection = .ice
+var switchUndo = WanxiangInstall.Rollback()
+_ = try select.commit(&switchUndo)
+precondition(read("rime/default.custom.yaml") == changed && switchUndo.backups.count == 1)
+try switchUndo.restore()
+precondition(read("rime/default.custom.yaml") == custom)
+try FileManager.default.removeItem(at: file("rime/default.custom.yaml"))
+try FileManager.default.createSymbolicLink(at: file("rime/default.custom.yaml"), withDestinationURL: file("backup/app/settings.json"))
+rejects { _ = try select.commit(&switchUndo) }
+precondition(read("backup/app/settings.json") == "{}")
+print("Pinyin selection, model opt-in, patch preservation and rollback passed")
 
 let archive = file("release.tar.gz")
 let transactionID = UUID().uuidString
@@ -151,7 +194,7 @@ rejects { try ReleaseVerifier.extractRelease(file("incomplete.tar.gz"), to: file
 try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encoding: .utf8)
 print("Backups, dictionaries, GitHub assets, signed tarball extraction and rollback tests passed")
 SWIFT
-swiftc -larchive Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
+swiftc -larchive Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
 # Replace LaunchServices with a shell function. The synthetic apps contain

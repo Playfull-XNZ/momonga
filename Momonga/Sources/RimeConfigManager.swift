@@ -248,6 +248,10 @@ final class RimeConfigManager: Sendable {
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Shift_R", value: snap.shiftRAction.rawValue)
     defText = upsertPatchKey(in: defText, key: "ascii_composer/switch_key/Caps_Lock", value: snap.capsLockAction.rawValue)
 
+    if PinyinScheme.deployed(at: rimeDir) == .ice {
+      return [frontendConfigURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8)]
+    }
+
     // 3. Patch wanxiang.custom.yaml cleanly
     var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
     wxText = upsertPatchKey(in: wxText, key: "switches/@3/reset", value: snap.emojiEnabled ? "1" : "0")
@@ -377,7 +381,7 @@ final class RimeConfigManager: Sendable {
     return result
   }
 
-  func integrateWanxiang(at root: URL) throws {
+  func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
     guard root.standardizedFileURL.path == rimeDir.standardizedFileURL.path else { throw CocoaError(.fileWriteNoPermission) }
     let personal = root.appendingPathComponent("personal.dict.yaml")
     if !FileManager.default.fileExists(atPath: personal.path) {
@@ -387,7 +391,7 @@ final class RimeConfigManager: Sendable {
       let initial = try personalDictionary(settings.dictationTerms(), existing: nil)
       try Data(initial.text.utf8).write(to: personal, options: .withoutOverwriting)
     }
-    let file = root.appendingPathComponent("wanxiang.dict.yaml")
+    let file = root.appendingPathComponent(scheme.id + ".dict.yaml")
     let text = try String(contentsOf: file, encoding: .utf8)
     let result = try Self.integratedDictionary(text)
     if text != result { try result.write(to: file, atomically: true, encoding: .utf8) }
@@ -411,12 +415,16 @@ final class RimeConfigManager: Sendable {
     let existingOnDisk = FileManager.default.fileExists(atPath: personalDictURL.path)
       ? try String(contentsOf: personalDictURL, encoding: .utf8) : nil
     let output = try personalDictionary(terms, existing: existingOnDisk)
-    let main = rimeDir.appendingPathComponent("wanxiang.dict.yaml")
-    let text = try String(contentsOf: main, encoding: .utf8)
-    let integrated = try Self.integratedDictionary(text)
-    if output.text != existingOnDisk || integrated != text {
-      try await commit([main: Data(integrated.utf8), personalDictURL: Data(output.text.utf8)])
+    var changes = [URL: Data]()
+    if output.text != existingOnDisk { changes[personalDictURL] = Data(output.text.utf8) }
+    for scheme in PinyinScheme.allCases {
+      let main = rimeDir.appendingPathComponent(scheme.id + ".dict.yaml")
+      guard FileManager.default.fileExists(atPath: main.path) else { continue }
+      let text = try String(contentsOf: main, encoding: .utf8)
+      let integrated = try Self.integratedDictionary(text)
+      if integrated != text { changes[main] = Data(integrated.utf8) }
     }
+    if !changes.isEmpty { try await commit(changes) }
     return output.count
   }
 
@@ -962,6 +970,9 @@ final class RimeConfigManager: Sendable {
         lines[i] = "  \(key): \(value)"
         return lines.joined(separator: "\n")
       }
+    }
+    if let empty = lines.firstIndex(where: { $0.hasPrefix("patch: {}") }) {
+      lines[empty] = lines[empty].replacingOccurrences(of: "patch: {}", with: "patch:")
     }
     if let patchIdx = lines.firstIndex(where: { isPatchHeaderLine($0) }) {
       lines.insert("  \(key): \(value)", at: patchIdx + 1)

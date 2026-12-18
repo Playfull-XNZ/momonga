@@ -12,7 +12,6 @@ struct OnboardingView: View {
 
   @State private var step: Int = 0
   @State private var imkState: RimeConfigManager.IMKInstallState = .notInstalled
-  @State private var wanxiangInstalled: Bool = false
   @State private var installingIMK = false
   @State private var installError: String?
   @State private var launchAtLogin = LaunchAgentHelper.isEnabled()
@@ -203,7 +202,7 @@ struct OnboardingView: View {
         Text(L("欢迎使用小飞鼠", "Welcome to Momonga"))
           .font(.system(size: 21, weight: .semibold))
           .foregroundStyle(.primary)
-        Text(L("原生中文输入法与免权限语音听写，快速完成初始配置", "Native Chinese input method & zero-permission voice dictation"))
+        Text(L("启用输入法，选择喜欢的拼音方案", "Enable the input method and choose a Pinyin scheme"))
           .font(.rowDetail)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -249,31 +248,7 @@ struct OnboardingView: View {
 
         RowDivider(leading: 54)
 
-        SettingRow(
-          title: L("万象拼音与词库", "Wanxiang Pinyin & Dicts"),
-          detail: wanxiangDetailText,
-          icon: "character.book.closed"
-        ) {
-          if updater.isBusy {
-            HStack(spacing: 8) {
-              ProgressView(value: updater.activeProgress ?? 0)
-                .progressViewStyle(.linear)
-                .frame(width: 76)
-              Button(L("取消", "Cancel")) {
-                updater.cancelUpdate()
-              }
-              .disabled(updater.isCommitting)
-              .controlSize(.small)
-            }
-          } else if wanxiangInstalled {
-            StatusPill(text: L("已安装", "Installed"), color: .ok, symbol: "checkmark")
-          } else {
-            Button(L("一键下载", "Download")) {
-              updater.startFreshWanxiangInstall()
-            }
-            .controlSize(.small)
-          }
-        }
+        PinyinSchemeRow(canApply: imkState == .ready && !installingIMK && !coordinator.isRecording && !coordinator.isProcessing)
 
         if let err = installError {
           RowDivider(leading: 0)
@@ -286,11 +261,6 @@ struct OnboardingView: View {
           }
           .padding(.horizontal, Metrics.rowInset)
           .padding(.vertical, 9)
-        } else if let fb = updater.lastActionFeedback, !fb.ok {
-          RowDivider(leading: 0)
-          ResultLine(ok: false, text: fb.text)
-            .padding(.horizontal, Metrics.rowInset)
-            .padding(.vertical, 9)
         }
       }
 
@@ -313,20 +283,6 @@ struct OnboardingView: View {
     case .installedDisabled: return L("已安装，点击启用即可切换打字", "Installed; click Enable to activate")
     case .notInstalled: return L("安装到本机输入法目录并自动注册", "Installs to ~/Library/Input Methods and registers")
     }
-  }
-
-  private var wanxiangDetailText: String {
-    if updater.isBusy {
-      return updater.activePhase.isEmpty ? L("正在下载方案与词库…", "Downloading schema & dictionaries…") : updater.activePhase
-    }
-    if wanxiangInstalled {
-      let ver = updater.localSchemaVersion
-      if !ver.isEmpty {
-        return L("已配置万象拼音（\(ver)）", "Wanxiang Pinyin ready (\(ver))")
-      }
-      return L("已配置万象拼音方案与词库", "Wanxiang schema and dictionaries installed")
-    }
-    return L("自动下载方案、词库与语言模型并部署", "Downloads schema, dictionaries, and grammar model")
   }
 
   // MARK: - Step 2: Voice Dictation
@@ -729,7 +685,7 @@ struct OnboardingView: View {
 
   private func refreshStatuses() {
     imkState = RimeConfigManager.shared.imkInstallState()
-    wanxiangInstalled = RimeConfigManager.shared.isWanxiangInstalled()
+    updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()
     qwenModels.refresh()
     appleSpeech.refresh()

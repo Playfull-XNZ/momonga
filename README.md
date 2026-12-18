@@ -44,9 +44,11 @@
   </picture>
 </p>
 
-## 用万象，不用研究配置文件
+## 拼音方案，按需选择
 
-第一次打开，按向导启用输入法，一键下载[万象拼音](https://github.com/amzxyz/rime-wanxiang)、词库和语法模型。[Rime](https://rime.im) 在本机学习你的选词习惯。更新万象时，个人词典和学习记录都会保留。
+正式版 1.2.2 在向导里一键安装[万象拼音](https://github.com/amzxyz/rime-wanxiang)、词库和语法模型。[Rime](https://rime.im) 在本机学习你的选词习惯。
+
+**当前源码**还支持[雾凇全拼](https://github.com/iDvel/rime-ice)。在「拼音与按键」里选一个下载，装好后随时切换。两个方案共用个人词典，各自学习选词。万象的语法模型也可以等需要时再装。[了解两种方案](docs/guide.md#拼音方案)
 
 ## 一个名字，只记一次
 
@@ -111,6 +113,6 @@
 
 ---
 
-小飞鼠独立维护，输入法前端基于 [Rime 鼠须管](https://github.com/rime/squirrel) 修改。感谢鼠须管、Rime 和万象拼音的开发者与贡献者。
+小飞鼠独立维护，输入法前端基于 [Rime 鼠须管](https://github.com/rime/squirrel) 修改。感谢鼠须管、Rime、万象拼音和雾凇拼音的开发者与贡献者。
 
 [GPL-3.0-only](LICENSE) · [前端修改记录](MomongaIME/MODIFICATIONS.md) · [上游许可证](MomongaIME/LICENSE.txt) · [第三方许可](THIRD_PARTY_NOTICES.md)

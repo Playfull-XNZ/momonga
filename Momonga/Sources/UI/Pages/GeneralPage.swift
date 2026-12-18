@@ -86,7 +86,9 @@ struct GeneralPage: View {
 
       FormSection(
         title: L("更新", "Updates"),
-        footer: L("更新万象会保留个人词典、学习记录和设置。", "Wanxiang updates keep your dictionary, learned words, and settings.")
+        footer: updater.wanxiangInstalled
+          ? L("更新万象会保留个人词典、学习记录和设置。", "Wanxiang updates keep your dictionary, learned words, and settings.")
+          : nil
       ) {
         HStack(spacing: 10) {
           if updater.isUpdatingAll {
@@ -140,36 +142,38 @@ struct GeneralPage: View {
       } content: {
         Card {
           coreVersionRow
-          RowDivider(leading: 54)
+          if updater.wanxiangInstalled {
+            RowDivider(leading: 54)
 
-          updateItemRow(
-            kind: .wanxiangDicts,
-            icon: "books.vertical",
-            detail: dictsDetail,
-            hasUpdate: updater.hasDictsUpdate,
-            remoteAvailable: updater.remoteDicts != nil,
-            sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
-          )
-          RowDivider(leading: 54)
+            updateItemRow(
+              kind: .wanxiangDicts,
+              icon: "books.vertical",
+              detail: dictsDetail,
+              hasUpdate: updater.hasDictsUpdate,
+              remoteAvailable: updater.remoteDicts != nil,
+              sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+            )
+            RowDivider(leading: 54)
 
-          updateItemRow(
-            kind: .wanxiangSchema,
-            icon: "doc.text",
-            detail: schemaDetail,
-            hasUpdate: updater.hasSchemaUpdate,
-            remoteAvailable: updater.remoteSchema != nil,
-            sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
-          )
-          RowDivider(leading: 54)
+            updateItemRow(
+              kind: .wanxiangSchema,
+              icon: "doc.text",
+              detail: schemaDetail,
+              hasUpdate: updater.hasSchemaUpdate,
+              remoteAvailable: updater.remoteSchema != nil,
+              sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+            )
+            RowDivider(leading: 54)
 
-          updateItemRow(
-            kind: .wanxiangGrammar,
-            icon: "brain",
-            detail: grammarDetail,
-            hasUpdate: updater.hasGrammarUpdate,
-            remoteAvailable: updater.remoteGrammar != nil,
-            sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
-          )
+            updateItemRow(
+              kind: .wanxiangGrammar,
+              icon: "brain",
+              detail: grammarDetail,
+              hasUpdate: updater.hasGrammarUpdate,
+              remoteAvailable: updater.remoteGrammar != nil,
+              sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+            )
+          }
 
           if let err = updater.checkError {
             RowDivider(leading: 0)
@@ -189,13 +193,15 @@ struct GeneralPage: View {
             icon: "arrow.triangle.2.circlepath",
             isOn: coordinator.binding(\.autoCheckUpdates)
           )
-          RowDivider(leading: 54)
-          ToggleRow(
-            title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
-            icon: "arrow.down.circle",
-            isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
-          )
-          .disabled(!coordinator.settings.autoCheckUpdates)
+          if updater.wanxiangInstalled {
+            RowDivider(leading: 54)
+            ToggleRow(
+              title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
+              icon: "arrow.down.circle",
+              isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
+            )
+            .disabled(!coordinator.settings.autoCheckUpdates)
+          }
         }
       }
 
@@ -319,7 +325,8 @@ struct GeneralPage: View {
     sizeText: String?
   ) -> some View {
     let isUpdatingThis = updater.activeUpdateKind == kind
-    let isBusyElsewhere = updater.isBusy && !isUpdatingThis
+    let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingThis)
+    let optionalDownload = kind == .wanxiangGrammar && updater.localGrammarDate == nil
 
     HStack(alignment: .center, spacing: 12) {
       RowIcon(symbol: icon)
@@ -328,7 +335,7 @@ struct GeneralPage: View {
           Text(kind.title)
             .font(.rowTitle)
             .foregroundStyle(.primary)
-          if hasUpdate && !isUpdatingThis {
+          if hasUpdate && !isUpdatingThis && !optionalDownload {
             Circle()
               .fill(Color.danger)
               .frame(width: 6, height: 6)
@@ -368,6 +375,12 @@ struct GeneralPage: View {
         }
         .disabled(updater.isCommitting)
         .controlSize(.small)
+      } else if optionalDownload {
+        Button(L("下载", "Download")) {
+          updater.startUpdate(kind)
+        }
+        .controlSize(.small)
+        .disabled(isBusyElsewhere)
       } else if hasUpdate {
         Button(sizeText != nil ? L("更新 (\(sizeText!))", "Update (\(sizeText!))") : L("更新", "Update")) {
           updater.startUpdate(kind)
@@ -574,6 +587,11 @@ struct GeneralPage: View {
   }
 
   private var grammarDetail: String {
+    if updater.localGrammarDate == nil {
+      let size = updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
+        ?? L("约 384 MB", "About 384 MB")
+      return L("可选 · \(size)", "Optional · \(size)")
+    }
     let date = dateDetail(updater.localGrammarDate, latest: updater.hasGrammarUpdate ? updater.remoteGrammar?.updatedAt : nil)
     guard !updater.hasGrammarUpdate, updater.localGrammarSizeBytes > 0 else { return date }
     return "\(date) · \(WanxiangUpdateManager.formatBytes(updater.localGrammarSizeBytes))"

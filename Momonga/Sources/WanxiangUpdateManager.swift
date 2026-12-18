@@ -7,6 +7,8 @@ enum CloudUpdateKind: String, CaseIterable, Identifiable {
   case wanxiangDicts
   case wanxiangSchema
   case wanxiangGrammar
+  case icePinyin
+  case switchScheme
   case momongaApp
 
   var id: String { rawValue }
@@ -16,6 +18,8 @@ enum CloudUpdateKind: String, CaseIterable, Identifiable {
     case .wanxiangDicts: return L("万象词库", "Wanxiang Dictionaries")
     case .wanxiangSchema: return L("万象拼音方案", "Wanxiang Schema")
     case .wanxiangGrammar: return L("万象语法模型", "Wanxiang Grammar Model")
+    case .icePinyin: return PinyinScheme.ice.title
+    case .switchScheme: return L("切换拼音方案", "Switch Pinyin Scheme")
     case .momongaApp: return L("小飞鼠", "Momonga")
     }
   }
@@ -42,10 +46,7 @@ struct CoreReleaseInfo: Equatable, Codable {
   var signatureDigest: String?
 }
 
-/// Checks & applies cloud updates for Wanxiang dictionaries, schema, and grammar model
-/// via GitHub Releases, plus checks Momonga app releases.
-/// Strictly preserves user `*.custom.yaml`, `personal.dict.yaml`, `custom_dicts/`,
-/// `*.userdb/`, `installation.yaml`, `user.yaml`, and `lua/user_dict_guard.lua`.
+/// Serializes app updates, language downloads and explicit scheme changes.
 @MainActor
 final class WanxiangUpdateManager: ObservableObject {
   static let shared = WanxiangUpdateManager()
@@ -57,6 +58,10 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var localGrammarSizeBytes: Int64 = 0
   @Published private(set) var localAppVersion: String = ""
   @Published private(set) var localIMEVersion: String = ""
+  @Published private(set) var activeScheme: PinyinScheme?
+  @Published private(set) var switchingTo: PinyinScheme?
+  @Published private(set) var wanxiangInstalled = false
+  @Published private(set) var iceInstalled = false
 
   // Remote cloud metadata
   @Published private(set) var remoteDicts: RemoteAssetInfo?
@@ -112,6 +117,9 @@ final class WanxiangUpdateManager: ObservableObject {
 
   func refreshLocalInfo() {
     let fm = FileManager.default
+    wanxiangInstalled = RimeConfigManager.shared.isWanxiangInstalled()
+    iceInstalled = IcePinyin.isInstalled(at: rimeDir)
+    activeScheme = PinyinScheme.deployed(at: rimeDir)
 
     // 1. Wanxiang version.txt
     let versionFile = rimeDir.appendingPathComponent("version.txt")
@@ -195,9 +203,11 @@ final class WanxiangUpdateManager: ObservableObject {
 
   var availableUpdateKinds: [CloudUpdateKind] {
     var list: [CloudUpdateKind] = []
-    if hasSchemaUpdate { list.append(.wanxiangSchema) }
-    if hasDictsUpdate { list.append(.wanxiangDicts) }
-    if hasGrammarUpdate { list.append(.wanxiangGrammar) }
+    if wanxiangInstalled {
+      if hasSchemaUpdate { list.append(.wanxiangSchema) }
+      if hasDictsUpdate { list.append(.wanxiangDicts) }
+      if localGrammarDate != nil && hasGrammarUpdate { list.append(.wanxiangGrammar) }
+    }
     if hasMomongaAppUpdate { list.append(.momongaApp) }
     return list
   }
@@ -217,13 +227,13 @@ final class WanxiangUpdateManager: ObservableObject {
     let source = Self.cleanRepoSlug(settings.momongaReleaseRepo)
     if meta.releaseRepo != source { clearMomongaRelease() }
     let needsMomongaCheck = !source.isEmpty && remoteMomongaRelease == nil
-    let hasCachedRemote = (remoteDicts != nil && remoteSchema != nil && remoteGrammar != nil) && !needsMomongaCheck
+    let hasCachedRemote = (!wanxiangInstalled || (remoteDicts != nil && remoteSchema != nil && remoteGrammar != nil)) && !needsMomongaCheck
     if hasCachedRemote, let last = lastCheckedAt, Date().timeIntervalSince(last) < 24 * 3600 {
       return
     }
     Task {
       await checkAll(momongaRepo: settings.momongaReleaseRepo, silent: true)
-      if settings.autoUpdateWanxiangDicts, hasDictsUpdate, activeUpdateKind == nil {
+      if settings.autoUpdateWanxiangDicts, wanxiangInstalled, hasDictsUpdate, activeUpdateKind == nil {
         startUpdate(.wanxiangDicts, silent: true)
       }
     }
@@ -246,20 +256,21 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     refreshLocalInfo()
 
+    let checkWanxiang = wanxiangInstalled
     let hashes = meta.tableDigests
     async let intact = Self.matchesTables(at: rimeDir, expected: hashes)
-    async let dictRes = Self.fetchGitHubAsset(
+    async let dictRes = checkWanxiang ? Self.fetchGitHubAsset(
       apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/dict-nightly",
       assetName: "base-dicts.zip"
-    )
-    async let schemaRes = Self.fetchGitHubAsset(
+    ) : nil
+    async let schemaRes = checkWanxiang ? Self.fetchGitHubAsset(
       apiURL: WanxiangInstall.schemaAPI,
       assetName: "rime-wanxiang-base.zip"
-    )
-    async let gramRes = Self.fetchGitHubAsset(
+    ) : nil
+    async let gramRes = checkWanxiang ? Self.fetchGitHubAsset(
       apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
       assetName: "wanxiang-lts-zh-hans.gram"
-    )
+    ) : nil
 
     let cleanRepo = Self.cleanRepoSlug(momongaRepo)
     var momongaError: String?
@@ -309,7 +320,7 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.tableDigests = nil
     }
     isChecking = false
-    if remoteDicts != nil || remoteSchema != nil || remoteGrammar != nil {
+    if remoteDicts != nil || remoteSchema != nil || remoteGrammar != nil || remoteMomongaRelease != nil {
       let now = Date()
       lastCheckedAt = now
       meta.lastCheckedAt = now
@@ -337,11 +348,14 @@ final class WanxiangUpdateManager: ObservableObject {
     run(availableUpdateKinds, repo: momongaRepo, silent: false)
   }
 
-  func startFreshWanxiangInstall() {
-    run([.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar], repo: "", silent: false)
+  func useScheme(_ scheme: PinyinScheme, includeGrammar: Bool) {
+    refreshLocalInfo()
+    let queue = scheme.steps(installed: scheme == .wanxiang ? wanxiangInstalled : iceInstalled,
+                             downloadGrammar: includeGrammar && localGrammarDate == nil)
+    run(queue, repo: "", silent: false, selection: scheme)
   }
 
-  private func run(_ queue: [CloudUpdateKind], repo: String, silent: Bool) {
+  private func run(_ queue: [CloudUpdateKind], repo: String, silent: Bool, selection: PinyinScheme? = nil) {
     guard !isBusy, let first = queue.first else { return }
     guard !isChecking else {
       if !silent { lastActionFeedback = (false, L("正在检查更新，请稍后重试", "Update check in progress. Try again shortly.")) }
@@ -349,6 +363,7 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     let id = UUID()
     activeRunID = id
+    switchingTo = selection
     activeUpdateKind = first
     isUpdatingAll = queue.count > 1
     batchTotal = queue.count
@@ -358,6 +373,7 @@ final class WanxiangUpdateManager: ObservableObject {
       defer {
         if !self.awaitingRelaunch {
           self.activeRunID = nil
+          self.switchingTo = nil
           self.activeUpdateKind = nil
           self.activePhase = ""
           self.activeProgress = nil
@@ -372,8 +388,10 @@ final class WanxiangUpdateManager: ObservableObject {
       do {
         let dataQueue = queue.filter { $0 != .momongaApp }
         if !dataQueue.isEmpty {
-          try await self.updateData(dataQueue)
-          if !silent { self.lastActionFeedback = (true, L("万象更新已部署", "Wanxiang updates deployed")) }
+          try await self.updateData(dataQueue, selection: selection)
+          if let selection {
+            self.lastActionFeedback = (true, L("已切换到", "Switched to ") + selection.title)
+          } else if !silent { self.lastActionFeedback = (true, L("万象更新已部署", "Wanxiang updates deployed")) }
         }
         if queue.contains(.momongaApp) {
           self.batchIndex = queue.count
@@ -388,11 +406,12 @@ final class WanxiangUpdateManager: ObservableObject {
     }
   }
 
-  private func updateData(_ queue: [CloudUpdateKind]) async throws {
+  private func updateData(_ queue: [CloudUpdateKind], selection: PinyinScheme?) async throws {
     let stage = try Self.temporaryStage()
     var preserveBackup = false
     defer { if !preserveBackup { try? FileManager.default.removeItem(at: stage) } }
     var pending = WanxiangInstall(root: rimeDir, stage: stage)
+    pending.selection = selection
     for (index, kind) in queue.enumerated() {
       try Task.checkCancellation()
       activeUpdateKind = kind
@@ -426,7 +445,10 @@ final class WanxiangUpdateManager: ObservableObject {
           throw Self.makeError(L("模型不在当前校验清单内", "Unknown grammar model digest"))
         }
         remoteGrammar = asset
-      case .momongaApp: continue
+      case .icePinyin:
+        asset = RemoteAssetInfo(versionLabel: "2026.06.30", updatedAt: nil, downloadURL: IcePinyin.url,
+                                sizeBytes: IcePinyin.size, releasePageURL: nil, digest: IcePinyin.digest)
+      case .momongaApp, .switchScheme: continue
       }
       let dest = stage.appendingPathComponent(asset.downloadURL.lastPathComponent)
       try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
@@ -456,6 +478,9 @@ final class WanxiangUpdateManager: ObservableObject {
         if let failure { throw failure }
         guard await RimeConfigManager.shared.deploy() else {
           throw Self.makeError(L("部署失败，已尝试恢复上个版本", "Deployment failed. Attempted to restore previous version."))
+        }
+        if let selection, PinyinScheme.deployed(at: install.root) != selection {
+          throw Self.makeError(L("拼音方案未生效，已尝试恢复", "Schema switch was not confirmed. Attempted rollback."))
         }
         return hashes
       } catch {

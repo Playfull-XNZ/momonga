@@ -14,6 +14,8 @@ struct WanxiangInstall: Sendable {
   let stage: URL
   var files: [String: URL] = [:]
   var hasSchema = false
+  var selection: PinyinScheme?
+  var installingIce = false
   var nightlyDate: Date?
   var grammarDate: Date?
 
@@ -63,7 +65,12 @@ struct WanxiangInstall: Sendable {
       guard asset.digest == Self.grammarDigest, let date = asset.updatedAt else { throw invalid }
       files[Self.grammarName] = download
       grammarDate = date
-    case .momongaApp: throw invalid
+    case .icePinyin:
+      let ice = try IcePinyin.prepare(archive: download, at: dir)
+      guard files.keys.allSatisfy({ ice[$0] == nil }) else { throw invalid }
+      files.merge(ice) { first, _ in first }
+      installingIce = true
+    case .momongaApp, .switchScheme: throw invalid
     }
   }
 
@@ -110,18 +117,51 @@ struct WanxiangInstall: Sendable {
     guard rename(tmp.path, dst.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
   }
 
-  func commit(_ rollback: inout Rollback) throws -> [String: String] {
+  private func preparePatches(_ entries: inout [String: URL]) throws {
+    let fm = FileManager.default
+    func exists(_ path: String) -> Bool {
+      entries[path] != nil || fm.fileExists(atPath: root.appendingPathComponent(path).path)
+    }
+    func edit(_ path: String, transform: (String) throws -> String) throws {
+      try validateDestination(path)
+      let url = root.appendingPathComponent(path)
+      let before = exists(path) ? try String(contentsOf: url, encoding: .utf8) : ""
+      let after = try transform(before)
+      guard before != after else { return }
+      let updated = stage.appendingPathComponent(path)
+      try after.write(to: updated, atomically: true, encoding: .utf8)
+      // librime records source mtimes at one-second resolution.
+      if let previous = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+         previous.timeIntervalSince1970.rounded(.down) >= Date().timeIntervalSince1970.rounded(.down) {
+        try fm.setAttributes([.modificationDate: previous.addingTimeInterval(1)], ofItemAtPath: updated.path)
+      }
+      entries[path] = updated
+    }
+    if let selection {
+      guard exists(selection.id + ".schema.yaml"), exists(selection.id + ".dict.yaml") else {
+        throw UpdateArchive.error(L("拼音方案尚未安装", "Pinyin scheme is not installed"))
+      }
+      try edit("default.custom.yaml", transform: selection.selecting)
+    }
+    if hasSchema || grammarDate != nil || selection == .wanxiang {
+      let installed = exists(Self.grammarName)
+      try edit("wanxiang.custom.yaml") { try PinyinScheme.configuringGrammar(in: $0, installed: installed) }
+    }
+  }
+
+  func commit(_ rollback: inout Rollback, manager: RimeConfigManager = .shared) throws -> [String: String] {
     let fm = FileManager.default
     let backup = stage.appendingPathComponent("backup")
     try fm.createDirectory(at: backup, withIntermediateDirectories: true)
     var entries = files
+    try preparePatches(&entries)
     for path in entries.keys {
       try validateDestination(path)
       let seed = path == "custom_phrase.dict.yaml" || path.hasPrefix("opencc/wanxiang/Custom_")
         || path == "lua/data/predict.userdb.txt" || (path.hasPrefix("dicts/") && nightlyDate == nil)
       if seed && fm.fileExists(atPath: root.appendingPathComponent(path).path) { entries[path] = nil }
     }
-    if hasSchema { try validateDestination("personal.dict.yaml") }
+    if hasSchema || installingIce { try validateDestination("personal.dict.yaml") }
     for path in entries.keys.sorted() {
       let dst = root.appendingPathComponent(path)
       var old: URL?
@@ -134,10 +174,10 @@ struct WanxiangInstall: Sendable {
       try Self.replace(entries[path]!, dst)
       rollback.backups.append((dst, old))
     }
-    if hasSchema {
+    if hasSchema || installingIce {
       let personal = root.appendingPathComponent("personal.dict.yaml")
       if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
-      try RimeConfigManager.shared.integrateWanxiang(at: root)
+      try manager.integratePinyin(at: root, scheme: installingIce ? .ice : .wanxiang)
     }
     var hashes = [String: String]()
     if nightlyDate != nil {
