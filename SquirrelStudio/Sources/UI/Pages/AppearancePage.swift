@@ -184,35 +184,56 @@ private struct CandidatePreview: View {
   let snap: RimeSettingsSnapshot
   @State private var containerWidth: CGFloat = Metrics.column
   @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var composition = ""
 
-  private let candidates = ["你好", "拟好", "你号", "尼好", "倪好", "妮好", "你豪", "腻好", "泥好", "逆好"]
+  private static let prefix = "就决定是你了，"
+  private static let committed = "小飞鼠！"
+  private static let pinyin = "xiao fei shu"
+  private static let textSize: CGFloat = 15
+  private static let indent = CGFloat(prefix.count) * textSize
+  private static let lineWidth: CGFloat = {
+    let font = NSFont.systemFont(ofSize: textSize)
+    let widest = [pinyin, committed].map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+    return indent + ceil(widest) + 4
+  }()
+  private var candidates: [String] {
+    if composition.isEmpty || composition.contains(" s") {
+      return ["小飞鼠", "消费数", "小飞书", "小肥鼠", "小飞", "消费", "小", "笑", "晓", "消"]
+    }
+    if composition.contains(" f") {
+      return ["消费", "小飞", "小费", "晓飞", "小菲", "校费", "笑飞", "小", "笑", "晓"]
+    }
+    return ["小", "笑", "晓", "消", "校", "肖", "效", "萧", "销", "宵"]
+  }
 
   var body: some View {
     let isRight = snap.capsulePlacement == "inline_right" || snap.capsulePlacement == "right"
     let barHeight = CGFloat(snap.capsuleHeight)
     let availableColumn = containerWidth > 0 ? min(containerWidth, Metrics.column) : Metrics.column
-    let maxBelowWidth = max(180, availableColumn - 128)
-    let maxRightWidth = max(180, availableColumn - 180)
-    let visibleWidth = min(CGFloat(snap.capsuleWidth), isRight ? maxRightWidth : maxBelowWidth)
+    let inset: CGFloat = 28
+    let spacing: CGFloat = 10
+    let leading = isRight ? Self.lineWidth + spacing : Self.indent
+    let visibleWidth = min(CGFloat(snap.capsuleWidth), max(180, availableColumn - 2 * inset - leading))
 
     ZStack(alignment: .leading) {
       Color.editorSurface
 
       if isRight {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: spacing) {
           compositionLine
           candidateBar(width: visibleWidth)
         }
-        .padding(.horizontal, 28)
+        .padding(.horizontal, inset)
         .padding(.vertical, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
       } else {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: spacing) {
           compositionLine
           candidateBar(width: visibleWidth)
-            .padding(.leading, 60)
+            .padding(.leading, Self.indent)
         }
-        .padding(.horizontal, 28)
+        .padding(.horizontal, inset)
         .padding(.vertical, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
       }
@@ -229,27 +250,41 @@ private struct CandidatePreview: View {
     .clipShape(RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous))
     .cardSurface()
     .animation(.snappy(duration: 0.24), value: snap)
+    .task(id: reduceMotion) {
+      composition = ""
+      guard !reduceMotion else { return }
+      for length in 1...Self.pinyin.count {
+        let prefix = Self.pinyin.prefix(length)
+        if prefix.last == " " { continue }
+        composition = String(prefix)
+        try? await Task.sleep(for: .milliseconds(length == Self.pinyin.count ? 950 : 110))
+        if Task.isCancelled { return }
+      }
+      composition = ""
+    }
   }
 
   private var compositionLine: some View {
     HStack(spacing: 0) {
-      Text("今天想说")
+      Text(Self.prefix)
         .foregroundStyle(.primary.opacity(0.68))
-      Text("ni hao")
-        .foregroundStyle(.primary)
-        .padding(.leading, 2)
-        .overlay(alignment: .bottom) {
-          Rectangle()
-            .fill(Color.primary.opacity(0.42))
-            .frame(height: 1)
-            .offset(y: 1)
-        }
+      if composition.isEmpty {
+        Text(Self.committed)
+      } else {
+        Text(composition)
+          .overlay(alignment: .bottom) {
+            Rectangle()
+              .fill(Color.primary.opacity(0.42))
+              .frame(height: 1)
+              .offset(y: 1)
+          }
+      }
       RoundedRectangle(cornerRadius: 1, style: .continuous)
         .fill(Color.accentColor)
         .frame(width: 2, height: 17)
         .padding(.leading, 2)
     }
-    .font(.system(size: 15, weight: .regular))
+    .font(.system(size: Self.textSize, weight: .regular))
     .fixedSize()
   }
 

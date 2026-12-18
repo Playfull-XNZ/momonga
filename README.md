@@ -13,8 +13,10 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/candidate-right-dark.png">
-    <img src="docs/images/candidate-right-light.png" width="640" alt="拼音 ni hao 右侧的胶囊候选栏，首选词为「你好」">
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/candidate-right-dark.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/candidate-right-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/pinyin-dark.png">
+    <img src="docs/images/pinyin-light.png" width="708" alt="逐字输入 xiao fei shu，选中「小飞鼠」，写下「就决定是你了，小飞鼠！」">
   </picture>
 </p>
 
@@ -35,7 +37,7 @@ Apple 本地听写和系统玻璃效果需要 macOS 26 或更高版本。Apple �
 
 1. 解压下载包，把「小飞鼠」拖到「应用程序」文件夹。
 2. 打开「小飞鼠」，按提示安装内置输入法。在「系统设置 → 键盘 → 输入法」中添加小飞鼠。
-3. 切换到小飞鼠，输入 `nihao`，按空格选中「你好」。
+3. 切换到小飞鼠，试着打出「就决定是你了，小飞鼠！」。
 
 **从 1.2.1 及以后的正式版升级**　打开「通用 → 检查更新」，点小飞鼠旁的「更新」。应用会验证安装包，同时更新应用和输入法，再在后台重启。无需重启 Mac。
 
@@ -53,7 +55,14 @@ Apple 本地听写和系统玻璃效果需要 macOS 26 或更高版本。Apple �
 
 ## 用快捷键听写
 
-在「语音识别」里打开「启用听写」，选择麦克风和识别服务，允许小飞鼠使用麦克风。再到「快捷键 → 开始听写」添加一组或多组快捷键。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dictation-dark.png">
+    <img src="docs/images/dictation-light.png" width="364" alt="听写浮窗显示录音波形、时长和实时识别结果「今天下午三点，我们在楼下见。」">
+  </picture>
+</p>
+
+在「语音识别」里打开「启用听写」，选好麦克风和识别服务，允许小飞鼠使用麦克风。到「快捷键 → 开始听写」添加一组或多组按键。比如用笔记本自带键盘时按 <kbd>Fn</kbd>，换到外接键盘时按 <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>D</kbd>。
 
 <p align="center">
   <picture>
@@ -67,6 +76,35 @@ Apple 本地听写和系统玻璃效果需要 macOS 26 或更高版本。Apple �
 - **单独使用右侧修饰键**　右 <kbd>⌘</kbd> 和右 <kbd>⌥</kbd> 只支持按住说话，按住 0.3 秒开始，松开结束。<kbd>Fn</kbd> 和组合键遵循所选触发方式。
 
 关闭「启用听写」后，语音识别、快捷键和 AI 整理设置会变灰，仍可查看听写记录。
+
+## 语音识别与听写记录
+
+在「语音识别」中可以查看音频和转写文本会发往哪里。开启「AI 整理」后，还能在「听写记录」里展开原文，对照整理前后的内容。
+
+<table>
+  <tr>
+    <td width="50%" align="center"><strong>选择麦克风与识别引擎</strong></td>
+    <td width="50%" align="center"><strong>回看原文与整理结果</strong></td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <a href="docs/images/recognition-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/images/recognition-dark.png">
+          <img src="docs/images/recognition-light.png" alt="选择 Apple 本地听写，音频和转写文本都仅在本机处理">
+        </picture>
+      </a>
+    </td>
+    <td width="50%">
+      <a href="docs/images/history-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">
+          <img src="docs/images/history-light.png" alt="听写记录示例，将一段口述的读书会安排整理成三条要点">
+        </picture>
+      </a>
+    </td>
+  </tr>
+</table>
 
 ## 隐私
 
