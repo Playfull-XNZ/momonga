@@ -180,7 +180,7 @@ struct AppearancePage: View {
 
 // MARK: - Live candidate preview (1:1 point scale)
 
-private struct CandidatePreview: View {
+struct CandidatePreview: View {
   let snap: RimeSettingsSnapshot
   @State private var containerWidth: CGFloat = Metrics.column
   @Environment(\.colorScheme) private var scheme

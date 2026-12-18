@@ -6,6 +6,8 @@ struct RecognitionPage: View {
   @ObservedObject private var l10n = L10n.shared
   @State private var lastCloudProvider: ASRProviderKind = .doubao
   @State private var lastLocalProvider: ASRProviderKind = .appleSpeech
+  @State private var showModelGuide = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var settings: AppSettings { coordinator.settings }
 
@@ -13,7 +15,24 @@ struct RecognitionPage: View {
     DictationSettingsPage(
       coordinator: coordinator, nav: nav, page: .recognition
     ) {
-      FormSection(L("引擎", "Engine")) {
+      FormSection(title: L("引擎", "Engine")) {
+        Button {
+          withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { showModelGuide.toggle() }
+        } label: {
+          HStack(spacing: 4) {
+            Text(showModelGuide ? L("收起对比", "Hide comparison") : L("怎么选？", "How to choose"))
+            Image(systemName: "chevron.down")
+              .font(.system(size: 10, weight: .semibold))
+              .rotationEffect(.degrees(showModelGuide ? 180 : 0))
+          }
+          .font(.rowDetail)
+        }
+        .buttonStyle(.link)
+      } content: {
+        if showModelGuide {
+          SpeechModelComparison()
+            .transition(reduceMotion ? .identity : .opacity)
+        }
         HStack(spacing: 12) {
           ChoiceTile(
             symbol: "cloud",

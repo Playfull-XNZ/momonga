@@ -23,7 +23,8 @@ enum CoreTests {
     let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     try await verifyRime(home)
     try await verifyBackup(home)
-    print("Rime configuration, rollback and backup tests passed")
+    verifyOnboardingGuide()
+    print("Rime configuration, rollback, backup and onboarding tests passed")
   }
 
   private static func verifyShortcutSettings() throws {
@@ -242,5 +243,37 @@ enum CoreTests {
     try Data("malformed".utf8).write(to: store.settingsURL)
     let safe = store.loadSettings()
     precondition(store.settingsLoadError != nil && !safe.dictationEnabled && !safe.persistHistoryToDisk)
+  }
+
+  private static func verifyOnboardingGuide() {
+    var skipped = GuideRoute(start: GuideStep.dictation.rawValue)
+    skipped.advance(skipDictation: true)
+    precondition(skipped.step == .practice)
+    skipped.back()
+    precondition(skipped.step == .dictation)
+
+    var full = GuideRoute(start: 0)
+    for expected in GuideStep.allCases.dropFirst() {
+      full.advance()
+      precondition(full.step == expected)
+    }
+    full.back()
+    precondition(full.step == .shortcuts)
+
+    var fresh = AppSettings()
+    fresh.hasCompletedOnboarding = false
+    fresh.dictationEnabled = false
+    fresh.asrProvider = .doubao
+    fresh.polishMode = .light
+    fresh.llmProvider = .openai
+    fresh.allowCloudPolishForLocalASR = true
+    var draft = SpeechGuideDraft(settings: fresh)
+    draft.provider = .appleSpeech
+    draft.localeID = "zh_CN"
+    let applied = draft.applying(to: fresh)
+    precondition(applied.asrProvider == .appleSpeech)
+    precondition(!applied.allowCloudPolishForLocalASR)
+    precondition(applied.polishMode == .raw)
+    precondition(fresh.asrProvider == .doubao && fresh.polishMode == .light)
   }
 }
