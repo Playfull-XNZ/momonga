@@ -936,6 +936,20 @@ struct AppSettings: Codable, Equatable {
     "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"
   ]
 
+  private static let suppliedTerms = Set((defaultPersonalTerms + builtInTerms.map(\.word)).map { $0.lowercased() })
+
+  static func isSuppliedTerm(_ term: String) -> Bool {
+    suppliedTerms.contains(term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+  }
+
+  var customTerms: [String] {
+    dictationTerms().filter { !Self.isSuppliedTerm($0) }
+  }
+
+  mutating func clearCustomTerms() {
+    personalTerms = personalTerms.filter(Self.isSuppliedTerm)
+  }
+
   static let defaultLightPrompt = """
 你是一个语音听写文字整理助手。请对用户口述的语音识别原文做轻度整理：
 1. 保留用户原本的语气和表达方式。

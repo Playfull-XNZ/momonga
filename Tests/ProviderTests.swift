@@ -63,6 +63,15 @@ enum ProviderTests {
     }
 
     let builtIns = ["小飞鼠", "Momonga"]
+    var initial = AppSettings()
+    precondition(initial.customTerms.isEmpty)
+    precondition(initial.dictationTerms() == builtIns + AppSettings.defaultPersonalTerms)
+    initial.personalTerms += ["林沐", "  MoMoNga ", "小飞鼠", "GitHub", "林沐", "Project A"]
+    precondition(initial.customTerms == ["林沐", "Project A"])
+    precondition(AppSettings.isSuppliedTerm("  MACos ") && !AppSettings.isSuppliedTerm("macOS App"))
+    initial.clearCustomTerms()
+    precondition(initial.customTerms.isEmpty)
+    precondition(initial.dictationTerms() == builtIns + AppSettings.defaultPersonalTerms)
     let decoder = JSONDecoder()
     var settings = try decoder.decode(AppSettings.self, from: Data(#"{"personalTerms":[]}"#.utf8))
     precondition(settings.dictationTerms() == builtIns && settings.personalTerms.isEmpty)

@@ -6,30 +6,29 @@ struct DictionaryPage: View {
   @State private var query = ""
   @State private var syncing = false
   @State private var syncResult: (ok: Bool, text: String)?
-  @State private var confirmReset = false
+  @State private var confirmClear = false
   @FocusState private var fieldFocused: Bool
-
-  private var personalTerms: [String] { coordinator.settings.personalTerms }
 
   private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   var body: some View {
-    let terms = coordinator.settings.dictationTerms()
+    let terms = coordinator.settings.customTerms
     let search = trimmedQuery
     let filtered = search.isEmpty ? terms : terms.filter { $0.localizedCaseInsensitiveContains(search) }
-    let exists = !search.isEmpty && terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
+    let exists = AppSettings.isSuppliedTerm(search) || terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
     Page(
       title: L("个人词典", "Personal Dictionary"),
-      subtitle: L(
+      subtitle: terms.isEmpty ? L("用于语音听写与拼音候选", "Used for dictation and Pinyin") : L(
         "\(terms.count) 个词条 · 用于语音听写与拼音候选",
         "\(terms.count) \(terms.count == 1 ? "term" : "terms") · Used for dictation and Pinyin"
       )
     ) {
-      Button(L("恢复默认", "Reset")) {
-        confirmReset = true
+      if !terms.isEmpty {
+        Button(L("清空", "Clear All")) {
+          confirmClear = true
+        }
+        .controlSize(.small)
       }
-      .controlSize(.small)
-      .disabled(personalTerms == AppSettings.defaultPersonalTerms)
     } content: {
       Card {
         HStack(spacing: 10) {
@@ -74,14 +73,14 @@ struct DictionaryPage: View {
 
         Group {
           if filtered.isEmpty {
-            Text(L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add"))
+            Text(emptyMessage(exists: exists))
               .font(.system(size: 12.5))
               .foregroundStyle(.secondary)
               .frame(maxWidth: .infinity, minHeight: 96)
           } else {
             FlowLayout(spacing: 6, lineSpacing: 7) {
               ForEach(filtered, id: \.self) { term in
-                termChip(term)
+                TermChip(term: term) { remove(term) }
               }
             }
             .padding(.horizontal, Metrics.rowInset)
@@ -93,7 +92,7 @@ struct DictionaryPage: View {
         RowDivider(leading: 0)
 
         HStack(spacing: 12) {
-          if !search.isEmpty {
+          if !search.isEmpty && !terms.isEmpty {
             Text(L(
               "显示 \(filtered.count) / \(terms.count) 个词条",
               "Showing \(filtered.count) of \(terms.count) \(terms.count == 1 ? "term" : "terms")"
@@ -124,24 +123,25 @@ struct DictionaryPage: View {
         .frame(height: 48)
       }
     }
-    .alert(L("恢复默认词典？", "Reset Personal Dictionary?"), isPresented: $confirmReset) {
+    .alert(L("清空个人词典？", "Clear Personal Dictionary?"), isPresented: $confirmClear) {
       Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("恢复默认", "Reset"), role: .destructive) {
-        coordinator.updateSettings { $0.personalTerms = AppSettings.defaultPersonalTerms }
+      Button(L("清空", "Clear All"), role: .destructive) {
+        coordinator.updateSettings { $0.clearCustomTerms() }
+        query = ""
         syncResult = nil
       }
     } message: {
       Text(L(
-        "自定义词条将被默认词条替换，内置词条会保留。",
-        "Your custom terms will be replaced with the defaults. Built-in terms will stay."
+        "将移除你添加的全部 \(terms.count) 个词条。",
+        "All \(terms.count) of your custom terms will be removed."
       ))
     }
   }
 
-  private func termChip(_ term: String) -> some View {
-    let builtIn = AppSettings.builtInTerms.contains { $0.word == term }
-    let removable = !builtIn || personalTerms.contains { matches($0, term) }
-    return TermChip(term: term, builtIn: builtIn, onRemove: removable ? { remove(term) } : nil)
+  private func emptyMessage(exists: Bool) -> String {
+    if trimmedQuery.isEmpty { return L("输入常用的人名或术语，按回车添加", "Type a name or term above and press Return") }
+    if exists { return L("无需重复添加", "No need to add this word again") }
+    return L("无匹配词条，按 ↩ 添加", "No matching terms — press ↩ to add")
   }
 
   private func matches(_ saved: String, _ term: String) -> Bool {
@@ -181,8 +181,7 @@ struct DictionaryPage: View {
 
 private struct TermChip: View {
   let term: String
-  let builtIn: Bool
-  let onRemove: (() -> Void)?
+  let onRemove: () -> Void
   @State private var hovering = false
   @State private var hoveringRemove = false
   @Environment(\.displayScale) private var displayScale
@@ -195,31 +194,24 @@ private struct TermChip: View {
         .foregroundStyle(.primary.opacity(0.88))
         .lineLimit(1)
 
-      if builtIn {
-        Text(onRemove == nil ? L("内置", "Built-in") : L("内置 · 个人", "Built-in · Personal"))
-          .font(.caption)
-          .foregroundStyle(.secondary)
+      Button(action: onRemove) {
+        Image(systemName: "xmark")
+          .font(.system(size: 8.5, weight: .bold))
+          .foregroundStyle(
+            hoveringRemove
+              ? HierarchicalShapeStyle.primary
+              : (hovering ? .secondary : .tertiary)
+          )
+          .frame(width: 20, height: 20)
+          .contentShape(Circle())
       }
-      if let onRemove {
-        Button(action: onRemove) {
-          Image(systemName: "xmark")
-            .font(.system(size: 8.5, weight: .bold))
-            .foregroundStyle(
-              hoveringRemove
-                ? HierarchicalShapeStyle.primary
-                : (hovering ? .secondary : .tertiary)
-            )
-            .frame(width: 20, height: 20)
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hoveringRemove = $0 }
-        .help(builtIn ? L("仅移除个人词条，保留内置词条", "Remove the personal copy and keep the built-in term") : L("移除", "Remove"))
-        .accessibilityLabel(removeLabel)
-      }
+      .buttonStyle(.plain)
+      .onHover { hoveringRemove = $0 }
+      .help(L("移除", "Remove"))
+      .accessibilityLabel(L("移除 \(term)", "Remove \(term)"))
     }
     .padding(.leading, 10)
-    .padding(.trailing, onRemove == nil ? 10 : 4)
+    .padding(.trailing, 4)
     .frame(height: 26)
     .background(Capsule(style: .circular).fill(Color.controlSurface))
     .overlay(
@@ -232,14 +224,7 @@ private struct TermChip: View {
     .animation(.easeOut(duration: 0.12), value: hovering)
     .animation(.easeOut(duration: 0.12), value: hoveringRemove)
     .contextMenu {
-      if let onRemove {
-        Button(removeLabel, role: .destructive, action: onRemove)
-      }
+      Button(L("移除「\(term)」", "Remove “\(term)”"), role: .destructive, action: onRemove)
     }
-  }
-
-  private var removeLabel: String {
-    builtIn ? L("移除「\(term)」的个人副本", "Remove personal copy of “\(term)”")
-      : L("移除「\(term)」", "Remove “\(term)”")
   }
 }
