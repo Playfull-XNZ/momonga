@@ -56,7 +56,6 @@ final class SquirrelInputController: IMKInputController {
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
   private var inlinePreedit = false
-  private var inlineCandidate = false
   private var chordKeyCodes: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
   private var chordModifiers: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
   private var chordKeyCount: Int = 0
@@ -638,36 +637,37 @@ final class SquirrelInputController: IMKInputController {
     NSApp.squirrelAppDelegate.syncUserData()
   }
 
-  @objc func openLogFolder() {
-    NSApp.squirrelAppDelegate.openLogFolder()
-  }
-
   @objc func openRimeFolder() {
     NSApp.squirrelAppDelegate.openRimeFolder()
   }
 
-  @objc func checkForUpdates() {
-    NSApp.squirrelAppDelegate.checkForUpdates()
-  }
-
-  @objc func openWiki() {
-    NSApp.squirrelAppDelegate.openWiki()
-  }
-
-  private(set) var specialCommentIndices: [ReservedPropertyKey: Set<Int>] = [:]
-
-  func handleReservedProperty(key rawKey: String, value rawValue: String, for sessionId: RimeSessionId) throws(ReservedPropertyError) {
-    guard session == sessionId, session != 0, rimeAPI.find_session(session) else { return }
-    guard let key = ReservedPropertyKey(rawValue: rawKey) else { throw .unknownInput(rawKey) }
-    let parsed = try ReservedPropertyValue.parse(rawValue)
-    switch key {
-    case .commentHighlight:
-      specialCommentIndices[.commentHighlight] = try parsed.indices()
-    case .commentWarning:
-      specialCommentIndices[.commentWarning] = try parsed.indices()
-    case .refreshUI:
-      rimeUpdate(clearReservedComments: false)
+  /// Repack the current composition without asking an IMK client to mark or insert text.
+  /// A narrower bar can move the selected item off the first row. Expand in that case.
+  func reflowCandidates(in panel: SquirrelPanel) {
+    guard panel.inputController === self, gridRows.indices.contains(gridActiveRow),
+          gridRows[gridActiveRow].items.indices.contains(gridActiveCol) else { return }
+    let selected = gridRows[gridActiveRow].items[gridActiveCol].globalIndex
+    let theme = panel.activeTheme
+    rebuildDynamicRows(theme: theme)
+    if !gridExpanded && gridRows.first?.items.contains(where: { $0.globalIndex == selected }) != true {
+      gridExpanded = true
+      rebuildDynamicRows(theme: theme)
     }
+    for (row, layout) in gridRows.enumerated() {
+      if let col = layout.items.firstIndex(where: { $0.globalIndex == selected }) {
+        gridActiveRow = row
+        gridActiveCol = col
+        gridScrollTopRow = min(row, max(gridScrollTopRow, row + 1 - theme.capsuleExpandRows))
+        break
+      }
+    }
+    cachedCaretContext = nil
+    drawCandidateRows(in: panel, animated: false)
+  }
+
+  func refreshCandidates(for sessionId: RimeSessionId) {
+    guard session == sessionId, session != 0, rimeAPI.find_session(session) else { return }
+    rimeUpdate()
   }
 
   deinit {
@@ -772,10 +772,10 @@ private extension SquirrelInputController {
   }
 
   func syncInlineOptions() {
-    guard session != 0, let panel = NSApp.squirrelAppDelegate.panel else { return }
-    inlinePreedit = (panel.inlinePreedit && !rimeAPI.get_option(session, "no_inline")) || rimeAPI.get_option(session, "inline")
-    inlineCandidate = panel.inlineCandidate && !rimeAPI.get_option(session, "no_inline")
-    rimeAPI.set_option(session, "soft_cursor", !inlinePreedit)
+    guard session != 0 else { return }
+    inlinePreedit = !rimeAPI.get_option(session, "no_inline") || rimeAPI.get_option(session, "inline")
+    // Both the inline client and the panel draw their own caret.
+    rimeAPI.set_option(session, "soft_cursor", false)
   }
 
   func destroySession() {
@@ -788,14 +788,8 @@ private extension SquirrelInputController {
   }
 
   func processKey(_ rimeKeycode: UInt32, modifiers rimeModifiers: UInt32) -> Bool {
-    if let panel = NSApp.squirrelAppDelegate.panel {
-      if panel.linear != rimeAPI.get_option(session, "_linear") {
-        rimeAPI.set_option(session, "_linear", panel.linear)
-      }
-      if panel.vertical != rimeAPI.get_option(session, "_vertical") {
-        rimeAPI.set_option(session, "_vertical", panel.vertical)
-      }
-    }
+    if !rimeAPI.get_option(session, "_linear") { rimeAPI.set_option(session, "_linear", true) }
+    if rimeAPI.get_option(session, "_vertical") { rimeAPI.set_option(session, "_vertical", false) }
 
     let handled = rimeAPI.process_key(session, Int32(rimeKeycode), Int32(rimeModifiers))
 
@@ -835,8 +829,7 @@ private extension SquirrelInputController {
     return true
   }
 
-  // Preserve reserved comment marks when librime requests a UI-only refresh.
-  func rimeUpdate(clearReservedComments: Bool = true) {
+  func rimeUpdate() {
     if dictationMarkedTextActive {
       if !hasNonEmptyRimeInput {
         hidePalettes()
@@ -845,9 +838,6 @@ private extension SquirrelInputController {
       dictationMarkedTextActive = false
     }
     updateGeneration &+= 1
-    if clearReservedComments {
-      specialCommentIndices = [:]
-    }
     guard rimeConsumeCommittedText() else { return }
 
     guard session != 0, rimeAPI.find_session(session) else {
@@ -862,7 +852,6 @@ private extension SquirrelInputController {
       _ = rimeAPI.free_status(&status)
       if let nextSchemaId, schemaId.isEmpty || schemaId != nextSchemaId {
         schemaId = nextSchemaId
-        NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
         syncInlineOptions()
       }
     }
@@ -879,25 +868,21 @@ private extension SquirrelInputController {
     let compSelStart = ctx.composition.sel_start
     let compSelEnd = ctx.composition.sel_end
     let compCursorPos = ctx.composition.cursor_pos
-    let commitTextPreview = ctx.commit_text_preview.map { String(cString: $0) } ?? ""
 
     let numCandidates = max(0, Int(ctx.menu.num_candidates))
     var candidates = [String]()
-    var comments = [String]()
     if let candidatesPtr = ctx.menu.candidates, numCandidates > 0 {
       candidates.reserveCapacity(numCandidates)
-      comments.reserveCapacity(numCandidates)
       for i in 0..<numCandidates {
         let candidate = candidatesPtr[i]
         candidates.append(candidate.text.map { String(cString: $0) } ?? "")
-        comments.append(candidate.comment.map { String(cString: $0) } ?? "")
       }
     }
     var labels = [String]()
     // swiftlint:disable identifier_name
-    if let select_keys = ctx.menu.select_keys {
+    if !inlinePreedit, let select_keys = ctx.menu.select_keys {
       labels = String(cString: select_keys).map { String($0) }
-    } else if let select_labels = ctx.select_labels {
+    } else if !inlinePreedit, let select_labels = ctx.select_labels {
       let pageSize = max(0, Int(ctx.menu.page_size))
       for i in 0..<pageSize {
         labels.append(select_labels[i].map { String(cString: $0) } ?? "")
@@ -923,39 +908,18 @@ private extension SquirrelInputController {
     let gen = updateGeneration
     let targetClient = self.client
 
-    if inlineCandidate {
-      var candidatePreview = commitTextPreview
-      let endOfCandidatePreview = candidatePreview.endIndex
-      if inlinePreedit {
-        if caretIdx >= end && caretIdx < rawPreedit.endIndex {
-          candidatePreview += rawPreedit[caretIdx...]
-        }
-      }
-      let startUTF16 = min(start.utf16Offset(in: rawPreedit), candidatePreview.utf16.count)
-      let previewCaretUTF16 = caretIdx <= start
-        ? min(caretIdx.utf16Offset(in: rawPreedit), candidatePreview.utf16.count)
-        : endOfCandidatePreview.utf16Offset(in: candidatePreview)
-      show(preedit: candidatePreview,
-           selRange: NSRange(location: startUTF16, length: max(0, candidatePreview.utf16.count - startUTF16)),
-           caretPos: previewCaretUTF16)
+    let selRange = NSRange(location: start.utf16Offset(in: rawPreedit), length: rawPreedit.utf16.distance(from: start, to: end))
+    if inlinePreedit {
+      show(preedit: rawPreedit, selRange: selRange, caretPos: caretIdx.utf16Offset(in: rawPreedit))
     } else {
-      if inlinePreedit {
-        show(preedit: rawPreedit,
-             selRange: NSRange(location: start.utf16Offset(in: rawPreedit), length: rawPreedit.utf16.distance(from: start, to: end)),
-             caretPos: caretIdx.utf16Offset(in: rawPreedit))
-      } else {
-        // Use a full-width space placeholder to prevent iTerm2 from echoing raw preedit;
-        // half-width placeholders make the Chinese composition baseline unstable.
-        show(preedit: rawPreedit.isEmpty ? "" : "　", selRange: NSRange(location: 0, length: 0), caretPos: 0)
-      }
+      // Use a full-width placeholder to prevent terminals from echoing raw preedit.
+      show(preedit: rawPreedit.isEmpty ? "" : "　", selRange: NSRange(location: 0, length: 0), caretPos: 0)
     }
 
     // show() calls remote XPC setMarkedText; abort if a newer keystroke, commit, or deactivation re-entered.
     guard gen == updateGeneration, self.client === targetClient else { return }
 
-    let selRange = NSRange(location: start.utf16Offset(in: rawPreedit), length: rawPreedit.utf16.distance(from: start, to: end))
-    if let panel = NSApp.squirrelAppDelegate.panel,
-       panel.usesDynamicCapsule && inlinePreedit && !candidates.isEmpty {
+    if let panel = NSApp.squirrelAppDelegate.panel, inlinePreedit && !candidates.isEmpty {
       let firstCand = (page == 0) ? (candidates.first ?? "") : ""
       let compKey = "\(rawInput)\u{0}\(compCursorPos)\u{0}\(compSelStart)\u{0}\(compSelEnd)\u{0}\(rawPreedit)\u{0}\(schemaId)\u{0}\(firstCand)"
       let sameComposition = (page != 0 && gridCompositionKey.hasPrefix("\(rawInput)\u{0}\(compCursorPos)\u{0}\(compSelStart)\u{0}\(compSelEnd)\u{0}\(rawPreedit)\u{0}\(schemaId)\u{0}"))
@@ -981,7 +945,7 @@ private extension SquirrelInputController {
     } else {
       resetDynamicGrid()
       showPanel(preedit: inlinePreedit ? "" : rawPreedit, selRange: selRange, caretPos: caretIdx.utf16Offset(in: rawPreedit),
-                candidates: candidates, comments: comments, labels: labels, highlighted: highlighted,
+                candidates: candidates, labels: labels, highlighted: highlighted,
                 page: page, lastPage: lastPage)
     }
   }
@@ -1116,7 +1080,7 @@ private extension SquirrelInputController {
     }
   }
 
-  private func rebuildDynamicRows(theme: SquirrelTheme) {
+  private func rebuildDynamicRows(theme: CapsuleStyle) {
     gridRows = SquirrelCapsuleView.packRows(items: gridItems, theme: theme, expanded: gridExpanded)
     if gridRows.isEmpty {
       gridActiveRow = 0
@@ -1130,7 +1094,7 @@ private extension SquirrelInputController {
     }
   }
 
-  private func ensureExpandedCandidates(theme: SquirrelTheme) {
+  private func ensureExpandedCandidates(theme: CapsuleStyle) {
     let visRows = max(2, theme.capsuleExpandRows)
     while !gridExhausted && gridItems.count < 420 && gridRows.count <= gridScrollTopRow + visRows + 3 {
       let prevFetched = rimeFetchedCount
@@ -1176,6 +1140,10 @@ private extension SquirrelInputController {
     panel.endPosition = endPos
     panel.clientBundleID = bundleID
     panel.inputController = self
+    drawCandidateRows(in: panel, animated: animated)
+  }
+
+  private func drawCandidateRows(in panel: SquirrelPanel, animated: Bool) {
     panel.updateDynamicCapsule(
       rows: gridRows,
       expanded: gridExpanded,
@@ -1187,7 +1155,7 @@ private extension SquirrelInputController {
     )
   }
 
-  private func stepGridRowDown(theme: SquirrelTheme, resetCol: Bool) {
+  private func stepGridRowDown(theme: CapsuleStyle, resetCol: Bool) {
     let visRows = max(2, theme.capsuleExpandRows)
     if !gridExpanded {
       if hasMoreDynamicCandidates {
@@ -1368,7 +1336,7 @@ private extension SquirrelInputController {
   private func handleBoundCapsulePagingKey(
     rimeKeycode: UInt32,
     hasShift: Bool,
-    theme: SquirrelTheme
+    theme: CapsuleStyle
   ) -> Bool {
     let rawKeyval = Int32(rimeKeycode)
     let keyval = (rawKeyval == XK_ISO_Left_Tab) ? XK_Tab : rawKeyval
@@ -1414,7 +1382,6 @@ private extension SquirrelInputController {
     guard session != 0,
           !gridRows.isEmpty,
           let panel = NSApp.squirrelAppDelegate.panel,
-          panel.usesDynamicCapsule,
           !rimeAPI.get_option(session, "ascii_mode") else {
       return false
     }
@@ -1674,7 +1641,7 @@ private extension SquirrelInputController {
   }
 
   // swiftlint:disable:next function_parameter_count
-  func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
+  func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
     guard let client = client, let panel = NSApp.squirrelAppDelegate.panel else { return }
     if preedit.isEmpty && candidates.isEmpty && !panel.hasPendingStatusMessage {
       if panel.inputController === self && panel.isVisible && !panel.isShowingStatusToast {
@@ -1690,8 +1657,8 @@ private extension SquirrelInputController {
     panel.endPosition = endPos
     panel.clientBundleID = bundleID
     panel.inputController = self
-    panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels,
-                 highlighted: highlighted, page: page, lastPage: lastPage, update: true)
+    panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, labels: labels,
+                 highlighted: highlighted, page: page, lastPage: lastPage)
   }
 
   private func handleASCIIModeToggle(_ notification: Notification) {
@@ -1762,7 +1729,6 @@ extension SquirrelInputController {
     if session != 0 && rimeAPI.find_session(session) {
       syncHighlightedCandidateToRime()
       _ = rimeAPI.commit_composition(session)
-      specialCommentIndices = [:]
       // An insert may synchronously start the next composition, even on the same client.
       guard rimeConsumeCommittedText(), self.client === initialClient, session == initialSession else { return }
       if hasNonEmptyRimeInput {

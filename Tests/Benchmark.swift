@@ -39,16 +39,16 @@ import Foundation
     try Data().write(to: build.appendingPathComponent("wanxiang.schema.yaml"))
     for size in [8, 512] {
       let options = (0..<size).map { "  app_options/org.example.app\($0)/ascii_mode: true\n" }.joined()
-      let text = "patch:\n" + options + "  style/capsule_width: 391\n"
+      let text = "patch:\n" + options
       try text.write(to: file, atomically: true, encoding: .utf8)
       try measure("settings.fresh.\(size)") {
         let value = RimeConfigManager(home: home, request: { false }).loadSnapshot()
-        precondition(value.asciiModeApps.count == size && value.capsuleWidth == 391)
+        precondition(value.asciiModeApps.count == size && value.pageSize == 7)
         return value.asciiModeApps.count
       }
       try measure("settings.snapshot.\(size)") {
         let value = manager.loadSnapshot()
-        precondition(value.asciiModeApps.count == size && value.capsuleWidth == 391)
+        precondition(value.asciiModeApps.count == size && value.pageSize == 7)
         return value.asciiModeApps.count
       }
     }

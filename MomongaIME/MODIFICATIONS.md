@@ -4,8 +4,9 @@ Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squ
 
 ## Changes on 2026-12-19
 
-- Share the AppKit capsule and glass background with the settings preview. Fall back to built-in styling when a configuration or a named preset is missing.
-- Use the system accent for native capsule selection, scale number labels and preserve explicit theme overrides.
+- Use one AppKit capsule and glass background in the input method and settings preview. Keep a separate preedit line and Rime paging for applications that disable inline composition.
+- Load appearance preferences independently of Rime and share the color scheme, accent, shape and glass settings with the dictation overlay. Default to system blue and scale number labels with the font. Preserve the selected candidate when the geometry changes. Retire the alternate renderer, vertical layouts and Squirrel theme overrides.
+- Remove the unused upstream Xcode project, installer and packaging scripts. The root scripts build both applications.
 - Require an enabled parent source before selecting an input mode and prefer enabled entries in a duplicate catalog.
 - Validate caret geometry and window identity before reusing cached placement.
 - Reuse capsule geometry when only the selection changes. Keep candidate indices and hit testing in sync.
@@ -24,6 +25,6 @@ The comparison baseline is [Squirrel 1.1.2, 2026-11-27](https://github.com/rime/
 - The candidate panel supports a capsule layout, inline placement and an expanded grid. The default theme uses horizontal candidates.
 - Input clients support dictation preview and insertion over a local, authenticated socket. The companion and input method share the transport implementation.
 - The input method reports deployment results, validates YAML, handles update health checks and coordinates optional iCloud dictionary sync.
-- The root build scripts compile the modified Swift frontend and stage it with pinned runtime components. The upstream build and packaging files in this directory are retained for reference.
+- The root build scripts compile the modified Swift frontend and stage it with pinned runtime components.
 
 See the [build guide](../docs/guide.md#构建与测试) for build instructions and [third-party notices](../THIRD_PARTY_NOTICES.md) for runtime versions, sources and licenses.

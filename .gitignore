@@ -20,23 +20,17 @@ Momonga/.build/
 wanxiang.userdb/
 *.userdb/
 
-# Xcode / Swift / Squirrel build outputs
+# Local frontend build outputs, including older source trees
 MomongaIME/build/
 MomongaIME/build.log
-MomongaIME/Frameworks/*
+MomongaIME/Frameworks/
+MomongaIME/bin/
+MomongaIME/lib/
 MomongaIME/download/
 MomongaIME/data/opencc/
 MomongaIME/data/plum/
-MomongaIME/Squirrel.xcodeproj/*.mode1v3
-MomongaIME/Squirrel.xcodeproj/*.pbxuser
-MomongaIME/Squirrel.xcodeproj/project.xcworkspace/
-MomongaIME/Squirrel.xcodeproj/xcuserdata/
-MomongaIME/package/Squirrel*.pkg
-MomongaIME/package/sign/*.pem
-MomongaIME/package/test-*
-MomongaIME/package/generate_keys
-MomongaIME/package/sign_update
-MomongaIME/package/*.xml
+MomongaIME/*.xcodeproj/
+MomongaIME/package/
 
 # Editor / secrets
 .env

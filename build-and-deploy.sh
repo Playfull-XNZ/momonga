@@ -26,8 +26,8 @@ expected=2ec51af09c108e4b1dbb04e518c114c3e652d399a184b0b5f41f31bc9d4f3346
 [[ "$(shasum -a 256 "$PKG" | cut -d ' ' -f1)" == "$expected" ]] || { echo "Squirrel runtime checksum mismatch" >&2; exit 1; }
 pkgutil --expand-full "$PKG" "$WORK/runtime"
 SEED="$WORK/runtime/Squirrel-component.pkg/Payload/Squirrel.app/Contents"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
-for dir in SharedSupport Resources Frameworks/rime-plugins; do
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+for dir in SharedSupport Frameworks/rime-plugins; do
   ditto "$SEED/$dir" "$APP/Contents/$dir"
 done
 # The fallback schemas load grammar:/hant? only when the optional models
@@ -80,16 +80,10 @@ cp "$OUT" "$APP/Contents/MacOS/$EXEC_NAME"
 chmod 755 "$APP/Contents/MacOS/$EXEC_NAME"
 rm -f "$OUT"
 
-for pdf in rime-momonga.pdf rime-zhong.pdf; do
-  if [ -f "$ROOT/MomongaIME/resources/$pdf" ]; then
-    cp "$ROOT/MomongaIME/resources/$pdf" "$APP/Contents/Resources/$pdf"
-  fi
-done
-if [ -f "$APP/Contents/Resources/$ACTIVE_ICON_FILE" ]; then
-  cp "$APP/Contents/Resources/$ACTIVE_ICON_FILE" "$APP/Contents/Resources/rime.pdf"
-fi
-cp "$ROOT/Momonga/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
-rm -f "$APP/Contents/Resources/Rime.icns"
+cp "$ROOT/MomongaIME/resources/"{rime-momonga,rime-zhong}.pdf "$APP/Contents/Resources/"
+cp "$APP/Contents/Resources/$ACTIVE_ICON_FILE" "$APP/Contents/Resources/rime.pdf"
+cp "$ROOT/Momonga/Resources/Momonga.icns" "$APP/Contents/Resources/"
+cp "$ROOT/MomongaIME/UPSTREAM.md" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" << PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -214,7 +208,10 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
 PLIST_EOF
 
 # Localize macOS System Settings & Input Menu display name to 小飞鼠 / Momonga
-mkdir -p "$APP/Contents/Resources/zh-Hans.lproj" "$APP/Contents/Resources/zh-Hant.lproj" "$APP/Contents/Resources/en.lproj"
+for lang in zh-Hans zh-Hant en; do
+  mkdir -p "$APP/Contents/Resources/$lang.lproj"
+  cp "$ROOT/MomongaIME/resources/$lang.lproj/Localizable.strings" "$APP/Contents/Resources/$lang.lproj/"
+done
 cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" << IME_ZH
 "CFBundleDisplayName" = "小飞鼠";
 "CFBundleName" = "小飞鼠";
@@ -239,31 +236,6 @@ cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << IME_EN
 "${BUNDLE_ID}.Hant" = "Momonga - Traditional";
 "NSHumanReadableCopyright" = "Momonga";
 IME_EN
-
-plutil -replace Squirrel -string "小飞鼠" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-plutil -replace menu_voice_dictation -string "语音听写" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-plutil -replace menu_dictation_history -string "听写记录…" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-plutil -replace menu_personal_dictionary -string "个人词典…" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-plutil -replace menu_settings -string "设置…" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-plutil -replace "Sync user data" -string "立即同步" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-plutil -replace menu_open_config_folder -string "打开配置文件夹" "$APP/Contents/Resources/zh-Hans.lproj/Localizable.strings"
-
-plutil -replace Squirrel -string "小飛鼠" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-plutil -replace menu_voice_dictation -string "語音聽寫" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-plutil -replace menu_dictation_history -string "聽寫記錄…" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-plutil -replace menu_personal_dictionary -string "個人詞典…" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-plutil -replace menu_settings -string "設定…" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-plutil -replace "Sync user data" -string "立即同步" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-plutil -replace menu_open_config_folder -string "打開設定檔案夾" "$APP/Contents/Resources/zh-Hant.lproj/Localizable.strings"
-
-plutil -replace Squirrel -string "Momonga" "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace deploy_success -string "Momonga is ready." "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace menu_voice_dictation -string "Voice Dictation" "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace menu_dictation_history -string "Dictation History…" "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace menu_personal_dictionary -string "Personal Dictionary…" "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace menu_settings -string "Settings…" "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace "Sync user data" -string "Sync User Data" "$APP/Contents/Resources/en.lproj/Localizable.strings"
-plutil -replace menu_open_config_folder -string "Open Config Folder" "$APP/Contents/Resources/en.lproj/Localizable.strings"
 
 source "$ROOT/scripts/signed-runtime.sh"
 for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/rime_*; do

@@ -10,8 +10,26 @@ import os
 final class DictationCoordinator: ObservableObject {
   @Published var settings: AppSettings
   @Published var history: [DictationRecord]
-  @Published var rimeSnapshot: RimeSettingsSnapshot
-  @Published var rimeDraft: RimeSettingsSnapshot
+  @Published var rimeSnapshot: RimeSettingsSnapshot {
+    didSet {
+      if oldValue.appearance != rimeSnapshot.appearance { hud.applyAppearance(rimeSnapshot.appearance) }
+    }
+  }
+  @Published var rimeDraft: RimeSettingsSnapshot {
+    didSet {
+      guard oldValue.appearance != rimeDraft.appearance,
+            rimeDraft.appearance != rimeSnapshot.appearance, appearanceSave == nil else { return }
+      // Coalesce slider events, but keep applying changes during a long drag.
+      appearanceSave = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+        guard !Task.isCancelled, let self else { return }
+        self.appearanceSave = nil
+        self.flushAppearance()
+      }
+    }
+  }
+  private let rimeConfig: RimeConfigManager
+  private var appearanceSave: Task<Void, Never>?
   @Published private(set) var rimeSupportsWordGuard: Bool = false
   @Published var isRecording: Bool = false
   @Published var isProcessing: Bool = false
@@ -65,7 +83,7 @@ final class DictationCoordinator: ObservableObject {
       defer { termWriter = nil }
       while let next = pendingTerms {
         pendingTerms = nil
-        if await RimeConfigManager.shared.syncTermsToPersonalDict(next) < 0 && pendingTerms == nil {
+        if await rimeConfig.syncTermsToPersonalDict(next) < 0 && pendingTerms == nil {
           storageError = L("个人词典同步失败，请稍后重试", "Could not sync your dictionary. Try again later.")
         }
       }
@@ -74,7 +92,7 @@ final class DictationCoordinator: ObservableObject {
 
   func syncTermsNow() async -> Int {
     await termWriter?.value
-    return await RimeConfigManager.shared.syncTermsToPersonalDict(settings.personalTerms)
+    return await rimeConfig.syncTermsToPersonalDict(settings.personalTerms)
   }
 
   private let audioGate = AudioStreamGate(isSecureInput: { IsSecureEventInputEnabled() })
@@ -119,18 +137,35 @@ final class DictationCoordinator: ObservableObject {
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
       quickInsertTestTask != nil || isFallbackVisible || applyingConfiguration ||
-      termWriter != nil || capturingShortcut
+      termWriter != nil || appearanceSave != nil || capturingShortcut
   }
 
+  #if MOMONGA_TESTS
+  var testHUDStyle: CandidateAppearance { hud.viewModel.appearance }
+
+  // Exercise the real draft and persistence paths without registering any shortcuts.
+  init(testRimeConfig: RimeConfigManager) {
+    self.rimeConfig = testRimeConfig
+    self.settings = AppSettings()
+    self.history = []
+    let snap = testRimeConfig.loadSnapshot()
+    self.rimeSnapshot = snap
+    self.rimeDraft = snap
+    hud.applyAppearance(snap.appearance)
+  }
+  #endif
+
   init() {
+    self.rimeConfig = .shared
     let loadedSettings = SettingsStore.shared.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
     self.settings = loadedSettings
     self.history = loadedSettings.persistHistoryToDisk ? SettingsStore.shared.loadHistory() : []
-    let snap = RimeConfigManager.shared.loadSnapshot()
+    let snap = rimeConfig.loadSnapshot()
     self.rimeSnapshot = snap
     self.rimeDraft = snap
-    self.rimeSupportsWordGuard = RimeConfigManager.shared.supportsWordGuard
+    hud.applyAppearance(snap.appearance)
+    self.rimeSupportsWordGuard = rimeConfig.supportsWordGuard
 
     storageError = SettingsStore.shared.settingsLoadError
     if !loadedSettings.persistHistoryToDisk && storageError == nil { clearHistoryFile() }
@@ -152,6 +187,7 @@ final class DictationCoordinator: ObservableObject {
 
   /// Called from `applicationWillTerminate` to ensure system audio volume and input source are restored synchronously.
   func prepareForTermination() {
+    flushAppearance()
     let prepToRestore = preparedContext ?? inFlightPrep
     cancelActiveSession()
     hotKeyManager.unregisterMain()
@@ -162,14 +198,36 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  var isRimeDraftDirty: Bool { rimeDraft != rimeSnapshot }
+  @discardableResult
+  func flushAppearance() -> Bool {
+    appearanceSave?.cancel()
+    appearanceSave = nil
+    let next = rimeDraft.appearance.normalized
+    if next != rimeSnapshot.appearance {
+      guard rimeConfig.saveAppearance(next) else {
+        rimeDraft.appearance = rimeSnapshot.appearance
+        storageError = L("无法保存外观设置", "Could not save appearance settings")
+        return false
+      }
+      rimeSnapshot.appearance = next
+    }
+    if rimeDraft.appearance != next { rimeDraft.appearance = next }
+    return true
+  }
+
+  var isRimeDraftDirty: Bool {
+    var draft = rimeDraft
+    draft.appearance = rimeSnapshot.appearance
+    return draft != rimeSnapshot
+  }
 
   var isAppearanceAtDefault: Bool { rimeDraft.isAppearanceAtDefault }
 
   var isInputMethodAtDefault: Bool {
     let def = RimeSettingsSnapshot()
     let cur = rimeDraft
-    guard cur.shiftLAction == def.shiftLAction,
+    guard cur.pageSize == def.pageSize,
+          cur.shiftLAction == def.shiftLAction,
           cur.shiftRAction == def.shiftRAction,
           cur.capsLockAction == def.capsLockAction,
           cur.asciiModeApps == def.asciiModeApps else {
@@ -194,83 +252,55 @@ final class DictationCoordinator: ObservableObject {
 
   func refreshSystemStatus() {
     micAuthStatus = AudioRecorder.authorizationStatus()
-    let fresh = RimeConfigManager.shared.loadSnapshot()
-    let wasClean = (rimeDraft == rimeSnapshot)
+    guard !applyingConfiguration, flushAppearance() else { return }
+    let wasClean = !isRimeDraftDirty
+    let fresh = rimeConfig.loadSnapshot()
     rimeSnapshot = fresh
     if wasClean { rimeDraft = fresh }
-    else { rimeDraft.hasAppearanceOverrides = fresh.hasAppearanceOverrides }
-    rimeSupportsWordGuard = RimeConfigManager.shared.supportsWordGuard
+    else { rimeDraft.appearance = fresh.appearance }
+    rimeSupportsWordGuard = rimeConfig.supportsWordGuard
   }
 
   func revertRimeDraft() {
+    flushAppearance()
     rimeDraft = rimeSnapshot
   }
 
   func deployRimeDraft() async -> Bool {
-    guard !applyingConfiguration else { return false }
+    guard !applyingConfiguration, flushAppearance() else { return false }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
     let submitted = rimeDraft
-    guard await RimeConfigManager.shared.saveAndReload(submitted) else { return false }
-    let fresh = RimeConfigManager.shared.loadSnapshot()
+    guard await rimeConfig.saveAndReload(submitted) else { return false }
+    let fresh = rimeConfig.loadSnapshot()
     rimeSnapshot = fresh
     if rimeDraft == submitted { rimeDraft = fresh }
-    else { rimeDraft.hasAppearanceOverrides = fresh.hasAppearanceOverrides }
     return true
   }
 
   @discardableResult
   func resetAppearanceToDefaults() async -> Bool {
     guard !applyingConfiguration else { return false }
-    applyingConfiguration = true
-    defer { applyingConfiguration = false }
-    guard await RimeConfigManager.shared.saveAndReload(RimeSettingsSnapshot(), resetting: .appearance) else { return false }
-    let fresh = RimeConfigManager.shared.loadSnapshot()
-    rimeSnapshot = fresh
-    rimeDraft.copyAppearance(from: fresh)
-    return true
+    rimeDraft.appearance = CandidateAppearance()
+    return flushAppearance()
   }
 
   @discardableResult
   func resetInputMethodToDefaults() async -> Bool {
-    guard !applyingConfiguration else { return false }
+    guard !applyingConfiguration, flushAppearance() else { return false }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
-    let def = RimeSettingsSnapshot()
-    var target = rimeSnapshot
-    target.shiftLAction = def.shiftLAction
-    target.shiftRAction = def.shiftRAction
-    target.capsLockAction = def.capsLockAction
-    target.pagingKeyPreset = def.pagingKeyPreset
-    target.emojiEnabled = def.emojiEnabled
-    target.backtickMiddleDot = def.backtickMiddleDot
-    target.contextualSuggestions = def.contextualSuggestions
-    target.enableCorrection = def.enableCorrection
-    target.contextReorderEnabled = def.contextReorderEnabled
-    target.userDictGuardMinCommits = def.userDictGuardMinCommits
-    target.asciiModeApps = def.asciiModeApps
-    guard await RimeConfigManager.shared.saveAndReload(target) else { return false }
-    let fresh = RimeConfigManager.shared.loadSnapshot()
-    rimeSnapshot = fresh
-    // Reset only Pinyin & Keys fields in rimeDraft so unsaved Appearance edits are preserved.
-    rimeDraft.hasAppearanceOverrides = fresh.hasAppearanceOverrides
-    rimeDraft.shiftLAction = fresh.shiftLAction
-    rimeDraft.shiftRAction = fresh.shiftRAction
-    rimeDraft.capsLockAction = fresh.capsLockAction
-    rimeDraft.pagingKeyPreset = fresh.pagingKeyPreset
-    rimeDraft.emojiEnabled = fresh.emojiEnabled
-    rimeDraft.backtickMiddleDot = fresh.backtickMiddleDot
-    rimeDraft.contextualSuggestions = fresh.contextualSuggestions
-    rimeDraft.enableCorrection = fresh.enableCorrection
-    rimeDraft.contextReorderEnabled = fresh.contextReorderEnabled
-    rimeDraft.userDictGuardMinCommits = fresh.userDictGuardMinCommits
-    rimeDraft.asciiModeApps = fresh.asciiModeApps
+    guard await rimeConfig.saveAndReload(RimeSettingsSnapshot()) else { return false }
+    rimeSnapshot = rimeConfig.loadSnapshot()
+    var fresh = rimeSnapshot
+    fresh.appearance = rimeDraft.appearance
+    rimeDraft = fresh
     return true
   }
 
   @discardableResult
   func resetAllSettingsToDefaults() async -> Bool {
-    guard !applyingConfiguration else { return false }
+    guard !applyingConfiguration, flushAppearance() else { return false }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
     cancelActiveSession()
@@ -280,29 +310,26 @@ final class DictationCoordinator: ObservableObject {
     fresh.personalTerms = settings.personalTerms
     fresh.momongaReleaseRepo = settings.momongaReleaseRepo
     fresh.persistHistoryToDisk = settings.persistHistoryToDisk
-    let manager = RimeConfigManager.shared
-    let backedUp = await Task.detached(priority: .userInitiated) {
-      manager.createSafetyBackup()
-    }.value
-    guard backedUp, await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetting: .all) else { return false }
+    guard await rimeConfig.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetting: .all) else { return false }
     updateSettings { $0 = fresh }
-    rimeSnapshot = manager.loadSnapshot()
+    rimeSnapshot = rimeConfig.loadSnapshot()
     rimeDraft = rimeSnapshot
     return true
   }
 
   func importConfiguration(_ preview: RimeConfigManager.BackupPreview) async -> Result<Int, Error> {
     guard !applyingConfiguration else { return .failure(CocoaError(.userCancelled)) }
+    guard flushAppearance() else { return .failure(CocoaError(.fileWriteUnknown)) }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
     cancelActiveSession()
     await termWriter?.value
-    switch await RimeConfigManager.shared.restoreBackup(preview) {
+    switch await rimeConfig.restoreBackup(preview) {
     case .failure(let error): return .failure(error)
     case .success(let result):
       if result.restoredAppSettings { reloadSettingsFromDisk() }
       else {
-        rimeSnapshot = RimeConfigManager.shared.loadSnapshot()
+        rimeSnapshot = rimeConfig.loadSnapshot()
         rimeDraft = rimeSnapshot
       }
       return .success(result.filesRestored)
@@ -328,7 +355,7 @@ final class DictationCoordinator: ObservableObject {
     } else if !previousHistory {
       volatileHistory.formUnion(history.map(\.id))
     }
-    let fresh = RimeConfigManager.shared.loadSnapshot()
+    let fresh = rimeConfig.loadSnapshot()
     rimeSnapshot = fresh
     rimeDraft = fresh
     registerConfiguredHotKey()

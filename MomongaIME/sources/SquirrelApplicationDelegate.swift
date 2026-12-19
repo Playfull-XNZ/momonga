@@ -6,17 +6,12 @@
 //
 
 import UserNotifications
-#if canImport(Sparkle)
-import Sparkle
-#endif
 import AppKit
 import Carbon
 import InputMethodKit
 
-final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-  static let rimeWikiURL = URL(string: "https://github.com/rime/home/wiki")!
-  static let updateNotificationIdentifier = "SquirrelUpdateNotification"
-  static let notificationIdentifier = "SquirrelNotification"
+final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
+  static let notificationIdentifier = "app.momonga.deployment"
 
   let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   var config: SquirrelConfig?
@@ -26,7 +21,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   private var deploymentID: String?
   private var deferredDeployment: (id: String?, deadline: TimeInterval)?
   private var deferredRetryWork: DispatchWorkItem?
-  private var loadedSchemaID: String?
   nonisolated fileprivate let deploymentEvents = DeploymentEvents()
   private var baseConfigDeployed = false
   var suppressDeployNotifications = false
@@ -100,47 +94,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
   var showStatusIcon: Bool = false
   var statusItem: NSStatusItem?
+  private var statusTitle = "中"
   var iCloudSync: SquirrelICloudSync?
   var dictationBridge: SquirrelDictationBridge?
   private var workspaceObservers: [NSObjectProtocol] = []
   private var distributedObservers: [NSObjectProtocol] = []
-#if canImport(Sparkle)
-  let updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
-  var supportsGentleScheduledUpdateReminders: Bool {
-    true
-  }
-
-  func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
-    NSApp.setActivationPolicy(.regular)
-    if !state.userInitiated {
-      NSApp.dockTile.badgeLabel = "1"
-      let content = UNMutableNotificationContent()
-      content.title = NSLocalizedString("A new update is available", comment: "Update")
-      content.body = NSLocalizedString("Version [version] is now available", comment: "Update").replacingOccurrences(of: "[version]", with: update.displayVersionString)
-      let request = UNNotificationRequest(identifier: Self.updateNotificationIdentifier, content: content, trigger: nil)
-      UNUserNotificationCenter.current().add(request)
-    }
-  }
-
-  func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
-    NSApp.dockTile.badgeLabel = ""
-    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.updateNotificationIdentifier])
-  }
-
-  func standardUserDriverWillFinishUpdateSession() {
-    NSApp.setActivationPolicy(.accessory)
-  }
-#endif
-
-  func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-#if canImport(Sparkle)
-    if response.notification.request.identifier == Self.updateNotificationIdentifier && response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-      updateController.updater.checkForUpdates()
-    }
-#endif
-
-    completionHandler()
-  }
 
   func startDictationBridgeIfNeeded() {
     if dictationBridge == nil {
@@ -159,18 +117,13 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     if NSApp.isHidden {
       NSApp.unhideWithoutActivation()
     }
-    let createdPanel = SquirrelPanel(position: .zero)
-    panel = createdPanel
-    if let config = self.config, config.isOpen {
-      createdPanel.load(config: config, forDarkMode: false)
-      createdPanel.load(config: config, forDarkMode: true)
-    }
+    panel = SquirrelPanel(position: .zero)
+    reloadAppearance()
   }
 
   func applicationWillFinishLaunching(_ notification: Notification) {
-    createCandidatePanel()
-    refreshStatusItem()
     addObservers()
+    createCandidatePanel()
     iCloudSync = SquirrelICloudSync(
       delegate: self,
       isDeploying: { [weak self] in self?.isDeploying == true },
@@ -205,7 +158,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     panel?.hide()
     config?.close()
     config = nil
-    loadedSchemaID = nil
     if let item = statusItem {
       NSStatusBar.system.removeStatusItem(item)
       statusItem = nil
@@ -258,10 +210,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   func syncUserData(quiet: Bool = false) {
     iCloudSync?.requestManualSync(quiet: quiet)
-  }
-
-  func openLogFolder() {
-    NSWorkspace.shared.open(SquirrelApp.logDir)
   }
 
   func openRimeFolder() {
@@ -472,26 +420,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     }
   }
 
-  func checkForUpdates() {
-#if canImport(Sparkle)
-    if updateController.updater.canCheckForUpdates {
-      print("Checking for updates")
-      updateController.updater.checkForUpdates()
-    } else {
-      print("Cannot check for updates")
-    }
-#endif
-  }
-
-  func openWiki() {
-    NSWorkspace.shared.open(Self.rimeWikiURL)
-  }
-
   static func showMessage(msgText: String?) {
     let center = UNUserNotificationCenter.current()
     func deliver() {
       let content = UNMutableNotificationContent()
-      content.title = NSLocalizedString("Squirrel", comment: "")
+      content.title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "小飞鼠"
       if let msgText = msgText {
         content.subtitle = msgText
       }
@@ -562,39 +495,23 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   func loadSettings() {
-    loadedSchemaID = nil
     config?.close()
     let next = SquirrelConfig()
-    // A failed reload must also replace the previous preset. A closed config
-    // returns nil for all keys, leaving the built-in appearance intact.
     _ = next.openBaseConfig()
     config = next
-    enableNotifications = (next.getString("show_notifications_when") ?? "never") != "never"
-    showStatusIcon = next.getBool("status_icon/show") ?? false
-    refreshStatusItem()
-    panel?.load(config: next, forDarkMode: false)
-    panel?.load(config: next, forDarkMode: true)
+    reloadAppearance()
   }
 
-  func loadSettings(for schemaID: String) {
-    if schemaID.count == 0 || schemaID.first == "." {
-      return
+  func reloadAppearance() {
+    let appearance = CandidateAppearance.load()
+    enableNotifications = !appearance.hideStatusPopup
+    showStatusIcon = !appearance.hideMenuStatusIcon
+    refreshStatusItem()
+    guard let panel, panel.activeTheme.appearance != appearance else { return }
+    panel.applyAppearance(appearance)
+    if panel.isVisible && !panel.isShowingStatusToast {
+      panel.inputController?.reflowCandidates(in: panel)
     }
-    if loadedSchemaID == schemaID {
-      return
-    }
-    let schema = SquirrelConfig()
-    if let panel = panel, let config = self.config {
-      if schema.open(schemaID: schemaID, baseConfig: config) && schema.has(section: "style") {
-        panel.load(config: schema, forDarkMode: false)
-        panel.load(config: schema, forDarkMode: true)
-      } else {
-        panel.load(config: config, forDarkMode: false)
-        panel.load(config: config, forDarkMode: true)
-      }
-      loadedSchemaID = schemaID
-    }
-    schema.close()
   }
 
   // Detect repeated launches that may indicate a bad configuration loop.
@@ -656,14 +573,13 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
         )
       }
     )
+    notifCenter.addObserver(self, selector: #selector(appearanceDidChange(_:)),
+                            name: CandidateAppearance.didChange, object: nil, suspensionBehavior: .deliverImmediately)
     distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaReloadNotification"), object: nil, queue: .main, using: rimeNeedsReload))
     distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaSyncNotification"), object: nil, queue: .main, using: rimeNeedsSync))
     distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaToggleASCIIModeNotification"), object: nil, queue: .main, using: rimeToggleASCIIMode))
     distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaGetASCIIModeNotification"), object: nil, queue: .main, using: rimeGetASCIIMode))
-    // Suspension behavior matters: the default coalescing holds notifications
-    // back while the process is inactive, which is exactly the state Squirrel
-    // enters when the user switches away — the icon would fail to hide until
-    // the next activation. Deliver immediately instead.
+    // Hide the status icon immediately when the input method becomes inactive.
     notifCenter.addObserver(self, selector: #selector(inputSourceChanged(_:)),
                             name: .init(kTISNotifySelectedKeyboardInputSourceChanged as String),
                             object: nil, suspensionBehavior: .deliverImmediately)
@@ -769,16 +685,9 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
       }
     }
     return
-  } else if messageType == "property", let messageValue = messageValue,
-            let eqIndex = messageValue.firstIndex(of: "="), messageValue.first == "_" {
-    let key = String(messageValue[..<eqIndex])
-    let value = String(messageValue[messageValue.index(after: eqIndex)...])
+  } else if messageType == "property", messageValue?.hasPrefix("_refresh_ui=") == true {
     DispatchQueue.main.async {
-      do {
-        try delegate.panel?.inputController?.handleReservedProperty(key: key, value: value, for: sessionId)
-      } catch {
-        print("Error processing handleReservedProperty: \(error)")
-      }
+      delegate.panel?.inputController?.refreshCandidates(for: sessionId)
     }
     return
   }
@@ -821,12 +730,12 @@ private extension SquirrelApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = item.button {
       button.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-      button.toolTip = NSLocalizedString("Squirrel", comment: "")
+      button.toolTip = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "小飞鼠"
       (button.cell as? NSButtonCell)?.highlightsBy = []
       button.sendAction(on: [])
     }
     statusItem = item
-    applyStatusIcon(asciiMode: false, schemaLabel: nil)
+    item.button?.title = statusTitle
     updateStatusItemVisibility()
   }
 
@@ -875,24 +784,23 @@ private extension SquirrelApplicationDelegate {
   }
 
   func applyStatusIcon(asciiMode: Bool, schemaLabel: String?) {
-    guard let button = statusItem?.button else { return }
-    if let schemaLabel = schemaLabel, !schemaLabel.isEmpty {
-      button.title = schemaLabel
-    } else {
-      button.title = asciiMode ? "Ａ" : "中"
-    }
+    statusTitle = schemaLabel.flatMap { $0.isEmpty ? nil : $0 } ?? (asciiMode ? "Ａ" : "中")
+    statusItem?.button?.title = statusTitle
   }
 
   func shutdownRime() {
     config?.close()
     config = nil
-    loadedSchemaID = nil
     rimeAPI.finalize()
   }
 
   func workspaceWillPowerOff(_: Notification) {
     print("Finalizing before logging out.")
     self.shutdownRime()
+  }
+
+  @objc private func appearanceDidChange(_ notification: Notification) {
+    reloadAppearance()
   }
 
   func rimeNeedsReload(_ notification: Notification) {

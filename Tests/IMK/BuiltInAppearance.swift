@@ -25,17 +25,22 @@ enum BuiltInAppearance {
       api.initialize(nil)
       defer { api.finalize() }
       try checkDeployments(root: root)
+      try checkPreferences(root: root)
     }
-    print("Appearance: built-in defaults, explicit themes, deletion and missing theme fallback passed")
+    print("Appearance: native appearance, Rime option isolation, damaged and missing preferences passed")
   }
 
   static func checkDeployments(root: URL) throws {
     let custom = root.appendingPathComponent("squirrel.custom.yaml")
     let view = SquirrelCapsuleView(frame: .zero)
-    checkNative(SquirrelTheme(), view: view)
     checkNative(CapsuleStyle(), view: view)
     let explicit = """
     patch:
+      style/capsule: false
+      style/candidate_list_layout: stacked
+      style/text_orientation: vertical
+      style/font_point: 100
+      app_options/example.test/ascii_mode: true
       style/color_scheme: day
       style/color_scheme_dark: night
       preset_color_schemes/day: {hilited_candidate_back_color: '0x0000ff', label_font_point: 12}
@@ -59,49 +64,50 @@ enum BuiltInAppearance {
       precondition(FileManager.default.contents(atPath: custom.path) == patch.map { Data($0.utf8) })
       let config = SquirrelConfig()
       precondition(config.openBaseConfig())
-      defer { config.close() }
+      precondition(config.getString("keyboard_layout") == "last" && config.getDouble("chord_duration") == 0.1)
+      precondition(config.getAppOptions("com.apple.Terminal")["no_inline"] == true)
       if patch == explicit {
-        let file = root.appendingPathComponent("appearance.schema.yaml")
-        let yaml = """
-        schema: {schema_id: appearance, name: appearance, version: '1'}
-        style: {color_scheme: night, color_scheme_dark: day}
-        """
-        try Data(yaml.utf8).write(to: file)
-        precondition(file.path.withCString { sharedRimeAPI.deploy_schema($0) })
-        let schema = SquirrelConfig()
-        precondition(schema.open(schemaID: "appearance", baseConfig: config))
-        defer { schema.close() }
-        for dark in [false, true] {
-          checkOverride(config, dark: dark, night: dark)
-          checkOverride(schema, dark: dark, night: !dark)
-        }
-        continue
+        precondition(config.getBool("style/capsule") == false && config.getDouble("style/font_point") == 100)
+        precondition(config.getAppOptions("example.test")["ascii_mode"] == true)
       }
       for dark in [false, true, false] {
         view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        let theme = SquirrelTheme()
-        theme.load(config: config, dark: dark)
-        checkNative(theme, view: view)
+        checkNative(CapsuleStyle(appearance: .load()), view: view)
       }
+      config.close()
+      precondition(!config.isOpen && config.getString("keyboard_layout") == nil)
+      precondition(config.getBool("style/capsule") == nil && config.getDouble("chord_duration") == nil)
+      precondition(config.getAppOptions("com.apple.Terminal").isEmpty)
     }
   }
 
-  static func checkOverride(_ config: SquirrelConfig, dark: Bool, night: Bool) {
-    let theme = SquirrelTheme()
-    theme.load(config: config, dark: dark)
-    let color = NSColor(srgbRed: night ? 0 : 1, green: night ? 1 : 0, blue: 0, alpha: 1)
-    precondition(!theme.native && theme.capsuleSelectionColor == color)
-    precondition(theme.capsuleLabelFont.pointSize == (night ? 11 : 12))
+  static func checkPreferences(root: URL) throws {
+    let url = CandidateAppearance.url(in: root)
+    let config = root.appendingPathComponent("squirrel.custom.yaml")
+    let original = try Data(contentsOf: config)
+    var chosen = CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 530, fontPoint: 24)
+    chosen.hideStatusPopup = false
+    try chosen.save(in: root)
+    precondition(CandidateAppearance.load() == chosen)
+    precondition(FileManager.default.contents(atPath: config.path) == original)
+    let encoded = try Data(contentsOf: url)
+    for invalid in [Data("{".utf8), encoded + Data(repeating: 32, count: 16_384)] {
+      try invalid.write(to: url, options: .atomic)
+      precondition(CandidateAppearance.load() == CandidateAppearance())
+    }
+    chosen.capsuleWidth = Int.max
+    chosen.fontFace = "  "
+    try JSONEncoder().encode(chosen).write(to: url, options: .atomic)
+    precondition(CandidateAppearance.load().capsuleWidth == 600 && CandidateAppearance.load().fontFace == "PingFangSC-Regular")
+    try FileManager.default.removeItem(at: url)
+    precondition(CandidateAppearance.load() == CandidateAppearance())
   }
 
   static func checkNative(_ theme: CapsuleStyle, view: SquirrelCapsuleView) {
-    if let ime = theme as? SquirrelTheme {
-      precondition(ime.inlinePreedit && ime.capsule && ime.linear && !ime.vertical)
-    }
-    precondition(theme.native && theme.capsuleShowChevron)
+    precondition(theme.capsuleShowChevron)
     precondition(theme.font.fontName == "PingFangSC-Regular" && theme.font.pointSize == 16)
     precondition(theme.capsuleLabelFont.pointSize == 9 && theme.capsuleItemPaddingX == 4.5)
-    precondition(theme.capsuleSelectionColor == .controlAccentColor && theme.resolvedHighlightedCandidateTextColor == .white)
+    precondition(theme.capsuleSelectionColor == .systemBlue && theme.resolvedHighlightedCandidateTextColor == .white)
     let items = (0..<6).map { CapsuleCandidateItem(globalIndex: $0, text: "小飞鼠") }
     let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: false)
     precondition(rows.first?.items.count == 5)
@@ -110,7 +116,7 @@ enum BuiltInAppearance {
     precondition(view.fittedSize == NSSize(width: 397, height: 28))
     let selection = view.layer?.sublayers?.first { $0.zPosition < 0 }
     view.effectiveAppearance.performAsCurrentDrawingAppearance {
-      precondition(selection?.backgroundColor == NSColor.controlAccentColor.cgColor)
+      precondition(selection?.backgroundColor == NSColor.systemBlue.cgColor)
     }
   }
 }

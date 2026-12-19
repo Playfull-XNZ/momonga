@@ -30,7 +30,7 @@ fi
 EXEC_NAME="Momonga"
 BUNDLE_ID="app.momonga.studio"
 BIN="$APP/Contents/MacOS/$EXEC_NAME"
-sources=("$ROOT/MomongaIME/sources/"{IMKTransport,CapsuleStyle,SquirrelCapsuleView}.swift)
+sources=("$ROOT/MomongaIME/sources/"{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift)
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find "$SRC" -name '*.swift' -print0)
 mkdir -p "$APP/Contents/MacOS"
 swiftc -Osize \

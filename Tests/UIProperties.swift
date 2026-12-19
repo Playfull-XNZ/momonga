@@ -12,6 +12,7 @@ enum UIProperties {
     await settingsEvents()
     await microphoneNotifications()
     renderedControls()
+    glassSlider()
     candidatePreview()
     updateGates()
     windowEvents()
@@ -221,6 +222,20 @@ enum UIProperties {
     precondition(delivered == names)
   }
 
+  @MainActor private static func glassSlider() {
+    var glass = CandidateAppearance().glass
+    let slider = GlassSlider(selection: Binding(get: { glass }, set: { glass = $0 }))
+    precondition(slider.position.wrappedValue == 1)
+    let stops: [(Double, CandidateAppearance.Glass, Double)] = [
+      (0, .clear, 0), (0.49, .clear, 0), (0.5, .regular, 1), (1, .regular, 1),
+      (1.49, .regular, 1), (1.5, .dense, 2), (2, .dense, 2)
+    ]
+    for (input, expected, position) in stops + stops.reversed() {
+      slider.position.wrappedValue = input
+      precondition(glass == expected && slider.position.wrappedValue == position)
+    }
+  }
+
   @MainActor private static func candidatePreview() {
     func findBar(_ view: NSView) -> SquirrelCapsuleView? {
       if let bar = view as? SquirrelCapsuleView { return bar }
@@ -231,10 +246,8 @@ enum UIProperties {
     }
     let words = ["得到的", "多大的", "大大大", "淡淡的", "大大的", "到达的"]
     for (width, height, point, chevron) in [(397, 28, 16, true), (240, 22, 28, false), (600, 48, 12, true)] {
-      let style = CapsuleStyle(fontPoint: point)
-      style.capsuleWidth = CGFloat(width)
-      style.capsuleHeight = CGFloat(height)
-      style.capsuleShowChevron = chevron
+      let appearance = CandidateAppearance(capsuleWidth: width, capsuleHeight: height, fontPoint: point, capsuleShowChevron: chevron)
+      let style = CapsuleStyle(appearance: appearance)
       let size = NSSize(width: style.capsuleWidth, height: SquirrelCapsuleView.barHeight(for: style))
       let preview = NativeCandidatePreview(style: style, words: words, inline: false)
       let host = NSHostingView(rootView: preview.frame(width: size.width, height: size.height))
@@ -246,6 +259,27 @@ enum UIProperties {
       let target = bar.hitTestElement(at: NSPoint(x: size.width - 14, y: size.height / 2))
       precondition((target == .chevron) == chevron)
       if point == 16 { precondition(size == NSSize(width: 397, height: 28)) }
+    }
+
+    // Exercise the settings page at both compact and full preview widths.
+    for available in [CGFloat(490), 680] {
+      func controls(_ appearance: CandidateAppearance) -> some View {
+        VStack { AppearanceControls(appearance: .constant(appearance)) }.frame(width: available, height: 750)
+      }
+      let host = NSHostingView(rootView: controls(.init()))
+      host.frame = NSRect(x: 0, y: 0, width: available, height: 750)
+      host.layoutSubtreeIfNeeded()
+      for placement in ["auto", "below", "inline_right"] {
+        let appearance = CandidateAppearance(capsulePlacement: placement, capsuleWidth: 600, capsuleShowChevron: false)
+        withAnimation(.snappy) { host.rootView = controls(appearance) }
+        host.layoutSubtreeIfNeeded()
+        guard let bar = findBar(host) else { preconditionFailure("missing settings preview") }
+        let box = bar.convert(bar.bounds, to: host)
+        precondition(bar.fittedSize == box.size && box.minX >= 0 && box.maxX <= available)
+        precondition((240...600).contains(box.width) && box.height == 28)
+        precondition(bar.hitTestElement(at: NSPoint(x: box.width - 14, y: box.height / 2)) != .chevron)
+        if available == 680 && placement != "inline_right" { precondition(box.width == 600) }
+      }
     }
   }
 
@@ -580,6 +614,23 @@ enum UIProperties {
       precondition(panel.ignoresMouseEvents && !panel.isVisible)
       precondition(points.allSatisfy { host.hitTest($0) == nil })
     }
+    func checkAppearanceChanges() {
+      let state = vm.state, level = vm.wave.inputLevel
+      let ignoresMouse = panel.ignoresMouseEvents
+      let cardSize = vm.fallbackCardSize
+      for style in [
+        CandidateAppearance(mode: .dark, accent: .custom, customRGB: 0xFCDD42, shape: .rounded, glass: .clear),
+        CandidateAppearance(mode: .dark, accent: .custom, customRGB: 0xFCDD42, shape: .rounded, glass: .dense),
+        CandidateAppearance(mode: .light, accent: .system),
+        CandidateAppearance()
+      ] {
+        panel.applyAppearance(style)
+        precondition(vm.appearance == style && panel.appearance?.name == style.nsAppearance?.name)
+        precondition(vm.state == state && vm.isPresented == (state != .hidden))
+        precondition(vm.wave.inputLevel == level && vm.fallbackCardSize == cardSize)
+        precondition(panel.ignoresMouseEvents == ignoresMouse && !panel.isVisible && !panel.isKeyWindow)
+      }
+    }
     checkTransparent()
     for mask in 0..<16 {
       let copied = mask & 1 == 1
@@ -592,6 +643,7 @@ enum UIProperties {
       let id = panel.showFallback(text: "sample", canRetryInsert: retry, alreadyCopied: copied)
       precondition(!panel.ignoresMouseEvents && !panel.isVisible && host.acceptsFirstMouse(for: nil))
       vm.fallbackCardSize = CGSize(width: HUDMetrics.cardWidth, height: 120)
+      checkAppearanceChanges()
       for point in points where point.x < 68 || point.x >= 452 || point.y < 24 || point.y >= 144 {
         precondition(host.hitTest(point) == nil)
       }
@@ -601,13 +653,16 @@ enum UIProperties {
       for _ in 0...mask { copy.trigger { vm.copyFallback(id: id) } }
       precondition(copy.copied && calls == [id])
       switch mask >> 2 {
-      case 0: panel.showRecording(partialText: "sample", isHandsFreeLocked: retry)
+      case 0:
+        panel.showRecording(partialText: "sample", isHandsFreeLocked: retry)
+        panel.updateAudioLevel(0.7)
       case 1: panel.showPolishing(label: "sample")
       case 2:
         let error = panel.showFallback(text: "failure", isError: true)
         vm.copyFallback(id: error)
       default: panel.hideIfFallback(id: id)
       }
+      checkAppearanceChanges()
       let state = vm.state
       vm.copyFallback(id: id)
       panel.hideIfFallback(id: id)

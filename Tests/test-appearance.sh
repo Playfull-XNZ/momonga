@@ -11,7 +11,7 @@ cp "$app/SharedSupport/squirrel.yaml" "$work/shared/"
 swiftc -parse-as-library -enable-bare-slash-regex -target "$(uname -m)-apple-macos15.0" \
   -import-objc-header "$src/Squirrel-Bridging-Header.h" -I MomongaIME/include \
   "$fw/librime.1.dylib" -Xlinker -rpath -Xlinker "$fw" \
-  "$src"/{BridgingFunctions,CapsuleStyle,SquirrelConfig,SquirrelTheme,SquirrelCapsuleView}.swift \
+  "$src"/{BridgingFunctions,CandidateAppearance,CapsuleStyle,SquirrelConfig,SquirrelCapsuleView}.swift \
   Tests/IMK/BuiltInAppearance.swift -o "$work/test"
 cd "$work"
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/tmp/" "$work/test"

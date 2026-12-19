@@ -7,7 +7,7 @@ struct DictationHUDView: View {
   private var pillMode: VoicePill.Mode? {
     switch vm.state {
     case .recording(let text, let locked, let startedAt):
-      return .listening(text: text, locked: locked, startedAt: startedAt)
+      return .listening(text: text, wave: vm.wave, lockedSince: locked ? startedAt : nil)
     case .polishing(let label):
       return .thinking(label: label)
     default:
@@ -20,10 +20,11 @@ struct DictationHUDView: View {
       Spacer(minLength: 0)
       Group {
         if let mode = pillMode {
-          VoicePill(mode: mode, wave: vm.wave, isPresented: vm.isPresented)
+          VoicePill(mode: mode, appearance: vm.appearance, isPresented: vm.isPresented)
             .transition(.opacity)
         } else if case .fallback(let id, let text, let title, let hint, let isError, let canRetryInsert, let alreadyCopied) = vm.state {
           FallbackCard(
+            appearance: vm.appearance,
             id: id,
             text: text,
             title: title,
@@ -56,20 +57,43 @@ struct DictationHUDView: View {
 
 // MARK: - Voice pill (listening ↔ thinking share one glass body so it morphs)
 
-struct VoicePill: View {
-  enum Mode: Equatable {
-    case listening(text: String, locked: Bool, startedAt: Date)
+struct VoicePillPreview: View {
+  let appearance: CandidateAppearance
+  @Environment(\.colorScheme) private var scheme
+
+  private var previewScheme: ColorScheme {
+    switch appearance.mode {
+    case .system: scheme
+    case .light: .light
+    case .dark: .dark
+    }
+  }
+
+  var body: some View {
+    VoicePill(mode: .preview, appearance: appearance, isPresented: false)
+      .environment(\.colorScheme, previewScheme)
+      .transaction { $0.disablesAnimations = true }
+      .allowsHitTesting(false)
+  }
+}
+
+private struct VoicePill: View {
+  enum Mode {
+    case listening(text: String, wave: WaveformModel, lockedSince: Date?)
     case thinking(label: String?)
+    case preview
   }
 
   let mode: Mode
-  let wave: WaveformModel
-  var isPresented: Bool = true
+  let appearance: CandidateAppearance
+  let isPresented: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var text: String {
     switch mode {
     case .listening(let t, _, _): return t.trimmingCharacters(in: .whitespacesAndNewlines)
     case .thinking(let label): return label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    case .preview: return L("今天下午三点，我们在楼下见。", "See you downstairs at three today.")
     }
   }
 
@@ -78,23 +102,34 @@ struct VoicePill: View {
     return false
   }
 
-  private var handsFreeInfo: Date? {
-    if case .listening(_, let locked, let startedAt) = mode, locked { return startedAt }
-    return nil
+  private var hasBadge: Bool {
+    switch mode {
+    case .listening(_, _, .some), .preview: true
+    default: false
+    }
   }
 
   var body: some View {
-    let hasTrailingContent = !text.isEmpty || handsFreeInfo != nil
-    let textMaxWidth = handsFreeInfo != nil ? max(80, HUDMetrics.maxTextWidth - 52) : HUDMetrics.maxTextWidth
+    let hasTrailingContent = !text.isEmpty || hasBadge
+    let textMaxWidth = hasBadge ? max(80, HUDMetrics.maxTextWidth - 52) : HUDMetrics.maxTextWidth
+    let shape = RoundedRectangle(cornerRadius: appearance.cornerRadius(for: HUDMetrics.pillHeight), style: .circular)
     HStack(spacing: 0) {
       ZStack {
-        WaveformBars(wave: wave, active: isPresented && !thinking)
-          .opacity(thinking ? 0 : 1)
-          .scaleEffect(thinking ? 0.6 : 1)
-        ThinkingDots(active: isPresented && thinking)
-          .opacity(thinking ? 1 : 0)
-          .scaleEffect(thinking ? 1 : 0.6)
+        switch mode {
+        case .listening(_, let wave, _):
+          WaveformBars(wave: wave, active: isPresented)
+            .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        case .thinking:
+          ThinkingDots(active: isPresented)
+            .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        case .preview:
+          WaveformGlyph(bars: [0.24, 0.52, 0.78, 1, 0.66, 0.4, 0.26])
+        }
       }
+      .foregroundStyle(Color(nsColor: appearance.accentColor))
+      // A custom waveform may match the backdrop exactly.
+      .shadow(color: appearance.accent == .custom ? Color(nsColor: appearance.accentForegroundColor).opacity(0.7) : .clear,
+              radius: 0.75)
       .frame(width: HUDMetrics.waveWidth, height: HUDMetrics.barMaxHeight + 2)
 
       if !text.isEmpty {
@@ -103,36 +138,41 @@ struct VoicePill: View {
           .transition(.opacity)
       }
 
-      if let startedAt = handsFreeInfo {
-        HandsFreeBadge(startedAt: startedAt)
-          .padding(.leading, text.isEmpty ? 9 : 8)
-          .transition(.opacity)
+      if hasBadge {
+        Group {
+          if case .listening(_, _, let startedAt?) = mode {
+            TimelineView(.periodic(from: startedAt, by: 1)) { ctx in
+              HandsFreeBadge(seconds: max(0, Int(ctx.date.timeIntervalSince(startedAt))))
+            }
+          } else {
+            HandsFreeBadge(seconds: 5)
+          }
+        }
+        .padding(.leading, text.isEmpty ? 9 : 8)
+        .transition(.opacity)
       }
     }
     .padding(.horizontal, hasTrailingContent ? HUDMetrics.textPadding : (HUDMetrics.idleWidth - HUDMetrics.waveWidth) / 2)
     .frame(height: HUDMetrics.pillHeight)
-    .hudGlass(Capsule(style: .circular))
-    .animation(.spring(response: 0.4, dampingFraction: 0.86), value: hasTrailingContent)
-    .animation(.easeInOut(duration: 0.25), value: thinking)
+    .hudGlass(shape, appearance: appearance)
+    .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.86), value: hasTrailingContent)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: thinking)
   }
 }
 
 private struct HandsFreeBadge: View {
-  let startedAt: Date
+  let seconds: Int
 
   var body: some View {
-    TimelineView(.periodic(from: startedAt, by: 1.0)) { ctx in
-      let sec = max(0, Int(ctx.date.timeIntervalSince(startedAt)))
-      HStack(spacing: 4) {
-        Circle()
-          .fill(Color.danger.opacity(0.9))
-          .frame(width: 5.5, height: 5.5)
-        if sec >= 3 {
-          Text(String(format: "%d:%02d", sec / 60, sec % 60))
-            .font(.system(size: 11, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-        }
+    HStack(spacing: 4) {
+      Circle()
+        .fill(Color.danger.opacity(0.9))
+        .frame(width: 5.5, height: 5.5)
+      if seconds >= 3 {
+        Text(String(format: "%d:%02d", seconds / 60, seconds % 60))
+          .font(.system(size: 11, weight: .medium))
+          .monospacedDigit()
+          .foregroundStyle(.secondary)
       }
     }
   }
@@ -148,12 +188,19 @@ private struct WaveformBars: View {
       let bars = reduceMotion
         ? [CGFloat](repeating: max(0.2, min(1.0, CGFloat(wave.inputLevel))), count: HUDMetrics.barCount)
         : wave.sample(at: ctx.date.timeIntervalSinceReferenceDate)
-      HStack(alignment: .center, spacing: HUDMetrics.barGap) {
-        ForEach(0..<bars.count, id: \.self) { i in
-          Capsule()
-            .fill(.primary.opacity(0.92))
-            .frame(width: HUDMetrics.barWidth, height: max(HUDMetrics.barWidth, bars[i] * HUDMetrics.barMaxHeight))
-        }
+      WaveformGlyph(bars: bars)
+    }
+  }
+}
+
+private struct WaveformGlyph: View {
+  let bars: [CGFloat]
+
+  var body: some View {
+    HStack(alignment: .center, spacing: HUDMetrics.barGap) {
+      ForEach(bars.indices, id: \.self) { i in
+        Capsule()
+          .frame(width: HUDMetrics.barWidth, height: max(HUDMetrics.barWidth, bars[i] * HUDMetrics.barMaxHeight))
       }
     }
   }
@@ -170,7 +217,6 @@ private struct ThinkingDots: View {
         ForEach(0..<3, id: \.self) { i in
           let p = reduceMotion ? 0.65 : (0.5 + 0.5 * sin(t * 4.2 - Double(i) * 0.9))
           Circle()
-            .fill(.primary)
             .frame(width: 5, height: 5)
             .opacity(0.28 + 0.72 * p)
             .scaleEffect(reduceMotion ? 1.0 : (0.78 + 0.32 * p))
@@ -226,6 +272,7 @@ struct FallbackCopyAction {
 }
 
 private struct FallbackCard: View {
+  let appearance: CandidateAppearance
   let id: UUID
   let text: String
   let title: String
@@ -241,6 +288,7 @@ private struct FallbackCard: View {
   @Environment(\.colorScheme) private var scheme
 
   init(
+    appearance: CandidateAppearance,
     id: UUID,
     text: String,
     title: String,
@@ -253,6 +301,7 @@ private struct FallbackCard: View {
     onHistory: @escaping () -> Void,
     onDismiss: @escaping () -> Void
   ) {
+    self.appearance = appearance
     self.id = id
     self.text = text
     self.title = title
@@ -267,7 +316,8 @@ private struct FallbackCard: View {
   }
 
   var body: some View {
-    let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    let cardShape = RoundedRectangle(cornerRadius: HUDMetrics.cardRadius(appearance), style: .circular)
+    let buttonShape = RoundedRectangle(cornerRadius: appearance.cornerRadius(for: 28), style: .circular)
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 7) {
         Circle()
@@ -316,13 +366,13 @@ private struct FallbackCard: View {
               .padding(.horizontal, 12)
               .frame(height: 28)
               .background(
-                Capsule(style: .circular).fill(
+                buttonShape.fill(
                   scheme == .dark
                     ? Color.white.opacity(hoverRetry ? 0.16 : 0.10)
                     : Color.black.opacity(hoverRetry ? 0.10 : 0.06)
                 )
               )
-              .contentShape(Capsule(style: .circular))
+              .contentShape(buttonShape)
             }
             .buttonStyle(.plain)
             .onHover { hoverRetry = $0 }
@@ -337,11 +387,11 @@ private struct FallbackCard: View {
               Text(copy.copied ? L("已拷贝", "Copied") : L("拷贝", "Copy"))
                 .font(.system(size: 12, weight: .semibold))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(Color(nsColor: appearance.accentForegroundColor))
             .padding(.horizontal, 13)
             .frame(height: 28)
-            .background(Capsule(style: .circular).fill(Color.accentColor))
-            .contentShape(Capsule(style: .circular))
+            .background(buttonShape.fill(Color(nsColor: appearance.accentColor)))
+            .contentShape(buttonShape)
           }
           .buttonStyle(.plain)
         }
@@ -351,7 +401,7 @@ private struct FallbackCard: View {
     .padding(.top, 12)
     .padding(.bottom, isError ? 14 : 12)
     .frame(width: HUDMetrics.cardWidth)
-    .hudGlass(cardShape, shadowRadius: 10, shadowY: 4)
+    .hudGlass(cardShape, appearance: appearance, shadowRadius: 10, shadowY: 4)
     .contentShape(cardShape)
   }
 }
@@ -380,17 +430,58 @@ private struct HUDIconButton: View {
 
 // MARK: - Glass
 
-private struct HUDGlass<S: Shape>: ViewModifier {
-  let shape: S
-  var shadowRadius: CGFloat = 14
-  var shadowY: CGFloat = 6
+private struct HUDGlass: ViewModifier {
+  let shape: RoundedRectangle
+  let appearance: CandidateAppearance
+  let shadowRadius: CGFloat
+  let shadowY: CGFloat
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+  @Environment(\.colorScheme) private var scheme
+
+  // Resolve the AppKit color in the panel's scheme, including when the settings
+  // preview intentionally differs from its enclosing window.
+  private var surfaceColor: Color {
+    var color = NSColor.clear
+    NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+      let background = reduceTransparency ? NSColor.windowBackgroundColor : appearance.glass.overlayColor
+      color = background.usingColorSpace(.sRGB) ?? background
+    }
+    return Color(nsColor: color)
+  }
 
   func body(content: Content) -> some View {
-    if #available(macOS 26.0, *) {
-      content.glassEffect(.regular, in: shape)
+    if reduceTransparency {
+      content
+        .background(surfaceColor, in: shape)
+        .overlay(shape.stroke(Color.primary.opacity(0.14), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.22), radius: shadowRadius, y: shadowY)
+    } else if #available(macOS 26.0, *) {
+      // Applying glass to the label itself can override its foreground contrast.
+      content.background {
+        GeometryReader { proxy in
+          let scale = CandidateAppearance.Glass.materialScale
+          let radius = shape.cornerSize.width * scale
+          Color.clear
+            .frame(width: proxy.size.width * scale, height: proxy.size.height * scale)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .circular))
+            .scaleEffect(1 / scale, anchor: .topLeading)
+        }
+        .overlay {
+          Canvas { context, size in
+            context.withCGContext {
+              CandidateAppearance.Glass.drawRim(in: $0, bounds: CGRect(origin: .zero, size: size),
+                                                radius: shape.cornerSize.width, flipped: true)
+            }
+          }
+        }
+        .overlay { shape.fill(surfaceColor) }
+        .allowsHitTesting(false)
+      }
     } else {
       content
-        .background(.regularMaterial, in: shape)
+        .background(surfaceColor, in: shape)
+        .background(Material.ultraThin, in: shape)
         .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.22), radius: shadowRadius, y: shadowY)
     }
@@ -398,7 +489,8 @@ private struct HUDGlass<S: Shape>: ViewModifier {
 }
 
 extension View {
-  fileprivate func hudGlass<S: Shape>(_ shape: S, shadowRadius: CGFloat = 14, shadowY: CGFloat = 6) -> some View {
-    modifier(HUDGlass(shape: shape, shadowRadius: shadowRadius, shadowY: shadowY))
+  fileprivate func hudGlass(_ shape: RoundedRectangle, appearance: CandidateAppearance,
+                            shadowRadius: CGFloat = 14, shadowY: CGFloat = 6) -> some View {
+    modifier(HUDGlass(shape: shape, appearance: appearance, shadowRadius: shadowRadius, shadowY: shadowY))
   }
 }

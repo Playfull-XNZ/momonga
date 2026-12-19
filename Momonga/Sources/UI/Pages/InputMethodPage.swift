@@ -65,6 +65,13 @@ struct InputMethodPage: View {
             }
             .labelsHidden()
           }
+          RowDivider()
+          SettingRow(
+            title: L("每页候选", "Candidates per Page"),
+            detail: L("设置 Rime 分页数量，单行候选按可用宽度排列", "Sets the Rime page size. The single-row bar fits as many candidates as space allows.")
+          ) {
+            ValueStepper(value: $coordinator.rimeDraft.pageSize, range: 3...10, unit: L("个", ""))
+          }
           if updater.activeScheme == .wanxiang || updater.activeScheme == .ice {
             RowDivider()
             FieldRow(
@@ -201,13 +208,8 @@ struct InputMethodPage: View {
         }
       }
     } message: {
-      Text(
-        updater.activeScheme == .ice
-          ? L("此操作将把 Shift / Caps Lock、翻页键、Emoji 候选及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Emoji candidates, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
-          : (updater.activeScheme == .wanxiang
-             ? L("此操作将把 Shift / Caps Lock、翻页键、万象拼音选项及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching, paging keys, Wanxiang options, and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected.")
-             : L("此操作将把 Shift / Caps Lock 及应用英文规则还原为默认设置，不会影响词库与个人词典。", "Resets key switching and app rules to their defaults. Your dictionaries and personal vocabulary will not be affected."))
-      )
+      Text(L("将按键、候选分页、拼音选项和应用英文规则恢复为默认设置。词库和个人词典会保留。",
+             "Resets key switching, candidate paging, Pinyin options, and app rules. Dictionaries and personal vocabulary are preserved."))
     }
   }
 
@@ -476,9 +478,9 @@ private struct AsciiAppRow: View {
   }
 }
 
-// MARK: - Shared Concentric Floating Deploy Bar
+// MARK: - Pending input settings
 
-struct DeployBar: View {
+private struct DeployBar: View {
   let revert: () -> Void
   let deploy: () -> Void
   @State private var hoverRevert = false

@@ -6,6 +6,9 @@ work="$(mktemp -d /private/tmp/momonga-bench.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 sources=()
 while IFS= read -r -d '' source; do sources+=("$source"); done < <(find Momonga/Sources -name '*.swift' -print0)
+if [[ -f MomongaIME/sources/CandidateAppearance.swift ]]; then
+  sources+=(MomongaIME/sources/CandidateAppearance.swift)
+fi
 if [[ -f MomongaIME/sources/CapsuleStyle.swift ]]; then
   sources+=(MomongaIME/sources/{CapsuleStyle,SquirrelCapsuleView}.swift)
 fi

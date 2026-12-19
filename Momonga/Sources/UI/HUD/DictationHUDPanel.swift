@@ -31,10 +31,15 @@ enum HUDMetrics {
   static var maxTextWidth: CGFloat { maxPillWidth - waveWidth - textGap - textPadding * 2 }
 
   static let cardWidth: CGFloat = 384
+  // Keep the edges of a multiline card clear of its controls.
+  static func cardRadius(_ appearance: CandidateAppearance) -> CGFloat {
+    appearance.cornerRadius(for: 40)
+  }
 }
 
 @MainActor
 final class HUDViewModel: ObservableObject {
+  @Published fileprivate(set) var appearance = CandidateAppearance()
   @Published var state: HUDVisualState = .hidden
   @Published var isPresented = false
   var fallbackCardSize: CGSize = .zero
@@ -125,6 +130,14 @@ final class DictationHUDPanel: NSPanel {
     host.sizingOptions = []
     host.frame = NSRect(origin: .zero, size: HUDMetrics.canvas)
     contentView = host
+  }
+
+  func applyAppearance(_ appearance: CandidateAppearance) {
+    guard viewModel.appearance != appearance else { return }
+    if viewModel.appearance.mode != appearance.mode {
+      self.appearance = appearance.nsAppearance
+    }
+    viewModel.appearance = appearance
   }
 
   func showRecording(
@@ -334,7 +347,8 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     let cardH = measured.height > 0 ? min(measured.height, maxH) : 120
     let originX = (bounds.width - cardW) * 0.5
     let cardRect = NSRect(x: originX, y: HUDMetrics.bottomInset, width: cardW, height: cardH)
-    guard NSBezierPath(roundedRect: cardRect, xRadius: 20, yRadius: 20).contains(point) else {
+    let radius = HUDMetrics.cardRadius(vm.appearance)
+    guard NSBezierPath(roundedRect: cardRect, xRadius: radius, yRadius: radius).contains(point) else {
       return nil
     }
     return super.hitTest(point)

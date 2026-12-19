@@ -76,6 +76,7 @@ final class IMKTextInput: NSObject {
       SquirrelInputController.checkReentry()
       #if PANEL_TESTS
       SquirrelInputController.checkCompositionOwnership(delegate)
+      SquirrelInputController.checkLateSequences(delegate)
       try runPanelChecks(delegate)
       try SquirrelDictationBridge.checkIntegrated(delegate)
       #endif
@@ -133,6 +134,55 @@ extension SquirrelInputController {
         }
       }
     }
+  }
+
+  // Every four-event interleaving from two stale clients after the live client starts composing.
+  static func checkLateSequences(_ app: SquirrelApplicationDelegate) {
+    let bridge = SquirrelDictationBridge()
+    app.dictationBridge = bridge
+    defer { app.dictationBridge = nil }
+    var checked = 0
+    let a = IMKTextInput(), b = IMKTextInput(), live = IMKTextInput()
+    let c = make(a)
+    let x = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+      windowNumber: 0, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7)!
+    for explicit in [false, true] {
+      for firstKeyOnly in [false, true] {
+        for index in 0..<(6 * 6 * 6 * 6) {
+          autoreleasepool {
+            c.activateServer(a)
+            sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+            c.inlinePreedit = true
+            c.activateServer(b)
+            if explicit { c.activateServer(live) }
+            precondition(c.handle(x, client: live))
+            if !firstKeyOnly { precondition(c.key("u")) }
+            let count = live.inserts.count
+            var rest = index
+            for _ in 0..<4 {
+              switch rest % 6 {
+              case 0: c.deactivateServer(a)
+              case 1: c.commitComposition(a)
+              case 2: c.deactivateServer(b)
+              case 3: c.commitComposition(b)
+              case 4: c.hidePalettes()
+              default: c.activateServer(live)
+              }
+              rest /= 6
+              precondition(c.client === live && c.hasNonEmptyRimeInput && c.preedit == (firstKeyOnly ? "x" : "xu"))
+              precondition(live.inserts.count == count && a.inserts.isEmpty && b.inserts.isEmpty)
+            }
+            if firstKeyOnly { precondition(c.key("u")) }
+            c.commitComposition(live)
+            c.commitComposition(live)
+            precondition(live.inserts.count == count + 1 && live.inserts.last == "xu" && !c.hasActiveComposition)
+            c.deactivateServer(live)
+            checked += 1
+          }
+        }
+      }
+    }
+    print("Late callbacks: \(checked) histories, \(checked * 4) intermediate states, 3 clients, no stray or double insertions")
   }
 
   static func checkCompositionOwnership(_ app: SquirrelApplicationDelegate) {

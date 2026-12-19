@@ -54,24 +54,11 @@ enum RimePagingKeyPreset: String, CaseIterable, Identifiable, Sendable {
   }
 }
 
-struct RimeFontOption: Hashable, Identifiable {
-  let postScriptName: String
-  let displayName: String
-  var id: String { postScriptName }
-}
-
 struct RimeSettingsSnapshot: Equatable, Sendable {
+  var appearance = CandidateAppearance()
+  var isAppearanceAtDefault: Bool { appearance == CandidateAppearance() }
+
   // squirrel.custom.yaml
-  var hideMenuStatusIcon: Bool = true       // status_icon/show: false
-  var hideStatusPopup: Bool = true          // show_notifications_when: never
-  var capsuleEnabled: Bool = true           // style/capsule: true
-  var capsulePlacement: String = "auto"     // auto | below | inline_right
-  var capsuleWidth: Int = CapsuleStyle.defaultWidth
-  var capsuleHeight: Int = CapsuleStyle.defaultHeight
-  var fontFace: String = CapsuleStyle.defaultFontFace
-  var fontPoint: Int = CapsuleStyle.defaultFontPoint
-  var capsuleShowChevron: Bool = true
-  var hasAppearanceOverrides = false
   var asciiModeApps: [String] = []          // app_options/<bundleID>/ascii_mode: true
 
   // default.custom.yaml
@@ -88,56 +75,20 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   var contextualSuggestions: Bool = true    // translator/contextual_suggestions: true
   var userDictGuardMinCommits: Int = 3      // user_dict_guard/min_commits: 3
   var backtickMiddleDot: Bool = false       // punctuator/half_shape/`: '·'
-
-  mutating func copyAppearance(from source: Self) {
-    capsuleEnabled = source.capsuleEnabled
-    capsulePlacement = source.capsulePlacement
-    capsuleWidth = source.capsuleWidth
-    capsuleHeight = source.capsuleHeight
-    fontFace = source.fontFace
-    fontPoint = source.fontPoint
-    capsuleShowChevron = source.capsuleShowChevron
-    hasAppearanceOverrides = source.hasAppearanceOverrides
-    pageSize = source.pageSize
-    hideMenuStatusIcon = source.hideMenuStatusIcon
-    hideStatusPopup = source.hideStatusPopup
-  }
-
-  var isAppearanceAtDefault: Bool {
-    var copy = self
-    copy.copyAppearance(from: Self())
-    return self == copy
-  }
 }
 
 final class RimeConfigManager: Sendable {
-  static let shared = RimeConfigManager()
-  enum ResetScope: Sendable { case appearance, all }
+  static let shared: RimeConfigManager = {
+    let manager = RimeConfigManager()
+    manager.migrateAppearanceIfNeeded()
+    return manager
+  }()
+  enum ResetScope: Sendable { case all }
 
-  // Only the selectors and layout parameters consumed by the capsule. Keep
-  // preset definitions and settings specific to the traditional panel intact.
-  private static let capsuleOverrides = [
-    "color_scheme", "color_scheme_dark", "candidate_list_layout", "text_orientation",
-    "inline_preedit", "inline_candidate", "candidate_format", "alpha", "base_offset",
-    "label_font_face", "label_font_point", "capsule_inset", "capsule_item_padding_x",
-    "capsule_item_spacing", "capsule_label_gap", "capsule_expand_rows", "capsule_grid_columns"
-  ].map { "style/" + $0 }
-
-  private func hasAppearanceOverrides(_ values: [String: String]) -> Bool {
-    Self.capsuleOverrides.contains { key in
-      guard let raw = values[key] else { return false }
-      let value = unquoteYAMLScalar(raw)
-      // Earlier versions wrote the stock layout even for an unrelated edit.
-      switch key {
-      case "style/color_scheme", "style/color_scheme_dark": return value != "native"
-      case "style/candidate_list_layout": return value != "linear"
-      case "style/inline_preedit": return value != "true"
-      case "style/text_orientation": return value != "horizontal"
-      case "style/inline_candidate": return value != "false"
-      default: return true
-      }
-    }
-  }
+  // Reserve the writer during restore and reset. Ordinary appearance edits
+  // do not wait on dictionary installs, sync or input method deployment.
+  private static let restoring = OSAllocatedUnfairLock(initialState: false)
+  private var appearanceFile: URL { CandidateAppearance.url(in: home) }
 
   private static let managedBlockBegin = "# BEGIN SQUIRREL_APP_TERMS"
   private static let managedBlockEnd = "# END SQUIRREL_APP_TERMS"
@@ -177,7 +128,69 @@ final class RimeConfigManager: Sendable {
     imeBinPath = imeAppURL.appendingPathComponent("Contents/MacOS/MomongaIME").path
   }
 
+  // Import only the controls previously exposed in the companion. Leave
+  // themes, layout switches, colors and schema-specific styles untouched.
+  private func importedAppearance(from text: String) -> CandidateAppearance? {
+    let values = yamlValues(in: text)
+    func value(_ key: String) -> String? { values[key].map(unquoteYAMLScalar) }
+    let defaults = CandidateAppearance()
+    let placement = value("style/capsule_placement")
+    let width = value("style/capsule_width").flatMap(Int.init)
+    let height = value("style/capsule_height").flatMap(Int.init)
+    let font = value("style/font_face")
+    let size = value("style/font_point").flatMap(Int.init)
+    let arrow = value("style/capsule_show_chevron").flatMap(Bool.init)
+    let icon = value("status_icon/show").flatMap(Bool.init)
+    let popup = value("show_notifications_when")
+    guard placement != nil || width != nil || height != nil || font != nil ||
+          size != nil || arrow != nil || icon != nil || popup != nil else { return nil }
+    return CandidateAppearance(
+      capsulePlacement: placement ?? defaults.capsulePlacement,
+      capsuleWidth: width ?? defaults.capsuleWidth, capsuleHeight: height ?? defaults.capsuleHeight,
+      fontFace: font ?? defaults.fontFace, fontPoint: size ?? defaults.fontPoint,
+      capsuleShowChevron: arrow ?? defaults.capsuleShowChevron,
+      hideMenuStatusIcon: icon != true, hideStatusPopup: popup == nil || popup == "never"
+    ).normalized
+  }
+
+  func migrateAppearanceIfNeeded() {
+    // Record even an empty first run. Removing the JSON later restores defaults.
+    let directory = appearanceFile.deletingLastPathComponent()
+    let marker = directory.appendingPathComponent(".appearance-migrated")
+    let fm = FileManager.default
+    guard !fm.fileExists(atPath: marker.path) else { return }
+    do {
+      if !fm.fileExists(atPath: appearanceFile.path), fm.fileExists(atPath: frontendConfigURL.path) {
+        let source = try String(contentsOf: frontendConfigURL, encoding: .utf8)
+        if let appearance = importedAppearance(from: source), !saveAppearance(appearance) { return }
+      }
+      try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try Data().write(to: marker, options: .withoutOverwriting)
+    } catch {
+      // Retry failed migrations at the next launch. Built-in defaults remain usable.
+    }
+  }
+
+  private func notifyAppearanceChange() {
+    #if !MOMONGA_TESTS
+    if home == FileManager.default.homeDirectoryForCurrentUser { CandidateAppearance.notifyChange() }
+    #endif
+  }
+
+  func saveAppearance(_ appearance: CandidateAppearance) -> Bool {
+    let saved = Self.restoring.withLock { busy in
+      guard !busy else { return false }
+      do {
+        try appearance.save(in: home)
+        return true
+      } catch { return false }
+    }
+    if saved { notifyAppearanceChange() }
+    return saved
+  }
+
   private struct SnapshotSource: Equatable, Sendable {
+    let appearance: CandidateAppearance
     let frontend, defaults, compiled, wanxiang, ice: Data
     let selection: PinyinScheme?
     let useIce: Bool
@@ -194,37 +207,20 @@ final class RimeConfigManager: Sendable {
     let selection = cached?.0.compiled == compiled ? cached?.0.selection : PinyinScheme.compiledSelection(in: buildDefText)
     let scheme = selection?.verified(at: rimeDir)
     let useIce = scheme == .ice || (scheme == nil && IcePinyin.isInstalled(at: rimeDir) && !isWanxiangInstalled())
-    let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL),
+    let input = SnapshotSource(appearance: CandidateAppearance.load(in: home),
+                               frontend: read(frontendConfigURL), defaults: read(defaultCustomURL),
                                compiled: compiled, wanxiang: read(wanxiangCustomURL),
                                ice: useIce ? read(iceCustomURL) : Data(), selection: selection, useIce: useIce)
     if let cached, cached.0 == input { return cached.1 }
 
-    var snap = RimeSettingsSnapshot()
+    var snap = RimeSettingsSnapshot(appearance: input.appearance)
     let sqText = String(data: input.frontend, encoding: .utf8) ?? ""
-    var apps = Set<String>()
-    let sq = yamlValues(in: sqText) { app, enabled in
-      if enabled { apps.insert(app) } else { apps.remove(app) }
-    }
+    snap.asciiModeApps = asciiApps(in: sqText)
     let defaults = yamlValues(in: String(data: input.defaults, encoding: .utf8) ?? "")
     let wxText = String(data: input.wanxiang, encoding: .utf8) ?? ""
     let wx = yamlValues(in: wxText)
     let schemeText = useIce ? String(data: input.ice, encoding: .utf8) ?? "" : wxText
     let active = useIce ? yamlValues(in: schemeText) : wx
-
-    if let v = sq["status_icon/show"] { snap.hideMenuStatusIcon = v == "false" }
-    if let v = sq["show_notifications_when"] { snap.hideStatusPopup = v == "never" }
-    if let v = sq["style/capsule"] { snap.capsuleEnabled = v != "false" }
-    if let v = sq["style/capsule_placement"].map(unquoteYAMLScalar) {
-      snap.capsulePlacement = v == "right" ? "inline_right" : v
-    }
-    if let n = sq["style/capsule_width"].flatMap(Int.init) { snap.capsuleWidth = max(240, min(600, n)) }
-    if let n = sq["style/capsule_height"].flatMap(Int.init) { snap.capsuleHeight = max(22, min(48, n)) }
-    if let v = sq["style/font_face"].map(unquoteYAMLScalar), !v.isEmpty { snap.fontFace = v }
-    if let n = sq["style/font_point"].flatMap(Int.init) { snap.fontPoint = max(12, min(28, n)) }
-    if let v = sq["style/capsule_show_chevron"] { snap.capsuleShowChevron = v != "false" }
-    snap.hasAppearanceOverrides = hasAppearanceOverrides(sq)
-
-    snap.asciiModeApps = apps.sorted()
 
     func action(_ key: String) -> AsciiSwitchAction {
       let value = defaults["ascii_composer/switch_key/" + key]
@@ -254,7 +250,11 @@ final class RimeConfigManager: Sendable {
       do {
         var files = try self.patchedFiles(snap, resetting: reset)
         if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
-        try await self.commit(files)
+        if reset == .all {
+          try await self.commitWithSafetyBackup(files, appearance: CandidateAppearance())
+        } else {
+          try await self.commit(files)
+        }
         return true
       } catch { return false }
     }
@@ -297,36 +297,21 @@ final class RimeConfigManager: Sendable {
     let fm = FileManager.default
     let resetAllSchemes = reset == .all
 
-    // 1. Patch squirrel.custom.yaml cleanly preserving all color schemes & comments
-    var style: [(String, String?)] = [
-      ("status_icon/show", String(!snap.hideMenuStatusIcon)),
-      ("show_notifications_when", snap.hideStatusPopup ? "never" : "appropriate"),
-      ("style/capsule", String(snap.capsuleEnabled)),
-      ("style/capsule_placement", snap.capsulePlacement == "right" ? "inline_right" : snap.capsulePlacement),
-      ("style/capsule_width", String(snap.capsuleWidth)),
-      ("style/capsule_height", String(snap.capsuleHeight)),
-      ("style/font_face", yamlDoubleQuoted(snap.fontFace)),
-      ("style/font_point", String(snap.fontPoint)),
-      ("style/capsule_show_chevron", String(snap.capsuleShowChevron))
-    ]
-    if reset != nil { style += Self.capsuleOverrides.map { ($0, nil) } }
     let frontend = try readText(frontendConfigURL, fallback: "patch:\n")
-    let sqText = try applying(style, to: frontend, asciiApps: reset == .appearance ? nil : snap.asciiModeApps)
-    var defaults: [(String, String?)] = [("menu/page_size", String(snap.pageSize))]
-    if reset != .appearance {
-      defaults += [
-        ("ascii_composer/switch_key/Shift_L", snap.shiftLAction.rawValue),
-        ("ascii_composer/switch_key/Shift_R", snap.shiftRAction.rawValue),
-        ("ascii_composer/switch_key/Caps_Lock", snap.capsLockAction.rawValue)
-      ]
-    }
+    let defaults: [(String, String?)] = [
+      ("menu/page_size", String(snap.pageSize)),
+      ("ascii_composer/switch_key/Shift_L", snap.shiftLAction.rawValue),
+      ("ascii_composer/switch_key/Shift_R", snap.shiftRAction.rawValue),
+      ("ascii_composer/switch_key/Caps_Lock", snap.capsLockAction.rawValue)
+    ]
     let defText = try applying(defaults, to: readText(defaultCustomURL, fallback: "patch:\n"))
-
-    var result: [URL: Data] = [frontendConfigURL: Data(sqText.utf8), defaultCustomURL: Data(defText.utf8)]
-    if reset == .appearance { return result }
+    var result: [URL: Data] = [defaultCustomURL: Data(defText.utf8)]
+    if asciiApps(in: frontend) != snap.asciiModeApps.sorted() {
+      result[frontendConfigURL] = Data(try applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
+    }
     let activeScheme = PinyinScheme.deployed(at: rimeDir)
 
-    // 3. Patch momonga_ice.custom.yaml when Rime Ice is active (or installed alone, or during full reset if present)
+    // Patch momonga_ice.custom.yaml when Rime Ice is active (or installed alone, or during full reset if present)
     let iceInstalled = IcePinyin.isInstalled(at: rimeDir)
     let wanxiangInstalled = isWanxiangInstalled()
     let shouldPatchIce = activeScheme == .ice
@@ -339,7 +324,7 @@ final class RimeConfigManager: Sendable {
       result[iceCustomURL] = Data(iceText.utf8)
     }
 
-    // 4. Patch wanxiang.custom.yaml only when Wanxiang is active/present (or during full reset if present)
+    // Patch wanxiang.custom.yaml only when Wanxiang is active/present (or during full reset if present)
     let hasWanxiangCustom = fm.fileExists(atPath: wanxiangCustomURL.path)
     let shouldPatchWanxiang = activeScheme == .wanxiang
       || (activeScheme == nil && (wanxiangInstalled || hasWanxiangCustom))
@@ -443,7 +428,24 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  private func commit(_ files: [URL:Data]) async throws {
+  private func commitWithSafetyBackup(_ files: [URL: Data], appearance: CandidateAppearance?) async throws {
+    // The caller holds RimeMutations.shared. Reserve writes until the entire
+    // transaction finishes, including rollback, without holding a lock across await.
+    Self.restoring.withLock { $0 = true }
+    defer { Self.restoring.withLock { $0 = false } }
+    let backedUp = await Task.detached(priority: .userInitiated) { self.createSafetyBackup() }.value
+    guard backedUp else {
+      throw UpdateArchive.error(L("无法创建安全备份，已取消操作", "Could not create a safety backup. Operation canceled."))
+    }
+    if files.isEmpty, let appearance {
+      try appearance.save(in: home)
+      notifyAppearanceChange()
+      return
+    }
+    try await commit(files, appearance: appearance)
+  }
+
+  private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws {
     for (url, data) in files where url.pathExtension == "yaml" {
       try await validateYAML(data, for: url)
     }
@@ -486,6 +488,12 @@ final class RimeConfigManager: Sendable {
       if files.keys.contains(where: { $0.pathExtension == "yaml" }) {
         sent = true
         guard await deploy() else { throw UpdateArchive.error(L("输入法未确认部署", "Deployment was not confirmed")) }
+      }
+      // Publish appearance last. A failed atomic write leaves the old preferences
+      // intact and rolls back the YAML/settings transaction below.
+      if let appearance {
+        try appearance.save(in: home)
+        notifyAppearanceChange()
       }
     } catch {
       var failed: Bool = (try? await RimeDirectoryLock.withLockAsync(at: rimeDir) {
@@ -808,31 +816,6 @@ final class RimeConfigManager: Sendable {
     return triggerSync()
   }
 
-  // MARK: - Curated installed macOS Chinese fonts
-
-  func availableCandidateFonts(including currentFont: String) -> [RimeFontOption] {
-    let candidates: [RimeFontOption] = [
-      RimeFontOption(postScriptName: "PingFangSC-Regular", displayName: L("苹方 · 常规", "PingFang SC Regular")),
-      RimeFontOption(postScriptName: "PingFangSC-Medium", displayName: L("苹方 · 中等", "PingFang SC Medium")),
-      RimeFontOption(postScriptName: "HiraginoSansGB-W3", displayName: L("冬青黑体", "Hiragino Sans GB")),
-      RimeFontOption(postScriptName: "STHeitiSC-Light", displayName: L("华文黑体", "Heiti SC")),
-      RimeFontOption(postScriptName: "STSongti-SC-Regular", displayName: L("宋体", "Songti SC")),
-      RimeFontOption(postScriptName: "STKaitiSC-Regular", displayName: L("楷体", "Kaiti SC")),
-      RimeFontOption(postScriptName: "LXGWWenKai-Regular", displayName: L("霞鹜文楷", "LXGW WenKai")),
-      RimeFontOption(postScriptName: "MiSans-Regular", displayName: "MiSans"),
-      RimeFontOption(postScriptName: "SourceHanSansSC-Regular", displayName: L("思源黑体", "Source Han Sans")),
-    ]
-    var installed = candidates.filter { NSFont(name: $0.postScriptName, size: 14) != nil }
-    if installed.isEmpty {
-      installed.append(RimeFontOption(postScriptName: "PingFangSC-Regular", displayName: L("苹方 · 常规", "PingFang SC Regular")))
-    }
-    let trimmed = currentFont.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !trimmed.isEmpty && !installed.contains(where: { $0.postScriptName == trimmed }) {
-      installed.insert(RimeFontOption(postScriptName: trimmed, displayName: trimmed), at: 0)
-    }
-    return installed
-  }
-
   // MARK: - External macOS Input Source Icon (小飞鼠 Logo / 中)
 
   private func bundledIconPDFURL(for style: ExternalIMEIconStyle) -> URL? {
@@ -875,7 +858,13 @@ final class RimeConfigManager: Sendable {
     "personal.dict.yaml",
   ]
 
+  private static let appearancePath = "app/CandidateAppearance.json"
+
   func exportBackup(to destinationZipURL: URL) -> Result<Int, Error> {
+    writeBackup(to: destinationZipURL, safety: false)
+  }
+
+  private func writeBackup(to destinationZipURL: URL, safety: Bool) -> Result<Int, Error> {
     let fm = FileManager.default
     let stage = fm.temporaryDirectory.appendingPathComponent("momonga-backup-\(UUID().uuidString)", isDirectory: true)
     let rimeStage = stage.appendingPathComponent("rime", isDirectory: true)
@@ -898,23 +887,33 @@ final class RimeConfigManager: Sendable {
       }
 
       var count = 0
-      if fm.fileExists(atPath: rimeDir.path) {
-        try withRimeDirectoryLock {
-          for name in Self.backupRimeFilenames {
-            let src = rimeDir.appendingPathComponent(name)
-            if try copyRegularFile(from: src, to: rimeStage.appendingPathComponent(name)) {
-              count += 1
-            }
+      func collectFiles() throws {
+        for name in Self.backupRimeFilenames {
+          let src = rimeDir.appendingPathComponent(name)
+          if try copyRegularFile(from: src, to: rimeStage.appendingPathComponent(name)) {
+            count += 1
           }
         }
-      }
-      let settingsSrc = home
-        .appendingPathComponent("Library/Application Support/Momonga/settings.json")
-      if try copyRegularFile(from: settingsSrc, to: appStage.appendingPathComponent("settings.json")) {
+        if try copyRegularFile(from: settingsFile, to: appStage.appendingPathComponent("settings.json")) {
+          count += 1
+        }
+        let hasFiles = count > 0
+        let appearance = try Self.restoring.withLock { busy in
+          guard !busy || safety else { throw CocoaError(.fileWriteNoPermission) }
+          guard hasFiles || FileManager.default.fileExists(atPath: appearanceFile.path) else { throw CocoaError(.fileNoSuchFile) }
+          return CandidateAppearance.load(in: home)
+        }
+        // Always include defaults so a new archive never reactivates dormant YAML.
+        let data = try JSONEncoder().encode(appearance)
+        try data.write(to: stage.appendingPathComponent(Self.appearancePath), options: .atomic)
         count += 1
       }
+      if fm.fileExists(atPath: rimeDir.path) {
+        try withRimeDirectoryLock { try collectFiles() }
+      } else {
+        try collectFiles()
+      }
 
-      guard count > 0 else { throw CocoaError(.fileNoSuchFile) }
       let temp = destinationZipURL.deletingLastPathComponent().appendingPathComponent(".momonga-" + UUID().uuidString + ".zip")
       defer { try? fm.removeItem(at: temp) }
       let zipProc = Process()
@@ -938,15 +937,15 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  static let backupPaths = Set(backupRimeFilenames.map { "rime/" + $0 } + ["app/settings.json", "rime/installation.yaml"])
+  static let backupPaths = Set(backupRimeFilenames.map { "rime/" + $0 } + ["app/settings.json", appearancePath, "rime/installation.yaml"])
 
-  func createSafetyBackup() -> Bool {
+  private func createSafetyBackup() -> Bool {
     let dir = settingsFile.deletingLastPathComponent().appendingPathComponent("Backups")
     do {
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      if !([settingsFile] + Self.backupRimeFilenames.map { rimeDir.appendingPathComponent($0) }).contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return true }
+      if !([settingsFile, appearanceFile] + Self.backupRimeFilenames.map { rimeDir.appendingPathComponent($0) }).contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return true }
       let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-      _ = try exportBackup(to: dir.appendingPathComponent("before-\(stamp)-\(UUID().uuidString).zip")).get()
+      _ = try writeBackup(to: dir.appendingPathComponent("before-\(stamp)-\(UUID().uuidString).zip"), safety: true).get()
       pruneSafetyBackups(in: dir, keepNewest: 10)
       return true
     } catch { return false }
@@ -1010,6 +1009,19 @@ final class RimeConfigManager: Sendable {
     return try JSONDecoder().decode(AppSettings.self, from: data)
   }
 
+  private func backupAppearance(in unpack: URL) throws -> CandidateAppearance? {
+    let file = unpack.appendingPathComponent(Self.appearancePath)
+    if FileManager.default.fileExists(atPath: file.path) {
+      guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16_384 else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      return try JSONDecoder().decode(CandidateAppearance.self, from: Data(contentsOf: file)).normalized
+    }
+    let legacy = unpack.appendingPathComponent("rime/squirrel.custom.yaml")
+    guard FileManager.default.fileExists(atPath: legacy.path) else { return nil }
+    return importedAppearance(from: try String(contentsOf: legacy, encoding: .utf8))
+  }
+
   func previewBackup(from url: URL, current: AppSettings) throws -> BackupPreview {
     let fm = FileManager.default
     let unpack = fm.temporaryDirectory.appendingPathComponent("momonga-preview-" + UUID().uuidString)
@@ -1023,6 +1035,9 @@ final class RimeConfigManager: Sendable {
     let src = unpack.appendingPathComponent("app/settings.json")
     let hasAppSettings = fm.fileExists(atPath: src.path)
     var details = [String]()
+    if let appearance = try backupAppearance(in: unpack), appearance != CandidateAppearance.load(in: home) {
+      details.append(L("将恢复候选栏和状态提示的外观设置", "Restore candidate bar and input status preferences"))
+    }
     let defSrc = unpack.appendingPathComponent("rime/default.custom.yaml")
     if let defText = try? String(contentsOf: defSrc, encoding: .utf8),
        let backupScheme = PinyinScheme.selectedInPatch(defText),
@@ -1117,18 +1132,11 @@ final class RimeConfigManager: Sendable {
           imported.normalizeProviders()
           files[self.settingsFile] = try JSONEncoder().encode(imported)
         }
-        guard !files.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-          DispatchQueue.global(qos: .userInitiated).async {
-            if self.createSafetyBackup() {
-              cont.resume(returning: ())
-            } else {
-              cont.resume(throwing: UpdateArchive.error(L("安全备份失败，导入已取消", "Could not create a safety backup. Import canceled.")))
-            }
-          }
-        }
-        try await self.commit(files)
-        return .success((files.count, files[self.settingsFile] != nil))
+        let appearance = try self.backupAppearance(in: unpack)
+        guard !files.isEmpty || appearance != nil else { throw CocoaError(.fileReadCorruptFile) }
+        try await self.commitWithSafetyBackup(files, appearance: appearance)
+        let count = files.count + (fm.fileExists(atPath: unpack.appendingPathComponent(Self.appearancePath).path) ? 1 : 0)
+        return .success((count, files[self.settingsFile] != nil))
       } catch { return .failure(error) }
     }
   }
@@ -1496,9 +1504,9 @@ final class RimeConfigManager: Sendable {
     return (patchIdx + 1)..<end
   }
 
-  // Rime accepts both "style/field" and a block under style or style/+.
+  // Rime accepts slash paths and nested patch maps, including additive maps.
   // Never interpret a field inside a preset or an unrelated map as active.
-  private struct AppearanceKeys {
+  private struct PatchKeys {
     static let maps: Set<String> = ["style", "style/+", "menu", "menu/+", "status_icon", "status_icon/+"]
     private var section: String?
     private var childIndent: Int?
@@ -1528,24 +1536,34 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  private func yamlValues(in text: String, onApp: ((String, Bool) -> Void)? = nil) -> [String: String] {
+  private func asciiApps(in text: String) -> [String] {
+    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    guard let range = patchBlockRange(in: lines) else { return [] }
+    let indent = patchChildIndent(in: lines)
+    var apps = Set<String>()
+    for line in lines[range] where line.hasPrefix(indent) {
+      let raw = line.dropFirst(indent.count)
+      guard raw.first != " ", let colon = raw.firstIndex(of: ":"),
+            let (id, enabled) = asciiMode(String(raw[..<colon]), raw[raw.index(after: colon)...]) else { continue }
+      if enabled { apps.insert(id) } else { apps.remove(id) }
+    }
+    return apps.sorted()
+  }
+
+  private func yamlValues(in text: String) -> [String: String] {
     let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     let range = patchBlockRange(in: lines)
     let indent = range == nil ? " " : patchChildIndent(in: lines)
     var values = [String: String]()
-    var appearance = AppearanceKeys()
+    var paths = PatchKeys()
     for index in range ?? lines.indices {
       let line = lines[index]
       guard line.hasPrefix(indent), let colon = line.firstIndex(of: ":") else { continue }
       let key = String(line[..<colon].dropFirst(indent.count))
       // Patch assignments use last-write wins. A plain schema uses the first nested match.
       let name = range == nil ? String(key.drop(while: { $0.isWhitespace }))
-        : appearance.resolve(key, value: line[line.index(after: colon)...])
+        : paths.resolve(key, value: line[line.index(after: colon)...])
       if name.isEmpty || name.first == " " || name.first == "#" { continue }
-      if let onApp, let (app, enabled) = asciiMode(name, line[line.index(after: colon)...]) {
-        onApp(app, enabled)
-        continue
-      }
       if range == nil && values[name] != nil { continue }
       values[name] = stripYAMLInlineComment(String(line[line.index(after: colon)...]))
     }
@@ -1556,8 +1574,8 @@ final class RimeConfigManager: Sendable {
   // the insertion order produced by prepending each missing key to the map.
   private func applying(_ changes: [(String, String?)], to text: String, asciiApps: [String]? = nil) throws -> String {
     let edits = Dictionary(uniqueKeysWithValues: changes)
-    let editsAppearance = edits.keys.contains("style/capsule") || edits.keys.contains("menu/page_size")
-    let newline = editsAppearance && text.contains("\r\n") ? "\r\n" : "\n"
+    let editsMenu = edits.keys.contains("menu/page_size")
+    let newline = (editsMenu || asciiApps != nil) && text.contains("\r\n") ? "\r\n" : "\n"
     var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     // Appending a second patch key can silently shadow the user's entire map.
     let headers = lines.filter { $0.hasPrefix("patch:") || $0.hasPrefix("\"patch\":") || $0.hasPrefix("'patch':") }
@@ -1574,12 +1592,12 @@ final class RimeConfigManager: Sendable {
     let apps = Set((asciiApps ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
     var missing = apps
     var seen = Set<String>()
-    var appearance = AppearanceKeys()
+    var paths = PatchKeys()
     var groups = Set<String>()
     var updated = try lines[range].compactMap { line -> String? in
       guard line.hasPrefix(indent), let colon = line.firstIndex(of: ":") else { return line }
-      let key = appearance.resolve(String(line[..<colon].dropFirst(indent.count)), value: line[line.index(after: colon)...])
-      if editsAppearance && AppearanceKeys.maps.contains(key) {
+      let key = paths.resolve(String(line[..<colon].dropFirst(indent.count)), value: line[line.index(after: colon)...])
+      if editsMenu && (key == "menu" || key == "menu/+") {
         let value = stripYAMLInlineComment(String(line[line.index(after: colon)...]))
         guard value.isEmpty || value == "{}" else { throw CocoaError(.fileReadCorruptFile) }
         groups.insert(line)
@@ -1597,7 +1615,7 @@ final class RimeConfigManager: Sendable {
       return "\(indent)\(key): \(value)"
     }
     let rules = missing.sorted().map { "\(indent)app_options/\($0)/ascii_mode: true" }
-    // A "style:" map replaces earlier "style/..." patches. Add missing paths
+    // A "menu:" map replaces earlier "menu/..." patches. Add missing paths
     // after the last parent map and keep an emptied map from becoming null.
     var insertion = 0
     if !groups.isEmpty {
@@ -1612,6 +1630,12 @@ final class RimeConfigManager: Sendable {
       }
     }
     updated.insert(contentsOf: added + rules, at: insertion)
+    if !updated.contains(where: { !stripYAMLInlineComment($0).isEmpty }) {
+      // Removing the last app rule must leave a valid Rime patch map.
+      let header = range.lowerBound - 1
+      let end = lines[header].index(lines[header].startIndex, offsetBy: "patch:".count)
+      lines[header].insert(contentsOf: " {}", at: end)
+    }
     lines.replaceSubrange(range, with: updated)
     return lines.joined(separator: newline)
   }

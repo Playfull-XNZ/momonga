@@ -4,183 +4,246 @@ import SwiftUI
 struct AppearancePage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
-  @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @State private var fontOptions: [RimeFontOption] = []
-  @State private var deployFeedback: (ok: Bool, text: String)?
   @State private var confirmReset = false
-
-  private var isDirty: Bool { coordinator.isRimeDraftDirty }
-  private var capsuleOn: Bool { coordinator.rimeDraft.capsuleEnabled }
 
   var body: some View {
     Page(
       title: L("外观", "Appearance"),
-      subtitle: L("候选栏样式与状态提示", "Candidate bar style and status indicators"),
-      bottomPadding: isDirty ? 96 : Metrics.pageBottom
+      subtitle: L("更改即时生效", "Changes apply immediately")
     ) {
       Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
       }
       .controlSize(.small)
-      .disabled(coordinator.isAppearanceAtDefault || !updater.controls.canEditConfiguration)
+      .disabled(coordinator.isAppearanceAtDefault)
     } content: {
-      FormSection(title: L("候选栏", "Candidate Bar")) {
-        Text(coordinator.rimeDraft.hasAppearanceOverrides
-          ? L("内置样式预览", "Built-in Style Preview")
-          : L("实际尺寸预览", "Actual Size Preview"))
-          .font(.rowDetail)
-          .foregroundStyle(.tertiary)
-      } content: {
-        VStack(spacing: 12) {
-          CandidatePreview(snap: coordinator.rimeDraft)
-          Card {
-            ToggleRow(
-              title: L("胶囊样式", "Capsule Style"),
-              detail: L("单行胶囊外观，跟随光标显示", "Single-row capsule bar that follows the cursor"),
-              isOn: $coordinator.rimeDraft.capsuleEnabled
-            )
-            RowDivider()
-            Group {
-              FieldRow(title: L("位置", "Placement"), controlWidth: 210) {
-                SegmentedControl(
-                  selection: $coordinator.rimeDraft.capsulePlacement,
-                  options: [
-                    SegmentOption("auto", L("自动", "Auto")),
-                    SegmentOption("below", L("下方", "Below")),
-                    SegmentOption("inline_right", L("右侧", "Right")),
-                  ],
-                  size: .compact,
-                  distribution: .fill
-                )
-              }
-              RowDivider()
-              FieldRow(title: L("宽度", "Width"), controlWidth: 250) {
-                HStack(spacing: 12) {
-                  Slider(value: Binding(
-                    get: { Double(coordinator.rimeDraft.capsuleWidth) },
-                    set: { coordinator.rimeDraft.capsuleWidth = Int($0.rounded()) }
-                  ), in: 240...600)
-                  .controlSize(.small)
-                  Text("\(coordinator.rimeDraft.capsuleWidth) pt")
-                    .font(.system(size: 13, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .frame(minWidth: 46, alignment: .trailing)
-                }
-              }
-              RowDivider()
-              SettingRow(title: L("高度", "Height")) {
-                ValueStepper(value: $coordinator.rimeDraft.capsuleHeight, range: 22...48, unit: "pt")
-              }
-              RowDivider()
-              ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $coordinator.rimeDraft.capsuleShowChevron)
-            }
-            .opacity(capsuleOn ? 1 : 0.45)
-            .disabled(!capsuleOn)
-            RowDivider()
-            FieldRow(title: L("字体", "Font"), controlWidth: 210) {
-              Picker("", selection: $coordinator.rimeDraft.fontFace) {
-                ForEach(fontOptions) { font in
-                  Text(font.displayName).tag(font.postScriptName)
-                }
-              }
-              .labelsHidden()
-            }
-            RowDivider()
-            SettingRow(title: L("字号", "Font Size")) {
-              ValueStepper(value: $coordinator.rimeDraft.fontPoint, range: 12...28, unit: "pt")
-            }
-            RowDivider()
-            SettingRow(title: L("每页候选", "Candidates per Page")) {
-              ValueStepper(value: $coordinator.rimeDraft.pageSize, range: 3...10, unit: L("个", ""))
-            }
-          }
-        }
-      }
-
-      FormSection(L("状态提示", "Status Indicators")) {
-        Card {
-          ToggleRow(
-            title: L("菜单栏中英文图标", "Menu Bar Mode Indicator"),
-            detail: L("在系统菜单栏显示当前中英文输入状态", "Show the current Chinese or English input mode in the menu bar"),
-            isOn: Binding(
-              get: { !coordinator.rimeDraft.hideMenuStatusIcon },
-              set: { coordinator.rimeDraft.hideMenuStatusIcon = !$0 }
-            )
-          )
-          RowDivider()
-          ToggleRow(
-            title: L("切换提示", "Switch Indicator"),
-            detail: L("切换中英文或拼音方案时显示浮动提示", "Show a floating indicator when switching input mode or Pinyin scheme"),
-            isOn: Binding(
-              get: { !coordinator.rimeDraft.hideStatusPopup },
-              set: { coordinator.rimeDraft.hideStatusPopup = !$0 }
-            )
-          )
-        }
-      }
-
-      if let deployFeedback {
-        ResultLine(ok: deployFeedback.ok, text: deployFeedback.text)
-          .padding(.horizontal, 4)
-      }
+      AppearanceControls(appearance: $coordinator.rimeDraft.appearance)
     }
-    .overlay(alignment: .bottom) {
-      if isDirty {
-        DeployBar(
-          revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
-          deploy: {
-            guard updater.controls.canEditConfiguration else { return }
-            Task {
-              let ok = await coordinator.deployRimeDraft()
-              flashDeploy(ok, ok ? L("输入法设置已保存并重新部署", "Input method settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
-            }
-          }
-        )
-        .disabled(!updater.controls.canEditConfiguration)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
-      }
-    }
-    .animation(.snappy(duration: 0.25), value: isDirty)
-    .onAppear(perform: refresh)
-    .onChange(of: coordinator.rimeDraft.fontFace) { _, newFace in
-      fontOptions = RimeConfigManager.shared.availableCandidateFonts(including: newFace)
-    }
+    .onDisappear { coordinator.flushAppearance() }
     .alert(L("恢复默认外观？", "Reset Appearance to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
-        guard updater.controls.canEditConfiguration else {
-          flashDeploy(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
-          return
-        }
-        Task {
-          let ok = await coordinator.resetAppearanceToDefaults()
-          flashDeploy(ok, ok ? L("已恢复默认外观并重新部署", "Appearance reset and redeployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
-        }
+        Task { await coordinator.resetAppearanceToDefaults() }
       }
     } message: {
-      Text(L("恢复内置候选栏和默认状态提示，停用自定义外观并保留主题预设。其他页面的未保存更改会保留。", "Restore the built-in candidate bar and default indicators. Custom styling will be turned off. Saved presets and unsaved changes on other pages will be kept."))
-    }
-  }
-
-  private func refresh() {
-    coordinator.refreshSystemStatus()
-    fontOptions = RimeConfigManager.shared.availableCandidateFonts(including: coordinator.rimeDraft.fontFace)
-  }
-
-  private func flashDeploy(_ ok: Bool, _ text: String) {
-    withAnimation(.snappy) { deployFeedback = (ok, text) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-      if deployFeedback?.text == text { withAnimation(.snappy) { deployFeedback = nil } }
+      Text(L("将候选栏、听写浮窗和状态提示恢复为默认外观，保留其他页面的更改。", "Reset the candidate bar, dictation overlay and status indicators. Changes on other pages will be kept."))
     }
   }
 }
 
-// MARK: - Live candidate preview (1:1 point scale)
+struct AppearanceControls: View {
+  @Binding var appearance: CandidateAppearance
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+  private static let fonts = [
+    ("PingFangSC-Regular", "苹方 · 常规", "PingFang SC Regular"),
+    ("PingFangSC-Medium", "苹方 · 中等", "PingFang SC Medium"),
+    ("HiraginoSansGB-W3", "冬青黑体", "Hiragino Sans GB"),
+    ("STHeitiSC-Light", "华文黑体", "Heiti SC"),
+    ("STSongti-SC-Regular", "宋体", "Songti SC"),
+    ("STKaitiSC-Regular", "楷体", "Kaiti SC"),
+    ("LXGWWenKai-Regular", "霞鹜文楷", "LXGW WenKai"),
+    ("MiSans-Regular", "MiSans", "MiSans"),
+    ("SourceHanSansSC-Regular", "思源黑体", "Source Han Sans"),
+  ].filter { NSFont(name: $0.0, size: 14) != nil }
+
+  var body: some View {
+    FormSection(
+      L("候选栏与听写浮窗", "Candidate Bar & Dictation Overlay"),
+      footer: reduceTransparency
+        ? L("系统已开启“降低透明度”，玻璃效果会减弱。", "Reduce Transparency is on in System Settings. Glass effects will be less pronounced.")
+        : nil
+    ) {
+      VStack(spacing: 12) {
+        CandidatePreview(appearance: appearance, showsVoice: true)
+        sharedStyle
+      }
+    }
+
+    FormSection(L("候选栏", "Candidate Bar")) {
+      Card {
+        FieldRow(title: L("位置", "Placement"), controlWidth: 250) {
+          SegmentedControl(
+            selection: $appearance.capsulePlacement,
+            options: [
+              SegmentOption("auto", L("自动", "Auto")),
+              SegmentOption("below", L("下方", "Below")),
+              SegmentOption("inline_right", L("右侧", "Right")),
+            ],
+            size: .compact,
+            distribution: .fill
+          )
+        }
+        RowDivider()
+        FieldRow(title: L("宽度", "Width"), controlWidth: 250) {
+          HStack(spacing: 12) {
+            Slider(value: Binding(
+              get: { Double(appearance.capsuleWidth) },
+              set: { appearance.capsuleWidth = Int($0.rounded()) }
+            ), in: 240...600)
+            .controlSize(.small)
+            .accessibilityLabel(L("候选栏宽度", "Candidate Bar Width"))
+            Text("\(appearance.capsuleWidth) pt")
+              .font(.system(size: 13, weight: .medium))
+              .monospacedDigit()
+              .foregroundStyle(.primary)
+              .frame(minWidth: 46, alignment: .trailing)
+          }
+        }
+        RowDivider()
+        SettingRow(title: L("高度", "Height")) {
+          ValueStepper(value: $appearance.capsuleHeight, range: 22...48, unit: "pt")
+        }
+        RowDivider()
+        FieldRow(title: L("字体", "Font"), controlWidth: 250) {
+          Picker(L("字体", "Font"), selection: $appearance.fontFace) {
+            if !Self.fonts.contains(where: { $0.0 == appearance.fontFace }) {
+              Text(appearance.fontFace).tag(appearance.fontFace)
+            }
+            ForEach(Self.fonts, id: \.0) { face, zh, en in
+              Text(L(zh, en)).tag(face)
+            }
+          }
+          .labelsHidden()
+        }
+        RowDivider()
+        SettingRow(title: L("字号", "Font Size")) {
+          ValueStepper(value: $appearance.fontPoint, range: 12...28, unit: "pt")
+        }
+        RowDivider()
+        ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $appearance.capsuleShowChevron)
+      }
+    }
+
+    FormSection(L("状态提示", "Status Indicators")) {
+      Card {
+        ToggleRow(
+          title: L("菜单栏中英文图标", "Menu Bar Mode Indicator"),
+          detail: L("在系统菜单栏显示当前中英文输入状态", "Show the current Chinese or English input mode in the menu bar"),
+          isOn: Binding(
+            get: { !appearance.hideMenuStatusIcon },
+            set: { appearance.hideMenuStatusIcon = !$0 }
+          )
+        )
+        RowDivider()
+        ToggleRow(
+          title: L("切换提示", "Switch Indicator"),
+          detail: L("切换中英文或拼音方案时显示浮动提示", "Show a floating indicator when switching input mode or Pinyin scheme"),
+          isOn: Binding(
+            get: { !appearance.hideStatusPopup },
+            set: { appearance.hideStatusPopup = !$0 }
+          )
+        )
+      }
+    }
+  }
+
+  private var sharedStyle: some View {
+    Card {
+      FieldRow(title: L("显示模式", "Appearance"), controlWidth: 250) {
+        SegmentedControl(selection: $appearance.mode, options: [
+          SegmentOption(.system, L("跟随系统", "System")),
+          SegmentOption(.light, L("浅色", "Light"), symbol: "sun.max"),
+          SegmentOption(.dark, L("深色", "Dark"), symbol: "moon"),
+        ])
+      }
+      RowDivider()
+      HStack(spacing: 10) {
+        Text(L("强调色", "Accent Color")).font(.rowTitle)
+        ColorPicker(L("自定义强调色", "Custom Accent Color"), selection: Binding(
+          get: { Color(nsColor: appearance.accentColor) },
+          set: { color in
+            var updated = appearance
+            updated.customColor = NSColor(color)
+            updated.accent = .custom
+            appearance = updated
+          }
+        ), supportsOpacity: false)
+        .labelsHidden()
+        .controlSize(.small)
+        .fixedSize()
+        .help(L("选取颜色后自动切换到自定义", "Choosing a color switches the accent to Custom"))
+        Spacer(minLength: 16)
+        SegmentedControl(selection: $appearance.accent, options: [
+          SegmentOption(.blue, L("蓝色", "Blue")),
+          SegmentOption(.system, L("跟随系统", "System")),
+          SegmentOption(.custom, L("自定义", "Custom")),
+        ])
+        .frame(width: 250)
+      }
+      .padding(.horizontal, Metrics.rowInset)
+      .padding(.vertical, 10)
+      .frame(minHeight: 48)
+      RowDivider()
+      FieldRow(title: L("形状", "Shape"), controlWidth: 250) {
+        SegmentedControl(selection: $appearance.shape, options: [
+          SegmentOption(.capsule, L("胶囊", "Capsule"), symbol: "capsule"),
+          SegmentOption(.rounded, L("圆角矩形", "Rounded"), symbol: "rectangle"),
+        ])
+      }
+      RowDivider()
+      FieldRow(title: L("玻璃效果", "Glass"), controlWidth: 250) {
+        GlassSlider(selection: $appearance.glass)
+      }
+    }
+  }
+}
+
+struct GlassSlider: View {
+  typealias Glass = CandidateAppearance.Glass
+  @Binding var selection: Glass
+
+  var position: Binding<Double> {
+    Binding(
+      get: { selection == .clear ? 0 : (selection == .regular ? 1 : 2) },
+      set: { selection = $0 < 0.5 ? .clear : ($0 < 1.5 ? .regular : .dense) }
+    )
+  }
+
+  private func label(_ glass: Glass) -> String {
+    switch glass {
+    case .clear: return L("通透", "Clear")
+    case .regular: return L("标准", "Regular")
+    case .dense: return L("厚实", "Dense")
+    }
+  }
+
+  private func endpoint(_ glass: Glass) -> some View {
+    let symbol: String
+    if glass == .dense {
+      symbol = "capsule.on.rectangle.fill"
+    } else if #available(macOS 27.0, *) {
+      symbol = "capsule.on.rectangle.liquid.glass"
+    } else {
+      symbol = "capsule.on.rectangle"
+    }
+    return Image(systemName: symbol)
+      .font(.system(size: 13))
+      .foregroundStyle(.secondary)
+      .frame(width: 16, height: 20)
+      .contentShape(Rectangle())
+      .onTapGesture { selection = glass }
+      .accessibilityHidden(true)
+  }
+
+  var body: some View {
+    HStack(spacing: 5.5) {
+      endpoint(.clear)
+      Slider(value: position, in: 0...2, step: 1)
+        .controlSize(.regular)
+        .accessibilityLabel(L("玻璃效果", "Glass"))
+        .accessibilityValue(label(selection))
+      endpoint(.dense)
+    }
+  }
+}
+
+// MARK: - Live candidate preview
 
 struct CandidatePreview: View {
-  let snap: RimeSettingsSnapshot
+  let appearance: CandidateAppearance
   var loops: Bool = false
+  var showsVoice: Bool = false
   @State private var containerWidth: CGFloat = 460
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -212,44 +275,55 @@ struct CandidatePreview: View {
   var body: some View {
     let inset: CGFloat = 28
     let spacing: CGFloat = 10
-    let available = min(containerWidth, Metrics.column) - 2 * inset
-    let wantsRight = snap.capsulePlacement == "inline_right" || snap.capsulePlacement == "right"
-    let isRight = snap.capsuleEnabled && wantsRight && available >= Self.lineWidth + spacing + 240
-    let indent = isRight ? Self.lineWidth + spacing : min(Self.indent, max(0, available - 240))
-    let width = min(CGFloat(snap.capsuleWidth), max(240, available - indent))
-    let style = previewStyle(width: width)
-    let barHeight = snap.capsuleEnabled
-      ? SquirrelCapsuleView.barHeight(for: style)
-      : max(style.font.pointSize + 12, 28)
-    let words = Array(candidates.prefix(max(3, min(10, snap.pageSize))))
-    let bar = candidateBar(style: style, words: words, height: barHeight, inline: isRight)
-      .frame(width: width, height: barHeight)
-      .allowsHitTesting(false)
-      .shadow(color: .black.opacity(scheme == .dark ? 0.48 : 0.12), radius: 14, y: 6)
-      .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 2, y: 1)
+    let available = max(240, floor(min(containerWidth, Metrics.column) - 2 * inset))
+    let isRight = appearance.capsulePlacement == "inline_right" && available >= Self.lineWidth + spacing + 240
+    let room = isRight ? available - Self.lineWidth - spacing : available
+    let width = min(CGFloat(appearance.capsuleWidth), room)
+    let indent = isRight ? 0 : min(Self.indent, available - width)
+    let style = previewStyle(width: Int(width))
+    let barHeight = SquirrelCapsuleView.barHeight(for: style)
+    let layout = isRight
+      ? AnyLayout(HStackLayout(spacing: spacing))
+      : AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
 
-    ZStack(alignment: .leading) {
-      Color.editorSurface
-
-      if isRight {
-        HStack(alignment: .center, spacing: spacing) {
-          compositionLine
-          bar
-        }
-        .padding(.horizontal, inset)
-        .padding(.vertical, 24)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-      } else {
-        VStack(alignment: .leading, spacing: spacing) {
-          compositionLine
-          bar.padding(.leading, indent)
-        }
-        .padding(.horizontal, inset)
-        .padding(.vertical, 24)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    VStack(spacing: 20) {
+      layout {
+        compositionLine
+        NativeCandidatePreview(style: style, words: candidates, inline: isRight)
+          .frame(width: width, height: barHeight)
+          .allowsHitTesting(false)
+          .shadow(color: .black.opacity(scheme == .dark ? 0.48 : 0.12), radius: 14, y: 6)
+          .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 2, y: 1)
+          .padding(.leading, indent)
+      }
+      .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(64, barHeight + 30), alignment: .leading)
+      if showsVoice {
+        VoicePillPreview(appearance: appearance)
       }
     }
-    .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(112, barHeight + 78), alignment: .leading)
+    .padding(.horizontal, inset)
+    .padding(.vertical, 24)
+    .background {
+      Color.editorSurface
+      if showsVoice {
+        // Both samples cross the same bands so changes in blur stay visible.
+        LinearGradient(colors: [.blue.opacity(0.05), .cyan.opacity(0.27), .indigo.opacity(0.38)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+        Ellipse()
+          .fill(LinearGradient(colors: [.indigo.opacity(0.46), .blue.opacity(0.06)],
+                               startPoint: .top, endPoint: .bottom))
+          .scaleEffect(x: 1.25, y: 1.6)
+          .rotationEffect(.degrees(-22))
+          .offset(x: 90, y: 86)
+        Ellipse()
+          .fill(LinearGradient(colors: [.cyan.opacity(0.48), .blue.opacity(0.04)],
+                               startPoint: .top, endPoint: .bottom))
+          .overlay { Ellipse().stroke(.white.opacity(scheme == .dark ? 0.28 : 0.65), lineWidth: 2.5) }
+          .scaleEffect(x: 1.25, y: 1.6)
+          .rotationEffect(.degrees(-22))
+          .offset(x: 90, y: 154)
+      }
+    }
     .onGeometryChange(for: CGFloat.self) { proxy in
       proxy.size.width
     } action: { newWidth in
@@ -259,7 +333,8 @@ struct CandidatePreview: View {
     }
     .clipShape(RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous))
     .cardSurface()
-    .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: snap)
+    // AppKit repacks immediately. Interpolating its frame would clip the new row.
+    .animation(nil, value: appearance)
     .task(id: reduceMotion) {
       guard !reduceMotion else { return }
       while !Task.isCancelled {
@@ -297,43 +372,10 @@ struct CandidatePreview: View {
     .fixedSize()
   }
 
-  private func previewStyle(width: CGFloat) -> CapsuleStyle {
-    let style = CapsuleStyle(fontFace: snap.fontFace, fontPoint: snap.fontPoint)
-    style.capsuleWidth = width
-    style.capsuleHeight = CGFloat(snap.capsuleHeight)
-    style.capsuleShowChevron = snap.capsuleShowChevron
-    return style
-  }
-
-  @ViewBuilder
-  private func candidateBar(style: CapsuleStyle, words: [String], height: CGFloat, inline: Bool) -> some View {
-    if snap.capsuleEnabled {
-      NativeCandidatePreview(style: style, words: words, inline: inline)
-    } else {
-      // The legacy, non-capsule panel uses its own text layout.
-      HStack(spacing: max(11, style.font.pointSize * 0.65)) {
-        ForEach(Array(words.enumerated()), id: \.offset) { i, word in
-          HStack(spacing: 4.5) {
-            Text("\(i + 1)")
-              .font(Font(style.capsuleLabelFont))
-              .foregroundStyle(i == 0 ? Color.white.opacity(0.84) : Color.secondary)
-            Text(word)
-              .font(Font(style.font))
-              .foregroundStyle(i == 0 ? Color.white : Color.primary)
-          }
-          .padding(.horizontal, i == 0 ? 5 : 1)
-          .frame(height: height - 5)
-          .background {
-            if i == 0 { RoundedRectangle(cornerRadius: 5).fill(Color.accentColor) }
-          }
-          .fixedSize()
-        }
-      }
-      .padding(.horizontal, 2.5)
-      .frame(width: style.capsuleWidth, height: height, alignment: .leading)
-      .clipped()
-      .modifier(CandidateSurface(shape: RoundedRectangle(cornerRadius: 8)))
-    }
+  private func previewStyle(width: Int) -> CapsuleStyle {
+    var preview = appearance
+    preview.capsuleWidth = width
+    return CapsuleStyle(appearance: preview)
   }
 }
 
@@ -355,19 +397,9 @@ struct NativeCandidatePreview: NSViewRepresentable {
     let rows = SquirrelCapsuleView.packRows(items: items, theme: style, expanded: false)
     bar.configureDynamic(theme: style, rows: rows, expanded: false, activeRow: 0, activeCol: 0,
                          scrollTopRow: 0, hasMoreCandidates: true, chevronPointsUp: inline)
-    SquirrelCapsuleView.updateBackground(surface, radius: bar.fittedSize.height / 2)
+    SquirrelCapsuleView.updateBackground(
+      surface, radius: style.appearance.cornerRadius(for: bar.fittedSize.height), appearance: style.appearance
+    )
     bar.frame = surface.bounds
-  }
-}
-
-private struct CandidateSurface: ViewModifier {
-  let shape: RoundedRectangle
-
-  func body(content: Content) -> some View {
-    if #available(macOS 26.0, *) {
-      content.glassEffect(.regular, in: shape)
-    } else {
-      content.background(.regularMaterial, in: shape)
-    }
   }
 }

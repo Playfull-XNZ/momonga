@@ -8,15 +8,34 @@
 import AppKit
 
 final class SquirrelPanel: NSPanel {
-  private let view: SquirrelView
-  private let back: NSView
-  private let capsuleView: SquirrelCapsuleView
+  private let surface = CandidateGlassSurface(frame: .zero)
+  private let preeditLine = PreeditLine()
+  private let capsuleView = SquirrelCapsuleView(frame: .zero)
   private let capsuleBack: NSView
-  private var isShowingCapsule = false
-  private var capsuleUsesGlobalIndices = true
   private var wasCapsuleExpanded = false
-  private var pressedCapsuleTarget: SquirrelCapsuleView.HitTarget?
+  private(set) var activeTheme = CapsuleStyle()
+  private enum Target: Equatable {
+    case preedit(Int)
+    case capsule(SquirrelCapsuleView.HitTarget)
+  }
+  private var pressedTarget: Target?
   weak var inputController: SquirrelInputController?
+
+  // A Rime page is indexed locally. A dynamically fetched grid uses global
+  // candidate indices, even after duplicate display strings are filtered.
+  private struct Page {
+    let items: [CapsuleCandidateItem]
+    let highlighted: Int
+    let number: Int
+    let last: Bool
+  }
+  private var page: Page?
+  private var scrollDirection: CGVector = .zero
+  private var scrollTime: Date = .distantPast
+  private var statusMessage = ""
+  private var visibleStatus = ""
+  private var statusTimer: Timer?
+
   // The same browser can have two windows at the same line height.
   // Use the stable start of the preedit, not its growing right edge.
   private struct PlacementKey: Equatable {
@@ -38,34 +57,13 @@ final class SquirrelPanel: NSPanel {
   var endPosition: NSRect = .zero
   var clientBundleID: String = ""
   private var screenRect: NSRect = .zero
-  private var maxHeight: CGFloat = 0
-
-  private var statusMessage: String = ""
-  private var statusTimer: Timer?
-
-  private var preedit: String = ""
-  private var selRange: NSRange = .empty
-  private var caretPos: Int = 0
-  private var candidates: [String] = .init()
-  private var comments: [String] = .init()
-  private var labels: [String] = .init()
-  private var index: Int = 0
-  private var cursorIndex: Int = 0
-  private var scrollDirection: CGVector = .zero
-  private var scrollTime: Date = .distantPast
-  private var page: Int = 0
-  private var lastPage: Bool = true
-  private var pagingUp: Bool?
 
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
 
   init(position: NSRect) {
     self.position = position
-    self.view = SquirrelView(frame: position)
-    self.back = Self.makeBackgroundView()
-    self.capsuleView = SquirrelCapsuleView(frame: .zero)
-    self.capsuleBack = capsuleView.makeBackgroundView()
+    self.capsuleBack = capsuleView.makeBackgroundView(content: surface)
     super.init(contentRect: position, styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
     self.level = .init(Int(max(CGShieldingWindowLevel(), Int32(CGWindowLevelForKey(.popUpMenuWindow)))) + 1)
     self.hidesOnDeactivate = false
@@ -75,123 +73,87 @@ final class SquirrelPanel: NSPanel {
     self.isOpaque = false
     self.backgroundColor = .clear
     self.ignoresMouseEvents = true
-    back.wantsLayer = true
-    back.layer?.mask = view.shape
-    capsuleBack.isHidden = true
+    capsuleView.autoresizingMask = [.width, .height]
+    surface.addSubview(capsuleView)
+    surface.addSubview(preeditLine)
+    surface.addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
+                                         owner: self, userInfo: nil))
+    preeditLine.isHidden = true
     capsuleBack.autoresizingMask = [.width, .height]
     let contentView = NSView()
-    contentView.addSubview(back)
-    contentView.addSubview(view)
-    contentView.addSubview(view.textView)
     contentView.addSubview(capsuleBack)
     self.contentView = contentView
   }
 
-  var linear: Bool {
-    view.currentTheme.linear
-  }
-  var vertical: Bool {
-    view.currentTheme.vertical
-  }
-  var inlinePreedit: Bool {
-    view.currentTheme.inlinePreedit
-  }
-  var inlineCandidate: Bool {
-    view.currentTheme.inlineCandidate
-  }
-  var usesDynamicCapsule: Bool {
-    let t = view.currentTheme
-    return t.capsule && t.linear && !t.vertical
-  }
-  var activeTheme: SquirrelTheme {
-    view.currentTheme
-  }
-  var hasPendingStatusMessage: Bool {
-    !statusMessage.isEmpty
-  }
-  var isShowingStatusToast: Bool {
-    statusTimer != nil
-  }
-
-  // swiftlint:disable:next cyclomatic_complexity
-  override func sendEvent(_ event: NSEvent) {
-    if isShowingCapsule {
-      switch event.type {
-      case .leftMouseDown:
-        pressedCapsuleTarget = capsuleView.hitTestElement(at: capsuleMousePosition())
-      case .leftMouseUp:
-        let target = capsuleView.hitTestElement(at: capsuleMousePosition())
-        if let target, target == pressedCapsuleTarget {
-          switch target {
-          case .candidate(_, _, let globalIndex):
-            if capsuleUsesGlobalIndices {
-              _ = inputController?.selectGlobalCandidate(globalIndex)
-            } else {
-              _ = inputController?.selectCandidate(globalIndex)
-            }
-          case .chevron:
-            inputController?.toggleCapsuleExpand()
-          }
-        }
-        pressedCapsuleTarget = nil
-      case .mouseEntered:
-        acceptsMouseMovedEvents = true
-      case .mouseExited:
-        acceptsMouseMovedEvents = false
-        capsuleView.setHoveredTarget(nil)
-        pressedCapsuleTarget = nil
-      case .mouseMoved:
-        capsuleView.setHoveredTarget(capsuleView.hitTestElement(at: capsuleMousePosition()))
-      case .scrollWheel:
-        handleScrollWheel(event)
-      default:
-        break
-      }
-      super.sendEvent(event)
-      return
+  func applyAppearance(_ appearance: CandidateAppearance) {
+    guard appearance.normalized != activeTheme.appearance else { return }
+    activeTheme = CapsuleStyle(appearance: appearance)
+    preeditLine.accent = activeTheme.appearance.accentColor
+    pressedTarget = nil
+    guard isVisible else { return }
+    if let page {
+      preeditLine.configure(preeditLine.text.string, selection: preeditLine.selection,
+                            caret: preeditLine.caret, font: activeTheme.font)
+      layoutPage(page)
+    } else if isShowingStatusToast {
+      capsuleView.configureStatus(theme: activeTheme, message: visibleStatus)
+      showCapsule()
     }
+  }
 
+  var hasPendingStatusMessage: Bool { !statusMessage.isEmpty }
+  var isShowingStatusToast: Bool { statusTimer != nil }
+
+  private func target(at point: NSPoint) -> Target? {
+    if !preeditLine.isHidden,
+       let offset = preeditLine.index(at: preeditLine.convert(point, from: nil)) {
+      return .preedit(offset)
+    }
+    guard !capsuleView.isHidden else { return nil }
+    return capsuleView.hitTestElement(at: capsuleView.convert(point, from: nil)).map(Target.capsule)
+  }
+
+  private func activate(_ target: Target) {
+    switch target {
+    case .preedit(let index):
+      if index != preeditLine.caret {
+        _ = inputController?.moveCaret(forward: index < preeditLine.caret)
+      }
+    case .capsule(.candidate(_, _, let index)):
+      if page != nil {
+        _ = inputController?.selectCandidate(index)
+      } else {
+        _ = inputController?.selectGlobalCandidate(index)
+      }
+    case .capsule(.chevron):
+      if page != nil {
+        _ = inputController?.page(up: false)
+      } else {
+        inputController?.toggleCapsuleExpand()
+      }
+    }
+  }
+
+  override func sendEvent(_ event: NSEvent) {
+    guard isVisible, !ignoresMouseEvents else { super.sendEvent(event); return }
     switch event.type {
     case .leftMouseDown:
-      let (index, _, pagingUp) =  view.click(at: mousePosition())
-      if let pagingUp {
-        self.pagingUp = pagingUp
-      } else {
-        self.pagingUp = nil
-      }
-      if let index, index >= 0 && index < candidates.count {
-        self.index = index
-      }
+      pressedTarget = target(at: event.locationInWindow)
     case .leftMouseUp:
-      let (index, preeditIndex, pagingUp) = view.click(at: mousePosition())
-
-      if let pagingUp, pagingUp == self.pagingUp {
-        _ = inputController?.page(up: pagingUp)
-      } else {
-        self.pagingUp = nil
-      }
-      if let preeditIndex, preeditIndex >= 0 && preeditIndex < preedit.utf16.count {
-        if preeditIndex < caretPos {
-          _ = inputController?.moveCaret(forward: true)
-        } else if preeditIndex > caretPos {
-          _ = inputController?.moveCaret(forward: false)
-        }
-      }
-      if let index, index == self.index && index >= 0 && index < candidates.count {
-        _ = inputController?.selectCandidate(index)
-      }
+      let pressed = pressedTarget
+      pressedTarget = nil
+      if let pressed, target(at: event.locationInWindow) == pressed { activate(pressed) }
     case .mouseEntered:
       acceptsMouseMovedEvents = true
     case .mouseExited:
       acceptsMouseMovedEvents = false
-      if cursorIndex != index {
-        update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
-      }
-      pagingUp = nil
+      capsuleView.setHoveredTarget(nil)
+      pressedTarget = nil
     case .mouseMoved:
-      let (index, _, _) = view.click(at: mousePosition())
-      if let index = index, cursorIndex != index && index >= 0 && index < candidates.count {
-        update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels, highlighted: index, page: page, lastPage: lastPage, update: false)
+      if case .capsule(let slot) = target(at: event.locationInWindow) {
+        capsuleView.setHoveredTarget(slot)
+      } else {
+        capsuleView.setHoveredTarget(nil)
       }
     case .scrollWheel:
       handleScrollWheel(event)
@@ -202,59 +164,35 @@ final class SquirrelPanel: NSPanel {
   }
 
   private func handleScrollWheel(_ event: NSEvent) {
-    if isShowingCapsule {
-      if event.phase == .began {
-        scrollDirection = .zero
-      } else if event.phase == .ended || (event.phase == .init(rawValue: 0) && event.momentumPhase != .init(rawValue: 0)) {
-        if abs(scrollDirection.dy) > 10 {
-          inputController?.scrollCapsuleGrid(down: scrollDirection.dy < 0)
-        }
-        scrollDirection = .zero
-      } else if event.phase == .init(rawValue: 0) && event.momentumPhase == .init(rawValue: 0) {
-        if scrollTime.timeIntervalSinceNow < -1 {
-          scrollDirection = .zero
-        }
-        scrollTime = .now
-        if (scrollDirection.dy >= 0 && event.scrollingDeltaY > 0) || (scrollDirection.dy <= 0 && event.scrollingDeltaY < 0) {
-          scrollDirection.dy += event.scrollingDeltaY
-        } else {
-          scrollDirection = .zero
-        }
-        if abs(scrollDirection.dy) > 10 {
-          inputController?.scrollCapsuleGrid(down: scrollDirection.dy < 0)
-          scrollDirection = .zero
-        }
-      } else {
-        scrollDirection.dy += event.scrollingDeltaY
-      }
+    if event.phase == .began || event.phase == .cancelled {
+      scrollDirection = .zero
       return
     }
-    if event.phase == .began {
-      scrollDirection = .zero
-    } else if event.phase == .ended || (event.phase == .init(rawValue: 0) && event.momentumPhase != .init(rawValue: 0)) {
-      if abs(scrollDirection.dx) > abs(scrollDirection.dy) && abs(scrollDirection.dx) > 10 {
-        _ = inputController?.page(up: (scrollDirection.dx < 0) == vertical)
-      } else if abs(scrollDirection.dx) < abs(scrollDirection.dy) && abs(scrollDirection.dy) > 10 {
-        _ = inputController?.page(up: scrollDirection.dy > 0)
-      }
-      scrollDirection = .zero
-    } else if event.phase == .init(rawValue: 0) && event.momentumPhase == .init(rawValue: 0) {
-      if scrollTime.timeIntervalSinceNow < -1 {
+    let wheel = event.phase.isEmpty && event.momentumPhase.isEmpty
+    if wheel {
+      if scrollTime.timeIntervalSinceNow < -1 || scrollDirection.dy * event.scrollingDeltaY < 0 {
         scrollDirection = .zero
       }
       scrollTime = .now
-      if (scrollDirection.dy >= 0 && event.scrollingDeltaY > 0) || (scrollDirection.dy <= 0 && event.scrollingDeltaY < 0) {
-        scrollDirection.dy += event.scrollingDeltaY
-      } else {
-        scrollDirection = .zero
-      }
-      if abs(scrollDirection.dy) > 10 {
-        _ = inputController?.page(up: scrollDirection.dy > 0)
-        scrollDirection = .zero
-      }
-    } else {
+    }
+    if event.momentumPhase.isEmpty {
       scrollDirection.dx += event.scrollingDeltaX
       scrollDirection.dy += event.scrollingDeltaY
+    }
+    guard wheel || event.phase == .ended || !event.momentumPhase.isEmpty else { return }
+    let horizontal = page != nil && abs(scrollDirection.dx) > abs(scrollDirection.dy)
+    let delta = horizontal ? scrollDirection.dx : scrollDirection.dy
+    if !wheel || abs(delta) > 10 { scrollDirection = .zero }
+    if abs(delta) > 10 { scroll(down: delta < 0) }
+  }
+
+  private func scroll(down: Bool) {
+    guard let page else {
+      inputController?.scrollCapsuleGrid(down: down)
+      return
+    }
+    if down ? !page.last : page.number > 0 {
+      _ = inputController?.page(up: !down)
     }
   }
 
@@ -262,20 +200,20 @@ final class SquirrelPanel: NSPanel {
     statusTimer?.invalidate()
     statusTimer = nil
     statusMessage = ""
-    pressedCapsuleTarget = nil
-    pagingUp = nil
+    visibleStatus = ""
+    pressedTarget = nil
+    scrollDirection = .zero
     wasCapsuleExpanded = false
+    page = nil
+    preeditLine.clear()
     ignoresMouseEvents = true
-    if isVisible {
-      orderOut(nil)
-    }
-    maxHeight = 0
+    if isVisible { orderOut(nil) }
   }
 
   /// Avoid extra IMK XPC end-of-preedit queries when the capsule is known to place below the line.
   func needsEndPosition(for bundleID: String, startPos: NSRect, expanded: Bool) -> Bool {
-    guard usesDynamicCapsule, !expanded, startPos.height > 0 else { return false }
-    switch view.currentTheme.capsulePlacement {
+    guard !expanded, startPos.height > 0 else { return false }
+    switch activeTheme.capsulePlacement {
     case .below:
       return false
     case .inlineRight:
@@ -306,249 +244,89 @@ final class SquirrelPanel: NSPanel {
     hasMoreCandidates: Bool,
     animated: Bool = false
   ) {
-    if rows.isEmpty {
-      if !statusMessage.isEmpty {
-        show(status: statusMessage)
-        statusMessage = ""
-      } else if statusTimer == nil {
-        hide()
-      }
-      return
-    }
-    statusMessage = ""
-    statusTimer?.invalidate()
-    statusTimer = nil
-
-    let theme = view.currentTheme
-    ignoresMouseEvents = false
-    capsuleUsesGlobalIndices = true
+    guard !rows.isEmpty else { showPendingStatusOrHide(); return }
+    beginCandidates()
+    page = nil
+    preeditLine.clear()
+    capsuleView.isHidden = false
     capsuleView.configureDynamic(
-      theme: theme,
-      rows: rows,
-      expanded: expanded,
-      activeRow: activeRow,
-      activeCol: activeCol,
-      scrollTopRow: scrollTopRow,
-      hasMoreCandidates: hasMoreCandidates,
-      chevronPointsUp: false,
-      animated: animated
+      theme: activeTheme, rows: rows, expanded: expanded,
+      activeRow: activeRow, activeCol: activeCol, scrollTopRow: scrollTopRow,
+      hasMoreCandidates: hasMoreCandidates, chevronPointsUp: false, animated: animated
     )
-    showCapsule(theme: theme, expanded: expanded, animated: animated)
+    showCapsule(expanded: expanded, animated: animated)
   }
 
-  // swiftlint:disable:next cyclomatic_complexity function_parameter_count
-  func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted index: Int, page: Int, lastPage: Bool, update: Bool) {
-    if update {
-      self.preedit = preedit
-      self.selRange = selRange
-      self.caretPos = caretPos
-      self.candidates = candidates
-      self.comments = comments
-      self.labels = labels
-      self.index = index
-      self.page = page
-      self.lastPage = lastPage
+  // Rime's no_inline mode leaves a placeholder in the editor. Display the
+  // full current page and its preedit together without changing the selection.
+  func update(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String],
+              labels: [String], highlighted index: Int, page: Int, lastPage: Bool) {
+    guard !candidates.isEmpty || !preedit.isEmpty else { showPendingStatusOrHide(); return }
+    beginCandidates()
+    preeditLine.configure(preedit, selection: selRange, caret: caretPos, font: activeTheme.font)
+    let items = candidates.enumerated().map { i, text in
+      CapsuleCandidateItem(globalIndex: i, text: text, label: labels.indices.contains(i) ? labels[i] : String((i + 1) % 10))
     }
-    cursorIndex = index
+    layoutPage(Page(items: items, highlighted: index, number: page, last: lastPage))
+  }
 
-    if !candidates.isEmpty || !preedit.isEmpty {
-      statusMessage = ""
-      statusTimer?.invalidate()
-      statusTimer = nil
-    } else {
-      if !statusMessage.isEmpty {
-        show(status: statusMessage)
-        statusMessage = ""
-      } else if statusTimer == nil {
-        hide()
-      }
-      return
+  private func layoutPage(_ page: Page) {
+    self.page = page
+    var rows = SquirrelCapsuleView.packRows(items: page.items, theme: activeTheme, expanded: false)
+    let expanded = (rows.first?.items.count ?? 0) < page.items.count
+    if expanded {
+      rows = SquirrelCapsuleView.packRows(items: page.items, theme: activeTheme, expanded: true)
     }
-
-    let theme = view.currentTheme
-    ignoresMouseEvents = false
-    currentScreen()
-
-    if theme.capsule && theme.linear && !theme.vertical && preedit.isEmpty && !candidates.isEmpty {
-      capsuleUsesGlobalIndices = false
-      let items = candidates.enumerated().map { idx, text in
-        CapsuleCandidateItem(globalIndex: idx, text: text)
-      }
-      let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: false)
+    capsuleView.isHidden = rows.isEmpty
+    if !rows.isEmpty {
+      let row = rows.firstIndex { $0.items.contains { $0.globalIndex == page.highlighted } } ?? 0
+      let col = rows[row].items.firstIndex { $0.globalIndex == page.highlighted } ?? 0
+      // Rime keeps the selection and numeric keys relative to the entire page.
+      // Never scroll the highlighted candidate out of view independently.
       capsuleView.configureDynamic(
-        theme: theme,
-        rows: rows,
-        expanded: false,
-        activeRow: 0,
-        activeCol: min(index, max(0, (rows.first?.items.count ?? 1) - 1)),
-        scrollTopRow: 0,
-        hasMoreCandidates: !lastPage || items.count > (rows.first?.items.count ?? 0),
-        chevronPointsUp: false
+        theme: activeTheme, rows: rows, expanded: expanded,
+        activeRow: row, activeCol: col, scrollTopRow: 0,
+        hasMoreCandidates: !page.last, chevronPointsUp: false, expandedRowLimit: rows.count
       )
-      showCapsule(theme: theme, expanded: false, refreshScreen: false)
-      return
     }
+    showCapsule(expanded: expanded)
+  }
 
-    isShowingCapsule = false
-    capsuleBack.isHidden = true
-    view.isHidden = false
-    view.textView.isHidden = false
-
-    let text = NSMutableAttributedString()
-    let preeditRange: NSRange
-    let highlightedPreeditRange: NSRange
-
-    if !preedit.isEmpty {
-      preeditRange = NSRange(location: 0, length: preedit.utf16.count)
-      highlightedPreeditRange = selRange
-
-      let line = NSMutableAttributedString(string: preedit)
-      line.addAttributes(theme.preeditAttrs, range: preeditRange)
-      line.addAttributes(theme.preeditHighlightedAttrs, range: selRange)
-      text.append(line)
-
-      text.addAttribute(.paragraphStyle, value: theme.preeditParagraphStyle, range: NSRange(location: 0, length: text.length))
-      if !candidates.isEmpty {
-        text.append(NSAttributedString(string: "\n", attributes: theme.preeditAttrs))
-      }
-    } else {
-      preeditRange = .empty
-      highlightedPreeditRange = .empty
-    }
-
-    var candidateRanges = [NSRange]()
-    for i in 0..<candidates.count {
-      let attrs = i == index ? theme.highlightedAttrs : theme.attrs
-      let labelAttrs = i == index ? theme.labelHighlightedAttrs : theme.labelAttrs
-      var commentAttrs = i == index ? theme.commentHighlightedAttrs : theme.commentAttrs
-
-      let label = if theme.candidateFormat.contains(/\[label\]/) {
-        if labels.count > 1 && i < labels.count {
-          labels[i]
-        } else if labels.count == 1 && i < labels.first!.count {
-          String(labels.first![labels.first!.index(labels.first!.startIndex, offsetBy: i)])
-        } else {
-          "\(i+1)"
-        }
-      } else {
-        ""
-      }
-
-      let candidate = candidates[i].precomposedStringWithCanonicalMapping
-      let comment = comments[i].precomposedStringWithCanonicalMapping
-
-      let line = NSMutableAttributedString(string: theme.candidateFormat, attributes: labelAttrs)
-      let candidateText = NSMutableAttributedString(string: candidate, attributes: attrs)
-      if candidate.count <= 5 {
-        preventLineBreaks(in: candidateText)
-      }
-      // Apply semantic accent/warning colors only for non-highlighted rows
-      if let inputController, !inputController.specialCommentIndices.isEmpty && i != index {
-        if let accent = inputController.specialCommentIndices[.commentHighlight], accent.contains(i) {
-          if let color = theme.accentCommentTextColor {
-            commentAttrs[.foregroundColor] = color
-          }
-        } else if let warning = inputController.specialCommentIndices[.commentWarning], warning.contains(i) {
-          if let color = theme.warningCommentTextColor {
-            commentAttrs[.foregroundColor] = color
-          }
-        }
-      }
-      let labelText = NSAttributedString(string: label, attributes: labelAttrs)
-      let commentText = NSAttributedString(string: comment, attributes: commentAttrs)
-      replace(placeholder: "[label]", in: line, with: labelText)
-      let labeledLine = line.copy() as! NSAttributedString
-      replace(placeholder: "[candidate]", in: line, with: candidateText)
-      replace(placeholder: "[comment]", in: line, with: commentText)
-
-      if line.length <= 10 {
-        preventLineBreaks(in: line)
-      }
-
-      let lineSeparator = NSAttributedString(string: linear ? "  " : "\n", attributes: attrs)
-      if i > 0 {
-        text.append(lineSeparator)
-      }
-      let str = lineSeparator.mutableCopy() as! NSMutableAttributedString
-      if vertical {
-        str.addAttribute(.verticalGlyphForm, value: 1, range: NSRange(location: 0, length: str.length))
-      }
-      view.separatorWidth = str.boundingRect(with: .zero).width
-
-      let paragraphStyleCandidate = (i == 0 ? theme.firstParagraphStyle : theme.paragraphStyle).mutableCopy() as! NSMutableParagraphStyle
-      if linear {
-        paragraphStyleCandidate.paragraphSpacingBefore -= theme.linespace
-        paragraphStyleCandidate.lineSpacing = theme.linespace
-      }
-      if !linear, let labelEnd = labeledLine.string.firstMatch(of: /\[(candidate|comment)\]/)?.range.lowerBound {
-        let labelString = labeledLine.attributedSubstring(from: NSRange(location: 0, length: labelEnd.utf16Offset(in: labeledLine.string)))
-        let labelWidth = labelString.boundingRect(with: .zero, options: [.usesLineFragmentOrigin]).width
-        paragraphStyleCandidate.headIndent = labelWidth
-      }
-      line.addAttribute(.paragraphStyle, value: paragraphStyleCandidate, range: NSRange(location: 0, length: line.length))
-
-      candidateRanges.append(NSRange(location: text.length, length: line.length))
-      text.append(line)
-    }
-
-    view.textView.textContentStorage?.attributedString = text
-    view.textView.setLayoutOrientation(vertical ? .vertical : .horizontal)
-
-    // Force TextKit 2 layout before measuring wrapped text and highlight bounds.
-    let textWidth = maxTextWidth()
-    let maxTextHeight = vertical ? screenRect.width - theme.edgeInset.width * 2 : screenRect.height - theme.edgeInset.height * 2
-    view.textContainer.size = NSSize(width: textWidth, height: maxTextHeight)
-    view.textLayoutManager.ensureLayout(for: view.textLayoutManager.documentRange)
-
-    // Keep very tall wrapped text from auto-scrolling past the first line.
-    view.textView.scrollToBeginningOfDocument(nil)
-
-    view.drawView(candidateRanges: candidateRanges, hilightedIndex: index, preeditRange: preeditRange, highlightedPreeditRange: highlightedPreeditRange, canPageUp: page > 0, canPageDown: !lastPage)
-    show(refreshScreen: false)
+  private func beginCandidates() {
+    statusMessage = ""
+    visibleStatus = ""
+    statusTimer?.invalidate()
+    statusTimer = nil
+    pressedTarget = nil
+    ignoresMouseEvents = false
   }
 
   func updateStatus(long longMessage: String, short shortMessage: String) {
-    let theme = view.currentTheme
-    switch theme.statusMessageType {
-    case .mix:
-      statusMessage = shortMessage.isEmpty ? longMessage : shortMessage
-    case .long:
-      statusMessage = longMessage
-    case .short:
-      if !shortMessage.isEmpty {
-        statusMessage = shortMessage
-      } else if let initial = longMessage.first {
-        statusMessage = String(initial)
-      } else {
-        statusMessage = ""
-      }
-    }
+    statusMessage = shortMessage.isEmpty ? longMessage : shortMessage
   }
 
-  func load(config: SquirrelConfig, forDarkMode isDark: Bool) {
-    if isDark {
-      view.darkTheme = SquirrelTheme()
-      view.darkTheme.load(config: config, dark: true)
-    } else {
-      view.lightTheme = SquirrelTheme()
-      view.lightTheme.load(config: config, dark: isDark)
+  private func showPendingStatusOrHide() {
+    guard !statusMessage.isEmpty else {
+      if statusTimer == nil { hide() }
+      return
+    }
+    ignoresMouseEvents = true
+    page = nil
+    pressedTarget = nil
+    preeditLine.clear()
+    capsuleView.isHidden = false
+    visibleStatus = statusMessage
+    capsuleView.configureStatus(theme: activeTheme, message: visibleStatus)
+    statusMessage = ""
+    showCapsule()
+    statusTimer?.invalidate()
+    statusTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+      self?.hide()
     }
   }
 }
 
 private extension SquirrelPanel {
-  func mousePosition() -> NSPoint {
-    var point = NSEvent.mouseLocation
-    point = self.convertPoint(fromScreen: point)
-    return view.convert(point, from: nil)
-  }
-
-  func capsuleMousePosition() -> NSPoint {
-    var point = NSEvent.mouseLocation
-    point = self.convertPoint(fromScreen: point)
-    return capsuleView.convert(point, from: nil)
-  }
-
   private static let launcherBundlePrefixes = [
     "com.apple.Spotlight",
     "com.raycast.macos",
@@ -607,7 +385,7 @@ private extension SquirrelPanel {
   }
 
   private func shouldPlaceInlineRight(
-    theme: SquirrelTheme, startPos: NSRect, endPos: NSRect,
+    theme: CapsuleStyle, startPos: NSRect, endPos: NSRect,
     windows: (String) -> [BrowserWindow]? = SquirrelPanel.browserWindows
   ) -> Bool {
     switch theme.capsulePlacement {
@@ -692,39 +470,32 @@ private extension SquirrelPanel {
     }
   }
 
-  func showCapsule(theme: SquirrelTheme, expanded: Bool = false, animated: Bool = false, refreshScreen: Bool = true) {
-    if refreshScreen {
-      currentScreen()
-    }
+  func showCapsule(expanded: Bool = false, animated: Bool = false) {
+    currentScreen()
     guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
-    let wasVisible = isVisible && isShowingCapsule
+    let wasVisible = isVisible
     let expandToggled = (wasCapsuleExpanded != expanded)
     wasCapsuleExpanded = expanded
-    isShowingCapsule = true
-    let targetAppearance: NSAppearance? = (theme.native || view.darkTheme.available)
-      ? NSApp.effectiveAppearance
-      : NSAppearance(named: .aqua)
-    if self.appearance?.name != targetAppearance?.name {
-      self.appearance = targetAppearance
-    }
-
-    let screenPad: CGFloat = 6.0
-    let rawSize = capsuleView.fittedSize
+    let theme = activeTheme
+    let screenPad: CGFloat = 6
+    let lineHeight = preeditLine.isHidden ? 0 : SquirrelCapsuleView.barHeight(for: theme)
+    let rawSize = capsuleView.isHidden ? NSSize(width: theme.capsuleWidth, height: 0) : capsuleView.fittedSize
     let panelSize = NSSize(
       width: min(rawSize.width, max(120, screenRect.width - 2 * screenPad)),
-      height: min(rawSize.height, max(24, screenRect.height - 2 * screenPad))
+      height: min(rawSize.height + lineHeight, max(24, screenRect.height - 2 * screenPad))
     )
     let startPos = position
-    let endPos = endPosition.height > 0 ? endPosition : position
+    let endPos = endPosition
 
     let inlineGap: CGFloat = 4.0
     var placedInlineRight = false
     var placedAbove = false
     var panelOrigin = NSPoint.zero
 
-    // Expanded 5-row dropdown always anchors below/above the text line;
-    // single-row collapsed capsule uses dynamic inline-right placement.
-    if !expanded && shouldPlaceInlineRight(theme: theme, startPos: startPos, endPos: endPos) {
+    // The start rect doubles as a sentinel when IMK was not asked for the end.
+    // Keep the bar below until the next keystroke provides a real end position.
+    if !expanded && preeditLine.isHidden && endPos != startPos &&
+        shouldPlaceInlineRight(theme: theme, startPos: startPos, endPos: endPos) {
       let candidateX = round(endPos.maxX + inlineGap)
       let candidateY = round(endPos.midY - panelSize.height / 2)
       let fitsRight = (candidateX + panelSize.width) <= (screenRect.maxX - screenPad)
@@ -746,9 +517,9 @@ private extension SquirrelPanel {
         candidateX = screenRect.minX + screenPad
       }
 
-      var candidateY = round(startPos.minY - SquirrelTheme.offsetHeight - panelSize.height)
+      var candidateY = round(startPos.minY - 5 - panelSize.height)
       if candidateY < screenRect.minY + screenPad {
-        candidateY = round(startPos.maxY + SquirrelTheme.offsetHeight)
+        candidateY = round(startPos.maxY + 5)
         placedAbove = true
       }
       if candidateY + panelSize.height > screenRect.maxY - screenPad {
@@ -763,43 +534,34 @@ private extension SquirrelPanel {
     // Match Apple's chevron orientation: points up when inline/above, down when below.
     capsuleView.setChevronPointsUp(placedInlineRight || placedAbove)
 
-    back.isHidden = true
-    view.isHidden = true
-    view.textView.isHidden = true
-    if capsuleBack.appearance?.name != self.appearance?.name {
-      capsuleBack.appearance = self.appearance
-    }
-    capsuleBack.isHidden = false
-    if capsuleView.appearance?.name != self.appearance?.name {
-      capsuleView.appearance = self.appearance
-    }
-
-    let radius: CGFloat = expanded ? 16.0 : (panelSize.height / 2)
-    let radiusChanged = SquirrelCapsuleView.updateBackground(capsuleBack, radius: radius)
+    let multiLine = expanded || (!preeditLine.isHidden && !capsuleView.isHidden)
+    let radius = multiLine ? (theme.appearance.shape == .capsule ? 16.0 : 10.0)
+      : theme.appearance.cornerRadius(for: panelSize.height)
+    let radiusChanged = SquirrelCapsuleView.updateBackground(capsuleBack, radius: radius, appearance: theme.appearance)
 
     let panelRect = NSRect(origin: panelOrigin, size: panelSize)
     let frameChanged = self.frame != panelRect
-    if animated && wasVisible && expandToggled {
+    if animated && wasVisible && expandToggled && page == nil {
       NSAnimationContext.runAnimationGroup { ctx in
         ctx.duration = 0.16
         ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         ctx.allowsImplicitAnimation = true
         self.animator().setFrame(panelRect, display: true)
       }
-    } else if frameChanged || !wasVisible {
-      self.setFrame(panelRect, display: true)
-      contentView.frame = NSRect(origin: .zero, size: panelSize)
-      contentView.bounds = NSRect(origin: .zero, size: panelSize)
-      contentView.boundsRotation = 0
-      contentView.setBoundsOrigin(.zero)
-      capsuleBack.frame = NSRect(origin: .zero, size: panelSize)
-      capsuleView.frame = NSRect(origin: .zero, size: panelSize)
+    } else {
+      if frameChanged || !wasVisible {
+        self.setFrame(panelRect, display: true)
+        contentView.frame = NSRect(origin: .zero, size: panelSize)
+        capsuleBack.frame = contentView.bounds
+      }
+      let rowHeight = max(0, panelSize.height - lineHeight)
+      let candidateFrame = NSRect(x: 0, y: 0, width: panelSize.width, height: rowHeight)
+      if capsuleView.frame != candidateFrame { capsuleView.frame = candidateFrame }
+      if lineHeight > 0 {
+        preeditLine.frame = NSRect(x: 0, y: rowHeight, width: panelSize.width, height: lineHeight)
+      }
     }
 
-    capsuleView.needsDisplay = true
-    if alphaValue != theme.alpha {
-      alphaValue = theme.alpha
-    }
     if !wasVisible || frameChanged || expandToggled || radiusChanged {
       invalidateShadow()
     }
@@ -818,269 +580,54 @@ private extension SquirrelPanel {
       break
     }
   }
+}
 
-  func maxTextWidth() -> CGFloat {
-    let theme = view.currentTheme
-    let font: NSFont = theme.font
-    let fontScale = font.pointSize / 12
-    let textWidthRatio = min(1, 1 / (vertical ? 4 : 3) + fontScale / 12)
-    let maxWidth = if vertical {
-      screenRect.height * textWidthRatio - theme.edgeInset.height * 2
-    } else {
-      screenRect.width * textWidthRatio - theme.edgeInset.width * 2
-    }
-    return maxWidth
+// A single line for IMK clients that ask Rime to keep composition outside the editor.
+private final class PreeditLine: NSView {
+  var accent: NSColor = .systemBlue
+  private var line: CTLine?
+  private(set) var text = NSAttributedString(string: "")
+  private(set) var selection = NSRange(location: 0, length: 0)
+  private(set) var caret = 0
+  private var caretX: CGFloat = 0
+
+  func clear() {
+    guard !isHidden else { return }
+    isHidden = true
+    line = nil
+    text = NSAttributedString(string: "")
   }
 
-  // swiftlint:disable:next cyclomatic_complexity
-  func show(refreshScreen: Bool = true) {
-    if refreshScreen {
-      currentScreen()
+  func configure(_ value: String, selection: NSRange, caret: Int, font: NSFont) {
+    guard !value.isEmpty else { clear(); return }
+    let text = NSMutableAttributedString(string: value, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+    if selection.length > 0 && Range(selection, in: value) != nil {
+      text.addAttributes([.underlineStyle: NSUnderlineStyle.single.rawValue, .underlineColor: accent],
+                         range: selection)
     }
-    guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
-    let wasVisible = isVisible
-    let theme = view.currentTheme
-    let targetAppearance: NSAppearance? = (theme.native || view.darkTheme.available)
-      ? NSApp.effectiveAppearance
-      : NSAppearance(named: .aqua)
-    if self.appearance?.name != targetAppearance?.name {
-      // user configured only a light theme, set window appearance to light.
-      self.appearance = targetAppearance
-    }
-
-    view.textView.textContainerInset = theme.edgeInset
-
-    var textWidth = maxTextWidth()
-    // Measure natural text height before constraining the panel.
-    view.textContainer.size = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
-
-    // Do not let NSTextView shrink the container to the current view width; it can loop or hide text.
-    view.textContainer.widthTracksTextView = false
-    view.textContainer.heightTracksTextView = false
-
-    view.textLayoutManager.ensureLayout(for: view.textLayoutManager.documentRange)
-    view.textView.bounds.origin = .zero
-
-    var contentRect = view.contentRect
-
-    // Compute the largest size possible for a giant panel
-    var naturalPanelSize = NSSize.zero
-    if vertical {
-      naturalPanelSize.width = contentRect.height + theme.edgeInset.height * 2
-      naturalPanelSize.height = contentRect.width + theme.edgeInset.width * 2 + theme.pagingOffset
-    } else {
-      naturalPanelSize.width = contentRect.width + theme.edgeInset.width * 2 + theme.pagingOffset
-      naturalPanelSize.height = contentRect.height + theme.edgeInset.height * 2
-    }
-
-    let maxAllowedWidth = screenRect.width * 0.95
-    let maxAllowedHeight = screenRect.height * 0.95
-
-    let requiresFullScreen = naturalPanelSize.width > maxAllowedWidth || naturalPanelSize.height > maxAllowedHeight
-
-    if requiresFullScreen {
-      // Expand line length before fullscreen scaling to avoid wasting screen space on narrow text.
-      let area = contentRect.width * contentRect.height
-      let screenRatio = maxAllowedWidth / maxAllowedHeight
-
-      let optimalTextWidth: CGFloat
-      if vertical {
-        // Width = screen height in vertical mode
-        optimalTextWidth = sqrt(area / screenRatio)
-      } else {
-        optimalTextWidth = sqrt(area * screenRatio)
-      }
-
-      // If there's extra room for text, tighten the layout
-      if optimalTextWidth > textWidth {
-        textWidth = optimalTextWidth
-        view.textContainer.size = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
-        view.textLayoutManager.ensureLayout(for: view.textLayoutManager.documentRange)
-
-        contentRect = view.contentRect
-
-        if vertical {
-          naturalPanelSize.width = contentRect.height + theme.edgeInset.height * 2
-          naturalPanelSize.height = contentRect.width + theme.edgeInset.width * 2 + theme.pagingOffset
-        } else {
-          naturalPanelSize.width = contentRect.width + theme.edgeInset.width * 2 + theme.pagingOffset
-          naturalPanelSize.height = contentRect.height + theme.edgeInset.height * 2
-        }
-      }
-    }
-
-    var panelRect = NSRect.zero
-
-    if requiresFullScreen {
-      let scaleX = maxAllowedWidth / naturalPanelSize.width
-      let scaleY = maxAllowedHeight / naturalPanelSize.height
-      let scale = min(scaleX, scaleY)
-
-      panelRect.size = NSSize(width: naturalPanelSize.width * scale, height: naturalPanelSize.height * scale)
-
-      panelRect.origin = NSPoint(
-        x: screenRect.minX + (screenRect.width - panelRect.width) / 2,
-        y: screenRect.minY + (screenRect.height - panelRect.height) / 2
-      )
-
-      maxHeight = 0
-    } else {
-      let relMidY = (position.midY - screenRect.minY) / screenRect.height
-      if theme.memorizeSize && (vertical && relMidY < 0.5) ||
-          (vertical && position.minX + max(contentRect.width, maxHeight) + theme.edgeInset.width * 2 > screenRect.maxX) {
-        if contentRect.width >= maxHeight {
-          maxHeight = contentRect.width
-        } else {
-          contentRect.size.width = maxHeight
-          if vertical {
-            naturalPanelSize.height = contentRect.width + theme.edgeInset.width * 2 + theme.pagingOffset
-          } else {
-            naturalPanelSize.width = contentRect.width + theme.edgeInset.width * 2 + theme.pagingOffset
-          }
-        }
-      }
-
-      panelRect.size = naturalPanelSize
-
-      if vertical {
-        // Anchor vertical panels on one side of the cursor to avoid jumping while typing.
-        if relMidY >= 0.5 {
-          panelRect.origin.y = position.minY - SquirrelTheme.offsetHeight - panelRect.height + theme.pagingOffset
-        } else {
-          panelRect.origin.y = position.maxY + SquirrelTheme.offsetHeight
-        }
-        panelRect.origin.x = position.minX - panelRect.width - SquirrelTheme.offsetHeight
-        if view.preeditRange.length > 0, let preeditTextRange = view.convert(range: view.preeditRange) {
-          let preeditRect = view.contentRect(range: preeditTextRange)
-          panelRect.origin.x += preeditRect.height + theme.edgeInset.width
-        }
-      } else {
-        panelRect.origin = NSPoint(x: position.minX - theme.pagingOffset, y: position.minY - SquirrelTheme.offsetHeight - panelRect.height)
-      }
-
-      if panelRect.maxX > screenRect.maxX { panelRect.origin.x = screenRect.maxX - panelRect.width }
-      if panelRect.minX < screenRect.minX { panelRect.origin.x = screenRect.minX }
-      if panelRect.minY < screenRect.minY {
-        if vertical { panelRect.origin.y = screenRect.minY } else { panelRect.origin.y = position.maxY + SquirrelTheme.offsetHeight }
-      }
-      if panelRect.maxY > screenRect.maxY { panelRect.origin.y = screenRect.maxY - panelRect.height }
-      if panelRect.minY < screenRect.minY { panelRect.origin.y = screenRect.minY }
-    }
-
-    let frameChanged = self.frame != panelRect
-    if frameChanged || !wasVisible {
-      self.setFrame(panelRect, display: true)
-    }
-
-    // Keep the window frame at the scaled physical size while drawing in natural coordinates through bounds.
-    contentView.frame = NSRect(origin: .zero, size: panelRect.size)
-    contentView.bounds = NSRect(origin: .zero, size: naturalPanelSize)
-
-    if vertical {
-      contentView.boundsRotation = -90
-      contentView.setBoundsOrigin(NSPoint(x: 0, y: naturalPanelSize.width))
-    } else {
-      contentView.boundsRotation = 0
-      contentView.setBoundsOrigin(.zero)
-    }
-
-    view.textView.boundsRotation = 0
-    view.textView.setBoundsOrigin(.zero)
-
-    // Subviews must read the post-rotation bounds; Cocoa adjusts the origin and swaps dimensions in vertical mode.
-    let subviewFrame = contentView.bounds
-    view.frame = subviewFrame
-
-    var textFrame = subviewFrame
-    textFrame.size.width -= theme.pagingOffset
-    textFrame.origin.x += theme.pagingOffset
-    view.textView.frame = textFrame
-
-    if theme.translucency {
-      var backFrame = subviewFrame
-      backFrame.size.width += theme.pagingOffset
-      back.frame = backFrame
-      let effApp = NSApp.effectiveAppearance
-      if back.appearance?.name != effApp.name {
-        back.appearance = effApp
-      }
-      back.isHidden = false
-    } else {
-      back.isHidden = true
-    }
-
-    if alphaValue != theme.alpha {
-      alphaValue = theme.alpha
-    }
-    if !wasVisible || frameChanged || theme.showPaging {
-      invalidateShadow()
-    }
-    if !isVisible {
-      orderFrontRegardless()
-    }
-    // voila!
+    let line = CTLineCreateWithAttributedString(text)
+    self.text = text
+    self.selection = selection
+    self.line = line
+    self.caret = min(text.length, max(0, caret))
+    caretX = CTLineGetOffsetForStringIndex(line, self.caret, nil)
+    isHidden = false
+    needsDisplay = true
   }
 
-  func show(status message: String) {
-    ignoresMouseEvents = true
-    let theme = view.currentTheme
-    if theme.capsule && theme.linear && !theme.vertical {
-      capsuleView.configureStatus(theme: theme, message: message)
-      showCapsule(theme: theme)
-      statusTimer?.invalidate()
-      statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { [weak self] _ in
-        self?.hide()
-      }
-      return
-    }
-    isShowingCapsule = false
-    capsuleBack.isHidden = true
-    view.isHidden = false
-    view.textView.isHidden = false
-    let text = NSMutableAttributedString(string: message, attributes: theme.attrs)
-    text.addAttribute(.paragraphStyle, value: theme.paragraphStyle, range: NSRange(location: 0, length: text.length))
-    view.textContentStorage.attributedString = text
-    view.textView.setLayoutOrientation(vertical ? .vertical : .horizontal)
-    view.drawView(candidateRanges: [NSRange(location: 0, length: text.length)], hilightedIndex: -1,
-                  preeditRange: .empty, highlightedPreeditRange: .empty, canPageUp: false, canPageDown: false)
-    show()
+  private var originX: CGFloat { min(12, bounds.width - 12 - caretX) }
 
-    statusTimer?.invalidate()
-    statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { [weak self] _ in
-      self?.hide()
-    }
+  func index(at point: NSPoint) -> Int? {
+    guard let line, bounds.contains(point) else { return nil }
+    let i = CTLineGetStringIndexForPosition(line, CGPoint(x: point.x - originX, y: 0))
+    return i == kCFNotFound ? nil : i
   }
 
-  func replace(placeholder: String, in text: NSMutableAttributedString, with replacement: NSAttributedString) {
-    let string = text.string
-    for range in string.ranges(of: placeholder).reversed() {
-      text.replaceCharacters(in: convert(range: range, in: string), with: replacement)
-    }
-  }
-
-  func preventLineBreaks(in text: NSMutableAttributedString) {
-    let string = text.string
-    let range = convert(range: string.dropFirst().startIndex..<string.endIndex, in: string)
-    text.addAttribute(.noBreak, value: true, range: range)
-  }
-
-  func convert(range: Range<String.Index>, in string: String) -> NSRange {
-    let startPos = range.lowerBound.utf16Offset(in: string)
-    let endPos = range.upperBound.utf16Offset(in: string)
-    return NSRange(location: startPos, length: endPos - startPos)
-  }
-
-  static func makeBackgroundView() -> NSView {
-    if #available(macOS 26.0, *) {
-      let glassView = NSGlassEffectView()
-      glassView.style = .regular
-      return glassView
-    } else {
-      let visualEffectView = NSVisualEffectView()
-      visualEffectView.blendingMode = .behindWindow
-      visualEffectView.material = .hudWindow
-      visualEffectView.state = .active
-      return visualEffectView
-    }
+  override func draw(_ dirtyRect: NSRect) {
+    let height = text.size().height
+    let y = round((bounds.height - height) / 2)
+    text.draw(at: NSPoint(x: originX, y: y))
+    accent.setFill()
+    NSRect(x: round(originX + caretX), y: y, width: 1, height: height).fill()
   }
 }

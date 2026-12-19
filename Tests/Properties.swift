@@ -110,10 +110,18 @@ enum Properties {
                     "other:", indent + "app_options/com.sibling/ascii_mode: true"].joined(separator: "\r\n")
         try Data(text.utf8).write(to: theme)
         try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: theme.path)
+        let native = CandidateAppearance(capsuleWidth: width, fontFace: "A # B")
+        precondition(reader.saveAppearance(native))
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: CandidateAppearance.url(in: home).path)
         let s = reader.loadSnapshot()
-        precondition(s == reader.loadSnapshot() && s.fontFace == "A # B" && s.asciiModeApps.isEmpty)
-        precondition(s.capsuleWidth == min(600, max(240, width)))
+        precondition(s == reader.loadSnapshot() && s.appearance.fontFace == "A # B" && s.asciiModeApps.isEmpty)
+        precondition(s.appearance.capsuleWidth == min(600, max(240, width)))
       }
+    }
+    for id in ["org.app.a", "org.app.b", "org.app.a"] {
+      try Data("patch:\n  app_options/\(id)/ascii_mode: true\n".utf8).write(to: theme)
+      try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: theme.path)
+      precondition(reader.loadSnapshot().asciiModeApps == [id])
     }
     for scheme in PinyinScheme.allCases {
       try Data("patch:\n  switches/@3/reset: \(scheme == .ice ? 0 : 1)\n".utf8)
@@ -131,112 +139,191 @@ enum Properties {
     precondition(!reader.loadSnapshot().emojiEnabled)
   }
 
+  private static func appearanceFormats(_ home: URL, original: CandidateAppearance) async throws {
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
+    let defaults = CandidateAppearance()
+    precondition(defaults.mode == .system && defaults.accent == .blue && defaults.customRGB == 0x007AFF)
+    precondition(defaults.shape == .capsule && defaults.glass == .regular)
+
+    // The first native preferences file predates color, shape and glass controls.
+    let legacy = Data("""
+    {"capsulePlacement":"inline_right","capsuleWidth":550,"capsuleHeight":31,
+     "fontFace":"A # B","fontPoint":20,"capsuleShowChevron":false,
+     "hideMenuStatusIcon":false,"hideStatusPopup":false}
+    """.utf8)
+    let file = CandidateAppearance.url(in: home)
+    let fm = FileManager.default
+    try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try legacy.write(to: file)
+    manager.migrateAppearanceIfNeeded()
+    precondition(manager.loadSnapshot().appearance == original)
+
+    let fixture = home.appendingPathComponent("legacy")
+    let backup = home.appendingPathComponent("legacy.zip")
+    try fm.createDirectory(at: fixture.appendingPathComponent("app"), withIntermediateDirectories: true)
+    try legacy.write(to: fixture.appendingPathComponent("app/CandidateAppearance.json"))
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", fixture.path, backup.path])
+
+    // Switching away from a custom accent must preserve the chosen swatch.
+    var next = original
+    next.customRGB = 0x1872AB
+    for mode in CandidateAppearance.Mode.allCases {
+      for shape in CandidateAppearance.Shape.allCases {
+        for glass in CandidateAppearance.Glass.allCases {
+          for accent in CandidateAppearance.Accent.allCases {
+            next.mode = mode
+            next.shape = shape
+            next.glass = glass
+            next.accent = accent
+            precondition(manager.saveAppearance(next) && manager.loadSnapshot().appearance == next)
+          }
+        }
+      }
+    }
+    next.accent = .custom
+    for rgb: UInt32 in [0, 0xFFFFFF, 0x1000000, .max] {
+      next.customRGB = rgb
+      precondition(manager.saveAppearance(next))
+      next.customRGB = rgb > 0xFFFFFF ? defaults.customRGB : rgb
+      precondition(manager.loadSnapshot().appearance == next)
+    }
+    let preview = try manager.previewBackup(from: backup, current: AppSettings())
+    precondition(!preview.hasAppSettings && !preview.details.isEmpty)
+    _ = try await manager.restoreBackup(preview).get()
+    precondition(manager.loadSnapshot().appearance == original)
+    precondition(!fm.fileExists(atPath: home.appendingPathComponent("Library/Rime").path))
+  }
+
   private static func appearanceReset(_ testHome: URL) async throws {
     let home = testHome.appendingPathComponent("properties/appearance")
     let root = home.appendingPathComponent("Library/Rime")
     let fm = FileManager.default
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
-    // Reuse the disposable YAML validator staged by test-core.sh.
-    try fm.createSymbolicLink(at: home.appendingPathComponent("Library/Input Methods"),
-                              withDestinationURL: testHome.appendingPathComponent("Library/Input Methods"))
     let manager = RimeConfigManager(home: home, request: { true })
-    let failing = RimeConfigManager(home: home, request: { false })
+    let independent = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
     let theme = root.appendingPathComponent("squirrel.custom.yaml")
     let defaults = root.appendingPathComponent("default.custom.yaml")
-    let scheme = root.appendingPathComponent("wanxiang.custom.yaml")
+    let file = CandidateAppearance.url(in: home)
     let stock = RimeSettingsSnapshot()
+    let migrated = CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 550,
+                                       capsuleHeight: 31, fontFace: "A # B", fontPoint: 20,
+                                       capsuleShowChevron: false, hideMenuStatusIcon: false, hideStatusPopup: false)
+    try await appearanceFormats(home.appendingPathComponent("formats"), original: migrated)
+    var chosen = migrated
+    chosen.mode = .dark
+    chosen.accent = .custom
+    chosen.customRGB = 0xE59320
+    chosen.shape = .rounded
+    chosen.glass = .dense
     precondition(stock.isAppearanceAtDefault && manager.loadSnapshot().isAppearanceAtDefault)
-    precondition(stock.capsuleWidth == CapsuleStyle.defaultWidth && stock.capsuleHeight == CapsuleStyle.defaultHeight)
-    precondition(stock.fontFace == CapsuleStyle.defaultFontFace && stock.fontPoint == CapsuleStyle.defaultFontPoint)
-
-    for (key, value) in [("color_scheme", "day"), ("color_scheme_dark", "night"),
-                        ("capsule_item_padding_x", "18"), ("label_font_point", "12"),
-                        ("text_orientation", "vertical"), ("alpha", "0"), ("inline_preedit", "false")] {
-      for quote in ["", "'", "\""] {
-        let field = quote + "style/" + key + quote
-        try Data("patch:\n  \(field): \(value)\n".utf8).write(to: theme)
-        let current = manager.loadSnapshot()
-        precondition(current.hasAppearanceOverrides && !current.isAppearanceAtDefault)
-      }
-    }
-    let legacy = "patch:\n  style/candidate_list_layout: linear\n  style/inline_preedit: true\n  style/color_scheme: native\n"
+    let nativeHome = home.appendingPathComponent("only-appearance")
+    let native = RimeConfigManager(home: nativeHome, request: { preconditionFailure("Unexpected deployment") })
+    let archive = nativeHome.appendingPathComponent("appearance.zip")
+    precondition(native.saveAppearance(chosen))
+    let count = try native.exportBackup(to: archive).get()
+    precondition(count == 1 && native.saveAppearance(stock.appearance))
+    let preview = try native.previewBackup(from: archive, current: AppSettings())
+    let result = try await native.restoreBackup(preview).get()
+    precondition(!result.restoredAppSettings && native.loadSnapshot().appearance == chosen)
+    precondition(!fm.fileExists(atPath: nativeHome.appendingPathComponent("Library/Rime").path))
+    let legacy = """
+    patch:
+        style/+:
+            capsule: false
+            capsule_placement: right
+            capsule_width: 450
+            capsule_height: 31
+            font_face: "A # B" # font
+            font_point: 20
+            capsule_show_chevron: false
+            text_orientation: vertical
+            candidate_list_layout: stacked
+        'style/capsule_width': 550
+        status_icon:
+            show: true
+        show_notifications_when: appropriate
+        preset_color_schemes:
+            night:
+                font_point: 25
+        app_options/org.example/ascii_mode: true
+    """
     try Data(legacy.utf8).write(to: theme)
+    // Migration is explicit at first launch, never part of loading a snapshot.
     precondition(manager.loadSnapshot().isAppearanceAtDefault)
+    independent.migrateAppearanceIfNeeded()
+    precondition(manager.loadSnapshot().appearance == migrated)
+    try fm.removeItem(at: file)
+    manager.migrateAppearanceIfNeeded()
+    precondition(manager.loadSnapshot().isAppearanceAtDefault)
+    precondition((try? Data(contentsOf: theme)) == Data(legacy.utf8))
 
-    for source in ["patch: {style/color_scheme: day, unrelated: true}",
+    // Saving, resetting and loading work without a validator, even if the
+    // underlying Rime theme has unsupported YAML, CRLF or duplicate patches.
+    for source in [legacy, legacy.replacingOccurrences(of: "\n", with: "\r\n"),
+                   "patch: {style/color_scheme: day, unrelated: true}",
                    "patch:\n  style: {color_scheme: day, unrelated: true}",
                    "patch:\n  style/color_scheme: day\npatch:\n  unrelated: true"] {
       try Data(source.utf8).write(to: theme)
-      let saved = await manager.saveAndReload(stock, resetting: .appearance)
-      precondition(!saved && (try? Data(contentsOf: theme)) == Data(source.utf8))
+      precondition(independent.saveAppearance(chosen))
+      precondition(manager.loadSnapshot().appearance == chosen)
+      precondition(independent.saveAppearance(stock.appearance) && manager.loadSnapshot().isAppearanceAtDefault)
+      precondition((try? Data(contentsOf: theme)) == Data(source.utf8))
+      precondition(!fm.fileExists(atPath: defaults.path))
     }
 
+    for (key, value) in [("capsule", "false"), ("color_scheme", "day"), ("color_scheme_dark", "night"),
+                         ("capsule_item_padding_x", "18"), ("label_font_point", "12"),
+                         ("text_orientation", "vertical"), ("alpha", "0"), ("inline_preedit", "false")] {
+      for quote in ["", "'", "\""] {
+        let field = quote + "style/" + key + quote
+        try Data("patch:\n  \(field): \(value)\n".utf8).write(to: theme)
+        precondition(manager.loadSnapshot().isAppearanceAtDefault)
+      }
+    }
+
+    try fm.createSymbolicLink(at: home.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: testHome.appendingPathComponent("Library/Input Methods"))
+    try Data(legacy.utf8).write(to: theme)
     for suffix in ["", "/+"] {
-      let group = "  style" + suffix + ":"
-      try Data("patch:\n\(group) # keep\n    color_scheme: day\n  other: 1\n".utf8).write(to: theme)
       try Data("patch:\n  menu\(suffix):\n    alternative_select_keys: abc\n  other: 1\n".utf8).write(to: defaults)
-      let reset = await manager.saveAndReload(stock, resetting: .appearance)
-      let frontend = try String(contentsOf: theme, encoding: .utf8)
-      let menu = try String(contentsOf: defaults, encoding: .utf8)
-      precondition(reset && frontend.hasPrefix("patch:\n\(group) {} # keep\n  style/"))
-      precondition(menu.contains("    alternative_select_keys: abc\n  menu/page_size: 7\n  other: 1"))
-      precondition(manager.loadSnapshot().isAppearanceAtDefault)
-    }
-
-    for (indent, nl, nested) in [("  ", "\n", false), ("    ", "\r\n", true)] {
-      let retained = [
-        indent + "style/corner_radius: 13", indent + "app_options/org.example/ascii_mode: true  # keep",
-        indent + "app_options/org.other/ascii_mode: false", indent + "preset_color_schemes/day:",
-        indent + indent + "label_font_point: 23", indent + "preset_color_schemes/night: {alpha: 0.6}",
-        indent + "other:", indent + indent + "style/color_scheme: keep", "another:", indent + "style/alpha: 0.4"
-      ].joined(separator: nl)
-      let hidden = nested
-        ? [indent + "style/+:  # nested", indent + indent + "color_scheme: day",
-           indent + indent + "label_font_point: 12", indent + indent + "preserve_me: 1"]
-        : [indent + "style/color_scheme: day", indent + "style/label_font_point: 12"]
-      let source = (["patch:", indent + "'style/color_scheme_dark': night", indent + "style/capsule_width: 550",
-                     indent + "style/capsule_item_padding_x: 21", indent + "style/inline_preedit: false"]
-                    + hidden + [retained]).joined(separator: nl)
-      let otherSettings = "patch:\n  menu/page_size: 4\n  ascii_composer/switch_key/Shift_L: noop  # keep\n"
-      let wx = Data("patch:\n  translator/enable_correction: true  # keep\n".utf8)
-      try Data(source.utf8).write(to: theme)
-      try Data(otherSettings.utf8).write(to: defaults)
-      try wx.write(to: scheme)
       var draft = manager.loadSnapshot()
-      draft.asciiModeApps = ["org.unsaved"]
-      draft.shiftLAction = .clear
-      draft.emojiEnabled = false
-      let failed = await failing.saveAndReload(stock, resetting: .appearance)
-      precondition(!failed && (try? Data(contentsOf: theme)) == Data(source.utf8))
-      precondition((try? Data(contentsOf: defaults)) == Data(otherSettings.utf8))
-      let success = await manager.saveAndReload(stock, resetting: .appearance)
-      let cleaned = try String(contentsOf: theme, encoding: .utf8)
-      let fresh = manager.loadSnapshot()
-      precondition(success && fresh.isAppearanceAtDefault && !fresh.hasAppearanceOverrides)
-      precondition(cleaned.hasSuffix(retained) && (!nested || cleaned.contains("preserve_me: 1")))
-      precondition(!cleaned.contains("color_scheme_dark") && !cleaned.contains("color_scheme: day"))
-      precondition(!cleaned.contains("label_font_point: 12") && !cleaned.contains("capsule_item_padding_x"))
-      precondition((try? Data(contentsOf: scheme)) == wx)
-      precondition((try? String(contentsOf: defaults, encoding: .utf8)) ==
-                   otherSettings.replacingOccurrences(of: "page_size: 4", with: "page_size: 7"))
-      precondition(fresh.asciiModeApps == ["org.example"] && fresh.shiftLAction == .noop)
-      draft.copyAppearance(from: fresh)
-      precondition(draft.isAppearanceAtDefault && draft.asciiModeApps == ["org.unsaved"])
-      precondition(draft.shiftLAction == .clear && !draft.emojiEnabled)
-      let repeated = await manager.saveAndReload(stock, resetting: .appearance)
-      precondition(repeated && (try? Data(contentsOf: theme)) == Data(cleaned.utf8))
-
-      try Data(source.utf8).write(to: theme)
-      var normal = manager.loadSnapshot()
-      normal.fontPoint = 19
-      let saved = await manager.saveAndReload(normal)
-      let customized = try String(contentsOf: theme, encoding: .utf8)
-      precondition(saved && manager.loadSnapshot().hasAppearanceOverrides)
-      precondition(customized.contains("color_scheme: day") && customized.contains("'style/color_scheme_dark': night"))
-      precondition(customized.contains("label_font_point: 12") && customized.contains("style/inline_preedit: false"))
-      let full = await manager.saveAndReload(stock, resetting: .all)
-      precondition(full && manager.loadSnapshot().isAppearanceAtDefault)
+      draft.pageSize = 4
+      precondition(draft.isAppearanceAtDefault && independent.saveAppearance(chosen))
+      let saved = await manager.saveAndReload(draft)
+      let menu = try String(contentsOf: defaults, encoding: .utf8)
+      precondition(saved && menu.contains("  menu\(suffix):\n    alternative_select_keys: abc\n"))
+      precondition(menu.contains("  menu/page_size: 4\n  other: 1\n"))
+      precondition(manager.loadSnapshot().appearance == chosen)
+      precondition(independent.saveAppearance(CandidateAppearance()))
+      precondition(manager.loadSnapshot().pageSize == 4)
+      precondition((try? Data(contentsOf: theme)) == Data(legacy.utf8))
     }
+
+    precondition(manager.saveAppearance(chosen))
+    let failing = RimeConfigManager(home: home, request: {
+      precondition(!independent.saveAppearance(CandidateAppearance(fontPoint: 24)))
+      return false
+    })
+    let failed = await failing.saveAndReload(stock, resetting: .all)
+    let previous = manager.loadSnapshot()
+    precondition(!failed && previous.appearance == chosen && previous.pageSize == 4)
+    let full = await manager.saveAndReload(stock, resetting: .all)
+    let fresh = manager.loadSnapshot()
+    precondition(full && fresh.isAppearanceAtDefault && fresh.pageSize == 7 && fresh.asciiModeApps.isEmpty)
+    let source = try String(contentsOf: theme, encoding: .utf8)
+    precondition(source.contains("capsule: false") && source.contains("'style/capsule_width': 550"))
+
+    // Simulate an unwritable preferences file. Even after a successful Rime
+    // deployment the original settings must survive a failed reset.
+    try fm.removeItem(at: file)
+    try fm.createDirectory(at: file, withIntermediateDirectories: false)
+    precondition(!independent.saveAppearance(chosen))
+    let alternate = "patch:\n  menu/page_size: 5\n"
+    try Data(alternate.utf8).write(to: defaults)
+    let denied = await manager.saveAndReload(stock, resetting: .all)
+    precondition(!denied && (try? Data(contentsOf: defaults)) == Data(alternate.utf8))
+    try fm.removeItem(at: file)
+    precondition(independent.saveAppearance(chosen))
   }
 
   private static func installation(_ root: URL) throws {

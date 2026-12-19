@@ -69,6 +69,19 @@ for app in "$studio" "$ime"; do
   cmp MomongaIME/MODIFICATIONS.md "$res/MODIFICATIONS.md"
 done
 diff -qr Momonga/Resources/Runtime "$studio/Contents/Resources/Runtime"
+resources="$ime/Contents/Resources"
+cmp MomongaIME/UPSTREAM.md "$resources/UPSTREAM.md"
+for lang in zh-Hans zh-Hant en; do
+  strings="$resources/$lang.lproj/Localizable.strings"
+  cmp "MomongaIME/resources/$lang.lproj/Localizable.strings" "$strings"
+  for key in menu_settings menu_voice_dictation menu_dictation_history menu_personal_dictionary \
+             Deploy "Sync user data" menu_open_config_folder deploy_start deploy_update deploy_success deploy_failure; do
+    [[ -n "$(plutil -extract "$key" raw -expect string "$strings")" ]]
+  done
+done
+for pdf in rime-momonga.pdf rime-zhong.pdf; do
+  cmp "MomongaIME/resources/$pdf" "$resources/$pdf"
+done
 cmp MomongaIME/data/squirrel.yaml "$ime/Contents/SharedSupport/squirrel.yaml"
 for key in CFBundleShortVersionString CFBundleVersion; do
   value="$(plutil -extract "$key" raw "$ime/Contents/Info.plist")"

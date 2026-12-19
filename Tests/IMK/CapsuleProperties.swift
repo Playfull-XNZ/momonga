@@ -13,13 +13,17 @@ enum CapsuleProperties {
     }
     checkModifiers()
     checkCharacters()
-    try checkThemes()
+    checkStyles()
     checkLayouts()
-    let native = SquirrelTheme()
-    precondition(native.native && native.capsuleSelectionColor == .controlAccentColor)
+    checkExpandedBounds()
+    let native = CapsuleStyle()
+    precondition(native.capsuleSelectionColor == .systemBlue)
     precondition(native.resolvedHighlightedCandidateTextColor == .white)
     precondition(native.resolvedHighlightedLabelColor == NSColor.white.withAlphaComponent(0.84))
     checkAppearance(native)
+    checkColorsAndShapes()
+    checkGlassSurface()
+    checkAppearance(CapsuleStyle(appearance: CandidateAppearance(capsuleShowChevron: false)))
     if CommandLine.arguments.contains("--benchmark") { benchmark() }
   }
 
@@ -71,101 +75,88 @@ enum CapsuleProperties {
     }
   }
 
-  // Load real Rime settings with a private staging directory, including a
-  // missing semantic color and per-scheme overrides of the global defaults.
-  private static func checkThemes() throws {
-    let temp = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
-    let root = temp.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try root.path.withCString { path in
-      var traits = RimeTraits.rimeStructInit()
-      traits.user_data_dir = path
-      traits.shared_data_dir = path
-      traits.staging_dir = path
-      traits.prebuilt_data_dir = path
-      traits.log_dir = path
-      traits.min_log_level = 2
-      traits.setCString("rime.momonga_capsule_tests", to: \.app_name)
-      defer { free(UnsafeMutableRawPointer(mutating: traits.app_name)) }
-      let api = sharedRimeAPI
-      api.setup(&traits)
-      api.initialize(nil)
-      defer { api.finalize() }
-      let config = SquirrelConfig()
-      for custom in [false, true] {
-        let id = custom ? "explicit" : "native"
-        let yaml = """
-        style:
-          color_scheme: native
-          font_face: PingFangSC-Regular
-          font_point: 16
-          capsule_height: 28
-          capsule_width: 397
-          \(custom ? "label_font_point: 13" : "")
-        """
-        try Data(yaml.utf8).write(to: root.appendingPathComponent(id + ".schema.yaml"))
-        precondition(config.open(schemaID: id, baseConfig: nil))
-        for dark in [false, true] {
-          let theme = SquirrelTheme()
-          theme.load(config: config, dark: dark)
-          precondition(theme.native && theme.capsuleLabelFont.pointSize == (custom ? 13 : 9))
-          guard !custom else { continue }
-          let items = ["得到的", "多大的", "大大大", "淡淡的", "大大的", "到达的"].enumerated().map {
-            CapsuleCandidateItem(globalIndex: $0.offset, text: $0.element)
-          }
-          let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: false)
-          precondition(rows.first?.items.count == 5)
-          let view = SquirrelCapsuleView(frame: .zero)
-          view.configureDynamic(theme: theme, rows: rows, expanded: false, activeRow: 0, activeCol: 0,
-                                scrollTopRow: 0, hasMoreCandidates: true, chevronPointsUp: false)
-          precondition(view.fittedSize == NSSize(width: 397, height: 28))
+  private static func checkStyles() {
+    for width in [Int.min, 239, 240, 397, 600, 601, Int.max] {
+      for height in [Int.min, 21, 22, 28, 48, 49, Int.max] {
+        for point in [Int.min, 11, 12, 16, 28, 29, Int.max] {
+          let value = CandidateAppearance(capsulePlacement: "bad", capsuleWidth: width, capsuleHeight: height,
+                                          fontFace: "missing-test-font", fontPoint: point)
+          let style = CapsuleStyle(appearance: value)
+          precondition(style.appearance.normalized == style.appearance && style.capsulePlacement == .auto)
+          precondition(style.capsuleWidth == CGFloat(max(240, min(600, width))))
+          precondition(style.capsuleHeight == CGFloat(max(22, min(48, height))))
+          precondition(style.font.fontName == "PingFangSC-Regular" && style.font.pointSize == CGFloat(max(12, min(28, point))))
+          precondition(style.capsuleLabelFont.pointSize == max(8, (style.font.pointSize * 0.54).rounded()))
         }
-        config.close()
-      }
-      for value in [-1, 0, 2, 3, 6, 9, 10, 20] {
-        let id = "fixture\(value)"
-        let yaml = """
-        style:
-          color_scheme: light
-          color_scheme_dark: dark
-          capsule_expand_rows: \(value)
-          capsule_grid_columns: \(value)
-          capsule_show_chevron: true
-        preset_color_schemes:
-          light:
-            candidate_text_color: '0x111111'
-          dark:
-            candidate_text_color: '0xEEEEEE'
-            capsule_show_chevron: false
-        """
-        try Data(yaml.utf8).write(to: root.appendingPathComponent(id + ".schema.yaml"))
-        precondition(config.open(schemaID: id, baseConfig: nil))
-        for dark in [false, true] {
-          let theme = SquirrelTheme()
-          theme.load(config: config, dark: dark)
-          precondition(theme.available && !theme.native && theme.capsuleShowChevron != dark)
-          precondition(theme.capsuleExpandRows == min(10, max(2, value)))
-          precondition(theme.capsuleGridColumns == min(9, max(3, value)))
-          precondition(theme.accentCommentTextColor == nil && theme.warningCommentTextColor == nil)
-          guard let comment = theme.commentAttrs[.foregroundColor] as? NSColor else { preconditionFailure("Missing comment color") }
-          precondition(comment == theme.resolvedCandidateTextColor)
-          precondition(abs(comment.redComponent - CGFloat(dark ? 238 : 17) / 255) < 0.001)
-          checkAppearance(theme)
-        }
-        config.close()
-        precondition(!config.isOpen && config.getDouble("style/capsule_expand_rows") == nil)
-        precondition(!config.has(section: "style") && config.getAppOptions("example.test").isEmpty)
       }
     }
-    print("Capsule: character mapping, theme overrides, appearance changes and closed configs passed")
+    print("Capsule: 343 style bounds, fallback fonts and native appearance changes passed")
   }
 
-  private static func checkAppearance(_ theme: SquirrelTheme) {
-    let view = SquirrelCapsuleView(frame: .zero)
-    theme.highlightedBackColor = NSColor(name: nil) { appearance in
-      appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .white : .black
+  private static func checkColorsAndShapes() {
+    let system = CapsuleStyle(appearance: .init(accent: .system, shape: .rounded))
+    precondition(system.capsuleSelectionColor == .controlAccentColor)
+    checkAppearance(system)
+    var chosen = CandidateAppearance(accent: .custom)
+    for rgb: UInt32 in [0x000000, 0x103080, 0x19C6E7, 0xFFDD11, 0xFFFFFF] {
+      let color = CandidateAppearance(customRGB: rgb).customColor
+      chosen.customColor = color.withAlphaComponent(0.15)
+      precondition(chosen.customRGB == rgb && chosen.accentColor.alphaComponent == 1)
+      for shape in CandidateAppearance.Shape.allCases {
+        chosen.shape = shape
+        let style = CapsuleStyle(appearance: chosen)
+        let foreground: NSColor = rgb == 0 || rgb == 0x103080 ? .white : .black
+        precondition(style.resolvedHighlightedCandidateTextColor == foreground)
+        precondition(style.resolvedHighlightedLabelColor == foreground.withAlphaComponent(0.84))
+        checkAppearance(style)
+      }
     }
+  }
+
+  // Inspect just the app's overlay. WindowServer supplies the underlying glass.
+  private static func checkGlassSurface() {
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    let surface = CandidateGlassSurface(frame: NSRect(x: 0, y: 0, width: 240, height: 28))
+    for scheme in [NSAppearance.Name.aqua, .darkAqua] {
+      surface.appearance = NSAppearance(named: scheme)
+      for radius: CGFloat in [8, 14] {
+        func opacity(_ glass: CandidateAppearance.Glass) -> CGFloat {
+          surface.apply(glass, radius: radius)
+          let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 480, pixelsHigh: 56, bitsPerSample: 8,
+                                        samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+          let graphics = NSGraphicsContext(bitmapImageRep: bitmap)!
+          NSGraphicsContext.saveGraphicsState()
+          defer { NSGraphicsContext.restoreGraphicsState() }
+          NSGraphicsContext.current = graphics
+          graphics.cgContext.scaleBy(x: 2, y: 2)
+          graphics.cgContext.clear(surface.bounds)
+          surface.draw(surface.bounds)
+          let center = bitmap.colorAt(x: 240, y: 28)!.alphaComponent
+          if !reduced && glass == .clear {
+            for x in stride(from: 32, through: 448, by: 8) {
+              for y in [4, 28, 51] { precondition(bitmap.colorAt(x: x, y: y)!.alphaComponent == 0) }
+            }
+            if #available(macOS 26.0, *) {
+              let edge = [1, 54].map { bitmap.colorAt(x: 48, y: $0)!.alphaComponent }
+              precondition(edge.max()! > 0 && edge.max()! > edge.min()!)
+            }
+          }
+          return center
+        }
+        let regular = opacity(.regular), dense = opacity(.dense), clear = opacity(.clear)
+        if reduced {
+          precondition(clear == 1 && regular == 1 && dense == 1)
+        } else {
+          precondition(clear == 0 && regular > clear && dense > regular && dense < 1)
+        }
+      }
+    }
+    print("Glass: clear center, edge highlight and ordered material opacities passed")
+  }
+
+  private static func checkAppearance(_ theme: CapsuleStyle) {
+    let view = SquirrelCapsuleView(frame: .zero)
     let items = (0..<19).map { CapsuleCandidateItem(globalIndex: $0, text: "字") }
     for expanded in [false, true] {
       let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: expanded)
@@ -177,10 +168,14 @@ enum CapsuleProperties {
                                 scrollTopRow: 0, hasMoreCandidates: more, chevronPointsUp: false)
           guard let layer = view.layer?.sublayers?.first(where: { $0.zPosition < 0 }) else { preconditionFailure("Missing highlight") }
           view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let expected: NSColor = theme.native ? .controlAccentColor : (dark ? .white : .black)
+            let expected: NSColor = theme.appearance.accentColor
             precondition(layer.backgroundColor == expected.cgColor)
           }
-          precondition(layer.cornerRadius > 0 && layer.cornerRadius * 2 == layer.frame.height)
+          if theme.appearance.shape == .capsule {
+            precondition(layer.cornerRadius > 0 && layer.cornerRadius * 2 == layer.frame.height)
+          } else {
+            precondition(layer.cornerRadius > 0 && layer.cornerRadius * 2 < layer.frame.height)
+          }
           let edge = CGPoint(x: view.fittedSize.width - 14, y: view.fittedSize.height / 2)
           precondition((view.hitTestElement(at: edge) == .chevron) == (!expanded && more && theme.capsuleShowChevron))
         }
@@ -213,8 +208,36 @@ enum CapsuleProperties {
     }
   }
 
+  private static func checkExpandedBounds() {
+    let view = SquirrelCapsuleView(frame: .zero)
+    for width in [240, 267, 397, 600] {
+      for size in [12, 16, 21, 28] {
+        let style = CapsuleStyle(appearance: .init(capsuleWidth: width, fontPoint: size))
+        for word in ["需", "这是一个尾字必须可见的长候选词甲"] {
+          let items = (0..<10).map { CapsuleCandidateItem(globalIndex: $0, text: word, label: String(($0 + 1) % 10)) }
+          let rows = SquirrelCapsuleView.packRows(items: items, theme: style, expanded: true)
+          let glyph = (word as NSString).size(withAttributes: [.font: style.font])
+          let label = ("8" as NSString).size(withAttributes: [.font: style.capsuleLabelFont])
+          let minimum = ceil(label.width) + style.capsuleLabelGap + glyph.width + 2 * style.capsuleItemPaddingX
+          for (row, layout) in rows.enumerated() {
+            var lastEdge: CGFloat = 0
+            for col in layout.items.indices {
+              view.configureDynamic(theme: style, rows: rows, expanded: true, activeRow: row, activeCol: col,
+                                    scrollTopRow: 0, hasMoreCandidates: true, chevronPointsUp: false,
+                                    expandedRowLimit: rows.count)
+              guard let frame = view.selectionFrame else { preconditionFailure("Missing page selection") }
+              precondition(frame.width >= minimum && frame.height >= glyph.height && frame.minX >= lastEdge)
+              precondition(frame.maxX <= view.fittedSize.width && frame.maxY <= view.fittedSize.height)
+              lastEdge = frame.maxX
+            }
+          }
+        }
+      }
+    }
+  }
+
   private static func checkLayouts() {
-    let theme = SquirrelTheme()
+    let theme = CapsuleStyle()
     let view = SquirrelCapsuleView(frame: .zero)
     var checks = 0
     for words in [["字"], ["长词", "Cafe\u{301}", "🧑🏽‍💻", "京", "文", "中英混输", "123"], ["你好", "小飞鼠"]] {
@@ -253,7 +276,7 @@ enum CapsuleProperties {
   // Isolate selection changes on a fixed candidate list. This excludes panel
   // drawing, client communication, Rime lookup, and animation playback.
   private static func benchmark() {
-    let theme = SquirrelTheme()
+    let theme = CapsuleStyle()
     let view = SquirrelCapsuleView(frame: .zero)
     let items = (0..<144).map { CapsuleCandidateItem(globalIndex: $0, text: String(UnicodeScalar(0x4e00 + $0)!)) }
     for expanded in [false, true] {

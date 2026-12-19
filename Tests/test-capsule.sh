@@ -9,7 +9,7 @@ swiftc -parse-as-library -D MOMONGA_TESTS -Osize -enable-bare-slash-regex \
   -target "$(uname -m)-apple-macos15.0" \
   -import-objc-header "$src/Squirrel-Bridging-Header.h" -I MomongaIME/include \
   "$fw/librime.1.dylib" -Xlinker -rpath -Xlinker "$fw" \
-  "$src"/{BridgingFunctions,MacOSKeyCodes,SquirrelConfig,CapsuleStyle,SquirrelTheme,SquirrelCapsuleView}.swift \
+  "$src"/{BridgingFunctions,MacOSKeyCodes,SquirrelConfig,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift \
   Tests/IMK/CapsuleProperties.swift -o "$work/test"
 mkdir -p "$work/home" "$work/tmp"
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/test" "$@"

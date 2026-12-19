@@ -11,6 +11,8 @@ import QuartzCore
 struct CapsuleCandidateItem: Equatable {
   let globalIndex: Int
   let text: String
+  // Rime supplies its own selection keys for non-inline clients.
+  var label: String? = nil
 }
 
 struct CapsuleRowLayout: Equatable {
@@ -37,6 +39,7 @@ final class SquirrelCapsuleView: NSView {
     let col: Int
     let globalIndex: Int
     let label: String
+    let explicitLabel: Bool
     let text: String
     let pillRect: NSRect
     let labelRect: NSRect
@@ -69,9 +72,8 @@ final class SquirrelCapsuleView: NSView {
   private let overlayView = CapsuleContentOverlayView(frame: .zero)
 
   private let chevronAreaWidth: CGFloat = 28.0
-  private let expandedRowHeight: CGFloat = 33.0
+  private var expandedRowHeight: CGFloat { theme.expandedPillHeight + 7 }
   private let expandedPaddingY: CGFloat = 5.0
-  private let expandedPaddingX: CGFloat = 6.0
 
   override var isFlipped: Bool { true }
 
@@ -93,6 +95,8 @@ final class SquirrelCapsuleView: NSView {
     overlayView.layer?.zPosition = 1
     overlayView.autoresizingMask = [.width, .height]
     addSubview(overlayView)
+    NotificationCenter.default.addObserver(self, selector: #selector(systemColorsChanged),
+                                           name: NSColor.systemColorsDidChangeNotification, object: nil)
   }
 
   required init?(coder: NSCoder) {
@@ -106,10 +110,15 @@ final class SquirrelCapsuleView: NSView {
 
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
-    guard !highlightPillLayer.isHidden, let hiColor = theme.capsuleSelectionColor else { return }
+    systemColorsChanged()
+  }
+
+  @objc private func systemColorsChanged() {
+    overlayView.needsDisplay = true
+    guard !highlightPillLayer.isHidden else { return }
     var resolvedCGColor: CGColor?
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      resolvedCGColor = hiColor.cgColor
+      resolvedCGColor = theme.capsuleSelectionColor.cgColor
     }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -133,23 +142,27 @@ final class SquirrelCapsuleView: NSView {
     let pillHeight = max(16, barHeight - inset * 2)
     let padX = theme.capsuleItemPaddingX
     let itemSpacing = theme.capsuleItemSpacing
-    let labelGap = theme.showsLabels ? theme.capsuleLabelGap : 0
-    let maxLabelWidth = theme.showsLabels ? ceil(("8" as NSString).size(withAttributes: labelAttrs).width) : 0
+    let labelGap = theme.capsuleLabelGap
+    let maxLabelWidth = ceil(("8" as NSString).size(withAttributes: labelAttrs).width)
     let targetWidth = max(240, theme.capsuleWidth)
 
     let collapsedUsableWidth = targetWidth - inset - 6.0 - (theme.capsuleShowChevron ? 28.0 : inset)
-    let expandedUsableWidth = targetWidth - 12.0 - 8.0
-    let gridCols = max(3, min(9, theme.capsuleGridColumns))
+    let expandedUsableWidth = theme.expandedUsableWidth
+    let gridCols = theme.capsuleGridColumns
 
-    func measuredSlotWidth(for text: String) -> CGFloat {
-      let clean = text.precomposedStringWithCanonicalMapping
+    func measuredSlotWidth(for item: CapsuleCandidateItem) -> CGFloat {
+      let clean = item.text.precomposedStringWithCanonicalMapping
+      let labelWidth = item.label.map { ceil(($0 as NSString).size(withAttributes: labelAttrs).width) } ?? maxLabelWidth
       let tw = ceil((clean as NSString).size(withAttributes: textAttrs).width)
-      return max(pillHeight, ceil(padX + maxLabelWidth + labelGap + tw + padX))
+      return max(expanded ? theme.expandedPillHeight : pillHeight, ceil(padX + labelWidth + labelGap + tw + padX))
     }
 
-    func isSingleGlyphCandidate(_ text: String) -> Bool {
-      let clean = text.precomposedStringWithCanonicalMapping
-      return clean.count <= 1
+    func fitsGrid(_ item: CapsuleCandidateItem) -> Bool {
+      guard item.text.count == 1 else { return false }
+      // Common Han characters use the grid's precomputed full-width advance.
+      if item.label == nil, item.text.unicodeScalars.count == 1,
+         let scalar = item.text.unicodeScalars.first, (0x4e00...0x9fff).contains(scalar.value) { return true }
+      return measuredSlotWidth(for: item) + 4 <= floor(expandedUsableWidth / CGFloat(gridCols))
     }
 
     var rows: [CapsuleRowLayout] = []
@@ -159,10 +172,10 @@ final class SquirrelCapsuleView: NSView {
       let rowIndex = rows.count
       let usableWidth = (rowIndex == 0 && !expanded) ? collapsedUsableWidth : expandedUsableWidth
 
-      if expanded && isSingleGlyphCandidate(items[idx].text) {
+      if expanded && fitsGrid(items[idx]) {
         var rowItems: [CapsuleCandidateItem] = []
         var j = idx
-        while j < items.count && rowItems.count < gridCols && isSingleGlyphCandidate(items[j].text) {
+        while j < items.count && rowItems.count < gridCols && fitsGrid(items[j]) {
           rowItems.append(items[j])
           j += 1
         }
@@ -178,7 +191,7 @@ final class SquirrelCapsuleView: NSView {
 
       while idx < items.count && rowItems.count < maxPerRow {
         let item = items[idx]
-        let slotW = measuredSlotWidth(for: item.text)
+        let slotW = measuredSlotWidth(for: item)
         let needed = rowItems.isEmpty ? slotW : (spacing + slotW)
         if !rowItems.isEmpty && usedWidth + needed > usableWidth {
           break
@@ -204,10 +217,7 @@ final class SquirrelCapsuleView: NSView {
 
   static func resolvedBarHeight(for theme: CapsuleStyle, fontHeight: CGFloat) -> CGFloat {
     let minHeight = ceil(fontHeight + 2 * theme.capsuleInset)
-    if theme.capsuleHeight > 0 {
-      return max(theme.capsuleHeight, minHeight)
-    }
-    return max(CGFloat(CapsuleStyle.defaultHeight), minHeight)
+    return max(theme.capsuleHeight, minHeight)
   }
 
   // MARK: - Configuration
@@ -221,14 +231,15 @@ final class SquirrelCapsuleView: NSView {
     scrollTopRow: Int,
     hasMoreCandidates: Bool,
     chevronPointsUp: Bool,
-    animated: Bool = false
+    animated: Bool = false,
+    expandedRowLimit: Int? = nil
   ) {
     let prevScrollTop = self.scrollTopRow
     let prevExpanded = self.isExpanded
     // Panel reloads create new themes. Only the visible candidate rows (including
     // global indices) affect geometry; selection and hover are drawn separately.
     let first = expanded ? min(rows.count, max(0, scrollTopRow)) : 0
-    let visible = rows[first...].prefix(expanded ? max(2, theme.capsuleExpandRows) : 1)
+    let visible = rows[first...].prefix(expanded ? max(1, expandedRowLimit ?? theme.capsuleExpandRows) : 1)
     let reuseLayout = self.theme === theme && prevExpanded == expanded && prevScrollTop == scrollTopRow
       && !visible.isEmpty && drawnRows.elementsEqual(visible)
 
@@ -328,8 +339,7 @@ final class SquirrelCapsuleView: NSView {
   }
 
   private func updateHighlightPillLayer(reuseLayout: Bool, animated: Bool) {
-    guard let selected = drawnSlots.first(where: { $0.row == activeRow && $0.col == activeCol }),
-          let hiColor = theme.capsuleSelectionColor else {
+    guard let selected = drawnSlots.first(where: { $0.row == activeRow && $0.col == activeCol }) else {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       highlightPillLayer.isHidden = true
@@ -350,9 +360,9 @@ final class SquirrelCapsuleView: NSView {
     if wasHidden || !reuseLayout {
       highlightPillLayer.isHidden = false
       effectiveAppearance.performAsCurrentDrawingAppearance {
-        highlightPillLayer.backgroundColor = hiColor.cgColor
+        highlightPillLayer.backgroundColor = theme.capsuleSelectionColor.cgColor
       }
-      highlightPillLayer.cornerRadius = selected.pillRect.height / 2
+      highlightPillLayer.cornerRadius = theme.appearance.cornerRadius(for: selected.pillRect.height)
     }
     highlightPillLayer.frame = selected.pillRect
     CATransaction.commit()
@@ -369,14 +379,13 @@ final class SquirrelCapsuleView: NSView {
     let padX = theme.capsuleItemPaddingX
     let itemSpacing = theme.capsuleItemSpacing
     let labelGap = theme.capsuleLabelGap
-    let showLabels = theme.showsLabels
 
     var built: [DrawnSlot] = []
     var cursorX = inset
 
     if let row {
       for (col, item) in row.items.enumerated() {
-        let label = showLabels ? "\(col + 1)" : ""
+        let label = item.label ?? "\(col + 1)"
         let text = item.text.precomposedStringWithCanonicalMapping
         let labelSize = label.isEmpty ? .zero : (label as NSString).size(withAttributes: labelAttrs)
         let textSize = (text as NSString).size(withAttributes: textAttrs)
@@ -398,7 +407,7 @@ final class SquirrelCapsuleView: NSView {
         } else {
           labelRect = .zero
         }
-        let textY = pillRect.midY - textSize.height / 2 + theme.baseOffset
+        let textY = pillRect.midY - textSize.height / 2
         let textRect = NSRect(x: innerX, y: textY, width: ceil(textSize.width), height: ceil(textSize.height))
 
         built.append(DrawnSlot(
@@ -406,6 +415,7 @@ final class SquirrelCapsuleView: NSView {
           col: col,
           globalIndex: item.globalIndex,
           label: label,
+          explicitLabel: item.label != nil,
           text: text,
           pillRect: pillRect,
           labelRect: labelRect,
@@ -439,26 +449,24 @@ final class SquirrelCapsuleView: NSView {
   private func layoutExpanded(first: Int) {
     let textAttrs: [NSAttributedString.Key: Any] = [.font: theme.font]
     let labelAttrs: [NSAttributedString.Key: Any] = [.font: theme.capsuleLabelFont]
-    let showLabels = theme.showsLabels
-    let maxLabelWidth: CGFloat = showLabels ? ceil(("8" as NSString).size(withAttributes: labelAttrs).width) : 0
+    let maxLabelWidth = ceil(("8" as NSString).size(withAttributes: labelAttrs).width)
     let padX = theme.capsuleItemPaddingX
-    let labelGap: CGFloat = showLabels ? theme.capsuleLabelGap : 0
-    let maxVisible = max(2, theme.capsuleExpandRows)
-    let visCount = min(maxVisible, max(1, totalRows))
+    let labelGap = theme.capsuleLabelGap
+    let visCount = max(1, drawnRows.count)
     self.visibleRowCount = visCount
 
-    let totalWidth = max(240, theme.capsuleWidth)
-    let usableWidth = totalWidth - expandedPaddingX * 2 - 8.0
-    let gridCols = max(3, min(9, theme.capsuleGridColumns))
+    var totalWidth = theme.capsuleWidth
+    let usableWidth = theme.expandedUsableWidth
+    let gridCols = theme.capsuleGridColumns
     let colWidth = floor(usableWidth / CGFloat(gridCols))
-    let pillHeight: CGFloat = 26.0
+    let pillHeight = theme.expandedPillHeight
     let rowH = expandedRowHeight
 
     var built: [DrawnSlot] = []
     var dividers: [CGFloat] = []
 
     let spacing = max(8.0, theme.capsuleItemSpacing + 4.0)
-    let columnCount = showLabels ? drawnRows.map { $0.items.count }.max() ?? 0 : 0
+    let columnCount = drawnRows.map { $0.items.count }.max() ?? 0
     let labels = (0..<columnCount).map { col -> (String, NSSize) in
       let label = "\(col + 1)"
       return (label, (label as NSString).size(withAttributes: labelAttrs))
@@ -468,28 +476,30 @@ final class SquirrelCapsuleView: NSView {
       let pillY = rowTop + (rowH - pillHeight) / 2
       if visIdx > 0 { dividers.append(rowTop) }
 
-      var cursorX = expandedPaddingX
+      var cursorX = theme.expandedPaddingX
       for (col, item) in row.items.enumerated() {
         let text = item.text.precomposedStringWithCanonicalMapping
         let textSize = (text as NSString).size(withAttributes: textAttrs)
-        let contentWidth = ceil(padX + maxLabelWidth + labelGap + textSize.width + padX)
+        let (label, labelSize) = item.label.map { ($0, ($0 as NSString).size(withAttributes: labelAttrs)) } ?? labels[col]
+        let labelWidth = item.label == nil ? maxLabelWidth : ceil(labelSize.width)
+        let contentWidth = ceil(padX + labelWidth + labelGap + textSize.width + padX)
         let pillW = row.isSingleCharGrid
           ? min(colWidth - 4, max(pillHeight + 12, contentWidth))
           : max(pillHeight, contentWidth)
         let pillRect = NSRect(x: cursorX, y: pillY, width: pillW, height: pillHeight)
-        let (label, labelSize) = showLabels ? labels[col] : ("", NSSize.zero)
-        let labelRect = showLabels ? NSRect(
+        let labelRect = NSRect(
           x: cursorX + padX, y: pillRect.midY - labelSize.height / 2,
           width: ceil(labelSize.width), height: ceil(labelSize.height)
-        ) : .zero
+        )
         let textRect = NSRect(
-          x: cursorX + padX + maxLabelWidth + labelGap, y: pillRect.midY - textSize.height / 2 + theme.baseOffset,
+          x: cursorX + padX + labelWidth + labelGap, y: pillRect.midY - textSize.height / 2,
           width: ceil(textSize.width), height: ceil(textSize.height)
         )
         built.append(DrawnSlot(
-          row: first + visIdx, col: col, globalIndex: item.globalIndex, label: label, text: text,
+          row: first + visIdx, col: col, globalIndex: item.globalIndex, label: label, explicitLabel: item.label != nil, text: text,
           pillRect: pillRect, labelRect: labelRect, textRect: textRect
         ))
+        totalWidth = max(totalWidth, pillRect.maxX + theme.expandedPaddingX + 8)
         cursorX += row.isSingleCharGrid ? colWidth : pillW + spacing
       }
     }
@@ -503,17 +513,6 @@ final class SquirrelCapsuleView: NSView {
   }
 
   // MARK: - Drawing
-
-  override func draw(_ dirtyRect: NSRect) {
-    super.draw(dirtyRect)
-    let outerRadius = isExpanded ? 16.0 : (bounds.height / 2)
-    let bgColor = theme.backgroundColor
-    if bgColor.alphaComponent > 0.001 && !theme.native {
-      let outerPath = NSBezierPath(roundedRect: bounds, xRadius: outerRadius, yRadius: outerRadius)
-      bgColor.setFill()
-      outerPath.fill()
-    }
-  }
 
   fileprivate func drawOverlay(in rect: NSRect) {
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -558,13 +557,13 @@ final class SquirrelCapsuleView: NSView {
       }
 
       if !isSelected && isHovered {
-        let pillRadius = slot.pillRect.height / 2
+        let pillRadius = theme.appearance.cornerRadius(for: slot.pillRect.height)
         let pillPath = NSBezierPath(roundedRect: slot.pillRect, xRadius: pillRadius, yRadius: pillRadius)
         (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.06)).setFill()
         pillPath.fill()
       }
 
-      if !slot.label.isEmpty && (!isExpanded || slot.row == activeRow) {
+      if !slot.label.isEmpty && (slot.explicitLabel || !isExpanded || slot.row == activeRow) {
         let labelColor = isSelected ? theme.resolvedHighlightedLabelColor : theme.resolvedLabelColor
         let labelAttrs: [NSAttributedString.Key: Any] = [
           .font: theme.capsuleLabelFont,
@@ -605,7 +604,7 @@ final class SquirrelCapsuleView: NSView {
       NSRect(x: dividerX, y: dividerY, width: 0.75, height: dividerHeight).fill()
 
       if hoveredTarget == .chevron && hasMoreCandidates {
-        let hoverRadius = chevronRect.height / 2
+        let hoverRadius = theme.appearance.cornerRadius(for: chevronRect.height)
         let hoverPath = NSBezierPath(roundedRect: chevronRect, xRadius: hoverRadius, yRadius: hoverRadius)
         (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.06)).setFill()
         hoverPath.fill()
@@ -637,14 +636,94 @@ final class SquirrelCapsuleView: NSView {
   }
 }
 
+// Draw the readability layer underneath every label, including non-inline preedit.
+// Applying alpha to the window would also fade the glyphs and selection.
+final class CandidateGlassSurface: NSView {
+  private(set) var glass = CandidateAppearance.Glass.regular
+  private var radius: CGFloat = 0
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshMaterial),
+      name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  func apply(_ glass: CandidateAppearance.Glass, radius: CGFloat) {
+    guard self.glass != glass || self.radius != radius else { return }
+    self.glass = glass
+    self.radius = radius
+    needsDisplay = true
+  }
+
+  @objc private func refreshMaterial() { needsDisplay = true }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    if #available(macOS 26.0, *), !reduce, let context = NSGraphicsContext.current?.cgContext {
+      CandidateAppearance.Glass.drawRim(in: context, bounds: bounds, radius: radius, flipped: isFlipped)
+    }
+    guard reduce || glass != .clear else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      let color = reduce ? NSColor.windowBackgroundColor : glass.overlayColor
+      color.setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    }
+  }
+}
+
+// Keep text, tracking areas and the selection in unscaled point coordinates.
+@available(macOS 26.0, *)
+final class CandidateGlassBackground: NSView {
+  let material = NSGlassEffectView()
+  private let surface: CandidateGlassSurface
+
+  init(surface: CandidateGlassSurface) {
+    self.surface = surface
+    super.init(frame: surface.frame)
+    material.style = .regular
+    material.contentView = NSView()
+    addSubview(material)
+    addSubview(surface)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override func layout() {
+    super.layout()
+    let scale = CandidateAppearance.Glass.materialScale
+    let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+    if material.frame != bounds { material.frame = bounds }
+    if material.bounds.size != size { material.setBoundsSize(size) }
+    if surface.frame != bounds { surface.frame = bounds }
+  }
+
+  func apply(_ glass: CandidateAppearance.Glass, radius: CGFloat) -> Bool {
+    let scaledRadius = radius * CandidateAppearance.Glass.materialScale
+    if material.tintColor != nil { material.tintColor = nil }
+    surface.apply(glass, radius: radius)
+    guard material.cornerRadius != scaledRadius else { return false }
+    material.cornerRadius = scaledRadius
+    return true
+  }
+}
+
 extension SquirrelCapsuleView {
-  func makeBackgroundView() -> NSView {
-    autoresizingMask = [.width, .height]
+  func makeBackgroundView(content: CandidateGlassSurface? = nil) -> NSView {
+    let surface = content ?? CandidateGlassSurface(frame: bounds)
+    surface.autoresizingMask = [.width, .height]
+    if content == nil {
+      autoresizingMask = [.width, .height]
+      surface.addSubview(self)
+    }
     if #available(macOS 26.0, *) {
-      let glassView = NSGlassEffectView()
-      glassView.style = .regular
-      glassView.contentView = self
-      return glassView
+      return CandidateGlassBackground(surface: surface)
     } else {
       let visualEffectView = NSVisualEffectView()
       visualEffectView.blendingMode = .behindWindow
@@ -652,33 +731,25 @@ extension SquirrelCapsuleView {
       visualEffectView.state = .active
       visualEffectView.wantsLayer = true
       visualEffectView.layer?.masksToBounds = true
-      visualEffectView.addSubview(self)
+      visualEffectView.addSubview(surface)
       return visualEffectView
     }
   }
 
   @discardableResult
-  static func updateBackground(_ background: NSView, radius: CGFloat) -> Bool {
-    var radiusChanged = false
-    if #available(macOS 26.0, *), let glass = background as? NSGlassEffectView {
-      if glass.cornerRadius != radius {
-        glass.cornerRadius = radius
-        radiusChanged = true
-      }
-      if glass.style != .regular {
-        glass.style = .regular
-      }
-      if glass.tintColor != nil {
-        glass.tintColor = nil
-      }
-    } else {
-      background.wantsLayer = true
-      if background.layer?.cornerRadius != radius {
-        background.layer?.cornerRadius = radius
-        radiusChanged = true
-      }
+  static func updateBackground(_ background: NSView, radius: CGFloat, appearance: CandidateAppearance) -> Bool {
+    let requested = appearance.nsAppearance
+    if background.appearance?.name != requested?.name { background.appearance = requested }
+    if #available(macOS 26.0, *), let glass = background as? CandidateGlassBackground {
+      return glass.apply(appearance.glass, radius: radius)
+    }
+    if let material = background as? NSVisualEffectView {
+      (material.subviews.first as? CandidateGlassSurface)?.apply(appearance.glass, radius: radius)
+    }
+    let radiusChanged = background.layer?.cornerRadius != radius
+    if radiusChanged {
+      background.layer?.cornerRadius = radius
       background.layer?.cornerCurve = .continuous
-      background.layer?.masksToBounds = true
     }
     return radiusChanged
   }

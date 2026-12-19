@@ -855,6 +855,7 @@ struct GeneralPage: View {
   }
 
   private func exportBackup() {
+    guard coordinator.flushAppearance() else { return }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.zip]
     let df = DateFormatter()

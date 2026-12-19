@@ -29,12 +29,59 @@ enum CoreTests {
     try await DeploymentProperties.run(home: home)
     try await Properties.run(home: home)
     await UIProperties.run()
+    try await verifyAppearanceEdits(home)
     try verifyLaunchAgent(home)
     try await verifyRime(home)
     try await verifyBackup(home)
     try await verifyTrustedUpdateSwap(home)
     verifyOnboardingGuide()
     print("LaunchAgent, Rime configuration, rollback, backup, swap and onboarding tests passed")
+  }
+
+  @MainActor private static func verifyAppearanceEdits(_ home: URL) async throws {
+    let root = home.appendingPathComponent("appearance-edits")
+    let file = CandidateAppearance.url(in: root)
+    let manager = RimeConfigManager(home: root, request: { preconditionFailure("Appearance triggered deployment") })
+    let settings = DictationCoordinator(testRimeConfig: manager)
+    let initial = settings.rimeSnapshot
+    for width in 240...600 { settings.rimeDraft.appearance.capsuleWidth = width }
+    precondition(!settings.isRimeDraftDirty && settings.isBusyForRestart)
+    precondition(!FileManager.default.fileExists(atPath: file.path))
+    for _ in 0..<100 where settings.isBusyForRestart { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(!settings.isBusyForRestart && manager.loadSnapshot().appearance.capsuleWidth == 600)
+    settings.rimeDraft.pageSize = 9
+    settings.rimeDraft.appearance.fontPoint = 18
+    settings.rimeDraft.appearance.mode = .dark
+    settings.rimeDraft.appearance.accent = .custom
+    settings.rimeDraft.appearance.customRGB = 0xEABC12
+    settings.rimeDraft.appearance.glass = .dense
+    settings.rimeDraft.appearance.shape = .rounded
+    settings.refreshSystemStatus()
+    precondition(settings.isRimeDraftDirty && settings.rimeDraft.pageSize == 9)
+    precondition(manager.loadSnapshot().appearance.fontPoint == 18 && manager.loadSnapshot().pageSize == initial.pageSize)
+    precondition(settings.testHUDStyle == manager.loadSnapshot().appearance)
+    let restarted = DictationCoordinator(testRimeConfig: manager)
+    precondition(restarted.testHUDStyle == settings.rimeDraft.appearance)
+    settings.rimeDraft.appearance.capsuleWidth = 312
+    let reset = await settings.resetAppearanceToDefaults()
+    precondition(reset && settings.isAppearanceAtDefault && settings.isRimeDraftDirty && settings.rimeDraft.pageSize == 9)
+    precondition(settings.testHUDStyle == CandidateAppearance())
+    settings.rimeDraft.appearance.capsuleWidth = 353
+    settings.revertRimeDraft()
+    precondition(!settings.isRimeDraftDirty && settings.rimeDraft.appearance.capsuleWidth == 353)
+    precondition(manager.loadSnapshot() == settings.rimeDraft && !settings.isBusyForRestart)
+    precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Library/Rime").path))
+
+    // A failed atomic write must restore the previously displayed value, without losing a keyboard edit.
+    try FileManager.default.removeItem(at: file)
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+    settings.rimeDraft.pageSize = 5
+    settings.rimeDraft.appearance.capsuleWidth = 411
+    precondition(!settings.flushAppearance() && settings.storageError != nil)
+    precondition(settings.rimeDraft.appearance.capsuleWidth == 353 && settings.rimeDraft.pageSize == 5)
+    precondition(settings.testHUDStyle == settings.rimeSnapshot.appearance)
+    precondition(!settings.isBusyForRestart)
+    print("Live appearance edits, draft isolation, reset and failed save recovery passed")
   }
 
   private static func verifyShortcutSettings() throws {
@@ -161,18 +208,26 @@ enum CoreTests {
     let dict = root.appendingPathComponent("personal.dict.yaml")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     var settings = manager.loadSnapshot()
-    precondition(settings.capsuleEnabled && settings.capsuleWidth == 397 && settings.capsuleHeight == 28)
+    precondition(settings.appearance == CandidateAppearance())
     let source = "patch:\n  speller/alphabet: 'abc1234567890'\n  recognizer/patterns/wanxiang_reverse: 'custom'\n"
     try Data(source.utf8).write(to: schema)
-    settings.fontPoint = 19
+    settings.appearance.fontPoint = 19
+    settings.asciiModeApps = ["org.test.first"]
+    precondition(failing.saveAppearance(settings.appearance))
+    precondition(!FileManager.default.fileExists(atPath: theme.path))
     let failed = await failing.saveAndReload(settings)
     precondition(!failed && !FileManager.default.fileExists(atPath: theme.path))
     precondition((try? Data(contentsOf: schema)) == Data(source.utf8))
     let ok = await manager.saveAndReload(settings)
-    precondition(ok && manager.loadSnapshot().fontPoint == 19)
+    precondition(ok && manager.loadSnapshot().appearance.fontPoint == 19)
     let updated = try String(contentsOf: schema, encoding: .utf8)
     precondition(updated.contains("'abc1234567890'") && updated.contains("'custom'"))
     let good = try Data(contentsOf: theme)
+    precondition(!String(decoding: good, as: UTF8.self).contains("style/"))
+    settings.asciiModeApps = []
+    let removedLast = await manager.saveAndReload(settings)
+    precondition(removedLast && (try? String(contentsOf: theme, encoding: .utf8)) == "patch: {}\n")
+    settings.asciiModeApps = ["org.test.first"]
     try Data("patch: [\n".utf8).write(to: theme)
     let invalid = await manager.saveAndReload(settings)
     precondition(!invalid)
@@ -293,15 +348,15 @@ enum CoreTests {
     try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
     try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
     var fourSpaceSnap = manager.loadSnapshot()
-    precondition(fourSpaceSnap.fontPoint == 17 && fourSpaceSnap.pageSize == 6 && fourSpaceSnap.asciiModeApps == ["com.apple.Terminal"])
-    fourSpaceSnap.fontPoint = 20
+    precondition(fourSpaceSnap.appearance.fontPoint == 19 && fourSpaceSnap.pageSize == 6 && fourSpaceSnap.asciiModeApps == ["com.apple.Terminal"])
+    fourSpaceSnap.appearance.fontPoint = 20
     fourSpaceSnap.asciiModeApps = ["com.apple.Terminal", "com.apple.Safari"]
     fourSpaceSnap.backtickMiddleDot = true
     let savedFourSpace = await manager.saveAndReload(fourSpaceSnap)
     precondition(savedFourSpace)
     let updatedFourSpaceTheme = try String(contentsOf: theme, encoding: .utf8)
-    precondition(updatedFourSpaceTheme.contains("    style/font_point: 20"))
-    precondition(updatedFourSpaceTheme.components(separatedBy: "style/font_point:").count == 2)
+    precondition(updatedFourSpaceTheme.contains("    style/font_point: 15\n    style/font_point: 17"))
+    precondition(manager.loadSnapshot().appearance.fontPoint == 19)
     precondition(updatedFourSpaceTheme.contains("    app_options/com.apple.Safari/ascii_mode: true"))
     let updatedDoubleQuotedWx = try String(contentsOf: schema, encoding: .utf8)
     // Backslash must NOT be doubled when converting double-quoted YAML to single-quoted YAML.
@@ -310,7 +365,7 @@ enum CoreTests {
 
     // Rapid back-to-back forward YAML writes within the same wall-clock second must strictly increase mtime.
     let mtimeBefore = (try FileManager.default.attributesOfItem(atPath: theme.path)[.modificationDate] as? Date)!
-    fourSpaceSnap.fontPoint = 21
+    fourSpaceSnap.asciiModeApps = ["com.apple.Safari"]
     let savedMtimeBump = await manager.saveAndReload(fourSpaceSnap)
     precondition(savedMtimeBump)
     let mtimeAfter = (try FileManager.default.attributesOfItem(atPath: theme.path)[.modificationDate] as? Date)!
@@ -519,10 +574,16 @@ unrelated:
       contextAwarePolish: true
     )
     precondition(store.saveSettings(imported))
+    let savedLook = CandidateAppearance(capsulePlacement: "below", capsuleWidth: 340, fontPoint: 17)
+    let currentLook = CandidateAppearance(capsuleWidth: 462, fontPoint: 23)
+    precondition(manager.saveAppearance(savedLook))
     _ = try manager.exportBackup(to: archive).get()
     let check = home.appendingPathComponent("verify")
     try UpdateArchive.extractBackup(archive, to: check, allowedPaths: RimeConfigManager.backupPaths)
     precondition(!FileManager.default.fileExists(atPath: check.appendingPathComponent("rime/installation.yaml").path))
+    let backedUpLook = check.appendingPathComponent("app/CandidateAppearance.json")
+    precondition((try? JSONDecoder().decode(CandidateAppearance.self, from: Data(contentsOf: backedUpLook))) == savedLook)
+    precondition(manager.saveAppearance(currentLook))
     var current = AppSettings()
     current.persistHistoryToDisk = false
     precondition(store.saveSettings(current))
@@ -537,7 +598,9 @@ unrelated:
     let failed = RimeConfigManager(home: home, request: { false })
     if case .success = await failed.restoreBackup(preview) { preconditionFailure("Unconfirmed deployment") }
     precondition(store.loadSettings().doubaoEndpoint == current.doubaoEndpoint)
+    precondition(manager.loadSnapshot().appearance == currentLook)
     let result = try await manager.restoreBackup(preview).get()
+    precondition(manager.loadSnapshot().appearance == savedLook)
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .raw)
@@ -553,9 +616,17 @@ unrelated:
     func makeArchive() throws {
       try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", check.path, legacy.path])
     }
+    try Data("bad".utf8).write(to: backedUpLook)
+    try makeArchive()
+    precondition((try? manager.previewBackup(from: legacy, current: current)) == nil)
+    try FileManager.default.removeItem(at: legacy)
+    try FileManager.default.removeItem(at: backedUpLook)
+    let legacyStyle = "patch:\n  style/capsule: false\n  style/font_point: 22\n  style/color_scheme: day\n"
+    try Data(legacyStyle.utf8).write(to: check.appendingPathComponent("rime/squirrel.custom.yaml"))
     try makeArchive()
     let oldPreview = try manager.previewBackup(from: legacy, current: current)
     _ = try await manager.restoreBackup(oldPreview).get()
+    precondition(manager.loadSnapshot().appearance == CandidateAppearance(fontPoint: 22))
     precondition((try? Data(contentsOf: identity)) == device)
     try FileManager.default.removeItem(at: legacy)
     try Data("patch: [1, 2]\n".utf8).write(to: check.appendingPathComponent("rime/default.custom.yaml"))
@@ -584,7 +655,9 @@ unrelated:
     try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", schemeStage.path, schemeZip.path])
     let schemePreview = try manager.previewBackup(from: schemeZip, current: current)
     precondition(!schemePreview.hasAppSettings)
+    precondition(manager.saveAppearance(currentLook))
     _ = try await manager.restoreBackup(schemePreview).get()
+    precondition(manager.loadSnapshot().appearance == currentLook)
     let sanitizedDefault = try String(contentsOf: rimeRoot.appendingPathComponent("default.custom.yaml"), encoding: .utf8)
     precondition(PinyinScheme.selectedInPatch(sanitizedDefault) == .wanxiang)
     try? FileManager.default.removeItem(at: rimeBuild)

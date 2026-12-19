@@ -14,19 +14,19 @@ class NSPanel: AppKit.NSPanel {
 
 extension SquirrelApp {
   static func makeFixtures() throws {
-    // A transparent, nonactivating panel exercises WindowServer ordering without
-    // drawing over the desktop. All Rime paths point to the throwaway test home.
+    // An old YAML theme must not override the native candidate bar.
     let theme = """
     config_version: "1"
     status_icon: {show: false}
     style:
       alpha: 0
-      capsule: true
-      capsule_width: 267
+      capsule: false
+      capsule_width: 540
       capsule_expand_rows: 3
       capsule_grid_columns: 4
-      candidate_list_layout: linear
-      inline_preedit: true
+      candidate_list_layout: stacked
+      text_orientation: vertical
+      inline_preedit: false
       color_scheme: lite
       color_scheme_dark: dark
     preset_color_schemes:
@@ -51,7 +51,7 @@ extension SquirrelApp {
         - {when: has_menu, accept: bracketright, send: Page_Down}
         - {when: paging, accept: bracketleft, send: Page_Up}
     """
-    let words = (0..<48).map { "\(UnicodeScalar(0x4e00 + $0)!)\txu\t\(1000 - $0)\n" }.joined()
+    let words = (0..<96).map { "\(UnicodeScalar(0x4e00 + $0)!)\txu\t\(1000 - $0)\n" }.joined()
     try FileManager.default.createDirectory(at: userDir.appendingPathComponent("shared"), withIntermediateDirectories: true)
     for (file, text) in [
       ("shared/default.yaml", "config_version: '1'\nschema_list: [{schema: probe}]\n"),
@@ -61,32 +61,36 @@ extension SquirrelApp {
   }
 
   @MainActor static func runPanelChecks(_ app: SquirrelApplicationDelegate) throws {
+    precondition(userDir.resolvingSymlinksInPath().path == FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path)
+    try CandidateAppearance(capsuleWidth: 267).save(in: userDir)
     app.config = SquirrelConfig()
     precondition(app.config!.openBaseConfig() && app.config!.getBool("status_icon/show") == false)
     NSApp.hide(nil)
     precondition(NSApp.isHidden)
     app.createTestPanel()
     let panel = app.panel!
-    defer { panel.hide(); app.panel = nil; app.config?.close(); app.config = nil }
-    precondition(panel.activeTheme.alpha == 0 && panel.activeTheme.capsuleWidth == 267)
-    panel.alphaValue = 0
+    defer { panel.hide(); app.panel?.hide(); app.panel = nil; app.config?.close(); app.config = nil }
+    precondition(panel.activeTheme.capsuleWidth == 267 && panel.alphaValue == 1)
+    precondition(panel.activeTheme.capsuleExpandRows == 5 && panel.activeTheme.capsuleGridColumns == 6)
+    panel.alphaValue = 0 // Exercise real WindowServer ordering without drawing over the desktop.
     precondition(panel.styleMask.contains(.nonactivatingPanel) && !panel.hidesOnDeactivate && !panel.canHide)
     precondition(!panel.canBecomeKey && !panel.canBecomeMain)
     precondition(panel.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]))
     panel.checkPlacement()
     panel.checkStatus()
+    try panel.checkGlassSettings()
     precondition(!NSApp.isActive && !NSApp.isHidden)
     precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid())
-    SquirrelInputController.checkClients(panel)
-    SquirrelInputController.checkPaging(panel)
+    try SquirrelInputController.checkClients(panel)
+    try SquirrelInputController.checkPaging(panel)
     SquirrelInputController.checkHandoffs(app, panel)
     app.checkMaintenance(panel)
     app.checkStartup()
     panel.hide()
-    let missing = SquirrelConfig()
-    for dark in [false, true] { panel.load(config: missing, forDarkMode: dark) }
-    precondition(panel.activeTheme.native && panel.activeTheme.capsuleWidth == 397)
-    precondition(panel.activeTheme.font.pointSize == 16 && panel.activeTheme.capsuleLabelFont.pointSize == 9)
+    try FileManager.default.removeItem(at: CandidateAppearance.url(in: userDir))
+    app.reloadAppearance()
+    let fallback = app.panel!.activeTheme
+    precondition(fallback.capsuleWidth == 397 && fallback.font.pointSize == 16 && fallback.capsuleLabelFont.pointSize == 9)
     print("Panel: hidden launch, ownership, paging, geometry, colors and redeployment passed")
   }
 }
@@ -98,7 +102,7 @@ extension SquirrelInputController {
     return handle(e, client: client)
   }
 
-  static func checkPaging(_ panel: SquirrelPanel) {
+  static func checkPaging(_ panel: SquirrelPanel) throws {
     let a = IMKTextInput()
     a.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
     var events = [String]()
@@ -117,6 +121,40 @@ extension SquirrelInputController {
       precondition((1...2).contains(events.filter { $0 == "rect" }.count), events.description)
       events.removeAll()
     }
+    // Shrinking a live, collapsed bar may require expanding to keep the selection visible.
+    let initial = panel.activeTheme.appearance
+    try panel.reload(CandidateAppearance(capsuleWidth: 540))
+    start()
+    let last = c.gridRows[0].items.count - 1
+    precondition(last > panel.activeTheme.capsuleGridColumns)
+    for _ in 0..<last { precondition(c.key("", code: UInt16(kVK_RightArrow))) }
+    precondition(!c.gridExpanded && c.gridActiveCol == last)
+    let selected = c.gridRows[0].items[last]
+    let session = c.session
+    let marks = a.marks
+    events.removeAll()
+    for appearance in [initial, CandidateAppearance(capsuleWidth: 340, fontPoint: 18), initial] {
+      try panel.reload(appearance)
+      precondition(c.gridExpanded && c.gridRows[c.gridActiveRow].items[c.gridActiveCol] == selected)
+      precondition(c.gridActiveRow >= c.gridScrollTopRow && c.gridActiveRow < c.gridScrollTopRow + panel.activeTheme.capsuleExpandRows)
+      precondition(c.session == session && c.preedit == "xu" && a.marks == marks && events.isEmpty)
+    }
+    precondition(c.key(" ", code: UInt16(kVK_Space)) && a.inserts == [selected.text])
+    start()
+    precondition(c.key(".") && c.gridExpanded)
+    try panel.reload(CandidateAppearance(capsuleWidth: 280))
+    let next = c.gridRows[1].items[0]
+    try panel.checkDynamicClick(index: next.globalIndex, restoredAppearance: initial)
+    precondition(a.inserts == [selected.text, next.text] && !c.hasActiveComposition)
+    start()
+    precondition(panel.endPosition == panel.position && panel.frame.maxY < panel.position.minY)
+    try panel.reload(CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 267))
+    precondition(events.isEmpty && panel.frame.maxY < panel.position.minY)
+    c.commitComposition(a)
+    start()
+    precondition(panel.endPosition != panel.position && panel.frame.minX > panel.endPosition.maxX)
+    try panel.reload(initial)
+    c.commitComposition(a)
     for (down, up) in [(".", ","), ("]", "[")] {
       for depth in [1, 2, 4, 9] {
         start()
@@ -128,8 +166,8 @@ extension SquirrelInputController {
         }
         for row in 1...depth {
           precondition(c.key(down) && c.gridActiveRow == row && c.gridActiveCol == 0)
-          precondition(c.gridRows[row].items[0].globalIndex == row * 4)
-          precondition(c.gridScrollTopRow <= row && c.gridScrollTopRow + 3 > row)
+          precondition(c.gridRows[row].items[0].globalIndex == row * panel.activeTheme.capsuleGridColumns)
+          precondition(c.gridScrollTopRow <= row && c.gridScrollTopRow + panel.activeTheme.capsuleExpandRows > row)
         }
         for row in (1..<depth).reversed() {
           precondition(c.key(up) && c.gridActiveRow == row)
@@ -166,6 +204,12 @@ extension SquirrelApplicationDelegate {
 }
 
 extension SquirrelPanel {
+  func reload(_ appearance: CandidateAppearance) throws {
+    try appearance.save(in: SquirrelApp.userDir)
+    NSApp.squirrelAppDelegate.reloadAppearance()
+    precondition(activeTheme.appearance == appearance)
+  }
+
   func checkPlacement() {
     let height = (NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first)!.frame.height
     let left = NSRect(x: 10, y: 160, width: 520, height: 540)
@@ -206,6 +250,51 @@ extension SquirrelPanel {
     position = .init(x: 150, y: 370, width: 1, height: 18)
   }
 
+  func checkGlassSettings() throws {
+    let previous = activeTheme.appearance
+    let appMode = NSApp.appearance
+    defer { NSApp.appearance = appMode; hide() }
+    update(preedit: "xu", selRange: .init(location: 0, length: 2), caretPos: 2,
+           candidates: ["许", "徐"], labels: ["1", "2"], highlighted: 1, page: 0, lastPage: false)
+    for host in [NSAppearance.Name.darkAqua, .aqua] {
+      NSApp.appearance = NSAppearance(named: host)
+      for mode in [CandidateAppearance.Mode.light, .dark, .system] {
+        for shape in CandidateAppearance.Shape.allCases {
+          for material in CandidateAppearance.Glass.allCases {
+            var value = previous
+            value.mode = mode
+            value.accent = .custom
+            value.customRGB = 0x852BAA
+            value.shape = shape
+            value.glass = material
+            try reload(value)
+            let target = mode == .system ? host : (mode == .light ? .aqua : .darkAqua)
+            precondition(NSApp.appearance?.name == host && surface.glass == material)
+            precondition(capsuleView.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == target)
+            precondition(preeditLine.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == target)
+            precondition(preeditLine.accent == value.customColor && preeditLine.text.string == "xu")
+            precondition(page?.highlighted == 1 && page?.items.count == 2 && !isKeyWindow && !isMainWindow)
+            if #available(macOS 26.0, *) {
+              let back = capsuleBack as! CandidateGlassBackground
+              back.layoutSubtreeIfNeeded()
+              let glass = back.material
+              let scale = CandidateAppearance.Glass.materialScale
+              precondition(scale == 2)
+              precondition(glass.style == .regular && glass.frame == back.bounds)
+              precondition(glass.bounds.size == NSSize(width: back.bounds.width * scale, height: back.bounds.height * scale))
+              precondition(glass.cornerRadius == (shape == .capsule ? 16 : 10) * scale)
+              precondition(surface.frame == back.bounds && surface.bounds == back.bounds)
+              precondition(capsuleView.convert(capsuleView.bounds, to: back).size == capsuleView.fittedSize)
+              precondition(glass.tintColor == nil)
+            }
+          }
+        }
+      }
+    }
+    try reload(previous)
+    print("Glass: 36 live mode, material and shape transitions preserved text, selection and focus")
+  }
+
   func checkStatus() {
     let rows = SquirrelCapsuleView.packRows(items: [.init(globalIndex: 0, text: "字")], theme: activeTheme, expanded: false)
     func present() {
@@ -214,11 +303,11 @@ extension SquirrelPanel {
     }
     present()
     precondition(!isOpaque && backgroundColor.alphaComponent == 0)
-    precondition(!capsuleBack.isHidden && back.isHidden && view.isHidden)
+    precondition(!capsuleBack.isHidden && capsuleView.superview === surface && !capsuleView.isHidden && preeditLine.isHidden)
     if #available(macOS 26.0, *) {
-      let glass = capsuleBack as! NSGlassEffectView
-      precondition(glass.contentView === capsuleView && glass.style == .regular && glass.tintColor == nil)
-      precondition(glass.cornerRadius * 2 == capsuleView.fittedSize.height)
+      let glass = (capsuleBack as! CandidateGlassBackground).material
+      precondition(surface.superview === capsuleBack && glass.style == .regular && glass.tintColor == nil)
+      precondition(glass.cornerRadius * 2 == capsuleView.fittedSize.height * CandidateAppearance.Glass.materialScale)
       glass.tintColor = .red
       present()
       precondition(glass.tintColor == nil)
@@ -230,6 +319,20 @@ extension SquirrelPanel {
     precondition(isVisible && windowNumber >= 0 && frontCalls == 1)
     for _ in 0..<12 { present() }
     precondition((frontCalls, frameCalls, shadowCalls) == counts, "Unexpected repeat invalidation")
+    let saved = (activeTheme.appearance, position, endPosition)
+    applyAppearance(CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 267))
+    position = .init(x: screenRect.minX + 25, y: screenRect.midY, width: 1, height: 18)
+    endPosition = position.offsetBy(dx: 45, dy: 0)
+    present()
+    precondition(frame.minX > endPosition.maxX && abs(frame.midY - endPosition.midY) <= 1)
+    for y in [screenRect.minY + 8, screenRect.maxY - 25] {
+      position = .init(x: screenRect.maxX - 60, y: y, width: 1, height: 18)
+      endPosition = position.offsetBy(dx: 45, dy: 0)
+      present()
+      precondition(screenRect.contains(frame) && !frame.intersects(position))
+    }
+    (position, endPosition) = (saved.1, saved.2)
+    applyAppearance(saved.0)
     hide()
     for _ in 0...2 {
       updateStatus(long: "中文", short: "中")
@@ -237,6 +340,9 @@ extension SquirrelPanel {
       updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
       precondition(isVisible && isShowingStatusToast && !hasPendingStatusMessage)
       let timer = statusTimer!
+      applyAppearance(CandidateAppearance(capsuleWidth: 267, fontPoint: 18))
+      precondition(isShowingStatusToast && visibleStatus == "中" && ignoresMouseEvents)
+      applyAppearance(saved.0)
       updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
       precondition(statusTimer === timer && isVisible)
       updateStatus(long: "ABC", short: "A")
@@ -245,38 +351,106 @@ extension SquirrelPanel {
     }
   }
 
+  func checkOrdinaryPage() throws {
+    precondition(isVisible && page?.number == 0 && page?.items.count == 7)
+    precondition(preeditLine.text.string == "xu" && preeditLine.caret == 2)
+    let initial = activeTheme.appearance
+    let items = page!.items
+    let selection = preeditLine.selection
+    try reload(CandidateAppearance(capsuleWidth: 540, fontPoint: 19))
+    let font = preeditLine.text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+    precondition(font?.pointSize == 19 && !wasCapsuleExpanded)
+    precondition(preeditLine.text.string == "xu" && preeditLine.selection == selection && preeditLine.caret == 2)
+    precondition(page?.items == items)
+    try reload(initial)
+    precondition(wasCapsuleExpanded)
+    click(preeditLine.convert(.init(x: 13, y: 12), to: nil))
+    precondition(preeditLine.caret == 1)
+    click(preeditLine.convert(.init(x: preeditLine.bounds.maxX - 5, y: 12), to: nil))
+    precondition(preeditLine.caret == 2)
+    scroll(down: true)
+    precondition(page?.number == 1 && page?.items.first?.globalIndex == 0)
+    scroll(down: false)
+    precondition(page?.number == 0 && page?.items == items)
+  }
+
+  func clickOrdinaryCandidate() -> String {
+    scroll(down: true)
+    precondition(page?.number == 1)
+    let first = page!.items[0]
+    let point = capsuleView.convert(.init(x: 17, y: 17), to: nil)
+    precondition(target(at: point) == .capsule(.candidate(row: 0, col: 0, globalIndex: first.globalIndex)))
+    click(point)
+    return first.text
+  }
+
+  private func mouse(_ type: NSEvent.EventType, at point: NSPoint) {
+    sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 1,
+              windowNumber: windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!)
+  }
+
+  private func click(_ point: NSPoint) {
+    mouse(.leftMouseDown, at: point)
+    mouse(.leftMouseUp, at: point)
+  }
+
+  func checkDynamicClick(index: Int, restoredAppearance: CandidateAppearance) throws {
+    let point = capsuleView.convert(.init(x: 17, y: 50), to: nil)
+    precondition(target(at: point) == .capsule(.candidate(row: 1, col: 0, globalIndex: index)))
+    mouse(.leftMouseDown, at: point)
+    try reload(restoredAppearance)
+    mouse(.leftMouseUp, at: point)
+    precondition(isVisible && inputController?.hasActiveComposition == true)
+    click(capsuleView.convert(.init(x: 17, y: 50), to: nil))
+  }
+
   func checkTextLayout(_ c: SquirrelInputController) {
     let appearance = NSApp.appearance
     defer { NSApp.appearance = appearance; hide() }
     inputController = c
     for name in [NSAppearance.Name.aqua, .darkAqua] {
       NSApp.appearance = NSAppearance(named: name)
-      precondition(view.isDark == (name == .darkAqua))
-      for value in ["a", "中", "e\u{301}", "👩🏾‍💻"] {
-        update(preedit: value, selRange: .init(location: 0, length: 0), caretPos: 0, candidates: ["甲", "乙", "丙"],
-               comments: ["one", "two", "three"], labels: [], highlighted: 0, page: 0, lastPage: true, update: true)
-        let text = view.textContentStorage.attributedString!
-        for label in ["two", "three"] {
-          let index = (text.string as NSString).range(of: label).location
-          precondition(index != NSNotFound)
-          let color = text.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor
-          precondition(color != nil && color == activeTheme.commentAttrs[.foregroundColor] as? NSColor)
-        }
-        let manager = view.textLayoutManager
-        let delegate = manager.delegate!
-        for i in 0...text.length {
-          guard let location = manager.location(manager.documentRange.location, offsetBy: i) else { continue }
-          let expected = i == text.length || (text.attribute(.noBreak, at: i, effectiveRange: nil) as? Bool) != true
-          precondition(delegate.textLayoutManager?(manager, shouldBreakLineBefore: location, hyphenating: false) == expected)
-        }
-        precondition(delegate.textLayoutManager?(manager, shouldBreakLineBefore: manager.documentRange.endLocation, hyphenating: true) == true)
+      for value in ["a", "中", "e\u{301}", "👩🏾‍💻", String(repeating: "中", count: 100)] {
+        let selection = NSRange(location: 0, length: value.utf16.count)
+        let labels = ["a", "b", "c"]
+        update(preedit: value, selRange: selection, caretPos: selection.length, candidates: ["甲", "乙", "丙"],
+               labels: labels, highlighted: 1, page: 0, lastPage: true)
+        precondition(capsuleView.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == name)
+        precondition(!preeditLine.isHidden && preeditLine.text.string == value && preeditLine.caret == selection.length)
+        precondition(preeditLine.text.attribute(.underlineStyle, at: 0, effectiveRange: nil) != nil)
+        precondition(preeditLine.frame.minY == capsuleView.frame.maxY && preeditLine.frame.maxY == frame.height)
+        precondition(page?.highlighted == 1 && page?.items.compactMap(\.label) == labels)
+        let end = preeditLine.convert(.init(x: preeditLine.bounds.maxX - 5, y: 12), to: nil)
+        precondition(target(at: end) == .preedit(value.utf16.count))
+        update(preedit: value, selRange: selection, caretPos: 0, candidates: [],
+               labels: [], highlighted: 0, page: 0, lastPage: true)
+        precondition(isVisible && capsuleView.isHidden && !preeditLine.isHidden && preeditLine.frame == contentView!.bounds)
       }
     }
+    let longWords = (0..<10).map { "长度足够填满整行的候选词\($0)" }
+    for selected in [0, 8, 9] {
+      update(preedit: "xu", selRange: .init(location: 0, length: 0), caretPos: 1, candidates: longWords,
+             labels: [], highlighted: selected, page: 0, lastPage: true)
+      precondition(page?.items.last?.label == "0" && page?.highlighted == selected)
+      for down in [true, false] {
+        scroll(down: down)
+        for row in 0..<longWords.count {
+          let slot = NSPoint(x: 18, y: 20 + 33 * CGFloat(row))
+          precondition(capsuleView.bounds.contains(slot))
+          precondition(capsuleView.hitTestElement(at: slot) == .candidate(row: row, col: 0, globalIndex: row))
+        }
+      }
+    }
+    let rows = SquirrelCapsuleView.packRows(items: [.init(globalIndex: 3, text: "字")], theme: activeTheme, expanded: false)
+    updateDynamicCapsule(rows: rows, expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
+    precondition(page == nil && preeditLine.isHidden && !capsuleView.isHidden && capsuleView.frame == contentView!.bounds)
+    let point = capsuleView.convert(.init(x: 10, y: 12), to: nil)
+    precondition(target(at: point) == .capsule(.candidate(row: 0, col: 0, globalIndex: 3)))
   }
 }
 
 extension SquirrelInputController {
-  static func checkClients(_ panel: SquirrelPanel) {
+  static func checkClients(_ panel: SquirrelPanel) throws {
     let pairs: [(CGEventFlags, NSEvent.ModifierFlags)] = [
       (.maskAlphaShift, .capsLock), (.maskShift, .shift), (.maskAlternate, .option), (.maskControl, .control),
       (.maskCommand, .command), (.maskSecondaryFn, []), (.maskNumericPad, [])
@@ -346,10 +520,13 @@ extension SquirrelInputController {
         precondition(c.key("", code: UInt16(kVK_ANSI_X)))
         precondition(c.key("u", code: UInt16(kVK_ANSI_U)))
         precondition(c.preedit == (noInline ? "　" : "xu") && rects <= 2)
+        if noInline { try panel.checkOrdinaryPage() }
         c.commitComposition(a)
         precondition(a.inserts.last == "xu")
       }
-      c.specialCommentIndices = [.commentHighlight: [1], .commentWarning: [2]]
+      precondition(c.key("x") && c.key("u"))
+      let clicked = panel.clickOrdinaryCandidate()
+      precondition(a.inserts.last == clicked && !c.hasActiveComposition && !panel.isVisible)
       panel.checkTextLayout(c)
       c.deactivateServer(a)
     }
@@ -465,12 +642,12 @@ extension SquirrelApplicationDelegate {
       deploymentID = nil
       isStartingDeployment = false
     }
-    loadSettings(for: "probe")
+    reloadAppearance()
     let old = panel.activeTheme
-    for _ in 0..<4 { loadSettings(for: "probe"); precondition(panel.activeTheme === old) }
+    for _ in 0..<4 { reloadAppearance(); precondition(panel.activeTheme === old) }
     let previous = config
     loadSettings()
-    precondition(previous?.isOpen == false && panel.activeTheme !== old && panel.activeTheme.capsuleWidth == 267)
+    precondition(previous?.isOpen == false && panel.activeTheme === old && panel.activeTheme.capsuleWidth == 267)
     let replacement = config
     applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
     precondition(replacement?.isOpen == false && config == nil && !panel.isVisible)
@@ -487,7 +664,7 @@ extension SquirrelApplicationDelegate {
       loadSettings()
       precondition(config?.isOpen == true && !showStatusIcon)
       createCandidatePanel()
-      precondition(panel?.activeTheme.capsuleWidth == 267 && panel?.activeTheme.alpha == 0)
+      precondition(panel?.activeTheme.capsuleWidth == 267)
       let session = rimeAPI.create_session()
       precondition(session != 0 && rimeAPI.find_session(session))
       _ = rimeAPI.destroy_session(session)
