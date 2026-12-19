@@ -23,13 +23,14 @@ final class IMKTextInput: NSObject {
   var selection = NSRange(location: 1, length: 0)
   var marked = NSRange(location: NSNotFound, length: 0)
   var rect = NSRect.zero
+  var rectForIndex: ((Int) -> NSRect)?
   var hook: ((String) -> Void)?
   func bundleIdentifier() -> String? { queries += 1; hook?("bundle"); return bundle }
   func selectedRange() -> NSRange { hook?("selected"); return selection }
   func markedRange() -> NSRange { hook?("marked"); return marked }
   func length() -> Int { hook?("length"); return inserts.joined().utf16.count }
   func attributes(forCharacterIndex i: Int, lineHeightRectangle: inout NSRect) -> [AnyHashable: Any]? {
-    hook?("rect"); lineHeightRectangle = rect; return nil
+    hook?("rect"); lineHeightRectangle = rectForIndex?(i) ?? rect; return nil
   }
   func overrideKeyboard(withKeyboardNamed: String) {}
   func setMarkedText(_ text: Any, selectionRange: NSRange, replacementRange: NSRange) {
@@ -291,7 +292,32 @@ extension SquirrelInputController {
     }
   }
 
+  private static func checkCaretPositions() {
+    let field = IMKTextInput(), controller = make(field)
+    let text = "shu ru fa"
+    controller.show(preedit: text, selRange: .init(location: 0, length: 0), caretPos: text.utf16.count)
+    let start = NSRect(x: 120, y: 200, width: 1, height: 16)
+    for width: CGFloat in [0, 1, 7] {
+      var calls: [Int] = []
+      var last = NSRect(x: start.minX, y: start.minY - 16, width: width, height: 16)
+      field.rectForIndex = { index in
+        calls.append(index)
+        return index == 0 ? start : last
+      }
+      let wrapped = controller.resolveCaretPositions(for: field)
+      precondition(calls == [0, text.utf16.count - 1] && wrapped.start == start)
+      precondition(wrapped.end.minY == last.minY && wrapped.end.minX > last.minX)
+      if width > 1 { precondition(wrapped.end.minX == last.maxX) }
+      last = start
+      calls.removeAll()
+      let repeated = controller.resolveCaretPositions(for: field)
+      precondition(calls == [0, text.utf16.count - 1] && repeated.end.minY == start.minY)
+      precondition(repeated.end.minX > wrapped.end.minX)
+    }
+  }
+
   static func checkInput() {
+    checkCaretPositions()
     let a = IMKTextInput(), b = IMKTextInput()
     let c = make(a)
     for emptyCount in 0...4 {

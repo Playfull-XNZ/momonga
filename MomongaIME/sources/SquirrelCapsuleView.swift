@@ -65,7 +65,10 @@ final class SquirrelCapsuleView: NSView {
   private var statusText: String?
   private(set) var fittedSize: NSSize = .zero
 
-  #if MOMONGA_TESTS
+  #if MOMONGA_TESTS || PANEL_TESTS
+  var selectedTextX: CGFloat? {
+    drawnSlots.first { $0.row == activeRow && $0.col == activeCol }?.textRect.minX
+  }
   var selectionFrame: NSRect? { highlightPillLayer.isHidden ? nil : highlightPillLayer.frame }
   #endif
   private let highlightPillLayer = CALayer()
@@ -398,7 +401,8 @@ final class SquirrelCapsuleView: NSView {
         let extraOffset = max(0, (pillW - (padX + contentW + padX)) / 2)
         let pillRect = NSRect(x: cursorX, y: inset, width: pillW, height: pillHeight)
 
-        var innerX = pillRect.minX + padX + extraOffset
+        let leading = item.label == nil ? theme.numberLeadingPadding : padX
+        var innerX = pillRect.minX + leading + extraOffset
         let labelRect: NSRect
         if !label.isEmpty {
           let labelY = pillRect.midY - labelSize.height / 2
@@ -407,7 +411,8 @@ final class SquirrelCapsuleView: NSView {
         } else {
           labelRect = .zero
         }
-        let textY = pillRect.midY - textSize.height / 2
+        // Center the visible glyphs, independently of the smaller key label.
+        let textY = max(0, pillRect.midY - textSize.height / 2 - 1)
         let textRect = NSRect(x: innerX, y: textY, width: ceil(textSize.width), height: ceil(textSize.height))
 
         built.append(DrawnSlot(
@@ -612,10 +617,10 @@ final class SquirrelCapsuleView: NSView {
 
       let chevronColor = (isDark ? NSColor.white : NSColor.black)
         .withAlphaComponent(hasMoreCandidates ? 0.45 : 0.22)
-      let cx = dividerX + chevronAreaWidth / 2 - 1.0
+      let cx = dividerX + chevronAreaWidth / 2
       let cy = rect.height / 2
-      let halfW: CGFloat = 4.5
-      let halfH: CGFloat = 2.4
+      let halfW: CGFloat = 3.75
+      let halfH: CGFloat = 2
 
       let chevronPath = NSBezierPath()
       chevronPath.lineWidth = 1.5

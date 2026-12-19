@@ -75,8 +75,7 @@ enum CoreTests {
     settings.rimeDraft.pageSize = 9
     settings.rimeDraft.appearance.fontPoint = 18
     settings.rimeDraft.appearance.mode = .dark
-    settings.rimeDraft.appearance.accent = .custom
-    settings.rimeDraft.appearance.customRGB = 0xEABC12
+    settings.rimeDraft.appearance.accent = .yellow
     settings.rimeDraft.appearance.glass = .dense
     settings.rimeDraft.appearance.shape = .rounded
     settings.refreshSystemStatus()

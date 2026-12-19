@@ -7,8 +7,12 @@ final class CapsuleStyle {
   let capsuleWidth: CGFloat
   let capsuleHeight: CGFloat
   let capsuleShowChevron: Bool
-  let capsuleInset: CGFloat = 2.5
+  static let compositionGap: CGFloat = 6
+  // The window adds a one-pixel outline outside the content on Retina.
+  let capsuleInset: CGFloat = 2
   let capsuleItemPaddingX: CGFloat = 4.5
+  // Shift numbered items within their existing hit areas.
+  let numberLeadingPadding: CGFloat = 3
   let capsuleItemSpacing: CGFloat = 4
   let capsuleLabelGap: CGFloat = 5
   let capsuleExpandRows = 5
@@ -17,14 +21,15 @@ final class CapsuleStyle {
   let expandedPaddingX: CGFloat = 6
   var expandedUsableWidth: CGFloat { capsuleWidth - expandedPaddingX * 2 - 8 }
 
-  var capsuleSelectionColor: NSColor { appearance.accentColor }
+  var capsuleSelectionColor: NSColor { appearance.accentFill }
   var resolvedCandidateTextColor: NSColor { .labelColor }
-  var resolvedHighlightedCandidateTextColor: NSColor { appearance.accentForegroundColor }
+  var resolvedHighlightedCandidateTextColor: NSColor { .white }
   var resolvedLabelColor: NSColor { .secondaryLabelColor }
   var resolvedHighlightedLabelColor: NSColor { resolvedHighlightedCandidateTextColor.withAlphaComponent(0.84) }
 
   let font: NSFont
   let capsuleLabelFont: NSFont
+  let firstCandidateInset: CGFloat
 
   init(appearance: CandidateAppearance = .init()) {
     let value = appearance.normalized
@@ -41,6 +46,7 @@ final class CapsuleStyle {
     // A column must fit both its selection key and glyph, even at the narrowest width.
     let glyph = ("需" as NSString).size(withAttributes: [.font: font])
     let label = ("8" as NSString).size(withAttributes: [.font: capsuleLabelFont])
+    firstCandidateInset = capsuleInset + numberLeadingPadding + label.width + capsuleLabelGap
     expandedPillHeight = max(26, ceil(glyph.height) + 2)
     let minimum = max(expandedPillHeight, ceil(glyph.width) + ceil(label.width) + capsuleLabelGap + 2 * capsuleItemPaddingX)
     let usable = capsuleWidth - expandedPaddingX * 2 - 8
@@ -58,38 +64,39 @@ extension CandidateAppearance {
     }
   }
 
-  var customColor: NSColor {
-    get {
-      func component(_ shift: Int) -> CGFloat { CGFloat((customRGB >> shift) & 255) / 255 }
-      return NSColor(srgbRed: component(16), green: component(8), blue: component(0), alpha: 1)
-    }
-    set {
-      guard let color = newValue.usingColorSpace(.sRGB) else { return }
-      func byte(_ c: CGFloat) -> UInt32 { UInt32((min(1, max(0, c)) * 255).rounded()) }
-      customRGB = byte(color.redComponent) << 16 | byte(color.greenComponent) << 8 | byte(color.blueComponent)
-    }
-  }
+  var accentColor: NSColor { accent.color }
 
-  var accentColor: NSColor {
-    switch accent {
-    case .blue: return .systemBlue
-    case .system: return .controlAccentColor
-    case .custom: return customColor
-    }
-  }
-
-  var accentForegroundColor: NSColor {
-    guard accent != .blue, let rgb = accentColor.usingColorSpace(.sRGB) else { return .white }
-    func linear(_ v: CGFloat) -> CGFloat {
-      v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
-    }
-    let brightness = 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent)
-      + 0.0722 * linear(rgb.blueComponent)
-    return brightness > 0.179 ? .black : .white
+  // The yellow swatch is brighter than the solid selection behind white type.
+  var accentFill: NSColor {
+    if accent == .yellow { return .momongaSelectionYellow }
+    if accent == .system { return .momongaSystemSelection }
+    return accentColor
   }
 
   func cornerRadius(for height: CGFloat) -> CGFloat {
     shape == .capsule ? height / 2 : min(14, (height * 0.285).rounded())
+  }
+}
+
+extension CandidateAppearance.Accent {
+  var color: NSColor {
+    guard let rgb else { return .controlAccentColor }
+    func component(_ shift: Int) -> CGFloat { CGFloat((rgb >> shift) & 255) / 255 }
+    return NSColor(srgbRed: component(16), green: component(8), blue: component(0), alpha: 1)
+  }
+}
+
+private extension NSColor {
+  static let momongaSelectionYellow = NSColor(srgbRed: 0.79, green: 0.61, blue: 0.05, alpha: 1)
+  static let momongaSystemSelection = NSColor(name: nil) { appearance in
+    var resolved: NSColor?
+    appearance.performAsCurrentDrawingAppearance {
+      resolved = NSColor.controlAccentColor.usingColorSpace(.sRGB)
+    }
+    guard let color = resolved else { return .controlAccentColor }
+    // Both light and dark system yellows share this hue.
+    return (0.11...0.16).contains(color.hueComponent) && color.saturationComponent > 0.5
+      ? .momongaSelectionYellow : color
   }
 }
 

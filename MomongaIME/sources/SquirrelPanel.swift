@@ -238,6 +238,11 @@ final class SquirrelPanel: NSPanel {
     }
   }
 
+  // IMK can report slightly different line heights for adjacent glyphs.
+  nonisolated static func spansMultipleLines(_ start: NSRect, _ end: NSRect) -> Bool {
+    start.height > 0 && end.height > 0 && abs(start.midY - end.midY) >= min(start.height, end.height) / 2
+  }
+
   func updateDynamicCapsule(
     rows: [CapsuleRowLayout],
     expanded: Bool,
@@ -490,28 +495,34 @@ private extension SquirrelPanel {
     let startPos = position
     let endPos = endPosition
 
-    let inlineGap: CGFloat = 4.0
+    let wrapped = Self.spansMultipleLines(startPos, endPos)
     var placedInlineRight = false
     var placedAbove = false
     var panelOrigin = NSPoint.zero
 
     // The start rect doubles as a sentinel when IMK was not asked for the end.
     // Keep the bar below until the next keystroke provides a real end position.
-    if !expanded && preeditLine.isHidden && endPos != startPos &&
+    if !expanded && preeditLine.isHidden && !wrapped && endPos != startPos && endPos.maxX > startPos.minX &&
         shouldPlaceInlineRight(theme: theme, startPos: startPos, endPos: endPos) {
-      let candidateX = round(endPos.maxX + inlineGap)
-      let candidateY = round(endPos.midY - panelSize.height / 2)
-      let fitsRight = (candidateX + panelSize.width) <= (screenRect.maxX - screenPad)
-      let fitsVertical = candidateY >= (screenRect.minY + screenPad) &&
-                         (candidateY + panelSize.height) <= (screenRect.maxY - screenPad)
-      if fitsRight && fitsVertical {
-        panelOrigin = NSPoint(x: candidateX, y: candidateY)
+      // Browser address bars align the leading edge with the caret and the
+      // vertical center with the underline. AppKit screen coordinates grow upward.
+      let addressBar = theme.capsulePlacement == .auto && isBrowserBundle(clientBundleID)
+      let x = endPos.maxX + (addressBar ? -1 : 4)
+      let centerY = addressBar ? endPos.minY + min(2, endPos.height / 2) : endPos.midY
+      let origin = NSPoint(x: round(x), y: round(centerY - panelSize.height / 2))
+      if screenRect.insetBy(dx: screenPad, dy: screenPad).contains(NSRect(origin: origin, size: panelSize)) {
+        panelOrigin = origin
         placedInlineRight = true
       }
     }
 
     if !placedInlineRight {
-      let anchorX = round(startPos.minX)
+      // Keep the same text anchor as words change width or the grid opens.
+      // NSPanel snaps to whole points, even on Retina. Round before comparing frames.
+      let followsComposition = page == nil && visibleStatus.isEmpty
+      let offset = followsComposition ? theme.firstCandidateInset : 0
+      let gap = followsComposition ? CapsuleStyle.compositionGap : 5
+      let anchorX = round(startPos.minX - offset)
       var candidateX = anchorX
       if candidateX + panelSize.width > screenRect.maxX - screenPad {
         candidateX = screenRect.maxX - screenPad - panelSize.width
@@ -520,9 +531,12 @@ private extension SquirrelPanel {
         candidateX = screenRect.minX + screenPad
       }
 
-      var candidateY = round(startPos.minY - 5 - panelSize.height)
+      // The end caret can have zero width. Use both line heights explicitly.
+      let bottom = wrapped ? min(startPos.minY, endPos.minY) : startPos.minY
+      let top = wrapped ? max(startPos.maxY, endPos.maxY) : startPos.maxY
+      var candidateY = round(bottom - gap - panelSize.height)
       if candidateY < screenRect.minY + screenPad {
-        candidateY = round(startPos.maxY + 5)
+        candidateY = round(top + gap)
         placedAbove = true
       }
       if candidateY + panelSize.height > screenRect.maxY - screenPad {
@@ -587,7 +601,7 @@ private extension SquirrelPanel {
 
 // A single line for IMK clients that ask Rime to keep composition outside the editor.
 private final class PreeditLine: NSView {
-  var accent: NSColor = .systemBlue
+  var accent = CandidateAppearance().accentColor
   private var line: CTLine?
   private(set) var text = NSAttributedString(string: "")
   private(set) var selection = NSRange(location: 0, length: 0)

@@ -142,7 +142,7 @@ enum Properties {
   private static func appearanceFormats(_ home: URL, original: CandidateAppearance) async throws {
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
     let defaults = CandidateAppearance()
-    precondition(defaults.mode == .system && defaults.accent == .blue && defaults.customRGB == 0x007AFF)
+    precondition(defaults.mode == .system && defaults.accent == .blue)
     precondition(defaults.shape == .capsule && defaults.glass == .regular)
 
     // The first native preferences file predates color, shape and glass controls.
@@ -164,9 +164,7 @@ enum Properties {
     try legacy.write(to: fixture.appendingPathComponent("app/CandidateAppearance.json"))
     try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", fixture.path, backup.path])
 
-    // Switching away from a custom accent must preserve the chosen swatch.
     var next = original
-    next.customRGB = 0x1872AB
     for mode in CandidateAppearance.Mode.allCases {
       for shape in CandidateAppearance.Shape.allCases {
         for glass in CandidateAppearance.Glass.allCases {
@@ -180,12 +178,17 @@ enum Properties {
         }
       }
     }
-    next.accent = .custom
-    for rgb: UInt32 in [0, 0xFFFFFF, 0x1000000, .max] {
-      next.customRGB = rgb
-      precondition(manager.saveAppearance(next))
-      next.customRGB = rgb > 0xFFFFFF ? defaults.customRGB : rgb
-      precondition(manager.loadSnapshot().appearance == next)
+    var old = try JSONSerialization.jsonObject(with: legacy) as! [String: Any]
+    old["accent"] = "custom"
+    for (rgb, expected) in [(0x007AFF, CandidateAppearance.Accent.blue), (0xFCDD42, .yellow),
+                            (0xE59320, .orange), (0x888888, .graphite), (0x1000000, .blue)] {
+      old["customRGB"] = rgb
+      let decoded = try JSONDecoder().decode(CandidateAppearance.self, from: JSONSerialization.data(withJSONObject: old))
+      var migrated = original
+      migrated.accent = expected
+      precondition(decoded == migrated)
+      let rewritten = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as! [String: Any]
+      precondition(rewritten["customRGB"] == nil && rewritten["accent"] as? String == expected.rawValue)
     }
     let preview = try manager.previewBackup(from: backup, current: AppSettings())
     precondition(!preview.hasAppSettings && !preview.details.isEmpty)
@@ -211,8 +214,7 @@ enum Properties {
     try await appearanceFormats(home.appendingPathComponent("formats"), original: migrated)
     var chosen = migrated
     chosen.mode = .dark
-    chosen.accent = .custom
-    chosen.customRGB = 0xE59320
+    chosen.accent = .orange
     chosen.shape = .rounded
     chosen.glass = .dense
     precondition(stock.isAppearanceAtDefault && manager.loadSnapshot().isAppearanceAtDefault)

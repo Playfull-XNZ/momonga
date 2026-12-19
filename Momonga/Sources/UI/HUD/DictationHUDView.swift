@@ -127,9 +127,6 @@ private struct VoicePill: View {
         }
       }
       .foregroundStyle(Color(nsColor: appearance.accentColor))
-      // A custom waveform may match the backdrop exactly.
-      .shadow(color: appearance.accent == .custom ? Color(nsColor: appearance.accentForegroundColor).opacity(0.7) : .clear,
-              radius: 0.75)
       .frame(width: HUDMetrics.waveWidth, height: HUDMetrics.barMaxHeight + 2)
 
       if !text.isEmpty {
@@ -387,10 +384,10 @@ private struct FallbackCard: View {
               Text(copy.copied ? L("已拷贝", "Copied") : L("拷贝", "Copy"))
                 .font(.system(size: 12, weight: .semibold))
             }
-            .foregroundStyle(Color(nsColor: appearance.accentForegroundColor))
+            .foregroundStyle(.white)
             .padding(.horizontal, 13)
             .frame(height: 28)
-            .background(buttonShape.fill(Color(nsColor: appearance.accentColor)))
+            .background(buttonShape.fill(Color(nsColor: appearance.accentFill)))
             .contentShape(buttonShape)
           }
           .buttonStyle(.plain)

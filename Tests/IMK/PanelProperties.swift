@@ -312,8 +312,7 @@ extension SquirrelPanel {
           for material in CandidateAppearance.Glass.allCases {
             var value = previous
             value.mode = mode
-            value.accent = .custom
-            value.customRGB = 0x852BAA
+            value.accent = .purple
             value.shape = shape
             value.glass = material
             try reload(value)
@@ -321,7 +320,7 @@ extension SquirrelPanel {
             precondition(NSApp.appearance?.name == host && surface.glass == material)
             precondition(capsuleView.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == target)
             precondition(preeditLine.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == target)
-            precondition(preeditLine.accent == value.customColor && preeditLine.text.string == "xu")
+            precondition(preeditLine.accent == value.accentColor && preeditLine.text.string == "xu")
             precondition(page?.highlighted == 1 && page?.items.count == 2 && !isKeyWindow && !isMainWindow)
             if #available(macOS 26.0, *) {
               let back = capsuleBack as! CandidateGlassBackground
@@ -342,6 +341,53 @@ extension SquirrelPanel {
     }
     try reload(previous)
     print("Glass: 36 live mode, material and shape transitions preserved text, selection and focus")
+  }
+
+  private func checkInlineAnchors(_ present: () -> Void) {
+    let bundle = clientBundleID
+    defer { clientBundleID = bundle; cachedPlacementKey = nil }
+    let screen = screenRect
+    let safe = screen.insetBy(dx: 6, dy: 6)
+    let browser = "com.apple.Safari"
+    let base = NSRect(x: screen.minX + 25, y: screen.midY.rounded(), width: 1, height: 16)
+    // The browser window classifier is exercised in checkPlacement. Supply
+    // its positive cache result here so no browser or WindowServer probe is needed.
+    func addressBar(_ start: NSRect, dx: CGFloat, dy: CGFloat = 0) {
+      position = start
+      endPosition = NSRect(x: start.minX + dx, y: start.minY + dy, width: 0, height: start.height)
+      clientBundleID = browser
+      cachedPlacementKey = PlacementKey(browser, start)
+      cachedPlacementTime = ProcessInfo.processInfo.systemUptime
+      cachedInlineRightResult = true
+      present()
+      precondition(safe.contains(frame))
+    }
+    let automatic = CandidateAppearance(capsuleWidth: 267)
+    applyAppearance(automatic)
+    for dx: CGFloat in [18, 53, 110] {
+      addressBar(base, dx: dx)
+      precondition(frame.minX == endPosition.minX - 1 && frame.midY == endPosition.minY + 2)
+    }
+    clientBundleID = "com.apple.Spotlight"
+    present()
+    precondition(frame.minX == endPosition.maxX + 4 && frame.midY == endPosition.midY)
+    applyAppearance(CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 267))
+    addressBar(base, dx: 53)
+    precondition(frame.minX == endPosition.maxX + 4 && frame.midY == endPosition.midY)
+    applyAppearance(automatic)
+    for start in [
+      NSRect(x: screen.minX + 1, y: base.minY, width: 1, height: 16),
+      NSRect(x: screen.maxX - 40, y: base.minY, width: 1, height: 16),
+      NSRect(x: base.minX, y: screen.minY + 4, width: 1, height: 16),
+      NSRect(x: base.minX, y: screen.maxY - 16, width: 1, height: 16)
+    ] {
+      addressBar(start, dx: 4)
+      precondition(frame.maxY < start.minY || frame.minY > start.maxY)
+    }
+    addressBar(base, dx: 8, dy: -16)
+    precondition(frame.maxY == endPosition.minY - 6)
+    addressBar(NSRect(x: base.minX, y: screen.minY + 20, width: 1, height: 16), dx: 8, dy: -16)
+    precondition(frame.minY == position.maxY + 6)
   }
 
   func checkStatus() {
@@ -369,6 +415,38 @@ extension SquirrelPanel {
     for _ in 0..<12 { present() }
     precondition((frontCalls, frameCalls, shadowCalls) == counts, "Unexpected repeat invalidation")
     let saved = (activeTheme.appearance, position, endPosition)
+    for point in [12, 16, 28] {
+      applyAppearance(CandidateAppearance(capsulePlacement: "below", capsuleWidth: 267, fontPoint: point))
+      for y in [screenRect.midY, screenRect.minY + 8] {
+        position = .init(x: screenRect.minX + 130, y: y, width: 1, height: 18)
+        present()
+        guard let textX = capsuleView.selectedTextX else { preconditionFailure("Missing candidate") }
+        precondition(abs(frame.minX + textX - position.minX) <= 1)
+        if point == 16 {
+          precondition(abs(textX - 16) < 0.1)
+          precondition(abs(position.minX - frame.minX - 16) <= 0.5)
+        }
+        let gap = y == screenRect.midY ? position.minY - frame.maxY : frame.minY - position.maxY
+        precondition(abs(gap - 6) <= 0.5, "Unexpected gap \(gap)")
+      }
+      for x in [screenRect.minX + 1, screenRect.maxX - 1] {
+        position = .init(x: x, y: screenRect.midY, width: 1, height: 18)
+        present()
+        precondition(frame.minX >= screenRect.minX + 6 && frame.maxX <= screenRect.maxX - 6)
+      }
+    }
+    // A circular one-character selection and a wider word must share the same window origin.
+    applyAppearance(CandidateAppearance(capsulePlacement: "below", capsuleWidth: 267, capsuleHeight: 48, fontPoint: 12))
+    position = .init(x: screenRect.minX + 130, y: screenRect.midY, width: 1, height: 18)
+    present()
+    let anchor = frame.minX
+    for expanded in [false, true, false] {
+      let long = SquirrelCapsuleView.packRows(items: [.init(globalIndex: 0, text: "小飞鼠")],
+                                               theme: activeTheme, expanded: expanded)
+      updateDynamicCapsule(rows: long, expanded: expanded, activeRow: 0, activeCol: 0,
+                           scrollTopRow: 0, hasMoreCandidates: true)
+      precondition(frame.minX == anchor)
+    }
     applyAppearance(CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 267))
     position = .init(x: screenRect.minX + 25, y: screenRect.midY, width: 1, height: 18)
     endPosition = position.offsetBy(dx: 45, dy: 0)
@@ -380,6 +458,7 @@ extension SquirrelPanel {
       present()
       precondition(screenRect.contains(frame) && !frame.intersects(position))
     }
+    checkInlineAnchors(present)
     (position, endPosition) = (saved.1, saved.2)
     applyAppearance(saved.0)
     hide()

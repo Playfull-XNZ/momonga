@@ -17,7 +17,7 @@ enum CapsuleProperties {
     checkLayouts()
     checkExpandedBounds()
     let native = CapsuleStyle()
-    precondition(native.capsuleSelectionColor == .systemBlue)
+    precondition(native.capsuleSelectionColor == CandidateAppearance.Accent.blue.color)
     precondition(native.resolvedHighlightedCandidateTextColor == .white)
     precondition(native.resolvedHighlightedLabelColor == NSColor.white.withAlphaComponent(0.84))
     checkAppearance(native)
@@ -94,20 +94,19 @@ enum CapsuleProperties {
   }
 
   private static func checkColorsAndShapes() {
-    let system = CapsuleStyle(appearance: .init(accent: .system, shape: .rounded))
-    precondition(system.capsuleSelectionColor == .controlAccentColor)
-    checkAppearance(system)
-    var chosen = CandidateAppearance(accent: .custom)
-    for rgb: UInt32 in [0x000000, 0x103080, 0x19C6E7, 0xFFDD11, 0xFFFFFF] {
-      let color = CandidateAppearance(customRGB: rgb).customColor
-      chosen.customColor = color.withAlphaComponent(0.15)
-      precondition(chosen.customRGB == rgb && chosen.accentColor.alphaComponent == 1)
+    let accents = CandidateAppearance.Accent.allCases
+    precondition(accents == [.system, .blue, .purple, .pink, .red, .orange, .yellow, .green, .graphite])
+    precondition(Set(accents.compactMap(\.rgb)).count == 8)
+    for accent in accents {
+      if let rgb = accent.rgb { precondition(CandidateAppearance.Accent.nearest(to: rgb) == accent) }
       for shape in CandidateAppearance.Shape.allCases {
-        chosen.shape = shape
-        let style = CapsuleStyle(appearance: chosen)
-        let foreground: NSColor = rgb == 0 || rgb == 0x103080 ? .white : .black
-        precondition(style.resolvedHighlightedCandidateTextColor == foreground)
-        precondition(style.resolvedHighlightedLabelColor == foreground.withAlphaComponent(0.84))
+        let style = CapsuleStyle(appearance: .init(accent: accent, shape: shape))
+        precondition(style.resolvedHighlightedCandidateTextColor == .white)
+        precondition(style.resolvedHighlightedLabelColor == NSColor.white.withAlphaComponent(0.84))
+        precondition(style.resolvedCandidateTextColor == .labelColor && style.resolvedLabelColor == .secondaryLabelColor)
+        if accent == .yellow {
+          precondition(style.capsuleSelectionColor.brightnessComponent < accent.color.brightnessComponent)
+        }
         checkAppearance(style)
       }
     }
@@ -168,7 +167,7 @@ enum CapsuleProperties {
                                 scrollTopRow: 0, hasMoreCandidates: more, chevronPointsUp: false)
           guard let layer = view.layer?.sublayers?.first(where: { $0.zPosition < 0 }) else { preconditionFailure("Missing highlight") }
           view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let expected: NSColor = theme.appearance.accentColor
+            let expected: NSColor = theme.appearance.accentFill
             precondition(layer.backgroundColor == expected.cgColor)
           }
           if theme.appearance.shape == .capsule {
@@ -239,6 +238,16 @@ enum CapsuleProperties {
   private static func checkLayouts() {
     let theme = CapsuleStyle()
     let view = SquirrelCapsuleView(frame: .zero)
+    // Reference sizes exclude the outer window stroke. Keep the text anchor fixed
+    // as the first word grows from one character to three.
+    for (word, width) in [("小", 36), ("消费", 52), ("小飞鼠", 68)] {
+      let rows = SquirrelCapsuleView.packRows(items: [.init(globalIndex: 0, text: word)], theme: theme, expanded: false)
+      view.configureDynamic(theme: theme, rows: rows, expanded: false, activeRow: 0, activeCol: 0,
+                            scrollTopRow: 0, hasMoreCandidates: true, chevronPointsUp: false)
+      precondition(view.selectionFrame == NSRect(x: 2, y: 2, width: CGFloat(width), height: 24))
+      guard let textX = view.selectedTextX else { preconditionFailure("Missing first candidate") }
+      precondition(abs(textX - 16) <= 0.25)
+    }
     var checks = 0
     for words in [["字"], ["长词", "Cafe\u{301}", "🧑🏽‍💻", "京", "文", "中英混输", "123"], ["你好", "小飞鼠"]] {
       for count in [0, 1, 6, 9, 43, 86] {
@@ -258,6 +267,10 @@ enum CapsuleProperties {
                 view.configureDynamic(theme: theme, rows: rows, expanded: expanded, activeRow: row, activeCol: col,
                                       scrollTopRow: top, hasMoreCandidates: true, chevronPointsUp: false)
                 guard let frame = view.selectionFrame else { preconditionFailure("missing selection") }
+                if !expanded {
+                  guard let textX = view.selectedTextX else { preconditionFailure("missing candidate text") }
+                  precondition(abs(textX - frame.minX - 14) <= 0.5, "Inconsistent selection key margin")
+                }
                 let hit = view.hitTestElement(at: CGPoint(x: frame.midX, y: frame.midY))
                 precondition(hit == .candidate(row: row, col: col, globalIndex: item.globalIndex))
                 precondition(view.fittedSize.width > frame.midX && view.fittedSize.height > frame.midY)

@@ -1622,8 +1622,10 @@ private extension SquirrelInputController {
       if !lastRect.validCaretGeometry { lastRect = .zero }
     }
 
-    // If the client reports identical X for index 0 and lastIndex, measure the full inline string.
-    if lastIndex > 0 && startRect.height > 0 && (lastRect.height == 0 || abs(lastRect.minX - startRect.minX) < 0.5) {
+    // Some clients repeat the start rect at every index. A wrapped line can
+    // legitimately begin at the same X, so keep its reported position.
+    let repeatsStart = abs(lastRect.minX - startRect.minX) < 0.5 && !SquirrelPanel.spansMultipleLines(startRect, lastRect)
+    if lastIndex > 0 && startRect.height > 0 && (lastRect.height == 0 || repeatsStart) {
       let lineHeight = max(abs(startRect.width), abs(startRect.height))
       let font = resolveFont(from: startAttrs, lineHeight: lineHeight)
       let totalWidth = (inlineText as NSString).size(withAttributes: [.font: font]).width

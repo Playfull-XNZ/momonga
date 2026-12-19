@@ -991,6 +991,8 @@ struct SegmentOption<Value: Hashable>: Identifiable {
   let value: Value
   let title: String
   var symbol: String? = nil
+  let dotColor: Color?
+  var menu: (() -> AnyView)?
   var badgeCount: Int? = nil
   var badgeColor: Color = .warn
   var id: Value { value }
@@ -999,14 +1001,21 @@ struct SegmentOption<Value: Hashable>: Identifiable {
     _ value: Value,
     _ title: String,
     symbol: String? = nil,
+    dotColor: Color? = nil,
     badgeCount: Int? = nil,
     badgeColor: Color = .warn
   ) {
     self.value = value
     self.title = title
     self.symbol = symbol
+    self.dotColor = dotColor
     self.badgeCount = badgeCount
     self.badgeColor = badgeColor
+  }
+
+  init<Content: View>(_ value: Value, _ title: String, @ViewBuilder menu: @escaping () -> Content) {
+    self.init(value, title)
+    self.menu = { AnyView(menu()) }
   }
 }
 
@@ -1082,13 +1091,14 @@ struct SegmentedControl<Value: Hashable>: View {
     let isSelected = selection == option.value
     let isHovered = hoveredValue == option.value
 
-    Button {
-      guard selection != option.value else { return }
-      withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.0)) {
-        selection = option.value
-      }
-    } label: {
+    let label =
       HStack(spacing: 4.5) {
+        if let color = option.dotColor {
+          Circle().fill(color)
+            .overlay(Circle().strokeBorder(.black.opacity(0.1), lineWidth: px))
+            .frame(width: 10, height: 10)
+            .accessibilityHidden(true)
+        }
         if let symbol = option.symbol {
           Image(systemName: symbol)
             .font(.system(size: size.fontSize - 1, weight: .medium))
@@ -1096,6 +1106,11 @@ struct SegmentedControl<Value: Hashable>: View {
         Text(option.title)
           .font(.system(size: size.fontSize, weight: isSelected ? .medium : .regular))
           .lineLimit(1)
+        if option.menu != nil {
+          Image(systemName: "chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+            .accessibilityHidden(true)
+        }
         if let count = option.badgeCount, count > 0 {
           Text(count > 99 ? "99+" : "\(count)")
             .font(.system(size: 10, weight: .semibold))
@@ -1142,6 +1157,19 @@ struct SegmentedControl<Value: Hashable>: View {
         }
       }
       .contentShape(Capsule(style: .circular))
+    Group {
+      if let menu = option.menu {
+        Menu(content: menu) { label }
+          .menuStyle(.button)
+          .menuIndicator(.hidden)
+      } else {
+        Button {
+          guard selection != option.value else { return }
+          withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.0)) {
+            selection = option.value
+          }
+        } label: { label }
+      }
     }
     .buttonStyle(.plain)
     .onHover { over in

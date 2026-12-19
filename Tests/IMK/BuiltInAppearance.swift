@@ -107,7 +107,7 @@ enum BuiltInAppearance {
     precondition(theme.capsuleShowChevron)
     precondition(theme.font.fontName == "PingFangSC-Regular" && theme.font.pointSize == 16)
     precondition(theme.capsuleLabelFont.pointSize == 9 && theme.capsuleItemPaddingX == 4.5)
-    precondition(theme.capsuleSelectionColor == .systemBlue && theme.resolvedHighlightedCandidateTextColor == .white)
+    precondition(theme.capsuleSelectionColor == CandidateAppearance.Accent.blue.color && theme.resolvedHighlightedCandidateTextColor == .white)
     let items = (0..<6).map { CapsuleCandidateItem(globalIndex: $0, text: "小飞鼠") }
     let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: false)
     precondition(rows.first?.items.count == 5)
@@ -116,7 +116,7 @@ enum BuiltInAppearance {
     precondition(view.fittedSize == NSSize(width: 397, height: 28))
     let selection = view.layer?.sublayers?.first { $0.zPosition < 0 }
     view.effectiveAppearance.performAsCurrentDrawingAppearance {
-      precondition(selection?.backgroundColor == NSColor.systemBlue.cgColor)
+      precondition(selection?.backgroundColor == theme.capsuleSelectionColor.cgColor)
     }
   }
 }

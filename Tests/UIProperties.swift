@@ -280,7 +280,7 @@ enum UIProperties {
       host.layoutSubtreeIfNeeded()
       guard let bar = findBar(host), let selected = bar.selectionFrame else { preconditionFailure("missing preview") }
       precondition(bar.fittedSize == size && bar.bounds.size == size)
-      precondition(selected.minX == 2.5 && selected.minY == 2.5 && selected.maxY == size.height - 2.5)
+      precondition(selected.minX == 2 && selected.minY == 2 && selected.maxY == size.height - 2)
       let target = bar.hitTestElement(at: NSPoint(x: size.width - 14, y: size.height / 2))
       precondition((target == .chevron) == chevron)
       if point == 16 { precondition(size == NSSize(width: 397, height: 28)) }
@@ -300,6 +300,15 @@ enum UIProperties {
       let window = mount(host, size: size)
       defer { window.close() }
       host.layoutSubtreeIfNeeded()
+      if available == 680 {
+        guard let bar = findBar(host), let textX = bar.selectedTextX else {
+          preconditionFailure("Missing first candidate")
+        }
+        let bounds = bar.convert(bar.bounds, to: host)
+        let prefix = ("就决定是你了，" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 15)])
+        let pinyinX = Metrics.pageHorizontal + 28 + ceil(prefix.width)
+        precondition(abs(bounds.minX + textX - pinyinX) <= 1, "First candidate should align to the pinyin")
+      }
       for placement in ["auto", "below", "inline_right"] {
         let appearance = CandidateAppearance(capsulePlacement: placement, capsuleWidth: 600, capsuleShowChevron: false)
         print("Candidate preview: placement \(placement)")
@@ -317,6 +326,14 @@ enum UIProperties {
   }
 
   @MainActor private static func renderedControls() {
+    precondition(AccentPicker.colors == [.purple, .pink, .red, .orange, .yellow, .green, .graphite])
+    for accent in CandidateAppearance.Accent.allCases {
+      let picker = AccentPicker(selection: .constant(accent))
+      for width in [415, 680] {
+        let row = ImageRenderer(content: picker.frame(width: CGFloat(width))).cgImage!
+        precondition(row.width == width && row.height == 48, "Accent controls must match adjacent rows")
+      }
+    }
     let marker = Color(.sRGB, red: 1, green: 0, blue: 0)
     for width in [415, 450, 520, 600] {
       let row = FieldRow(title: String(repeating: "语音识别与整理", count: 4),
@@ -652,8 +669,8 @@ enum UIProperties {
       let ignoresMouse = panel.ignoresMouseEvents
       let cardSize = vm.fallbackCardSize
       for style in [
-        CandidateAppearance(mode: .dark, accent: .custom, customRGB: 0xFCDD42, shape: .rounded, glass: .clear),
-        CandidateAppearance(mode: .dark, accent: .custom, customRGB: 0xFCDD42, shape: .rounded, glass: .dense),
+        CandidateAppearance(mode: .dark, accent: .yellow, shape: .rounded, glass: .clear),
+        CandidateAppearance(mode: .dark, accent: .yellow, shape: .rounded, glass: .dense),
         CandidateAppearance(mode: .light, accent: .system),
         CandidateAppearance()
       ] {

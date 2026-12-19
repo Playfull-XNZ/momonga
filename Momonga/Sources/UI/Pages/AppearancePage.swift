@@ -152,32 +152,7 @@ struct AppearanceControls: View {
         ])
       }
       RowDivider()
-      HStack(spacing: 10) {
-        Text(L("强调色", "Accent Color")).font(.rowTitle)
-        ColorPicker(L("自定义强调色", "Custom Accent Color"), selection: Binding(
-          get: { Color(nsColor: appearance.accentColor) },
-          set: { color in
-            var updated = appearance
-            updated.customColor = NSColor(color)
-            updated.accent = .custom
-            appearance = updated
-          }
-        ), supportsOpacity: false)
-        .labelsHidden()
-        .controlSize(.small)
-        .fixedSize()
-        .help(L("选取颜色后自动切换到自定义", "Choosing a color switches the accent to Custom"))
-        Spacer(minLength: 16)
-        SegmentedControl(selection: $appearance.accent, options: [
-          SegmentOption(.blue, L("蓝色", "Blue")),
-          SegmentOption(.system, L("跟随系统", "System")),
-          SegmentOption(.custom, L("自定义", "Custom")),
-        ])
-        .frame(width: 250)
-      }
-      .padding(.horizontal, Metrics.rowInset)
-      .padding(.vertical, 10)
-      .frame(minHeight: 48)
+      AccentPicker(selection: $appearance.accent)
       RowDivider()
       FieldRow(title: L("形状", "Shape"), controlWidth: 250) {
         SegmentedControl(selection: $appearance.shape, options: [
@@ -189,6 +164,58 @@ struct AppearanceControls: View {
       FieldRow(title: L("玻璃效果", "Glass"), controlWidth: 250) {
         GlassSlider(selection: $appearance.glass)
       }
+    }
+  }
+}
+
+private extension CandidateAppearance.Accent {
+  var title: String {
+    switch self {
+    case .system: return L("跟随系统", "System")
+    case .blue: return L("蓝色", "Blue")
+    case .purple: return L("紫色", "Purple")
+    case .pink: return L("粉色", "Pink")
+    case .red: return L("红色", "Red")
+    case .orange: return L("橙色", "Orange")
+    case .yellow: return L("黄色", "Yellow")
+    case .green: return L("绿色", "Green")
+    case .graphite: return L("石墨色", "Graphite")
+    }
+  }
+}
+
+struct AccentPicker: View {
+  typealias Accent = CandidateAppearance.Accent
+  static let colors = Accent.allCases.filter { $0 != .blue && $0 != .system }
+  @Binding var selection: Accent
+
+  // The menu represents all remaining colors and only commits a choice on selection.
+  private var segment: Binding<Accent?> {
+    Binding(
+      get: { Self.colors.contains(selection) ? nil : selection },
+      set: { if let accent = $0 { selection = accent } }
+    )
+  }
+
+  var body: some View {
+    FieldRow(title: L("强调色", "Accent Color"), controlWidth: 250) {
+      SegmentedControl(selection: segment, options: [
+        SegmentOption(.blue, Accent.blue.title, dotColor: Color(nsColor: Accent.blue.color)),
+        SegmentOption(.system, Accent.system.title),
+        SegmentOption(nil, L("自定义", "Custom")) {
+          Picker(L("强调色", "Accent Color"), selection: $selection) {
+            ForEach(Self.colors, id: \.self) { accent in
+              Label(accent.title, systemImage: "circle.fill")
+                .tag(accent)
+                .tint(Color(nsColor: accent.color))
+                .foregroundStyle(Color(nsColor: accent.color))
+            }
+          }
+          .pickerStyle(.palette)
+          .labelsHidden()
+        },
+      ])
+      .accessibilityValue(selection.title)
     }
   }
 }
@@ -256,7 +283,7 @@ struct CandidatePreview: View {
   private static let prefix = "就决定是你了，"
   private static let pinyin = "xiao fei shu"
   private static let textSize: CGFloat = 15
-  private static let indent = CGFloat(prefix.count) * textSize
+  private static let indent = ceil((prefix as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: textSize)]).width)
   private static let lineWidth: CGFloat = {
     let font = NSFont.systemFont(ofSize: textSize)
     let width = (pinyin as NSString).size(withAttributes: [.font: font]).width
@@ -283,12 +310,13 @@ struct CandidatePreview: View {
     let isRight = appearance.capsulePlacement == "inline_right" && available >= Self.lineWidth + spacing + 240
     let room = isRight ? available - Self.lineWidth - spacing : available
     let width = min(CGFloat(appearance.capsuleWidth), room)
-    let indent = isRight ? 0 : min(Self.indent, available - width)
     let style = previewStyle(width: Int(width))
+    let indent = isRight ? 0 : max(0, min(Self.indent - style.firstCandidateInset, available - width))
     let barHeight = SquirrelCapsuleView.barHeight(for: style)
     let layout = isRight
       ? AnyLayout(HStackLayout(spacing: spacing))
-      : AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+      // The underline extends one point below the line. Leave five points clear.
+      : AnyLayout(VStackLayout(alignment: .leading, spacing: CapsuleStyle.compositionGap))
 
     VStack(spacing: 20) {
       layout {

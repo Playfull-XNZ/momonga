@@ -8,7 +8,36 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   }
 
   enum Mode: String, Codable, CaseIterable, Sendable { case system, light, dark }
-  enum Accent: String, Codable, CaseIterable, Sendable { case blue, system, custom }
+  enum Accent: String, Codable, CaseIterable, Sendable {
+    case system, blue, purple, pink, red, orange, yellow, green, graphite
+
+    var rgb: UInt32? {
+      switch self {
+      case .system: return nil
+      case .blue: return 0x007AFF
+      case .purple: return 0x953D96
+      case .pink: return 0xF74F9E
+      case .red: return 0xE0383E
+      case .orange: return 0xF7821B
+      case .yellow: return 0xFFC726
+      case .green: return 0x62BA46
+      case .graphite: return 0x999999
+      }
+    }
+
+    // Only used when importing preferences from versions with a free-form color picker.
+    static func nearest(to rgb: UInt32) -> Self {
+      guard rgb <= 0xFFFFFF else { return .blue }
+      func distance(_ option: Self) -> Int {
+        guard let value = option.rgb else { return .max }
+        return [0, 8, 16].reduce(0) { sum, shift in
+          let delta = Int((value >> shift) & 255) - Int((rgb >> shift) & 255)
+          return sum + delta * delta
+        }
+      }
+      return allCases.min { distance($0) < distance($1) } ?? .blue
+    }
+  }
   enum Shape: String, Codable, CaseIterable, Sendable { case capsule, rounded }
   enum Glass: String, Codable, CaseIterable, Sendable { case clear, regular, dense }
 
@@ -22,13 +51,11 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   var hideStatusPopup = true
   var mode: Mode = .system
   var accent: Accent = .blue
-  var customRGB: UInt32 = 0x007AFF
   var shape: Shape = .capsule
   var glass: Glass = .regular
 
   var normalized: Self {
     var result = self
-    if customRGB > 0xFFFFFF { result.customRGB = Self().customRGB }
     if Placement(rawValue: capsulePlacement) == nil {
       result.capsulePlacement = capsulePlacement == "right" ? Placement.inlineRight.rawValue : Placement.auto.rawValue
     }
@@ -73,8 +100,10 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   }
 }
 
-// Existing native preferences and backups contain only the original eight fields.
+// Support both the original eight-field format and the former custom swatch.
 extension CandidateAppearance {
+  private enum LegacyKeys: String, CodingKey { case customRGB }
+
   init(from decoder: Decoder) throws {
     self.init()
     let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -87,8 +116,14 @@ extension CandidateAppearance {
     hideMenuStatusIcon = try values.decode(Bool.self, forKey: .hideMenuStatusIcon)
     hideStatusPopup = try values.decode(Bool.self, forKey: .hideStatusPopup)
     mode = try values.decodeIfPresent(Mode.self, forKey: .mode) ?? mode
-    accent = try values.decodeIfPresent(Accent.self, forKey: .accent) ?? accent
-    customRGB = try values.decodeIfPresent(UInt32.self, forKey: .customRGB) ?? customRGB
+    if try values.decodeIfPresent(String.self, forKey: .accent) == "custom" {
+      let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+      if let rgb = try legacy.decodeIfPresent(UInt32.self, forKey: .customRGB) {
+        accent = .nearest(to: rgb)
+      }
+    } else {
+      accent = try values.decodeIfPresent(Accent.self, forKey: .accent) ?? accent
+    }
     shape = try values.decodeIfPresent(Shape.self, forKey: .shape) ?? shape
     glass = try values.decodeIfPresent(Glass.self, forKey: .glass) ?? glass
   }
