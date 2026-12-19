@@ -15,6 +15,7 @@ struct GeneralPage: View {
   @State private var iCloudDisplayPath = ""
   @State private var enablingICloudSync = false
   @State private var backupFeedback: (ok: Bool, text: String)?
+  @State private var managingComponents = false
   @State private var showReleaseRepoPopover = false
   @State private var repoDraft = ""
   @State private var confirmResetAll = false
@@ -96,143 +97,7 @@ struct GeneralPage: View {
         }
       }
 
-      FormSection(
-        title: L("更新", "Updates"),
-        footer: updater.wanxiangInstalled
-          ? L("更新万象拼音组件时，个人词典、学习记录及现有设置均会保留。", "Updating Wanxiang components preserves your personal dictionary, learned words, and settings.")
-          : (updater.iceInstalled
-             ? L("重新安装雾凇拼音时，个人词典、学习记录及现有设置均会保留。", "Reinstalling Rime Ice preserves your personal dictionary, learned words, and settings.")
-             : nil)
-      ) {
-        HStack(spacing: 10) {
-          if updater.isUpdatingAll {
-            HStack(spacing: 6) {
-              ProgressView().controlSize(.mini)
-              Text(L("正在更新 \(updater.batchIndex)/\(updater.batchTotal)", "Updating \(updater.batchIndex)/\(updater.batchTotal)"))
-                .font(.rowDetail)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-            }
-            Button(L("取消", "Cancel")) {
-              updater.cancelUpdate()
-            }
-            .disabled(updater.isCommitting)
-            .buttonStyle(.plain)
-            .font(.rowDetail)
-            .foregroundStyle(Color.accentColor)
-          } else {
-            if let last = updater.lastCheckedAt, !updater.isChecking {
-              Text(L("上次检查：\(WanxiangUpdateManager.formatDate(last))", "Checked \(WanxiangUpdateManager.formatDate(last))"))
-                .font(.rowDetail)
-                .foregroundStyle(.tertiary)
-            }
-            if updater.isChecking {
-              ProgressView().controlSize(.mini)
-            }
-            Button(L("检查更新", "Check Now")) {
-              Task {
-                await updater.checkAll(momongaRepo: coordinator.settings.momongaReleaseRepo, silent: false)
-              }
-            }
-            .buttonStyle(.plain)
-            .font(.rowDetail)
-            .foregroundStyle(updater.controls.canStartUpdate ? Color.accentColor : Color.secondary)
-            .disabled(!updater.controls.canStartUpdate)
-
-            if updater.availableUpdateCount > 0 && !updater.isBlockingBusy {
-              let count = updater.availableUpdateCount
-              Button(
-                count > 1
-                  ? L("全部更新 (\(count))", "Update All (\(count))")
-                  : L("全部更新", "Update All")
-              ) {
-                updater.startUpdateAll(momongaRepo: coordinator.settings.momongaReleaseRepo)
-              }
-              .buttonStyle(.borderedProminent)
-              .controlSize(.small)
-            }
-          }
-        }
-      } content: {
-        VStack(spacing: 12) {
-          Card {
-            coreVersionRow
-            if updater.wanxiangInstalled {
-              let wanxiangInactive = updater.activeScheme != nil && updater.activeScheme != .wanxiang
-              if wanxiangInactive {
-                RowDivider(leading: 54)
-                inactiveWanxiangRow
-              } else {
-                RowDivider(leading: 54)
-
-                updateItemRow(
-                  kind: .wanxiangDicts,
-                  icon: "books.vertical",
-                  detail: dictsDetail(inactive: false),
-                  hasUpdate: updater.hasDictsUpdate,
-                  remoteAvailable: updater.remoteDicts != nil,
-                  sizeText: updater.remoteDicts.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
-                )
-                RowDivider(leading: 54)
-
-                updateItemRow(
-                  kind: .wanxiangSchema,
-                  icon: "doc.text",
-                  detail: schemaDetail(inactive: false),
-                  hasUpdate: updater.hasSchemaUpdate,
-                  remoteAvailable: updater.remoteSchema != nil,
-                  sizeText: updater.remoteSchema.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
-                )
-                RowDivider(leading: 54)
-
-                updateItemRow(
-                  kind: .wanxiangGrammar,
-                  icon: "brain",
-                  detail: grammarDetail(inactive: false),
-                  hasUpdate: updater.hasGrammarUpdate,
-                  remoteAvailable: updater.remoteGrammar != nil,
-                  sizeText: updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) },
-                  onUninstall: updater.localGrammarDate != nil ? { confirmUninstallGrammar = true } : nil
-                )
-              }
-            }
-
-            if updater.iceInstalled {
-              RowDivider(leading: 54)
-              iceVersionRow
-            }
-
-            if let err = updater.checkError {
-              RowDivider(leading: 0)
-              ResultLine(ok: false, text: err)
-                .padding(.horizontal, Metrics.rowInset)
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            } else if let fb = updater.lastActionFeedback {
-              RowDivider(leading: 0)
-              ResultLine(ok: fb.ok, text: fb.text)
-                .padding(.horizontal, Metrics.rowInset)
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            }
-          }
-          Card {
-            ToggleRow(
-              title: L("每日检查更新", "Check for Updates Daily"),
-              icon: "arrow.triangle.2.circlepath",
-              isOn: coordinator.binding(\.autoCheckUpdates)
-            )
-            if updater.wanxiangInstalled && updater.activeScheme == .wanxiang {
-              RowDivider(leading: 54)
-              ToggleRow(
-                title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
-                icon: "arrow.down.circle",
-                isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
-              )
-              .opacity(coordinator.settings.autoCheckUpdates ? 1 : 0.45)
-              .disabled(!coordinator.settings.autoCheckUpdates)
-            }
-          }
-        }
-      }
+      updateSection
 
       FormSection(L("同步与备份", "Sync & Backup")) {
         Card {
@@ -404,323 +269,236 @@ struct GeneralPage: View {
 
   // MARK: - Update Rows
 
-  @ViewBuilder
-  private func updateItemRow(
-    kind: CloudUpdateKind,
-    icon: String,
-    detail: String,
-    hasUpdate: Bool,
-    remoteAvailable: Bool,
-    sizeText: String?,
-    isInactive: Bool = false,
-    onUninstall: (() -> Void)? = nil
-  ) -> some View {
-    let isUpdatingThis = updater.activeUpdateKind == kind
-    let isBusyElsewhere = updater.isChecking || (updater.isBlockingBusy && !isUpdatingThis)
-    let optionalDownload = kind == .wanxiangGrammar && updater.localGrammarDate == nil
+  private var updateSection: some View {
+    let list = UpdateListState(
+      available: updater.availableUpdateKinds, active: updater.activeUpdateKind,
+      managing: managingComponents, wanxiang: updater.wanxiangInstalled,
+      ice: updater.iceInstalled, scheme: updater.activeScheme
+    )
+    let failure = updater.lastActionFeedback.flatMap { $0.ok ? nil : $0.text } ?? updater.checkError
 
-    HStack(alignment: .center, spacing: 12) {
-      RowIcon(symbol: icon)
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 6) {
-          Text(kind.title)
-            .font(.rowTitle)
-            .foregroundStyle(.primary)
-          if isInactive {
-            StatusPill(text: L("未使用", "Inactive"), color: .secondary)
-          }
-          if hasUpdate && !isUpdatingThis && !optionalDownload {
-            Circle()
-              .fill(Color.danger)
-              .frame(width: 6, height: 6)
-          }
-        }
-        if isUpdatingThis {
-          VStack(alignment: .leading, spacing: 5) {
-            Text(updater.activePhase)
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-              .monospacedDigit()
-              .lineLimit(1)
-            if let prog = updater.activeProgress {
-              ProgressView(value: prog)
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            } else {
-              ProgressView()
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            }
-          }
-          .padding(.trailing, 8)
-        } else {
-          Text(detail)
-            .font(.rowDetail)
+    return FormSection(title: L("更新", "Updates")) {
+      HStack(spacing: 10) {
+        if updater.isUpdatingAll {
+          Text(L("正在更新 \(max(1, updater.batchIndex))/\(updater.batchTotal)", "Updating \(max(1, updater.batchIndex))/\(updater.batchTotal)"))
+            .monospacedDigit()
             .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-
-      Spacer(minLength: 10)
-
-      if isUpdatingThis {
-        Button(L("取消", "Cancel")) {
-          updater.cancelUpdate()
-        }
-        .disabled(updater.isCommitting)
-        .controlSize(.small)
-      } else {
-        HStack(spacing: 8) {
-          if optionalDownload {
-            Button(L("下载", "Download")) {
-              updater.startUpdate(kind)
-            }
-            .controlSize(.small)
-            .disabled(isBusyElsewhere)
-          } else if hasUpdate {
-            Button(sizeText != nil ? L("更新 (\(sizeText!))", "Update (\(sizeText!))") : L("更新", "Update")) {
-              updater.startUpdate(kind)
+        } else if updater.isChecking {
+          ProgressView().controlSize(.mini)
+          Text(L("正在检查…", "Checking…")).foregroundStyle(.secondary)
+        } else {
+          Button {
+            Task { await updater.checkAll(momongaRepo: coordinator.settings.momongaReleaseRepo, silent: false) }
+          } label: {
+            Label(L("检查更新", "Check for Updates"), systemImage: "arrow.clockwise")
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.plain)
+          .disabled(!updater.controls.canStartUpdate)
+          if list.showUpdateAll && !updater.isBlockingBusy {
+            Button(L("全部更新", "Update All")) {
+              managingComponents = false
+              updater.startUpdateAll(momongaRepo: coordinator.settings.momongaReleaseRepo)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(isBusyElsewhere)
-          } else if remoteAvailable {
-            if !isInactive {
-              StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
-            }
-            Button(L("重新安装", "Reinstall")) {
-              updater.startUpdate(kind)
-            }
-            .controlSize(.small)
-            .disabled(isBusyElsewhere)
-          } else {
-            Button(L("更新", "Update")) {
-              updater.startUpdate(kind)
-            }
-            .controlSize(.small)
-            .disabled(isBusyElsewhere)
-          }
-          if let onUninstall {
-            Button(L("卸载", "Uninstall"), action: onUninstall)
-              .controlSize(.small)
-              .disabled(isBusyElsewhere)
           }
         }
       }
-    }
-    .padding(.horizontal, Metrics.rowInset)
-    .padding(.vertical, 10)
-    .frame(minHeight: 54)
-  }
-
-  private var inactiveWanxiangRow: some View {
-    let isBusyElsewhere = !updater.controls.canStartUpdate
-    let detail: String = {
-      var parts = [String]()
-      if !updater.localSchemaVersion.isEmpty {
-        parts.append("v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))")
-      }
-      if updater.localGrammarDate != nil {
-        parts.append(L("含语法模型", "Includes grammar model"))
-      }
-      if parts.isEmpty {
-        return L("已下载于本机，可在“拼音与按键”中切换启用", "Installed on this Mac; switch to it in Pinyin & Keys")
-      }
-      return parts.joined(separator: " · ") + L(" · 可在“拼音与按键”中切换启用", " · Switch in Pinyin & Keys")
-    }()
-    return HStack(alignment: .center, spacing: 12) {
-      RowIcon(symbol: "doc.text")
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 6) {
-          Text(L("万象拼音", "Wanxiang Pinyin"))
-            .font(.rowTitle)
-            .foregroundStyle(.primary)
-          StatusPill(text: L("未使用", "Inactive"), color: .secondary)
+      .font(.rowDetail)
+    } content: {
+      Card {
+        ForEach(list.rows) { kind in
+          if kind != .momongaApp { RowDivider(leading: 54) }
+          updateRow(kind, list: list, hasError: failure != nil)
         }
-        Text(detail)
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      Spacer(minLength: 10)
-      Button(L("卸载", "Uninstall")) {
-        confirmUninstallScheme = .wanxiang
-      }
-      .controlSize(.small)
-      .disabled(isBusyElsewhere)
-    }
-    .padding(.horizontal, Metrics.rowInset)
-    .padding(.vertical, 10)
-    .frame(minHeight: 54)
-  }
-
-  private var iceVersionRow: some View {
-    let isUpdatingIce = updater.activeUpdateKind == .icePinyin
-    let isBusyElsewhere = updater.isChecking || (updater.isBlockingBusy && !isUpdatingIce)
-    let isInactive = updater.activeScheme != nil && updater.activeScheme != .ice
-
-    return HStack(alignment: .center, spacing: 12) {
-      RowIcon(symbol: "snowflake")
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 6) {
-          Text(L("雾凇拼音", "Rime Ice"))
-            .font(.rowTitle)
-            .foregroundStyle(.primary)
-          if isInactive {
-            StatusPill(text: L("未使用", "Inactive"), color: .secondary)
-          }
-        }
-        if isUpdatingIce {
-          VStack(alignment: .leading, spacing: 5) {
-            Text(updater.activePhase)
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-              .monospacedDigit()
-              .lineLimit(1)
-            if let prog = updater.activeProgress {
-              ProgressView(value: prog)
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            } else {
-              ProgressView()
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            }
-          }
-          .padding(.trailing, 8)
-        } else {
-          Text(L("\(IcePinyin.version) · 固定版本", "\(IcePinyin.version) · Fixed version"))
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+        if let failure, !updater.isBusy {
+          RowDivider(leading: 0)
+          ResultLine(ok: false, text: failure)
+            .padding(.horizontal, Metrics.rowInset)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
         }
       }
-      Spacer(minLength: 10)
-      if isUpdatingIce {
-        Button(L("取消", "Cancel")) {
-          updater.cancelUpdate()
-        }
-        .disabled(updater.isCommitting)
-        .controlSize(.small)
-      } else {
-        HStack(spacing: 8) {
-          Button(L("重新安装", "Reinstall")) {
-            updater.startUpdate(.icePinyin)
-          }
-          .controlSize(.small)
-          .disabled(isBusyElsewhere)
-          if isInactive {
-            Button(L("卸载", "Uninstall")) {
-              confirmUninstallScheme = .ice
-            }
-            .controlSize(.small)
-            .disabled(isBusyElsewhere)
-          }
-        }
-      }
-    }
-    .padding(.horizontal, Metrics.rowInset)
-    .padding(.vertical, 10)
-    .frame(minHeight: 54)
-  }
-
-  private var coreVersionRow: some View {
-    let isUpdatingSelf = updater.activeUpdateKind == .momongaApp
-    let isBusyElsewhere = updater.isChecking || (updater.isBlockingBusy && !isUpdatingSelf)
-    let hasRepo = !coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-    return HStack(alignment: .center, spacing: 12) {
-      MomongaLogoShape()
-        .fill(Color.secondary, style: FillStyle(eoFill: true))
-        .frame(width: 17, height: 14)
-        .frame(width: 26, height: 26)
-        .background(Color.fillMedium, in: Circle())
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 6) {
-          Text(CloudUpdateKind.momongaApp.title)
-            .font(.rowTitle)
-            .foregroundStyle(.primary)
-          if updater.hasMomongaAppUpdate && !isUpdatingSelf {
-            Circle()
-              .fill(Color.danger)
-              .frame(width: 6, height: 6)
-          }
-        }
-        if isUpdatingSelf {
-          VStack(alignment: .leading, spacing: 5) {
-            Text(updater.activePhase)
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-              .monospacedDigit()
-              .lineLimit(1)
-            if let prog = updater.activeProgress {
-              ProgressView(value: prog)
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            } else {
-              ProgressView()
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            }
-          }
-          .padding(.trailing, 8)
-        } else {
-          Text(coreVersionDetail)
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      Spacer(minLength: 10)
       HStack(spacing: 8) {
-        if isUpdatingSelf {
-          Button(L("取消", "Cancel")) {
-            updater.cancelUpdate()
+        if let date = updater.lastCheckedAt {
+          let when = Calendar.current.isDateInToday(date) ? L("今天", "Today") : WanxiangUpdateManager.formatDate(date)
+          Text(L("上次检查　\(when)", "Last checked  \(when)"))
+        }
+        Spacer(minLength: 0)
+        Button { managingComponents.toggle() } label: {
+          HStack(spacing: 4) {
+            Text(managingComponents ? L("收起", "Show Less") : L("管理组件", "Manage Components"))
+            Image(systemName: managingComponents ? "chevron.down" : "chevron.right")
+              .font(.system(size: 9, weight: .semibold)).accessibilityHidden(true)
           }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      .font(.rowDetail)
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 4)
+      .padding(.bottom, 4)
+      Card {
+        ToggleRow(
+          title: L("每日检查更新", "Check for Updates Daily"),
+          icon: "arrow.triangle.2.circlepath",
+          isOn: coordinator.binding(\.autoCheckUpdates)
+        )
+        if updater.wanxiangInstalled && updater.activeScheme == .wanxiang {
+          RowDivider(leading: 54)
+          ToggleRow(
+            title: L("自动更新万象词库", "Update Wanxiang Dictionaries Automatically"),
+            icon: "arrow.down.circle",
+            isOn: coordinator.binding(\.autoUpdateWanxiangDicts)
+          )
+          .opacity(coordinator.settings.autoCheckUpdates ? 1 : 0.45)
+          .disabled(!coordinator.settings.autoCheckUpdates)
+        }
+      }
+    }
+  }
+
+  private func updateRow(_ kind: CloudUpdateKind, list: UpdateListState, hasError: Bool) -> some View {
+    let active = list.active == kind
+    let pending = list.available.contains(kind)
+    let app = kind == .momongaApp
+    let inactive = list.inactiveScheme(for: kind)
+    let optionalModel = kind == .wanxiangGrammar && updater.localGrammarDate == nil
+    let title = inactive == .wanxiang ? L("万象拼音", "Wanxiang Pinyin") : kind.title
+
+    return HStack(spacing: 12) {
+      if app {
+        MomongaLogoShape()
+          .fill(Color.secondary, style: FillStyle(eoFill: true))
+          .frame(width: 17, height: 14)
+          .frame(width: 26, height: 26)
+          .background(Color.fillMedium, in: Circle())
+          .accessibilityHidden(true)
+      } else {
+        RowIcon(symbol: updateSymbol(kind))
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+          Text(title).font(.rowTitle)
+          if app && !active {
+            Text(version(updater.localAppVersion)).font(.rowDetail).foregroundStyle(.secondary)
+          }
+        }
+        if active {
+          Text(updater.activePhase).font(.rowDetail).foregroundStyle(.secondary).monospacedDigit()
+          ProgressView(value: updater.activeProgress)
+            .progressViewStyle(.linear)
+            .controlSize(.small)
+        } else if !app || pending {
+          Text(updateDetail(kind, pending: pending, inactive: inactive != nil))
+            .font(.rowDetail).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      Spacer(minLength: 6)
+      if active {
+        Button(L("取消", "Cancel")) { updater.cancelUpdate() }
           .disabled(updater.isCommitting)
-          .controlSize(.small)
-        } else if updater.hasMomongaAppUpdate {
-          let sizeText = updater.remoteMomongaRelease?.assetSizeBytes.map { WanxiangUpdateManager.formatBytes($0) }
-          Button(sizeText != nil ? L("更新 (\(sizeText!))", "Update (\(sizeText!))") : L("更新", "Update")) {
-            updater.startUpdate(.momongaApp, momongaRepo: coordinator.settings.momongaReleaseRepo)
-          }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
-          .disabled(isBusyElsewhere)
-          repoConfigButton()
-        } else if hasRepo {
-          if updater.remoteMomongaRelease != nil {
-            StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
-          }
-          repoConfigButton()
-        } else {
+      } else {
+        if app && list.managing {
           Button(L("更新源…", "Source…")) {
             repoDraft = coordinator.settings.momongaReleaseRepo
             showReleaseRepoPopover = true
           }
-          .controlSize(.small)
           .disabled(!updater.controls.canEditConfiguration)
           .popover(isPresented: $showReleaseRepoPopover, arrowEdge: .bottom) {
             releaseRepoPopoverContent
           }
         }
+        if pending {
+          let update = Button(L("更新", "Update")) {
+            managingComponents = false
+            updater.startUpdate(kind, momongaRepo: app ? coordinator.settings.momongaReleaseRepo : "")
+          }
+          .disabled(!updater.controls.canStartUpdate)
+          if list.showUpdateAll {
+            update.buttonStyle(.bordered)
+          } else {
+            update.buttonStyle(.borderedProminent)
+          }
+        } else if app {
+          if !list.managing && list.available.isEmpty && !hasError && !updater.isBusy && !updater.isChecking
+            && updater.remoteMomongaRelease != nil && !coordinator.settings.momongaReleaseRepo.isEmpty {
+            Text(L("已是最新", "Up to Date")).font(.rowDetail).foregroundStyle(.secondary)
+          }
+        } else if list.managing && inactive != .wanxiang {
+          Button(optionalModel ? L("下载", "Download") : L("重新安装", "Reinstall")) {
+            updater.startUpdate(kind)
+          }
+          .disabled(!updater.controls.canStartUpdate)
+        }
+        if list.managing, inactive != nil || (kind == .wanxiangGrammar && !optionalModel) {
+          Button(L("卸载", "Uninstall"), role: .destructive) {
+            if let inactive { confirmUninstallScheme = inactive }
+            else { confirmUninstallGrammar = true }
+          }
+          .disabled(!updater.controls.canStartUpdate)
+        }
       }
     }
+    .controlSize(.small)
     .padding(.horizontal, Metrics.rowInset)
     .padding(.vertical, 10)
     .frame(minHeight: 54)
   }
 
-  private func repoConfigButton() -> some View {
-    IconButton(symbol: "link", help: L("设置更新源", "Configure Update Source")) {
-      repoDraft = coordinator.settings.momongaReleaseRepo
-      showReleaseRepoPopover = true
+  private func updateSymbol(_ kind: CloudUpdateKind) -> String {
+    switch kind {
+    case .wanxiangDicts: return "books.vertical"
+    case .wanxiangSchema: return "doc.text"
+    case .wanxiangGrammar: return "brain"
+    case .icePinyin: return "snowflake"
+    case .switchScheme: return "arrow.left.arrow.right"
+    case .momongaApp: return "app"
     }
-    .disabled(!updater.controls.canEditConfiguration)
-    .popover(isPresented: $showReleaseRepoPopover, arrowEdge: .bottom) {
-      releaseRepoPopoverContent
+  }
+
+  private func version(_ raw: String) -> String {
+    let value = WanxiangUpdateManager.normalizeVersion(raw)
+    return value.isEmpty ? L("未知", "Unknown") : value
+  }
+
+  private func updateDetail(_ kind: CloudUpdateKind, pending: Bool, inactive: Bool) -> String {
+    let label: String
+    var bytes: Int64?
+    switch kind {
+    case .momongaApp:
+      guard let release = updater.remoteMomongaRelease else { return "" }
+      label = version(release.latestTag)
+      bytes = release.assetSizeBytes
+    case .wanxiangDicts:
+      label = WanxiangUpdateManager.formatDate(pending ? updater.remoteDicts?.updatedAt : updater.localDictsDate)
+      if pending { bytes = updater.remoteDicts?.sizeBytes }
+    case .wanxiangSchema:
+      label = version(pending ? updater.remoteSchema?.versionLabel ?? "" : updater.localSchemaVersion)
+      if pending { bytes = updater.remoteSchema?.sizeBytes }
+    case .wanxiangGrammar:
+      if updater.localGrammarDate == nil {
+        let size = updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) } ?? L("约 384 MB", "About 384 MB")
+        return L("可选 · \(size)", "Optional · \(size)")
+      }
+      label = WanxiangUpdateManager.formatDate(pending ? updater.remoteGrammar?.updatedAt : updater.localGrammarDate)
+      bytes = pending ? updater.remoteGrammar?.sizeBytes : updater.localGrammarSizeBytes
+    case .icePinyin:
+      label = IcePinyin.version
+    case .switchScheme:
+      return ""
     }
+    var parts = [label]
+    if let bytes, bytes > 0 { parts.append(WanxiangUpdateManager.formatBytes(bytes)) }
+    if inactive {
+      if kind == .wanxiangSchema && updater.localGrammarDate != nil {
+        parts.append(L("含语法模型", "Includes grammar model"))
+      }
+      parts.append(L("未使用", "Inactive"))
+    }
+    return parts.joined(separator: " · ")
   }
 
   private var releaseRepoPopoverContent: some View {
@@ -776,46 +554,6 @@ struct GeneralPage: View {
     .disabled(!updater.controls.canEditConfiguration)
     .padding(14)
     .frame(width: 290)
-  }
-
-  // MARK: - Formatted Details
-
-  private func versionDetail(_ current: String, latest: String?) -> String {
-    let version = WanxiangUpdateManager.normalizeVersion(current)
-    let installed = version.isEmpty ? L("未知", "Unknown") : version
-    guard let latest else { return installed }
-    return "\(installed) → \(WanxiangUpdateManager.normalizeVersion(latest))"
-  }
-
-  private func dateDetail(_ current: Date?, latest: Date?) -> String {
-    let installed = WanxiangUpdateManager.formatDate(current)
-    guard let latest else { return installed }
-    return "\(installed) → \(WanxiangUpdateManager.formatDate(latest))"
-  }
-
-  private var coreVersionDetail: String {
-    versionDetail(updater.localAppVersion,
-                  latest: updater.hasMomongaAppUpdate ? updater.remoteMomongaRelease?.latestTag : nil)
-  }
-
-  private func dictsDetail(inactive: Bool) -> String {
-    dateDetail(updater.localDictsDate, latest: (!inactive && updater.hasDictsUpdate) ? updater.remoteDicts?.updatedAt : nil)
-  }
-
-  private func schemaDetail(inactive: Bool) -> String {
-    versionDetail(updater.localSchemaVersion, latest: (!inactive && updater.hasSchemaUpdate) ? updater.remoteSchema?.versionLabel : nil)
-  }
-
-  private func grammarDetail(inactive: Bool) -> String {
-    if updater.localGrammarDate == nil {
-      let size = updater.remoteGrammar.map { WanxiangUpdateManager.formatBytes($0.sizeBytes) }
-        ?? L("约 384 MB", "About 384 MB")
-      return L("可选 · \(size)", "Optional · \(size)")
-    }
-    let showUpdate = !inactive && updater.hasGrammarUpdate
-    let date = dateDetail(updater.localGrammarDate, latest: showUpdate ? updater.remoteGrammar?.updatedAt : nil)
-    guard !showUpdate, updater.localGrammarSizeBytes > 0 else { return date }
-    return "\(date) · \(WanxiangUpdateManager.formatBytes(updater.localGrammarSizeBytes))"
   }
 
   // MARK: - Actions
@@ -918,5 +656,43 @@ struct GeneralPage: View {
     DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
       if backupFeedback?.text == text { withAnimation(.snappy) { backupFeedback = nil } }
     }
+  }
+}
+
+/// The updater owns eligibility and install order. Display order always puts the app first.
+struct UpdateListState {
+  let available: [CloudUpdateKind]
+  let active: CloudUpdateKind?
+  let managing: Bool
+  let wanxiang: Bool
+  let ice: Bool
+  let scheme: PinyinScheme?
+
+  var showUpdateAll: Bool { available.count > 1 }
+
+  func inactiveScheme(for kind: CloudUpdateKind) -> PinyinScheme? {
+    switch (kind, scheme) {
+    case (.wanxiangSchema, .ice): return .wanxiang
+    case (.icePinyin, .wanxiang): return .ice
+    default: return nil
+    }
+  }
+
+  var rows: [CloudUpdateKind] {
+    var result: [CloudUpdateKind] = [.momongaApp]
+    for kind in CloudUpdateKind.allCases where kind != .momongaApp {
+      if active == kind || available.contains(kind) {
+        result.append(kind)
+      } else if managing {
+        switch kind {
+        case .wanxiangSchema where wanxiang: result.append(kind)
+        case .wanxiangDicts, .wanxiangGrammar:
+          if wanxiang && scheme != .ice { result.append(kind) }
+        case .icePinyin where ice: result.append(kind)
+        default: break
+        }
+      }
+    }
+    return result
   }
 }

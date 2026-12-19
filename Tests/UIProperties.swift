@@ -13,6 +13,7 @@ enum UIProperties {
     await microphoneNotifications()
     renderedControls()
     glassSlider()
+    updateList()
     updateGates()
     windowEvents()
     print("UI: dictation panel")
@@ -604,6 +605,34 @@ enum UIProperties {
       precondition(observations.count == i + 1 && observations.last == state)
     }
     sub.cancel()
+  }
+
+  private static func updateList() {
+    let kinds: [CloudUpdateKind] = [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar, .momongaApp]
+    for mask in 0..<(1 << kinds.count) {
+      let pending = kinds.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element }
+      for active in [nil] + CloudUpdateKind.allCases.map(Optional.some) {
+        for managing in [false, true] {
+          let list = UpdateListState(available: pending, active: active, managing: managing,
+                                     wanxiang: true, ice: true, scheme: .wanxiang)
+          let rows = list.rows
+          precondition(rows.first == .momongaApp && Set(rows).count == rows.count)
+          precondition(list.showUpdateAll == (pending.count > 1))
+          for kind in CloudUpdateKind.allCases {
+            let essential = kind == .momongaApp || kind == active || pending.contains(kind)
+            precondition(rows.contains(kind) == (essential || (managing && kind != .switchScheme)))
+          }
+        }
+      }
+    }
+    let inactive = UpdateListState(available: [], active: nil, managing: true,
+                                   wanxiang: true, ice: true, scheme: .ice)
+    precondition(inactive.rows == [.momongaApp, .wanxiangSchema, .icePinyin])
+    precondition(inactive.inactiveScheme(for: .wanxiangSchema) == .wanxiang)
+    precondition(inactive.inactiveScheme(for: .icePinyin) == nil)
+    let fresh = UpdateListState(available: [], active: nil, managing: true,
+                                wanxiang: false, ice: false, scheme: nil)
+    precondition(fresh.rows == [.momongaApp])
   }
 
   @MainActor private static func updateGates() {
