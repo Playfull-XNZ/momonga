@@ -55,8 +55,12 @@ extension SquirrelDictationBridge {
     func prepare(_ id: UUID) -> IMKReply {
       send(IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1, switchNow: true))
     }
-    func preview(_ id: UUID, _ text: String = "初稿") {
-      precondition(send(IMKRequest(operation: .preview, session: id, text: text)).ok)
+    @discardableResult func preview(_ id: UUID, _ text: String = "初稿") -> IMKRequest.PreviewID {
+      let request = IMKRequest(operation: .preview, session: id, text: text)
+      let token = request.previewID
+      let reply = send(request)
+      precondition(reply.ok && reply.reason.isEmpty && bridge.session?.visiblePreviewID == token)
+      return token
     }
     func commit(_ id: UUID) -> IMKReply {
       send(IMKRequest(operation: .commit, session: id, text: "完成"))
@@ -72,12 +76,90 @@ extension SquirrelDictationBridge {
     let replacement = SquirrelInputController(server: nil, delegate: nil, client: b)!
     defer { original.deactivateServer(a); replacement.deactivateServer(b) }
     reset()
+    let consent = UUID()
+    IMKTestEnvironment.allowTrace(consent)
+    bridge.reloadDiagnostics()
+    func snapshot() -> [IMETraceEvent] {
+      send(IMKRequest(operation: .diagnostics, session: consent)).diagnostics!
+    }
+    do {
+      let first = IMKTextInput(), second = IMKTextInput()
+      let controller = SquirrelInputController(server: nil, delegate: nil, client: first)!
+      controller.activateServer(first)
+      for text in ["h", "hello", "", "secret"] {
+        controller.show(preedit: text, selRange: .init(location: 0, length: 0), caretPos: text.count)
+      }
+      precondition(controller.commit(string: "private"))
+      controller.activateServer(second)
+      controller.deactivateServer(first)
+      controller.deactivateServer(second)
+      let records = snapshot()
+      precondition(records.map(\.kind) == [.imeEnter, .compositionStart, .compositionCancel, .compositionStart,
+                                        .compositionCommit, .clientChange, .imeEnter, .imeLeave])
+      precondition(records.allSatisfy { $0.host == "other" && $0.app == "test.app" })
+      precondition(bridge.diagnostics!.snapshot(at: records.last!.time + 121).isEmpty)
+      let json = String(decoding: try JSONEncoder().encode(records), as: UTF8.self)
+      precondition(!json.contains("hello") && !json.contains("secret") && !json.contains("private"))
+    }
     original.activateServer(a)
+    let traceID = UUID()
+    precondition(prepare(traceID).ok)
+    let beforePreview = snapshot()
+    let visible = preview(traceID)
+    precondition(snapshot() == beforePreview && bridge.session?.visiblePreviewID == visible)
+    reset()
+    precondition(snapshot() == beforePreview)
+    IMKTestEnvironment.tracePreferences = [:]
+    bridge.reloadDiagnostics()
+    precondition(bridge.diagnostics == nil)
     func ready() -> Bool { send(IMKRequest(operation: .canInterrupt, session: UUID())).ok }
     precondition(ready())
     original.testPendingPinyin { precondition(!ready()) }
     precondition(ready() && a.inserts.isEmpty)
     precondition(Self.sessionLifetime == 600)
+    // The host can end marked text without deactivating IMK, or do both in
+    // either order. No further speech is needed to surface the last revision.
+    for clearFirst in [false, true] {
+      reset()
+      original.activateServer(a)
+      let id = UUID()
+      precondition(prepare(id).ok)
+      let current = bridge.session!
+      preview(id)
+      let last = preview(id, "最后一段")
+      let skipped = send(IMKRequest(operation: .preview, session: id, issued: current.lastPreview,
+                                    text: "旧稿"))
+      precondition(skipped.ok && skipped.reason == "preview_skipped" && current.lostPreviewIDs.isEmpty)
+      if clearFirst {
+        original.commitComposition(a)
+        precondition(current.lostPreviewIDs == [last])
+      }
+      original.deactivateServer(a)
+      precondition(current.lostPreviewIDs == [last] && current.visiblePreviewID == nil && !current.focusLost)
+      let deferred = send(IMKRequest(operation: .preview, session: id, text: "未显示"))
+      precondition(deferred.ok && deferred.reason == "preview_deferred" && current.visiblePreviewID == nil)
+      original.activateServer(a)
+      let late = send(IMKRequest(operation: .refreshPreview, session: id, text: "失焦后的终稿"))
+      precondition(late.reason == "preview_deferred" && current.visiblePreviewID == nil)
+      let rebound = preview(id, "已恢复")
+      original.activateServer(b)
+      precondition(current.lostPreviewIDs == [last, rebound])
+      preview(id, "另一段")
+      precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+      precondition(current.lostPreviewIDs == [last, rebound] && current.visiblePreviewID == nil)
+    }
+    reset()
+    original.activateServer(a)
+    let interrupted = UUID()
+    precondition(prepare(interrupted).ok)
+    a.hook = { operation in
+      guard operation == "preview" else { return }
+      a.hook = nil
+      original.commitComposition(a)
+    }
+    let interruptedReply = send(IMKRequest(operation: .preview, session: interrupted, text: "中断"))
+    precondition(interruptedReply.ok && interruptedReply.reason == "preview_deferred")
+    precondition(bridge.session?.visiblePreviewID == nil && bridge.session?.lostPreviewIDs == [])
     for flags in 0..<8 {
       for age in [0.0, 0.119, 0.121, 1.0] {
         reset()
@@ -85,10 +167,12 @@ extension SquirrelDictationBridge {
         let id = UUID()
         precondition(prepare(id).ok)
         let current = bridge.session!
+        let token = preview(id)
         let same = flags & 1 != 0, active = flags & 2 != 0, front = flags & 4 != 0
         if !front { IMKTestEnvironment.target = (222, "test.other") }
         bridge.recordActivation(pid: same ? 101 : 222, bundle: nil, active: active, now: current.request.issued + age)
         precondition(current.focusLost == (!same && (age > 0.12 || active || !front)))
+        precondition(current.lostPreviewIDs == (current.focusLost ? [token] : []))
         current.expiry!.perform()
         precondition(bridge.session == nil && current.expiry == nil)
       }
@@ -98,7 +182,7 @@ extension SquirrelDictationBridge {
       original.activateServer(a)
       let id = UUID()
       precondition(prepare(id).ok)
-      preview(id)
+      let firstToken = preview(id)
       if change {
         replacement.activateServer(b)
         precondition(bridge.session?.controllerPrepared == false)
@@ -119,6 +203,7 @@ extension SquirrelDictationBridge {
       }
       let countA = a.inserts.count, countB = b.inserts.count
       precondition(commit(id).ok)
+      precondition(current.lostPreviewIDs == (change ? [firstToken] : []) && current.visiblePreviewID == nil)
       precondition(!current.inserting && inserts == 1 && !commit(id).ok)
       precondition(a.inserts.count == countA + (change ? 0 : 1) && b.inserts.count == countB + (change ? 1 : 0))
       live.hook = nil
@@ -141,7 +226,7 @@ extension SquirrelDictationBridge {
       reset()
       let id = UUID()
       precondition(prepare(id).ok)
-      preview(id)
+      let token = preview(id)
       let current = bridge.session!
       var observed = false
       a.hook = { operation in
@@ -155,6 +240,7 @@ extension SquirrelDictationBridge {
       precondition(!original.handle(event, client: a))
       a.hook = nil
       precondition(observed && a.marks.last == "" && !commit(id).ok)
+      precondition(current.lostPreviewIDs == [token])
     }
 
     for flags in 1..<4 {
@@ -213,9 +299,16 @@ extension SquirrelDictationBridge {
       controller.deactivateServer(fresh)
     }
     try bridge.checkFollowUp(original, replacement, a, b, reset: reset, prepare: prepare)
-    for source in [Self.squirrelHansID, "app.momonga.inputmethod.Momonga.Hant", Self.abcID, "test.previous"] {
+    let originalModes = IMKTestEnvironment.enabledMomongaSources
+    let modes = SquirrelInstaller.InputMode.allCases.map(\.rawValue)
+    precondition(modes == Self.momongaIDs)
+    for source in modes + [Self.abcID, "test.previous"] {
       for only in [true, false] {
         reset()
+        if modes.contains(source) {
+          IMKTestEnvironment.currentSource = source
+          IMKTestEnvironment.enabledMomongaSources = [source]
+        }
         original.activateServer(a)
         let id = UUID()
         precondition(prepare(id).ok)
@@ -259,8 +352,9 @@ extension SquirrelDictationBridge {
         precondition(!bridge.isBouncing && !current.tookFastPath)
         if wasOurs {
           if only { precondition(switches.isEmpty) }
-          else { precondition(switches == [Self.abcID, Self.squirrelHansID]) }
+          else { precondition(switches == [Self.abcID, source]) }
         }
+        IMKTestEnvironment.enabledMomongaSources = originalModes
         IMKTestEnvironment.momongaOnly = false
         IMKTestEnvironment.activate = nil
         IMKTestEnvironment.onSelectSource = nil
@@ -269,7 +363,7 @@ extension SquirrelDictationBridge {
     reset()
     let previous = "test.previous", bounce = "test.bounce", manual = "test.user"
     for force in [false, true] {
-      for source in [manual, previous, Self.abcID, Self.squirrelHansID, bounce] {
+      for source in [manual, previous, Self.abcID, bounce] + modes {
         IMKTestEnvironment.currentSource = source
         bridge.performRestore(to: previous, bounceSource: bounce, forceCheck: force)
         precondition(IMKTestEnvironment.currentSource == (source == manual ? manual : previous))
@@ -284,7 +378,33 @@ extension SquirrelDictationBridge {
       precondition(bridge.restoreVerifyWork == nil)
       precondition(IMKTestEnvironment.currentSource == (source == manual ? manual : previous))
     }
-    print("IMK handoff: lock recovery, marked text, reentry, freshness, late activation, restore and failure precedence passed")
+    // Even if the previous source is disabled during a session, restoring
+    // must never activate another language or override a manual selection.
+    for mask in 0..<(1 << modes.count) {
+      let enabled = modes.enumerated().compactMap { mask & (1 << $0.offset) != 0 ? $0.element : nil }
+      IMKTestEnvironment.enabledMomongaSources = Set(enabled)
+      for previous in modes + [Self.abcID] {
+        let wanted = enabled.contains(previous) ? previous : nil
+        var switches = [String]()
+        IMKTestEnvironment.onSelectSource = { switches.append($0) }
+        IMKTestEnvironment.currentSource = Self.abcID
+        let activated = bridge.selectBestMomongaInputSource(preferred: previous)
+        precondition((activated == noErr) == !enabled.isEmpty)
+        precondition(switches == (wanted ?? enabled.first).map { [$0] } ?? [])
+        switches.removeAll()
+        IMKTestEnvironment.currentSource = Self.abcID
+        bridge.performRestore(to: previous, bounceSource: Self.abcID, forceCheck: false)
+        precondition(switches == wanted.map { [$0] } ?? [])
+        switches.removeAll()
+        IMKTestEnvironment.currentSource = manual
+        bridge.performRestore(to: previous, bounceSource: Self.abcID, forceCheck: true)
+        precondition(switches.isEmpty && IMKTestEnvironment.currentSource == manual)
+        precondition(IMKTestEnvironment.enabledMomongaSources == Set(enabled))
+        IMKTestEnvironment.onSelectSource = nil
+      }
+    }
+    IMKTestEnvironment.enabledMomongaSources = originalModes
+    print("IMK handoff: lock recovery, marked text, reentry, freshness, late activation, enabled sources, restore and failure precedence passed")
   }
 
   @MainActor private func checkFollowUp(

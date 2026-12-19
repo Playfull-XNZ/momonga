@@ -91,6 +91,8 @@ final class SquirrelInputController {
 
 @main
 struct BridgeTests {
+  private static let consent = UUID(uuidString: "00000000-0000-4000-a000-000000000001")!
+
   static func main() {
     let scenario = CommandLine.arguments[3]
     if scenario == "properties" {
@@ -134,6 +136,9 @@ struct BridgeTests {
       }
     }
 
+    if scenario == "normal" || scenario == "untrusted" {
+      IMKTestEnvironment.allowTrace(consent)
+    }
     server.start()
     if let toggle = server.issueMenuToggle() {
       try! toggle.uuidString.write(toFile: IMKTestEnvironment.root + "/toggle", atomically: true, encoding: .utf8)
@@ -701,7 +706,8 @@ struct BridgeTests {
                             bundle: "example.first", switchNow: switchNow)
       if scenario == "untrusted" {
         let response = try? IMKSocket().exchange(prep)
-        precondition(response == nil)
+        let trace = try? IMKSocket().exchange(IMKRequest(operation: .diagnostics, session: consent))
+        precondition(response == nil && trace == nil)
         return
       }
       let result = try IMKSocket().exchange(prep)
@@ -725,6 +731,11 @@ struct BridgeTests {
         precondition(!obsolete.ok && obsolete.reasonDetail == "session_mismatch")
         let preview = try IMKSocket().exchange(IMKRequest(operation: .preview, session: id, text: "draft"))
         precondition(preview.ok)
+        let denied = try IMKSocket().exchange(IMKRequest(operation: .diagnostics, session: id))
+        let trace = try IMKSocket().exchange(IMKRequest(operation: .diagnostics, session: consent))
+        precondition(!denied.ok && denied.diagnostics == nil)
+        precondition(trace.ok && trace.diagnostics?.first?.kind == .imeEnter)
+        precondition(trace.diagnostics?.first?.app == "example.first")
       }
       if scenario == "same-app-recycle" {
         IMKTestEnvironment.signal("recycle")
@@ -735,17 +746,19 @@ struct BridgeTests {
         IMKTestEnvironment.waitFor("client-dropped")
       }
       if scenario == "same-app-recycle-switch-first" {
-        let preview1 = try IMKSocket().exchange(IMKRequest(operation: .preview, session: id, text: "draft1"))
-        precondition(preview1.ok, "preview1 failed: \(preview1)")
+        func checkPreview(_ text: String, reason: String = "") throws {
+          let request = IMKRequest(operation: .preview, session: id, text: text)
+          let reply = try IMKSocket().exchange(request)
+          precondition(reply.ok && reply.reason == reason, "preview result for \(text): \(reply)")
+        }
+        try checkPreview("draft1")
         IMKTestEnvironment.signal("deactivate")
         IMKTestEnvironment.waitFor("deactivated")
         // Preview while temporarily unbound mid same-app proxy recycle must keep the session alive.
-        let preview2 = try IMKSocket().exchange(IMKRequest(operation: .preview, session: id, text: "draft2"))
-        precondition(preview2.ok, "preview2 during recycle must not fail session: \(preview2)")
+        try checkPreview("draft2", reason: "preview_deferred")
         IMKTestEnvironment.signal("recycle")
         IMKTestEnvironment.waitFor("recycled")
-        let preview3 = try IMKSocket().exchange(IMKRequest(operation: .preview, session: id, text: "draft3"))
-        precondition(preview3.ok, "preview3 after recycle failed: \(preview3)")
+        try checkPreview("draft3")
       }
       let commit = IMKRequest(operation: .commit, session: id, text: "final")
       if scenario == "cancel" {

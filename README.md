@@ -27,7 +27,7 @@
     <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/dictation-dark.png">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/dictation-light.png">
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/speech-dark.png">
-    <img src="docs/images/speech-light.png" width="500" alt="听写浮窗随语音起伏，流式滚动显示“在一个人让 AI 模仿自己的 voice 之前，他应该先经历过 finding your own voice 这个漫长、曲折，甚至常常令人难堪的过程。”">
+    <img src="docs/images/speech-light.png" width="500" alt="听写浮窗随语音起伏，流式滚动显示“自从有了 time travel，大家就不太好意思管将来完成时叫 Future Perfect 了”">
   </picture>
 </p>
 
@@ -79,7 +79,7 @@
 
 - **本地离线识别**：macOS 26 及以上版本可直接启用系统内置的 **Apple 本地听写**，支持实时流式转写；Apple 芯片 Mac 还可通过 **MLX** 在本机离线运行 Qwen3-ASR（0.6B / 1.7B）或 Whisper Large v3 Turbo。
 - **云端语音识别**：支持豆包语音、阿里云百炼，以及任意 OpenAI 兼容接口，使用自有凭据并自由指定服务地址与模型。
-- **独立 AI 整理**：可原样填入转写文本（例如中英混排口述：“在一个人让 AI 模仿自己的 voice 之前，他应该先经历过 finding your own voice 这个漫长、曲折，甚至常常令人难堪的过程。”），也可交给 Apple 智能、本机 Ollama 或云端模型去除口语停顿、梳理要点。从云端识别切回本地离线时，云端整理会自动关闭。所有历史与原文均可在“听写记录”中随时回看对照。
+- **独立 AI 整理**：可原样填入转写文本（例如中英混排口述：“自从有了 time travel，大家就不太好意思管将来完成时叫 Future Perfect 了”），也可交给 Apple 智能、本机 Ollama 或云端模型去除口语停顿、梳理要点。从云端识别切回本地离线时，云端整理会自动关闭。所有历史与原文均可在“听写记录”中随时回看对照。
 
 <table>
   <tr>
@@ -118,7 +118,7 @@
 
 后续更新小飞鼠本体、内置输入法或万象词库时，直接在**“通用 → 更新”**中检查并一键更新，应用会自动校验签名并在后台平滑重启，无需重启 Mac。
 
-[安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#用快捷键听写) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
+[安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#用快捷键听写) · [实验性功能](docs/guide.md#实验性功能) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
 ---
 

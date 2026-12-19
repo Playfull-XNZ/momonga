@@ -71,6 +71,7 @@ struct StudioRootView: View {
     case .recognition: RecognitionPage(coordinator: coordinator, nav: nav)
     case .polish: PolishPage(coordinator: coordinator, nav: nav)
     case .general: GeneralPage(coordinator: coordinator, nav: nav)
+    case .experiments: ExperimentsPage(coordinator: coordinator)
     }
   }
 }
@@ -106,7 +107,7 @@ private struct Sidebar: View {
         VStack(alignment: .leading, spacing: 18) {
           sidebarGroup(L("输入法", "Input Method"), pages: [.appearance, .inputMethod, .dictionary])
           sidebarGroup(L("听写", "Dictation"), pages: [.recognition, .voice, .polish, .home])
-          sidebarGroup(L("系统", "System"), pages: [.general])
+          sidebarGroup(L("系统", "System"), pages: StudioPage.systemPages)
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 12)

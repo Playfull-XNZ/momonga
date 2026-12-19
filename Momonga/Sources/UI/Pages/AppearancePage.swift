@@ -279,6 +279,7 @@ struct CandidatePreview: View {
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var visibleLength = 1
+  @State private var speechDemo = DictationDemo()
 
   private static let prefix = "就决定是你了，"
   private static let pinyin = "xiao fei shu"
@@ -330,7 +331,7 @@ struct CandidatePreview: View {
       }
       .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(64, barHeight + 30), alignment: .leading)
       if showsVoice {
-        VoicePillPreview(appearance: appearance)
+        VoicePillPreview(appearance: appearance, demo: speechDemo, maxWidth: available)
       }
     }
     .padding(.horizontal, inset)

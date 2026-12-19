@@ -54,3 +54,8 @@ release-env.sh
 *.xcarchive/
 *.app/
 __pycache__/
+
+# Local diagnostic exports and private inbox data
+Momonga-Diagnostics.json
+reports.sqlite3
+reports.sqlite3-*

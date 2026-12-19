@@ -50,6 +50,7 @@ final class IMKBridgeClient {
   private struct PendingPreview {
     let session: UUID
     let text: String
+    let onlyIfVisible: Bool
     let onResult: ((IMKReply) -> Void)?
   }
 
@@ -57,6 +58,8 @@ final class IMKBridgeClient {
   private var previewTask: Task<Void, Never>?
   private var previewTaskGeneration: UInt64 = 0
   private var pendingPreview: PendingPreview?
+  private var sendingPreviewID: IMKRequest.PreviewID?
+  private var visiblePreviewID: IMKRequest.PreviewID?
   private var lastPreviewSentUptime: TimeInterval = 0
   private var currentSession: UUID?
 
@@ -83,6 +86,11 @@ final class IMKBridgeClient {
   static func canInterrupt() async -> Bool {
     let response = await exchange(IMKRequest(operation: .canInterrupt, session: UUID()))
     return response.ok
+  }
+
+  static func diagnostics(consent: UUID) async -> [IMETraceEvent] {
+    let response = await exchange(IMKRequest(operation: .diagnostics, session: consent))
+    return response.ok ? (response.diagnostics ?? []) : []
   }
 
   static func claimMenuToggle(_ id: UUID) async -> Bool {
@@ -164,10 +172,13 @@ final class IMKBridgeClient {
 
   /// Coalesces and serializes live preview updates so at most one preview IPC is in flight at a
   /// time, preventing rapid ASR partials from exhausting the bridge accept slots or starving commit.
-  func updateMarkedText(_ text: String, prep: IMKPrepareResult, onResult: ((IMKReply) -> Void)? = nil) {
-    guard prep.ok, currentSession == prep.session, !prep.deferred else { return }
-    pendingPreview = PendingPreview(session: prep.session, text: text, onResult: onResult)
-    guard previewTask == nil else { return }
+  @discardableResult
+  func updateMarkedText(_ text: String, prep: IMKPrepareResult, onlyIfVisible: Bool = false,
+                        onResult: ((IMKReply) -> Void)? = nil) -> Bool {
+    guard prep.ok, currentSession == prep.session, !prep.deferred else { return false }
+    guard !onlyIfVisible || visiblePreviewID != nil else { return false }
+    pendingPreview = PendingPreview(session: prep.session, text: text, onlyIfVisible: onlyIfVisible, onResult: onResult)
+    guard previewTask == nil else { return true }
 
     previewTaskGeneration &+= 1
     let gen = previewTaskGeneration
@@ -192,10 +203,20 @@ final class IMKBridgeClient {
           }
         }
 
-        self.lastPreviewSentUptime = ProcessInfo.processInfo.systemUptime
-        let request = IMKRequest(operation: .preview, session: next.session, text: next.text)
-        let reply = await send(request)
+        // Never revive a discarded mark while waiting for the final transcript.
+        if next.onlyIfVisible && self.visiblePreviewID == nil { continue }
+        let request = IMKRequest(operation: next.onlyIfVisible ? .refreshPreview : .preview,
+                                 session: next.session, text: next.text)
+        self.lastPreviewSentUptime = request.issued
+        self.sendingPreviewID = request.previewID
+        var reply = await send(request)
         guard !Task.isCancelled, self.currentSession == next.session else { break }
+        // The editor may discard the mark before the socket reply reaches us.
+        if reply.ok && reply.reason.isEmpty && self.sendingPreviewID == nil {
+          reply.reason = "preview_deferred"
+        }
+        self.visiblePreviewID = reply.ok && reply.reason.isEmpty ? self.sendingPreviewID : nil
+        self.sendingPreviewID = nil
         next.onResult?(reply)
         if !reply.ok {
           self.pendingPreview = nil
@@ -203,6 +224,17 @@ final class IMKBridgeClient {
         }
       }
     }
+    return true
+  }
+
+  func consumePreviewLoss(_ token: String) -> Bool {
+    if token == sendingPreviewID?.lossToken {
+      sendingPreviewID = nil
+    } else if token != visiblePreviewID?.lossToken {
+      return false
+    }
+    visiblePreviewID = nil
+    return true
   }
 
   func restore(_ prep: IMKPrepareResult) {
@@ -229,6 +261,8 @@ final class IMKBridgeClient {
 
   private func cancelPendingPreview() {
     previewTaskGeneration &+= 1
+    sendingPreviewID = nil
+    visiblePreviewID = nil
     pendingPreview = nil
     previewTask?.cancel()
     previewTask = nil

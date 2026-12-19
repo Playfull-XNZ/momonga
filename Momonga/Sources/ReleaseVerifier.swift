@@ -151,6 +151,11 @@ enum ReleaseVerifier {
     let app = folder.appendingPathComponent("小飞鼠.app")
     let ime = folder.appendingPathComponent("Momonga.app")
     let identity = try verify(app, ime: false, architecture: architecture)
+    if FileManager.default.fileExists(atPath: iconPayload(in: app).path) ||
+        Bundle(url: app)?.infoDictionary?["MomongaExperimentalIcons"] != nil {
+      _ = try readIconFiles(in: app, development: false)
+      guard try !usesZhongIcon(in: ime) else { throw invalidIcon }
+    }
     guard try verify(ime, ime: true, architecture: architecture) == identity else {
       throw rejected(L("发布包中的应用与输入法组件不匹配", "Mismatched release bundles"))
     }
@@ -158,5 +163,143 @@ enum ReleaseVerifier {
                                   normalizePermissions: normalizePermissions)
     try run("/usr/bin/diff", ["-qr", ime.path, embedded.path])
     return identity
+  }
+}
+
+extension ReleaseVerifier {
+  // These are the only files that may differ after re-signing. Everything else comes from
+  // the normal, fully verified MomongaIME.zip in the same companion.
+  static let iconFiles = ["Info.plist", "MacOS/MomongaIME", "_CodeSignature/CodeResources", "Resources/rime.pdf"]
+  static func iconFiles(development: Bool) -> [String] {
+    // The distribution variant carries its own stapled notarization ticket.
+    development ? iconFiles : iconFiles + ["CodeResources"]
+  }
+  static func iconPayload(in app: URL) -> URL {
+    app.appendingPathComponent("Contents/Resources/MomongaIME-zhong.plist")
+  }
+
+  private static var invalidIcon: NSError {
+    rejected(L("输入法图标组件校验失败", "Input method icon verification failed"))
+  }
+
+  static func hasIconVariants(in app: URL, development: Bool? = nil) -> Bool {
+    (try? readIconFiles(in: app, development: development)) != nil
+  }
+
+  private static func readIconFiles(in app: URL, development: Bool?) throws -> [String: Data] {
+    guard Bundle(url: app)?.infoDictionary?["MomongaExperimentalIcons"] as? Bool == true else {
+      throw invalidIcon
+    }
+    let payload = iconPayload(in: app)
+    let archive = app.appendingPathComponent("Contents/Resources/MomongaIME.zip")
+    for file in [archive, payload] {
+      let value = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+      guard value.isRegularFile == true, value.isSymbolicLink == false, let size = value.fileSize,
+            size > 0, file != payload || size < 4 * 1024 * 1024 else { throw invalidIcon }
+    }
+    return try decodeIconFiles(Data(contentsOf: payload), development: development)
+  }
+
+  static func decodeIconFiles(_ data: Data, development: Bool? = true) throws -> [String: Data] {
+    let files = try PropertyListDecoder().decode([String: Data].self, from: data)
+    let expected = iconFiles(development: development ?? (files["CodeResources"] == nil))
+    guard files.count == expected.count,
+          expected.allSatisfy({ files[$0]?.isEmpty == false }) else { throw invalidIcon }
+    return files
+  }
+
+  // The build tool and the installer use identical rules for the only
+  // permitted plist differences. Read from disk to avoid NSBundle caching.
+  static func iconInfo(_ original: [String: Any]) throws -> (zhong: Bool, alternate: [String: Any]) {
+    let ids = ["Hans", "Hant"].map { imeID + "." + $0 }
+    guard original["CFBundleIdentifier"] as? String == imeID,
+          original["TISInputSourceID"] as? String == imeID,
+          var component = original["ComponentInputModeDict"] as? [String: Any],
+          component["tsVisibleInputModeOrderedArrayKey"] as? [String] == ids,
+          var modes = component["tsInputModeListKey"] as? [String: [String: Any]],
+          Set(modes.keys) == Set(ids),
+          let icon = modes[ids[0]]?["tsInputModeMenuIconFileKey"] as? String,
+          ["rime-momonga.pdf", "rime-zhong.pdf"].contains(icon) else { throw invalidIcon }
+    for id in ids {
+      let simplified = id == ids[0]
+      guard var mode = modes[id], mode["TISInputSourceID"] as? String == id,
+            mode["TISIntendedLanguage"] as? String == (simplified ? "zh-Hans" : "zh-Hant"),
+            mode["tsInputModeCharacterRepertoireKey"] as? [String] == (simplified ? ["Hans", "Hant"] : ["Hant", "Hans"]),
+            mode["tsInputModePrimaryInScriptKey"] as? Bool == true,
+            mode["tsInputModeDefaultStateKey"] as? Bool == simplified,
+            mode["tsInputModeIsVisibleKey"] as? Bool == true else { throw invalidIcon }
+      for key in ["tsInputModeMenuIconFileKey", "tsInputModeAlternateMenuIconFileKey", "tsInputModePaletteIconFileKey"] {
+        guard mode[key] as? String == icon else { throw invalidIcon }
+        mode[key] = "rime-zhong.pdf"
+      }
+      modes[id] = mode
+    }
+    component["tsInputModeListKey"] = modes
+    var alternate = original
+    alternate["ComponentInputModeDict"] = component
+    return (icon == "rime-zhong.pdf", alternate)
+  }
+
+  static func checkedIcon(in ime: URL) throws -> (zhong: Bool, alternate: [String: Any]) {
+    let contents = ime.appendingPathComponent("Contents")
+    let data = try Data(contentsOf: contents.appendingPathComponent("Info.plist"))
+    guard let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+      throw invalidIcon
+    }
+    let result = try iconInfo(info)
+    let resources = contents.appendingPathComponent("Resources")
+    let file = result.zhong ? "rime-zhong.pdf" : "rime-momonga.pdf"
+    let pdf = try Data(contentsOf: resources.appendingPathComponent(file))
+    guard !pdf.isEmpty, try Data(contentsOf: resources.appendingPathComponent("rime.pdf")) == pdf else {
+      throw invalidIcon
+    }
+    return result
+  }
+
+  static func usesZhongIcon(in ime: URL) throws -> Bool { try checkedIcon(in: ime).zhong }
+
+  static func extractIconIME(from app: URL, identity: Identity, to directory: URL,
+                             zhong: Bool, assess: Bool = true) throws -> URL {
+    let fm = FileManager.default
+    guard try verify(app, ime: false, allowDevelopment: identity.development, assess: assess, architecture: identity.architecture) == identity,
+          directory.isFileURL, !directory.resolvingSymlinksInPath().pathComponents.contains("Input Methods") else {
+      throw invalidIcon
+    }
+    let files = try readIconFiles(in: app, development: identity.development)
+    if !fm.fileExists(atPath: directory.path) {
+      try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    }
+    let attrs = try fm.attributesOfItem(atPath: directory.path)
+    guard attrs[.type] as? FileAttributeType == .typeDirectory,
+          (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o700,
+          (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+          try fm.contentsOfDirectory(atPath: directory.path).isEmpty else { throw invalidIcon }
+    let baseDir = zhong ? directory.appendingPathComponent("base") : directory
+    let base = try extractIME(from: app, identity: identity, to: baseDir, assess: assess)
+    let baseline = try checkedIcon(in: base)
+    guard !baseline.zhong else { throw invalidIcon }
+    guard zhong else { return base }
+
+    // A separate path keeps the base's NSBundle and static-code caches out of
+    // the final verification. No file from an installed copy is read or edited.
+    let result = directory.appendingPathComponent("Momonga.app")
+    try fm.moveItem(at: base, to: result)
+    try fm.removeItem(at: baseDir)
+    let contents = result.resolvingSymlinksInPath().appendingPathComponent("Contents")
+    for name in iconFiles(development: identity.development) {
+      let target = contents.appendingPathComponent(name)
+      guard let data = files[name], target.resolvingSymlinksInPath().path == target.standardizedFileURL.path,
+            try target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw invalidIcon }
+      try data.write(to: target, options: .atomic)
+      try fm.setAttributes([.posixPermissions: name == "MacOS/MomongaIME" ? 0o755 : 0o644], ofItemAtPath: target.path)
+    }
+    guard try verify(result, ime: true, allowDevelopment: identity.development, assess: assess, architecture: identity.architecture) == identity else {
+      throw invalidIcon
+    }
+    let alternative = try checkedIcon(in: result)
+    guard alternative.zhong, NSDictionary(dictionary: baseline.alternate).isEqual(to: alternative.alternate) else {
+      throw invalidIcon
+    }
+    return result
   }
 }

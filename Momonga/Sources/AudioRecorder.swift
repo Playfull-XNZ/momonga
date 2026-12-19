@@ -22,6 +22,8 @@ struct AudioStopResult {
   let audioDurationMs: Int
   let peakRMS: Float
   let activeVoiceFrames: Int
+  let pauseCount: Int
+  let pauseDurationMs: Int
 }
 
 // MARK: - Audio Recorder (Zero Accessibility / Zero Input Monitoring)
@@ -30,6 +32,40 @@ final class AudioRecorder {
   var onPCMChunk: ((Data) -> Void)?
   var onLevel: ((Float) -> Void)?
   var onDeviceError: ((String) -> Void)?
+
+  struct VoiceActivity {
+    // Count converted PCM bytes so route changes and variable tap sizes share one clock.
+    private static let bytesPerMs = 32 // 16 kHz, 16-bit mono
+    private var totalPCMBytes = 0
+    private var peakRMS: Float = 0
+    private var activeVoiceFrames = 0
+    private var pendingQuietBytes = 0
+    private var pauseBytes = 0
+    private var pauseCount = 0
+
+    mutating func record(rms: Float, pcmBytes: Int) {
+      totalPCMBytes += pcmBytes
+      if rms > peakRMS { peakRMS = rms }
+      if rms > 0.08 {
+        activeVoiceFrames += 1
+        // Only speech resuming can turn a quiet interval into a completed pause.
+        if pendingQuietBytes >= 500 * Self.bytesPerMs {
+          pauseCount += 1
+          pauseBytes += pendingQuietBytes
+        }
+        pendingQuietBytes = 0
+      } else if activeVoiceFrames > 0 {
+        pendingQuietBytes += pcmBytes
+      }
+    }
+
+    func result(remainingPCM: Data) -> AudioStopResult {
+      AudioStopResult(remainingPCM: remainingPCM, totalPCMBytes: totalPCMBytes,
+                      audioDurationMs: totalPCMBytes / Self.bytesPerMs, peakRMS: peakRMS,
+                      activeVoiceFrames: activeVoiceFrames, pauseCount: pauseCount,
+                      pauseDurationMs: pauseBytes / Self.bytesPerMs)
+    }
+  }
 
   private final class ConverterPipeline {
     let targetFormat: AVAudioFormat
@@ -133,9 +169,7 @@ final class AudioRecorder {
   private var configChangeObserver: NSObjectProtocol?
   private var isReconfiguring = false
   private var pcmBuffer = Data()
-  private var totalPCMBytes = 0
-  private var peakRMS: Float = 0
-  private var activeVoiceFrames = 0
+  private var activity = VoiceActivity()
   private let chunkByteSize = 6400 // 200ms @ 16kHz, 16-bit mono PCM
   private let queue = DispatchQueue(label: "app.momonga.studio.audio", qos: .userInitiated)
   private let queueKey = DispatchSpecificKey<UInt8>()
@@ -366,9 +400,7 @@ final class AudioRecorder {
 
     syncOnQueue {
       pcmBuffer.removeAll(keepingCapacity: true)
-      totalPCMBytes = 0
-      peakRMS = 0
-      activeVoiceFrames = 0
+      activity = VoiceActivity()
       isRecording = true
     }
 
@@ -406,9 +438,7 @@ final class AudioRecorder {
       syncOnQueue {
         isRecording = false
         pcmBuffer.removeAll(keepingCapacity: false)
-        totalPCMBytes = 0
-        peakRMS = 0
-        activeVoiceFrames = 0
+        activity = VoiceActivity()
       }
       throw error
     }
@@ -447,13 +477,7 @@ final class AudioRecorder {
 
       self.queue.async { [weak self] in
         guard let self = self, self.isRecording else { return }
-        if rms > self.peakRMS {
-          self.peakRMS = rms
-        }
-        if rms > 0.08 {
-          self.activeVoiceFrames += 1
-        }
-        self.totalPCMBytes += data.count
+        self.activity.record(rms: rms, pcmBytes: data.count)
         self.pcmBuffer.append(data)
         while self.pcmBuffer.count >= self.chunkByteSize {
           let chunk = self.pcmBuffer.prefix(self.chunkByteSize)
@@ -477,29 +501,12 @@ final class AudioRecorder {
     configuredInputFormat = nil
     activePipeline = nil
 
-    var result = AudioStopResult(
-      remainingPCM: Data(),
-      totalPCMBytes: 0,
-      audioDurationMs: 0,
-      peakRMS: 0,
-      activeVoiceFrames: 0
-    )
-    syncOnQueue {
+    let result = syncOnQueue {
       isRecording = false
-      let remaining = pcmBuffer
+      let captured = activity.result(remainingPCM: pcmBuffer)
       pcmBuffer.removeAll(keepingCapacity: false)
-      let totalBytes = totalPCMBytes
-      let durationMs = totalBytes * 1000 / 32_000
-      result = AudioStopResult(
-        remainingPCM: remaining,
-        totalPCMBytes: totalBytes,
-        audioDurationMs: durationMs,
-        peakRMS: peakRMS,
-        activeVoiceFrames: activeVoiceFrames
-      )
-      totalPCMBytes = 0
-      peakRMS = 0
-      activeVoiceFrames = 0
+      activity = VoiceActivity()
+      return captured
     }
     DispatchQueue.main.async { [weak self] in
       self?.onLevel?(0)

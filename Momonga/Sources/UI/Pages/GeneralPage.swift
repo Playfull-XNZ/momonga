@@ -256,7 +256,10 @@ struct GeneralPage: View {
         Task {
           let ok = await coordinator.resetAllSettingsToDefaults()
           refresh()
-          flashBackup(ok, ok ? L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
+          let restored = coordinator.iconNeedsRestart
+            ? L("已恢复默认设置。重启 Mac 后将显示飞鼠头像。", "Settings restored. Restart your Mac to use the Momonga icon.")
+            : L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)")
+          flashBackup(ok, ok ? restored : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
         }
       }
     } message: {

@@ -2,8 +2,47 @@ import Darwin
 import Foundation
 import os
 
+enum AudioPauseTests {
+  static func run() {
+    // At 16 kHz one sample separates a short gap from a half-second pause.
+    // Splitting the same silence into different tap sizes must not change it.
+    for samples in [0, 7999, 8000, 8001, 16000, 24017] {
+      for chunk in [1, 317, 2048, 32000] {
+        var activity = AudioRecorder.VoiceActivity()
+        activity.record(rms: 0, pcmBytes: 32000)
+        activity.record(rms: 0.09, pcmBytes: 256)
+        for offset in stride(from: 0, to: samples, by: chunk) {
+          activity.record(rms: 0.08, pcmBytes: min(chunk, samples - offset) * 2)
+        }
+        precondition(activity.result(remainingPCM: Data()).pauseCount == 0)
+        activity.record(rms: 0.15, pcmBytes: 192)
+        activity.record(rms: 0, pcmBytes: 64000)
+        let pcm = Data([42, 0])
+        let result = activity.result(remainingPCM: pcm)
+        precondition(result.pauseCount == (samples >= 8000 ? 1 : 0))
+        precondition(result.pauseDurationMs == (samples >= 8000 ? samples / 16 : 0))
+        precondition(result.activeVoiceFrames == 2 && result.peakRMS == 0.15)
+        precondition(result.totalPCMBytes == 96448 + samples * 2 && result.remainingPCM == pcm)
+        precondition(result.audioDurationMs == result.totalPCMBytes / 32)
+      }
+    }
+    var activity = AudioRecorder.VoiceActivity()
+    activity.record(rms: 0, pcmBytes: 64000)
+    precondition(activity.result(remainingPCM: Data()).pauseCount == 0)
+    activity.record(rms: 0.1, pcmBytes: 320)
+    for samples in [8008, 7999, 8008] {
+      activity.record(rms: 0, pcmBytes: samples * 2)
+      activity.record(rms: 0.1, pcmBytes: 320)
+    }
+    let result = activity.result(remainingPCM: Data())
+    precondition(result.pauseCount == 2 && result.pauseDurationMs == 1001)
+    precondition(result.activeVoiceFrames == 4)
+  }
+}
+
 enum AudioLifecycleTests {
   @MainActor static func run() async throws {
+    AudioPauseTests.run()
     secureInput()
     speechSettings()
     await coldBoot()
@@ -276,15 +315,15 @@ enum AudioLifecycleTests {
     }
     typealias Phase = DictationCoordinator.RetryPhase
     let failures: [(String, String?, [Phase])] = [
-      ("bridge_timeout", "connect_enoent", [.coldOnly, .beforeCommit, .afterCommit]),
-      ("bridge_timeout", "connect_econnrefused", [.coldOnly, .beforeCommit, .afterCommit]),
+      ("bridge_timeout", "connect_enoent", [.coldOnly, .beforeCommit, .afterCommit, .afterInlineCommit]),
+      ("bridge_timeout", "connect_econnrefused", [.coldOnly, .beforeCommit, .afterCommit, .afterInlineCommit]),
       ("bridge_timeout", "read_timeout", [.beforeCommit]),
       ("bridge_timeout", nil, [.beforeCommit]),
       ("focus_changed", "session_unknown", [.afterCommit]),
       ("focus_changed", "client_changed", []),
-      ("secure_input", nil, []), ("no_client", nil, [.beforeCommit, .afterCommit]), ("incomplete", nil, [])
+      ("secure_input", nil, []), ("no_client", nil, [.beforeCommit, .afterCommit, .afterInlineCommit]), ("incomplete", nil, [])
     ]
-    for phase in [Phase.coldOnly, .beforeCommit, .afterCommit] {
+    for phase in [Phase.coldOnly, .beforeCommit, .afterCommit, .afterInlineCommit] {
       for (reason, detail, allowed) in failures {
         for source in [abc, "", nil] {
           for success in [true, false] {
@@ -306,7 +345,7 @@ enum AudioLifecycleTests {
                 restoreSession: { precondition($0.ok); sessions += 1 })
               let entered = allowed.contains(phase) && stop != 0
               let woke = entered && cold
-              let delayed = entered && phase == .afterCommit && (!cold || source == nil)
+              let delayed = entered && (phase == .afterCommit || phase == .afterInlineCommit) && (!cold || source == nil)
               let attempt = entered && !(phase == .coldOnly && source == nil) && !(stop == 1 && (woke || delayed))
               precondition(wakes == (woke ? 1 : 0) && waits == (delayed ? 1 : 0))
               precondition(attempts == (attempt ? 1 : 0))
@@ -492,14 +531,31 @@ enum AudioLifecycleTests {
     let first = out.fileHandleForReading.availableData
     let port = UInt16(String(decoding: first, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))!
     for doubao in [true, false] {
-      for size in [-2, -1, 0, 2, 6398, 6400, 6402, 12800, 12802] {
-        let endpoint = "ws://127.0.0.1:\(port)/\(doubao ? "doubao" : "dashscope")/\(size)"
+      func makeSession(_ fixture: String) -> ASRSession {
+        let endpoint = "ws://127.0.0.1:\(port)/\(doubao ? "doubao" : "dashscope")/\(fixture)"
         var s = AppSettings()
         s.doubaoEndpoint = endpoint
         s.dashscopeASREndpoint = endpoint
-        let session: ASRSession
-        if doubao { session = DoubaoASRSession(settings: s, credential: { _ in "local" }) }
-        else { session = DashScopeRealtimeASRSession(settings: s, credential: { _ in "local" }) }
+        if doubao { return DoubaoASRSession(settings: s, credential: { _ in "local" }) }
+        return DashScopeRealtimeASRSession(settings: s, credential: { _ in "local" })
+      }
+
+      // Each partial must arrive before the next audio chunk, and before finish.
+      let live = makeSession("live")
+      let (partials, sink) = AsyncStream<String>.makeStream()
+      defer { sink.finish(); live.cancel() }
+      live.onPartialText = { sink.yield($0) }
+      try await live.start()
+      for expected in ["二", "二 D"] {
+        live.sendAudioChunk(Data(repeating: 0, count: 6400))
+        let partial = try await AsyncTimeout.run(seconds: 2) { await partials.first { _ in true } }
+        precondition(partial == expected, "Unexpected partial from \(doubao ? "Doubao" : "DashScope")")
+      }
+      let final = try await live.finish(finalChunk: Data())
+      precondition(final.text == "2D" && final.serverAudioDurationMs == 1200)
+
+      for size in [-2, -1, 0, 2, 6398, 6400, 6402, 12800, 12802] {
+        let session = makeSession(String(size))
         defer { session.cancel() }
         if size == -2 {
           do {

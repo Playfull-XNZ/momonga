@@ -48,9 +48,12 @@ enum CoreTests {
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
     let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    try await InputIconInstallerTests.run()
+    try await DiagnosticsTests.run(home: home)
     try await DeploymentProperties.run(home: home)
     try await Properties.run(home: home)
     await UIProperties.run()
+    await verifyDictationPreview(home)
     print("Core: live appearance settings")
     try await verifyAppearanceEdits(home)
     try verifyLaunchAgent(home)
@@ -59,6 +62,101 @@ enum CoreTests {
     try await verifyTrustedUpdateSwap(home)
     verifyOnboardingGuide()
     print("LaunchAgent, Rime configuration, rollback, backup, swap and onboarding tests passed")
+  }
+
+  @MainActor private static func verifyDictationPreview(_ home: URL) async {
+    let demo = DictationDemo()
+    await demo.play(reduceMotion: true)
+    precondition(!demo.playing && demo.elapsed == DictationDemo.seconds && demo.partial == DictationDemo.text)
+    let readme = try! String(contentsOfFile: "README.md", encoding: .utf8)
+    precondition(readme.contains(DictationDemo.text))
+    for (index, part) in DictationDemo.partials.enumerated() {
+      precondition(DictationDemo.text.hasPrefix(part) && part.last != " ")
+      if index > 0 { precondition(part.count > DictationDemo.partials[index - 1].count) }
+    }
+    let root = home.appendingPathComponent("preview")
+    let manager = RimeConfigManager(home: root, request: { preconditionFailure("Preview triggered deployment") })
+    let ready = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+    let cases: [(Bool, IMKPrepareResult?, IMKReply)] = [
+      (false, ready, IMKReply()), (true, nil, IMKReply()),
+      (true, .fixture(ok: true, previous: nil), IMKReply()),
+      (true, .fixture(ok: false, previous: nil), IMKReply()),
+      (true, ready, IMKReply()), (true, ready, IMKReply(reason: "preview_deferred")),
+      (true, ready, IMKReply(reason: "preview_skipped")), (true, ready, .failure("bridge_timeout")),
+      (true, ready, .failure("focus_changed")), (true, ready, .failure("secure_input"))
+    ]
+    for (inline, prep, reply) in cases {
+      let center = NotificationCenter()
+      var sent = [IMKRequest]()
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .restore { return IMKReply() }
+        precondition(request.operation == .preview)
+        let copy = try! JSONDecoder().decode(IMKRequest.self, from: JSONEncoder().encode(request))
+        precondition(copy.previewID.lossToken == request.previewID.lossToken)
+        sent.append(request)
+        return sent.count == 1 ? reply : IMKReply()
+      })
+      let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testCenter: center)
+      let (vm, submit) = coordinator.testBeginPreview(prep, inline: inline)
+      guard case .recording(_, true, let start) = vm.state else { preconditionFailure() }
+      func expect(_ text: String) {
+        precondition(vm.state == .recording(partialText: text, isHandsFreeLocked: true, startedAt: start))
+      }
+      func lose(_ id: IMKRequest.PreviewID) { center.post(name: IMKRequest.previewLost, object: id.lossToken) }
+      let cursor = inline && prep?.ok == true && prep?.deferred == false
+      submit("自从", 1)
+      expect(cursor ? "" : "自从")
+      await bridge.testPreviewTask?.value
+      precondition(sent.map(\.text) == (cursor ? ["自从"] : []))
+      if reply.reason == "secure_input" {
+        guard case .fallback = vm.state else { preconditionFailure("Expected secure input protection") }
+        let protected = vm.state
+        submit("late", 2)
+        precondition(vm.state == protected)
+        continue
+      }
+      if cursor && reply.reason.isEmpty {
+        expect("")
+        submit("自从", 2)
+        precondition(bridge.testPreviewTask == nil)
+        lose(IMKRequest(operation: .preview, session: UUID()).previewID)
+        expect("")
+        lose(sent[0].previewID)  // Click outside the editor without speaking another word.
+      }
+      expect("自从")
+      submit(DictationDemo.text, 4)
+      submit("late", 3)
+      expect(DictationDemo.text)
+      await bridge.testPreviewTask?.value
+      if cursor && reply.ok {
+        precondition(sent.count == 2)
+        lose(sent[0].previewID) // Replaced or already consumed.
+        expect("")
+        precondition(bridge.updateMarkedText("final", prep: ready, onlyIfVisible: true))
+        lose(sent[1].previewID)
+        await bridge.testPreviewTask?.value
+        precondition(sent.count == 2 && !bridge.updateMarkedText("late", prep: ready, onlyIfVisible: true))
+      } else {
+        precondition(sent.count == (cursor ? 1 : 0))
+      }
+      expect(DictationDemo.text)
+      _ = coordinator.testBeginPreview(nil, inline: false)
+      submit("previous session", 5)
+      guard case .recording("", true, _) = vm.state else { preconditionFailure("Replayed a stale transcript") }
+    }
+
+    // A loss notification can beat the success reply for the very same mark.
+    let center = NotificationCenter()
+    let bridge = IMKBridgeClient(testExchange: { request in
+      center.post(name: IMKRequest.previewLost, object: request.previewID.lossToken)
+      return IMKReply()
+    })
+    let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testCenter: center)
+    let (vm, submit) = coordinator.testBeginPreview(ready, inline: true)
+    submit("draft", 1)
+    await bridge.testPreviewTask?.value
+    guard case .recording("draft", true, _) = vm.state else { preconditionFailure("Lost the preview") }
+    print("Dictation: demo, live overlay, deferred and failed cursor previews, secure input and stale updates passed")
   }
 
   @MainActor private static func verifyAppearanceEdits(_ home: URL) async throws {

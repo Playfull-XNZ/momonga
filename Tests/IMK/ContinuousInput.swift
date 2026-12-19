@@ -12,17 +12,48 @@ extension SquirrelApp {
     let panel = app.panel!
     panel.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 4)
     defer { panel.hide(); app.panel = nil; app.config?.close(); app.config = nil }
-    SquirrelInputController.continuousInput(panel, scheme: scheme)
+    let profile = ProcessInfo.processInfo.environment["MOMONGA_TEST_TRACE"] ?? "off"
+    precondition(["off", "on"].contains(profile))
+    let enabled = profile == "on"
+    let bridge = SquirrelDictationBridge()
+    app.dictationBridge = bridge
+    if enabled { IMKTestEnvironment.allowTrace(UUID()) }
+    bridge.start()
+    defer { bridge.stop(); app.dictationBridge = nil; IMKTestEnvironment.tracePreferences = [:] }
+    SquirrelInputController.continuousInput(panel, scheme: scheme, profile: profile, bridge: bridge)
+  }
+}
+
+extension SquirrelDictationBridge {
+  fileprivate func checkContinuousTrace(_ expected: [IMETraceEvent.Kind]?) {
+    guard let expected else { precondition(diagnostics == nil); return }
+    let events = diagnostics!.snapshot(at: IMETraceEvent.now)
+    precondition(events.map(\.kind) == Array(expected.suffix(64)))
+    let json = try! JSONEncoder().encode(events)
+    let fields = try! JSONSerialization.jsonObject(with: json) as! [[String: Any]]
+    for record in fields {
+      precondition(Set(record.keys) == ["time", "kind", "host", "app"])
+      precondition(record["time"] is NSNumber && record["host"] as? String == "other")
+      precondition(record["app"] as? String == "test.app")
+    }
   }
 }
 
 extension SquirrelInputController {
-  @MainActor static func continuousInput(_ panel: SquirrelPanel, scheme: String) {
+  @MainActor static func continuousInput(_ panel: SquirrelPanel, scheme: String, profile: String,
+                                        bridge: SquirrelDictationBridge) {
     let field = IMKTextInput()
     field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
     let c = make(field)
     c.activateServer(field)
-    defer { c.deactivateServer(field) }
+    var trace: [IMETraceEvent.Kind] = [.imeEnter]
+    var clientResults: [[[String]]] = []
+    func verifyComposition(_ end: IMETraceEvent.Kind) {
+      // Only synthetic fixture data, compared in temporary homes outside all timed sections.
+      clientResults.append([field.marks, field.inserts])
+      trace += [.compositionStart, end]
+      bridge.checkContinuousTrace(profile == "on" ? trace : nil)
+    }
     sharedRimeAPI.set_option(c.session, "ascii_mode", false)
     let syllables = ("ming tian zao shang wo men yi qi qu gong yuan san bu ran hou hui jia chi fan " +
       "xia wu zai qu tu shu guan kan shu wan shang he peng you yi qi qu kan dian ying hao ma").split(separator: " ")
@@ -30,6 +61,7 @@ extension SquirrelInputController {
     var start: UInt64 = 0, received: UInt64 = 0
     field.hook = { if $0 == "insert" { received = DispatchTime.now().uptimeNanoseconds - start } }
     var samples = [String: [UInt64]]()
+    var boundaryTimes = [UInt64]()
     func raw() -> String { sharedRimeAPI.get_input(c.session).map { String(cString: $0) } ?? "" }
     func key(_ value: String, _ code: Int = 0, event: String) {
       received = 0
@@ -38,6 +70,11 @@ extension SquirrelInputController {
       let elapsed = DispatchTime.now().uptimeNanoseconds - start
       precondition(ok && !panel.isKeyWindow && !panel.isMainWindow && !NSApp.isActive)
       samples[event, default: []].append(elapsed)
+      // The first w after mingtianzaoshang used to stall in the LTS model.
+      // Keep it separate from the hundreds of warm keystrokes in this band.
+      if event == "burst.17-64", raw() == "mingtianzaoshangw" {
+        boundaryTimes.append(elapsed)
+      }
       if received > 0 { samples[event + ".insert", default: []].append(received) }
     }
     func check(_ prefix: String) {
@@ -51,6 +88,7 @@ extension SquirrelInputController {
       precondition(!picked.isEmpty)
       key(" ", kVK_Space, event: event)
       precondition(received > 0 && field.inserts == [picked] && !c.hasActiveComposition && !panel.isVisible)
+      verifyComposition(.compositionCommit)
     }
     func run(_ parts: Int, delay: Double) {
       precondition(syllables.indices.contains(parts - 1))
@@ -72,10 +110,15 @@ extension SquirrelInputController {
           check(prefix)
           key("\u{1b}", kVK_Escape, event: "cancel")
           precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
+          verifyComposition(.compositionCancel)
           return
         }
         prefix.append(letter)
         check(prefix)
+        if parts == 4 {
+          let requested = NSApp.squirrelAppDelegate.wanxiangReadAhead.requested
+          precondition(requested == (scheme == "with-model" && prefix.count >= 4))
+        }
       }
       let edits = delay > 0 ? 0 : 3
       for _ in 0..<edits {
@@ -93,6 +136,9 @@ extension SquirrelInputController {
       print("Committed: \(scheme), \(parts) syllables, \(input.count) letters, \(field.inserts[0])")
     }
     for n in [4, 19, 28, 38, 39, 40, 41] { autoreleasepool { run(n, delay: 0) } }
+    precondition(boundaryTimes.count == 6)
+    let repeatMedian = boundaryTimes.dropFirst().sorted()[2]
+    print("Input \(scheme) key17 first=\(boundaryTimes[0] / 1000) repeat_median=\(repeatMedian / 1000) us diagnostics=\(profile)")
     autoreleasepool { run(28, delay: 0.04) }
 
     // Include window dismissal in the return time, even when insertText already ran.
@@ -101,6 +147,7 @@ extension SquirrelInputController {
       for delay in [0.0, 0.06, 0.12] {
         for action in ["direct", "right", "expanded"] {
           field.inserts.removeAll()
+          field.marks.removeAll()
           let name = "\(glass.rawValue).\(Int(delay * 1000))ms"
           func wait() {
             if delay > 0 { RunLoop.main.run(until: Date().addingTimeInterval(delay)) }
@@ -128,14 +175,25 @@ extension SquirrelInputController {
         }
       }
     }
+    c.deactivateServer(field)
+    trace.append(.imeLeave)
+    bridge.checkContinuousTrace(profile == "on" ? trace : nil)
+    precondition(clientResults.count == 8 + 9 * CandidateAppearance.Glass.allCases.count)
+    let data = try! JSONEncoder().encode(clientResults)
+    try! data.write(to: SquirrelApp.userDir.appendingPathComponent("synthetic-client.json"))
+    for suffix in [".x", ".u", ".commit", ".commit.insert"] {
+      let group = samples.filter { $0.key.hasSuffix(suffix) }.flatMap(\.value)
+      precondition(group.count == 9 * CandidateAppearance.Glass.allCases.count)
+      samples["all-glass" + suffix] = group
+    }
     for event in samples.keys.sorted() {
       let values = samples[event]!.sorted()
       if values.count < 10 {
-        print("Input \(scheme) \(event) us=\(values.map { $0 / 1000 })")
+        print("Input \(scheme) \(event) us=\(values.map { $0 / 1000 }) diagnostics=\(profile)")
         continue
       }
       func us(_ percentile: Int) -> UInt64 { values[(values.count * percentile - 1) / 100] / 1000 }
-      print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us")
+      print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us diagnostics=\(profile)")
     }
   }
 }

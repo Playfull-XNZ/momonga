@@ -190,6 +190,45 @@ let fakeSwap = TrustedUpdate.Swap(
 )
 precondition(!fakeSwap.imeStage.path.contains("/Library/Input Methods/"))
 precondition(fakeSwap.imeStage.path.hasPrefix(fakeHome.appendingPathComponent("Library/Application Support/Momonga/.update-").path))
+
+// Build just the checked icon metadata. Neither fixture is an executable IME.
+func iconFixture(_ name: String, zhong: Bool) throws -> URL {
+  let root = file("icons/" + name)
+  let contents = root.appendingPathComponent("Contents")
+  let resources = contents.appendingPathComponent("Resources")
+  try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+  let artwork = zhong ? "rime-zhong.pdf" : "rime-momonga.pdf"
+  let info = IconVariants.info(IconVariants.modes(artwork))
+  try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+    .write(to: contents.appendingPathComponent("Info.plist"))
+  for path in ["rime.pdf", artwork] {
+    try Data(artwork.utf8).write(to: resources.appendingPathComponent(path))
+  }
+  return root
+}
+let standard = try iconFixture("default", zhong: false)
+let alternate = try iconFixture("alternate", zhong: true)
+for zhong in [false, true] {
+  let current = try iconFixture("installed-\(zhong)", zhong: zhong)
+  var extracts = 0
+  let result = try TrustedUpdate.imeForUpdate(replacing: current, standard: standard) {
+    extracts += 1
+    return alternate
+  }
+  precondition(result == (zhong ? alternate : standard) && extracts == (zhong ? 1 : 0))
+  rejects { _ = try TrustedUpdate.imeForUpdate(replacing: current, standard: alternate) { standard } }
+  if zhong {
+    rejects {
+      _ = try TrustedUpdate.imeForUpdate(replacing: current, standard: standard) {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+    }
+  }
+  try Data("bad fallback".utf8).write(to: current.appendingPathComponent("Contents/Resources/rime.pdf"))
+  rejects { _ = try TrustedUpdate.imeForUpdate(replacing: current, standard: standard) { alternate } }
+}
+print("Updates preserve both installed icons and reject missing, inconsistent or wrong artwork")
+
 // Verify RimeDirectoryLock creates .momonga-rime.lock and supports reentrant calls without deadlock.
 let lockRoot = file("lock-rime")
 let lockOK = try RimeDirectoryLock.withLock(at: lockRoot) {
@@ -323,7 +362,8 @@ do {
 try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encoding: .utf8)
 print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode normalization and rollback tests passed")
 SWIFT
-swiftc -larchive Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
+swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
+  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
 # Replace LaunchServices (`open` and `lsregister`) with local stubs.

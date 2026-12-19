@@ -37,17 +37,10 @@ final class SquirrelInstaller {
   private func enabledModes(from liveSources: [String: TISInputSource]) -> [InputMode] {
     guard let parent = liveSources[Self.parentID],
           getBool(for: parent, key: kTISPropertyInputSourceIsEnabled) == true else { return [] }
-    var enabledModes = Set<InputMode>()
-    for mode in InputMode.allCases {
-      if let inputSource = liveSources[mode.rawValue],
-         getBool(for: inputSource, key: kTISPropertyInputSourceIsEnabled) == true {
-        enabledModes.insert(mode)
-      }
-      if enabledModes.count == InputMode.allCases.count {
-        break
-      }
+    return InputMode.allCases.filter { mode in
+      guard let source = liveSources[mode.rawValue] else { return false }
+      return getBool(for: source, key: kTISPropertyInputSourceIsEnabled) == true
     }
-    return Array(enabledModes)
   }
 
   func register() {
@@ -73,7 +66,7 @@ final class SquirrelInstaller {
             getBool(for: updated, key: kTISPropertyInputSourceIsEnabled) == true else { return }
     }
     let enabledInputModes = enabledModes(from: liveSources)
-    if parentWasEnabled && !enabledInputModes.isEmpty && modes.isEmpty {
+    if !enabledInputModes.isEmpty && modes.isEmpty {
       print("Enabled Momonga input sources: \(enabledInputModes.map { $0.rawValue })")
       // Preserve manually enabled input modes.
       return
@@ -89,27 +82,18 @@ final class SquirrelInstaller {
   }
 
   func select(mode: InputMode? = nil) {
-    let enabledInputModes = enabledModes()
-    let modeToSelect = mode ?? .primary
-    if !enabledInputModes.contains(modeToSelect) {
-      if mode != nil {
-        enable(modes: [modeToSelect])
-        guard enabledModes().contains(modeToSelect) else { return }
-      } else {
-        print("Default method not enabled yet: \(modeToSelect.rawValue)")
-        return
-      }
+    var sources = fetchAllInputSources()
+    var enabled = enabledModes(from: sources)
+    if let mode, !enabled.contains(mode) {
+      enable(modes: [mode])
+      sources = fetchAllInputSources()
+      enabled = enabledModes(from: sources)
     }
-    for (mode, inputSource) in getInputSource(modes: [modeToSelect]) {
-      if let enabled = getBool(for: inputSource, key: kTISPropertyInputSourceIsEnabled),
-         let selectable = getBool(for: inputSource, key: kTISPropertyInputSourceIsSelectCapable),
-         let selected = getBool(for: inputSource, key: kTISPropertyInputSourceIsSelected),
-         enabled && selectable && !selected {
-        let error = TISSelectInputSource(inputSource)
-        print("Selection \(error == noErr ? "succeeds" : "fails") for input source: \(mode.rawValue)")
-      } else {
-        print("Failed to select \(mode.rawValue)")
-      }
+    let candidates = enabled.filter { mode == nil || mode == $0 }.compactMap { sources[$0.rawValue] }
+    // An idempotent select must not change a user's active script.
+    if candidates.contains(where: { getBool(for: $0, key: kTISPropertyInputSourceIsSelected) == true }) { return }
+    for source in candidates where getBool(for: source, key: kTISPropertyInputSourceIsSelectCapable) == true {
+      if TISSelectInputSource(source) == noErr { return }
     }
   }
 
@@ -135,17 +119,6 @@ final class SquirrelInstaller {
       let error = TISDisableInputSource(parent)
       print("Disable \(error == noErr ? "succeeds" : "fails") for input source: \(Self.parentID)")
     }
-  }
-
-  private func getInputSource(modes: [InputMode]) -> [InputMode: TISInputSource] {
-    let liveSources = fetchAllInputSources()
-    var matchingSources = [InputMode: TISInputSource]()
-    for mode in modes {
-      if let inputSource = liveSources[mode.rawValue] {
-        matchingSources[mode] = inputSource
-      }
-    }
-    return matchingSources
   }
 
   private func getBool(for inputSource: TISInputSource, key: CFString!) -> Bool? {

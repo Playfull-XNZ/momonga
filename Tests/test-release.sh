@@ -8,7 +8,7 @@ umask 077
 bash scripts/pack-apps.sh "$stage" "$work/pair.tar.gz"
 bash scripts/check-size.sh "$stage" "$work/pair.tar.gz"
 swiftc -parse-as-library Tests/Lifecycle/ReleaseProperties.swift scripts/ReleasePermissions.swift \
-  Momonga/Sources/ReleaseVerifier.swift -o "$work/check"
+  Momonga/Sources/ReleaseVerifier.swift scripts/IconExecutableCheck.swift -o "$work/check"
 "$work/check" "$work"
 diff -qr "$work/expanded/Momonga.app" "$work/inner/Momonga.app"
 

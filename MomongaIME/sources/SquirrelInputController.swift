@@ -47,7 +47,13 @@ final class SquirrelInputController: IMKInputController {
   }
   private let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   private var preedit: String = ""
-  private var dictationMarkedTextActive = false
+  private var dictationMarkedTextActive = false {
+    didSet {
+      if oldValue && !dictationMarkedTextActive {
+        NSApp.squirrelAppDelegate.dictationBridge?.controllerDidClearPreview(self)
+      }
+    }
+  }
   private var selRange: NSRange = NSRange(location: 0, length: 0)
   private var caretPos: Int = 0
   private var updateGeneration: UInt64 = 0
@@ -131,8 +137,9 @@ final class SquirrelInputController: IMKInputController {
   private var gridCompositionKey = ""
   private var rimeFetchedCount = 0
   private var lastRimePageNo = 0
-  private var cachedPagingSchemaID = ""
-  private var cachedPagingConfigID: ObjectIdentifier?
+  private var cachedSchemaID = ""
+  private var cachedConfigID: ObjectIdentifier?
+  private var pendingReadAhead = false
   private var cachedPagingBindings: [CapsulePagingKey: CapsulePagingBinding] = [:]
   private var observerTokens: [NSObjectProtocol] = []
   private var isDeactivating = false
@@ -741,8 +748,9 @@ private extension SquirrelInputController {
     appliedAppOptionKeys.removeAll()
     session = rimeAPI.create_session()
     schemaId = ""
-    cachedPagingSchemaID = ""
-    cachedPagingConfigID = nil
+    cachedSchemaID = ""
+    cachedConfigID = nil
+    pendingReadAhead = false
     cachedPagingBindings.removeAll()
 
     if session != 0 {
@@ -856,7 +864,7 @@ private extension SquirrelInputController {
         syncInlineOptions()
       }
     }
-    refreshCapsulePagingBindingsIfNeeded()
+    refreshSchemaSettingsIfNeeded()
 
     var ctx = RimeContext_stdbool.rimeStructInit()
     guard rimeAPI.get_context(session, &ctx) else {
@@ -895,6 +903,12 @@ private extension SquirrelInputController {
     let highlighted = Int(ctx.menu.highlighted_candidate_index)
     let rawInput = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
     _ = rimeAPI.free_context(&ctx)
+
+    // Leave activation, the first paint and short compositions alone.
+    if pendingReadAhead && rawInput.utf8.count >= 4 {
+      pendingReadAhead = false
+      NSApp.squirrelAppDelegate.wanxiangReadAhead.schedule(in: SquirrelApp.userDir)
+    }
 
     func safeUTF8Index(in text: String, offset: Int32) -> String.Index {
       let clamped = max(0, Int(offset))
@@ -974,7 +988,7 @@ private extension SquirrelInputController {
       guard gen == updateGeneration, self.client === client else { return false }
     }
 
-    resetPreedit()
+    resetPreedit(ending: .compositionCommit)
     client.insertText(string, replacementRange: .empty)
     guard gen == updateGeneration, self.client === client else { return false }
     hidePalettes()
@@ -994,6 +1008,10 @@ private extension SquirrelInputController {
 
     if self.preedit != preedit {
       cachedCaretContext = nil
+      if self.preedit.isEmpty != preedit.isEmpty && !dictationMarkedTextActive {
+        NSApp.squirrelAppDelegate.dictationBridge?.recordTrace(
+          preedit.isEmpty ? .compositionCancel : .compositionStart, bundle: cachedClientBundleID)
+      }
     }
     self.preedit = preedit
     self.caretPos = caretPos
@@ -1025,7 +1043,10 @@ private extension SquirrelInputController {
     return !gridExhausted || gridItems.count > firstRow.items.count
   }
 
-  private func resetPreedit() {
+  private func resetPreedit(ending: IMETraceEvent.Kind? = .compositionCancel) {
+    if !preedit.isEmpty, !dictationMarkedTextActive, let ending {
+      NSApp.squirrelAppDelegate.dictationBridge?.recordTrace(ending, bundle: cachedClientBundleID)
+    }
     preedit = ""
     selRange = NSRange(location: 0, length: 0)
     caretPos = 0
@@ -1194,28 +1215,23 @@ private extension SquirrelInputController {
     }
   }
 
-  private func refreshCapsulePagingBindingsIfNeeded() {
+  private func refreshSchemaSettingsIfNeeded() {
     let currentConfigID = NSApp.squirrelAppDelegate.config.map(ObjectIdentifier.init)
-    guard cachedPagingSchemaID != schemaId || cachedPagingConfigID != currentConfigID else {
-      return
-    }
-    cachedPagingSchemaID = schemaId
-    cachedPagingConfigID = currentConfigID
-    cachedPagingBindings = loadCapsulePagingBindings(for: schemaId)
-  }
-
-  private func loadCapsulePagingBindings(for schemaID: String) -> [CapsulePagingKey: CapsulePagingBinding] {
-    guard !schemaID.isEmpty, schemaID.first != "." else { return [:] }
-    guard let schemaOpen = rimeAPI.schema_open,
-          let configClose = rimeAPI.config_close else {
-      return [:]
-    }
+    guard cachedSchemaID != schemaId || cachedConfigID != currentConfigID else { return }
+    cachedSchemaID = schemaId
+    cachedConfigID = currentConfigID
+    cachedPagingBindings = [:]
+    pendingReadAhead = false
+    guard !schemaId.isEmpty, schemaId.first != ".",
+          let schemaOpen = rimeAPI.schema_open, let configClose = rimeAPI.config_close else { return }
     var config = RimeConfig()
-    guard schemaOpen(schemaID, &config) else {
-      return [:]
-    }
+    guard schemaOpen(schemaId, &config) else { return }
     defer { _ = configClose(&config) }
 
+    if schemaId == "wanxiang", let getCString = rimeAPI.config_get_cstring,
+       let language = getCString(&config, "grammar/language") {
+      pendingReadAhead = String(cString: language) == WanxiangReadAhead.language
+    }
     var bindings = parseCapsulePagingBindings(from: &config)
     if bindings.isEmpty,
        let getCString = rimeAPI.config_get_cstring,
@@ -1230,7 +1246,7 @@ private extension SquirrelInputController {
         }
       }
     }
-    return bindings
+    cachedPagingBindings = bindings
   }
 
   private func parseCapsulePagingBindings(from config: inout RimeConfig) -> [CapsulePagingKey: CapsulePagingBinding] {
@@ -1569,6 +1585,9 @@ private extension SquirrelInputController {
     let gen = updateGeneration
     let bundleID = activating || needsSession ? activeClientBundleID : keyboardBundleID
     guard gen == updateGeneration, client === incoming else { return false }
+    if changed, let bridge = NSApp.squirrelAppDelegate.dictationBridge, bridge.activeController === self {
+      bridge.recordTrace(.clientChange, bundle: bundleID)
+    }
     if needsSession {
       createSession(for: bundleID)
       if session == 0 && !activating { return false }
@@ -1742,8 +1761,9 @@ extension SquirrelInputController {
     }
     if !preedit.isEmpty || dictationMarkedTextActive {
       let gen = updateGeneration
+      let wasDictating = dictationMarkedTextActive
       dictationMarkedTextActive = false
-      resetPreedit()
+      resetPreedit(ending: wasDictating ? nil : .compositionCancel)
       initialClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
       guard gen == updateGeneration, self.client === initialClient else { return }
     }
@@ -1794,7 +1814,7 @@ extension SquirrelInputController {
       return false
     }
     hidePalettes()
-    return true
+    return dictationMarkedTextActive && self.client === client && preedit == text
   }
 
   @discardableResult
@@ -1804,7 +1824,7 @@ extension SquirrelInputController {
     let gen = updateGeneration
     let targetClient = client
     dictationMarkedTextActive = false
-    resetPreedit()
+    resetPreedit(ending: nil)
     targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
     return gen == updateGeneration && client === targetClient
   }
@@ -1875,7 +1895,7 @@ extension SquirrelInputController {
       }
     }
     dictationMarkedTextActive = false
-    resetPreedit()
+    resetPreedit(ending: nil)
     updateGeneration &+= 1
     let gen = updateGeneration
     onWillInsert?()

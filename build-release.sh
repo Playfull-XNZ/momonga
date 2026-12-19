@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Package a staged, notarized build. The companion must already embed
-# the same input method and the corresponding Ed25519 public key.
+# Package a staged, notarized build. The companion embeds both signed icon
+# variants and the corresponding Ed25519 public key.
 set -euo pipefail
 umask 077
 
@@ -116,14 +116,18 @@ func sign() throws {
   let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
   let unpackedIME = input.appendingPathComponent("Momonga.app")
   let embeddedIME = embedded.appendingPathComponent("Momonga.app")
-  for bundle in [unpackedStudio, unpackedIME, embeddedIME] {
+  let alternate = try ReleaseVerifier.extractIconIME(from: unpackedStudio, identity: identity,
+                                                     to: work.appendingPathComponent("alternate"), zhong: true)
+  try ReleaseVerifier.verifyIconExecutables(unpackedIME.appendingPathComponent("Contents/MacOS/MomongaIME"),
+                                          alternate.appendingPathComponent("Contents/MacOS/MomongaIME"))
+  for bundle in [unpackedStudio, unpackedIME, embeddedIME, alternate] {
     try verifyPermissions(bundle: bundle)
   }
-  for imeBundle in [unpackedIME, embeddedIME] {
+  for imeBundle in [unpackedIME, embeddedIME, alternate] {
     try verifyNestedIMEComponents(in: imeBundle, architecture: arch)
   }
-  for name in ["小飞鼠.app", "Momonga.app"] {
-    try ReleaseVerifier.run("/usr/bin/xcrun", ["stapler", "validate", input.appendingPathComponent(name).path])
+  for bundle in [unpackedStudio, unpackedIME, alternate] {
+    try ReleaseVerifier.run("/usr/bin/xcrun", ["stapler", "validate", bundle.path])
   }
   let publicKey = try ReleaseVerifier.publicKey(in: input.appendingPathComponent("小飞鼠.app"))
   let keyURL = URL(fileURLWithPath: args[2]).resolvingSymlinksInPath()
@@ -147,7 +151,8 @@ func sign() throws {
 do { try sign() }
 catch { fputs("Release refused: \(error.localizedDescription)\n", stderr); exit(1) }
 SWIFT
-/usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/scripts/ReleasePermissions.swift" "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
+/usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/scripts/ReleasePermissions.swift" "$ROOT/scripts/IconExecutableCheck.swift" \
+  "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
   "$ROOT/Momonga/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
 "$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH"
 chmod 644 "$WORK/$NAME" "$WORK/$NAME.sig"

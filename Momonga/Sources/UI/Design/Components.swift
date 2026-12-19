@@ -990,6 +990,7 @@ enum ControlScale {
 struct SegmentOption<Value: Hashable>: Identifiable {
   let value: Value
   let title: String
+  let templateImage: String?
   var symbol: String? = nil
   let dotColor: Color?
   var menu: (() -> AnyView)?
@@ -1001,6 +1002,7 @@ struct SegmentOption<Value: Hashable>: Identifiable {
     _ value: Value,
     _ title: String,
     symbol: String? = nil,
+    templateImage: String? = nil,
     dotColor: Color? = nil,
     badgeCount: Int? = nil,
     badgeColor: Color = .warn
@@ -1008,6 +1010,7 @@ struct SegmentOption<Value: Hashable>: Identifiable {
     self.value = value
     self.title = title
     self.symbol = symbol
+    self.templateImage = templateImage
     self.dotColor = dotColor
     self.badgeCount = badgeCount
     self.badgeColor = badgeColor
@@ -1103,9 +1106,16 @@ struct SegmentedControl<Value: Hashable>: View {
           Image(systemName: symbol)
             .font(.system(size: size.fontSize - 1, weight: .medium))
         }
-        Text(option.title)
-          .font(.system(size: size.fontSize, weight: isSelected ? .medium : .regular))
-          .lineLimit(1)
+        if let name = option.templateImage, let image = NSImage(named: name) {
+          Image(nsImage: image).renderingMode(.template).resizable().scaledToFit()
+            .frame(width: 18, height: 16)
+            .accessibilityLabel(option.title)
+            .help(option.title)
+        } else {
+          Text(option.title)
+            .font(.system(size: size.fontSize, weight: isSelected ? .medium : .regular))
+            .lineLimit(1)
+        }
         if option.menu != nil {
           Image(systemName: "chevron.down")
             .font(.system(size: 9, weight: .semibold))

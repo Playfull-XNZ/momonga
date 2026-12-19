@@ -12,7 +12,12 @@ fi
 if [[ -f MomongaIME/sources/CapsuleStyle.swift ]]; then
   sources+=(MomongaIME/sources/{CapsuleStyle,SquirrelCapsuleView}.swift)
 fi
-swiftc -Osize -j 6 -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
+flags=(-D MOMONGA_TESTS)
+# Only omit newer probes when comparing against a checkout predating diagnostics.
+if [[ $# -gt 0 && ! -f Momonga/Sources/ProductDiagnostics.swift ]]; then
+  flags+=(-D BENCHMARK_LEGACY)
+fi
+swiftc -Osize -j 6 -parse-as-library "${flags[@]}" -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
   MomongaIME/sources/IMKTransport.swift "${sources[@]}" "$here/Benchmark.swift" -o "$work/test"
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/test" "$work"

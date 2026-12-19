@@ -79,6 +79,7 @@ final class IMKTextInput: NSObject {
         print("Continuous input passed for \(scheme)")
         return
       }
+      try checkWanxiangReadAhead()
       #endif
       try SquirrelInputController.checkMenu()
       SquirrelInputController.checkInput()
@@ -93,6 +94,44 @@ final class IMKTextInput: NSObject {
     if CommandLine.arguments.count == 2 {
       print("Controller: preedit, focus, menu, UTF-16, reentry and keyboard properties passed")
     }
+  }
+
+  static func checkWanxiangReadAhead() throws {
+    let fm = FileManager.default
+    let root = userDir.appendingPathComponent("read-ahead")
+    let table = root.appendingPathComponent("build/wanxiang.table.bin")
+    let model = root.appendingPathComponent(WanxiangReadAhead.language + ".gram")
+    try fm.createDirectory(at: table.deletingLastPathComponent(), withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    try Data([1, 2, 3]).write(to: table)
+    var ranges = [[Int]]()
+    func check(_ expected: [[Int]], failAt: Int = 0) {
+      ranges.removeAll()
+      WanxiangReadAhead.prepare(in: root) { fd, range in
+        precondition(fcntl(fd, F_GETFL) & O_ACCMODE == O_RDONLY)
+        ranges.append([Int(range.ra_offset), Int(range.ra_count)])
+        return ranges.count == failAt ? -1 : 0
+      }
+      precondition(ranges == expected)
+    }
+    check([]) // Base only, no grammar.
+    try fm.createSymbolicLink(at: model, withDestinationURL: table)
+    check([])
+    try fm.removeItem(at: model)
+    try Data().write(to: model)
+    check([])
+    let chunk = 1 << 20
+    let handle = try FileHandle(forWritingTo: model)
+    try handle.truncate(atOffset: UInt64(385 * chunk))
+    check([])
+    try handle.truncate(atOffset: UInt64(chunk + 7))
+    try handle.close()
+    check([[0, chunk]], failAt: 1)
+    check([[0, chunk], [chunk, 7], [0, 3]])
+    try fm.removeItem(at: table)
+    try fm.createSymbolicLink(at: table, withDestinationURL: model)
+    check([[0, chunk], [chunk, 7]])
+    print("Wanxiang read-ahead: optional model, file limits, links, last chunk and failure passed")
   }
 }
 

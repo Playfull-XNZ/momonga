@@ -4,7 +4,8 @@ import InputMethodKit
 
 final class SquirrelDictationBridge {
   private static let momongaPrefix = "app.momonga.inputmethod.Momonga."
-  private static let squirrelHansID = "app.momonga.inputmethod.Momonga.Hans"
+  private static let squirrelHansID = momongaPrefix + "Hans"
+  private static let momongaIDs = [squirrelHansID, momongaPrefix + "Hant"]
   private static let abcID = "com.apple.keylayout.ABC"
   private static let listenerRetryDelays: [TimeInterval] = [0.1, 0.25, 0.5, 1.0, 2.0]
   private typealias Reply = (IMKReply) -> Void
@@ -33,6 +34,10 @@ final class SquirrelDictationBridge {
     var committing = false
     var inserting = false
     var lastPreview: TimeInterval = 0
+    var visiblePreviewID: IMKRequest.PreviewID?
+    #if IMK_BRIDGE_TESTS
+    var lostPreviewIDs: [IMKRequest.PreviewID] = []
+    #endif
     var focusLost = false
     var focusLostDetail: String?
     var expiry: DispatchWorkItem?
@@ -52,9 +57,26 @@ final class SquirrelDictationBridge {
       controllerPrepared = false
     }
 
+    // A disappearing mark may be the last event before the user stops speaking.
+    // Consume its one-use ID before any client call can reenter the bridge.
+    func losePreview() {
+      guard let token = visiblePreviewID else { return }
+      visiblePreviewID = nil
+      guard !committing else { return }
+      #if IMK_BRIDGE_TESTS
+      lostPreviewIDs.append(token)
+      #else
+      DispatchQueue.global(qos: .userInitiated).async {
+        DistributedNotificationCenter.default().postNotificationName(
+          IMKRequest.previewLost, object: token.lossToken, userInfo: nil, deliverImmediately: true)
+      }
+      #endif
+    }
+
     // A key can reach a replacement proxy before activateServer. Finish the
     // handoff before clearing the old mark, since that call can reenter IMK.
     func handOff(to replacement: SquirrelInputController?) {
+      losePreview()
       let previous = controller, previousID = clientID
       if let replacement { bind(replacement, freshActivation: true) }
       else { clearBinding() }
@@ -86,6 +108,8 @@ final class SquirrelDictationBridge {
   private var listener: DispatchSourceRead?
   private var listenerRetryWork: DispatchWorkItem?
   private var activationObserver: NSObjectProtocol?
+  private var diagnosticsObserver: NSObjectProtocol?
+  private var diagnostics: TraceBuffer?
   private var latestPrepare: TimeInterval = 0
   private var session: Session?
   private(set) weak var activeController: SquirrelInputController?
@@ -158,6 +182,73 @@ final class SquirrelDictationBridge {
     #endif
   }
 
+  // Main queue only. No client queries, preference reads or I/O while typing.
+  private final class TraceBuffer {
+    let authorization: DiagnosticAuthorization
+    private var slots = [IMETraceEvent?](repeating: nil, count: 64)
+    private var next = 0
+    private var expiryScheduled = false
+    private static let lifetime: TimeInterval = 120
+
+    init(_ authorization: DiagnosticAuthorization) {
+      self.authorization = authorization
+    }
+
+    func append(_ kind: IMETraceEvent.Kind, bundle: String?) {
+      let now = IMETraceEvent.now
+      slots[next] = IMETraceEvent(time: now, kind: kind, host: IMETraceEvent.hostCategory(bundle ?? ""), app: bundle)
+      next = (next + 1) % slots.count
+      if !expiryScheduled { scheduleExpiry(after: Self.lifetime) }
+    }
+
+    // Drop idle events even if the companion never requests a snapshot.
+    private func scheduleExpiry(after delay: TimeInterval) {
+      expiryScheduled = true
+      DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay) { [weak self] in
+        guard let self else { return }
+        let now = IMETraceEvent.now
+        var remaining: TimeInterval?
+        for i in slots.indices {
+          guard let event = slots[i] else { continue }
+          let delay = event.time + Self.lifetime - now
+          if delay <= 0 { slots[i] = nil }
+          else { remaining = min(remaining ?? delay, delay) }
+        }
+        expiryScheduled = false
+        if let remaining { scheduleExpiry(after: remaining) }
+      }
+    }
+
+    func snapshot(at now: TimeInterval) -> [IMETraceEvent] {
+      (0..<slots.count).compactMap { offset in
+        guard let event = slots[(next + offset) % slots.count], now - event.time < Self.lifetime else { return nil }
+        return event
+      }
+    }
+  }
+
+  private func reloadDiagnostics() {
+    guard started else { return }
+    #if IMK_BRIDGE_TESTS
+    let settings = IMKTestEnvironment.tracePreferences
+    #else
+    let suite = DiagnosticAuthorization.domain
+    let settings = UserDefaults(suiteName: suite)?.persistentDomain(forName: suite)
+    #endif
+    guard let permission = DiagnosticAuthorization.read(from: settings) else {
+      diagnostics = nil
+      return
+    }
+    if diagnostics?.authorization != permission {
+      diagnostics = TraceBuffer(permission)
+    }
+  }
+
+  func recordTrace(_ kind: IMETraceEvent.Kind, bundle: String?) {
+    guard let diagnostics, !isSecureInput() else { return }
+    diagnostics.append(kind, bundle: bundle)
+  }
+
   private func clientBundleMatchesRequest(
     _ clientBundle: String,
     expected: String,
@@ -213,6 +304,9 @@ final class SquirrelDictationBridge {
     started = true
     IMKEndpoint.removeLegacyFiles()
     #if !IMK_BRIDGE_TESTS
+    diagnosticsObserver = DistributedNotificationCenter.default().addObserver(
+      forName: IMKRequest.diagnosticsChanged, object: nil, queue: .main
+    ) { [weak self] _ in self?.reloadDiagnostics() }
     if activationObserver == nil {
       activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
         forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -233,6 +327,7 @@ final class SquirrelDictationBridge {
       }
     }
     #endif
+    reloadDiagnostics()
     startListener(attempt: 0)
   }
 
@@ -245,6 +340,7 @@ final class SquirrelDictationBridge {
     if now - s.request.issued < 0.12, !active, frontmostTarget()?.pid == s.request.pid { return }
     s.focusLost = true
     s.focusLostDetail = "focus_lost_workspace(\(bundle ?? "pid_\(pid)"))"
+    s.losePreview()
   }
 
   private func startListener(attempt: Int) {
@@ -267,6 +363,9 @@ final class SquirrelDictationBridge {
 
   func stop() {
     started = false
+    if let diagnosticsObserver { DistributedNotificationCenter.default().removeObserver(diagnosticsObserver) }
+    diagnosticsObserver = nil
+    diagnostics = nil
     listenerRetryWork?.cancel()
     listenerRetryWork = nil
     restoreVerifyWork?.cancel()
@@ -298,6 +397,9 @@ final class SquirrelDictationBridge {
 
   func syncActiveController(_ controller: SquirrelInputController) -> Bool {
     guard controller.hasActiveClient else { return false }
+    if diagnostics != nil && activeController !== controller {
+      recordTrace(.clientChange, bundle: controller.cachedClientBundleID)
+    }
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
     clearLastDeactivatedController()
@@ -318,6 +420,7 @@ final class SquirrelDictationBridge {
 
   func controllerDidActivate(_ controller: SquirrelInputController, client: IMKTextInput?) {
     guard controller.hasActiveClient else { return }
+    recordTrace(.imeEnter, bundle: controller.cachedClientBundleID)
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
     clearLastDeactivatedController()
@@ -385,6 +488,7 @@ final class SquirrelDictationBridge {
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
     if controller.hasActiveClient && (activeController === controller || session?.controller === controller) {
+      recordTrace(.imeLeave, bundle: controller.cachedClientBundleID)
       lastDeactivatedController = controller
       // Querying a departing proxy can synchronously activate the next client.
       // A later rebind verifies the live bundle and editable range independently.
@@ -397,6 +501,7 @@ final class SquirrelDictationBridge {
       activationSettleWork = nil
     }
     if let s = session, s.controller === controller {
+      s.losePreview()
       if s.inserting && s.clientID != nil {
         s.focusLost = true
         s.focusLostDetail = "focus_lost_inserting"
@@ -416,11 +521,13 @@ final class SquirrelDictationBridge {
     if s.controller === controller || (s.controller == nil && activeController === controller) {
       s.focusLost = true
       s.focusLostDetail = "focus_lost_key_interrupt"
+      s.losePreview()
     }
   }
 
-  func controllerDidLoseFocus(_ controller: SquirrelInputController) {
-    controllerDidInterruptDictation(controller)
+  func controllerDidClearPreview(_ controller: SquirrelInputController) {
+    guard let s = session, s.controller === controller, s.clientID == controller.dictationClientIdentity else { return }
+    s.losePreview()
   }
 
   private func scheduleSettledActivation(_ controller: SquirrelInputController) {
@@ -471,6 +578,7 @@ final class SquirrelDictationBridge {
     guard session === s else { return }
     let wasBouncing = isBouncing
     session = nil
+    s.visiblePreviewID = nil
     s.expiry?.cancel()
     s.expiry = nil
     isBouncing = false
@@ -652,6 +760,15 @@ final class SquirrelDictationBridge {
 
   private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
+    if req.operation == .diagnostics {
+      reloadDiagnostics()
+      guard let diagnostics, diagnostics.authorization.id == req.session, !isSecureInput() else {
+        reply(.failure("diagnostics_disabled"))
+        return
+      }
+      reply(IMKReply(diagnostics: diagnostics.snapshot(at: IMETraceEvent.now)))
+      return
+    }
     if req.operation == .canInterrupt {
       // No client calls, input text or session mutations in a maintenance probe.
       reply(maintenanceBlocked() || hasPendingInput ? .failure("input_busy") : IMKReply())
@@ -832,7 +949,12 @@ final class SquirrelDictationBridge {
       reply(.failure(failure.reason, detail: failure.detail))
       return
     }
-    if req.operation == .preview {
+    if req.operation == .preview || req.operation == .refreshPreview {
+      // The loss notification may still be in transit when recording stops.
+      if req.operation == .refreshPreview && s.visiblePreviewID == nil {
+        reply(IMKReply(reason: "preview_deferred"))
+        return
+      }
       guard s.request.switchNow else {
         reply(.failure("focus_changed", detail: "preview_not_enabled"))
         return
@@ -908,12 +1030,17 @@ final class SquirrelDictationBridge {
         deferred?()
         return
       }
-      if !updated, let failure = focusFailureWithDetail(s) {
-        end(s)
-        reply(.failure(failure.reason, detail: failure.detail))
+      guard updated, !s.focusLost, s.controller === controller, s.clientID == controller.dictationClientIdentity else {
+        if let failure = focusFailureWithDetail(s) {
+          end(s)
+          reply(.failure(failure.reason, detail: failure.detail))
+        } else {
+          reply(IMKReply(ok: true, reason: "preview_deferred"))
+        }
         return
       }
-      reply(updated ? IMKReply() : IMKReply(ok: true, reason: "preview_deferred"))
+      s.visiblePreviewID = req.text.isEmpty ? nil : req.previewID
+      reply(IMKReply())
       return
     }
 
@@ -1608,6 +1735,21 @@ final class SquirrelDictationBridge {
     }
   }
 
+  private func selectBestMomongaInputSource(preferred: String) -> OSStatus {
+    // Acquisition may fall back to another enabled language. Restoration is exact.
+    var modes = Self.momongaIDs
+    if let preferredIndex = modes.firstIndex(of: preferred) { modes.swapAt(0, preferredIndex) }
+    let result = selectEnabledSource(modes)
+    #if IMK_BRIDGE_TESTS
+    if result == noErr { IMKTestEnvironment.activate?() }
+    #endif
+    return result
+  }
+
+  private func selectInputSource(id: String) -> OSStatus {
+    selectEnabledSource([id])
+  }
+
   #if IMK_BRIDGE_TESTS
   func testAgeLastDeactivatedController(by seconds: TimeInterval) {
     if lastDeactivatedUptime > 0 {
@@ -1618,7 +1760,10 @@ final class SquirrelDictationBridge {
     handle(request, socket: socket, reply: reply)
   }
   private func currentInputSourceID() -> String? { IMKTestEnvironment.currentSource }
-  private func selectInputSource(id: String) -> OSStatus {
+  private func selectEnabledSource(_ ids: [String]) -> OSStatus {
+    guard let id = ids.first(where: {
+      !$0.hasPrefix(Self.momongaPrefix) || IMKTestEnvironment.enabledMomongaSources.contains($0)
+    }) else { return OSStatus(paramErr) }
     IMKTestEnvironment.currentSource = id
     IMKTestEnvironment.onSelectSource?(id)
     return noErr
@@ -1629,13 +1774,6 @@ final class SquirrelDictationBridge {
     IMKTestEnvironment.currentSource = target
     IMKTestEnvironment.onSelectSource?(target)
     return target
-  }
-  private func selectBestMomongaInputSource(preferred: String) -> OSStatus {
-    let target = preferred.hasPrefix(Self.momongaPrefix) ? preferred : Self.squirrelHansID
-    IMKTestEnvironment.currentSource = target
-    IMKTestEnvironment.onSelectSource?(target)
-    IMKTestEnvironment.activate?()
-    return noErr
   }
   #else
   private func selectNonMomongaInputSource(preferred: String) -> String? {
@@ -1677,25 +1815,21 @@ final class SquirrelDictationBridge {
     return nil
   }
 
-  private func selectBestMomongaInputSource(preferred: String) -> OSStatus {
-    // Preserve active Momonga variant (e.g. Hant) before falling back to Hans or any enabled Momonga mode.
-    if preferred.hasPrefix(Self.momongaPrefix), selectInputSource(id: preferred) == noErr {
-      return noErr
-    }
-    if selectInputSource(id: Self.squirrelHansID) == noErr {
-      return noErr
-    }
-    let filter = [kTISPropertyInputSourceIsSelectCapable as String: true] as CFDictionary
-    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
+  private func selectEnabledSource(_ ids: [String]) -> OSStatus {
+    var filter: [String: Any] = [kTISPropertyInputSourceIsSelectCapable as String: true]
+    if ids.count == 1 { filter[kTISPropertyInputSourceID as String] = ids[0] }
+    guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
       return OSStatus(paramErr)
     }
+    // Query only enabled sources. Selecting a keyboard never enables one.
+    var sources: [String: TISInputSource] = [:]
     for src in list {
       guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
       let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-      if id.hasPrefix(Self.momongaPrefix) {
-        let rc = TISSelectInputSource(src)
-        if rc == noErr { return noErr }
-      }
+      if ids.contains(id) { sources[id] = src }
+    }
+    for id in ids {
+      if let src = sources[id], TISSelectInputSource(src) == noErr { return noErr }
     }
     return OSStatus(paramErr)
   }
@@ -1706,16 +1840,6 @@ final class SquirrelDictationBridge {
     guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
           let raw = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) else { return nil }
     return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-  }
-
-  private func selectInputSource(id: String) -> OSStatus {
-    let filter = [
-      kTISPropertyInputSourceID as String: id,
-      kTISPropertyInputSourceIsSelectCapable as String: true,
-    ] as CFDictionary
-    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
-          let source = list.first else { return OSStatus(paramErr) }
-    return TISSelectInputSource(source)
   }
 
   #endif

@@ -8,6 +8,17 @@ source "$ROOT/scripts/build-common.sh"
 APP="$WORK/小飞鼠.app"
 IME_APP="$STAGE/Momonga.app"
 [[ ! -e "$STAGE/小飞鼠.app" ]] || { echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1; }
+if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
+  alternate="$STAGE/icon-zhong/Momonga.app"
+  [[ -d "$alternate" && ! -L "$STAGE/icon-zhong" && ! -L "$alternate" ]] || {
+    echo "Missing staged icon variant. Build both input methods first." >&2; exit 1
+  }
+  if [[ "${MOMONGA_RELEASE:-0}" == 1 ]]; then
+    for bundle in "$IME_APP" "$alternate"; do
+      xcrun stapler validate "$bundle"
+    done
+  fi
+fi
 codesign --verify --strict --deep "$IME_APP"
 [[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {
   echo "Input method architecture does not match MOMONGA_ARCH." >&2; exit 1
@@ -125,9 +136,25 @@ fi
 ditto "$APP_DIR/Resources/Runtime" "$APP/Contents/Resources/Runtime"
 install_notices
 (cd "$STAGE" && /usr/bin/zip -9 -q -X -y -r "$APP/Contents/Resources/MomongaIME.zip" Momonga.app -x '*/.DS_Store' '*/._*')
+if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
+  swiftc -parse-as-library "$SRC/ReleaseVerifier.swift" "$ROOT/scripts/IconExecutableCheck.swift" \
+    "$ROOT/scripts/IconVariant.swift" -o "$WORK/icon-variant"
+  "$WORK/icon-variant" seal "$MOMONGA_ARCH" "$IME_APP" "$APP"
+  plutil -insert MomongaExperimentalIcons -bool YES "$APP/Contents/Info.plist"
+fi
 if [[ -n "${MOMONGA_UPDATE_PUBLIC_KEY:-}" ]]; then
   plutil -insert MomongaUpdatePublicKey -string "$MOMONGA_UPDATE_PUBLIC_KEY" "$APP/Contents/Info.plist"
 fi
+if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
+  [[ "$MOMONGA_DIAGNOSTICS_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/v1/reports$ ]] || {
+    echo "Expected an HTTPS diagnostics endpoint ending in /v1/reports" >&2
+    exit 1
+  }
+  plutil -insert MomongaDiagnosticsURL -string "$MOMONGA_DIAGNOSTICS_URL" "$APP/Contents/Info.plist"
+fi
 chmod -RP u=rwX,go=rX "$APP"
 sign_code --entitlements "$APP_DIR/Momonga.entitlements" "$APP"
+if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
+  "$WORK/icon-variant" check "$MOMONGA_ARCH" "$IME_APP" "$APP"
+fi
 stage_app

@@ -18,6 +18,8 @@ func L(_ zh: String, _ en: String) -> String { en }
       try verifyPermissions(bundle: app)
       try ReleaseVerifier.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
     }
+    try checkIconPayload()
+    try checkIconExecutables(in: root)
 
     // Exercise the actual pre-signing gate, independent of signature validation.
     let fixture = root.appendingPathComponent("fixture")
@@ -36,5 +38,62 @@ func L(_ zh: String, _ en: String) -> String { en }
       try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
     }
     print("Release archive, embedded IME, signatures and 2048 permission cases passed")
+  }
+
+  // Distribution carries a separate stapled ticket at Contents/CodeResources.
+  // It must never be confused with the resource seal inside _CodeSignature.
+  static func checkIconPayload() throws {
+    let development = ["Info.plist", "MacOS/MomongaIME", "_CodeSignature/CodeResources", "Resources/rime.pdf"]
+    let distribution = development + ["CodeResources"]
+    // The alternate art is already sealed in the base IME. A payload may not replace it.
+    let candidates = distribution + ["Resources/rime-zhong.pdf"]
+    let encoder = PropertyListEncoder()
+    for mask in 0..<(1 << candidates.count) {
+      var files = [String: Data]()
+      for (i, name) in candidates.enumerated() where mask & (1 << i) != 0 { files[name] = Data(name.utf8) }
+      let data = try encoder.encode(files)
+      let dev = Set(files.keys) == Set(development)
+      let release = Set(files.keys) == Set(distribution)
+      // Only the display preflight may accept either payload before checking the signer.
+      let cases: [(Bool?, Bool)] = [(true, dev), (false, release), (nil, dev || release)]
+      for (mode, valid) in cases {
+        let result = try? ReleaseVerifier.decodeIconFiles(data, development: mode)
+        precondition(result == (valid ? files : nil), "Unexpected acceptance for mask \(mask), mode \(String(describing: mode))")
+      }
+    }
+    print("Icon payload: 192 preflight, development and distribution file combinations passed")
+  }
+
+  // Only sign disposable copies of this test executable, never a staged app.
+  static func checkIconExecutables(in root: URL) throws {
+    let original = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[0]))
+    func signed(_ bytes: Data, _ name: String) throws -> URL {
+      let url = root.appendingPathComponent(name)
+      try bytes.write(to: url, options: .withoutOverwriting)
+      try ReleaseVerifier.run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none",
+                                                    "--identifier", "test.momonga." + name, url.path])
+      return url
+    }
+    let first = try signed(original, "first")
+    let second = try signed(original, "other")
+    let before = try [first, second].map { try Data(contentsOf: $0) }
+    precondition(before[0] != before[1])
+    try ReleaseVerifier.verifyIconExecutables(first, second)
+
+    // Change one byte of a string literal while retaining a valid Mach-O of the same size.
+    let marker = Data("momonga-icon-test-sentinel".utf8)
+    guard let location = original.range(of: marker) else { preconditionFailure("Missing fixture marker") }
+    var changed = original
+    changed[location.lowerBound] ^= 1
+    let third = try signed(changed, "third")
+    let modified = try Data(contentsOf: third)
+    precondition(modified.count == before[0].count)
+    precondition((try? ReleaseVerifier.verifyIconExecutables(first, third)) == nil)
+    let link = root.appendingPathComponent("linked")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: second)
+    precondition((try? ReleaseVerifier.verifyIconExecutables(first, link)) == nil)
+    let after = try [first, second, third].map { try Data(contentsOf: $0) }
+    precondition(after == before + [modified], "Verification altered a signed executable")
+    print("Icon executables: distinct signatures allowed, different content rejected, originals preserved")
   }
 }

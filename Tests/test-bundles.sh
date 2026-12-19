@@ -33,6 +33,15 @@ check_permissions() {
 
 [[ "$(lipo -archs "$studio/Contents/MacOS/Momonga")" = "$arch" ]]
 [[ "$(lipo -archs "$ime/Contents/MacOS/MomongaIME")" = "$arch" ]]
+if plutil -extract MomongaDiagnosticsURL raw -o - "$ime/Contents/Info.plist" >/dev/null 2>&1; then
+  echo "The input method must not have a diagnostics endpoint" >&2
+  exit 1
+fi
+if destination="$(plutil -extract MomongaDiagnosticsURL raw -o - "$studio/Contents/Info.plist" 2>/dev/null)"; then
+  [[ -n "$destination" && "$destination" == "${MOMONGA_DIAGNOSTICS_URL:-}" ]]
+else
+  [[ -z "${MOMONGA_DIAGNOSTICS_URL:-}" ]]
+fi
 for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
   [[ "$(lipo -archs "$component")" == "$arch" ]]
   codesign -d -v "$component" 2>&1 | grep 'flags=.*runtime' >/dev/null
@@ -82,6 +91,7 @@ done
 for pdf in rime-momonga.pdf rime-zhong.pdf; do
   cmp "MomongaIME/resources/$pdf" "$resources/$pdf"
 done
+swift Tests/IMK/InputIcons.swift "$ime/Contents" "${MOMONGA_ICON:-momonga}"
 cmp MomongaIME/data/squirrel.yaml "$ime/Contents/SharedSupport/squirrel.yaml"
 for key in CFBundleShortVersionString CFBundleVersion; do
   value="$(plutil -extract "$key" raw "$ime/Contents/Info.plist")"
@@ -90,8 +100,34 @@ done
 ditto -xk "$studio/Contents/Resources/MomongaIME.zip" "$work/embedded"
 diff -qr "$ime" "$work/embedded/Momonga.app"
 check_permissions "$work/embedded/Momonga.app"
-if [[ "${MOMONGA_RELEASE:-0}" == 1 ]] || \
-    codesign -dvv "$studio" 2>&1 | grep '^Authority=Developer ID Application:' >/dev/null; then
+icon_mode=none
+if [[ "${MOMONGA_RELEASE:-0}" == 1 ]] || codesign -dvv "$studio" 2>&1 | grep '^Authority=Developer ID Application:' >/dev/null; then
+  icon_mode=release
+elif [[ "${MOMONGA_ICON:-momonga}" == momonga ]] &&
+     codesign -dvv "$studio" 2>&1 | grep '^Authority=Apple Development:' >/dev/null; then
+  icon_mode=development
+fi
+icon_sources=(Momonga/Sources/ReleaseVerifier.swift scripts/IconExecutableCheck.swift)
+swiftc -parse-as-library -typecheck "${icon_sources[@]}" scripts/IconVariant.swift
+swiftc -parse-as-library "${icon_sources[@]}" Tests/IMK/IconVariants.swift -o "$work/icon-tests"
+"$work/icon-tests" "$studio" "$arch" "$work" "$icon_mode"
+if [[ "$icon_mode" != none ]]; then
+  diff -qr "$ime" "$work/momonga/Momonga.app"
+  alternate="$work/zhong/Momonga.app"
+  check_permissions "$alternate"
+  if [[ -d "$stage/icon-zhong" ]]; then
+    diff -qr "$stage/icon-zhong/Momonga.app" "$alternate"
+  fi
+  if [[ "$icon_mode" == release ]]; then
+    xcrun stapler validate "$alternate"
+  fi
+  env -u MOMONGA_ICON_SNAPSHOTS swift Tests/IMK/InputIcons.swift "$alternate/Contents" zhong
+  codesign --verify --deep --strict "$alternate"
+  codesign -d -v "$alternate" 2>&1 | grep 'flags=.*runtime' >/dev/null
+  codesign -d --entitlements - --xml "$alternate" > "$work/alternate-entitlements" 2>/dev/null
+  [[ ! -s "$work/alternate-entitlements" || "$(plutil -convert json -o - "$work/alternate-entitlements")" == '{}' ]]
+fi
+if [[ "$icon_mode" == release ]]; then
   cat > "$work/main.swift" <<'SWIFT'
 import CryptoKit
 import Foundation

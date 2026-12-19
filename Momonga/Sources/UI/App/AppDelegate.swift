@@ -74,6 +74,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     LaunchAgentHelper.refreshExecutablePathIfNeeded()
 
     coordinator = DictationCoordinator()
+    WanxiangUpdateManager.shared.onUpdateFailure = { ProductDiagnostics.shared.capture(.updateFailed) }
     WanxiangUpdateManager.shared.inputMethodReady = { await IMKBridgeClient.canInterrupt() }
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
@@ -232,6 +233,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
   func openMainWindow(page: StudioPage?) {
     guard coordinator != nil else { return }
+    ProductDiagnostics.shared.record(.settingsOpen)
     if let page { nav.selection = page }
     transition = AccessoryTransition()
     pendingAccessoryWork?.cancel()

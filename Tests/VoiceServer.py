@@ -25,12 +25,12 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         return opcode & 15, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
 
-    def send_json(self, data, binary=False):
+    def send_json(self, data, doubao_type=None):
         payload = json.dumps(data, separators=(",", ":")).encode()
-        if binary:
-            payload = b"\x11\x92\x10\0" + struct.pack("!I", len(payload)) + payload
+        if doubao_type is not None:
+            payload = bytes((0x11, doubao_type, 0x10, 0)) + struct.pack("!I", len(payload)) + payload
         assert len(payload) < 126
-        self.wfile.write(bytes((0x82 if binary else 0x81, len(payload))) + payload)
+        self.wfile.write(bytes((0x82 if doubao_type is not None else 0x81, len(payload))) + payload)
 
     def do_GET(self):
         self.connection.settimeout(4)
@@ -52,6 +52,22 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
         if kind == "doubao":
             assert opcode == 2 and first[:2] == b"\x11\x10"
             assert json.loads(first[8:])["audio"]["rate"] == 16000
+        else:
+            assert opcode == 1 and json.loads(first)["header"]["action"] == "run-task"
+            self.send_json({"header": {"event": "task-started"}})
+        if amount == "live":
+            for text in ("二", "二 D"):
+                opcode, packet = self.frame()
+                assert opcode == 2
+                if kind == "doubao":
+                    assert packet[1] == 0x20 and len(packet) == 6408
+                    self.send_json({"result": {"text": text}}, doubao_type=0x90)
+                else:
+                    assert len(packet) == 6400
+                    self.send_json({"header": {"event": "result-generated"},
+                                    "payload": {"output": {"sentence": {"text": text}}}})
+            amount = "0"  # No audio left for the final packet.
+        if kind == "doubao":
             while True:
                 opcode, packet = self.frame()
                 assert opcode == 2 and packet[1] in (0x20, 0x22)
@@ -61,10 +77,8 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
                 if packet[1] == 0x22:
                     break
             assert received == int(amount)
-            self.send_json({"result": {"text": "2D"}, "audio_info": {"duration": 1200}}, True)
+            self.send_json({"result": {"text": "2D"}, "audio_info": {"duration": 1200}}, doubao_type=0x92)
         else:
-            assert opcode == 1 and json.loads(first)["header"]["action"] == "run-task"
-            self.send_json({"header": {"event": "task-started"}})
             while True:
                 opcode, packet = self.frame()
                 if opcode == 1:

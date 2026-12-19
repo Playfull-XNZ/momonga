@@ -10,7 +10,12 @@ let records = all.compactMap { source -> String? in
   guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
   let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
   guard id == parent || id.hasPrefix(parent + ".") else { return nil }
-  guard let bit = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else { return id + " unknown" }
-  return id + (CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(bit).takeUnretainedValue()) ? " enabled" : " disabled")
+  let state = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled).map {
+    CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque($0).takeUnretainedValue()) ? "enabled" : "disabled"
+  } ?? "unknown"
+  let icon = TISGetInputSourceProperty(source, kTISPropertyIconImageURL).map {
+    (Unmanaged<CFURL>.fromOpaque($0).takeUnretainedValue() as URL).absoluteString
+  } ?? "-"
+  return "\(id) \(state) \(icon)"
 }
 for record in records.sorted() { print(record) }

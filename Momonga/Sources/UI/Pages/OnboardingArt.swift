@@ -150,19 +150,11 @@ struct GuideInputMenuArt: View {
 struct GuideSpeechDemo: View {
   @ObservedObject private var l10n = L10n.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var length = 0
+  @State private var demo = DictationDemo()
   @State private var replay = 0
-  private var sample: String {
-    L(
-      "在一个人让 AI 模仿自己的 voice 之前，他应该先经历过 finding your own voice 这个漫长、曲折，甚至常常令人难堪的过程。",
-      "Before asking AI to imitate your voice, you should first go through the long, winding, and often awkward process of finding your own voice."
-    )
-  }
 
   var body: some View {
-    let text = sample
-    let count = reduceMotion ? text.count : min(length, text.count)
-    let playing = count < text.count
+    let count = demo.step
     VStack(spacing: 22) {
       HStack(spacing: 4) {
         ForEach(0..<35, id: \.self) { index in
@@ -176,28 +168,8 @@ struct GuideSpeechDemo: View {
       .frame(height: 62)
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: count)
       .accessibilityHidden(true)
-      HStack(spacing: 14) {
-        Image(systemName: "waveform").foregroundStyle(.secondary)
-        Text(String(text.prefix(count)))
-          .lineLimit(1)
-          .truncationMode(.head)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        Circle()
-          .fill(.red)
-          .frame(width: 7, height: 7)
-          .opacity(playing && !reduceMotion ? (count.isMultiple(of: 2) ? 1.0 : 0.38) : 1.0)
-          .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: count)
-        Text("0:0\(4 * count / max(1, text.count))").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
-      }
-      .font(.system(size: 16.5, weight: .semibold))
-      .padding(.horizontal, 21)
-      .frame(width: 440, height: 52)
-      .background(Color.card, in: Capsule(style: .circular))
-      .clipShape(Capsule(style: .circular))
-      .overlay(Capsule(style: .circular).strokeBorder(Color.cardBorder, lineWidth: 0.75))
-      .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel(text)
+      VoicePillPreview(appearance: .init(), demo: demo, replay: replay)
+        .frame(height: 52)
       HStack(spacing: 10) {
         Text(L("听写演示 · 未访问麦克风", "Dictation preview · Microphone not in use"))
         if !reduceMotion {
@@ -209,19 +181,10 @@ struct GuideSpeechDemo: View {
           .buttonStyle(.plain)
           .help(L("重播演示", "Replay Preview"))
           .accessibilityLabel(L("重播演示", "Replay Preview"))
-          .disabled(playing)
+          .disabled(demo.playing)
         }
       }
       .font(.system(size: 12.5)).foregroundStyle(.secondary)
-    }
-    .task(id: "\(reduceMotion)-\(replay)-\(l10n.revision)") {
-      guard !reduceMotion else { return }
-      let target = sample.count
-      length = 0
-      for i in 1...max(1, target) {
-        do { try await Task.sleep(for: .milliseconds(4200 / max(1, target))) } catch { return }
-        length = i
-      }
     }
   }
 }

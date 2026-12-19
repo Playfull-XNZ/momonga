@@ -52,6 +52,9 @@ import Foundation
         return value.asciiModeApps.count
       }
     }
+    #if !BENCHMARK_LEGACY
+    try await compareDiagnostics(home: home)
+    #endif
   }
 }
 
@@ -59,6 +62,22 @@ import AVFoundation
 
 extension Benchmark {
   @MainActor static func speech() async throws {
+    #if !BENCHMARK_LEGACY
+    let id = UUID()
+    for count in [1, 10] {
+      let text = String(repeating: DictationDemo.text, count: count)
+      try measure("speech.preview.codec.\(text.utf8.count)") {
+        let request = IMKRequest(operation: .preview, session: id, text: text)
+        let data = try JSONEncoder().encode(request)
+        let received = try JSONDecoder().decode(IMKRequest.self, from: data)
+        precondition(received.previewID == request.previewID && received.text == text)
+        return data.count
+      }
+    }
+    let mark = IMKRequest(operation: .preview, session: id).previewID
+    try measure("speech.preview.lossToken") { mark.lossToken.utf8.count }
+    #endif
+
     for sentences in [50, 200, 1000] {
       // Five partial results and one confirmation per sentence. The 1000-sentence
       // stress trace is synthetic and does not represent a typical recording.
@@ -97,3 +116,145 @@ extension Benchmark {
     }
   }
 }
+
+#if !BENCHMARK_LEGACY
+import AppKit
+
+extension Benchmark {
+  @MainActor private static func compareDiagnostics(home: URL) async throws {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let modes = SpeechProbe.Mode.allCases
+    let probes = modes.map { SpeechProbe($0, home: home) }
+    defer { for probe in probes { probe.close() } }
+    // Rotate first position, discard warm-up, and measure individual operations.
+    for round in 0..<39 {
+      for offset in probes.indices {
+        try await probes[(round + offset) % probes.count].run(warmup: round < 3)
+      }
+    }
+    for probe in probes { probe.report() }
+  }
+}
+
+/// Real offscreen HUD and preview queue. Only the editor, audio and receiver are synthetic.
+@MainActor private final class SpeechProbe {
+  enum Mode: String, CaseIterable { case offline, declined, enabled }
+  private final class Receiver {
+    var preview: IMKRequest?
+    var exchanges = 0
+    var payload: Data?
+    var traces = 0
+  }
+  private let mode: Mode
+  private let domain = "app.momonga.bench." + UUID().uuidString
+  private let center = NotificationCenter()
+  private let receiver = Receiver()
+  private let bridge: IMKBridgeClient
+  private let diagnostics: ProductDiagnostics
+  private let coordinator: DictationCoordinator
+  private var timings = [String: [Double]]()
+  private let packets = (1...128).map { "bench-transcript-" + String(repeating: "字", count: $0) }
+  private let levels: [Float] = (0..<250).map { i in
+    ((50..<75).contains(i) || (130..<165).contains(i) || i >= 240) ? 0.01 : 0.4
+  }
+
+  init(_ mode: Mode, home: URL) {
+    self.mode = mode
+    let endpoint = "https://reports.example.test/v1/reports"
+    diagnostics = ProductDiagnostics(
+      defaults: UserDefaults(suiteName: domain)!, domain: domain, destination: mode == .offline ? nil : endpoint,
+      trace: { [receiver] _ in
+        receiver.traces += 1
+        return [.init(time: IMETraceEvent.now, kind: .imeEnter, host: "other", app: "org.example.Editor")]
+      }, upload: { [receiver] data, url in
+        precondition(url.absoluteString == endpoint && receiver.payload == nil)
+        receiver.payload = data
+      }, notify: {}, secure: { false }, delay: {})
+    if mode == .enabled { diagnostics.setEnabled(true) }
+    precondition(diagnostics.enabled == (mode == .enabled) && (diagnostics.endpoint == nil) == (mode == .offline))
+    bridge = IMKBridgeClient(testExchange: { [receiver] request in
+      precondition(request.operation == .preview)
+      receiver.preview = request
+      receiver.exchanges += 1
+      return IMKReply()
+    })
+    let config = RimeConfigManager(home: home.appendingPathComponent(mode.rawValue), request: { preconditionFailure() })
+    coordinator = DictationCoordinator(testRimeConfig: config, testBridge: bridge, testCenter: center,
+                                       diagnostics: diagnostics)
+  }
+
+  func close() {
+    diagnostics.setEnabled(false)
+    UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain)
+  }
+
+  func run(warmup: Bool) async throws {
+    func elapsed(_ label: String, since start: UInt64) {
+      let ns = DispatchTime.now().uptimeNanoseconds - start
+      if !warmup { timings[label, default: []].append(Double(ns) / 1000) }
+    }
+    let target = "org.example.Editor"
+    let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+    let (hud, submit) = coordinator.testBeginPreview(prep, inline: true)
+    receiver.exchanges = 0
+    var start = DispatchTime.now().uptimeNanoseconds
+    diagnostics.record(.voiceStart, target: target)
+    diagnostics.record(.localSpeech)
+    elapsed("startEvents", since: start)
+    start = DispatchTime.now().uptimeNanoseconds
+    submit(packets[0], 1)
+    elapsed("firstPartial", since: start)
+    // Exclude the editor queue's deliberate 60 ms rate limit from foreground timings.
+    await bridge.testPreviewTask?.value
+    precondition(receiver.exchanges == 1 && receiver.preview?.text == packets[0])
+    start = DispatchTime.now().uptimeNanoseconds
+    center.post(name: IMKRequest.previewLost, object: receiver.preview!.previewID.lossToken)
+    elapsed("focusLoss", since: start)
+    guard case .recording(let first, _, _) = hud.state, first == packets[0] else { preconditionFailure() }
+    start = DispatchTime.now().uptimeNanoseconds
+    for i in packets.indices { submit(packets[i], UInt64(i + 2)) }
+    elapsed("burst128", since: start)
+    guard case .recording(let last, _, _) = hud.state, last == packets.last else { preconditionFailure() }
+    await bridge.testPreviewTask?.value
+    precondition(receiver.exchanges == 2 && receiver.preview?.text == packets.last)
+    guard case .recording("", _, _) = hud.state else { preconditionFailure("Editor did not recover") }
+
+    start = DispatchTime.now().uptimeNanoseconds
+    var activity = AudioRecorder.VoiceActivity()
+    for rms in levels { activity.record(rms: rms, pcmBytes: 640) }
+    let audio = activity.result(remainingPCM: Data())
+    diagnostics.record(.voiceStop)
+    diagnostics.finishVoice(duration: audio.audioDurationMs, pauses: audio.pauseCount, pauseMs: audio.pauseDurationMs)
+    elapsed("activity250", since: start)
+    precondition(audio.audioDurationMs == 5000 && audio.pauseCount == 2 && audio.pauseDurationMs == 1200)
+
+    receiver.payload = nil
+    receiver.traces = 0
+    start = DispatchTime.now().uptimeNanoseconds
+    diagnostics.capture(.insertFailed, target: target)
+    elapsed("faultEnqueue", since: start)
+    if mode == .enabled {
+      await diagnostics.testTask?.value
+      elapsed("faultToMockReceiver", since: start)
+      let bytes = receiver.payload!
+      precondition(receiver.traces == 1 && bytes.count <= 16_384)
+      let report = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+      precondition(report["reason"] as? String == "insertFailed" && report["app"] as? String == target)
+      precondition(report["audio"] as? [String: Int] == ["durationMs": 5000, "pauses": 2, "pauseMs": 1200])
+      precondition(!String(decoding: bytes, as: UTF8.self).contains("bench-transcript"))
+    } else {
+      precondition(diagnostics.testTask == nil && receiver.payload == nil && receiver.traces == 0)
+    }
+  }
+
+  func report() {
+    for key in timings.keys.sorted() {
+      let samples = timings[key]!.sorted()
+      precondition(samples.count == 36)
+      let median = (samples[17] + samples[18]) / 2
+      let p95 = samples[Int(ceil(0.95 * Double(samples.count))) - 1]
+      print("speech.diagnostics.\(mode.rawValue).\(key) median_us=\(String(format: "%.3f", median)) p95_us=\(String(format: "%.3f", p95)) n=\(samples.count)")
+    }
+  }
+}
+#endif

@@ -57,8 +57,38 @@ struct DictationHUDView: View {
 
 // MARK: - Voice pill (listening ↔ thinking share one glass body so it morphs)
 
+@MainActor @Observable
+final class DictationDemo {
+  static let text = "自从有了 time travel，大家就不太好意思管将来完成时叫 Future Perfect 了"
+  static let seconds = 6
+  // Reveal English words together, as they arrive in a partial transcript.
+  static let partials = text.matches(of: #/ ?[a-zA-Z]+| ?./#).map { String(text[..<$0.range.upperBound]) }
+
+  let wave = WaveformModel()
+  private(set) var step = 0
+  var playing: Bool { step < Self.partials.count }
+  var partial: String { step == 0 ? "" : Self.partials[step - 1] }
+  var elapsed: Int { Self.seconds * step / Self.partials.count }
+
+  func play(reduceMotion: Bool) async {
+    wave.reset()
+    step = reduceMotion ? Self.partials.count : 0
+    guard !reduceMotion else { return }
+    for index in Self.partials.indices {
+      wave.inputLevel = [0.62, 0.97, 0.54, 0.35, 0.8, 0.24, 0.91][index % 7]
+      do { try await Task.sleep(for: .milliseconds(Self.seconds * 1000 / Self.partials.count)) }
+      catch { return }
+      step = index + 1
+    }
+  }
+}
+
 struct VoicePillPreview: View {
   let appearance: CandidateAppearance
+  let demo: DictationDemo
+  var maxWidth: CGFloat = HUDMetrics.maxPillWidth
+  var replay = 0
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorScheme) private var scheme
 
   private var previewScheme: ColorScheme {
@@ -70,9 +100,13 @@ struct VoicePillPreview: View {
   }
 
   var body: some View {
-    VoicePill(mode: .preview, appearance: appearance, isPresented: false)
+    VoicePill(mode: .preview(demo), appearance: appearance, isPresented: demo.playing, maxWidth: maxWidth)
       .environment(\.colorScheme, previewScheme)
-      .transaction { $0.disablesAnimations = true }
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(DictationDemo.text)
+      .task(id: "\(reduceMotion)-\(replay)") {
+        await demo.play(reduceMotion: reduceMotion)
+      }
       .allowsHitTesting(false)
   }
 }
@@ -81,19 +115,20 @@ private struct VoicePill: View {
   enum Mode {
     case listening(text: String, wave: WaveformModel, lockedSince: Date?)
     case thinking(label: String?)
-    case preview
+    case preview(DictationDemo)
   }
 
   let mode: Mode
   let appearance: CandidateAppearance
   let isPresented: Bool
+  var maxWidth: CGFloat = HUDMetrics.maxPillWidth
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var text: String {
     switch mode {
     case .listening(let t, _, _): return t.trimmingCharacters(in: .whitespacesAndNewlines)
     case .thinking(let label): return label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    case .preview: return L("今天下午三点，我们在楼下见。", "See you downstairs at three today.")
+    case .preview(let demo): return demo.partial
     }
   }
 
@@ -111,7 +146,8 @@ private struct VoicePill: View {
 
   var body: some View {
     let hasTrailingContent = !text.isEmpty || hasBadge
-    let textMaxWidth = hasBadge ? max(80, HUDMetrics.maxTextWidth - 52) : HUDMetrics.maxTextWidth
+    let available = HUDMetrics.maxTextWidth - max(0, HUDMetrics.maxPillWidth - maxWidth)
+    let textMaxWidth = max(80, available - (hasBadge ? 52 : 0))
     let shape = RoundedRectangle(cornerRadius: appearance.cornerRadius(for: HUDMetrics.pillHeight), style: .circular)
     HStack(spacing: 0) {
       ZStack {
@@ -122,8 +158,12 @@ private struct VoicePill: View {
         case .thinking:
           ThinkingDots(active: isPresented)
             .transition(.opacity.combined(with: .scale(scale: 0.6)))
-        case .preview:
-          WaveformGlyph(bars: [0.24, 0.52, 0.78, 1, 0.66, 0.4, 0.26])
+        case .preview(let demo):
+          if isPresented {
+            WaveformBars(wave: demo.wave, active: true)
+          } else {
+            WaveformGlyph(bars: [0.24, 0.52, 0.78, 1, 0.66, 0.4, 0.26])
+          }
         }
       }
       .foregroundStyle(Color(nsColor: appearance.accentColor))
@@ -141,8 +181,8 @@ private struct VoicePill: View {
             TimelineView(.periodic(from: startedAt, by: 1)) { ctx in
               HandsFreeBadge(seconds: max(0, Int(ctx.date.timeIntervalSince(startedAt))))
             }
-          } else {
-            HandsFreeBadge(seconds: 5)
+          } else if case .preview(let demo) = mode {
+            HandsFreeBadge(seconds: demo.elapsed)
           }
         }
         .padding(.leading, text.isEmpty ? 9 : 8)

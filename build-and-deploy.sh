@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 source "$ROOT/scripts/build-common.sh"
 APP="$WORK/Momonga.app"
-[[ ! -e "$STAGE/Momonga.app" ]] || { echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1; }
+[[ ! -e "$STAGE/Momonga.app" && ! -e "$STAGE/icon-zhong" && ! -L "$STAGE/icon-zhong" ]] || {
+  echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1
+}
 BUNDLE_ID="app.momonga.inputmethod.Momonga"
 EXEC_NAME="MomongaIME"
 CONN_NAME="${BUNDLE_ID}_Connection"
@@ -81,11 +83,49 @@ chmod 755 "$APP/Contents/MacOS/$EXEC_NAME"
 rm -f "$OUT"
 
 cp "$ROOT/MomongaIME/resources/"{rime-momonga,rime-zhong}.pdf "$APP/Contents/Resources/"
-cp "$APP/Contents/Resources/$ACTIVE_ICON_FILE" "$APP/Contents/Resources/rime.pdf"
 cp "$ROOT/Momonga/Resources/Momonga.icns" "$APP/Contents/Resources/"
 cp "$ROOT/MomongaIME/UPSTREAM.md" "$APP/Contents/Resources/"
 
-cat > "$APP/Contents/Info.plist" << PLIST_EOF
+# Each script has one stable input mode. Both use the same signed icon.
+input_mode_plist() {
+  local script="$1" icon="$2" other=Hant enabled=true
+  if [[ "$script" == Hant ]]; then other=Hans; enabled=false; fi
+  cat << MODE_EOF
+			<key>${BUNDLE_ID}.${script}</key>
+			<dict>
+				<key>TISInputSourceID</key>
+				<string>${BUNDLE_ID}.${script}</string>
+				<key>TISIntendedLanguage</key>
+				<string>zh-${script}</string>
+				<key>tsInputModeAlternateMenuIconFileKey</key>
+				<string>${icon}</string>
+				<key>tsInputModeCharacterRepertoireKey</key>
+				<array>
+					<string>${script}</string>
+					<string>${other}</string>
+				</array>
+				<key>tsInputModeDefaultStateKey</key>
+				<${enabled}/>
+				<key>tsInputModeIsVisibleKey</key>
+				<true/>
+				<key>tsInputModeKeyEquivalentModifiersKey</key>
+				<integer>4608</integer>
+				<key>tsInputModeMenuIconFileKey</key>
+				<string>${icon}</string>
+				<key>tsInputModePaletteIconFileKey</key>
+				<string>${icon}</string>
+				<key>tsInputModePrimaryInScriptKey</key>
+				<true/>
+				<key>tsInputModeScriptKey</key>
+				<string>smUnicodeScript</string>
+			</dict>
+MODE_EOF
+}
+
+write_ime_profile() {
+  local contents="$1/Contents" icon="$2"
+  cp "$contents/Resources/$icon" "$contents/Resources/rime.pdf"
+  cat > "$contents/Info.plist" << PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -122,62 +162,8 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
 	<dict>
 		<key>tsInputModeListKey</key>
 		<dict>
-			<key>${BUNDLE_ID}.Hans</key>
-			<dict>
-				<key>TISInputSourceID</key>
-				<string>${BUNDLE_ID}.Hans</string>
-				<key>TISIntendedLanguage</key>
-				<string>zh-Hans</string>
-				<key>tsInputModeAlternateMenuIconFileKey</key>
-				<string>${ACTIVE_ICON_FILE}</string>
-				<key>tsInputModeCharacterRepertoireKey</key>
-				<array>
-					<string>Hans</string>
-					<string>Hant</string>
-				</array>
-				<key>tsInputModeDefaultStateKey</key>
-				<true/>
-				<key>tsInputModeIsVisibleKey</key>
-				<true/>
-				<key>tsInputModeKeyEquivalentModifiersKey</key>
-				<integer>4608</integer>
-				<key>tsInputModeMenuIconFileKey</key>
-				<string>${ACTIVE_ICON_FILE}</string>
-				<key>tsInputModePaletteIconFileKey</key>
-				<string>${ACTIVE_ICON_FILE}</string>
-				<key>tsInputModePrimaryInScriptKey</key>
-				<true/>
-				<key>tsInputModeScriptKey</key>
-				<string>smUnicodeScript</string>
-			</dict>
-			<key>${BUNDLE_ID}.Hant</key>
-			<dict>
-				<key>TISInputSourceID</key>
-				<string>${BUNDLE_ID}.Hant</string>
-				<key>TISIntendedLanguage</key>
-				<string>zh-Hant</string>
-				<key>tsInputModeAlternateMenuIconFileKey</key>
-				<string>${ACTIVE_ICON_FILE}</string>
-				<key>tsInputModeCharacterRepertoireKey</key>
-				<array>
-					<string>Hant</string>
-					<string>Hans</string>
-				</array>
-				<key>tsInputModeDefaultStateKey</key>
-				<false/>
-				<key>tsInputModeIsVisibleKey</key>
-				<true/>
-				<key>tsInputModeKeyEquivalentModifiersKey</key>
-				<integer>4608</integer>
-				<key>tsInputModeMenuIconFileKey</key>
-				<string>${ACTIVE_ICON_FILE}</string>
-				<key>tsInputModePaletteIconFileKey</key>
-				<string>${ACTIVE_ICON_FILE}</string>
-				<key>tsInputModePrimaryInScriptKey</key>
-				<true/>
-				<key>tsInputModeScriptKey</key>
-				<string>smUnicodeScript</string>
-			</dict>
+$(input_mode_plist Hans "$icon")
+$(input_mode_plist Hant "$icon")
 		</dict>
 		<key>tsVisibleInputModeOrderedArrayKey</key>
 		<array>
@@ -206,6 +192,7 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
 </dict>
 </plist>
 PLIST_EOF
+}
 
 # Localize macOS System Settings & Input Menu display name to 小飞鼠 / Momonga
 for lang in zh-Hans zh-Hant en; do
@@ -247,6 +234,20 @@ for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/
     sign_code "$component"
   fi
 done
+write_ime_profile "$APP" "$ACTIVE_ICON_FILE"
 chmod -RP u=rwX,go=rX "$APP"
+if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
+  # Share the exact signed nested runtime. Each outer bundle needs its own
+  # signature and, for distribution, a ticket before the companion is built.
+  alternate="$WORK/icon-zhong/Momonga.app"
+  ditto "$APP" "$alternate"
+  write_ime_profile "$alternate" rime-zhong.pdf
+  sign_code --entitlements "$ENT" "$alternate"
+  codesign --verify --deep --strict "$alternate"
+fi
 sign_code --entitlements "$ENT" "$APP"
+if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
+  mv "$WORK/icon-zhong" "$STAGE/"
+  printf 'Built %s/icon-zhong/Momonga.app\n' "$STAGE"
+fi
 stage_app

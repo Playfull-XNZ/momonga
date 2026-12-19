@@ -1,8 +1,14 @@
 # Shared by both staging scripts. Keep release metadata in one place.
 umask 022
-MOMONGA_VERSION=1.3.3
-MOMONGA_BUILD=9
+MOMONGA_VERSION=1.3.4
+MOMONGA_BUILD=10
 MOMONGA_ARCH="${MOMONGA_ARCH:-$(uname -m)}"
+# Compile-only and explicitly single-icon builds have no switchable payload.
+INCLUDE_ICON_VARIANT=1
+if [[ "${MOMONGA_SIGN_ID:-}" == - || "${MOMONGA_ICON:-momonga}" != momonga ]]; then
+  [[ "${MOMONGA_RELEASE:-0}" != 1 ]] || { echo "Release builds require both signed input method icons." >&2; exit 2; }
+  INCLUDE_ICON_VARIANT=0
+fi
 case "$MOMONGA_ARCH" in
   arm64|x86_64) ;;
   *) echo "Expected MOMONGA_ARCH=arm64 or x86_64" >&2; exit 2 ;;
@@ -24,6 +30,11 @@ if [[ "${MOMONGA_RELEASE:-0}" == 1 ]]; then
     echo "A Developer ID Application identity is required for release builds." >&2; exit 1
   }
   timestamp=--timestamp
+elif [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
+  security find-identity -v -p codesigning | grep -F -- "$SIGN_ID" | grep '"Apple Development:' >/dev/null || {
+    echo "Use an Apple Development identity or set MOMONGA_RELEASE=1 for Developer ID." >&2
+    exit 1
+  }
 fi
 WORK="$(mktemp -d "$STAGE/.build.XXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

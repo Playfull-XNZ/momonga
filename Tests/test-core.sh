@@ -25,11 +25,12 @@ done
 # Keep both staged bundles untouched and hardened.
 codesign --force --sign - --timestamp=none --options 0 "$stage_validator" >/dev/null
 mv "$stage_validator" "$validator"
+cp MomongaIME/resources/{rime-momonga,rime-zhong}.pdf "$work/"
 sources=()
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
 swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
-  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/DeploymentProperties.swift Tests/{ProviderTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,CoreTests}.swift -o "$work/test"
+  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/DeploymentProperties.swift Tests/{ProviderTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,InputIconInstallerTests,DiagnosticsTests,CoreTests}.swift -o "$work/test"
 # The modifier tests must only install callbacks on their in-process fixture.
 if LC_ALL=C grep -aFq 'addGlobalMonitorForEventsMatchingMask:handler:' "$work/test"; then
   echo "Refusing to run shortcut tests with a system-wide event monitor" >&2
@@ -39,4 +40,23 @@ fi
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/test" "$work/home"
+# Exercise the real receiver with the Swift encoder's synthetic payload.
+(cd SupportServer && python3 -B - "$work/home/synthetic-report.json" <<'PYTHON'
+import json, pathlib, sys
+from test_inbox import InboxTests
+suite = InboxTests()
+try:
+    suite.setUp()
+    sample = pathlib.Path(sys.argv[1]).read_bytes()
+    receipt, _ = suite.request("/v1/reports", 201, body=sample)
+    path = "/reports/" + json.loads(receipt)["id"]
+    suite.request(path, 401)
+    suite.request(path, 200, auth=suite.auth)
+    downloaded, _ = suite.request(path + ".json", 200, auth=suite.auth)
+    suite.assertEqual(json.loads(downloaded), json.loads(sample))
+    print("Diagnostics: Swift → private loopback inbox → authenticated download passed")
+finally:
+    suite.doCleanups()
+PYTHON
+)
 bash Tests/test-dictionary.sh "$work/home"

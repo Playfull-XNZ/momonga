@@ -86,8 +86,9 @@ final class WanxiangUpdateManager: ObservableObject {
 
   @Published private(set) var isSilentBackgroundRun = false
 
+  @Published private var reloadingInputMethod = false
   var isBusy: Bool {
-    activeUpdateKind != nil || isUpdatingAll || isCommitting
+    reloadingInputMethod || activeUpdateKind != nil || isUpdatingAll || isCommitting
   }
 
   var isBlockingBusy: Bool {
@@ -577,6 +578,7 @@ final class WanxiangUpdateManager: ObservableObject {
           if selection != nil { self.lastSchemeFeedback = nil } else { self.lastActionFeedback = nil }
         }
       } catch {
+        if self.activeRunID == id { self.onUpdateFailure() }
         if !silent && self.activeRunID == id {
           let fb = (false, L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)"))
           if selection != nil { self.lastSchemeFeedback = fb } else { self.lastActionFeedback = fb }
@@ -828,18 +830,36 @@ final class WanxiangUpdateManager: ObservableObject {
 
   private var awaitingRelaunch = false
   var restartBlocked: () -> Bool = { false }
+  var onUpdateFailure: () -> Void = {}
 
   var inputMethodReady: () async -> Bool = { false }
   var keyboardQuiet: () -> Bool = {
     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) >= 1
   }
 
-  func mayRestartNow() async -> Bool {
-    func available() -> Bool { !restartBlocked() && !RimeMutations.hasActiveMutation && keyboardQuiet() }
-    guard available() else { return false }
+  private func inputMethodIdle() async -> Bool {
+    guard keyboardQuiet() else { return false }
     let pid = inputMethodPID
     if pid != nil, !(await inputMethodReady()) { return false }
-    return pid == inputMethodPID && available()
+    return pid == inputMethodPID && keyboardQuiet()
+  }
+
+  func mayRestartNow() async -> Bool {
+    func available() -> Bool { !restartBlocked() && !RimeMutations.hasActiveMutation }
+    guard available(), await inputMethodIdle() else { return false }
+    return available()
+  }
+
+  func withInputMethodReload(_ operation: @escaping @MainActor () async throws -> Void) async throws {
+    guard !isBusy && !RimeMutations.hasActiveMutation else { throw CocoaError(.userCancelled) }
+    reloadingInputMethod = true
+    defer { reloadingInputMethod = false }
+    try await RimeMutations.shared.run { try await operation() }
+  }
+
+  func idleDuringReload() async -> Bool {
+    guard reloadingInputMethod, !Task.isCancelled, await inputMethodIdle() else { return false }
+    return reloadingInputMethod && !Task.isCancelled
   }
 
   private func updateApp(repo: String) async throws {

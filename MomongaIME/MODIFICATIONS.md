@@ -2,6 +2,13 @@
 
 Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squirrel) in this directory. Upstream Squirrel is licensed under the [GNU General Public License, version 3](LICENSE.txt). The original copyright notices and [upstream README](UPSTREAM.md) are retained. Momonga is maintained independently.
 
+## Changes on 2026-12-20
+
+- Build two signed icon variants with the same input source IDs. Keep the default icon and the 中 icon in sync across input modes.
+- Track the active dictation target across focus changes and report preview availability to the companion.
+- Send diagnostic events without input content when diagnostics are enabled.
+- Schedule background read-ahead for the local Wanxiang language model and lookup table.
+
 ## Changes on 2026-12-19
 
 - Use one AppKit capsule and glass background in the input method and settings preview. Keep a separate preedit line and Rime paging for applications that disable inline composition.

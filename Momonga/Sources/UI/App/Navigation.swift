@@ -9,6 +9,9 @@ enum StudioPage: String, CaseIterable, Identifiable, Hashable {
   case polish
   case home
   case general
+  case experiments
+
+  static let systemPages: [Self] = [.general, .experiments]
 
   var id: String { rawValue }
 
@@ -23,6 +26,7 @@ enum StudioPage: String, CaseIterable, Identifiable, Hashable {
     case .recognition: return L("语音识别", "Speech Recognition")
     case .polish: return L("AI 整理", "AI Polish")
     case .general: return L("通用", "General")
+    case .experiments: return L("实验性功能", "Experiments")
     }
   }
 
@@ -36,6 +40,7 @@ enum StudioPage: String, CaseIterable, Identifiable, Hashable {
     case .recognition: return "waveform.and.mic"
     case .polish: return "sparkles"
     case .general: return "gearshape"
+    case .experiments: return "flask"
     }
   }
 }

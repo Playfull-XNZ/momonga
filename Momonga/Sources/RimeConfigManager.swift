@@ -4,18 +4,6 @@ import Darwin
 import Foundation
 import os
 
-enum ExternalIMEIconStyle: String, CaseIterable, Identifiable, Sendable {
-  case momonga
-  case zhong
-  var id: String { rawValue }
-  var label: String {
-    switch self {
-    case .momonga: return L("小飞鼠", "Momonga")
-    case .zhong: return "中"
-    }
-  }
-}
-
 enum AsciiSwitchAction: String, CaseIterable, Identifiable, Sendable {
   case commitCode = "commit_code"
   case commitText = "commit_text"
@@ -100,7 +88,7 @@ final class RimeConfigManager: Sendable {
   private let iceCustomURL: URL
   private let installationYAMLURL: URL
   private let personalDictURL: URL
-  private let imeAppURL: URL
+  let imeAppURL: URL
   private let imeBinPath: String
 
   private let home: URL
@@ -816,40 +804,6 @@ final class RimeConfigManager: Sendable {
     return triggerSync()
   }
 
-  // MARK: - External macOS Input Source Icon (小飞鼠 Logo / 中)
-
-  private func bundledIconPDFURL(for style: ExternalIMEIconStyle) -> URL? {
-    let filename = style == .momonga ? "rime-momonga.pdf" : "rime-zhong.pdf"
-    if let url = Bundle.main.resourceURL?.appendingPathComponent(filename),
-       FileManager.default.fileExists(atPath: url.path) {
-      return url
-    }
-    let imeFallback = imeAppURL.appendingPathComponent("Contents/Resources/\(filename)")
-    return FileManager.default.fileExists(atPath: imeFallback.path) ? imeFallback : nil
-  }
-
-  func currentExternalIconStyle() -> ExternalIMEIconStyle {
-    let plistURL = imeAppURL.appendingPathComponent("Contents/Info.plist")
-    if let plist = NSDictionary(contentsOf: plistURL),
-       let modeDict = plist["ComponentInputModeDict"] as? [String: Any],
-       let modeList = modeDict["tsInputModeListKey"] as? [String: Any],
-       let hans = modeList["app.momonga.inputmethod.Momonga.Hans"] as? [String: Any],
-       let iconFile = hans["tsInputModeMenuIconFileKey"] as? String {
-      if iconFile == "rime-zhong.pdf" { return .zhong }
-      if iconFile == "rime-momonga.pdf" { return .momonga }
-    }
-    let installedPDF = imeAppURL.appendingPathComponent("Contents/Resources/rime.pdf")
-    guard let liveData = try? Data(contentsOf: installedPDF) else { return .momonga }
-    if let zhongURL = bundledIconPDFURL(for: .zhong),
-       let zhongData = try? Data(contentsOf: zhongURL),
-       liveData == zhongData {
-      return .zhong
-    }
-    return .momonga
-  }
-
-  // Signed input source resources are immutable after packaging.
-
   private static let backupRimeFilenames: [String] = [
     "squirrel.custom.yaml",
     "default.custom.yaml",
@@ -1150,8 +1104,7 @@ final class RimeConfigManager: Sendable {
   }
 
   private static let imkBundleID = "app.momonga.inputmethod.Momonga"
-  private static let imkHansID = "app.momonga.inputmethod.Momonga.Hans"
-  private static let imkHantID = "app.momonga.inputmethod.Momonga.Hant"
+  static let inputModeIDs = [imkBundleID + ".Hans", imkBundleID + ".Hant"]
 
   static func runOnMainSync<T>(_ work: () -> T) -> T {
     if Thread.isMainThread { return work() }
@@ -1185,7 +1138,7 @@ final class RimeConfigManager: Sendable {
   }
 
   static func installState(_ enabled: (String) -> Bool) -> IMKInstallState {
-    enabled(imkBundleID) && (enabled(imkHansID) || enabled(imkHantID)) ? .ready : .installedDisabled
+    enabled(imkBundleID) && Self.inputModeIDs.contains(where: enabled) ? .ready : .installedDisabled
   }
 
   // HIToolbox may acknowledge registration before the parent appears in its catalog.
@@ -1286,7 +1239,8 @@ final class RimeConfigManager: Sendable {
         let stage = appSupportDir.appendingPathComponent(".install-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: stage) }
-        let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage)
+        // A missing or damaged IME cannot supply a trusted icon choice.
+        let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage, zhong: InputIconChoice.savedZhong())
         try Self.installBundle(extractedApp, at: imeAppURL) {
           Self.stopForInstallation(at: imeAppURL)
         }
@@ -1312,7 +1266,7 @@ final class RimeConfigManager: Sendable {
 
       let hasRegisteredSource: Bool = Self.runOnMainSync {
         sourceForOnMain(Self.imkBundleID) != nil
-          && (sourceForOnMain(Self.imkHansID) != nil || sourceForOnMain(Self.imkHantID) != nil)
+          && Self.inputModeIDs.contains { sourceForOnMain($0) != nil }
       }
 
       // Register with LaunchServices only when freshly installed/updated or missing from TIS.
@@ -1346,12 +1300,15 @@ final class RimeConfigManager: Sendable {
           if !isEnabledOnMain(bundleSrc) {
             guard TISEnableInputSource(bundleSrc) == noErr, isEnabledOnMain(bundleSrc) else { return false }
           }
-          let hans = sourceForOnMain(Self.imkHansID)
-          let hant = sourceForOnMain(Self.imkHantID)
-          if let hant, isEnabledOnMain(hant), hans.map({ !isEnabledOnMain($0) }) ?? true {
-            return TISSelectInputSource(hant) == noErr
-          } else if let hans {
-            _ = TISEnableInputSource(hans)
+          let modes = Self.inputModeIDs.compactMap(sourceForOnMain)
+          let active = modes.filter(isEnabledOnMain)
+          if let source = active.first(where: { src in
+            guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsSelected) else { return false }
+            return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
+          }) ?? active.first {
+            return TISSelectInputSource(source) == noErr
+          }
+          if let hans = sourceForOnMain(Self.imkBundleID + ".Hans"), TISEnableInputSource(hans) == noErr {
             return TISSelectInputSource(hans) == noErr
           }
           return false

@@ -26,10 +26,26 @@ enum TrustedUpdate {
       && (try? ReleaseVerifier.verify(ime, ime: true, assess: false)) != nil
   }
 
-  static func extractEmbeddedIME(to directory: URL) throws -> URL {
+  static func extractEmbeddedIME(to directory: URL, zhong: Bool) throws -> URL {
     let app = Bundle.main.bundleURL
     let identity = try ReleaseVerifier.verify(app, ime: false, allowDevelopment: true, assess: false)
+    // Single-artwork development builds always install their bundled IME.
+    if zhong && (!identity.development || ReleaseVerifier.hasIconVariants(in: app, development: true)) {
+      return try ReleaseVerifier.extractIconIME(from: app, identity: identity, to: directory,
+                                                zhong: true, assess: !identity.development)
+    }
     return try ReleaseVerifier.extractIME(from: app, identity: identity, to: directory, assess: false)
+  }
+
+  // The installed bundle already reflects a choice pending reboot. The menu
+  // and cursor may still show the old icon until the next reboot.
+  static func imeForUpdate(replacing current: URL, standard: URL, alternate: () throws -> URL) throws -> URL {
+    let zhong = try ReleaseVerifier.usesZhongIcon(in: current)
+    let next = try zhong ? alternate() : standard
+    guard try ReleaseVerifier.usesZhongIcon(in: next) == zhong else {
+      throw ReleaseVerifier.rejected(L("更新包中的输入法图标不匹配", "The update has a different input method icon."))
+    }
+    return next
   }
 
   static func extractUpdate(_ archive: URL, to directory: URL, release: CoreReleaseInfo,
@@ -59,13 +75,17 @@ enum TrustedUpdate {
     try extractUpdate(archive, to: extracted, release: release, signature: Data(contentsOf: signature), key: key)
     let identity = try ReleaseVerifier.verifyPair(at: extracted, scratch: stage.appendingPathComponent("embedded"))
     let newApp = extracted.appendingPathComponent("小飞鼠.app")
-    let newIME = extracted.appendingPathComponent("Momonga.app")
     guard identity.team == current.team, identity.version == version,
           identity.build > max(current.build, currentIME.build),
           version.compare(current.version, options: .numeric) == .orderedDescending,
           version.compare(currentIME.version, options: .numeric) == .orderedDescending,
           try ReleaseVerifier.publicKey(in: newApp).rawRepresentation == key.rawRepresentation else {
       throw ReleaseVerifier.rejected(L("更新版本或发布者与已安装版本不匹配", "Release version or publisher mismatch"))
+    }
+    try Task.checkCancellation()
+    let newIME = try imeForUpdate(replacing: ime, standard: extracted.appendingPathComponent("Momonga.app")) {
+      try ReleaseVerifier.extractIconIME(from: newApp, identity: identity,
+                                         to: stage.appendingPathComponent("zhong"), zhong: true)
     }
     try Task.checkCancellation()
     let swap = Swap(app: app, ime: ime)
@@ -82,7 +102,8 @@ enum TrustedUpdate {
       try fm.copyItem(at: newApp, to: nextApp)
       try fm.copyItem(at: newIME, to: nextIME)
       guard try ReleaseVerifier.verify(nextApp, ime: false) == identity,
-            try ReleaseVerifier.verify(nextIME, ime: true) == identity else {
+            try ReleaseVerifier.verify(nextIME, ime: true) == identity,
+            try ReleaseVerifier.usesZhongIcon(in: nextIME) == ReleaseVerifier.usesZhongIcon(in: ime) else {
         throw ReleaseVerifier.rejected(L("暂存安装包校验失败", "Staged application verification failed"))
       }
       try Task.checkCancellation()

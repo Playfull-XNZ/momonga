@@ -40,6 +40,32 @@ enum UIProperties {
     }
   }
 
+  // A system segmented picker once rendered both PDFs in black on dark gray.
+  // Sample the ink against its own segment, including the unselected icon.
+  @MainActor private static func checkIconContrast() {
+    for scheme in [ColorScheme.light, .dark] {
+      for choice in [InputIconChoice.momonga, .zhong] {
+        let control = InputIconControls(choice: choice, changing: false, needsRestart: true) { _ in
+          preconditionFailure()
+        }
+        let row = control.picker.background(Color.card).environment(\.colorScheme, scheme)
+        let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
+        for center in [bitmap.pixelsWide / 4, bitmap.pixelsWide * 3 / 4] {
+          let mid = bitmap.pixelsHigh / 2
+          let base = bitmap.colorAt(x: center - 12, y: mid)!.usingColorSpace(.sRGB)!.redComponent
+          var ink = 0
+          for x in center-9...center+9 {
+            for y in mid-8..<mid+8 {
+              let level = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!.redComponent
+              if (scheme == .dark ? level - base : base - level) > 0.2 { ink += 1 }
+            }
+          }
+          precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
+        }
+      }
+    }
+  }
+
   @MainActor private static func endpointEvents() async {
     let base = "https://example.test/v1"
     let next = "https://example.test/v2"
@@ -327,6 +353,31 @@ enum UIProperties {
   }
 
   @MainActor private static func renderedControls() {
+    // The Go menu assigns ⌘1–⌘9 from declaration order. Keep General on ⌘8.
+    precondition(StudioPage.systemPages == [.general, .experiments])
+    precondition(StudioPage.allCases.dropFirst(7).prefix(2).elementsEqual(StudioPage.systemPages))
+    precondition(StudioPage(rawValue: "experiments") == .experiments)
+    precondition(StudioPage.experiments.label == L("实验性功能", "Experiments"))
+    precondition(NSImage(systemSymbolName: StudioPage.experiments.symbol, accessibilityDescription: nil) != nil)
+    diagnosticControls()
+
+    checkIconContrast()
+    for width in [415, 680] {
+      for scheme in [ColorScheme.light, .dark] {
+        for choice in InputIconChoice.allCases {
+          for pending in [false, true] {
+            let control = InputIconControls(choice: choice, changing: false, needsRestart: pending) { _ in
+              preconditionFailure()
+            }
+            let hint = control.restartHint
+            precondition(hint.contains("Mac") && (hint.contains("重启") || hint.lowercased().contains("restart")))
+            let row = control.frame(width: CGFloat(width)).background(Color.canvas).environment(\.colorScheme, scheme)
+            let size = NSHostingView(rootView: row).fittingSize
+            precondition(size.width == CGFloat(width) && (48...82).contains(size.height), "Show only one icon row")
+          }
+        }
+      }
+    }
     precondition(AccentPicker.colors == [.purple, .pink, .red, .orange, .yellow, .green, .graphite])
     for accent in CandidateAppearance.Accent.allCases {
       let picker = AccentPicker(selection: .constant(accent))
@@ -361,6 +412,41 @@ enum UIProperties {
         let rows = (count + perRow - 1) / perRow
         precondition(image.width == width && image.height == rows * 72 - 18)
       }
+    }
+  }
+
+  @MainActor private static func diagnosticControls() {
+    let destination = URL(string: "https://reports.example.test/private")!
+    let request = DiagnosticPermission(endpoint: destination)
+    precondition(request.message.contains("reports.example.test") && !request.message.contains("/private"))
+    precondition(request.message.contains("14"))
+    let consent = DiagnosticConsent(request: request) { preconditionFailure("Rendering must never give consent") }
+    let size = NSHostingView(rootView: consent).fittingSize
+    precondition(size.width == 430 && (120...550).contains(size.height))
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    precondition(DiagnosticExport.copy(Data("{}".utf8), to: board))
+    precondition(board.string(forType: .string) == "{}")
+
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    do {
+      try files.createDirectory(at: folder, withIntermediateDirectories: false)
+      defer { try? files.removeItem(at: folder) }
+      let output = folder.appendingPathComponent("report.json")
+      let original = folder.appendingPathComponent("other.json")
+      let bytes = Data("{}".utf8)
+      // Replacing a user-selected link must not change its target or inherit its permissions.
+      try Data("[]".utf8).write(to: original)
+      try files.createSymbolicLink(at: output, withDestinationURL: original)
+      try DiagnosticExport.save(bytes, to: output)
+      let attributes = try files.attributesOfItem(atPath: output.path)
+      precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+      precondition(files.contents(atPath: output.path) == bytes && files.contents(atPath: original.path) == Data("[]".utf8))
+      let entries = try files.contentsOfDirectory(atPath: folder.path)
+      precondition(entries.count == 2)
+    } catch {
+      preconditionFailure("Diagnostic export failed: \(error)")
     }
   }
 
@@ -518,12 +604,38 @@ enum UIProperties {
       offline.pause = {}
     }
 
+    // During an icon reload the exclusive writer must not block its own idle
+    // check, and a failed activation must release both gates.
+    let reload = WanxiangUpdateManager(root: root, offline: .init())
+    reload.keyboardQuiet = { true }
+    reload.inputMethodReady = { true }
+    do {
+      try await reload.withInputMethodReload {
+        precondition(reload.isBusy && RimeMutations.hasActiveMutation)
+        let ready = await reload.idleDuringReload()
+        precondition(ready)
+        reload.keyboardQuiet = { false }
+        let busy = await reload.idleDuringReload()
+        precondition(!busy)
+        do {
+          try await reload.withInputMethodReload { preconditionFailure("Nested reload") }
+          preconditionFailure("Acquired the reload gate twice")
+        } catch {}
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      preconditionFailure("Lost activation error")
+    } catch {
+      precondition((error as? CocoaError)?.code == .fileReadCorruptFile)
+    }
+    let stillReady = await reload.idleDuringReload()
+    precondition(!stillReady && !reload.isBusy && !RimeMutations.hasActiveMutation)
+
     // State can change while the companion waits for the authenticated IME reply.
     for change in 0...6 {
       let offline = WanxiangUpdateManager.OfflineUpdates()
       let updates = WanxiangUpdateManager(root: root, offline: offline)
       if change == 0 { offline.running = false }
-      if change == 1 { updates.keyboardQuiet = { false } }
+      updates.keyboardQuiet = { change != 1 }
       updates.inputMethodReady = {
         precondition(change > 1)
         if change == 2 { updates.restartBlocked = { true } }

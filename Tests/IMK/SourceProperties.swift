@@ -6,27 +6,36 @@ let kTISPropertyInputSourceID = "id" as CFString
 let kTISPropertyInputSourceIsEnabled = "enabled" as CFString
 let kTISPropertyInputSourceIsSelectCapable = "selectable" as CFString
 let kTISPropertyInputSourceIsSelected = "selected" as CFString
-
 // This module shadows the Carbon catalog. No real source can be registered,
 // selected, enabled or disabled by these fixtures.
 enum SquirrelApp { static let appDir = URL(fileURLWithPath: "/nonexistent/Momonga.app") }
 final class TISInputSource: NSObject {
   let name: CFString
   var enabled: Bool
+  var selectable = true
   init(_ name: String, _ enabled: Bool) { self.name = name as CFString; self.enabled = enabled }
 }
 private var catalog = [TISInputSource]()
 private var registrations = 0
 private var selection: String?
+private var selected: String?
+private var changes = [String]()
 func TISCreateInputSourceList(_ filter: CFDictionary?, _ all: Bool) -> Unmanaged<CFArray>? {
   .passRetained(catalog as CFArray)
 }
 func TISCopyCurrentKeyboardInputSource() -> Unmanaged<TISInputSource>? {
-  catalog.last.map { .passRetained($0) }
+  if let selected { return .passRetained(TISInputSource(selected, true)) }
+  return catalog.last.map { .passRetained($0) }
 }
 func TISGetInputSourceProperty(_ item: TISInputSource, _ key: CFString) -> UnsafeMutableRawPointer? {
   if key == kTISPropertyInputSourceID { return Unmanaged.passUnretained(item.name).toOpaque() }
-  let value = key == kTISPropertyInputSourceIsEnabled ? item.enabled : key == kTISPropertyInputSourceIsSelectCapable
+  let value: Bool
+  switch key {
+  case kTISPropertyInputSourceIsEnabled: value = item.enabled
+  case kTISPropertyInputSourceIsSelected: value = selected == item.name as String
+  case kTISPropertyInputSourceIsSelectCapable: value = item.selectable
+  default: return nil
+  }
   return Unmanaged.passUnretained(value ? kCFBooleanTrue! : kCFBooleanFalse!).toOpaque()
 }
 @discardableResult func TISRegisterInputSource(_ url: CFURL) -> OSStatus {
@@ -34,16 +43,33 @@ func TISGetInputSourceProperty(_ item: TISInputSource, _ key: CFString) -> Unsaf
   catalog.append(TISInputSource(SquirrelInstaller.parentID, false))
   return noErr
 }
-func TISEnableInputSource(_ s: TISInputSource) -> OSStatus { s.enabled = true; return noErr }
-func TISDisableInputSource(_ s: TISInputSource) -> OSStatus { s.enabled = false; return noErr }
-func TISSelectInputSource(_ s: TISInputSource) -> OSStatus { selection = s.name as String; return noErr }
+func TISEnableInputSource(_ s: TISInputSource) -> OSStatus {
+  changes.append(s.name as String)
+  s.enabled = true
+  return noErr
+}
+func TISDisableInputSource(_ s: TISInputSource) -> OSStatus {
+  changes.append(s.name as String)
+  s.enabled = false
+  return noErr
+}
+func TISSelectInputSource(_ s: TISInputSource) -> OSStatus {
+  precondition(s.enabled)
+  selection = s.name as String
+  selected = selection
+  return noErr
+}
 
 @main enum SourceProperties {
   static func main() {
     typealias Mode = SquirrelInstaller.InputMode
     let installer = SquirrelInstaller()
-    let ids = [SquirrelInstaller.parentID, Mode.hans.rawValue, Mode.hant.rawValue]
+    let modes = ["Hans", "Hant"].map { SquirrelInstaller.parentID + "." + $0 }
+    let ids = [SquirrelInstaller.parentID] + modes
+    precondition(Mode.allCases.map(\.rawValue) == modes && Mode.primary == .hans,
+                 "Only the two script modes may be selected. The default must be Simplified.")
     for order in [[true, false], [false, true], [true, true]] {
+      selected = nil
       catalog = ids.flatMap { id in order.map { TISInputSource(id, $0) } }
       selection = nil
       installer.register()
@@ -51,35 +77,87 @@ func TISSelectInputSource(_ s: TISInputSource) -> OSStatus { selection = s.name 
       precondition(registrations == 0 && Set(installer.enabledModes()) == Set(Mode.allCases))
       precondition(selection == Mode.hans.rawValue)
     }
-    // 0 missing, 1 registered but disabled, 2 enabled.
-    for parent in 0...2 {
-      for hans in 0...2 {
-        for hant in 0...2 {
-          let states = [parent, hans, hant]
-          catalog = zip(ids, states).compactMap { $1 == 0 ? nil : TISInputSource($0, $1 == 2) }
-          let modes = Set(Mode.allCases.filter { parent == 2 && ($0 == .hans ? hans : hant) == 2 })
-          for _ in 0..<16 {
-            autoreleasepool {
-              precondition(Set(installer.enabledModes()) == modes, "Inconsistent parent and mode: \(states)")
-              precondition(SquirrelInstaller.currentInputSourceID() == catalog.last.map { $0.name as String })
-            }
-          }
-          selection = nil
-          installer.select()
-          precondition((selection == Mode.hans.rawValue) == modes.contains(.hans))
-          registrations = 0
-          for _ in 0...2 { installer.register() }
-          precondition(registrations == (parent == 0 ? 1 : 0))
-          installer.enable()
-          let active = Set(installer.enabledModes())
-          if modes.isEmpty && hans > 0 { precondition(active.contains(.hans)) }
-          if !modes.isEmpty { precondition(active == modes) }
-          installer.disable(modes: [.hant])
-          precondition(Set(installer.enabledModes()) == active.subtracting([.hant]))
-          installer.disable()
-          precondition(catalog.allSatisfy { !$0.enabled })
+    selected = nil
+    // All 3³ combinations of absent, registered but disabled, and enabled.
+    for code in 0..<27 {
+      var digits = code
+      let states = ids.map { _ in defer { digits /= 3 }; return digits % 3 }
+      catalog = zip(ids, states).compactMap { $1 == 0 ? nil : TISInputSource($0, $1 == 2) }
+      let children = zip(modes, states.dropFirst()).compactMap { $1 == 2 ? $0 : nil }
+      let enabled = states[0] == 2 ? children : []
+      for _ in 0..<16 {
+        autoreleasepool {
+          precondition(Set(installer.enabledModes().map(\.rawValue)) == Set(enabled), "Inconsistent parent and mode: \(states)")
+          precondition(SquirrelInstaller.currentInputSourceID() == catalog.last.map { $0.name as String })
         }
       }
+      changes.removeAll()
+      for current in [nil] + enabled.map(Optional.some) {
+        selected = current
+        selection = nil
+        installer.select()
+        precondition(selection == (current == nil ? enabled.first : nil))
+      }
+      selected = nil
+      selection = nil
+      precondition(changes.isEmpty)
+      registrations = 0
+      for _ in 0...2 { installer.register() }
+      precondition(registrations == (states[0] == 0 ? 1 : 0))
+      installer.enable()
+      let active = Set(installer.enabledModes().map(\.rawValue))
+      let expected = children.isEmpty && states[1] > 0 ? [modes[0]] : children
+      precondition(active == Set(expected), "Enabling changed prior script: \(states)")
+      precondition(selection == nil)
+      changes.removeAll()
+      installer.enable()
+      precondition(changes.isEmpty)
+      installer.disable(modes: [.hant])
+      precondition(Set(installer.enabledModes().map(\.rawValue)) == active.subtracting([Mode.hant.rawValue]))
+      installer.disable()
+      precondition(catalog.allSatisfy { !$0.enabled })
     }
+    for mode in Mode.allCases {
+      selected = nil
+      catalog = ids.map { TISInputSource($0, $0 == SquirrelInstaller.parentID) }
+      changes.removeAll()
+      selection = nil
+      installer.select(mode: mode)
+      precondition(selection == mode.rawValue && changes == [mode.rawValue])
+      precondition(installer.enabledModes() == [mode])
+    }
+    // Unknown catalog entries, including third-party keyboards, are never
+    // selected or disabled by the installer. Re-enabling must be idempotent.
+    selected = "com.apple.keylayout.ABC"
+    let keyboard = TISInputSource(selected!, true)
+    let unrelated = TISInputSource(SquirrelInstaller.parentID + ".Other", true)
+    catalog = [keyboard, unrelated] + ids.map { TISInputSource($0, false) }
+    changes.removeAll()
+    selection = nil
+    installer.enable()
+    installer.enable()
+    precondition(changes == [SquirrelInstaller.parentID, Mode.hans.rawValue])
+    precondition(installer.enabledModes() == [.hans] && selected == keyboard.name as String)
+    installer.select()
+    precondition(selection == Mode.hans.rawValue)
+    selection = nil
+    installer.select()
+    precondition(selection == nil)
+    installer.disable()
+    precondition(keyboard.enabled && unrelated.enabled)
+    precondition(changes.allSatisfy(ids.contains))
+
+    // Keep a previously selected Traditional mode. If no mode is selected
+    // and Simplified is unavailable, skip it without changing the catalog.
+    catalog = ids.map { TISInputSource($0, true) }
+    selected = Mode.hant.rawValue
+    changes.removeAll()
+    installer.enable()
+    installer.select()
+    precondition(selection == nil && changes.isEmpty)
+    selected = nil
+    catalog[1].selectable = false
+    installer.select()
+    precondition(selection == Mode.hant.rawValue && changes.isEmpty)
   }
 }
