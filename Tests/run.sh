@@ -20,7 +20,12 @@ trap verify_sources EXIT
 swiftc Tests/IMK/InputInventory.swift -o "$inventory/check"
 "$inventory/check" > "$inventory/before"
 echo yes > "$inventory/ready"
-for suite in bundles release instances input-sources core fallback schemes imk-bridge controller capsule appearance audio-devices local-asr scrollbars sync updates; do
+for suite in bundles release instances input-sources core fallback schemes imk-bridge controller continuous-input capsule appearance audio-devices local-asr scrollbars sync updates benchmark; do
   echo "==> $suite"
-  bash "Tests/test-$suite.sh"
+  case "$suite" in
+    continuous-input) bash Tests/test-controller.sh --continuous-input ;;
+    capsule) bash Tests/test-capsule.sh --benchmark ;;
+    benchmark) bash Tests/benchmark.sh ;;
+    *) bash "Tests/test-$suite.sh" ;;
+  esac
 done

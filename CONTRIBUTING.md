@@ -6,7 +6,7 @@ Build both components from the [repository root](docs/guide.md#构建与测试).
 
 For each architecture, keep both the release archive and the combined app bundles below 50,000,000 bytes each. Bundle size includes the embedded input method. Separately downloaded dictionaries and models are excluded.
 
-Run `bash Tests/run.sh` with `MOMONGA_STAGE` set to the directory containing both staged apps. The suite checks bundle contents and signatures, provider responses, shortcut handling, audio ordering, local worker failure, dictionary deployment through librime, restore failures, sync checkpoints and update rollback. It uses temporary processes and simulated clients. It does not register a macOS input source.
+Run `bash Tests/run.sh` with `MOMONGA_STAGE` set to the directory containing both staged apps. The suite checks bundle contents and signatures, provider responses, shortcut handling, audio ordering, local worker failure, dictionary deployment through librime, restore failures, sync checkpoints and update rollback. It uses temporary processes and simulated clients. It does not register a macOS input source. The [full suite](Tests/INVARIANTS.md#全量测试入口) includes continuous typing and performance measurements. The first run caches about 426 MB of verified upstream releases. Set `MOMONGA_TEST_ASSETS` to a prefilled cache for offline runs.
 
 Before a release, test a clean installation and an upgrade in a separate macOS account on the minimum and current supported systems. Include both appearances, input source switching, Chrome and Spotlight, secure fields, application changes while dictating, offline operation and an iCloud merge between two devices. Test the signed upgrade and rollback with a previous release.
 

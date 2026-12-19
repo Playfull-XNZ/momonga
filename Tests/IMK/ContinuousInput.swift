@@ -1,0 +1,141 @@
+import AppKit
+import Carbon
+
+extension SquirrelApp {
+  @MainActor static func runContinuousInput(_ app: SquirrelApplicationDelegate, scheme: String) {
+    precondition(userDir.resolvingSymlinksInPath() == FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath())
+    setbuf(stdout, nil)
+    app.config = SquirrelConfig()
+    precondition(app.config!.openBaseConfig())
+    NSApp.hide(nil)
+    app.createTestPanel()
+    let panel = app.panel!
+    panel.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 4)
+    defer { panel.hide(); app.panel = nil; app.config?.close(); app.config = nil }
+    SquirrelInputController.continuousInput(panel, scheme: scheme)
+  }
+}
+
+extension SquirrelInputController {
+  @MainActor static func continuousInput(_ panel: SquirrelPanel, scheme: String) {
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    c.activateServer(field)
+    defer { c.deactivateServer(field) }
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    let syllables = ("ming tian zao shang wo men yi qi qu gong yuan san bu ran hou hui jia chi fan " +
+      "xia wu zai qu tu shu guan kan shu wan shang he peng you yi qi qu kan dian ying hao ma").split(separator: " ")
+    precondition(syllables.count == 41)
+    var start: UInt64 = 0, received: UInt64 = 0
+    field.hook = { if $0 == "insert" { received = DispatchTime.now().uptimeNanoseconds - start } }
+    var samples = [String: [UInt64]]()
+    func raw() -> String { sharedRimeAPI.get_input(c.session).map { String(cString: $0) } ?? "" }
+    func key(_ value: String, _ code: Int = 0, event: String) {
+      received = 0
+      start = DispatchTime.now().uptimeNanoseconds
+      let ok = c.key(value, code: UInt16(code))
+      let elapsed = DispatchTime.now().uptimeNanoseconds - start
+      precondition(ok && !panel.isKeyWindow && !panel.isMainWindow && !NSApp.isActive)
+      samples[event, default: []].append(elapsed)
+      if received > 0 { samples[event + ".insert", default: []].append(received) }
+    }
+    func check(_ prefix: String) {
+      precondition(raw() == prefix && sharedRimeAPI.get_caret_pos(c.session) == prefix.utf8.count)
+      precondition(field.inserts.isEmpty && c.hasActiveComposition)
+      precondition(!c.preedit.isEmpty && field.marks.last == c.preedit)
+    }
+    func commit(_ event: String) {
+      precondition(panel.isVisible)
+      let picked = c.gridRows[c.gridActiveRow].items[c.gridActiveCol].text
+      precondition(!picked.isEmpty)
+      key(" ", kVK_Space, event: event)
+      precondition(received > 0 && field.inserts == [picked] && !c.hasActiveComposition && !panel.isVisible)
+    }
+    func run(_ parts: Int, delay: Double) {
+      precondition(syllables.indices.contains(parts - 1))
+      let input = syllables.prefix(parts).joined()
+      field.inserts.removeAll()
+      field.marks.removeAll()
+      var prefix = ""
+      for letter in input {
+        if delay > 0 { RunLoop.main.run(until: Date().addingTimeInterval(delay)) }
+        let band = prefix.count < 16 ? "1-16" : prefix.count < 64 ? "17-64" : "65+"
+        key(String(letter), event: (delay > 0 ? "paced." : "burst.") + band)
+        precondition(c.schemaId == (scheme == "momonga_ice" ? "momonga_ice" : "wanxiang"))
+        if raw() == prefix {
+          print("Limit: \(scheme), \(parts) syllables, \(prefix.count) letters, \(c.preedit)")
+          // The pinned Wanxiang Lua processor counts candidate segments, not typed syllables.
+          let segments = c.preedit.components(separatedBy: "〔").first!.split { $0 == " " || $0 == "'" }
+          precondition(scheme != "momonga_ice" && parts >= 38 && segments.count == 40)
+          precondition(c.preedit.contains("已超最大输入长度") && segments.joined() == prefix)
+          check(prefix)
+          key("\u{1b}", kVK_Escape, event: "cancel")
+          precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
+          return
+        }
+        prefix.append(letter)
+        check(prefix)
+      }
+      let edits = delay > 0 ? 0 : 3
+      for _ in 0..<edits {
+        prefix.removeLast()
+        key("\u{7f}", kVK_Delete, event: "delete")
+        check(prefix)
+      }
+      for letter in input.suffix(edits) {
+        prefix.append(letter)
+        key(String(letter), event: "retype")
+        check(prefix)
+      }
+      precondition(!c.gridExpanded)
+      commit("commit")
+      print("Committed: \(scheme), \(parts) syllables, \(input.count) letters, \(field.inserts[0])")
+    }
+    for n in [4, 19, 28, 38, 39, 40, 41] { autoreleasepool { run(n, delay: 0) } }
+    autoreleasepool { run(28, delay: 0.04) }
+
+    // Include window dismissal in the return time, even when insertText already ran.
+    for glass in CandidateAppearance.Glass.allCases {
+      panel.applyAppearance(CandidateAppearance(glass: glass))
+      for delay in [0.0, 0.06, 0.12] {
+        for action in ["direct", "right", "expanded"] {
+          field.inserts.removeAll()
+          let name = "\(glass.rawValue).\(Int(delay * 1000))ms"
+          func wait() {
+            if delay > 0 { RunLoop.main.run(until: Date().addingTimeInterval(delay)) }
+          }
+          key("x", event: name + ".x")
+          check("x")
+          wait()
+          key("u", event: name + ".u")
+          check("xu")
+          wait()
+          if action != "direct" {
+            key("", kVK_RightArrow, event: name + ".right")
+            precondition(c.gridActiveCol == 1)
+            wait()
+          }
+          if action == "expanded" {
+            key("", kVK_PageDown, event: name + ".expand")
+            precondition(c.gridExpanded)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.23))
+            key("", kVK_PageDown, event: name + ".page")
+            precondition(c.gridActiveRow > 0)
+          }
+          precondition(field.inserts.isEmpty)
+          commit(name + "." + action + ".commit")
+        }
+      }
+    }
+    for event in samples.keys.sorted() {
+      let values = samples[event]!.sorted()
+      if values.count < 10 {
+        print("Input \(scheme) \(event) us=\(values.map { $0 / 1000 })")
+        continue
+      }
+      func us(_ percentile: Int) -> UInt64 { values[(values.count * percentile - 1) / 100] / 1000 }
+      print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us")
+    }
+  }
+}

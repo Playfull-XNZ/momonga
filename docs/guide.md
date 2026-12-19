@@ -116,6 +116,8 @@ bash Momonga/build.sh
 bash Tests/run.sh
 ```
 
+[全量测试清单](../Tests/INVARIANTS.md#全量测试入口)包括整句连打、三种拼音配置、听写与性能基准。首次运行需下载约 426 MB 的测试资源，后续复用本机缓存。
+
 <details>
 <summary>构建选项与发布流程</summary>
 

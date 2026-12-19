@@ -59,7 +59,8 @@ final class IMKTextInput: NSObject {
       traits.setCString("rime.momonga_controller_test", to: \.app_name)
       defer { free(UnsafeMutableRawPointer(mutating: traits.app_name)) }
       #if PANEL_TESTS
-      try makeFixtures()
+      let scheme = CommandLine.arguments.count == 3 ? CommandLine.arguments[2] : nil
+      if scheme == nil { try makeFixtures() }
       #endif
       sharedRimeAPI.setup(&traits)
       #if PANEL_TESTS
@@ -71,6 +72,13 @@ final class IMKTextInput: NSObject {
       precondition(sharedRimeAPI.deploy_config_file("squirrel.yaml", "config_version"))
       #endif
       defer { sharedRimeAPI.finalize() }
+      #if PANEL_TESTS
+      if let scheme {
+        runContinuousInput(delegate, scheme: scheme)
+        print("Continuous input passed for \(scheme)")
+        return
+      }
+      #endif
       try SquirrelInputController.checkMenu()
       SquirrelInputController.checkInput()
       SquirrelInputController.checkReentry()
@@ -81,7 +89,9 @@ final class IMKTextInput: NSObject {
       try SquirrelDictationBridge.checkIntegrated(delegate)
       #endif
     }
-    print("Controller: preedit, focus, menu, UTF-16, reentry and keyboard properties passed")
+    if CommandLine.arguments.count == 2 {
+      print("Controller: preedit, focus, menu, UTF-16, reentry and keyboard properties passed")
+    }
   }
 }
 

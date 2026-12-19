@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Prepare fresh, isolated Rime roots using the application's pinned assets.
+set -euo pipefail
+umask 077
+[[ $# == 1 ]] || { echo "Usage: $0 OUTPUT_DIRECTORY" >&2; exit 2; }
+cache="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
+mkdir -p "$1" "$cache"
+out=$(cd "$1" && pwd -P)
+cache=$(cd "$cache" && pwd -P)
+work=$(mktemp -d "$out/prepare.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/home" "$work/tmp"
+cd "$(dirname "$0")/../.."
+sources=()
+while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
+swiftc -j 4 -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
+  -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
+  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift \
+  "${sources[@]}" Tests/Dictionary/PreparePinyin.swift -o "$work/prepare"
+HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" \
+  "$work/prepare" "$cache" "$work" "$out"

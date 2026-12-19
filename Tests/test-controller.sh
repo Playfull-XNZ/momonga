@@ -4,6 +4,11 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d /private/tmp/momonga-controller.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 fw="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
+optimization=-Onone
+if [[ ${1:-} == --continuous-input ]]; then
+  optimization=-Osize
+  bash Tests/Dictionary/prepare-pinyin.sh "$work"
+fi
 src=MomongaIME/sources
 sources=()
 for f in "$src"/*.swift; do
@@ -13,14 +18,22 @@ for f in "$src"/*.swift; do
   esac
 done
 # Test private lifecycle transitions without changing production access control.
-for file in "$src"/{SquirrelDictationBridge,SquirrelInputController,SquirrelPanel,SquirrelApplicationDelegate}.swift Tests/IMK/{TestEnvironment,IntegratedProperties,ControllerProperties,PanelProperties}.swift; do
+for file in "$src"/{SquirrelDictationBridge,SquirrelInputController,SquirrelPanel,SquirrelApplicationDelegate}.swift Tests/IMK/{TestEnvironment,IntegratedProperties,ControllerProperties,PanelProperties,ContinuousInput}.swift; do
   printf '#sourceLocation(file: "%s", line: 1)\n' "$file"
   cat "$file"
   printf '\n'
 done >"$work/Controller.swift"
-swiftc -D IMK_BRIDGE_TESTS -D PANEL_TESTS -parse-as-library -enable-bare-slash-regex -target "$(uname -m)-apple-macos15.0" \
+swiftc "$optimization" -D IMK_BRIDGE_TESTS -D PANEL_TESTS -parse-as-library -enable-bare-slash-regex -target "$(uname -m)-apple-macos15.0" \
   -import-objc-header "$src/Squirrel-Bridging-Header.h" -I MomongaIME/include \
   "$fw/librime.1.dylib" -Xlinker -rpath -Xlinker "$fw" \
   "${sources[@]}" "$work/Controller.swift" -o "$work/test"
 cd "$work"
+if [[ ${1:-} == --continuous-input ]]; then
+  for scheme in base with-model momonga_ice; do
+    echo "Continuous input: $scheme"
+    cp -R "$fw/../SharedSupport" "$scheme/shared"
+    (cd "$scheme"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" "$work/test" "$PWD" "$scheme")
+  done
+  exit 0
+fi
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/test" "$work"

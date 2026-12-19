@@ -35,17 +35,21 @@ struct AppearanceControls: View {
   @Binding var appearance: CandidateAppearance
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-  private static let fonts = [
-    ("PingFangSC-Regular", "苹方 · 常规", "PingFang SC Regular"),
-    ("PingFangSC-Medium", "苹方 · 中等", "PingFang SC Medium"),
-    ("HiraginoSansGB-W3", "冬青黑体", "Hiragino Sans GB"),
-    ("STHeitiSC-Light", "华文黑体", "Heiti SC"),
-    ("STSongti-SC-Regular", "宋体", "Songti SC"),
-    ("STKaitiSC-Regular", "楷体", "Kaiti SC"),
-    ("LXGWWenKai-Regular", "霞鹜文楷", "LXGW WenKai"),
-    ("MiSans-Regular", "MiSans", "MiSans"),
-    ("SourceHanSansSC-Regular", "思源黑体", "Source Han Sans"),
-  ].filter { NSFont(name: $0.0, size: 14) != nil }
+  // Looking up an optional font by name can synchronously open FontRegistryUI.
+  private static let fonts: [(String, String, String)] = {
+    let installed = Set(NSFontManager.shared.availableFonts)
+    return [
+      ("PingFangSC-Regular", "苹方 · 常规", "PingFang SC Regular"),
+      ("PingFangSC-Medium", "苹方 · 中等", "PingFang SC Medium"),
+      ("HiraginoSansGB-W3", "冬青黑体", "Hiragino Sans GB"),
+      ("STHeitiSC-Light", "华文黑体", "Heiti SC"),
+      ("STSongti-SC-Regular", "宋体", "Songti SC"),
+      ("STKaitiSC-Regular", "楷体", "Kaiti SC"),
+      ("LXGWWenKai-Regular", "霞鹜文楷", "LXGW WenKai"),
+      ("MiSans-Regular", "MiSans", "MiSans"),
+      ("SourceHanSansSC-Regular", "思源黑体", "Source Han Sans"),
+    ].filter { installed.contains($0.0) }
+  }()
 
   var body: some View {
     FormSection(
