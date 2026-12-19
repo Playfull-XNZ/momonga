@@ -3,6 +3,7 @@ import AppKit
 // The bridge and controller share a real Rime session. Only the OS input client,
 // active process and source catalog are simulated, in an isolated temporary home.
 extension SquirrelDictationBridge {
+  private static let abcID = "com.apple.keylayout.ABC"
   @MainActor static func checkIntegrated(_ app: SquirrelApplicationDelegate) throws {
     for interrupts in [0, 1, 5, 64] {
       for (rc, error) in [(-1, EAGAIN), (-1, EWOULDBLOCK), (-1, EIO), (0, 0), (1, 0)] {
@@ -87,6 +88,8 @@ extension SquirrelDictationBridge {
       IMKTestEnvironment.currentSource = Self.squirrelHansID
     }
     let a = IMKTextInput(), b = IMKTextInput()
+    a.advanceOnInsert = true
+    b.advanceOnInsert = true
     let original = SquirrelInputController(server: nil, delegate: nil, client: a)!
     let replacement = SquirrelInputController(server: nil, delegate: nil, client: b)!
     defer { original.deactivateServer(a); replacement.deactivateServer(b) }
@@ -132,6 +135,223 @@ extension SquirrelDictationBridge {
     original.testPendingPinyin { precondition(!ready()) }
     precondition(ready() && a.inserts.isEmpty)
     precondition(Self.sessionLifetime == 600)
+    // A live client and a caret can outlast the edit. Never report a silent
+    // rejection as delivered, reissue the write, or switch sources to recover.
+    for outcome in ["ignored", "detached", "cancelled", "secure", "replaced", "accepted", "delayed"] {
+      reset()
+      let field = IMKTextInput()
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+      ctrl.activateServer(field)
+      defer { field.hook = nil; ctrl.deactivateServer(field) }
+      var switches = [String]()
+      IMKTestEnvironment.onSelectSource = { switches.append($0) }
+      defer { IMKTestEnvironment.onSelectSource = nil }
+      let id = UUID()
+      precondition(prepare(id).ok)
+      let text = "完成"
+      field.hook = { op in
+        guard op == "insert" else { return }
+        field.hook = nil
+        switch outcome {
+        case "detached": ctrl.deactivateServer(field)
+        case "secure": IMKTestEnvironment.secure = true
+        case "cancelled": precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+        case "replaced": replacement.activateServer(b)
+        case "accepted": field.selection.location += text.utf16.count
+        case "delayed": DispatchQueue.main.async { field.selection.location += text.utf16.count }
+        default: break
+        }
+      }
+      var responses = [IMKReply]()
+      bridge.testInjectRequest(IMKRequest(operation: .commit, session: id, text: text), socket: socket) {
+        responses.append($0)
+      }
+      let until = Date().addingTimeInterval(1)
+      while responses.isEmpty && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+      precondition(responses.count == 1 && field.inserts == [text] && switches.isEmpty && !commit(id).ok)
+      let delivered = outcome == "accepted" || outcome == "delayed"
+      let expected = delivered ? "inserted" : outcome == "secure" ? "secure_input" : "insert_unconfirmed"
+      precondition(responses[0].reason == expected && responses[0].ok == delivered,
+                   "post-dispatch \(outcome): \(responses[0])")
+    }
+    reset()
+    // A local IMK query runs a nested event loop. A repeat activation of the
+    // same proxy is harmless. A manual source change is not.
+    var broken = [String]()
+    for probe in ["marked", "selected", "rect", "length"] {
+      for event in ["reactivate", "abc", "hant", "secure", "cancel"] {
+        reset()
+        let field = IMKTextInput()
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        ctrl.activateServer(field)
+        defer { field.hook = nil; ctrl.deactivateServer(field) }
+        let id = UUID()
+        precondition(prepare(id).ok)
+        preview(id)
+        field.advanceOnInsert = true
+        if probe == "rect" || probe == "length" {
+          field.selection = .empty
+          field.rect = NSRect(x: 20, y: 5, width: 1, height: 16)
+        }
+        var triggered = false
+        field.hook = { op in
+          guard op == probe, !triggered else { return }
+          triggered = true
+          switch event {
+          case "reactivate": ctrl.activateServer(field)
+          case "abc": IMKTestEnvironment.currentSource = Self.abcID
+          case "hant": IMKTestEnvironment.currentSource = Self.momongaIDs[1]
+          case "secure": IMKTestEnvironment.secure = true
+          default: precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+          }
+        }
+        var result = [IMKReply]()
+        bridge.testInjectRequest(IMKRequest(operation: .commit, session: id, text: "终稿"), socket: socket) {
+          result.append($0)
+        }
+        let until = Date().addingTimeInterval(1)
+        while result.isEmpty && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        let expected = event == "reactivate" ? "inserted" : event == "secure" ? "secure_input" : "focus_changed"
+        if !triggered || result.count != 1 || result.first?.reason != expected ||
+            field.inserts != (event == "reactivate" ? ["终稿"] : []) || ctrl.hasActiveComposition {
+          broken.append("\(probe)/\(event): \(result.first?.reason ?? "no reply"), writes=\(field.inserts.count)")
+        }
+      }
+    }
+    for event in ["selected", "preview"] {
+      reset()
+      let field = IMKTextInput()
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+      ctrl.activateServer(field)
+      defer { field.hook = nil; ctrl.deactivateServer(field) }
+      ctrl.testForceMark()
+      let id = UUID()
+      precondition(prepare(id).ok)
+      field.hook = { op in
+        if op == event { IMKTestEnvironment.currentSource = Self.abcID }
+      }
+      let result = commit(id)
+      if result.reason != "focus_changed" || !field.inserts.isEmpty ||
+          field.marks != (event == "selected" ? [] : ["完成", ""]) {
+        broken.append("forced mark after \(event): \(field.marks)")
+      }
+    }
+    // A manual round trip can finish before the delayed return runs.
+    for source in [Self.abcID, Self.momongaIDs[1], "test.user"] {
+      reset()
+      let field = IMKTextInput()
+      field.advanceOnInsert = true
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+      ctrl.activateServer(field)
+      defer { ctrl.deactivateServer(field) }
+      let id = UUID()
+      precondition(send(IMKRequest(operation: .prepare, session: id, pid: target.0,
+        bundle: target.1, switchNow: true, fallbackPreviousSource: Self.abcID)).ok)
+      precondition(commit(id).ok && bridge.pendingRestore != nil)
+      IMKTestEnvironment.currentSource = source
+      bridge.inputSourceDidChange()
+      IMKTestEnvironment.currentSource = Self.squirrelHansID
+      bridge.inputSourceDidChange()
+      bridge.restorePendingSource()
+      if IMKTestEnvironment.currentSource != Self.squirrelHansID {
+        broken.append("delayed restore after manual round trip via \(source)")
+      }
+    }
+    precondition(broken.isEmpty, "Nested callback failures: \(broken)")
+    reset()
+    // Safari can keep the same proxy and a valid selection when the editor
+    // ignores every write. Count dispatched calls separately from DOM updates.
+    enum WebEditor: CaseIterable { case ignoresPreview, displaysPreview, recovers, direct, geometryOnly }
+    enum WebCommit: CaseIterable { case ignored, accepted, delayed, cleared, rolledBack, detached, secure }
+    for clientBundle in ["com.apple.Safari", "com.apple.WebKit.WebContent"] {
+      for mode in WebEditor.allCases {
+        for outcome in WebCommit.allCases {
+          reset()
+          let safari = "com.apple.Safari"
+          IMKTestEnvironment.target = (101, safari)
+          let editor = IMKTextInput()
+          editor.bundle = clientBundle
+          let offset = mode == .displaysPreview ? 3 : 0
+          let geometryOnly = mode == .geometryOnly
+          let inline = mode != .direct && !geometryOnly
+          editor.selection = geometryOnly ? .empty : NSRange(location: offset, length: 0)
+          if geometryOnly { editor.rect = NSRect(x: 18, y: 22, width: 1, height: 18) }
+          editor.documentLength = offset
+          let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+          // Returning to Safari can activate the web client before the old
+          // window delivers its deactivation. Only the web client may write.
+          if mode == .ignoresPreview { original.activateServer(a) }
+          ctrl.activateServer(editor)
+          if mode == .ignoresPreview {
+            original.deactivateServer(a)
+            precondition(bridge.activeController === ctrl)
+          }
+          defer { editor.hook = nil; ctrl.deactivateServer(editor) }
+          let id = UUID()
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: safari, switchNow: inline)).ok)
+          let text = "测试👋🏾"
+          let end = NSRange(location: offset + text.utf16.count, length: 0)
+          var document = "", dispatches = 0
+          editor.hook = { operation in
+            if operation == "length" { precondition(geometryOnly) }
+            if operation == "preview", mode == .displaysPreview || (mode == .recovers && editor.marks.count > 1),
+               let draft = editor.marks.last {
+              editor.marked = NSRange(location: offset, length: draft.utf16.count)
+              editor.selection = NSRange(location: offset + draft.utf16.count, length: 0)
+            }
+            guard operation == "insert" else { return }
+            dispatches += 1
+            let accept = {
+              document = text
+              editor.marked = .empty
+              editor.selection = geometryOnly ? .empty : end
+              editor.documentLength = end.location
+            }
+            switch outcome {
+            case .ignored: break
+            case .accepted: accept()
+            case .delayed: DispatchQueue.main.async { accept() }
+            case .rolledBack:
+              accept()
+              DispatchQueue.main.async {
+                document = ""
+                editor.documentLength = offset
+                editor.selection = geometryOnly ? .empty : NSRange(location: offset, length: 0)
+              }
+            case .cleared:
+              editor.marked = .empty
+              editor.selection = NSRange(location: offset, length: 0)
+            case .detached: ctrl.deactivateServer(editor)
+            case .secure: IMKTestEnvironment.secure = true
+            }
+          }
+          let count = outcome == .ignored ? 27 : 2
+          var previews = [IMKReply]()
+          for n in 1...count where inline {
+            let draft = n == count ? text : "测试\(n)"
+            previews.append(send(IMKRequest(operation: .preview, session: id, text: draft)))
+          }
+          var replies = [IMKReply]()
+          bridge.testInjectRequest(IMKRequest(operation: .commit, session: id, text: text), socket: socket) {
+            replies.append($0)
+          }
+          let deadline = Date().addingTimeInterval(1)
+          while replies.isEmpty && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+          precondition(replies.count == 1 && dispatches == 1 && bridge.session == nil)
+          let delivered = outcome == .accepted || outcome == .delayed
+          precondition(replies[0].ok == delivered && document == (delivered ? text : ""),
+                       "Safari dispatch did not prove delivery: \(outcome), \(mode)")
+          let expected = delivered ? "inserted" : outcome == .secure ? "secure_input" : "insert_unconfirmed"
+          precondition(replies[0].reason == expected)
+          for (index, result) in previews.enumerated() {
+            let visible = mode == .displaysPreview || (mode == .recovers && index > 0)
+            precondition(result.ok && result.reason == (visible ? "" : "preview_deferred"))
+          }
+          precondition(!commit(id).ok && dispatches == 1 && a.inserts.isEmpty)
+        }
+      }
+    }
+    reset()
     // An editor may clear its mark without deactivating IMK. Model the mark
     // independently of the bridge and verify both clients after every step.
     enum Edit: CaseIterable { case draft, refresh, replay, clear, leave, changeClient }
@@ -230,13 +450,10 @@ extension SquirrelDictationBridge {
       preview(id, "修改")
       precondition(live.marks.last == "修改" && bridge.session?.controllerPrepared == true)
       let current = bridge.session!
-      current.bounced = true
-      current.bounceCount = 1
       var inserts = 0
       live.hook = { operation in
         if operation == "insert" {
           precondition(current.inserting && bridge.session === current)
-          precondition(!current.bounced && current.bounceCount == 0)
           inserts += 1
         }
       }
@@ -334,6 +551,30 @@ extension SquirrelDictationBridge {
       precondition(current.lostPreviewIDs == [token])
     }
 
+    // TIS can change without a deactivation. Switching back must not revive
+    // the old preview or take ownership of the user's new source.
+    for source in [Self.abcID, Self.momongaIDs[1], "test.user"] {
+      for roundTrip in [true, false] {
+        reset()
+        original.activateServer(a)
+        let id = UUID()
+        precondition(prepare(id).ok)
+        let token = preview(id)
+        let current = bridge.session!
+        let before = a.inserts
+        bridge.inputSourceDidChange()
+        precondition(current.visiblePreviewID == token)
+        IMKTestEnvironment.currentSource = source
+        bridge.inputSourceDidChange()
+        if roundTrip {
+          IMKTestEnvironment.currentSource = Self.squirrelHansID
+          bridge.inputSourceDidChange()
+        }
+        precondition(current.lostPreviewIDs == [token] && a.marks.last == "")
+        precondition(commit(id).reason == "focus_changed" && a.inserts == before)
+        precondition(IMKTestEnvironment.currentSource == (roundTrip ? Self.squirrelHansID : source))
+      }
+    }
     for flags in 1..<4 {
       reset()
       let id = UUID()
@@ -350,16 +591,20 @@ extension SquirrelDictationBridge {
       precondition(before == a.inserts)
     }
     for age in [0.0, 0.1, 2.0, 9.5, 10.1, 30.0] {
-      reset()
-      original.activateServer(a)
-      let id = UUID()
-      precondition(prepare(id).ok)
-      let current = bridge.session!
-      original.deactivateServer(a)
-      bridge.testAgeLastDeactivatedController(by: age)
-      let rebound = bridge.tryRebindLastDeactivatedController(for: current)
-      precondition((rebound === original) == (age < 10))
-      if age > 10 { precondition(bridge.lastDeactivatedController == nil) }
+      for during in [false, true] {
+        reset()
+        original.activateServer(a)
+        let id = UUID()
+        if during { precondition(prepare(id).ok) }
+        original.deactivateServer(a)
+        bridge.testAgeLastDeactivatedController(by: age)
+        if !during {
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1)).ok)
+        }
+        let rebound = bridge.tryRebindLastDeactivatedController(for: bridge.session!)
+        precondition((rebound === original) == (!during && age < 10))
+        if age > 10 { precondition(bridge.lastDeactivatedController == nil) }
+      }
     }
 
     SquirrelInputController.checkDictationKeyboard(reset: reset, send: send)
@@ -405,98 +650,76 @@ extension SquirrelDictationBridge {
       precondition(send(IMKRequest(operation: .restore, session: deferred)).ok)
       precondition(overlay.inserts.isEmpty && overlay.marks.isEmpty)
 
+      // Activating another IME is only necessary if we started outside Momonga.
+      // Wait for an actual successor when the old proxy disappears.
       for only in [true, false] {
         reset()
-        if modes.contains(source) {
-          IMKTestEnvironment.currentSource = source
-          IMKTestEnvironment.enabledMomongaSources = [source]
-        }
+        let wasOurs = modes.contains(source)
+        let selected = wasOurs ? source : (only ? modes[1] : modes[0])
+        IMKTestEnvironment.currentSource = source
+        IMKTestEnvironment.enabledMomongaSources = only ? [selected] : originalModes
         original.activateServer(a)
         let id = UUID()
-        precondition(prepare(id).ok)
-        let current = bridge.session!
-        IMKTestEnvironment.currentSource = source
-        IMKTestEnvironment.momongaOnly = only
+        let prep = send(IMKRequest(operation: .prepare, session: id, pid: target.0,
+                                   bundle: target.1, switchNow: false))
+        precondition(prep.ok && prep.previousInputSource == source)
+        original.deactivateServer(a)
         var switches = [String]()
-        let wasOurs = source.hasPrefix(Self.momongaPrefix)
-        IMKTestEnvironment.onSelectSource = { next in
-          switches.append(next)
-          if next == Self.abcID {
-            precondition(bridge.isBouncing)
-            // Simulate an asynchronous catalog: selecting ABC returned success
-            // while the previous source remains current through the first poll.
-            IMKTestEnvironment.currentSource = source
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-              if bridge.session === current { IMKTestEnvironment.currentSource = next }
-            }
-          }
-        }
-        IMKTestEnvironment.activate = {
-          if wasOurs { precondition(bridge.isBouncing) }
-          original.activateServer(a)
-        }
+        IMKTestEnvironment.onSelectSource = { switches.append($0) }
         let before = a.inserts
-        let request = IMKRequest(operation: .commit, session: id, text: "切换")
         var result = [IMKReply]()
-        let reply: (IMKReply) -> Void = { result.append($0) }
-        current.committing = true
-        current.pendingReply = reply
-        if wasOurs {
-          bridge.bounce(current, request: request, socket: socket, reply: reply)
-          if !only { precondition(bridge.isBouncing && switches == [Self.abcID] && a.inserts == before) }
-        } else {
-          bridge.acquire(current, request: request, socket: socket, reply: reply)
-          precondition(!current.tookFastPath && !switches.isEmpty && a.inserts == before)
-        }
+        let request = IMKRequest(operation: .commit, session: id, text: "切换")
+        bridge.testInjectRequest(request, socket: socket) { result.append($0) }
+        precondition(result.isEmpty && a.inserts == before && switches == (wasOurs ? [] : [selected]))
+        original.activateServer(a)
+        precondition(result.isEmpty && a.inserts == before)
         let until = Date().addingTimeInterval(2)
-        while result.isEmpty && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-        precondition(result.count == 1 && result[0].ok && a.inserts == before + ["切换"])
-        precondition(!bridge.isBouncing && !current.tookFastPath)
-        if wasOurs {
-          if only { precondition(switches.isEmpty) }
-          else { precondition(switches == [Self.abcID, source]) }
+        while (result.isEmpty || bridge.pendingRestore != nil) && Date() < until {
+          RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
+        precondition(result.count == 1 && result[0].ok && a.inserts == before + ["切换"])
+        precondition(switches == (wasOurs ? [] : [selected, source]))
+        precondition(IMKTestEnvironment.currentSource == source)
         IMKTestEnvironment.enabledMomongaSources = originalModes
-        IMKTestEnvironment.momongaOnly = false
-        IMKTestEnvironment.activate = nil
         IMKTestEnvironment.onSelectSource = nil
       }
     }
     reset()
-    let previous = "test.previous", bounce = "test.bounce", manual = "test.user"
-    for force in [false, true] {
-      for source in [manual, previous, Self.abcID, bounce] + modes {
-        IMKTestEnvironment.currentSource = source
-        bridge.performRestore(to: previous, bounceSource: bounce, forceCheck: force)
-        precondition(IMKTestEnvironment.currentSource == (source == manual ? manual : previous))
+    let previous = "test.previous", manual = "test.user"
+    // Begin the next recording before IMK activates the new source. A pending
+    // return to ABC belongs only to the exact borrowed mode, until observed.
+    for borrowed in modes {
+      for selected in modes {
+        for observed in [false, true] {
+          reset()
+          IMKTestEnvironment.currentSource = borrowed
+          bridge.performRestore(to: Self.abcID, from: borrowed)
+          if observed { bridge.inputSourceDidChange() }
+          IMKTestEnvironment.currentSource = selected
+          let id = UUID()
+          let reply = send(IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1))
+          let expected = !observed && borrowed == selected ? Self.abcID : selected
+          precondition(reply.ok && reply.previousInputSource == expected,
+                       "Stale return source after manual switch: \(borrowed), \(selected), observed=\(observed)")
+          precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+          precondition(IMKTestEnvironment.currentSource == expected)
+        }
       }
     }
-    for source in [manual, Self.abcID, bounce] {
-      IMKTestEnvironment.currentSource = previous
-      bridge.performRestore(to: previous, bounceSource: bounce, forceCheck: true)
-      precondition(bridge.restoreVerifyWork != nil)
-      IMKTestEnvironment.currentSource = source
-      RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-      precondition(bridge.restoreVerifyWork == nil)
-      precondition(IMKTestEnvironment.currentSource == (source == manual ? manual : previous))
-    }
-    // Even if the previous source is disabled during a session, restoring
-    // must never activate another language or override a manual selection.
-    for script in modes {
-      for late in [manual, Self.abcID, bounce] + modes {
+    // A delayed restore may only undo our own selection, even if ABC, Hant,
+    // or another application became current during the response callback.
+    for owned in modes {
+      for late in [manual, Self.abcID, previous] + modes {
         for disabled in [false, true] {
           IMKTestEnvironment.enabledMomongaSources = originalModes
-          IMKTestEnvironment.currentSource = script
-          bridge.performRestore(to: script, bounceSource: bounce, forceCheck: true)
-          let verify = bridge.restoreVerifyWork!
-          IMKTestEnvironment.currentSource = late
+          let script = modes.first { $0 != owned }!
           if disabled { IMKTestEnvironment.enabledMomongaSources.remove(script) }
+          IMKTestEnvironment.currentSource = late
           var switches = [String]()
           IMKTestEnvironment.onSelectSource = { switches.append($0) }
-          verify.perform()
-          verify.cancel()
-          let recover = !disabled && (late == Self.abcID || late == bounce)
-          precondition(bridge.restoreVerifyWork == nil && switches == (recover ? [script] : []))
+          bridge.performRestore(to: script, from: owned)
+          let recover = !disabled && late == owned
+          precondition(switches == (recover ? [script] : []))
           precondition(IMKTestEnvironment.currentSource == (recover ? script : late))
           IMKTestEnvironment.onSelectSource = nil
         }
@@ -514,12 +737,13 @@ extension SquirrelDictationBridge {
         precondition((activated == noErr) == !enabled.isEmpty)
         precondition(switches == (wanted ?? enabled.first).map { [$0] } ?? [])
         switches.removeAll()
-        IMKTestEnvironment.currentSource = Self.abcID
-        bridge.performRestore(to: previous, bounceSource: Self.abcID, forceCheck: false)
-        precondition(switches == wanted.map { [$0] } ?? [])
+        let borrowed = modes.first { $0 != previous }!
+        IMKTestEnvironment.currentSource = borrowed
+        bridge.performRestore(to: previous, from: borrowed)
+        precondition(switches == (previous == Self.abcID ? [previous] : wanted.map { [$0] } ?? []))
         switches.removeAll()
         IMKTestEnvironment.currentSource = manual
-        bridge.performRestore(to: previous, bounceSource: Self.abcID, forceCheck: true)
+        bridge.performRestore(to: previous, from: borrowed)
         precondition(switches.isEmpty && IMKTestEnvironment.currentSource == manual)
         precondition(IMKTestEnvironment.enabledMomongaSources == Set(enabled))
         IMKTestEnvironment.onSelectSource = nil
@@ -542,7 +766,6 @@ extension SquirrelDictationBridge {
       b.selection = NSRange(location: NSNotFound, length: 0)
       b.bundle = ""
       replacement.activateServer(b)
-      current.tookFastPath = true
       current.committing = true
       let beforeA = a.inserts, beforeB = b.inserts
       var fds: [Int32] = [-1, -1]
@@ -555,7 +778,7 @@ extension SquirrelDictationBridge {
       var request = IMKRequest(operation: .commit, session: id, text: "新窗口")
       if flags & 8 != 0 { request.issued -= 4.12 }
       finishAcquire(current, controller: original, request: request, socket: socket, reply: reply)
-      precondition(response.isEmpty && !current.tookFastPath && current.settledAfterNonEditable)
+      precondition(response.isEmpty && current.checkedEditability)
       precondition(activationCallback != nil && activationTimer != nil)
       precondition(a.inserts == beforeA && b.inserts == beforeB)
       if flags & 1 != 0 { IMKTestEnvironment.secure = true }
@@ -587,6 +810,10 @@ extension SquirrelDictationBridge {
 }
 
 extension SquirrelInputController {
+  fileprivate func testForceMark() {
+    sharedRimeAPI.set_option(session, "force_marked_text_for_direct_commit", true)
+  }
+
   fileprivate func testPendingPinyin(_ probe: () -> Void) {
     sharedRimeAPI.set_option(session, "ascii_mode", false)
     for key in "xu".utf8 { precondition(sharedRimeAPI.process_key(session, Int32(key), 0)) }

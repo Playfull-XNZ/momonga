@@ -744,6 +744,7 @@ private extension SquirrelApplicationDelegate {
   @objc func inputSourceChanged(_: Notification) {
     DispatchQueue.main.async { [weak self] in
       self?.updateStatusItemVisibility()
+      self?.dictationBridge?.inputSourceDidChange()
       self?.finalizeStrandedComposition()
     }
   }
@@ -762,8 +763,7 @@ private extension SquirrelApplicationDelegate {
   // Switching via the menu bar calls deactivateServer first, making this a
   // no-op.
   func finalizeStrandedComposition(currentSource: () -> String? = SquirrelInstaller.currentInputSourceID) {
-    if dictationBridge?.isBouncing == true
-        || dictationBridge?.isTransitioningInputSource == true
+    if dictationBridge?.isTransitioningInputSource == true
         || dictationBridge?.hasActiveSession == true {
       return
     }

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>小飞鼠 · Safari 听写测试</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui }
+  body { max-width: 42rem; margin: 3rem auto; padding-inline: 1rem }
+  h1 { font-size: 1.4rem }
+  section { margin-block: 1.5rem }
+  [contenteditable] { min-height: 2em; padding: .6em .9em; margin: .4rem 0;
+    border: 1px solid GrayText; border-radius: .8em; overflow-wrap: anywhere }
+  output { color: GrayText; font-size: .875rem; font-variant-numeric: tabular-nums }
+</style>
+<h1>Safari 听写测试</h1>
+<p>逐个点击输入框，听写同一句测试短语。对照浮窗和保留字数，刷新页面可重置。</p>
+<main></main>
+<script>
+  const scenarios = [
+    ['正常输入', 'normal'],
+    ['每次输入后清空文字', 'clear'],
+    ['首次输入后替换编辑器', 'replace'],
+    ['结束预览后异步清空文字', 'rollback']
+  ]
+  for (const [name, mode] of scenarios) {
+    const section = document.createElement('section')
+    document.querySelector('main').append(section)
+    let field = document.createElement('div')
+    field.contentEditable = 'true'
+    field.setAttribute('role', 'textbox')
+    field.setAttribute('aria-label', name)
+    field.spellcheck = false
+    const status = document.createElement('output')
+    section.append(name, field, status)
+    let updates = 0, inputs = 0, ends = 0
+    function show() {
+      const focus = document.activeElement === field ? '已聚焦' : '未聚焦'
+      status.textContent = [focus, '预览 ' + updates, '结束 ' + ends, '输入事件 ' + inputs,
+        '保留字数 ' + Array.from(field.textContent).length].join('　')
+    }
+    section.addEventListener('compositionupdate', () => { updates++; show() })
+    section.addEventListener('compositionend', () => {
+      ends++
+      if (mode === 'rollback') setTimeout(() => { field.textContent = ''; show() }, 0)
+      show()
+    })
+    section.addEventListener('input', () => {
+      inputs++
+      if (mode === 'clear') field.textContent = ''
+      if (mode === 'replace' && inputs === 1) {
+        const next = field.cloneNode(false)
+        field.replaceWith(next)
+        field = next
+      }
+      show()
+    })
+    section.addEventListener('focusin', show)
+    section.addEventListener('focusout', () => setTimeout(show, 0))
+    show()
+  }
+</script>
+</html>

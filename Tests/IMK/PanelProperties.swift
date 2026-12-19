@@ -722,10 +722,10 @@ extension SquirrelInputController {
         a.selection = .empty
         a.rect = rect
         precondition(c.resolveCaretPositions(for: a).start == .zero)
-        precondition(!c.insertDictationText("blocked", insertIfUnverified: false) { true }.inserted && a.inserts.isEmpty)
+        precondition(c.insertDictationText("blocked", policy: .standard, beginWrite: { _ in true }) { true } == .notEditable && a.inserts.isEmpty)
         a.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
         precondition(c.resolveCaretPositions(for: a).start == a.rect)
-        precondition(c.insertDictationText("resumed", insertIfUnverified: false) { true }.inserted)
+        precondition(c.insertDictationText("resumed", policy: .standard, beginWrite: { _ in true }) { true } == .sent(.document(length: 0)))
         precondition(a.inserts == ["resumed"])
       }
     }
@@ -735,8 +735,8 @@ extension SquirrelInputController {
         a.selection = .empty
         a.rect = .init(x: 24, y: 42, width: width, height: height)
         let expected = width > 0 || height > 0
-        let result = c.insertDictationText("test", insertIfUnverified: false) { true }
-        precondition(result.inserted == expected && a.inserts.count == (expected ? 1 : 0))
+        let result = c.insertDictationText("test", policy: .standard, beginWrite: { _ in true }) { true }
+        precondition(result == (expected ? .sent(.document(length: 0)) : .notEditable) && a.inserts.count == (expected ? 1 : 0))
       }
     }
   }

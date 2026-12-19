@@ -10,11 +10,13 @@ final class SquirrelInputController {
   var inserted: [String] = []
   var preview = ""
   var rangeBefore = NSRange(location: 0, length: 0)
-  var rangeAfter = NSRange(location: 1, length: 0)
+  var dictationMarkedRange: NSRange {
+    NSRange(location: preview.isEmpty ? NSNotFound : 0, length: preview.utf16.count)
+  }
+  private(set) var dictationSelectedRange = NSRange(location: NSNotFound, length: 0)
+  private(set) var dictationDocumentLength = 0
   var caretRect = NSRect.zero
   var hasCaretGeometry = false
-  var lengthDelta = 0
-  var refuseWhenNonEditable = false
   var simulateAbort = false
   var canRebindLiveClient = false
   var prepareCount = 0
@@ -49,41 +51,30 @@ final class SquirrelInputController {
   }
   func insertDictationText(
     _ text: String,
-    insertIfUnverified: Bool,
-    onWillInsert: (() -> Void)? = nil,
+    policy: DictationHostPolicy,
+    beginWrite: (DictationWrite.Phase) -> Bool,
     allowed: () -> Bool
-  )
-    -> (
-      inserted: Bool,
-      abortedBeforeInsert: Bool,
-      aborted: Bool,
-      clientBundleID: String,
-      rangeBefore: NSRange,
-      rangeAfter: NSRange,
-      hasCaretGeometry: Bool,
-      lengthDelta: Int
-    ) {
+  ) -> DictationWrite {
     if CommandLine.arguments[3] == "reentrant" { IMKTestEnvironment.secure = true }
     onBeforeInsert?()
     if simulateAbort {
       hasActiveClient = false
-      return (false, true, true, activeClientBundleID, rangeBefore, rangeAfter, effectiveCaretGeometry, 0)
+      return .interrupted
     }
-    guard hasActiveClient, allowed() else {
-      return (false, true, true, activeClientBundleID, rangeBefore, rangeAfter, effectiveCaretGeometry, 0)
-    }
-    let verified = rangeBefore.location != NSNotFound || effectiveCaretGeometry
-    if !verified && (!insertIfUnverified || refuseWhenNonEditable) {
-      return (false, false, false, activeClientBundleID, rangeBefore, rangeAfter, effectiveCaretGeometry, 0)
-    }
-    onWillInsert?()
+    guard hasActiveClient, allowed() else { return .interrupted }
+    let hasSelection = rangeBefore.location != NSNotFound
+    guard hasSelection || effectiveCaretGeometry else { return .notEditable }
+    guard beginWrite(.insert) else { return .interrupted }
     inserted.append(text)
     preview = ""
-    return (true, false, false, activeClientBundleID, rangeBefore, rangeAfter, effectiveCaretGeometry, lengthDelta)
+    dictationDocumentLength = text.utf16.count
+    dictationSelectedRange = NSRange(location: hasSelection ? text.utf16.count : NSNotFound, length: 0)
+    return hasSelection ? .sent(.selection(start: 0)) : .sent(.document(length: 0))
   }
 
   func tryRebindLiveClient(expectedMatch: (String) -> Bool) -> Bool {
-    guard canRebindLiveClient, expectedMatch(activeClientBundleID) else { return false }
+    guard canRebindLiveClient, !hasActiveClient, expectedMatch(activeClientBundleID),
+          rangeBefore.location != NSNotFound || effectiveCaretGeometry else { return false }
     hasActiveClient = true
     return true
   }
@@ -92,6 +83,9 @@ final class SquirrelInputController {
 @main
 struct BridgeTests {
   private static let consent = UUID(uuidString: "00000000-0000-4000-a000-000000000001")!
+  private static let hans = "app.momonga.inputmethod.Momonga.Hans"
+  private static let hant = "app.momonga.inputmethod.Momonga.Hant"
+  private static let abc = "com.apple.keylayout.ABC"
 
   static func main() {
     let scenario = CommandLine.arguments[3]
@@ -129,12 +123,7 @@ struct BridgeTests {
     let recycled = SquirrelInputController()
     var selectedSources: [String] = []
     var settleSecurePartStarted = false
-    IMKTestEnvironment.onSelectSource = { source in
-      selectedSources.append(source)
-      if scenario == "bounce-masks-secure", !settleSecurePartStarted, source == "com.apple.keylayout.ABC" {
-        IMKTestEnvironment.secure = true
-      }
-    }
+    IMKTestEnvironment.onSelectSource = { selectedSources.append($0) }
 
     if scenario == "normal" || scenario == "untrusted" {
       IMKTestEnvironment.allowTrace(consent)
@@ -145,11 +134,15 @@ struct BridgeTests {
     }
 
     switch scenario {
-    case "same-app-recycle", "same-app-recycle-switch-first", "commit-bounce-with-bound-client":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+    case "same-app-recycle", "same-app-recycle-switch-first", "commit-with-lost-client",
+         "lost-focus-after-prepare", "manual-abc-before-commit":
+      IMKTestEnvironment.currentSource = hans
+      controller.canRebindLiveClient = scenario == "lost-focus-after-prepare"
       server.controllerDidActivate(controller, client: nil)
+    case "manual-abc-before-restore":
+      IMKTestEnvironment.currentSource = "test.previous"
     case "pre-insert-xpc-same-app-recycle":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+      IMKTestEnvironment.currentSource = hans
       controller.onBeforeInsert = {
         server.controllerDidDeactivate(controller)
         controller.hasActiveClient = false
@@ -157,65 +150,63 @@ struct BridgeTests {
       }
       server.controllerDidActivate(controller, client: nil)
     case "helper-xpc-bundle-match":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+      IMKTestEnvironment.currentSource = hans
       controller.activeClientBundleID = "com.apple.WebKit.WebContent"
       recycled.activeClientBundleID = "example.first.helper"
       server.controllerDidActivate(controller, client: nil)
     case "async-not-found-caret":
       controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
-      controller.rangeAfter = NSRange(location: NSNotFound, length: 0)
       controller.hasCaretGeometry = true
-    case "non-editable-bounce":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+    case "non-editable-handoff", "no-double-insert-on-unverified-outer", "same-proxy-becomes-editable":
+      IMKTestEnvironment.currentSource = hans
       controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
-      controller.rangeAfter = NSRange(location: NSNotFound, length: 0)
-      controller.hasCaretGeometry = false
-      controller.refuseWhenNonEditable = true
-      recycled.rangeBefore = NSRange(location: NSNotFound, length: 0)
-      recycled.rangeAfter = NSRange(location: NSNotFound, length: 0)
-      recycled.hasCaretGeometry = true
+      if scenario == "non-editable-handoff" {
+        recycled.rangeBefore = NSRange(location: NSNotFound, length: 0)
+        recycled.hasCaretGeometry = true
+      }
+      // WebKit can replace the outer view. Electron can instead make the same
+      // proxy editable without another activateServer or input source change.
+      controller.onBeforeInsert = {
+        controller.onBeforeInsert = nil
+        DispatchQueue.main.async {
+          precondition(controller.inserted.isEmpty && recycled.inserted.isEmpty)
+          if scenario == "same-proxy-becomes-editable" {
+            controller.rangeBefore = NSRange(location: 0, length: 0)
+          } else {
+            server.controllerDidDeactivate(controller)
+            controller.hasActiveClient = false
+            server.controllerDidActivate(recycled, client: nil)
+          }
+        }
+      }
       server.controllerDidActivate(controller, client: nil)
     case "zero-size-origin-rect-not-editable":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+      IMKTestEnvironment.currentSource = hans
       controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
-      controller.rangeAfter = NSRange(location: NSNotFound, length: 0)
       controller.caretRect = NSRect(x: 120, y: 80, width: 0, height: 0)
-      controller.hasCaretGeometry = false
-      controller.lengthDelta = 0
-      server.controllerDidActivate(controller, client: nil)
-    case "no-double-insert-on-unverified-outer":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
-      controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
-      controller.rangeAfter = NSRange(location: NSNotFound, length: 0)
-      controller.hasCaretGeometry = false
-      controller.refuseWhenNonEditable = false
-      recycled.rangeBefore = NSRange(location: 0, length: 0)
-      recycled.rangeAfter = NSRange(location: 5, length: 0)
-      recycled.hasCaretGeometry = true
       server.controllerDidActivate(controller, client: nil)
     case "last-deactivated-live-rebind":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+      IMKTestEnvironment.currentSource = hans
       controller.canRebindLiveClient = true
       server.controllerDidActivate(controller, client: nil)
       server.controllerDidDeactivate(controller)
       controller.hasActiveClient = false
     case "spotlight-overlay-rejected":
       IMKTestEnvironment.target = (101, "com.apple.Safari")
-      IMKTestEnvironment.currentSource = "com.apple.keylayout.ABC"
+      IMKTestEnvironment.currentSource = abc
       controller.activeClientBundleID = "com.apple.Spotlight"
       recycled.activeClientBundleID = "com.apple.Spotlight"
     case "aborted-not-non-editable":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+      IMKTestEnvironment.currentSource = hans
       controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
-      controller.rangeAfter = NSRange(location: NSNotFound, length: 0)
       controller.hasCaretGeometry = false
       controller.onBeforeInsert = {
         IMKTestEnvironment.target = (102, "example.second")
       }
       controller.simulateAbort = true
       server.controllerDidActivate(controller, client: nil)
-    case "bounce-masks-secure":
-      IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+    case "activation-masks-secure":
+      IMKTestEnvironment.currentSource = hans
     default:
       break
     }
@@ -240,14 +231,7 @@ struct BridgeTests {
       if scenario == "new-process" { IMKTestEnvironment.target = (102, "example.first") }
       if scenario == "secure" { IMKTestEnvironment.secure = true }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-        if scenario == "non-editable-bounce" || scenario == "no-double-insert-on-unverified-outer" {
-          server.controllerDidDeactivate(controller)
-          server.controllerDidActivate(recycled, client: nil)
-        } else if scenario == "commit-bounce-with-bound-client" {
-          server.controllerDidActivate(recycled, client: nil)
-        } else {
-          server.controllerDidActivate(controller, client: nil)
-        }
+        server.controllerDidActivate(controller, client: nil)
       }
     }
 
@@ -265,7 +249,6 @@ struct BridgeTests {
     var prepareDictationFlickerTriggered = false
     var backToBackPart2Started = false
     var backToBackPart3Started = false
-    var backToBackDelayedABCInjected = false
     var previewInFlight = false
     var insertedDuringPreview = false
     var p1CommitReply: IMKReply?
@@ -334,16 +317,35 @@ struct BridgeTests {
         server.controllerDidActivate(recycled, client: nil)
         IMKTestEnvironment.signal("recycled")
       }
-      if scenario == "commit-bounce-with-bound-client", !dropClientTriggered,
+      if scenario == "commit-with-lost-client", !dropClientTriggered,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/drop-client") {
         dropClientTriggered = true
         controller.hasActiveClient = false
         IMKTestEnvironment.signal("client-dropped")
       }
+      if scenario == "commit-with-lost-client", dropClientTriggered, !recycledTriggered,
+         server.isTransitioningInputSource {
+        recycledTriggered = true
+        server.controllerDidActivate(recycled, client: nil)
+      }
+      if scenario == "lost-focus-after-prepare", !deactivatedTriggered,
+         FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/deactivate") {
+        deactivatedTriggered = true
+        server.controllerDidDeactivate(controller)
+        controller.hasActiveClient = false
+        IMKTestEnvironment.signal("deactivated")
+      }
+      if FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/manual-abc") {
+        try! FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/manual-abc")
+        // An external source switch can arrive without an IMK deactivation.
+        precondition(server.hasActiveSession && IMKTestEnvironment.currentSource == hans)
+        IMKTestEnvironment.currentSource = abc
+        IMKTestEnvironment.signal("manual-abc-ready")
+      }
       if scenario == "spotlight-overlay-rejected", !spotlightActivated,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/activate-spotlight") {
         spotlightActivated = true
-        IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+        IMKTestEnvironment.currentSource = hans
         server.controllerDidActivate(recycled, client: nil)
         IMKTestEnvironment.signal("spotlight-active")
       }
@@ -352,43 +354,39 @@ struct BridgeTests {
         staleSpotlightTriggered = true
         try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/stale-spotlight-abc")
         // External switcher moves away from Momonga without calling deactivateServer on Spotlight controller.
-        IMKTestEnvironment.currentSource = "com.apple.keylayout.ABC"
+        IMKTestEnvironment.currentSource = abc
         IMKTestEnvironment.signal("stale-spotlight-abc-ready")
       }
       if scenario == "last-deactivated-live-rebind", !staleDeactivateTriggered,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/stale-deactivate") {
         staleDeactivateTriggered = true
         try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/stale-deactivate")
-        IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+        IMKTestEnvironment.currentSource = hans
         server.controllerDidDeactivate(controller)
         controller.hasActiveClient = false
         server.testAgeLastDeactivatedController(by: 11.0)
         IMKTestEnvironment.signal("stale-deactivated")
       }
-      if scenario == "non-editable-bounce", !momongaOnlyUnverifiedTriggered,
+      if scenario == "non-editable-handoff", !momongaOnlyUnverifiedTriggered,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/momonga-only-unverified") {
         momongaOnlyUnverifiedTriggered = true
         try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/momonga-only-unverified")
-        IMKTestEnvironment.momongaOnly = true
-        IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+        IMKTestEnvironment.enabledMomongaSources = [hans]
+        IMKTestEnvironment.currentSource = hans
         IMKTestEnvironment.activate = {}
         recycled.activeClientBundleID = "example.first"
         recycled.rangeBefore = NSRange(location: NSNotFound, length: 0)
-        recycled.rangeAfter = NSRange(location: NSNotFound, length: 0)
         recycled.hasCaretGeometry = false
-        recycled.refuseWhenNonEditable = false
-        recycled.lengthDelta = 12
         server.controllerDidActivate(recycled, client: nil)
         IMKTestEnvironment.signal("momonga-only-ready")
       }
-      if scenario == "non-editable-bounce", !momongaOnlyEmptyTriggered,
+      if scenario == "non-editable-handoff", !momongaOnlyEmptyTriggered,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/momonga-only-empty") {
         momongaOnlyEmptyTriggered = true
         try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/momonga-only-empty")
         recycled.activeClientBundleID = ""
         recycled.rangeBefore = NSRange(location: 0, length: 0)
-        recycled.rangeAfter = NSRange(location: 1, length: 0)
-        recycled.lengthDelta = 0
+        server.controllerDidActivate(recycled, client: nil)
         IMKTestEnvironment.signal("momonga-only-empty-ready")
       }
       if scenario == "same-app-recycle-switch-first" {
@@ -410,7 +408,7 @@ struct BridgeTests {
           prepareSettleFlickerTriggered = true
           try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/prepare-settle-flicker")
           server.controllerDidDeactivate(recycled)
-          IMKTestEnvironment.currentSource = "com.apple.keylayout.ABC"
+          IMKTestEnvironment.currentSource = abc
           controller.hasActiveClient = true
           recycled.hasActiveClient = true
           IMKTestEnvironment.activate = {
@@ -430,10 +428,10 @@ struct BridgeTests {
         if !prepareDictationFlickerTriggered,
            FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/prepare-dictation-flicker") {
           // Wait until Part 3a's post-commit restore completes before setting up Part 3b.
-          if IMKTestEnvironment.currentSource == "com.apple.keylayout.ABC" {
+          if IMKTestEnvironment.currentSource == abc {
             prepareDictationFlickerTriggered = true
             try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/prepare-dictation-flicker")
-            IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+            IMKTestEnvironment.currentSource = hans
             controller.hasActiveClient = true
             recycled.hasActiveClient = true
             controller.onPrepareForDictation = {
@@ -454,21 +452,22 @@ struct BridgeTests {
           }
         }
       }
-      if scenario == "bounce-masks-secure", !settleSecurePartStarted,
+      if scenario == "activation-masks-secure", !settleSecurePartStarted,
+         server.isTransitioningInputSource, !IMKTestEnvironment.secure {
+        IMKTestEnvironment.secure = true
+        server.controllerDidActivate(controller, client: nil)
+      }
+      if scenario == "activation-masks-secure", !settleSecurePartStarted,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/settle-masks-secure") {
         settleSecurePartStarted = true
         try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/settle-masks-secure")
         IMKTestEnvironment.secure = false
-        IMKTestEnvironment.currentSource = "com.apple.keylayout.ABC"
+        IMKTestEnvironment.currentSource = abc
         server.controllerDidDeactivate(controller)
         controller.hasActiveClient = true
         controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
-        controller.rangeAfter = NSRange(location: NSNotFound, length: 0)
-        controller.hasCaretGeometry = false
-        controller.refuseWhenNonEditable = false
-        controller.lengthDelta = 0
         controller.onBeforeInsert = {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+          DispatchQueue.main.async {
             IMKTestEnvironment.secure = true
           }
         }
@@ -477,47 +476,57 @@ struct BridgeTests {
       if scenario == "back-to-back-restore" {
         if !backToBackPart2Started,
            FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/part1-verify-abc") {
-          if IMKTestEnvironment.currentSource == "com.apple.keylayout.ABC" {
+          if IMKTestEnvironment.currentSource == abc {
             backToBackPart2Started = true
             try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/part1-verify-abc")
-            let abcCount = selectedSources.filter { $0 == "com.apple.keylayout.ABC" }.count
-            precondition(abcCount == 1,
-                         "expected exactly 1 ABC restore after back-to-back dictation, got \(abcCount) in \(selectedSources)")
-            IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+            precondition(selectedSources == [hans, abc],
+                         "expected one switch and restore for both sessions, got \(selectedSources)")
+            IMKTestEnvironment.currentSource = hans
             controller.hasActiveClient = true
             server.controllerDidActivate(controller, client: nil)
             IMKTestEnvironment.signal("part2-hant-ready")
           }
         }
         if !backToBackPart3Started,
-           FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/part3-bounce-inherit") {
-          if IMKTestEnvironment.currentSource == "app.momonga.inputmethod.Momonga.Hant" {
+           FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/part3-inherit") {
+          if IMKTestEnvironment.currentSource == hant {
             backToBackPart3Started = true
-            try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/part3-bounce-inherit")
+            try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/part3-inherit")
+            precondition(selectedSources == [hans, abc, hant])
             server.controllerDidDeactivate(controller)
+            IMKTestEnvironment.currentSource = hans
             controller.hasActiveClient = true
+            server.controllerDidActivate(controller, client: nil)
             IMKTestEnvironment.signal("part3-ready")
           }
-        }
-        if !backToBackDelayedABCInjected,
-           FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/simulate-delayed-abc") {
-          backToBackDelayedABCInjected = true
-          try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/simulate-delayed-abc")
-          IMKTestEnvironment.currentSource = "com.apple.keylayout.ABC"
-          IMKTestEnvironment.signal("delayed-abc-injected")
         }
       }
 
       guard FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/done") else { return }
-      if scenario == "back-to-back-restore" && IMKTestEnvironment.currentSource != "app.momonga.inputmethod.Momonga.Hant" {
-        // Poll on the server until the restore verification timer restores Momonga.Hant.
-        return
+      if (scenario == "normal" || scenario == "async-not-found-caret"), IMKTestEnvironment.currentSource != abc { return }
+      precondition(controller.preview.isEmpty || scenario == "same-app-recycle-switch-first")
+      precondition(recycled.preview.isEmpty)
+      server.stop()
+      // Check the entire history. Merely ending on the right source can hide
+      // one or more unwanted trips through ABC while recovering lost focus.
+      let expectedSources: [String]
+      switch scenario {
+      case "normal", "async-not-found-caret", "same-app-recycle-switch-first",
+           "activation-masks-secure", "different-app", "new-process", "secure", "reentrant", "cancel":
+        expectedSources = [hans, abc]
+      case "spotlight-overlay-rejected": expectedSources = [hans, abc, hans, abc]
+      case "back-to-back-restore": expectedSources = [hans, abc, hant]
+      case "manual-abc-before-restore": expectedSources = [hans]
+      default: expectedSources = []
+      }
+      precondition(selectedSources == expectedSources, "\(scenario) unexpected source changes: \(selectedSources)")
+      if scenario.hasPrefix("manual-abc-") || scenario == "back-to-back-restore" {
+        precondition(IMKTestEnvironment.currentSource == abc, "overwrote manual ABC in \(scenario)")
       }
       switch scenario {
       case "same-app-recycle", "pre-insert-xpc-same-app-recycle":
         precondition(controller.inserted.isEmpty && recycled.inserted == ["final"],
                      "expected recycled insert, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
-        precondition(recycled.preview.isEmpty)
       case "same-app-recycle-switch-first":
         precondition(!insertedDuringPreview, "commit must execute strictly after preview finishes")
         precondition(
@@ -532,41 +541,33 @@ struct BridgeTests {
           controller.inserted.isEmpty && recycled.inserted == ["final", "after-preview", "after-settle-flicker", "after-prepare-flicker"],
           "expected recycled inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)"
         )
-        precondition(recycled.preview.isEmpty)
-      case "non-editable-bounce":
+      case "non-editable-handoff":
         precondition(
-          controller.inserted.isEmpty && recycled.inserted == ["final", "momonga-only-unverified", "momonga-only-empty"],
-          "expected bounce + Momonga-only inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)"
+          controller.inserted.isEmpty && recycled.inserted == ["final", "momonga-only-empty"],
+          "unexpected handoff inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)"
         )
-        precondition(selectedSources.contains("com.apple.keylayout.ABC"),
-                     "expected bounce through ABC in part 1, got \(selectedSources)")
-      case "commit-bounce-with-bound-client", "no-double-insert-on-unverified-outer":
+      case "commit-with-lost-client", "no-double-insert-on-unverified-outer":
         precondition(controller.inserted.isEmpty && recycled.inserted == ["final"],
-                     "expected bounce insert into recycled with zero outer inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
-        precondition(selectedSources.contains("com.apple.keylayout.ABC"),
-                     "expected bounce through ABC, got \(selectedSources)")
+                     "expected one insert into replacement, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
       case "helper-xpc-bundle-match":
         precondition(controller.inserted == ["first"] && recycled.inserted == ["second"],
                      "expected WebKit + helper inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
       case "zero-size-origin-rect-not-editable":
-        precondition(recycled.inserted.isEmpty, "unexpected recycled insert: \(recycled.inserted)")
+        precondition(controller.inserted.isEmpty && recycled.inserted.isEmpty,
+                     "no editable field, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
       case "spotlight-overlay-rejected":
         precondition(controller.inserted.isEmpty && recycled.inserted == ["spotlight-ok"],
                      "expected Spotlight rejected cross-app and when non-Momonga, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
       case "back-to-back-restore":
-        precondition(controller.inserted == ["first", "second", "hant-preserved", "bounced-1"],
-                     "expected back-to-back + Hant + bounce-inherit commits, got \(controller.inserted)")
-        precondition(IMKTestEnvironment.currentSource == "app.momonga.inputmethod.Momonga.Hant",
-                     "expected final restore to Momonga.Hant, got \(IMKTestEnvironment.currentSource)")
-      case "normal", "async-not-found-caret", "last-deactivated-live-rebind":
-        precondition(controller.inserted == ["final"], "expected final insert, got \(controller.inserted)")
+        precondition(controller.inserted == ["first", "second", "hant-preserved", "handoff"],
+                     "unexpected back-to-back inserts: \(controller.inserted)")
+      case "normal", "async-not-found-caret", "last-deactivated-live-rebind", "same-proxy-becomes-editable":
+        precondition(controller.inserted == ["final"] && recycled.inserted.isEmpty, "expected one insert for \(scenario)")
       default:
         precondition(controller.inserted.isEmpty && recycled.inserted.isEmpty,
                      "expected zero inserts for \(scenario), got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
       }
-      precondition(controller.preview.isEmpty || scenario == "same-app-recycle-switch-first")
       for fd in p1PeerFDs { close(fd) }
-      server.stop()
       exit(0)
     }
     check.resume()
@@ -575,6 +576,10 @@ struct BridgeTests {
 
   private static func runClient(scenario: String) {
     do {
+      func selectABCManually() {
+        IMKTestEnvironment.signal("manual-abc")
+        IMKTestEnvironment.consume("manual-abc-ready")
+      }
       if scenario == "socket-wait-over-3s" {
         let reply = try IMKSocket().exchange(IMKRequest(operation: .commit, session: UUID(), text: "slow"))
         precondition(reply.ok && reply.reason == "waited_over_3s", "unexpected reply: \(reply)")
@@ -585,7 +590,7 @@ struct BridgeTests {
         let id1 = UUID()
         let prep1 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id1, pid: 101,
                                                         bundle: "example.first", switchNow: false))
-        precondition(prep1.ok && prep1.previousInputSource == "com.apple.keylayout.ABC", "prep1=\(prep1)")
+        precondition(prep1.ok && prep1.previousInputSource == abc, "prep1=\(prep1)")
         let commit1 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id1, text: "first"))
         precondition(commit1.ok && commit1.reason == "inserted", "commit1=\(commit1)")
 
@@ -593,7 +598,7 @@ struct BridgeTests {
         let id2 = UUID()
         let prep2 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id2, pid: 101,
                                                         bundle: "example.first", switchNow: false))
-        precondition(prep2.ok && prep2.previousInputSource == "com.apple.keylayout.ABC",
+        precondition(prep2.ok && prep2.previousInputSource == abc,
                      "Dictation #2 must inherit ABC instead of Momonga, got \(prep2)")
 
         // Wait past Dictation #1's original 60ms restore timer to ensure it was cancelled cleanly.
@@ -612,33 +617,32 @@ struct BridgeTests {
           pid: 101,
           bundle: "example.first",
           switchNow: false,
-          fallbackPreviousSource: "app.momonga.inputmethod.Momonga.Hant"
+          fallbackPreviousSource: hant
         ))
-        precondition(prep3.ok && prep3.previousInputSource == "app.momonga.inputmethod.Momonga.Hant",
+        precondition(prep3.ok && prep3.previousInputSource == hant,
                      "expected Hant fallback preserved, got \(prep3)")
         let commit3 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id3, text: "hant-preserved"))
         precondition(commit3.ok && commit3.reason == "inserted", "commit3=\(commit3)")
 
-        // Back-to-back session inherits bounceSource + forceCheck from pendingRestore
-        // so a delayed async TSM bounce back to ABC is caught by restoreVerifyWork and restored to Hant.
-        IMKTestEnvironment.signal("part3-bounce-inherit")
+        // The next session inherits Hant. A later user selection of ABC wins.
+        IMKTestEnvironment.signal("part3-inherit")
         IMKTestEnvironment.consume("part3-ready")
         let id4 = UUID()
         let prep4 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id4, pid: 101,
-                                                        bundle: "example.first", switchNow: false))
-        precondition(prep4.ok && prep4.previousInputSource == "app.momonga.inputmethod.Momonga.Hant", "prep4=\(prep4)")
-        let commit4 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id4, text: "bounced-1"))
+                                                        bundle: "example.first", switchNow: false,
+                                                        fallbackPreviousSource: hant))
+        precondition(prep4.ok && prep4.previousInputSource == hant, "prep4=\(prep4)")
+        let commit4 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id4, text: "handoff"))
         precondition(commit4.ok && commit4.reason == "inserted", "commit4=\(commit4)")
 
         // Trigger Session B immediately within the 60ms post-commit restore window and restore cleanly.
         let id5 = UUID()
         let prep5 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id5, pid: 101,
                                                         bundle: "example.first", switchNow: false))
-        precondition(prep5.ok && prep5.previousInputSource == "app.momonga.inputmethod.Momonga.Hant", "prep5=\(prep5)")
+        precondition(prep5.ok && prep5.previousInputSource == hant, "prep5=\(prep5)")
+        selectABCManually()
         let restore5 = try IMKSocket().exchange(IMKRequest(operation: .restore, session: id5))
         precondition(restore5.ok, "restore5=\(restore5)")
-        IMKTestEnvironment.signal("simulate-delayed-abc")
-        IMKTestEnvironment.consume("delayed-abc-injected")
         return
       }
 
@@ -700,7 +704,9 @@ struct BridgeTests {
       let switchNow = (
         scenario == "normal"
           || scenario == "same-app-recycle-switch-first"
-          || scenario == "commit-bounce-with-bound-client"
+          || scenario == "commit-with-lost-client"
+          || scenario == "lost-focus-after-prepare"
+          || scenario.hasPrefix("manual-abc-")
       )
       let prep = IMKRequest(operation: .prepare, session: id, pid: 101,
                             bundle: "example.first", switchNow: switchNow)
@@ -712,6 +718,19 @@ struct BridgeTests {
       }
       let result = try IMKSocket().exchange(prep)
       precondition(result.ok, "prepare failed for \(scenario): \(result)")
+      if scenario.hasPrefix("manual-abc-") {
+        selectABCManually()
+        if scenario == "manual-abc-before-restore" {
+          precondition(result.previousInputSource == "test.previous")
+          let restored = try IMKSocket().exchange(IMKRequest(operation: .restore, session: id))
+          precondition(restored.ok)
+          return
+        }
+      }
+      if scenario == "lost-focus-after-prepare" {
+        IMKTestEnvironment.signal("deactivate")
+        IMKTestEnvironment.consume("deactivated")
+      }
       if scenario == "normal" {
         let raw = try String(contentsOfFile: IMKTestEnvironment.root + "/toggle", encoding: .utf8)
         let bad = try IMKSocket().exchange(IMKRequest(operation: .claimMenuToggle, session: UUID()))
@@ -725,8 +744,9 @@ struct BridgeTests {
         let stale = try IMKSocket().exchange(prep)
         precondition(!stale.ok && stale.reasonDetail != nil)
         let oversized = IMKRequest(operation: .preview, session: id, text: String(repeating: "x", count: 262145))
-        let oversizedResponse = try? IMKSocket().exchange(oversized)
-        precondition(oversizedResponse == nil)
+        var sent = false
+        let oversizedResponse = try? IMKSocket().exchange(oversized) { sent = true }
+        precondition(oversizedResponse == nil && !sent)
         let obsolete = try IMKSocket().exchange(IMKRequest(operation: .restore, session: UUID()))
         precondition(!obsolete.ok && obsolete.reasonDetail == "session_mismatch")
         let preview = try IMKSocket().exchange(IMKRequest(operation: .preview, session: id, text: "draft"))
@@ -741,7 +761,7 @@ struct BridgeTests {
         IMKTestEnvironment.signal("recycle")
         IMKTestEnvironment.waitFor("recycled")
       }
-      if scenario == "commit-bounce-with-bound-client" {
+      if scenario == "commit-with-lost-client" {
         IMKTestEnvironment.signal("drop-client")
         IMKTestEnvironment.waitFor("client-dropped")
       }
@@ -768,8 +788,9 @@ struct BridgeTests {
           socket.cancel()
           IMKTestEnvironment.signal("cancelled")
         }
-        let response = try? socket.exchange(commit)
-        precondition(response == nil)
+        var sent = false
+        let response = try? socket.exchange(commit) { sent = true }
+        precondition(response == nil && sent)
         withExtendedLifetime(socket) { IMKTestEnvironment.waitFor("activated") }
         precondition(commit.valid, "Cancellation must be exercised before the request expires")
         return
@@ -778,18 +799,19 @@ struct BridgeTests {
       let expected: String
       switch scenario {
       case "normal", "same-app-recycle", "same-app-recycle-switch-first",
-           "async-not-found-caret", "non-editable-bounce",
-           "commit-bounce-with-bound-client", "pre-insert-xpc-same-app-recycle",
+           "async-not-found-caret", "non-editable-handoff", "same-proxy-becomes-editable",
+           "commit-with-lost-client", "pre-insert-xpc-same-app-recycle",
            "no-double-insert-on-unverified-outer", "last-deactivated-live-rebind":
         expected = "inserted"
       case "zero-size-origin-rect-not-editable":
         expected = "non_editable"
-      case "secure", "reentrant", "bounce-masks-secure":
+      case "secure", "reentrant", "activation-masks-secure":
         expected = "secure_input"
       default:
         expected = "focus_changed"
       }
-      precondition(reply.reason == expected, "unexpected response for \(scenario): \(reply), expected \(expected)")
+      precondition(reply.reason == expected && reply.ok == (expected == "inserted"),
+                   "unexpected response for \(scenario): \(reply), expected \(expected)")
       if !reply.ok {
         precondition(reply.reasonDetail != nil && !(reply.reasonDetail?.isEmpty ?? true),
                      "expected non-empty reasonDetail for failure \(scenario): \(reply)")
@@ -838,7 +860,7 @@ struct BridgeTests {
         let commit5 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id5, text: "after-prepare-flicker"))
         precondition(commit5.ok && commit5.reason == "inserted", "commit5 failed: \(commit5)")
       }
-      if scenario == "bounce-masks-secure" {
+      if scenario == "activation-masks-secure" {
         // Secure Input arriving during the non-editable settle window must return
         // "secure_input" (never masked as "non_editable").
         IMKTestEnvironment.signal("settle-masks-secure")
@@ -851,8 +873,8 @@ struct BridgeTests {
         precondition(!commit2.ok && commit2.reason == "secure_input",
                      "expected secure_input during non-editable settle window, got \(commit2)")
       }
-      if scenario == "non-editable-bounce" {
-        // Momonga-only user on unverified-before-insert field falls back to live controller.
+      if scenario == "non-editable-handoff" {
+        // Even if this is the only source, no evidence of editability means no insert.
         IMKTestEnvironment.signal("momonga-only-unverified")
         IMKTestEnvironment.consume("momonga-only-ready")
         let id2 = UUID()
@@ -860,16 +882,16 @@ struct BridgeTests {
                                                         bundle: "example.first", switchNow: false))
         precondition(prep2.ok, "momonga-only unverified prepare failed: \(prep2)")
         let commit2 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id2, text: "momonga-only-unverified"))
-        precondition(commit2.ok && commit2.reason == "inserted",
-                     "expected Momonga-only unverified commit to insert, got \(commit2)")
+        precondition(!commit2.ok && commit2.reason == "non_editable",
+                     "unexpected unverified commit: \(commit2)")
 
-        // Momonga-only user on empty-bundle client falls back with tookFastPath = false.
-        IMKTestEnvironment.signal("momonga-only-empty")
-        IMKTestEnvironment.consume("momonga-only-empty-ready")
+        // A new activation may temporarily have no bundle ID.
         let id3 = UUID()
         let prep3 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id3, pid: 101,
                                                         bundle: "example.first", switchNow: false))
         precondition(prep3.ok, "momonga-only empty-bundle prepare failed: \(prep3)")
+        IMKTestEnvironment.signal("momonga-only-empty")
+        IMKTestEnvironment.consume("momonga-only-empty-ready")
         let commit3 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id3, text: "momonga-only-empty"))
         precondition(commit3.ok && commit3.reason == "inserted",
                      "expected Momonga-only empty-bundle commit to insert, got \(commit3)")

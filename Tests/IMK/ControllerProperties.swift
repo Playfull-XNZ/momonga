@@ -22,13 +22,15 @@ final class IMKTextInput: NSObject {
   var bundle = "test.app", queries = 0
   var selection = NSRange(location: 1, length: 0)
   var marked = NSRange(location: NSNotFound, length: 0)
+  var advanceOnInsert = false
+  var documentLength: Int?
   var rect = NSRect.zero
   var rectForIndex: ((Int) -> NSRect)?
   var hook: ((String) -> Void)?
   func bundleIdentifier() -> String? { queries += 1; hook?("bundle"); return bundle }
   func selectedRange() -> NSRange { hook?("selected"); return selection }
   func markedRange() -> NSRange { hook?("marked"); return marked }
-  func length() -> Int { hook?("length"); return inserts.joined().utf16.count }
+  func length() -> Int { hook?("length"); return documentLength ?? inserts.joined().utf16.count }
   func attributes(forCharacterIndex i: Int, lineHeightRectangle: inout NSRect) -> [AnyHashable: Any]? {
     hook?("rect"); lineHeightRectangle = rectForIndex?(i) ?? rect; return nil
   }
@@ -39,7 +41,14 @@ final class IMKTextInput: NSObject {
     marks.append(value)
     hook?("preview")
   }
-  func insertText(_ text: Any, replacementRange: NSRange) { inserts.append(text as! String); hook?("insert") }
+  func insertText(_ text: Any, replacementRange: NSRange) {
+    let value = text as! String
+    inserts.append(value)
+    if advanceOnInsert && selection.location != NSNotFound {
+      selection = NSRange(location: selection.location + value.utf16.count, length: 0)
+    }
+    hook?("insert")
+  }
 }
 
 @main enum SquirrelApp {
@@ -61,7 +70,7 @@ final class IMKTextInput: NSObject {
       defer { free(UnsafeMutableRawPointer(mutating: traits.app_name)) }
       #if PANEL_TESTS
       let scheme = CommandLine.arguments.count == 3 ? CommandLine.arguments[2] : nil
-      if scheme == nil { try makeFixtures() }
+      if scheme == nil || scheme == "--dictation" { try makeFixtures() }
       #endif
       sharedRimeAPI.setup(&traits)
       #if PANEL_TESTS
@@ -74,6 +83,10 @@ final class IMKTextInput: NSObject {
       #endif
       defer { sharedRimeAPI.finalize() }
       #if PANEL_TESTS
+      if scheme == "--dictation" {
+        try SquirrelDictationBridge.measureDictation(delegate)
+        return
+      }
       if let scheme {
         runContinuousInput(delegate, scheme: scheme)
         print("Continuous input passed for \(scheme)")
@@ -143,6 +156,7 @@ extension SquirrelInputController {
         for action in ["idle", "modifier", "shortcut", "type", "rebind"] {
           reset()
           let a = IMKTextInput(), b = IMKTextInput(), c = make(a)
+          a.advanceOnInsert = true
           c.activateServer(a)
           sharedRimeAPI.set_option(c.session, "ascii_mode", false)
           c.inlinePreedit = true
@@ -419,22 +433,43 @@ extension SquirrelInputController {
   }
 
   static func checkReentry() {
-    // A WebKit/Electron selection can lag behind insertText. On the final
-    // attempt a length change confirms the insertion even with no new caret.
+    // A terminal may require a marked string before direct insertion. Abort
+    // without clearing a newer preview delivered by that same synchronous call.
+    for replaced in [false, true] {
+      let field = IMKTextInput(), c = make(field)
+      c.activateServer(field)
+      defer { c.deactivateServer(field) }
+      sharedRimeAPI.set_option(c.session, "force_marked_text_for_direct_commit", true)
+      if replaced {
+        field.hook = { event in
+          guard event == "preview" else { return }
+          field.hook = nil
+          precondition(c.updateDictationMarkedText("新预览") { true })
+        }
+      }
+      let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { $0 == .mark }) { true }
+      precondition(result == .interrupted && field.inserts.isEmpty)
+      precondition(field.marks == ["终稿", replaced ? "新预览" : ""])
+      precondition(c.dictationMarkedTextActive == replaced)
+    }
+    // No blind final attempt. With a usable rectangle and no selection,
+    // verify document growth in UTF-16 even when the caret appears late.
     for text in ["2D", "小飞鼠", "👋🏾"] {
-      for finalAttempt in [false, true] {
+      for geometry in [false, true] {
         for delayedCaret in [false, true] {
           let field = IMKTextInput(), c = make(field)
           field.selection = .empty
-          field.rect = .init(x: 120, y: 80, width: 0, height: 0)
+          field.rect = .init(x: 120, y: 80, width: 0, height: geometry ? 16 : 0)
           field.hook = { op in
             if op == "insert", delayedCaret { field.selection = .init(location: text.utf16.count, length: 0) }
           }
-          let result = c.insertDictationText(text, insertIfUnverified: finalAttempt) { true }
+          let result = c.insertDictationText(text, policy: .standard, beginWrite: { _ in true }) { true }
           field.hook = nil
-          precondition(result.inserted == finalAttempt && field.inserts == (finalAttempt ? [text] : []))
-          precondition(result.rangeAfter == field.selection && !result.hasCaretGeometry)
-          precondition(result.lengthDelta == (finalAttempt ? text.utf16.count : 0))
+          precondition(result == (geometry ? .sent(.document(length: 0)) : .notEditable))
+          precondition(field.inserts == (geometry ? [text] : []))
+          if case .sent(let anchor) = result {
+            precondition(anchor.confirmed(by: c, size: text.utf16.count) { true })
+          }
         }
       }
     }
@@ -458,6 +493,7 @@ extension SquirrelInputController {
       for text in ["2D", "小飞鼠", "👋🏾"] {
         let a = IMKTextInput(), b = IMKTextInput()
         a.selection = .init(location: NSNotFound, length: 0)
+        a.rect = .init(x: 1, y: 2, width: 1, height: 18)
         b.bundle = "test.other"
         let c = make(a)
         a.hook = { event in
@@ -472,9 +508,13 @@ extension SquirrelInputController {
           precondition(a.marks == [text, ""])
         } else {
           var inserting = false
-          let result = c.insertDictationText(text, insertIfUnverified: true, onWillInsert: { inserting = true }) { true }
+          c.cachedClientBundleID = nil
+          let result = c.insertDictationText(text, policy: .webKit, beginWrite: { inserting = $0 == .insert; return true }) {
+            _ = c.activeClientBundleID
+            return true
+          }
           precondition(inserting == (step == "insert"))
-          precondition(result.inserted == (step == "insert") && result.abortedBeforeInsert == (step != "insert"))
+          precondition(result == (step == "insert" ? .sent(.document(length: 0)) : .interrupted))
         }
         precondition(a.hook == nil && c.client === b && c.activeClientBundleID == b.bundle)
         precondition(a.inserts == (step == "insert" ? [text] : []) && b.inserts.isEmpty && b.marks.isEmpty)

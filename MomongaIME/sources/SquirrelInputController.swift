@@ -1719,6 +1719,9 @@ extension SquirrelInputController {
   }
 
   var dictationClientIdentity: ObjectIdentifier? { client.map { ObjectIdentifier($0) } }
+  var dictationMarkedRange: NSRange { client?.markedRange() ?? .empty }
+  var dictationSelectedRange: NSRange { client?.selectedRange() ?? .empty }
+  var dictationDocumentLength: Int { client?.length() ?? NSNotFound }
 
   var activeClientBundleID: String {
     guard let current = client else { return "" }
@@ -1831,109 +1834,65 @@ extension SquirrelInputController {
 
   func insertDictationText(
     _ text: String,
-    insertIfUnverified: Bool,
-    onWillInsert: (() -> Void)? = nil,
+    policy: DictationHostPolicy,
+    beginWrite: (DictationWrite.Phase) -> Bool,
     allowed: () -> Bool
-  ) -> (
-    inserted: Bool,
-    abortedBeforeInsert: Bool,
-    aborted: Bool,
-    clientBundleID: String,
-    rangeBefore: NSRange,
-    rangeAfter: NSRange,
-    hasCaretGeometry: Bool,
-    lengthDelta: Int
-  ) {
-    guard let client = client else {
-      return (false, false, false, "", .empty, .empty, false, 0)
-    }
-    let bundleID = activeClientBundleID
-    let before = client.selectedRange()
-    // selectedRange() is a remote call and can run the IMK event loop again.
-    guard allowed(), self.client === client else {
-      return (false, true, true, bundleID, before, before, false, 0)
+  ) -> DictationWrite {
+    guard let client, !text.isEmpty else { return .notEditable }
+    let generation = updateGeneration
+    // Every IMK query may deliver nested events, even on the same proxy.
+    func current() -> Bool {
+      allowed() && self.client === client && updateGeneration == generation
     }
     let wasMarked = dictationMarkedTextActive
-    let marked = wasMarked ? NSRange(location: 0, length: 1) : client.markedRange()
-    guard allowed(), self.client === client else {
-      return (false, true, true, bundleID, before, before, false, 0)
-    }
-    var hasCaretBefore = before.location != NSNotFound || marked.location != NSNotFound || wasMarked
-    if !hasCaretBefore {
-      var rect = NSRect.zero
-      _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
-      guard allowed(), self.client === client else {
-        return (false, true, true, bundleID, before, before, false, 0)
-      }
-      hasCaretBefore = rect.validCaretGeometry && (rect.height > 0 || rect.width > 0)
-    }
-    if !hasCaretBefore && !insertIfUnverified {
-      return (false, false, false, bundleID, before, before, false, 0)
-    }
-    let lenBefore: Int
-    if hasCaretBefore {
-      lenBefore = 0
+    let mark = wasMarked || policy == .webKit ? client.markedRange() : NSRange.empty
+    guard current() else { return .interrupted }
+    let anchor: DictationWrite.Anchor
+    if mark.location != NSNotFound && mark.length > 0 && mark.length != NSNotFound {
+      anchor = .selection(start: mark.location)
     } else {
-      lenBefore = client.length()
-      guard allowed(), self.client === client else {
-        return (false, true, true, bundleID, before, before, false, 0)
+      let selection = client.selectedRange()
+      guard current() else { return .interrupted }
+      if selection.location != NSNotFound && selection.location >= 0 {
+        anchor = .selection(start: selection.location)
+      } else {
+        // Some clients expose a caret but no offset. A valid rectangle admits
+        // one write, and document growth is checked separately after dispatch.
+        var rect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+        guard current() else { return .interrupted }
+        guard rect.validCaretGeometry, rect.width > 0 || rect.height > 0 else { return .notEditable }
+        anchor = .document(length: client.length())
+        guard current() else { return .interrupted }
       }
     }
     let forceMarkedText = !wasMarked && !text.isEmpty
       && session != 0 && rimeAPI.find_session(session)
       && rimeAPI.get_option(session, "force_marked_text_for_direct_commit")
     if forceMarkedText {
+      guard beginWrite(.mark) else { return .interrupted }
       let markedText = NSMutableAttributedString(string: text)
       client.setMarkedText(
         markedText,
         selectionRange: NSRange(location: markedText.length, length: 0),
         replacementRange: .empty
       )
-      guard allowed(), self.client === client else {
+    }
+    guard (!forceMarkedText || current()), beginWrite(.insert) else {
+      if forceMarkedText && self.client === client && updateGeneration == generation {
         client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
-        return (false, true, true, bundleID, before, before, hasCaretBefore, 0)
       }
+      return .interrupted
     }
     dictationMarkedTextActive = false
     resetPreedit(ending: nil)
     updateGeneration &+= 1
     let gen = updateGeneration
-    onWillInsert?()
     client.insertText(text, replacementRange: .empty)
     if gen == updateGeneration && self.client === client {
       hidePalettes()
     }
-    var after = before
-    var lenAfter = lenBefore
-    var hasCaretAfter = false
-    if !hasCaretBefore && self.client === client {
-      after = client.selectedRange()
-      lenAfter = client.length()
-      let grewLength = lenBefore >= 0 && lenAfter >= 0
-        && lenBefore != NSNotFound && lenAfter != NSNotFound
-        && lenAfter > lenBefore
-      if after.location == NSNotFound && !grewLength {
-        var rectAfter = NSRect.zero
-        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rectAfter)
-        hasCaretAfter = rectAfter.validCaretGeometry && (rectAfter.height > 0 || rectAfter.width > 0)
-      }
-    }
-    let lengthDelta: Int
-    if hasCaretBefore || lenBefore < 0 || lenAfter < 0 || lenBefore == NSNotFound || lenAfter == NSNotFound {
-      lengthDelta = 0
-    } else {
-      lengthDelta = max(0, lenAfter - lenBefore)
-    }
-    return (
-      true,
-      false,
-      false,
-      bundleID,
-      before,
-      after,
-      hasCaretBefore || hasCaretAfter,
-      lengthDelta
-    )
+    return .sent(anchor)
   }
 
   func tryRebindLiveClient(expectedMatch: (String) -> Bool) -> Bool {

@@ -154,13 +154,16 @@ final class IMKBridgeClient {
         activationMs: 0
       )
     }
+    // Consume ownership before yielding. A reentrant callback cannot submit a
+    // second commit or revive marked text while the first reply is pending.
+    currentSession = nil
     cancelPendingPreview()
     let request = IMKRequest(operation: .commit, session: prep.session, text: text)
-    let reply = await send(request)
-    if !reply.ok && reply.reason == "bridge_timeout" {
+    var reply = await send(request)
+    if !reply.ok && (reply.reason == "bridge_timeout" || reply.reason == "commit_reply_lost") {
       restore(prep)
+      if reply.reason == "commit_reply_lost" { reply.reason = "insert_unconfirmed" }
     }
-    if currentSession == prep.session { currentSession = nil }
     return IMKCommitResult(
       ok: reply.ok,
       reason: reply.reason,
@@ -268,6 +271,13 @@ final class IMKBridgeClient {
     previewTask = nil
   }
 
+  // The peer can disconnect before or after the write. Once the entire
+  // commit was sent, a missing reply cannot rule out insertion.
+  nonisolated static func transportFailure(_ error: Error, operation: IMKRequest.Operation, sent: Bool) -> IMKReply {
+    let detail = (error as? IMKSocket.Failure)?.detailCode ?? "transport_error"
+    return .failure(sent && operation == .commit ? "commit_reply_lost" : "bridge_timeout", detail: detail)
+  }
+
   private nonisolated static func exchange(_ request: IMKRequest) async -> IMKReply {
     guard !Task.isCancelled else { return .failure("bridge_timeout", detail: "client_cancelled") }
     let socket: IMKSocket
@@ -281,13 +291,12 @@ final class IMKBridgeClient {
     return await withTaskCancellationHandler {
       await withCheckedContinuation { cont in
         DispatchQueue.global(qos: .userInitiated).async {
+          var sent = false
           do {
-            let reply = try socket.exchange(request)
+            let reply = try socket.exchange(request) { sent = true }
             cont.resume(returning: reply)
-          } catch let failure as IMKSocket.Failure {
-            cont.resume(returning: .failure("bridge_timeout", detail: failure.detailCode))
           } catch {
-            cont.resume(returning: .failure("bridge_timeout", detail: "transport_error"))
+            cont.resume(returning: transportFailure(error, operation: request.operation, sent: sent))
           }
         }
       }

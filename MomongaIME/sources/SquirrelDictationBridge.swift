@@ -6,7 +6,6 @@ final class SquirrelDictationBridge {
   private static let momongaPrefix = "app.momonga.inputmethod.Momonga."
   private static let squirrelHansID = momongaPrefix + "Hans"
   private static let momongaIDs = [squirrelHansID, momongaPrefix + "Hant"]
-  private static let abcID = "com.apple.keylayout.ABC"
   private static let listenerRetryDelays: [TimeInterval] = [0.1, 0.25, 0.5, 1.0, 2.0]
   private typealias Reply = (IMKReply) -> Void
 
@@ -15,18 +14,16 @@ final class SquirrelDictationBridge {
     let request: IMKRequest
     let previousSource: String
     var expectedClientBundle: String
+    let initialSource: String
+    var ownedSource: String?
+    var sawClient = false
+    var hostPolicy: DictationHostPolicy {
+      DictationHostPolicy(target: expectedClientBundle, client: controller?.cachedClientBundleID)
+    }
     weak var controller: SquirrelInputController?
     var clientID: ObjectIdentifier?
     var boundFromFreshActivation = false
-    var switched = false
-    var bounceSourceID: String?
-    var bounced = false
-    var restoreForceCheck = false
-    var bounceCount = 0
-    var tookFastPath = false
-    var settledAfterNonEditable = false
-    var hadNonEditableResult = false
-    var rejectedClientIDs: Set<ObjectIdentifier> = []
+    var checkedEditability = false
     var preInsertRebinds = 0
     var prepared = false
     var controllerPrepared = false
@@ -44,13 +41,15 @@ final class SquirrelDictationBridge {
     var pendingReply: Reply?
     var deferredCommit: (() -> Void)?
 
-    init(_ request: IMKRequest, previousSource: String) {
+    init(_ request: IMKRequest, previousSource: String, initialSource: String) {
+      self.initialSource = initialSource
       self.request = request
       self.previousSource = previousSource
       self.expectedClientBundle = request.bundle
     }
 
     func bind(_ controller: SquirrelInputController, freshActivation: Bool = false) {
+      sawClient = true
       self.controller = controller
       clientID = controller.dictationClientIdentity
       boundFromFreshActivation = freshActivation
@@ -113,7 +112,6 @@ final class SquirrelDictationBridge {
   private var latestPrepare: TimeInterval = 0
   private var session: Session?
   private(set) weak var activeController: SquirrelInputController?
-  private(set) var isBouncing = false
   private var transitionGraceUntil: TimeInterval = 0
   private var lastActivationUptime: TimeInterval = 0
   private var activationCallback: ((SquirrelInputController?) -> Void)?
@@ -127,12 +125,10 @@ final class SquirrelDictationBridge {
   private var lastDeactivatedBundle: String = ""
   private var lastDeactivatedUptime: TimeInterval = 0
   private var pendingRestore: Session?
-  private var restoreVerifyWork: DispatchWorkItem?
-  private var lastNonMomongaRestoreUptime: TimeInterval = 0
-  private var lastNonMomongaRestoreTarget: String = ""
+  private var returningSource: (borrowed: String, target: String, issued: TimeInterval)?
 
   var isTransitioningInputSource: Bool {
-    isBouncing || activationCallback != nil || ProcessInfo.processInfo.systemUptime < transitionGraceUntil
+    activationCallback != nil || ProcessInfo.processInfo.systemUptime < transitionGraceUntil
   }
 
   var hasActiveSession: Bool {
@@ -146,9 +142,16 @@ final class SquirrelDictationBridge {
       || activeController?.hasActiveComposition == true
   }
 
-  private var isRecentRestorePending: Bool {
-    (ProcessInfo.processInfo.systemUptime - lastNonMomongaRestoreUptime) < 0.25
-      && lastActivationUptime <= lastNonMomongaRestoreUptime
+  // TIS may still report the borrowed mode just after selection. Once we
+  // observe a different source or a fresh activation, user choice wins.
+  private func returnTarget(from source: String) -> String? {
+    guard let pending = returningSource else { return nil }
+    guard source == pending.borrowed, lastActivationUptime <= pending.issued,
+          ProcessInfo.processInfo.systemUptime - pending.issued < 0.25 else {
+      returningSource = nil
+      return nil
+    }
+    return pending.target
   }
 
   private func extendTransitionGrace(_ seconds: TimeInterval = 0.20) {
@@ -368,23 +371,13 @@ final class SquirrelDictationBridge {
     diagnostics = nil
     listenerRetryWork?.cancel()
     listenerRetryWork = nil
-    restoreVerifyWork?.cancel()
-    restoreVerifyWork = nil
     menuToggle = nil
     if let s = session { end(s) }
     restorePendingSource()
-    isBouncing = false
+    returningSource = nil
     transitionGraceUntil = 0
     clearLastDeactivatedController()
-    settleRejectedClientID = nil
-    settleAllowSameAfterUptime = 0
-    activationCallback = nil
-    activationTimer?.cancel()
-    activationTimer = nil
-    activationSettleWork?.cancel()
-    activationSettleWork = nil
-    pendingSettledController = nil
-    activationSettleDelay = 0
+    clearActivationWait()
     if let observer = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     activationObserver = nil
     listener?.cancel()
@@ -496,6 +489,7 @@ final class SquirrelDictationBridge {
       activationSettleWork?.cancel()
       activationSettleWork = nil
     }
+    if activeController === controller { session?.sawClient = true }
     if let s = session, s.controller === controller {
       s.losePreview()
       if s.inserting && s.clientID != nil {
@@ -553,7 +547,12 @@ final class SquirrelDictationBridge {
   /// Never invokes `activationCallback` synchronously on `activateServer(_:)`'s call stack;
   /// always hops to the next main-queue turn so remote IMK XPC cannot re-enter activation.
   private func completeActivation(_ controller: SquirrelInputController?) {
-    let callback = activationCallback
+    guard let callback = activationCallback else { return }
+    clearActivationWait()
+    DispatchQueue.main.async { callback(controller) }
+  }
+
+  private func clearActivationWait() {
     activationCallback = nil
     activationTimer?.cancel()
     activationTimer = nil
@@ -563,11 +562,6 @@ final class SquirrelDictationBridge {
     activationSettleDelay = 0
     settleRejectedClientID = nil
     settleAllowSameAfterUptime = 0
-    isBouncing = false
-    guard let callback else { return }
-    DispatchQueue.main.async {
-      callback(controller)
-    }
   }
 
   private func end(_ s: Session, deferRestore: Bool = false) {
@@ -575,27 +569,21 @@ final class SquirrelDictationBridge {
     session = nil
     // A reply or setMarkedText can synchronously prepare another session.
     // Publish the return source before either callback can take ownership.
-    if s.switched, !s.previousSource.isEmpty {
-      s.restoreForceCheck = s.restoreForceCheck || isBouncing || s.bounced
-      pendingRestore = s
-    }
+    if s.ownedSource != nil, !s.previousSource.isEmpty { pendingRestore = s }
     s.visiblePreviewID = nil
     s.expiry?.cancel()
     s.expiry = nil
-    isBouncing = false
-    settleRejectedClientID = nil
-    settleAllowSameAfterUptime = 0
-    activationCallback = nil
-    activationTimer?.cancel()
-    activationTimer = nil
-    activationSettleWork?.cancel()
-    activationSettleWork = nil
-    pendingSettledController = nil
-    activationSettleDelay = 0
+    clearActivationWait()
     s.deferredCommit = nil
     if let pending = s.pendingReply {
       s.pendingReply = nil
-      pending(.failure("focus_changed", detail: s.focusLostDetail ?? "session_ended"))
+      if isSecureInput() {
+        pending(.failure("secure_input", detail: "secure_input_os"))
+      } else if s.inserting {
+        pending(.failure("insert_unconfirmed", detail: "session_ended_after_write"))
+      } else {
+        pending(.failure("focus_changed", detail: s.focusLostDetail ?? "session_ended"))
+      }
     }
     if let ctrl = s.controller, ctrl.dictationClientIdentity == s.clientID {
       ctrl.clearDictationMarkedText()
@@ -606,45 +594,21 @@ final class SquirrelDictationBridge {
   private func restorePendingSource() {
     guard session == nil, let pending = pendingRestore else { return }
     pendingRestore = nil
-    performRestore(to: pending.previousSource, bounceSource: pending.bounceSourceID,
-                   forceCheck: pending.restoreForceCheck)
+    guard let owned = pending.ownedSource else { return }
+    performRestore(to: pending.previousSource, from: owned)
   }
 
-  private func performRestore(to previous: String, bounceSource: String?, forceCheck: Bool) {
-    let current = currentInputSourceID() ?? ""
-    let isKnownTransient = current.hasPrefix(Self.momongaPrefix)
-      || current == Self.abcID
-      || (bounceSource != nil && current == bounceSource)
-
-    if current != previous && isKnownTransient {
+  // Only return a source borrowed by this session. ABC or the other Chinese
+  // mode may now be the user's deliberate selection.
+  private func performRestore(to previous: String, from owned: String) {
+    guard previous != owned, !previous.isEmpty, currentInputSourceID() == owned else { return }
+    returningSource = nil
+    let issued = ProcessInfo.processInfo.systemUptime
+    if selectInputSource(id: previous) == noErr {
+      extendTransitionGrace()
       if !previous.hasPrefix(Self.momongaPrefix) {
-        lastNonMomongaRestoreUptime = ProcessInfo.processInfo.systemUptime
-        lastNonMomongaRestoreTarget = previous
+        returningSource = (owned, previous, issued)
       }
-      extendTransitionGrace(0.20)
-      _ = selectInputSource(id: previous)
-    } else if forceCheck && bounceSource != nil && (current == previous || isKnownTransient) {
-      // A bounce to ABC was just issued asynchronously before this session ended.
-      // Re-select `previous` now and schedule one verification check so TSM cannot strand the user on ABC.
-      if !previous.hasPrefix(Self.momongaPrefix) {
-        lastNonMomongaRestoreUptime = ProcessInfo.processInfo.systemUptime
-        lastNonMomongaRestoreTarget = previous
-      }
-      extendTransitionGrace(0.20)
-      _ = selectInputSource(id: previous)
-      restoreVerifyWork?.cancel()
-      let verify = DispatchWorkItem { [weak self] in
-        guard let self, self.session == nil, self.pendingRestore == nil else { return }
-        self.restoreVerifyWork = nil
-        let nowSource = self.currentInputSourceID() ?? ""
-        if nowSource != previous,
-           nowSource == Self.abcID || (bounceSource != nil && nowSource == bounceSource) {
-          self.extendTransitionGrace(0.20)
-          _ = self.selectInputSource(id: previous)
-        }
-      }
-      restoreVerifyWork = verify
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: verify)
     }
   }
 
@@ -681,7 +645,7 @@ final class SquirrelDictationBridge {
         guard controller === activeController else { return ("focus_changed", "controller_not_active") }
         guard controller.dictationClientIdentity == id else { return ("focus_changed", "bound_client_mismatch") }
       }
-      let allowFresh = freshActivation || s.boundFromFreshActivation || !s.tookFastPath
+      let allowFresh = freshActivation || s.boundFromFreshActivation
       guard clientBundleMatchesRequest(
         clientBundle,
         expected: s.expectedClientBundle,
@@ -713,7 +677,11 @@ final class SquirrelDictationBridge {
       }
       return nil
     }
-    guard activeController == nil,
+    // Only a pre-session, independently live proxy is eligible. Once this
+    // recording has had a client, deactivation requires a real activation.
+    guard !s.sawClient, lastDeactivatedUptime < s.request.issued,
+          s.hostPolicy != .webKit, lastDeactivatedBundle == s.expectedClientBundle,
+          activeController == nil,
           focusFailure(s) == nil,
           currentInputSourceID()?.hasPrefix(Self.momongaPrefix) == true,
           let lastCtrl = lastDeactivatedController else {
@@ -773,9 +741,6 @@ final class SquirrelDictationBridge {
       }
       latestPrepare = req.issued
 
-      restoreVerifyWork?.cancel()
-      restoreVerifyWork = nil
-
       if let old = session {
         end(old, deferRestore: true)
         guard listener != nil else { return }
@@ -792,15 +757,10 @@ final class SquirrelDictationBridge {
       }
 
       let currentSource = currentInputSourceID() ?? ""
-      let recentRestore = isRecentRestorePending
-      let inherited = pendingRestore
+      let recentRestore = returnTarget(from: currentSource)
+      let inherited = pendingRestore?.ownedSource == currentSource ? pendingRestore : nil
       pendingRestore = nil
-      var inheritedSource = inherited?.previousSource
-      if inheritedSource == nil, recentRestore,
-         currentSource.hasPrefix(Self.momongaPrefix),
-         !lastNonMomongaRestoreTarget.isEmpty {
-        inheritedSource = lastNonMomongaRestoreTarget
-      }
+      var inheritedSource = inherited?.previousSource ?? recentRestore
       if inheritedSource == nil,
          let fallback = req.fallbackPreviousSource,
          !fallback.isEmpty,
@@ -809,10 +769,8 @@ final class SquirrelDictationBridge {
         inheritedSource = fallback
       }
 
-      let s = Session(req, previousSource: inheritedSource ?? currentSource)
-      s.switched = inheritedSource != nil
-      s.bounceSourceID = inherited?.bounceSourceID
-      s.restoreForceCheck = inherited?.restoreForceCheck ?? false
+      let s = Session(req, previousSource: inheritedSource ?? currentSource, initialSource: currentSource)
+      if inheritedSource != nil { s.ownedSource = currentSource }
       session = s
       let expiry = DispatchWorkItem { [weak self, weak s] in
         if let s { self?.end(s) }
@@ -825,7 +783,7 @@ final class SquirrelDictationBridge {
         return
       }
       if currentSource.hasPrefix(Self.momongaPrefix),
-         !recentRestore,
+         recentRestore == nil,
          let ctrl = activeController,
          ctrl.hasActiveClient,
          ctrl.activeClientBundleID == "com.apple.Spotlight" {
@@ -833,7 +791,7 @@ final class SquirrelDictationBridge {
       }
       if !req.switchNow {
         if s.previousSource.hasPrefix(Self.momongaPrefix),
-           !recentRestore,
+           recentRestore == nil,
            let ctrl = activeController, ctrl.hasActiveClient,
            clientBundleMatchesRequest(
              ctrl.activeClientBundleID,
@@ -848,6 +806,7 @@ final class SquirrelDictationBridge {
           }
           // Clear any active Rime preedit, but keep client binding deferred until commit so
           // transient IMK client re-activations in Safari WebKit or Electron do not drop focus.
+          s.sawClient = true
           ctrl.prepareForDictation()
           guard self.session === s else {
             if req.valid && socket.connected {
@@ -968,9 +927,17 @@ final class SquirrelDictationBridge {
           return
         }
       }
-      let updated = controller.updateDictationMarkedText(req.text) {
+      var updated = controller.updateDictationMarkedText(req.text) {
         self.focusFailure(s, controller, freshActivation: s.boundFromFreshActivation) == nil
           && socket.connected && req.valid && !s.committing
+      }
+      // setMarkedText has no acknowledgement. Keep the HUD visible if the
+      // web editor did not report the mark. Never fetch the document text.
+      if updated, s.hostPolicy == .webKit, !req.text.isEmpty, session === s, !s.committing {
+        let mark = controller.dictationMarkedRange
+        updated = mark.location != NSNotFound && mark.length == req.text.utf16.count
+          && focusFailure(s, controller, freshActivation: s.boundFromFreshActivation) == nil
+        if !updated { s.visiblePreviewID = nil }
       }
       s.previewing = false
       if self.session !== s || s.committing {
@@ -995,11 +962,6 @@ final class SquirrelDictationBridge {
     }
 
     s.committing = true
-    s.bounced = false
-    s.bounceCount = 0
-    s.settledAfterNonEditable = false
-    s.hadNonEditableResult = false
-    s.rejectedClientIDs.removeAll()
     s.preInsertRebinds = 0
     if s.previewing {
       s.pendingReply = reply
@@ -1013,55 +975,120 @@ final class SquirrelDictationBridge {
     }
   }
 
+  // A manual switch may bypass deactivateServer. Observe changes without
+  // polling TIS for every partial, and check once at the write boundary.
+  func inputSourceDidChange() {
+    guard session != nil || pendingRestore != nil || returningSource != nil,
+          let source = currentInputSourceID() else { return }
+    if pendingRestore?.ownedSource != source { pendingRestore = nil }
+    if returningSource?.borrowed != source { returningSource = nil }
+    guard let s = session, source != (s.ownedSource ?? s.initialSource) else { return }
+    s.ownedSource = nil
+    guard !s.focusLost else { return }
+    s.focusLost = true
+    s.focusLostDetail = "input_source_changed"
+    if !s.inserting { s.handOff(to: nil) }
+  }
+
   private func acquire(_ s: Session, request: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
     s.pendingReply = reply
+    guard canContinue(s, request, socket, reply) else { return }
+    guard let source = currentInputSourceID(), !source.isEmpty,
+          source == (s.ownedSource ?? s.initialSource) else {
+      failAcquire(s, reason: "focus_changed", detail: "input_source_changed", reply: reply)
+      return
+    }
+
+    if source.hasPrefix(Self.momongaPrefix) {
+      if returnTarget(from: source) == nil, let live = matchingClient(s) {
+        finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
+      } else {
+        waitForClient(s, request, socket, reply, reason: .missing)
+      }
+      return
+    }
+
+    // Selecting a source is necessary only when starting from another IME.
+    // Register the wait first: TIS can deliver activateServer synchronously.
+    s.clearBinding()
+    waitForClient(s, request, socket, reply, reason: .selecting)
+    guard session === s, activationCallback != nil else { return }
+    extendTransitionGrace()
+    if selectBestMomongaInputSource(preferred: s.previousSource, borrowingFor: s) != noErr,
+       session === s {
+      s.ownedSource = nil
+      completeActivation(nil)
+    }
+  }
+
+  private func matchingClient(_ s: Session) -> SquirrelInputController? {
+    guard let live = activeController, live.hasActiveClient,
+          clientBundleMatchesRequest(live.activeClientBundleID, expected: s.expectedClientBundle,
+                                     expectedPID: s.request.pid, freshActivation: lastActivationUptime >= s.request.issued),
+          live === activeController, session === s else { return nil }
+    return live
+  }
+
+  /// The transport may go away while an IMK call runs the event loop. A stale
+  /// callback must never end the replacement session or answer a second time.
+  private func canContinue(_ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply) -> Bool {
+    guard session === s, s.pendingReply != nil else { return false }
     guard request.valid, socket.connected else {
       s.pendingReply = nil
       end(s)
-      return
+      return false
     }
-    if let failure = focusFailureWithDetail(s) {
+    if let failure = localFocusFailure(s) {
       failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
+      return false
+    }
+    return true
+  }
+
+  private enum WaitReason { case selecting, missing, editable }
+
+  private func waitForClient(
+    _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply, reason: WaitReason
+  ) {
+    guard canContinue(s, request, socket, reply) else { return }
+    let rejected = reason == .editable ? s.clientID : nil
+    let remaining = request.deadline - ProcessInfo.processInfo.systemUptime
+    let duration = min(reason == .selecting ? 0.70 : 0.18, remaining - 0.05)
+    guard duration > 0 else {
+      failAcquire(s, reason: "non_editable", detail: "activation_deadline", reply: reply)
       return
     }
-
-    let recentRestore = isRecentRestorePending
-    let currentIsMomonga = currentInputSourceID()?.hasPrefix(Self.momongaPrefix) == true
-    if !recentRestore,
-       currentIsMomonga,
-       let ctrl = activeController,
-       ctrl.hasActiveClient,
-       clientBundleMatchesRequest(
-         ctrl.activeClientBundleID,
-         expected: s.expectedClientBundle,
-         expectedPID: s.request.pid,
-         freshActivation: false
-       ),
-       (s.clientID == nil || (s.controller === ctrl && s.clientID == ctrl.dictationClientIdentity)) {
-      s.tookFastPath = true
-      finishAcquire(s, controller: ctrl, request: request, socket: socket, reply: reply)
-      return
+    if reason == .selecting {
+      // A source change may briefly activate an outer view before the editor.
+      activationSettleDelay = 0.028
     }
-
-    // Always clear stale bindings before entering selectAndWait / bounce so a newly activated
-    // controller for the same app is never rejected against an outdated clientID.
-    s.clearBinding()
-    s.switched = true
-    s.tookFastPath = false
-    if currentIsMomonga {
-      bounce(s, request: request, socket: socket, reply: reply)
-    } else {
-      selectAndWait(0.70, session: s, request: request, bounceStartedUptime: nil) { [weak self] controller, selectionFailed in
-        guard let self, self.session === s else { return }
-        if let controller {
-          self.finishAcquire(s, controller: controller, request: request, socket: socket, reply: reply)
-        } else if selectionFailed || self.focusFailure(s) != nil || !request.valid || !socket.connected {
-          self.finishAcquire(s, controller: nil, request: request, socket: socket, reply: reply)
-        } else {
-          self.bounce(s, request: request, socket: socket, reply: reply)
-        }
+    settleRejectedClientID = rejected
+    settleAllowSameAfterUptime = ProcessInfo.processInfo.systemUptime + 0.04
+    activationCallback = { [weak self] activated in
+      guard let self, self.canContinue(s, request, socket, reply) else { return }
+      guard let source = self.currentInputSourceID(), source == (s.ownedSource ?? s.initialSource) else {
+        self.failAcquire(s, reason: "focus_changed", detail: "input_source_changed", reply: reply)
+        return
       }
+      // Electron can start reporting a selection without another activation.
+      // A newly selected input source, in contrast, needs a fresh activation.
+      var live = activated
+      if live == nil && reason == .editable { live = self.activeController }
+      if live == nil && reason == .missing { live = self.tryRebindLastDeactivatedController(for: s) }
+      guard self.canContinue(s, request, socket, reply) else { return }
+      guard let live else {
+        let failure = reason == .editable ? "non_editable" : s.sawClient ? "focus_changed" : "no_client"
+        self.failAcquire(s, reason: failure, detail: "activation_timeout", reply: reply)
+        return
+      }
+      self.finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
     }
+    let timer = DispatchWorkItem { [weak self] in
+      guard let self, self.session === s else { return }
+      self.completeActivation(self.pendingSettledController)
+    }
+    activationTimer = timer
+    DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: timer)
   }
 
   private func sendPendingReply(_ s: Session, _ response: IMKReply, reply: @escaping Reply) {
@@ -1095,200 +1122,55 @@ final class SquirrelDictationBridge {
     }
   }
 
+  /// Only a request that has not written anything can follow a replacement
+  /// client. Bound the number of nested activations from a misbehaving host.
   private func recoverLostController(
-    _ s: Session,
-    noClientDetail: String,
-    request: IMKRequest,
-    socket: IMKSocket,
-    reply: @escaping Reply
-  ) -> Bool {
-    guard s.preInsertRebinds < 2 else { return false }
+    _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply
+  ) {
+    guard canContinue(s, request, socket, reply) else { return }
+    guard s.preInsertRebinds < 2 else {
+      failAcquire(s, reason: "focus_changed", detail: "unstable_client", reply: reply)
+      return
+    }
     s.preInsertRebinds += 1
-    s.clearBinding()
-    s.tookFastPath = false
-
-    func matchingLiveController() -> SquirrelInputController? {
-      guard let live = activeController,
-            live.hasActiveClient,
-            clientBundleMatchesRequest(
-              live.activeClientBundleID,
-              expected: s.expectedClientBundle,
-              expectedPID: s.request.pid,
-              freshActivation: true
-            ) else {
-        return nil
+    // A nested callback may have already reactivated the very same proxy.
+    // Recheck its live range instead of waiting for another notification.
+    if let live = matchingClient(s) {
+      if live !== s.controller || live.dictationClientIdentity != s.clientID {
+        s.handOff(to: live)
       }
-      return live
-    }
-
-    if let live = matchingLiveController() {
       finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
-      return true
+    } else {
+      waitForClient(s, request, socket, reply, reason: .missing)
     }
-
-    if let rebound = tryRebindLastDeactivatedController(for: s) {
-      finishAcquire(s, controller: rebound, request: request, socket: socket, reply: reply)
-      return true
-    }
-    guard session === s else { return true }
-    guard request.valid, socket.connected else {
-      s.pendingReply = nil
-      end(s)
-      return true
-    }
-    if let failure = focusFailureWithDetail(s) {
-      failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
-      return true
-    }
-    if let live = matchingLiveController() {
-      finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
-      return true
-    }
-
-    let remaining = request.deadline - ProcessInfo.processInfo.systemUptime
-    guard remaining > 0.25 else { return false }
-    waitForFollowUpActivation(duration: 0.18, rejectedClientID: nil) { [weak self] newerController in
-      guard let self, self.session === s else { return }
-      guard request.valid, socket.connected else {
-        s.pendingReply = nil
-        self.end(s)
-        return
-      }
-      if let failure = self.focusFailureWithDetail(s) {
-        self.failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
-        return
-      }
-      if let newerController {
-        s.tookFastPath = false
-        self.finishAcquire(s, controller: newerController, request: request, socket: socket, reply: reply)
-      } else if let rebound = self.tryRebindLastDeactivatedController(for: s) {
-        s.tookFastPath = false
-        self.finishAcquire(s, controller: rebound, request: request, socket: socket, reply: reply)
-      } else if self.session !== s {
-        return
-      } else if !request.valid || !socket.connected {
-        s.pendingReply = nil
-        self.end(s)
-      } else if let failure = self.focusFailureWithDetail(s) {
-        self.failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
-      } else if let live = self.activeController,
-                live.hasActiveClient,
-                self.clientBundleMatchesRequest(
-                  live.activeClientBundleID,
-                  expected: s.expectedClientBundle,
-                  expectedPID: s.request.pid,
-                  freshActivation: true
-                ) {
-        s.tookFastPath = false
-        self.finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
-      } else if s.bounceCount < 2,
-                request.deadline - ProcessInfo.processInfo.systemUptime > 0.35 {
-        s.switched = true
-        self.bounce(s, request: request, socket: socket, reply: reply)
-      } else {
-        self.failAcquire(s, reason: "no_client", detail: noClientDetail, reply: reply)
-      }
-    }
-    return true
   }
 
   private func finishAcquire(
     _ s: Session,
-    controller: SquirrelInputController?,
+    controller candidate: SquirrelInputController,
     request: IMKRequest,
     socket: IMKSocket,
     reply: @escaping Reply
   ) {
-    guard session === s else { return }
-    isBouncing = false
-    settleRejectedClientID = nil
-    settleAllowSameAfterUptime = 0
-    guard request.valid, socket.connected else {
-      s.pendingReply = nil
-      end(s)
+    guard canContinue(s, request, socket, reply) else { return }
+    // A second activation may win between the callback and this main-queue turn.
+    let controller = activeController ?? candidate
+    let fresh = s.boundFromFreshActivation || lastActivationUptime >= s.request.issued
+    guard focusFailure(s, controller, freshActivation: fresh) == nil else {
+      recoverLostController(s, request, socket, reply)
       return
     }
-    if let failure = focusFailureWithDetail(s) {
-      failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
-      return
-    }
-    guard var controller else {
-      if s.hadNonEditableResult {
-        let detail = s.bounced ? "non_editable_after_bounce(no_client)" : "non_editable_after_settle(no_client)"
-        failAcquire(s, reason: "non_editable", detail: detail, reply: reply)
-      } else {
-        let detail = s.bounced
-          ? "bounce_timeout(count=\(s.bounceCount))"
-          : "acquire_timeout(switchNow=\(s.request.switchNow))"
-        failAcquire(s, reason: "no_client", detail: detail, reply: reply)
-      }
-      return
-    }
-
-    // If a same-app activation replaced `controller` during the async hop off activateServer,
-    // seamlessly adopt the fresh live controller instead of failing with a false focus_changed.
-    if controller !== activeController,
-       let live = activeController,
-       live.hasActiveClient,
-       clientBundleMatchesRequest(
-         live.activeClientBundleID,
-         expected: s.expectedClientBundle,
-         expectedPID: s.request.pid,
-         freshActivation: true
-       ) {
-      s.tookFastPath = false
-      s.clearBinding()
-      controller = live
-    }
-    let allowFresh = !s.tookFastPath
-
-    if let failure = focusFailureWithDetail(s, controller, freshActivation: allowFresh) {
-      guard session === s else { return }
-      guard request.valid, socket.connected else {
-        s.pendingReply = nil
-        end(s)
-        return
-      }
-      if focusFailure(s) == nil,
-         recoverLostController(s, noClientDetail: "controller_lost_before_prepare", request: request, socket: socket, reply: reply) {
-        return
-      }
-      let finalFailure = focusFailureWithDetail(s) ?? failure
-      failAcquire(s, reason: finalFailure.reason, detail: finalFailure.detail, reply: reply)
-      return
-    }
-    if s.clientID == nil {
-      s.bind(controller, freshActivation: allowFresh)
-    }
+    if s.clientID == nil { s.bind(controller, freshActivation: fresh) }
     if !s.controllerPrepared {
+      let identity = s.clientID
       controller.prepareForDictation()
+      guard canContinue(s, request, socket, reply) else { return }
+      guard s.controller === controller, s.clientID == identity,
+            focusFailure(s, controller) == nil else {
+        recoverLostController(s, request, socket, reply)
+        return
+      }
       s.controllerPrepared = true
-      // Preparing composition can re-enter IMK; re-verify invariants immediately.
-      guard session === s else { return }
-      guard request.valid, socket.connected else {
-        s.pendingReply = nil
-        end(s)
-        return
-      }
-      if let failure = focusFailureWithDetail(s) {
-        failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
-        return
-      }
-      if let ctrlFailure = focusFailureWithDetail(s, controller, freshActivation: allowFresh) {
-        guard session === s else { return }
-        guard request.valid, socket.connected else {
-          s.pendingReply = nil
-          end(s)
-          return
-        }
-        if focusFailure(s) == nil,
-           recoverLostController(s, noClientDetail: "controller_lost_during_prepare", request: request, socket: socket, reply: reply) {
-          return
-        }
-        let finalFailure = focusFailureWithDetail(s) ?? ctrlFailure
-        failAcquire(s, reason: finalFailure.reason, detail: finalFailure.detail, reply: reply)
-        return
-      }
     }
     let activationMs = Int((ProcessInfo.processInfo.systemUptime - request.issued) * 1000)
     if request.operation == .prepare {
@@ -1297,397 +1179,81 @@ final class SquirrelDictationBridge {
       return
     }
 
-    let remainingBeforeInsert = request.deadline - ProcessInfo.processInfo.systemUptime
-    let canSettleAfterNonEditable = !s.settledAfterNonEditable
-      && !s.tookFastPath
-      && remainingBeforeInsert > (s.bounced ? 0.30 : 0.25)
-    let canBounceAfterNonEditable = !s.bounced && remainingBeforeInsert > 0.35
-    let isFinalAttempt = !(canSettleAfterNonEditable || canBounceAfterNonEditable)
-
-    var allowedFailure: (reason: String, detail: String)?
-    let result = {
-      defer { s.inserting = false }
-      return controller.insertDictationText(
-        request.text,
-        insertIfUnverified: isFinalAttempt,
-        onWillInsert: { s.inserting = true }
-      ) {
-        let check = self.focusFailureWithDetail(s, controller, freshActivation: allowFresh)
-        if let check { allowedFailure = check }
-        return check == nil && request.valid && socket.connected
+    let policy = s.hostPolicy
+    let result = controller.insertDictationText(request.text, policy: policy, beginWrite: { phase in
+      guard self.currentInputSourceID() == (s.ownedSource ?? s.initialSource) else {
+        s.focusLost = true
+        s.focusLostDetail = "input_source_changed"
+        s.ownedSource = nil
+        return false
       }
-    }()
+      if phase == .insert { s.inserting = true }
+      return true
+    }) {
+      self.focusFailure(s, controller) == nil && request.valid && socket.connected
+    }
     guard session === s else { return }
+    switch result {
+    case .interrupted:
+      recoverLostController(s, request, socket, reply)
+    case .notEditable:
+      guard canContinue(s, request, socket, reply) else { return }
+      if s.checkedEditability {
+        failAcquire(s, reason: "non_editable", detail: "no_editable_range", reply: reply)
+      } else {
+        s.checkedEditability = true
+        waitForClient(s, request, socket, reply, reason: .editable)
+      }
+    case .sent(let anchor):
+      // No transition from here can invoke insertText again.
+      let acknowledge: () -> Void = { [weak self] in
+        self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
+                          allowNextTurn: policy == .standard)
+      }
+      if policy.acknowledgementDelay > 0 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + policy.acknowledgementDelay, execute: acknowledge)
+      } else {
+        acknowledge()
+      }
+    }
+  }
+
+  private func acknowledge(
+    _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply,
+    _ controller: SquirrelInputController, _ anchor: DictationWrite.Anchor, activationMs: Int, allowNextTurn: Bool
+  ) {
+    guard session === s else { return }
+    let confirmed = anchor.confirmed(by: controller, size: request.text.utf16.count) {
+      request.valid && socket.connected && self.focusFailure(s, controller) == nil
+    }
+    guard session === s else { return }
+    if allowNextTurn && !confirmed && request.valid && socket.connected && focusFailure(s, controller) == nil {
+      // Some clients publish the new selection after returning from insertText.
+      // Re-read only the evidence, once, without blocking or repeating the write.
+      DispatchQueue.main.async { [weak self] in
+        self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
+                          allowNextTurn: false)
+      }
+      return
+    }
+    s.inserting = false
     guard request.valid, socket.connected else {
       s.pendingReply = nil
       end(s)
       return
     }
-
-    if result.abortedBeforeInsert {
-      if let sessionFailure = focusFailureWithDetail(s) {
-        failAcquire(s, reason: sessionFailure.reason, detail: sessionFailure.detail, reply: reply)
-        return
-      }
-      if recoverLostController(s, noClientDetail: "aborted_before_insert_no_rebind", request: request, socket: socket, reply: reply) {
-        return
-      }
-      let fallback = allowedFailure ?? focusFailureWithDetail(s, controller, freshActivation: allowFresh)
-      failAcquire(
-        s,
-        reason: fallback?.reason ?? "focus_changed",
-        detail: fallback?.detail ?? "aborted_before_insert",
-        reply: reply
-      )
-      return
-    }
-
-    if result.aborted {
-      let failure = focusFailureWithDetail(s, controller, freshActivation: allowFresh) ?? allowedFailure
-      failAcquire(
-        s,
-        reason: failure?.reason ?? "focus_changed",
-        detail: failure?.detail ?? "aborted_during_insert",
-        reply: reply
-      )
-      return
-    }
-
-    if let allowedFailure, !result.inserted {
-      failAcquire(s, reason: allowedFailure.reason, detail: allowedFailure.detail, reply: reply)
-      return
-    }
-
-    let editable = result.rangeBefore.location != NSNotFound
-      || result.rangeAfter.location != NSNotFound
-      || result.hasCaretGeometry
-      || result.lengthDelta > 0
-    let isNotificationCenter = result.clientBundleID == "com.apple.UserNotificationCenter"
-    let ok = result.inserted && editable && !isNotificationCenter
-
-    // If neither selection range, caret geometry, nor document growth was present, the active
-    // controller may be a stale background tab (fast path) or Safari/Electron's outer window view
-    // before WebContent activates. Settle / bounce to re-attach the true editable client.
-    if !ok, !editable, !isNotificationCenter,
-       focusFailure(s) == nil,
-       request.valid, socket.connected {
-      if let rejectedID = controller.dictationClientIdentity {
-        s.rejectedClientIDs.insert(rejectedID)
-      }
-      let remaining = request.deadline - ProcessInfo.processInfo.systemUptime
-      if !s.settledAfterNonEditable, !s.tookFastPath, remaining > (s.bounced ? 0.30 : 0.25) {
-        s.settledAfterNonEditable = true
-        s.hadNonEditableResult = true
-        let rejectedID = controller.dictationClientIdentity
-        let settleDuration: TimeInterval = s.bounced ? 0.25 : 0.18
-        s.clearBinding()
-        waitForFollowUpActivation(duration: settleDuration, rejectedClientID: rejectedID) { [weak self] newerController in
-          guard let self, self.session === s else { return }
-          guard request.valid, socket.connected else {
-            s.pendingReply = nil
-            self.end(s)
-            return
-          }
-          if let failure = self.focusFailureWithDetail(s) {
-            self.failAcquire(s, reason: failure.reason, detail: failure.detail, reply: reply)
-            return
-          }
-          if let newerController {
-            self.finishAcquire(s, controller: newerController, request: request, socket: socket, reply: reply)
-          } else if let currentLive = self.activeController,
-                    currentLive.hasActiveClient,
-                    self.clientBundleMatchesRequest(
-                      currentLive.activeClientBundleID,
-                      expected: s.expectedClientBundle,
-                      expectedPID: s.request.pid,
-                      freshActivation: true
-                    ) {
-            // Electron single-view (RenderWidgetHostViewCocoa) can become editable in place
-            // without a second activateServer: re-probe activeController when settle expires.
-            self.finishAcquire(s, controller: currentLive, request: request, socket: socket, reply: reply)
-          } else if !s.bounced,
-                    request.deadline - ProcessInfo.processInfo.systemUptime > 0.35 {
-            s.switched = true
-            s.settledAfterNonEditable = false
-            self.bounce(s, request: request, socket: socket, reply: reply)
-          } else {
-            self.completeCommitReply(
-              s,
-              ok: false,
-              reason: "non_editable",
-              reasonDetail: s.bounced ? "non_editable_after_bounce(settle_timeout)" : "non_editable_after_settle(timeout)",
-              activationMs: activationMs,
-              reply: reply
-            )
-          }
-        }
-        return
-      }
-      if !s.bounced, remaining > 0.35 {
-        s.hadNonEditableResult = true
-        s.clearBinding()
-        s.switched = true
-        s.tookFastPath = false
-        s.settledAfterNonEditable = false
-        bounce(s, request: request, socket: socket, reply: reply)
-        return
-      }
-    }
-
-    let detail: String? = ok ? nil : (
-      isNotificationCenter
-        ? "notification_center_rejected"
-        : (s.bounced
-            ? "non_editable_after_bounce(b=\(result.rangeBefore.location),a=\(result.rangeAfter.location),c=\(result.hasCaretGeometry),d=\(result.lengthDelta))"
-            : "non_editable(b=\(result.rangeBefore.location),a=\(result.rangeAfter.location),c=\(result.hasCaretGeometry),d=\(result.lengthDelta))")
-    )
-    completeCommitReply(
-      s,
-      ok: ok,
-      reason: ok ? "inserted" : "non_editable",
-      reasonDetail: detail,
-      activationMs: activationMs,
-      reply: reply
-    )
+    let secure = isSecureInput()
+    completeCommitReply(s, ok: confirmed && !secure,
+      reason: secure ? "secure_input" : confirmed ? "inserted" : "insert_unconfirmed",
+      reasonDetail: secure ? "secure_input_os" : "no_commit_evidence",
+      activationMs: activationMs, reply: reply)
   }
 
-  private func waitForFollowUpActivation(
-    duration: TimeInterval,
-    rejectedClientID: ObjectIdentifier?,
-    completion: @escaping (SquirrelInputController?) -> Void
-  ) {
-    settleRejectedClientID = rejectedClientID
-    settleAllowSameAfterUptime = ProcessInfo.processInfo.systemUptime + 0.04
-    activationSettleDelay = 0
-    activationCallback = completion
-    let timer = DispatchWorkItem { [weak self] in
-      self?.completeActivation(nil)
-    }
-    activationTimer?.cancel()
-    activationTimer = timer
-    DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: timer)
-  }
-
-  private func bounce(_ s: Session, request: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
-    guard focusFailure(s) == nil, request.valid, socket.connected else {
-      finishAcquire(s, controller: nil, request: request, socket: socket, reply: reply)
-      return
-    }
-    s.clearBinding()
-    s.bounced = true
-    s.tookFastPath = false
-    s.bounceCount += 1
-    isBouncing = true
-    extendTransitionGrace(0.20)
-    let bounceStartedUptime = ProcessInfo.processInfo.systemUptime
-
-    guard let target = selectNonMomongaInputSource(preferred: s.previousSource) else {
-      // Momonga-only user (no other enabled input source): if Momonga already has a matching
-      // live controller, re-enter finishAcquire directly so empty-bundle or unverified-before-insert
-      // fields run their final attempt instead of timing out on a no-op TIS select.
-      if currentInputSourceID()?.hasPrefix(Self.momongaPrefix) == true,
-         focusFailure(s) == nil,
-         let live = activeController,
-         live.hasActiveClient,
-         clientBundleMatchesRequest(
-           live.activeClientBundleID,
-           expected: s.expectedClientBundle,
-           expectedPID: s.request.pid,
-           freshActivation: true
-         ) {
-        s.bounced = true
-        s.tookFastPath = false
-        finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
-        return
-      }
-      // Otherwise still try selecting Momonga and fall back to lastDeactivatedController if TSM
-      // does not fire activateServer.
-      selectAndWait(0.70, session: s, request: request, bounceStartedUptime: bounceStartedUptime) { [weak self] controller, _ in
-        guard let self, self.session === s else { return }
-        if let controller {
-          self.finishAcquire(s, controller: controller, request: request, socket: socket, reply: reply)
-        } else if let rebound = self.tryRebindLastDeactivatedController(for: s) {
-          self.finishAcquire(s, controller: rebound, request: request, socket: socket, reply: reply)
-        } else {
-          self.finishAcquire(s, controller: nil, request: request, socket: socket, reply: reply)
-        }
-      }
-      return
-    }
-
-    s.bounceSourceID = target
-    scheduleBouncePoll(
-      s,
-      target: target,
-      bounceStartedUptime: bounceStartedUptime,
-      request: request,
-      socket: socket,
-      reply: reply
-    )
-  }
-
-  private func scheduleBouncePoll(
-    _ s: Session,
-    target: String,
-    bounceStartedUptime: TimeInterval,
-    request: IMKRequest,
-    socket: IMKSocket,
-    reply: @escaping Reply
-  ) {
-    #if IMK_BRIDGE_TESTS
-    let minWait: TimeInterval = 0.02
-    let maxWait: TimeInterval = 0.06
-    #else
-    let minWait: TimeInterval = 0.06
-    let maxWait: TimeInterval = 0.22
-    #endif
-    let pollInterval: TimeInterval = 0.02
-
-    let work = DispatchWorkItem { [weak self] in
-      guard let self, self.session === s else { return }
-      guard self.focusFailure(s) == nil, request.valid, socket.connected else {
-        self.isBouncing = false
-        self.finishAcquire(s, controller: nil, request: request, socket: socket, reply: reply)
-        return
-      }
-      let elapsed = ProcessInfo.processInfo.systemUptime - bounceStartedUptime
-      if (elapsed >= minWait && self.currentInputSourceID() == target) || elapsed >= maxWait {
-        self.selectAndWait(0.90, session: s, request: request, bounceStartedUptime: bounceStartedUptime) { [weak self] controller, selectionFailed in
-          guard let self, self.session === s else { return }
-          self.handlePostBounceResult(
-            s,
-            controller: controller,
-            selectionFailed: selectionFailed,
-            request: request,
-            socket: socket,
-            reply: reply
-          )
-        }
-      } else {
-        self.scheduleBouncePoll(
-          s,
-          target: target,
-          bounceStartedUptime: bounceStartedUptime,
-          request: request,
-          socket: socket,
-          reply: reply
-        )
-      }
-    }
-    activationTimer?.cancel()
-    activationTimer = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + pollInterval, execute: work)
-  }
-
-  private func handlePostBounceResult(
-    _ s: Session,
-    controller: SquirrelInputController?,
-    selectionFailed: Bool,
-    request: IMKRequest,
-    socket: IMKSocket,
-    reply: @escaping Reply
-  ) {
-    guard session === s else { return }
-    if let controller {
-      finishAcquire(s, controller: controller, request: request, socket: socket, reply: reply)
-    } else if let rebound = tryRebindLastDeactivatedController(for: s) {
-      finishAcquire(s, controller: rebound, request: request, socket: socket, reply: reply)
-    } else if !selectionFailed,
-              s.bounceCount < 2,
-              focusFailure(s) == nil,
-              request.valid, socket.connected,
-              request.deadline - ProcessInfo.processInfo.systemUptime > 1.2 {
-      bounce(s, request: request, socket: socket, reply: reply)
-    } else {
-      finishAcquire(s, controller: nil, request: request, socket: socket, reply: reply)
-    }
-  }
-
-  private func selectAndWait(
-    _ duration: TimeInterval,
-    session s: Session,
-    request: IMKRequest,
-    bounceStartedUptime: TimeInterval?,
-    completion: @escaping (SquirrelInputController?, Bool) -> Void
-  ) {
-    var selectionFailed = false
-    settleRejectedClientID = nil
-    settleAllowSameAfterUptime = 0
-    pendingSettledController = nil
-    activationSettleWork?.cancel()
-    activationSettleWork = nil
-    if request.operation == .commit || (request.operation == .prepare && request.switchNow) {
-      #if IMK_BRIDGE_TESTS
-      activationSettleDelay = 0.005
-      #else
-      activationSettleDelay = 0.028
-      #endif
-    } else {
-      activationSettleDelay = 0
-    }
-    activationCallback = { controller in
-      completion(controller, selectionFailed)
-    }
-    let timer = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      if let settled = self.pendingSettledController,
-         settled.hasActiveClient,
-         settled === self.activeController {
-        self.completeActivation(settled)
-        return
-      }
-      // On macOS 26 or when a delayed activateServer arrived during the bounce window,
-      // accept that fresh controller instead of falsely timing out with no_client.
-      if let bounceStartedUptime,
-         self.session === s,
-         self.focusFailure(s) == nil,
-         let ctrl = self.activeController,
-         ctrl.hasActiveClient,
-         self.clientBundleMatchesRequest(
-           ctrl.activeClientBundleID,
-           expected: s.expectedClientBundle,
-           expectedPID: s.request.pid,
-           freshActivation: true
-         ),
-         self.lastActivationUptime >= bounceStartedUptime {
-        self.completeActivation(ctrl)
-        return
-      }
-      self.completeActivation(nil)
-    }
-    let hasDelayedBounceActivation: Bool = {
-      guard let bounceStartedUptime,
-            session === s,
-            focusFailure(s) == nil,
-            let ctrl = activeController,
-            ctrl.hasActiveClient,
-            let id = ctrl.dictationClientIdentity,
-            !s.rejectedClientIDs.contains(id),
-            clientBundleMatchesRequest(
-              ctrl.activeClientBundleID,
-              expected: s.expectedClientBundle,
-              expectedPID: s.request.pid,
-              freshActivation: true
-            ),
-            lastActivationUptime >= bounceStartedUptime else { return false }
-      return true
-    }()
-    let effectiveDuration = hasDelayedBounceActivation ? min(duration, 0.20) : duration
-    activationTimer?.cancel()
-    activationTimer = timer
-    DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDuration, execute: timer)
-    extendTransitionGrace(0.20)
-    if selectBestMomongaInputSource(preferred: s.previousSource) != noErr {
-      selectionFailed = true
-      completeActivation(nil)
-    }
-  }
-
-  private func selectBestMomongaInputSource(preferred: String) -> OSStatus {
+  private func selectBestMomongaInputSource(preferred: String, borrowingFor s: Session? = nil) -> OSStatus {
     // Acquisition may fall back to another enabled language. Restoration is exact.
     var modes = Self.momongaIDs
     if let preferredIndex = modes.firstIndex(of: preferred) { modes.swapAt(0, preferredIndex) }
-    let result = selectEnabledSource(modes)
+    let result = selectEnabledSource(modes, borrowingFor: s)
     #if IMK_BRIDGE_TESTS
     if result == noErr { IMKTestEnvironment.activate?() }
     #endif
@@ -1708,62 +1274,17 @@ final class SquirrelDictationBridge {
     handle(request, socket: socket, reply: reply)
   }
   private func currentInputSourceID() -> String? { IMKTestEnvironment.currentSource }
-  private func selectEnabledSource(_ ids: [String]) -> OSStatus {
+  private func selectEnabledSource(_ ids: [String], borrowingFor s: Session? = nil) -> OSStatus {
     guard let id = ids.first(where: {
       !$0.hasPrefix(Self.momongaPrefix) || IMKTestEnvironment.enabledMomongaSources.contains($0)
     }) else { return OSStatus(paramErr) }
+    s?.ownedSource = id
     IMKTestEnvironment.currentSource = id
     IMKTestEnvironment.onSelectSource?(id)
     return noErr
   }
-  private func selectNonMomongaInputSource(preferred: String) -> String? {
-    if IMKTestEnvironment.momongaOnly { return nil }
-    let target = (!preferred.isEmpty && !preferred.hasPrefix(Self.momongaPrefix)) ? preferred : Self.abcID
-    IMKTestEnvironment.currentSource = target
-    IMKTestEnvironment.onSelectSource?(target)
-    return target
-  }
   #else
-  private func selectNonMomongaInputSource(preferred: String) -> String? {
-    if !preferred.isEmpty, !preferred.hasPrefix(Self.momongaPrefix), selectInputSource(id: preferred) == noErr {
-      return preferred
-    }
-    if selectInputSource(id: Self.abcID) == noErr {
-      return Self.abcID
-    }
-    let filters: [CFDictionary] = [
-      [
-        kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
-        kTISPropertyInputSourceType as String: kTISTypeKeyboardLayout as String,
-        kTISPropertyInputSourceIsASCIICapable as String: true,
-        kTISPropertyInputSourceIsSelectCapable as String: true,
-      ] as CFDictionary,
-      [
-        kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
-        kTISPropertyInputSourceType as String: kTISTypeKeyboardLayout as String,
-        kTISPropertyInputSourceIsSelectCapable as String: true,
-      ] as CFDictionary,
-      [
-        kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
-        kTISPropertyInputSourceIsSelectCapable as String: true,
-      ] as CFDictionary,
-    ]
-    for filter in filters {
-      guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
-        continue
-      }
-      for src in list {
-        guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
-        let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-        if !id.hasPrefix(Self.momongaPrefix), TISSelectInputSource(src) == noErr {
-          return id
-        }
-      }
-    }
-    return nil
-  }
-
-  private func selectEnabledSource(_ ids: [String]) -> OSStatus {
+  private func selectEnabledSource(_ ids: [String], borrowingFor s: Session? = nil) -> OSStatus {
     var filter: [String: Any] = [kTISPropertyInputSourceIsSelectCapable as String: true]
     if ids.count == 1 { filter[kTISPropertyInputSourceID as String] = ids[0] }
     guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
@@ -1777,7 +1298,9 @@ final class SquirrelDictationBridge {
       if ids.contains(id) { sources[id] = src }
     }
     for id in ids {
-      if let src = sources[id], TISSelectInputSource(src) == noErr { return noErr }
+      guard let src = sources[id] else { continue }
+      s?.ownedSource = id
+      if TISSelectInputSource(src) == noErr { return noErr }
     }
     return OSStatus(paramErr)
   }

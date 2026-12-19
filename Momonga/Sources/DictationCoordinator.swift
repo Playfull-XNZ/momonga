@@ -148,6 +148,38 @@ final class DictationCoordinator: ObservableObject {
 
   #if MOMONGA_TESTS
   var testHUDStyle: CandidateAppearance { hud.viewModel.appearance }
+  lazy var testPasteboard = NSPasteboard.withUniqueName()
+
+  func testInsertionFallback(_ result: IMKCommitResult, text: String, prep: IMKPrepareResult) -> HUDViewModel {
+    precondition(!result.ok)
+    settings.persistHistoryToDisk = false
+    hud.testOffscreen = true
+    setupCallbacks()
+    showFallbackAndSave(raw: text, final: text, prep: prep, reason: result.reason, failDetail: result.reasonDetail,
+                        polishError: nil, provider: "test", polishMode: .raw, durationMs: 1000,
+                        audioDurationMs: 900, usage: nil)
+    return hud.viewModel
+  }
+
+  func testFinishRecording(_ prep: IMKPrepareResult, asr: ASRSession, activations: [pid_t], secure: Bool) async -> HUDViewModel {
+    settings.persistHistoryToDisk = false
+    settings.soundFeedbackEnabled = false
+    settings.autoCopyOnFallback = false
+    settings.asrProvider = .appleSpeech
+    settings.polishMode = .raw
+    setupCallbacks()
+    let (vm, _) = testBeginPreview(nil, inline: !prep.deferred)
+    sessionTargetPID = prep.pid
+    sessionTargetBundle = prep.frontApp
+    for pid in activations { applicationActivated(pid, active: true) }
+    preparedContext = prep
+    imkBridge.setTestSession(prep)
+    activeASR = asr
+    if secure { _ = audioGate.blockIfSecure(reason: "secure_input") }
+    stopAndCommitSession()
+    await activeProcessingTask?.value
+    return vm
+  }
 
   // Isolate settings and dictation from the system input source and shortcuts.
   init(testRimeConfig: RimeConfigManager, testBridge: IMKBridgeClient? = nil,
@@ -590,7 +622,11 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func copyText(_ text: String) {
+    #if MOMONGA_TESTS
+    let pb = testPasteboard
+    #else
     let pb = NSPasteboard.general
+    #endif
     pb.clearContents()
     pb.setString(text, forType: .string)
   }
@@ -694,7 +730,8 @@ final class DictationCoordinator: ObservableObject {
         self.dismissFallbackAndHideHUD()
       } else {
         self.hud.showFallback(
-          text: L("测试文本未能自动填入，请确认当前光标位于可编辑输入框中。", "Could not insert the test text. Make sure the cursor is inside an editable field."),
+          text: res.reason == "insert_unconfirmed" ? testText :
+            L("测试文本未能自动填入，请确认当前光标位于可编辑输入框中。", "Could not insert the test text. Make sure the cursor is inside an editable field."),
           title: Self.friendlyFailureTitle(for: res.reason),
           isError: true,
           placement: self.settings.hudScreenPlacement,
@@ -730,7 +767,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func retryCommitFallback() {
-    guard let ctx = lastFallbackContext else { return }
+    guard isFallbackVisible, let ctx = lastFallbackContext else { return }
     let bundleID = ctx.prep.frontApp
     let expectedPID = ctx.prep.pid
     let text = ctx.text
@@ -825,6 +862,7 @@ final class DictationCoordinator: ObservableObject {
       } else {
         self.isFallbackVisible = true
         let canRetry = Self.canRetryInsert(reason: res.reason, bundleID: bundleID, pid: expectedPID)
+        if !canRetry { self.lastFallbackContext = nil }
         let baseTitle = Self.friendlyFailureTitle(for: res.reason)
         let title = alreadyCopied ? L("\(baseTitle) · 已拷贝", "\(baseTitle) · Copied") : baseTitle
         self.activeFallbackID = self.hud.showFallback(
@@ -923,20 +961,9 @@ final class DictationCoordinator: ObservableObject {
       queue: .main
     ) { [weak self] note in
       MainActor.assumeIsolated {
-        guard let self,
-              self.isRecordingSessionActive || self.isProcessing,
-              self.sessionTargetPID > 0,
+        guard let self, self.isRecordingSessionActive || self.isProcessing, self.sessionTargetPID > 0,
               let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        if app.processIdentifier != self.sessionTargetPID {
-          // Ignore a queued activation from before the shortcut was pressed.
-          if !app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == self.sessionTargetPID,
-             Date().timeIntervalSince(self.sessionStartTime) < 0.12 { return }
-          if !self.sessionWorkspaceSwitched { self.diagnostics?.record(.appChanged) }
-          self.sessionWorkspaceSwitched = true
-          if self.isRecordingSessionActive, self.inlineMarkedActive, !self.abortIfSecure() {
-            self.showOverlayPreview(.unavailable)
-          }
-        }
+        self.applicationActivated(app.processIdentifier, active: app.isActive)
       }
     }
     workspaceObservers.append(activateObs)
@@ -949,6 +976,18 @@ final class DictationCoordinator: ObservableObject {
       }
     }
     distributedObservers.append(lockObs)
+  }
+
+  private func applicationActivated(_ pid: pid_t, active: @autoclosure () -> Bool) {
+    guard pid != sessionTargetPID else { return }
+    // Ignore a queued activation from before the shortcut was pressed.
+    if !active(), NSWorkspace.shared.frontmostApplication?.processIdentifier == sessionTargetPID,
+       Date().timeIntervalSince(sessionStartTime) < 0.12 { return }
+    if !sessionWorkspaceSwitched { diagnostics?.record(.appChanged) }
+    sessionWorkspaceSwitched = true
+    if isRecordingSessionActive, inlineMarkedActive, !abortIfSecure() {
+      showOverlayPreview(.unavailable)
+    }
   }
 
   private func handleEscapePressed() {
@@ -1123,7 +1162,7 @@ final class DictationCoordinator: ObservableObject {
         }
       }()
       let prep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
-        self.recordingID == id && !self.sessionAborted
+        self.recordingID == id && !self.sessionAborted && !self.sessionWorkspaceSwitched
       }
       guard self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
             !self.abortIfSecure(reason: prep.reason) else {
@@ -1480,10 +1519,15 @@ final class DictationCoordinator: ObservableObject {
       }
 
       guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
-      guard effectiveCommitPrep.ok else {
+      // The user may have left and returned before the IME started observing
+      // activations. Only an explicit retry may target that app again.
+      let switched = self.sessionWorkspaceSwitched
+      guard effectiveCommitPrep.ok, !switched else {
+        if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
         self.showFallbackAndSave(
           raw: rawText, final: finalText, prep: effectiveCommitPrep,
-          reason: effectiveCommitPrep.reason, failDetail: effectiveCommitPrep.reasonDetail,
+          reason: switched ? "focus_changed" : effectiveCommitPrep.reason,
+          failDetail: switched ? "workspace_switched" : effectiveCommitPrep.reasonDetail,
           polishError: polished.error, provider: providerDisplay,
           polishMode: currentSettings.polishMode, durationMs: elapsedMs,
           audioDurationMs: stopRes.audioDurationMs, usage: usage,
@@ -1680,16 +1724,17 @@ final class DictationCoordinator: ObservableObject {
     record.failDetail = failDetail
     appendHistory(record)
 
-    let shouldCopy = settings.autoCopyOnFallback && reason != "incomplete"
+    // The editor may have accepted the text. Leave both the field and clipboard alone.
+    let shouldCopy = settings.autoCopyOnFallback && reason != "incomplete" && reason != "insert_unconfirmed"
     if shouldCopy {
       copyText(final)
     }
-    lastFallbackContext = (final, prep, record.id, shouldCopy)
     isFallbackVisible = true
 
     let baseTitle = Self.friendlyFailureTitle(for: reason)
     let title = shouldCopy ? L("\(baseTitle) · 已拷贝", "\(baseTitle) · Copied") : baseTitle
     let canRetry = Self.canRetryInsert(reason: reason, bundleID: prep.frontApp, pid: prep.pid)
+    lastFallbackContext = canRetry ? (final, prep, record.id, shouldCopy) : nil
     let fnHint: String? = (triggeredByFn && (reason == "focus_changed" || reason == "no_client") && Self.fnUsage() != 0)
       ? L(
         "提示：检测到 Fn / 🌐 键仍绑定了系统功能，请在“系统设置 › 键盘”中将“按下 🌐 键时”设为“不执行任何操作”。",
@@ -1993,6 +2038,7 @@ final class DictationCoordinator: ObservableObject {
   static func friendlyFailureTitle(for reason: String?) -> String {
     switch reason {
     case "incomplete": return L("识别中断 · 请检查草稿", "Recognition interrupted · Review draft")
+    case "insert_unconfirmed": return L("请检查原输入框，确认是否已填入", "Check the original field for your text")
     case "focus_changed": return L("窗口已切换", "Window Changed")
     case "non_editable": return L("当前位置不可输入", "Field Not Editable")
     case "no_client": return L("未找到输入光标", "No Text Cursor")

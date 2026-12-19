@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+root="$PWD"
 work="$(mktemp -d /private/tmp/momonga-controller.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 fw="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -18,7 +19,7 @@ for f in "$src"/*.swift; do
   esac
 done
 # Test private lifecycle transitions without changing production access control.
-for file in "$src"/{SquirrelDictationBridge,SquirrelInputController,SquirrelPanel,SquirrelApplicationDelegate}.swift Tests/IMK/{TestEnvironment,IntegratedProperties,ControllerProperties,PanelProperties,ContinuousInput}.swift; do
+for file in "$src"/{SquirrelDictationBridge,SquirrelInputController,SquirrelPanel,SquirrelApplicationDelegate}.swift Tests/IMK/{TestEnvironment,IntegratedProperties,ControllerProperties,PanelProperties,ContinuousInput,DictationPerformance}.swift; do
   printf '#sourceLocation(file: "%s", line: 1)\n' "$file"
   cat "$file"
   printf '\n'
@@ -29,6 +30,8 @@ swiftc "$optimization" -D IMK_BRIDGE_TESTS -D PANEL_TESTS -parse-as-library -ena
   "${sources[@]}" "$work/Controller.swift" -o "$work/test"
 cd "$work"
 if [[ ${1:-} == --continuous-input ]]; then
+  mkdir "$work/dictation"
+  (cd "$work/dictation"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" "$work/test" "$PWD" --dictation)
   for scheme in base with-model momonga_ice; do
     cp -R "$fw/../SharedSupport" "$scheme/shared"
     # Start both runs from the same pristine dictionary, before Rime can learn.
@@ -45,3 +48,5 @@ if [[ ${1:-} == --continuous-input ]]; then
   exit 0
 fi
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/test" "$work"
+swiftc -parse-as-library "$root/Tests/IMK/WebEditorTests.swift" -o "$work/web-editor"
+HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/web-editor" "$root/Tests/IMK/Fixtures/SafariDictation.html"

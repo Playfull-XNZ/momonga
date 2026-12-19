@@ -43,7 +43,7 @@
 
 | 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
 | --- | --- | --- | --- |
-| `R0-A2-P0-1`、`P1-F1-P0-4 / F3-P0-4,5` | 性质 | 选区暂缺且矩形只有原点时，末次尝试前禁止盲插。插入后可用 UTF-16 长度增长验证，只插一次 | controller · checkReentry、checkClients，imk-bridge · async-not-found-caret、no-double-insert-on-unverified-outer |
+| `R0-A2-P0-1`、`P1-F1-P0-4 / F3-P0-4,5` | 性质 | 无标记、无选区且矩形只有原点时禁止插入。仅有有效光标矩形时可写一次并核对 UTF-16 长度增量 | controller · checkReentry、checkClients，imk-bridge · async-not-found-caret、zero-size-origin-rect-not-editable、no-double-insert-on-unverified-outer |
 | `R0-A2-P0-2`、`P2-A1-P2-9`、`P3-A1-P2-1`、`P3-A1-P2-2` | 性质 | 旧会话取消、超时、被替代或提交时，接手会话继承原输入源。延迟切回不得覆盖手选来源 | controller · checkIntegrated，imk-bridge · back-to-back-restore |
 | `R0-A2-P0-3`、`P1-A-P1-3`、`P2-A1-P1-5` | 性质 | 清预览、失活、旧包和换代理交错，最后可见版本只通知丢失一次，整理回包不能复活标记 | controller · checkIntegrated，core · verifyDictationPreview |
 | `R0-A2-P0-4` | 性质 | 回复晚于 3 秒且仍在截止时间内可接收。按帧前缀、截止时间及取消状态，区分读完、超时和取消 | imk-bridge · socket-wait-over-3s、BridgeProperties.checkReadDeadline |
@@ -52,13 +52,13 @@
 | `R0-A2-P1-1..7` | 性质 | 锁竞争跨过重试上限后恢复、旧回调重入、20 组延迟恢复中手选或禁用。真实套接字写满后取消、超时再恢复 | controller · checkIntegrated，imk-bridge · checkSendBackpressure，core · previews、coldBoot |
 | `P1-F1-P0-1`、`P2-A1-P2-8` | 性质 | 等待重绑的激活栈内不插字，空标识代理获得检查期，回调后再决定目标 | controller · checkFollowUp |
 | `P1-F1-P0-2 / F3-P0-1`、`P2-A1-P1-1`、`P3-A1-P1-3` | 性质 | 准备、预览、插入前换代理，嵌套终稿等待预览返回，取消或换进程时不提交 | imk-bridge · BridgeProperties、same-app-recycle-switch-first |
-| `P1-F1-P0-6`、`P2-A1-P1-2` | 性质 | 只启用小飞鼠时直接使用存活代理。有其他输入源时等待切换，保留原语言 | controller · checkIntegrated，imk-bridge · non-editable-bounce |
-| `P1-F1-P0-7`、`P2-A1-P1-3` | 性质 | 最近失活的代理需同时满足时限与存活检查。超过 10 秒拒绝重绑 | controller · checkIntegrated、checkReentry，imk-bridge · last-deactivated-live-rebind |
+| `P1-F1-P0-6`、`P2-A1-P1-2` | 性质 | 已在小飞鼠时等待原编辑器恢复或新编辑器激活，禁止借切换 ABC 恢复焦点 | controller · checkIntegrated，imk-bridge · non-editable-handoff、same-proxy-becomes-editable |
+| `P1-F1-P0-7`、`P2-A1-P1-3` | 性质 | 仅当本轮尚未见过编辑器时，才可检查录音前 10 秒内失活的同应用代理。要求存活且可编辑，WebKit 除外。本轮失活后必须重新激活 | controller · checkIntegrated、checkReentry，imk-bridge · last-deactivated-live-rebind、lost-focus-after-prepare |
 | `P1-F3-P0-6,7`、`P2-A1-P2-6` | 性质 | 冷启动唤醒后重试，失败或取消时归还之前输入源，不重发可能已提交的正文 | core · coldBoot、retryTiming |
 | `P1-F2-P0-1`、`P2-A3-P2-3` | 性质 | 32 种关窗条件与 32,768 条五步序列涵盖重开、失活、模态与超时回调。离屏 AppKit 关闭两个窗口后，原编辑器仍能响应换行 | core · windowEvents、deferredCloseSequences、editorAfterClose、hudEvents |
 | `P2-A1-P1-4` | 性质 | 外部切换后残留的 Spotlight 代理不能覆盖前台目标 | controller · checkIntegrated，imk-bridge · spotlight-overlay-rejected |
-| `P2-A1-P2-7` | 性质 | 只在实际插入调用期间标记正在插入，代理变化不重复提交 | controller · checkReentry、checkIntegrated |
-| `P2-A1-P2-10` | 性质 | 还原期间改选第三方输入源，普通恢复及延迟复查都不得改回 | controller · checkIntegrated |
+| `P2-A1-P2-7` | 性质 | 从实际写入至确认结束标记正在插入，期间更换代理不重复提交 | controller · checkReentry、checkIntegrated，core · commitOwnership、unconfirmedInsertion |
+| `P2-A1-P2-10` | 性质 | 还原前手选 ABC、其他中文模式或第三方输入源，立即及延迟恢复均不得覆盖用户选择 | controller · checkIntegrated，imk-bridge · manual-abc-before-restore、manual-abc-before-commit |
 
 ## 快捷键、语音服务和本地模型
 
@@ -119,6 +119,8 @@
 | 取消下载后其他可用模型变成需要修复 | `checkUpgrade` 在已取消的任务中扫描旧版标记和可用模型，核对路径与可用性 | 真实推理 |
 | 修复或删除时遇到与模型文件同名的目录 | `checkInstallIsolation`、`checkUpgrade` 在下载中插入目录，并测试权重、标记和说明文件的同名目录及链接 | 外部进程并发修改文件系统 |
 | 预览中听写比拼音晚结束 | `verifyDictationPreview` 检查十个拼音阶段、完整听写序列、同步完成、尾帧停留 15 秒、重播及减少动态效果时的终帧 | 实际屏幕刷新时间 |
+| Safari 输入框空白却报告已送达 | `checkIntegrated` 覆盖 70 组 WebKit 状态组合，`WebEditorTests` 在离屏网页核实四种编辑结果，`unconfirmedInsertion` 验证草稿与剪贴板 | 真实 Safari 和 ChatGPT 的编辑器行为 |
+| 听写期间切应用、手动切换输入源或回执丢失 | `workspaceRoundTrip`、`checkIntegrated`、`commitOwnership` 验证切走再切回、强制标记、延迟恢复与迟到终稿。`DictationPerformance` 限制逐帧查询次数 | 跨进程时延与系统通知顺序 |
 
 ## 输入源恢复的反例与局部证明
 
@@ -128,9 +130,10 @@
 
 1. 初始状态没有活动会话和待恢复会话。
 2. 结束 A 先移除活动会话。需要恢复时，在回复或清理标记之前把 A 放进唯一的 `pendingRestore` 槽。没有待恢复来源时槽为空。
-3. 新会话取走槽中的来源并清空槽，再成为活动会话。期间若嵌套准备 C，外层 B 会发现 `latestPrepare` 已更新并返回。旧会话恢复前必须核对对象身份，因此不能取走 C 的恢复权。
-4. 立即恢复和提交后的延迟恢复共用同一操作。只有当前无活动会话且槽仍由目标会话占有时，才能先清空该槽再调用系统。过期回调无法重复消费该槽。
+3. 仅当当前来源仍为原会话借用的输入源时，新会话才继承恢复权。期间若嵌套准备 C，外层 B 会发现 `latestPrepare` 已更新并返回。旧会话恢复前必须核对对象身份，因此不能取走 C 的恢复权。
+4. 立即恢复和提交后的延迟恢复共用同一操作。只有当前无活动会话且槽仍由目标会话占有时，才能先清空该槽，再核对当前输入源仍与借用的标识完全一致。过期回调无法重复消费该槽。
+5. 收到其他输入源的切换通知时，撤销尚未执行的恢复。已请求系统切回时，只有仍报告原借用模式、未观察到其他来源和新激活、距请求不足 250 毫秒时，才可将恢复目标交给下一轮。此记录本身不能发起切换。
 
-每个转移都保持恢复权至多一份。该结论只约束应用内的所有权交接。系统可能拒绝选源，异步切换后也可能需要再次确认。只有明确区别于临时来源的手选第三方输入源才受本测试的手选保护断言约束。
+每个转移都保持恢复权至多一份。该结论只约束应用内的所有权交接。系统可能拒绝选源。用户重新选择同一标识且没有可观察的切换通知时，无法仅凭最终标识辨别用户意图。
 
 `IntegratedProperties.checkIntegrated` 用 3 种原输入源、4 种结束时机、两种行内预览设置及是否另选第三方来源验证 48 个组合。另从草稿、刷新、重放、清除、失活与换代理中选取连续 3 步，逐步比对两端的标记、丢失通知和是否有误提交，共 216 条短序列。`BridgeProperties` 交叉检验 4 种代理更换时机和 4 种终稿结果。均使用隔离的输入源和编辑器替身。

@@ -13,7 +13,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-swiftc -D IMK_BRIDGE_TESTS MomongaIME/sources/{IMKTransport,SquirrelDictationBridge}.swift Tests/IMK/{TestEnvironment,BridgeTests,BridgeProperties}.swift -o "$root/probe"
+swiftc -D IMK_BRIDGE_TESTS MomongaIME/sources/{IMKTransport,DictationDelivery,SquirrelDictationBridge}.swift Tests/IMK/{TestEnvironment,BridgeTests,BridgeProperties}.swift -o "$root/probe"
 mkdir "$root/properties"
 "$root/probe" "$root/properties" local properties
 for app in IME Studio; do
@@ -44,16 +44,20 @@ for scenario in \
   same-app-recycle \
   same-app-recycle-switch-first \
   back-to-back-restore \
+  manual-abc-before-restore \
+  manual-abc-before-commit \
   async-not-found-caret \
-  non-editable-bounce \
+  non-editable-handoff \
+  same-proxy-becomes-editable \
   aborted-not-non-editable \
-  bounce-masks-secure \
-  commit-bounce-with-bound-client \
+  activation-masks-secure \
+  commit-with-lost-client \
   pre-insert-xpc-same-app-recycle \
   helper-xpc-bundle-match \
   zero-size-origin-rect-not-editable \
   no-double-insert-on-unverified-outer \
   last-deactivated-live-rebind \
+  lost-focus-after-prepare \
   spotlight-overlay-rejected \
   socket-wait-over-3s \
   different-app \

@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import os
@@ -47,6 +48,9 @@ enum AudioLifecycleTests {
     secureDuringFlush()
     speechSettings()
     await coldBoot()
+    try await commitOwnership()
+    try await workspaceRoundTrip()
+    await unconfirmedInsertion()
     await retryTiming()
     try await previews()
     try configuration()
@@ -199,6 +203,144 @@ enum AudioLifecycleTests {
         precondition(gate.markReadyAndFlush())
         gate.ingestChunk(Data([99, 0]))
         precondition(gate.stopAndDrainPreBuffer().wasReady && recovered.chunks == [Data([99, 0])])
+      }
+    }
+  }
+
+  @MainActor private static func commitOwnership() async throws {
+    // The first commit may be suspended while the editor calls back into the
+    // app. Neither a duplicate final nor a late partial may target that session.
+    for inline in [true, false] {
+      let original = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: !inline)
+      let next = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+      var commits = 0, restores = 0
+      var firstID: UUID?
+      weak var owner: IMKBridgeClient?
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .restore {
+          precondition(request.session == firstID)
+          restores += 1
+          return IMKReply()
+        }
+        precondition(request.operation == .commit)
+        commits += 1
+        if commits == 1 {
+          firstID = request.session
+          let duplicate = await owner!.commit(text: "duplicate", prep: original)
+          precondition(!duplicate.ok && commits == 1)
+          precondition(!owner!.updateMarkedText("stale", prep: original))
+          owner!.setTestSession(next)
+          return IMKBridgeClient.transportFailure(IMKSocket.Failure.peerClosed, operation: .commit, sent: true)
+        }
+        precondition(request.session != firstID && request.text == "next")
+        return .failure("secure_input")
+      })
+      owner = bridge
+      bridge.setTestSession(original)
+      let lost = await bridge.commit(text: "first", prep: original)
+      precondition(!lost.ok && lost.reason == "insert_unconfirmed")
+      for _ in 0..<500 where restores == 0 { try await Task.sleep(for: .milliseconds(2)) }
+      let denied = await bridge.commit(text: "next", prep: next)
+      precondition(!denied.ok && denied.reason == "secure_input" && restores == 1 && commits == 2)
+    }
+    // The same socket failure before dispatch must keep ordinary recovery.
+    for operation in [IMKRequest.Operation.prepare, .preview, .commit] {
+      for sent in [false, true] where !sent || operation != .commit {
+        let failure = IMKBridgeClient.transportFailure(IMKSocket.Failure.peerClosed, operation: operation, sent: sent)
+        precondition(!failure.ok && failure.reason == "bridge_timeout" && failure.reasonDetail == "peer_closed")
+      }
+    }
+  }
+
+  @MainActor private static func workspaceRoundTrip() async throws {
+    final class Transcript: ASRSession {
+      var onPartialText: ((String) -> Void)?
+      func start() async throws {}
+      func sendAudioChunk(_ data: Data) {}
+      func finish(finalChunk: Data) async throws -> ASRResult { ASRResult(text: "测试草稿") }
+      func cancel() {}
+    }
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
+    // Switching away and back before prepare completes is invisible to the IME.
+    // A same-process activation is allowed. Secure input must discard any draft.
+    for deferred in [false, true] {
+      let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: deferred)
+      for switched in [true, false] {
+        for secure in [false, true] {
+          var sent: [IMKRequest.Operation] = []
+          let bridge = IMKBridgeClient(testExchange: { request in
+            sent.append(request.operation)
+            return IMKReply()
+          })
+          let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+          let apps = [prep.pid, switched ? prep.pid + 1 : prep.pid, prep.pid]
+          let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: apps, secure: secure)
+          for _ in 0..<500 where sent.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+          precondition(sent == [switched || secure ? .restore : .commit],
+                       "Unexpected submission after activation sequence \(apps), secure=\(secure): \(sent)")
+          if secure {
+            precondition(coordinator.history.isEmpty)
+          } else if switched {
+            let record = coordinator.history.first
+            precondition(record?.delivered == false && record?.failReason == "focus_changed")
+            guard case .fallback(let id, "测试草稿", _, _, false, _, false) = vm.state else { preconditionFailure() }
+            let board = coordinator.testPasteboard
+            defer { board.releaseGlobally() }
+            vm.copyFallback(id: id)
+            precondition(board.string(forType: .string) == "测试草稿" && sent == [.restore])
+          } else {
+            precondition(coordinator.history.first?.delivered == true)
+          }
+        }
+      }
+    }
+  }
+
+  @MainActor private static func unconfirmedInsertion() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
+    // Whether the editor gives no evidence or the reply vanishes in transit,
+    // preserve the draft and clipboard until the user checks the field.
+    let failures: [IMKSocket.Failure] = [.readTimeout, .peerClosed, .framing, .cancelled]
+    let replies = [IMKReply.failure("insert_unconfirmed", detail: "no_commit_evidence")] +
+      failures.map { IMKBridgeClient.transportFailure($0, operation: .commit, sent: true) }
+    for reply in replies {
+      for deferred in [false, true] {
+        for autoCopy in [true, false] {
+          let text = "测试草稿 🎙️"
+          let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: deferred)
+          var commits = 0
+          let bridge = IMKBridgeClient(testExchange: { request in
+            if request.operation == .restore { return IMKReply() }
+            precondition(request.operation == .commit && request.text == text)
+            commits += 1
+            return reply
+          })
+          bridge.setTestSession(prep)
+          let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+          coordinator.settings.autoCopyOnFallback = autoCopy
+          let board = coordinator.testPasteboard
+          defer { board.releaseGlobally() }
+          board.setString("previous", forType: .string)
+          let result = await bridge.commit(text: text, prep: prep)
+          let vm = coordinator.testInsertionFallback(result, text: text, prep: prep)
+          precondition(board.string(forType: .string) == "previous", "Unconfirmed insertion overwrote clipboard")
+          guard case .fallback(let id, let draft, let title, _, false, false, false) = vm.state else {
+            preconditionFailure("Expected a copyable draft without retry or automatic copy")
+          }
+          precondition(title == L("请检查原输入框，确认是否已填入", "Check the original field for your text"))
+          precondition(vm.isPresented && draft == text && coordinator.history.count == 1)
+          let record = coordinator.history[0]
+          precondition(!record.delivered && record.finalText == text && record.failReason == "insert_unconfirmed")
+          precondition(record.failDetail == reply.reasonDetail)
+          vm.onRetryFallback?()
+          precondition(vm.isPresented && commits == 1)
+          vm.copyFallback(id: id)
+          precondition(board.string(forType: .string) == text && commits == 1)
+        }
       }
     }
   }
@@ -394,6 +536,7 @@ enum AudioLifecycleTests {
       ("bridge_timeout", nil, [.beforeCommit]),
       ("focus_changed", "session_unknown", [.afterCommit]),
       ("focus_changed", "client_changed", []),
+      ("insert_unconfirmed", "no_commit_evidence", []),
       ("secure_input", nil, []), ("no_client", nil, [.beforeCommit, .afterCommit, .afterInlineCommit]), ("incomplete", nil, [])
     ]
     for phase in [Phase.coldOnly, .beforeCommit, .afterCommit, .afterInlineCommit] {

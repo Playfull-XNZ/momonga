@@ -159,7 +159,7 @@ struct OnboardingView: View {
     case .welcome:
       VStack(spacing: 26) {
         GuideWelcomeArt()
-        heading(L("欢迎使用小飞鼠", "Welcome to Momonga"),
+        heading(L("小飞鼠，一个有点洁癖的Mac原生输入法", "Welcome to Momonga"),
                 L("完成输入法启用与拼音方案选择，并按需配置语音听写。",
                   "Enable the input method, choose a Pinyin scheme, and optionally set up voice dictation."))
         CandidatePreview(appearance: .init(capsulePlacement: "inline_right")).frame(height: 112)
@@ -192,7 +192,7 @@ struct OnboardingView: View {
   private func heading(_ title: String, _ detail: String) -> some View {
     VStack(spacing: 10) {
       Text(title)
-        .font(.system(size: step == .welcome ? 34 : 28, weight: .bold, design: .rounded))
+        .font(.system(size: step == .welcome ? 30 : 28, weight: .bold, design: .rounded))
         .accessibilityAddTraits(.isHeader)
       Text(detail)
         .font(.system(size: 14))

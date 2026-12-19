@@ -458,7 +458,7 @@ final class IMKSocket: @unchecked Sendable {
     }
   }
 
-  func exchange(_ request: IMKRequest, timeout: TimeInterval? = nil) throws -> IMKReply {
+  func exchange(_ request: IMKRequest, timeout: TimeInterval? = nil, onSent: () -> Void = {}) throws -> IMKReply {
     let connectStart = ProcessInfo.processInfo.systemUptime
     let deadline = timeout.map { min(request.deadline, connectStart + $0) } ?? request.deadline
     let connectDeadline = min(deadline, connectStart + 0.6)
@@ -499,6 +499,8 @@ final class IMKSocket: @unchecked Sendable {
     }
     guard IMKEndpoint.ime.accepts(fd) else { throw Failure.peerAuth }
     try send(request, until: deadline)
+    // Only a complete frame can be dispatched by the receiver.
+    onSent()
     return try read(until: deadline)
   }
 
