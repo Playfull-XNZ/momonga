@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Display preferences shared by the companion and the input method. No Rime deployment is required.
@@ -77,11 +78,27 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
 
   // Backups must surface unreadable preferences. Only the live UI falls back.
   static func read(from file: URL) throws -> Self {
-    let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-    guard info.isRegularFile == true, let size = info.fileSize, size <= 16_384 else {
+    try decode(contents(of: file))
+  }
+
+  static func decode(_ data: Data) throws -> Self {
+    try JSONDecoder().decode(Self.self, from: data).normalized
+  }
+
+  // Check the opened file, not cached URL metadata or a path a writer may replace.
+  static func contents(of file: URL) throws -> Data {
+    let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw CocoaError(errno == ENOENT ? .fileReadNoSuchFile : .fileReadUnknown) }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, (1...16_384).contains(info.st_size) else {
       throw CocoaError(.fileReadCorruptFile)
     }
-    return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)).normalized
+    var data = Data(count: Int(info.st_size) + 1)
+    let count = data.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+    guard count == info.st_size else { throw CocoaError(.fileReadCorruptFile) }
+    data.removeLast()
+    return data
   }
 
   func save(in home: URL) throws {

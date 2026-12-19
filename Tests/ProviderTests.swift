@@ -15,6 +15,7 @@ enum ProviderTests {
     try await verifyDestinations()
     verifyPolish()
     try await verifyFinalResults()
+    try await verifyStreamingCancellation()
     try await verifyTimeoutAndProviders()
     await verifyCredentials()
   }
@@ -408,6 +409,15 @@ enum ProviderTests {
     precondition(AIPolishService.stripThinkingTags("draft reasoning</think>hello") == "draft reasoning</think>hello")
     precondition(AIPolishService.stripThinkingTags("Use <think> tag in XML") == "Use <think> tag in XML")
     precondition(AIPolishService.stripThinkingTags("<think>unclosed reasoning") == "")
+    for count in 0...8 {
+      for space in ["", " ", "\n\t", "　"] {
+        let prefix = String(repeating: space + "<think>draft</think>", count: count)
+        for answer in ["中文", "x <think>y</think>", "</think>", "👩‍💻"] {
+          let text = AIPolishService.stripThinkingTags(prefix + answer)
+          precondition(text == answer && AIPolishService.stripThinkingTags(text) == text)
+        }
+      }
+    }
 
     // ServiceEndpoint rejects percent-encoded host tricks and brackets IPv6 hosts in origin.
     precondition(ServiceEndpoint("https://example.com%2f@evil.test/v1") == nil)
@@ -459,7 +469,84 @@ enum ProviderTests {
     precondition(AIPolishService.completedChatText(["choices": [["finish_reason": "stop", "message": ["content": " "]]]]) == nil)
   }
 
+  @MainActor private static func verifyStreamingCancellation() async throws {
+    for provider in [WebSocketASRSession.Provider.doubao, .dashscope] {
+      // The first terminal packet wins. An explicit cancel also suppresses
+      // queued notifications and prevents later readers seeing old text.
+      for sequence in 0..<81 {
+        let session = WebSocketASRSession(provider: provider)
+        var errors = 0
+        session.onError = { _ in errors += 1 }
+        let events = [1, 3, 9, 27].map { sequence / $0 % 3 }
+        for (index, event) in events.enumerated() {
+          switch event {
+          case 0: session.complete { .success(ASRResult(text: String(index))) }
+          case 1: session.fail(URLError(index == 0 ? .timedOut : .networkConnectionLost))
+          default: session.cancel()
+          }
+        }
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let cancelled = events.contains(2)
+        precondition(errors == (!cancelled && events.first == 1 ? 1 : 0))
+        do {
+          let result = try await session.waitForFinal(timeout: 1)
+          precondition(!cancelled && events.first == 0 && result.text == "0")
+        } catch is CancellationError { precondition(cancelled) }
+        catch let error as URLError { precondition(!cancelled && events.first == 1 && error.code == .timedOut) }
+      }
+      for cancel in [true, false] {
+        let stream = WebSocketASRSession(provider: provider)
+        var errors = 0
+        stream.onError = { _ in errors += 1 }
+        stream.fail(URLError(.networkConnectionLost))
+        if cancel { stream.cancel() }
+        stream.fail(URLError(.timedOut))
+        await withCheckedContinuation { continuation in
+          DispatchQueue.main.async { continuation.resume() }
+        }
+        precondition(errors == (cancel ? 0 : 1))
+        do {
+          _ = try await stream.waitForFinal()
+          preconditionFailure("A failed stream produced a transcript")
+        } catch is CancellationError { precondition(cancel) }
+        catch let error as URLError { precondition(!cancel && error.code == .networkConnectionLost) }
+      }
+
+      let stream = WebSocketASRSession(provider: provider)
+      let waits = (0..<4).map { _ in Task { try await stream.waitForFinal(timeout: 1) } }
+      waits[0].cancel()
+      for wait in waits {
+        do {
+          _ = try await wait.value
+          preconditionFailure("A waiter survived cancellation of this request")
+        } catch is CancellationError {}
+      }
+    }
+  }
+
   private static func verifyFinalResults() async throws {
+    // Overlapping waits used to replace a pending continuation. The first timeout
+    // must release every observer, and subsequent waits must see that same error.
+    for count in [2, 4] {
+      for useDoubao in [false, true] {
+        let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+        let dash = DashScopeRealtimeASRSession(settings: AppSettings(), credential: { _ in "" })
+        let check: @Sendable () async throws -> Void = {
+          do {
+            if useDoubao { _ = try await doubao.waitForFinal(timeout: 0.03) }
+            else { _ = try await dash.waitForFinal(timeout: 0.03) }
+            preconditionFailure("Missing timeout")
+          } catch let error as URLError { precondition(error.code == .timedOut) }
+        }
+        try await AsyncTimeout.run(seconds: 2) {
+          try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<count { group.addTask(operation: check) }
+            try await group.waitForAll()
+          }
+          try await check()
+        }
+      }
+    }
     let session = URLSession(configuration: .ephemeral)
     defer { session.invalidateAndCancel() }
     let stopped = session.dataTask(with: URL(fileURLWithPath: "/dev/null"))
@@ -591,6 +678,14 @@ enum ProviderTests {
   }
 
   private static func verifyTimeoutAndProviders() async throws {
+    let early = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await AsyncTimeout.run(seconds: 1, operation: { () -> Bool in
+        preconditionFailure("Already-cancelled request started work")
+      })
+    }
+    do { _ = try await early.value; preconditionFailure("Expected cancellation before launch") }
+    catch is CancellationError {}
     // 1. Non-blocking detached timeout invokes onTimeout BEFORE resuming the caller, even when
     // the underlying async task ignores cancellation.
     let timeoutFired = LockBox(false)

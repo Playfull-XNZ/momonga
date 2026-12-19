@@ -126,7 +126,7 @@ final class SquirrelDictationBridge {
   private weak var lastDeactivatedController: SquirrelInputController?
   private var lastDeactivatedBundle: String = ""
   private var lastDeactivatedUptime: TimeInterval = 0
-  private var pendingRestore: (source: String, bounceSource: String?, forceCheck: Bool, work: DispatchWorkItem)?
+  private var pendingRestore: Session?
   private var restoreVerifyWork: DispatchWorkItem?
   private var lastNonMomongaRestoreUptime: TimeInterval = 0
   private var lastNonMomongaRestoreTarget: String = ""
@@ -372,11 +372,7 @@ final class SquirrelDictationBridge {
     restoreVerifyWork = nil
     menuToggle = nil
     if let s = session { end(s) }
-    if let pending = pendingRestore {
-      pending.work.cancel()
-      pendingRestore = nil
-      performRestore(to: pending.source, bounceSource: pending.bounceSource, forceCheck: pending.forceCheck)
-    }
+    restorePendingSource()
     isBouncing = false
     transitionGraceUntil = 0
     clearLastDeactivatedController()
@@ -574,10 +570,15 @@ final class SquirrelDictationBridge {
     }
   }
 
-  private func end(_ s: Session) {
+  private func end(_ s: Session, deferRestore: Bool = false) {
     guard session === s else { return }
-    let wasBouncing = isBouncing
     session = nil
+    // A reply or setMarkedText can synchronously prepare another session.
+    // Publish the return source before either callback can take ownership.
+    if s.switched, !s.previousSource.isEmpty {
+      s.restoreForceCheck = s.restoreForceCheck || isBouncing || s.bounced
+      pendingRestore = s
+    }
     s.visiblePreviewID = nil
     s.expiry?.cancel()
     s.expiry = nil
@@ -599,33 +600,14 @@ final class SquirrelDictationBridge {
     if let ctrl = s.controller, ctrl.dictationClientIdentity == s.clientID {
       ctrl.clearDictationMarkedText()
     }
-    // Re-check after potential XPC spin: if a new session started during clearDictationMarkedText(),
-    // do not restore an older input source over it.
-    guard session == nil, pendingRestore == nil else { return }
-    if s.switched, !s.previousSource.isEmpty {
-      performRestore(
-        to: s.previousSource,
-        bounceSource: s.bounceSourceID,
-        forceCheck: wasBouncing || s.bounced || s.restoreForceCheck
-      )
-    }
+    if !deferRestore, pendingRestore === s { restorePendingSource() }
   }
 
-  private func schedulePostCommitRestore(previous: String, bounceSource: String?, forceCheck: Bool) {
-    pendingRestore?.work.cancel()
+  private func restorePendingSource() {
+    guard session == nil, let pending = pendingRestore else { return }
     pendingRestore = nil
-    restoreVerifyWork?.cancel()
-    restoreVerifyWork = nil
-    var workRef: DispatchWorkItem?
-    let work = DispatchWorkItem { [weak self] in
-      guard let self, let pending = self.pendingRestore, pending.work === workRef else { return }
-      self.pendingRestore = nil
-      guard self.session == nil else { return }
-      self.performRestore(to: previous, bounceSource: bounceSource, forceCheck: forceCheck)
-    }
-    workRef = work
-    pendingRestore = (source: previous, bounceSource: bounceSource, forceCheck: forceCheck, work: work)
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+    performRestore(to: pending.previousSource, bounceSource: pending.bounceSourceID,
+                   forceCheck: pending.restoreForceCheck)
   }
 
   private func performRestore(to previous: String, bounceSource: String?, forceCheck: Bool) {
@@ -791,38 +773,11 @@ final class SquirrelDictationBridge {
       }
       latestPrepare = req.issued
 
-      var inheritedSource: String?
-      var inheritedSwitched = false
-      var inheritedBounceSource: String?
-      var inheritedForceCheck = false
-      let hadPendingRestore = (pendingRestore != nil)
-      if let pending = pendingRestore {
-        pending.work.cancel()
-        pendingRestore = nil
-        inheritedSource = pending.source
-        inheritedSwitched = true
-        inheritedBounceSource = pending.bounceSource
-        inheritedForceCheck = pending.forceCheck
-      }
       restoreVerifyWork?.cancel()
       restoreVerifyWork = nil
 
       if let old = session {
-        let oldWasBouncing = isBouncing
-        if old.switched, !old.previousSource.isEmpty {
-          if inheritedSource == nil {
-            inheritedSource = old.previousSource
-          }
-          inheritedSwitched = true
-          old.switched = false
-        }
-        if let oldBounce = old.bounceSourceID {
-          inheritedBounceSource = oldBounce
-        }
-        if oldWasBouncing || old.bounced || old.restoreForceCheck {
-          inheritedForceCheck = true
-        }
-        end(old)
+        end(old, deferRestore: true)
         guard listener != nil else { return }
         guard req.issued == latestPrepare else {
           if req.valid && socket.connected {
@@ -831,38 +786,33 @@ final class SquirrelDictationBridge {
           return
         }
         guard req.valid, socket.connected else {
-          if inheritedSwitched, let src = inheritedSource, !src.isEmpty,
-             session == nil, pendingRestore == nil {
-            performRestore(to: src, bounceSource: inheritedBounceSource, forceCheck: inheritedForceCheck)
-          }
+          restorePendingSource()
           return
         }
       }
 
       let currentSource = currentInputSourceID() ?? ""
       let recentRestore = isRecentRestorePending
+      let inherited = pendingRestore
+      pendingRestore = nil
+      var inheritedSource = inherited?.previousSource
       if inheritedSource == nil, recentRestore,
          currentSource.hasPrefix(Self.momongaPrefix),
          !lastNonMomongaRestoreTarget.isEmpty {
         inheritedSource = lastNonMomongaRestoreTarget
-        inheritedSwitched = true
       }
       if inheritedSource == nil,
-         !hadPendingRestore,
          let fallback = req.fallbackPreviousSource,
          !fallback.isEmpty,
          fallback != currentSource,
          currentSource.hasPrefix(Self.momongaPrefix) {
         inheritedSource = fallback
-        inheritedSwitched = true
       }
 
       let s = Session(req, previousSource: inheritedSource ?? currentSource)
-      if inheritedSwitched {
-        s.switched = true
-      }
-      s.bounceSourceID = inheritedBounceSource
-      s.restoreForceCheck = inheritedForceCheck
+      s.switched = inheritedSource != nil
+      s.bounceSourceID = inherited?.bounceSourceID
+      s.restoreForceCheck = inherited?.restoreForceCheck ?? false
       session = s
       let expiry = DispatchWorkItem { [weak self, weak s] in
         if let s { self?.end(s) }
@@ -1135,15 +1085,13 @@ final class SquirrelDictationBridge {
     activationMs: Int,
     reply: @escaping Reply
   ) {
-    let restoreSource: String? = (s.switched && !s.previousSource.isEmpty) ? s.previousSource : nil
-    let bounceSource = s.bounceSourceID
-    let didBounce = s.bounced || s.restoreForceCheck
-    s.switched = false
     s.pendingReply = nil
-    end(s)
+    end(s, deferRestore: true)
     reply(IMKReply(ok: ok, reason: reason, reasonDetail: ok ? nil : reasonDetail, activationMs: activationMs))
-    if let previous = restoreSource {
-      schedulePostCommitRestore(previous: previous, bounceSource: bounceSource, forceCheck: didBounce)
+    guard pendingRestore === s else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak s] in
+      guard let self, let s, self.pendingRestore === s else { return }
+      self.restorePendingSource()
     }
   }
 

@@ -100,9 +100,12 @@ struct InstanceProperties {
   }
 
   static func checkForwarding() {
+    let launchModes = [([], true), (["--background"], false),
+                       (["--momonga-update", UUID().uuidString], false),
+                       (["--momonga-update", "invalid"], true)]
     for token in [UUID().uuidString, "invalid", ""] {
       for page in ["appearance", "voice", ""] {
-        for flags in [[], ["--background"], ["--momonga-update", UUID().uuidString]] {
+        for (flags, foreground) in launchModes {
           let args = flags + ["--tab", page, "--menu-toggle", token]
           var trace: [String] = []
           LaunchHandoff.forward(args, post: { name, object, info in
@@ -110,10 +113,38 @@ struct InstanceProperties {
           }, activate: { trace.append("activate") })
           var expected: [String] = []
           if UUID(uuidString: token) != nil { expected.append("MomongaControlNotification|\(token)|") }
-          if flags.isEmpty { expected += ["MomongaOpenWindowNotification||\(page)", "activate"] }
+          if foreground { expected += ["MomongaOpenWindowNotification||\(page)", "activate"] }
           precondition(trace == expected, "\(args) produced \(trace)")
         }
       }
+    }
+  }
+
+  static func checkLockRecovery() throws {
+    for endpoint in [IMKEndpoint.studio, .ime] {
+      let cache = file("blocked-cache"), temp = file("blocked-temp")
+      func acquire() -> IMKEndpoint.InstanceLock { endpoint.acquireInstanceLock(in: cache, temporary: temp) }
+      try signalFile("blocked-cache")
+      try signalFile("blocked-temp")
+      guard case .unavailable = acquire() else { preconditionFailure("Opened blocked lock") }
+      try FileManager.default.removeItem(at: temp)
+      try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+      let fallback = acquire()
+      if endpoint == .ime {
+        guard case .acquired = fallback else { preconditionFailure("IME fallback failed") }
+      } else {
+        guard case .unavailable = fallback else { preconditionFailure("Unexpected studio fallback") }
+      }
+      try FileManager.default.removeItem(at: cache)
+      if endpoint == .ime {
+        guard case .alreadyLocked = acquire() else { preconditionFailure("Recovery admitted concurrent owners") }
+      }
+      fallback.release()
+      let recovered = acquire()
+      guard case .acquired(let files) = recovered else { preconditionFailure("Leaked lock on recovery") }
+      precondition(files.count == (endpoint == .ime ? 2 : 1))
+      recovered.release()
+      for path in [cache, temp] { try FileManager.default.removeItem(at: path) }
     }
   }
 
@@ -122,6 +153,8 @@ struct InstanceProperties {
     let pid = getpid()
     if getpgrp() != pid { precondition(setpgid(0, 0) == 0) }
     precondition(pid > 1 && getpgrp() == pid && getpgid(getppid()) != pid)
+    let owner = IMKEndpoint.studio.acquireInstanceLock(in: file("studio"), temporary: root)
+    guard case .acquired = owner else { preconditionFailure("Missing original owner") }
     let task = try TrustedUpdate.Swap.spawnDetachedShell(arguments: ["-c", """
       set -eu
       cd "$WORK"
@@ -148,8 +181,37 @@ struct InstanceProperties {
       p.waitUntilExit()
       precondition(p.terminationReason == .uncaughtSignal)
       precondition(p.terminationStatus == (mode == "term" ? SIGTERM : SIGKILL))
+      // A surviving updater must not inherit the dead owner's lock.
+      let next = IMKEndpoint.studio.acquireInstanceLock(in: file("studio"), temporary: root)
+      guard case .acquired = next else { preconditionFailure("Updater retained the studio lock") }
+      guard case .alreadyLocked = IMKEndpoint.studio.acquireInstanceLock(in: file("studio"), temporary: root) else {
+        preconditionFailure("Two successors admitted")
+      }
       try signalFile("\(mode).release")
       waitFor("\(mode).done")
+      next.release()
+    }
+  }
+
+  static func checkLaunchReceipts() throws {
+    let id = UUID()
+    let stage = TrustedUpdate.Swap.directory(for: Bundle.main.bundleURL, id: id)
+    precondition(stage.path.hasPrefix(root.path + "/"))
+    try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+    let receipt = stage.appendingPathComponent("ready")
+    for state in ["prepared\n", "switching\n", "launching", "recovering\n", "rolled-back\n", "launching\n"] {
+      try Data(state.utf8).write(to: stage.appendingPathComponent("state"))
+      for token in ["invalid", UUID().uuidString, id.uuidString] {
+        let p = try launch(["ack", "--momonga-update", token])
+        p.waitUntilExit()
+        precondition(p.terminationStatus == 0)
+        if state == "launching\n" && token == id.uuidString {
+          let pid = try String(contentsOf: receipt, encoding: .utf8)
+          precondition(pid == String(p.processIdentifier))
+        } else {
+          precondition(!FileManager.default.fileExists(atPath: receipt.path))
+        }
+      }
     }
   }
 
@@ -160,13 +222,16 @@ struct InstanceProperties {
       switch args[2] {
       case "contend": try contend(args[3], Int(args[4])!)
       case "teardown": try terminateGroup(args[3])
+      case "ack": TrustedUpdate.acknowledgeLaunch()
       default: preconditionFailure()
       }
       return
     }
     try checkRaces()
+    try checkLockRecovery()
     checkForwarding()
     try checkGroups()
+    try checkLaunchReceipts()
     print("Single-instance races, handoff and update process groups passed")
   }
 }

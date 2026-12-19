@@ -65,7 +65,36 @@ enum CoreTests {
   }
 
   @MainActor private static func verifyDictationPreview(_ home: URL) async {
+    let frames = CandidatePreview.frames
+    precondition(frames.count == 10 && CandidatePreview.frameInterval * (frames.count - 1) < .milliseconds(1200))
+    let paired = DictationDemo()
+    let counts = DictationDemo.partials.count
+    let timing = CandidatePreview.pairedFrames
+    precondition(CandidatePreview.endHold == .seconds(15))
+    precondition(timing.first?.offset == .zero && timing.last?.offset == .milliseconds(1035))
+    for _ in 0..<2 {
+      var keys: [Int] = [], words: [Int] = []
+      for frame in timing {
+        let text = frames[frame.key]
+        if keys.last != frame.key {
+          precondition(frame.offset == CandidatePreview.frameInterval * frame.key)
+          keys.append(frame.key)
+        }
+        if words.last != frame.speech {
+          precondition(frame.offset == .milliseconds(1035) * frame.speech / counts)
+          words.append(frame.speech)
+          paired.show(step: frame.speech)
+        }
+        if frame.offset == .zero { precondition(paired.partial.isEmpty && paired.elapsed == 0) }
+        precondition(text.filter { $0 != " " } == String("xiaofeishu".prefix(frame.key + 1)) && text.last != " ")
+        precondition(paired.playing == (text != "xiao fei shu"))
+        precondition((paired.partial == DictationDemo.text) == !paired.playing)
+      }
+      precondition(keys == Array(frames.indices) && words == Array(0...counts))
+      precondition(paired.elapsed == DictationDemo.seconds)
+    }
     let demo = DictationDemo()
+    precondition(demo.step == 0 && demo.elapsed == 0 && demo.partial.isEmpty)
     await demo.play(reduceMotion: true)
     precondition(!demo.playing && demo.elapsed == DictationDemo.seconds && demo.partial == DictationDemo.text)
     let readme = try! String(contentsOfFile: "README.md", encoding: .utf8)

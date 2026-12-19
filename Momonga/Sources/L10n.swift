@@ -32,10 +32,6 @@ final class L10n: ObservableObject, @unchecked Sendable {
     lock.withLock { _isEnglish }
   }
 
-  var resolvedCode: String {
-    isEnglish ? "en" : "zh-Hans"
-  }
-
   var locale: Locale {
     Locale(identifier: isEnglish ? "en_US" : "zh_Hans_CN")
   }

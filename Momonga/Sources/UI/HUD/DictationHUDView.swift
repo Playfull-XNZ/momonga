@@ -70,15 +70,20 @@ final class DictationDemo {
   var partial: String { step == 0 ? "" : Self.partials[step - 1] }
   var elapsed: Int { Self.seconds * step / Self.partials.count }
 
+  func show(step: Int) {
+    if step == 0 { wave.reset() }
+    self.step = step
+    if playing { wave.inputLevel = [0.62, 0.97, 0.54, 0.35, 0.8, 0.24, 0.91][step % 7] }
+  }
+
   func play(reduceMotion: Bool) async {
-    wave.reset()
-    step = reduceMotion ? Self.partials.count : 0
-    guard !reduceMotion else { return }
-    for index in Self.partials.indices {
-      wave.inputLevel = [0.62, 0.97, 0.54, 0.35, 0.8, 0.24, 0.91][index % 7]
-      do { try await Task.sleep(for: .milliseconds(Self.seconds * 1000 / Self.partials.count)) }
+    let count = Self.partials.count
+    guard !reduceMotion else { show(step: count); return }
+    let start = ContinuousClock.now
+    for index in 0...count {
+      do { try await Task.sleep(until: start + .seconds(Self.seconds) * index / count, clock: .continuous) }
       catch { return }
-      step = index + 1
+      show(step: index)
     }
   }
 }
@@ -87,8 +92,6 @@ struct VoicePillPreview: View {
   let appearance: CandidateAppearance
   let demo: DictationDemo
   var maxWidth: CGFloat = HUDMetrics.maxPillWidth
-  var replay = 0
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorScheme) private var scheme
 
   private var previewScheme: ColorScheme {
@@ -104,9 +107,6 @@ struct VoicePillPreview: View {
       .environment(\.colorScheme, previewScheme)
       .accessibilityElement(children: .ignore)
       .accessibilityLabel(DictationDemo.text)
-      .task(id: "\(reduceMotion)-\(replay)") {
-        await demo.play(reduceMotion: reduceMotion)
-      }
       .allowsHitTesting(false)
   }
 }

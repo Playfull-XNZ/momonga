@@ -18,7 +18,7 @@ struct RecognitionPage: View {
     ) {
       FormSection(title: L("引擎", "Engine")) {
         Button {
-          withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { showModelGuide.toggle() }
+          withAnimation(ChoiceTile.selectionAnimation(reduceMotion: reduceMotion)) { showModelGuide.toggle() }
         } label: {
           HStack(spacing: 4) {
             Text(showModelGuide ? L("收起对比", "Hide Comparison") : L("方案对比", "Compare Options"))
@@ -73,7 +73,7 @@ struct RecognitionPage: View {
         CloudASRSettings(coordinator: coordinator, nav: nav)
       }
     }
-    .animation(.snappy(duration: 0.22), value: settings.asrProvider)
+    .animation(ChoiceTile.selectionAnimation(reduceMotion: reduceMotion), value: settings.asrProvider)
     .onAppear {
       if settings.asrProvider.isLocal {
         lastLocalProvider = settings.asrProvider
@@ -574,7 +574,7 @@ private struct LocalASRSettings: View {
           QwenModelRow(
             option: option,
             isSelected: !isAppleActive && selectedModelID == option.id,
-            isInstalled: modelManager.isInstalled(option.id),
+            availability: modelManager.state(of: option.id),
             installedSize: modelManager.installedSizeString(for: option.id),
             isInstallingThis: modelManager.activeInstallModelID == option.id,
             isUninstallingThis: modelManager.isUninstalling(option.id),
@@ -706,8 +706,6 @@ private struct LocalASRSettings: View {
               .disabled(busy)
             } else if modelManager.isInstalled(selectedModelID) {
               StatusPill(text: L("已就绪", "Ready"), color: .ok, symbol: "checkmark")
-            } else {
-              StatusPill(text: L("未安装", "Not Installed"), color: .secondary)
             }
           }
         }
@@ -742,20 +740,18 @@ private struct LocalASRSettings: View {
       }
       .disabled(busy)
     } message: {
-      if let opt = pendingUninstall {
-        let size = modelManager.installedSizeString(for: opt.id) ?? opt.estimatedSize
-        Text(L(
-          "将删除 \(size) 的模型文件。若无其他已安装模型，将一并移除本地运行环境。",
-          "This deletes \(size) of model files. If no other models remain, the local runtime will also be removed."
-        ))
-      }
+      Text(L("将删除此模型的本地文件。删除最后一个模型时，运行环境也会一并移除。",
+             "Deletes the model files and removes the runtime if this is the last model."))
     }
   }
 
   private var localStorageTrailing: String {
     if modelManager.totalDiskBytes > 0 {
       let size = QwenLocalModelManager.formatBytes(modelManager.totalDiskBytes)
-      return L("免费 · 已占 \(size)", "Free · \(size) used")
+      if !QwenModelOption.catalog.contains(where: { modelManager.state(of: $0.id) != .missing }) {
+        return L("本地文件 · \(size)", "Local files · \(size)")
+      }
+      return L("模型与运行环境 · \(size)", "Models & runtime · \(size)")
     }
     return L("免费", "Free")
   }
@@ -772,15 +768,17 @@ private struct LocalASRSettings: View {
 
   private var runtimeStatusDetail: String {
     if modelManager.activeInstallModelID != nil {
-      return L("正在下载模型并配置本地运行环境", "Downloading model and setting up local runtime")
+      return modelManager.installPhase
     }
     if modelManager.workerLoaded {
       return L("模型已加载至内存", "Model loaded in memory")
     }
-    if modelManager.isInstalled(selectedModelID) {
-      return L("已安装，当前未占用内存", "Installed · Not using memory")
+    switch modelManager.state(of: selectedModelID) {
+    case .ready: return L("已安装，当前未占用内存", "Installed · Not using memory")
+    case .downloaded: return L("完成安装后即可离线使用", "Finish setup to use the downloaded model")
+    case .incomplete: return L("修复模型后即可离线使用", "Repair the model to use it offline")
+    case .missing: return L("安装任意模型即可离线使用", "Install a model to dictate offline")
     }
-    return L("安装任意模型即可离线使用", "Install a model to dictate offline")
   }
 }
 
@@ -864,10 +862,11 @@ private struct AppleDictationRow: View {
   }
 }
 
-private struct QwenModelRow: View {
+struct QwenModelRow: View {
   let option: QwenModelOption
   let isSelected: Bool
-  let isInstalled: Bool
+  let availability: LocalModelState
+  private var isInstalled: Bool { availability == .ready }
   let installedSize: String?
   let isInstallingThis: Bool
   let isUninstallingThis: Bool
@@ -901,25 +900,35 @@ private struct QwenModelRow: View {
             .controlSize(.small)
             .disabled(true)
         }
-      } else if state == .installed {
-        HStack(spacing: 8) {
-          StatusPill(
-            text: isSelected ? L("使用中", "Active") : L("已安装", "Installed"),
-            color: isSelected ? .ok : .secondary,
-            symbol: isSelected ? "checkmark" : nil
-          )
-          Button(L("删除", "Delete"), action: onUninstall)
-            .controlSize(.small)
-        }
       } else {
-        Button(L("安装", "Install"), action: onInstall)
-          .controlSize(.small)
-          .disabled(isBusyElsewhere)
+        HStack(spacing: 8) {
+          if isInstalled {
+            StatusPill(
+              text: isSelected ? L("使用中", "Active") : availability.actionTitle,
+              color: isSelected ? .ok : .secondary,
+              symbol: isSelected ? "checkmark" : nil
+            )
+          } else {
+            Button(availability.actionTitle, action: onInstall).disabled(isBusyElsewhere)
+          }
+          if availability != .missing {
+            Button(L("删除", "Delete"), action: onUninstall)
+          }
+        }
+        .controlSize(.small)
       }
     }
     .padding(.horizontal, Metrics.rowInset)
     .padding(.vertical, 12)
     .frame(minHeight: 58)
+  }
+
+  private var detail: String {
+    switch availability {
+    case .incomplete: L("本地文件不完整", "Incomplete model files")
+    case .downloaded: L("已下载", "Downloaded") + " · " + (installedSize ?? option.estimatedSize)
+    default: "\(option.spec) · \(installedSize ?? option.estimatedSize)"
+    }
   }
 
   private var rowInfo: some View {
@@ -961,7 +970,7 @@ private struct QwenModelRow: View {
           }
           .padding(.trailing, 8)
         } else {
-          Text("\(option.spec) · \(installedSize ?? option.estimatedSize)")
+          Text(detail)
             .font(.rowDetail)
             .foregroundStyle(.secondary)
         }

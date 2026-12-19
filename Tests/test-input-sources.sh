@@ -7,6 +7,6 @@ trap 'rm -rf "$work"' EXIT
 sed '/^import InputMethodKit$/d' MomongaIME/sources/InputSource.swift >"$work/Installer.swift"
 swiftc -parse-as-library "$work/Installer.swift" Tests/IMK/SourceProperties.swift -o "$work/test"
 "$work/test" >"$work/log"
-echo 'Input sources: 27 parent and script states, one default mode, registration, selection and ownership passed'
+echo 'Input sources: 27 catalog states, 192 duplicate histories, registration, selection and ownership passed'
 swiftc -parse-as-library -D CHECK_ICON_PROBE Tests/IMK/IconProbeWait.swift -o "$work/probe"
 "$work/probe"

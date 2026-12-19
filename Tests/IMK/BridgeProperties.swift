@@ -8,7 +8,82 @@ enum BridgeProperties {
     case preview, activate, sync, interrupt, stale, wrongSession, restore, commit
   }
 
+  // Keep the real 3.15 s cross-process wait in BridgeTests. Here vary the
+  // available bytes and deadline independently, without scheduling a slow peer.
+  private static func checkReadDeadline() throws {
+    let frame: [UInt8] = [0, 0, 0, 2, 52, 50] // length-prefixed JSON number 42
+    for count in 0...frame.count {
+      let complete = count == frame.count
+      let offsets: [TimeInterval] = complete ? [-1, 0, 0.8, 3.5, 4.5] : [-1, 0, 0.002]
+      for offset in offsets {
+        for cancel in [false, true] {
+          var pair: [Int32] = [-1, -1]
+          precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+          let reader = try IMKSocket(pair[0])
+          defer { close(pair[1]) }
+          if count > 0 {
+            precondition(frame.withUnsafeBytes { Darwin.send(pair[1], $0.baseAddress, count, 0) } == count)
+          }
+          if cancel { reader.cancel() }
+          let deadline = ProcessInfo.processInfo.systemUptime + offset
+          do {
+            let result: Int = try reader.read(until: deadline)
+            precondition(!cancel && complete && offset > 0 && result == 42)
+          } catch IMKSocket.Failure.readTimeout {
+            precondition(!cancel && (!complete || offset <= 0))
+            precondition(ProcessInfo.processInfo.systemUptime >= deadline)
+          } catch IMKSocket.Failure.cancelled {
+            precondition(cancel)
+          }
+        }
+      }
+    }
+  }
+
+  // The peer stops reading. A timeout before the first byte must leave no
+  // partial reply queued, so a new reply is decodable after pressure subsides.
+  private static func checkSendBackpressure() throws {
+    for cancel in [false, true] {
+      var pair: [Int32] = [-1, -1]
+      precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+      let writer = try IMKSocket(pair[0]), reader = try IMKSocket(pair[1])
+      var buffer = [UInt8](repeating: 0xff, count: 4096)
+      var pending = 0
+      while true {
+        let n = buffer.withUnsafeBytes { Darwin.send(pair[0], $0.baseAddress, $0.count, 0) }
+        if n < 0 && errno == EINTR { continue }
+        if n < 0 && errno == EAGAIN { break }
+        precondition(n > 0 && pending < 16 * 1024 * 1024)
+        pending += n
+      }
+      precondition(pending > 0)
+      if cancel { writer.cancel() }
+      let deadline = ProcessInfo.processInfo.systemUptime + 0.005
+      do {
+        try writer.send(41, until: deadline)
+        preconditionFailure("A blocked send must not report success")
+      } catch IMKSocket.Failure.cancelled {
+        precondition(cancel)
+        continue
+      } catch IMKSocket.Failure.sendTimeout {
+        precondition(!cancel && ProcessInfo.processInfo.systemUptime >= deadline)
+      }
+      while pending > 0 {
+        let n = buffer.withUnsafeMutableBytes { Darwin.recv(pair[1], $0.baseAddress, min(pending, $0.count), 0) }
+        if n < 0 && errno == EINTR { continue }
+        precondition(n > 0)
+        pending -= n
+      }
+      let resumed = ProcessInfo.processInfo.systemUptime + 2
+      try writer.send(42, until: resumed)
+      let value: Int = try reader.read(until: resumed)
+      precondition(value == 42)
+    }
+  }
+
   static func run() throws {
+    try checkReadDeadline()
+    try checkSendBackpressure()
     var fds: [Int32] = [0, 0]
     precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
     let socket = try IMKSocket(fds[0])
@@ -221,6 +296,51 @@ enum BridgeProperties {
         }
         precondition(!reply.ok && reply.reason == failure.expected, "\(boundary): \(reply)")
         precondition(!server.hasActiveSession && client.inserted.isEmpty && client.preview.isEmpty)
+        checked += 1
+      }
+    }
+    // Recycle the same app's proxy at each stage around a nested final
+    // transcript. A final submitted during preview must wait for it to unwind.
+    enum Recycle: CaseIterable { case none, preparing, previewing, inserting }
+    enum Outcome: CaseIterable { case finish, cancel, secure, changedPID }
+    for recycle in Recycle.allCases {
+      for outcome in Outcome.allCases {
+        defer { IMKTestEnvironment.secure = false; IMKTestEnvironment.target = previousTarget }
+        let first = SquirrelInputController(), second = SquirrelInputController(), id = UUID()
+        func replaceClient() {
+          server.controllerDidDeactivate(first)
+          first.hasActiveClient = false
+          server.controllerDidActivate(second, client: nil)
+        }
+        if recycle == .preparing { first.onPrepareForDictation = replaceClient }
+        if recycle == .inserting { first.onBeforeInsert = replaceClient }
+        server.controllerDidActivate(first, client: nil)
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101,
+                                     bundle: "example.first", switchNow: true)).ok)
+        let commit = IMKRequest(operation: .commit, session: id, text: "终稿")
+        var replies = [IMKReply]()
+        let owner = recycle == .preparing ? second : first
+        owner.onDuringPreview = { _ in
+          server.testInjectRequest(commit, socket: socket) { replies.append($0) }
+          precondition(replies.isEmpty)
+          if recycle == .previewing { replaceClient() }
+          switch outcome {
+          case .finish: break
+          case .cancel: precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+          case .secure: IMKTestEnvironment.secure = true
+          case .changedPID: IMKTestEnvironment.target.0 += 1
+          }
+          precondition(first.inserted.isEmpty && second.inserted.isEmpty)
+        }
+        let preview = send(IMKRequest(operation: .preview, session: id, text: "初稿"))
+        owner.onDuringPreview = nil
+        first.onPrepareForDictation = nil
+        first.onBeforeInsert = nil
+        precondition(!preview.ok && replies.count == 1 && replies[0].ok == (outcome == .finish))
+        precondition(!server.hasActiveSession && !send(commit).ok)
+        precondition(first.inserted == (outcome == .finish && recycle == .none ? ["终稿"] : []))
+        precondition(second.inserted == (outcome == .finish && recycle != .none ? ["终稿"] : []))
+        precondition(first.preview.isEmpty && second.preview.isEmpty)
         checked += 1
       }
     }

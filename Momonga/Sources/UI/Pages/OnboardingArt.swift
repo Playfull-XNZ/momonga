@@ -168,7 +168,8 @@ struct GuideSpeechDemo: View {
       .frame(height: 62)
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: count)
       .accessibilityHidden(true)
-      VoicePillPreview(appearance: .init(), demo: demo, replay: replay)
+      VoicePillPreview(appearance: .init(), demo: demo)
+        .task(id: "\(reduceMotion)-\(replay)") { await demo.play(reduceMotion: reduceMotion) }
         .frame(height: 52)
       HStack(spacing: 10) {
         Text(L("听写演示 · 未访问麦克风", "Dictation preview · Microphone not in use"))

@@ -76,12 +76,13 @@ final class RimeConfigManager: Sendable {
   // Reserve the writer during restore and reset. Ordinary appearance edits
   // do not wait on dictionary installs, sync or input method deployment.
   private static let restoring = OSAllocatedUnfairLock(initialState: false)
-  private var appearanceFile: URL { CandidateAppearance.url(in: home) }
+  private let appearanceFile: URL
 
   private static let managedBlockBegin = "# BEGIN SQUIRREL_APP_TERMS"
   private static let managedBlockEnd = "# END SQUIRREL_APP_TERMS"
 
   private let rimeDir: URL
+  private let compiledDefaultURL: URL
   private let frontendConfigURL: URL
   private let defaultCustomURL: URL
   private let wanxiangCustomURL: URL
@@ -105,7 +106,9 @@ final class RimeConfigManager: Sendable {
     self.request = request
     self.imePIDProvider = imePIDProvider
     self.syncNotifier = syncNotifier
+    appearanceFile = CandidateAppearance.url(in: home)
     rimeDir = home.appendingPathComponent("Library/Rime", isDirectory: true)
+    compiledDefaultURL = rimeDir.appendingPathComponent("build/default.yaml")
     frontendConfigURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
     wanxiangCustomURL = rimeDir.appendingPathComponent("wanxiang.custom.yaml")
@@ -178,30 +181,46 @@ final class RimeConfigManager: Sendable {
   }
 
   private struct SnapshotSource: Equatable, Sendable {
-    let appearance: CandidateAppearance
     let frontend, defaults, compiled, wanxiang, ice: Data
     let selection: PinyinScheme?
     let useIce: Bool
   }
 
-  // One immutable entry per manager. A timestamp or file size alone misses rapid rewrites.
-  private let snapshotCache = OSAllocatedUnfairLock<(SnapshotSource, RimeSettingsSnapshot)?>(initialState: nil)
+  // The Rime files and appearance JSON change independently. Compare bytes, not timestamps.
+  private typealias CacheEntry = (source: SnapshotSource, appearance: Data?, snapshot: RimeSettingsSnapshot)
+  private let snapshotCache = OSAllocatedUnfairLock<CacheEntry?>(initialState: nil)
 
   func loadSnapshot() -> RimeSettingsSnapshot {
     func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
-    let compiled = read(rimeDir.appendingPathComponent("build/default.yaml"))
+    let compiled = read(compiledDefaultURL)
     let cached = snapshotCache.withLock { $0 }
     lazy var buildDefText = String(data: compiled, encoding: .utf8) ?? ""
-    let selection = cached?.0.compiled == compiled ? cached?.0.selection : PinyinScheme.compiledSelection(in: buildDefText)
+    let selection = cached?.source.compiled == compiled ? cached?.source.selection : PinyinScheme.compiledSelection(in: buildDefText)
     let scheme = selection?.verified(at: rimeDir)
     let useIce = scheme == .ice || (scheme == nil && IcePinyin.isInstalled(at: rimeDir) && !isWanxiangInstalled())
-    let input = SnapshotSource(appearance: CandidateAppearance.load(in: home),
-                               frontend: read(frontendConfigURL), defaults: read(defaultCustomURL),
+    let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL),
                                compiled: compiled, wanxiang: read(wanxiangCustomURL),
                                ice: useIce ? read(iceCustomURL) : Data(), selection: selection, useIce: useIce)
-    if let cached, cached.0 == input { return cached.1 }
+    let bytes = try? CandidateAppearance.contents(of: appearanceFile)
+    var snap: RimeSettingsSnapshot
+    if let cached, cached.source == input {
+      if cached.appearance == bytes { return cached.snapshot }
+      snap = cached.snapshot
+    } else {
+      snap = parseSnapshot(input, compiled: buildDefText)
+    }
+    if let cached, cached.appearance == bytes {
+      snap.appearance = cached.snapshot.appearance
+    } else {
+      snap.appearance = (try? bytes.map(CandidateAppearance.decode)) ?? CandidateAppearance()
+    }
+    snapshotCache.withLock { [snap] in $0 = (input, bytes, snap) }
+    return snap
+  }
 
-    var snap = RimeSettingsSnapshot(appearance: input.appearance)
+  private func parseSnapshot(_ input: SnapshotSource, compiled buildDefText: String) -> RimeSettingsSnapshot {
+    var snap = RimeSettingsSnapshot()
+    let useIce = input.useIce
     let sqText = String(data: input.frontend, encoding: .utf8) ?? ""
     snap.asciiModeApps = asciiApps(in: sqText)
     let defaults = yamlValues(in: String(data: input.defaults, encoding: .utf8) ?? "")
@@ -210,15 +229,15 @@ final class RimeConfigManager: Sendable {
     let schemeText = useIce ? String(data: input.ice, encoding: .utf8) ?? "" : wxText
     let active = useIce ? yamlValues(in: schemeText) : wx
 
+    lazy var fallback = compiledDefaults(in: buildDefText)
     func action(_ key: String) -> AsciiSwitchAction {
-      let value = defaults["ascii_composer/switch_key/" + key]
-        ?? readCompiledYAMLValue(in: buildDefText, section: "switch_key", key: key) ?? ""
+      let value = defaults["ascii_composer/switch_key/" + key] ?? fallback[key] ?? ""
       return AsciiSwitchAction(rawValue: value.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))) ?? .commitCode
     }
     snap.shiftLAction = action("Shift_L")
     snap.shiftRAction = action("Shift_R")
     snap.capsLockAction = action("Caps_Lock")
-    if let v = defaults["menu/page_size"] ?? readCompiledYAMLValue(in: buildDefText, section: "menu", key: "page_size"),
+    if let v = defaults["menu/page_size"] ?? fallback["page_size"],
        let n = Int(v) { snap.pageSize = max(3, min(10, n)) }
 
     snap.pagingKeyPreset = detectPagingPreset(in: schemeText)
@@ -228,7 +247,6 @@ final class RimeConfigManager: Sendable {
     if let v = wx["translator/contextual_suggestions"] { snap.contextualSuggestions = v != "false" }
     if let n = wx["user_dict_guard/min_commits"].flatMap(Int.init) { snap.userDictGuardMinCommits = n }
     snap.backtickMiddleDot = wx["'punctuator/half_shape/`'"]?.contains("·") == true
-    snapshotCache.withLock { [snap] in $0 = (input, snap) }
     return snap
   }
 
@@ -253,32 +271,30 @@ final class RimeConfigManager: Sendable {
     return try String(contentsOf: url, encoding: .utf8)
   }
 
-  private func readCompiledYAMLValue(in text: String, section: String, key: String) -> String? {
-    guard !text.isEmpty else { return nil }
-    var inSection = false
-    var sectionIndent = -1
+  // Resolve all four fallbacks in one pass. A key's first nonempty value wins in its section.
+  private func compiledDefaults(in text: String) -> [String: String] {
+    var values = [String: String]()
+    var menu = Int.max, switches = Int.max
     for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
       if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
       let indent = line.prefix { $0 == " " }.count
-      if inSection && indent <= sectionIndent {
-        inSection = false
+      if indent <= menu { menu = trimmed == "menu:" ? indent : .max }
+      if indent <= switches { switches = trimmed == "switch_key:" ? indent : .max }
+      guard indent > menu || indent > switches, let colon = trimmed.firstIndex(of: ":") else { continue }
+      let key = String(trimmed[..<colon])
+      switch key {
+      case "Shift_L", "Shift_R", "Caps_Lock": guard indent > switches else { continue }
+      case "page_size": guard indent > menu else { continue }
+      default: continue
       }
-      if !inSection {
-        if trimmed == "\(section):" {
-          inSection = true
-          sectionIndent = indent
-        }
-        continue
-      }
-      let prefix = "\(key):"
-      if trimmed.hasPrefix(prefix) {
-        let rest = String(trimmed.dropFirst(prefix.count))
-        let clean = stripYAMLInlineComment(rest)
-        if !clean.isEmpty { return clean }
+      if values[key] == nil {
+        let value = stripYAMLInlineComment(String(trimmed[trimmed.index(after: colon)...]))
+        if !value.isEmpty { values[key] = value }
+        if values.count == 4 { break }
       }
     }
-    return nil
+    return values
   }
 
   private func patchedFiles(_ snap: RimeSettingsSnapshot, resetting reset: ResetScope?) throws -> [URL:Data] {
@@ -722,9 +738,6 @@ final class RimeConfigManager: Sendable {
     return path
   }
 
-  func iCloudSyncStatus() -> String {
-    isICloudSyncEnabled() ? L("已启用", "Enabled") : L("未启用", "Off")
-  }
 
   func openICloudSyncDirectory() {
     let url = iCloudSyncDirectoryURL()
@@ -1449,16 +1462,14 @@ final class RimeConfigManager: Sendable {
 
   private func patchBlockRange(in lines: [String]) -> Range<Int>? {
     guard let patchIdx = lines.firstIndex(where: { isPatchHeaderLine($0) }) else { return nil }
-    var end = patchIdx + 1
-    while end < lines.count {
-      let line = lines[end]
+    let start = patchIdx + 1
+    for i in start..<lines.count {
+      let line = lines[i]
+      if line.hasPrefix(" ") || line.hasPrefix("\t") { continue }
       let trimmed = line.trimmingCharacters(in: .whitespaces)
-      if !trimmed.isEmpty && !trimmed.hasPrefix("#") && !line.hasPrefix(" ") && !line.hasPrefix("\t") {
-        break
-      }
-      end += 1
+      if !trimmed.isEmpty && !trimmed.hasPrefix("#") { return start..<i }
     }
-    return (patchIdx + 1)..<end
+    return start..<lines.count
   }
 
   // Rime accepts slash paths and nested patch maps, including additive maps.

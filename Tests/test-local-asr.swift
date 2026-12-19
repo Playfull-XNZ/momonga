@@ -10,6 +10,10 @@ struct LocalASRTests {
   }
 
   static func main() async throws {
+    if CommandLine.arguments.last == "--upgrade" {
+      try await QwenLocalModelManager.checkUpgrade(root: URL(fileURLWithPath: CommandLine.arguments[1]))
+      return
+    }
     if #available(macOS 26, *) { try await SpeechProbe.checkStartup() }
     let fm = FileManager.default
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -34,9 +38,9 @@ struct LocalASRTests {
     precondition(!traversal.valid)
     rejected { try pinned.checkFiles(final, hashing: true) }
     try await pinned.verifyAndMark(stage)
-    precondition(pinned.ready(stage))
+    precondition(pinned.state(in: stage, runtimeReady: true) == .ready)
     try LocalASRRuntime.publish(stage, to: final)
-    precondition(pinned.ready(final))
+    precondition(pinned.state(in: final, runtimeReady: true) == .ready)
     let old = try String(contentsOf: weight, encoding: .utf8)
     precondition(old == "old")
     rejected { try LocalASRRuntime.publish(root.appendingPathComponent("missing"), to: final) }
@@ -52,7 +56,6 @@ struct LocalASRTests {
 
     let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     precondition(support.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/"))
-    try await QwenLocalModelManager.checkInstallIsolation(root: root, model: pinned)
     try await QwenLocalModelManager.checkSubprocessCancellation(root: root)
     try await QwenMLXWorkerManager.checkReplacements(root: root, python: python, script: script, model: pinned)
     try QwenMLXWorkerManager.checkShutdown(python: python, script: script)

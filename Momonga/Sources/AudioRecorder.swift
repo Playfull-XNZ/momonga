@@ -670,14 +670,6 @@ final class AudioRecorder {
     min(1.0, max(0.0, (bestRMS - 0.003) * 10.0))
   }
 
-  private static func isPackedSigned24BitPCM(_ asbd: AudioStreamBasicDescription) -> Bool {
-    asbd.mFormatID == kAudioFormatLinearPCM
-      && asbd.mBitsPerChannel == 24
-      && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) == 0
-      && (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
-      && (asbd.mFormatFlags & kAudioFormatFlagIsPacked) != 0
-  }
-
   @inline(__always)
   private static func decodeSigned24Bit(_ bytes: UnsafePointer<UInt8>, offset: Int, isBigEndian: Bool) -> Int32 {
     let b0 = bytes[offset]

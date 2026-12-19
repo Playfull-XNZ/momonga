@@ -136,12 +136,18 @@ enum HotKeyManagerTests {
 
   @MainActor private static func verifyEscapeRelease() {
     let manager = HotKeyManager(testCenter: NotificationCenter(), held: .fnSpec, verified: true)
+    var stale: [(TimeInterval) -> Bool] = []
     for key in [HotKeySpec.fnSpec, .defaultSpec, .rightOptionSpec] {
       for mode in TriggerMode.allCases {
         for locked in [false, true] {
           var session: DictationShortcutSession = locked ? .locked : .pressed(key, mode, 1)
           let escape = manager.testEscapeProbe()
+          // Late notifications from earlier recordings cannot consume Escape or
+          // start the new registration's repeat suppression interval.
+          precondition(stale.allSatisfy { !$0(1) })
           precondition(escape(1))
+          precondition(!escape(1.349) && escape(1.351))
+          stale.append(escape)
           precondition(DictationCoordinator.beginProcessing(&session, hotKeys: manager))
           precondition(session == .idle && !DictationCoordinator.beginProcessing(&session, hotKeys: manager))
           for elapsed in [0.36, 1, 15, 60, 180, 600] {

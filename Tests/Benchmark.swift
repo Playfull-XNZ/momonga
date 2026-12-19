@@ -51,6 +51,28 @@ import Foundation
         precondition(value.asciiModeApps.count == size && value.pageSize == 7)
         return value.asciiModeApps.count
       }
+      #if !BENCHMARK_LEGACY
+      // A live preference change should not reparse the app list. Time reads alone.
+      let preferences = CandidateAppearance.url(in: home)
+      try CandidateAppearance(capsuleWidth: 390).save(in: home)
+      try measure("settings.appearance.same.\(size)") {
+        let value = manager.loadSnapshot()
+        precondition(value.appearance.capsuleWidth == 390 && value.asciiModeApps.count == size)
+        return value.pageSize
+      }
+      var samples = [Double]()
+      for step in 1...101 {
+        let width = 390 + step % 2
+        try CandidateAppearance(capsuleWidth: width).save(in: home)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let value = manager.loadSnapshot()
+        samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1000)
+        precondition(value.appearance.capsuleWidth == width && value.asciiModeApps.count == size && value.pageSize == 7)
+      }
+      samples.sort()
+      print("settings.appearance.changed.\(size) median_us=\(samples[50]) p90_us=\(samples[90])")
+      try FileManager.default.removeItem(at: preferences)
+      #endif
     }
     #if !BENCHMARK_LEGACY
     try await compareDiagnostics(home: home)

@@ -273,16 +273,29 @@ struct GlassSlider: View {
 
 struct CandidatePreview: View {
   let appearance: CandidateAppearance
-  var loops: Bool = false
   var showsVoice: Bool = false
   @State private var containerWidth: CGFloat = 460
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var visibleLength = 1
+  @State private var frameIndex = 0
   @State private var speechDemo = DictationDemo()
 
   private static let prefix = "就决定是你了，"
   private static let pinyin = "xiao fei shu"
+  // One clock for both previews. Spaces belong to the next keystroke.
+  static let frames = pinyin.indices.filter { pinyin[$0] != " " }.map { String(pinyin[...$0]) }
+  static let frameInterval = Duration.milliseconds(115)
+  static let endHold = Duration.seconds(15)
+
+  // Merge both sets of deadlines. Only update the candidate row on a keystroke.
+  static let pairedFrames: [(offset: Duration, key: Int, speech: Int)] = {
+    let keys = frames.count - 1, words = DictationDemo.partials.count
+    let keyTicks = (0...keys).map { $0 * words }
+    let speechTicks = (0...words).map { $0 * keys }
+    return Set(keyTicks + speechTicks).sorted().map { tick in
+      (frameInterval * tick / words, tick / words, tick / keys)
+    }
+  }()
   private static let textSize: CGFloat = 15
   private static let indent = ceil((prefix as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: textSize)]).width)
   private static let lineWidth: CGFloat = {
@@ -291,7 +304,7 @@ struct CandidatePreview: View {
     return indent + ceil(width) + 4
   }()
   private var composition: String {
-    reduceMotion ? Self.pinyin : String(Self.pinyin.prefix(visibleLength))
+    reduceMotion ? Self.pinyin : Self.frames[frameIndex]
   }
 
   private var candidates: [String] {
@@ -369,19 +382,31 @@ struct CandidatePreview: View {
     // AppKit repacks immediately. Interpolating its frame would clip the new row.
     .animation(nil, value: appearance)
     .task(id: reduceMotion) {
-      guard !reduceMotion else { return }
-      while !Task.isCancelled {
-        visibleLength = 1
-        if loops {
-          do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
-        }
-        for length in 2...Self.pinyin.count where Self.pinyin.prefix(length).last != " " {
-          do { try await Task.sleep(for: .milliseconds(115)) } catch { return }
-          visibleLength = length
-        }
-        guard loops else { return }
-        do { try await Task.sleep(for: .seconds(4.5)) } catch { return }
+      if reduceMotion {
+        if showsVoice { speechDemo.show(step: DictationDemo.partials.count) }
+        return
       }
+      do {
+        while !Task.isCancelled {
+          if showsVoice {
+            let start = ContinuousClock.now
+            for frame in Self.pairedFrames {
+              try await Task.sleep(until: start + frame.offset, clock: .continuous)
+              if frameIndex != frame.key { frameIndex = frame.key }
+              if frame.speech == 0 || speechDemo.step != frame.speech { speechDemo.show(step: frame.speech) }
+            }
+            try await Task.sleep(for: Self.endHold)
+          } else {
+            frameIndex = 0
+            try await Task.sleep(for: .milliseconds(220))
+            for frame in Self.frames.indices.dropFirst() {
+              try await Task.sleep(for: Self.frameInterval)
+              frameIndex = frame
+            }
+            try await Task.sleep(for: .seconds(4.5))
+          }
+        }
+      } catch { return }
     }
   }
 

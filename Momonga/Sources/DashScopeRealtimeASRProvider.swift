@@ -2,26 +2,13 @@ import Foundation
 
 // Alibaba Cloud DashScope WebSocket Real-time ASR protocol (Paraformer / Fun-ASR / Qwen3-ASR).
 // Endpoint: wss://dashscope.aliyuncs.com/api-ws/v1/inference
-final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessionWebSocketDelegate, @unchecked Sendable {
-  var onPartialText: ((String) -> Void)?
-  var onError: ((Error) -> Void)?
-
+final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unchecked Sendable {
   private let settings: AppSettings
   private let apiKey: String
   private let taskID: String
 
-  private let lock = NSLock()
-  private var session: URLSession?
-  private var task: URLSessionWebSocketTask?
-  private var openContinuation: CheckedContinuation<Void, Error>?
   private var taskStartedContinuation: CheckedContinuation<Void, Error>?
-  private var finalContinuation: CheckedContinuation<ASRResult, Error>?
-
-  private var isTaskStarted = false
-  private var isFinished = false
-  private var isCancelled = false
-  private var receiveLoopActive = false
-  private var taskFailedError: Error?
+  private var taskStarted: Result<Void, Error>?
 
   // The server can revise its most recent sentence. Keep its prefix separately
   // so each partial result needs only one join, independent of sentence count.
@@ -30,16 +17,14 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
   private var lastCommittedSentenceKey: String?
   private var lastCommittedText: String?
   private var currentPartial: String = ""
-  private var finalUsageDurationMs: Int?
-  private var accumulatedSentenceUsageMs: Int = 0
-  private var hasSentenceUsage = false
+  private var accumulatedSentenceUsageMs: Int?
 
   init(settings: AppSettings, credential: (KeychainAccount) -> String = KeychainStore.get) {
     self.settings = settings
     self.apiKey = credential(settings.dashscopeAccount)
       .trimmingCharacters(in: .whitespacesAndNewlines)
     self.taskID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-    super.init()
+    super.init(provider: .dashscope)
   }
 
   func start() async throws {
@@ -80,209 +65,64 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     req.timeoutInterval = 15
     req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-    let cfg = ServiceTransport.ephemeralConfiguration(for: service, requestTimeout: 15, resourceTimeout: 240)
-    let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    let wsTask = urlSession.webSocketTask(with: req)
-
+    try await open(req, service: service, timeout: handshakeTimeout,
+                   initial: .string(try buildRunTaskJSON(model: model))) { [weak self] message in
+      switch message {
+      case .string(let text): self?.handleServerJSON(Data(text.utf8))
+      case .data(let data): self?.handleServerJSON(data)
+      @unknown default: break
+      }
+    }
     do {
-      // 1. Open WebSocket handshake (bounded to 15s)
       try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-          let cancelled = lock.withLock { () -> Bool in
-            if isCancelled { return true }
-            self.session = urlSession
-            self.task = wsTask
-            self.openContinuation = cont
-            return false
-          }
-          if cancelled {
-            urlSession.invalidateAndCancel()
-            cont.resume(throwing: CancellationError())
-            return
-          }
-          wsTask.resume()
-          DispatchQueue.global().asyncAfter(deadline: .now() + handshakeTimeout) { [weak self] in
-            self?.resolveOpen(error: URLError(.timedOut))
-          }
-        }
-      } onCancel: { [weak self] in
-        self?.cancel()
-      }
-
-      // 2. Start receive loop before sending run-task so task-started/task-failed cannot race
-      startReceiveLoop()
-
-      // 3. Send run-task JSON command
-      let runTaskJSON = try buildRunTaskJSON(model: model)
-      try await send(.string(runTaskJSON), using: wsTask)
-
-      // 4. Wait briefly for task-started event (or fail cleanly on task-failed / timeout)
-      try await withTaskCancellationHandler {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-          enum StartState {
-            case cancelled
-            case failed(Error)
-            case started
-            case waiting
-          }
-          let state: StartState = lock.withLock {
-            if isCancelled { return .cancelled }
-            if let err = taskFailedError { return .failed(err) }
-            if isTaskStarted { return .started }
+          let early = lock.withLock { () -> Result<Void, Error>? in
+            if isCancelled { return .failure(CancellationError()) }
+            if let taskStarted { return taskStarted }
             taskStartedContinuation = cont
-            return .waiting
+            return nil
           }
-          switch state {
-          case .cancelled:
-            cont.resume(throwing: CancellationError())
+          if let early {
+            cont.resume(with: early)
             return
-          case .failed(let err):
-            cont.resume(throwing: err)
-            return
-          case .started:
-            cont.resume()
-            return
-          case .waiting:
-            break
           }
-
-          DispatchQueue.global().asyncAfter(deadline: .now() + 8.0) { [weak self] in
-            self?.resolveTaskStarted(
-              error: NSError(
-                domain: "DashScopeASR",
-                code: -5,
-                userInfo: [NSLocalizedDescriptionKey: L("阿里云百炼响应超时，请稍后重试", "Alibaba DashScope timed out. Please try again.")]
-              )
-            )
+          DispatchQueue.global().asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.startupFailed(NSError(
+              domain: "DashScopeASR", code: -5,
+              userInfo: [NSLocalizedDescriptionKey: L("阿里云百炼响应超时，请稍后重试", "Alibaba DashScope timed out. Please try again.")]
+            ))
           }
         }
       } onCancel: { [weak self] in
         self?.cancel()
       }
+      try markReady()
     } catch {
       cleanup()
       throw error
     }
   }
 
-  func sendAudioChunk(_ pcm16kMono: Data) {
-    let (active, wsTask) = lock.withLock { (!isCancelled && !isFinished && isTaskStarted, task) }
-    guard !pcm16kMono.isEmpty, active else { return }
-    wsTask?.send(.data(pcm16kMono)) { [weak self] error in
-      if let error { self?.resolveFinal(error: error) }
+  override func startupFailed(_ error: Error) {
+    resolveTaskStarted(.failure(error))
+  }
+
+  private func resolveTaskStarted(_ result: Result<Void, Error>) {
+    let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+      guard taskStarted == nil else { return nil }
+      taskStarted = result
+      defer { taskStartedContinuation = nil }
+      return taskStartedContinuation
     }
+    pending?.resume(with: result)
+  }
+
+  func sendAudioChunk(_ pcm16kMono: Data) {
+    sendAudio(pcm16kMono) { $0 }
   }
 
   func finish(finalChunk: Data) async throws -> ASRResult {
-    defer { cleanup() }
-    let earlyResult: ASRResult? = try lock.withLock {
-      if isCancelled { throw CancellationError() }
-      if let error = taskFailedError { throw error }
-      if isFinished {
-        return ASRResult(
-          text: combinedTextLocked().trimmingCharacters(in: .whitespacesAndNewlines),
-          serverAudioDurationMs: resolvedDurationMsLocked()
-        )
-      }
-      return nil
-    }
-    if let earlyResult { return earlyResult }
-
-    let finishDeadline = ProcessInfo.processInfo.systemUptime + 20.0
-    let wsTask = lock.withLock { task }
-    do {
-      if !finalChunk.isEmpty {
-        let chunkSize = 6400
-        let base = finalChunk.startIndex
-        let total = finalChunk.count
-        if total > chunkSize {
-          var offset = 0
-          while offset < total {
-            let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
-            guard remaining > 0 else { throw URLError(.timedOut) }
-            let end = min(total, offset + chunkSize)
-            try await send(.data(Data(finalChunk[(base + offset)..<(base + end)])), using: wsTask, timeout: min(6.0, remaining))
-            offset = end
-          }
-        } else {
-          let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
-          guard remaining > 0 else { throw URLError(.timedOut) }
-          try await send(.data(finalChunk), using: wsTask, timeout: min(6.0, remaining))
-        }
-      }
-      let finishRemaining = finishDeadline - ProcessInfo.processInfo.systemUptime
-      guard finishRemaining > 0 else { throw URLError(.timedOut) }
-      try await send(.string(buildFinishTaskJSON()), using: wsTask, timeout: min(6.0, finishRemaining))
-    } catch {
-      let (cancelled, recorded) = lock.withLock { (isCancelled, taskFailedError) }
-      if cancelled || Task.isCancelled || error is CancellationError {
-        throw CancellationError()
-      }
-      if let recorded {
-        throw recorded
-      }
-      throw error
-    }
-
-    let waitTimeout = max(1.0, min(15.0, finishDeadline - ProcessInfo.processInfo.systemUptime))
-    return try await waitForFinal(timeout: waitTimeout)
-  }
-
-  func waitForFinal(timeout: TimeInterval = 15) async throws -> ASRResult {
-    let result: ASRResult = try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { cont in
-        enum FinishState {
-          case failed(Error)
-          case finished(ASRResult)
-          case waiting
-        }
-        let state: FinishState = lock.withLock {
-          if isCancelled {
-            return .failed(CancellationError())
-          }
-          if isFinished {
-            let text = combinedTextLocked().trimmingCharacters(in: .whitespacesAndNewlines)
-            let durationMs = resolvedDurationMsLocked()
-            if let err = taskFailedError {
-              return .failed(err)
-            }
-            return .finished(ASRResult(text: text, serverAudioDurationMs: durationMs))
-          }
-          finalContinuation = cont
-          return .waiting
-        }
-        switch state {
-        case .failed(let err):
-          cont.resume(throwing: err)
-          return
-        case .finished(let res):
-          cont.resume(returning: res)
-          return
-        case .waiting:
-          break
-        }
-
-        // Hard timeout (6s) so UI never stalls if server fails to emit task-finished
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-          self?.resolveFinal(error: URLError(.timedOut))
-        }
-      }
-    } onCancel: { [weak self] in
-      self?.cancel()
-    }
-
-    return ASRResult(
-      text: result.text.trimmingCharacters(in: .whitespacesAndNewlines),
-      serverAudioDurationMs: result.serverAudioDurationMs
-    )
-  }
-
-  func cancel() {
-    lock.withLock { isCancelled = true }
-    resolveOpen(error: CancellationError())
-    resolveTaskStarted(error: CancellationError())
-    resolveFinal(error: CancellationError())
-    cleanup()
+    try await finishStream(finalChunk, encode: { pcm, _ in pcm }, finishCommand: buildFinishTaskJSON)
   }
 
   // MARK: - Connection Test (used by Settings GUI)
@@ -299,69 +139,6 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     } catch {
       probe.cancel()
       return .failure(error)
-    }
-  }
-
-  // MARK: - URLSessionWebSocketDelegate
-
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didOpenWithProtocol protocol: String?
-  ) {
-    resolveOpen(error: nil)
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
-    reason: Data?
-  ) {
-    let reasonText = reason.flatMap { String(data: $0, encoding: .utf8) }?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    let suffix = (reasonText?.isEmpty == false) ? L("：\(reasonText!)", ": \(reasonText!)") : ""
-    let closeErr = NSError(
-      domain: "DashScopeASR",
-      code: Int(closeCode.rawValue),
-      userInfo: [NSLocalizedDescriptionKey: L("识别连接已关闭（\(closeCode.rawValue)）\(suffix)", "Recognition connection closed (\(closeCode.rawValue))\(suffix)")]
-    )
-    resolveOpen(error: closeErr)
-    resolveTaskStarted(error: closeErr)
-    resolveTransportClosure(error: closeErr)
-  }
-
-  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if let err = error {
-      var detail = err.localizedDescription
-      if let http = task.response as? HTTPURLResponse {
-        let reqID = http.value(forHTTPHeaderField: "X-Request-Id") ?? ""
-        detail = "HTTP \(http.statusCode)" + (reqID.isEmpty ? "" : " (Request-Id: \(reqID))") + " — \(detail)"
-      }
-      let wrapped = NSError(domain: "DashScopeASR", code: -3, userInfo: [NSLocalizedDescriptionKey: detail])
-      resolveOpen(error: wrapped)
-      resolveTaskStarted(error: wrapped)
-      resolveTransportClosure(error: wrapped)
-    } else {
-      let closedErr = NSError(
-        domain: "DashScopeASR",
-        code: -6,
-        userInfo: [NSLocalizedDescriptionKey: L("识别连接意外中断", "Recognition connection interrupted")]
-      )
-      resolveOpen(error: closedErr)
-      resolveTaskStarted(error: closedErr)
-      resolveTransportClosure(error: closedErr)
-    }
-  }
-
-  private func resolveTransportClosure(error: Error) {
-    let activeLoop = lock.withLock { receiveLoopActive && !isFinished && !isCancelled }
-    if activeLoop {
-      DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) { [weak self] in
-        self?.resolveFinal(error: error)
-      }
-    } else {
-      resolveFinal(error: error)
     }
   }
 
@@ -415,42 +192,6 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
 
   // MARK: - Receive Loop & Event Handling
 
-  private func startReceiveLoop() {
-    let wsTask = lock.withLock { () -> URLSessionWebSocketTask? in
-      receiveLoopActive = (task != nil)
-      return task
-    }
-
-    wsTask?.receive { [weak self] result in
-      guard let self = self else { return }
-      switch result {
-      case .failure(let err):
-        self.lock.withLock { self.receiveLoopActive = false }
-        self.resolveTaskStarted(error: err)
-        self.resolveFinal(error: err)
-      case .success(let message):
-        switch message {
-        case .string(let str):
-          if let data = str.data(using: .utf8) {
-            self.handleServerJSON(data)
-          }
-        case .data(let data):
-          self.handleServerJSON(data)
-        @unknown default:
-          break
-        }
-        let shouldContinue = self.lock.withLock { () -> Bool in
-          let cont = !self.isCancelled && !self.isFinished
-          if !cont { self.receiveLoopActive = false }
-          return cont
-        }
-        if shouldContinue {
-          self.startReceiveLoop()
-        }
-      }
-    }
-  }
-
   func handleServerJSON(_ data: Data) {
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let header = obj["header"] as? [String: Any],
@@ -462,15 +203,14 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
 
     switch event {
     case "task-started":
-      resolveTaskStarted(error: nil)
+      resolveTaskStarted(.success(()))
 
     case "result-generated":
       let emitText: String? = lock.withLock {
         guard !isFinished, !isCancelled else { return nil }
         let updated = applySentenceLocked(payload, final: false)
         if let durationMs = Self.extractUsageDurationMs(from: payload) {
-          accumulatedSentenceUsageMs += durationMs
-          hasSentenceUsage = true
+          accumulatedSentenceUsageMs = (accumulatedSentenceUsageMs ?? 0) + durationMs
         }
         guard updated else { return nil }
         let text = combinedTextLocked()
@@ -484,7 +224,11 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       }
 
     case "task-finished":
-      resolveFinal(error: nil, payload: payload)
+      complete {
+        applySentenceLocked(payload, final: true)
+        let duration = Self.extractUsageDurationMs(from: payload) ?? accumulatedSentenceUsageMs
+        return .success(ASRResult(text: combinedTextLocked(), serverAudioDurationMs: duration))
+      }
 
     case "task-failed":
       let codeStr = (header["error_code"] as? String) ?? "unknown"
@@ -494,8 +238,8 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
         code: -10,
         userInfo: [NSLocalizedDescriptionKey: L("阿里云百炼错误（\(codeStr)）：\(msgStr)", "Alibaba DashScope error (\(codeStr)): \(msgStr)")]
       )
-      resolveTaskStarted(error: err)
-      resolveFinal(error: err)
+      startupFailed(err)
+      fail(err)
 
     default:
       break
@@ -556,91 +300,5 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
 
   private func combinedTextLocked() -> String {
     ASRTranscript.joinSegment(committedText, currentPartial)
-  }
-
-  private func resolvedDurationMsLocked() -> Int? {
-    if let finalMs = finalUsageDurationMs {
-      return finalMs
-    }
-    if hasSentenceUsage {
-      return accumulatedSentenceUsageMs
-    }
-    return nil
-  }
-
-  // MARK: - Transport & Continuation Resolution
-
-  private func resolveOpen(error: Error?) {
-    let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
-      let c = openContinuation
-      openContinuation = nil
-      return c
-    }
-    if let err = error {
-      cont?.resume(throwing: err)
-    } else {
-      cont?.resume()
-    }
-  }
-
-  private func resolveTaskStarted(error: Error?) {
-    let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
-      // Once task-started has already fired, later close events must not poison taskFailedError.
-      if isTaskStarted {
-        return nil
-      }
-      if error == nil {
-        isTaskStarted = true
-      } else if taskFailedError == nil && !isFinished {
-        taskFailedError = error
-      }
-      let c = taskStartedContinuation
-      taskStartedContinuation = nil
-      return c
-    }
-    if let err = error {
-      cont?.resume(throwing: err)
-    } else {
-      cont?.resume()
-    }
-  }
-
-  private func resolveFinal(error: Error?, payload: [String: Any]? = nil) {
-    let (cont, finalStr, durationMs, notifyError) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?, Bool) in
-      guard !isFinished else { return (nil, "", nil, false) }
-      if let payload {
-        applySentenceLocked(payload, final: true)
-        finalUsageDurationMs = Self.extractUsageDurationMs(from: payload)
-      }
-      isFinished = true
-      taskFailedError = error
-      let c = finalContinuation
-      finalContinuation = nil
-      let str = combinedTextLocked().trimmingCharacters(in: .whitespacesAndNewlines)
-      let shouldNotify = (error != nil && c == nil && !isCancelled && !(error is CancellationError))
-      return (c, str, resolvedDurationMsLocked(), shouldNotify)
-    }
-    if let err = error {
-      cont?.resume(throwing: err)
-      if notifyError {
-        DispatchQueue.main.async { [weak self] in
-          self?.onError?(err)
-        }
-      }
-    } else {
-      cont?.resume(returning: ASRResult(text: finalStr, serverAudioDurationMs: durationMs))
-    }
-  }
-
-  private func cleanup() {
-    let (wsTask, urlSession) = lock.withLock { () -> (URLSessionWebSocketTask?, URLSession?) in
-      let t = task
-      let s = session
-      task = nil
-      session = nil
-      return (t, s)
-    }
-    wsTask?.cancel(with: .normalClosure, reason: nil)
-    urlSession?.invalidateAndCancel()
   }
 }

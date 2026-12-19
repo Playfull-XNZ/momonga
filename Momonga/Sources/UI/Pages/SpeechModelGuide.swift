@@ -236,6 +236,7 @@ struct SpeechModelGuide: View {
 
   @ViewBuilder private var modelOptions: some View {
     if ASRProviderKind.supportsMLX {
+      let state = mlx.state(of: draft.modelID)
       HStack(spacing: 12) {
         Picker(L("模型", "Model"), selection: $draft.modelID) {
           if QwenModelOption.option(for: draft.modelID) == nil {
@@ -248,10 +249,10 @@ struct SpeechModelGuide: View {
         .fixedSize()
         .disabled(mlx.activeInstallModelID != nil)
         Spacer(minLength: 0)
-        if mlx.isInstalled(draft.modelID) {
+        if state == .ready {
           installed
         } else if mlx.activeInstallModelID == nil {
-          Button(L("下载并安装", "Download & Install")) { mlx.install(modelID: draft.modelID) }
+          Button(state.actionTitle) { mlx.install(modelID: draft.modelID) }
             .buttonStyle(.borderedProminent)
             .disabled(QwenModelOption.option(for: draft.modelID) == nil)
         }
@@ -259,13 +260,17 @@ struct SpeechModelGuide: View {
       if let error = mlx.lastError, error.modelID == draft.modelID {
         ResultLine(ok: false, text: error.message)
       } else if let model = QwenModelOption.option(for: draft.modelID) {
-        let base = (model.spec.hasSuffix("。") || model.spec.hasSuffix(".")) ? String(model.spec.dropLast()) : model.spec
-        let runtime = mlx.isRuntimeInstalled(for: model.family) ? "" :
-          L("；首次安装将同时下载本地运行环境", "; first-time installation also downloads the local runtime")
-        let suffix = (!mlx.isInstalled(draft.modelID) && mlx.activeInstallModelID == nil)
-          ? L("。请先下载并安装所选模型后继续。", ". Download and install the selected model to continue.")
-          : L("。", ".")
-        detail(base + runtime + suffix)
+        switch state {
+        case .downloaded:
+          detail(L("已下载。完成安装时会校验现有文件，并按需配置运行环境。",
+                   "Downloaded. Finish setup to verify the files and set up the runtime if needed."))
+        case .incomplete:
+          detail(L("本地文件不完整，请修复后继续。", "Repair the incomplete model files to continue."))
+        case .missing:
+          detail(L("首次安装会同时下载本地运行环境。", "The first installation includes the local runtime."))
+        case .ready:
+          detail(model.spec)
+        }
       } else {
         detail(L("请从上方列表选择一个本地模型并完成安装后继续。", "Choose a local model above and install it to continue."))
       }

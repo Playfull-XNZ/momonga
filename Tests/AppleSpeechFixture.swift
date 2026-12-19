@@ -9,6 +9,7 @@ enum SpeechProbe {
   static var waiting: CheckedContinuation<Void, Never>?
   static var cancellations = 0
   static var calls: [String] = []
+  static var received = Data()
 
   static func enter(_ name: String) async {
     await withCheckedContinuation { reply in
@@ -22,31 +23,66 @@ enum SpeechProbe {
   static func checkStartup() async throws {
     let stages = ["locale", "installed", "assets", "formats", "best", "context", "prepare", "start"]
     for (index, stage) in stages.enumerated() {
-      lock.withLock { blockAt = stage; calls = []; cancellations = 0 }
-      var s = AppSettings()
-      s.personalTerms = ["Test"]
-      var client: AppleLocalASRSession? = AppleLocalASRSession(settings: s)
-      let gone = { [weak client] in client == nil }
-      do {
-        try await client!.start(timeout: 0.15)
-        preconditionFailure("Startup succeeded while parked at \(stage)")
-      } catch let e as URLError { precondition(e.code == .timedOut) }
-      do { _ = try await client!.finish(finalChunk: Data()); preconditionFailure("Session survived timeout") }
-      catch is CancellationError {}
-      if index >= 5 {
-        for _ in 0..<100 where lock.withLock({ cancellations == 0 }) { try await Task.sleep(for: .milliseconds(2)) }
-        precondition(lock.withLock { cancellations > 0 })
+      for explicitCancel in [false, true] {
+        lock.withLock { blockAt = stage; calls = []; cancellations = 0 }
+        var s = AppSettings()
+        s.personalTerms = ["Test"]
+        var client: AppleLocalASRSession? = AppleLocalASRSession(settings: s)
+        let gone = { [weak client] in client == nil }
+        if explicitCancel {
+          let startup = Task { [client] in try await client!.start(timeout: 5) }
+          for _ in 0..<500 where lock.withLock({ waiting == nil }) { try await Task.sleep(for: .milliseconds(2)) }
+          precondition(lock.withLock { waiting != nil })
+          startup.cancel()
+          do { try await startup.value; preconditionFailure("Cancelled startup succeeded") }
+          catch is CancellationError {}
+        } else {
+          do {
+            try await client!.start(timeout: 0.15)
+            preconditionFailure("Startup succeeded while parked at \(stage)")
+          } catch let e as URLError { precondition(e.code == .timedOut) }
+        }
+        do { _ = try await client!.finish(finalChunk: Data()); preconditionFailure("Session survived cancellation") }
+        catch is CancellationError {}
+        if index >= 5 {
+          for _ in 0..<100 where lock.withLock({ cancellations == 0 }) { try await Task.sleep(for: .milliseconds(2)) }
+          precondition(lock.withLock { cancellations > 0 })
+        }
+        lock.withLock {
+          precondition(calls == Array(stages.prefix(index + 1)) && waiting != nil, "Missing checkpoint \(stage): \(calls)")
+          waiting!.resume()
+          waiting = nil
+        }
+        client = nil
+        for _ in 0..<100 where !gone() { try await Task.sleep(for: .milliseconds(2)) }
+        precondition(gone() && lock.withLock { calls == Array(stages.prefix(index + 1)) })
+        // A replacement must only receive its own queued, live and final audio, in order.
+        lock.withLock { blockAt = ""; received = Data() }
+        let fresh = AppleLocalASRSession(settings: s)
+        let tail = Data(repeating: 5, count: 6402)
+        fresh.sendAudioChunk(Data([1, 2]))
+        try await fresh.start(timeout: 2)
+        fresh.sendAudioChunk(Data([3, 4]))
+        _ = try await fresh.finish(finalChunk: tail)
+        precondition(lock.withLock { received == Data([1, 2, 3, 4]) + tail })
       }
-      lock.withLock {
-        precondition(calls == Array(stages.prefix(index + 1)) && waiting != nil, "Missing checkpoint \(stage): \(calls)")
-        waiting!.resume()
-        waiting = nil
-      }
-      client = nil
-      for _ in 0..<100 where !gone() { try await Task.sleep(for: .milliseconds(2)) }
-      precondition(gone() && lock.withLock { calls == Array(stages.prefix(index + 1)) })
     }
-    print("All eight Apple dictation startup suspension points bounded, cancelled and released")
+    // Cancel after the audio queue drains while the framework is finalizing.
+    lock.withLock { blockAt = "finalize"; received = Data() }
+    let session = AppleLocalASRSession(settings: AppSettings())
+    try await session.start(timeout: 2)
+    let finish = Task { try await session.finish(finalChunk: Data([42, 0])) }
+    for _ in 0..<500 where lock.withLock({ waiting == nil }) { try await Task.sleep(for: .milliseconds(2)) }
+    precondition(lock.withLock { waiting != nil && received == Data([42, 0]) })
+    finish.cancel()
+    do { _ = try await finish.value; preconditionFailure("Cancelled finalization returned a result") }
+    catch is CancellationError {}
+    lock.withLock {
+      waiting!.resume()
+      waiting = nil
+      blockAt = ""
+    }
+    print("Apple dictation startup deadlines, cancellation, audio order and finalization passed")
   }
 }
 
@@ -84,7 +120,7 @@ final class AnalysisContext {
 }
 struct AnalyzerInput { let buffer: AVAudioPCMBuffer }
 
-struct SpeechAnalyzer {
+final class SpeechAnalyzer {
   struct Options {
     enum Retention { case lingering }
     let priority: TaskPriority
@@ -92,6 +128,11 @@ struct SpeechAnalyzer {
   }
   let modules: [DictationTranscriber]
   let options: Options
+  private var inputs: AsyncStream<AnalyzerInput>?
+  init(modules: [DictationTranscriber], options: Options) {
+    self.modules = modules
+    self.options = options
+  }
   static func bestAvailableAudioFormat(compatibleWith: [DictationTranscriber], considering: AVAudioFormat) async -> AVAudioFormat? {
     await SpeechProbe.enter("best")
     return considering
@@ -99,6 +140,15 @@ struct SpeechAnalyzer {
   func cancelAndFinishNow() async { SpeechProbe.lock.withLock { SpeechProbe.cancellations += 1 } }
   func setContext(_ context: AnalysisContext) async throws { await SpeechProbe.enter("context") }
   func prepareToAnalyze(in format: AVAudioFormat) async throws { await SpeechProbe.enter("prepare") }
-  func start(inputSequence: AsyncStream<AnalyzerInput>) async throws { await SpeechProbe.enter("start") }
-  func finalizeAndFinishThroughEndOfInput() async throws { preconditionFailure() }
+  func start(inputSequence: AsyncStream<AnalyzerInput>) async throws {
+    await SpeechProbe.enter("start")
+    inputs = inputSequence
+  }
+  func finalizeAndFinishThroughEndOfInput() async throws {
+    for await input in inputs! {
+      let bytes = Data(bytes: input.buffer.int16ChannelData![0], count: Int(input.buffer.frameLength) * 2)
+      SpeechProbe.lock.withLock { SpeechProbe.received.append(bytes) }
+    }
+    await SpeechProbe.enter("finalize")
+  }
 }

@@ -44,6 +44,7 @@ enum AudioLifecycleTests {
   @MainActor static func run() async throws {
     AudioPauseTests.run()
     secureInput()
+    secureDuringFlush()
     speechSettings()
     await coldBoot()
     await retryTiming()
@@ -163,7 +164,61 @@ enum AudioLifecycleTests {
     precondition(gate.beginSession() && !gate.blockIfSecure())
   }
 
+  // Switch into a secure field *inside* delivery. A single security check at the
+  // start of the flush would leak every remaining packet from the prebuffer.
+  private static func secureDuringFlush() {
+    final class InterruptingSink: ASRSession {
+      var chunks: [Data] = []
+      var onPartialText: ((String) -> Void)?
+      var afterSend: ((Int) -> Void)?
+      func start() async throws {}
+      func sendAudioChunk(_ data: Data) { chunks.append(data); afterSend?(chunks.count) }
+      func finish(finalChunk: Data) async throws -> ASRResult { ASRResult(text: "") }
+      func cancel() {}
+    }
+    let secure = OSAllocatedUnfairLock(initialState: false)
+    let gate = AudioStreamGate(isSecureInput: { secure.withLock { $0 } })
+    let packets = (1...8).map { Data([UInt8($0), 0]) }
+    for buffered in 0...packets.count {
+      for cut in 1...packets.count {
+        let sink = InterruptingSink()
+        sink.afterSend = { if $0 == cut { secure.withLock { $0 = true } } }
+        precondition(gate.beginSession())
+        gate.setASR(sink)
+        packets.prefix(buffered).forEach(gate.ingestChunk)
+        precondition(gate.markReadyAndFlush())
+        packets.dropFirst(buffered).forEach(gate.ingestChunk)
+        let end = gate.stopAndDrainPreBuffer()
+        precondition(end.queued.isEmpty && gate.blockIfSecure() && sink.chunks == Array(packets.prefix(cut)))
+        secure.withLock { $0 = false }
+        gate.setASR(sink)
+        precondition(!gate.markReadyAndFlush())
+        let recovered = Sink()
+        precondition(gate.beginSession())
+        gate.setASR(recovered)
+        precondition(gate.markReadyAndFlush())
+        gate.ingestChunk(Data([99, 0]))
+        precondition(gate.stopAndDrainPreBuffer().wasReady && recovered.chunks == [Data([99, 0])])
+      }
+    }
+  }
+
   @MainActor private static func retryTiming() async {
+    // Cancel at each polling boundary, including the last tick before reopen.
+    for cut in 0...18 {
+      await Task { @MainActor in
+        var ticks = 0, activations = 0, reopens = 0
+        if cut == 0 { withUnsafeCurrentTask { $0?.cancel() } }
+        await DictationCoordinator.activateRetryTarget(
+          activate: { activations += 1 }, frontmost: { false }, valid: { true },
+          reopen: { reopens += 1 }, now: { Double(ticks) / 40 },
+          wait: { _ in
+            ticks += 1
+            if ticks == cut { withUnsafeCurrentTask { $0?.cancel() } }
+          })
+        precondition(ticks == cut && activations == (cut > 0 ? 1 : 0) && reopens == (cut > 5 ? 1 : 0))
+      }.value
+    }
     for foreground in [0, 25, 99, 120, 125, 126, 300, 450, 999] {
       for cancel in [0, 110, 200, 1000] {
         var ms = 0, activated = 0, escalated: [Int] = []
@@ -264,6 +319,24 @@ enum AudioLifecycleTests {
     suspended.removeValue(forKey: "secure-hold")!.resume(returning: .failure("secure_input", detail: "secure_input_os"))
     await preview.value
     precondition(gate.blockIfSecure() && !gate.markReadyAndFlush() && sink.chunks.isEmpty)
+    // A delayed denial belongs only to the session that issued the preview.
+    let previous = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+    let replacement = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+    bridge.setTestSession(previous)
+    precondition(gate.beginSession())
+    bridge.updateMarkedText("previous-hold", prep: previous) { reply in
+      _ = gate.blockIfSecure(reason: reply.reason)
+    }
+    try await awaitHold("previous-hold")
+    let stale = bridge.testPreviewTask!
+    bridge.setTestSession(replacement)
+    precondition(gate.beginSession())
+    gate.setASR(sink)
+    gate.ingestChunk(Data([7, 0]))
+    suspended.removeValue(forKey: "previous-hold")!.resume(returning: .failure("secure_input", detail: "secure_input_os"))
+    await stale.value
+    precondition(gate.markReadyAndFlush() && gate.stopAndDrainPreBuffer().wasReady)
+    precondition(sink.chunks == [Data([7, 0])])
   }
 
   @MainActor private static func coldBoot() async {
@@ -477,13 +550,16 @@ enum AudioLifecycleTests {
       }
       let waiter = Task.detached { try await listener.waitForCallback(timeoutSeconds: mode == 0 ? 0.02 : 3) }
       if mode == 3 {
-        for expected in [404, 400, 200] {
+        let denied = n / 4 % 2 == 1
+        let outcome = denied ? "error=access_denied" : "code=fixture%2Bvalue%3D"
+        for expected in [405, 404, 400, 200] {
           let fd = connect(listener.boundPort)
           defer { close(fd) }
           let path = expected == 404 ? "/stray" : target
           let value = expected == 400 ? "no" : state
           let padding = String(repeating: "x", count: 2048 * (1 + n / 4))
-          let request = "GET \(path)?state=\(value)&code=fixture HTTP/1.1\r\nX-Test: \(padding)\r\n\r\n"
+          let method = expected == 405 ? "POST" : "GET"
+          let request = "\(method) \(path)?state=\(value)&\(outcome) HTTP/1.1\r\nX-Test: \(padding)\r\n\r\n"
           let bytes = Array(request.utf8)
           let sent = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, $0.count, 0) }
           precondition(sent == bytes.count)
@@ -497,7 +573,8 @@ enum AudioLifecycleTests {
           precondition(String(decoding: response, as: UTF8.self).hasPrefix("HTTP/1.1 \(expected) "))
         }
         let callback = try await waiter.value
-        precondition(callback["code"] == "fixture" && callback["state"] == state)
+        precondition(callback == (denied ? ["error": "access_denied", "state": state]
+                                         : ["code": "fixture+value=", "state": state]))
       } else {
         if mode == 1 { waiter.cancel() }
         if mode == 2 { listener.stop() }
@@ -546,6 +623,11 @@ enum AudioLifecycleTests {
       defer { sink.finish(); live.cancel() }
       live.onPartialText = { sink.yield($0) }
       try await live.start()
+      // A duplicate start must not replace the socket its owner is still using.
+      do {
+        try await live.start()
+        preconditionFailure("A streaming session opened twice")
+      } catch is CancellationError {}
       for expected in ["二", "二 D"] {
         live.sendAudioChunk(Data(repeating: 0, count: 6400))
         let partial = try await AsyncTimeout.run(seconds: 2) { await partials.first { _ in true } }
@@ -574,8 +656,12 @@ enum AudioLifecycleTests {
           continue
         }
         try await session.start()
-        let result = try await session.finish(finalChunk: Data(repeating: 0, count: size + 1).dropFirst())
+        let chunk = Data(repeating: 0, count: size + 1).dropFirst()
+        async let first = session.finish(finalChunk: chunk)
+        async let second = session.finish(finalChunk: chunk)
+        let (result, replay) = try await (first, second)
         precondition(result.text == "2D" && result.serverAudioDurationMs == 1200)
+        precondition(replay.text == result.text && replay.serverAudioDurationMs == result.serverAudioDurationMs)
       }
     }
   }

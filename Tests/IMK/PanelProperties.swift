@@ -103,6 +103,16 @@ extension SquirrelApp {
   }
 }
 
+// Only the controller fixture sees this source. Do not sample keys held by
+// the person running the tests or inject session-wide modifier events.
+private enum CGEventSource {
+  static var flags = CGEventFlags()
+  static func flagsState(_ state: CGEventSourceStateID) -> CGEventFlags {
+    precondition(state == .combinedSessionState)
+    return flags
+  }
+}
+
 extension SquirrelInputController {
   private func key(_ value: String, flags: NSEvent.ModifierFlags = [], code: UInt16 = 0) -> Bool {
     let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
@@ -477,6 +487,29 @@ extension SquirrelPanel {
       hide()
       precondition(!hasPendingStatusMessage && !timer.isValid && !isShowingStatusToast && !isVisible && ignoresMouseEvents)
     }
+    enum Action: CaseIterable { case message, candidates, expanded, dismiss }
+    for first in Action.allCases {
+      for second in Action.allCases {
+        for action in [first, second, .candidates, .dismiss] {
+          let old = statusTimer
+          switch action {
+          case .message:
+            updateStatus(long: "中文", short: "中")
+            updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0,
+                                 scrollTopRow: 0, hasMoreCandidates: false)
+          case .candidates, .expanded:
+            updateDynamicCapsule(rows: rows, expanded: action == .expanded, activeRow: 0, activeCol: 0,
+                                 scrollTopRow: 0, hasMoreCandidates: true)
+          case .dismiss: hide()
+          }
+          precondition(old?.isValid != true && isShowingStatusToast == (action == .message))
+          precondition(isVisible == (action != .dismiss) && ignoresMouseEvents == (action == .message || action == .dismiss))
+          precondition(!isKeyWindow && !isMainWindow && !NSApp.isActive)
+          precondition(collectionBehavior.isSuperset(of: [.fullScreenAuxiliary, .canJoinAllSpaces, .transient, .ignoresCycle]))
+          if isVisible { precondition(!NSApp.isHidden && NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid()) }
+        }
+      }
+    }
   }
 
   func checkOrdinaryPage() throws {
@@ -583,6 +616,7 @@ extension SquirrelInputController {
       (.maskAlphaShift, .capsLock), (.maskShift, .shift), (.maskAlternate, .option), (.maskControl, .control),
       (.maskCommand, .command), (.maskSecondaryFn, []), (.maskNumericPad, [])
     ]
+    let field = IMKTextInput(), controller = make(field)
     for mask in 0..<(1 << pairs.count) {
       var event = CGEventFlags(), expected = NSEvent.ModifierFlags()
       for (i, pair) in pairs.enumerated() where mask & (1 << i) != 0 {
@@ -590,7 +624,20 @@ extension SquirrelInputController {
         expected.insert(pair.1)
       }
       precondition(currentModifiers(event) == expected)
+      // A release can occur in another app while IMK is inactive.
+      controller.lastModifiers = expected.symmetricDifference([.command, .shift, .option, .control, .capsLock])
+      CGEventSource.flags = event
+      controller.activateServer(field)
+      precondition(controller.lastModifiers == expected)
+      let unchanged = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: expected,
+        timestamp: 1, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: UInt16(kVK_Shift))!
+      let generation = controller.updateGeneration
+      precondition(!controller.handle(unchanged, client: field) && controller.updateGeneration == generation)
+      controller.deactivateServer(field)
     }
+    CGEventSource.flags = []
+    precondition(field.marks.isEmpty && field.inserts.isEmpty)
     // Some editors deliver the first key before activateServer, with a proxy
     // different from the one passed to init. Resolve it before opening Rime.
     for initial in ["", "test.other", "test.app"] {
@@ -648,6 +695,16 @@ extension SquirrelInputController {
         precondition(c.key("", code: UInt16(kVK_ANSI_X)))
         precondition(c.key("u", code: UInt16(kVK_ANSI_U)))
         precondition(c.preedit == (noInline ? "　" : "xu") && rects <= 2)
+        let before = (a.inserts, a.marks, c.preedit)
+        for keyCode in [kVK_ANSI_E, kVK_ANSI_I, kVK_ANSI_N, kVK_ANSI_U] {
+          let queries = rects
+          precondition(!c.key("", flags: .command, code: UInt16(keyCode)))
+          precondition(rects == queries)
+          precondition(!c.key("", flags: .option, code: UInt16(keyCode)))
+          c.activateServer(a)
+          precondition(rects - queries <= 1)
+          precondition(a.inserts == before.0 && a.marks == before.1 && c.preedit == before.2)
+        }
         if noInline { try panel.checkOrdinaryPage() }
         c.commitComposition(a)
         precondition(a.inserts.last == "xu")
@@ -666,6 +723,10 @@ extension SquirrelInputController {
         a.rect = rect
         precondition(c.resolveCaretPositions(for: a).start == .zero)
         precondition(!c.insertDictationText("blocked", insertIfUnverified: false) { true }.inserted && a.inserts.isEmpty)
+        a.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+        precondition(c.resolveCaretPositions(for: a).start == a.rect)
+        precondition(c.insertDictationText("resumed", insertIfUnverified: false) { true }.inserted)
+        precondition(a.inserts == ["resumed"])
       }
     }
     for width: CGFloat in [0, 1] {
@@ -756,9 +817,14 @@ extension SquirrelApplicationDelegate {
       deploymentID = isManual ? nil : UUID().uuidString
       let now = ProcessInfo.processInfo.systemUptime
       for _ in 0..<3 {
+        let stale = deferredRetryWork
         deploy()
         precondition(deferredDeployment != nil && deferredRetryWork != nil)
         precondition(deferredDeployment!.deadline >= now + 60)
+        let current = deferredRetryWork
+        stale?.perform()
+        completeRequest(UUID().uuidString, success: true)
+        precondition(deferredRetryWork === current && isDeploying)
       }
       // Advance the pending request across the old and new timeout boundaries.
       deferredDeployment!.deadline -= 26
@@ -767,8 +833,29 @@ extension SquirrelApplicationDelegate {
       deferredDeployment!.deadline -= 35
       deferredRetryWork!.perform()
       precondition(deferredDeployment == nil && deferredRetryWork == nil)
+      deploy()
+      let delayed = deferredRetryWork!
+      drainDeferredDeploymentIfReady()
+      let drain = deferredRetryWork!
+      precondition(delayed.isCancelled && !drain.isCancelled)
+      delayed.perform()
+      precondition(deferredRetryWork === drain)
+      deferredDeployment!.deadline = 0
+      drain.perform()
+      precondition(deferredDeployment == nil && deferredRetryWork == nil)
+      // When the owner releases its lock, the next retry must actually
+      // restart the isolated Rime instance and retire the old config.
+      let previous = config!
+      deploy()
+      let ready = deferredRetryWork!
       deploymentID = nil
       isStartingDeployment = false
+      ready.perform()
+      ready.cancel()
+      rimeAPI.join_maintenance_thread()
+      precondition(!previous.isOpen && !isDeploying && deferredDeployment == nil && deferredRetryWork == nil)
+      loadSettings()
+      precondition(config?.isOpen == true && panel.activeTheme.capsuleWidth == 267)
     }
     reloadAppearance()
     let old = panel.activeTheme
@@ -777,21 +864,30 @@ extension SquirrelApplicationDelegate {
     loadSettings()
     precondition(previous?.isOpen == false && panel.activeTheme === old && panel.activeTheme.capsuleWidth == 267)
     let replacement = config
+    isStartingDeployment = true
+    deploy()
+    let delayed = deferredRetryWork!
     applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    isStartingDeployment = false
+    precondition(delayed.isCancelled && deferredRetryWork == nil && deferredDeployment == nil)
+    delayed.perform()
     precondition(replacement?.isOpen == false && config == nil && !panel.isVisible)
   }
 }
 
 extension SquirrelApplicationDelegate {
   func checkStartup() {
-    for safeMode in [false, true] {
+    for (safeMode, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
       shutdownRime()
       panel = nil
+      if hidden { NSApp.hide(nil) }
+      precondition(NSApp.isHidden == hidden)
       let maintenance = startRime(fullCheck: false, skipMaintenance: safeMode)
       if !safeMode && maintenance { rimeAPI.join_maintenance_thread() }
       loadSettings()
       precondition(config?.isOpen == true && !showStatusIcon)
       createCandidatePanel()
+      precondition(!NSApp.isHidden && !NSApp.isActive && panel?.isVisible == false)
       precondition(panel?.activeTheme.capsuleWidth == 267)
       let session = rimeAPI.create_session()
       precondition(session != 0 && rimeAPI.find_session(session))

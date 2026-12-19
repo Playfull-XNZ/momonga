@@ -262,10 +262,6 @@ final class WanxiangUpdateManager: ObservableObject {
     return list
   }
 
-  var availableUpdateCount: Int {
-    availableUpdateKinds.count
-  }
-
   var hasAnyAvailableUpdate: Bool {
     !availableUpdateKinds.isEmpty
   }

@@ -395,7 +395,6 @@ enum LLMProviderPreset: String, Codable, CaseIterable, Identifiable {
 
   var defaultModel: String { recommendedModels.first ?? "" }
   var requiresAPIKey: Bool { self != .asrBuiltIn && self != .appleIntelligence && self != .ollama && self != .custom }
-  var isLocalFree: Bool { self == .asrBuiltIn || self == .appleIntelligence || self == .ollama }
 
   var keychainAccount: KeychainAccount {
     switch self {

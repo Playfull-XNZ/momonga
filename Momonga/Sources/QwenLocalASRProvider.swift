@@ -1,9 +1,10 @@
 import CFNetwork
+import CryptoKit
 import Foundation
 
 // MARK: - Curated Apple Silicon MLX Model Catalog
 
-enum LocalMLXFamily: String, Codable, Hashable, Sendable {
+enum LocalMLXFamily: String, Codable, CaseIterable, Sendable {
   case qwen3ASR
   case mlxWhisper
 
@@ -96,10 +97,13 @@ enum LocalASRRuntime {
     UpdateArchive.error(L("本地模型或运行环境校验失败，请重新安装", "Local model or runtime verification failed. Reinstall the model."))
   }
 
-  static func regularFile(_ file: URL) -> Bool {
+  static func fileSize(_ file: URL) -> Int64? {
     var info = stat()
-    return lstat(file.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+    guard lstat(file.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG else { return nil }
+    return info.st_size
   }
+
+  static func regularFile(_ file: URL) -> Bool { fileSize(file) != nil }
 
   static func directory(_ path: URL) -> Bool {
     var info = stat()
@@ -144,30 +148,51 @@ struct LocalASRModel: Decodable, Sendable {
     return items.filter { QwenModelOption.option(for: $0.key) != nil && $0.value.valid }
   }()
 
-  var valid: Bool {
+  // A manifest is immutable. Validate its structure once, but recheck the files
+  // and their digests before each new worker loads any weights.
+  let valid: Bool
+
+  private enum CodingKeys: CodingKey { case revision, files }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(revision: try values.decode(String.self, forKey: .revision),
+              files: try values.decode([File].self, forKey: .files))
+  }
+
+  init(revision: String, files: [File]) {
+    self.revision = revision
+    self.files = files
     func hex(_ text: String, _ count: Int) -> Bool {
       text.utf8.count == count && text.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
-    return hex(revision, 40) && (1...128).contains(files.count)
+    valid = hex(revision, 40) && (1...128).contains(files.count)
       && Set(files.map { $0.path.lowercased() }).count == files.count
       && files.contains { $0.path.hasSuffix(".safetensors") }
       && files.allSatisfy { file in
-        file.path.range(of: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,200}$", options: .regularExpression) != nil
+        file.path.range(of: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,200}\\z", options: .regularExpression) != nil
           && (1...8_000_000_000).contains(file.size) && hex(file.sha256, 64)
       }
   }
 
-  func checkFiles(_ directory: URL, hashing: Bool, isCancelled: (() -> Bool)? = nil) throws {
+  func checkContents(_ directory: URL) throws {
     guard valid, LocalASRRuntime.directory(directory) else { throw LocalASRRuntime.invalid }
-    let names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
     let allowed = Set(files.map(\.path)).union([".installed.json", "README.md", "LICENSE", ".gitattributes", ".DS_Store"])
-    guard names.isSubset(of: allowed) else { throw LocalASRRuntime.invalid }
+    guard names.allSatisfy({ allowed.contains($0) && LocalASRRuntime.regularFile(directory.appendingPathComponent($0)) }) else {
+      throw UpdateArchive.error(L("模型目录中有其他文件。请先移出这些文件，以免丢失。",
+                                  "Move unrelated files out of the model folder before continuing."))
+    }
+  }
+
+  func checkFiles(_ directory: URL, hashing: Bool, isCancelled: (() -> Bool)? = nil) throws {
+    try checkContents(directory)
     for file in files {
-      try Task.checkCancellation()
+      // Inventory runs during cancellation cleanup too. Only verification is cancellable.
+      if hashing { try Task.checkCancellation() }
       if isCancelled?() == true { throw CancellationError() }
       let url = directory.appendingPathComponent(file.path)
-      guard LocalASRRuntime.regularFile(url),
-            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == file.size else { throw LocalASRRuntime.invalid }
+      guard LocalASRRuntime.fileSize(url) == file.size else { throw LocalASRRuntime.invalid }
       if hashing {
         try UpdateArchive.verify(url, size: file.size, digest: "sha256:" + file.sha256, isCancelled: isCancelled)
         if isCancelled?() == true { throw CancellationError() }
@@ -187,24 +212,41 @@ struct LocalASRModel: Decodable, Sendable {
     try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
   }
 
-  func ready(_ directory: URL) -> Bool {
+  func hasRevision(_ directory: URL) -> Bool {
     let marker = directory.appendingPathComponent(".installed.json")
-    guard LocalASRRuntime.regularFile(marker), let data = try? Data(contentsOf: marker),
-          let metadata = try? JSONDecoder().decode([String: String].self, from: data),
-          metadata["revision"] == revision else { return false }
-    return (try? checkFiles(directory, hashing: false)) != nil
+    guard let size = LocalASRRuntime.fileSize(marker), size <= 4096, let data = try? Data(contentsOf: marker),
+          let metadata = try? JSONDecoder().decode([String: String].self, from: data) else { return false }
+    return metadata["revision"] == revision
+  }
+
+  func state(in directory: URL, runtimeReady: Bool) -> LocalModelState {
+    guard LocalASRRuntime.directory(directory) else { return .missing }
+    guard (try? checkFiles(directory, hashing: false)) != nil else { return .incomplete }
+    return runtimeReady && hasRevision(directory) ? .ready : .downloaded
   }
 }
 
 // MARK: - Self-Contained Local Model & Runtime Manager
 
+enum LocalModelState: CaseIterable {
+  case missing, incomplete, downloaded, ready
+
+  var actionTitle: String {
+    switch self {
+    case .missing: L("安装", "Install")
+    case .incomplete: L("修复", "Repair")
+    case .downloaded: L("完成安装", "Finish Setup")
+    case .ready: L("已安装", "Installed")
+    }
+  }
+}
+
 @MainActor
 final class QwenLocalModelManager: ObservableObject {
   static let shared = QwenLocalModelManager()
 
-  @Published private(set) var installedSizes: [String: Int64] = [:]
-  @Published private(set) var installedRuntimeFamilies: Set<LocalMLXFamily> = []
-  @Published private(set) var runtimeInstalled: Bool = false
+  @Published private var models: [String: LocalModelState] = [:]
+  private var diskScan: Task<Int64, Never>?
   @Published private(set) var totalDiskBytes: Int64 = 0
   @Published private(set) var workerLoaded: Bool = false
   @Published private(set) var activeInstallModelID: String? = nil
@@ -239,8 +281,11 @@ final class QwenLocalModelManager: ObservableObject {
   }
 
   private func runtimeVersion(_ family: LocalMLXFamily) throws -> String {
-    let digest = try UpdateArchive.sha256(LocalASRRuntime.resource(family.rawValue + ".txt"))
-    return LocalASRRuntime.python + ":" + digest
+    // The signed dependency list is small and immutable. A cancelled install
+    // must still be able to recognize the current runtime when it refreshes.
+    let data = try Data(contentsOf: LocalASRRuntime.resource(family.rawValue + ".txt"))
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    return LocalASRRuntime.python + ":sha256:" + digest
   }
 
   private func hasRuntimeMarker(for family: LocalMLXFamily) -> Bool {
@@ -253,10 +298,10 @@ final class QwenLocalModelManager: ObservableObject {
 
   private var installTask: Task<Void, Never>?
   private var activeInstallRunID: UUID?
-  private var activeProcess: Process?
   private var activeDownloader: StreamingFileDownloader?
 
   #if MOMONGA_TESTS
+  private var activeProcess: Process?
   convenience init(testRoot: URL) { self.init(base: testRoot) }
   func testSetUninstalling(_ ids: Set<String>) { uninstallingModelIDs = ids }
   #endif
@@ -282,14 +327,12 @@ final class QwenLocalModelManager: ObservableObject {
     return modelsDir.appendingPathComponent("\(slug).\(runID.uuidString).downloading", isDirectory: true)
   }
 
-  func isRuntimeInstalled(for family: LocalMLXFamily) -> Bool {
-    installedRuntimeFamilies.contains(family)
+  func state(of id: String) -> LocalModelState {
+    models[id] ?? .missing
   }
 
   func isInstalled(_ repoID: String) -> Bool {
-    guard !uninstallingModelIDs.contains(repoID) else { return false }
-    let family = QwenModelOption.family(for: repoID)
-    return installedRuntimeFamilies.contains(family) && installedSizes[repoID] != nil
+    !isUninstalling(repoID) && state(of: repoID) == .ready
   }
 
   func isUninstalling(_ modelID: String) -> Bool {
@@ -297,16 +340,18 @@ final class QwenLocalModelManager: ObservableObject {
   }
 
   func installedLocalPath(for repoID: String) -> String? {
-    guard !uninstallingModelIDs.contains(repoID),
-          isInstalled(repoID),
+    guard isInstalled(repoID), LocalASRRuntime.directory(rootDir), LocalASRRuntime.directory(modelsDir),
+          LocalASRRuntime.directory(modelDir(for: repoID)),
           let family = QwenModelOption.option(for: repoID)?.family,
           hasRuntimeMarker(for: family) else { return nil }
     return modelDir(for: repoID).path
   }
 
   func installedSizeString(for repoID: String) -> String? {
-    guard let bytes = installedSizes[repoID] else { return nil }
-    return Self.formatBytes(bytes)
+    switch state(of: repoID) {
+    case .downloaded, .ready: return LocalASRModel.catalog[repoID].map { Self.formatBytes($0.size) }
+    case .missing, .incomplete: return nil
+    }
   }
 
   func setWorkerLoaded(_ loaded: Bool) {
@@ -315,17 +360,30 @@ final class QwenLocalModelManager: ObservableObject {
 
   func refresh() {
     guard ASRProviderKind.supportsMLX else { return }
-    let families: [LocalMLXFamily] = [.qwen3ASR, .mlxWhisper]
-    installedRuntimeFamilies = Set(families.filter { hasRuntimeMarker(for: $0) })
-    runtimeInstalled = !installedRuntimeFamilies.isEmpty
-    var sizes: [String: Int64] = [:]
-    for (id, model) in LocalASRModel.catalog where model.ready(modelDir(for: id)) {
-      sizes[id] = model.size
+    diskScan?.cancel()
+    diskScan = nil
+    guard LocalASRRuntime.directory(rootDir) else {
+      if !models.isEmpty { models = [:] }
+      if totalDiskBytes != 0 { totalDiskBytes = 0 }
+      return
     }
-    installedSizes = sizes
-    let path = rootDir
-    Task {
-      totalDiskBytes = await Task.detached(priority: .utility) { Self.directorySize(at: path) }.value
+    var found: [String: LocalModelState] = [:]
+    if LocalASRRuntime.directory(modelsDir) {
+      let runtimes = Set(LocalMLXFamily.allCases.filter(hasRuntimeMarker))
+      for option in QwenModelOption.catalog {
+        let id = option.id, dir = modelDir(for: id)
+        guard let model = LocalASRModel.catalog[id] else { continue }
+        let state = model.state(in: dir, runtimeReady: runtimes.contains(option.family))
+        if state != .missing { found[id] = state }
+      }
+    }
+    if models != found { models = found }
+    let scan = Task.detached(priority: .utility) { [rootDir] in Self.directorySize(at: rootDir) }
+    diskScan = scan
+    Task { [weak self] in
+      let bytes = await scan.value
+      guard let self, self.diskScan == scan, self.totalDiskBytes != bytes else { return }
+      self.totalDiskBytes = bytes
     }
   }
 
@@ -349,57 +407,42 @@ final class QwenLocalModelManager: ObservableObject {
     installProgress = nil
 
     installTask = Task { [weak self] in
-      guard let self = self else { return }
+      guard let self, activeInstallRunID == runID else { return }
       do {
-        try await self.performInstall(modelID: modelID, runID: runID)
-        guard self.activeInstallRunID == runID else { return }
-        self.activeInstallRunID = nil
-        self.activeInstallModelID = nil
-        self.installPhase = ""
-        self.installProgress = nil
-        self.installTask = nil
-        self.refresh()
+        try await performInstall(modelID: modelID, runID: runID)
+        guard activeInstallRunID == runID else { return }
+        if hasRuntimeMarker(for: QwenModelOption.family(for: modelID)) { removeLegacyRuntime() }
+        finishInstall()
+        guard isInstalled(modelID) else {
+          lastError = (modelID, LocalASRRuntime.invalid.localizedDescription)
+          return
+        }
         onCompleted?()
-      } catch is CancellationError {
-        if self.activeInstallRunID == runID {
-          self.activeInstallRunID = nil
-          self.activeInstallModelID = nil
-          self.installPhase = ""
-          self.installProgress = nil
-          self.installTask = nil
-        }
-        self.refresh()
       } catch {
-        if self.activeInstallRunID == runID {
-          self.activeInstallRunID = nil
-          self.activeInstallModelID = nil
-          self.installPhase = ""
-          self.installProgress = nil
-          self.installTask = nil
-          self.lastError = (modelID, error.localizedDescription)
+        guard activeInstallRunID == runID else {
+          if activeInstallRunID == nil { refresh() }
+          return
         }
-        self.refresh()
+        finishInstall()
+        if !(error is CancellationError) { lastError = (modelID, error.localizedDescription) }
       }
     }
   }
 
-  func cancelInstall() {
+  private func finishInstall() {
     activeInstallRunID = nil
     activeInstallModelID = nil
     installPhase = ""
     installProgress = nil
+    installTask = nil
+    refresh()
+  }
+
+  func cancelInstall() {
     activeDownloader?.cancel()
     activeDownloader = nil
-    if let proc = activeProcess, proc.isRunning {
-      proc.terminate()
-      let pid = proc.processIdentifier
-      DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-        if proc.isRunning { _ = kill(pid, SIGKILL) }
-      }
-    }
-    activeProcess = nil
     installTask?.cancel()
-    installTask = nil
+    finishInstall()
   }
 
   // MARK: - Clean Uninstall
@@ -424,20 +467,49 @@ final class QwenLocalModelManager: ObservableObject {
             self.activeInstallModelID != modelID else {
         return
       }
-      let fm = FileManager.default
-      try? fm.removeItem(at: self.modelDir(for: modelID))
-      let slug = modelID.replacingOccurrences(of: "/", with: "--")
-      if let entries = try? fm.contentsOfDirectory(atPath: self.modelsDir.path) {
-        for name in entries where name.hasPrefix("\(slug).") && name.hasSuffix(".downloading") {
-          try? fm.removeItem(at: self.modelsDir.appendingPathComponent(name))
-        }
-      }
-
-      if let remaining = try? fm.contentsOfDirectory(atPath: self.modelsDir.path),
-         remaining.isEmpty && self.activeInstallModelID == nil && self.uninstallingModelIDs.count <= 1 {
-        try? fm.removeItem(at: self.rootDir)
-      }
+      do { try self.removeModel(modelID) }
+      catch { self.lastError = (modelID, error.localizedDescription) }
     }
+  }
+
+  private func removeModel(_ id: String) throws {
+    let fm = FileManager.default
+    guard LocalASRRuntime.directory(rootDir), LocalASRRuntime.directory(modelsDir) else { throw LocalASRRuntime.invalid }
+    let target = modelDir(for: id)
+    if LocalASRRuntime.directory(target) {
+      guard let model = LocalASRModel.catalog[id] else { throw LocalASRRuntime.invalid }
+      try model.checkContents(target)
+      try fm.removeItem(at: target)
+    }
+    let prefix = target.lastPathComponent + ".", suffix = ".downloading"
+    for name in try fm.contentsOfDirectory(atPath: modelsDir.path)
+      where name.hasPrefix(prefix) && name.hasSuffix(suffix)
+        && UUID(uuidString: String(name.dropFirst(prefix.count).dropLast(suffix.count))) != nil {
+      let stage = modelsDir.appendingPathComponent(name)
+      if LocalASRRuntime.directory(stage) { try fm.removeItem(at: stage) }
+    }
+    // Never recurse through the entire support directory. rmdir only removes
+    // an empty directory, including when a separate install has just started.
+    guard activeInstallModelID == nil, uninstallingModelIDs.count == 1,
+          !QwenModelOption.catalog.contains(where: { LocalASRRuntime.directory(modelDir(for: $0.id)) }) else { return }
+    _ = rmdir(modelsDir.path)
+    removeLegacyRuntime()
+    for dir in [binDir, pythonDir, uvCacheDir] + LocalMLXFamily.allCases.map(venvDir)
+      where LocalASRRuntime.directory(dir) { try fm.removeItem(at: dir) }
+    _ = rmdir(rootDir.path)
+  }
+
+  private func removeLegacyRuntime() {
+    guard LocalASRRuntime.directory(rootDir) else { return }
+    let markers = [".runtime-qwen3", ".runtime-whisper", ".runtime-ready"].map { rootDir.appendingPathComponent($0) }
+      .filter(LocalASRRuntime.regularFile)
+    guard !markers.isEmpty else { return }
+    let old = rootDir.appendingPathComponent("venv")
+    if LocalASRRuntime.directory(old) {
+      do { try FileManager.default.removeItem(at: old) }
+      catch { return }
+    }
+    for marker in markers { try? FileManager.default.removeItem(at: marker) }
   }
 
   // MARK: - Install Pipeline
@@ -447,13 +519,14 @@ final class QwenLocalModelManager: ObservableObject {
     else { throw LocalASRRuntime.invalid }
     try LocalASRRuntime.privateDirectory(rootDir)
     try LocalASRRuntime.privateDirectory(modelsDir)
+    let final = modelDir(for: modelID)
+    if FileManager.default.fileExists(atPath: final.path) { try model.checkContents(final) }
     if !hasRuntimeMarker(for: family) { try await installRuntime(for: family, runID: runID) }
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
 
     installPhase = L("校验模型…", "Verifying model…")
     installProgress = nil
-    let final = modelDir(for: modelID)
     if LocalASRRuntime.directory(final) {
       do {
         // Existing pre-manifest installations can be reused after full verification.
@@ -502,6 +575,7 @@ final class QwenLocalModelManager: ObservableObject {
     try await model.verifyAndMark(staging)
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
+    if FileManager.default.fileExists(atPath: final.path) { try model.checkContents(final) }
     try LocalASRRuntime.publish(staging, to: final)
     installProgress = 1
   }
@@ -652,7 +726,7 @@ final class QwenLocalModelManager: ObservableObject {
     let cancelState = SubprocessCancelState()
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
           let proc = Process()
           proc.executableURL = URL(fileURLWithPath: executable)
           proc.arguments = arguments
@@ -667,10 +741,12 @@ final class QwenLocalModelManager: ObservableObject {
             return
           }
 
+          #if MOMONGA_TESTS
           DispatchQueue.main.async {
-            guard let self, self.activeInstallRunID == runID else { return }
+            guard self.activeInstallRunID == runID else { return }
             self.activeProcess = proc
           }
+          #endif
 
           do {
             if cancelState.isCancelled {
@@ -683,9 +759,6 @@ final class QwenLocalModelManager: ObservableObject {
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             cancelState.detach(proc)
-            DispatchQueue.main.async {
-              if self?.activeProcess === proc { self?.activeProcess = nil }
-            }
             if cancelState.isCancelled {
               cont.resume(throwing: CancellationError())
             } else if proc.terminationStatus == 0 && proc.terminationReason == .exit {
@@ -705,9 +778,6 @@ final class QwenLocalModelManager: ObservableObject {
             }
           } catch {
             cancelState.detach(proc)
-            DispatchQueue.main.async {
-              if self?.activeProcess === proc { self?.activeProcess = nil }
-            }
             cont.resume(throwing: cancelState.isCancelled ? CancellationError() : error)
           }
         }
@@ -762,6 +832,7 @@ final class QwenLocalModelManager: ObservableObject {
     ) else { return 0 }
     var total: Int64 = 0
     for case let fileURL as URL in enumerator {
+      if Task.isCancelled { return 0 }
       guard let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
             vals.isRegularFile == true else { continue }
       total += Int64(vals.fileSize ?? 0)

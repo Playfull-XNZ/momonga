@@ -18,6 +18,8 @@ func L(_ zh: String, _ en: String) -> String { en }
       try verifyPermissions(bundle: app)
       try ReleaseVerifier.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
     }
+    try checkBundleRecovery(studio: studio, ime: extracted.appendingPathComponent("Momonga.app"),
+                            embedded: embedded.appendingPathComponent("Momonga.app"), root: root)
     try checkIconPayload()
     try checkIconExecutables(in: root)
 
@@ -38,6 +40,27 @@ func L(_ zh: String, _ en: String) -> String { en }
       try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entry.path)
     }
     print("Release archive, embedded IME, signatures and 2048 permission cases passed")
+  }
+
+  // Only mutate the re-extracted copies. A broken component must fail verification
+  // independently of intact peers, and restoring the original must suffice.
+  static func checkBundleRecovery(studio: URL, ime: URL, embedded: URL, root: URL) throws {
+    let fm = FileManager.default
+    let backup = root.appendingPathComponent("held")
+    for (bundle, relative) in [(studio, "Resources/MomongaIME.zip"), (ime, "Frameworks/librime.1.dylib"),
+                               (embedded, "Resources/rime.pdf")] {
+      let entry = bundle.appendingPathComponent("Contents/" + relative)
+      let mode = try fm.attributesOfItem(atPath: entry.path)[.posixPermissions] as! NSNumber
+      try fm.setAttributes([.posixPermissions: 0o666], ofItemAtPath: entry.path)
+      precondition((try? verifyPermissions(bundle: bundle)) == nil)
+      try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: entry.path)
+      try verifyPermissions(bundle: bundle)
+      let args = ["--verify", "--deep", "--strict", bundle.path]
+      try fm.moveItem(at: entry, to: backup)
+      precondition((try? ReleaseVerifier.run("/usr/bin/codesign", args)) == nil, "Accepted missing \(relative)")
+      try fm.moveItem(at: backup, to: entry)
+      try ReleaseVerifier.run("/usr/bin/codesign", args)
+    }
   }
 
   // Distribution carries a separate stapled ticket at Contents/CodeResources.

@@ -419,6 +419,25 @@ extension SquirrelInputController {
   }
 
   static func checkReentry() {
+    // A WebKit/Electron selection can lag behind insertText. On the final
+    // attempt a length change confirms the insertion even with no new caret.
+    for text in ["2D", "小飞鼠", "👋🏾"] {
+      for finalAttempt in [false, true] {
+        for delayedCaret in [false, true] {
+          let field = IMKTextInput(), c = make(field)
+          field.selection = .empty
+          field.rect = .init(x: 120, y: 80, width: 0, height: 0)
+          field.hook = { op in
+            if op == "insert", delayedCaret { field.selection = .init(location: text.utf16.count, length: 0) }
+          }
+          let result = c.insertDictationText(text, insertIfUnverified: finalAttempt) { true }
+          field.hook = nil
+          precondition(result.inserted == finalAttempt && field.inserts == (finalAttempt ? [text] : []))
+          precondition(result.rangeAfter == field.selection && !result.hasCaretGeometry)
+          precondition(result.lengthDelta == (finalAttempt ? text.utf16.count : 0))
+        }
+      }
+    }
     for step in ["bundle", "selected", "rect"] {
       for invalidate in [true, false] {
         let a = IMKTextInput(), c = make(a)

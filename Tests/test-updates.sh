@@ -142,6 +142,24 @@ let switchedMultiByte = try ice.selecting(in: multiByte)
 precondition(switchedMultiByte.contains("        - schema: momonga_ice  # 万象拼音 ✨"))
 let backMultiByte = try wanxiang.selecting(in: switchedMultiByte)
 precondition(backMultiByte == multiByte)
+func checkSchemaRoundTrips() throws {
+  for indent in ["  ", "    "] {
+    for newline in ["\n", "\r\n"] {
+      for schema in ["schema_list: [{schema: wanxiang}]", "schema_list:" + newline + indent + indent + "- schema: wanxiang"] {
+        for suffix in ["", newline] {
+          let text = ["patch:", indent + "menu/page_size: 7", indent + schema + "  # 万象",
+                      indent + "key_binder:", indent + indent + "bindings: []",
+                      indent + "translator/dictionary: wanxiang"].joined(separator: newline) + suffix
+          let changed = try ice.selecting(in: text)
+          let repeated = try ice.selecting(in: changed)
+          let restored = try wanxiang.selecting(in: changed)
+          precondition(changed.contains("momonga_ice") && repeated == changed && restored.utf8.elementsEqual(text.utf8))
+        }
+      }
+    }
+  }
+}
+try checkSchemaRoundTrips()
 let fourSpaceEmptyList = "patch:\n    menu/page_size: 7\n"
 let fourSpaceInserted = try ice.selecting(in: fourSpaceEmptyList)
 precondition(fourSpaceInserted.contains("\n    schema_list: [{schema: momonga_ice}]"))
@@ -446,6 +464,76 @@ SH
     ! grep -q -- "-u" "$lsreg_log"
   fi
 done
+
+# Run the production swap with synthetic PIDs, no real signals and no wall-clock
+# delays. Fail each move or launch once, then retry with a fresh transaction.
+check_swap_recovery() {
+  local fault="$1" stage="$TMP/fault-$1" attempt status
+  mkdir -p "$stage/app" "$stage/ime" "$stage/tmp"
+  touch "$stage/app/old" "$stage/ime/old"
+  for attempt in "$fault" retry; do
+    mkdir -p "$stage/a/next.app" "$stage/i/next.app/Contents/MacOS"
+    touch "$stage/a/next.app/new" "$stage/i/next.app/new"
+    cat > "$stage/i/next.app/Contents/MacOS/MomongaIME" <<'SH'
+#!/bin/sh
+case "$FAULT/$1" in
+  register/--register-input-source) exit 1 ;;
+  late-health/--health-check) [ ! -s "$WORK/a/ready" ] || exit 1 ;;
+esac
+exit 0
+SH
+    chmod +x "$stage/i/next.app/Contents/MacOS/MomongaIME"
+    status=0
+    WORK="$stage" FAULT="$attempt" TMPDIR="$stage/tmp/" LSREGISTER="$FAKE_LSREGISTER" LSREG_LOG="$stage/log" /bin/sh -c '
+      sleep() { :; }
+      ps() { :; }
+      kill() {
+        [ "$1" = -0 ] || return 1
+        case "$2" in
+          101) [ "$FAULT" = parent ] ;;
+          102) [ "$FAULT" = ime-timeout ] ;;
+          103) [ "$FAULT" != stale ] ;;
+          *) return 1 ;;
+        esac
+      }
+      moves=0
+      mv() {
+        if [ "$1" != -f ]; then
+          moves=$((moves + 1))
+          [ "$FAULT" != "move-$moves" ] || return 1
+        fi
+        /bin/mv "$@"
+      }
+      open() {
+        [ "$1" = -g ] || exit 88
+        if [ "$2" = "$ime" ]; then
+          [ "$FAULT" != ime-open ] || [ -e "$ime/old" ]
+        elif [ "$#" = 6 ]; then
+          [ "$FAULT" != studio-open ] || return 1
+          if [ "$FAULT" != missing ]; then echo 103 > "$a/ready"; fi
+        else
+          [ -f "$app/old" ] && [ -f "$ime/old" ] && touch "$WORK/restarted"
+        fi
+      }
+      . "$8"' fixture "$stage/app" "$stage/ime" "$stage/a" "$stage/i" sample 101 102 "$TMP/swap.sh" || status=$?
+    if [[ "$attempt" = retry ]]; then
+      [[ "$status" = 0 && -f "$stage/app/new" && -f "$stage/ime/new" && ! -e "$stage/a" && ! -e "$stage/i" ]]
+    else
+      [[ "$status" = 1 && -f "$stage/app/old" && -f "$stage/ime/old" ]]
+      if [[ "$attempt" = parent ]]; then
+        [[ ! -e "$stage/a" && ! -e "$stage/i" && ! -e "$stage/restarted" && ! -e "$stage/log" ]]
+      else
+        [[ "$(cat "$stage/a/state")" = rolled-back && -e "$stage/restarted" ]]
+        mv "$stage/a" "$stage/failed-app"
+        mv "$stage/i" "$stage/failed-ime"
+      fi
+    fi
+  done
+}
+for fault in parent ime-timeout move-{1..4} register ime-open studio-open missing stale late-health; do
+  check_swap_recovery "$fault"
+done
+echo "Swap failures, rollback and clean retry passed"
 
 # Compile shared mock IME binary for live-process stop_ime and rollback-wait tests.
 cat > "$TMP/mock_ime.c" <<'C'

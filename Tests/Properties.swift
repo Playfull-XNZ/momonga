@@ -123,6 +123,65 @@ enum Properties {
       try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: theme.path)
       precondition(reader.loadSnapshot().asciiModeApps == [id])
     }
+    // Hold the URL and YAML fixed. A previously read URL can cache the old file size.
+    let file = CandidateAppearance.url(in: home)
+    let first = CandidateAppearance(capsuleWidth: 390)
+    let second = CandidateAppearance(capsuleWidth: 391)
+    let bytes = try JSONEncoder().encode(first)
+    let limit = bytes + Data(repeating: 32, count: 16_384 - bytes.count)
+    let states: [(Data?, CandidateAppearance?)] = [
+      (bytes, first), (try JSONEncoder().encode(second), second), (Data(count: bytes.count), nil),
+      (limit, first), (limit + Data([32]), nil), (nil, nil)
+    ]
+    // Every ordered pair, including damage, deletion and recovery, at the same mtime.
+    for options: Data.WritingOptions in [[], .atomic] {
+      for before in states {
+        for after in states {
+          for (content, expected) in [before, after] {
+            if let content {
+              try content.write(to: file, options: options)
+              try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: file.path)
+            } else if FileManager.default.fileExists(atPath: file.path) {
+              try FileManager.default.removeItem(at: file)
+            }
+            precondition((try? CandidateAppearance.read(from: file)) == expected)
+            let current = reader.loadSnapshot()
+            precondition(current.appearance == (expected ?? CandidateAppearance()))
+            precondition(current.asciiModeApps == ["org.app.a"] && current == reader.loadSnapshot())
+          }
+        }
+      }
+    }
+    let target = home.appendingPathComponent("linked.json")
+    try bytes.write(to: target)
+    try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+    precondition((try? CandidateAppearance.read(from: file)) == nil)
+    precondition(reader.loadSnapshot().appearance == CandidateAppearance())
+    try FileManager.default.removeItem(at: file)
+    try bytes.write(to: file)
+    precondition(reader.loadSnapshot().appearance == first)
+
+    // Compiled fallbacks ignore siblings and comments. Each explicit preference wins independently.
+    let custom = root.appendingPathComponent("default.custom.yaml")
+    for nl in ["\n", "\r\n"] {
+      let compiled = ["other:", "  Shift_L: noop", "  page_size: 3", "ascii_composer:", "  switch_key:",
+                      "    Shift_L: # skip", "    Shift_L: 'inline_ascii' # 左", "    Shift_L: noop",
+                      "    Shift_R: clear", "  other:", "    Caps_Lock: clear", "menu:", "  page_size: 9",
+                      "  page_size: 4", "switch_key:", "  Caps_Lock: noop"].joined(separator: nl)
+      try Data(compiled.utf8).write(to: build.appendingPathComponent("default.yaml"))
+      for mask in 0..<16 {
+        let overrides = ["menu/page_size: 5", "ascii_composer/switch_key/Shift_L: clear",
+                         "ascii_composer/switch_key/Shift_R: noop", "ascii_composer/switch_key/Caps_Lock: commit_text"]
+        let patch = overrides.indices.filter { mask & (1 << $0) != 0 }.map { "  " + overrides[$0] }
+        try Data((["patch:"] + patch).joined(separator: nl).utf8).write(to: custom)
+        let s = reader.loadSnapshot()
+        precondition(s.pageSize == (mask & 1 != 0 ? 5 : 9) && s.appearance == first)
+        precondition(s.shiftLAction == (mask & 2 != 0 ? .clear : .inlineAscii))
+        precondition(s.shiftRAction == (mask & 4 != 0 ? .noop : .clear))
+        precondition(s.capsLockAction == (mask & 8 != 0 ? .commitText : .noop))
+      }
+    }
+    try FileManager.default.removeItem(at: custom)
     for scheme in PinyinScheme.allCases {
       try Data("patch:\n  switches/@3/reset: \(scheme == .ice ? 0 : 1)\n".utf8)
         .write(to: root.appendingPathComponent(scheme.id + ".custom.yaml"))

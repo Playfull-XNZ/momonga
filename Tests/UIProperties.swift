@@ -16,6 +16,7 @@ enum UIProperties {
     updateList()
     updateGates()
     windowEvents()
+    deferredCloseSequences()
     print("UI: dictation panel")
     hudEvents()
     routes()
@@ -246,7 +247,16 @@ enum UIProperties {
     }.value
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
     sub.cancel()
-    precondition(delivered == names)
+    let resumed = MicrophoneEvents.changes(in: center).sink { note in
+      MainActor.preconditionIsolated()
+      delivered.append(note.name)
+    }
+    await Task.detached {
+      for name in names.reversed() { center.post(name: name, object: nil) }
+    }.value
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    resumed.cancel()
+    precondition(delivered == names + names.reversed())
   }
 
   @MainActor private static func glassSlider() {
@@ -268,6 +278,7 @@ enum UIProperties {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     DispatchQueue.main.async {
+      editorAfterClose()
       candidatePreview()
       precondition(!app.isActive)
       exit(0)
@@ -362,6 +373,49 @@ enum UIProperties {
     diagnosticControls()
 
     checkIconContrast()
+    for language in [AppLanguage.zhHans, .en] {
+      let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+      L10n.shared.apply(preference: language)
+      defer { L10n.shared.apply(preference: saved) }
+      precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
+      for expanded in [true, false, true] {
+        let list = UpdateListState(available: [], active: nil, managing: expanded, wanxiang: true, ice: false, scheme: .wanxiang)
+        precondition(list.disclosureTitle == (expanded ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
+        precondition(list.disclosureSymbol == (expanded ? "chevron.up" : "chevron.down"))
+        precondition(NSImage(systemSymbolName: list.disclosureSymbol, accessibilityDescription: nil) != nil)
+      }
+      for reduced in [false, true] {
+        precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
+        for contrast in [false, true] {
+          for width: CGFloat in [415, 680] {
+            let comparison = SpeechModelComparison().frame(width: width)
+              .environment(\.colorScheme, reduced ? .dark : .light)
+              .dynamicTypeSize(contrast ? .accessibility2 : .large)
+            let size = NSHostingView(rootView: comparison).fittingSize
+            precondition(size.width == width && size.height > 100 && size.height.isFinite)
+          }
+        }
+      }
+      for state in LocalModelState.allCases {
+        for option in QwenModelOption.catalog {
+          for operation in 0...4 {
+            let inProgress = operation == 1 || operation == 2
+            let row = QwenModelRow(option: option, isSelected: operation == 0, availability: state,
+                                   installedSize: state == .downloaded ? "1.61 GB" : nil,
+                                   isInstallingThis: inProgress, isUninstallingThis: operation == 3,
+                                   isBusyElsewhere: operation == 4,
+                                   installPhase: operation == 1 ? String(repeating: option.title, count: 4) : "",
+                                   installProgress: operation == 1 ? 0.5 : nil,
+                                   onSelect: {}, onInstall: {}, onCancel: {}, onUninstall: {})
+            for width: CGFloat in [415, 680] {
+              let host = NSHostingView(rootView: row.frame(width: width))
+              let size = host.fittingSize
+              precondition(size.width == width && (58...132).contains(size.height))
+            }
+          }
+        }
+      }
+    }
     for width in [415, 680] {
       for scheme in [ColorScheme.light, .dark] {
         for choice in InputIconChoice.allCases {
@@ -728,6 +782,8 @@ enum UIProperties {
           let list = UpdateListState(available: pending, active: active, managing: managing,
                                      wanxiang: true, ice: true, scheme: .wanxiang)
           let rows = list.rows
+          precondition(list.disclosureTitle == (managing ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
+          precondition(list.disclosureSymbol == (managing ? "chevron.up" : "chevron.down"), "Arrow must point in the direction of the next action")
           precondition(rows.first == .momongaApp && Set(rows).count == rows.count)
           precondition(list.showUpdateAll == (pending.count > 1))
           for kind in CloudUpdateKind.allCases {
@@ -869,6 +925,94 @@ enum UIProperties {
     }
     panel.hide()
     precondition(vm.state == .hidden && !vm.isPresented)
+  }
+
+  // Exercise the actual AppKit close notifications without ordering any windows
+  // onscreen. The editor belongs to this process, never the foreground app.
+  @MainActor private static func editorAfterClose() {
+    func makeWindow() -> NSWindow {
+      let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 140),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      return window
+    }
+    let document = makeWindow()
+    defer { document.close() }
+    let editor = NSTextView(frame: document.contentView!.bounds)
+    document.contentView = editor
+    precondition(document.makeFirstResponder(editor))
+    for mainFirst in [false, true] {
+      for canReturn in [false, true] {
+        let windows = [makeWindow(), makeWindow()]
+        var open = Set(windows.map(ObjectIdentifier.init))
+        var transition = AccessoryTransition()
+        var actions: [AccessoryTransition.Action] = []
+        let observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                              object: nil, queue: nil) { note in
+          MainActor.assumeIsolated {
+            guard let window = note.object as? NSWindow, open.remove(ObjectIdentifier(window)) != nil else { return }
+            actions.append(transition.close(ready: open.isEmpty, active: true, canReturn: canReturn))
+          }
+        }
+        windows[mainFirst ? 0 : 1].close()
+        windows[mainFirst ? 1 : 0].close()
+        NotificationCenter.default.removeObserver(observer)
+        precondition(open.isEmpty && actions == [.ignore, canReturn ? .returnFocus : .hide])
+        precondition(transition.finish(ready: true) && !transition.finish(ready: true))
+        precondition(document.firstResponder === editor && !NSApp.isActive)
+        let before = editor.string
+        precondition(NSApp.sendAction(#selector(NSResponder.insertNewline(_:)), to: document.firstResponder, from: nil))
+        precondition(editor.string == before + "\n")
+      }
+    }
+  }
+
+  private static func deferredCloseSequences() {
+    // The timer and resignActive may arrive in either order. Reopening the
+    // settings window cancels the old timer, including after a second close.
+    enum Event: CaseIterable { case closeMain, closeOther, reopen, showOther, resign, fallback, loseTarget, modal }
+    let events = Event.allCases
+    for sequence in 0..<(1 << 15) {
+      var state = AccessoryTransition()
+      var regular = true, main = true, other = true, active = true, previous = true, modal = false
+      var pending = false
+      for shift in stride(from: 0, to: 15, by: 3) {
+        let event = events[sequence >> shift & 7]
+        switch event {
+        case .reopen:
+          state = AccessoryTransition()
+          pending = false
+          regular = true
+          main = true
+          active = true
+        case .showOther: other = true
+        case .loseTarget: previous = false
+        case .modal: modal.toggle()
+        case .closeMain, .closeOther:
+          if event == .closeMain { main = false } else { other = false }
+          let ready = AccessoryTransition.canClose(regular: regular, modal: modal, mainVisible: main,
+                                                   minimized: false, otherVisible: other)
+          let action = state.close(ready: ready, active: active, canReturn: previous)
+          if !regular || modal || main || other || pending {
+            precondition(action == .ignore)
+          } else if !active {
+            precondition(action == .accessory)
+            regular = false
+          } else {
+            precondition(action == (previous ? .returnFocus : .hide))
+            pending = true
+          }
+        case .resign, .fallback:
+          if event == .resign { active = false }
+          let ready = regular && !modal && !main && !other
+          let finish = state.finish(ready: ready)
+          precondition(finish == (pending && ready))
+          if finish { regular = false }
+          pending = false
+        }
+        precondition(state.waiting == pending)
+      }
+    }
   }
 
   @MainActor private static func windowEvents() {
@@ -1041,17 +1185,20 @@ enum UIProperties {
         let active = LocalModelPolicy.canActivateDownload(settings, busy: mask & 2 != 0, hasActiveModel: mask & 4 != 0)
         precondition(active == (mask == 1 && [.appleSpeech, .qwenMLX].contains(provider)))
       }
-      for removed in ids {
-        for mask in 0..<(1 << ids.count) {
-          let installed = ids.enumerated().compactMap { mask & (1 << $0.offset) != 0 ? $0.element : nil }
-          for apple in [false, true] {
-            let fallback = LocalModelPolicy.afterRemoval(removed, from: settings, installed: installed, appleAvailable: apple)
-            if provider != .qwenMLX || settings.qwenModelID != removed {
-              precondition(fallback == nil)
-            } else if let model = installed.first(where: { $0 != removed }) {
-              precondition(fallback?.provider == .qwenMLX && fallback?.model == model)
-            } else {
-              precondition(fallback?.provider == (apple ? .appleSpeech : nil))
+      for selected in ids + ["unavailable"] {
+        settings.qwenModelID = selected
+        for removed in ids {
+          for mask in 0..<(1 << ids.count) {
+            let installed = ids.enumerated().compactMap { mask & (1 << $0.offset) != 0 ? $0.element : nil }
+            for apple in [false, true] {
+              let fallback = LocalModelPolicy.afterRemoval(removed, from: settings, installed: installed, appleAvailable: apple)
+              if provider != .qwenMLX || settings.qwenModelID != removed {
+                precondition(fallback == nil)
+              } else if let model = installed.first(where: { $0 != removed }) {
+                precondition(fallback?.provider == .qwenMLX && fallback?.model == model)
+              } else {
+                precondition(fallback?.provider == (apple ? .appleSpeech : nil))
+              }
             }
           }
         }

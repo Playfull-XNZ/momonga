@@ -841,6 +841,12 @@ struct ChoiceTile: View {
   @Environment(\.colorScheme) private var scheme
   @Environment(\.displayScale) private var displayScale
 
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  static func selectionAnimation(reduceMotion: Bool) -> Animation? {
+    reduceMotion ? nil : .snappy(duration: 0.2)
+  }
+
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Metrics.tileRadius, style: .continuous)
     let px = 1 / max(displayScale, 1)
@@ -902,9 +908,10 @@ struct ChoiceTile: View {
       .contentShape(shape)
     }
     .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
     .onHover { hovering = $0 }
-    .animation(.easeOut(duration: 0.15), value: hovering)
-    .animation(.snappy(duration: 0.2), value: selected)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
+    .animation(Self.selectionAnimation(reduceMotion: reduceMotion), value: selected)
   }
 }
 
@@ -960,9 +967,6 @@ enum ControlScale {
     case .compact: return Metrics.controlHeightCompact
     case .mini: return Metrics.controlHeightMini
     }
-  }
-  var outerRadius: CGFloat {
-    self == .mini ? Metrics.controlRadiusMini : Metrics.controlRadius
   }
   var fontSize: CGFloat {
     switch self {

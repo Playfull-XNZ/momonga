@@ -330,8 +330,8 @@ struct GeneralPage: View {
         Spacer(minLength: 0)
         Button { managingComponents.toggle() } label: {
           HStack(spacing: 4) {
-            Text(managingComponents ? L("收起", "Show Less") : L("管理组件", "Manage Components"))
-            Image(systemName: managingComponents ? "chevron.down" : "chevron.right")
+            Text(list.disclosureTitle)
+            Image(systemName: list.disclosureSymbol)
               .font(.system(size: 9, weight: .semibold)).accessibilityHidden(true)
           }
           .contentShape(Rectangle())
@@ -670,6 +670,9 @@ struct UpdateListState {
   let wanxiang: Bool
   let ice: Bool
   let scheme: PinyinScheme?
+
+  var disclosureTitle: String { managing ? L("收起", "Show Less") : L("管理组件", "Manage Components") }
+  var disclosureSymbol: String { managing ? "chevron.up" : "chevron.down" }
 
   var showUpdateAll: Bool { available.count > 1 }
 

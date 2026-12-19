@@ -145,6 +145,25 @@ extension AudioRecorder {
           let events = Device.events
           NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
           precondition(events == Device.events && recorder.configChangeObserver == nil)
+          // Restart on the other route. Delayed notifications from the previous
+          // engine must not rebind the new device or consume its format change.
+          Device.failStart = false
+          Device.rate = 48000
+          Device.nextRate = nil
+          Device.bound = []
+          try recorder.start(preference: explicit ? .systemDefault : .specific, preferredUID: "fixture")
+          let fresh = recorder.engine!
+          let resumed = Device.events
+          Device.rate = 16000
+          NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+          precondition(fresh !== engine && Device.events == resumed)
+          for _ in 0..<3 {
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: fresh)
+          }
+          precondition(fresh.isRunning && recorder.configuredInputFormat?.sampleRate == 16000)
+          precondition(Device.events.dropFirst(resumed.count).filter { $0 == "tap" }.count == 1)
+          precondition(Device.bound == (explicit ? [] : [9, 9]) && errors == (ready ? 0 : 1))
+          recorder.stop()
         }
       }
     }

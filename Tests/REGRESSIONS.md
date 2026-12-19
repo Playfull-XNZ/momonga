@@ -1,0 +1,136 @@
+# 历史回归清单
+
+按可观察的行为合并重复记录，保留每个原编号以便回查。最早的审计包含 122 条程序与测试记录，另有 1 条发布内容核对（`P3-A4-HYG`）。一条记录可能涉及多个缺陷，同一缺陷也可能多次出现。表中编号只用于追溯，不能据此计算缺陷修复率或代码覆盖率。
+
+全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
+
+下面 64 行按行为分组，按原始记录计数。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+
+| 证据 | 原始记录数 | 判定方式 |
+| --- | ---: | --- |
+| 性质 | 119 | 对组合输入、事件序列或边界值检验同一约束。范围以表中描述及测试实际构造的输入为准 |
+| 替代 | 2 | 旧实现已移除，检查相邻的现有行为 |
+| 编译 | 1 | 编译器直接拒绝已知错误写法 |
+| 合计 | 122 | 仅汇总历史记录 |
+
+原先需要补测的 28 条记录已按可控输入补充事件顺序、故障注入和恢复断言。系统服务或设备使用替身时，性质只约束小飞鼠收到事件后的行为。[实机验收步骤](INVARIANTS.md#跨应用与外设验收)单独检查事件投递、系统焦点及硬件表现。
+
+新问题应补充可复现的最小事件序列、违反的约束和测试入口。保留触发过错误的具体输入，扩展其相邻边界。涉及时间时同时测试过期操作和恢复路径。
+
+## 输入控制器、候选窗与输入源
+
+| 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
+| --- | --- | --- | --- |
+| `R0-A1-P0-1`、`R0-A1-P0-2` | 性质 | 空组合接收删除、方向键或空刷新时，保留选区，不写入标记 | controller · checkInput |
+| `R0-A1-P0-3`、`R0-A1-P0-4`、`P1-A-P1-5`、`P1-F1-P0-5 / F2-2` | 性质 | 客户端换绑后旧提交、失活和面板回调交错，只有新客户端拥有组合与面板 | controller · checkLateSequences、checkCompositionOwnership、checkHandoffs |
+| `R0-A1-P0-5`、`SMOKE-P0-PANEL` | 性质 | 16 组候选、提示、展开、关闭再显示的真实 AppKit 窗口切换。旧定时器不能隐藏新面板，窗口不得激活应用 | controller · runPanelChecks、checkStatus |
+| `R0-A1-P0-6`、`P1-A-P0-1`、`P1-D-P0-1`、`R0-LIVE-P1-TIS` | 性质 | 父源、简繁模式分别缺失、关闭、启用时，读取属性后释放，禁用父源不能报告就绪 | input-sources · SourceProperties，core · DeploymentProperties |
+| `R0-A1-P0-7` | 性质 | 窗口、行或时间变化后不得复用过期光标锚点 | controller · checkPlacement、checkInlineAnchors |
+| `R0-A1-P1-1`、`R0-A1-P1-2` | 性质 | 同应用替换代理保留英文模式，空标识可恢复，活跃输入不反复查标识 | controller · checkInput、checkClients |
+| `R0-A1-P1-3` | 性质 | 128 种设备和修饰键组合从相反的残留位再激活，下一次相同修饰键事件透传，不创建组合或写入文本 | controller · checkClients，capsule · checkModifiers |
+| `R0-A1-P1-4`、`R0-A1-P1-5` | 性质 | 翻页、缩放与重复刷新不重复查询光标或调前窗口，隐藏后释放显示状态 | controller · checkInput、checkPaging、checkStatus |
+| `R0-A1-P1-6`、`P1-A-P1-1`、`P3-A1-P1-1` | 性质 | 数字不提交不可见词，跨行标点翻页后上屏词与高亮一致 | controller · checkPaging |
+| `R0-A1-P1-7`、`P2-A1-P2-12` | 性质 | 预览时按 Command 组合键，先中断再清除，原快捷键透传 | controller · checkInput、checkIntegrated |
+| `R0-A1-P1-8`、`P1-A-P1-2`、`P1-A-P1-6` | 性质 | 普通与安全启动各自交叉隐藏与可见状态，检查过期重试、错误事务号、超时及退出。放锁后两次实际隔离重部署 | controller · checkStartup、checkMaintenance |
+| `R0-A1-P1-9`、`P2-A1-P2-11` | 替代 | 旧排版和候选注释渲染路径已经移除。现测长文本、UTF-16 命中及深浅色对比 | controller · checkTextLayout，capsule · checkColorsAndShapes |
+| `R0-A1-P2-1..7`、`P1-A-P2-1..8` | 性质 | 无字符按键、组合键和再激活保留组合，16 种无效坐标恢复后只提交一次。检查中英文通知、配置关闭及同步互斥 | controller · checkClients、checkHandoffs、checkMaintenance，sync · gates |
+| `R0-A4-TEST` | 性质 | 合成清单忽略顺序和无关输入源，能检出 ID、重数、启用位和图标 URL 变化。全量测试还比较运行前后清单，无法检测中间瞬态 | run.sh · InputInventory.checkInventory |
+| `P1-A-P0-2`、`P1-A-P1-4` | 性质 | 短函数表不得越界，Rime 接口结构体声明的长度与内存布局一致 | capsule · checkAPITable、checkSize |
+| `P1-A-MENU` | 性质 | 切换语言与听写状态时设置独占首组，个人词典位于听写记录之后 | controller · checkMenu |
+| `R0-LIVE-P1-TIS-DUP` | 性质 | 27 种目录状态及 192 组重复记录历史，反转目录顺序、延迟注册、切换简繁时不得重注或覆盖手选 | input-sources · SourceProperties，core · DeploymentProperties |
+
+## 听写、焦点与会话交接
+
+| 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
+| --- | --- | --- | --- |
+| `R0-A2-P0-1`、`P1-F1-P0-4 / F3-P0-4,5` | 性质 | 选区暂缺且矩形只有原点时，末次尝试前禁止盲插。插入后可用 UTF-16 长度增长验证，只插一次 | controller · checkReentry、checkClients，imk-bridge · async-not-found-caret、no-double-insert-on-unverified-outer |
+| `R0-A2-P0-2`、`P2-A1-P2-9`、`P3-A1-P2-1`、`P3-A1-P2-2` | 性质 | 旧会话取消、超时、被替代或提交时，接手会话继承原输入源。延迟切回不得覆盖手选来源 | controller · checkIntegrated，imk-bridge · back-to-back-restore |
+| `R0-A2-P0-3`、`P1-A-P1-3`、`P2-A1-P1-5` | 性质 | 清预览、失活、旧包和换代理交错，最后可见版本只通知丢失一次，整理回包不能复活标记 | controller · checkIntegrated，core · verifyDictationPreview |
+| `R0-A2-P0-4` | 性质 | 回复晚于 3 秒且仍在截止时间内可接收。按帧前缀、截止时间及取消状态，区分读完、超时和取消 | imk-bridge · socket-wait-over-3s、BridgeProperties.checkReadDeadline |
+| `R0-A2-P0-5`、`P1-F1-P0-3 / F3-P0-2,3` | 性质 | 查询应用标识期间换代理、改变进程或进入安全输入，不向旧目标写入 | controller · checkReentry、checkIntegrated，imk-bridge · helper-xpc-bundle-match |
+| `R0-A2-P0-6`、`P3-A1-P1-2` | 性质 | 准备或插入时失焦、安全输入、断连与超时组合，禁止误插，保留错误原因 | controller · checkFollowUp、checkClients，imk-bridge · BridgeProperties |
+| `R0-A2-P1-1..7` | 性质 | 锁竞争跨过重试上限后恢复、旧回调重入、20 组延迟恢复中手选或禁用。真实套接字写满后取消、超时再恢复 | controller · checkIntegrated，imk-bridge · checkSendBackpressure，core · previews、coldBoot |
+| `P1-F1-P0-1`、`P2-A1-P2-8` | 性质 | 等待重绑的激活栈内不插字，空标识代理获得检查期，回调后再决定目标 | controller · checkFollowUp |
+| `P1-F1-P0-2 / F3-P0-1`、`P2-A1-P1-1`、`P3-A1-P1-3` | 性质 | 准备、预览、插入前换代理，嵌套终稿等待预览返回，取消或换进程时不提交 | imk-bridge · BridgeProperties、same-app-recycle-switch-first |
+| `P1-F1-P0-6`、`P2-A1-P1-2` | 性质 | 只启用小飞鼠时直接使用存活代理。有其他输入源时等待切换，保留原语言 | controller · checkIntegrated，imk-bridge · non-editable-bounce |
+| `P1-F1-P0-7`、`P2-A1-P1-3` | 性质 | 最近失活的代理需同时满足时限与存活检查。超过 10 秒拒绝重绑 | controller · checkIntegrated、checkReentry，imk-bridge · last-deactivated-live-rebind |
+| `P1-F3-P0-6,7`、`P2-A1-P2-6` | 性质 | 冷启动唤醒后重试，失败或取消时归还之前输入源，不重发可能已提交的正文 | core · coldBoot、retryTiming |
+| `P1-F2-P0-1`、`P2-A3-P2-3` | 性质 | 32 种关窗条件与 32,768 条五步序列涵盖重开、失活、模态与超时回调。离屏 AppKit 关闭两个窗口后，原编辑器仍能响应换行 | core · windowEvents、deferredCloseSequences、editorAfterClose、hudEvents |
+| `P2-A1-P1-4` | 性质 | 外部切换后残留的 Spotlight 代理不能覆盖前台目标 | controller · checkIntegrated，imk-bridge · spotlight-overlay-rejected |
+| `P2-A1-P2-7` | 性质 | 只在实际插入调用期间标记正在插入，代理变化不重复提交 | controller · checkReentry、checkIntegrated |
+| `P2-A1-P2-10` | 性质 | 还原期间改选第三方输入源，普通恢复及延迟复查都不得改回 | controller · checkIntegrated |
+
+## 快捷键、语音服务和本地模型
+
+| 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
+| --- | --- | --- | --- |
+| `R0-A3-P0-1`、`P2-A2-P2-1`、`P2-A2-P2-2` | 性质 | 无关滚轮、松键和媒体事件不启动或结束听写。Fn 在等待期间失活不产生幽灵按下 | core · verifyRegressions、verifyFnBoundaries、verifyGestureTraces |
+| `R0-A3-P0-2` | 性质 | 录音启动延迟不改变松键时间对应的轻按或长按判定 | core · verifyDelayedReleaseAndSleep、verifyOwnership |
+| `R0-A3-P0-3`、`P1-B-P0-1,2` | 性质 | 设备重绑前后采样率为零时禁止安装音频回调，在采集队列销毁不自锁 | audio-devices · checkDevices、checkLevels |
+| `R0-A3-P0-4`、`P2-A2-P2-6` | 性质 | 原先静音、设备短暂断开、音量量化或渐变被取消时，保留原路由和用户音量 | audio-devices · checkLevels |
+| `R0-A3-P0-5`、`P1-C-P1-2` | 性质 | Apple 听写替身在 8 个启动点分别超时和取消，检查资源释放、重启后音频顺序及收尾取消。子进程绑定前取消不泄漏 | local-asr · SpeechProbe.checkStartup、checkSubprocessCancellation，core · verifyTimeoutAndProviders |
+| `R0-A3-P0-6` | 性质 | 握手超时、终包截断、迟到的文本或时长都不能覆盖最终结果或无限等待 | core · streaming、verifyStreamingProperties、verifyFinalResults |
+| `R0-A3-P0-7`、`P1-C-P1-1` | 性质 | 真实隔离子进程在握手和转录期间分别取消、立即卸载、等待卸载和退出。用进程锁排除重叠加载，区分重启与退出后拒绝 | local-asr · checkReplacements、checkShutdown、checkSubprocessCancellation |
+| `R0-A3-P1-1..6` | 性质 | 跨轮 Esc 所有权、事件监听恢复、音频改道重启、迟到通知和重复通知。144 组标签清理及 HTTP 失败优先级 | core · verifyEscapeRelease、verifyFirstGlobalEvent、verifyPolish、downloadResponses，audio-devices · checkDevices |
+| `P1-B-P1-1,6,7 / F2-3,4,5,6,7`、`P1-B-P2-1..6 / F3-P1..P2` | 性质 | 72 组逐包发送中进入安全输入的顺序、19 个取消重试边界，旧会话回包不得覆盖新预览。交叉检查浮窗命中、按键和同步互斥 | core · secureDuringFlush、previews、retryTiming、hudEvents，controller · checkIntegrated，sync · gates |
+| `P1-C-P1-3`、`P2-A2-P2-5`、`P3-A2-P2-2` | 性质 | 组合状态码、错误码及说明字段，区分令牌失效与暂时错误，换账号时旧请求不可跨账号重试 | core · verifyTimeoutAndProviders、oauthRetry |
+| `P1-C-P1-4`、`P2-A2-P2-8` | 性质 | 下载、卸载和重装交错时，迟到回调不得写入新目录或覆盖新进度 | local-asr · checkInstallIsolation |
+| `P1-C-P1-5` | 性质 | 模型与服务组合只发送适用的推理参数，区分默认与延长时限 | core · configuration |
+| `P1-C-P1-6` | 性质 | 两类引擎在成功、请求损坏和推理失败后都调用缓存清理。检查调用次数，显存占用需真机测量 | local-asr · WorkerProperties |
+| `P1-C-P2-1..10` | 性质 | 两家流式服务 162 组收尾次序、压缩帧截断、迟到回复和并发取消。回环登录服务错误后重试、拒绝授权及转义解码 | core · verifyStreamingCancellation、verifyStreamingProperties、streaming、callbackSocket |
+| `P2-A2-P2-3` | 性质 | Fn 偏好不存在时使用缺省值，已有配置按原值读取 | core · configuration |
+| `P2-A2-P2-4`、`P3-A2-P2-1` | 性质 | 浏览器预连接、连接重置、超时或用户退出时，回环回调能够继续处理或释放监听描述符 | core · callbackSocket |
+| `P2-A2-P2-7`、`P3-A2-P2-3` | 性质 | 不同通道数、交错方式、字节序和 24 位对齐下，末通道信号参与音量计与混音 | core · verifyPCMLayouts |
+| `SMOKE-P2-1` | 编译 | 测试缓冲区写入遵守 Swift 独占访问规则 | core · 编译 ProviderTests.swift |
+
+## 更新、安装、同步与设置
+
+| 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
+| --- | --- | --- | --- |
+| `R0-A4-P0-1` | 性质 | 旧进程收到 TERM 或 KILL 后，新进程组内的子进程存活，且不持有旧锁。检查登录启动配置 | instances · checkGroups、checkLockRecovery，core · verifyLaunchAgent |
+| `R0-A4-P0-2`、`P1-D-P1-3,4,5,6` | 性质 | 旧进程迟退、四次移包、注册、启动、回执和健康检查共 12 个故障位置。每条失败路径用新事务重试，校验两套应用及锁恢复 | updates · check_swap_recovery，instances · checkRaces、checkForwarding、checkLockRecovery |
+| `R0-A4-P0-3`、`SMOKE-P1-1` | 性质 | 重复回滚后配置时间严格晚于旧文件与编译产物，确保重建 | core · rollback、verifyRime |
+| `R0-A4-P0-4` | 性质 | 并发写入、异常和锁竞争时只允许一个写入者，静默更新须在获得锁后重新检查空闲 | core · concurrentMutations、silentUpdates、DeploymentProperties，sync · gates |
+| `R0-A4-P1-1..8`、`P1-D-P2-7..11 / F-P2-6..9` | 性质 | 16 组配置映射往返和重复写入，18 组子进程回执核对事务、状态与 PID。拒绝无效转发参数，保留备份恢复路径 | updates · checkSchemaRoundTrips，instances · checkLaunchReceipts、checkForwarding，core · verifyBackup |
+| `P1-D-P0-2 / F-P0-1`、`P2-A3-P1-1`、`P2-A3-P1-2`、`R0-LIVE-P0-PKG` | 性质 | 分别核对原始压缩包、解包、内嵌输入法和权限门禁。各种文件模式归一化不应掩盖原始错误 | release · ReleaseProperties，core · installation，updates、bundles |
+| `P1-F-P1-2,3,4,5` | 性质 | 主应用、独立和内嵌输入法分别破坏权限、移走签名资源再恢复。比较输入源快照，检查连续会话恢复及发布包身份 | release · checkBundleRecovery，bundles，run.sh · InputInventory，imk-bridge · back-to-back-restore |
+| `P1-E-P1-1..6`、`P1-E-P2-7..18` | 性质 | 全模型选择与卸载组合，分别检查延迟下载、服务草稿、麦克风通知退订再订阅。中英文窄宽布局覆盖进度、删除、忙碌、大字、明暗和减少动态效果策略 | core · localModels、endpointEvents、microphoneNotifications、renderedControls，local-asr · checkUpgrade、checkInstallIsolation |
+| `P2-A4-P1-1` | 性质 | 快速编辑、粘贴、清空和切换字段时合并写入，只更新正确账号 | core · secretWrites、secretEdits |
+| `P2-A4-P1-2`、`P2-A4-P2-6`、`P3-A4-P2-1`、`P3-A4-P2-2` | 性质 | 编辑地址后立即测试、开始整理或切换预设，最新草稿被提交，路径变化作废旧结果 | core · endpointEvents、endpoints |
+| `P2-A4-P2-3` | 性质 | 卸载中模型行保持不可重装，观察者收到状态变化 | core · updateGates |
+| `P2-A4-P2-4`、`P2-A4-P2-5`、`P2-A4-P2-7`、`P3-A4-P1-1` | 性质 | 更新、检查和下载期间，恢复、导入、悬停和引导退出状态一致。首次探测前不误报离线 | core · updateGates、routes |
+| `P2-A3-P2-4` | 性质 | 手工操作可抢占静默任务，已取消任务不能覆盖新结果 | core · silentUpdates |
+
+## 后续改动的回归点
+
+| 改动 | 检查 | 仍需验收 |
+| --- | --- | --- |
+| `75c4829`、`95976fc`、`f7bb31e` 词典和方案 | `Properties.dictionaries`、`schemes`、`schemeRemoval`、`wanxiangReceipt` 检查导入幂等、切换往返、卸载保留自定义文件。`dictionary` 检查删除示例词后重启 | 任意用户 YAML 及不同云盘行为 |
+| `7cbc25f`、`fc4bec5` 引导和隐私 | `UIProperties.routes` 遍历前进、返回、跳过，`ProviderTests.verifyDestinations` 核对文本去向 | 授权弹窗和翻译排版 |
+| `9ce86ed`、`c4985d7` 未上屏拼音与听写争用 | `checkDictationKeyboard`、`checkLateSequences` 检查旧代理、输入键和维护回调不能覆盖新组合 | 真实客户端的 XPC 顺序 |
+| `ca7645b`、`c82699c`、`73345dd` 外观、定位和备份 | `checkGlassSurface`、`checkInlineAnchors`、`appearanceFormats`、`appearanceReset` 检查玻璃、换色、换行、备份与重置 | 系统合成折射和实际浏览器地址栏 |
+| `fdea5fb`、`35338f2`、`b68731b` 长句与首次卡顿 | `checkSentence`、`continuous-input` 比较逐键输入、回退、一次提交与诊断开关两侧结果。`checkWanxiangReadAhead` 检查预读边界 | 第 17 键等计时随缓存、负载及温度变化 |
+| `17d0ea6` 更新列表 | `UIProperties.updateList`、`updateGates` 对照可用组件组合、进行中任务和禁用状态 | 线上升级及真实服务错误 |
+| `b68731b` 图标、预览与诊断 | `InputIconInstallerTests`、`verifyDictationPreview`、`DiagnosticsTests` 检查图标包、最新预览接续和授权失效 | 重启后的系统图标缓存、实际通知投递、外网接收 |
+| 本地模型升级后占用空间但列表显示未安装 | `local-asr` 的 `checkUpgrade` 组合旧标记、缺失或损坏的权重与运行环境。保留已下载文件的可见性，未就绪模型不能参与识别 | 实际大模型加载与音频识别 |
+| 复用外观文件路径，内容、大小或文件类型变化 | `core` 中的 `Properties.snapshots` 交叉验证 72 组变更与 32 组编译默认值与显式覆盖组合 | 不涵盖跨文件的同时修改 |
+| 多次等待同一个流式听写结果 | `ProviderTests` 与 `AudioLifecycleTests.streaming` 检查两家服务的并发收尾、退出、超时与迟到回复 | 本地模拟服务，真实服务网络时序仍需实测 |
+| 更新详情的箭头与操作方向相反 | `UIProperties.updateList`、`renderedControls` 检查中英文、更新组合及展开收起后的符号 | 系统字体和缩放 |
+| 取消下载后其他可用模型变成需要修复 | `checkUpgrade` 在已取消的任务中扫描旧版标记和可用模型，核对路径与可用性 | 真实推理 |
+| 修复或删除时遇到与模型文件同名的目录 | `checkInstallIsolation`、`checkUpgrade` 在下载中插入目录，并测试权重、标记和说明文件的同名目录及链接 | 外部进程并发修改文件系统 |
+| 预览中听写比拼音晚结束 | `verifyDictationPreview` 检查十个拼音阶段、完整听写序列、同步完成、尾帧停留 15 秒、重播及减少动态效果时的终帧 | 实际屏幕刷新时间 |
+
+## 输入源恢复的反例与局部证明
+
+在模拟环境中从 ABC 临时切到小飞鼠。听写 A 已写出标记，B 请求替换 A。清除旧标记时，编辑器回调又发起 C。原先 B 把 ABC 存在局部变量里，C 只看到当前的小飞鼠。B 随即因过期返回，取消 C 后用户停留在错误输入源。原版在这个顺序下返回了简体小飞鼠的标识，违反了 C 应继承 ABC 的断言。
+
+设恢复权指「一个会话可决定何时把临时输入源切回去」。在主队列串行处理请求、只允许在外部回调处重入、读取当前输入源不触发新的准备请求的条件下，可对以下转移归纳。
+
+1. 初始状态没有活动会话和待恢复会话。
+2. 结束 A 先移除活动会话。需要恢复时，在回复或清理标记之前把 A 放进唯一的 `pendingRestore` 槽。没有待恢复来源时槽为空。
+3. 新会话取走槽中的来源并清空槽，再成为活动会话。期间若嵌套准备 C，外层 B 会发现 `latestPrepare` 已更新并返回。旧会话恢复前必须核对对象身份，因此不能取走 C 的恢复权。
+4. 立即恢复和提交后的延迟恢复共用同一操作。只有当前无活动会话且槽仍由目标会话占有时，才能先清空该槽再调用系统。过期回调无法重复消费该槽。
+
+每个转移都保持恢复权至多一份。该结论只约束应用内的所有权交接。系统可能拒绝选源，异步切换后也可能需要再次确认。只有明确区别于临时来源的手选第三方输入源才受本测试的手选保护断言约束。
+
+`IntegratedProperties.checkIntegrated` 用 3 种原输入源、4 种结束时机、两种行内预览设置及是否另选第三方来源验证 48 个组合。另从草稿、刷新、重放、清除、失活与换代理中选取连续 3 步，逐步比对两端的标记、丢失通知和是否有误提交，共 216 条短序列。`BridgeProperties` 交叉检验 4 种代理更换时机和 4 种终稿结果。均使用隔离的输入源和编辑器替身。

@@ -947,8 +947,11 @@ private struct ReadyPage: View {
     case .openAICompatible:
       return settings.openAIASRPreset.shortName
     case .qwenMLX:
-      if !qwenModels.isInstalled(settings.qwenModelID) {
-        return L("本地模型 · 未安装", "On-Device · Not Installed")
+      switch qwenModels.state(of: settings.qwenModelID) {
+      case .missing: return L("本地模型 · 未安装", "On-Device · Not Installed")
+      case .incomplete: return L("本地模型 · 待修复", "On-Device · Needs Repair")
+      case .downloaded: return L("本地模型 · 已下载", "On-Device · Downloaded")
+      case .ready: break
       }
       if QwenModelOption.family(for: settings.qwenModelID) == .mlxWhisper {
         return L("本地 Whisper", "Local Whisper")

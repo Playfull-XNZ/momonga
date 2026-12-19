@@ -21,10 +21,7 @@ enum Metrics {
   static let controlHeight: CGFloat = 30
   static let controlHeightCompact: CGFloat = 28
   static let controlHeightMini: CGFloat = 24
-  static let controlRadius: CGFloat = 8
-  static let controlRadiusMini: CGFloat = 7
   static let controlInset: CGFloat = 2
-  static let fieldRadius: CGFloat = controlRadius
   static let rowInset: CGFloat = 16
   static let fieldWidth: CGFloat = 330
 }

@@ -77,6 +77,34 @@ func TISSelectInputSource(_ s: TISInputSource) -> OSStatus {
       precondition(registrations == 0 && Set(installer.enabledModes()) == Set(Mode.allCases))
       precondition(selection == Mode.hans.rawValue)
     }
+    // Two records per ID can disagree independently while macOS refreshes
+    // its catalog. Reordering the snapshots must not change the active script.
+    for mask in 0..<64 {
+      let flags = (0..<6).map { mask & (1 << $0) != 0 }
+      let active = (0..<3).map { flags[$0] || flags[$0 + 3] }
+      let scripts = modes.enumerated().compactMap { active[$0.offset + 1] ? $0.element : nil }
+      let expected = scripts.isEmpty ? [modes[0]] : scripts
+      for initial in ["com.apple.keylayout.ABC"] + modes {
+        selected = initial
+        catalog = zip(ids + ids, flags).map(TISInputSource.init)
+        changes.removeAll()
+        precondition(installer.enabledModes().map(\.rawValue) == (active[0] ? scripts : []))
+        installer.register()
+        installer.enable()
+        precondition(changes == (active[0] ? [] : [ids[0]]) + (scripts.isEmpty ? [modes[0]] : []))
+        installer.select()
+        let chosen = expected.contains(initial) ? initial : expected[0]
+        precondition(selected == chosen)
+        catalog.reverse()
+        changes.removeAll()
+        selection = nil
+        installer.register()
+        installer.enable()
+        installer.select()
+        precondition(registrations == 0 && selection == nil && selected == chosen && changes.isEmpty)
+        precondition(installer.enabledModes().map(\.rawValue) == expected)
+      }
+    }
     selected = nil
     // All 3³ combinations of absent, registered but disabled, and enabled.
     for code in 0..<27 {
