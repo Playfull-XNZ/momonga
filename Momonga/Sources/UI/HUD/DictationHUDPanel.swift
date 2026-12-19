@@ -153,11 +153,12 @@ final class DictationHUDPanel: NSPanel {
 
   func updateRecording(partialText: String? = nil, isHandsFreeLocked: Bool? = nil) {
     guard case .recording(let curText, let curLocked, let startedAt) = viewModel.state else { return }
-    viewModel.state = .recording(
+    let next = HUDVisualState.recording(
       partialText: partialText ?? curText,
       isHandsFreeLocked: isHandsFreeLocked ?? curLocked,
       startedAt: startedAt
     )
+    if next != viewModel.state { viewModel.state = next }
   }
 
   func updateAudioLevel(_ level: Float) {

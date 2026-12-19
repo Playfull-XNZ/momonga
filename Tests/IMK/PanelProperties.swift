@@ -75,6 +75,7 @@ extension SquirrelApp {
     panel.alphaValue = 0 // Exercise real WindowServer ordering without drawing over the desktop.
     precondition(panel.styleMask.contains(.nonactivatingPanel) && !panel.hidesOnDeactivate && !panel.canHide)
     precondition(!panel.canBecomeKey && !panel.canBecomeMain)
+    precondition(panel.animationBehavior == .none)
     precondition(panel.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]))
     panel.checkPlacement()
     panel.checkStatus()

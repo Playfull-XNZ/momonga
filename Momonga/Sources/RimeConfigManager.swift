@@ -900,8 +900,11 @@ final class RimeConfigManager: Sendable {
         let hasFiles = count > 0
         let appearance = try Self.restoring.withLock { busy in
           guard !busy || safety else { throw CocoaError(.fileWriteNoPermission) }
-          guard hasFiles || FileManager.default.fileExists(atPath: appearanceFile.path) else { throw CocoaError(.fileNoSuchFile) }
-          return CandidateAppearance.load(in: home)
+          do { return try CandidateAppearance.read(from: appearanceFile) }
+          catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            guard hasFiles else { throw CocoaError(.fileNoSuchFile) }
+            return CandidateAppearance()
+          }
         }
         // Always include defaults so a new archive never reactivates dormant YAML.
         let data = try JSONEncoder().encode(appearance)
@@ -1012,10 +1015,7 @@ final class RimeConfigManager: Sendable {
   private func backupAppearance(in unpack: URL) throws -> CandidateAppearance? {
     let file = unpack.appendingPathComponent(Self.appearancePath)
     if FileManager.default.fileExists(atPath: file.path) {
-      guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16_384 else {
-        throw CocoaError(.fileReadCorruptFile)
-      }
-      return try JSONDecoder().decode(CandidateAppearance.self, from: Data(contentsOf: file)).normalized
+      return try CandidateAppearance.read(from: file)
     }
     let legacy = unpack.appendingPathComponent("rime/squirrel.custom.yaml")
     guard FileManager.default.fileExists(atPath: legacy.path) else { return nil }

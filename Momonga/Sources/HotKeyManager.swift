@@ -357,9 +357,13 @@ final class HotKeyManager {
   private let distCenter: NotificationCenter
 
   #if MOMONGA_TESTS
-  init(testCenter: NotificationCenter, held: HotKeySpec, verified: Bool) {
+  init(testCenter: NotificationCenter) {
     wsCenter = testCenter
     distCenter = testCenter
+  }
+
+  convenience init(testCenter: NotificationCenter, held: HotKeySpec, verified: Bool) {
+    self.init(testCenter: testCenter)
     installSystemStateObservers()
     _ = router.register([held]) { _, _ in noErr }
     configuredModifierKeyCodes = [held.keyCode]

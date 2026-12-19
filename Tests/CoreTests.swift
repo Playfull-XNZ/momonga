@@ -17,6 +17,13 @@ enum CoreTests {
       try DeploymentProperties.increment(URL(fileURLWithPath: CommandLine.arguments[2]))
       return
     }
+    setbuf(stdout, nil)
+    if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+      DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
+        fatalError("Core tests did not finish within two minutes")
+      }
+    }
+    print("Core: shortcuts and providers")
     HotKeyManagerTests.run()
     try verifyShortcutSettings()
     verifyShortcutSessions()
@@ -29,6 +36,7 @@ enum CoreTests {
     try await DeploymentProperties.run(home: home)
     try await Properties.run(home: home)
     await UIProperties.run()
+    print("Core: live appearance settings")
     try await verifyAppearanceEdits(home)
     try verifyLaunchAgent(home)
     try await verifyRime(home)

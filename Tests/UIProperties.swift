@@ -16,6 +16,7 @@ enum UIProperties {
     candidatePreview()
     updateGates()
     windowEvents()
+    print("UI: dictation panel")
     hudEvents()
     routes()
     secretEdits()
@@ -237,6 +238,16 @@ enum UIProperties {
   }
 
   @MainActor private static func candidatePreview() {
+    // Give AppKit glass a window and a fixed layout proposal without ordering it onscreen.
+    func mount<Content: View>(_ host: NSHostingView<Content>, size: NSSize) -> NSWindow {
+      let bounds = NSRect(origin: .zero, size: size)
+      let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      host.sizingOptions = []
+      host.frame = bounds
+      window.contentView = host
+      return window
+    }
     func findBar(_ view: NSView) -> SquirrelCapsuleView? {
       if let bar = view as? SquirrelCapsuleView { return bar }
       for child in view.subviews {
@@ -244,6 +255,7 @@ enum UIProperties {
       }
       return nil
     }
+    print("Candidate preview: native layouts")
     let words = ["得到的", "多大的", "大大大", "淡淡的", "大大的", "到达的"]
     for (width, height, point, chevron) in [(397, 28, 16, true), (240, 22, 28, false), (600, 48, 12, true)] {
       let appearance = CandidateAppearance(capsuleWidth: width, capsuleHeight: height, fontPoint: point, capsuleShowChevron: chevron)
@@ -251,7 +263,8 @@ enum UIProperties {
       let size = NSSize(width: style.capsuleWidth, height: SquirrelCapsuleView.barHeight(for: style))
       let preview = NativeCandidatePreview(style: style, words: words, inline: false)
       let host = NSHostingView(rootView: preview.frame(width: size.width, height: size.height))
-      host.frame = NSRect(origin: .zero, size: size)
+      let window = mount(host, size: size)
+      defer { window.close() }
       host.layoutSubtreeIfNeeded()
       guard let bar = findBar(host), let selected = bar.selectionFrame else { preconditionFailure("missing preview") }
       precondition(bar.fittedSize == size && bar.bounds.size == size)
@@ -263,15 +276,23 @@ enum UIProperties {
 
     // Exercise the settings page at both compact and full preview widths.
     for available in [CGFloat(490), 680] {
+      print("Candidate preview: settings at \(Int(available)) pt")
+      let size = NSSize(width: available, height: 1100)
       func controls(_ appearance: CandidateAppearance) -> some View {
-        VStack { AppearanceControls(appearance: .constant(appearance)) }.frame(width: available, height: 750)
+        VStack { AppearanceControls(appearance: .constant(appearance)) }
+          .frame(width: size.width, height: size.height, alignment: .top)
+          .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+          }
       }
       let host = NSHostingView(rootView: controls(.init()))
-      host.frame = NSRect(x: 0, y: 0, width: available, height: 750)
+      let window = mount(host, size: size)
+      defer { window.close() }
       host.layoutSubtreeIfNeeded()
       for placement in ["auto", "below", "inline_right"] {
         let appearance = CandidateAppearance(capsulePlacement: placement, capsuleWidth: 600, capsuleShowChevron: false)
-        withAnimation(.snappy) { host.rootView = controls(appearance) }
+        host.rootView = controls(appearance)
         host.layoutSubtreeIfNeeded()
         guard let bar = findBar(host) else { preconditionFailure("missing settings preview") }
         let box = bar.convert(bar.bounds, to: host)
@@ -281,6 +302,7 @@ enum UIProperties {
         if available == 680 && placement != "inline_right" { precondition(box.width == 600) }
       }
     }
+    print("Candidate preview: layouts passed")
   }
 
   @MainActor private static func renderedControls() {
@@ -655,6 +677,13 @@ enum UIProperties {
       switch mask >> 2 {
       case 0:
         panel.showRecording(partialText: "sample", isHandsFreeLocked: retry)
+        var changes = 0
+        let listener = vm.objectWillChange.sink { _ in changes += 1 }
+        for _ in 0..<100 { panel.updateRecording(partialText: "sample") }
+        precondition(changes == 0)
+        panel.updateRecording(partialText: "", isHandsFreeLocked: !retry)
+        precondition(changes == 1)
+        listener.cancel()
         panel.updateAudioLevel(0.7)
       case 1: panel.showPolishing(label: "sample")
       case 2:

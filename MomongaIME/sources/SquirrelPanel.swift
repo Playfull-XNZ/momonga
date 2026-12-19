@@ -65,6 +65,9 @@ final class SquirrelPanel: NSPanel {
     self.position = position
     self.capsuleBack = capsuleView.makeBackgroundView(content: surface)
     super.init(contentRect: position, styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
+    // A system window transition can block orderOut on the next keystroke.
+    // Expansion and selection have their own explicit animations.
+    animationBehavior = .none
     self.level = .init(Int(max(CGShieldingWindowLevel(), Int32(CGWindowLevelForKey(.popUpMenuWindow)))) + 1)
     self.hidesOnDeactivate = false
     self.canHide = false

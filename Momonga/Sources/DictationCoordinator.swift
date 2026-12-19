@@ -37,12 +37,12 @@ final class DictationCoordinator: ObservableObject {
   var preferredHotKey: HotKeySpec {
     settings.hotKeys.first { !hotKeyConflicts.contains($0) } ?? settings.hotKey
   }
-  @Published var micAuthStatus: AVAuthorizationStatus = AudioRecorder.authorizationStatus()
+  @Published var micAuthStatus: AVAuthorizationStatus
 
   var onRequestOpenHistory: (() -> Void)?
 
-  private let hotKeyManager = HotKeyManager()
-  private let imkBridge = IMKBridgeClient()
+  private let hotKeyManager: HotKeyManager
+  private let imkBridge: IMKBridgeClient
   private let audioRecorder = AudioRecorder()
   private let volumeDucker = VolumeDucker()
   private let hud = DictationHUDPanel()
@@ -145,6 +145,9 @@ final class DictationCoordinator: ObservableObject {
 
   // Exercise the real draft and persistence paths without registering any shortcuts.
   init(testRimeConfig: RimeConfigManager) {
+    micAuthStatus = .notDetermined
+    hotKeyManager = HotKeyManager(testCenter: NotificationCenter())
+    imkBridge = IMKBridgeClient(testExchange: { _ in preconditionFailure("Unexpected IMK request") })
     self.rimeConfig = testRimeConfig
     self.settings = AppSettings()
     self.history = []
@@ -156,6 +159,9 @@ final class DictationCoordinator: ObservableObject {
   #endif
 
   init() {
+    micAuthStatus = AudioRecorder.authorizationStatus()
+    hotKeyManager = HotKeyManager()
+    imkBridge = IMKBridgeClient()
     self.rimeConfig = .shared
     let loadedSettings = SettingsStore.shared.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
@@ -175,13 +181,11 @@ final class DictationCoordinator: ObservableObject {
   }
 
   deinit {
-    let center = NSWorkspace.shared.notificationCenter
     for obs in workspaceObservers {
-      center.removeObserver(obs)
+      NSWorkspace.shared.notificationCenter.removeObserver(obs)
     }
-    let distributedCenter = DistributedNotificationCenter.default()
     for obs in distributedObservers {
-      distributedCenter.removeObserver(obs)
+      DistributedNotificationCenter.default().removeObserver(obs)
     }
   }
 
@@ -251,7 +255,9 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func refreshSystemStatus() {
+    #if !MOMONGA_TESTS
     micAuthStatus = AudioRecorder.authorizationStatus()
+    #endif
     guard !applyingConfiguration, flushAppearance() else { return }
     let wasClean = !isRimeDraftDirty
     let fresh = rimeConfig.loadSnapshot()

@@ -120,6 +120,7 @@ final class SquirrelInputController: IMKInputController {
     "KP_Enter": XK_KP_Enter,
   ]
 
+  private static let candidateLimit = 420
   private var gridItems: [CapsuleCandidateItem] = []
   private var gridRows: [CapsuleRowLayout] = []
   private var gridExpanded = false
@@ -1059,7 +1060,7 @@ private extension SquirrelInputController {
 
   private func fetchDynamicCandidates(upTo targetCount: Int) {
     guard session != 0 && !gridExhausted else { return }
-    let cappedTarget = min(targetCount, 420)
+    let cappedTarget = min(targetCount, Self.candidateLimit)
     guard rimeFetchedCount < cappedTarget else { return }
     var iter = RimeCandidateListIterator()
     guard rimeAPI.candidate_list_from_index(session, &iter, Int32(rimeFetchedCount)) else {
@@ -1096,11 +1097,13 @@ private extension SquirrelInputController {
 
   private func ensureExpandedCandidates(theme: CapsuleStyle) {
     let visRows = max(2, theme.capsuleExpandRows)
-    while !gridExhausted && gridItems.count < 420 && gridRows.count <= gridScrollTopRow + visRows + 3 {
+    // The Rime cursor counts raw entries, including duplicate texts.
+    while !gridExhausted && rimeFetchedCount < Self.candidateLimit && gridRows.count <= gridScrollTopRow + visRows + 3 {
       let prevFetched = rimeFetchedCount
+      let previousCount = gridItems.count
       fetchDynamicCandidates(upTo: prevFetched + 72)
-      rebuildDynamicRows(theme: theme)
       if rimeFetchedCount == prevFetched { break }
+      if gridItems.count != previousCount { rebuildDynamicRows(theme: theme) }
     }
   }
 

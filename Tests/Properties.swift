@@ -226,6 +226,16 @@ enum Properties {
     let result = try await native.restoreBackup(preview).get()
     precondition(!result.restoredAppSettings && native.loadSnapshot().appearance == chosen)
     precondition(!fm.fileExists(atPath: nativeHome.appendingPathComponent("Library/Rime").path))
+    let saved = try Data(contentsOf: archive)
+    let prefs = CandidateAppearance.url(in: nativeHome)
+    let unknown = try String(contentsOf: prefs, encoding: .utf8).replacingOccurrences(of: "dense", with: "unknown")
+    for damaged in [Data(unknown.utf8), Data("{".utf8), Data(count: 16_385)] {
+      try damaged.write(to: prefs, options: .atomic)
+      precondition(CandidateAppearance.load(in: nativeHome) == CandidateAppearance())
+      if case .success = native.exportBackup(to: archive) { preconditionFailure("Invalid appearance exported") }
+      precondition((try? Data(contentsOf: archive)) == saved && (try? Data(contentsOf: prefs)) == damaged)
+    }
+    try chosen.save(in: nativeHome)
     let legacy = """
     patch:
         style/+:

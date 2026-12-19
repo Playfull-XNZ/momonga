@@ -45,12 +45,16 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   }
 
   static func load(in home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self {
-    let file = url(in: home)
-    guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-          info.isRegularFile == true, let size = info.fileSize, size <= 16_384,
-          let data = try? Data(contentsOf: file),
-          let appearance = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
-    return appearance.normalized
+    (try? read(from: url(in: home))) ?? Self()
+  }
+
+  // Backups must surface unreadable preferences. Only the live UI falls back.
+  static func read(from file: URL) throws -> Self {
+    let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard info.isRegularFile == true, let size = info.fileSize, size <= 16_384 else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)).normalized
   }
 
   func save(in home: URL) throws {
