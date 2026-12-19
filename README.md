@@ -2,7 +2,7 @@
   <img src="docs/images/momonga.png" width="104" alt="小飞鼠图标">
 </p>
 <h1 align="center">小飞鼠 Momonga</h1>
-<p align="center"><strong>轻量原生的 macOS 中文输入法，拼音与听写按需组合。</strong></p>
+<p align="center"><strong>小飞鼠。一个有点洁癖的强大原生 Mac 输入法</strong></p>
 <p align="center">
   安装包约 24 MB，内置简体朙月拼音，按需下载并离线切换万象拼音与雾凇拼音。<br>
   打字与听写共用个人词典，支持本地离线与云端识别分离配置，无需辅助功能、输入监控或屏幕录制权限。
