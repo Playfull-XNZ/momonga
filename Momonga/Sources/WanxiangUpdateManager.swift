@@ -147,14 +147,18 @@ final class WanxiangUpdateManager: ObservableObject {
     remoteDicts = offline.asset
     settingsProvider = { offline.settings }
     isUserIdle = { true }
+    keyboardQuiet = { true }
+    inputMethodReady = { true }
   }
   #endif
 
-  private var inputMethodRunning: Bool {
+  private var inputMethodRunning: Bool { inputMethodPID != nil }
+
+  private var inputMethodPID: Int32? {
     #if MOMONGA_TESTS
-    if let offline { return offline.running }
+    if let offline { return offline.running ? 1 : nil }
     #endif
-    return RimeConfigManager.shared.inputMethodPID() != nil
+    return RimeConfigManager.shared.inputMethodPID()
   }
 
   private init() {
@@ -172,13 +176,7 @@ final class WanxiangUpdateManager: ObservableObject {
     iceInstalled = IcePinyin.isInstalled(at: rimeDir)
     activeScheme = PinyinScheme.deployed(at: rimeDir)
 
-    // 1. Wanxiang version.txt
-    let versionFile = rimeDir.appendingPathComponent("version.txt")
-    if let raw = try? String(contentsOf: versionFile, encoding: .utf8) {
-      localSchemaVersion = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    } else {
-      localSchemaVersion = ""
-    }
+    localSchemaVersion = WanxiangInstall.installedVersion(at: rimeDir)
 
     // 2. Local dicts/ newest mtime
     let dictsDir = rimeDir.appendingPathComponent("dicts", isDirectory: true)
@@ -744,7 +742,7 @@ final class WanxiangUpdateManager: ObservableObject {
     let install = pending
     let hashes = try await RimeMutations.shared.run {
       // A different mutation may have held the queue while the user resumed typing.
-      try self.beginCommit(silent: silent, runID: runID)
+      try await self.beginCommit(silent: silent, runID: runID)
       #if MOMONGA_TESTS
       if let offline = self.offline { try await offline.deploy(); return [String: String]() }
       #endif
@@ -791,13 +789,17 @@ final class WanxiangUpdateManager: ObservableObject {
     refreshLocalInfo()
   }
 
-  private func beginCommit(silent: Bool, runID: UUID) throws {
+  private func beginCommit(silent: Bool, runID: UUID) async throws {
+    // The writer lock may have been held for a while. Idle keys alone cannot
+    // distinguish an abandoned composition from a user reading the candidates.
+    let pid = inputMethodPID
+    let ready = silent && pid != nil ? await inputMethodReady() : false
     try Task.checkCancellation()
     guard activeRunID == runID else { throw CancellationError() }
     if silent {
       guard let settings = settingsProvider?(), settings.autoCheckUpdates, settings.autoUpdateWanxiangDicts,
             wanxiangInstalled, activeScheme == .wanxiang else { throw CancellationError() }
-      guard !restartBlocked(), isUserIdle(), inputMethodRunning else {
+      guard ready, pid == inputMethodPID, !restartBlocked(), isUserIdle() else {
         scheduleSilentDictUpdateIfReady(fallbackSettings: settings, initialDelay: .seconds(15))
         throw CancellationError()
       }
@@ -827,6 +829,19 @@ final class WanxiangUpdateManager: ObservableObject {
   private var awaitingRelaunch = false
   var restartBlocked: () -> Bool = { false }
 
+  var inputMethodReady: () async -> Bool = { false }
+  var keyboardQuiet: () -> Bool = {
+    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) >= 1
+  }
+
+  func mayRestartNow() async -> Bool {
+    func available() -> Bool { !restartBlocked() && !RimeMutations.hasActiveMutation && keyboardQuiet() }
+    guard available() else { return false }
+    let pid = inputMethodPID
+    if pid != nil, !(await inputMethodReady()) { return false }
+    return pid == inputMethodPID && available()
+  }
+
   private func updateApp(repo: String) async throws {
     let slug = Self.cleanRepoSlug(repo)
     guard !slug.isEmpty else { throw Self.makeError(L("更新源无效", "Invalid update source")) }
@@ -855,7 +870,12 @@ final class WanxiangUpdateManager: ObservableObject {
     let plan = try await TrustedUpdate.prepare(archive: archive, signature: signature, release: release, stage: stage)
     var startedSwap = false
     do {
-      while restartBlocked() || RimeMutations.hasActiveMutation {
+      let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+      while !(await mayRestartNow()) {
+        try Task.checkCancellation()
+        if ContinuousClock.now >= deadline {
+          throw Self.makeError(L("输入法仍在使用或未响应，请结束输入后重试", "Input method busy or unavailable. Finish typing and try again."))
+        }
         activePhase = L("等待当前操作结束后重启…", "Waiting for current work to finish…")
         try await Task.sleep(for: .milliseconds(300))
       }

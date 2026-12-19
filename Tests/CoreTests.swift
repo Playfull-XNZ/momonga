@@ -384,17 +384,34 @@ enum CoreTests {
     try FileManager.default.createDirectory(at: openccWxDir, withIntermediateDirectories: true)
     try Data("user phrase".utf8).write(to: customPhrase)
     try Data("user predict".utf8).write(to: luaDataDir.appendingPathComponent("predict.userdb.txt"))
-    try Data("managed data".utf8).write(to: luaDataDir.appendingPathComponent("managed.bin"))
+    try Data("personal data".utf8).write(to: luaDataDir.appendingPathComponent("local.bin"))
     try Data("user custom".utf8).write(to: openccWxDir.appendingPathComponent("Custom_t2s.txt"))
-    try Data("managed ocd2".utf8).write(to: openccWxDir.appendingPathComponent("managed.ocd2"))
+    try Data("personal ocd2".utf8).write(to: openccWxDir.appendingPathComponent("local.ocd2"))
+    let stage = home.appendingPathComponent("removal-stage")
+    try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+    var batch = WanxiangInstall(root: root, stage: stage)
+    batch.hasSchema = true
+    for (path, value) in [("wanxiang.dict.yaml", "---\nimport_tables: []\n...\n"),
+                          ("lua/data/managed.bin", "managed data"),
+                          ("opencc/wanxiang/managed.ocd2", "managed ocd2")] {
+      let source = stage.appendingPathComponent(UUID().uuidString)
+      try Data(value.utf8).write(to: source)
+      batch.files[path] = source
+    }
+    var undo = WanxiangInstall.Rollback()
+    _ = try batch.commit(&undo, manager: manager)
+    precondition(FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("managed.bin").path))
+    precondition(FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("managed.ocd2").path))
     try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root)
     precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path))
     precondition(FileManager.default.fileExists(atPath: customPhrase.path))
     precondition(FileManager.default.fileExists(atPath: schema.path))
     precondition(FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("predict.userdb.txt").path))
     precondition(!FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("managed.bin").path))
+    precondition(FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("local.bin").path))
     precondition(FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("Custom_t2s.txt").path))
     precondition(!FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("managed.ocd2").path))
+    precondition(FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("local.ocd2").path))
     precondition(!FileManager.default.fileExists(atPath: ice.path))
     precondition(FileManager.default.fileExists(atPath: dict.path))
 

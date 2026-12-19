@@ -382,7 +382,7 @@ enum UIProperties {
     }
 
     // Exercise the scheduler and re-check settings after waiting for a concurrent Rime writer.
-    for event in 0...5 {
+    for event in 0...7 {
       let offline = WanxiangUpdateManager.OfflineUpdates()
       offline.settings.autoUpdateWanxiangDicts = true
       let updates = WanxiangUpdateManager(root: root, offline: offline)
@@ -416,6 +416,8 @@ enum UIProperties {
       case 2: offline.running = false
       case 3: offline.settings.autoCheckUpdates = false
       case 4: offline.settings.autoUpdateWanxiangDicts = false
+      case 6: updates.inputMethodReady = { false }
+      case 7: updates.inputMethodReady = { idle = false; return true }
       default: break
       }
       precondition(deployments == 0)
@@ -425,10 +427,28 @@ enum UIProperties {
       precondition(!updates.isBusy && updates.testDownload == nil && updates.lastActionFeedback == nil)
       precondition(deployments == (event == 5 ? 1 : 0))
       let retry = updates.testScheduled
-      precondition((retry != nil) == (event < 3))
+      precondition((retry != nil) == (event < 3 || event > 5))
       retry?.cancel()
       await retry?.value
       offline.pause = {}
+    }
+
+    // State can change while the companion waits for the authenticated IME reply.
+    for change in 0...6 {
+      let offline = WanxiangUpdateManager.OfflineUpdates()
+      let updates = WanxiangUpdateManager(root: root, offline: offline)
+      if change == 0 { offline.running = false }
+      if change == 1 { updates.keyboardQuiet = { false } }
+      updates.inputMethodReady = {
+        precondition(change > 1)
+        if change == 2 { updates.restartBlocked = { true } }
+        if change == 3 { updates.keyboardQuiet = { false } }
+        if change == 4 { offline.running = false }
+        return change != 5
+      }
+      let ready = await updates.mayRestartNow()
+      precondition(ready == (change == 0 || change == 6))
+      updates.inputMethodReady = { false }
     }
   }
 

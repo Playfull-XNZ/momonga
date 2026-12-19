@@ -7,6 +7,9 @@ struct WanxiangInstall: Sendable {
   static let schemaDigest = "sha256:505f97a4cf66fc53a309c94107e76cec276492d0539b81f5ae189421d842b6de"
   static let grammarDigest = "sha256:8faf066988a00fdd31e0d80f231e0b8db8ea78f3412b3214c700fd3ebb53af0e"
   static let grammarName = "wanxiang-lts-zh-hans.gram"
+  private static let schemaReceipt = ".momonga-wanxiang-files.json"
+  private static let versionFile = ".momonga-wanxiang-version.txt"
+  private static let coreFiles = ["wanxiang.schema.yaml", "wanxiang.dict.yaml"]
   static let tables = Set(["abbrev", "cuoyin", "diming", "duoyin", "en", "jichu", "mingren", "mixed",
                            "t9_abbrev", "yiren", "zi"].map { $0 + ".dict.yaml" })
 
@@ -18,6 +21,22 @@ struct WanxiangInstall: Sendable {
   var installingIce = false
   var nightlyDate: Date?
   var grammarDate: Date?
+
+  static func installedVersion(at root: URL) -> String {
+    // Legacy releases wrote version.txt in the shared Rime directory. Ignore
+    // it after uninstall so an unrelated version cannot block reinstallation.
+    guard coreFiles.allSatisfy({ FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) })
+    else { return "" }
+    for name in [versionFile, "version.txt"] {
+      let url = root.appendingPathComponent(name)
+      var info = stat()
+      if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size < 1024,
+         let value = try? String(contentsOf: url, encoding: .utf8) {
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    return ""
+  }
 
   private static func schemaFile(_ path: String) -> Bool {
     if ["version.txt", "default.yaml", "custom_phrase.dict.yaml"].contains(path) { return true }
@@ -34,6 +53,17 @@ struct WanxiangInstall: Sendable {
       return false
     default: return false
     }
+  }
+
+  // These files share directories with user data and other schemes. Only a
+  // previously installed, byte-identical copy is safe to remove.
+  private static func auxiliaryFile(_ path: String) -> Bool {
+    let parts = path.components(separatedBy: "/")
+    guard parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) }),
+          schemaFile(path), !coreFiles.contains(path), !path.hasPrefix("dicts/"),
+          path != "version.txt", path != "custom_phrase.dict.yaml", !path.hasSuffix(".userdb.txt"),
+          parts.last?.hasPrefix("Custom_") == false else { return false }
+    return true
   }
 
   mutating func prepare(_ kind: CloudUpdateKind, download: URL, asset: RemoteAssetInfo) throws {
@@ -212,11 +242,24 @@ struct WanxiangInstall: Sendable {
       try fm.createDirectory(at: backup, withIntermediateDirectories: true)
       var entries = files
       try preparePatches(&entries)
+      if hasSchema { entries[Self.versionFile] = entries.removeValue(forKey: "version.txt") }
       for path in entries.keys {
         try validateDestination(path)
-        let seed = path == "custom_phrase.dict.yaml" || path.hasPrefix("opencc/wanxiang/Custom_")
+        let seed = path == "default.yaml" || path == "custom_phrase.dict.yaml" || path.hasPrefix("opencc/wanxiang/Custom_")
           || path == "lua/data/predict.userdb.txt" || (path.hasPrefix("dicts/") && nightlyDate == nil)
         if seed && fm.fileExists(atPath: root.appendingPathComponent(path).path) { entries[path] = nil }
+      }
+      if hasSchema {
+        try validateDestination(Self.schemaReceipt)
+        let previous = root.appendingPathComponent(Self.schemaReceipt)
+        var receipt = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: previous))) ?? [:]
+        for (path, source) in entries where Self.auxiliaryFile(path) {
+          receipt[path] = try UpdateArchive.sha256(source)
+        }
+        // Use the same backup and rollback as the files this receipt describes.
+        let receiptURL = stage.appendingPathComponent(Self.schemaReceipt)
+        try JSONEncoder().encode(receipt).write(to: receiptURL, options: .atomic)
+        entries[Self.schemaReceipt] = receiptURL
       }
       if hasSchema || installingIce { try validateDestination("personal.dict.yaml") }
       for path in entries.keys.sorted() {
@@ -308,7 +351,7 @@ struct WanxiangInstall: Sendable {
         return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
       }
 
-      func removeFile(_ path: String) throws {
+      func removeFile(_ path: String, digest: String? = nil) throws {
         let url = root.appendingPathComponent(path)
         var parent = url.deletingLastPathComponent()
         while parent.path != root.path {
@@ -320,7 +363,9 @@ struct WanxiangInstall: Sendable {
           if errno == ENOENT { return }
           throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        if info.st_mode & S_IFMT == S_IFREG { try fm.removeItem(at: url) }
+        guard info.st_mode & S_IFMT == S_IFREG else { return }
+        if let digest, try UpdateArchive.sha256(url) != digest { return }
+        try fm.removeItem(at: url)
       }
 
       switch scheme {
@@ -328,19 +373,23 @@ struct WanxiangInstall: Sendable {
         for path in IcePinyin.ownedPaths { try removeFile(path) }
       case .wanxiang:
         try removeFile(grammarName)
-        for dir in ["", "dicts/", "lua/wanxiang/", "lua/data/", "opencc/wanxiang/", "opencc/"] {
-          let folder = root.appendingPathComponent(dir)
-          guard regularDirectory(folder) else { continue }
-          for name in try fm.contentsOfDirectory(atPath: folder.path) {
-            if name == "custom_phrase.dict.yaml" || name.hasSuffix(".userdb.txt") || name.hasPrefix("Custom_") { continue }
-            if schemaFile(dir + name) { try removeFile(dir + name) }
+        try removeFile(versionFile)
+        for path in coreFiles { try removeFile(path) }
+        for table in tables { try removeFile("dicts/" + table) }
+        let receipt = root.appendingPathComponent(schemaReceipt)
+        var info = stat()
+        if lstat(receipt.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+           let installed = try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: receipt)) {
+          for (path, digest) in installed where auxiliaryFile(path) {
+            try removeFile(path, digest: digest)
           }
+          try removeFile(schemaReceipt)
         }
       }
-      let build = root.appendingPathComponent("build")
-      if regularDirectory(build) {
-        for name in try fm.contentsOfDirectory(atPath: build.path) where name.hasPrefix(scheme.id) {
-          try removeFile("build/" + name)
+      let ids = scheme == .ice ? [scheme.id, "momonga_ice_en"] : [scheme.id]
+      for id in ids {
+        for suffix in [".schema.yaml", ".prism.bin", ".table.bin", ".reverse.bin"] {
+          try removeFile("build/" + id + suffix)
         }
       }
       // rmdir never removes a file, symlink or nonempty directory. Leave custom files intact.

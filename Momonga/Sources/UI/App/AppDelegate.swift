@@ -74,6 +74,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     LaunchAgentHelper.refreshExecutablePathIfNeeded()
 
     coordinator = DictationCoordinator()
+    WanxiangUpdateManager.shared.inputMethodReady = { await IMKBridgeClient.canInterrupt() }
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
         || NSApp.modalWindow != nil

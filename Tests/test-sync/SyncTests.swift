@@ -176,17 +176,82 @@ enum SyncTests {
   }
 
   @MainActor
+  static func manualSyncTests() async throws {
+    // Explicit sync also supports librime's default directory without iCloud.
+    try fm.removeItem(at: user.appendingPathComponent("installation.yaml"))
+    let lock = user.appendingPathComponent(SquirrelICloudSync.lockFileName)
+    let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+    defer { close(fd) }
+    let delegate = SquirrelApplicationDelegate()
+    var dictating = false
+    var preparations = 0
+    var completions = 0
+    let sync = SquirrelICloudSync(delegate: delegate, idle: { false },
+      isDictationActive: { dictating }, prepareForSync: { preparations += 1 },
+      onLibrimeSyncEnded: { completions += 1 })
+    sync.requestManualSync(quiet: true)
+    sync.requestManualSync(quiet: false)
+    precondition(preparations == 0 && delegate.rimeAPI.calls == 0)
+    dictating = true
+    precondition(flock(fd, LOCK_UN) == 0)
+    try await Task.sleep(nanoseconds: 320_000_000)
+    precondition(preparations == 0 && delegate.rimeAPI.calls == 0)
+    dictating = false
+    try await wait { delegate.rimeAPI.calls == 1 }
+    precondition(sync.isLibrimeSyncActive && !delegate.suppressDeployNotifications)
+    precondition(preparations == 1 && flock(fd, LOCK_EX | LOCK_NB) != 0)
+    sync.requestManualSync(quiet: true)
+    sync.observeDeployment("start")
+    delegate.rimeAPI.busy = true
+    sync.observeDeployment("success")
+    precondition(completions == 1 && !sync.isAwaitingCompletion && delegate.rimeAPI.calls == 1)
+    precondition(flock(fd, LOCK_EX | LOCK_NB) != 0)
+    delegate.rimeAPI.busy = false
+    try await wait { flock(fd, LOCK_EX | LOCK_NB) == 0 }
+    precondition(flock(fd, LOCK_UN) == 0)
+
+    for scenario in ["blocked", "stopped", "refused", "timeout", "failure", "success"] {
+      let client = SquirrelApplicationDelegate()
+      client.panel?.isVisible = scenario == "blocked"
+      client.rimeAPI.starts = scenario != "refused"
+      var busy = false
+      let manual = SquirrelICloudSync(delegate: client, timeout: 0.4, idle: { false },
+        isDictationActive: { busy }, prepareForSync: { busy = scenario == "stopped" })
+      manual.requestManualSync(quiet: true)
+      if scenario == "stopped" {
+        manual.stop()
+        busy = false
+        try await Task.sleep(nanoseconds: 300_000_000)
+      } else if scenario == "blocked" {
+        try await wait { !manual.manualQueued }
+      } else if scenario != "refused" {
+        precondition(client.suppressDeployNotifications && flock(fd, LOCK_EX | LOCK_NB) != 0)
+        manual.observeDeployment("start")
+        if scenario != "timeout" { manual.observeDeployment(scenario) }
+        try await wait { !manual.isAwaitingCompletion }
+      }
+      precondition(client.rimeAPI.calls == (["blocked", "stopped"].contains(scenario) ? 0 : 1))
+      precondition(!client.suppressDeployNotifications && manual.progress.retryAfter == nil)
+      precondition(!manual.checking && !manual.manualQueued && flock(fd, LOCK_EX | LOCK_NB) == 0)
+      precondition(flock(fd, LOCK_UN) == 0)
+    }
+  }
+
+  @MainActor
   static func main() async throws {
     try put(user.appendingPathComponent("installation.yaml"),
             "installation_id: local\nsync_dir: \"\(directory.path)\"\n")
     try scanTests()
     try await gates()
     try await lifecycleTests()
+    try await manualSyncTests()
     print("Sync tests passed")
   }
 }
 
 extension SquirrelICloudSync {
   var checking: Bool { checkID != nil }
+  var manualQueued: Bool { pendingManual != nil }
   var timeoutForTest: TimeInterval { timeout }
 }

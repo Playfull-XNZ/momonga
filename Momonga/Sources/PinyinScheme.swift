@@ -183,14 +183,19 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
       let suffix = String(header[colon...])
       let row: Int
       let entry: String
+      // Read the entire value, including mapping continuations. Stopping at
+      // the first non-dash line can hide a second schema after an extra field.
+      let nested = lines.indices.dropFirst(i + 1).prefix {
+        let text = content($0)
+        return text.isEmpty || lines[$0].hasPrefix(childIndent + " ")
+          || (lines[$0].hasPrefix(childIndent) && (text == "-" || text.hasPrefix("- ")))
+      }.filter { !content($0).isEmpty }
       if suffix == ":" {
-        let nested = lines.indices.dropFirst(i + 1).prefix {
-          content($0).isEmpty || (lines[$0].hasPrefix(childIndent) && content($0).hasPrefix("- "))
-        }.filter { !content($0).isEmpty }
         guard nested.count == 1, let j = nested.first else { throw conflict }
         row = j
         entry = content(j)
       } else {
+        guard nested.isEmpty else { throw conflict }
         row = i
         entry = "schema_list" + suffix
       }

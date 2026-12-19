@@ -10,18 +10,37 @@ final class AudioStreamGate: @unchecked Sendable {
   private var buffered: [Data] = []
   private var overflow = false
   private var bytes = 0
+  private let isSecureInput: @Sendable () -> Bool
+  private var blocked = false
   // Cover the entire 180 s session, including a delayed timer tick.
   private let limit: Int
 
-  init(limit: Int = 200 * 32_000) { self.limit = limit }
+  init(limit: Int = 200 * 32_000, isSecureInput: @escaping @Sendable () -> Bool = { false }) {
+    self.limit = limit
+    self.isSecureInput = isSecureInput
+  }
 
   @discardableResult
   func beginSession(secureInput: Bool = false) -> Bool {
     queue.sync {
       clear()
-      accepting = !secureInput
+      blocked = secureInput || isSecureInput()
+      accepting = !blocked
       return accepting
     }
+  }
+
+  /// A secure field invalidates this recording even if focus returns before key-up.
+  func blockIfSecure(reason: String? = nil) -> Bool {
+    queue.sync { blockIfSecureLocked(reason: reason) }
+  }
+
+  private func blockIfSecureLocked(reason: String? = nil) -> Bool {
+    guard !blocked else { return true }
+    guard reason == "secure_input" || isSecureInput() else { return false }
+    blocked = true
+    clear()
+    return true
   }
 
   func setASR(_ asr: ASRSession) {
@@ -30,7 +49,7 @@ final class AudioStreamGate: @unchecked Sendable {
 
   func markReadyAndFlush() -> Bool {
     let canFlush: Bool = queue.sync {
-      guard accepting, !overflow, session != nil else { return false }
+      guard accepting, !blockIfSecureLocked(), !overflow, session != nil else { return false }
       ready = true
       return true
     }
@@ -43,9 +62,10 @@ final class AudioStreamGate: @unchecked Sendable {
 
   func ingestChunk(_ chunk: Data) {
     queue.async { [self] in
-      guard accepting, !overflow else { return }
+      guard accepting, !blockIfSecureLocked(), !overflow else { return }
       if ready, let session {
         flushBufferedLocked()
+        guard !blocked else { return }
         session.sendAudioChunk(chunk)
       } else if chunk.count <= limit - bytes {
         bytes += chunk.count
@@ -58,7 +78,7 @@ final class AudioStreamGate: @unchecked Sendable {
 
   func stopAndDrainPreBuffer() -> (wasReady: Bool, queued: [Data], overflow: Bool) {
     queue.sync {
-      if ready && !overflow {
+      if !blockIfSecureLocked() && ready && !overflow {
         flushBufferedLocked()
       }
       defer { clear() }
@@ -73,6 +93,7 @@ final class AudioStreamGate: @unchecked Sendable {
     let pending = buffered
     buffered.removeAll()
     for chunk in pending {
+      guard !blockIfSecureLocked() else { return }
       session.sendAudioChunk(chunk)
     }
   }

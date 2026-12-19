@@ -10,6 +10,7 @@ enum Properties {
     try await appearanceReset(home)
     try installation(root)
     try schemeRemoval(root)
+    try wanxiangReceipt(root)
     try rollback(root)
     await concurrentMutations()
     try providers()
@@ -71,6 +72,15 @@ enum Properties {
                 let restored = try old.selecting(in: result)
                 let stripped = try PinyinScheme.removingSelection(in: result)
                 precondition(src == restored && stripped == prefix + sibling)
+              }
+            }
+            for level in [indent, indent + indent] {
+              let list = indent + quote + "schema_list" + quote + ":" + nl + level + "- schema: wanxiang" + nl
+              for extra in ["", level + "- schema: stroke" + nl] {
+                let src = prefix + list + level + "  name: 万象" + nl + extra + sibling
+                precondition(PinyinScheme.selectedInPatch(src) == nil)
+                precondition((try? target.selecting(in: src)) == nil)
+                precondition((try? PinyinScheme.removingSelection(in: src)) == nil)
               }
             }
             let base = prefix + sibling
@@ -272,8 +282,13 @@ enum Properties {
       let kept = ["personal.dict.yaml", target.id + ".custom.yaml", "custom_phrase.dict.yaml",
                   "lua/data/predict.userdb.txt", "lua/data/test.userdb/000001.log", "lua/wanxiang/local.notes",
                   "momonga_ice/cn_dicts/Custom_words.txt", "opencc/wanxiang/Custom_local.txt",
-                  "build/" + other.id + ".schema.yaml"]
-      let managed = [target.id + ".schema.yaml", "build/" + target.id + ".schema.yaml"]
+                  "default.yaml", "version.txt", "wanxiang.extra.dict.yaml", "lua/data/extra.txt",
+                  "lua/data/extra.bin", "lua/wanxiang/extra.lua", "opencc/wanxiang/extra.txt",
+                  "opencc/wanxiang_extra.json", "build/" + target.id + "_extra.schema.yaml",
+                  "build/" + other.id + ".schema.yaml", other.id + ".schema.yaml"]
+      let managed = [target.id + ".schema.yaml", target.id + ".dict.yaml", "build/" + target.id + ".schema.yaml",
+                     "build/" + target.id + ".table.bin"]
+        + (target == .wanxiang ? ["dicts/zi.dict.yaml", WanxiangInstall.grammarName] : ["build/momonga_ice_en.table.bin"])
       for name in kept + managed {
         let file = dir.appendingPathComponent(name)
         try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -290,14 +305,62 @@ enum Properties {
         } catch {}
       }
       try Data(single.utf8).write(to: config)
+      if target == .wanxiang { precondition(WanxiangInstall.installedVersion(at: dir) == "version.txt") }
       for _ in 0..<2 {
         try WanxiangInstall.removeInactiveScheme(target, at: dir)
+        precondition(WanxiangInstall.installedVersion(at: dir).isEmpty)
         for file in kept {
           let bytes = try Data(contentsOf: dir.appendingPathComponent(file))
           precondition(bytes == Data(file.utf8), file)
         }
         for file in managed { precondition(!fm.fileExists(atPath: dir.appendingPathComponent(file).path)) }
       }
+    }
+  }
+
+  private static func wanxiangReceipt(_ root: URL) throws {
+    let fm = FileManager.default
+    let home = root.appendingPathComponent("scheme-reinstall")
+    let dir = home.appendingPathComponent("Library/Rime")
+    let manager = RimeConfigManager(home: home, request: { true })
+    func file(_ path: String) -> URL { dir.appendingPathComponent(path) }
+    try fm.createDirectory(at: file("build"), withIntermediateDirectories: true)
+    try Data("schema_list:\n  - schema: momonga_ice\n".utf8).write(to: file("build/default.yaml"))
+    try Data().write(to: file("build/momonga_ice.schema.yaml"))
+    try Data("existing".utf8).write(to: file("default.yaml"))
+    try Data("99.0.0".utf8).write(to: file("version.txt"))
+    func install(_ version: String) throws -> WanxiangInstall.Rollback {
+      let stage = home.appendingPathComponent(UUID().uuidString)
+      try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+      var batch = WanxiangInstall(root: dir, stage: stage)
+      batch.hasSchema = true
+      for path in ["default.yaml", "version.txt", "wanxiang.schema.yaml", "wanxiang.dict.yaml",
+                   "lua/wanxiang/installed.lua", "lua/data/edited.txt", "opencc/wanxiang/Custom_local.txt"] {
+        let source = stage.appendingPathComponent(UUID().uuidString)
+        let text = path == "wanxiang.dict.yaml" ? "---\nimport_tables: []\n...\n" : version
+        try Data(text.utf8).write(to: source)
+        batch.files[path] = source
+      }
+      var undo = WanxiangInstall.Rollback()
+      _ = try batch.commit(&undo, manager: manager)
+      return undo
+    }
+    for version in ["v1", "v2"] {
+      precondition(WanxiangInstall.installedVersion(at: dir).isEmpty)
+      _ = try install(version)
+      try install("aborted").restore()
+      precondition(WanxiangInstall.installedVersion(at: dir) == version)
+      try Data("edited".utf8).write(to: file("lua/data/edited.txt"))
+      try WanxiangInstall.removeInactiveScheme(.wanxiang, at: dir)
+      for path in ["wanxiang.schema.yaml", "wanxiang.dict.yaml", "lua/wanxiang/installed.lua"] {
+        precondition(!fm.fileExists(atPath: file(path).path), path)
+      }
+      for (path, value) in [("default.yaml", "existing"), ("version.txt", "99.0.0"), ("lua/data/edited.txt", "edited"),
+                            ("opencc/wanxiang/Custom_local.txt", "v1")] {
+        let bytes = try Data(contentsOf: file(path))
+        precondition(bytes == Data(value.utf8), path)
+      }
+      precondition(PinyinScheme.deployed(at: dir) == .ice)
     }
   }
 

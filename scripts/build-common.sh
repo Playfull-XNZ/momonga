@@ -1,7 +1,7 @@
 # Shared by both staging scripts. Keep release metadata in one place.
 umask 022
-MOMONGA_VERSION=1.3.0
-MOMONGA_BUILD=6
+MOMONGA_VERSION=1.3.1
+MOMONGA_BUILD=7
 MOMONGA_ARCH="${MOMONGA_ARCH:-$(uname -m)}"
 case "$MOMONGA_ARCH" in
   arm64|x86_64) ;;

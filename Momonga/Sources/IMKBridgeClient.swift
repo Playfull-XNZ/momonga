@@ -50,7 +50,7 @@ final class IMKBridgeClient {
   private struct PendingPreview {
     let session: UUID
     let text: String
-    let onResult: ((Bool) -> Void)?
+    let onResult: ((IMKReply) -> Void)?
   }
 
   private static let previewMinInterval: TimeInterval = 0.06
@@ -78,6 +78,11 @@ final class IMKBridgeClient {
   init() {
     send = Self.exchange
     IMKEndpoint.removeLegacyFiles()
+  }
+
+  static func canInterrupt() async -> Bool {
+    let response = await exchange(IMKRequest(operation: .canInterrupt, session: UUID()))
+    return response.ok
   }
 
   static func claimMenuToggle(_ id: UUID) async -> Bool {
@@ -159,7 +164,7 @@ final class IMKBridgeClient {
 
   /// Coalesces and serializes live preview updates so at most one preview IPC is in flight at a
   /// time, preventing rapid ASR partials from exhausting the bridge accept slots or starving commit.
-  func updateMarkedText(_ text: String, prep: IMKPrepareResult, onResult: ((Bool) -> Void)? = nil) {
+  func updateMarkedText(_ text: String, prep: IMKPrepareResult, onResult: ((IMKReply) -> Void)? = nil) {
     guard prep.ok, currentSession == prep.session, !prep.deferred else { return }
     pendingPreview = PendingPreview(session: prep.session, text: text, onResult: onResult)
     guard previewTask == nil else { return }
@@ -191,7 +196,7 @@ final class IMKBridgeClient {
         let request = IMKRequest(operation: .preview, session: next.session, text: next.text)
         let reply = await send(request)
         guard !Task.isCancelled, self.currentSession == next.session else { break }
-        next.onResult?(reply.ok)
+        next.onResult?(reply)
         if !reply.ok {
           self.pendingPreview = nil
           break

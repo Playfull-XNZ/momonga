@@ -68,7 +68,7 @@ struct RimeConfigManager {
     }
   }
   func deploy() async -> Bool { false }
-  func inputMethodPID() -> Int? { nil }
+  func inputMethodPID() -> Int32? { nil }
 }
 struct L10n {
   static let shared = Self()

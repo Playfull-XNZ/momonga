@@ -115,6 +115,13 @@ final class SquirrelDictationBridge {
     session != nil
   }
 
+  var maintenanceBlocked: () -> Bool = { false }
+
+  var hasPendingInput: Bool {
+    hasActiveSession || pendingRestore != nil || isTransitioningInputSource
+      || activeController?.hasActiveComposition == true
+  }
+
   private var isRecentRestorePending: Bool {
     (ProcessInfo.processInfo.systemUptime - lastNonMomongaRestoreUptime) < 0.25
       && lastActivationUptime <= lastNonMomongaRestoreUptime
@@ -379,7 +386,9 @@ final class SquirrelDictationBridge {
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
     if controller.hasActiveClient && (activeController === controller || session?.controller === controller) {
       lastDeactivatedController = controller
-      lastDeactivatedBundle = controller.activeClientBundleID
+      // Querying a departing proxy can synchronously activate the next client.
+      // A later rebind verifies the live bundle and editable range independently.
+      lastDeactivatedBundle = controller.cachedClientBundleID ?? ""
       lastDeactivatedUptime = ProcessInfo.processInfo.systemUptime
     }
     if pendingSettledController === controller {
@@ -549,13 +558,7 @@ final class SquirrelDictationBridge {
     }
   }
 
-  private func focusFailureWithDetail(
-    _ s: Session,
-    _ controller: SquirrelInputController? = nil,
-    freshActivation: Bool = false
-  ) -> (reason: String, detail: String)? {
-    // Check local session validity and OS-level security/focus invariants BEFORE remote controller checks
-    // so secure_input and focus_changed are never masked by transient controller churn or XPC.
+  private func localFocusFailure(_ s: Session) -> (reason: String, detail: String)? {
     guard session === s else { return ("focus_changed", "session_replaced") }
     if isSecureInput() { return ("secure_input", "secure_input_os") }
     guard !s.focusLost else { return ("focus_changed", s.focusLostDetail ?? "focus_lost") }
@@ -565,11 +568,29 @@ final class SquirrelDictationBridge {
     guard !target.bundle.isEmpty, target.bundle == s.request.bundle else {
       return ("focus_changed", "front_bundle_mismatch")
     }
+    return nil
+  }
+
+  private func focusFailureWithDetail(
+    _ s: Session,
+    _ controller: SquirrelInputController? = nil,
+    freshActivation: Bool = false
+  ) -> (reason: String, detail: String)? {
+    if let failure = localFocusFailure(s) { return failure }
     if let controller {
       guard controller === activeController else { return ("focus_changed", "controller_not_active") }
       guard controller.hasActiveClient else { return ("focus_changed", "controller_no_client") }
       guard let id = controller.dictationClientIdentity else { return ("focus_changed", "controller_no_identity") }
-      let clientBundle = controller.activeClientBundleID
+      let clientBundle: String
+      if let cached = controller.cachedClientBundleID, !cached.isEmpty {
+        clientBundle = cached
+      } else {
+        // The first nonempty bundle ID may arrive after a nested focus or Secure Input change.
+        clientBundle = controller.activeClientBundleID
+        if let failure = localFocusFailure(s) { return failure }
+        guard controller === activeController else { return ("focus_changed", "controller_not_active") }
+        guard controller.dictationClientIdentity == id else { return ("focus_changed", "bound_client_mismatch") }
+      }
       let allowFresh = freshActivation || s.boundFromFreshActivation || !s.tookFastPath
       guard clientBundleMatchesRequest(
         clientBundle,
@@ -631,6 +652,11 @@ final class SquirrelDictationBridge {
 
   private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
+    if req.operation == .canInterrupt {
+      // No client calls, input text or session mutations in a maintenance probe.
+      reply(maintenanceBlocked() || hasPendingInput ? .failure("input_busy") : IMKReply())
+      return
+    }
     if req.operation == .claimMenuToggle {
       guard let action = menuToggle, action.id == req.session,
             ProcessInfo.processInfo.systemUptime < action.deadline else {

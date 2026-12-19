@@ -30,7 +30,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   private weak var client: IMKTextInput?
-  private var cachedClientBundleID: String? {
+  private(set) var cachedClientBundleID: String? {
     didSet { nextBundleQuery = 0 }
   }
   private var nextBundleQuery: TimeInterval = 0
@@ -155,42 +155,8 @@ final class SquirrelInputController: IMKInputController {
     // Return true to consume the key event; return false to pass it to the client app.
     var handled = false
 
-    let incomingClient = (sender as? IMKTextInput) ?? self.client() ?? self.client
-    var clientChanged = bindClient(incomingClient)
-    if self.client == nil {
-      if let restoredClient = (sender as? IMKTextInput) ?? self.client() {
-        self.client = restoredClient
-        self.cachedClientBundleID = nil
-        self.cachedCaretContext = nil
-        clientChanged = true
-      }
-      if self.client == nil {
-        return false
-      }
-    }
-
-    let createdNewSession: Bool
-    if session == 0 || !rimeAPI.find_session(session) {
-      createSession()
-      if session == 0 {
-        return false
-      }
-      createdNewSession = true
-    } else {
-      createdNewSession = false
-    }
-
-    if clientChanged || createdNewSession {
-      updateGeneration &+= 1
-      resetClientState(createdNewSession: createdNewSession)
-    }
-    let bound = self.client
-    let bundleID = keyboardBundleID
-    guard let bound, self.client === bound else { return false }
-    if !bundleID.isEmpty && currentApp != bundleID {
-      currentApp = bundleID
-      updateAppOptions()
-    }
+    guard let incoming = (sender as? IMKTextInput) ?? self.client() ?? self.client,
+          prepareClient(incoming, activating: false) else { return false }
     if let bridge = NSApp.squirrelAppDelegate.dictationBridge, bridge.activeController !== self {
       let gen = updateGeneration
       let bound = self.client
@@ -284,8 +250,9 @@ final class SquirrelInputController: IMKInputController {
 
     case .keyDown:
       if dictationMarkedTextActive {
-        NSApp.squirrelAppDelegate.dictationBridge?.controllerDidInterruptDictation(self)
-        clearDictationMarkedText()
+        let bridge = NSApp.squirrelAppDelegate.dictationBridge
+        bridge?.controllerDidInterruptDictation(self)
+        guard clearDictationMarkedText(), bridge == nil || bridge?.activeController === self else { return false }
       }
       // Let client apps handle Command shortcuts.
       if modifiers.contains(.command) {
@@ -312,6 +279,11 @@ final class SquirrelInputController: IMKInputController {
           handled = processKey(rimeKeycode, modifiers: rimeModifiers)
           let asciiChanged = rimeAPI.get_option(session, "ascii_mode") != wasAscii
           let hasActiveInput = hasNonEmptyRimeInput
+          // Typing can start before the first speech preview, or with streaming off.
+          // Do not let a late transcript replace an active keyboard composition.
+          if hasActiveInput {
+            NSApp.squirrelAppDelegate.dictationBridge?.controllerDidInterruptDictation(self)
+          }
           let panel = NSApp.squirrelAppDelegate.panel
           let panelNeedsUpdate = (panel?.isVisible == true && panel?.isShowingStatusToast != true) || (panel?.hasPendingStatusMessage == true)
           if handled || !preedit.isEmpty || dictationMarkedTextActive || hasActiveInput || panelNeedsUpdate || asciiChanged {
@@ -448,27 +420,9 @@ final class SquirrelInputController: IMKInputController {
 
   override func activateServer(_ sender: Any!) {
     updateGeneration &+= 1
-    let nextClient: IMKTextInput? = (sender as? IMKTextInput) ?? self.client() ?? self.client
-    let clientChanged = bindClient(nextClient)
-    let createdNewSession: Bool
-    if session == 0 || !rimeAPI.find_session(session) {
-      createSession()
-      createdNewSession = true
-    } else {
-      createdNewSession = false
-      let bundleID = activeClientBundleID
-      if !bundleID.isEmpty, currentApp != bundleID {
-        currentApp = bundleID
-        updateAppOptions()
-      }
-    }
-    if clientChanged || createdNewSession {
-      resetClientState(createdNewSession: createdNewSession)
-    } else if !hasNonEmptyRimeInput && !dictationMarkedTextActive {
-      preedit = ""
-      selRange = NSRange(location: 0, length: 0)
-      caretPos = 0
-    }
+    guard let nextClient = (sender as? IMKTextInput) ?? self.client() ?? self.client,
+          prepareClient(nextClient, activating: true) else { return }
+    let gen = updateGeneration
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
     if keyboardLayout == "last" || keyboardLayout == "" {
       keyboardLayout = ""
@@ -491,8 +445,8 @@ final class SquirrelInputController: IMKInputController {
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
       NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
     }
-    // bindClient / overrideKeyboard perform remote XPC that may re-enter deactivateServer.
-    guard let activeClient = self.client, activeClient === nextClient else {
+    // overrideKeyboard can re-enter IMK before the activation finishes.
+    guard gen == updateGeneration, let activeClient = self.client, activeClient === nextClient else {
       return
     }
     NSApp.squirrelAppDelegate.dictationBridge?.controllerDidActivate(self, client: activeClient)
@@ -533,10 +487,12 @@ final class SquirrelInputController: IMKInputController {
     clearChord()
     cachedCaretContext = nil
     NSApp.squirrelAppDelegate.dictationBridge?.controllerDidDeactivate(self)
+    guard isDeactivating else { return }
     let panel = NSApp.squirrelAppDelegate.panel
     if panel?.inputController === self {
       hidePalettes()
-      panel?.inputController = nil
+      guard isDeactivating else { return }
+      if panel?.inputController === self { panel?.inputController = nil }
     } else {
       resetDynamicGrid()
     }
@@ -544,7 +500,7 @@ final class SquirrelInputController: IMKInputController {
     if hasActiveComposition {
       commitComposition(sender)
     }
-    if self.client === deactivatingClient || outgoing === self.client {
+    if isDeactivating && self.client === deactivatingClient {
       self.client = nil
       self.cachedClientBundleID = nil
     }
@@ -561,13 +517,18 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func commitComposition(_ sender: Any!) {
-    if self.client == nil {
-      _ = bindClient(sender as? IMKTextInput)
+    // A late commit for an old IMK client must leave the new composition intact.
+    if let outgoing = sender as? IMKTextInput {
+      if let current = client, outgoing !== current { return }
+      if client == nil {
+        guard hasActiveComposition else { return }
+        client = outgoing
+        cachedClientBundleID = nil
+        cachedCaretContext = nil
+      }
     }
     resetDynamicGrid()
-    if dictationMarkedTextActive {
-      clearDictationMarkedText()
-    }
+    guard clearDictationMarkedText() else { return }
     if session != 0, rimeAPI.find_session(session), let input = rimeAPI.get_input(session), input.pointee != 0 {
       let rawText = String(cString: input)
       rimeAPI.clear_composition(session)
@@ -769,8 +730,7 @@ private extension SquirrelInputController {
     }
   }
 
-  func createSession() {
-    let resolvedApp = activeClientBundleID
+  private func createSession(for resolvedApp: String) {
     let app = !resolvedApp.isEmpty ? resolvedApp : {
       SquirrelInputController.unknownAppCnt &+= 1
       return "UnknownApp\(SquirrelInputController.unknownAppCnt)"
@@ -1617,12 +1577,35 @@ private extension SquirrelInputController {
     }
   }
 
-  @discardableResult
-  private func bindClient(_ incoming: IMKTextInput?) -> Bool {
-    guard let incoming, self.client !== incoming else { return false }
-    self.client = incoming
-    self.cachedClientBundleID = nil
-    self.cachedCaretContext = nil
+  private func prepareClient(_ incoming: IMKTextInput, activating: Bool) -> Bool {
+    // IMK may reactivate the same proxy inside deactivateServer's final insert.
+    isDeactivating = false
+    let changed = client !== incoming
+    if changed {
+      // Retire the previous client's preview while it still owns the marked range.
+      guard clearDictationMarkedText() else { return false }
+      client = incoming
+      cachedClientBundleID = nil
+      clearChord()
+    }
+    let needsSession = session == 0 || !rimeAPI.find_session(session)
+    if changed || needsSession {
+      updateGeneration &+= 1
+      resetClientState(createdNewSession: needsSession)
+    } else if activating && !hasNonEmptyRimeInput && !dictationMarkedTextActive {
+      resetPreedit()
+    }
+    // bundleIdentifier can synchronously deliver a newer activation or key.
+    let gen = updateGeneration
+    let bundleID = activating || needsSession ? activeClientBundleID : keyboardBundleID
+    guard gen == updateGeneration, client === incoming else { return false }
+    if needsSession {
+      createSession(for: bundleID)
+      if session == 0 && !activating { return false }
+    } else if !bundleID.isEmpty && currentApp != bundleID {
+      currentApp = bundleID
+      updateAppOptions()
+    }
     return true
   }
 
@@ -1694,7 +1677,7 @@ private extension SquirrelInputController {
   func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
     guard let client = client, let panel = NSApp.squirrelAppDelegate.panel else { return }
     if preedit.isEmpty && candidates.isEmpty && !panel.hasPendingStatusMessage {
-      if panel.isVisible && !panel.isShowingStatusToast {
+      if panel.inputController === self && panel.isVisible && !panel.isShowingStatusToast {
         panel.hide()
       }
       return
@@ -1772,23 +1755,26 @@ extension SquirrelInputController {
   func prepareForDictation() {
     guard hasActiveComposition else { return }
     let initialClient = self.client
+    let initialSession = session
     updateGeneration &+= 1
     // Commit any in-progress Rime composition cleanly (selecting current highlighted candidate if available),
     // otherwise clear marked text so no stale preedit interferes with dictated text.
     if session != 0 && rimeAPI.find_session(session) {
       syncHighlightedCandidateToRime()
       _ = rimeAPI.commit_composition(session)
-      rimeUpdate()
-      if session != 0 && rimeAPI.find_session(session) && hasNonEmptyRimeInput {
+      specialCommentIndices = [:]
+      // An insert may synchronously start the next composition, even on the same client.
+      guard rimeConsumeCommittedText(), self.client === initialClient, session == initialSession else { return }
+      if hasNonEmptyRimeInput {
         rimeAPI.clear_composition(session)
       }
     }
-    guard self.client === initialClient else { return }
     if !preedit.isEmpty || dictationMarkedTextActive {
-      let targetClient = client
+      let gen = updateGeneration
       dictationMarkedTextActive = false
       resetPreedit()
-      targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+      initialClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+      guard gen == updateGeneration, self.client === initialClient else { return }
     }
     hidePalettes()
   }
@@ -1840,13 +1826,16 @@ extension SquirrelInputController {
     return true
   }
 
-  func clearDictationMarkedText() {
-    guard dictationMarkedTextActive else { return }
+  @discardableResult
+  func clearDictationMarkedText() -> Bool {
+    guard dictationMarkedTextActive else { return true }
     updateGeneration &+= 1
+    let gen = updateGeneration
     let targetClient = client
     dictationMarkedTextActive = false
     resetPreedit()
     targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+    return gen == updateGeneration && client === targetClient
   }
 
   func insertDictationText(

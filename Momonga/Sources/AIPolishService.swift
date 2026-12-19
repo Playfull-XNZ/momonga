@@ -83,7 +83,8 @@ enum AIPolishService {
     settings: AppSettings,
     modeOverride: PolishMode? = nil,
     frontAppBundleID: String? = nil,
-    fromDictationASR: Bool = false
+    fromDictationASR: Bool = false,
+    oauthGeneration: UUID? = nil
   ) async -> PolishResult {
     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     let activeMode = modeOverride ?? settings.polishMode
@@ -130,11 +131,15 @@ enum AIPolishService {
     }
 
     if settings.llmProvider == .openai && settings.openAIAuthMode == .chatGPTOAuth {
+      let generation: UUID
+      if let oauthGeneration { generation = oauthGeneration }
+      else { generation = await OpenAIOAuthManager.shared.sessionGeneration }
       return await polishWithOpenAIOAuth(
         trimmed: trimmed,
         settings: settings,
         activeMode: activeMode,
-        frontAppBundleID: frontAppBundleID
+        frontAppBundleID: frontAppBundleID,
+        generation: generation
       )
     }
 
@@ -334,7 +339,8 @@ enum AIPolishService {
     trimmed: String,
     settings: AppSettings,
     activeMode: PolishMode,
-    frontAppBundleID: String?
+    frontAppBundleID: String?,
+    generation: UUID
   ) async -> PolishResult {
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
@@ -370,14 +376,8 @@ enum AIPolishService {
 
     do {
       let outcome = try await AsyncTimeout.run(seconds: 45) { () async throws -> OAuthStreamOutcome in
-        var accessToken = try await OpenAIOAuthManager.validAccessToken()
-        try Task.checkCancellation()
-        var (bytes, resp) = try await ServiceTransport.session.bytes(for: buildRequest(token: accessToken))
-        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-          // Retry once with a forced refresh in case the access token was revoked server-side before expiry.
-          accessToken = try await OpenAIOAuthManager.forceRefreshAccessToken()
-          try Task.checkCancellation()
-          (bytes, resp) = try await ServiceTransport.session.bytes(for: buildRequest(token: accessToken))
+        let (bytes, resp) = try await OpenAIOAuthManager.shared.sendAuthorized(generation: generation) { token in
+          try await ServiceTransport.session.bytes(for: buildRequest(token: token))
         }
         guard let http = resp as? HTTPURLResponse else {
           return .failed(message: L("无效响应", "Invalid response"))
@@ -415,6 +415,7 @@ enum AIPolishService {
         )
       }
 
+      guard await OpenAIOAuthManager.shared.sessionGeneration == generation else { throw CancellationError() }
       switch outcome {
       case .failed(let message):
         return PolishResult(text: trimmed, usedLLM: false, error: message, usage: nil)

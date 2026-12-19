@@ -71,6 +71,12 @@ extension SquirrelDictationBridge {
     let original = SquirrelInputController(server: nil, delegate: nil, client: a)!
     let replacement = SquirrelInputController(server: nil, delegate: nil, client: b)!
     defer { original.deactivateServer(a); replacement.deactivateServer(b) }
+    reset()
+    original.activateServer(a)
+    func ready() -> Bool { send(IMKRequest(operation: .canInterrupt, session: UUID())).ok }
+    precondition(ready())
+    original.testPendingPinyin { precondition(!ready()) }
+    precondition(ready() && a.inserts.isEmpty)
     precondition(Self.sessionLifetime == 600)
     for flags in 0..<8 {
       for age in [0.0, 0.119, 0.121, 1.0] {
@@ -179,6 +185,33 @@ extension SquirrelDictationBridge {
       if age > 10 { precondition(bridge.lastDeactivatedController == nil) }
     }
 
+    SquirrelInputController.checkDictationKeyboard(reset: reset, send: send)
+    // A replacement WebKit/Electron proxy may initially have no bundle ID. Its
+    // first successful identity query can reenter IMK just before setMarkedText.
+    for flags in 0..<4 {
+      reset()
+      original.activateServer(a)
+      let id = UUID()
+      precondition(prepare(id).ok)
+      let fresh = IMKTextInput()
+      fresh.bundle = ""
+      let controller = SquirrelInputController(server: nil, delegate: nil, client: fresh)!
+      controller.activateServer(fresh)
+      preview(id, "原稿")
+      precondition(fresh.marks == ["原稿"])
+      fresh.hook = { operation in
+        guard operation == "bundle", bridge.session?.previewing == true else { return }
+        fresh.hook = nil
+        fresh.bundle = target.1
+        IMKTestEnvironment.secure = flags & 1 != 0
+        if flags & 2 != 0 { IMKTestEnvironment.target = (target.0 + 1, target.1) }
+      }
+      let reply = send(IMKRequest(operation: .preview, session: id, text: "新稿"))
+      precondition(fresh.hook == nil && reply.ok == (flags == 0))
+      precondition(fresh.marks == ["原稿", flags == 0 ? "新稿" : ""] && fresh.inserts.isEmpty)
+      if flags != 0 { precondition(reply.reason == (flags & 1 != 0 ? "secure_input" : "focus_changed")) }
+      controller.deactivateServer(fresh)
+    }
     try bridge.checkFollowUp(original, replacement, a, b, reset: reset, prepare: prepare)
     for source in [Self.squirrelHansID, "app.momonga.inputmethod.Momonga.Hant", Self.abcID, "test.previous"] {
       for only in [true, false] {
@@ -308,5 +341,15 @@ extension SquirrelDictationBridge {
       }
       precondition(a.inserts == beforeA && b.inserts == beforeB + (flags == 0 ? ["新窗口"] : []))
     }
+  }
+}
+
+extension SquirrelInputController {
+  fileprivate func testPendingPinyin(_ probe: () -> Void) {
+    sharedRimeAPI.set_option(session, "ascii_mode", false)
+    for key in "xu".utf8 { precondition(sharedRimeAPI.process_key(session, Int32(key), 0)) }
+    probe()
+    precondition(String(cString: sharedRimeAPI.get_input(session)!) == "xu")
+    sharedRimeAPI.clear_composition(session)
   }
 }

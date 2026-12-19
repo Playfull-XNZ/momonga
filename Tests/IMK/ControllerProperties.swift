@@ -75,6 +75,7 @@ final class IMKTextInput: NSObject {
       SquirrelInputController.checkInput()
       SquirrelInputController.checkReentry()
       #if PANEL_TESTS
+      SquirrelInputController.checkCompositionOwnership(delegate)
       try runPanelChecks(delegate)
       try SquirrelDictationBridge.checkIntegrated(delegate)
       #endif
@@ -84,6 +85,130 @@ final class IMKTextInput: NSObject {
 }
 
 extension SquirrelInputController {
+  #if PANEL_TESTS
+  static func checkDictationKeyboard(reset: () -> Void, send: (IMKRequest) -> IMKReply) {
+    for streaming in [false, true] {
+      for composing in [false, true] {
+        for action in ["idle", "modifier", "shortcut", "type", "rebind"] {
+          reset()
+          let a = IMKTextInput(), b = IMKTextInput(), c = make(a)
+          c.activateServer(a)
+          sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+          c.inlinePreedit = true
+          if composing { precondition(c.key("x") && c.key("u")) }
+          let id = UUID()
+          let target = IMKTestEnvironment.target
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: target.0,
+            bundle: target.1, switchNow: streaming)).ok)
+          precondition(!c.hasActiveComposition && a.inserts.count == (composing ? 1 : 0))
+          switch action {
+          case "modifier":
+            for flags: NSEvent.ModifierFlags in [.command, []] {
+              let e = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+                timestamp: 1, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: 55)!
+              _ = c.handle(e, client: a)
+            }
+          case "shortcut": precondition(!c.key("v", flags: .command))
+          case "type", "rebind":
+            if action == "rebind" { c.activateServer(b) }
+            precondition(c.key("x"))
+          default: break
+          }
+          let typed = action == "type" || action == "rebind"
+          if streaming {
+            let preview = send(IMKRequest(operation: .preview, session: id, text: "初稿"))
+            precondition(preview.ok == !typed)
+          }
+          let commit = send(IMKRequest(operation: .commit, session: id, text: "完成"))
+          precondition(commit.ok == !typed)
+          if typed {
+            precondition(c.preedit == "x" && c.key("u") && c.preedit == "xu")
+            precondition(!a.marks.contains("初稿") && !b.marks.contains("初稿"))
+            precondition(!a.inserts.contains("完成") && b.inserts.isEmpty)
+          } else {
+            precondition(!c.hasActiveComposition && a.inserts.last == "完成")
+          }
+          c.deactivateServer(c.client)
+        }
+      }
+    }
+  }
+
+  static func checkCompositionOwnership(_ app: SquirrelApplicationDelegate) {
+    let bridge = SquirrelDictationBridge()
+    app.dictationBridge = bridge
+    defer { app.dictationBridge = nil }
+    func start(_ client: IMKTextInput) -> SquirrelInputController {
+      let c = make(client)
+      c.activateServer(client)
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+      c.inlinePreedit = true
+      return c
+    }
+    for bundle in ["", "com.apple.WebKit.WebContent", "com.example.Electron.helper"] {
+      let a = IMKTextInput()
+      a.bundle = bundle
+      let c = start(a)
+      let queries = a.queries
+      c.deactivateServer(a)
+      precondition(a.queries == queries)
+      precondition(!c.hasActiveClient && bridge.activeController == nil)
+    }
+    for byKey in [false, true] {
+      let a = IMKTextInput(), b = IMKTextInput(), c = start(a)
+      precondition(c.updateDictationMarkedText("draft") { true })
+      if !byKey { c.activateServer(b) }
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+        windowNumber: 0, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7)!
+      precondition(c.handle(event, client: b) && c.key("u"))
+      c.commitComposition(a)
+      c.deactivateServer(a)
+      precondition(a.marks == ["draft", ""] && a.inserts.isEmpty)
+      precondition(c.client === b && c.preedit == "xu" && c.hasNonEmptyRimeInput && b.inserts.isEmpty)
+      c.commitComposition(b)
+      precondition(b.inserts == ["xu"] && !c.hasActiveComposition)
+      c.deactivateServer(b)
+      c.commitComposition(a)
+      precondition(!c.hasActiveClient)
+    }
+
+    // Each synchronous callback can start a new composition before the older call returns.
+    for step in ["commit", "interrupt", "rebind", "prepare", "cancel", "bundle", "deactivate"] {
+      for sameClient in [false, true] {
+        let a = IMKTextInput(), b = IMKTextInput(), c = start(a)
+        let newer = sameClient ? a : b
+        let inserts = step == "prepare" || step == "deactivate"
+        if inserts {
+          precondition(c.key("x") && c.key("u"))
+        } else if step != "bundle" {
+          precondition(c.updateDictationMarkedText("draft") { true })
+        }
+        let operation = inserts ? "insert" : step == "bundle" ? "bundle" : "preview"
+        let callbackClient = step == "bundle" ? b : a
+        callbackClient.hook = { event in
+          guard event == operation else { return }
+          callbackClient.hook = nil
+          if c.client !== newer || step == "deactivate" { c.activateServer(newer) }
+          precondition(c.key("x"))
+        }
+        switch step {
+        case "commit": c.commitComposition(a)
+        case "deactivate": c.deactivateServer(a)
+        case "interrupt": precondition(!c.key("u"))
+        case "rebind", "bundle": c.activateServer(b)
+        default: c.prepareForDictation()
+        }
+        precondition(callbackClient.hook == nil && c.client === newer && bridge.activeController === c)
+        precondition(c.preedit == "x" && c.hasNonEmptyRimeInput && newer.marks.last == "x")
+        precondition(c.key("u") && c.preedit == "xu" && newer.marks.last == "xu")
+        precondition(b.inserts.isEmpty && a.inserts.count == (inserts ? 1 : 0))
+        c.deactivateServer(newer)
+      }
+    }
+  }
+  #endif
+
   private static func make(_ client: IMKTextInput) -> SquirrelInputController {
     SquirrelInputController(server: nil, delegate: nil, client: client)!
   }

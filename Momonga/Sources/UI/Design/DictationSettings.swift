@@ -53,7 +53,7 @@ struct DictationSettingsPage<Content: View>: View {
         content()
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .dictationSetting(enabled)
+      .dictationSetting(enabled && (page != .recognition || (!coordinator.isRecording && !coordinator.isProcessing)))
     }
   }
 }
@@ -110,7 +110,7 @@ private struct DictationControls: View {
 
       RowDivider(leading: 0)
       MicrophoneSetting(coordinator: coordinator)
-        .dictationSetting(enabled)
+        .dictationSetting(enabled && !coordinator.isRecording && !coordinator.isProcessing)
     }
   }
 }

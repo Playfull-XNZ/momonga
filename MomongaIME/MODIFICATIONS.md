@@ -10,6 +10,10 @@ Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squ
 - Validate caret geometry and window identity before reusing cached placement.
 - Reuse capsule geometry when only the selection changes. Keep candidate indices and hit testing in sync.
 - Clear the previous client's dictation preview on focus changes and recheck the active controller after callbacks.
+- Check composition ownership across reentrant client calls and ignore stale commit and deactivation callbacks.
+- Report busy input sessions to the updater without exposing marked text. Defer background sync during composition and source transitions.
+- Recheck secure input after client lookups. Leave new keyboard input intact if a dictation result arrives late.
+- Serialize manual and automatic sync with settings writes. Coalesce manual requests while input or maintenance is active.
 - Retain the X11 key definitions used by the frontend and check their values against the bundled librime.
 
 ## Changes through 2026-12-18

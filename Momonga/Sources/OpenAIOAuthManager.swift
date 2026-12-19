@@ -48,7 +48,7 @@ final class OpenAIOAuthManager: ObservableObject {
   private var activeSignInID: UUID?
 
   private var refreshTask: Task<String, Error>?
-  private var sessionGeneration = UUID()
+  private(set) var sessionGeneration = UUID()
 
   private static var keychainError: NSError {
     makeError(L("无法更新钥匙串，请检查权限后重试。", "Could not update Keychain. Check permissions and retry."))
@@ -63,7 +63,9 @@ final class OpenAIOAuthManager: ObservableObject {
   private let revoke: (OpenAIOAuthSession) async -> Void
 
   private convenience init() {
-    self.init(session: Self.loadSessionFromKeychain(),
+    // The hotkey captures a generation before mic startup. Load credentials only
+    // when the account UI opens or an authorized request needs them.
+    self.init(session: nil,
               load: Self.loadSessionFromKeychain,
               save: Self.saveSessionToKeychain,
               remove: {
@@ -245,12 +247,31 @@ final class OpenAIOAuthManager: ObservableObject {
     refreshTask = nil
   }
 
-  static func validAccessToken() async throws -> String {
-    try await shared.accessToken(forceRefresh: false)
+  static func generation(for settings: AppSettings) -> UUID? {
+    guard settings.polishMode != .raw, settings.llmProvider == .openai,
+          settings.openAIAuthMode == .chatGPTOAuth else { return nil }
+    return shared.sessionGeneration
   }
 
-  static func forceRefreshAccessToken() async throws -> String {
-    try await shared.accessToken(forceRefresh: true)
+  /// Bind the original request and its single 401 retry to the same sign-in.
+  func sendAuthorized<Body>(
+    generation: UUID, send: (String) async throws -> (Body, URLResponse)
+  ) async throws -> (Body, URLResponse) {
+    func checkSession() throws {
+      try Task.checkCancellation()
+      guard generation == sessionGeneration else { throw CancellationError() }
+    }
+    try checkSession()
+    let first = try await accessToken()
+    try checkSession()
+    let result = try await send(first)
+    try checkSession()
+    guard (result.1 as? HTTPURLResponse)?.statusCode == 401 else { return result }
+    let renewed = try await accessToken(forceRefresh: true)
+    try checkSession()
+    let retry = try await send(renewed)
+    try checkSession()
+    return retry
   }
 
   // Sign-out and refresh commits share the main actor. Network I/O suspends the actor.
@@ -262,6 +283,7 @@ final class OpenAIOAuthManager: ObservableObject {
     if !forceRefresh && Date() < current.expiresAt.addingTimeInterval(-90) { return current.accessToken }
     guard !current.refreshToken.isEmpty else {
       _ = removeSession()
+      invalidateRefresh()
       session = nil
       availableModels = []
       throw Self.makeError(L("ChatGPT 登录已过期，请重新登录", "ChatGPT session expired. Please sign in again."))
@@ -285,6 +307,7 @@ final class OpenAIOAuthManager: ObservableObject {
              oauthErr.domain == "OpenAIOAuth",
              oauthErr.code == -401 {
             _ = self.removeSession()
+            self.invalidateRefresh()
             self.session = nil
             self.availableModels = []
           }
@@ -309,6 +332,7 @@ final class OpenAIOAuthManager: ObservableObject {
       do {
         models = try await Self.fetchAvailableModels(accessToken: token)
       } catch let err as NSError where err.domain == "OpenAIOAuth" && err.code == 401 {
+        guard sessionGeneration == generation else { return }
         let refreshedToken = try await self.accessToken(forceRefresh: true)
         models = try await Self.fetchAvailableModels(accessToken: refreshedToken)
       }

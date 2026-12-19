@@ -2,8 +2,10 @@ import Foundation
 import InputMethodKit
 
 final class SquirrelInputController {
+  var hasActiveComposition = false
   var hasActiveClient = true
   var activeClientBundleID = "example.first"
+  var cachedClientBundleID: String? { activeClientBundleID }
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
   var inserted: [String] = []
   var preview = ""

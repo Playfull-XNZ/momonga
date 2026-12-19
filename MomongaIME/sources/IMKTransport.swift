@@ -5,7 +5,7 @@ import Security
 /// One request per mutually authenticated local connection. All deadlines use
 /// the host's monotonic clock, which is shared across the two processes.
 struct IMKRequest: Codable {
-  enum Operation: String, Codable { case prepare, preview, commit, restore, claimMenuToggle }
+  enum Operation: String, Codable { case prepare, preview, commit, restore, claimMenuToggle, canInterrupt }
   let operation: Operation
   let session: UUID
   var issued = ProcessInfo.processInfo.systemUptime
@@ -17,7 +17,7 @@ struct IMKRequest: Codable {
 
   var deadline: TimeInterval {
     switch operation {
-    case .preview: return issued + 0.8
+    case .preview, .canInterrupt: return issued + 0.8
     case .commit: return issued + 4.5
     default: return issued + 3.5
     }

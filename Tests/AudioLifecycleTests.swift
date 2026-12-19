@@ -1,17 +1,127 @@
 import Darwin
 import Foundation
+import os
 
 enum AudioLifecycleTests {
   @MainActor static func run() async throws {
+    secureInput()
+    speechSettings()
     await coldBoot()
     await retryTiming()
     try await previews()
     try configuration()
     downloadResponses()
     try await unlock()
+    try await oauthRetry()
     try await callbackSocket()
     try await streaming()
-    print("Voice: cold boot, preference defaults, completion requests, local OAuth and WebSocket lifecycles passed")
+    print("Voice: secure input, engine switching, cold boot, completion requests, OAuth and WebSocket lifecycles passed")
+  }
+
+  @MainActor private static func speechSettings() {
+    for provider in ASRProviderKind.allCases {
+      var current = AppSettings()
+      current.dictationEnabled = true
+      current.asrProvider = provider
+      for target in ASRProviderKind.allCases {
+        for changes in 0..<16 {
+          var next = current
+          next.asrProvider = target
+          if changes & 1 != 0 { next.qwenModelID += "-other" }
+          if changes & 2 != 0 { next.appleSpeechLocale = "en_US" }
+          if changes & 4 != 0 { next.audioInputPreference = .specific }
+          if changes & 8 != 0 { next.preferredMicUID = "fixture" }
+          next.persistHistoryToDisk.toggle()
+          precondition(DictationCoordinator.canApplySettings(next, replacing: current, busy: false))
+          precondition(DictationCoordinator.canApplySettings(next, replacing: current, busy: true) ==
+                       (provider == target && changes == 0))
+          next.dictationEnabled = false
+          precondition(DictationCoordinator.canApplySettings(next, replacing: current, busy: true))
+        }
+      }
+    }
+  }
+
+  @MainActor private static func oauthRetry() async throws {
+    let original = OpenAIOAuthSession(accessToken: "original", refreshToken: "fixture", expiresAt: .distantFuture, clientID: "test")
+    var replacement = original
+    replacement.accessToken = "replacement"
+    for status in [200, 401, 403] {
+      for change in ["none", "before", "first", "retry"] {
+        var sends: [String] = []
+        var refreshes = 0
+        let manager = OpenAIOAuthManager(session: original, load: { replacement },
+          save: { _ in true }, remove: { true }, refresh: { session in
+            refreshes += 1
+            precondition(session == original)
+            var renewed = session
+            renewed.accessToken = "renewed"
+            return renewed
+          }, revoke: { _ in })
+        let generation = manager.sessionGeneration
+        func switchAccount() {
+          manager.signOut()
+          manager.reloadFromKeychainIfNeeded()
+          precondition(manager.session == replacement)
+        }
+        if change == "before" { switchAccount() }
+        let shouldRetry = status == 401 && (change == "none" || change == "retry")
+        let cancelled = change == "before" || change == "first" || (change == "retry" && shouldRetry)
+        do {
+          let _ = try await manager.sendAuthorized(generation: generation) { token in
+            sends.append(token)
+            if change == (sends.count == 1 ? "first" : "retry") { switchAccount() }
+            let response = HTTPURLResponse(url: URL(string: "https://example.invalid")!, statusCode: status,
+                                           httpVersion: nil, headerFields: nil)!
+            return (Data(), response)
+          }
+          precondition(!cancelled)
+        } catch is CancellationError {
+          precondition(cancelled)
+        }
+        precondition(refreshes == (shouldRetry ? 1 : 0))
+        precondition(sends == (change == "before" ? [] : shouldRetry ? ["original", "renewed"] : ["original"]))
+      }
+    }
+  }
+
+  private static func secureInput() {
+    let secure = OSAllocatedUnfairLock(initialState: false)
+    let gate = AudioStreamGate(isSecureInput: { secure.withLock { $0 } })
+    let first = Data([1, 2]), second = Data([3, 4])
+    for releaseEarly in [false, true] {
+      for explicitDenial in [false, true] {
+        let sink = Sink()
+        precondition(gate.beginSession())
+        gate.setASR(sink)
+        gate.ingestChunk(first)
+        if releaseEarly {
+          let drain = gate.stopAndDrainPreBuffer()
+          precondition(!drain.wasReady && drain.queued == [first])
+        }
+        secure.withLock { $0 = !explicitDenial }
+        precondition(gate.blockIfSecure(reason: explicitDenial ? "secure_input" : nil))
+        secure.withLock { $0 = false }
+        // Neither a late handshake nor returning to a non-secure field revives this session.
+        precondition(!gate.markReadyAndFlush())
+        gate.ingestChunk(second)
+        precondition(gate.stopAndDrainPreBuffer().queued.isEmpty)
+        precondition(gate.blockIfSecure() && sink.chunks.isEmpty)
+      }
+    }
+
+    let sink = Sink()
+    precondition(gate.beginSession())
+    gate.setASR(sink)
+    gate.ingestChunk(first)
+    precondition(!gate.blockIfSecure(reason: "no_client") && gate.markReadyAndFlush())
+    precondition(!gate.blockIfSecure() && sink.chunks == [first])
+    secure.withLock { $0 = true }
+    gate.ingestChunk(second)
+    precondition(gate.stopAndDrainPreBuffer().queued.isEmpty)
+    secure.withLock { $0 = false }
+    precondition(gate.blockIfSecure() && sink.chunks == [first])
+    precondition(gate.beginSession() && !gate.blockIfSecure())
   }
 
   @MainActor private static func retryTiming() async {
@@ -58,8 +168,8 @@ enum AudioLifecycleTests {
       preconditionFailure("Preview did not start")
     }
     @MainActor func push(_ label: String, _ prep: IMKPrepareResult) {
-      bridge.updateMarkedText(label, prep: prep) { accepted in
-        precondition(accepted)
+      bridge.updateMarkedText(label, prep: prep) { reply in
+        precondition(reply.ok)
         callbacks.append(label)
       }
     }
@@ -101,6 +211,20 @@ enum AudioLifecycleTests {
       precondition(sent.last == "commit-hold" && callbacks.last == "word-\(count)")
       precondition(active.isEmpty && suspended.isEmpty && bridge.testPreviewTask == nil)
     }
+    let gate = AudioStreamGate()
+    let sink = Sink()
+    let secure = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+    bridge.setTestSession(secure)
+    precondition(gate.beginSession())
+    gate.setASR(sink)
+    bridge.updateMarkedText("secure-hold", prep: secure) { reply in
+      precondition(gate.blockIfSecure(reason: reply.reason))
+    }
+    try await awaitHold("secure-hold")
+    let preview = bridge.testPreviewTask!
+    suspended.removeValue(forKey: "secure-hold")!.resume(returning: .failure("secure_input", detail: "secure_input_os"))
+    await preview.value
+    precondition(gate.blockIfSecure() && !gate.markReadyAndFlush() && sink.chunks.isEmpty)
   }
 
   @MainActor private static func coldBoot() async {

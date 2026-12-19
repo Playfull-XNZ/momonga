@@ -144,7 +144,13 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   func startDictationBridgeIfNeeded() {
     if dictationBridge == nil {
-      dictationBridge = SquirrelDictationBridge()
+      let bridge = SquirrelDictationBridge()
+      bridge.maintenanceBlocked = { [weak self] in
+        guard let self else { return true }
+        return self.isDeploying || self.iCloudSync?.isLibrimeSyncActive == true
+          || self.panel?.inputController?.hasActiveComposition == true
+      }
+      dictationBridge = bridge
     }
     dictationBridge?.start()
   }
@@ -168,7 +174,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     iCloudSync = SquirrelICloudSync(
       delegate: self,
       isDeploying: { [weak self] in self?.isDeploying == true },
-      isDictationActive: { [weak self] in self?.dictationBridge?.hasActiveSession == true },
+      isDictationActive: { [weak self] in self?.dictationBridge?.hasPendingInput == true
+        || self?.panel?.inputController?.hasActiveComposition == true },
       prepareForSync: { [weak self] in self?.prepareForRimeMaintenance() },
       onLibrimeSyncEnded: { [weak self] in self?.drainDeferredDeploymentIfReady() }
     )
@@ -250,10 +257,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   func syncUserData(quiet: Bool = false) {
-    guard !isDeploying, iCloudSync?.isAwaitingCompletion != true else { return }
-    prepareForRimeMaintenance()
-    suppressDeployNotifications = quiet
-    if !rimeAPI.sync_user_data() { suppressDeployNotifications = false }
+    iCloudSync?.requestManualSync(quiet: quiet)
   }
 
   func openLogFolder() {

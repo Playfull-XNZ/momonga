@@ -211,6 +211,8 @@ final class SquirrelICloudSync {
   private var wakeObserver: NSObjectProtocol?
   private var checkID: UUID?
   private var deployment: Deployment?
+  private var manualSync = false
+  private var pendingManual: (id: UUID, quiet: Bool, deadline: TimeInterval)?
   private var syncLockFD: Int32 = -1
   private var lockReleaseWork: DispatchWorkItem?
   private(set) var progress = RimeSyncProgress()
@@ -257,6 +259,7 @@ final class SquirrelICloudSync {
   }
 
   func stop() {
+    pendingManual = nil
     timer?.invalidate()
     timer = nil
     if let wakeObserver {
@@ -270,7 +273,7 @@ final class SquirrelICloudSync {
 
   // All state and librime interactions run on the main thread. Only filesystem
   // scans and installation.yaml reads are dispatched to a worker, and stale results are discarded by ID.
-  private func canStart() -> Bool {
+  private func canStart(manual: Bool = false) -> Bool {
     guard let delegate else { return false }
     if syncLockFD >= 0 && checkID == nil && !delegate.rimeAPI.is_maintenance_mode() {
       releaseSyncLock()
@@ -280,30 +283,71 @@ final class SquirrelICloudSync {
       && !isDictationActive()
       && !delegate.rimeAPI.is_maintenance_mode()
       && syncLockFD < 0
-      && idle()
+      && (manual || idle())
+  }
+
+  // A click or --sync also works with a non-iCloud sync directory. Skip the
+  // automatic idle interval, but wait for input, deployment and file writes.
+  func requestManualSync(quiet: Bool) {
+    guard deployment == nil else { return }
+    if pendingManual != nil {
+      if !quiet { pendingManual?.quiet = false }
+      return
+    }
+    let id = UUID()
+    pendingManual = (id, quiet, ProcessInfo.processInfo.systemUptime + timeout)
+    attemptManualSync(id)
+  }
+
+  private func attemptManualSync(_ id: UUID) {
+    guard let pending = pendingManual, pending.id == id else { return }
+    guard deployment == nil, ProcessInfo.processInfo.systemUptime < pending.deadline else {
+      pendingManual = nil
+      return
+    }
+    if checkID == nil, canStart(manual: true) {
+      switch Self.tryAcquireRimeLock(in: SquirrelApp.userDir, exclusive: true) {
+      case .acquired(let fd):
+        prepareForSync()
+        guard pendingManual?.id == id else { close(fd); return }
+        if canStart(manual: true) {
+          let quiet = pendingManual?.quiet ?? pending.quiet
+          pendingManual = nil
+          beginSync(fd: fd, quiet: quiet, before: nil)
+          return
+        }
+        close(fd)
+      case .busy: break
+      case .unavailable:
+        pendingManual = nil
+        return
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+      self?.attemptManualSync(id)
+    }
   }
 
   func checkAndSyncIfNeeded() {
-    guard checkID == nil, progress.canCheck(at: Date()), canStart() else { return }
+    guard checkID == nil, pendingManual == nil, progress.canCheck(at: Date()), canStart() else { return }
     let id = UUID()
     checkID = id
     scheduleTimeout(id)
     scan(expectedLocation: nil, id: id) { sync, location, before in
-      guard sync.delegate != nil, sync.canStart(),
+      guard sync.pendingManual == nil, sync.canStart(),
             sync.progress.needsSync(before, at: Date()) else {
         sync.endCheck()
         return
       }
-      sync.prepareForSync()
-      guard sync.checkID == id, let delegate = sync.delegate, sync.canStart() else {
-        if sync.checkID == id {
-          sync.endCheck()
-        }
-        return
-      }
       switch Self.tryAcquireRimeLock(in: location.userDir, exclusive: true) {
       case .acquired(let fd):
-        sync.syncLockFD = fd
+        sync.prepareForSync()
+        guard sync.checkID == id, sync.pendingManual == nil, sync.canStart() else {
+          close(fd)
+          if sync.checkID == id { sync.endCheck() }
+          return
+        }
+        sync.beginSync(fd: fd, quiet: true, before: before)
       case .busy:
         // Another process holds .momonga-rime.lock (e.g. Momonga updating Rime config); defer without backoff.
         sync.endCheck()
@@ -312,17 +356,20 @@ final class SquirrelICloudSync {
         sync.fail()
         return
       }
-      let request = UUID()
-      sync.checkID = request
-      sync.deployment = .awaitingStart
-      delegate.suppressDeployNotifications = true
-      sync.scheduleTimeout(request)
-      guard delegate.rimeAPI.sync_user_data() else {
-        sync.fail()
-        return
-      }
-      sync.poll(request, before: before)
     }
+  }
+
+  private func beginSync(fd: Int32, quiet: Bool, before: RimeSyncSnapshot?) {
+    guard let delegate else { close(fd); endCheck(); return }
+    syncLockFD = fd
+    manualSync = before == nil
+    let request = UUID()
+    checkID = request
+    deployment = .awaitingStart
+    delegate.suppressDeployNotifications = quiet
+    scheduleTimeout(request)
+    guard delegate.rimeAPI.sync_user_data() else { fail(); return }
+    if let before { poll(request, before: before) }
   }
 
   func observeDeployment(_ event: String) {
@@ -337,8 +384,13 @@ final class SquirrelICloudSync {
     case (.awaitingStart, "start"):
       self.deployment = .running
     case (.running, "success"):
+      if manualSync { endCheck(); return }
       self.deployment = .succeeded
-      releaseSyncLock()
+      if delegate?.rimeAPI.is_maintenance_mode() == true {
+        scheduleDeferredLockRelease()
+      } else {
+        releaseSyncLock()
+      }
       onLibrimeSyncEnded()
     case (.succeeded, "start"), (.succeeded, "success"), (.succeeded, "failure"):
       // Librime sync has already finished; ignore unrelated deployments while waiting for iCloud upload.
@@ -438,7 +490,7 @@ final class SquirrelICloudSync {
   }
 
   private func fail() {
-    progress.fail(at: Date())
+    if !manualSync { progress.fail(at: Date()) }
     endCheck()
   }
 
@@ -471,6 +523,7 @@ final class SquirrelICloudSync {
     let wasLibrimeActive = isLibrimeSyncActive
     if isAwaitingCompletion { delegate?.suppressDeployNotifications = false }
     deployment = nil
+    manualSync = false
     checkID = nil
     if !forceReleaseLock && syncLockFD >= 0 && delegate?.rimeAPI.is_maintenance_mode() == true {
       scheduleDeferredLockRelease()

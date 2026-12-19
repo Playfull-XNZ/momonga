@@ -28,6 +28,17 @@ enum BridgeProperties {
       return response
     }
 
+    func available() -> Bool { send(IMKRequest(operation: .canInterrupt, session: UUID())).ok }
+    precondition(available())
+    server.maintenanceBlocked = { true }
+    precondition(!available())
+    server.maintenanceBlocked = { false }
+    let typing = SquirrelInputController()
+    server.controllerDidActivate(typing, client: nil)
+    typing.hasActiveComposition = true
+    precondition(!available())
+    typing.hasActiveComposition = false
+    precondition(available())
     var checked = 0
     for switchNow in [true, false] {
       for a in Event.allCases {
@@ -41,7 +52,7 @@ enum BridgeProperties {
             clients[1].activeClientBundleID = "example.first.helper"
             var index = 0
             server.controllerDidActivate(clients[index], client: nil)
-            precondition(send(prepare).ok)
+            precondition(send(prepare).ok && !available())
             var open = true
             var expected = [String]()
             for (n, event) in steps.enumerated() {
