@@ -13,6 +13,10 @@ class NSPanel: AppKit.NSPanel {
 }
 
 extension SquirrelApp {
+  // Only individual syllables are in the fixture. Rime must form the sentence.
+  static let sentence = "明天早上我们一起去公园散步然后回家吃饭"
+  static let syllables = "ming tian zao shang wo men yi qi qu gong yuan san bu ran hou hui jia chi fan".split(separator: " ")
+
   static func makeFixtures() throws {
     // An old YAML theme must not override the native candidate bar.
     let theme = """
@@ -41,7 +45,7 @@ extension SquirrelApp {
       translators: [punct_translator, script_translator]
     menu: {page_size: 7}
     speller: {alphabet: abcdefghijklmnopqrstuvwxyz}
-    translator: {dictionary: probe, enable_user_dict: false, enable_sentence: false, enable_completion: false}
+    translator: {dictionary: probe, enable_user_dict: false, enable_sentence: true, enable_completion: false}
     punctuator:
       half_shape: {';': '；'}
     key_binder:
@@ -51,7 +55,9 @@ extension SquirrelApp {
         - {when: has_menu, accept: bracketright, send: Page_Down}
         - {when: paging, accept: bracketleft, send: Page_Up}
     """
+    precondition(syllables.count == sentence.count)
     let words = (0..<96).map { "\(UnicodeScalar(0x4e00 + $0)!)\txu\t\(1000 - $0)\n" }.joined()
+      + zip(sentence, syllables).map { "\($0)\t\($1)\t100\n" }.joined()
     try FileManager.default.createDirectory(at: userDir.appendingPathComponent("shared"), withIntermediateDirectories: true)
     for (file, text) in [
       ("shared/default.yaml", "config_version: '1'\nschema_list: [{schema: probe}]\n"),
@@ -84,6 +90,7 @@ extension SquirrelApp {
     precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid())
     try SquirrelInputController.checkClients(panel)
     try SquirrelInputController.checkPaging(panel)
+    SquirrelInputController.checkSentence(panel)
     SquirrelInputController.checkHandoffs(app, panel)
     app.checkMaintenance(panel)
     app.checkStartup()
@@ -101,6 +108,47 @@ extension SquirrelInputController {
     let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
         context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: code)!
     return handle(e, client: client)
+  }
+
+  static func checkSentence(_ panel: SquirrelPanel) {
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    c.activateServer(field)
+    defer { c.deactivateServer(field) }
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    for copies in [1, 2, 4] {
+      let raw = String(repeating: SquirrelApp.syllables.joined(), count: copies)
+      let expected = String(repeating: SquirrelApp.sentence, count: copies)
+      field.inserts.removeAll()
+      var prefix = ""
+      func checkPrefix() {
+        precondition(c.hasActiveComposition && field.inserts.isEmpty)
+        precondition(sharedRimeAPI.get_input(c.session).map { String(cString: $0) } == prefix)
+        precondition(sharedRimeAPI.get_caret_pos(c.session) == prefix.utf8.count)
+        precondition(field.marks.last == c.preedit && !c.preedit.isEmpty)
+        precondition(!panel.isKeyWindow && !panel.isMainWindow && !NSApp.isActive)
+      }
+      for letter in raw {
+        prefix.append(letter)
+        precondition(c.key(String(letter)))
+        checkPrefix()
+      }
+      precondition(panel.isVisible && c.gridRows.first?.items.first?.text == expected)
+      for _ in 0..<3 {
+        prefix.removeLast()
+        precondition(c.key("\u{7f}", code: UInt16(kVK_Delete)))
+        checkPrefix()
+      }
+      for letter in raw.suffix(3) {
+        prefix.append(letter)
+        precondition(c.key(String(letter)))
+        checkPrefix()
+      }
+      precondition(c.key(" ", code: UInt16(kVK_Space)))
+      precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible)
+      print("Sentence: \(raw.count) letters, \(expected.count) characters, edit and single commit passed")
+    }
   }
 
   static func checkPaging(_ panel: SquirrelPanel) throws {

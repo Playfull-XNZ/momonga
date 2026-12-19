@@ -13,7 +13,6 @@ enum UIProperties {
     await microphoneNotifications()
     renderedControls()
     glassSlider()
-    candidatePreview()
     updateGates()
     windowEvents()
     print("UI: dictation panel")
@@ -237,6 +236,19 @@ enum UIProperties {
     }
   }
 
+  // Run the SwiftUI settings hierarchy under AppKit's normal event loop.
+  @MainActor static func runPreview() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    DispatchQueue.main.async {
+      candidatePreview()
+      precondition(!app.isActive)
+      exit(0)
+    }
+    app.run()
+    preconditionFailure("Preview stopped before completing the layout checks")
+  }
+
   @MainActor private static func candidatePreview() {
     // Give AppKit glass a window and a fixed layout proposal without ordering it onscreen.
     func mount<Content: View>(_ host: NSHostingView<Content>, size: NSSize) -> NSWindow {
@@ -277,25 +289,24 @@ enum UIProperties {
     // Exercise the settings page at both compact and full preview widths.
     for available in [CGFloat(490), 680] {
       print("Candidate preview: settings at \(Int(available)) pt")
-      let size = NSSize(width: available, height: 1100)
+      let size = NSSize(width: available + 2 * Metrics.pageHorizontal, height: 750)
       func controls(_ appearance: CandidateAppearance) -> some View {
-        VStack { AppearanceControls(appearance: .constant(appearance)) }
-          .frame(width: size.width, height: size.height, alignment: .top)
-          .transaction { transaction in
-            transaction.animation = nil
-            transaction.disablesAnimations = true
-          }
+        Page(title: "Appearance") {
+          AppearanceControls(appearance: .constant(appearance))
+        }
       }
       let host = NSHostingView(rootView: controls(.init()))
+      print("Candidate preview: mount settings page")
       let window = mount(host, size: size)
       defer { window.close() }
       host.layoutSubtreeIfNeeded()
       for placement in ["auto", "below", "inline_right"] {
         let appearance = CandidateAppearance(capsulePlacement: placement, capsuleWidth: 600, capsuleShowChevron: false)
+        print("Candidate preview: placement \(placement)")
         host.rootView = controls(appearance)
         host.layoutSubtreeIfNeeded()
         guard let bar = findBar(host) else { preconditionFailure("missing settings preview") }
-        let box = bar.convert(bar.bounds, to: host)
+        let box = bar.convert(bar.bounds, to: host).offsetBy(dx: -Metrics.pageHorizontal, dy: 0)
         precondition(bar.fittedSize == box.size && box.minX >= 0 && box.maxX <= available)
         precondition((240...600).contains(box.width) && box.height == 28)
         precondition(bar.hitTestElement(at: NSPoint(x: box.width - 14, y: box.height / 2)) != .chevron)

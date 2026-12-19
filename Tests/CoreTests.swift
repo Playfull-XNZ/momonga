@@ -20,8 +20,23 @@ enum CoreTests {
     setbuf(stdout, nil)
     if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
       DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
+        let trace = FileManager.default.temporaryDirectory.appendingPathComponent("timeout.sample")
+        let sampler = Process()
+        sampler.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+        sampler.arguments = [String(getpid()), "1", "-file", trace.path]
+        if (try? sampler.run()) != nil {
+          sampler.waitUntilExit()
+          if let text = try? String(contentsOf: trace, encoding: .utf8),
+             let start = text.range(of: "Call graph:") {
+            print(text[start.lowerBound...].split(separator: "\n").prefix(120).joined(separator: "\n"))
+          }
+        }
         fatalError("Core tests did not finish within two minutes")
       }
+    }
+    if CommandLine.arguments.last == "--preview" {
+      UIProperties.runPreview()
+      return
     }
     print("Core: shortcuts and providers")
     HotKeyManagerTests.run()
