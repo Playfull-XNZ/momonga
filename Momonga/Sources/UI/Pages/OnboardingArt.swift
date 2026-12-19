@@ -152,7 +152,12 @@ struct GuideSpeechDemo: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var length = 0
   @State private var replay = 0
-  private var sample: String { L("今天下午三点，我们在楼下见。", "Let’s meet downstairs at three.") }
+  private var sample: String {
+    L(
+      "在一个人让 AI 模仿自己的 voice 之前，他应该先经历过 finding your own voice 这个漫长、曲折，甚至常常令人难堪的过程。",
+      "Before asking AI to imitate your voice, you should first go through the long, winding, and often awkward process of finding your own voice."
+    )
+  }
 
   var body: some View {
     let text = sample
@@ -175,14 +180,14 @@ struct GuideSpeechDemo: View {
         Image(systemName: "waveform").foregroundStyle(.secondary)
         Text(String(text.prefix(count)))
           .lineLimit(1)
-          .truncationMode(.tail)
+          .truncationMode(.head)
           .frame(maxWidth: .infinity, alignment: .leading)
         Circle()
           .fill(.red)
           .frame(width: 7, height: 7)
           .opacity(playing && !reduceMotion ? (count.isMultiple(of: 2) ? 1.0 : 0.38) : 1.0)
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: count)
-        Text("0:0\(2 * count / max(1, text.count))").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
+        Text("0:0\(4 * count / max(1, text.count))").font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
       }
       .font(.system(size: 16.5, weight: .semibold))
       .padding(.horizontal, 21)
@@ -214,7 +219,7 @@ struct GuideSpeechDemo: View {
       let target = sample.count
       length = 0
       for i in 1...max(1, target) {
-        do { try await Task.sleep(for: .milliseconds(2200 / max(1, target))) } catch { return }
+        do { try await Task.sleep(for: .milliseconds(4200 / max(1, target))) } catch { return }
         length = i
       }
     }

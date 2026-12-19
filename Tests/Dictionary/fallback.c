@@ -9,8 +9,11 @@ static int check(RimeApi *api, RimeSessionId session, const char *expected) {
   RIME_STRUCT(RimeContext, context);
   if (!api->get_context(session, &context)) return 0;
   int selected = -1;
-  for (int i = 0; i < context.menu.num_candidates; ++i) {
-    if (!strcmp(context.menu.candidates[i].text, expected)) selected = i;
+  if (context.menu.candidates) {
+    for (int i = 0; i < context.menu.num_candidates; ++i) {
+      const char *text = context.menu.candidates[i].text;
+      if (text && !strcmp(text, expected)) selected = i;
+    }
   }
   api->free_context(&context);
   if (selected < 0 || !api->select_candidate(session, (size_t)selected)) return 0;

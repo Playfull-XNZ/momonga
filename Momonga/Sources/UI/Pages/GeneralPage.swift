@@ -7,10 +7,13 @@ struct GeneralPage: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @State private var launchAtLogin = LaunchAgentHelper.isEnabled()
+  @ObservedObject private var qwenModels = QwenLocalModelManager.shared
+  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
+  @State private var launchAtLogin = false
   @State private var appFeedback: (ok: Bool, text: String)?
   @State private var iCloudEnabled = false
   @State private var iCloudDisplayPath = ""
+  @State private var enablingICloudSync = false
   @State private var backupFeedback: (ok: Bool, text: String)?
   @State private var showReleaseRepoPopover = false
   @State private var repoDraft = ""
@@ -82,6 +85,7 @@ struct GeneralPage: View {
               nav.showOnboarding = true
             }
             .controlSize(.small)
+            .disabled(!updater.controls.canOpenGuide(downloadingModel: qwenModels.activeInstallModelID != nil || appleSpeech.activeInstallLocaleID != nil))
           }
           if let appFeedback {
             RowDivider(leading: 0)
@@ -132,10 +136,10 @@ struct GeneralPage: View {
             }
             .buttonStyle(.plain)
             .font(.rowDetail)
-            .foregroundStyle((updater.isChecking || updater.isBusy) ? Color.secondary : Color.accentColor)
-            .disabled(updater.isChecking || updater.isBusy)
+            .foregroundStyle(updater.controls.canStartUpdate ? Color.accentColor : Color.secondary)
+            .disabled(!updater.controls.canStartUpdate)
 
-            if updater.availableUpdateCount > 0 && !updater.isBusy {
+            if updater.availableUpdateCount > 0 && !updater.isBlockingBusy {
               let count = updater.availableUpdateCount
               Button(
                 count > 1
@@ -252,13 +256,16 @@ struct GeneralPage: View {
                 .controlSize(.small)
               }
             } else {
-              Button(L("启用同步", "Enable Sync")) {
-                let ok = RimeConfigManager.shared.enableICloudSync()
-                iCloudEnabled = RimeConfigManager.shared.isICloudSyncEnabled()
-                iCloudDisplayPath = RimeConfigManager.shared.iCloudSyncDisplayPath()
-                flashBackup(ok, ok ? L("已启用 iCloud 同步", "iCloud Sync enabled") : L("无法启用 iCloud 同步", "Unable to enable iCloud Sync"))
+              HStack(spacing: 8) {
+                if enablingICloudSync {
+                  ProgressView().controlSize(.mini)
+                }
+                Button(L("启用同步", "Enable Sync")) {
+                  enableICloudSync()
+                }
+                .controlSize(.small)
+                .disabled(enablingICloudSync)
               }
-              .controlSize(.small)
             }
           }
           RowDivider(leading: 54)
@@ -272,6 +279,7 @@ struct GeneralPage: View {
                 .controlSize(.small)
               Button(L("导入…", "Import…")) { importBackup() }
                 .controlSize(.small)
+                .disabled(!updater.controls.canEditConfiguration)
             }
           }
           if let backupFeedback {
@@ -294,6 +302,7 @@ struct GeneralPage: View {
               confirmResetAll = true
             }
             .controlSize(.small)
+            .disabled(!updater.controls.canEditConfiguration)
           }
         }
       }
@@ -317,6 +326,10 @@ struct GeneralPage: View {
       Button(L("覆盖并导入", "Restore"), role: .destructive) {
         guard let preview = pendingImport else { return }
         pendingImport = nil
+        guard updater.controls.canEditConfiguration else {
+          flashBackup(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          return
+        }
         performImportBackup(preview)
       }
     } message: {
@@ -371,6 +384,10 @@ struct GeneralPage: View {
     .alert(L("恢复全部默认设置？", "Reset All Settings to Defaults?"), isPresented: $confirmResetAll) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
+        guard updater.controls.canEditConfiguration else {
+          flashBackup(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          return
+        }
         Task {
           let ok = await coordinator.resetAllSettingsToDefaults()
           refresh()
@@ -399,7 +416,7 @@ struct GeneralPage: View {
     onUninstall: (() -> Void)? = nil
   ) -> some View {
     let isUpdatingThis = updater.activeUpdateKind == kind
-    let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingThis)
+    let isBusyElsewhere = updater.isChecking || (updater.isBlockingBusy && !isUpdatingThis)
     let optionalDownload = kind == .wanxiangGrammar && updater.localGrammarDate == nil
 
     HStack(alignment: .center, spacing: 12) {
@@ -497,7 +514,7 @@ struct GeneralPage: View {
   }
 
   private var inactiveWanxiangRow: some View {
-    let isBusyElsewhere = updater.isChecking || updater.isBusy
+    let isBusyElsewhere = !updater.controls.canStartUpdate
     let detail: String = {
       var parts = [String]()
       if !updater.localSchemaVersion.isEmpty {
@@ -539,7 +556,7 @@ struct GeneralPage: View {
 
   private var iceVersionRow: some View {
     let isUpdatingIce = updater.activeUpdateKind == .icePinyin
-    let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingIce)
+    let isBusyElsewhere = updater.isChecking || (updater.isBlockingBusy && !isUpdatingIce)
     let isInactive = updater.activeScheme != nil && updater.activeScheme != .ice
 
     return HStack(alignment: .center, spacing: 12) {
@@ -609,7 +626,7 @@ struct GeneralPage: View {
 
   private var coreVersionRow: some View {
     let isUpdatingSelf = updater.activeUpdateKind == .momongaApp
-    let isBusyElsewhere = updater.isChecking || (updater.isBusy && !isUpdatingSelf)
+    let isBusyElsewhere = updater.isChecking || (updater.isBlockingBusy && !isUpdatingSelf)
     let hasRepo = !coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
     return HStack(alignment: .center, spacing: 12) {
@@ -671,19 +688,19 @@ struct GeneralPage: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
           .disabled(isBusyElsewhere)
-          repoConfigButton
+          repoConfigButton()
         } else if hasRepo {
           if updater.remoteMomongaRelease != nil {
             StatusPill(text: L("已是最新", "Up to Date"), color: .ok, symbol: "checkmark")
           }
-          repoConfigButton
+          repoConfigButton()
         } else {
           Button(L("更新源…", "Source…")) {
             repoDraft = coordinator.settings.momongaReleaseRepo
             showReleaseRepoPopover = true
           }
           .controlSize(.small)
-          .disabled(isBusyElsewhere)
+          .disabled(!updater.controls.canEditConfiguration)
           .popover(isPresented: $showReleaseRepoPopover, arrowEdge: .bottom) {
             releaseRepoPopoverContent
           }
@@ -695,11 +712,12 @@ struct GeneralPage: View {
     .frame(minHeight: 54)
   }
 
-  private var repoConfigButton: some View {
+  private func repoConfigButton() -> some View {
     IconButton(symbol: "link", help: L("设置更新源", "Configure Update Source")) {
       repoDraft = coordinator.settings.momongaReleaseRepo
       showReleaseRepoPopover = true
     }
+    .disabled(!updater.controls.canEditConfiguration)
     .popover(isPresented: $showReleaseRepoPopover, arrowEdge: .bottom) {
       releaseRepoPopoverContent
     }
@@ -741,7 +759,11 @@ struct GeneralPage: View {
         Spacer(minLength: 0)
         Button(L("保存并检查", "Save & Check")) {
           let cleaned = repoDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+          let previous = coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines)
           coordinator.updateSettings { $0.momongaReleaseRepo = cleaned }
+          if cleaned != previous {
+            updater.clearMomongaRelease()
+          }
           showReleaseRepoPopover = false
           Task {
             await updater.checkAll(momongaRepo: cleaned, silent: false)
@@ -751,6 +773,7 @@ struct GeneralPage: View {
         .controlSize(.small)
       }
     }
+    .disabled(!updater.controls.canEditConfiguration)
     .padding(14)
     .frame(width: 290)
   }
@@ -804,6 +827,33 @@ struct GeneralPage: View {
     updater.refreshLocalInfo()
   }
 
+  typealias SyncResult = (ok: Bool, enabled: Bool, path: String)
+
+  static func enableSync(_ operation: @escaping @Sendable () -> SyncResult) async -> SyncResult {
+    await Task.detached(priority: .userInitiated, operation: operation).value
+  }
+
+  private func enableICloudSync() {
+    guard !enablingICloudSync else { return }
+    enablingICloudSync = true
+    Task { @MainActor in
+      let result = await Self.enableSync {
+        let mgr = RimeConfigManager.shared
+        let ok = mgr.enableICloudSync()
+        return (ok, mgr.isICloudSyncEnabled(), mgr.iCloudSyncDisplayPath())
+      }
+      enablingICloudSync = false
+      iCloudEnabled = result.enabled
+      iCloudDisplayPath = result.path
+      flashBackup(
+        result.ok,
+        result.ok
+          ? L("已启用 iCloud 同步", "iCloud Sync enabled")
+          : L("无法启用 iCloud 同步", "Unable to enable iCloud Sync")
+      )
+    }
+  }
+
   private func exportBackup() {
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.zip]
@@ -826,6 +876,7 @@ struct GeneralPage: View {
   }
 
   private func importBackup() {
+    guard updater.controls.canEditConfiguration else { return }
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [.zip]
     panel.allowsMultipleSelection = false

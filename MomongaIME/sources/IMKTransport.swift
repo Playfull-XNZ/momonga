@@ -13,25 +13,77 @@ struct IMKRequest: Codable {
   var bundle = ""
   var switchNow = false
   var text = ""
+  var fallbackPreviousSource: String? = nil
 
-  var deadline: TimeInterval { issued + (operation == .preview ? 0.8 : 2.4) }
+  var deadline: TimeInterval {
+    switch operation {
+    case .preview: return issued + 0.8
+    case .commit: return issued + 4.5
+    default: return issued + 3.5
+    }
+  }
   var valid: Bool {
     let now = ProcessInfo.processInfo.systemUptime
-    return issued <= now && now < deadline
+    return issued <= now + 0.05 && now < deadline
   }
 }
 
 struct IMKReply: Codable {
   var ok = true
   var reason = ""
+  var reasonDetail: String? = nil
   var previousInputSource = ""
   var activationMs = 0
 
-  static func failure(_ reason: String) -> Self { Self(ok: false, reason: reason) }
+  static func failure(_ reason: String, detail: String? = nil) -> Self {
+    Self(ok: false, reason: reason, reasonDetail: detail)
+  }
 }
 
 enum IMKEndpoint {
   case studio, ime
+
+  enum InstanceLock {
+    case acquired([Int32]), alreadyLocked, unavailable
+
+    static func openLock(_ path: URL) -> InstanceLock {
+      let fd = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+      guard fd >= 0 else { return .unavailable }
+      while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        let err = errno
+        if err == EINTR { continue }
+        close(fd)
+        return (err == EWOULDBLOCK || err == EAGAIN) ? .alreadyLocked : .unavailable
+      }
+      return .acquired([fd])
+    }
+
+    func release() {
+      if case .acquired(let files) = self {
+        for fd in files { close(fd) }
+      }
+    }
+  }
+
+  /// Hold both IME locks when available. Otherwise a launch during a cache
+  /// outage and another after recovery could each become the sole IMKServer.
+  func acquireInstanceLock(in cache: URL, temporary: URL = FileManager.default.temporaryDirectory) -> InstanceLock {
+    try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+    let primary = InstanceLock.openLock(cache.appendingPathComponent(self == .ime ? "ime.lock" : "app.lock"))
+    guard self == .ime else { return primary }
+    if case .alreadyLocked = primary { return primary }
+    let fallback = InstanceLock.openLock(temporary.appendingPathComponent("momonga_ime_\(getuid()).lock"))
+    switch (primary, fallback) {
+    case (_, .alreadyLocked):
+      primary.release()
+      return .alreadyLocked
+    case let (.acquired(first), .acquired(second)):
+      return .acquired(first + second)
+    case (.unavailable, _): return fallback
+    default: return primary
+    }
+  }
 
   #if IMK_BRIDGE_TESTS
   static let root = IMKTestEnvironment.root
@@ -96,6 +148,13 @@ enum IMKEndpoint {
     return info[kSecCodeInfoTeamIdentifier] as? String ?? ""
   }()
 
+  func developerRequirement(team: String) -> SecRequirement? {
+    let rule = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
+    var requirement: SecRequirement?
+    guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess else { return nil }
+    return requirement
+  }
+
   func accepts(_ fd: Int32) -> Bool {
     var uid = uid_t(), gid = gid_t()
     var token = audit_token_t()
@@ -116,8 +175,8 @@ enum IMKEndpoint {
       // allowing ~/Applications or renamed app installs while rejecting any other binary.
       let expectedBinary = self == .studio ? "Momonga" : "MomongaIME"
       guard path.lastPathComponent == expectedBinary else { return false }
-      let rule = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
-      guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess else { return false }
+      requirement = developerRequirement(team: team)
+      guard requirement != nil else { return false }
     } else {
       // Local ad-hoc builds have no certificate chain. Require the running
       // executable's path and code hash to match the one installed in the expected bundle.
@@ -138,14 +197,44 @@ final class IMKSocket: @unchecked Sendable {
   private let lock = NSLock()
   private var cancelled = false
   private static let maxFrame = 256 * 1024
-  enum Failure: Error { case transport }
+  enum Failure: Error {
+    case connect(Int32)
+    case peerAuth
+    case sendTimeout
+    case readTimeout
+    case peerClosed
+    case cancelled
+    case framing
+
+    var detailCode: String {
+      switch self {
+      case .connect(let err):
+        switch err {
+        case ENOENT: return "connect_enoent"
+        case ECONNREFUSED: return "connect_econnrefused"
+        case ETIMEDOUT: return "connect_etimedout"
+        default: return "connect_errno_\(err)"
+        }
+      case .peerAuth: return "peer_auth_rejected"
+      case .sendTimeout: return "send_timeout"
+      case .readTimeout: return "read_timeout"
+      case .peerClosed: return "peer_closed"
+      case .cancelled: return "client_cancelled"
+      case .framing: return "framing_error"
+      }
+    }
+  }
 
   init(_ fd: Int32 = socket(AF_UNIX, SOCK_STREAM, 0)) throws {
-    guard fd >= 0 else { throw Failure.transport }
+    guard fd >= 0 else { throw Failure.connect(errno) }
     var one: Int32 = 1
     guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
           setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one))) == 0
-    else { close(fd); throw Failure.transport }
+    else {
+      let err = errno
+      close(fd)
+      throw Failure.connect(err)
+    }
     self.fd = fd
   }
 
@@ -159,13 +248,21 @@ final class IMKSocket: @unchecked Sendable {
 
   var connected: Bool {
     var byte: UInt8 = 0
-    return recv(fd, &byte, 1, MSG_PEEK) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
+    return Self.probeConnection { recv(fd, &byte, 1, MSG_PEEK) }
+  }
+
+  static func probeConnection(_ peek: () -> Int) -> Bool {
+    while true {
+      let rc = peek()
+      if rc < 0 && errno == EINTR { continue }
+      return rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
+    }
   }
 
   private func address(_ operation: (UnsafePointer<sockaddr>, socklen_t) -> Int32) throws -> Int32 {
     var addr = sockaddr_un()
     let bytes = Array(IMKEndpoint.path.utf8) + [UInt8(0)]
-    guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure.transport }
+    guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure.framing }
     addr.sun_family = sa_family_t(AF_UNIX)
     addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
     withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
@@ -174,32 +271,43 @@ final class IMKSocket: @unchecked Sendable {
     }
   }
 
-  private func wait(for event: Int32, until deadline: TimeInterval) throws {
+  private func wait(for event: Int32, until deadline: TimeInterval, timeoutFailure: Failure) throws {
     while true {
+      if lock.withLock({ cancelled }) { throw Failure.cancelled }
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
-      guard remaining > 0 else { throw Failure.transport }
+      guard remaining > 0 else { throw timeoutFailure }
       var item = pollfd(fd: fd, events: Int16(event), revents: 0)
       let timeoutMs = max(1, Int32(min(3000.0, ceil(remaining * 1000))))
       let rc = poll(&item, 1, timeoutMs)
       if rc < 0 && errno == EINTR { continue }
-      guard rc == 1, item.revents & Int16(event) != 0 else { throw Failure.transport }
-      return
+      if rc == 0 { continue }
+      if rc == 1, item.revents & Int16(event) != 0 { return }
+      if lock.withLock({ cancelled }) { throw Failure.cancelled }
+      throw Failure.peerClosed
     }
   }
 
   func send<T: Encodable>(_ message: T, until deadline: TimeInterval) throws {
-    let data = try JSONEncoder().encode(message)
-    guard data.count <= Self.maxFrame else { throw Failure.transport }
+    let data: Data
+    do {
+      data = try JSONEncoder().encode(message)
+    } catch {
+      throw Failure.framing
+    }
+    guard data.count <= Self.maxFrame else { throw Failure.framing }
     var size = UInt32(data.count).bigEndian
     var frame = withUnsafeBytes(of: &size) { Data($0) }
     frame.append(data)
     try frame.withUnsafeBytes { bytes in
       var offset = 0
       while offset < bytes.count {
-        try wait(for: POLLOUT, until: deadline)
+        try wait(for: POLLOUT, until: deadline, timeoutFailure: .sendTimeout)
         let count = Darwin.send(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, 0)
         if count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
-        guard count > 0 else { throw Failure.transport }
+        guard count > 0 else {
+          if lock.withLock({ cancelled }) { throw Failure.cancelled }
+          throw Failure.peerClosed
+        }
         offset += count
       }
     }
@@ -211,38 +319,68 @@ final class IMKSocket: @unchecked Sendable {
       try data.withUnsafeMutableBytes { raw in
         var offset = 0
         while offset < size {
-          try wait(for: POLLIN, until: deadline)
+          try wait(for: POLLIN, until: deadline, timeoutFailure: .readTimeout)
           let n = recv(fd, raw.baseAddress!.advanced(by: offset), size - offset, 0)
           if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
-          guard n > 0 else { throw Failure.transport }
+          guard n > 0 else {
+            if lock.withLock({ cancelled }) { throw Failure.cancelled }
+            throw Failure.peerClosed
+          }
           offset += n
         }
       }
       return data
     }
     let size = try bytes(4).withUnsafeBytes { Int($0.loadUnaligned(as: UInt32.self).bigEndian) }
-    guard size > 0, size <= Self.maxFrame else { throw Failure.transport }
-    return try JSONDecoder().decode(T.self, from: bytes(size))
+    guard size > 0, size <= Self.maxFrame else { throw Failure.framing }
+    let payload = try bytes(size)
+    do {
+      return try JSONDecoder().decode(T.self, from: payload)
+    } catch {
+      throw Failure.framing
+    }
   }
 
   func exchange(_ request: IMKRequest, timeout: TimeInterval? = nil) throws -> IMKReply {
-    let deadline = timeout.map { min(request.deadline, ProcessInfo.processInfo.systemUptime + $0) } ?? request.deadline
+    let connectStart = ProcessInfo.processInfo.systemUptime
+    let deadline = timeout.map { min(request.deadline, connectStart + $0) } ?? request.deadline
+    let connectDeadline = min(deadline, connectStart + 0.6)
     var pendingConnect = false
-    try lock.withLock {
-      guard !cancelled else { throw Failure.transport }
-      let rc = try address { connect(fd, $0, $1) }
-      if rc != 0 {
-        guard errno == EINPROGRESS || errno == EAGAIN else { throw Failure.transport }
+    var lastConnectErrno: Int32 = 0
+    while true {
+      var retryBackoff = false
+      try lock.withLock {
+        guard !cancelled else { throw Failure.cancelled }
+        let rc = try address { connect(fd, $0, $1) }
+        if rc == 0 { return }
+        let err = errno
+        if err == EINTR || err == EAGAIN || err == ENOENT || err == ECONNREFUSED {
+          lastConnectErrno = err
+          retryBackoff = true
+          return
+        }
+        guard err == EINPROGRESS else { throw Failure.connect(err) }
         pendingConnect = true
+      }
+      if !retryBackoff { break }
+      let now = ProcessInfo.processInfo.systemUptime
+      guard now < connectDeadline else {
+        throw Failure.connect(lastConnectErrno != 0 ? lastConnectErrno : ETIMEDOUT)
+      }
+      let stepEnd = min(connectDeadline, now + 0.03)
+      while ProcessInfo.processInfo.systemUptime < stepEnd {
+        if lock.withLock({ cancelled }) { throw Failure.cancelled }
+        usleep(10_000)
       }
     }
     if pendingConnect {
-      try wait(for: POLLOUT, until: deadline)
+      try wait(for: POLLOUT, until: connectDeadline, timeoutFailure: .connect(ETIMEDOUT))
       var err: Int32 = 0
       var len = socklen_t(MemoryLayout<Int32>.size)
-      guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0, err == 0 else { throw Failure.transport }
+      guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 else { throw Failure.connect(errno) }
+      guard err == 0 else { throw Failure.connect(err) }
     }
-    guard IMKEndpoint.ime.accepts(fd) else { throw Failure.transport }
+    guard IMKEndpoint.ime.accepts(fd) else { throw Failure.peerAuth }
     try send(request, until: deadline)
     return try read(until: deadline)
   }
@@ -251,21 +389,21 @@ final class IMKSocket: @unchecked Sendable {
     _ handler: @escaping (IMKRequest, IMKSocket, @escaping (IMKReply) -> Void) -> Void
   ) throws -> DispatchSourceRead {
     let dir = IMKEndpoint.directory
-    guard mkdir(dir, 0o700) == 0 || errno == EEXIST else { throw Failure.transport }
+    guard mkdir(dir, 0o700) == 0 || errno == EEXIST else { throw Failure.connect(errno) }
     let directory = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard directory >= 0 else { throw Failure.transport }
+    guard directory >= 0 else { throw Failure.connect(errno) }
     var started = false
     defer { if !started { close(directory) } }
     var st = stat()
     guard fstat(directory, &st) == 0, st.st_uid == getuid(), st.st_mode & 0o077 == 0,
-          flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw Failure.transport }
+          flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw Failure.connect(errno == 0 ? EACCES : errno) }
     let sock = try IMKSocket()
     if lstat(IMKEndpoint.path, &st) == 0 {
-      guard st.st_uid == getuid(), st.st_mode & S_IFMT == S_IFSOCK else { throw Failure.transport }
+      guard st.st_uid == getuid(), st.st_mode & S_IFMT == S_IFSOCK else { throw Failure.connect(EACCES) }
       _ = unlinkat(directory, "v2.sock", 0)
     }
-    guard try sock.address({ bind(sock.fd, $0, $1) }) == 0 else { throw Failure.transport }
-    guard listen(sock.fd, 8) == 0 else { throw Failure.transport }
+    guard try sock.address({ bind(sock.fd, $0, $1) }) == 0 else { throw Failure.connect(errno) }
+    guard listen(sock.fd, 16) == 0 else { throw Failure.connect(errno) }
     let queue = DispatchQueue(label: "app.momonga.imk.accept")
     let source = DispatchSource.makeReadSource(fileDescriptor: sock.fd, queue: queue)
     let slots = DispatchSemaphore(value: 8)
@@ -275,13 +413,14 @@ final class IMKSocket: @unchecked Sendable {
       guard slots.wait(timeout: .now()) == .success else { close(fd); return }
       DispatchQueue.global(qos: .userInitiated).async {
         defer { slots.signal() }
-        let timeout = ProcessInfo.processInfo.systemUptime + 2.4
+        let timeout = ProcessInfo.processInfo.systemUptime + 3.5
         guard let peer = try? IMKSocket(fd), IMKEndpoint.studio.accepts(fd),
               let request: IMKRequest = try? peer.read(until: timeout), request.valid else { return }
         DispatchQueue.main.async {
           handler(request, peer) { response in
             DispatchQueue.global(qos: .userInitiated).async {
-              try? peer.send(response, until: request.deadline)
+              let replyDeadline = max(request.deadline, ProcessInfo.processInfo.systemUptime + 0.5)
+              try? peer.send(response, until: replyDeadline)
             }
           }
         }

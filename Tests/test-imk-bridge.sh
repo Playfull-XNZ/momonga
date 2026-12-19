@@ -13,7 +13,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-swiftc -D IMK_BRIDGE_TESTS MomongaIME/sources/{IMKTransport,SquirrelDictationBridge}.swift Tests/IMK/BridgeTests.swift -o "$root/probe"
+swiftc -D IMK_BRIDGE_TESTS MomongaIME/sources/{IMKTransport,SquirrelDictationBridge}.swift Tests/IMK/{TestEnvironment,BridgeTests,BridgeProperties}.swift -o "$root/probe"
+mkdir "$root/properties"
+"$root/probe" "$root/properties" local properties
 for app in IME Studio; do
   if [[ $app == IME ]]; then
     exe=MomongaIME
@@ -37,9 +39,34 @@ EOF
 done
 mkdir "$root/legacy"
 touch "$root/legacy/marked.json" "$root/legacy/req-00000000-0000-0000-0000-000000000001.json" "$root/legacy/keep"
-for scenario in normal different-app new-process secure reentrant cancel untrusted; do
+for scenario in \
+  normal \
+  same-app-recycle \
+  same-app-recycle-switch-first \
+  back-to-back-restore \
+  async-not-found-caret \
+  non-editable-bounce \
+  aborted-not-non-editable \
+  bounce-masks-secure \
+  commit-bounce-with-bound-client \
+  pre-insert-xpc-same-app-recycle \
+  helper-xpc-bundle-match \
+  zero-size-origin-rect-not-editable \
+  no-double-insert-on-unverified-outer \
+  last-deactivated-live-rebind \
+  spotlight-overlay-rejected \
+  socket-wait-over-3s \
+  different-app \
+  new-process \
+  secure \
+  reentrant \
+  cancel \
+  untrusted; do
   echo "IMK $scenario"
-  rm -f "$root/done" "$root/ipc/v2.sock"
+  rm -f "$root/done" "$root/recycle" "$root/recycled" "$root/deactivate" "$root/deactivated" \
+        "$root/activating" "$root/activated" "$root/cancelled" "$root/toggle" \
+        "$root/drop-client" "$root/client-dropped" "$root/activate-spotlight" "$root/spotlight-active" \
+        "$root/ipc/v2.sock"
   "$root/IME.app/Contents/MacOS/MomongaIME" "$root" server "$scenario" &
   server=$!
   for _ in {1..100}; do [[ -S "$root/ipc/v2.sock" ]] && break; sleep 0.02; done

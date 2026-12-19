@@ -45,6 +45,10 @@ struct PinyinSchemeRow: View {
     updater.switchingTo != nil || (updater.isBusy && updater.activeUpdateKind != .momongaApp)
   }
 
+  private var isSchemeBlockingBusy: Bool {
+    updater.switchingTo != nil || (updater.isBlockingBusy && updater.activeUpdateKind != .momongaApp)
+  }
+
   private var canInstallGrammar: Bool {
     !needsApply && selection == .wanxiang && installed(.wanxiang) && updater.localGrammarDate == nil
   }
@@ -64,7 +68,7 @@ struct PinyinSchemeRow: View {
           VStack(spacing: 10) { options }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .disabled(updater.isBusy)
+        .disabled(updater.isBlockingBusy)
         .transition(reduceMotion ? .identity : .opacity)
       }
 
@@ -76,32 +80,35 @@ struct PinyinSchemeRow: View {
               .progressViewStyle(.linear)
               .controlSize(.small)
           }
-          if updater.switchingTo != nil || updater.activeUpdateKind == .wanxiangGrammar {
+          if updater.switchingTo != nil || updater.activeUpdateKind == .wanxiangGrammar || updater.activeUpdateKind == .wanxiangDicts {
             Button(L("取消", "Cancel")) { updater.cancelUpdate() }
               .controlSize(guided ? .regular : .small)
               .disabled(updater.isCommitting)
           }
         }
         .padding(.leading, expanded ? 0 : 38)
-      } else if expanded {
-        HStack(spacing: 16) {
-          if offerGrammar {
-            grammarToggle
-          } else {
-            Text(schemeHint)
-              .font(.system(size: 12.5))
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
+      }
+      if !isSchemeBlockingBusy {
+        if expanded {
+          HStack(spacing: 16) {
+            if offerGrammar {
+              grammarToggle
+            } else {
+              Text(schemeHint)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if canInstallGrammar {
+              installGrammarButton.controlSize(guided ? .large : .regular)
+            }
+            applyButton.controlSize(guided ? .large : .regular)
           }
-          Spacer(minLength: 0)
-          if canInstallGrammar {
-            installGrammarButton.controlSize(guided ? .large : .regular)
-          }
-          applyButton.controlSize(guided ? .large : .regular)
+          .frame(minHeight: 48)
+        } else if offerGrammar {
+          grammarToggle.padding(.leading, 38)
         }
-        .frame(minHeight: 48)
-      } else if offerGrammar {
-        grammarToggle.padding(.leading, 38)
       }
       if let feedback, !feedback.ok {
         ResultLine(ok: false, text: feedback.text)
@@ -259,8 +266,8 @@ struct PinyinSchemeRow: View {
           distribution: .fill
         )
         .frame(width: 156)
-        .disabled(updater.isBusy)
-        if !isSchemeBusy {
+        .disabled(updater.isBlockingBusy)
+        if !isSchemeBlockingBusy {
           if canInstallGrammar {
             installGrammarButton.controlSize(.small)
           }
@@ -281,7 +288,7 @@ struct PinyinSchemeRow: View {
       }
     }
     .fixedSize()
-    .disabled(!canApply || updater.isBusy || updater.isChecking)
+    .disabled(!canApply || !updater.controls.canStartUpdate)
     .help(applyDisabledHelp)
   }
 
@@ -294,7 +301,7 @@ struct PinyinSchemeRow: View {
       }
       .buttonStyle(.borderedProminent)
       .fixedSize()
-      .disabled(!canApply || updater.isBusy || (updater.isChecking && !installed(selection) && selection == .wanxiang))
+      .disabled(!canApply || updater.isBlockingBusy || (updater.isChecking && !installed(selection) && selection == .wanxiang))
       .help(applyDisabledHelp)
     }
   }

@@ -105,22 +105,14 @@ extension DictationCoordinator {
 // MARK: - Cloud ASR
 
 private struct CloudASRSettings: View {
-  private static let customModelTag = "__custom_asr_model__"
-
   @ObservedObject var coordinator: DictationCoordinator
   let nav: NavigationModel
   @State private var showAdvanced = false
-  @State private var customASRModelOpen = false
-  @State private var testing = false
-  @State private var testToken = UUID()
+  @State private var probe = EndpointProbe()
   @State private var result: (ok: Bool, text: String)?
-  @State private var doubaoEndpointDraft = ""
-  @State private var dashscopeEndpointDraft = ""
-  @State private var openAIASRBaseURLDraft = ""
-  @State private var endpointDebounceTask: Task<Void, Never>?
+  @State private var endpoint = EndpointDraft()
 
   private var settings: AppSettings { coordinator.settings }
-
   private struct ResourceOption: Hashable { let id: String; let name: String }
 
   private static var doubaoResources: [ResourceOption] {
@@ -178,32 +170,7 @@ private struct CloudASRSettings: View {
           EmptyView()
         }
 
-        RowDivider()
-
-        Button {
-          withAnimation(.snappy(duration: 0.22)) { showAdvanced.toggle() }
-        } label: {
-          HStack(spacing: 10) {
-            Text(L("高级设置", "Advanced"))
-              .font(.rowTitle)
-              .foregroundStyle(.secondary)
-            Spacer()
-            Image(systemName: "chevron.down")
-              .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(.tertiary)
-              .rotationEffect(.degrees(showAdvanced ? 180 : 0))
-          }
-          .padding(.horizontal, Metrics.rowInset)
-          .frame(minHeight: 44)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-
-        if showAdvanced {
-          RowDivider()
-          advancedRows
-            .transition(.opacity)
-        }
+        ProviderAdvancedRows(expanded: $showAdvanced) { advancedRows }
 
         RowDivider(leading: 0)
 
@@ -216,9 +183,9 @@ private struct CloudASRSettings: View {
               .foregroundStyle(.secondary)
           }
           Spacer(minLength: 12)
-          if testing { ProgressView().controlSize(.small) }
+          if probe.running { ProgressView().controlSize(.small) }
           Button(L("测试连接", "Test Connection")) { runTest() }
-            .disabled(testing)
+            .disabled(probe.running)
             .controlSize(.small)
         }
         .padding(.horizontal, Metrics.rowInset)
@@ -226,27 +193,28 @@ private struct CloudASRSettings: View {
         .frame(minHeight: 48)
       }
     }
-    .onAppear { syncEndpointDrafts() }
+    .onChange(of: settings.dictationEnabled) { _, enabled in
+      if !enabled {
+        resetTestState()
+        endpoint.cancel()
+      }
+    }
     .onChange(of: settings.asrProvider) { _, _ in
       resetTestState()
-      syncEndpointDrafts()
+      endpoint.cancel()
     }
-    .onChange(of: settings.audioDestination) { _, _ in resetTestState() }
+    .onChange(of: EndpointProbe.speechURL(settings)) { _, newValue in
+      endpoint.cancelIfStale(settings)
+      if probe.changed(to: newValue) { result = nil }
+    }
     .onChange(of: settings.openAIASRPreset) { _, _ in
       resetTestState()
-      syncEndpointDrafts()
+      endpoint.cancel()
     }
-    .onChange(of: settings.doubaoEndpoint) { _, v in if doubaoEndpointDraft != v { doubaoEndpointDraft = v } }
-    .onChange(of: settings.dashscopeASREndpoint) { _, v in if dashscopeEndpointDraft != v { dashscopeEndpointDraft = v } }
-    .onChange(of: settings.openAIASRBaseURL) { _, v in
-      let expected = (settings.openAIASRPreset != .custom && v.trimmingCharacters(in: .whitespacesAndNewlines) == settings.openAIASRPreset.defaultBaseURL) ? "" : v
-      if openAIASRBaseURLDraft != expected { openAIASRBaseURLDraft = expected }
-    }
-    .onChange(of: doubaoEndpointDraft) { old, new in scheduleEndpointCommit(old: old, new: new) }
-    .onChange(of: dashscopeEndpointDraft) { old, new in scheduleEndpointCommit(old: old, new: new) }
-    .onChange(of: openAIASRBaseURLDraft) { old, new in scheduleEndpointCommit(old: old, new: new) }
     .onDisappear {
-      commitEndpointDrafts()
+      resetTestState()
+      endpoint.flush(coordinator)
+      guard settings.dictationEnabled else { return }
       let preset = settings.openAIASRPreset
       if preset != .custom && settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         coordinator.updateSettings { $0.openAIASRModel = preset.defaultModel }
@@ -320,37 +288,9 @@ private struct CloudASRSettings: View {
 
     RowDivider()
 
-    if preset == .custom || preset.recommendedModels.isEmpty {
-      FieldRow(title: L("模型", "Model")) {
-        InputField(
-          placeholder: preset.defaultModel,
-          text: openAIModelBinding,
-          monospaced: true
-        )
-      }
-    } else {
-      FieldRow(title: L("模型", "Model"), controlWidth: 250) {
-        Picker("", selection: openAIModelPickerSelection) {
-          ForEach(preset.recommendedModels, id: \.self) { model in
-            Text(model).tag(model)
-          }
-          Divider()
-          Text(L("自定义模型…", "Custom Model…")).tag(Self.customModelTag)
-        }
-        .labelsHidden()
-      }
-
-      if isUsingCustomOpenAIASRModel {
-        RowDivider()
-        FieldRow(title: L("自定义模型", "Custom Model")) {
-          InputField(
-            placeholder: preset.defaultModel,
-            text: openAIModelBinding,
-            monospaced: true
-          )
-        }
-      }
-    }
+    ModelRows(model: openAIModelBinding, options: preset == .custom ? [] : preset.recommendedModels,
+              placeholder: preset.defaultModel) { EmptyView() }
+      .id(preset)
 
     if preset.requiresAPIKey || preset == .custom {
       RowDivider()
@@ -370,15 +310,8 @@ private struct CloudASRSettings: View {
 
     if preset == .custom {
       RowDivider()
-      FieldRow(title: L("接口地址", "Base URL")) {
-        InputField(
-          placeholder: "https://api.example.com/v1",
-          text: $openAIASRBaseURLDraft,
-          monospaced: true,
-          onSubmit: commitEndpointDrafts,
-          onBlur: commitEndpointDrafts
-        )
-      }
+      EndpointRow(target: .speech(preset), draft: endpoint, coordinator: coordinator,
+                  title: L("接口地址", "Base URL"), placeholder: "https://api.example.com/v1")
     }
   }
 
@@ -409,39 +342,19 @@ private struct CloudASRSettings: View {
         InputField(placeholder: L("输入热词表 ID", "Enter Hotword Table ID"), text: coordinator.binding(\.doubaoBoostingTableID), monospaced: true)
       }
       RowDivider()
-      FieldRow(title: L("服务地址", "Endpoint")) {
-        InputField(
-          placeholder: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
-          text: $doubaoEndpointDraft,
-          monospaced: true,
-          onSubmit: commitEndpointDrafts,
-          onBlur: commitEndpointDrafts
-        )
-      }
+      EndpointRow(target: .doubao, draft: endpoint, coordinator: coordinator,
+                  title: L("服务地址", "Endpoint"), placeholder: AppSettings.defaultDoubaoEndpoint)
 
     case .dashscopeRealtime:
-      FieldRow(title: L("服务地址", "Endpoint")) {
-        InputField(
-          placeholder: "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
-          text: $dashscopeEndpointDraft,
-          monospaced: true,
-          onSubmit: commitEndpointDrafts,
-          onBlur: commitEndpointDrafts
-        )
-      }
+      EndpointRow(target: .dashscope, draft: endpoint, coordinator: coordinator,
+                  title: L("服务地址", "Endpoint"), placeholder: AppSettings.defaultDashscopeEndpoint)
 
     case .openAICompatible:
       let preset = settings.openAIASRPreset
       if preset != .custom {
-        FieldRow(title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default")) {
-          InputField(
-            placeholder: preset.defaultBaseURL,
-            text: $openAIASRBaseURLDraft,
-            monospaced: true,
-            onSubmit: commitEndpointDrafts,
-            onBlur: commitEndpointDrafts
-          )
-        }
+        EndpointRow(target: .speech(preset), draft: endpoint, coordinator: coordinator,
+                    title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default"),
+                    placeholder: preset.defaultBaseURL)
         RowDivider()
       }
       FieldRow(title: L("识别语言", "Language"), detail: L("留空以自动检测语言，支持中英文混合语音", "Leave blank to auto-detect mixed languages")) {
@@ -457,7 +370,7 @@ private struct CloudASRSettings: View {
     }
 
     RowDivider()
-    ASRPriceOverrideRow(coordinator: coordinator)
+    PriceOverrideRow(coordinator: coordinator, unit: .hour)
   }
 
   // MARK: Bindings & helpers
@@ -466,7 +379,7 @@ private struct CloudASRSettings: View {
     Binding(
       get: { settings.asrProvider.isLocal ? .doubao : settings.asrProvider },
       set: { kind in
-        commitEndpointDrafts()
+        endpoint.flush(coordinator)
         resetTestState()
         coordinator.updateSettings { $0.asrProvider = kind }
       }
@@ -477,53 +390,9 @@ private struct CloudASRSettings: View {
     Binding(
       get: { settings.openAIASRPreset },
       set: { newPreset in
-        let oldPreset = settings.openAIASRPreset
-        guard newPreset != oldPreset else { return }
-        customASRModelOpen = false
+        guard newPreset != settings.openAIASRPreset else { return }
         resetTestState()
-        coordinator.updateSettings { s in
-          let currentModel = s.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
-          if !currentModel.isEmpty {
-            s.openAIASRProviderModels[oldPreset.rawValue] = currentModel
-          }
-          s.openAIASRPreset = newPreset
-          let remembered = s.openAIASRProviderModels[newPreset.rawValue]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-          s.openAIASRModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-          s.openAIASRBaseURL = ""
-        }
-      }
-    )
-  }
-
-  private var isUsingCustomOpenAIASRModel: Bool {
-    let preset = settings.openAIASRPreset
-    if preset == .custom || preset.recommendedModels.isEmpty { return true }
-    if customASRModelOpen { return true }
-    let trimmed = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty || !preset.recommendedModels.contains(trimmed)
-  }
-
-  private var openAIModelPickerSelection: Binding<String> {
-    Binding(
-      get: {
-        let preset = settings.openAIASRPreset
-        if isUsingCustomOpenAIASRModel { return Self.customModelTag }
-        let trimmed = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if preset.recommendedModels.contains(trimmed) { return trimmed }
-        return preset.defaultModel
-      },
-      set: { picked in
-        let preset = settings.openAIASRPreset
-        if picked == Self.customModelTag {
-          withAnimation(.snappy(duration: 0.2)) { customASRModelOpen = true }
-        } else {
-          withAnimation(.snappy(duration: 0.2)) { customASRModelOpen = false }
-          coordinator.updateSettings {
-            $0.openAIASRModel = picked
-            $0.openAIASRProviderModels[preset.rawValue] = picked
-          }
-        }
+        endpoint.select(newPreset, in: coordinator)
       }
     )
   }
@@ -541,50 +410,6 @@ private struct CloudASRSettings: View {
         }
       }
     )
-  }
-
-  private func syncEndpointDrafts() {
-    endpointDebounceTask?.cancel()
-    endpointDebounceTask = nil
-    doubaoEndpointDraft = settings.doubaoEndpoint
-    dashscopeEndpointDraft = settings.dashscopeASREndpoint
-    let raw = settings.openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    if settings.openAIASRPreset != .custom && raw == settings.openAIASRPreset.defaultBaseURL {
-      openAIASRBaseURLDraft = ""
-    } else {
-      openAIASRBaseURLDraft = settings.openAIASRBaseURL
-    }
-  }
-
-  private func scheduleEndpointCommit(old: String, new: String) {
-    endpointDebounceTask?.cancel()
-    endpointDebounceTask = nil
-    guard settings.doubaoEndpoint != doubaoEndpointDraft ||
-          settings.dashscopeASREndpoint != dashscopeEndpointDraft ||
-          settings.openAIASRBaseURL != openAIASRBaseURLDraft else { return }
-    if new.isEmpty || abs(new.count - old.count) > 2 {
-      commitEndpointDrafts()
-      return
-    }
-    endpointDebounceTask = Task { @MainActor in
-      try? await Task.sleep(for: .milliseconds(400))
-      guard !Task.isCancelled else { return }
-      commitEndpointDrafts()
-    }
-  }
-
-  private func commitEndpointDrafts() {
-    endpointDebounceTask?.cancel()
-    endpointDebounceTask = nil
-    if settings.doubaoEndpoint != doubaoEndpointDraft ||
-       settings.dashscopeASREndpoint != dashscopeEndpointDraft ||
-       settings.openAIASRBaseURL != openAIASRBaseURLDraft {
-      coordinator.updateSettings { s in
-        s.doubaoEndpoint = doubaoEndpointDraft
-        s.dashscopeASREndpoint = dashscopeEndpointDraft
-        s.openAIASRBaseURL = openAIASRBaseURLDraft
-      }
-    }
   }
 
   private var doubaoResourceOptions: [ResourceOption] {
@@ -613,36 +438,28 @@ private struct CloudASRSettings: View {
   }
 
   private func resetTestState() {
-    testToken = UUID()
-    testing = false
+    probe.cancel()
     result = nil
   }
 
   private func runTest() {
-    commitEndpointDrafts()
-    let token = UUID()
-    testToken = token
-    testing = true
     result = nil
-    let snap = coordinator.settings
-    Task {
-      let r: Result<String, Error>
+    probe.run(.speech, draft: endpoint, store: coordinator) { snap -> Result<String, Error> in
       switch snap.asrProvider {
       case .doubao:
-        r = await DoubaoASRSession.testConnection(settings: snap)
+        return await DoubaoASRSession.testConnection(settings: snap)
       case .dashscopeRealtime:
-        r = await DashScopeRealtimeASRSession.testConnection(settings: snap)
+        return await DashScopeRealtimeASRSession.testConnection(settings: snap)
       case .openAICompatible:
-        r = await OpenAICompatibleASRSession.testConnection(settings: snap)
+        return await OpenAICompatibleASRSession.testConnection(settings: snap)
       case .qwenMLX, .appleSpeech:
-        r = .failure(NSError(
+        return .failure(NSError(
           domain: "ASRTest",
           code: -1,
           userInfo: [NSLocalizedDescriptionKey: L("本地模型无需连接测试", "On-device models do not require a connection test")]
         ))
       }
-      guard testToken == token else { return }
-      testing = false
+    } completion: { r in
       switch r {
       case .success(let msg): result = (true, msg)
       case .failure(let err): result = (false, err.localizedDescription)
@@ -651,107 +468,28 @@ private struct CloudASRSettings: View {
   }
 }
 
-// MARK: - Custom ASR unit price override
+// MARK: - On-Device ASR (Apple Dictation + MLX Qwen3-ASR & Whisper)
 
-private struct ASRPriceOverrideRow: View {
-  @ObservedObject var coordinator: DictationCoordinator
-  @State private var currency: BillingCurrency = .cny
-  @State private var rateText: String = ""
-  @State private var isSyncing = false
+enum LocalModelPolicy {
+  enum RowState { case uninstalling, installing, installed, available }
 
-  private var settings: AppSettings { coordinator.settings }
-
-  private var overrideKey: String {
-    PricingCatalog.asrOverrideKey(
-      providerID: settings.activeASRProviderPricingID,
-      modelID: settings.activeASRModelKey
-    )
+  static func row(installed: Bool, installing: Bool, uninstalling: Bool) -> RowState {
+    if uninstalling { return .uninstalling }
+    if installing { return .installing }
+    return installed ? .installed : .available
   }
 
-  private var hasOverride: Bool {
-    settings.priceOverrides[overrideKey] != nil
+  static func canActivateDownload(_ settings: AppSettings, busy: Bool, hasActiveModel: Bool) -> Bool {
+    settings.dictationEnabled && settings.asrProvider.isLocal && !busy && !hasActiveModel
   }
 
-  private var defaultCurrency: BillingCurrency {
-    if let rule = PricingCatalog.builtInASRRule(
-      providerID: settings.activeASRProviderPricingID,
-      modelID: settings.activeASRModelKey
-    ) {
-      switch rule.kind {
-      case .perHour(_, let c, _), .audioTokens(_, _, _, let c):
-        return c
-      case .free, .subscription:
-        return settings.displayCurrency
-      }
-    }
-    return settings.displayCurrency
-  }
-
-  var body: some View {
-    FieldRow(title: L("自定义单价", "Custom Rate"), detail: L("用于估算听写费用，留空恢复默认", "Used to estimate cost; leave blank for default"), controlWidth: Metrics.fieldWidth) {
-      HStack(spacing: 6) {
-        SegmentedControl(
-          selection: $currency,
-          options: [
-            SegmentOption(.cny, "¥"),
-            SegmentOption(.usd, "$"),
-          ],
-          size: .regular,
-          distribution: .fill
-        )
-        .frame(width: 68)
-
-        InputField(placeholder: L("默认", "Default"), text: $rateText, monospaced: true)
-
-        Text(L("/ 小时", "/ hr"))
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
-          .fixedSize()
-
-        if hasOverride {
-          IconButton(symbol: "arrow.uturn.backward", help: L("恢复默认单价", "Reset to Default Rate")) {
-            rateText = ""
-            coordinator.updateSettings { $0.priceOverrides.removeValue(forKey: overrideKey) }
-          }
-        }
-      }
-    }
-    .onAppear { syncFromSettings() }
-    .onChange(of: overrideKey) { _, _ in syncFromSettings() }
-    .onChange(of: rateText) { _, _ in commitIfNeeded() }
-    .onChange(of: currency) { _, _ in commitIfNeeded() }
-  }
-
-  private func syncFromSettings() {
-    isSyncing = true
-    defer { DispatchQueue.main.async { isSyncing = false } }
-    if let ov = settings.priceOverrides[overrideKey] {
-      currency = ov.currency
-      rateText = PricingCatalog.trimRate(ov.primaryRate)
-    } else {
-      currency = defaultCurrency
-      rateText = ""
-    }
-  }
-
-  private func commitIfNeeded() {
-    guard !isSyncing, settings.dictationEnabled else { return }
-    let trimmed = rateText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty {
-      if settings.priceOverrides[overrideKey] != nil {
-        coordinator.updateSettings { $0.priceOverrides.removeValue(forKey: overrideKey) }
-      }
-      return
-    }
-    guard let val = Double(trimmed), (0...1_000_000).contains(val) else { return }
-    let target = CustomUnitPrice(currency: currency, primaryRate: val, secondaryRate: nil)
-    if settings.priceOverrides[overrideKey] != target {
-      coordinator.updateSettings { $0.priceOverrides[overrideKey] = target }
-    }
+  static func afterRemoval(_ id: String, from settings: AppSettings, installed: [String], appleAvailable: Bool)
+    -> (provider: ASRProviderKind, model: String)? {
+    guard settings.asrProvider == .qwenMLX, settings.qwenModelID == id else { return nil }
+    if let model = installed.first(where: { $0 != id }) { return (.qwenMLX, model) }
+    return appleAvailable ? (.appleSpeech, settings.qwenModelID) : nil
   }
 }
-
-// MARK: - On-Device ASR (Apple Dictation + MLX Qwen3-ASR & Whisper)
 
 private struct LocalASRSettings: View {
   @ObservedObject var coordinator: DictationCoordinator
@@ -763,6 +501,21 @@ private struct LocalASRSettings: View {
   private var isAppleActive: Bool { settings.asrProvider == .appleSpeech }
   private var selectedModelID: String { settings.qwenModelID }
   private var selectedAppleLocale: String { settings.appleSpeechLocale.isEmpty ? "zh_CN" : settings.appleSpeechLocale }
+
+  private var busy: Bool { coordinator.isRecording || coordinator.isProcessing }
+
+  private var hasInstalledActiveLocalEngine: Bool {
+    let current = coordinator.settings
+    switch current.asrProvider {
+    case .appleSpeech:
+      let locale = current.appleSpeechLocale.isEmpty ? "zh_CN" : current.appleSpeechLocale
+      return appleSpeech.isOSSupported && appleSpeech.isInstalled(locale)
+    case .qwenMLX:
+      return modelManager.isInstalled(current.qwenModelID)
+    default:
+      return false
+    }
+  }
 
   private struct IdleUnloadOption: Hashable {
     let minutes: Int
@@ -805,6 +558,7 @@ private struct LocalASRSettings: View {
             },
             onInstall: {
               appleSpeech.install(localeID: selectedAppleLocale) {
+                guard LocalModelPolicy.canActivateDownload(settings, busy: busy, hasActiveModel: hasInstalledActiveLocalEngine) else { return }
                 coordinator.updateSettings { $0.asrProvider = .appleSpeech }
               }
             },
@@ -823,11 +577,12 @@ private struct LocalASRSettings: View {
             isInstalled: modelManager.isInstalled(option.id),
             installedSize: modelManager.installedSizeString(for: option.id),
             isInstallingThis: modelManager.activeInstallModelID == option.id,
+            isUninstallingThis: modelManager.isUninstalling(option.id),
             isBusyElsewhere: modelManager.activeInstallModelID != nil && modelManager.activeInstallModelID != option.id,
             installPhase: modelManager.installPhase,
             installProgress: modelManager.installProgress,
             onSelect: {
-              guard modelManager.isInstalled(option.id) else { return }
+              guard !busy, modelManager.isInstalled(option.id) else { return }
               if settings.qwenModelID != option.id {
                 QwenMLXWorkerManager.shared.unloadNow()
               }
@@ -838,6 +593,7 @@ private struct LocalASRSettings: View {
             },
             onInstall: {
               modelManager.install(modelID: option.id) {
+                guard LocalModelPolicy.canActivateDownload(settings, busy: busy, hasActiveModel: hasInstalledActiveLocalEngine) else { return }
                 coordinator.updateSettings {
                   $0.asrProvider = .qwenMLX
                   $0.qwenModelID = option.id
@@ -947,6 +703,7 @@ private struct LocalASRSettings: View {
                 QwenMLXWorkerManager.shared.unloadNow()
               }
               .controlSize(.small)
+              .disabled(busy)
             } else if modelManager.isInstalled(selectedModelID) {
               StatusPill(text: L("已就绪", "Ready"), color: .ok, symbol: "checkmark")
             } else {
@@ -970,17 +727,20 @@ private struct LocalASRSettings: View {
     ) {
       Button(L("取消", "Cancel"), role: .cancel) { pendingUninstall = nil }
       Button(L("删除模型", "Delete Model"), role: .destructive) {
-        guard let opt = pendingUninstall else { return }
+        guard let opt = pendingUninstall, !busy else { return }
         pendingUninstall = nil
         modelManager.uninstall(modelID: opt.id)
-        if settings.qwenModelID == opt.id {
-          if let fallback = QwenModelOption.catalog.first(where: { modelManager.isInstalled($0.id) }) {
-            coordinator.updateSettings { $0.qwenModelID = fallback.id }
-          } else if appleSpeech.isOSSupported && appleSpeech.isInstalled(selectedAppleLocale) {
-            coordinator.updateSettings { $0.asrProvider = .appleSpeech }
+        guard modelManager.isUninstalling(opt.id) else { return }
+        let installed = QwenModelOption.catalog.map(\.id).filter(modelManager.isInstalled)
+        if let fallback = LocalModelPolicy.afterRemoval(opt.id, from: settings, installed: installed,
+                                                       appleAvailable: appleSpeech.isOSSupported && appleSpeech.isInstalled(selectedAppleLocale)) {
+          coordinator.updateSettings {
+            $0.asrProvider = fallback.provider
+            $0.qwenModelID = fallback.model
           }
         }
       }
+      .disabled(busy)
     } message: {
       if let opt = pendingUninstall {
         let size = modelManager.installedSizeString(for: opt.id) ?? opt.estimatedSize
@@ -1110,6 +870,7 @@ private struct QwenModelRow: View {
   let isInstalled: Bool
   let installedSize: String?
   let isInstallingThis: Bool
+  let isUninstallingThis: Bool
   let isBusyElsewhere: Bool
   let installPhase: String
   let installProgress: Double?
@@ -1119,8 +880,9 @@ private struct QwenModelRow: View {
   let onUninstall: () -> Void
 
   var body: some View {
+    let state = LocalModelPolicy.row(installed: isInstalled, installing: isInstallingThis, uninstalling: isUninstallingThis)
     HStack(alignment: .center, spacing: 12) {
-      if isInstalled {
+      if state == .installed {
         Button(action: onSelect) {
           rowInfo
         }
@@ -1129,10 +891,17 @@ private struct QwenModelRow: View {
         rowInfo
       }
 
-      if isInstallingThis {
+      if state == .installing {
         Button(L("取消", "Cancel"), action: onCancel)
           .controlSize(.small)
-      } else if isInstalled {
+      } else if state == .uninstalling {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.mini)
+          Button(L("正在删除…", "Deleting…")) {}
+            .controlSize(.small)
+            .disabled(true)
+        }
+      } else if state == .installed {
         HStack(spacing: 8) {
           StatusPill(
             text: isSelected ? L("使用中", "Active") : L("已安装", "Installed"),

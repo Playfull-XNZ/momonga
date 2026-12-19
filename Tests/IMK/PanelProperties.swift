@@ -1,0 +1,496 @@
+import AppKit
+import Carbon
+
+// Keep the actual window lifecycle, counting calls into AppKit.
+class NSPanel: AppKit.NSPanel {
+  var frontCalls = 0, frameCalls = 0, shadowCalls = 0
+  override func orderFrontRegardless() { frontCalls += 1; super.orderFrontRegardless() }
+  override func setFrame(_ rect: NSRect, display flag: Bool) {
+    frameCalls += 1
+    super.setFrame(rect, display: flag)
+  }
+  override func invalidateShadow() { shadowCalls += 1; super.invalidateShadow() }
+}
+
+extension SquirrelApp {
+  static func makeFixtures() throws {
+    // A transparent, nonactivating panel exercises WindowServer ordering without
+    // drawing over the desktop. All Rime paths point to the throwaway test home.
+    let theme = """
+    config_version: "1"
+    status_icon: {show: false}
+    style:
+      alpha: 0
+      capsule: true
+      capsule_width: 267
+      capsule_expand_rows: 3
+      capsule_grid_columns: 4
+      candidate_list_layout: linear
+      inline_preedit: true
+      color_scheme: lite
+      color_scheme_dark: dark
+    preset_color_schemes:
+      lite: {candidate_text_color: '0x111111'}
+      dark: {candidate_text_color: '0xEEEEEE'}
+    """
+    let schema = """
+    schema: {schema_id: probe, name: probe, version: '1'}
+    engine:
+      processors: [speller, punctuator, selector, navigator, express_editor]
+      segmentors: [abc_segmentor, punct_segmentor, fallback_segmentor]
+      translators: [punct_translator, script_translator]
+    menu: {page_size: 7}
+    speller: {alphabet: abcdefghijklmnopqrstuvwxyz}
+    translator: {dictionary: probe, enable_user_dict: false, enable_sentence: false, enable_completion: false}
+    punctuator:
+      half_shape: {';': '；'}
+    key_binder:
+      bindings:
+        - {when: has_menu, accept: period, send: Page_Down}
+        - {when: paging, accept: comma, send: Page_Up}
+        - {when: has_menu, accept: bracketright, send: Page_Down}
+        - {when: paging, accept: bracketleft, send: Page_Up}
+    """
+    let words = (0..<48).map { "\(UnicodeScalar(0x4e00 + $0)!)\txu\t\(1000 - $0)\n" }.joined()
+    try FileManager.default.createDirectory(at: userDir.appendingPathComponent("shared"), withIntermediateDirectories: true)
+    for (file, text) in [
+      ("shared/default.yaml", "config_version: '1'\nschema_list: [{schema: probe}]\n"),
+      ("shared/squirrel.yaml", theme), ("probe.schema.yaml", schema),
+      ("probe.dict.yaml", "---\nname: probe\nversion: '1'\n...\n" + words)
+    ] { try Data(text.utf8).write(to: userDir.appendingPathComponent(file)) }
+  }
+
+  @MainActor static func runPanelChecks(_ app: SquirrelApplicationDelegate) throws {
+    app.config = SquirrelConfig()
+    precondition(app.config!.openBaseConfig() && app.config!.getBool("status_icon/show") == false)
+    NSApp.hide(nil)
+    precondition(NSApp.isHidden)
+    app.createTestPanel()
+    let panel = app.panel!
+    defer { panel.hide(); app.panel = nil; app.config?.close(); app.config = nil }
+    precondition(panel.activeTheme.alpha == 0 && panel.activeTheme.capsuleWidth == 267)
+    panel.alphaValue = 0
+    precondition(panel.styleMask.contains(.nonactivatingPanel) && !panel.hidesOnDeactivate && !panel.canHide)
+    precondition(!panel.canBecomeKey && !panel.canBecomeMain)
+    precondition(panel.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]))
+    panel.checkPlacement()
+    panel.checkStatus()
+    precondition(!NSApp.isActive && !NSApp.isHidden)
+    precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid())
+    SquirrelInputController.checkClients(panel)
+    SquirrelInputController.checkPaging(panel)
+    SquirrelInputController.checkHandoffs(app, panel)
+    app.checkMaintenance(panel)
+    app.checkStartup()
+    panel.hide()
+    let missing = SquirrelConfig()
+    for dark in [false, true] { panel.load(config: missing, forDarkMode: dark) }
+    precondition(panel.activeTheme.native && panel.activeTheme.capsuleWidth == 397)
+    precondition(panel.activeTheme.font.pointSize == 16 && panel.activeTheme.capsuleLabelFont.pointSize == 9)
+    print("Panel: hidden launch, ownership, paging, geometry, colors and redeployment passed")
+  }
+}
+
+extension SquirrelInputController {
+  private func key(_ value: String, flags: NSEvent.ModifierFlags = [], code: UInt16 = 0) -> Bool {
+    let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
+        context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: code)!
+    return handle(e, client: client)
+  }
+
+  static func checkPaging(_ panel: SquirrelPanel) {
+    let a = IMKTextInput()
+    a.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    var events = [String]()
+    a.hook = { events.append($0) }
+    let c = make(a)
+    precondition(events.isEmpty)
+    c.activateServer(a)
+    defer { c.deactivateServer(a) }
+    precondition(events == ["bundle"])
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    func start() {
+      events.removeAll()
+      precondition(c.key("x") && c.key("u"))
+      precondition(c.gridItems.count >= 16 && !c.gridExpanded && panel.isVisible && panel.windowNumber >= 0)
+      precondition(!panel.isKeyWindow && !panel.isMainWindow && !NSApp.isActive)
+      precondition((1...2).contains(events.filter { $0 == "rect" }.count), events.description)
+      events.removeAll()
+    }
+    for (down, up) in [(".", ","), ("]", "[")] {
+      for depth in [1, 2, 4, 9] {
+        start()
+        let count = c.gridRows[0].items.count
+        precondition(count < 7)
+        for digit in (count + 1)...9 {
+          let old = a.inserts.count
+          precondition(c.key(String(digit)) && a.inserts.count == old && c.hasActiveComposition)
+        }
+        for row in 1...depth {
+          precondition(c.key(down) && c.gridActiveRow == row && c.gridActiveCol == 0)
+          precondition(c.gridRows[row].items[0].globalIndex == row * 4)
+          precondition(c.gridScrollTopRow <= row && c.gridScrollTopRow + 3 > row)
+        }
+        for row in (1..<depth).reversed() {
+          precondition(c.key(up) && c.gridActiveRow == row)
+        }
+        precondition(c.key("", code: UInt16(kVK_RightArrow)) && c.gridActiveCol == 1)
+        precondition(!events.contains("rect") && !events.contains("bundle"))
+        let expected = c.gridRows[1].items[1].text
+        let before = a.inserts.count
+        if depth == 1 { c.prepareForDictation() }
+        else if depth == 2 { precondition(c.key("2")) }
+        else if depth == 4 { precondition(c.key(" ", code: UInt16(kVK_Space))) }
+        else { precondition(c.key(";")) }
+        let inserted = a.inserts.dropFirst(before).joined()
+        precondition(inserted == expected + (depth == 9 ? "；" : ""), "expected \(expected) at \(depth), got \(inserted)")
+        precondition(!c.hasActiveComposition)
+      }
+    }
+    for _ in 0...2 {
+      start()
+      for _ in 0...4 { c.scrollCapsuleGrid(down: true) }
+      for _ in 0...4 { c.scrollCapsuleGrid(down: false) }
+      precondition(c.gridExpanded && c.gridScrollTopRow == 0 && !events.contains("rect"))
+      c.activateServer(a)
+      precondition(c.preedit == "xu" && c.hasActiveComposition)
+      c.commitComposition(a)
+      precondition(a.inserts.last == "xu")
+    }
+  }
+
+}
+
+extension SquirrelApplicationDelegate {
+  func createTestPanel() { createCandidatePanel() }
+}
+
+extension SquirrelPanel {
+  func checkPlacement() {
+    let height = (NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first)!.frame.height
+    let left = NSRect(x: 10, y: 160, width: 520, height: 540)
+    let right = NSRect(x: 560, y: 10, width: 480, height: 580)
+    var calls = 0
+    var windows: [(CGRect, Int)] = [(left, 0), (right, 0)]
+    func probe(_ bundle: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat = 10) -> Bool {
+      clientBundleID = bundle
+      let start = NSRect(x: x, y: height - y - 10, width: 1, height: 20)
+      let end = start.offsetBy(dx: width, dy: 0)
+      return shouldPlaceInlineRight(theme: activeTheme, startPos: start, endPos: end) { _ in
+        calls += 1
+        return windows
+      }
+    }
+    let browser = "com.google.Chrome"
+    for w in stride(from: CGFloat(1), through: 120, by: 5) {
+      precondition(probe("com.apple.Spotlight", 120, 220, w))
+      precondition(!probe("com.apple.Terminal", 120, 220, w))
+      precondition(probe(browser, 120, 220, w))
+    }
+    precondition(calls == 1)
+    precondition(!probe(browser, 660, 220) && calls == 2)
+    precondition(!probe(browser, 660, 244) && calls == 3)
+    let start = NSRect(x: 660, y: height - 254, width: 1, height: 20)
+    precondition(!needsEndPosition(for: browser, startPos: start, expanded: false))
+    cachedPlacementTime -= 2
+    precondition(needsEndPosition(for: browser, startPos: start, expanded: false))
+    windows.append((NSRect(x: 600, y: 260, width: 220, height: 80), 1))
+    precondition(probe(browser, 660, 244) && calls == 4)
+    precondition(!probe(browser, 660, 344) && calls == 5)
+    for x: CGFloat in [-50000, 50000] {
+      position = .init(x: x, y: x, width: 1, height: 18)
+      currentScreen()
+      precondition(screenRect == (NSScreen.main ?? NSScreen.screens.first)!.frame)
+    }
+    clientBundleID = "example.test"
+    position = .init(x: 150, y: 370, width: 1, height: 18)
+  }
+
+  func checkStatus() {
+    let rows = SquirrelCapsuleView.packRows(items: [.init(globalIndex: 0, text: "字")], theme: activeTheme, expanded: false)
+    func present() {
+      updateDynamicCapsule(rows: rows, expanded: false, activeRow: 0, activeCol: 0,
+                           scrollTopRow: 0, hasMoreCandidates: true)
+    }
+    present()
+    precondition(!isOpaque && backgroundColor.alphaComponent == 0)
+    precondition(!capsuleBack.isHidden && back.isHidden && view.isHidden)
+    if #available(macOS 26.0, *) {
+      let glass = capsuleBack as! NSGlassEffectView
+      precondition(glass.contentView === capsuleView && glass.style == .regular && glass.tintColor == nil)
+      precondition(glass.cornerRadius * 2 == capsuleView.fittedSize.height)
+      glass.tintColor = .red
+      present()
+      precondition(glass.tintColor == nil)
+    } else {
+      let material = capsuleBack as! NSVisualEffectView
+      precondition(material.blendingMode == .behindWindow && material.state == .active)
+    }
+    let counts = (frontCalls, frameCalls, shadowCalls)
+    precondition(isVisible && windowNumber >= 0 && frontCalls == 1)
+    for _ in 0..<12 { present() }
+    precondition((frontCalls, frameCalls, shadowCalls) == counts, "Unexpected repeat invalidation")
+    hide()
+    for _ in 0...2 {
+      updateStatus(long: "中文", short: "中")
+      precondition(hasPendingStatusMessage)
+      updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
+      precondition(isVisible && isShowingStatusToast && !hasPendingStatusMessage)
+      let timer = statusTimer!
+      updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
+      precondition(statusTimer === timer && isVisible)
+      updateStatus(long: "ABC", short: "A")
+      hide()
+      precondition(!hasPendingStatusMessage && !timer.isValid && !isShowingStatusToast && !isVisible && ignoresMouseEvents)
+    }
+  }
+
+  func checkTextLayout(_ c: SquirrelInputController) {
+    let appearance = NSApp.appearance
+    defer { NSApp.appearance = appearance; hide() }
+    inputController = c
+    for name in [NSAppearance.Name.aqua, .darkAqua] {
+      NSApp.appearance = NSAppearance(named: name)
+      precondition(view.isDark == (name == .darkAqua))
+      for value in ["a", "中", "e\u{301}", "👩🏾‍💻"] {
+        update(preedit: value, selRange: .init(location: 0, length: 0), caretPos: 0, candidates: ["甲", "乙", "丙"],
+               comments: ["one", "two", "three"], labels: [], highlighted: 0, page: 0, lastPage: true, update: true)
+        let text = view.textContentStorage.attributedString!
+        for label in ["two", "three"] {
+          let index = (text.string as NSString).range(of: label).location
+          precondition(index != NSNotFound)
+          let color = text.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor
+          precondition(color != nil && color == activeTheme.commentAttrs[.foregroundColor] as? NSColor)
+        }
+        let manager = view.textLayoutManager
+        let delegate = manager.delegate!
+        for i in 0...text.length {
+          guard let location = manager.location(manager.documentRange.location, offsetBy: i) else { continue }
+          let expected = i == text.length || (text.attribute(.noBreak, at: i, effectiveRange: nil) as? Bool) != true
+          precondition(delegate.textLayoutManager?(manager, shouldBreakLineBefore: location, hyphenating: false) == expected)
+        }
+        precondition(delegate.textLayoutManager?(manager, shouldBreakLineBefore: manager.documentRange.endLocation, hyphenating: true) == true)
+      }
+    }
+  }
+}
+
+extension SquirrelInputController {
+  static func checkClients(_ panel: SquirrelPanel) {
+    let pairs: [(CGEventFlags, NSEvent.ModifierFlags)] = [
+      (.maskAlphaShift, .capsLock), (.maskShift, .shift), (.maskAlternate, .option), (.maskControl, .control),
+      (.maskCommand, .command), (.maskSecondaryFn, []), (.maskNumericPad, [])
+    ]
+    for mask in 0..<(1 << pairs.count) {
+      var event = CGEventFlags(), expected = NSEvent.ModifierFlags()
+      for (i, pair) in pairs.enumerated() where mask & (1 << i) != 0 {
+        event.insert(pair.0)
+        expected.insert(pair.1)
+      }
+      precondition(currentModifiers(event) == expected)
+    }
+    // Some editors deliver the first key before activateServer, with a proxy
+    // different from the one passed to init. Resolve it before opening Rime.
+    for initial in ["", "test.other", "test.app"] {
+      let old = IMKTextInput(), fresh = IMKTextInput()
+      old.bundle = initial
+      let c = make(old)
+      precondition(c.session == 0)
+      var observed = false
+      fresh.hook = { event in
+        guard event == "bundle" else { return }
+        precondition(c.client === fresh && c.session == 0)
+        observed = true
+      }
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 1,
+        windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)!
+      precondition(!c.handle(event, client: fresh))
+      fresh.hook = nil
+      precondition(observed && old.queries == 0 && fresh.queries == 1)
+      precondition(c.currentApp == fresh.bundle && sharedRimeAPI.find_session(c.session))
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+      precondition(c.key("x") && c.key("u"))
+      let marks = fresh.marks
+      for _ in 0..<4 {
+        c.activateServer(fresh)
+        precondition(c.preedit == "xu" && fresh.marks == marks && fresh.inserts.isEmpty)
+      }
+      c.deactivateServer(fresh)
+    }
+    for bundle in ["test.app", ""] {
+      let a = IMKTextInput()
+      a.bundle = bundle
+      let c = make(a)
+      c.activateServer(a)
+      let count = a.queries
+      for _ in 0..<15 { precondition(!c.key("x", flags: .command)) }
+      precondition(a.queries - count <= 1)
+      a.bundle = "test.app"
+      precondition(c.activeClientBundleID == a.bundle)
+      for flag in [NSEvent.ModifierFlags.command, .shift, .option, .control, .function] {
+        for code: UInt16 in [55, 56, 58, 59, 63] {
+          let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+            modifierFlags: flag.union(.init(rawValue: 0x10)), timestamp: 1, windowNumber: 0, context: nil,
+            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+          c.lastModifiers = flag
+          let old = c.updateGeneration
+          precondition(!c.handle(event, client: a) && c.lastModifiers == flag && c.updateGeneration == old)
+        }
+      }
+      for noInline in [false, true] {
+        var rects = 0
+        a.hook = { if $0 == "rect" { rects += 1 } }
+        sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+        sharedRimeAPI.set_option(c.session, "no_inline", noInline)
+        c.syncInlineOptions()
+        precondition(c.key("", code: UInt16(kVK_ANSI_X)))
+        precondition(c.key("u", code: UInt16(kVK_ANSI_U)))
+        precondition(c.preedit == (noInline ? "　" : "xu") && rects <= 2)
+        c.commitComposition(a)
+        precondition(a.inserts.last == "xu")
+      }
+      c.specialCommentIndices = [.commentHighlight: [1], .commentWarning: [2]]
+      panel.checkTextLayout(c)
+      c.deactivateServer(a)
+    }
+    for bad in [CGFloat.infinity, -.infinity, .nan, .greatestFiniteMagnitude] {
+      for rect in [NSRect(x: bad, y: 1, width: 0, height: 20), NSRect(x: 1, y: bad, width: 1, height: 1),
+                   NSRect(x: 1, y: 2, width: 1, height: bad), NSRect(x: 1, y: 2, width: bad, height: 10)] {
+        let a = IMKTextInput(), c = make(a)
+        a.selection = .empty
+        a.rect = rect
+        precondition(c.resolveCaretPositions(for: a).start == .zero)
+        precondition(!c.insertDictationText("blocked", insertIfUnverified: false) { true }.inserted && a.inserts.isEmpty)
+      }
+    }
+    for width: CGFloat in [0, 1] {
+      for height: CGFloat in [0, 20] {
+        let a = IMKTextInput(), c = make(a)
+        a.selection = .empty
+        a.rect = .init(x: 24, y: 42, width: width, height: height)
+        let expected = width > 0 || height > 0
+        let result = c.insertDictationText("test", insertIfUnverified: false) { true }
+        precondition(result.inserted == expected && a.inserts.count == (expected ? 1 : 0))
+      }
+    }
+  }
+}
+
+extension SquirrelInputController {
+  static func checkHandoffs(_ app: SquirrelApplicationDelegate, _ panel: SquirrelPanel) {
+    let bridge = SquirrelDictationBridge()
+    app.dictationBridge = bridge
+    defer { app.dictationBridge = nil; panel.hide() }
+    for step in ["preview", "rect"] {
+      for maintenance in [true, false] {
+        let a = IMKTextInput(), b = IMKTextInput()
+        let x = make(a), y = make(b)
+        x.activateServer(a)
+        sharedRimeAPI.set_option(x.session, "ascii_mode", false)
+        precondition(x.key("x"))
+        a.hook = { event in
+          guard event == step else { return }
+          a.hook = nil
+          x.deactivateServer(a)
+          y.activateServer(b)
+          sharedRimeAPI.set_option(y.session, "ascii_mode", false)
+          precondition(y.key("x") && y.key("u"))
+        }
+        _ = x.key("u")
+        precondition(a.hook == nil && !x.hasActiveClient && !x.hasActiveComposition)
+        precondition(a.inserts == ["xu"] && b.inserts.isEmpty)
+        precondition(panel.inputController === y && panel.isVisible && y.preedit == "xu")
+        x.deactivateServer(a)
+        precondition(panel.inputController === y && panel.isVisible && y.preedit == "xu")
+        let z = make(a)
+        z.activateServer(a)
+        precondition(z.updateDictationMarkedText("marked") { true })
+        panel.inputController = y
+        let old = a.marks.count
+        app.finalizeStrandedComposition { "app.momonga.inputmethod.Momonga.Hans" }
+        precondition(y.hasActiveComposition && z.hasActiveComposition)
+        if maintenance { app.prepareForRimeMaintenance() }
+        else { app.finalizeStrandedComposition { "com.apple.keylayout.ABC" } }
+        precondition(!panel.isVisible && panel.inputController == nil)
+        precondition(!y.hasActiveComposition && !z.hasActiveComposition && b.inserts == ["xu"])
+        precondition(a.marks.count == old + 1 && a.marks.last == "")
+        precondition(y.hasActiveClient == maintenance && z.hasActiveClient == maintenance)
+      }
+    }
+    let a = IMKTextInput(), b = IMKTextInput()
+    let x = make(a), y = make(b)
+    for next in [x, y, x] {
+      let target = next === x ? a : b
+      next.activateServer(target)
+      let other = next === x ? y : x
+      for ascii in [true, false] {
+        let old = other.updateGeneration
+        NotificationCenter.default.post(name: .init("SquirrelSetASCIIModeNotification"), object: ascii)
+        precondition(sharedRimeAPI.get_option(next.session, "ascii_mode") == ascii)
+        precondition(other.updateGeneration == old)
+      }
+    }
+    for allowedThrough in [0, 1, 2] {
+      var checks = 0
+      let old = a.marks.count
+      let ok = x.updateDictationMarkedText("test") {
+        checks += 1
+        return checks <= allowedThrough
+      }
+      precondition(ok == (allowedThrough == 2))
+      if ok { x.clearDictationMarkedText() }
+      precondition(!x.hasActiveComposition && a.marks.count == old + (allowedThrough == 0 ? 0 : 2))
+    }
+  }
+}
+
+extension SquirrelApplicationDelegate {
+  func checkMaintenance(_ panel: SquirrelPanel) {
+    for isManual in [false, true] {
+      isStartingDeployment = isManual
+      deploymentID = isManual ? nil : UUID().uuidString
+      let now = ProcessInfo.processInfo.systemUptime
+      for _ in 0..<3 {
+        deploy()
+        precondition(deferredDeployment != nil && deferredRetryWork != nil)
+        precondition(deferredDeployment!.deadline >= now + 60)
+      }
+      // Advance the pending request across the old and new timeout boundaries.
+      deferredDeployment!.deadline -= 26
+      deferredRetryWork!.perform()
+      precondition(deferredDeployment != nil)
+      deferredDeployment!.deadline -= 35
+      deferredRetryWork!.perform()
+      precondition(deferredDeployment == nil && deferredRetryWork == nil)
+      deploymentID = nil
+      isStartingDeployment = false
+    }
+    loadSettings(for: "probe")
+    let old = panel.activeTheme
+    for _ in 0..<4 { loadSettings(for: "probe"); precondition(panel.activeTheme === old) }
+    let previous = config
+    loadSettings()
+    precondition(previous?.isOpen == false && panel.activeTheme !== old && panel.activeTheme.capsuleWidth == 267)
+    let replacement = config
+    applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    precondition(replacement?.isOpen == false && config == nil && !panel.isVisible)
+  }
+}
+
+extension SquirrelApplicationDelegate {
+  func checkStartup() {
+    for safeMode in [false, true] {
+      shutdownRime()
+      panel = nil
+      let maintenance = startRime(fullCheck: false, skipMaintenance: safeMode)
+      if !safeMode && maintenance { rimeAPI.join_maintenance_thread() }
+      loadSettings()
+      precondition(config?.isOpen == true && !showStatusIcon)
+      createCandidatePanel()
+      precondition(panel?.activeTheme.capsuleWidth == 267 && panel?.activeTheme.alpha == 0)
+      let session = rimeAPI.create_session()
+      precondition(session != 0 && rimeAPI.find_session(session))
+      _ = rimeAPI.destroy_session(session)
+    }
+  }
+}

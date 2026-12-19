@@ -108,8 +108,15 @@ enum ReleaseVerifier {
     Data("\(archiveName(version: version, architecture: architecture))\n\(digest)\n".utf8)
   }
 
+  /// Normalizes extracted bundle permissions so LaunchServices / `imklaunchagent` can always
+  /// read and execute installed bundles regardless of restrictive archive modes or umask,
+  /// without following symlinks or disturbing code signatures.
+  static func normalizeBundlePermissions(_ bundle: URL) throws {
+    try run("/bin/chmod", ["-RP", "a+rX,go-w", bundle.path])
+  }
+
   /// For locally built archives or downloads whose detached signature has passed.
-  static func extractRelease(_ archive: URL, to directory: URL) throws {
+  static func extractRelease(_ archive: URL, to directory: URL, normalizePermissions: Bool = true) throws {
     let fm = FileManager.default
     try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     try run("/usr/bin/tar", ["-xzf", archive.path, "--no-same-owner", "--no-same-permissions",
@@ -117,28 +124,38 @@ enum ReleaseVerifier {
     guard Set(try fm.contentsOfDirectory(atPath: directory.path)) == ["小飞鼠.app", "Momonga.app"] else {
       throw rejected(L("发布压缩包根目录缺少小飞鼠应用或输入法组件", "Expected the companion and input method at the release archive root"))
     }
+    if normalizePermissions {
+      try normalizeBundlePermissions(directory.appendingPathComponent("小飞鼠.app"))
+      try normalizeBundlePermissions(directory.appendingPathComponent("Momonga.app"))
+    }
   }
 
-  static func extractIME(from app: URL, identity: Identity, to directory: URL, assess: Bool = true) throws -> URL {
+  static func extractIME(from app: URL, identity: Identity, to directory: URL, assess: Bool = true,
+                         normalizePermissions: Bool = true) throws -> URL {
     // The enclosing app has already passed static-code validation. Its
     // resource seal covers every byte of this embedded archive.
     let archive = app.appendingPathComponent("Contents/Resources/MomongaIME.zip")
     try run("/usr/bin/ditto", ["-xk", archive.path, directory.path])
     let ime = directory.appendingPathComponent("Momonga.app")
+    if normalizePermissions {
+      try normalizeBundlePermissions(ime)
+    }
     guard try verify(ime, ime: true, allowDevelopment: identity.development, assess: assess, architecture: identity.architecture) == identity else {
       throw rejected(L("内置输入法与应用签名版本不一致", "Embedded input method does not match the companion app"))
     }
     return ime
   }
 
-  static func verifyPair(at folder: URL, scratch: URL, architecture: Architecture = .current) throws -> Identity {
+  static func verifyPair(at folder: URL, scratch: URL, architecture: Architecture = .current,
+                         normalizePermissions: Bool = true) throws -> Identity {
     let app = folder.appendingPathComponent("小飞鼠.app")
     let ime = folder.appendingPathComponent("Momonga.app")
     let identity = try verify(app, ime: false, architecture: architecture)
     guard try verify(ime, ime: true, architecture: architecture) == identity else {
       throw rejected(L("发布包中的应用与输入法组件不匹配", "Mismatched release bundles"))
     }
-    let embedded = try extractIME(from: app, identity: identity, to: scratch)
+    let embedded = try extractIME(from: app, identity: identity, to: scratch,
+                                  normalizePermissions: normalizePermissions)
     try run("/usr/bin/diff", ["-qr", ime.path, embedded.path])
     return identity
   }

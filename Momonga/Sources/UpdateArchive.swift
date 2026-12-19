@@ -20,20 +20,33 @@ enum UpdateArchive {
     NSError(domain: "Momonga.Update", code: 1, userInfo: [NSLocalizedDescriptionKey: description])
   }
 
-  static func sha256(_ url: URL) throws -> String {
+  /// An oversized error document is still an HTTP failure, not a corrupt download.
+  static func downloadError(status: Int?, received: Int64, total: Int64, limit: Int64,
+                            domain: String, oversized: @autoclosure () -> NSError) -> NSError? {
+    if let status, !(200...299).contains(status) {
+      return NSError(domain: domain, code: status, userInfo: [NSLocalizedDescriptionKey:
+        L("下载失败 (HTTP \(status))", "Download failed (HTTP \(status))")])
+    }
+    return received > limit || total > limit ? oversized() : nil
+  }
+
+  static func sha256(_ url: URL, isCancelled: (() -> Bool)? = nil) throws -> String {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
     var hash = SHA256()
     while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
       try Task.checkCancellation()
+      if isCancelled?() == true { throw CancellationError() }
       hash.update(data: chunk)
     }
     return "sha256:" + hash.finalize().map { String(format: "%02x", $0) }.joined()
   }
 
-  static func verify(_ file: URL, size: Int64, digest: String) throws {
+  static func verify(_ file: URL, size: Int64, digest: String, isCancelled: (() -> Bool)? = nil) throws {
+    try Task.checkCancellation()
+    if isCancelled?() == true { throw CancellationError() }
     guard let actual = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-          actual == size, try sha256(file) == digest else {
+          actual == size, try sha256(file, isCancelled: isCancelled) == digest else {
       throw error(L("文件长度或 SHA-256 校验失败", "File size or SHA-256 verification failed"))
     }
   }

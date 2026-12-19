@@ -3,7 +3,7 @@ import Foundation
 /// Recorder callbacks enqueue without blocking the realtime thread. The stop
 /// barrier is called after the recorder has drained its own callback queue.
 final class AudioStreamGate: @unchecked Sendable {
-  private let queue = DispatchQueue(label: "app.momonga.audio-delivery")
+  private let queue = DispatchQueue(label: "app.momonga.audio-delivery", qos: .userInitiated)
   private var accepting = false
   private var ready = false
   private var session: ASRSession?
@@ -15,10 +15,12 @@ final class AudioStreamGate: @unchecked Sendable {
 
   init(limit: Int = 200 * 32_000) { self.limit = limit }
 
-  func beginSession() {
+  @discardableResult
+  func beginSession(secureInput: Bool = false) -> Bool {
     queue.sync {
       clear()
-      accepting = true
+      accepting = !secureInput
+      return accepting
     }
   }
 
@@ -27,19 +29,23 @@ final class AudioStreamGate: @unchecked Sendable {
   }
 
   func markReadyAndFlush() -> Bool {
-    queue.sync {
-      guard accepting, !overflow, let session else { return false }
-      for chunk in buffered { session.sendAudioChunk(chunk) }
-      buffered.removeAll()
+    let canFlush: Bool = queue.sync {
+      guard accepting, !overflow, session != nil else { return false }
       ready = true
       return true
     }
+    guard canFlush else { return false }
+    queue.async { [self] in
+      flushBufferedLocked()
+    }
+    return true
   }
 
   func ingestChunk(_ chunk: Data) {
     queue.async { [self] in
       guard accepting, !overflow else { return }
       if ready, let session {
+        flushBufferedLocked()
         session.sendAudioChunk(chunk)
       } else if chunk.count <= limit - bytes {
         bytes += chunk.count
@@ -52,12 +58,24 @@ final class AudioStreamGate: @unchecked Sendable {
 
   func stopAndDrainPreBuffer() -> (wasReady: Bool, queued: [Data], overflow: Bool) {
     queue.sync {
+      if ready && !overflow {
+        flushBufferedLocked()
+      }
       defer { clear() }
       return (ready, buffered, overflow)
     }
   }
 
   func reset() { queue.sync { clear() } }
+
+  private func flushBufferedLocked() {
+    guard accepting, ready, !overflow, let session, !buffered.isEmpty else { return }
+    let pending = buffered
+    buffered.removeAll()
+    for chunk in pending {
+      session.sendAudioChunk(chunk)
+    }
+  }
 
   private func clear() {
     accepting = false

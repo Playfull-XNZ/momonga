@@ -5,6 +5,7 @@
 
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 struct RimeSyncLocation: Equatable {
@@ -85,6 +86,7 @@ struct RimeSyncSnapshot {
     }
     for entry in try entries(location.userDir) {
       let name = entry.lastPathComponent
+      if name == SquirrelICloudSync.lockFileName { continue }
       if entry.pathExtension == "userdb", try isDirectory(entry) {
         snapshot.requiredExports.insert(name + ".txt")
         for file in try entries(entry) where !ignoredDBFiles.contains(file.lastPathComponent) {
@@ -186,28 +188,53 @@ struct RimeSyncProgress {
 }
 
 final class SquirrelICloudSync {
+  static let lockFileName = ".momonga-rime.lock"
   private enum Deployment { case awaitingStart, running, succeeded }
+  private enum LockResult { case acquired(Int32), busy, unavailable }
+  private enum ScanOutcome {
+    case unconfigured
+    case configChanged
+    case locked
+    case snapshot(RimeSyncLocation, RimeSyncSnapshot)
+    case pending
+    case failed
+  }
+
   private weak var delegate: SquirrelApplicationDelegate?
   private let idle: () -> Bool
+  private let isDeploying: () -> Bool
+  private let isDictationActive: () -> Bool
+  private let prepareForSync: () -> Void
+  private let onLibrimeSyncEnded: () -> Void
   private let timeout: TimeInterval
   private var timer: Timer?
   private var wakeObserver: NSObjectProtocol?
   private var checkID: UUID?
   private var deployment: Deployment?
+  private var syncLockFD: Int32 = -1
+  private var lockReleaseWork: DispatchWorkItem?
   private(set) var progress = RimeSyncProgress()
   var isAwaitingCompletion: Bool { deployment != nil }
   /// True only while librime itself is executing maintenance/sync, not while waiting for iCloud upload.
   var isLibrimeSyncActive: Bool { deployment == .awaitingStart || deployment == .running }
 
-  init(delegate: SquirrelApplicationDelegate, timeout: TimeInterval = 20,
+  init(delegate: SquirrelApplicationDelegate, timeout: TimeInterval = 60,
        idle: @escaping () -> Bool = {
          let keys = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
          let modifiers = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
          return min(keys, modifiers) >= 30
-       }) {
+       },
+       isDeploying: @escaping () -> Bool = { false },
+       isDictationActive: @escaping () -> Bool = { false },
+       prepareForSync: @escaping () -> Void = {},
+       onLibrimeSyncEnded: @escaping () -> Void = {}) {
     self.delegate = delegate
     self.timeout = timeout
     self.idle = idle
+    self.isDeploying = isDeploying
+    self.isDictationActive = isDictationActive
+    self.prepareForSync = prepareForSync
+    self.onLibrimeSyncEnded = onLibrimeSyncEnded
   }
 
   func start() {
@@ -236,28 +263,53 @@ final class SquirrelICloudSync {
       NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
       self.wakeObserver = nil
     }
-    endCheck()
+    endCheck(forceReleaseLock: true)
   }
 
   deinit { stop() }
 
   // All state and librime interactions run on the main thread. Only filesystem
-  // scans are dispatched to a worker, and stale results are discarded by ID.
+  // scans and installation.yaml reads are dispatched to a worker, and stale results are discarded by ID.
   private func canStart() -> Bool {
     guard let delegate else { return false }
-    return delegate.panel?.isVisible != true && !delegate.rimeAPI.is_maintenance_mode() && idle()
+    if syncLockFD >= 0 && checkID == nil && !delegate.rimeAPI.is_maintenance_mode() {
+      releaseSyncLock()
+    }
+    return delegate.panel?.isVisible != true
+      && !isDeploying()
+      && !isDictationActive()
+      && !delegate.rimeAPI.is_maintenance_mode()
+      && syncLockFD < 0
+      && idle()
   }
 
   func checkAndSyncIfNeeded() {
-    guard checkID == nil, progress.canCheck(at: Date()), canStart(),
-          let location = readSyncConfig() else { return }
+    guard checkID == nil, progress.canCheck(at: Date()), canStart() else { return }
     let id = UUID()
     checkID = id
     scheduleTimeout(id)
-    scan(location, id: id) { sync, before in
-      guard let delegate = sync.delegate, sync.canStart(), sync.readSyncConfig() == location,
+    scan(expectedLocation: nil, id: id) { sync, location, before in
+      guard sync.delegate != nil, sync.canStart(),
             sync.progress.needsSync(before, at: Date()) else {
         sync.endCheck()
+        return
+      }
+      sync.prepareForSync()
+      guard sync.checkID == id, let delegate = sync.delegate, sync.canStart() else {
+        if sync.checkID == id {
+          sync.endCheck()
+        }
+        return
+      }
+      switch Self.tryAcquireRimeLock(in: location.userDir, exclusive: true) {
+      case .acquired(let fd):
+        sync.syncLockFD = fd
+      case .busy:
+        // Another process holds .momonga-rime.lock (e.g. Momonga updating Rime config); defer without backoff.
+        sync.endCheck()
+        return
+      case .unavailable:
+        sync.fail()
         return
       }
       let request = UUID()
@@ -274,12 +326,27 @@ final class SquirrelICloudSync {
   }
 
   func observeDeployment(_ event: String) {
-    guard let deployment else { return }
+    guard let deployment else {
+      if syncLockFD >= 0, (event == "success" || event == "failure"),
+         delegate?.rimeAPI.is_maintenance_mode() != true {
+        releaseSyncLock()
+      }
+      return
+    }
     switch (deployment, event) {
-    case (.awaitingStart, "start"): self.deployment = .running
-    case (.running, "success"): self.deployment = .succeeded
-    case (_, "failure"), (_, "start"): fail()
-    default: break
+    case (.awaitingStart, "start"):
+      self.deployment = .running
+    case (.running, "success"):
+      self.deployment = .succeeded
+      releaseSyncLock()
+      onLibrimeSyncEnded()
+    case (.succeeded, "start"), (.succeeded, "success"), (.succeeded, "failure"):
+      // Librime sync has already finished; ignore unrelated deployments while waiting for iCloud upload.
+      break
+    case (_, "failure"), (_, "start"):
+      fail()
+    default:
+      break
     }
   }
 
@@ -297,11 +364,7 @@ final class SquirrelICloudSync {
         self.poll(id, before: before)
         return
       }
-      self.scan(before.location, id: id, waitingFor: before) { sync, after in
-        guard sync.readSyncConfig() == before.location else {
-          sync.endCheck()
-          return
-        }
+      self.scan(expectedLocation: before.location, id: id, waitingFor: before) { sync, _, after in
         guard after.confirmsExport(after: before) else {
           sync.poll(id, before: before)
           return
@@ -312,24 +375,63 @@ final class SquirrelICloudSync {
     }
   }
 
-  private func scan(_ location: RimeSyncLocation, id: UUID, waitingFor before: RimeSyncSnapshot? = nil,
+  private func scan(expectedLocation: RimeSyncLocation?, id: UUID, waitingFor before: RimeSyncSnapshot? = nil,
                     pendingRetries: Int = 0,
-                    then: @escaping (SquirrelICloudSync, RimeSyncSnapshot) -> Void) {
+                    then: @escaping (SquirrelICloudSync, RimeSyncLocation, RimeSyncSnapshot) -> Void) {
+    let userDir = expectedLocation?.userDir ?? SquirrelApp.userDir
     DispatchQueue.global(qos: .utility).async { [weak self] in
-      let result = Result { try RimeSyncSnapshot.read(location) }
+      let outcome: ScanOutcome = {
+        let lockResult = Self.tryAcquireRimeLock(in: userDir, exclusive: false)
+        let sharedFD: Int32
+        switch lockResult {
+        case .acquired(let fd):
+          sharedFD = fd
+        case .busy:
+          return .locked
+        case .unavailable:
+          return .failed
+        }
+        defer {
+          if sharedFD >= 0 { close(sharedFD) }
+        }
+        guard let location = Self.readSyncConfig(userDir: userDir) else {
+          return expectedLocation == nil ? .unconfigured : .configChanged
+        }
+        if let expectedLocation, location != expectedLocation {
+          return .configChanged
+        }
+        do {
+          let snapshot = try RimeSyncSnapshot.read(location)
+          return .snapshot(location, snapshot)
+        } catch RimeSyncSnapshot.ScanError.pending {
+          return .pending
+        } catch {
+          return .failed
+        }
+      }()
       DispatchQueue.main.async {
         guard let self, self.checkID == id else { return }
-        switch result {
-        case .success(let snapshot): then(self, snapshot)
-        case .failure(RimeSyncSnapshot.ScanError.pending) where before != nil:
+        switch outcome {
+        case .unconfigured, .configChanged:
+          self.endCheck()
+        case .locked:
+          if let before {
+            self.poll(id, before: before)
+          } else {
+            self.endCheck()
+          }
+        case .snapshot(let location, let snapshot):
+          then(self, location, snapshot)
+        case .pending where before != nil:
           if let before { self.poll(id, before: before) }
-        case .failure(RimeSyncSnapshot.ScanError.pending) where before == nil && pendingRetries < 4:
+        case .pending where before == nil && pendingRetries < 4:
           // Peer .icloud placeholders just triggered download; re-check briefly instead of escalating to 5-60m backoff.
           DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self, self.checkID == id else { return }
-            self.scan(location, id: id, waitingFor: nil, pendingRetries: pendingRetries + 1, then: then)
+            self.scan(expectedLocation: expectedLocation, id: id, waitingFor: nil, pendingRetries: pendingRetries + 1, then: then)
           }
-        case .failure: self.fail()
+        case .pending, .failed:
+          self.fail()
         }
       }
     }
@@ -340,14 +442,69 @@ final class SquirrelICloudSync {
     endCheck()
   }
 
-  private func endCheck() {
+  private func releaseSyncLock() {
+    lockReleaseWork?.cancel()
+    lockReleaseWork = nil
+    if syncLockFD >= 0 {
+      close(syncLockFD)
+      syncLockFD = -1
+    }
+  }
+
+  private func scheduleDeferredLockRelease() {
+    guard syncLockFD >= 0, lockReleaseWork == nil else { return }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.lockReleaseWork = nil
+      guard self.syncLockFD >= 0 else { return }
+      if self.delegate?.rimeAPI.is_maintenance_mode() == true {
+        self.scheduleDeferredLockRelease()
+      } else {
+        self.releaseSyncLock()
+      }
+    }
+    lockReleaseWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+  }
+
+  private func endCheck(forceReleaseLock: Bool = false) {
+    let wasLibrimeActive = isLibrimeSyncActive
     if isAwaitingCompletion { delegate?.suppressDeployNotifications = false }
     deployment = nil
     checkID = nil
+    if !forceReleaseLock && syncLockFD >= 0 && delegate?.rimeAPI.is_maintenance_mode() == true {
+      scheduleDeferredLockRelease()
+    } else {
+      releaseSyncLock()
+    }
+    if wasLibrimeActive {
+      onLibrimeSyncEnded()
+    }
   }
 
-  private func readSyncConfig() -> RimeSyncLocation? {
-    let yamlURL = SquirrelApp.userDir.appendingPathComponent("installation.yaml")
+  private static func tryAcquireRimeLock(in userDir: URL, exclusive: Bool) -> LockResult {
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: userDir.path, isDirectory: &isDir), isDir.boolValue else {
+      return .unavailable
+    }
+    let lockURL = userDir.appendingPathComponent(lockFileName)
+    let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return .unavailable }
+    let mode = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB
+    while true {
+      if flock(fd, mode) == 0 {
+        return .acquired(fd)
+      }
+      if errno == EINTR { continue }
+      let err = errno
+      close(fd)
+      return (err == EWOULDBLOCK || err == EAGAIN) ? .busy : .unavailable
+    }
+  }
+
+  private static func readSyncConfig(userDir: URL) -> RimeSyncLocation? {
+    dispatchPrecondition(condition: .notOnQueue(.main))
+    let yamlURL = userDir.appendingPathComponent("installation.yaml")
     guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
     var installationId: String?
     var syncDir: String?
@@ -364,10 +521,10 @@ final class SquirrelICloudSync {
     let expanded = (syncDir as NSString).expandingTildeInPath
     guard expanded.hasPrefix("/"), expanded != "/" else { return nil }
     return RimeSyncLocation(installationId: id, syncDir: URL(fileURLWithPath: expanded, isDirectory: true),
-                            userDir: SquirrelApp.userDir)
+                            userDir: userDir)
   }
 
-  private func parseYAMLStringValue(_ raw: String) -> String {
+  private static func parseYAMLStringValue(_ raw: String) -> String {
     var inSingle = false
     var inDouble = false
     var escaped = false

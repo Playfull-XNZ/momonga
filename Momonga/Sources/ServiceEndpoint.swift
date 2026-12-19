@@ -35,15 +35,152 @@ struct ServiceEndpoint {
   }
 }
 
+/// Races an async operation against a bounded wall-clock timeout without waiting for the
+/// operation to cooperate with cancellation (preventing permanent hangs on stalled XPC calls).
+enum AsyncTimeout {
+  static func run<T: Sendable>(
+    seconds: TimeInterval,
+    onTimeout: (@Sendable () -> Void)? = nil,
+    operation: @escaping @Sendable () async throws -> T
+  ) async throws -> T {
+    try Task.checkCancellation()
+    let state = RaceState<T>()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        guard state.install(continuation) else { return }
+
+        let workTask = Task.detached(priority: .userInitiated) {
+          do {
+            let value = try await operation()
+            state.finish(.success(value))
+          } catch {
+            state.finish(.failure(error))
+          }
+        }
+
+        let timeoutTask = Task.detached(priority: .userInitiated) {
+          let ns = UInt64(max(0, seconds) * 1_000_000_000)
+          try? await Task.sleep(nanoseconds: ns)
+          guard !Task.isCancelled else { return }
+          state.finish(.failure(URLError(.timedOut)), beforeResume: {
+            workTask.cancel()
+            onTimeout?()
+          })
+        }
+
+        state.attach(work: workTask, timeout: timeoutTask)
+      }
+    } onCancel: {
+      state.cancel(onTimeout: onTimeout)
+    }
+  }
+
+  private final class RaceState<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var workTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var resolved = false
+    private var cancelledBeforeInstall = false
+
+    func install(_ continuation: CheckedContinuation<T, Error>) -> Bool {
+      lock.lock()
+      if cancelledBeforeInstall || resolved {
+        resolved = true
+        lock.unlock()
+        continuation.resume(throwing: CancellationError())
+        return false
+      }
+      self.continuation = continuation
+      lock.unlock()
+      return true
+    }
+
+    func attach(work: Task<Void, Never>, timeout: Task<Void, Never>) {
+      lock.lock()
+      if resolved {
+        lock.unlock()
+        work.cancel()
+        timeout.cancel()
+        return
+      }
+      self.workTask = work
+      self.timeoutTask = timeout
+      lock.unlock()
+    }
+
+    @discardableResult
+    func finish(_ result: Result<T, Error>, beforeResume: (() -> Void)? = nil) -> Bool {
+      lock.lock()
+      guard !resolved else {
+        lock.unlock()
+        return false
+      }
+      resolved = true
+      let cont = continuation
+      continuation = nil
+      let work = workTask
+      let timeout = timeoutTask
+      workTask = nil
+      timeoutTask = nil
+      lock.unlock()
+
+      work?.cancel()
+      timeout?.cancel()
+      beforeResume?()
+      if let cont {
+        switch result {
+        case .success(let value): cont.resume(returning: value)
+        case .failure(let error): cont.resume(throwing: error)
+        }
+      }
+      return true
+    }
+
+    func cancel(onTimeout: (@Sendable () -> Void)?) {
+      lock.lock()
+      if resolved {
+        lock.unlock()
+        return
+      }
+      if continuation == nil {
+        cancelledBeforeInstall = true
+        lock.unlock()
+        return
+      }
+      resolved = true
+      let cont = continuation
+      continuation = nil
+      let work = workTask
+      let timeout = timeoutTask
+      workTask = nil
+      timeoutTask = nil
+      lock.unlock()
+
+      work?.cancel()
+      timeout?.cancel()
+      onTimeout?()
+      cont?.resume(throwing: CancellationError())
+    }
+  }
+}
+
 /// Authenticated requests must never forward credentials or dictation on redirects.
 class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-  static let session = URLSession(configuration: .ephemeral, delegate: ServiceTransport(), delegateQueue: nil)
+  static let session: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 30
+    cfg.timeoutIntervalForResource = 60
+    return URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
+  }()
   /// Proxy-free session for loopback endpoints (Ollama, LM Studio, local Whisper/vLLM) so
   /// system HTTP/SOCKS proxies never intercept or break 127.0.0.1 / localhost traffic.
   static let loopbackSession: URLSession = {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.connectionProxyDictionary = [:]
     cfg.waitsForConnectivity = false
+    cfg.timeoutIntervalForRequest = 30
+    cfg.timeoutIntervalForResource = 60
     return URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
   }()
 
@@ -51,9 +188,15 @@ class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     endpoint.isLoopback ? loopbackSession : session
   }
 
-  static func ephemeralConfiguration(for endpoint: ServiceEndpoint) -> URLSessionConfiguration {
+  static func ephemeralConfiguration(
+    for endpoint: ServiceEndpoint,
+    requestTimeout: TimeInterval = 30,
+    resourceTimeout: TimeInterval = 60
+  ) -> URLSessionConfiguration {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.waitsForConnectivity = false
+    cfg.timeoutIntervalForRequest = requestTimeout
+    cfg.timeoutIntervalForResource = resourceTimeout
     if endpoint.isLoopback {
       cfg.connectionProxyDictionary = [:]
     }
@@ -79,14 +222,19 @@ class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   }
 
   // A WebSocket send can stall before the provider's final-response timer starts.
-  func send(_ message: URLSessionWebSocketTask.Message, using socket: URLSessionWebSocketTask?) async throws {
+  func send(
+    _ message: URLSessionWebSocketTask.Message,
+    using socket: URLSessionWebSocketTask?,
+    timeout: TimeInterval = 6
+  ) async throws {
     guard let socket else { throw URLError(.notConnectedToInternet) }
+    let effectiveTimeout = max(0.05, timeout)
     try await withTaskCancellationHandler {
       try Task.checkCancellation()
       try await withCheckedThrowingContinuation { continuation in
         let pending = PendingSend(continuation)
         socket.send(message) { pending.finish($0) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + effectiveTimeout) {
           pending.finish(URLError(.timedOut))
         }
       }

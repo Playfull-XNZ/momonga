@@ -23,21 +23,37 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
 
   /// Only report a selection that made it into Rime's compiled configuration.
   static func deployed(at root: URL) -> Self? {
-    let build = root.appendingPathComponent("build")
-    guard let text = try? String(contentsOf: build.appendingPathComponent("default.yaml"), encoding: .utf8) else { return nil }
-    let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
-      .replacingOccurrences(of: "\r", with: "\n")
-      .components(separatedBy: "\n")
-    guard let index = lines.firstIndex(of: "schema_list:"), index + 1 < lines.count else { return nil }
-    let entry = lines[index + 1].trimmingCharacters(in: .whitespaces)
-    guard entry.hasPrefix("- schema: "), index + 2 >= lines.count || !lines[index + 2].hasPrefix("  - "),
-          let selected = Self(rawValue: String(entry.dropFirst("- schema: ".count)).trimmingCharacters(in: CharacterSet(charactersIn: " '\""))),
-          FileManager.default.fileExists(atPath: build.appendingPathComponent(selected.id + ".schema.yaml").path)
+    guard let text = try? String(contentsOf: root.appendingPathComponent("build/default.yaml"), encoding: .utf8)
     else { return nil }
+    return compiledSelection(in: text)?.verified(at: root)
+  }
+
+  func verified(at root: URL) -> Self? {
+    FileManager.default.fileExists(atPath: root.appendingPathComponent("build/\(id).schema.yaml").path) ? self : nil
+  }
+
+  static func compiledSelection(in text: String) -> Self? {
+    var readingList = false
+    var selected: Self?
+    for raw in text.split(whereSeparator: \.isNewline) {
+      if !readingList && !raw.hasPrefix("schema_list:") { continue }
+      let entry = raw.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+      guard !entry.isEmpty else { continue }
+      if raw.hasPrefix("schema_list:") {
+        guard !readingList, selected == nil, entry == "schema_list:" else { return nil }
+        readingList = true
+      } else if readingList && entry.hasPrefix("-") {
+        guard selected == nil, let scheme = parseSingleSchemaEntry(entry, inlineList: false) else { return nil }
+        selected = scheme
+      } else if readingList && raw.first?.isWhitespace == false {
+        guard selected != nil else { return nil }
+        readingList = false
+      }
+    }
     return selected
   }
 
-  private static let modelPatch = "  grammar/language: null  # Momonga"
+  private static let modelPatchSuffix = "grammar/language: null  # Momonga"
   private static var conflict: Error {
     UpdateArchive.error(L("已有自定义拼音方案列表，已保留原配置。请检查 default.custom.yaml。",
                           "A custom schema list was preserved. Check default.custom.yaml."))
@@ -68,115 +84,129 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
     return Self(rawValue: raw)
   }
 
-  private static func isNullGrammarLine(_ line: String) -> Bool {
-    let trimmed = Patch.content(line)
-    guard let colon = trimmed.firstIndex(of: ":") else { return false }
-    let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-    let val = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-    return key == "grammar/language" && (val == "null" || val == "~")
-  }
-
-  /// Returns the single managed PinyinScheme selected in a `default.custom.yaml` patch, if any.
   static func selectedInPatch(_ source: String) -> Self? {
-    guard let patch = try? Patch(source) else { return nil }
-    let list = patch.lines.indices.filter { patch.key($0).hasPrefix("schema_list") }
-    guard list.count == 1, let i = list.first else { return nil }
-    let key = patch.key(i)
-    if key == "schema_list:" {
-      let nested = patch.lines.indices.dropFirst(i + 1).prefix {
-        patch.key($0).isEmpty || patch.lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("- ")
-      }.filter { !patch.key($0).isEmpty }
-      guard nested.count == 1, let j = nested.first else { return nil }
-      return parseSingleSchemaEntry(patch.key(j), inlineList: false)
-    }
-    return parseSingleSchemaEntry(key, inlineList: true)
+    try? Patch(source).selection()?.scheme
   }
 
-  /// Preserve comments, order and unrelated settings. Refuse to flatten a custom list.
+  static func removingSelection(in source: String) throws -> String {
+    var patch = try Patch(source)
+    guard let item = try patch.selection() else { return source }
+    patch.remove(Set([item.key, item.row]))
+    return patch.text
+  }
+
+  /// Edit only the value, using indices from the original line (including non-ASCII comments).
   func selecting(in source: String) throws -> String {
     var patch = try Patch(source)
-    let list = patch.lines.indices.filter { patch.key($0).hasPrefix("schema_list") }
-    guard list.count <= 1 else { throw Self.conflict }
-    if let i = list.first {
-      let key = patch.key(i)
-      let row: Int
-      if key == "schema_list:" {
-        let nested = patch.lines.indices.dropFirst(i + 1).prefix {
-          patch.key($0).isEmpty || patch.lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("- ")
-        }.filter { !patch.key($0).isEmpty }
-        guard nested.count == 1, let j = nested.first else { throw Self.conflict }
-        row = j
-      } else {
-        row = i
-      }
-      let uncommented = String(patch.lines[row].prefix { $0 != "#" })
-      guard let old = Self.parseSingleSchemaEntry(patch.key(row), inlineList: row == i),
-            let range = uncommented.range(of: old.id) else { throw Self.conflict }
-      patch.lines[row].replaceSubrange(range, with: id)
+    if let item = try patch.selection() {
+      let line = patch.lines[item.row].prefix { $0 != "#" }
+      guard let start = line.range(of: "schema:")?.upperBound,
+            let range = line[start...].range(of: item.scheme.id) else { throw Self.conflict }
+      patch.lines[item.row].replaceSubrange(range, with: id)
     } else {
-      patch.lines.insert("  schema_list: [{schema: \(id)}]  # Momonga", at: patch.start + 1)
+      patch.insert("schema_list: [{schema: \(id)}]  # Momonga")
     }
     return patch.text
   }
 
-  /// An absent optional grammar should not trigger a failed database open on each session.
   static func configuringGrammar(in source: String, installed: Bool) throws -> String {
-    if installed {
-      let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
-      if !normalized.components(separatedBy: "\n").contains(where: isNullGrammarLine) {
-        return source
-      }
-    }
+    if installed && !source.contains("grammar/language") { return source }
     var patch = try Patch(source)
+    let grammar = patch.entries.filter { ["grammar/language", "grammar"].contains(patch.key($0)) }
     if installed {
-      patch.lines.removeAll { isNullGrammarLine($0) }
-      var hasPatchEntry = false
-      for idx in patch.lines.indices.dropFirst(patch.start + 1) {
-        let line = patch.lines[idx]
-        let content = Patch.content(line)
-        if content.isEmpty { continue }
-        if !line.hasPrefix(" ") && !line.hasPrefix("\t") { break }
-        hasPatchEntry = true
-        break
+      let disabled = grammar.filter { index in
+        let value = patch.content(index).drop(while: { $0 != ":" }).dropFirst().trimmingCharacters(in: .whitespaces)
+        return patch.key(index) == "grammar/language" && ["null", "~"].contains(value)
       }
-      if !hasPatchEntry {
-        patch.lines[patch.start] = patch.lines[patch.start].replacingOccurrences(of: "patch:", with: "patch: {}")
-      }
-    } else if !patch.lines.indices.contains(where: { patch.key($0).hasPrefix("grammar") }) {
-      patch.lines.insert(modelPatch, at: patch.start + 1)
+      guard !disabled.isEmpty else { return source }
+      patch.remove(Set(disabled))
+    } else if grammar.isEmpty {
+      patch.insert(modelPatchSuffix)
     }
     return patch.text
   }
 
+  // Index direct children of the patch map. A similarly named key in a different
+  // map, or in a nested customization, does not belong to the scheme selector.
   private struct Patch {
     var lines: [String]
     let start: Int
     let newline: String
+    let childIndent: String
+    let entries: [Int]
     var text: String { lines.joined(separator: newline) }
 
     init(_ source: String) throws {
       newline = source.contains("\r\n") ? "\r\n" : "\n"
       var items = source.components(separatedBy: newline)
-      let entries = items.indices.filter { items[$0].hasPrefix("patch:") }
-      if let i = entries.first {
-        let header = Self.content(items[i])
-        guard entries.count == 1, header == "patch:" || header == "patch: {}" || header == "patch:{}" else { throw PinyinScheme.conflict }
-        if header != "patch:" { items[i] = items[i].replacingOccurrences(of: header, with: "patch:") }
+      let headers = items.indices.filter { items[$0].hasPrefix("patch:") }
+      if let i = headers.first {
+        let header = Self.clean(items[i])
+        guard headers.count == 1, ["patch:", "patch: {}", "patch:{}"].contains(header) else { throw conflict }
+        if header != "patch:" {
+          items[i] = "patch:" + items[i].dropFirst(header.count)
+        }
         start = i
       } else {
-        guard items.allSatisfy({ Self.content($0).isEmpty }) else { throw PinyinScheme.conflict }
+        guard items.allSatisfy({ Self.clean($0).isEmpty }) else { throw conflict }
         start = 0
         items.insert("patch:", at: 0)
       }
       lines = items
+      var direct = [Int]()
+      var indent: String?
+      for i in items.indices.dropFirst(start + 1) where !Self.clean(items[i]).isEmpty {
+        let prefix = String(items[i].prefix { $0 == " " })
+        if prefix.isEmpty { break }
+        if indent == nil { indent = prefix }
+        if prefix == indent { direct.append(i) }
+      }
+      childIndent = indent ?? "  "
+      entries = direct
     }
 
-    static func content(_ line: String) -> String {
+    static func clean(_ line: String) -> String {
       String(line.prefix { $0 != "#" }).trimmingCharacters(in: .whitespaces)
     }
 
+    func content(_ i: Int) -> String { Self.clean(lines[i]) }
+
     func key(_ i: Int) -> String {
-      Self.content(lines[i]).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+      content(i).prefix { $0 != ":" }.trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
+    }
+
+    func selection() throws -> (key: Int, row: Int, scheme: PinyinScheme)? {
+      let list = entries.filter { key($0) == "schema_list" || key($0).hasPrefix("schema_list/") }
+      guard let i = list.first else { return nil }
+      let header = content(i)
+      guard list.count == 1, key(i) == "schema_list", let colon = header.firstIndex(of: ":") else { throw conflict }
+      let suffix = String(header[colon...])
+      let row: Int
+      let entry: String
+      if suffix == ":" {
+        let nested = lines.indices.dropFirst(i + 1).prefix {
+          content($0).isEmpty || (lines[$0].hasPrefix(childIndent) && content($0).hasPrefix("- "))
+        }.filter { !content($0).isEmpty }
+        guard nested.count == 1, let j = nested.first else { throw conflict }
+        row = j
+        entry = content(j)
+      } else {
+        row = i
+        entry = "schema_list" + suffix
+      }
+      guard let old = parseSingleSchemaEntry(entry, inlineList: row == i) else { throw conflict }
+      return (i, row, old)
+    }
+
+    mutating func insert(_ item: String) {
+      lines.insert(childIndent + item, at: start + 1)
+    }
+
+    mutating func remove(_ indices: Set<Int>) {
+      if entries.allSatisfy(indices.contains) {
+        lines[start] = "patch: {}" + lines[start].dropFirst("patch:".count)
+      }
+      for i in indices.sorted(by: >) { lines.remove(at: i) }
     }
   }
 }

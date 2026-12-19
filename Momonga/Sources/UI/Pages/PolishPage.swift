@@ -1,14 +1,10 @@
 import SwiftUI
 
-private final class PolishURLDraftFlusher {
-  var flush: (() -> Void)?
-}
-
 struct PolishPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   let nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
-  @State private var urlDraftFlusher = PolishURLDraftFlusher()
+  @State private var endpoint = EndpointDraft()
 
   private var settings: AppSettings { coordinator.settings }
   private var isRaw: Bool { settings.polishMode == .raw }
@@ -33,7 +29,7 @@ struct PolishPage: View {
               caption: mode.caption,
               selected: settings.polishMode == mode
             ) {
-              urlDraftFlusher.flush?()
+              endpoint.flush(coordinator)
               coordinator.updateSettings { $0.switchPolishMode(to: mode) }
             }
           }
@@ -41,11 +37,11 @@ struct PolishPage: View {
       }
 
       if !isRaw {
-        PolishModelSection(coordinator: coordinator, urlDraftFlusher: urlDraftFlusher)
+        PolishModelSection(coordinator: coordinator, endpoint: endpoint)
 
         if !isASRBuiltIn {
-          PromptSection(coordinator: coordinator, nav: nav)
-          PolishTester(coordinator: coordinator, urlDraftFlusher: urlDraftFlusher)
+          PromptSection(coordinator: coordinator, nav: nav, endpoint: endpoint)
+          PolishTester(coordinator: coordinator, endpoint: endpoint)
         }
       }
     }
@@ -57,23 +53,22 @@ struct PolishPage: View {
 // MARK: - Model Configuration
 
 private struct PolishModelSection: View {
-  private static let customModelTag = "__custom_model__"
-
   @ObservedObject var coordinator: DictationCoordinator
-  let urlDraftFlusher: PolishURLDraftFlusher
+  let endpoint: EndpointDraft
   @ObservedObject private var openAIOAuth = OpenAIOAuthManager.shared
 
   @State private var showAdvanced = false
-  @State private var customModelFieldOpen = false
-  @State private var urlDraft = ""
-  @State private var nonCustomURLDraft = ""
-  @State private var nonCustomDebounceTask: Task<Void, Never>?
-  @State private var urlError: String?
   @State private var ollamaModels: [String] = []
   @State private var fetchingOllama = false
   @State private var ollamaNotice: String?
   @State private var ollamaFetchToken = UUID()
-  @State private var appleIntelligenceStatus: AppleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
+  @State private var appleIntelligenceStatus = AppleIntelligenceStatus(
+    isAvailable: false,
+    canOpenSettings: false,
+    summary: "",
+    detail: "",
+    supportsChinese: false
+  )
 
   private var settings: AppSettings { coordinator.settings }
   private var preset: LLMProviderPreset { settings.llmProvider }
@@ -157,206 +152,111 @@ private struct PolishModelSection: View {
             RowDivider()
           }
 
-          if preset == .custom {
-            FieldRow(title: L("模型", "Model")) {
-              InputField(
-                placeholder: L("输入模型名称", "Enter model name"),
-                text: modelBinding,
-                monospaced: true
-              )
-            }
-          } else {
-            FieldRow(title: L("模型", "Model"), detail: modelRowDetail, controlWidth: 256) {
-              HStack(spacing: 6) {
-                Picker("", selection: modelPickerSelection) {
-                  ForEach(effectiveModelOptions, id: \.self) { model in
-                    Text(model).tag(model)
-                  }
-                  Divider()
-                  Text(L("自定义模型…", "Custom Model…")).tag(Self.customModelTag)
-                }
-                .labelsHidden()
-
-                if preset == .ollama {
-                  ToolbarIconButton(
-                    symbol: "arrow.clockwise",
-                    help: L("刷新 Ollama 模型列表", "Refresh Ollama models"),
-                    size: .compact,
-                    isBusy: fetchingOllama
-                  ) {
-                    guard commitURLDraft() else { return }
-                    refreshOllamaModels(silent: false)
-                  }
-                  .disabled(fetchingOllama)
-                } else if preset == .openai && settings.openAIAuthMode == .chatGPTOAuth && openAIOAuth.isSignedIn {
-                  ToolbarIconButton(
-                    symbol: "arrow.clockwise",
-                    help: L("刷新 ChatGPT 可用模型列表", "Refresh ChatGPT models"),
-                    size: .compact,
-                    isBusy: openAIOAuth.isFetchingModels
-                  ) {
-                    Task { await openAIOAuth.refreshModels(silent: false) }
-                  }
-                  .disabled(openAIOAuth.isFetchingModels)
-                }
+          ModelRows(
+            model: modelBinding, options: preset == .custom ? [] : effectiveModelOptions,
+            placeholder: preset.defaultModel.isEmpty || preset == .custom ? L("输入模型名称", "Enter model name") : preset.defaultModel,
+            detail: modelRowDetail, width: 256, onPick: { ollamaNotice = nil }
+          ) {
+            if preset == .ollama {
+              ToolbarIconButton(
+                symbol: "arrow.clockwise",
+                help: L("刷新 Ollama 模型列表", "Refresh Ollama models"),
+                size: .compact,
+                isBusy: fetchingOllama
+              ) {
+                endpoint.flush(coordinator)
+                refreshOllamaModels(silent: false)
               }
-            }
-
-            if isUsingCustomModel {
-              RowDivider()
-              FieldRow(title: L("自定义模型", "Custom Model")) {
-                InputField(
-                  placeholder: preset.defaultModel.isEmpty ? L("输入模型名称", "Enter model name") : preset.defaultModel,
-                  text: modelBinding,
-                  monospaced: true
-                )
+              .disabled(fetchingOllama)
+            } else if preset == .openai && settings.openAIAuthMode == .chatGPTOAuth && openAIOAuth.isSignedIn {
+              ToolbarIconButton(
+                symbol: "arrow.clockwise",
+                help: L("刷新 ChatGPT 可用模型列表", "Refresh ChatGPT models"),
+                size: .compact,
+                isBusy: openAIOAuth.isFetchingModels
+              ) {
+                Task { await openAIOAuth.refreshModels(silent: false) }
               }
+              .disabled(openAIOAuth.isFetchingModels)
             }
           }
+          .id([preset.rawValue, settings.openAIAuthMode.rawValue])
 
           if preset != .openai {
             RowDivider()
-
-            if preset == .ollama {
-              FieldRow(title: L("服务地址", "Server URL")) {
-                InputField(
-                  placeholder: "http://localhost:11434/v1",
-                  text: $urlDraft,
-                  monospaced: true,
-                  onSubmit: { _ = commitURLDraft() },
-                  onBlur: { _ = commitURLDraft() }
-                )
-              }
-              if let urlError {
-                RowDivider(leading: 0)
-                ResultLine(ok: false, text: urlError)
-                  .padding(.horizontal, Metrics.rowInset)
-                  .padding(.vertical, 8)
-              }
-            } else {
+            if preset != .ollama {
               FieldRow(title: "API Key", detail: apiKeyDetail) {
                 SecretField(placeholder: "sk-…", account: settings.polishAccount)
                   .id(settings.polishAccount)
               }
-
-              if preset == .custom {
-                RowDivider()
-                FieldRow(title: L("接口地址", "Base URL")) {
-                  InputField(
-                    placeholder: "https://api.openai.com/v1",
-                    text: $urlDraft,
-                    monospaced: true,
-                    onSubmit: { _ = commitURLDraft() },
-                    onBlur: { _ = commitURLDraft() }
-                  )
-                }
-                if let urlError {
-                  RowDivider(leading: 0)
-                  ResultLine(ok: false, text: urlError)
-                    .padding(.horizontal, Metrics.rowInset)
-                    .padding(.vertical, 8)
-                }
-              }
+            }
+            if preset == .ollama || preset == .custom {
+              if preset == .custom { RowDivider() }
+              EndpointRow(target: .polish(preset, settings.polishMode), draft: endpoint, coordinator: coordinator,
+                          title: preset == .ollama ? L("服务地址", "Server URL") : L("接口地址", "Base URL"),
+                          placeholder: preset == .ollama ? "http://localhost:11434/v1" : "https://api.openai.com/v1")
             }
           }
         }
 
         if preset != .asrBuiltIn && !isOpenAIOAuth {
-          RowDivider()
-
-          Button {
-            withAnimation(.snappy(duration: 0.22)) { showAdvanced.toggle() }
-          } label: {
-            HStack(spacing: 10) {
-              Text(L("高级设置", "Advanced"))
-                .font(.rowTitle)
-                .foregroundStyle(.secondary)
-              Spacer()
-              Image(systemName: "chevron.down")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .rotationEffect(.degrees(showAdvanced ? 180 : 0))
-            }
-            .padding(.horizontal, Metrics.rowInset)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-
-          if showAdvanced {
-            RowDivider()
-            advancedRows
-              .transition(.opacity)
-          }
+          ProviderAdvancedRows(expanded: $showAdvanced) { advancedRows }
         }
       }
     }
-    .onAppear {
-      syncURLDraft()
-      registerFlusher()
-      openAIOAuth.reloadFromKeychainIfNeeded()
-    }
-    .onChange(of: settings.polishMode) { _, _ in
-      syncURLDraft()
-      registerFlusher()
-    }
-    .onChange(of: nonCustomURLDraft) { old, new in
-      scheduleNonCustomURLCommit(old: old, new: new)
-    }
-    .onChange(of: settings.llmBaseURL) { _, newValue in
-      if urlDraft != newValue {
-        urlDraft = newValue
-        urlError = nil
-      }
-      let displayNonCustom = (newValue.trimmingCharacters(in: .whitespacesAndNewlines) == preset.defaultBaseURL) ? "" : newValue
-      if nonCustomURLDraft != displayNonCustom {
-        nonCustomURLDraft = displayNonCustom
-      }
-    }
+    .onChange(of: settings.polishMode) { _, _ in endpoint.cancel() }
+    .onChange(of: settings.llmBaseURL) { _, _ in endpoint.cancelIfStale(settings) }
     .onChange(of: settings.dictationEnabled, initial: true) { _, enabled in
-      guard enabled else { return }
-      openAIOAuth.reloadFromKeychainIfNeeded()
-      appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
+      if preset == .appleIntelligence {
+        appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
+      }
+      guard enabled else {
+        endpoint.cancel()
+        return
+      }
+      if isOpenAIOAuth {
+        openAIOAuth.reloadFromKeychainIfNeeded()
+      }
       if preset == .ollama && ollamaModels.isEmpty {
         refreshOllamaModels(silent: true)
       }
-      if preset == .openai && settings.openAIAuthMode == .chatGPTOAuth && openAIOAuth.isSignedIn && openAIOAuth.availableModels.isEmpty {
+      if isOpenAIOAuth && openAIOAuth.isSignedIn && openAIOAuth.availableModels.isEmpty {
         Task { await openAIOAuth.refreshModels(silent: true) }
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      openAIOAuth.reloadFromKeychainIfNeeded()
+      if settings.dictationEnabled && isOpenAIOAuth {
+        openAIOAuth.reloadFromKeychainIfNeeded()
+      }
       if preset == .appleIntelligence {
         appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
       }
     }
     .onChange(of: settings.llmProvider) { _, newValue in
-      syncURLDraft()
-      registerFlusher()
-      guard settings.dictationEnabled else { return }
-      ollamaNotice = nil
-      customModelFieldOpen = false
+      endpoint.cancel()
       if newValue == .appleIntelligence {
         appleIntelligenceStatus = AIPolishService.appleIntelligenceStatus()
-      } else if newValue == .ollama {
+      }
+      guard settings.dictationEnabled else { return }
+      ollamaNotice = nil
+      if newValue == .ollama {
         refreshOllamaModels(silent: true)
+      } else if newValue == .openai && settings.openAIAuthMode == .chatGPTOAuth {
+        openAIOAuth.reloadFromKeychainIfNeeded()
       }
     }
     .onChange(of: settings.openAIAuthMode) { _, newMode in
+      endpoint.cancel()
       guard settings.dictationEnabled else { return }
-      customModelFieldOpen = false
-      if newMode == .chatGPTOAuth && openAIOAuth.isSignedIn && openAIOAuth.availableModels.isEmpty {
-        Task { await openAIOAuth.refreshModels(silent: true) }
+      if preset == .openai && newMode == .chatGPTOAuth {
+        openAIOAuth.reloadFromKeychainIfNeeded()
+        if openAIOAuth.isSignedIn && openAIOAuth.availableModels.isEmpty {
+          Task { await openAIOAuth.refreshModels(silent: true) }
+        }
       }
     }
     .onDisappear {
-      nonCustomDebounceTask?.cancel()
-      nonCustomDebounceTask = nil
-      urlDraftFlusher.flush = nil
-      if settings.polishMode != .raw {
-        _ = commitURLDraft()
-        commitNonCustomURLDraft()
-      }
+      endpoint.flush(coordinator)
       guard settings.dictationEnabled else { return }
       if preset != .custom && preset != .asrBuiltIn && preset != .appleIntelligence && settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         let fallback = effectiveModelOptions.first ?? preset.defaultModel
@@ -436,15 +336,9 @@ private struct PolishModelSection: View {
 
   @ViewBuilder private var advancedRows: some View {
     if preset != .custom && preset != .ollama && preset != .appleIntelligence && !isOpenAIOAuth {
-      FieldRow(title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default")) {
-        InputField(
-          placeholder: preset.defaultBaseURL,
-          text: $nonCustomURLDraft,
-          monospaced: true,
-          onSubmit: commitNonCustomURLDraft,
-          onBlur: commitNonCustomURLDraft
-        )
-      }
+      EndpointRow(target: .polish(preset, settings.polishMode), draft: endpoint, coordinator: coordinator,
+                  title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave blank for default"),
+                  placeholder: preset.defaultBaseURL)
       RowDivider()
     }
 
@@ -470,7 +364,7 @@ private struct PolishModelSection: View {
 
     if preset != .appleIntelligence && !isOpenAIOAuth {
       RowDivider()
-      LLMPriceOverrideRow(coordinator: coordinator)
+      PriceOverrideRow(coordinator: coordinator, unit: .tokens)
     }
   }
 
@@ -492,13 +386,8 @@ private struct PolishModelSection: View {
         "Transcripts are sent to OpenAI (api.openai.com) and excluded from cloud chat history. Manage access in ChatGPT settings. Each mode saves its own configuration."
       )
     }
-    if preset == .ollama {
-      if ServiceEndpoint(settings.effectiveLLMBaseURL) == nil {
-        return L("当前服务地址无效，请检查后重试。", "The current server URL is invalid. Check the address and try again.")
-      }
-      return settings.isLocalPolish
-        ? L("转写文本仅在本机处理；各模式配置独立保存，整理失败时保留原文。", "Transcripts stay on this Mac. Each mode saves its own configuration; falls back to raw text on error.")
-        : L("转写文本将发送至 \(settings.transcriptDestinationDisplay)；各模式配置独立保存，整理失败时保留原文。", "Transcripts are sent to \(settings.transcriptDestinationDisplay). Each mode saves its own configuration; falls back to raw text on error.")
+    if preset == .ollama && ServiceEndpoint(settings.effectiveLLMBaseURL) == nil {
+      return L("当前服务地址无效，请检查后重试。", "The current server URL is invalid. Check the address and try again.")
     }
     if settings.isLocalPolish {
       return L("转写文本仅在本机处理；各模式配置独立保存，整理失败时保留原文。", "Transcripts stay on this Mac. Each mode saves its own configuration; falls back to raw text on error.")
@@ -547,62 +436,11 @@ private struct PolishModelSection: View {
     return preset.recommendedModels
   }
 
-  private var isUsingCustomModel: Bool {
-    if preset == .custom { return true }
-    if customModelFieldOpen { return true }
-    let trimmed = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty || !effectiveModelOptions.contains(trimmed)
-  }
-
-  private var modelPickerSelection: Binding<String> {
-    Binding(
-      get: {
-        if isUsingCustomModel { return Self.customModelTag }
-        let trimmed = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if effectiveModelOptions.contains(trimmed) { return trimmed }
-        return effectiveModelOptions.first ?? Self.customModelTag
-      },
-      set: { picked in
-        if picked == Self.customModelTag {
-          withAnimation(.snappy(duration: 0.2)) { customModelFieldOpen = true }
-        } else {
-          withAnimation(.snappy(duration: 0.2)) { customModelFieldOpen = false }
-          ollamaNotice = nil
-          coordinator.updateSettings {
-            $0.llmModel = picked
-            $0.llmProviderModels[preset.rawValue] = picked
-          }
-        }
-      }
-    )
-  }
-
   private var providerBinding: Binding<LLMProviderPreset> {
     Binding(
       get: { settings.llmProvider },
       set: { newPreset in
-        let oldPreset = settings.llmProvider
-        guard newPreset != oldPreset else { return }
-        coordinator.updateSettings { s in
-          if newPreset == .asrBuiltIn && s.polishMode != .light {
-            // Preserve the current mode's external LLM profile intact before jumping to Light mode
-            s.saveCurrentPolishModeProfile()
-            s.polishMode = .light
-          }
-          let currentModel = s.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-          if !currentModel.isEmpty {
-            s.llmProviderModels[oldPreset.rawValue] = currentModel
-          }
-          s.llmProvider = newPreset
-          let remembered = s.llmProviderModels[newPreset.rawValue]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-          s.llmModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-          if newPreset == .ollama {
-            s.llmBaseURL = newPreset.defaultBaseURL
-          } else {
-            s.llmBaseURL = ""
-          }
-        }
+        endpoint.select(newPreset, in: coordinator)
       }
     )
   }
@@ -622,63 +460,10 @@ private struct PolishModelSection: View {
     )
   }
 
-  private func registerFlusher() {
-    urlDraftFlusher.flush = {
-      _ = commitURLDraft()
-      commitNonCustomURLDraft()
-    }
-  }
-
-  private func syncURLDraft() {
-    nonCustomDebounceTask?.cancel()
-    nonCustomDebounceTask = nil
-    urlDraft = settings.llmBaseURL
-    let trimmed = settings.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    nonCustomURLDraft = (trimmed == preset.defaultBaseURL) ? "" : settings.llmBaseURL
-    urlError = nil
-  }
-
-  private func scheduleNonCustomURLCommit(old: String, new: String) {
-    nonCustomDebounceTask?.cancel()
-    nonCustomDebounceTask = nil
-    guard preset != .custom && preset != .ollama && preset != .appleIntelligence && preset != .asrBuiltIn else { return }
-    guard settings.llmBaseURL != new else { return }
-    if new.isEmpty || abs(new.count - old.count) > 2 {
-      commitNonCustomURLDraft()
-      return
-    }
-    nonCustomDebounceTask = Task { @MainActor in
-      try? await Task.sleep(for: .milliseconds(400))
-      guard !Task.isCancelled else { return }
-      commitNonCustomURLDraft()
-    }
-  }
-
-  private func commitNonCustomURLDraft() {
-    nonCustomDebounceTask?.cancel()
-    nonCustomDebounceTask = nil
-    guard settings.polishMode != .raw,
-          preset != .custom && preset != .ollama && preset != .appleIntelligence && preset != .asrBuiltIn else { return }
-    if settings.llmBaseURL != nonCustomURLDraft {
-      coordinator.updateSettings { $0.llmBaseURL = nonCustomURLDraft }
-    }
-  }
-
-  @discardableResult
-  private func commitURLDraft() -> Bool {
-    guard preset == .ollama || preset == .custom else { return true }
-    urlError = nil
-    if settings.llmBaseURL != urlDraft {
-      coordinator.updateSettings { $0.llmBaseURL = urlDraft }
-    }
-    return true
-  }
-
   private func refreshOllamaModels(silent: Bool) {
     let token = UUID()
     ollamaFetchToken = token
-    let trimmedDraft = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    let baseURL = trimmedDraft.isEmpty ? settings.effectiveLLMBaseURL : trimmedDraft
+    let baseURL = settings.effectiveLLMBaseURL
     let isLocal = ServiceEndpoint(baseURL)?.isLoopback == true
     if !silent {
       fetchingOllama = true
@@ -705,130 +490,12 @@ private struct PolishModelSection: View {
   }
 }
 
-// MARK: - Custom LLM unit price override
-
-private struct LLMPriceOverrideRow: View {
-  @ObservedObject var coordinator: DictationCoordinator
-  @State private var currency: BillingCurrency = .cny
-  @State private var inputRateText: String = ""
-  @State private var outputRateText: String = ""
-  @State private var isSyncing = false
-
-  private var settings: AppSettings { coordinator.settings }
-
-  private var overrideKey: String {
-    PricingCatalog.llmOverrideKey(
-      providerID: settings.llmProvider.rawValue,
-      modelID: settings.llmModel
-    )
-  }
-
-  private var hasOverride: Bool {
-    settings.priceOverrides[overrideKey] != nil
-  }
-
-  private var defaultCurrency: BillingCurrency {
-    if let rule = PricingCatalog.builtInLLMRule(provider: settings.llmProvider, modelID: settings.llmModel),
-       !rule.isFree {
-      return rule.currency
-    }
-    return settings.displayCurrency
-  }
-
-  var body: some View {
-    FieldRow(title: L("自定义单价", "Custom Rate"), detail: L("每百万 Token，留空恢复默认", "Per 1M tokens; leave blank for default")) {
-      HStack(spacing: 6) {
-        SegmentedControl(
-          selection: $currency,
-          options: [
-            SegmentOption(.cny, "¥"),
-            SegmentOption(.usd, "$"),
-          ],
-          size: .regular,
-          distribution: .fill
-        )
-        .frame(width: 68)
-
-        InputField(placeholder: L("输入", "Input"), text: $inputRateText, monospaced: true)
-
-        Text("/")
-          .font(.rowDetail)
-          .foregroundStyle(.tertiary)
-
-        InputField(placeholder: L("输出", "Output"), text: $outputRateText, monospaced: true)
-
-        if hasOverride {
-          IconButton(symbol: "arrow.uturn.backward", help: L("恢复默认单价", "Reset to Default Rate")) {
-            inputRateText = ""
-            outputRateText = ""
-            coordinator.updateSettings { $0.priceOverrides.removeValue(forKey: overrideKey) }
-          }
-        }
-      }
-    }
-    .onAppear { syncFromSettings() }
-    .onChange(of: overrideKey) { _, _ in syncFromSettings() }
-    .onChange(of: inputRateText) { _, _ in commitIfNeeded() }
-    .onChange(of: outputRateText) { _, _ in commitIfNeeded() }
-    .onChange(of: currency) { _, _ in commitIfNeeded() }
-  }
-
-  private func syncFromSettings() {
-    isSyncing = true
-    defer { DispatchQueue.main.async { isSyncing = false } }
-    if let ov = settings.priceOverrides[overrideKey] {
-      currency = ov.currency
-      inputRateText = PricingCatalog.trimRate(ov.primaryRate)
-      outputRateText = ov.secondaryRate.map { PricingCatalog.trimRate($0) } ?? ""
-    } else {
-      currency = defaultCurrency
-      inputRateText = ""
-      outputRateText = ""
-    }
-  }
-
-  private func commitIfNeeded() {
-    guard !isSyncing, settings.dictationEnabled else { return }
-    let inTrim = inputRateText.trimmingCharacters(in: .whitespacesAndNewlines)
-    let outTrim = outputRateText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-    if inTrim.isEmpty && outTrim.isEmpty {
-      if settings.priceOverrides[overrideKey] != nil {
-        coordinator.updateSettings { $0.priceOverrides.removeValue(forKey: overrideKey) }
-      }
-      return
-    }
-
-    let inVal: Double
-    if inTrim.isEmpty {
-      inVal = 0
-    } else if let parsed = Double(inTrim), (0...1_000_000).contains(parsed) {
-      inVal = parsed
-    } else {
-      return
-    }
-
-    let outVal: Double?
-    if outTrim.isEmpty {
-      outVal = nil
-    } else if let parsed = Double(outTrim), (0...1_000_000).contains(parsed) {
-      outVal = parsed
-    } else {
-      return
-    }
-
-    let target = CustomUnitPrice(currency: currency, primaryRate: inVal, secondaryRate: outVal)
-    if settings.priceOverrides[overrideKey] != target {
-      coordinator.updateSettings { $0.priceOverrides[overrideKey] = target }
-    }
-  }
-}
-
 // MARK: - Prompt
 
 private struct PromptSection: View {
   @ObservedObject var coordinator: DictationCoordinator
   let nav: NavigationModel
+  let endpoint: EndpointDraft
   @State private var showBuiltIn = false
   @State private var confirmOverwritePrompt = false
   @State private var confirmResetTemplate = false
@@ -871,6 +538,7 @@ private struct PromptSection: View {
           if hasCustomPromptEdits {
             confirmOverwritePrompt = true
           } else {
+            endpoint.flush(coordinator)
             let base = builtInPrompt
             coordinator.updateSettings {
               $0.customSystemPrompt = base
@@ -964,6 +632,7 @@ private struct PromptSection: View {
     .alert(L("覆盖现有自定义提示词？", "Replace Custom Prompt?"), isPresented: $confirmOverwritePrompt) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("覆盖并编辑", "Replace"), role: .destructive) {
+        endpoint.flush(coordinator)
         let base = builtInPrompt
         coordinator.updateSettings {
           $0.customSystemPrompt = base
@@ -988,7 +657,7 @@ private struct PromptSection: View {
 
 private struct PolishTester: View {
   @ObservedObject var coordinator: DictationCoordinator
-  let urlDraftFlusher: PolishURLDraftFlusher
+  let endpoint: EndpointDraft
   @State private var expanded = false
   @State private var input = L(
     "呃 那个我觉得今天这个会议讨论的方案 就是说 能不能先做个简单版本试试看",
@@ -998,8 +667,7 @@ private struct PolishTester: View {
   @State private var note: String?
   @State private var elapsedMs: Int?
   @State private var usage: LLMUsage?
-  @State private var running = false
-  @State private var runToken = UUID()
+  @State private var probe = EndpointProbe()
   @FocusState private var editorFocused: Bool
 
   var body: some View {
@@ -1067,11 +735,11 @@ private struct PolishTester: View {
             HStack(spacing: 10) {
               if let note { ResultLine(ok: false, text: note) }
               Spacer(minLength: 8)
-              if running { ProgressView().controlSize(.small) }
+              if probe.running { ProgressView().controlSize(.small) }
               Button(L("开始整理", "Polish")) { run() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(running || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(probe.running || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
           }
           .padding(Metrics.rowInset)
@@ -1082,11 +750,20 @@ private struct PolishTester: View {
     .onChange(of: coordinator.settings.polishMode) { _, _ in invalidateTest() }
     .onChange(of: coordinator.settings.llmProvider) { _, _ in invalidateTest() }
     .onChange(of: coordinator.settings.llmModel) { _, _ in invalidateTest() }
+    .onChange(of: coordinator.settings.openAIAuthMode) { _, _ in invalidateTest() }
+    .onChange(of: coordinator.settings.llmBaseURL) { _, newValue in
+      if probe.changed(to: newValue) {
+        invalidateTest()
+      }
+    }
+    .onChange(of: coordinator.settings.dictationEnabled) { _, enabled in
+      if !enabled { invalidateTest() }
+    }
+    .onDisappear { invalidateTest() }
   }
 
   private func invalidateTest() {
-    runToken = UUID()
-    running = false
+    probe.cancel()
     output = nil
     note = nil
     elapsedMs = nil
@@ -1141,22 +818,19 @@ private struct PolishTester: View {
   }
 
   private func run() {
-    urlDraftFlusher.flush?()
-    let token = UUID()
-    runToken = token
-    running = true
-    note = nil
-    usage = nil
-    let settings = coordinator.settings
+    invalidateTest()
     let text = input
     let started = Date()
-    Task {
-      let r = await AIPolishService.polish(rawText: text, settings: settings)
-      guard runToken == token else { return }
-      running = false
+    probe.run(.polish, draft: endpoint, store: coordinator) { settings in
+      await AIPolishService.polish(rawText: text, settings: settings)
+    } completion: { r in
       elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
       usage = r.usage
-      withAnimation(.snappy) { output = r.text }
+      if r.error == nil {
+        withAnimation(.snappy) { output = r.text }
+      } else {
+        output = nil
+      }
       note = r.error
     }
   }

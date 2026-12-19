@@ -8,7 +8,7 @@
 import AppKit
 
 final class SquirrelConfig {
-  private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
+  private let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   private(set) var isOpen = false
 
   private var cache: [String: Any] = [:]
@@ -31,6 +31,7 @@ final class SquirrelConfig {
   }
 
   func close() {
+    cache.removeAll()
     if isOpen {
       _ = rimeAPI.config_close(&config)
       baseConfig = nil
@@ -42,15 +43,22 @@ final class SquirrelConfig {
     close()
   }
 
-  func has(section: String) -> Bool {
+  func has(section: String, requiringContent: Bool = false) -> Bool {
     if isOpen {
       var iterator: RimeConfigIterator = .init()
       if rimeAPI.config_begin_map(&iterator, &config, section) {
-        rimeAPI.config_end(&iterator)
-        return true
+        defer { rimeAPI.config_end(&iterator) }
+        return !requiringContent || rimeAPI.config_next(&iterator)
       }
     }
     return false
+  }
+
+  // A schema may name a preset defined in the base configuration.
+  func hasColorScheme(_ name: String) -> Bool {
+    guard !name.isEmpty, !name.contains("/") else { return false }
+    return has(section: "preset_color_schemes/\(name)", requiringContent: true)
+      || baseConfig?.hasColorScheme(name) == true
   }
 
   func getBool(_ option: String) -> Bool? {
@@ -100,10 +108,13 @@ final class SquirrelConfig {
   }
 
   func getAppOptions(_ appName: String) -> [String: Bool] {
+    guard isOpen else { return [:] }
     let rootKey = "app_options/\(appName)"
     var appOptions = [String: Bool]()
     var iterator = RimeConfigIterator()
-    _ = rimeAPI.config_begin_map(&iterator, &config, rootKey)
+    guard rimeAPI.config_begin_map(&iterator, &config, rootKey) else {
+      return appOptions
+    }
     while rimeAPI.config_next(&iterator) {
       if let key = iterator.key, let path = iterator.path, let value = getBool(String(cString: path)) {
         appOptions[String(cString: key)] = value

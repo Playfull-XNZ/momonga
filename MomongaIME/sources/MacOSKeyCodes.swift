@@ -41,6 +41,10 @@ struct SquirrelKeycode {
         // lowercase -> Uppercase
         return keychar.uppercased().unicodeScalars.first!.value
       }
+      if keychar.isUppercase && shift && caps {
+        // Uppercase -> lowercase (CapsLock + Shift)
+        return keychar.lowercased().unicodeScalars.first!.value
+      }
 
       switch codeValue {
       case 0x20...0x7e:
@@ -73,21 +77,6 @@ struct SquirrelKeycode {
     UInt16(kVK_Command), UInt16(kVK_RightCommand),
     UInt16(kVK_Function)
   ]
-
-  static func inferModifierKeycode(from changes: NSEvent.ModifierFlags) -> UInt16? {
-    if changes.contains(.capsLock) {
-      return UInt16(kVK_CapsLock)
-    } else if changes.contains(.shift) {
-      return UInt16(kVK_Shift)
-    } else if changes.contains(.control) {
-      return UInt16(kVK_Control)
-    } else if changes.contains(.option) {
-      return UInt16(kVK_Option)
-    } else if changes.contains(.command) {
-      return UInt16(kVK_Command)
-    }
-    return nil
-  }
 
   private static let keycodeMappings: [Int: Int32] = [
     // modifiers

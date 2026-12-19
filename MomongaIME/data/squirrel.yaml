@@ -25,15 +25,16 @@ status_icon:
   show: false
 
 style:
-  color_scheme: native
+  # Native capsule styling is built in. Set these keys only to override it.
+  #color_scheme: native
   # Optional: define both light and dark color schemes to match system appearance
   #color_scheme: solarized_light
   #color_scheme_dark: solarized_dark
 
   # horizontal is Deprecated since 0.36, Squirrel 0.15, removed since 1.0.1
-  capsule: true
-  capsule_height: 28
-  capsule_width: 397
+  #capsule: true
+  #capsule_height: 28
+  #capsule_width: 397
   candidate_list_layout: linear  # stacked | linear
   text_orientation: horizontal  # horizontal | vertical
   inline_preedit: true
@@ -69,8 +70,8 @@ style:
 
   # adjust the base line of text
   #base_offset: 0
-  font_face: 'PingFangSC-Regular'
-  font_point: 16
+  #font_face: 'PingFangSC-Regular'
+  #font_point: 16
   #label_font_face: 'Avenir'
   #label_font_point: 12
   #comment_font_face: 'Avenir'

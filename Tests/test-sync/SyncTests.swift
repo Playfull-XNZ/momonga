@@ -100,6 +100,42 @@ enum SyncTests {
   }
 
   @MainActor
+  static func gates() async throws {
+    let delegate = SquirrelApplicationDelegate()
+    for flags in 1..<32 {
+      delegate.panel?.isVisible = flags & 1 != 0
+      delegate.rimeAPI.busy = flags & 2 != 0
+      let sync = SquirrelICloudSync(delegate: delegate, idle: { flags & 4 == 0 },
+        isDeploying: { flags & 8 != 0 }, isDictationActive: { flags & 16 != 0 })
+      precondition(sync.timeoutForTest == 60)
+      sync.checkAndSyncIfNeeded()
+      precondition(!sync.checking && delegate.rimeAPI.calls == 0)
+    }
+    delegate.panel?.isVisible = false
+    delegate.rimeAPI.busy = false
+    let lock = user.appendingPathComponent(SquirrelICloudSync.lockFileName)
+    let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+    let sync = SquirrelICloudSync(delegate: delegate, idle: { true })
+    sync.checkAndSyncIfNeeded()
+    try await wait { !sync.checking }
+    precondition(delegate.rimeAPI.calls == 0 && sync.progress.retryAfter == nil)
+    close(fd)
+    try fm.removeItem(at: lock)
+    try fm.createSymbolicLink(at: lock, withDestinationURL: user.appendingPathComponent("installation.yaml"))
+    sync.checkAndSyncIfNeeded()
+    try await wait { !sync.checking }
+    precondition(delegate.rimeAPI.calls == 0 && sync.progress.retryAfter != nil)
+    try fm.removeItem(at: lock)
+    var preparing = false
+    let reentrant = SquirrelICloudSync(delegate: delegate, idle: { true },
+      isDictationActive: { preparing }, prepareForSync: { preparing = true })
+    reentrant.checkAndSyncIfNeeded()
+    try await wait { !reentrant.checking }
+    precondition(preparing && delegate.rimeAPI.calls == 0)
+  }
+
+  @MainActor
   static func lifecycleTests() async throws {
     for scenario in ["refused", "failure", "timeout", "no-start", "no-export", "maintenance", "stopped", "complete"] {
       let delegate = SquirrelApplicationDelegate()
@@ -144,7 +180,13 @@ enum SyncTests {
     try put(user.appendingPathComponent("installation.yaml"),
             "installation_id: local\nsync_dir: \"\(directory.path)\"\n")
     try scanTests()
+    try await gates()
     try await lifecycleTests()
     print("Sync tests passed")
   }
+}
+
+extension SquirrelICloudSync {
+  var checking: Bool { checkID != nil }
+  var timeoutForTest: TimeInterval { timeout }
 }

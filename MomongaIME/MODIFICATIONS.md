@@ -2,6 +2,16 @@
 
 Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squirrel) in this directory. Upstream Squirrel is licensed under the [GNU General Public License, version 3](LICENSE.txt). The original copyright notices and [upstream README](UPSTREAM.md) are retained. Momonga is maintained independently.
 
+## Changes on 2026-12-19
+
+- Share the AppKit capsule and glass background with the settings preview. Fall back to built-in styling when a configuration or a named preset is missing.
+- Use the system accent for native capsule selection, scale number labels and preserve explicit theme overrides.
+- Require an enabled parent source before selecting an input mode and prefer enabled entries in a duplicate catalog.
+- Validate caret geometry and window identity before reusing cached placement.
+- Reuse capsule geometry when only the selection changes. Keep candidate indices and hit testing in sync.
+- Clear the previous client's dictation preview on focus changes and recheck the active controller after callbacks.
+- Retain the X11 key definitions used by the frontend and check their values against the bundled librime.
+
 ## Changes through 2026-12-18
 
 The comparison baseline is [Squirrel 1.1.2, 2026-11-27](https://github.com/rime/squirrel/tree/5304e300cf5c57eb25b0541440aaf3c9921168b6). The imported source tree has no upstream commit ancestry in this repository. This revision identifies the runtime build and a reference for reviewing changes.

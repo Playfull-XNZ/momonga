@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(mktemp -d /private/tmp/momonga-local-asr.XXXXXXXX)"
 trap 'rm -rf "$root"' EXIT
-mkdir "$root/tmp"
-export TMPDIR="$root/tmp/"
+mkdir -p "$root/home" "$root/tmp"
+export HOME="$root/home" CFFIXED_USER_HOME="$root/home" TMPDIR="$root/tmp/"
 cp -R Momonga/Resources/Runtime "$root/Runtime"
 python="$(xcrun --find python3)"
 "$python" -I - "$root/Runtime" <<'PY'
@@ -18,6 +18,12 @@ PY
 cat > "$root/fixture.py" <<'PY'
 import json, signal, sys, time
 scenario = sys.argv[1]
+if scenario.startswith('/'):
+    import fcntl, os
+    # A second live model would fail to obtain this exclusive lock.
+    token = open(os.path.join(os.path.dirname(scenario), 'worker.lock'), 'w')
+    fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    scenario = os.path.basename(scenario)
 if scenario == 'no-handshake':
     time.sleep(8)
 if scenario == 'no-response':
@@ -28,7 +34,9 @@ if scenario == 'no-read':
 for line in sys.stdin:
     if scenario == 'no-response':
         time.sleep(8)
-    print(json.dumps({"text": "ready"}), flush=True)
+    print(json.dumps({"text": scenario if scenario.startswith("replacement-") else "ready"}), flush=True)
 PY
-swiftc -larchive -lz Momonga/Sources/{QwenLocalASRProvider,UpdateArchive,ASRProvider,L10n,Models,KeychainStore,ServiceEndpoint}.swift Tests/test-local-asr.swift -o "$root/test"
+"$python" -I -S Tests/WorkerProperties.py "$root"
+cat Momonga/Sources/QwenLocalASRProvider.swift Tests/LocalModelProperties.swift > "$root/Local.swift"
+swiftc -D MOMONGA_TESTS -larchive -lz "$root/Local.swift" Tests/AppleSpeechFixture.swift Momonga/Sources/AppleLocalASRProvider.swift Momonga/Sources/{UpdateArchive,ASRProvider,L10n,Models,KeychainStore,ServiceEndpoint}.swift Tests/test-local-asr.swift -o "$root/test"
 "$root/test" "$root" "$python"

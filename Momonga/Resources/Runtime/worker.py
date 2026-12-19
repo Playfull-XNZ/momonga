@@ -19,6 +19,19 @@ if not os.path.isdir(model_path):
 
 model = None
 mlx_whisper_mod = None
+mx = None
+
+def _clear_mlx_cache():
+    if mx is not None:
+        try:
+            mx.clear_cache()
+        except AttributeError:
+            try:
+                mx.metal.clear_cache()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
 if family == "qwen3ASR":
     try:
@@ -71,6 +84,7 @@ if family == "qwen3ASR":
                 _load_q(encoder, "audio_tower.")
                 decoder = _QuantizedTextDecoder(config.text_decoder)
                 _load_q(decoder, "model.")
+                del raw
                 tokenizer = Tokenizer(p)
                 model = Qwen3ASR(config, encoder, decoder, tokenizer)
             else:
@@ -81,6 +95,7 @@ if family == "qwen3ASR":
 elif family == "mlxWhisper":
     try:
         with contextlib.redirect_stdout(sys.stderr):
+            import mlx.core as mx
             import mlx_whisper
             mlx_whisper_mod = mlx_whisper
     except Exception as e:
@@ -90,6 +105,7 @@ else:
     emit({"error": f"Unsupported local model type: {family}"})
     sys.exit(1)
 
+_clear_mlx_cache()
 emit({"ready": True})
 
 for raw in sys.stdin:
@@ -125,3 +141,5 @@ for raw in sys.stdin:
         emit({"text": txt})
     except Exception as e:
         emit({"error": str(e)})
+    finally:
+        _clear_mlx_cache()

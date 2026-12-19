@@ -19,6 +19,65 @@ struct PolishResult {
 }
 
 enum AIPolishService {
+  static func completionRequest(endpoint serviceEndpoint: ServiceEndpoint, settings: AppSettings, model: String,
+                                systemPrompt: String, text trimmed: String, apiKey: String) -> URLRequest? {
+    let lowerModel = model.lowercased()
+    let isOpenAIReasoning = settings.llmProvider == .openai && (
+      lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") ||
+      lowerModel.hasPrefix("o4") || lowerModel.hasPrefix("gpt-5")
+    )
+    let disableVolcArkThinking = settings.llmProvider == .volcArk && lowerModel.contains("seed-1-6")
+    let isReasoningModel = isOpenAIReasoning
+      || lowerModel.contains("deepseek-r1")
+      || lowerModel.contains("deepseek-reasoner")
+      || lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4")
+      || lowerModel.contains("/o1") || lowerModel.contains("/o3") || lowerModel.contains("/o4")
+      || lowerModel.contains("qwq")
+      || lowerModel.contains("thinking")
+      || (lowerModel.contains("seed-1-6") && !disableVolcArkThinking)
+      || (lowerModel.contains("gemini-2.5") && !lowerModel.contains("lite"))
+    var body: [String: Any] = [
+      "model": model,
+      "messages": [
+        ["role": "system", "content": systemPrompt],
+        ["role": "user", "content": trimmed]
+      ]
+    ]
+    if !isOpenAIReasoning {
+      body["temperature"] = settings.llmTemperature
+    }
+    if settings.llmProvider == .openrouter {
+      body["usage"] = ["include": true]
+    }
+    if settings.llmProvider == .ollama && lowerModel.contains("qwen3") {
+      body["reasoning_effort"] = "none"
+    }
+    if disableVolcArkThinking {
+      body["thinking"] = ["type": "disabled"]
+    }
+
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+
+    var req = URLRequest(url: serviceEndpoint.url)
+    req.httpMethod = "POST"
+    if isReasoningModel {
+      req.timeoutInterval = 45.0
+    } else if settings.llmProvider == .ollama || serviceEndpoint.isLoopback {
+      req.timeoutInterval = 30.0
+    } else {
+      req.timeoutInterval = 20.0
+    }
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if !apiKey.isEmpty {
+      req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+    }
+    if settings.llmProvider == .openrouter {
+      req.setValue("Momonga", forHTTPHeaderField: "X-Title")
+    }
+    req.httpBody = jsonData
+    return req
+  }
+
   static func polish(
     rawText: String,
     settings: AppSettings,
@@ -105,8 +164,6 @@ enum AIPolishService {
         usage: nil
       )
     }
-    let endpoint = serviceEndpoint.url
-
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else {
       return PolishResult(
@@ -118,45 +175,13 @@ enum AIPolishService {
     }
 
     let systemPrompt = settings.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
-    let lowerModel = model.lowercased()
-    let isOpenAIReasoning = settings.llmProvider == .openai && (
-      lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") ||
-      lowerModel.hasPrefix("o4") || lowerModel.hasPrefix("gpt-5")
-    )
-    var body: [String: Any] = [
-      "model": model,
-      "messages": [
-        ["role": "system", "content": systemPrompt],
-        ["role": "user", "content": trimmed]
-      ]
-    ]
-    if !isOpenAIReasoning {
-      body["temperature"] = settings.llmTemperature
-    }
-    if settings.llmProvider == .openrouter {
-      body["usage"] = ["include": true]
-    }
-    if settings.llmProvider == .ollama && lowerModel.contains("qwen3") {
-      body["think"] = false
-    }
-
-    guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else {
+    guard let req = completionRequest(endpoint: serviceEndpoint, settings: settings, model: model,
+                                      systemPrompt: systemPrompt, text: trimmed, apiKey: apiKey) else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"), usage: nil)
     }
 
-    var req = URLRequest(url: endpoint)
-    req.httpMethod = "POST"
-    req.timeoutInterval = (settings.llmProvider == .ollama || serviceEndpoint.isLoopback) ? 30.0 : 15.0
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    if !apiKey.isEmpty {
-      req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-    }
-    if settings.llmProvider == .openrouter {
-      req.setValue("Momonga", forHTTPHeaderField: "X-Title")
-    }
-    req.httpBody = jsonData
-
     do {
+      try Task.checkCancellation()
       let (data, resp) = try await ServiceTransport.session(for: serviceEndpoint).data(for: req)
       guard let http = resp as? HTTPURLResponse else {
         return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"), usage: nil)
@@ -233,6 +258,8 @@ enum AIPolishService {
         error: nil,
         usage: llmUsage
       )
+    } catch is CancellationError {
+      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"), usage: nil)
     } catch {
       return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
     }
@@ -297,6 +324,12 @@ enum AIPolishService {
 
   // MARK: - OpenAI OAuth ("Sign in with ChatGPT" -> /v1/responses SSE)
 
+  private enum OAuthStreamOutcome: Sendable {
+    case completed(text: String, inputTokens: Int?, outputTokens: Int?, cachedTokens: Int?)
+    case failed(message: String)
+    case incomplete
+  }
+
   private static func polishWithOpenAIOAuth(
     trimmed: String,
     settings: AppSettings,
@@ -306,13 +339,6 @@ enum AIPolishService {
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
     let systemPrompt = settings.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
-
-    var accessToken: String
-    do {
-      accessToken = try await OpenAIOAuthManager.validAccessToken()
-    } catch {
-      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
-    }
 
     guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"), usage: nil)
@@ -331,7 +357,7 @@ enum AIPolishService {
       return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"), usage: nil)
     }
 
-    func buildRequest(token: String) -> URLRequest {
+    @Sendable func buildRequest(token: String) -> URLRequest {
       var req = URLRequest(url: endpoint)
       req.httpMethod = "POST"
       req.timeoutInterval = 30.0
@@ -343,74 +369,75 @@ enum AIPolishService {
     }
 
     do {
-      var (bytes, resp) = try await ServiceTransport.session.bytes(for: buildRequest(token: accessToken))
-      if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-        // Retry once with a forced refresh in case the access token was revoked server-side before expiry.
-        do {
+      let outcome = try await AsyncTimeout.run(seconds: 45) { () async throws -> OAuthStreamOutcome in
+        var accessToken = try await OpenAIOAuthManager.validAccessToken()
+        try Task.checkCancellation()
+        var (bytes, resp) = try await ServiceTransport.session.bytes(for: buildRequest(token: accessToken))
+        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+          // Retry once with a forced refresh in case the access token was revoked server-side before expiry.
           accessToken = try await OpenAIOAuthManager.forceRefreshAccessToken()
+          try Task.checkCancellation()
           (bytes, resp) = try await ServiceTransport.session.bytes(for: buildRequest(token: accessToken))
-        } catch {
-          return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
         }
-      }
-      guard let http = resp as? HTTPURLResponse else {
-        return PolishResult(text: trimmed, usedLLM: false, error: L("无效响应", "Invalid response"), usage: nil)
-      }
-      guard (200...299).contains(http.statusCode) else {
-        var errData = Data()
-        for try await byte in bytes {
-          errData.append(byte)
-          if errData.count >= 4096 { break }
+        guard let http = resp as? HTTPURLResponse else {
+          return .failed(message: L("无效响应", "Invalid response"))
         }
-        if let detail = extractAPIErrorMessage(from: errData) {
-          return PolishResult(
-            text: trimmed,
-            usedLLM: false,
-            error: L("ChatGPT 请求失败（\(http.statusCode)）：\(detail)", "ChatGPT request failed (\(http.statusCode)): \(detail)"),
-            usage: nil
-          )
+        guard (200...299).contains(http.statusCode) else {
+          var errData = Data()
+          for try await byte in bytes {
+            try Task.checkCancellation()
+            errData.append(byte)
+            if errData.count >= 4096 { break }
+          }
+          if let detail = extractAPIErrorMessage(from: errData) {
+            return .failed(message: L("ChatGPT 请求失败（\(http.statusCode)）：\(detail)", "ChatGPT request failed (\(http.statusCode)): \(detail)"))
+          }
+          return .failed(message: L("ChatGPT 请求失败（\(http.statusCode)）", "ChatGPT request failed (\(http.statusCode))"))
         }
-        return PolishResult(
-          text: trimmed,
-          usedLLM: false,
-          error: L("ChatGPT 请求失败（\(http.statusCode)）", "ChatGPT request failed (\(http.statusCode))"),
-          usage: nil
+
+        var stream = ResponseStream()
+        for try await line in bytes.lines {
+          try Task.checkCancellation()
+          stream.consume(line)
+          if stream.ended { break }
+        }
+        guard let rawOut = stream.completedText else {
+          if let errMsg = stream.errorMessage, !errMsg.isEmpty {
+            return .failed(message: L("ChatGPT 整理失败：\(errMsg)", "ChatGPT polish failed: \(errMsg)"))
+          }
+          return .incomplete
+        }
+        return .completed(
+          text: rawOut,
+          inputTokens: stream.inputTokens,
+          outputTokens: stream.outputTokens,
+          cachedTokens: stream.cachedTokens
         )
       }
 
-      var stream = ResponseStream()
-      for try await line in bytes.lines {
-        stream.consume(line)
-        if stream.ended { break }
-      }
-      guard let rawOut = stream.completedText else {
-        if let errMsg = stream.errorMessage, !errMsg.isEmpty {
-          return PolishResult(
-            text: trimmed,
-            usedLLM: false,
-            error: L("ChatGPT 整理失败：\(errMsg)", "ChatGPT polish failed: \(errMsg)"),
-            usage: nil
-          )
-        }
+      switch outcome {
+      case .failed(let message):
+        return PolishResult(text: trimmed, usedLLM: false, error: message, usage: nil)
+      case .incomplete:
         return incompleteResult(trimmed)
+      case .completed(let rawOut, let inputTokens, let outputTokens, let cachedTokens):
+        let pTok = inputTokens ?? max(1, Int(Double(systemPrompt.count + trimmed.count) * 0.7))
+        let cTok = outputTokens ?? max(1, Int(Double(rawOut.count) * 0.7))
+        let llmUsage = LLMUsage(
+          providerID: LLMProviderPreset.openai.rawValue,
+          modelID: effectiveModel,
+          promptTokens: pTok,
+          cachedPromptTokens: cachedTokens,
+          completionTokens: cTok,
+          isEstimatedTokens: inputTokens == nil || outputTokens == nil,
+          costMicros: nil,
+          currency: settings.displayCurrency,
+          accuracy: .subscription
+        )
+        return PolishResult(text: rawOut, usedLLM: true, error: nil, usage: llmUsage)
       }
-      let inputTokens = stream.inputTokens
-      let outputTokens = stream.outputTokens
-      let cachedTokens = stream.cachedTokens
-      let pTok = inputTokens ?? max(1, Int(Double(systemPrompt.count + trimmed.count) * 0.7))
-      let cTok = outputTokens ?? max(1, Int(Double(rawOut.count) * 0.7))
-      let llmUsage = LLMUsage(
-        providerID: LLMProviderPreset.openai.rawValue,
-        modelID: effectiveModel,
-        promptTokens: pTok,
-        cachedPromptTokens: cachedTokens,
-        completionTokens: cTok,
-        isEstimatedTokens: inputTokens == nil || outputTokens == nil,
-        costMicros: nil,
-        currency: settings.displayCurrency,
-        accuracy: .subscription
-      )
-      return PolishResult(text: rawOut, usedLLM: true, error: nil, usage: llmUsage)
+    } catch is CancellationError {
+      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"), usage: nil)
     } catch {
       return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
     }
@@ -422,7 +449,8 @@ enum AIPolishService {
 
   static func completedChatText(_ object: [String: Any]) -> String? {
     guard let choice = (object["choices"] as? [[String: Any]])?.first,
-          choice["finish_reason"] as? String == "stop",
+          let reason = (choice["finish_reason"] as? String)?.lowercased(),
+          ["stop", "end_turn", "eos"].contains(reason),
           let message = choice["message"] as? [String: Any],
           (message["refusal"] as? String ?? "").isEmpty,
           let content = message["content"] as? String else { return nil }
@@ -446,7 +474,10 @@ enum AIPolishService {
       if data.isEmpty { return }
       if data == "[DONE]" { ended = true; return }
       guard let ev = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any],
-            let type = ev["type"] as? String else { ended = true; return }
+            let type = ev["type"] as? String else {
+        // Ignore non-JSON keepalive / ping data lines rather than aborting the SSE stream.
+        return
+      }
       switch type {
       case "response.output_text.delta":
         delta += ev["delta"] as? String ?? ""
@@ -580,28 +611,20 @@ enum AIPolishService {
         )
       }
 
-      let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
       let instructions = buildCompactAppleIntelligenceInstructions(
         settings: settings,
         activeMode: activeMode,
         frontAppBundleID: frontAppBundleID
       )
-      let session = LanguageModelSession(model: model, instructions: instructions)
-      let options = GenerationOptions(temperature: settings.llmTemperature)
+      let temperature = settings.llmTemperature
 
       do {
-        let content = try await withThrowingTaskGroup(of: String.self) { group in
-          group.addTask {
-            let response = try await session.respond(to: trimmed, options: options)
-            return response.content
-          }
-          group.addTask {
-            try await Task.sleep(for: .seconds(20))
-            throw URLError(.timedOut)
-          }
-          guard let first = try await group.next() else { throw URLError(.timedOut) }
-          group.cancelAll()
-          return first
+        let content = try await AsyncTimeout.run(seconds: 20) {
+          let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+          let session = LanguageModelSession(model: model, instructions: instructions)
+          let options = GenerationOptions(temperature: temperature)
+          let response = try await session.respond(to: trimmed, options: options)
+          return response.content
         }
         let cleaned = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return incompleteResult(trimmed) }
@@ -642,6 +665,8 @@ enum AIPolishService {
           error: L("Apple 智能整理失败：\(detail)", "Apple Intelligence failed: \(detail)"),
           usage: nil
         )
+      } catch is CancellationError {
+        return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"), usage: nil)
       } catch {
         return PolishResult(
           text: trimmed,
@@ -697,20 +722,20 @@ enum AIPolishService {
   // MARK: - Private Helpers
 
   static func stripThinkingTags(_ text: String) -> String {
-    guard text.contains("<think>") || text.contains("</think>") else { return text }
+    guard text.contains("<think>") else { return text }
     var result = text
-    while let start = result.range(of: "<think>"),
-          let end = result.range(of: "</think>", range: start.upperBound..<result.endIndex) {
-      result.removeSubrange(start.lowerBound..<end.upperBound)
-    }
-    // Some local/hosted reasoning servers put "<think>" in the prompt template and only emit "...reasoning...</think>answer".
-    if !result.contains("<think>"), let orphanClose = result.range(of: "</think>") {
-      result.removeSubrange(result.startIndex..<orphanClose.upperBound)
-    }
-    // Only strip an unclosed <think> if it begins the response (avoid truncating literal "<think>" in user dictation).
-    let trimmedLeading = result.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmedLeading.hasPrefix("<think>"), let open = result.range(of: "<think>") {
-      result.removeSubrange(open.lowerBound..<result.endIndex)
+    while true {
+      let trimmedLeading = result.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmedLeading.hasPrefix("<think>"), let start = result.range(of: "<think>") else {
+        break
+      }
+      if let end = result.range(of: "</think>", range: start.upperBound..<result.endIndex) {
+        result.removeSubrange(result.startIndex..<end.upperBound)
+      } else {
+        // Unclosed leading <think> block (model exhausted reasoning without emitting answer).
+        result.removeSubrange(start.lowerBound..<result.endIndex)
+        break
+      }
     }
     return result
   }

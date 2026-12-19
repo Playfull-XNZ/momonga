@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import Carbon
+import Darwin
 import Foundation
 import os
 
@@ -81,6 +82,8 @@ final class DictationCoordinator: ObservableObject {
   private var activeStartTask: Task<StartSessionOutcome, Never>?
   private var activeProcessingTask: Task<Void, Never>?
   private var retryCommitTask: Task<Void, Never>?
+  private var quickInsertTestTask: Task<Void, Never>?
+  private var retryCommitGeneration: UInt64 = 0
   private var inFlightProcessingASR: ASRSession?
   private var inFlightPrep: IMKPrepareResult?
   private var processingGeneration: UInt64 = 0
@@ -90,8 +93,13 @@ final class DictationCoordinator: ObservableObject {
   private var silenceWatchTimer: Timer?
   private var lastVoiceActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
   private var workspaceObservers: [NSObjectProtocol] = []
+  private var distributedObservers: [NSObjectProtocol] = []
 
   private var sessionStartTime: Date = Date()
+  private var sessionTargetPID: pid_t = 0
+  private var sessionTargetBundle: String = ""
+  private var sessionWorkspaceSwitched = false
+  private var sessionTriggeredByFn = false
   private var preparedContext: IMKPrepareResult?
   private var latestPartialText: String = ""
   private var latestPartialSeq: UInt64 = 0
@@ -101,7 +109,7 @@ final class DictationCoordinator: ObservableObject {
 
   private var fallbackText: String = ""
   private var activeFallbackID: UUID?
-  private var lastFallbackContext: (text: String, prep: IMKPrepareResult, recordID: UUID)?
+  private var lastFallbackContext: (text: String, prep: IMKPrepareResult, recordID: UUID, alreadyCopied: Bool)?
   private var isFallbackVisible = false
 
   private var shortcutSession = DictationShortcutSession.idle
@@ -110,7 +118,8 @@ final class DictationCoordinator: ObservableObject {
 
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
-      isFallbackVisible || applyingConfiguration || termWriter != nil || capturingShortcut
+      quickInsertTestTask != nil || isFallbackVisible || applyingConfiguration ||
+      termWriter != nil || capturingShortcut
   }
 
   init() {
@@ -135,6 +144,10 @@ final class DictationCoordinator: ObservableObject {
     for obs in workspaceObservers {
       center.removeObserver(obs)
     }
+    let distributedCenter = DistributedNotificationCenter.default()
+    for obs in distributedObservers {
+      distributedCenter.removeObserver(obs)
+    }
   }
 
   /// Called from `applicationWillTerminate` to ensure system audio volume and input source are restored synchronously.
@@ -151,35 +164,32 @@ final class DictationCoordinator: ObservableObject {
 
   var isRimeDraftDirty: Bool { rimeDraft != rimeSnapshot }
 
-  var isAppearanceAtDefault: Bool {
-    let def = RimeSettingsSnapshot()
-    let cur = rimeDraft
-    return cur.capsuleEnabled == def.capsuleEnabled
-      && cur.capsulePlacement == def.capsulePlacement
-      && cur.capsuleWidth == def.capsuleWidth
-      && cur.capsuleHeight == def.capsuleHeight
-      && cur.fontFace == def.fontFace
-      && cur.fontPoint == def.fontPoint
-      && cur.pageSize == def.pageSize
-      && cur.capsuleShowChevron == def.capsuleShowChevron
-      && cur.hideMenuStatusIcon == def.hideMenuStatusIcon
-      && cur.hideStatusPopup == def.hideStatusPopup
-  }
+  var isAppearanceAtDefault: Bool { rimeDraft.isAppearanceAtDefault }
 
   var isInputMethodAtDefault: Bool {
     let def = RimeSettingsSnapshot()
     let cur = rimeDraft
-    return cur.shiftLAction == def.shiftLAction
-      && cur.shiftRAction == def.shiftRAction
-      && cur.capsLockAction == def.capsLockAction
-      && cur.pagingKeyPreset == def.pagingKeyPreset
-      && cur.emojiEnabled == def.emojiEnabled
-      && cur.backtickMiddleDot == def.backtickMiddleDot
-      && cur.contextualSuggestions == def.contextualSuggestions
-      && cur.enableCorrection == def.enableCorrection
-      && cur.contextReorderEnabled == def.contextReorderEnabled
-      && cur.userDictGuardMinCommits == def.userDictGuardMinCommits
-      && cur.asciiModeApps == def.asciiModeApps
+    guard cur.shiftLAction == def.shiftLAction,
+          cur.shiftRAction == def.shiftRAction,
+          cur.capsLockAction == def.capsLockAction,
+          cur.asciiModeApps == def.asciiModeApps else {
+      return false
+    }
+    switch WanxiangUpdateManager.shared.activeScheme {
+    case .wanxiang:
+      return cur.pagingKeyPreset == def.pagingKeyPreset
+        && cur.emojiEnabled == def.emojiEnabled
+        && cur.backtickMiddleDot == def.backtickMiddleDot
+        && cur.contextualSuggestions == def.contextualSuggestions
+        && cur.enableCorrection == def.enableCorrection
+        && cur.contextReorderEnabled == def.contextReorderEnabled
+        && (!rimeSupportsWordGuard || cur.userDictGuardMinCommits == def.userDictGuardMinCommits)
+    case .ice:
+      return cur.pagingKeyPreset == def.pagingKeyPreset
+        && cur.emojiEnabled == def.emojiEnabled
+    case nil:
+      return true
+    }
   }
 
   func refreshSystemStatus() {
@@ -188,6 +198,7 @@ final class DictationCoordinator: ObservableObject {
     let wasClean = (rimeDraft == rimeSnapshot)
     rimeSnapshot = fresh
     if wasClean { rimeDraft = fresh }
+    else { rimeDraft.hasAppearanceOverrides = fresh.hasAppearanceOverrides }
     rimeSupportsWordGuard = RimeConfigManager.shared.supportsWordGuard
   }
 
@@ -204,6 +215,7 @@ final class DictationCoordinator: ObservableObject {
     let fresh = RimeConfigManager.shared.loadSnapshot()
     rimeSnapshot = fresh
     if rimeDraft == submitted { rimeDraft = fresh }
+    else { rimeDraft.hasAppearanceOverrides = fresh.hasAppearanceOverrides }
     return true
   }
 
@@ -212,32 +224,10 @@ final class DictationCoordinator: ObservableObject {
     guard !applyingConfiguration else { return false }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
-    let def = RimeSettingsSnapshot()
-    var target = rimeSnapshot
-    target.capsuleEnabled = def.capsuleEnabled
-    target.capsulePlacement = def.capsulePlacement
-    target.capsuleWidth = def.capsuleWidth
-    target.capsuleHeight = def.capsuleHeight
-    target.fontFace = def.fontFace
-    target.fontPoint = def.fontPoint
-    target.pageSize = def.pageSize
-    target.capsuleShowChevron = def.capsuleShowChevron
-    target.hideMenuStatusIcon = def.hideMenuStatusIcon
-    target.hideStatusPopup = def.hideStatusPopup
-    guard await RimeConfigManager.shared.saveAndReload(target) else { return false }
+    guard await RimeConfigManager.shared.saveAndReload(RimeSettingsSnapshot(), resetting: .appearance) else { return false }
     let fresh = RimeConfigManager.shared.loadSnapshot()
     rimeSnapshot = fresh
-    // Reset only appearance fields in rimeDraft so unsaved Pinyin & Keys edits are preserved.
-    rimeDraft.capsuleEnabled = fresh.capsuleEnabled
-    rimeDraft.capsulePlacement = fresh.capsulePlacement
-    rimeDraft.capsuleWidth = fresh.capsuleWidth
-    rimeDraft.capsuleHeight = fresh.capsuleHeight
-    rimeDraft.fontFace = fresh.fontFace
-    rimeDraft.fontPoint = fresh.fontPoint
-    rimeDraft.pageSize = fresh.pageSize
-    rimeDraft.capsuleShowChevron = fresh.capsuleShowChevron
-    rimeDraft.hideMenuStatusIcon = fresh.hideMenuStatusIcon
-    rimeDraft.hideStatusPopup = fresh.hideStatusPopup
+    rimeDraft.copyAppearance(from: fresh)
     return true
   }
 
@@ -263,6 +253,7 @@ final class DictationCoordinator: ObservableObject {
     let fresh = RimeConfigManager.shared.loadSnapshot()
     rimeSnapshot = fresh
     // Reset only Pinyin & Keys fields in rimeDraft so unsaved Appearance edits are preserved.
+    rimeDraft.hasAppearanceOverrides = fresh.hasAppearanceOverrides
     rimeDraft.shiftLAction = fresh.shiftLAction
     rimeDraft.shiftRAction = fresh.shiftRAction
     rimeDraft.capsLockAction = fresh.capsLockAction
@@ -293,7 +284,7 @@ final class DictationCoordinator: ObservableObject {
     let backedUp = await Task.detached(priority: .userInitiated) {
       manager.createSafetyBackup()
     }.value
-    guard backedUp, await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetAllSchemes: true) else { return false }
+    guard backedUp, await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetting: .all) else { return false }
     updateSettings { $0 = fresh }
     rimeSnapshot = manager.loadSnapshot()
     rimeDraft = rimeSnapshot
@@ -408,6 +399,7 @@ final class DictationCoordinator: ObservableObject {
   func suspendHotKeyForRecording() {
     capturingShortcut = true
     hotKeyManager.unregisterMain()
+    hotKeyManager.unregisterEscape()
   }
 
   func resumeHotKeyAfterRecording() {
@@ -481,6 +473,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func repolishRecord(_ recordID: UUID, mode: PolishMode) async -> String? {
+    SecretFieldFlusher.flushAll()
     guard settings.dictationEnabled else { return nil }
     guard let idx = history.firstIndex(where: { $0.id == recordID }) else { return nil }
     let record = history[idx]
@@ -492,6 +485,7 @@ final class DictationCoordinator: ObservableObject {
       modeOverride: mode,
       frontAppBundleID: record.appBundleID
     )
+    guard !Task.isCancelled else { return nil }
     if let freshIdx = history.firstIndex(where: { $0.id == recordID }) {
       if let err = res.error {
         history[freshIdx].polishError = err
@@ -518,31 +512,65 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func triggerQuickInsertTest() {
-    guard !applyingConfiguration, !isRecordingSessionActive, !isProcessing, retryCommitTask == nil else { return }
-    Task {
-      let prep = await imkBridge.prepare(switchNow: true)
+    guard !applyingConfiguration, !isRecordingSessionActive, !isProcessing,
+          retryCommitTask == nil, quickInsertTestTask == nil else { return }
+    if isFallbackVisible { dismissFallbackAndHideHUD() }
+    quickInsertTestTask = Task { [weak self] in
+      defer { self?.quickInsertTestTask = nil }
+      guard let self else { return }
+      let prep = await self.imkBridge.prepare(switchNow: true)
+      guard !Task.isCancelled, !self.isRecordingSessionActive else {
+        self.imkBridge.restore(prep)
+        return
+      }
       let testText = L("这是一次小飞鼠语音输入测试。", "This is a Momonga voice input test.")
       if !prep.ok {
-        hud.showFallback(
+        self.hud.showFallback(
           text: L("无法定位输入光标，请先点击任意输入框后再测试。", "No text cursor found. Click any text field and try again."),
           title: Self.friendlyFailureTitle(for: prep.reason),
           isError: true,
-          placement: settings.hudScreenPlacement,
+          placement: self.settings.hudScreenPlacement,
           autoDismissSeconds: 3.5
         )
         return
       }
-      let res = await imkBridge.commit(text: testText, prep: prep)
+      let res = await self.imkBridge.commit(text: testText, prep: prep)
+      guard !Task.isCancelled, !self.isRecordingSessionActive else { return }
       if res.ok {
-        dismissFallbackAndHideHUD()
+        self.dismissFallbackAndHideHUD()
       } else {
-        hud.showFallback(
+        self.hud.showFallback(
           text: L("测试文本未能自动填入，请确认当前光标位于可编辑输入框中。", "Could not insert the test text. Make sure the cursor is inside an editable field."),
           title: Self.friendlyFailureTitle(for: res.reason),
           isError: true,
-          placement: settings.hudScreenPlacement,
+          placement: self.settings.hudScreenPlacement,
           autoDismissSeconds: 3.5
         )
+      }
+    }
+  }
+
+  /// Give ordinary activation 120 ms to succeed before asking Workspace to open the app.
+  static func activateRetryTarget(
+    activate: () -> Void, frontmost: () -> Bool, valid: () -> Bool, reopen: @MainActor () async -> Void,
+    now: () -> TimeInterval, wait: @MainActor (Int) async -> Void
+  ) async {
+    guard !Task.isCancelled, valid() else { return }
+    let start = now()
+    activate()
+    var reopened = false
+    while !Task.isCancelled && valid() {
+      if frontmost() {
+        await wait(30)
+        return
+      }
+      let elapsed = now() - start
+      if elapsed >= 0.45 { return }
+      if !reopened && elapsed >= 0.12 {
+        reopened = true
+        await reopen()
+      } else {
+        await wait(25)
       }
     }
   }
@@ -550,38 +578,72 @@ final class DictationCoordinator: ObservableObject {
   func retryCommitFallback() {
     guard let ctx = lastFallbackContext else { return }
     let bundleID = ctx.prep.frontApp
+    let expectedPID = ctx.prep.pid
     let text = ctx.text
     let recordID = ctx.recordID
-
-    if !bundleID.isEmpty,
-       let app = NSRunningApplication(processIdentifier: ctx.prep.pid), app.bundleIdentifier == bundleID {
-      app.activate()
-    }
+    let alreadyCopied = ctx.alreadyCopied
 
     isFallbackVisible = false
     activeFallbackID = nil
-    hotKeyManager.registerTemporaryEscape()
+    hotKeyManager.unregisterEscape()
     hud.showPolishing(label: L("重新填入…", "Retrying…"), placement: settings.hudScreenPlacement)
     retryCommitTask?.cancel()
+    retryCommitGeneration &+= 1
+    let gen = retryCommitGeneration
     retryCommitTask = Task { [weak self] in
       defer {
-        if let self, !self.isRecordingSessionActive, !self.isProcessing {
-          self.hotKeyManager.unregisterEscape()
+        if let self, self.retryCommitGeneration == gen {
+          self.retryCommitTask = nil
+          self.inFlightPrep = nil
         }
       }
-      try? await Task.sleep(for: .milliseconds(180))
-      guard let self, !Task.isCancelled, !self.isRecordingSessionActive else { return }
-      let prep = await self.imkBridge.prepare(switchNow: false)
-      guard !Task.isCancelled, !self.isRecordingSessionActive else { return }
+      guard let self else { return }
+
+      let alreadyFrontmost = expectedPID > 0
+        && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID
+      if !alreadyFrontmost, !bundleID.isEmpty, expectedPID > 0,
+         let app = NSRunningApplication(processIdentifier: expectedPID),
+         !app.isTerminated, app.bundleIdentifier == bundleID {
+        await Self.activateRetryTarget(
+          activate: { NSApp.yieldActivation(to: app); _ = app.activate() },
+          frontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID },
+          valid: { self.retryCommitGeneration == gen && !self.isRecordingSessionActive },
+          reopen: {
+            guard let appURL = app.bundleURL else { return }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+          },
+          now: { ProcessInfo.processInfo.systemUptime },
+          wait: { try? await Task.sleep(for: .milliseconds($0)) })
+      }
+
+      guard !Task.isCancelled, self.retryCommitGeneration == gen, !self.isRecordingSessionActive else { return }
+      let prep = await self.prepareWithColdBoot(switchNow: false, expectedPID: expectedPID) {
+        self.retryCommitGeneration == gen && !self.isRecordingSessionActive
+      }
+      guard !Task.isCancelled, self.retryCommitGeneration == gen, !self.isRecordingSessionActive else {
+        self.imkBridge.restore(prep)
+        return
+      }
+      self.inFlightPrep = prep
       let res: IMKCommitResult
-      if prep.ok && !bundleID.isEmpty && prep.frontApp == bundleID && prep.pid == ctx.prep.pid {
+      if prep.ok && !bundleID.isEmpty && prep.frontApp == bundleID && prep.pid == expectedPID {
         res = await self.imkBridge.commit(text: text, prep: prep)
       } else {
         self.imkBridge.restore(prep)
-        res = IMKCommitResult(ok: false, reason: prep.ok ? "focus_changed" : prep.reason, clientBundleID: "", activationMs: 0)
+        res = IMKCommitResult(
+          ok: false,
+          reason: prep.ok ? "focus_changed" : prep.reason,
+          reasonDetail: prep.ok ? "retry_target_mismatch" : prep.reasonDetail,
+          clientBundleID: "",
+          activationMs: 0
+        )
       }
-      guard !Task.isCancelled, !self.isRecordingSessionActive else { return }
-      self.retryCommitTask = nil
+      guard !Task.isCancelled, self.retryCommitGeneration == gen, !self.isRecordingSessionActive else {
+        if !res.ok { self.imkBridge.restore(prep) }
+        return
+      }
       if res.ok {
         if let idx = self.history.firstIndex(where: { $0.id == recordID }) {
           let old = self.history[idx]
@@ -608,11 +670,15 @@ final class DictationCoordinator: ObservableObject {
         self.dismissFallbackAndHideHUD()
       } else {
         self.isFallbackVisible = true
+        let canRetry = Self.canRetryInsert(reason: res.reason, bundleID: bundleID, pid: expectedPID)
+        let baseTitle = Self.friendlyFailureTitle(for: res.reason)
+        let title = alreadyCopied ? L("\(baseTitle) · 已拷贝", "\(baseTitle) · Copied") : baseTitle
         self.activeFallbackID = self.hud.showFallback(
           text: text,
-          title: Self.friendlyFailureTitle(for: res.reason),
+          title: title,
           isError: false,
-          canRetryInsert: !bundleID.isEmpty,
+          canRetryInsert: canRetry,
+          alreadyCopied: alreadyCopied,
           placement: self.settings.hudScreenPlacement
         )
       }
@@ -622,14 +688,14 @@ final class DictationCoordinator: ObservableObject {
   // MARK: - HotKey Trigger State Machine
 
   private func setupCallbacks() {
-    hotKeyManager.onMainPressed = { [weak self] key in
-      self?.handleHotKeyPressed(key)
+    hotKeyManager.onMainPressed = { [weak self] key, eventTime in
+      self?.handleHotKeyPressed(key, eventTime: eventTime)
     }
-    hotKeyManager.onMainReleased = { [weak self] key in
-      self?.handleHotKeyReleased(key, cancelled: false)
+    hotKeyManager.onMainReleased = { [weak self] key, eventTime in
+      self?.handleHotKeyReleased(key, eventTime: eventTime, cancelled: false)
     }
-    hotKeyManager.onMainCancelled = { [weak self] key in
-      self?.handleHotKeyReleased(key, cancelled: true)
+    hotKeyManager.onMainCancelled = { [weak self] key, eventTime in
+      self?.handleHotKeyReleased(key, eventTime: eventTime, cancelled: true)
     }
     hotKeyManager.onEscapePressed = { [weak self] in
       self?.handleEscapePressed()
@@ -683,7 +749,7 @@ final class DictationCoordinator: ObservableObject {
     ]
     for name in cancelNames {
       let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-        Task { @MainActor in
+        MainActor.assumeIsolated {
           self?.cancelActiveSession()
           self?.hotKeyManager.resetTransientState()
         }
@@ -691,11 +757,36 @@ final class DictationCoordinator: ObservableObject {
       workspaceObservers.append(obs)
     }
     let wakeObs = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-      Task { @MainActor in
+      MainActor.assumeIsolated {
         self?.hotKeyManager.resetTransientState()
       }
     }
     workspaceObservers.append(wakeObs)
+    let activateObs = center.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      MainActor.assumeIsolated {
+        guard let self,
+              self.isRecordingSessionActive || self.isProcessing,
+              self.sessionTargetPID > 0,
+              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if app.processIdentifier != self.sessionTargetPID {
+          self.sessionWorkspaceSwitched = true
+        }
+      }
+    }
+    workspaceObservers.append(activateObs)
+    let lockObs = DistributedNotificationCenter.default().addObserver(
+      forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.cancelActiveSession()
+        self?.hotKeyManager.resetTransientState()
+      }
+    }
+    distributedObservers.append(lockObs)
   }
 
   private func handleEscapePressed() {
@@ -705,35 +796,59 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func handleHotKeyPressed(_ key: HotKeySpec) {
+  private func handleHotKeyPressed(_ key: HotKeySpec, eventTime: TimeInterval) {
     guard !applyingConfiguration, !capturingShortcut, settings.dictationEnabled,
           !isProcessing, retryCommitTask == nil else { return }
     if isFallbackVisible { dismissFallbackAndHideHUD() }
     let action = shortcutSession.press(key, mode: settings.effectiveTrigger(for: key),
-                                       now: ProcessInfo.processInfo.systemUptime)
-    performShortcutAction(action)
+                                       now: eventTime)
+    performShortcutAction(action, key: key)
   }
 
-  private func handleHotKeyReleased(_ key: HotKeySpec, cancelled: Bool) {
-    let action = shortcutSession.release(key, now: ProcessInfo.processInfo.systemUptime,
+  private func handleHotKeyReleased(_ key: HotKeySpec, eventTime: TimeInterval, cancelled: Bool) {
+    let action = shortcutSession.release(key, now: eventTime,
                                          hasText: !latestPartialText.isEmpty, cancelled: cancelled)
-    performShortcutAction(action)
+    performShortcutAction(action, key: key)
   }
 
-  private func performShortcutAction(_ action: DictationShortcutSession.Action) {
+  private func performShortcutAction(_ action: DictationShortcutSession.Action, key: HotKeySpec) {
     switch action {
     case .ignore: break
-    case .start: startRecordingSession(handsFreeLocked: shortcutSession.handsFree)
+    case .start: startRecordingSession(handsFreeLocked: shortcutSession.handsFree, triggeredByFn: key.isStandaloneFn)
     case .lock: hud.updateRecording(isHandsFreeLocked: true)
     case .finish: stopAndCommitSession()
     case .cancel: cancelActiveSession()
     }
   }
 
-  private func startRecordingSession(handsFreeLocked: Bool) {
+  private func startRecordingSession(handsFreeLocked: Bool, triggeredByFn: Bool) {
+    SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
     retryCommitTask = nil
-    let originalPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    retryCommitGeneration &+= 1
+    quickInsertTestTask?.cancel()
+    quickInsertTestTask = nil
+
+    // Reject Secure Event Input synchronously before sound, volume ducking, mic capture, or ASR.
+    guard audioGate.beginSession(secureInput: IsSecureEventInputEnabled()) else {
+      shortcutSession = .idle
+      hud.showFallback(
+        text: L("当前位于密码框等受保护区域，无法自动填入。", "Cannot insert into a password or secure input field."),
+        title: L("安全输入保护", "Secure Input Active"),
+        isError: true,
+        placement: settings.hudScreenPlacement,
+        autoDismissSeconds: 3.5
+      )
+      return
+    }
+
+    let frontAppAtStart = NSWorkspace.shared.frontmostApplication
+    let originalPID = frontAppAtStart?.processIdentifier ?? 0
+    let originalBundle = frontAppAtStart?.bundleIdentifier ?? ""
+    sessionTargetPID = originalPID
+    sessionTargetBundle = originalBundle
+    sessionWorkspaceSwitched = false
+    sessionTriggeredByFn = triggeredByFn
     recordingID = UUID()
     let id = recordingID
     settingsAtStart = settings
@@ -745,7 +860,6 @@ final class DictationCoordinator: ObservableObject {
     lastInlineMarkedText = ""
     inlineMarkedActive = false
     inlinePreviewUnavailable = false
-    audioGate.beginSession()
     sessionStartTime = Date()
     lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime
     hotKeyManager.registerTemporaryEscape()
@@ -848,11 +962,34 @@ final class DictationCoordinator: ObservableObject {
           }
         }
       }
-      self.activeASR = asr
+      if self.isRecordingSessionActive {
+        self.activeASR = asr
+      }
       self.audioGate.setASR(asr)
 
-      // Flush audio to ASR as soon as ASR connects, without waiting for IMK prepare to complete.
-      async let prepFuture = self.imkBridge.prepare(switchNow: switchNow, expectedPID: originalPID)
+      // Flush audio to ASR as soon as ASR connects, and publish preparedContext as soon as IMK
+      // prepare completes without waiting on slow ASR startup (cold MLX / slow handshake).
+      async let prepFuture: IMKPrepareResult = {
+        let resolvedPrep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
+          self.recordingID == id && !self.sessionAborted
+        }
+        await MainActor.run { [weak self] in
+          guard let self, self.recordingID == id, !self.sessionAborted, !Task.isCancelled,
+                self.isRecordingSessionActive else { return }
+          self.preparedContext = resolvedPrep
+          if wantsInlineLive && resolvedPrep.ok && !resolvedPrep.deferred && !self.latestPartialText.isEmpty {
+            self.lastInlineMarkedText = self.latestPartialText
+            self.inlineMarkedActive = true
+            self.imkBridge.updateMarkedText(self.latestPartialText, prep: resolvedPrep) { [weak self] ok in
+              guard let self, !ok, self.recordingID == id, self.isRecordingSessionActive else { return }
+              self.inlinePreviewUnavailable = true
+              self.hud.updateRecording(partialText: self.latestPartialText)
+            }
+            self.hud.updateRecording(partialText: "")
+          }
+        }
+        return resolvedPrep
+      }()
       async let asrStartResult: Result<Bool, Error> = {
         do {
           try await asr.start()
@@ -891,17 +1028,8 @@ final class DictationCoordinator: ObservableObject {
         return StartSessionOutcome(prep: prep, asr: asr, asrStartError: err, alreadyFlushedPreBuffer: flushed)
       }
 
-      self.preparedContext = prep
-
-      if wantsInlineLive && prep.ok && !prep.deferred && !self.latestPartialText.isEmpty {
-        self.lastInlineMarkedText = self.latestPartialText
-        self.inlineMarkedActive = true
-        self.imkBridge.updateMarkedText(self.latestPartialText, prep: prep) { [weak self] ok in
-          guard let self, !ok, self.recordingID == id, self.isRecordingSessionActive else { return }
-          self.inlinePreviewUnavailable = true
-          self.hud.updateRecording(partialText: self.latestPartialText)
-        }
-        self.hud.updateRecording(partialText: "")
+      if self.preparedContext == nil {
+        self.preparedContext = prep
       }
 
       if prep.reason == "secure_input" {
@@ -916,6 +1044,10 @@ final class DictationCoordinator: ObservableObject {
       switch asrResult {
       case .success(let alreadyFlushed):
         let flushed = alreadyFlushed || self.audioGate.markReadyAndFlush()
+        if !flushed && self.isRecordingSessionActive && self.recordingID == id && !self.sessionAborted {
+          self.abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
+          return StartSessionOutcome(prep: prep, asr: asr, asrStartError: URLError(.timedOut), alreadyFlushedPreBuffer: false)
+        }
         return StartSessionOutcome(prep: prep, asr: asr, asrStartError: nil, alreadyFlushedPreBuffer: flushed)
       case .failure(let err):
         self.abortWithError(err.localizedDescription)
@@ -924,9 +1056,16 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
+  /// Escape belongs only to the recording, never to processing or a detached startup task.
+  static func beginProcessing(_ session: inout DictationShortcutSession, hotKeys: HotKeyManager) -> Bool {
+    guard session != .idle else { return false }
+    session = .idle
+    hotKeys.unregisterEscape()
+    return true
+  }
+
   private func stopAndCommitSession() {
-    guard isRecordingSessionActive else { return }
-    shortcutSession = .idle
+    guard Self.beginProcessing(&shortcutSession, hotKeys: hotKeyManager) else { return }
     isRecording = false
     isProcessing = true
     stopSafetyTimers()
@@ -960,6 +1099,9 @@ final class DictationCoordinator: ObservableObject {
     let providerDisplay = currentSettings.activeASRDisplayName
     let startedAt = sessionStartTime
     let initialPartial = latestPartialText
+    let targetPID = sessionTargetPID
+    let targetBundle = sessionTargetBundle
+    let triggeredByFn = sessionTriggeredByFn
 
     // No-audio safeguard: if > 1.2s of pure silence with no text, notify user instead of silent vanish
     if stopRes.audioDurationMs > 1200 && stopRes.peakRMS < 0.02 && stopRes.activeVoiceFrames == 0 && initialPartial.isEmpty {
@@ -1001,7 +1143,7 @@ final class DictationCoordinator: ObservableObject {
           self.activeProcessingTask = nil
           self.inFlightProcessingASR = nil
           self.inFlightPrep = nil
-          if self.retryCommitTask == nil {
+          if !self.isRecordingSessionActive {
             self.hotKeyManager.unregisterEscape()
           }
         }
@@ -1069,6 +1211,13 @@ final class DictationCoordinator: ObservableObject {
         if rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !initialPartial.isEmpty {
           throw URLError(.cannotParseResponse)
         }
+      } catch is CancellationError {
+        effectiveASR?.cancel()
+        self.imkBridge.restore(prep)
+        if !Task.isCancelled && self.processingGeneration == gen {
+          self.hud.hide()
+        }
+        return
       } catch {
         effectiveASR?.cancel()
         self.imkBridge.restore(prep)
@@ -1129,25 +1278,64 @@ final class DictationCoordinator: ObservableObject {
       )
       UsageLedgerStore.shared.record(usage)
 
-      guard prep.ok else {
+      @MainActor func canRetry() -> Bool {
+        guard self.processingGeneration == gen, !self.sessionWorkspaceSwitched,
+              targetPID > 0, !targetBundle.isEmpty, !IsSecureEventInputEnabled(),
+              let front = NSWorkspace.shared.frontmostApplication else { return false }
+        return front.processIdentifier == targetPID && front.bundleIdentifier == targetBundle
+      }
+
+      var effectiveCommitPrep = prep
+      if !prep.ok {
+        let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
+                                           expectedPID: targetPID, valid: canRetry)
+        guard !Task.isCancelled, self.processingGeneration == gen else {
+          if let retry { self.imkBridge.restore(retry) }
+          return
+        }
+        if let retry {
+          effectiveCommitPrep = retry
+          if retry.ok { self.inFlightPrep = retry }
+        }
+      }
+
+      guard effectiveCommitPrep.ok else {
         self.showFallbackAndSave(
-          raw: rawText, final: finalText, prep: prep,
-          reason: prep.reason, polishError: polished.error,
-          provider: providerDisplay, polishMode: currentSettings.polishMode,
-          durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs, usage: usage
+          raw: rawText, final: finalText, prep: effectiveCommitPrep,
+          reason: effectiveCommitPrep.reason, failDetail: effectiveCommitPrep.reasonDetail,
+          polishError: polished.error, provider: providerDisplay,
+          polishMode: currentSettings.polishMode, durationMs: elapsedMs,
+          audioDurationMs: stopRes.audioDurationMs, usage: usage,
+          triggeredByFn: triggeredByFn
         )
         return
       }
 
-      let commitRes = await self.imkBridge.commit(text: finalText, prep: prep)
+      var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
       guard !Task.isCancelled, self.processingGeneration == gen else { return }
+
+      // Only retry a guaranteed non-insertion once, with an uninterrupted target.
+      if !commitRes.ok {
+        let retry = await self.retryPrepare(.afterCommit, reason: commitRes.reason, detail: commitRes.reasonDetail,
+                                           expectedPID: targetPID, valid: canRetry)
+        guard !Task.isCancelled, self.processingGeneration == gen else {
+          if let retry { self.imkBridge.restore(retry) }
+          return
+        }
+        if let retry, retry.ok {
+          effectiveCommitPrep = retry
+          self.inFlightPrep = retry
+          commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
+          guard !Task.isCancelled, self.processingGeneration == gen else { return }
+        }
+      }
 
       if commitRes.ok {
         self.appendHistory(DictationRecord(
           rawText: rawText,
           finalText: finalText,
-          appName: prep.frontAppName.isEmpty ? prep.frontApp : prep.frontAppName,
-          appBundleID: prep.frontApp,
+          appName: effectiveCommitPrep.frontAppName.isEmpty ? effectiveCommitPrep.frontApp : effectiveCommitPrep.frontAppName,
+          appBundleID: effectiveCommitPrep.frontApp,
           delivered: true,
           failReason: nil,
           polishError: polished.error,
@@ -1160,10 +1348,12 @@ final class DictationCoordinator: ObservableObject {
         self.dismissFallbackAndHideHUD()
       } else {
         self.showFallbackAndSave(
-          raw: rawText, final: finalText, prep: prep,
-          reason: commitRes.reason, polishError: polished.error,
-          provider: providerDisplay, polishMode: currentSettings.polishMode,
-          durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs, usage: usage
+          raw: rawText, final: finalText, prep: effectiveCommitPrep,
+          reason: commitRes.reason, failDetail: commitRes.reasonDetail,
+          polishError: polished.error, provider: providerDisplay,
+          polishMode: currentSettings.polishMode, durationMs: elapsedMs,
+          audioDurationMs: stopRes.audioDurationMs, usage: usage,
+          triggeredByFn: triggeredByFn
         )
       }
     }
@@ -1172,6 +1362,7 @@ final class DictationCoordinator: ObservableObject {
   func cancelActiveSession() {
     sessionAborted = true
     processingGeneration &+= 1
+    retryCommitGeneration &+= 1
     shortcutSession = .idle
     isRecording = false
     isProcessing = false
@@ -1182,10 +1373,13 @@ final class DictationCoordinator: ObservableObject {
     activeProcessingTask = nil
     retryCommitTask?.cancel()
     retryCommitTask = nil
+    quickInsertTestTask?.cancel()
+    quickInsertTestTask = nil
     audioGate.reset()
     inlineMarkedActive = false
     lastInlineMarkedText = ""
     volumeDucker.restore()
+    hotKeyManager.unregisterEscape()
     audioRecorder.stop()
     activeASR?.cancel()
     activeASR = nil
@@ -1206,6 +1400,7 @@ final class DictationCoordinator: ObservableObject {
   ) {
     sessionAborted = true
     processingGeneration &+= 1
+    retryCommitGeneration &+= 1
     shortcutSession = .idle
     isRecording = false
     isProcessing = false
@@ -1214,6 +1409,10 @@ final class DictationCoordinator: ObservableObject {
     activeStartTask = nil
     activeProcessingTask?.cancel()
     activeProcessingTask = nil
+    retryCommitTask?.cancel()
+    retryCommitTask = nil
+    quickInsertTestTask?.cancel()
+    quickInsertTestTask = nil
     audioGate.reset()
     inlineMarkedActive = false
     lastInlineMarkedText = ""
@@ -1241,20 +1440,37 @@ final class DictationCoordinator: ObservableObject {
     )
   }
 
+  private static func canRetryInsert(reason: String, bundleID: String, pid: pid_t) -> Bool {
+    guard !bundleID.isEmpty,
+          reason != "secure_input",
+          reason != "incomplete" else { return false }
+    guard reason == "focus_changed" || reason == "no_client" || reason == "bridge_timeout" || reason == "non_editable" else {
+      return false
+    }
+    if pid > 0 {
+      guard let app = NSRunningApplication(processIdentifier: pid),
+            !app.isTerminated,
+            app.bundleIdentifier == bundleID else { return false }
+    }
+    return true
+  }
+
   private func showFallbackAndSave(
     raw: String,
     final: String,
     prep: IMKPrepareResult,
     reason: String,
+    failDetail: String? = nil,
     polishError: String?,
     provider: String,
     polishMode: PolishMode,
     durationMs: Int,
     audioDurationMs: Int,
-    usage: UsageMetrics?
+    usage: UsageMetrics?,
+    triggeredByFn: Bool = false
   ) {
     fallbackText = final
-    let record = DictationRecord(
+    var record = DictationRecord(
       rawText: raw,
       finalText: final,
       appName: prep.frontAppName.isEmpty ? prep.frontApp : prep.frontAppName,
@@ -1268,27 +1484,241 @@ final class DictationCoordinator: ObservableObject {
       audioDurationMs: audioDurationMs,
       usage: usage
     )
+    record.failDetail = failDetail
     appendHistory(record)
-    lastFallbackContext = (final, prep, record.id)
-    isFallbackVisible = true
 
     let shouldCopy = settings.autoCopyOnFallback && reason != "incomplete"
     if shouldCopy {
       copyText(final)
     }
+    lastFallbackContext = (final, prep, record.id, shouldCopy)
+    isFallbackVisible = true
 
     let baseTitle = Self.friendlyFailureTitle(for: reason)
     let title = shouldCopy ? L("\(baseTitle) · 已拷贝", "\(baseTitle) · Copied") : baseTitle
-    let canRetry = (reason == "focus_changed" || reason == "no_client") && !prep.frontApp.isEmpty
+    let canRetry = Self.canRetryInsert(reason: reason, bundleID: prep.frontApp, pid: prep.pid)
+    let fnHint: String? = (triggeredByFn && (reason == "focus_changed" || reason == "no_client") && Self.fnUsage() != 0)
+      ? L(
+        "提示：检测到 Fn / 🌐 键仍绑定了系统功能，请在“系统设置 › 键盘”中将“按下 🌐 键时”设为“不执行任何操作”。",
+        "Tip: Your Fn / 🌐 key is assigned to a macOS action. Set System Settings › Keyboard › Press 🌐 key to “Do Nothing”."
+      )
+      : nil
 
     activeFallbackID = hud.showFallback(
       text: final,
       title: title,
+      hint: fnHint,
       isError: false,
       canRetryInsert: canRetry,
       alreadyCopied: shouldCopy,
       placement: settings.hudScreenPlacement
     )
+  }
+
+  // MARK: - Cold-Boot IME Wake & Transient Recovery Helpers
+
+  private static let momongaInputSourcePrefix = "app.momonga.inputmethod.Momonga."
+  private static let momongaHansID = "app.momonga.inputmethod.Momonga.Hans"
+  private static let momongaHantID = "app.momonga.inputmethod.Momonga.Hant"
+
+  private static func isSocketConnectFailure(_ detail: String?) -> Bool {
+    detail == "connect_enoent" || detail == "connect_econnrefused"
+  }
+
+  private static func isGuaranteedNonInsertedTransient(reason: String, detail: String?) -> Bool {
+    if reason == "no_client" { return true }
+    if reason == "bridge_timeout", isSocketConnectFailure(detail) { return true }
+    if reason == "focus_changed", detail == "session_unknown" { return true }
+    return false
+  }
+
+  nonisolated static func fnUsage(defaults: UserDefaults? = UserDefaults(suiteName: "com.apple.HIToolbox")) -> Int {
+    (defaults?.object(forKey: "AppleFnUsageType") as? NSNumber)?.intValue ?? 2
+  }
+
+  private static func currentTISInputSourceID() -> String? {
+    guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+          let raw = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) else { return nil }
+    return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+  }
+
+  @discardableResult
+  private static func selectTISInputSource(id: String) -> OSStatus {
+    let filter = [
+      kTISPropertyInputSourceID as String: id,
+      kTISPropertyInputSourceIsSelectCapable as String: true,
+    ] as CFDictionary
+    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+          let source = list.first else { return OSStatus(paramErr) }
+    return TISSelectInputSource(source)
+  }
+
+  private static func restoreTISSourceIfNeeded(_ previousSource: String) {
+    guard !previousSource.isEmpty,
+          previousSource != currentTISInputSourceID() else { return }
+    _ = selectTISInputSource(id: previousSource)
+  }
+
+  private static func selectEnabledMomongaInputSource(preferred: String = "") -> String? {
+    if preferred.hasPrefix(momongaInputSourcePrefix),
+       selectTISInputSource(id: preferred) == noErr {
+      return preferred
+    }
+    if selectTISInputSource(id: momongaHansID) == noErr { return momongaHansID }
+    if selectTISInputSource(id: momongaHantID) == noErr { return momongaHantID }
+    let filter = [kTISPropertyInputSourceIsSelectCapable as String: true] as CFDictionary
+    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
+      return nil
+    }
+    for src in list {
+      guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
+      let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+      if id.hasPrefix(momongaInputSourcePrefix), TISSelectInputSource(src) == noErr {
+        return id
+      }
+    }
+    return nil
+  }
+
+  private static func selectAlternateInputSource(excluding excludedID: String) -> String? {
+    for candidate in [momongaHansID, momongaHantID] where candidate != excludedID {
+      if selectTISInputSource(id: candidate) == noErr {
+        return candidate
+      }
+    }
+    let filter = [
+      kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
+      kTISPropertyInputSourceIsSelectCapable as String: true,
+    ] as CFDictionary
+    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
+      return nil
+    }
+    var nonMomongaFallback: (TISInputSource, String)?
+    for src in list {
+      guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
+      let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+      guard id != excludedID else { continue }
+      if id.hasPrefix(momongaInputSourcePrefix) {
+        if TISSelectInputSource(src) == noErr {
+          return id
+        }
+      } else if nonMomongaFallback == nil {
+        nonMomongaFallback = (src, id)
+      }
+    }
+    if let (src, id) = nonMomongaFallback, TISSelectInputSource(src) == noErr {
+      return id
+    }
+    return nil
+  }
+
+  private static func isIMKSocketPresent() -> Bool {
+    var st = stat()
+    return lstat(IMKEndpoint.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK
+  }
+
+  enum RetryPhase { case coldOnly, beforeCommit, afterCommit }
+
+  private func prepareWithColdBoot(
+    switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
+  ) async -> IMKPrepareResult {
+    let first = await imkBridge.prepare(switchNow: switchNow, expectedPID: expectedPID)
+    guard !first.ok else { return first }
+    return await retryPrepare(.coldOnly, reason: first.reason, detail: first.reasonDetail,
+                              expectedPID: expectedPID, switchNow: switchNow, valid: valid) ?? first
+  }
+
+  private func retryPrepare(
+    _ phase: RetryPhase, reason: String, detail: String?, expectedPID: pid_t, switchNow: Bool = false,
+    valid: @MainActor () -> Bool
+  ) async -> IMKPrepareResult? {
+    await Self.retryPrepare(phase, reason: reason, detail: detail, valid: valid,
+      wake: { await self.wakeIMEViaTISIfColdBoot(expectedPID: expectedPID) },
+      wait: { try? await Task.sleep(for: .milliseconds(120)) },
+      prepare: { await self.imkBridge.prepare(switchNow: switchNow, expectedPID: expectedPID, fallbackPreviousSource: $0) },
+      restoreSource: Self.restoreTISSourceIfNeeded, restoreSession: imkBridge.restore)
+  }
+
+  /// Until a new IMK session accepts ownership, a temporary wake must restore the prior source.
+  static func retryPrepare(
+    _ phase: RetryPhase, reason: String, detail: String?, valid: @MainActor () -> Bool,
+    wake: @MainActor () async -> String?, wait: @MainActor () async -> Void, prepare: @MainActor (String?) async -> IMKPrepareResult,
+    restoreSource: (String) -> Void, restoreSession: (IMKPrepareResult) -> Void
+  ) async -> IMKPrepareResult? {
+    guard !Task.isCancelled, valid() else { return nil }
+    let cold = reason == "bridge_timeout" && isSocketConnectFailure(detail)
+    switch phase {
+    case .coldOnly: guard cold else { return nil }
+    case .beforeCommit: guard reason == "no_client" || reason == "bridge_timeout" else { return nil }
+    case .afterCommit: guard isGuaranteedNonInsertedTransient(reason: reason, detail: detail) else { return nil }
+    }
+    let source = cold ? await wake() : nil
+    guard phase != .coldOnly || source != nil else { return nil }
+    if phase == .afterCommit && source == nil { await wait() }
+    let previous = source?.isEmpty == false ? source : nil
+    guard !Task.isCancelled, valid() else {
+      if let previous { restoreSource(previous) }
+      return nil
+    }
+    let result = await prepare(previous)
+    if !result.ok, let previous { restoreSource(previous) }
+    guard !Task.isCancelled, valid() else {
+      if result.ok { restoreSession(result) }
+      return nil
+    }
+    return result
+  }
+
+  /// Wakes a cold-booted `MomongaIME` strictly via `TISSelectInputSource` (letting `imklaunchagent`
+  /// spawn the input method without `open -g`), waits up to 1.5s for the IPC socket, and returns the
+  /// previous input source ID so `prepare(...)` can still restore it when the session finishes.
+  private func wakeIMEViaTISIfColdBoot(expectedPID: pid_t) async -> String? {
+    await Self.wakeInputMethod(
+      valid: { expectedPID > 0 && !IsSecureEventInputEnabled() &&
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID },
+      installed: { RimeConfigManager.shared.imkInstallState() == .ready },
+      running: { RimeConfigManager.shared.inputMethodPID() != nil },
+      socketReady: Self.isIMKSocketPresent, current: Self.currentTISInputSourceID,
+      select: Self.selectEnabledMomongaInputSource, alternate: Self.selectAlternateInputSource,
+      restore: Self.restoreTISSourceIfNeeded, now: { ProcessInfo.processInfo.systemUptime },
+      wait: { try? await Task.sleep(for: .milliseconds($0)) })
+  }
+
+  static func wakeInputMethod(
+    valid: () -> Bool, installed: () -> Bool, running: () -> Bool, socketReady: () -> Bool,
+    current: () -> String?, select: (String) -> String?, alternate: (String) -> String?, restore: (String) -> Void,
+    now: () -> TimeInterval, wait: @MainActor (Int) async -> Void
+  ) async -> String? {
+    guard !Task.isCancelled, valid(), !running(), installed() else { return nil }
+    let previous = current() ?? ""
+    guard var selected = select(previous) else { return nil }
+    let start = now()
+    var nudged = false
+    while !Task.isCancelled && valid() {
+      let elapsed = now() - start
+      if running() && socketReady() {
+        if elapsed < 1.5 { await wait(30) }
+        guard !Task.isCancelled, valid(), running(), socketReady() else { break }
+        return previous == selected ? "" : previous
+      }
+      guard elapsed < 1.5 else { break }
+      // Reselecting the active variant can be a no-op. Nudge through an alternate only once.
+      if !nudged, selected == previous, !running(), elapsed >= 0.20 {
+        nudged = true
+        if let alt = alternate(previous) {
+          if alt.hasPrefix(Self.momongaInputSourcePrefix) {
+            selected = alt
+          } else {
+            await wait(60)
+            guard !Task.isCancelled, valid(), let reselected = select(previous) else { break }
+            selected = reselected
+          }
+        }
+      }
+      await wait(50)
+    }
+    restore(previous)
+    return nil
   }
 
   private func dismissFallbackAndHideHUD(matching fallbackID: UUID? = nil) {

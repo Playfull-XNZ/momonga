@@ -54,3 +54,21 @@ final class NavigationModel: ObservableObject {
 
   let logoCinema = MomongaCinemaController()
 }
+
+/// Configuration writes share the update queue. An uncommitted background
+/// download can run while the user is reading or closing the setup guide.
+struct UpdateControls {
+  let busy: Bool
+  let checking: Bool
+  let blocking: Bool
+
+  var canStartUpdate: Bool { !blocking && !checking }
+  var canEditConfiguration: Bool { !busy && !checking }
+  func canOpenGuide(downloadingModel: Bool) -> Bool { !blocking && !downloadingModel }
+}
+
+extension WanxiangUpdateManager {
+  var controls: UpdateControls {
+    UpdateControls(busy: isBusy, checking: isChecking, blocking: isBlockingBusy)
+  }
+}

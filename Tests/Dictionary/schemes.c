@@ -2,13 +2,46 @@
 #include <stdio.h>
 #include <string.h>
 
+// A live Rime session can return a non-null pointer for an empty composition.
+// Interleave two clients and abandon every possible prefix in one of them.
+static int check_prefixes(RimeApi *api, RimeSessionId session, const char *input) {
+  RimeSessionId other = api->create_session();
+  if (!other) return 0;
+  int ok = api->process_key(other, 'x', 0);
+  for (size_t n = 0; ok && n <= strlen(input); ++n) {
+    for (size_t i = 0; ok && i < n; ++i)
+      ok = api->process_key(session, input[i], 0);
+    const char *raw = api->get_input(session);
+    ok = ok && raw && strlen(raw) == n && !strncmp(raw, input, n) && api->get_caret_pos(session) == n;
+    for (int i = 0; ok && i < 2; ++i) {
+      api->clear_composition(session);
+      raw = api->get_input(session);
+      ok = (!raw || !*raw) && api->get_caret_pos(session) == 0;
+      RIME_STRUCT(RimeCommit, unexpected);
+      if (api->get_commit(session, &unexpected)) {
+        api->free_commit(&unexpected);
+        ok = 0;
+      }
+      raw = api->get_input(other);
+      ok = ok && raw && !strcmp(raw, "x");
+    }
+    if (!ok) fprintf(stderr, "Failed to isolate %s at prefix %zu\n", input, n);
+  }
+  api->destroy_session(other);
+  return ok;
+}
+
 static int check_word(RimeApi *api, RimeSessionId session, const char *input, const char *word) {
+  if (!check_prefixes(api, session, input)) return 0;
   for (const char *p = input; *p; ++p) {
     if (!api->process_key(session, *p, 0)) return 0;
   }
   RIME_STRUCT(RimeContext, context);
   if (!api->get_context(session, &context)) return 0;
-  int ok = context.menu.num_candidates == 1 && !strcmp(context.menu.candidates[0].text, word);
+  int ok = context.menu.num_candidates == 1
+        && context.menu.candidates
+        && context.menu.candidates[0].text
+        && !strcmp(context.menu.candidates[0].text, word);
   api->free_context(&context);
   if (!ok || !api->select_candidate(session, 0)) return 0;
   RIME_STRUCT(RimeCommit, commit);

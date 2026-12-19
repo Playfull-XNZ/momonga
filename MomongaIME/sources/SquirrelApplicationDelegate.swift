@@ -18,14 +18,22 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   static let updateNotificationIdentifier = "SquirrelUpdateNotification"
   static let notificationIdentifier = "SquirrelNotification"
 
-  let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
+  let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   var config: SquirrelConfig?
   var panel: SquirrelPanel?
   var enableNotifications = false
+  private var isStartingDeployment = false
   private var deploymentID: String?
+  private var deferredDeployment: (id: String?, deadline: TimeInterval)?
+  private var deferredRetryWork: DispatchWorkItem?
+  private var loadedSchemaID: String?
   nonisolated fileprivate let deploymentEvents = DeploymentEvents()
   private var baseConfigDeployed = false
   var suppressDeployNotifications = false
+
+  var isDeploying: Bool {
+    isStartingDeployment || deploymentID != nil || rimeAPI.is_maintenance_mode()
+  }
 
   private func sendDeploymentResult(_ id: String, _ success: Bool) {
     DistributedNotificationCenter.default().postNotificationName(.init("MomongaDeploymentResult"),
@@ -43,8 +51,54 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     deploymentEvents.expect(nil)
     loadSettings()
     sendDeploymentResult(id, success && baseConfigDeployed && config?.isOpen == true)
+    drainDeferredDeploymentIfReady()
   }
-  var showStatusIcon: Bool = true
+
+  func prepareForRimeMaintenance() {
+    var controllers: [SquirrelInputController] = []
+    if let panelCtrl = panel?.inputController {
+      controllers.append(panelCtrl)
+    }
+    if let bridgeCtrl = dictationBridge?.activeController,
+       !controllers.contains(where: { $0 === bridgeCtrl }) {
+      controllers.append(bridgeCtrl)
+    }
+    for ctrl in controllers {
+      ctrl.commitComposition(nil)
+    }
+    panel?.hide()
+    panel?.inputController = nil
+  }
+
+  fileprivate func drainDeferredDeploymentIfReady() {
+    guard deferredDeployment != nil else { return }
+    scheduleDeferredDeploymentRetry(delay: 0.05)
+  }
+
+  private func scheduleDeferredDeploymentRetry(delay: TimeInterval = 0.25) {
+    deferredRetryWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, let pending = self.deferredDeployment else { return }
+      if !self.isStartingDeployment && self.deploymentID == nil && !self.rimeAPI.is_maintenance_mode() && self.iCloudSync?.isLibrimeSyncActive != true {
+        self.deferredDeployment = nil
+        self.deferredRetryWork = nil
+        self.beginDeployment(id: pending.id)
+        return
+      }
+      if ProcessInfo.processInfo.systemUptime >= pending.deadline {
+        self.deferredDeployment = nil
+        self.deferredRetryWork = nil
+        if let id = pending.id {
+          self.sendDeploymentResult(id, false)
+        }
+        return
+      }
+      self.scheduleDeferredDeploymentRetry(delay: 0.25)
+    }
+    deferredRetryWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+  }
+  var showStatusIcon: Bool = false
   var statusItem: NSStatusItem?
   var iCloudSync: SquirrelICloudSync?
   var dictationBridge: SquirrelDictationBridge?
@@ -88,17 +142,44 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     completionHandler()
   }
 
-  func applicationWillFinishLaunching(_ notification: Notification) {
-    panel = SquirrelPanel(position: .zero)
-    refreshStatusItem()
-    addObservers()
-    iCloudSync = SquirrelICloudSync(delegate: self)
-    iCloudSync?.start()
-    dictationBridge = SquirrelDictationBridge()
+  func startDictationBridgeIfNeeded() {
+    if dictationBridge == nil {
+      dictationBridge = SquirrelDictationBridge()
+    }
     dictationBridge?.start()
   }
 
+  private func createCandidatePanel() {
+    if NSApp.isHidden {
+      NSApp.unhideWithoutActivation()
+    }
+    let createdPanel = SquirrelPanel(position: .zero)
+    panel = createdPanel
+    if let config = self.config, config.isOpen {
+      createdPanel.load(config: config, forDarkMode: false)
+      createdPanel.load(config: config, forDarkMode: true)
+    }
+  }
+
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    createCandidatePanel()
+    refreshStatusItem()
+    addObservers()
+    iCloudSync = SquirrelICloudSync(
+      delegate: self,
+      isDeploying: { [weak self] in self?.isDeploying == true },
+      isDictationActive: { [weak self] in self?.dictationBridge?.hasActiveSession == true },
+      prepareForSync: { [weak self] in self?.prepareForRimeMaintenance() },
+      onLibrimeSyncEnded: { [weak self] in self?.drainDeferredDeploymentIfReady() }
+    )
+    iCloudSync?.start()
+    startDictationBridgeIfNeeded()
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
+    deferredRetryWork?.cancel()
+    deferredRetryWork = nil
+    deferredDeployment = nil
     dictationBridge?.stop()
     dictationBridge = nil
     iCloudSync?.stop()
@@ -115,6 +196,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     NotificationCenter.default.removeObserver(self)
     DistributedNotificationCenter.default().removeObserver(self)
     panel?.hide()
+    config?.close()
+    config = nil
+    loadedSchemaID = nil
     if let item = statusItem {
       NSStatusBar.system.removeStatusItem(item)
       statusItem = nil
@@ -132,10 +216,18 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   private func beginDeployment(id: String?) {
-    guard deploymentID == nil, !rimeAPI.is_maintenance_mode(), iCloudSync?.isLibrimeSyncActive != true else {
-      if let id { sendDeploymentResult(id, false) }
+    if isStartingDeployment || deploymentID != nil || rimeAPI.is_maintenance_mode() || iCloudSync?.isLibrimeSyncActive == true {
+      if let existing = deferredDeployment, let existingID = existing.id, existingID != id {
+        sendDeploymentResult(existingID, false)
+      }
+      deferredDeployment = (id: id, deadline: ProcessInfo.processInfo.systemUptime + 60)
+      scheduleDeferredDeploymentRetry()
       return
     }
+    isStartingDeployment = true
+    defer { isStartingDeployment = false }
+    deferredRetryWork?.cancel()
+    deferredRetryWork = nil
     if let id {
       deploymentID = id
       DispatchQueue.main.asyncAfter(deadline: .now() + 85) { [weak self] in
@@ -144,14 +236,22 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
       }
     }
     print("Start maintenance...")
+    prepareForRimeMaintenance()
     self.shutdownRime()
     deploymentEvents.expect(id)
-    if !self.startRime(fullCheck: true) { finishDeployment(false) }
-    self.loadSettings()
+    if !self.startRime(fullCheck: true) {
+      if id != nil {
+        finishDeployment(false)
+      } else {
+        loadSettings()
+        drainDeferredDeploymentIfReady()
+      }
+    }
   }
 
   func syncUserData(quiet: Bool = false) {
-    guard deploymentID == nil, !rimeAPI.is_maintenance_mode(), iCloudSync?.isAwaitingCompletion != true else { return }
+    guard !isDeploying, iCloudSync?.isAwaitingCompletion != true else { return }
+    prepareForRimeMaintenance()
     suppressDeployNotifications = quiet
     if !rimeAPI.sync_user_data() { suppressDeployNotifications = false }
   }
@@ -442,10 +542,14 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   @discardableResult
-  func startRime(fullCheck: Bool) -> Bool {
+  func startRime(fullCheck: Bool, skipMaintenance: Bool = false) -> Bool {
     print("Initializing la rime...")
     rimeAPI.initialize(nil)
     baseConfigDeployed = false
+    if skipMaintenance {
+      baseConfigDeployed = true
+      return true
+    }
     if rimeAPI.start_maintenance(fullCheck) {
       baseConfigDeployed = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
       return true
@@ -454,22 +558,25 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   func loadSettings() {
-    config = SquirrelConfig()
-    if !config!.openBaseConfig() {
-      return
-    }
-
-    enableNotifications = config!.getString("show_notifications_when") != "never"
-    showStatusIcon = config!.getBool("status_icon/show") ?? true
+    loadedSchemaID = nil
+    config?.close()
+    let next = SquirrelConfig()
+    // A failed reload must also replace the previous preset. A closed config
+    // returns nil for all keys, leaving the built-in appearance intact.
+    _ = next.openBaseConfig()
+    config = next
+    enableNotifications = (next.getString("show_notifications_when") ?? "never") != "never"
+    showStatusIcon = next.getBool("status_icon/show") ?? false
     refreshStatusItem()
-    if let panel = panel, let config = self.config {
-      panel.load(config: config, forDarkMode: false)
-      panel.load(config: config, forDarkMode: true)
-    }
+    panel?.load(config: next, forDarkMode: false)
+    panel?.load(config: next, forDarkMode: true)
   }
 
   func loadSettings(for schemaID: String) {
     if schemaID.count == 0 || schemaID.first == "." {
+      return
+    }
+    if loadedSchemaID == schemaID {
       return
     }
     let schema = SquirrelConfig()
@@ -481,6 +588,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
         panel.load(config: config, forDarkMode: false)
         panel.load(config: config, forDarkMode: true)
       }
+      loadedSchemaID = schemaID
     }
     schema.close()
   }
@@ -523,11 +631,25 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     let notifCenter = DistributedNotificationCenter.default()
     distributedObservers.append(
       notifCenter.addObserver(forName: .init("MomongaHealthCheck"), object: nil, queue: .main) { [weak self] note in
-        guard let self, self.config?.isOpen == true, !self.rimeAPI.is_maintenance_mode(),
+        guard let self,
               let nonce = note.object as? String, UUID(uuidString: nonce) != nil,
               let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
-        DistributedNotificationCenter.default().postNotificationName(.init("MomongaHealthReply"), object: nonce,
-          userInfo: ["version": version], deliverImmediately: true)
+        if self.isDeploying {
+          DistributedNotificationCenter.default().postNotificationName(
+            .init("MomongaHealthReply"),
+            object: nonce,
+            userInfo: ["version": version, "ok": false, "deploying": true],
+            deliverImmediately: true
+          )
+          return
+        }
+        guard self.config?.isOpen == true else { return }
+        DistributedNotificationCenter.default().postNotificationName(
+          .init("MomongaHealthReply"),
+          object: nonce,
+          userInfo: ["version": version, "ok": true, "deploying": false],
+          deliverImmediately: true
+        )
       }
     )
     distributedObservers.append(notifCenter.addObserver(forName: .init("MomongaReloadNotification"), object: nil, queue: .main, using: rimeNeedsReload))
@@ -602,7 +724,12 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
       delegate.iCloudSync?.observeDeployment(messageValue)
       if messageValue == "success" || messageValue == "failure" {
         delegate.suppressDeployNotifications = false
-        if let request { delegate.completeRequest(request, success: messageValue == "success") }
+        if let request {
+          delegate.completeRequest(request, success: messageValue == "success")
+        } else {
+          delegate.loadSettings()
+          delegate.drainDeferredDeploymentIfReady()
+        }
       }
       guard !suppressed, ["start", "success", "failure"].contains(messageValue) else { return }
       SquirrelApplicationDelegate.showMessage(msgText: NSLocalizedString("deploy_" + messageValue, comment: ""))
@@ -642,7 +769,7 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
             let eqIndex = messageValue.firstIndex(of: "="), messageValue.first == "_" {
     let key = String(messageValue[..<eqIndex])
     let value = String(messageValue[messageValue.index(after: eqIndex)...])
-    Task.detached { @MainActor in
+    DispatchQueue.main.async {
       do {
         try delegate.panel?.inputController?.handleReservedProperty(key: key, value: value, for: sessionId)
       } catch {
@@ -691,6 +818,8 @@ private extension SquirrelApplicationDelegate {
     if let button = item.button {
       button.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
       button.toolTip = NSLocalizedString("Squirrel", comment: "")
+      (button.cell as? NSButtonCell)?.highlightsBy = []
+      button.sendAction(on: [])
     }
     statusItem = item
     applyStatusIcon(asciiMode: false, schemaLabel: nil)
@@ -717,11 +846,27 @@ private extension SquirrelApplicationDelegate {
   // is still delivered, so finalize the composition here as a fallback.
   // Switching via the menu bar calls deactivateServer first, making this a
   // no-op.
-  func finalizeStrandedComposition() {
-    let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
+  func finalizeStrandedComposition(currentSource: () -> String? = SquirrelInstaller.currentInputSourceID) {
+    if dictationBridge?.isBouncing == true
+        || dictationBridge?.isTransitioningInputSource == true
+        || dictationBridge?.hasActiveSession == true {
+      return
+    }
+    let currentInputSourceID = currentSource() ?? ""
     guard !currentInputSourceID.hasPrefix("app.momonga.inputmethod.Momonga") else { return }
-    if let inputController = panel?.inputController {
-      inputController.deactivateServer(inputController.client())
+    var controllers: [SquirrelInputController] = []
+    if let panelCtrl = panel?.inputController {
+      controllers.append(panelCtrl)
+    }
+    if let bridgeCtrl = dictationBridge?.activeController,
+       !controllers.contains(where: { $0 === bridgeCtrl }) {
+      controllers.append(bridgeCtrl)
+    }
+    for controller in controllers {
+      let ownsVisiblePanel = (panel?.inputController === controller && panel?.isVisible == true)
+      if ownsVisiblePanel || controller.hasActiveComposition {
+        controller.deactivateServer(nil)
+      }
     }
   }
 
@@ -736,6 +881,8 @@ private extension SquirrelApplicationDelegate {
 
   func shutdownRime() {
     config?.close()
+    config = nil
+    loadedSchemaID = nil
     rimeAPI.finalize()
   }
 

@@ -7,11 +7,38 @@ trap 'rm -rf "$work"' EXIT
 studio="$stage/小飞鼠.app"
 ime="$stage/Momonga.app"
 arch="${MOMONGA_ARCH:-$(uname -m)}"
+check_permissions() {
+  local dir="$1" bad
+  bad="$(find "$dir" -type d \( ! -perm -0555 -o -perm -0020 -o -perm -0002 \) -print)"
+  if [[ -n "$bad" ]]; then
+    printf 'Unexpected directory permissions in %s:\n%s\n' "$dir" "$bad" >&2
+    exit 1
+  fi
+  bad="$(find "$dir" -type f \( ! -perm -0444 -o -perm -0020 -o -perm -0002 \) -print)"
+  if [[ -n "$bad" ]]; then
+    printf 'Unexpected file permissions in %s:\n%s\n' "$dir" "$bad" >&2
+    exit 1
+  fi
+  bad="$(find "$dir/Contents/MacOS" -type f ! -perm -0555 -print)"
+  if [[ -n "$bad" ]]; then
+    printf 'Unexpected executable permissions in %s:\n%s\n' "$dir" "$bad" >&2
+    exit 1
+  fi
+  bad="$(find "$dir" -type f -name '*.dylib' ! -perm -0555 -print)"
+  if [[ -n "$bad" ]]; then
+    printf 'Unexpected dylib permissions in %s:\n%s\n' "$dir" "$bad" >&2
+    exit 1
+  fi
+}
+
 [[ "$(lipo -archs "$studio/Contents/MacOS/Momonga")" = "$arch" ]]
 [[ "$(lipo -archs "$ime/Contents/MacOS/MomongaIME")" = "$arch" ]]
 for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
   [[ "$(lipo -archs "$component")" == "$arch" ]]
+  codesign -d -v "$component" 2>&1 | grep 'flags=.*runtime' >/dev/null
 done
+check_permissions "$studio"
+check_permissions "$ime"
 bash scripts/check-size.sh "$stage"
 for app in "$studio" "$ime"; do
   codesign --verify --deep --strict "$app"
@@ -20,6 +47,19 @@ for app in "$studio" "$ime"; do
   if grep -Eq 'get-task-allow|disable-library-validation' "$work/entitlements"; then
     echo "Unexpected code signing entitlements" >&2
     exit 1
+  fi
+  if [[ "$app" == "$studio" ]]; then
+    ent_json="$(plutil -convert json -o - "$work/entitlements")"
+    if [[ "$ent_json" != '{"com.apple.security.device.audio-input":true}' ]]; then
+      echo "Unexpected studio entitlements: $ent_json" >&2
+      exit 1
+    fi
+  elif [[ -s "$work/entitlements" ]]; then
+    ent_json="$(plutil -convert json -o - "$work/entitlements")"
+    if [[ "$ent_json" != '{}' ]]; then
+      echo "Unexpected input method entitlements: $ent_json" >&2
+      exit 1
+    fi
   fi
   res="$app/Contents/Resources"
   cmp Momonga/Resources/Momonga.icns "$res/Momonga.icns"
@@ -36,6 +76,7 @@ for key in CFBundleShortVersionString CFBundleVersion; do
 done
 ditto -xk "$studio/Contents/Resources/MomongaIME.zip" "$work/embedded"
 diff -qr "$ime" "$work/embedded/Momonga.app"
+check_permissions "$work/embedded/Momonga.app"
 if [[ "${MOMONGA_RELEASE:-0}" == 1 ]] || \
     codesign -dvv "$studio" 2>&1 | grep '^Authority=Developer ID Application:' >/dev/null; then
   cat > "$work/main.swift" <<'SWIFT'

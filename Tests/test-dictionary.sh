@@ -61,7 +61,11 @@ printf '兰亭测试\tlan ting ce shi\t100\n' >> user/dicts/zi.dict.yaml
 printf '小飞书\txiao fei shu\t100\nMomongaTest\tmomonga\t100\n' >> user/dicts/zi.dict.yaml
 check() {
   echo "librime $1 $2"
-  ./probe "$1" "$2" 2>log/stderr || { grep -h "^[WE]" log/* | sort -u >&2; exit 1; }
+  ./probe "$1" "$2" 2>log/stderr || {
+    cat log/stderr >&2
+    grep -h "^[WE]" log/* 2>/dev/null | sort -u >&2 || true
+    exit 1
+  }
 }
 cp removed user/personal.dict.yaml
 check deploy absent

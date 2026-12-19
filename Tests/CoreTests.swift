@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 
-private final class Sink: ASRSession {
+final class Sink: ASRSession {
   var onPartialText: ((String) -> Void)?
   var chunks = [Data]()
   func start() async throws {}
@@ -12,6 +13,10 @@ private final class Sink: ASRSession {
 @main
 enum CoreTests {
   @MainActor static func main() async throws {
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--lock-probe" {
+      try DeploymentProperties.increment(URL(fileURLWithPath: CommandLine.arguments[2]))
+      return
+    }
     HotKeyManagerTests.run()
     try verifyShortcutSettings()
     verifyShortcutSessions()
@@ -21,10 +26,15 @@ enum CoreTests {
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
     let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    try await DeploymentProperties.run(home: home)
+    try await Properties.run(home: home)
+    await UIProperties.run()
+    try verifyLaunchAgent(home)
     try await verifyRime(home)
     try await verifyBackup(home)
+    try await verifyTrustedUpdateSwap(home)
     verifyOnboardingGuide()
-    print("Rime configuration, rollback, backup and onboarding tests passed")
+    print("LaunchAgent, Rime configuration, rollback, backup, swap and onboarding tests passed")
   }
 
   private static func verifyShortcutSettings() throws {
@@ -97,6 +107,48 @@ enum CoreTests {
     gate.ingestChunk(chunks[2])
     let early = gate.stopAndDrainPreBuffer()
     precondition(!early.wasReady && !early.overflow && early.queued == [chunks[2]])
+  }
+
+  private static func verifyLaunchAgent(_ home: URL) throws {
+    precondition(!LaunchAgentHelper.isEnabled(in: home))
+    precondition(LaunchAgentHelper.setEnabled(true, in: home))
+    precondition(LaunchAgentHelper.isEnabled(in: home))
+    let plistURL = LaunchAgentHelper.plistURL(in: home)
+    let generated = try String(contentsOf: plistURL, encoding: .utf8)
+    precondition(generated.contains("<key>AbandonProcessGroup</key>"))
+    let parsed = try PropertyListSerialization.propertyList(from: Data(generated.utf8), format: nil) as? [String: Any]
+    precondition(parsed?["AbandonProcessGroup"] as? Bool == true)
+
+    // Verify refreshExecutablePathIfNeeded self-heals legacy plists missing AbandonProcessGroup.
+    let legacy = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>\(LaunchAgentHelper.label)</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>\(LaunchAgentHelper.executablePath)</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"""
+    try legacy.write(to: plistURL, atomically: true, encoding: .utf8)
+    LaunchAgentHelper.refreshExecutablePathIfNeeded(in: home)
+    let healed = try String(contentsOf: plistURL, encoding: .utf8)
+    precondition(healed.contains("<key>AbandonProcessGroup</key>"))
+    let healedDict = try PropertyListSerialization.propertyList(from: Data(healed.utf8), format: nil) as? [String: Any]
+    precondition(healedDict?["AbandonProcessGroup"] as? Bool == true)
+    precondition(LaunchAgentHelper.setEnabled(false, in: home))
+    precondition(!LaunchAgentHelper.isEnabled(in: home))
   }
 
   private static func verifyRime(_ home: URL) async throws {
@@ -213,10 +265,80 @@ enum CoreTests {
     let reloadedIce = manager.loadSnapshot()
     precondition(!reloadedIce.emojiEnabled && reloadedIce.pagingKeyPreset == .commaPeriod)
 
-    // Verify 2-space and 4-space schema_list YAML parsing.
+    // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n    - schema: wanxiang\n") == .wanxiang)
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n    - schema: momonga_ice\n    - schema: wanxiang\n") == nil)
+    let nonAsciiComment = "patch:\n    schema_list:\n        - schema: wanxiang  # 万象拼音 🚀\n    menu/page_size: 7\n"
+    let switchedNonAscii = try PinyinScheme.ice.selecting(in: nonAsciiComment)
+    precondition(switchedNonAscii.contains("        - schema: momonga_ice  # 万象拼音 🚀"))
+    let switchedBackNonAscii = try PinyinScheme.wanxiang.selecting(in: switchedNonAscii)
+    precondition(switchedBackNonAscii == nonAsciiComment)
+    let fourSpaceNoList = "patch:\n    menu/page_size: 7\n"
+    let fourSpaceWithList = try PinyinScheme.ice.selecting(in: fourSpaceNoList)
+    precondition(fourSpaceWithList.contains("\n    schema_list: [{schema: momonga_ice}]"))
+
+    // Verify 4-space YAML indentation preservation, duplicate key deduplication,
+    // double-quoted speller/alphabet backslash unescaping, forward YAML mtime bumping,
+    // and reentrant Rime directory locking without self-deadlock.
+    let savedThemeBefore4Space = try Data(contentsOf: theme)
+    let savedDefaultBefore4Space = try? Data(contentsOf: root.appendingPathComponent("default.custom.yaml"))
+    let savedWanxiangBefore4Space = try? Data(contentsOf: schema)
+    let fourSpaceTheme = "patch:\n    style/font_point: 15\n    style/font_point: 17\n    app_options/com.apple.Terminal/ascii_mode: true\n"
+    let fourSpaceDefault = "patch:\n    menu/page_size: 6\n"
+    let doubleQuotedWx = "patch:\n    speller/alphabet: \"abc123`;/\\\\\"\n"
+    try Data(fourSpaceTheme.utf8).write(to: theme)
+    try Data(fourSpaceDefault.utf8).write(to: root.appendingPathComponent("default.custom.yaml"))
+    try Data(doubleQuotedWx.utf8).write(to: schema)
+    try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
+    try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
+    var fourSpaceSnap = manager.loadSnapshot()
+    precondition(fourSpaceSnap.fontPoint == 17 && fourSpaceSnap.pageSize == 6 && fourSpaceSnap.asciiModeApps == ["com.apple.Terminal"])
+    fourSpaceSnap.fontPoint = 20
+    fourSpaceSnap.asciiModeApps = ["com.apple.Terminal", "com.apple.Safari"]
+    fourSpaceSnap.backtickMiddleDot = true
+    let savedFourSpace = await manager.saveAndReload(fourSpaceSnap)
+    precondition(savedFourSpace)
+    let updatedFourSpaceTheme = try String(contentsOf: theme, encoding: .utf8)
+    precondition(updatedFourSpaceTheme.contains("    style/font_point: 20"))
+    precondition(updatedFourSpaceTheme.components(separatedBy: "style/font_point:").count == 2)
+    precondition(updatedFourSpaceTheme.contains("    app_options/com.apple.Safari/ascii_mode: true"))
+    let updatedDoubleQuotedWx = try String(contentsOf: schema, encoding: .utf8)
+    // Backslash must NOT be doubled when converting double-quoted YAML to single-quoted YAML.
+    precondition(updatedDoubleQuotedWx.contains("    speller/alphabet: 'abc123;/\\'"))
+    precondition(!updatedDoubleQuotedWx.contains("\\\\"))
+
+    // Rapid back-to-back forward YAML writes within the same wall-clock second must strictly increase mtime.
+    let mtimeBefore = (try FileManager.default.attributesOfItem(atPath: theme.path)[.modificationDate] as? Date)!
+    fourSpaceSnap.fontPoint = 21
+    let savedMtimeBump = await manager.saveAndReload(fourSpaceSnap)
+    precondition(savedMtimeBump)
+    let mtimeAfter = (try FileManager.default.attributesOfItem(atPath: theme.path)[.modificationDate] as? Date)!
+    precondition(mtimeAfter.timeIntervalSince1970.rounded(.down) > mtimeBefore.timeIntervalSince1970.rounded(.down))
+
+    // Reentrant Rime directory lock acquires .momonga-rime.lock cleanly without deadlocking.
+    let nestedResult = try manager.withRimeDirectoryLock {
+      try manager.withRimeDirectoryLock {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent(RimeDirectoryLock.lockFilename).path)
+      }
+    }
+    precondition(nestedResult)
+
+    // Restore Ice-only state before continuing existing Ice tests.
+    try savedThemeBefore4Space.write(to: theme)
+    if let d = savedDefaultBefore4Space {
+      try d.write(to: root.appendingPathComponent("default.custom.yaml"))
+    } else {
+      try? FileManager.default.removeItem(at: root.appendingPathComponent("default.custom.yaml"))
+    }
+    if let w = savedWanxiangBefore4Space {
+      try w.write(to: schema)
+    } else {
+      try? FileManager.default.removeItem(at: schema)
+    }
+    try Data("schema_list:\n  - schema: momonga_ice\nmenu:\n  page_size: 8\nascii_composer:\n  switch_key:\n    Shift_L: commit_code\n".utf8)
+      .write(to: buildDir.appendingPathComponent("default.yaml"))
+    try? FileManager.default.removeItem(at: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
 
     try manager.integratePinyin(at: root, scheme: .ice)
     let iceAdded = await manager.syncTermsToPersonalDict(["小飞鼠", "Momonga"])
@@ -275,6 +397,80 @@ enum CoreTests {
     precondition(!FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("managed.ocd2").path))
     precondition(!FileManager.default.fileExists(atPath: ice.path))
     precondition(FileManager.default.fileExists(atPath: dict.path))
+
+    // Drop trailing duplicate `: false` lines for desired apps
+    // while preserving `: false` for non-desired apps.
+    let savedThemeBeforeAsciiDup = try Data(contentsOf: theme)
+    let dupAsciiYAML = """
+patch:
+  app_options/com.apple.Terminal/ascii_mode: true
+  app_options/com.apple.Terminal/ascii_mode: false
+  app_options/com.apple.Notes/ascii_mode: false
+  app_options/com.apple.Safari/ascii_mode: false
+  app_options/com.apple.Safari/ascii_mode: true
+  other:
+    app_options/org.example.nested/ascii_mode: true
+unrelated:
+  app_options/org.example.outside/ascii_mode: true
+"""
+    try Data(dupAsciiYAML.utf8).write(to: theme)
+    var asciiSnap = manager.loadSnapshot()
+    precondition(asciiSnap.asciiModeApps == ["com.apple.Safari"])
+    asciiSnap.asciiModeApps = ["com.apple.Terminal", "com.apple.Safari"]
+    let savedAsciiDup = await manager.saveAndReload(asciiSnap)
+    precondition(savedAsciiDup)
+    let cleanedAsciiYAML = try String(contentsOf: theme, encoding: .utf8)
+    precondition(cleanedAsciiYAML.components(separatedBy: "app_options/com.apple.Terminal/ascii_mode:").count == 2)
+    precondition(cleanedAsciiYAML.contains("app_options/com.apple.Terminal/ascii_mode: true"))
+    precondition(!cleanedAsciiYAML.contains("app_options/com.apple.Terminal/ascii_mode: false"))
+    precondition(cleanedAsciiYAML.components(separatedBy: "app_options/com.apple.Safari/ascii_mode:").count == 2)
+    precondition(cleanedAsciiYAML.contains("app_options/com.apple.Safari/ascii_mode: true"))
+    precondition(!cleanedAsciiYAML.contains("app_options/com.apple.Safari/ascii_mode: false"))
+    precondition(cleanedAsciiYAML.contains("app_options/com.apple.Notes/ascii_mode: false"))
+    precondition(cleanedAsciiYAML.hasSuffix("  other:\n    app_options/org.example.nested/ascii_mode: true\nunrelated:\n  app_options/org.example.outside/ascii_mode: true"))
+    precondition(manager.loadSnapshot().asciiModeApps == ["com.apple.Safari", "com.apple.Terminal"])
+    try savedThemeBeforeAsciiDup.write(to: theme)
+
+    // Verify enableICloudSync uses custom `home` and replaces invalid `installation_id:` in place
+    // without appending duplicate YAML keys.
+    let syncHome = home.appendingPathComponent("icloud-sync-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: syncHome) }
+    final class SyncCounter: @unchecked Sendable {
+      let lock = NSLock()
+      var count = 0
+      func increment() { lock.withLock { count += 1 } }
+      var value: Int { lock.withLock { count } }
+    }
+    let syncCounter = SyncCounter()
+    let syncManager = RimeConfigManager(
+      home: syncHome,
+      request: { true },
+      imePIDProvider: { 42424 },
+      syncNotifier: { syncCounter.increment() }
+    )
+    let expectedDefaultSyncURL = syncHome.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/RimeSync", isDirectory: true)
+    precondition(syncManager.iCloudSyncDirectoryURL().standardizedFileURL.path == expectedDefaultSyncURL.standardizedFileURL.path)
+    let syncRimeDir = syncHome.appendingPathComponent("Library/Rime", isDirectory: true)
+    let customSyncTarget = syncHome.appendingPathComponent("CustomRimeSync", isDirectory: true)
+    try FileManager.default.createDirectory(at: syncRimeDir, withIntermediateDirectories: true)
+    let installYAML = syncRimeDir.appendingPathComponent("installation.yaml")
+    let brokenInstall = "distribution_code_name: Squirrel\ninstallation_id: \"../bad\"\ninstallation_id: \"\"\nsync_dir: \"\(customSyncTarget.path)\"\n"
+    try Data(brokenInstall.utf8).write(to: installYAML)
+    precondition(syncManager.enableICloudSync())
+    precondition(syncCounter.value == 1)
+    precondition(FileManager.default.fileExists(atPath: customSyncTarget.path))
+    let repairedInstall = try String(contentsOf: installYAML, encoding: .utf8)
+    let installLines = repairedInstall.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    let idLines = installLines.filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("installation_id:") }
+    let syncDirLines = installLines.filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("sync_dir:") }
+    precondition(idLines.count == 1)
+    precondition(syncDirLines.count == 1)
+    precondition(installLines.count >= 3 && installLines[0] == "distribution_code_name: Squirrel" && installLines[1] == idLines[0])
+    precondition(!idLines[0].contains("../bad"))
+    precondition(syncManager.enableICloudSync())
+    precondition(syncCounter.value == 2)
+    let repairedInstallAgain = try String(contentsOf: installYAML, encoding: .utf8)
+    precondition(repairedInstallAgain == repairedInstall)
 
     try Data(integrated.utf8).write(to: main)
     try? FileManager.default.removeItem(at: iceCustom)
@@ -378,6 +574,74 @@ enum CoreTests {
     _ = try await manager.restoreBackup(schemePreview).get()
     let strippedDefault = try String(contentsOf: rimeRoot.appendingPathComponent("default.custom.yaml"), encoding: .utf8)
     precondition(PinyinScheme.selectedInPatch(strippedDefault) == nil && strippedDefault.contains("patch: {}"))
+  }
+
+  @MainActor
+  private static func verifyTrustedUpdateSwap(_ home: URL) async throws {
+    // 1. Direct POSIX spawn return codes must be used instead of stale errno.
+    try TrustedUpdate.Swap.checkPOSIXSpawnResult(0)
+    errno = EACCES
+    do {
+      try TrustedUpdate.Swap.checkPOSIXSpawnResult(ENOENT)
+      preconditionFailure("Expected POSIXError(.ENOENT)")
+    } catch let err as POSIXError {
+      precondition(err.code == .ENOENT)
+    }
+
+    errno = EPERM
+    do {
+      _ = try TrustedUpdate.Swap.spawnDetachedShell(
+        executable: "/nonexistent/momonga-missing-shell-\(UUID().uuidString)",
+        arguments: [],
+        environment: [:]
+      )
+      preconditionFailure("Expected spawnDetachedShell to throw ENOENT")
+    } catch let err as POSIXError {
+      precondition(err.code == .ENOENT)
+    }
+
+    // 2. Swap.start() returns a live detached PID that can be cleanly terminated and discarded
+    // when NSApp.terminate(nil) refuses to exit.
+    let fm = FileManager.default
+    let swapHome = home.appendingPathComponent("swap-pid-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: swapHome) }
+    let appURL = swapHome.appendingPathComponent("小飞鼠.app", isDirectory: true)
+    let imeURL = swapHome.appendingPathComponent("Library/Input Methods/Momonga.app", isDirectory: true)
+    let swap = TrustedUpdate.Swap(app: appURL, ime: imeURL, home: swapHome)
+    try fm.createDirectory(at: swap.appStage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try fm.createDirectory(at: swap.imeStage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    let swapPID = try swap.start()
+    precondition(swapPID > 1)
+    precondition(fm.fileExists(atPath: swap.appStage.appendingPathComponent("transaction.plist").path))
+    for _ in 0..<20 {
+      if let state = try? String(contentsOf: swap.appStage.appendingPathComponent("state"), encoding: .utf8),
+         state == "prepared\n" {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    precondition(kill(swapPID, 0) == 0)
+    _ = kill(swapPID, SIGTERM)
+    var exited = false
+    for _ in 0..<60 {
+      var status: Int32 = 0
+      let reaped = waitpid(swapPID, &status, WNOHANG)
+      if reaped == swapPID || kill(swapPID, 0) != 0 {
+        exited = true
+        break
+      }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    if !exited {
+      _ = kill(swapPID, SIGKILL)
+      var status: Int32 = 0
+      _ = waitpid(swapPID, &status, 0)
+    }
+    precondition(exited && kill(swapPID, 0) != 0)
+    swap.discard()
+    precondition(!fm.fileExists(atPath: swap.appStage.path))
+    precondition(!fm.fileExists(atPath: swap.imeStage.path))
   }
 
   private static func verifyOnboardingGuide() {

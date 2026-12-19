@@ -9,8 +9,6 @@ struct RightModifierGesture {
   private var phase: Phase = .idle
   static let delay: TimeInterval = 0.3
 
-  mutating func reset() { phase = .idle }
-
   mutating func update(held: Bool, otherFlags: Bool, now: TimeInterval, keyIdle: TimeInterval, eventDriven: Bool = true) -> Action {
     let prior = phase
     if !held { phase = .idle }
@@ -18,7 +16,7 @@ struct RightModifierGesture {
     case .idle:
       if held { phase = otherFlags ? .suppressed : .pending(now, eventDriven) }
     case .pending(let since, let fromEvent):
-      let slop: TimeInterval = fromEvent ? 0 : 0.028
+      let slop: TimeInterval = fromEvent ? 0 : 0.075
       if otherFlags || keyIdle < now - since + slop || !keyIdle.isFinite {
         if held { phase = .suppressed }
         return .none
@@ -48,23 +46,16 @@ private struct StandaloneShortcut {
   private var fnPressTime: TimeInterval?
   private var fnPressed = false
   private var fnOwnedByEvent = false
+  private var fnSeenInPoll = false
+  private var fnFromEvent = false
+  private var fnPollClearedSince: TimeInterval?
+  private var rightOwnedByEvent = false
   private var usedInShortcut = false
 
   init(_ spec: HotKeySpec) { self.spec = spec }
 
   mutating func suppressHeldKey() {
     if held { usedInShortcut = true }
-  }
-
-  mutating func reset() -> HotKeyRouter.Event? {
-    let wasActive = fnPressed || (held && !spec.isStandaloneFn)
-    held = false
-    right.reset()
-    fnPressTime = nil
-    fnPressed = false
-    fnOwnedByEvent = false
-    usedInShortcut = false
-    return wasActive ? .cancel(spec) : nil
   }
 
   // Device-dependent masks from IOKit/hidsystem/IOLLEvent.h. NSEvent and CGEvent
@@ -76,49 +67,126 @@ private struct StandaloneShortcut {
       return (flags.contains(.maskSecondaryFn),
               !flags.intersection(common.union([.maskCommand, .maskAlternate])).isEmpty)
     case .rightOption:
-      return (flags.rawValue & 0x40 != 0, flags.rawValue & 0x20 != 0 ||
+      let rightDown = flags.contains(.maskAlternate) && (flags.rawValue & 0x40 != 0)
+      let leftDown = flags.contains(.maskAlternate) && (flags.rawValue & 0x20 != 0)
+      return (rightDown, leftDown ||
               !flags.intersection(common.union([.maskCommand, .maskSecondaryFn])).isEmpty)
     case .rightCommand:
-      return (flags.rawValue & 0x10 != 0, flags.rawValue & 0x08 != 0 ||
+      let rightDown = flags.contains(.maskCommand) && (flags.rawValue & 0x10 != 0)
+      let leftDown = flags.contains(.maskCommand) && (flags.rawValue & 0x08 != 0)
+      return (rightDown, leftDown ||
               !flags.intersection(common.union([.maskAlternate, .maskSecondaryFn])).isEmpty)
     case .none: return (false, false)
     }
   }
 
+  private func preservesGenericModifierFlag(_ flags: CGEventFlags) -> Bool {
+    switch spec.standaloneModifierKind {
+    case .rightOption:
+      return flags.contains(.maskAlternate) && (flags.rawValue & 0x20 == 0)
+    case .rightCommand:
+      return flags.contains(.maskCommand) && (flags.rawValue & 0x08 == 0)
+    default:
+      return false
+    }
+  }
+
   mutating func update(flags: CGEventFlags, now: TimeInterval, keyIdle: TimeInterval,
+                       pointerIdle: TimeInterval = .greatestFiniteMagnitude,
                        source: HotKeyRouter.Source, suppress: Bool) -> [HotKeyRouter.Event] {
-    let (down, other) = state(flags)
-    guard down || held else { return [] }
-    let combined = other || suppress || usedInShortcut
-    defer { if !held { usedInShortcut = false } }
+    let (rawDown, other) = state(flags)
     if spec.isStandaloneFn {
-      if down && !held { fnPressTime = now }
-      // Some devices omit Fn from polled flags. Trust an actual key-up until focus changes.
-      if source == .resign { fnOwnedByEvent = false }
-      if source == .event { fnOwnedByEvent = down }
-      held = down || fnOwnedByEvent
-      if combined || (fnPressTime.map { keyIdle <= now - $0 || !keyIdle.isFinite } ?? false) {
+      guard rawDown || held else { return [] }
+      let combined = other || suppress || usedInShortcut
+      defer {
+        if !held {
+          usedInShortcut = false
+          fnFromEvent = false
+          fnSeenInPoll = false
+          fnPollClearedSince = nil
+        }
+      }
+      if rawDown && !held {
+        fnPressTime = now
+        fnFromEvent = (source == .event)
+      }
+      // Some keyboards omit Fn from polled CGEventSource flags. Only arm the staleness
+      // timer after observing Fn in a poll sample during the current hold, and cancel
+      // (never emit .release) if polled flags stay clear > 150ms after a swallowed key-up.
+      var expiredByPollStale = false
+      if source == .resign {
+        fnOwnedByEvent = false
+        fnSeenInPoll = false
+        fnPollClearedSince = nil
+      } else if source == .event {
+        fnOwnedByEvent = rawDown
+        fnSeenInPoll = false
+        fnPollClearedSince = nil
+      } else if source == .poll {
+        if rawDown {
+          fnSeenInPoll = true
+          fnPollClearedSince = nil
+        } else if fnOwnedByEvent && fnSeenInPoll {
+          if let clearedSince = fnPollClearedSince {
+            if now - clearedSince > 0.15 {
+              fnOwnedByEvent = false
+              fnSeenInPoll = false
+              fnPollClearedSince = nil
+              expiredByPollStale = true
+            }
+          } else {
+            fnPollClearedSince = now
+          }
+        }
+      }
+      held = rawDown || fnOwnedByEvent
+      if expiredByPollStale {
+        let wasPressed = fnPressed
+        fnPressTime = nil
+        fnPressed = false
+        return wasPressed ? [.cancel(spec, now)] : []
+      }
+      let slop: TimeInterval = fnFromEvent ? 0 : 0.055
+      if combined || (fnPressTime.map { keyIdle <= now - $0 + slop || !keyIdle.isFinite } ?? false) {
         fnPressTime = nil
         if fnPressed {
           fnPressed = false
-          return [.cancel(spec)]
+          return [.cancel(spec, now)]
         }
       } else if !held {
-        defer { fnPressTime = nil; fnPressed = false }
-        if fnPressed { return [.release(spec)] }
-        if fnPressTime != nil { return [.press(spec), .release(spec)] }
-      } else if let since = fnPressTime, !fnPressed, now - since >= 0.045 {
+        let pressTime = fnPressTime
+        let wasPressed = fnPressed
+        fnPressTime = nil
+        fnPressed = false
+        if wasPressed { return [.release(spec, now)] }
+        if let pressTime, source != .resign { return [.press(spec, pressTime), .release(spec, now)] }
+      } else if let since = fnPressTime, !fnPressed, fnPollClearedSince == nil, now - since >= 0.045 {
         fnPressed = true
-        return [.press(spec)]
+        return [.press(spec, since)]
       }
       return []
     }
 
-    held = down
-    switch right.update(held: down, otherFlags: combined, now: now, keyIdle: keyIdle, eventDriven: source == .event) {
-    case .press: return [.press(spec)]
-    case .release: return [.release(spec)]
-    case .cancel: return [.cancel(spec)]
+    if source == .resign {
+      rightOwnedByEvent = false
+    } else if source == .event {
+      rightOwnedByEvent = rawDown
+    } else if source == .poll && rightOwnedByEvent && !rawDown {
+      if !preservesGenericModifierFlag(flags) {
+        rightOwnedByEvent = false
+      }
+    }
+    let effectiveDown = rawDown || (source == .poll && rightOwnedByEvent && preservesGenericModifierFlag(flags))
+    guard effectiveDown || held else { return [] }
+    let combined = other || suppress || usedInShortcut
+    defer { if !held { usedInShortcut = false } }
+
+    held = effectiveDown
+    let activityIdle = min(keyIdle, pointerIdle)
+    switch right.update(held: effectiveDown, otherFlags: combined, now: now, keyIdle: activityIdle, eventDriven: source == .event) {
+    case .press: return [.press(spec, now)]
+    case .release: return [.release(spec, now)]
+    case .cancel: return [.cancel(spec, now)]
     case .none: return []
     }
   }
@@ -126,15 +194,21 @@ private struct StandaloneShortcut {
 
 /// Carbon IDs outlive queued events. Never recycle a removed binding's ID on reconfiguration.
 struct HotKeyRouter {
-  enum Event: Equatable { case press(HotKeySpec), release(HotKeySpec), cancel(HotKeySpec), escape }
+  enum Event: Equatable {
+    case press(HotKeySpec, TimeInterval)
+    case release(HotKeySpec, TimeInterval)
+    case cancel(HotKeySpec, TimeInterval)
+    case escape
+  }
   enum Source { case event, poll, resign }
 
   private var nextID: UInt32 = 0
   private var combos = [UInt32: HotKeySpec]()
+  private var comboPressTimes = [HotKeySpec: TimeInterval]()
   private var modifiers = [StandaloneShortcut]()
   private var down = Set<HotKeySpec>()
   private var escapeID: UInt32?
-  private var escapeHeld = false
+  private var escapePressTime: TimeInterval?
   var hasModifiers: Bool { !modifiers.isEmpty }
   var holdingModifier: Bool { modifiers.contains { $0.held } }
 
@@ -161,56 +235,74 @@ struct HotKeyRouter {
     return failures
   }
 
-  mutating func unregister() -> [Event] {
+  mutating func unregister(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Event] {
     combos.removeAll()
+    comboPressTimes.removeAll()
     modifiers.removeAll()
     defer { down.removeAll() }
-    return down.map(Event.cancel)
+    return down.map { .cancel($0, now) }
   }
 
-  mutating func resetTransientState() -> [Event] {
-    escapeHeld = false
+  mutating func resetTransientState(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Event] {
+    escapePressTime = nil
+    comboPressTimes.removeAll()
     for index in modifiers.indices {
-      _ = modifiers[index].reset()
+      modifiers[index] = StandaloneShortcut(modifiers[index].spec)
     }
     let cancelled = Array(down)
     down.removeAll()
-    return cancelled.map(Event.cancel)
+    return cancelled.map { .cancel($0, now) }
   }
 
   mutating func registerEscape() -> UInt32 {
     let id = allocateID()
     escapeID = id
-    escapeHeld = false
+    escapePressTime = nil
     return id
   }
 
-  mutating func unregisterEscape() { escapeID = nil }
+  mutating func unregisterEscape() {
+    escapeID = nil
+    escapePressTime = nil
+  }
 
-  mutating func carbon(id: UInt32, pressed: Bool) -> [Event] {
+  mutating func carbon(id: UInt32, pressed: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Event] {
     if id == escapeID {
-      defer { escapeHeld = pressed }
-      return pressed && !escapeHeld ? [.escape] : []
+      if pressed {
+        if escapePressTime.map({ now - $0 >= 0.35 }) ?? true {
+          escapePressTime = now
+          return [.escape]
+        }
+        return []
+      }
+      escapePressTime = nil
+      return []
     }
     guard let key = combos[id] else { return [] }
     if pressed {
       // A registered combination can consume its key before a local monitor sees it.
       for index in modifiers.indices { modifiers[index].suppressHeldKey() }
-      return down.insert(key).inserted ? [.press(key)] : []
+      // A second press after a missed key-up must recover the stale binding.
+      if let prior = comboPressTimes[key], now - prior < 0.35 { return [] }
+      down.insert(key)
+      comboPressTimes[key] = now
+      return [.press(key, now)]
     }
-    return down.remove(key) != nil ? [.release(key)] : []
+    comboPressTimes.removeValue(forKey: key)
+    return down.remove(key) != nil ? [.release(key, now)] : []
   }
 
   mutating func update(flags: CGEventFlags, now: TimeInterval, keyIdle: TimeInterval,
+                       pointerIdle: TimeInterval = .greatestFiniteMagnitude,
                        source: Source, suppress: Bool = false) -> [Event] {
     var result = [Event]()
     for index in modifiers.indices {
       let events = modifiers[index].update(flags: flags, now: now, keyIdle: keyIdle,
-                                           source: source, suppress: suppress)
+                                           pointerIdle: pointerIdle, source: source, suppress: suppress)
       for event in events {
         switch event {
-        case .press(let key): down.insert(key)
-        case .release(let key), .cancel(let key): down.remove(key)
+        case .press(let key, _): down.insert(key)
+        case .release(let key, _), .cancel(let key, _): down.remove(key)
         case .escape: break
         }
         result.append(event)
@@ -223,9 +315,26 @@ struct HotKeyRouter {
 final class HotKeyManager {
   private static let signature: OSType = 0x4D4D4741 // 'MMGA'
 
-  var onMainPressed: ((HotKeySpec) -> Void)?
-  var onMainReleased: ((HotKeySpec) -> Void)?
-  var onMainCancelled: ((HotKeySpec) -> Void)?
+  static let activityKeyEventTypes: [CGEventType] = [.keyDown]
+  static let activityPointerEventTypes: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+
+  static func isSystemMediaKeyDown(subtypeRawValue: Int16, data1: Int) -> Bool {
+    guard subtypeRawValue == 8 else { return false } // NX_SUBTYPE_AUX_CONTROL_BUTTONS
+    let keyState = (data1 & 0x0000_FF00) >> 8
+    return keyState == 0x0A // NX_KEYDOWN
+  }
+
+  static func adjustIdle(_ rawIdle: TimeInterval, lag: TimeInterval) -> TimeInterval {
+    guard rawIdle.isFinite else { return .greatestFiniteMagnitude }
+    if lag <= 0 { return rawIdle }
+    // If rawIdle < lag, the event occurred AFTER eventTime (not before/during the shortcut).
+    if rawIdle < lag { return .greatestFiniteMagnitude }
+    return rawIdle - lag
+  }
+
+  var onMainPressed: ((HotKeySpec, TimeInterval) -> Void)?
+  var onMainReleased: ((HotKeySpec, TimeInterval) -> Void)?
+  var onMainCancelled: ((HotKeySpec, TimeInterval) -> Void)?
   var onEscapePressed: (() -> Void)?
 
   private var handlerRef: EventHandlerRef?
@@ -236,16 +345,53 @@ final class HotKeyManager {
   private var localModifierMonitor: Any?
   private var globalModifierMonitor: Any?
   private var resignActiveObserver: NSObjectProtocol?
+  private var workspaceObservers = [NSObjectProtocol]()
+  private var distributedObservers = [NSObjectProtocol]()
   private var modifierPollTimer: DispatchSourceTimer?
   private var activePollIntervalMs: Int = 0
+  private var configuredModifierKeyCodes = Set<UInt32>()
   private var unverifiedModifiers = Set<UInt32>()
   private var globalMonitorInstalled = false
 
-  init() { installHandler() }
+  private let wsCenter: NotificationCenter
+  private let distCenter: NotificationCenter
+
+  #if MOMONGA_TESTS
+  init(testCenter: NotificationCenter, held: HotKeySpec, verified: Bool) {
+    wsCenter = testCenter
+    distCenter = testCenter
+    installSystemStateObservers()
+    _ = router.register([held]) { _, _ in noErr }
+    configuredModifierKeyCodes = [held.keyCode]
+    globalMonitorInstalled = true
+    if !verified { unverifiedModifiers = configuredModifierKeyCodes }
+    _ = router.update(flags: .maskSecondaryFn, now: 1, keyIdle: 10, source: .event)
+    _ = router.update(flags: .maskSecondaryFn, now: 1.1, keyIdle: 10, source: .poll)
+    syncModifierPollTimer()
+  }
+
+  var testPollInterval: Int { activePollIntervalMs }
+
+  func testEscapeProbe() -> (TimeInterval) -> Bool {
+    let id = router.registerEscape()
+    return { self.router.carbon(id: id, pressed: true, now: $0) == [.escape] }
+  }
+  #endif
+
+  init() {
+    wsCenter = NSWorkspace.shared.notificationCenter
+    distCenter = DistributedNotificationCenter.default()
+    installHandler()
+    installSystemStateObservers()
+  }
 
   deinit {
     unregisterMain()
     unregisterEscape()
+    for obs in workspaceObservers { wsCenter.removeObserver(obs) }
+    workspaceObservers.removeAll()
+    for obs in distributedObservers { distCenter.removeObserver(obs) }
+    distributedObservers.removeAll()
     if let handlerRef { RemoveEventHandler(handlerRef) }
   }
 
@@ -262,7 +408,9 @@ final class HotKeyManager {
       return status
     }
     if router.hasModifiers {
-      unverifiedModifiers = Set(specs.filter(\.isStandaloneModifier).map(\.keyCode))
+      let modCodes = Set(specs.filter(\.isStandaloneModifier).map(\.keyCode))
+      configuredModifierKeyCodes = modCodes
+      unverifiedModifiers = modCodes
       startStandaloneModifierMonitors()
     }
     return failures
@@ -325,15 +473,22 @@ final class HotKeyManager {
   func registerTemporaryEscape() {
     guard escapeRef == nil, handlerRef != nil else { return }
     let id = EventHotKeyID(signature: Self.signature, id: router.registerEscape())
-    let status = RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &escapeRef)
-    if status != noErr { router.unregisterEscape() }
+    var ref: EventHotKeyRef?
+    let status = RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &ref)
+    if status == noErr, let ref {
+      escapeRef = ref
+    } else {
+      escapeRef = nil
+      router.unregisterEscape()
+    }
   }
 
   func unregisterEscape() {
     router.unregisterEscape()
-    if let ref = escapeRef {
-      UnregisterEventHotKey(ref)
-      escapeRef = nil
+    let ref = escapeRef
+    escapeRef = nil
+    if let ref {
+      _ = UnregisterEventHotKey(ref)
     }
   }
 
@@ -342,12 +497,75 @@ final class HotKeyManager {
     for event in events {
       guard generation == current else { break }
       switch event {
-      case .press(let key): onMainPressed?(key)
-      case .release(let key): onMainReleased?(key)
-      case .cancel(let key): onMainCancelled?(key)
+      case .press(let key, let time): onMainPressed?(key, time)
+      case .release(let key, let time): onMainReleased?(key, time)
+      case .cancel(let key, let time): onMainCancelled?(key, time)
       case .escape: onEscapePressed?()
       }
     }
+  }
+
+  // MARK: - Sleep / Lock / Wake Observers
+
+  private func runOnMainSynchronouslyIfPossible(_ block: @escaping () -> Void) {
+    if Thread.isMainThread {
+      block()
+    } else {
+      DispatchQueue.main.async(execute: block)
+    }
+  }
+
+  private func installSystemStateObservers() {
+    let resetNames: [NSNotification.Name] = [
+      NSWorkspace.willSleepNotification,
+      NSWorkspace.sessionDidResignActiveNotification,
+      NSWorkspace.screensDidSleepNotification,
+    ]
+    for name in resetNames {
+      let obs = wsCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+        self?.runOnMainSynchronouslyIfPossible { [weak self] in
+          self?.resetTransientState()
+        }
+      }
+      workspaceObservers.append(obs)
+    }
+
+    let wakeObs = wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+      self?.runOnMainSynchronouslyIfPossible { [weak self] in
+        guard let self else { return }
+        if self.router.hasModifiers {
+          self.unverifiedModifiers = self.configuredModifierKeyCodes
+        }
+        self.resetTransientState()
+      }
+    }
+    workspaceObservers.append(wakeObs)
+
+    let activateObs = wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { [weak self] _ in
+      self?.runOnMainSynchronouslyIfPossible { [weak self] in
+        guard let self, self.router.holdingModifier else { return }
+        self.sampleModifiers(source: .resign)
+      }
+    }
+    workspaceObservers.append(activateObs)
+
+    let lockObs = distCenter.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
+      self?.runOnMainSynchronouslyIfPossible { [weak self] in
+        self?.resetTransientState()
+      }
+    }
+    distributedObservers.append(lockObs)
+
+    let unlockObs = distCenter.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
+      self?.runOnMainSynchronouslyIfPossible { [weak self] in
+        guard let self else { return }
+        if self.router.hasModifiers {
+          self.unverifiedModifiers = self.configuredModifierKeyCodes
+        }
+        self.resetTransientState()
+      }
+    }
+    distributedObservers.append(unlockObs)
   }
 
   // MARK: - Shared modifier monitoring
@@ -357,9 +575,16 @@ final class HotKeyManager {
     localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .systemDefined]) { [weak self] event in
       guard let self, generation == current else { return event }
       if event.type == .flagsChanged {
-        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .event)
-      } else if router.holdingModifier {
-        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .poll, suppress: true)
+        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)),
+                        eventTime: event.timestamp, source: .event)
+      } else if event.type == .keyDown {
+        if router.holdingModifier {
+          sampleModifiers(eventTime: event.timestamp, source: .poll, suppress: true)
+        }
+      } else if event.type == .systemDefined,
+                Self.isSystemMediaKeyDown(subtypeRawValue: event.subtype.rawValue, data1: event.data1),
+                router.holdingModifier {
+        sampleModifiers(eventTime: event.timestamp, source: .poll, suppress: true)
       }
       return event
     }
@@ -367,10 +592,13 @@ final class HotKeyManager {
     globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .systemDefined]) { [weak self] event in
       guard let self, generation == current else { return }
       if event.type == .flagsChanged {
-        unverifiedModifiers.remove(UInt32(event.keyCode))
-        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .event)
-      } else if router.holdingModifier {
-        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), source: .poll, suppress: true)
+        unverifiedModifiers.removeAll()
+        sampleModifiers(flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)),
+                        eventTime: event.timestamp, source: .event)
+      } else if event.type == .systemDefined,
+                Self.isSystemMediaKeyDown(subtypeRawValue: event.subtype.rawValue, data1: event.data1),
+                router.holdingModifier {
+        sampleModifiers(eventTime: event.timestamp, source: .poll, suppress: true)
       }
     }
     globalMonitorInstalled = (globalModifierMonitor != nil)
@@ -390,6 +618,7 @@ final class HotKeyManager {
     modifierPollTimer?.cancel()
     modifierPollTimer = nil
     activePollIntervalMs = 0
+    configuredModifierKeyCodes.removeAll()
     unverifiedModifiers.removeAll()
     if let localModifierMonitor { NSEvent.removeMonitor(localModifierMonitor) }
     localModifierMonitor = nil
@@ -408,7 +637,7 @@ final class HotKeyManager {
       desiredMs = 25
     } else if !globalMonitorInstalled || !unverifiedModifiers.isEmpty {
       // Without Accessibility/Input Monitoring permissions, global flagsChanged events are not delivered;
-      // fall back to coalesced polling until a global event is observed for each modifier key.
+      // fall back to coalesced polling until any global flagsChanged event confirms monitoring is active.
       let needsFastTapPoll = !globalMonitorInstalled || unverifiedModifiers.contains(HotKeySpec.fnSpec.keyCode)
       desiredMs = needsFastTapPoll ? 35 : 55
     } else {
@@ -433,37 +662,43 @@ final class HotKeyManager {
     timer.resume()
   }
 
+  static func eventTimestamp(_ timestamp: TimeInterval?, uptime: TimeInterval) -> TimeInterval {
+    guard let ts = timestamp, ts.isFinite, ts > 0, ts <= uptime + 0.5, uptime - ts < 5 else { return uptime }
+    return min(ts, uptime)
+  }
+
   private func sampleModifiers(flags: CGEventFlags = CGEventSource.flagsState(.combinedSessionState),
+                               eventTime: TimeInterval? = nil,
                                source: HotKeyRouter.Source, suppress: Bool = false) {
     // If macOS enters Secure Event Input (e.g. password field), drop held modifier ownership so Fn cannot stick.
     let effectiveSource: HotKeyRouter.Source = (source == .poll && router.holdingModifier && IsSecureEventInputEnabled()) ? .resign : source
     let effectiveSuppress = suppress || (effectiveSource == .resign && source == .poll)
 
-    // Detect keyboard & mouse/scroll combinations in other apps using only idle durations, never key identities.
-    let idle: TimeInterval
+    let uptime = ProcessInfo.processInfo.systemUptime
+    let effectiveNow = Self.eventTimestamp(eventTime, uptime: uptime)
+    let lag = max(0, uptime - effectiveNow)
+
+    // Detect keyboard & mouse-button combinations in other apps using only idle durations, never key identities.
+    // Deliberately excludes .keyUp (typing rollover) and .scrollWheel (inertial trackpad momentum).
+    let keyIdle: TimeInterval
+    let pointerIdle: TimeInterval
     if router.holdingModifier {
       let src = CGEventSourceStateID.combinedSessionState
-      let keyIdle = min(
-        CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown),
-        CGEventSource.secondsSinceLastEventType(src, eventType: .keyUp)
-      )
-      let pointerIdle = min(
-        min(
-          CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDown),
-          CGEventSource.secondsSinceLastEventType(src, eventType: .rightMouseDown)
-        ),
-        min(
-          CGEventSource.secondsSinceLastEventType(src, eventType: .otherMouseDown),
-          CGEventSource.secondsSinceLastEventType(src, eventType: .scrollWheel)
-        )
-      )
-      idle = min(keyIdle, pointerIdle)
+      let rawKeyIdle = Self.activityKeyEventTypes
+        .map { CGEventSource.secondsSinceLastEventType(src, eventType: $0) }
+        .min() ?? .greatestFiniteMagnitude
+      let rawPointerIdle = Self.activityPointerEventTypes
+        .map { CGEventSource.secondsSinceLastEventType(src, eventType: $0) }
+        .min() ?? .greatestFiniteMagnitude
+      keyIdle = Self.adjustIdle(rawKeyIdle, lag: lag)
+      pointerIdle = Self.adjustIdle(rawPointerIdle, lag: lag)
     } else {
-      idle = .greatestFiniteMagnitude
+      keyIdle = .greatestFiniteMagnitude
+      pointerIdle = .greatestFiniteMagnitude
     }
 
-    let events = router.update(flags: flags, now: ProcessInfo.processInfo.systemUptime,
-                               keyIdle: idle, source: effectiveSource, suppress: effectiveSuppress)
+    let events = router.update(flags: flags, now: effectiveNow, keyIdle: keyIdle,
+                               pointerIdle: pointerIdle, source: effectiveSource, suppress: effectiveSuppress)
     syncModifierPollTimer()
     deliver(events)
   }
@@ -498,10 +733,13 @@ final class HotKeyManager {
         }
         let kind = GetEventKind(eventRef)
         let hotKeyID = hkID.id
+        let rawTime = TimeInterval(GetEventTime(eventRef))
+        let fallbackTime = ProcessInfo.processInfo.systemUptime
+        let eventTime = (rawTime.isFinite && rawTime > 0 && rawTime <= fallbackTime + 1.0) ? rawTime : fallbackTime
         DispatchQueue.main.async { [weak mgr] in
           guard let mgr else { return }
           let pressed = kind == UInt32(kEventHotKeyPressed)
-          mgr.deliver(mgr.router.carbon(id: hotKeyID, pressed: pressed))
+          mgr.deliver(mgr.router.carbon(id: hotKeyID, pressed: pressed, now: eventTime))
         }
         return noErr
       },

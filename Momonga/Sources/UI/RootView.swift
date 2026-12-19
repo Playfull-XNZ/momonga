@@ -1,5 +1,7 @@
 import AppKit
 import Carbon
+import AVFoundation
+import Combine
 import SwiftUI
 
 struct StudioRootView: View {
@@ -7,6 +9,11 @@ struct StudioRootView: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @Environment(\.displayScale) private var displayScale
+
+  static func microphoneRefresh(in center: NotificationCenter, status: @escaping () -> AVAuthorizationStatus)
+    -> some Publisher<AVAuthorizationStatus, Never> {
+    center.publisher(for: NSApplication.didBecomeActiveNotification).map { _ in status() }
+  }
 
   var body: some View {
     let px = 1 / max(displayScale, 1)
@@ -44,6 +51,11 @@ struct StudioRootView: View {
     .toolbar(removing: .title)
     .environment(\.locale, l10n.locale)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .onReceive(Self.microphoneRefresh(in: .default, status: AudioRecorder.authorizationStatus)) { status in
+      if coordinator.micAuthStatus != status {
+        coordinator.micAuthStatus = status
+      }
+    }
     .sheet(isPresented: $nav.showOnboarding) {
       OnboardingView(coordinator: coordinator, nav: nav)
     }

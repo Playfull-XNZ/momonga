@@ -7,7 +7,7 @@ enum HUDVisualState: Equatable {
   case hidden
   case recording(partialText: String, isHandsFreeLocked: Bool, startedAt: Date)
   case polishing(label: String?)
-  case fallback(id: UUID, text: String, title: String, isError: Bool, canRetryInsert: Bool, alreadyCopied: Bool)
+  case fallback(id: UUID, text: String, title: String, hint: String?, isError: Bool, canRetryInsert: Bool, alreadyCopied: Bool)
 }
 
 enum HUDMetrics {
@@ -37,8 +37,13 @@ enum HUDMetrics {
 final class HUDViewModel: ObservableObject {
   @Published var state: HUDVisualState = .hidden
   @Published var isPresented = false
-  var fallbackCardSize: CGSize = CGSize(width: HUDMetrics.cardWidth, height: 148)
+  var fallbackCardSize: CGSize = .zero
   let wave = WaveformModel()
+
+  func copyFallback(id: UUID) {
+    guard case .fallback(let current, let text, _, _, false, _, _) = state, current == id else { return }
+    onCopyFallback?(text, id)
+  }
 
   var onCopyFallback: ((String, UUID) -> Void)?
   var onRetryFallback: (() -> Void)?
@@ -104,6 +109,8 @@ final class DictationHUDPanel: NSPanel {
       defer: false
     )
     isFloatingPanel = true
+    becomesKeyOnlyIfNeeded = true
+    canHide = false
     level = .statusBar
     isOpaque = false
     backgroundColor = .clear
@@ -153,16 +160,29 @@ final class DictationHUDPanel: NSPanel {
   func showFallback(
     text: String,
     title: String? = nil,
+    hint: String? = nil,
     isError: Bool = false,
     canRetryInsert: Bool = false,
     alreadyCopied: Bool = false,
     placement: HUDScreenPlacement = .mouseScreen,
     autoDismissSeconds: TimeInterval? = nil
   ) -> UUID {
-    ignoresMouseEvents = false
+    ignoresMouseEvents = isError
+    viewModel.fallbackCardSize = .zero
     let fallbackID = UUID()
     let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Unable to Insert"))
-    present(.fallback(id: fallbackID, text: text, title: effectiveTitle, isError: isError, canRetryInsert: canRetryInsert, alreadyCopied: alreadyCopied), placement: placement)
+    present(
+      .fallback(
+        id: fallbackID,
+        text: text,
+        title: effectiveTitle,
+        hint: hint,
+        isError: isError,
+        canRetryInsert: canRetryInsert,
+        alreadyCopied: alreadyCopied
+      ),
+      placement: placement
+    )
     let dismissAfter = autoDismissSeconds ?? (isError ? 4.5 : nil)
     if let delay = dismissAfter {
       let token = generation
@@ -175,7 +195,7 @@ final class DictationHUDPanel: NSPanel {
   }
 
   func hideIfFallback(id: UUID) {
-    guard case .fallback(let currentID, _, _, _, _, _) = viewModel.state, currentID == id else { return }
+    guard case .fallback(let currentID, _, _, _, _, _, _) = viewModel.state, currentID == id else { return }
     hide()
   }
 
@@ -184,6 +204,7 @@ final class DictationHUDPanel: NSPanel {
     generation += 1
     let token = generation
     ignoresMouseEvents = true
+    viewModel.fallbackCardSize = .zero
     guard isVisible else {
       viewModel.state = .hidden
       viewModel.isPresented = false
@@ -205,8 +226,19 @@ final class DictationHUDPanel: NSPanel {
     }
   }
 
+  #if MOMONGA_TESTS
+  var testOffscreen = false
+  #endif
+
   private func present(_ state: HUDVisualState, placement: HUDScreenPlacement) {
     generation += 1
+    #if MOMONGA_TESTS
+    if testOffscreen {
+      viewModel.state = state
+      viewModel.isPresented = true
+      return
+    }
+    #endif
     let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     let wasFallback: Bool = {
       if case .fallback = viewModel.state { return true }
@@ -291,12 +323,20 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
   override var mouseDownCanMoveWindow: Bool { false }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
-    guard let vm = viewModel, case .fallback = vm.state else { return nil }
-    let cardW = max(HUDMetrics.cardWidth, vm.fallbackCardSize.width)
-    let cardH = max(84, vm.fallbackCardSize.height)
+    guard let vm = viewModel,
+          case .fallback(_, _, _, _, let isError, _, _) = vm.state,
+          !isError else {
+      return nil
+    }
+    let measured = vm.fallbackCardSize
+    let cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
+    let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
+    let cardH = measured.height > 0 ? min(measured.height, maxH) : 120
     let originX = (bounds.width - cardW) * 0.5
     let cardRect = NSRect(x: originX, y: HUDMetrics.bottomInset, width: cardW, height: cardH)
-    guard cardRect.contains(point) else { return nil }
+    guard NSBezierPath(roundedRect: cardRect, xRadius: 20, yRadius: 20).contains(point) else {
+      return nil
+    }
     return super.hitTest(point)
   }
 }

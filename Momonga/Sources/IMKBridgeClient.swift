@@ -4,6 +4,7 @@ import Carbon
 struct IMKPrepareResult {
   let ok: Bool
   let reason: String
+  let reasonDetail: String?
   let deferred: Bool
   let frontApp: String
   let frontAppName: String
@@ -12,19 +13,70 @@ struct IMKPrepareResult {
   let pid: pid_t
 }
 
+#if MOMONGA_TESTS
+extension IMKPrepareResult {
+  static func fixture(ok: Bool, previous: String?, deferred: Bool = true) -> Self {
+    Self(ok: ok, reason: ok ? "" : "bridge_timeout", reasonDetail: ok ? nil : "read_timeout",
+         deferred: deferred, frontApp: "test", frontAppName: "test", previousInputSource: previous ?? "",
+         session: UUID(), pid: 1)
+  }
+}
+#endif
+
 struct IMKCommitResult {
   let ok: Bool
   let reason: String
+  let reasonDetail: String?
   let clientBundleID: String
   let activationMs: Int
+
+  init(
+    ok: Bool,
+    reason: String,
+    reasonDetail: String? = nil,
+    clientBundleID: String,
+    activationMs: Int
+  ) {
+    self.ok = ok
+    self.reason = reason
+    self.reasonDetail = reasonDetail
+    self.clientBundleID = clientBundleID
+    self.activationMs = activationMs
+  }
 }
 
 @MainActor
 final class IMKBridgeClient {
-  private var preview: Task<Void, Never>?
+  private struct PendingPreview {
+    let session: UUID
+    let text: String
+    let onResult: ((Bool) -> Void)?
+  }
+
+  private static let previewMinInterval: TimeInterval = 0.06
+  private var previewTask: Task<Void, Never>?
+  private var previewTaskGeneration: UInt64 = 0
+  private var pendingPreview: PendingPreview?
+  private var lastPreviewSentUptime: TimeInterval = 0
   private var currentSession: UUID?
 
+  private let send: @MainActor (IMKRequest) async -> IMKReply
+
+  #if MOMONGA_TESTS
+  init(testExchange: @escaping @MainActor (IMKRequest) async -> IMKReply) {
+    send = testExchange
+  }
+
+  func setTestSession(_ prep: IMKPrepareResult) {
+    cancelPendingPreview()
+    currentSession = prep.session
+  }
+
+  var testPreviewTask: Task<Void, Never>? { previewTask }
+  #endif
+
   init() {
+    send = Self.exchange
     IMKEndpoint.removeLegacyFiles()
   }
 
@@ -33,7 +85,11 @@ final class IMKBridgeClient {
     return response.ok
   }
 
-  func prepare(switchNow: Bool, expectedPID: pid_t? = nil) async -> IMKPrepareResult {
+  func prepare(
+    switchNow: Bool,
+    expectedPID: pid_t? = nil,
+    fallbackPreviousSource: String? = nil
+  ) async -> IMKPrepareResult {
     let id = UUID()
     let target = NSWorkspace.shared.frontmostApplication
     let bundle = target?.bundleIdentifier ?? ""
@@ -41,77 +97,159 @@ final class IMKBridgeClient {
     let pid = target?.processIdentifier ?? 0
     func result(_ reply: IMKReply) -> IMKPrepareResult {
       IMKPrepareResult(
-        ok: reply.ok, reason: reply.reason, deferred: !switchNow, frontApp: bundle,
-        frontAppName: name, previousInputSource: reply.previousInputSource, session: id, pid: pid
+        ok: reply.ok, reason: reply.reason, reasonDetail: reply.reasonDetail,
+        deferred: !switchNow, frontApp: bundle, frontAppName: name,
+        previousInputSource: reply.previousInputSource, session: id, pid: pid
       )
     }
-    guard !Task.isCancelled, pid > 0, !bundle.isEmpty else { return result(.failure("no_client")) }
-    if let expectedPID, pid != expectedPID { return result(.failure("focus_changed")) }
-    guard !IsSecureEventInputEnabled() else { return result(.failure("secure_input")) }
-    preview?.cancel()
+    guard !Task.isCancelled else { return result(.failure("no_client", detail: "client_cancelled")) }
+    guard pid > 0, !bundle.isEmpty else { return result(.failure("no_client", detail: "no_frontmost_app")) }
+    if let expectedPID, pid != expectedPID { return result(.failure("focus_changed", detail: "expected_pid_mismatch")) }
+    guard !IsSecureEventInputEnabled() else { return result(.failure("secure_input", detail: "secure_input_os")) }
+    cancelPendingPreview()
     currentSession = id
-    let request = IMKRequest(operation: .prepare, session: id, pid: pid, bundle: bundle, switchNow: switchNow)
-    let reply = await Self.exchange(request)
+    let request = IMKRequest(
+      operation: .prepare,
+      session: id,
+      pid: pid,
+      bundle: bundle,
+      switchNow: switchNow,
+      fallbackPreviousSource: fallbackPreviousSource
+    )
+    let reply = await send(request)
     guard !Task.isCancelled, currentSession == id, reply.ok else {
-      restore(result(reply))
-      return result(reply.ok ? .failure("focus_changed") : reply)
+      if reply.ok || reply.reason == "bridge_timeout" {
+        restore(result(reply))
+      } else if currentSession == id {
+        currentSession = nil
+      }
+      if reply.ok {
+        return result(.failure("focus_changed", detail: Task.isCancelled ? "client_cancelled" : "session_superseded"))
+      }
+      return result(reply)
     }
     return result(reply)
   }
 
   func commit(text: String, prep: IMKPrepareResult) async -> IMKCommitResult {
     guard prep.ok, currentSession == prep.session else {
-      return IMKCommitResult(ok: false, reason: "focus_changed", clientBundleID: "", activationMs: 0)
+      return IMKCommitResult(
+        ok: false,
+        reason: "focus_changed",
+        reasonDetail: prep.ok ? "session_mismatch_client" : (prep.reasonDetail ?? "prep_not_ok"),
+        clientBundleID: "",
+        activationMs: 0
+      )
     }
-    preview?.cancel()
+    cancelPendingPreview()
     let request = IMKRequest(operation: .commit, session: prep.session, text: text)
-    let reply = await Self.exchange(request)
-    if !reply.ok { restore(prep) }
+    let reply = await send(request)
+    if !reply.ok && reply.reason == "bridge_timeout" {
+      restore(prep)
+    }
     if currentSession == prep.session { currentSession = nil }
     return IMKCommitResult(
-      ok: reply.ok, reason: reply.reason, clientBundleID: reply.ok ? prep.frontApp : "",
+      ok: reply.ok,
+      reason: reply.reason,
+      reasonDetail: reply.reasonDetail,
+      clientBundleID: reply.ok ? prep.frontApp : "",
       activationMs: reply.activationMs
     )
   }
 
+  /// Coalesces and serializes live preview updates so at most one preview IPC is in flight at a
+  /// time, preventing rapid ASR partials from exhausting the bridge accept slots or starving commit.
   func updateMarkedText(_ text: String, prep: IMKPrepareResult, onResult: ((Bool) -> Void)? = nil) {
     guard prep.ok, currentSession == prep.session, !prep.deferred else { return }
-    preview?.cancel()
-    let request = IMKRequest(operation: .preview, session: prep.session, text: text)
-    preview = Task {
-      let reply = await Self.exchange(request)
-      guard !Task.isCancelled else { return }
-      onResult?(reply.ok)
+    pendingPreview = PendingPreview(session: prep.session, text: text, onResult: onResult)
+    guard previewTask == nil else { return }
+
+    previewTaskGeneration &+= 1
+    let gen = previewTaskGeneration
+    previewTask = Task { [weak self] in
+      defer {
+        if let self, self.previewTaskGeneration == gen {
+          self.previewTask = nil
+        }
+      }
+      while let self, !Task.isCancelled {
+        guard let next = self.pendingPreview else { break }
+        self.pendingPreview = nil
+        guard self.currentSession == next.session else { break }
+
+        let elapsed = ProcessInfo.processInfo.systemUptime - self.lastPreviewSentUptime
+        if elapsed < Self.previewMinInterval {
+          let delayMs = max(1, Int(ceil((Self.previewMinInterval - elapsed) * 1000)))
+          try? await Task.sleep(for: .milliseconds(delayMs))
+          guard !Task.isCancelled, self.currentSession == next.session else { break }
+          if let newer = self.pendingPreview, newer.session == next.session {
+            continue
+          }
+        }
+
+        self.lastPreviewSentUptime = ProcessInfo.processInfo.systemUptime
+        let request = IMKRequest(operation: .preview, session: next.session, text: next.text)
+        let reply = await send(request)
+        guard !Task.isCancelled, self.currentSession == next.session else { break }
+        next.onResult?(reply.ok)
+        if !reply.ok {
+          self.pendingPreview = nil
+          break
+        }
+      }
     }
   }
 
   func restore(_ prep: IMKPrepareResult) {
     if currentSession == prep.session {
-      preview?.cancel()
+      cancelPendingPreview()
       currentSession = nil
     }
+    guard prep.ok || prep.reason == "bridge_timeout" else { return }
     let request = IMKRequest(operation: .restore, session: prep.session)
-    Task { _ = await Self.exchange(request) }
+    Task { [send] in _ = await send(request) }
   }
 
   /// Synchronous best-effort restore used during app termination so the previous input source
   /// is restored before the process exits.
   func restoreSyncBestEffort(_ prep: IMKPrepareResult) {
     if currentSession == prep.session {
-      preview?.cancel()
+      cancelPendingPreview()
       currentSession = nil
     }
+    guard prep.ok || prep.reason == "bridge_timeout" else { return }
     let request = IMKRequest(operation: .restore, session: prep.session)
     _ = try? IMKSocket().exchange(request, timeout: 0.35)
   }
 
+  private func cancelPendingPreview() {
+    previewTaskGeneration &+= 1
+    pendingPreview = nil
+    previewTask?.cancel()
+    previewTask = nil
+  }
+
   private nonisolated static func exchange(_ request: IMKRequest) async -> IMKReply {
-    guard !Task.isCancelled, let socket = try? IMKSocket() else { return .failure("bridge_timeout") }
+    guard !Task.isCancelled else { return .failure("bridge_timeout", detail: "client_cancelled") }
+    let socket: IMKSocket
+    do {
+      socket = try IMKSocket()
+    } catch let failure as IMKSocket.Failure {
+      return .failure("bridge_timeout", detail: failure.detailCode)
+    } catch {
+      return .failure("bridge_timeout", detail: "socket_init_error")
+    }
     return await withTaskCancellationHandler {
       await withCheckedContinuation { cont in
         DispatchQueue.global(qos: .userInitiated).async {
-          let result = try? socket.exchange(request)
-          cont.resume(returning: result ?? .failure("bridge_timeout"))
+          do {
+            let reply = try socket.exchange(request)
+            cont.resume(returning: reply)
+          } catch let failure as IMKSocket.Failure {
+            cont.resume(returning: .failure("bridge_timeout", detail: failure.detailCode))
+          } catch {
+            cont.resume(returning: .failure("bridge_timeout", detail: "transport_error"))
+          }
         }
       }
     } onCancel: {

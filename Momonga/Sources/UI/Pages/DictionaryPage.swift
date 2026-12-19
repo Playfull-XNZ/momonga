@@ -9,6 +9,15 @@ struct DictionaryPage: View {
   @State private var confirmReset = false
   @FocusState private var fieldFocused: Bool
 
+  enum VocabularyUsage { case disabled, cloudControl, local, pinyinOnly }
+
+  static func vocabularyUsage(_ settings: AppSettings) -> VocabularyUsage {
+    guard settings.dictationEnabled else { return .disabled }
+    if settings.hasCloudVocabularyConsumer || settings.allowCloudVocabulary { return .cloudControl }
+    if settings.asrProvider.isLocal || (settings.polishMode != .raw && settings.isLocalPolish) { return .local }
+    return .pinyinOnly
+  }
+
   private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   var body: some View {
@@ -17,7 +26,7 @@ struct DictionaryPage: View {
     let search = trimmedQuery
     let filtered = search.isEmpty ? terms : terms.filter { $0.localizedCaseInsensitiveContains(search) }
     let exists = terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
-    let showCloudVocab = settings.dictationEnabled && (settings.hasCloudVocabularyConsumer || settings.allowCloudVocabulary)
+    let usage = Self.vocabularyUsage(settings)
     let pageSubtitle: String = {
       let scope = settings.dictationEnabled
         ? L("用于拼音候选与语音听写", "For Pinyin & dictation")
@@ -130,7 +139,7 @@ struct DictionaryPage: View {
         .frame(height: 48)
       }
 
-      if showCloudVocab {
+      if usage == .cloudControl {
         FormSection(L("云端听写", "Cloud Dictation")) {
           Card {
             ToggleRow(
@@ -141,11 +150,16 @@ struct DictionaryPage: View {
             )
           }
         }
-      } else if settings.dictationEnabled {
-        Text(L("本机语音识别与整理会自动使用以上词条，无需上传云端。", "On-device speech recognition and polish use these terms locally without uploading."))
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 4)
+      } else if usage != .disabled {
+        Text(
+          usage == .local
+            ? L("本机语音识别与整理会自动使用以上词条，无需上传云端。", "On-device speech recognition and polish use these terms locally without uploading.")
+            : L("当前云端语音识别引擎不支持自定义词表，以上词条仅用于拼音输入。", "The current cloud speech engine does not use custom vocabulary; these terms apply to Pinyin input only.")
+        )
+        .font(.rowDetail)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 4)
       }
     }
     .alert(L("恢复默认词典？", "Reset Personal Dictionary?"), isPresented: $confirmReset) {

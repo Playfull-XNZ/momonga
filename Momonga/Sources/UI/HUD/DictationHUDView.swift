@@ -22,15 +22,16 @@ struct DictationHUDView: View {
         if let mode = pillMode {
           VoicePill(mode: mode, wave: vm.wave, isPresented: vm.isPresented)
             .transition(.opacity)
-        } else if case .fallback(let id, let text, let title, let isError, let canRetryInsert, let alreadyCopied) = vm.state {
+        } else if case .fallback(let id, let text, let title, let hint, let isError, let canRetryInsert, let alreadyCopied) = vm.state {
           FallbackCard(
             id: id,
             text: text,
             title: title,
+            hint: hint,
             isError: isError,
             canRetryInsert: canRetryInsert,
             alreadyCopied: alreadyCopied,
-            onCopy: { vm.onCopyFallback?(text, id) },
+            onCopy: { vm.copyFallback(id: id) },
             onRetry: { vm.onRetryFallback?() },
             onHistory: { vm.onOpenHistory?() },
             onDismiss: { vm.onDismissFallback?(id) }
@@ -210,18 +211,32 @@ private struct TailText: View {
 
 // MARK: - Fallback card
 
+struct FallbackCopyAction {
+  private(set) var copied: Bool
+  private var triggered = false
+
+  init(alreadyCopied: Bool) { copied = alreadyCopied }
+
+  mutating func trigger(_ action: () -> Void) {
+    guard !triggered else { return }
+    triggered = true
+    copied = true
+    action()
+  }
+}
+
 private struct FallbackCard: View {
   let id: UUID
   let text: String
   let title: String
+  let hint: String?
   let isError: Bool
   let canRetryInsert: Bool
-  let alreadyCopied: Bool
   let onCopy: () -> Void
   let onRetry: () -> Void
   let onHistory: () -> Void
   let onDismiss: () -> Void
-  @State private var copied: Bool
+  @State private var copy: FallbackCopyAction
   @State private var hoverRetry = false
   @Environment(\.colorScheme) private var scheme
 
@@ -229,6 +244,7 @@ private struct FallbackCard: View {
     id: UUID,
     text: String,
     title: String,
+    hint: String? = nil,
     isError: Bool,
     canRetryInsert: Bool,
     alreadyCopied: Bool = false,
@@ -240,17 +256,18 @@ private struct FallbackCard: View {
     self.id = id
     self.text = text
     self.title = title
+    self.hint = hint
     self.isError = isError
     self.canRetryInsert = canRetryInsert
-    self.alreadyCopied = alreadyCopied
     self.onCopy = onCopy
     self.onRetry = onRetry
     self.onHistory = onHistory
     self.onDismiss = onDismiss
-    self._copied = State(initialValue: alreadyCopied)
+    self._copy = State(initialValue: FallbackCopyAction(alreadyCopied: alreadyCopied))
   }
 
   var body: some View {
+    let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 7) {
         Circle()
@@ -263,8 +280,8 @@ private struct FallbackCard: View {
         Spacer(minLength: 8)
         if !isError {
           HUDIconButton(symbol: "clock.arrow.circlepath", help: L("查看听写记录", "View Dictation History"), action: onHistory)
+          HUDIconButton(symbol: "xmark", help: L("关闭", "Dismiss"), action: onDismiss)
         }
-        HUDIconButton(symbol: "xmark", help: L("关闭", "Dismiss"), action: onDismiss)
       }
 
       Text(text)
@@ -274,6 +291,15 @@ private struct FallbackCard: View {
         .lineLimit(5)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+
+      if let hint, !hint.isEmpty {
+        Text(hint)
+          .font(.system(size: 11.5))
+          .lineSpacing(1.5)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
 
       if !isError {
         HStack(spacing: 8) {
@@ -303,14 +329,12 @@ private struct FallbackCard: View {
           }
 
           Button {
-            guard !copied else { return }
-            copied = true
-            onCopy()
+            copy.trigger(onCopy)
           } label: {
             HStack(spacing: 5) {
-              Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              Image(systemName: copy.copied ? "checkmark" : "doc.on.doc")
                 .font(.system(size: 10.5, weight: .semibold))
-              Text(copied ? L("已拷贝", "Copied") : L("拷贝", "Copy"))
+              Text(copy.copied ? L("已拷贝", "Copied") : L("拷贝", "Copy"))
                 .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(.white)
@@ -327,7 +351,8 @@ private struct FallbackCard: View {
     .padding(.top, 12)
     .padding(.bottom, isError ? 14 : 12)
     .frame(width: HUDMetrics.cardWidth)
-    .hudGlass(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .hudGlass(cardShape, shadowRadius: 10, shadowY: 4)
+    .contentShape(cardShape)
   }
 }
 
@@ -357,6 +382,8 @@ private struct HUDIconButton: View {
 
 private struct HUDGlass<S: Shape>: ViewModifier {
   let shape: S
+  var shadowRadius: CGFloat = 14
+  var shadowY: CGFloat = 6
 
   func body(content: Content) -> some View {
     if #available(macOS 26.0, *) {
@@ -365,11 +392,13 @@ private struct HUDGlass<S: Shape>: ViewModifier {
       content
         .background(.regularMaterial, in: shape)
         .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.22), radius: shadowRadius, y: shadowY)
     }
   }
 }
 
 extension View {
-  fileprivate func hudGlass<S: Shape>(_ shape: S) -> some View { modifier(HUDGlass(shape: shape)) }
+  fileprivate func hudGlass<S: Shape>(_ shape: S, shadowRadius: CGFloat = 14, shadowY: CGFloat = 6) -> some View {
+    modifier(HUDGlass(shape: shape, shadowRadius: shadowRadius, shadowY: shadowY))
+  }
 }

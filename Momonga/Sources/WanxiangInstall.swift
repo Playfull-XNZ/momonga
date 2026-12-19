@@ -89,31 +89,86 @@ struct WanxiangInstall: Sendable {
   }
 
   struct Rollback: Sendable {
+    var root: URL?
     var backups: [(target: URL, old: URL?)] = []
 
     func restore() throws {
-      let fm = FileManager.default
-      var failed = false
-      for (target, old) in backups.reversed() {
-        do {
-          if let old {
-            try WanxiangInstall.replace(old, target)
-          } else if fm.fileExists(atPath: target.path) {
-            try fm.removeItem(at: target)
-          }
-        } catch { failed = true }
+      let execute: () throws -> Void = {
+        let fm = FileManager.default
+        let newestBuildMtime = root.flatMap { WanxiangInstall.newestBuildModificationDate(at: $0) }
+        var failed = false
+        for (target, old) in backups.reversed() {
+          do {
+            if let old {
+              try WanxiangInstall.replace(
+                old,
+                target,
+                forceFreshMtime: true,
+                minimumFloorDate: newestBuildMtime
+              )
+            } else if fm.fileExists(atPath: target.path) {
+              try fm.removeItem(at: target)
+            }
+          } catch { failed = true }
+        }
+        if failed { throw UpdateArchive.error(L("还原失败，已保留备份目录", "Rollback failed. Backups retained.")) }
       }
-      if failed { throw UpdateArchive.error(L("还原失败，已保留备份目录", "Rollback failed. Backups retained.")) }
+      if let lockRoot = root {
+        try RimeDirectoryLock.withLock(at: lockRoot, execute)
+      } else {
+        try execute()
+      }
     }
   }
 
-  private static func replace(_ src: URL, _ dst: URL) throws {
+  private static func newestBuildModificationDate(at root: URL) -> Date? {
+    let fm = FileManager.default
+    let buildDir = root.appendingPathComponent("build", isDirectory: true)
+    guard let items = try? fm.contentsOfDirectory(
+      at: buildDir,
+      includingPropertiesForKeys: [.contentModificationDateKey]
+    ) else { return nil }
+    return items.compactMap {
+      try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }.max()
+  }
+
+  private static func isLibrimeTrackedExtension(_ url: URL) -> Bool {
+    let ext = url.pathExtension.lowercased()
+    return ext == "yaml" || ext == "gram"
+  }
+
+  private static func replace(
+    _ src: URL,
+    _ dst: URL,
+    forceFreshMtime: Bool = false,
+    minimumFloorDate: Date? = nil
+  ) throws {
     let fm = FileManager.default
     let parent = dst.deletingLastPathComponent()
     try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+    let existingDstMtime = (try? fm.attributesOfItem(atPath: dst.path)[.modificationDate]) as? Date
     let tmp = parent.appendingPathComponent(".momonga-" + UUID().uuidString)
     defer { try? fm.removeItem(at: tmp) }
     try fm.copyItem(at: src, to: tmp)
+    if isLibrimeTrackedExtension(dst) {
+      let now = Date()
+      if forceFreshMtime {
+        // Ensure restored files are strictly newer than both their replaced copy and any
+        // compiled artifacts in build/ so librime recompiles instead of reusing broken binaries.
+        let floor = [existingDstMtime, minimumFloorDate].compactMap { $0 }.max()
+        let bumped = floor.map { max(now, $0.addingTimeInterval(2)) } ?? now
+        try? fm.setAttributes([.modificationDate: bumped], ofItemAtPath: tmp.path)
+      } else {
+        let floor = [existingDstMtime, minimumFloorDate].compactMap { $0 }.max()
+        let srcMtime = (try? fm.attributesOfItem(atPath: tmp.path)[.modificationDate]) as? Date
+        if let floor, floor.timeIntervalSince1970.rounded(.down) >= now.timeIntervalSince1970.rounded(.down) {
+          try? fm.setAttributes([.modificationDate: floor.addingTimeInterval(1)], ofItemAtPath: tmp.path)
+        } else if let srcMtime, srcMtime < now {
+          try? fm.setAttributes([.modificationDate: now], ofItemAtPath: tmp.path)
+        }
+      }
+    }
     guard rename(tmp.path, dst.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
   }
 
@@ -131,7 +186,7 @@ struct WanxiangInstall: Sendable {
       let updated = stage.appendingPathComponent(path)
       try after.write(to: updated, atomically: true, encoding: .utf8)
       // librime records source mtimes at one-second resolution.
-      if let previous = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+      if let previous = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date,
          previous.timeIntervalSince1970.rounded(.down) >= Date().timeIntervalSince1970.rounded(.down) {
         try fm.setAttributes([.modificationDate: previous.addingTimeInterval(1)], ofItemAtPath: updated.path)
       }
@@ -150,165 +205,151 @@ struct WanxiangInstall: Sendable {
   }
 
   func commit(_ rollback: inout Rollback, manager: RimeConfigManager = .shared) throws -> [String: String] {
-    let fm = FileManager.default
-    let backup = stage.appendingPathComponent("backup")
-    try fm.createDirectory(at: backup, withIntermediateDirectories: true)
-    var entries = files
-    try preparePatches(&entries)
-    for path in entries.keys {
-      try validateDestination(path)
-      let seed = path == "custom_phrase.dict.yaml" || path.hasPrefix("opencc/wanxiang/Custom_")
-        || path == "lua/data/predict.userdb.txt" || (path.hasPrefix("dicts/") && nightlyDate == nil)
-      if seed && fm.fileExists(atPath: root.appendingPathComponent(path).path) { entries[path] = nil }
-    }
-    if hasSchema || installingIce { try validateDestination("personal.dict.yaml") }
-    for path in entries.keys.sorted() {
-      let dst = root.appendingPathComponent(path)
-      var old: URL?
-      if fm.fileExists(atPath: dst.path) {
-        let saved = backup.appendingPathComponent(path)
-        try fm.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.copyItem(at: dst, to: saved)
-        old = saved
+    rollback.root = root
+    return try RimeDirectoryLock.withLock(at: root) {
+      let fm = FileManager.default
+      let backup = stage.appendingPathComponent("backup")
+      try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+      var entries = files
+      try preparePatches(&entries)
+      for path in entries.keys {
+        try validateDestination(path)
+        let seed = path == "custom_phrase.dict.yaml" || path.hasPrefix("opencc/wanxiang/Custom_")
+          || path == "lua/data/predict.userdb.txt" || (path.hasPrefix("dicts/") && nightlyDate == nil)
+        if seed && fm.fileExists(atPath: root.appendingPathComponent(path).path) { entries[path] = nil }
       }
-      try Self.replace(entries[path]!, dst)
-      rollback.backups.append((dst, old))
-    }
-    if hasSchema || installingIce {
-      let personal = root.appendingPathComponent("personal.dict.yaml")
-      if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
-      if hasSchema { try manager.integratePinyin(at: root, scheme: .wanxiang) }
-      if installingIce { try manager.integratePinyin(at: root, scheme: .ice) }
-    }
-    var hashes = [String: String]()
-    if nightlyDate != nil {
-      for name in Self.tables {
-        let relative = "dicts/" + name
-        let digest = try UpdateArchive.sha256(root.appendingPathComponent(relative))
-        guard let source = files[relative], try UpdateArchive.sha256(source) == digest else {
-          throw UpdateArchive.error(L("词典安装校验失败", "Installed dictionary verification failed"))
+      if hasSchema || installingIce { try validateDestination("personal.dict.yaml") }
+      for path in entries.keys.sorted() {
+        let dst = root.appendingPathComponent(path)
+        var old: URL?
+        if fm.fileExists(atPath: dst.path) {
+          let saved = backup.appendingPathComponent(path)
+          try fm.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try fm.copyItem(at: dst, to: saved)
+          old = saved
         }
-        hashes[name] = digest
+        try Self.replace(entries[path]!, dst)
+        rollback.backups.append((dst, old))
       }
+      if hasSchema || installingIce {
+        let personal = root.appendingPathComponent("personal.dict.yaml")
+        if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
+        if hasSchema { try manager.integratePinyin(at: root, scheme: .wanxiang) }
+        if installingIce { try manager.integratePinyin(at: root, scheme: .ice) }
+      }
+      var hashes = [String: String]()
+      if nightlyDate != nil {
+        for name in Self.tables {
+          let relative = "dicts/" + name
+          let digest = try UpdateArchive.sha256(root.appendingPathComponent(relative))
+          guard let source = files[relative], try UpdateArchive.sha256(source) == digest else {
+            throw UpdateArchive.error(L("词典安装校验失败", "Installed dictionary verification failed"))
+          }
+          hashes[name] = digest
+        }
+      }
+      return hashes
     }
-    return hashes
   }
 
   /// Removes only files owned by the optional Wanxiang grammar model and patches `wanxiang.custom.yaml`.
   static func removeGrammar(at root: URL) throws {
-    let fm = FileManager.default
-    func ensureRegularOrMissing(_ url: URL) throws {
-      var st = stat()
-      if lstat(url.path, &st) == 0 {
-        guard st.st_mode & S_IFMT == S_IFREG else {
-          throw UpdateArchive.error(L("更新目标含有链接或无效文件", "Linked or invalid target file"))
-        }
-      } else if errno != ENOENT {
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-      }
-    }
-
-    let gram = root.appendingPathComponent(grammarName)
-    let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
-    try ensureRegularOrMissing(gram)
-    try ensureRegularOrMissing(customURL)
-
-    // Patch wanxiang.custom.yaml BEFORE removing the grammar file so a YAML error never leaves a broken state.
-    if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
-      let existed = fm.fileExists(atPath: customURL.path)
-      let before = existed ? try String(contentsOf: customURL, encoding: .utf8) : ""
-      let after = try PinyinScheme.configuringGrammar(in: before, installed: false)
-      if before != after {
-        let previousMtime = existed
-          ? (try? customURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-          : nil
-        try after.write(to: customURL, atomically: true, encoding: .utf8)
-        if let previousMtime,
-           previousMtime.timeIntervalSince1970.rounded(.down) >= Date().timeIntervalSince1970.rounded(.down) {
-          try? fm.setAttributes([.modificationDate: previousMtime.addingTimeInterval(1)], ofItemAtPath: customURL.path)
+    try RimeDirectoryLock.withLock(at: root) {
+      let fm = FileManager.default
+      func ensureRegularOrMissing(_ url: URL) throws {
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+          guard st.st_mode & S_IFMT == S_IFREG else {
+            throw UpdateArchive.error(L("更新目标含有链接或无效文件", "Linked or invalid target file"))
+          }
+        } else if errno != ENOENT {
+          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
       }
-    }
 
-    if fm.fileExists(atPath: gram.path) {
-      try fm.removeItem(at: gram)
+      let gram = root.appendingPathComponent(grammarName)
+      let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
+      try ensureRegularOrMissing(gram)
+      try ensureRegularOrMissing(customURL)
+
+      // Patch wanxiang.custom.yaml BEFORE removing the grammar file so a YAML error never leaves a broken state.
+      if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
+        let existed = fm.fileExists(atPath: customURL.path)
+        let before = existed ? try String(contentsOf: customURL, encoding: .utf8) : ""
+        let after = try PinyinScheme.configuringGrammar(in: before, installed: false)
+        if before != after {
+          let previousMtime = existed
+            ? ((try? fm.attributesOfItem(atPath: customURL.path)[.modificationDate]) as? Date)
+            : nil
+          try after.write(to: customURL, atomically: true, encoding: .utf8)
+          if let previousMtime,
+             previousMtime.timeIntervalSince1970.rounded(.down) >= Date().timeIntervalSince1970.rounded(.down) {
+            try? fm.setAttributes([.modificationDate: previousMtime.addingTimeInterval(1)], ofItemAtPath: customURL.path)
+          }
+        }
+      }
+
+      if fm.fileExists(atPath: gram.path) {
+        try fm.removeItem(at: gram)
+      }
     }
   }
 
   /// Removes an inactive scheme's managed data/build files without touching user customizations,
   /// `custom_phrase.dict.yaml`, `personal.dict.yaml`, `predict.userdb.txt`, `Custom_*`, or `*.userdb`.
   static func removeInactiveScheme(_ scheme: PinyinScheme, at root: URL) throws {
-    let fm = FileManager.default
-    guard let active = PinyinScheme.deployed(at: root), active != scheme else {
-      throw UpdateArchive.error(L("请先切换至其他拼音方案后再卸载。", "Switch to another Pinyin scheme before uninstalling."))
-    }
-    func removeIfPresent(_ relPath: String) throws {
-      let url = root.appendingPathComponent(relPath)
-      var st = stat()
-      guard lstat(url.path, &st) == 0 else {
-        if errno == ENOENT { return }
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    try RimeDirectoryLock.withLock(at: root) {
+      let fm = FileManager.default
+      guard let active = PinyinScheme.deployed(at: root), active != scheme else {
+        throw UpdateArchive.error(L("请先切换至其他拼音方案后再卸载。", "Switch to another Pinyin scheme before uninstalling."))
       }
-      if st.st_mode & S_IFMT == S_IFLNK { return }
-      try fm.removeItem(at: url)
-    }
-    func removeEmptyDir(_ relPath: String) {
-      let url = root.appendingPathComponent(relPath)
-      var st = stat()
-      guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { return }
-      if let items = try? fm.contentsOfDirectory(atPath: url.path), items.isEmpty {
-        try? fm.removeItem(at: url)
+      func regularDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
       }
-    }
-    switch scheme {
-    case .ice:
-      for path in IcePinyin.ownedPaths { try removeIfPresent(path) }
-      try removeIfPresent("momonga_ice")
-      removeEmptyDir("opencc")
-      let buildDir = root.appendingPathComponent("build")
-      if let items = try? fm.contentsOfDirectory(atPath: buildDir.path) {
-        for item in items where item.hasPrefix("momonga_ice") {
-          try removeIfPresent("build/" + item)
+
+      func removeFile(_ path: String) throws {
+        let url = root.appendingPathComponent(path)
+        var parent = url.deletingLastPathComponent()
+        while parent.path != root.path {
+          guard parent.path != "/", regularDirectory(parent) else { return }
+          parent.deleteLastPathComponent()
+        }
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+          if errno == ENOENT { return }
+          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if info.st_mode & S_IFMT == S_IFREG { try fm.removeItem(at: url) }
+      }
+
+      switch scheme {
+      case .ice:
+        for path in IcePinyin.ownedPaths { try removeFile(path) }
+      case .wanxiang:
+        try removeFile(grammarName)
+        for dir in ["", "dicts/", "lua/wanxiang/", "lua/data/", "opencc/wanxiang/", "opencc/"] {
+          let folder = root.appendingPathComponent(dir)
+          guard regularDirectory(folder) else { continue }
+          for name in try fm.contentsOfDirectory(atPath: folder.path) {
+            if name == "custom_phrase.dict.yaml" || name.hasSuffix(".userdb.txt") || name.hasPrefix("Custom_") { continue }
+            if schemaFile(dir + name) { try removeFile(dir + name) }
+          }
         }
       }
-    case .wanxiang:
-      try removeIfPresent("version.txt")
-      try removeIfPresent("default.yaml")
-      try removeIfPresent(grammarName)
-      if let top = try? fm.contentsOfDirectory(atPath: root.path) {
-        for item in top where item.hasPrefix("wanxiang") && item.hasSuffix(".yaml") && !item.hasSuffix(".custom.yaml") {
-          try removeIfPresent(item)
+      let build = root.appendingPathComponent("build")
+      if regularDirectory(build) {
+        for name in try fm.contentsOfDirectory(atPath: build.path) where name.hasPrefix(scheme.id) {
+          try removeFile("build/" + name)
         }
       }
-      for table in tables { try removeIfPresent("dicts/" + table) }
-      removeEmptyDir("dicts")
-      try removeIfPresent("lua/wanxiang")
-      let luaDataDir = root.appendingPathComponent("lua/data")
-      if let items = try? fm.contentsOfDirectory(atPath: luaDataDir.path) {
-        for item in items where item != "predict.userdb.txt" {
-          try removeIfPresent("lua/data/" + item)
-        }
-      }
-      removeEmptyDir("lua/data")
-      removeEmptyDir("lua")
-      let openccWanxiangDir = root.appendingPathComponent("opencc/wanxiang")
-      if let items = try? fm.contentsOfDirectory(atPath: openccWanxiangDir.path) {
-        for item in items where !item.hasPrefix("Custom_") {
-          try removeIfPresent("opencc/wanxiang/" + item)
-        }
-      }
-      removeEmptyDir("opencc/wanxiang")
-      if let openccItems = try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("opencc").path) {
-        for item in openccItems where item.hasPrefix("wanxiang_") && item.hasSuffix(".json") {
-          try removeIfPresent("opencc/" + item)
-        }
-      }
-      removeEmptyDir("opencc")
-      let buildDir = root.appendingPathComponent("build")
-      if let items = try? fm.contentsOfDirectory(atPath: buildDir.path) {
-        for item in items where item.hasPrefix("wanxiang") {
-          try removeIfPresent("build/" + item)
-        }
+      // rmdir never removes a file, symlink or nonempty directory. Leave custom files intact.
+      let dirs = scheme == .ice
+        ? ["momonga_ice/cn_dicts", "momonga_ice/en_dicts", "momonga_ice", "opencc"]
+        : ["dicts", "lua/wanxiang", "lua/data", "lua", "opencc/wanxiang", "opencc"]
+      for dir in dirs {
+        let url = root.appendingPathComponent(dir)
+        if regularDirectory(url.deletingLastPathComponent()) { _ = rmdir(url.path) }
       }
     }
   }

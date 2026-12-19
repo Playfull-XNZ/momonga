@@ -33,6 +33,10 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   }
 
   func start() async throws {
+    try await start(handshakeTimeout: 15)
+  }
+
+  func start(handshakeTimeout: TimeInterval) async throws {
     guard let service = settings.doubaoService else {
       throw NSError(domain: "DoubaoASR", code: -1, userInfo: [NSLocalizedDescriptionKey: L("豆包语音服务地址无效", "Invalid Doubao Speech endpoint URL")])
     }
@@ -57,7 +61,7 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
       req.setValue(accessKey, forHTTPHeaderField: "X-Api-Access-Key")
     }
 
-    let cfg = ServiceTransport.ephemeralConfiguration(for: service)
+    let cfg = ServiceTransport.ephemeralConfiguration(for: service, requestTimeout: 15, resourceTimeout: 240)
     let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     let wsTask = urlSession.webSocketTask(with: req)
 
@@ -77,15 +81,18 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
             return
           }
           wsTask.resume()
+          DispatchQueue.global().asyncAfter(deadline: .now() + handshakeTimeout) { [weak self] in
+            self?.resolveOpen(error: URLError(.timedOut))
+          }
         }
       } onCancel: { [weak self] in
         self?.cancel()
       }
 
-      // Send Full Client Request frame immediately after handshake
+      // Start receive loop BEFORE sending Full Client Request so immediate 0x0F error frames cannot be missed.
+      startReceiveLoop()
       let initFrame = try buildFullClientRequestFrame()
       try await send(.data(initFrame), using: wsTask)
-      startReceiveLoop()
     } catch {
       cleanup()
       throw error
@@ -116,23 +123,44 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
     }
     if let earlyResult { return earlyResult }
 
-    // Chunk oversized pre-buffer audio into 6400B (200ms) packets so SAUC v3 never rejects a large final frame.
+    // Chunk oversized pre-buffer audio into 6400B (200ms) packets under a single overall finish deadline.
+    let finishDeadline = ProcessInfo.processInfo.systemUptime + 20.0
     let chunkSize = 6400
     let wsTask = lock.withLock { task }
-    if finalChunk.count > chunkSize {
-      var offset = 0
-      while offset + chunkSize < finalChunk.count {
-        let slice = Data(finalChunk[offset..<(offset + chunkSize)])
-        try await send(.data(buildAudioFrame(pcm: slice, isLast: false)), using: wsTask)
-        offset += chunkSize
+    let base = finalChunk.startIndex
+    let total = finalChunk.count
+    do {
+      if total > chunkSize {
+        var offset = 0
+        while offset + chunkSize < total {
+          let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
+          guard remaining > 0 else { throw URLError(.timedOut) }
+          let slice = Data(finalChunk[(base + offset)..<(base + offset + chunkSize)])
+          try await send(.data(buildAudioFrame(pcm: slice, isLast: false)), using: wsTask, timeout: min(6.0, remaining))
+          offset += chunkSize
+        }
+        let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw URLError(.timedOut) }
+        let tail = Data(finalChunk[(base + offset)..<(base + total)])
+        try await send(.data(buildAudioFrame(pcm: tail, isLast: true)), using: wsTask, timeout: min(6.0, remaining))
+      } else {
+        let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw URLError(.timedOut) }
+        try await send(.data(buildAudioFrame(pcm: finalChunk, isLast: true)), using: wsTask, timeout: min(6.0, remaining))
       }
-      let tail = Data(finalChunk[offset..<finalChunk.count])
-      try await send(.data(buildAudioFrame(pcm: tail, isLast: true)), using: wsTask)
-    } else {
-      try await send(.data(buildAudioFrame(pcm: finalChunk, isLast: true)), using: wsTask)
+    } catch {
+      let (cancelled, recorded) = lock.withLock { (isCancelled, terminalError) }
+      if cancelled || Task.isCancelled || error is CancellationError {
+        throw CancellationError()
+      }
+      if let recorded {
+        throw recorded
+      }
+      throw error
     }
 
-    return try await waitForFinal()
+    let waitTimeout = max(1.0, min(15.0, finishDeadline - ProcessInfo.processInfo.systemUptime))
+    return try await waitForFinal(timeout: waitTimeout)
   }
 
   func waitForFinal(timeout: TimeInterval = 15) async throws -> ASRResult {
@@ -242,7 +270,7 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
       }
       let wrapped = NSError(domain: "DoubaoASR", code: -3, userInfo: [NSLocalizedDescriptionKey: detail])
       resolveOpen(error: wrapped)
-      resolveFinal(text: nil, error: wrapped)
+      resolveTransportClosure(error: wrapped)
     } else {
       resolveOpen(error: NSError(domain: "DoubaoASR", code: -3, userInfo: [NSLocalizedDescriptionKey: L("服务连接提前断开", "Connection closed unexpectedly")]))
       resolveTransportClosure(error: URLError(.networkConnectionLost))
@@ -366,18 +394,27 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
     }
   }
 
-  private func handleServerBinaryFrame(_ data: Data) {
-    guard data.count >= 4 else { return }
-    let headerSizeBytes = Int(data[0] & 0x0F) * 4
-    guard headerSizeBytes >= 4, headerSizeBytes <= data.count else { return }
+  func handleServerBinaryFrame(_ rawData: Data) {
+    let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+    guard data.count >= 2 else { return }
     let msgType = (data[1] >> 4) & 0x0F
     let flags = data[1] & 0x0F
+    let headerSizeBytes = Int(data[0] & 0x0F) * 4
+    guard headerSizeBytes >= 4, headerSizeBytes <= data.count else {
+      if msgType == 0x0F || (msgType == 0x09 && flags & 0x02 != 0) {
+        resolveFinal(text: nil, error: URLError(.cannotParseResponse))
+      }
+      return
+    }
     let compression = data[2] & 0x0F
     var offset = headerSizeBytes
 
     if msgType == 0x0F {
       // Server error frame: [4B error code][4B msg size][utf8 msg]
-      guard offset + 8 <= data.count else { return }
+      guard offset + 8 <= data.count else {
+        resolveFinal(text: nil, error: URLError(.cannotParseResponse))
+        return
+      }
       let errCode = readUInt32BE(data, at: offset)
       offset += 4
       let msgLen = Int(readUInt32BE(data, at: offset))
@@ -397,10 +434,16 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
     if hasSequence {
       offset += 4
     }
-    guard offset + 4 <= data.count else { return }
+    guard offset + 4 <= data.count else {
+      if isLast { resolveFinal(text: nil, error: URLError(.cannotParseResponse)) }
+      return
+    }
     let payloadLen = Int(readUInt32BE(data, at: offset))
     offset += 4
-    guard offset + payloadLen <= data.count else { return }
+    guard payloadLen <= data.count - offset else {
+      if isLast { resolveFinal(text: nil, error: URLError(.cannotParseResponse)) }
+      return
+    }
     let slice = Data(data[offset..<(offset + payloadLen)])
     let jsonData: Data
     if compression == 0x01 {
@@ -416,7 +459,12 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
   }
 
   func parseResponseJSON(_ jsonData: Data, isLastPacket: Bool) {
-    guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
+    guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+      if isLastPacket {
+        resolveFinal(text: nil, error: URLError(.cannotParseResponse))
+      }
+      return
+    }
 
     var parsedDurationMs: Int?
     if let audioInfo = obj["audio_info"] as? [String: Any],
@@ -431,46 +479,35 @@ final class DoubaoASRSession: ServiceTransport, ASRSession, URLSessionWebSocketD
       parsedDurationMs = ms
     }
 
-    if let ms = parsedDurationMs {
-      lock.withLock {
-        if ms > 0 || serverAudioDurationMs == nil {
-          serverAudioDurationMs = ms
-        }
+    let trimmed = (resultObj?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let emit = lock.withLock {
+      guard !isFinished, !isCancelled else { return false }
+      if let ms = parsedDurationMs, ms > 0 || serverAudioDurationMs == nil {
+        serverAudioDurationMs = ms
       }
+      guard let trimmed, !trimmed.isEmpty else { return false }
+      latestText = trimmed
+      return true
     }
-
-    if let text = resultObj?["text"] as? String {
-      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !trimmed.isEmpty {
-        lock.withLock { if !isFinished { latestText = trimmed } }
-        DispatchQueue.main.async { [weak self] in
-          self?.onPartialText?(trimmed)
-        }
-      }
+    if emit, let trimmed {
+      DispatchQueue.main.async { [weak self] in self?.onPartialText?(trimmed) }
     }
     if isLastPacket {
-      guard let final = resultObj?["text"] as? String else {
+      if let final = resultObj?["text"] as? String {
+        resolveFinal(text: final, error: nil)
+      } else if resultObj != nil || obj["audio_info"] != nil {
+        // Silence / no-speech final packet (e.g. short accidental press or silence connection probe)
+        let fallback = lock.withLock { latestText }
+        resolveFinal(text: fallback, error: nil)
+      } else {
         resolveFinal(text: nil, error: URLError(.cannotParseResponse))
-        return
       }
-      resolveFinal(text: final, error: nil)
     }
   }
 
   private static func parseDurationMs(from value: Any?) -> Int? {
-    guard let value = value else { return nil }
-    if let num = value as? NSNumber {
-      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
-      let d = num.doubleValue
-      guard (0...86_400_000).contains(d) else { return nil }
-      return Int(d.rounded())
-    }
-    if let str = value as? String,
-       let d = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)),
-       (0...86_400_000).contains(d) {
-      return Int(d.rounded())
-    }
-    return nil
+    guard let ms = ASRResult.number(value), (0...86_400_000).contains(ms) else { return nil }
+    return Int(ms.rounded())
   }
 
   private func resolveOpen(error: Error?) {

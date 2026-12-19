@@ -42,8 +42,10 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       )
     }
 
-    lock.withLock {
-      isCancelled = false
+    try lock.withLock {
+      if isCancelled || Task.isCancelled {
+        throw CancellationError()
+      }
       collectedPCM = Data()
     }
   }
@@ -88,7 +90,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       )
     }
 
-    let wavData = WAVEncoder.encode(pcm16kMono: pcm)
+    let wavData = WAVEncoder.encode(pcm16Mono: pcm)
 
     var req = URLRequest(url: endpoint.url)
     req.httpMethod = "POST"
@@ -245,7 +247,8 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   private func parseDashScopeChatAudioResponse(_ data: Data) throws -> ASRResult {
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let choices = obj["choices"] as? [[String: Any]],
-          choices.first?["finish_reason"] as? String == "stop",
+          let finishReason = (choices.first?["finish_reason"] as? String)?.lowercased(),
+          ["stop", "end_turn", "eos", "length"].contains(finishReason),
           let message = choices.first?["message"] as? [String: Any] else {
       throw NSError(
         domain: "OpenAICompatibleASR",
@@ -265,7 +268,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     var serverAudioDurationMs: Int?
     if let usage = obj["usage"] as? [String: Any],
-       let sec = Self.parseDouble(usage["seconds"]), (0...86_400).contains(sec) {
+       let sec = ASRResult.number(usage["seconds"]), (0...86_400).contains(sec) {
       serverAudioDurationMs = Int((sec * 1000.0).rounded())
     }
 
@@ -275,7 +278,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     )
   }
 
-  private func buildMultipartBody(wavData: Data, model: String, boundary: String) -> Data {
+  func buildMultipartBody(wavData: Data, model: String, boundary: String) -> Data {
     var body = Data(capacity: wavData.count + 1024)
 
     func appendField(name: String, value: String) {
@@ -314,7 +317,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
         .filter { !$0.isEmpty }
         .prefix(40)
       if !terms.isEmpty {
-        appendField(name: "prompt", value: "Vocabulary: " + terms.joined(separator: ", "))
+        appendField(name: "prompt", value: terms.joined(separator: ", "))
       }
     }
 
@@ -384,7 +387,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     }
 
     var serverAudioDurationMs: Int?
-    if let durSec = Self.parseDouble(obj["duration"]), (0...86_400).contains(durSec) {
+    if let durSec = ASRResult.number(obj["duration"]), (0...86_400).contains(durSec) {
       serverAudioDurationMs = Int((durSec * 1000.0).rounded())
     }
 
@@ -393,7 +396,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     var textOutputTokens: Int?
 
     if let usage = obj["usage"] as? [String: Any] {
-      if let sec = Self.parseDouble(usage["seconds"]), (0...86_400).contains(sec) {
+      if let sec = ASRResult.number(usage["seconds"]), (0...86_400).contains(sec) {
         let usageMs = Int((sec * 1000.0).rounded())
         if usageMs > 0 || serverAudioDurationMs == nil {
           serverAudioDurationMs = usageMs
@@ -443,23 +446,8 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     return nil
   }
 
-  private static func parseDouble(_ value: Any?) -> Double? {
-    guard let value = value else { return nil }
-    if let num = value as? NSNumber {
-      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
-      let d = num.doubleValue
-      return d.isFinite ? d : nil
-    }
-    if let str = value as? String,
-       let d = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)),
-       d.isFinite {
-      return d
-    }
-    return nil
-  }
-
   private static func parseInt(_ value: Any?) -> Int? {
-    guard let d = parseDouble(value), (0...1_000_000_000).contains(d) else { return nil }
+    guard let d = ASRResult.number(value), (0...1_000_000_000).contains(d) else { return nil }
     return Int(d.rounded())
   }
 }

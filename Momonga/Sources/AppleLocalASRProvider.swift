@@ -185,12 +185,12 @@ final class AppleSpeechModelManager: ObservableObject {
 
 // MARK: - Live Streaming Apple Dictation ASR Session
 
-final class AppleLocalASRSession: ASRSession {
+final class AppleLocalASRSession: ASRSession, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
 
   private let settings: AppSettings
   private let lock = NSLock()
-  private let feedQueue = DispatchQueue(label: "app.momonga.studio.appleASR.feed")
+  private let feedQueue = DispatchQueue(label: "app.momonga.studio.appleASR.feed", qos: .userInitiated)
   private var isCancelled = false
   private var isStarted = false
   private var pendingChunks: [Data] = []
@@ -208,7 +208,9 @@ final class AppleLocalASRSession: ASRSession {
     cancel()
   }
 
-  func start() async throws {
+  func start() async throws { try await start(timeout: 15) }
+
+  func start(timeout: TimeInterval) async throws {
     guard #available(macOS 26.0, *) else {
       throw NSError(
         domain: "MomongaAppleASR",
@@ -216,7 +218,17 @@ final class AppleLocalASRSession: ASRSession {
         userInfo: [NSLocalizedDescriptionKey: L("Apple 本地听写需要 macOS 26 或更高版本", "Apple Dictation requires macOS 26 or later")]
       )
     }
-    try await startModernSession()
+    if Task.isCancelled || lock.withLock({ isCancelled }) {
+      cancel()
+      throw CancellationError()
+    }
+    try await AsyncTimeout.run(
+      seconds: timeout,
+      onTimeout: { [weak self] in self?.cancel() },
+      operation: {
+        try await self.startModernSession()
+      }
+    )
   }
 
   func sendAudioChunk(_ pcm16kMono: Data) {
@@ -240,7 +252,10 @@ final class AppleLocalASRSession: ASRSession {
 
   func finish(finalChunk: Data) async throws -> ASRResult {
     let (cancelled, finisher) = lock.withLock { (isCancelled, finishClosure) }
-    guard !cancelled, let finisher else {
+    if cancelled || Task.isCancelled {
+      throw CancellationError()
+    }
+    guard let finisher else {
       return ASRResult(text: "")
     }
     return try await withTaskCancellationHandler {
@@ -321,6 +336,7 @@ final class AppleLocalASRSession: ASRSession {
       targetFormat = srcFormat
     }
 
+    try checkNotCancelled()
     let converter: AVAudioConverter?
     if targetFormat == srcFormat {
       converter = nil
@@ -337,6 +353,20 @@ final class AppleLocalASRSession: ASRSession {
 
     let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
     let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
+
+    // Wire cancelClosure early BEFORE slow setContext / prepareToAnalyze / start so
+    // cancellation during startup immediately stops the underlying SpeechAnalyzer.
+    let cancelledEarly: Bool = lock.withLock {
+      if isCancelled || Task.isCancelled { return true }
+      cancelClosure = {
+        Task { await analyzer.cancelAndFinishNow() }
+      }
+      return false
+    }
+    if cancelledEarly {
+      await analyzer.cancelAndFinishNow()
+      throw CancellationError()
+    }
 
     let terms = settings.dictationTerms(limit: 100)
     if !terms.isEmpty {
@@ -357,24 +387,47 @@ final class AppleLocalASRSession: ASRSession {
       for try await result in transcriber.results {
         let piece = String(result.text.characters)
         if result.isFinal {
-          finalized += piece
+          finalized = ASRTranscript.joinSegment(finalized, piece)
           volatile = ""
         } else {
           volatile = piece
         }
-        let combined = (finalized + volatile).trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = ASRTranscript.joinSegment(finalized, volatile).trimmingCharacters(in: .whitespacesAndNewlines)
         if !combined.isEmpty {
-          self?.onPartialText?(combined)
+          DispatchQueue.main.async { [weak self] in
+            self?.onPartialText?(combined)
+          }
         }
       }
-      return (finalized + volatile).trimmingCharacters(in: .whitespacesAndNewlines)
+      return ASRTranscript.joinSegment(finalized, volatile).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    let queue = self.feedQueue
+    let canceller: () -> Void = {
+      queue.async {
+        continuation.finish()
+      }
+      readerTask.cancel()
+      Task {
+        await analyzer.cancelAndFinishNow()
+      }
+    }
+
+    let cancelledBeforeStart: Bool = lock.withLock {
+      if isCancelled || Task.isCancelled { return true }
+      cancelClosure = canceller
+      return false
+    }
+    if cancelledBeforeStart {
+      canceller()
+      throw CancellationError()
     }
 
     do {
       try await analyzer.start(inputSequence: inputStream)
     } catch {
-      continuation.finish()
-      readerTask.cancel()
+      lock.withLock { cancelClosure = nil }
+      canceller()
       throw error
     }
 
@@ -394,11 +447,12 @@ final class AppleLocalASRSession: ASRSession {
 
       if let converter {
         let ratio = targetFormat.sampleRate / srcFormat.sampleRate
-        let outCap = AVAudioFrameCount(Double(frameCount) * ratio + 64)
+        guard ratio.isFinite && ratio > 0 else { return }
+        let outCap = max(256, AVAudioFrameCount(Double(frameCount) * ratio + 64))
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
         var consumed = false
         var err: NSError?
-        converter.convert(to: outBuf, error: &err) { _, outStatus in
+        let status = converter.convert(to: outBuf, error: &err) { _, outStatus in
           if consumed {
             outStatus.pointee = .noDataNow
             return nil
@@ -407,7 +461,7 @@ final class AppleLocalASRSession: ASRSession {
           outStatus.pointee = .haveData
           return srcBuf
         }
-        if outBuf.frameLength > 0 {
+        if status != .error, err == nil, outBuf.frameLength > 0 {
           continuation.yield(AnalyzerInput(buffer: outBuf))
         }
       } else {
@@ -415,19 +469,56 @@ final class AppleLocalASRSession: ASRSession {
       }
     }
 
-    let queue = self.feedQueue
-    let finisher: (Data) async throws -> ASRResult = { finalChunk in
+    let flushConverter: () -> Void = {
+      guard let converter else { return }
+      while true {
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096) else { break }
+        var err: NSError?
+        let status = converter.convert(to: outBuf, error: &err) { _, outStatus in
+          outStatus.pointee = .endOfStream
+          return nil
+        }
+        if status == .error || err != nil { break }
+        if outBuf.frameLength > 0 {
+          continuation.yield(AnalyzerInput(buffer: outBuf))
+        }
+        if status == .endOfStream || outBuf.frameLength == 0 { break }
+      }
+    }
+
+    let finisher: (Data) async throws -> ASRResult = { [weak self] finalChunk in
+      defer {
+        self?.lock.withLock {
+          self?.feedChunkClosure = nil
+          self?.finishClosure = nil
+          self?.cancelClosure = nil
+        }
+      }
       await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
         queue.async {
           if !finalChunk.isEmpty {
-            yieldPCM(finalChunk)
+            let chunkSize = 6400
+            let base = finalChunk.startIndex
+            let total = finalChunk.count
+            var offset = 0
+            while offset < total {
+              let end = min(total, offset + chunkSize)
+              yieldPCM(Data(finalChunk[(base + offset)..<(base + end)]))
+              offset = end
+            }
           }
+          flushConverter()
           continuation.finish()
           done.resume()
         }
       }
-      let text = try await withThrowingTaskGroup(of: String.self) { group in
-        group.addTask {
+      let text = try await AsyncTimeout.run(
+        seconds: 15,
+        onTimeout: {
+          readerTask.cancel()
+          Task { await analyzer.cancelAndFinishNow() }
+        },
+        operation: {
           do {
             try await analyzer.finalizeAndFinishThroughEndOfInput()
           } catch {
@@ -436,29 +527,11 @@ final class AppleLocalASRSession: ASRSession {
           }
           return try await readerTask.value
         }
-        group.addTask {
-          try await Task.sleep(for: .seconds(15))
-          readerTask.cancel()
-          await analyzer.cancelAndFinishNow()
-          throw URLError(.timedOut)
-        }
-        guard let first = try await group.next() else {
-          throw URLError(.timedOut)
-        }
-        group.cancelAll()
-        return first
+      )
+      if Task.isCancelled || (self?.lock.withLock({ self?.isCancelled ?? false }) ?? false) {
+        throw CancellationError()
       }
       return ASRResult(text: text)
-    }
-
-    let canceller: () -> Void = {
-      queue.async {
-        continuation.finish()
-      }
-      readerTask.cancel()
-      Task {
-        await analyzer.cancelAndFinishNow()
-      }
     }
 
     let accepted: Bool = lock.withLock {
@@ -483,6 +556,7 @@ final class AppleLocalASRSession: ASRSession {
       return true
     }
     if !accepted {
+      lock.withLock { cancelClosure = nil }
       canceller()
       throw CancellationError()
     }

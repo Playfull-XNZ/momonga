@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 
 enum TrustedUpdate {
   // 1.2.1 passes the transaction ID without the background flag.
@@ -70,6 +71,11 @@ enum TrustedUpdate {
     let swap = Swap(app: app, ime: ime)
     try fm.createDirectory(at: swap.appStage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     do {
+      try fm.createDirectory(
+        at: swap.imeStage.deletingLastPathComponent(),
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
       try fm.createDirectory(at: swap.imeStage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       let nextApp = swap.appStage.appendingPathComponent("next.app")
       let nextIME = swap.imeStage.appendingPathComponent("next.app")
@@ -101,12 +107,28 @@ enum TrustedUpdate {
   struct Swap: Sendable {
     let app: URL
     let ime: URL
+    let home: URL
     let id = UUID()
+
+    init(app: URL, ime: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+      self.app = app
+      self.ime = ime
+      self.home = home
+    }
+
     var appStage: URL { Self.directory(for: app, id: id) }
-    var imeStage: URL { Self.directory(for: ime, id: id) }
+    /// Stage outside `~/Library/Input Methods/` so `imklaunchagent` never discovers duplicate
+    /// `.app` bundles, while staying on the APFS Data volume for atomic same-volume `rename(2)`.
+    var imeStage: URL { Self.imeStageDirectory(in: home, id: id) }
 
     static func directory(for target: URL, id: UUID) -> URL {
       target.deletingLastPathComponent().appendingPathComponent(".momonga-update-" + id.uuidString)
+    }
+
+    static func imeStageDirectory(in home: URL = FileManager.default.homeDirectoryForCurrentUser, id: UUID) -> URL {
+      home
+        .appendingPathComponent("Library/Application Support/Momonga", isDirectory: true)
+        .appendingPathComponent(".update-" + id.uuidString)
     }
 
     func discard() {
@@ -114,9 +136,65 @@ enum TrustedUpdate {
       try? FileManager.default.removeItem(at: imeStage)
     }
 
-    @MainActor func start() throws {
+    static func checkPOSIXSpawnResult(_ rc: Int32, fallback: POSIXErrorCode = .EIO) throws {
+      guard rc == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: rc) ?? fallback)
+      }
+    }
+
+    /// Spawns `/bin/sh` into its own process group (`POSIX_SPAWN_SETPGROUP`, `pgroup = 0`)
+    /// so `launchd` does not SIGTERM/SIGKILL `momonga-swap` when `Momonga` exits to update,
+    /// even if the user's LaunchAgent plist has not reloaded yet.
+    @discardableResult
+    static func spawnDetachedShell(
+      executable execPath: String = "/bin/sh",
+      arguments: [String],
+      environment: [String: String]
+    ) throws -> pid_t {
+      let argvStrings = [execPath] + arguments
+      let envpStrings = environment.map { "\($0.key)=\($0.value)" }
+
+      var cArgv = argvStrings.map { strdup($0) }
+      guard !cArgv.contains(where: { $0 == nil }) else {
+        cArgv.forEach { if let ptr = $0 { free(ptr) } }
+        throw POSIXError(.ENOMEM)
+      }
+      cArgv.append(nil)
+      defer { cArgv.forEach { if let ptr = $0 { free(ptr) } } }
+
+      var cEnvp = envpStrings.map { strdup($0) }
+      guard !cEnvp.contains(where: { $0 == nil }) else {
+        cEnvp.forEach { if let ptr = $0 { free(ptr) } }
+        throw POSIXError(.ENOMEM)
+      }
+      cEnvp.append(nil)
+      defer { cEnvp.forEach { if let ptr = $0 { free(ptr) } } }
+
+      var fileActions: posix_spawn_file_actions_t?
+      try checkPOSIXSpawnResult(posix_spawn_file_actions_init(&fileActions), fallback: .ENOMEM)
+      defer { posix_spawn_file_actions_destroy(&fileActions) }
+      try checkPOSIXSpawnResult(posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0), fallback: .EIO)
+      try checkPOSIXSpawnResult(posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0), fallback: .EIO)
+      try checkPOSIXSpawnResult(posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0), fallback: .EIO)
+
+      var attr: posix_spawnattr_t?
+      try checkPOSIXSpawnResult(posix_spawnattr_init(&attr), fallback: .ENOMEM)
+      defer { posix_spawnattr_destroy(&attr) }
+
+      let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+      try checkPOSIXSpawnResult(posix_spawnattr_setflags(&attr, flags), fallback: .EINVAL)
+      try checkPOSIXSpawnResult(posix_spawnattr_setpgroup(&attr, 0), fallback: .EINVAL)
+
+      var childPID: pid_t = 0
+      try checkPOSIXSpawnResult(posix_spawn(&childPID, execPath, &fileActions, &attr, &cArgv, &cEnvp), fallback: .EIO)
+      return childPID
+    }
+
+    @discardableResult
+    @MainActor func start() throws -> pid_t {
+      let expectedIMEPath = ime.standardizedFileURL.path
       let pid = NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseVerifier.imeID)
-        .first(where: { $0.bundleURL?.standardizedFileURL.path == ime.standardizedFileURL.path })?.processIdentifier ?? 0
+        .first(where: { !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == expectedIMEPath })?.processIdentifier ?? 0
       let journal = appStage.appendingPathComponent("transaction.plist")
       let record = ["application": app.path, "inputMethod": ime.path, "inputMethodStage": imeStage.path]
       try PropertyListEncoder().encode(record).write(to: journal, options: .atomic)
@@ -124,27 +202,28 @@ enum TrustedUpdate {
       try? FileManager.default.removeItem(
         at: FileManager.default.temporaryDirectory.appendingPathComponent("momonga_ime_launch.json")
       )
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/bin/sh")
-      process.environment = [
-        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-        "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-        "TMPDIR": NSTemporaryDirectory(),
-      ]
-      process.arguments = ["-c", Self.script, "momonga-swap", app.path, ime.path, appStage.path,
-                           imeStage.path, id.uuidString, String(getpid()), String(pid)]
-      process.standardInput = FileHandle.nullDevice
-      process.standardOutput = FileHandle.nullDevice
-      process.standardError = FileHandle.nullDevice
-      try process.run()
+      return try Self.spawnDetachedShell(
+        arguments: [
+          "-c", Self.script, "momonga-swap", app.path, ime.path, appStage.path,
+          imeStage.path, id.uuidString, String(getpid()), String(pid),
+        ],
+        environment: [
+          "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+          "HOME": home.path,
+          "TMPDIR": NSTemporaryDirectory(),
+        ]
+      )
     }
 
-    // Stage each bundle on its own volume. A short-lived external process
-    // waits for the current app to exit, then replaces both or restores both.
-    // The state log and previous bundles remain available on failed recovery.
+    // Stage each bundle on its own volume (IME outside ~/Library/Input Methods/).
+    // A detached external process waits for the current app to exit, stops all
+    // running IME instances, swaps both bundles, refreshes LaunchServices, verifies
+    // health (tolerating active Rime deployment), or rolls back cleanly.
     static let script = #"""
     set -eu
     app=$1 ime=$2 a=$3 i=$4 id=$5 parent=$6 oldime=$7
+    ime_bin="$ime/Contents/MacOS/MomongaIME"
+    LSREGISTER=${LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}
     state() { echo "$1" > "$a/state.pending" && mv -f "$a/state.pending" "$a/state"; }
     wait_exit() {
       n=0
@@ -152,6 +231,68 @@ enum TrustedUpdate {
         n=$((n+1))
         [ "$n" -le 80 ] || return 1
         sleep 0.25
+      done
+    }
+    clear_ime_launch_guard() {
+      if [ -n "${TMPDIR:-}" ]; then
+        rm -f "${TMPDIR%/}/momonga_ime_launch.json"
+      fi
+    }
+    ime_pids() {
+      ps -axo pid=,comm= 2>/dev/null | awk -v target="$ime_bin" -v self="$$" '{
+        pid = $1
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+        if (pid > 1 && pid != self && $0 == target) print pid
+      }'
+    }
+    stop_ime() {
+      extra=${1:-0}
+      case "$extra" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$extra" -gt 1 ] && kill -0 "$extra" 2>/dev/null; then
+            kill "$extra" 2>/dev/null || true
+            wait_exit "$extra" || return 1
+          fi
+          ;;
+      esac
+      tries=0
+      while [ "$tries" -lt 4 ]; do
+        pids=$(ime_pids)
+        if [ -z "$pids" ]; then
+          return 0
+        fi
+        for p in $pids; do
+          kill "$p" 2>/dev/null || true
+        done
+        for p in $pids; do
+          wait_exit "$p" || return 1
+        done
+        tries=$((tries+1))
+      done
+      [ -z "$(ime_pids)" ]
+    }
+    register_ime_bundle() {
+      if [ -x "$LSREGISTER" ]; then
+        "$LSREGISTER" -f "$ime" >/dev/null 2>&1 || true
+      fi
+    }
+    wait_ime_healthy() {
+      unhealthy=0
+      deploying=0
+      while true; do
+        rc=0
+        "$ime_bin" --health-check >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          return 0
+        elif [ "$rc" -eq 2 ]; then
+          deploying=$((deploying+1))
+          [ "$deploying" -le 150 ] || return 1
+        else
+          unhealthy=$((unhealthy+1))
+          [ "$unhealthy" -le 8 ] || return 1
+        fi
+        sleep 0.5
       done
     }
     restore() {
@@ -169,15 +310,34 @@ enum TrustedUpdate {
         newpid=$(cat "$a/ready")
         case "$newpid" in ''|*[!0-9]*) ;; *) if [ "$newpid" -gt 1 ]; then kill "$newpid" && wait_exit "$newpid"; fi ;; esac
       fi
-      if [ -d "$i/previous.app" ] && [ -x "$ime/Contents/MacOS/MomongaIME" ]; then
-        "$ime/Contents/MacOS/MomongaIME" --quit
+      if [ -d "$i/previous.app" ]; then
+        if [ -x "$ime_bin" ]; then
+          "$ime_bin" --quit 2>/dev/null || true
+        fi
+        for p in $(ime_pids); do
+          if ! wait_exit "$p"; then
+            kill "$p" 2>/dev/null || true
+            wait_exit "$p" || { kill -9 "$p" 2>/dev/null || true; wait_exit "$p" || true; }
+          fi
+        done
+        for p in $(ime_pids); do
+          kill "$p" 2>/dev/null || true
+          wait_exit "$p" || { kill -9 "$p" 2>/dev/null || true; wait_exit "$p" || true; }
+        done
       fi
+      clear_ime_launch_guard
       ok=1
       restore "$app" "$a" || ok=0
       restore "$ime" "$i" || ok=0
+      stop_ime 0
       if [ "$ok" = 1 ]; then
+        register_ime_bundle
         state rolled-back
-        open -g "$ime"
+        sleep 0.25
+        if [ -z "$(ime_pids)" ]; then
+          clear_ime_launch_guard
+          open -g "$ime"
+        fi
         open -g "$app" --args --background
       else
         state recovery-required
@@ -189,25 +349,24 @@ enum TrustedUpdate {
     trap 'exit 1' INT TERM HUP
     wait_exit "$parent"
     trap rollback EXIT
-    if [ "$oldime" -gt 1 ] && kill -0 "$oldime" 2>/dev/null; then
-      kill "$oldime"
-      wait_exit "$oldime"
-    fi
+    stop_ime "$oldime"
+    clear_ime_launch_guard
     state switching
     mv "$app" "$a/previous.app"
     mv "$a/next.app" "$app"
     mv "$ime" "$i/previous.app"
     mv "$i/next.app" "$ime"
+    stop_ime 0
+    clear_ime_launch_guard
     state launching
-    bin="$ime/Contents/MacOS/MomongaIME"
-    "$bin" --register-input-source
-    open -g "$ime"
-    n=0
-    until "$bin" --health-check; do
-      n=$((n+1))
-      [ "$n" -le 8 ] || exit 1
-      sleep 0.5
-    done
+    register_ime_bundle
+    "$ime_bin" --register-input-source
+    sleep 0.25
+    if [ -z "$(ime_pids)" ]; then
+      clear_ime_launch_guard
+      open -g "$ime"
+    fi
+    wait_ime_healthy
     open -g "$app" --args --background --momonga-update "$id"
     n=0
     until [ -s "$a/ready" ]; do
@@ -217,7 +376,7 @@ enum TrustedUpdate {
     done
     sleep 1
     kill -0 "$(cat "$a/ready")"
-    "$bin" --health-check
+    wait_ime_healthy
     state committed
     trap - EXIT INT TERM HUP
     rm -rf "$i" "$a"

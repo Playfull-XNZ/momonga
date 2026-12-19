@@ -47,7 +47,6 @@ extension Color {
   static let cardBorder = Color(light: rgb(0, 0, 0, 0.085), dark: rgb(255, 255, 255, 0.10))
   static let cardBorderHover = Color(light: rgb(0, 0, 0, 0.13), dark: rgb(255, 255, 255, 0.15))
   static let cardSelectedFill = Color(light: .white, dark: rgb(255, 255, 255, 0.072))
-  static let cardTopHighlight = Color(light: rgb(255, 255, 255, 0.9), dark: rgb(255, 255, 255, 0.14))
   static let cardShadow = Color(light: rgb(0, 0, 0, 0.045), dark: .clear)
   static let hairline = Color(light: rgb(0, 0, 0, 0.07), dark: rgb(255, 255, 255, 0.08))
   static let fillSubtle = Color(light: rgb(0, 0, 0, 0.032), dark: rgb(255, 255, 255, 0.045))
@@ -60,15 +59,12 @@ extension Color {
   static let controlTrack = Color(light: rgb(0, 0, 0, 0.055), dark: rgb(0, 0, 0, 0.28))
   static let controlTrackBorder = Color(light: rgb(0, 0, 0, 0.085), dark: rgb(255, 255, 255, 0.095))
   static let controlThumb = Color(light: .white, dark: rgb(255, 255, 255, 0.145))
-  static let controlThumbTopHighlight = Color(light: .clear, dark: rgb(255, 255, 255, 0.22))
   static let controlThumbBorder = Color(light: rgb(0, 0, 0, 0.09), dark: rgb(255, 255, 255, 0.07))
-  static let controlThumbShadow = Color(light: rgb(0, 0, 0, 0.09), dark: rgb(0, 0, 0, 0.34))
   static let controlSurface = Color(light: rgb(255, 255, 255, 0.90), dark: rgb(255, 255, 255, 0.055))
   static let controlSurfaceHover = Color(light: .white, dark: rgb(255, 255, 255, 0.10))
   static let controlSurfacePressed = Color(light: rgb(0, 0, 0, 0.04), dark: rgb(255, 255, 255, 0.035))
   static let controlBorder = Color(light: rgb(0, 0, 0, 0.115), dark: rgb(255, 255, 255, 0.115))
   static let controlBorderHover = Color(light: rgb(0, 0, 0, 0.18), dark: rgb(255, 255, 255, 0.18))
-  static let sidebarWell = Color(light: rgb(0, 0, 0, 0.045), dark: rgb(255, 255, 255, 0.065))
 
   static let ok = Color(light: rgb(22, 128, 56), dark: rgb(72, 212, 118))
   static let warn = Color(light: rgb(164, 96, 0), dark: rgb(255, 184, 64))
@@ -83,7 +79,6 @@ extension Font {
   static let sectionTitle = Font.system(size: 12, weight: .semibold)
   static let rowTitle = Font.system(size: 13)
   static let rowDetail = Font.system(size: 11.5)
-  static let caption2Soft = Font.system(size: 11, weight: .medium)
 }
 
 // MARK: - Model presentation helpers (UI-only vocabulary)

@@ -23,7 +23,12 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
   private var receiveLoopActive = false
   private var taskFailedError: Error?
 
-  private var committedSegments: [String] = []
+  // The server can revise its most recent sentence. Keep its prefix separately
+  // so each partial result needs only one join, independent of sentence count.
+  private var committedPrefix = ""
+  private var committedText = ""
+  private var lastCommittedSentenceKey: String?
+  private var lastCommittedText: String?
   private var currentPartial: String = ""
   private var finalUsageDurationMs: Int?
   private var accumulatedSentenceUsageMs: Int = 0
@@ -38,6 +43,10 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
   }
 
   func start() async throws {
+    try await start(handshakeTimeout: 15)
+  }
+
+  func start(handshakeTimeout: TimeInterval) async throws {
     guard !apiKey.isEmpty else {
       throw NSError(
         domain: "DashScopeASR",
@@ -71,12 +80,12 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     req.timeoutInterval = 15
     req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-    let cfg = ServiceTransport.ephemeralConfiguration(for: service)
+    let cfg = ServiceTransport.ephemeralConfiguration(for: service, requestTimeout: 15, resourceTimeout: 240)
     let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     let wsTask = urlSession.webSocketTask(with: req)
 
     do {
-      // 1. Open WebSocket handshake
+      // 1. Open WebSocket handshake (bounded to 15s)
       try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
           let cancelled = lock.withLock { () -> Bool in
@@ -92,6 +101,9 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
             return
           }
           wsTask.resume()
+          DispatchQueue.global().asyncAfter(deadline: .now() + handshakeTimeout) { [weak self] in
+            self?.resolveOpen(error: URLError(.timedOut))
+          }
         }
       } onCancel: { [weak self] in
         self?.cancel()
@@ -176,23 +188,44 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     }
     if let earlyResult { return earlyResult }
 
+    let finishDeadline = ProcessInfo.processInfo.systemUptime + 20.0
     let wsTask = lock.withLock { task }
-    if !finalChunk.isEmpty {
-      let chunkSize = 6400
-      if finalChunk.count > chunkSize {
-        var offset = 0
-        while offset < finalChunk.count {
-          let end = min(finalChunk.count, offset + chunkSize)
-          try await send(.data(Data(finalChunk[offset..<end])), using: wsTask)
-          offset = end
+    do {
+      if !finalChunk.isEmpty {
+        let chunkSize = 6400
+        let base = finalChunk.startIndex
+        let total = finalChunk.count
+        if total > chunkSize {
+          var offset = 0
+          while offset < total {
+            let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw URLError(.timedOut) }
+            let end = min(total, offset + chunkSize)
+            try await send(.data(Data(finalChunk[(base + offset)..<(base + end)])), using: wsTask, timeout: min(6.0, remaining))
+            offset = end
+          }
+        } else {
+          let remaining = finishDeadline - ProcessInfo.processInfo.systemUptime
+          guard remaining > 0 else { throw URLError(.timedOut) }
+          try await send(.data(finalChunk), using: wsTask, timeout: min(6.0, remaining))
         }
-      } else {
-        try await send(.data(finalChunk), using: wsTask)
       }
+      let finishRemaining = finishDeadline - ProcessInfo.processInfo.systemUptime
+      guard finishRemaining > 0 else { throw URLError(.timedOut) }
+      try await send(.string(buildFinishTaskJSON()), using: wsTask, timeout: min(6.0, finishRemaining))
+    } catch {
+      let (cancelled, recorded) = lock.withLock { (isCancelled, taskFailedError) }
+      if cancelled || Task.isCancelled || error is CancellationError {
+        throw CancellationError()
+      }
+      if let recorded {
+        throw recorded
+      }
+      throw error
     }
-    try await send(.string(buildFinishTaskJSON()), using: wsTask)
 
-    return try await waitForFinal()
+    let waitTimeout = max(1.0, min(15.0, finishDeadline - ProcessInfo.processInfo.systemUptime))
+    return try await waitForFinal(timeout: waitTimeout)
   }
 
   func waitForFinal(timeout: TimeInterval = 15) async throws -> ASRResult {
@@ -308,7 +341,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       let wrapped = NSError(domain: "DashScopeASR", code: -3, userInfo: [NSLocalizedDescriptionKey: detail])
       resolveOpen(error: wrapped)
       resolveTaskStarted(error: wrapped)
-      resolveFinal(error: wrapped)
+      resolveTransportClosure(error: wrapped)
     } else {
       let closedErr = NSError(
         domain: "DashScopeASR",
@@ -433,31 +466,15 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
 
     case "result-generated":
       let emitText: String? = lock.withLock {
-        var resultText: String?
-        if let output = payload?["output"] as? [String: Any],
-           let sentence = output["sentence"] as? [String: Any],
-           let text = sentence["text"] as? String {
-          let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-          let isSentenceEnd = (sentence["sentence_end"] as? Bool) ?? false
-          if isSentenceEnd {
-            if !trimmed.isEmpty {
-              committedSegments.append(trimmed)
-            }
-            currentPartial = ""
-          } else {
-            currentPartial = trimmed
-          }
-          let combined = combinedTextLocked()
-          if !combined.isEmpty {
-            resultText = combined
-          }
-        }
-
+        guard !isFinished, !isCancelled else { return nil }
+        let updated = applySentenceLocked(payload, final: false)
         if let durationMs = Self.extractUsageDurationMs(from: payload) {
           accumulatedSentenceUsageMs += durationMs
           hasSentenceUsage = true
         }
-        return resultText
+        guard updated else { return nil }
+        let text = combinedTextLocked()
+        return text.isEmpty ? nil : text
       }
 
       if let textToEmit = emitText {
@@ -467,30 +484,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       }
 
     case "task-finished":
-      lock.withLock {
-        if let output = payload?["output"] as? [String: Any],
-           let sentence = output["sentence"] as? [String: Any],
-           let text = sentence["text"] as? String {
-          let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-          let isSentenceEnd = (sentence["sentence_end"] as? Bool) ?? false
-          if isSentenceEnd {
-            if !trimmed.isEmpty {
-              committedSegments.append(trimmed)
-            }
-            currentPartial = ""
-          } else if !trimmed.isEmpty {
-            currentPartial = trimmed
-          }
-        }
-        if !currentPartial.isEmpty {
-          committedSegments.append(currentPartial)
-          currentPartial = ""
-        }
-        if let durationMs = Self.extractUsageDurationMs(from: payload) {
-          finalUsageDurationMs = durationMs
-        }
-      }
-      resolveFinal(error: nil)
+      resolveFinal(error: nil, payload: payload)
 
     case "task-failed":
       let codeStr = (header["error_code"] as? String) ?? "unknown"
@@ -513,43 +507,55 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     let usage = (payload["usage"] as? [String: Any])
       ?? ((payload["output"] as? [String: Any])?["usage"] as? [String: Any])
     guard let usage = usage,
-          let sec = parseDouble(usage["duration"]),
+          let sec = ASRResult.number(usage["duration"]),
           (0...86_400).contains(sec) else {
       return nil
     }
     return Int((sec * 1000.0).rounded())
   }
 
-  private static func parseDouble(_ value: Any?) -> Double? {
-    guard let value = value else { return nil }
-    if let num = value as? NSNumber {
-      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
-      let d = num.doubleValue
-      return d.isFinite ? d : nil
+  private static func sentenceKey(from sentence: [String: Any]) -> String? {
+    if let sid = sentence["sentence_id"] {
+      if let num = sid as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+        return "id:\(num.int64Value)"
+      }
+      if let str = sid as? String, !str.isEmpty {
+        return "id:\(str)"
+      }
     }
-    if let str = value as? String,
-       let d = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)),
-       d.isFinite {
-      return d
+    if let begin = sentence["begin_time"] as? NSNumber, CFGetTypeID(begin) != CFBooleanGetTypeID() {
+      return "begin:\(begin.int64Value)"
     }
     return nil
   }
 
-  private func combinedTextLocked() -> String {
-    var parts = committedSegments
-    if !currentPartial.isEmpty {
-      parts.append(currentPartial)
-    }
-    var out = ""
-    for part in parts where !part.isEmpty {
-      if let lastChar = out.last, let firstChar = part.first,
-         lastChar.isASCII, firstChar.isASCII,
-         !lastChar.isWhitespace, !firstChar.isWhitespace {
-        out.append(" ")
+  @discardableResult
+  private func applySentenceLocked(_ payload: [String: Any]?, final: Bool) -> Bool {
+    guard let output = payload?["output"] as? [String: Any],
+          let sentence = output["sentence"] as? [String: Any],
+          let text = sentence["text"] as? String else { return false }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let key = Self.sentenceKey(from: sentence)
+    let revising = key != nil && key == lastCommittedSentenceKey
+    let ended = (sentence["sentence_end"] as? Bool) == true
+    if ended || (final && revising) {
+      // Deduplicate the unnumbered terminal echo, not two separately spoken repetitions.
+      let echo = final && key == nil && currentPartial.isEmpty && trimmed == lastCommittedText
+      if !trimmed.isEmpty && !echo {
+        if !revising { committedPrefix = committedText }
+        committedText = ASRTranscript.joinSegment(committedPrefix, trimmed)
+        lastCommittedText = trimmed
+        lastCommittedSentenceKey = key
       }
-      out.append(part)
+      currentPartial = ""
+    } else if !final || !trimmed.isEmpty {
+      currentPartial = trimmed
     }
-    return out
+    return true
+  }
+
+  private func combinedTextLocked() -> String {
+    ASRTranscript.joinSegment(committedText, currentPartial)
   }
 
   private func resolvedDurationMsLocked() -> Int? {
@@ -585,7 +591,7 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
       }
       if error == nil {
         isTaskStarted = true
-      } else if taskFailedError == nil {
+      } else if taskFailedError == nil && !isFinished {
         taskFailedError = error
       }
       let c = taskStartedContinuation
@@ -599,9 +605,13 @@ final class DashScopeRealtimeASRSession: ServiceTransport, ASRSession, URLSessio
     }
   }
 
-  private func resolveFinal(error: Error?) {
+  private func resolveFinal(error: Error?, payload: [String: Any]? = nil) {
     let (cont, finalStr, durationMs, notifyError) = lock.withLock { () -> (CheckedContinuation<ASRResult, Error>?, String, Int?, Bool) in
       guard !isFinished else { return (nil, "", nil, false) }
+      if let payload {
+        applySentenceLocked(payload, final: true)
+        finalUsageDurationMs = Self.extractUsageDurationMs(from: payload)
+      }
       isFinished = true
       taskFailedError = error
       let c = finalContinuation

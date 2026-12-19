@@ -9,6 +9,16 @@ struct ASRResult {
   let textOutputTokens: Int?
   let providerReportedCostUSD: Double?
 
+  // JSON booleans also bridge to NSNumber. Durations and token counts never do.
+  static func number(_ value: Any?) -> Double? {
+    if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+      return n.doubleValue.isFinite ? n.doubleValue : nil
+    }
+    guard let raw = value as? String,
+          let n = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), n.isFinite else { return nil }
+    return n
+  }
+
   init(
     text: String,
     serverAudioDurationMs: Int? = nil,
@@ -42,48 +52,58 @@ extension ASRSession {
   }
 }
 
-enum WAVEncoder {
-  static func encode(pcm16kMono: Data) -> Data {
-    let sampleRate: UInt32 = 16000
-    let channels: UInt16 = 1
-    let bitsPerSample: UInt16 = 16
-    let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
-    let blockAlign: UInt16 = channels * (bitsPerSample / 8)
-    let dataSize = UInt32(pcm16kMono.count)
-    let chunkSize = 36 + dataSize
+enum ASRTranscript {
+  /// Separate adjacent ASCII words without adding spaces before punctuation or CJK.
+  static func joinSegment(_ existing: String, _ piece: String) -> String {
+    guard let last = existing.last, let first = piece.first else { return existing.isEmpty ? piece : existing }
+    var result = existing
+    if last.isASCII, !last.isWhitespace, first.isASCII, first.isLetter || first.isNumber {
+      result.append(" ")
+    }
+    result.append(piece)
+    return result
+  }
+}
 
-    var header = Data(capacity: 44 + pcm16kMono.count)
-    header.append(contentsOf: "RIFF".utf8)
-    var cs = chunkSize.littleEndian; withUnsafeBytes(of: &cs) { header.append(contentsOf: $0) }
-    header.append(contentsOf: "WAVE".utf8)
-    header.append(contentsOf: "fmt ".utf8)
-    var sub1: UInt32 = UInt32(16).littleEndian; withUnsafeBytes(of: &sub1) { header.append(contentsOf: $0) }
-    var audioFmt: UInt16 = UInt16(1).littleEndian; withUnsafeBytes(of: &audioFmt) { header.append(contentsOf: $0) }
-    var ch = channels.littleEndian; withUnsafeBytes(of: &ch) { header.append(contentsOf: $0) }
-    var sr = sampleRate.littleEndian; withUnsafeBytes(of: &sr) { header.append(contentsOf: $0) }
-    var br = byteRate.littleEndian; withUnsafeBytes(of: &br) { header.append(contentsOf: $0) }
-    var ba = blockAlign.littleEndian; withUnsafeBytes(of: &ba) { header.append(contentsOf: $0) }
-    var bps = bitsPerSample.littleEndian; withUnsafeBytes(of: &bps) { header.append(contentsOf: $0) }
-    header.append(contentsOf: "data".utf8)
-    var ds = dataSize.littleEndian; withUnsafeBytes(of: &ds) { header.append(contentsOf: $0) }
-    header.append(pcm16kMono)
-    return header
+enum WAVEncoder {
+  static func encode(pcm16Mono pcm: Data, sampleRate: UInt32 = 16_000) -> Data {
+    var wav = Data(capacity: 44 + pcm.count)
+    func append<T: FixedWidthInteger>(_ value: T) {
+      withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+    }
+
+    wav.append(contentsOf: "RIFF".utf8)
+    append(UInt32(36 + pcm.count))
+    wav.append(contentsOf: "WAVEfmt ".utf8)
+    append(UInt32(16))
+    append(UInt16(1)) // PCM
+    append(UInt16(1)) // mono
+    append(sampleRate)
+    append(sampleRate * 2)
+    append(UInt16(2)) // bytes per frame
+    append(UInt16(16))
+    wav.append(contentsOf: "data".utf8)
+    append(UInt32(pcm.count))
+    wav.append(pcm)
+    return wav
   }
 }
 
 enum GzipCodec {
-  static func decompress(_ data: Data) -> Data? {
+  static func decompress(_ data: Data, maxOutputBytes: Int = 16 * 1024 * 1024) -> Data? {
     guard !data.isEmpty else { return Data() }
+    guard maxOutputBytes >= 0, data.count <= Int(UInt32.max) else { return nil }
     var stream = z_stream()
     let initRC = inflateInit2_(&stream, MAX_WBITS + 32, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
     guard initRC == Z_OK else { return nil }
     defer { inflateEnd(&stream) }
 
-    var output = Data(capacity: data.count * 3)
+    var output = Data(capacity: min(maxOutputBytes, min(data.count * 3, 256 * 1024)))
     let chunkSize = 16384
     var buffer = [UInt8](repeating: 0, count: chunkSize)
 
     var status: Int32 = Z_OK
+    var exceededLimit = false
     data.withUnsafeBytes { rawPtr in
       guard let base = rawPtr.bindMemory(to: Bytef.self).baseAddress else { return }
       stream.next_in = UnsafeMutablePointer(mutating: base)
@@ -97,10 +117,14 @@ enum GzipCodec {
         }
         let produced = chunkSize - Int(stream.avail_out)
         if produced > 0 {
+          if output.count + produced > maxOutputBytes {
+            exceededLimit = true
+            break
+          }
           output.append(buffer, count: produced)
         }
       } while status == Z_OK
     }
-    return status == Z_STREAM_END ? output : nil
+    return (!exceededLimit && status == Z_STREAM_END) ? output : nil
   }
 }

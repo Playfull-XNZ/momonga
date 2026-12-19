@@ -1,0 +1,861 @@
+import AppKit
+import SwiftUI
+import Combine
+import AVFoundation
+
+enum UIProperties {
+  @MainActor static func run() async {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    await silentUpdates()
+    await endpointEvents()
+    await secretWrites()
+    await settingsEvents()
+    await microphoneNotifications()
+    renderedControls()
+    candidatePreview()
+    updateGates()
+    windowEvents()
+    hudEvents()
+    routes()
+    secretEdits()
+    endpoints()
+    rates()
+    localModels()
+    history()
+    if ProcessInfo.processInfo.environment["MOMONGA_BENCHMARK_UI"] == "1" { benchmarkHistory() }
+    print("UI properties passed: window lifecycle, layout, notifications, update gates, endpoint and secret timers, models and history")
+  }
+
+  @MainActor
+  private final class Settings: EndpointSettings {
+    var settings = AppSettings()
+    var writes = 0
+    func updateSettings(_ mutate: (inout AppSettings) -> Void) {
+      mutate(&settings)
+      settings.normalizeProviders()
+      settings.saveCurrentPolishModeProfile()
+      writes += 1
+    }
+  }
+
+  @MainActor private static func endpointEvents() async {
+    let base = "https://example.test/v1"
+    let next = "https://example.test/v2"
+    for target in [ProviderEndpoint.doubao, .dashscope, .speech(.custom), .polish(.custom, .smart)] {
+      let store = Settings()
+      store.settings.dictationEnabled = true
+      store.settings.openAIASRPreset = .custom
+      store.settings.asrProvider = target == .doubao ? .doubao : (target == .dashscope ? .dashscopeRealtime : .openAICompatible)
+      store.settings.llmProvider = .custom
+      store.settings.polishMode = .smart
+      let kind: EndpointProbe.Kind = target.path == \AppSettings.llmBaseURL ? .polish : .speech
+      let draft = EndpointDraft()
+      let probe = EndpointProbe()
+
+      for changed in [true, false] {
+        store.settings[keyPath: target.path] = base
+        let field = draft.binding(target, store)
+        field.wrappedValue = next
+        precondition(store.settings[keyPath: target.path] == base)
+        let pending = draft.task
+        var resumed: CheckedContinuation<Void, Never>?
+        var results: [String] = []
+        // Start before the draft timer fires. The post-flush onChange must not
+        // cancel this probe. The service deliberately ignores cancellation.
+        await withCheckedContinuation { started in
+          probe.run(kind, draft: draft, store: store) { snapshot in
+            await withCheckedContinuation { parked in
+              resumed = parked
+              started.resume()
+            }
+            return snapshot[keyPath: target.path]
+          } completion: { results.append($0) }
+        }
+        precondition(probe.running && probe.url == next && !probe.changed(to: next))
+        await pending?.value
+        precondition(store.settings[keyPath: target.path] == next)
+        let active = probe.task!
+        if changed {
+          // Same origin, different URL path.
+          precondition(probe.changed(to: base) && active.isCancelled && !probe.running)
+        }
+        resumed?.resume()
+        await active.value
+        precondition(!probe.running && results == (changed ? [] : [next]))
+        field.wrappedValue = base + "stale"
+        precondition(store.settings[keyPath: target.path] == next)
+      }
+      // Interleave a second edit with an external change and with expiry.
+      for event in 0...3 {
+        store.settings[keyPath: target.path] = base
+        draft.binding(target, store).wrappedValue = base + "a"
+        let first = draft.task!
+        draft.binding(target, store).wrappedValue = base + "ab"
+        let last = draft.task!
+        precondition(first.isCancelled)
+        switch event {
+        case 0: draft.cancel()
+        case 1: draft.flush(store)
+        case 2:
+          store.settings[keyPath: target.path] = next
+          draft.cancelIfStale(store.settings)
+        default: break
+        }
+        await first.value
+        await last.value
+        precondition(store.settings[keyPath: target.path] == [base, base + "ab", next, base + "ab"][event])
+      }
+      if target == .speech(.custom) || kind == .polish {
+        func account() -> KeychainAccount { kind == .speech ? store.settings.compatibleASRAccount : store.settings.polishAccount }
+        store.settings[keyPath: target.path] = "invalid url"
+        precondition(account() == .invalid)
+        draft.binding(target, store).wrappedValue = next
+        await draft.task?.value
+        // A committed URL unlocks the secret field without needing blur.
+        precondition(account() != .invalid)
+        var written: [KeychainAccount] = []
+        let key = SecretDraft { _, id in written.append(id); return true }
+        key.load(account()) { _ in .notFound }
+        key.edit("typed", for: account())
+        precondition(written == [account()])
+      }
+    }
+    do {
+      let draft = EndpointDraft()
+      for mode in [PolishMode.smart, .custom] {
+        let s = Settings()
+        s.settings.asrProvider = .doubao
+        s.settings.dictationEnabled = true
+        s.settings.polishMode = mode
+        s.settings.llmProvider = .custom
+        s.settings.llmBaseURL = base
+        let old = draft.binding(.polish(.custom, mode), s)
+        old.wrappedValue = next
+        let timer = draft.task!
+        draft.select(LLMProviderPreset.asrBuiltIn, in: s)
+        old.wrappedValue = base
+        await timer.value
+        precondition(timer.isCancelled && s.settings.llmProvider == .asrBuiltIn && s.settings.polishMode == .light)
+        s.settings.switchPolishMode(to: mode)
+        precondition(s.settings.llmBaseURL == next && s.settings.llmProvider == .custom)
+      }
+    }
+    for preset in OpenAIASRPreset.allCases where preset != .custom {
+      let store = Settings()
+      store.settings.dictationEnabled = true
+      store.settings.asrProvider = .openAICompatible
+      store.settings.openAIASRPreset = .custom
+      store.settings.openAIASRBaseURL = base
+      let draft = EndpointDraft()
+      let original = draft.binding(.speech(.custom), store)
+      original.wrappedValue = next
+      let timer = draft.task!
+      draft.select(preset, in: store)
+      original.wrappedValue = base + "/stale"
+      await timer.value
+      precondition(timer.isCancelled && store.writes == 1 && store.settings.openAIASRBaseURL.isEmpty)
+    }
+  }
+
+  @MainActor private static func secretWrites() async {
+    for action in 0...5 {
+      var writes: [String] = []
+      let draft = SecretDraft { text, key in
+        precondition(key == .doubaoApiKey)
+        writes.append(text)
+        return true
+      }
+      draft.load(.doubaoApiKey) { _ in .notFound }
+      let id = UUID()
+      SecretFieldFlusher.register(id: id) { draft.flush() }
+      defer { SecretFieldFlusher.unregister(id: id) }
+      for n in 1...164 {
+        draft.edit(String(repeating: "a", count: n), for: .doubaoApiKey)
+      }
+      precondition(writes.isEmpty)
+      let timer = draft.timer!
+      let original = draft.value
+      switch action {
+      case 0: SecretFieldFlusher.flushAll()
+      case 1: draft.flush()
+      case 2: draft.edit("pasted", for: .doubaoApiKey)
+      case 3:
+        draft.load(.dashscopeApiKey) { _ in .value("untouched") }
+        draft.edit("stale", for: .doubaoApiKey)
+        precondition(draft.value == "untouched")
+      case 4: draft.edit("", for: .doubaoApiKey)
+      default: break
+      }
+      if action != 5 { precondition(timer.isCancelled && writes.count == (action == 4 ? 0 : 1)) }
+      await timer.value
+      SecretFieldFlusher.flushAll()
+      precondition(writes == (action == 4 ? [] : [action == 2 ? "pasted" : original]))
+    }
+    var attempts = 0
+    let retry = SecretDraft { _, _ in attempts += 1; return attempts > 1 }
+    retry.load(.doubaoAppKey) { _ in .value("old") }
+    retry.edit("", for: .doubaoAppKey)
+    precondition(retry.saveFailed)
+    retry.flush()
+    precondition(!retry.saveFailed && attempts == 2)
+    retry.flush()
+    precondition(attempts == 2)
+  }
+
+  @MainActor private static func microphoneNotifications() async {
+    let center = NotificationCenter()
+    let names = (0..<32).map { $0.isMultiple(of: 3) ? AVCaptureDevice.wasConnectedNotification : AVCaptureDevice.wasDisconnectedNotification }
+    var delivered: [Notification.Name] = []
+    let sub = MicrophoneEvents.changes(in: center).sink { note in
+      MainActor.preconditionIsolated()
+      delivered.append(note.name)
+    }
+    await Task.detached {
+      for name in names {
+        center.post(name: name, object: nil)
+        center.post(name: Notification.Name("unrelated"), object: nil)
+      }
+    }.value
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    sub.cancel()
+    precondition(delivered == names)
+  }
+
+  @MainActor private static func candidatePreview() {
+    func findBar(_ view: NSView) -> SquirrelCapsuleView? {
+      if let bar = view as? SquirrelCapsuleView { return bar }
+      for child in view.subviews {
+        if let bar = findBar(child) { return bar }
+      }
+      return nil
+    }
+    let words = ["得到的", "多大的", "大大大", "淡淡的", "大大的", "到达的"]
+    for (width, height, point, chevron) in [(397, 28, 16, true), (240, 22, 28, false), (600, 48, 12, true)] {
+      let style = CapsuleStyle(fontPoint: point)
+      style.capsuleWidth = CGFloat(width)
+      style.capsuleHeight = CGFloat(height)
+      style.capsuleShowChevron = chevron
+      let size = NSSize(width: style.capsuleWidth, height: SquirrelCapsuleView.barHeight(for: style))
+      let preview = NativeCandidatePreview(style: style, words: words, inline: false)
+      let host = NSHostingView(rootView: preview.frame(width: size.width, height: size.height))
+      host.frame = NSRect(origin: .zero, size: size)
+      host.layoutSubtreeIfNeeded()
+      guard let bar = findBar(host), let selected = bar.selectionFrame else { preconditionFailure("missing preview") }
+      precondition(bar.fittedSize == size && bar.bounds.size == size)
+      precondition(selected.minX == 2.5 && selected.minY == 2.5 && selected.maxY == size.height - 2.5)
+      let target = bar.hitTestElement(at: NSPoint(x: size.width - 14, y: size.height / 2))
+      precondition((target == .chevron) == chevron)
+      if point == 16 { precondition(size == NSSize(width: 397, height: 28)) }
+    }
+  }
+
+  @MainActor private static func renderedControls() {
+    let marker = Color(.sRGB, red: 1, green: 0, blue: 0)
+    for width in [415, 450, 520, 600] {
+      let row = FieldRow(title: String(repeating: "语音识别与整理", count: 4),
+                         detail: String(repeating: "Long description ", count: 10), controlWidth: 230) {
+        marker.frame(height: 24)
+      }.frame(width: CGFloat(width))
+      let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
+      let span = (0..<bitmap.pixelsWide).filter { x in
+        guard let color = bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB) else { return false }
+        return color.redComponent > 0.9 && color.greenComponent < 0.4 && color.alphaComponent > 0.9
+      }
+      precondition(bitmap.pixelsWide == width && (229...231).contains(span.count))
+    }
+    for width in [180, 305, 306, 307, 485, 486, 640] {
+      for count in 1...5 {
+        let shortcuts = ShortcutRows {
+          ForEach(0..<count, id: \.self) { _ in
+            Color.clear
+            marker.frame(width: 126, height: 54)
+          }
+        }.frame(width: CGFloat(width))
+        let image = ImageRenderer(content: shortcuts).cgImage!
+        let perRow = (width + 54) / 180
+        let rows = (count + perRow - 1) / perRow
+        precondition(image.width == width && image.height == rows * 72 - 18)
+      }
+    }
+  }
+
+  @MainActor private final class Suspension {
+    private var parked: CheckedContinuation<Void, Never>?
+
+    func suspend() async {
+      await withCheckedContinuation { parked = $0 }
+    }
+
+    func waitUntilEntered() async {
+      let timeout = ContinuousClock.now + .seconds(5)
+      while parked == nil {
+        precondition(ContinuousClock.now < timeout, "Update failed to reach the requested phase")
+        try? await Task.sleep(for: .milliseconds(1))
+      }
+    }
+
+    func resume() {
+      let continuation = parked!
+      parked = nil
+      continuation.resume()
+    }
+  }
+
+  @MainActor private static func silentUpdates() async {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    // A manual update of the same asset must win regardless of which callback arrives first.
+    for mask in 0..<8 {
+      let offline = WanxiangUpdateManager.OfflineUpdates()
+      offline.settings.autoUpdateWanxiangDicts = true
+      let updates = WanxiangUpdateManager(root: root, offline: offline)
+      let old = Suspension(), manual = Suspension(), committing = Suspension()
+      var transfers: [@MainActor (Int64, Int64) -> Void] = []
+      var prepared = 0
+      offline.download = { report in
+        transfers.append(report)
+        if transfers.count == 1 {
+          await old.suspend()
+          if mask & 2 != 0 { throw URLError(.timedOut) }
+        } else {
+          await manual.suspend()
+        }
+      }
+      offline.prepare = { prepared += 1 }
+      offline.deploy = { await committing.suspend() }
+      updates.testSchedule()
+      let schedule = updates.testScheduled!
+      await schedule.value
+      await old.waitUntilEntered()
+      let stale = updates.testDownload!
+      precondition(updates.isBusy && updates.isSilentBackgroundRun && updates.controls.canStartUpdate)
+      transfers[0](25, 100)
+      precondition(updates.activeProgress == 0.25)
+      if mask & 4 == 0 { updates.startUpdate(.wanxiangDicts) } else { updates.startUpdateAll() }
+      precondition(stale.isCancelled && !updates.isSilentBackgroundRun && !updates.controls.canStartUpdate)
+      let fresh = updates.testDownload!
+      await manual.waitUntilEntered()
+      transfers[1](60, 100)
+      let phase = updates.activePhase
+      precondition(phase.contains(WanxiangUpdateManager.formatBytes(60)) && phase.contains(WanxiangUpdateManager.formatBytes(100)))
+      transfers[0](99, 100)
+      precondition(updates.activeProgress == 0.60 && updates.activePhase == phase)
+      if mask & 1 == 0 {
+        old.resume()
+        await stale.value
+        precondition(updates.activePhase == phase && updates.activeProgress == 0.60 && prepared == 0)
+      }
+      manual.resume()
+      await committing.waitUntilEntered()
+      precondition(updates.isCommitting && updates.isBlockingBusy && prepared == 1)
+      let commitPhase = updates.activePhase
+      updates.cancelUpdate()
+      updates.startUpdate(.wanxiangDicts)
+      transfers[1](98, 100)
+      precondition(!fresh.isCancelled && updates.activePhase == commitPhase && transfers.count == 2)
+      committing.resume()
+      await fresh.value
+      if mask & 1 != 0 {
+        old.resume()
+        await stale.value
+      }
+      precondition(updates.lastActionFeedback?.ok == true && !updates.isBusy && updates.activePhase.isEmpty)
+      precondition(updates.testDownload == nil && updates.activeProgress == nil && prepared == 1)
+    }
+
+    // Different assets share a run ID. The first must no longer report progress.
+    do {
+      let offline = WanxiangUpdateManager.OfflineUpdates()
+      let updates = WanxiangUpdateManager(root: root, offline: offline)
+      var previous: (@MainActor (Int64, Int64) -> Void)?
+      offline.download = { report in
+        if let previous {
+          report(40, 100)
+          previous(90, 100)
+          precondition(updates.activeProgress == 0.40 && updates.batchIndex == 2)
+        } else { previous = report }
+      }
+      updates.testBatch()
+      await updates.testDownload!.value
+      precondition(updates.lastActionFeedback?.ok == true)
+      offline.download = { _ in }
+    }
+
+    // Exercise the scheduler and re-check settings after waiting for a concurrent Rime writer.
+    for event in 0...5 {
+      let offline = WanxiangUpdateManager.OfflineUpdates()
+      offline.settings.autoUpdateWanxiangDicts = true
+      let updates = WanxiangUpdateManager(root: root, offline: offline)
+      var idle = false, busy = false, pauses = 0, deployments = 0
+      updates.isUserIdle = { idle }
+      updates.restartBlocked = { busy }
+      let downloaded = Suspension(), lock = Suspension(), prepared = Suspension()
+      offline.pause = {
+        pauses += 1
+        precondition(pauses == 1 && !updates.isBusy)
+        idle = true
+      }
+      offline.download = { _ in await downloaded.suspend() }
+      offline.prepare = { await prepared.suspend() }
+      offline.deploy = { deployments += 1 }
+      updates.testSchedule()
+      let scheduled = updates.testScheduled!
+      await scheduled.value
+      await downloaded.waitUntilEntered()
+      precondition(pauses == 1 && updates.isSilentBackgroundRun)
+      let active = updates.testDownload!
+      let writer = Task { await RimeMutations.shared.run { await lock.suspend() } }
+      await lock.waitUntilEntered()
+      downloaded.resume()
+      await prepared.waitUntilEntered()
+      prepared.resume()
+      await Task.yield()
+      switch event {
+      case 0: idle = false
+      case 1: busy = true
+      case 2: offline.running = false
+      case 3: offline.settings.autoCheckUpdates = false
+      case 4: offline.settings.autoUpdateWanxiangDicts = false
+      default: break
+      }
+      precondition(deployments == 0)
+      lock.resume()
+      await writer.value
+      await active.value
+      precondition(!updates.isBusy && updates.testDownload == nil && updates.lastActionFeedback == nil)
+      precondition(deployments == (event == 5 ? 1 : 0))
+      let retry = updates.testScheduled
+      precondition((retry != nil) == (event < 3))
+      retry?.cancel()
+      await retry?.value
+      offline.pause = {}
+    }
+  }
+
+  @MainActor private static func settingsEvents() async {
+    for mask in 0..<4 {
+      let sync = await GeneralPage.enableSync {
+        precondition(!Thread.isMainThread)
+        return (mask & 1 == 1, mask & 2 == 2, "offline")
+      }
+      precondition(sync.ok == (mask & 1 == 1) && sync.enabled == (mask & 2 == 2) && sync.path == "offline")
+      for provider in ASRProviderKind.allCases {
+        var s = AppSettings()
+        s.dictationEnabled = mask & 1 == 1
+        s.allowCloudVocabulary = mask & 2 == 2
+        s.asrProvider = provider
+        s.polishMode = .raw
+        for preset in OpenAIASRPreset.allCases {
+          s.openAIASRPreset = preset
+          let usage = DictionaryPage.vocabularyUsage(s)
+          if !s.dictationEnabled { precondition(usage == .disabled) }
+          else if s.allowCloudVocabulary || s.cloudASRSupportsVocabulary { precondition(usage == .cloudControl) }
+          else { precondition(usage == (provider.isLocal ? .local : .pinyinOnly)) }
+        }
+      }
+      for dx in -2...2 {
+        for dy in -2...2 {
+          let moved = NSPoint(x: 700 + dx, y: 400 + dy)
+          let allowed = MomongaCinemaController.canMove(moved, expected: NSPoint(x: 700, y: 400), buttons: mask)
+          precondition(allowed == (mask == 0 && max(abs(dx), abs(dy)) < 2))
+        }
+      }
+    }
+
+    let keys = [HotKeySpec.defaultSpec, .fnSpec, .rightOptionSpec, .rightCommandSpec]
+    for mask in 0..<256 {
+      let excluded = Set(keys.indices.filter { mask & (1 << $0) != 0 }.map { keys[$0] })
+      let overlapping = keys.indices.filter { mask & (16 << $0) != 0 }.map { keys[$0] }
+      let hit = HotKeyRecorderCard.firstSystemConflict(keys, excluding: excluded) { key in
+        precondition(!excluded.contains(key))
+        return overlapping.contains(key) ? "reserved" : nil
+      }
+      precondition(hit?.0 == overlapping.first { !excluded.contains($0) })
+    }
+
+    let disabled = Settings()
+    disabled.settings.dictationEnabled = false
+    disabled.settings.openAIASRPreset = .custom
+    disabled.settings.asrProvider = .openAICompatible
+    let draft = EndpointDraft()
+    let secret = SecretDraft { _, _ in preconditionFailure("Unexpected disabled write") }
+    secret.load(nil) { _ in preconditionFailure("Unexpected disabled read") }
+    for target in [ProviderEndpoint.speech(.custom), .polish(.custom, .smart), .doubao, .dashscope] {
+      let binding = draft.binding(target, disabled)
+      let value = binding.wrappedValue
+      binding.wrappedValue = "https://example.test/ignored"
+      draft.flush(disabled)
+      precondition(binding.wrappedValue == value && disabled.writes == 0)
+    }
+
+    let center = NotificationCenter()
+    var observations: [AVAuthorizationStatus] = []
+    var state: AVAuthorizationStatus = .notDetermined
+    let sub = StudioRootView.microphoneRefresh(in: center, status: { state }).sink { observations.append($0) }
+    for i in 0..<16 {
+      center.post(name: NSApplication.didResignActiveNotification, object: nil)
+      precondition(observations.count == i)
+      state = [.authorized, .denied, .restricted, .notDetermined][i % 4]
+      center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+      precondition(observations.count == i + 1 && observations.last == state)
+    }
+    sub.cancel()
+  }
+
+  @MainActor private static func updateGates() {
+    for mask in 0..<64 {
+      let busy = mask & 1 != 0, checking = mask & 2 != 0, silent = mask & 4 != 0
+      let download = mask & 8 != 0, installing = mask & 16 != 0, installed = mask & 32 != 0
+      let gate = UpdateControls(busy: busy, checking: checking, blocking: busy && !silent)
+      precondition(gate.canEditConfiguration == (mask & 3 == 0))
+      precondition(gate.canStartUpdate == (!checking && (!busy || silent)))
+      let canOpen = gate.canOpenGuide(downloadingModel: download)
+      precondition(canOpen == (!download && (!busy || silent)))
+      for step in GuideStep.allCases {
+        let route = GuideRoute(start: step.rawValue)
+        precondition(route.offersExit(locked: !canOpen) || (step == .practice && canOpen))
+      }
+      let state = LocalModelPolicy.row(installed: installed, installing: installing, uninstalling: busy)
+      precondition(state == (busy ? .uninstalling : installing ? .installing : installed ? .installed : .available))
+      let icon = ControlFeedback(enabled: installed, hovering: installing)
+      precondition(icon.highlighted == (mask & 48 == 48) && icon.opacity(disabled: 0.4) == (installed ? 1 : 0.4))
+      precondition(icon.opacity(disabled: 0.45) == (installed ? 1 : 0.45))
+      var status = InputMethodStatus.unknown
+      precondition(!status.showsWarning)
+      for i in 0..<6 {
+        let alive = (mask >> i) & 1 == 1
+        status.refresh(pid: alive ? 42 : nil)
+        precondition(status.showsWarning == !alive && status != .unknown)
+      }
+    }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = QwenLocalModelManager(testRoot: root)
+    var notifications = 0
+    let sub = manager.objectWillChange.sink { notifications += 1 }
+    let ids = QwenModelOption.catalog.map(\.id)
+    for mask in 0..<(1 << ids.count) {
+      let deleting = Set(ids.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element })
+      let before = notifications
+      manager.testSetUninstalling(deleting)
+      precondition(notifications > before)
+      for id in ids {
+        let state = LocalModelPolicy.row(installed: false, installing: false, uninstalling: manager.isUninstalling(id))
+        precondition(state == (deleting.contains(id) ? .uninstalling : .available))
+      }
+    }
+    sub.cancel()
+  }
+
+  @MainActor private static func hudEvents() {
+    let panel = DictationHUDPanel()
+    panel.testOffscreen = true
+    let host = panel.contentView!
+    let vm = panel.viewModel
+    let points = stride(from: 0, through: 520, by: 26).flatMap { x in
+      stride(from: 0, through: 270, by: 15).map { y in NSPoint(x: x, y: y) }
+    }
+    func checkTransparent() {
+      precondition(panel.ignoresMouseEvents && !panel.isVisible)
+      precondition(points.allSatisfy { host.hitTest($0) == nil })
+    }
+    checkTransparent()
+    for mask in 0..<16 {
+      let copied = mask & 1 == 1
+      let retry = mask & 2 == 2
+      var calls: [UUID] = []
+      vm.onCopyFallback = { text, id in
+        precondition(text == "sample")
+        calls.append(id)
+      }
+      let id = panel.showFallback(text: "sample", canRetryInsert: retry, alreadyCopied: copied)
+      precondition(!panel.ignoresMouseEvents && !panel.isVisible && host.acceptsFirstMouse(for: nil))
+      vm.fallbackCardSize = CGSize(width: HUDMetrics.cardWidth, height: 120)
+      for point in points where point.x < 68 || point.x >= 452 || point.y < 24 || point.y >= 144 {
+        precondition(host.hitTest(point) == nil)
+      }
+      precondition(host.hitTest(NSPoint(x: 69, y: 25)) == nil)
+      var copy = FallbackCopyAction(alreadyCopied: copied)
+      precondition(copy.copied == copied)
+      for _ in 0...mask { copy.trigger { vm.copyFallback(id: id) } }
+      precondition(copy.copied && calls == [id])
+      switch mask >> 2 {
+      case 0: panel.showRecording(partialText: "sample", isHandsFreeLocked: retry)
+      case 1: panel.showPolishing(label: "sample")
+      case 2:
+        let error = panel.showFallback(text: "failure", isError: true)
+        vm.copyFallback(id: error)
+      default: panel.hideIfFallback(id: id)
+      }
+      let state = vm.state
+      vm.copyFallback(id: id)
+      panel.hideIfFallback(id: id)
+      precondition(vm.state == state && calls == [id])
+      checkTransparent()
+    }
+    panel.hide()
+    precondition(vm.state == .hidden && !vm.isPresented)
+  }
+
+  @MainActor private static func windowEvents() {
+    for mask in 0..<32 {
+      let ready = AccessoryTransition.canClose(regular: mask & 1 != 0, modal: mask & 2 != 0,
+                                               mainVisible: mask & 4 != 0, minimized: mask & 8 != 0,
+                                               otherVisible: mask & 16 != 0)
+      precondition(ready == (mask == 1))
+    }
+    for sequence in [[1, 2], [2, 1], [1, 1, 2], [2, 2, 1]] {
+      for active in [false, true] {
+        for previous in [false, true] {
+          var open = 3, transition = AccessoryTransition()
+          for closed in sequence {
+            open &= ~closed
+            let ready = AccessoryTransition.canClose(regular: true, modal: false, mainVisible: open & 1 != 0,
+                                                     minimized: false, otherVisible: open & 2 != 0)
+            let action = transition.close(ready: ready, active: active, canReturn: previous)
+            precondition(action == (open != 0 ? .ignore : !active ? .accessory : previous ? .returnFocus : .hide))
+          }
+          if active {
+            precondition(transition.close(ready: true, active: true, canReturn: false) == .ignore)
+            var reopened = transition
+            precondition(!reopened.finish(ready: false) && !reopened.finish(ready: true))
+          }
+          precondition(transition.finish(ready: true) == active && !transition.finish(ready: true))
+        }
+      }
+    }
+    let panel = DictationHUDPanel()
+    precondition(!panel.isVisible && !panel.canHide && !panel.hidesOnDeactivate)
+    precondition(!panel.canBecomeMain && !panel.canBecomeKey && panel.styleMask.contains(.nonactivatingPanel))
+  }
+
+  // Check every reachable stack, including the two distinct skip paths to practice.
+  private static func routes() {
+    var queue = [GuideRoute(start: 0)]
+    var index = 0
+    while index < queue.count {
+      let source = queue[index]
+      index += 1
+      for action in 0...2 {
+        var next = source
+        if action == 0 {
+          next.back()
+          precondition(next.step == (source.previous.last ?? .welcome))
+          precondition(next.previous == Array(source.previous.dropLast()))
+        } else {
+          next.advance(skipDictation: action == 2)
+          if source.step == .practice {
+            precondition(next == source)
+          } else {
+            let skips = action == 2 && [.dictation, .microphone].contains(source.step)
+            precondition(next.step == (skips ? .practice : GuideStep(rawValue: source.step.rawValue + 1)))
+            precondition(next.previous == source.previous + [source.step])
+            var restored = next
+            restored.back()
+            precondition(restored == source)
+          }
+        }
+        precondition(next.previous.count < GuideStep.allCases.count)
+        if !queue.contains(next) { queue.append(next) }
+      }
+    }
+    precondition(queue.count == GuideStep.allCases.count + 2)
+    for start in GuideStep.allCases {
+      let route = GuideRoute(start: start.rawValue)
+      precondition(route.step == start && route.previous == Array(GuideStep.allCases.prefix(start.rawValue)))
+      precondition(queue.contains(route))
+    }
+    for start in [Int.min, -1, GuideStep.allCases.count, Int.max] {
+      precondition(GuideRoute(start: start) == queue[0])
+    }
+  }
+
+  @MainActor private static func secretEdits() {
+    for n in 0...164 {
+      let prefix = String(repeating: "x", count: n)
+      precondition(SecretField.shouldDebounce(old: prefix, new: prefix + "x"))
+      for change in ["", " ", prefix + "xy"] {
+        precondition(!SecretField.shouldDebounce(old: prefix, new: change))
+      }
+    }
+    let ids = (0..<8).map { _ in UUID() }
+    for mask in 0..<256 {
+      var calls: [UUID: Int] = [:]
+      for (index, id) in ids.enumerated() {
+        SecretFieldFlusher.register(id: id) {
+          calls[id, default: 0] += 1
+          SecretFieldFlusher.unregister(id: id)
+        }
+        if mask & (1 << index) == 0 { SecretFieldFlusher.unregister(id: id) }
+      }
+      SecretFieldFlusher.flushAll()
+      SecretFieldFlusher.flushAll()
+      precondition(calls.count == mask.nonzeroBitCount && calls.values.allSatisfy { $0 == 1 })
+    }
+  }
+
+  private static func endpoints() {
+    var settings = AppSettings()
+    let original = "https://example.test/v1"
+    settings.openAIASRBaseURL = original
+    settings.llmBaseURL = original
+    for enabled in [false, true] {
+      settings.dictationEnabled = enabled
+      for provider in ASRProviderKind.allCases {
+        settings.asrProvider = provider
+        precondition(ProviderEndpoint.doubao.accepts(settings, original: settings.doubaoEndpoint) == (enabled && provider == .doubao))
+        precondition(ProviderEndpoint.dashscope.accepts(settings, original: settings.dashscopeASREndpoint) == (enabled && provider == .dashscopeRealtime))
+        for old in OpenAIASRPreset.allCases {
+          let target = ProviderEndpoint.speech(old)
+          for new in OpenAIASRPreset.allCases {
+            settings.openAIASRPreset = new
+            let expected = enabled && provider == .openAICompatible && old == new
+            precondition(target.accepts(settings, original: original) == expected)
+            precondition(!target.accepts(settings, original: original + "/changed"))
+          }
+        }
+      }
+      for auth in OpenAIAuthMode.allCases {
+        settings.openAIAuthMode = auth
+        for provider in LLMProviderPreset.allCases {
+          settings.llmProvider = provider
+          for mode in PolishMode.allCases {
+            settings.polishMode = mode
+            let editable = enabled && mode != .raw && ![.asrBuiltIn, .appleIntelligence].contains(provider) &&
+              !(provider == .openai && auth == .chatGPTOAuth)
+            for old in LLMProviderPreset.allCases {
+              for previous in PolishMode.allCases {
+                let target = ProviderEndpoint.polish(old, previous)
+                precondition(target.accepts(settings, original: original) == (editable && provider == old && mode == previous))
+                precondition(!target.accepts(settings, original: original + "/changed"))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static func rates() {
+    let values = ["", " ", "0", "0.005", "1e6", "1000001", "-1", "nan", "inf", "??"]
+    for currency in BillingCurrency.allCases {
+      for input in values {
+        for output in values {
+          let parsed = RateEdit(currency: currency, input: input, output: output)
+          let first = input.trimmingCharacters(in: .whitespaces)
+          let second = output.trimmingCharacters(in: .whitespaces)
+          if [first, second].contains(where: { !$0.isEmpty && !["0", "0.005", "1e6"].contains($0) }) {
+            precondition(parsed == .invalid)
+          } else if first.isEmpty && second.isEmpty {
+            precondition(parsed == .save(nil))
+          } else {
+            let price = CustomUnitPrice(currency: currency, primaryRate: Double(first) ?? 0, secondaryRate: Double(second))
+            precondition(parsed == .save(price))
+          }
+        }
+      }
+    }
+  }
+
+  private static func localModels() {
+    let ids = QwenModelOption.catalog.map(\.id)
+    var settings = AppSettings()
+    for provider in ASRProviderKind.allCases {
+      settings.asrProvider = provider
+      for mask in 0..<8 {
+        settings.dictationEnabled = mask & 1 != 0
+        let active = LocalModelPolicy.canActivateDownload(settings, busy: mask & 2 != 0, hasActiveModel: mask & 4 != 0)
+        precondition(active == (mask == 1 && [.appleSpeech, .qwenMLX].contains(provider)))
+      }
+      for removed in ids {
+        for mask in 0..<(1 << ids.count) {
+          let installed = ids.enumerated().compactMap { mask & (1 << $0.offset) != 0 ? $0.element : nil }
+          for apple in [false, true] {
+            let fallback = LocalModelPolicy.afterRemoval(removed, from: settings, installed: installed, appleAvailable: apple)
+            if provider != .qwenMLX || settings.qwenModelID != removed {
+              precondition(fallback == nil)
+            } else if let model = installed.first(where: { $0 != removed }) {
+              precondition(fallback?.provider == .qwenMLX && fallback?.model == model)
+            } else {
+              precondition(fallback?.provider == (apple ? .appleSpeech : nil))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static func samples(_ count: Int, at date: Date) -> [DictationRecord] {
+    (0..<count).map { i in
+      DictationRecord(timestamp: date.addingTimeInterval(-Double(i * 1800)),
+                      rawText: "语音 \(i)", finalText: "第 \(i) 条 👨‍👩‍👧‍👦 • café", appName: "Test", appBundleID: "example.test",
+                      delivered: true, providerName: "Test", polishMode: .raw, durationMs: 0)
+    }
+  }
+
+  private static func history() {
+    let index = HistoryIndex()
+    let now = Date(timeIntervalSince1970: 1_741_514_400)
+    var records = samples(100, at: now)
+    var calendar = Calendar(identifier: .gregorian)
+    for zone in ["UTC", "America/Los_Angeles", "Asia/Shanghai"] {
+      calendar.timeZone = TimeZone(identifier: zone)!
+      for hour in [-24, 0, 24] {
+        let date = now.addingTimeInterval(Double(hour * 3600))
+        for text in ["", "语音 3", " TeSt ", "café", "none"] {
+          for final in ["café", "none", "é", "é"] {
+            records[0].finalText = final
+            let result = index.read(records, query: text, now: date, calendar: calendar)
+            let needle = text.trimmingCharacters(in: .whitespaces)
+            let expected = records.filter { item in
+              needle.isEmpty || [item.finalText, item.rawText, item.appName].contains { $0.localizedCaseInsensitiveContains(needle) }
+            }
+            precondition(result.filtered == expected)
+            precondition(result.characters == records.map { $0.finalText.count }.reduce(0, +))
+            precondition(result.today == records.filter { calendar.isDate($0.timestamp, inSameDayAs: date) }.count)
+          }
+        }
+      }
+    }
+    precondition(index.read([], query: "").filtered.isEmpty)
+  }
+
+  private static func benchmarkHistory() {
+    for count in [100, 1_000] {
+      let records = samples(count, at: Date())
+      for query in ["", "语音 3"] {
+        let index = HistoryIndex()
+        func measure(_ iterations: Int, _ work: () -> Int) -> (Int, UInt64) {
+          let value = work()
+          let runs = (0..<7).map { _ in
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<iterations { precondition(work() == value) }
+            return (DispatchTime.now().uptimeNanoseconds - start) / UInt64(iterations)
+          }
+          return (value, runs.sorted()[3])
+        }
+        let reference = measure(5_000 / count) {
+          let today = records.filter { Calendar.current.isDateInToday($0.timestamp) }.count
+          let characters = records.reduce(0) { $0 + $1.finalText.count }
+          let q = query.trimmingCharacters(in: .whitespaces)
+          let matches = records.filter {
+            q.isEmpty || $0.finalText.localizedCaseInsensitiveContains(q) || $0.rawText.localizedCaseInsensitiveContains(q) ||
+              $0.appName.localizedCaseInsensitiveContains(q)
+          }
+          return today + characters + matches.count
+        }
+        let cold = measure(5_000 / count) {
+          let result = HistoryIndex().read(records, query: query)
+          return result.today + result.characters + result.filtered.count
+        }
+        let cached = measure(5_000) {
+          let result = index.read(records, query: query)
+          return result.today + result.characters + result.filtered.count
+        }
+        precondition(reference.0 == cached.0 && cold.0 == cached.0)
+        print("history \(count), search \(query != ""): baseline \(reference.1) ns, cold \(cold.1) ns, unchanged \(cached.1) ns")
+      }
+    }
+  }
+}

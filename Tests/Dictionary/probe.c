@@ -20,7 +20,8 @@ static int check_candidates(RimeApi *api, RimeSessionId session, const char *inp
   printf("%s:", input);
   while (api->candidate_list_next(&iterator)) {
     const char *text = iterator.candidate.text;
-    printf(" [%s]", text);
+    printf(" [%s]", text ? text : "(null)");
+    if (!text) continue;
     if (!strcmp(text, expected)) {
       ++matches_expected;
       selected = iterator.index;
@@ -43,7 +44,12 @@ static int check_candidates(RimeApi *api, RimeSessionId session, const char *inp
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3) return 2;
+  if (argc != 3
+      || (strcmp(argv[1], "deploy") && strcmp(argv[1], "restart"))
+      || (strcmp(argv[2], "present") && strcmp(argv[2], "absent"))) {
+    fprintf(stderr, "Usage: %s <deploy|restart> <present|absent>\n", argv[0]);
+    return 2;
+  }
   RIME_STRUCT(RimeTraits, traits);
   traits.app_name = "rime.momonga_test";
   traits.distribution_name = "Momonga dictionary test";

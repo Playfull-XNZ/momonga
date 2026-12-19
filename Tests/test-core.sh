@@ -2,28 +2,38 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d /private/tmp/momonga-core.XXXXXXXX)"
-LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 cleanup() {
-  if [[ -x "$LSREGISTER" && -d "$work/home/Library/Input Methods/Momonga.app" ]]; then
-    "$LSREGISTER" -u "$work/home/Library/Input Methods/Momonga.app" >/dev/null 2>&1 || true
-  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
 ime="${MOMONGA_STAGE:-dist/stage}/Momonga.app"
 [[ -x "$ime/Contents/MacOS/MomongaIME" ]] || { echo "Build the input method first." >&2; exit 1; }
-mkdir -p "$work/home/Library/Input Methods"
+mkdir -p "$work/home/Library/Input Methods" "$work/validator-stage" "$work/tmp"
+stage_validator="$work/validator-stage/Momonga.app"
 validator="$work/home/Library/Input Methods/Momonga.app"
-ditto "$ime" "$validator"
-# An ad-hoc CI binary has no Team ID for library validation. Re-sign only
-# the disposable YAML validator copy. Keep both staged bundles hardened.
-if codesign -dv "$validator" 2>&1 | grep '^Signature=adhoc$' >/dev/null; then
-  codesign --force --sign - --timestamp=none --options 0 "$validator"
-fi
+ditto "$ime" "$stage_validator"
+# Stage outside `Input Methods/` and give the disposable YAML validator copy a throwaway
+# bundle ID + strip all IMK/TIS keys before moving it into place, so LaunchServices /
+# HIToolbox can never associate it with the real bundle ID (app.momonga.inputmethod.Momonga)
+# or corrupt com.apple.HIToolbox.plist. Never call `lsregister -u` on the real bundle ID.
+plist="$stage_validator/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier app.momonga.inputmethod.Momonga.test-validator" "$plist"
+for key in TISInputSourceID ComponentInputModeDict InputMethodConnectionName InputMethodServerControllerClass InputMethodServerDelegateClass; do
+  /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" >/dev/null 2>&1 || true
+done
+# Re-sign only the disposable YAML validator copy ad-hoc after Info.plist mutation.
+# Keep both staged bundles untouched and hardened.
+codesign --force --sign - --timestamp=none --options 0 "$stage_validator" >/dev/null
+mv "$stage_validator" "$validator"
 sources=()
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
 swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
-  MomongaIME/sources/IMKTransport.swift "${sources[@]}" Tests/{ProviderTests,HotKeyManagerTests,CoreTests}.swift -o "$work/test"
-"$work/test" "$work/home"
+  MomongaIME/sources/{IMKTransport,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/DeploymentProperties.swift Tests/{ProviderTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,CoreTests}.swift -o "$work/test"
+# The modifier tests must only install callbacks on their in-process fixture.
+if LC_ALL=C grep -aFq 'addGlobalMonitorForEventsMatchingMask:handler:' "$work/test"; then
+  echo "Refusing to run shortcut tests with a system-wide event monitor" >&2
+  exit 1
+fi
+HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/test" "$work/home"
 bash Tests/test-dictionary.sh "$work/home"

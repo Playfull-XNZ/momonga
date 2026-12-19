@@ -1,5 +1,7 @@
 import AppKit
 import Carbon
+import CoreGraphics
+import Darwin
 import Foundation
 
 /// Cloud update targets managed by Momonga.
@@ -82,13 +84,23 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published var lastActionFeedback: (ok: Bool, text: String)?
   @Published var lastSchemeFeedback: (ok: Bool, text: String)?
 
+  @Published private(set) var isSilentBackgroundRun = false
+
   var isBusy: Bool {
     activeUpdateKind != nil || isUpdatingAll || isCommitting
+  }
+
+  var isBlockingBusy: Bool {
+    isBusy && !(isSilentBackgroundRun && !isCommitting)
   }
 
   private var activeDownloadTask: Task<Void, Never>?
   private var activeSessionDownload: URLSessionDownloadTask?
   private var activeRunID: UUID?
+  private var activeTransferID: UUID?
+  private var autoCheckLoopTask: Task<Void, Never>?
+  private var deferredSilentDictTask: Task<Void, Never>?
+  private var settingsProvider: (@MainActor () -> AppSettings)?
 
   private let rimeDir: URL
   private let metaURL: URL
@@ -106,6 +118,44 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   private var meta = PersistedMeta()
+
+  #if MOMONGA_TESTS
+  @MainActor final class OfflineUpdates {
+    let asset = RemoteAssetInfo(versionLabel: "test", updatedAt: Date(),
+                                downloadURL: URL(string: "https://github.com/fixture/test/releases/download/v1/dict.zip")!,
+                                sizeBytes: 100, releasePageURL: nil, digest: "sha256:" + String(repeating: "0", count: 64))
+    var running = true
+    var settings = AppSettings()
+    var download: (@escaping @MainActor (Int64, Int64) -> Void) async throws -> Void = { _ in }
+    var prepare: () async -> Void = {}
+    var deploy: () async throws -> Void = {}
+    var pause: () async -> Void = {}
+  }
+
+  private var offline: OfflineUpdates?
+  var testDownload: Task<Void, Never>? { activeDownloadTask }
+  var testScheduled: Task<Void, Never>? { deferredSilentDictTask }
+  func testSchedule() { scheduleSilentDictUpdateIfReady(fallbackSettings: offline!.settings) }
+  func testBatch() { run([.wanxiangDicts, .icePinyin], repo: "", silent: false) }
+
+  init(root: URL, offline: OfflineUpdates) {
+    self.offline = offline
+    rimeDir = root
+    metaURL = root.appendingPathComponent("meta.json")
+    wanxiangInstalled = true
+    activeScheme = .wanxiang
+    remoteDicts = offline.asset
+    settingsProvider = { offline.settings }
+    isUserIdle = { true }
+  }
+  #endif
+
+  private var inputMethodRunning: Bool {
+    #if MOMONGA_TESTS
+    if let offline { return offline.running }
+    #endif
+    return RimeConfigManager.shared.inputMethodPID() != nil
+  }
 
   private init() {
     rimeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Rime", isDirectory: true)
@@ -223,6 +273,26 @@ final class WanxiangUpdateManager: ObservableObject {
 
   // MARK: - Automatic Background Check (24h throttle)
 
+  /// Evaluates keyboard/modifier idle duration without requiring Input Monitoring or Accessibility permissions.
+  var isUserIdle: () -> Bool = {
+    let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    let modIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
+    return min(keyIdle, modIdle) >= 30
+  }
+
+  func startAutoCheckSchedule(settingsProvider: @escaping @MainActor () -> AppSettings) {
+    self.settingsProvider = settingsProvider
+    runAutoCheckIfNeeded(settings: settingsProvider())
+    guard autoCheckLoopTask == nil else { return }
+    autoCheckLoopTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(6 * 3600))
+        guard !Task.isCancelled, let self, let provider = self.settingsProvider else { break }
+        self.runAutoCheckIfNeeded(settings: provider())
+      }
+    }
+  }
+
   func runAutoCheckIfNeeded(settings: AppSettings) {
     guard settings.autoCheckUpdates else { return }
     let source = Self.cleanRepoSlug(settings.momongaReleaseRepo)
@@ -230,14 +300,67 @@ final class WanxiangUpdateManager: ObservableObject {
     let needsMomongaCheck = !source.isEmpty && remoteMomongaRelease == nil
     let hasCachedRemote = (!wanxiangInstalled || (remoteDicts != nil && remoteSchema != nil && remoteGrammar != nil)) && !needsMomongaCheck
     if hasCachedRemote, let last = lastCheckedAt, Date().timeIntervalSince(last) < 24 * 3600 {
+      if settings.autoUpdateWanxiangDicts, wanxiangInstalled, activeScheme == .wanxiang, hasDictsUpdate {
+        scheduleSilentDictUpdateIfReady(fallbackSettings: settings)
+      }
       return
     }
     Task {
       await checkAll(momongaRepo: settings.momongaReleaseRepo, silent: true)
-      if settings.autoUpdateWanxiangDicts, wanxiangInstalled, activeScheme == .wanxiang, hasDictsUpdate, activeUpdateKind == nil {
-        startUpdate(.wanxiangDicts, silent: true)
+      let latest = self.settingsProvider?() ?? settings
+      if latest.autoCheckUpdates, latest.autoUpdateWanxiangDicts,
+         self.wanxiangInstalled, self.activeScheme == .wanxiang, self.hasDictsUpdate {
+        self.scheduleSilentDictUpdateIfReady(fallbackSettings: latest)
       }
     }
+  }
+
+  private func scheduleSilentDictUpdateIfReady(fallbackSettings: AppSettings, initialDelay: Duration? = nil) {
+    guard deferredSilentDictTask == nil else { return }
+    deferredSilentDictTask = Task { [weak self] in
+      defer { self?.deferredSilentDictTask = nil }
+      if let initialDelay {
+        try? await Task.sleep(for: initialDelay)
+      }
+      for _ in 0..<480 {
+        guard !Task.isCancelled, let self else { return }
+        let current = self.settingsProvider?() ?? fallbackSettings
+        guard current.autoCheckUpdates, current.autoUpdateWanxiangDicts,
+              self.wanxiangInstalled, self.activeScheme == .wanxiang, self.hasDictsUpdate else {
+          return
+        }
+        if !self.isBusy, !self.isChecking,
+           !self.restartBlocked(), !RimeMutations.hasActiveMutation,
+           self.isUserIdle(), self.inputMethodRunning {
+          self.startUpdate(.wanxiangDicts, silent: true)
+          return
+        }
+        #if MOMONGA_TESTS
+        if let offline = self.offline { await offline.pause(); continue }
+        #endif
+        try? await Task.sleep(for: .seconds(15))
+      }
+    }
+  }
+
+  /// Cancels an in-progress non-committing silent background update and resets run state
+  /// synchronously so explicit user actions are never blocked by background downloads.
+  private func cancelSilentBackgroundRunIfPossible() {
+    guard isSilentBackgroundRun, !isCommitting else { return }
+    activeDownloadTask?.cancel()
+    activeSessionDownload?.cancel()
+    activeRunID = nil
+    activeTransferID = nil
+    isSilentBackgroundRun = false
+    switchingTo = nil
+    activeUpdateKind = nil
+    activePhase = ""
+    activeProgress = nil
+    activeSessionDownload = nil
+    activeDownloadTask = nil
+    isUpdatingAll = false
+    batchTotal = 0
+    batchIndex = 0
   }
 
   // MARK: - Check GitHub Releases
@@ -249,6 +372,9 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   func checkAll(momongaRepo: String = "", silent: Bool = false) async {
+    if !silent {
+      cancelSilentBackgroundRunIfPossible()
+    }
     guard !isChecking, !isBusy else { return }
     isChecking = true
     if !silent {
@@ -299,31 +425,48 @@ final class WanxiangUpdateManager: ObservableObject {
       }
     }()
 
-    remoteDicts = nil
-    remoteSchema = nil
-    remoteGrammar = nil
+    if !checkWanxiang {
+      remoteDicts = nil
+      remoteSchema = nil
+      remoteGrammar = nil
+    }
+    var anySucceeded = false
     var firstError: String?
-    do {
-      remoteDicts = try await dictRes
-    } catch {
-      firstError = firstError ?? error.localizedDescription
-    }
-    do {
-      remoteSchema = try await schemaRes
-    } catch {
-      firstError = firstError ?? error.localizedDescription
-    }
-    do {
-      remoteGrammar = try await gramRes
-    } catch {
-      firstError = firstError ?? error.localizedDescription
+    if checkWanxiang {
+      do {
+        if let fetched = try await dictRes {
+          remoteDicts = fetched
+          anySucceeded = true
+        }
+      } catch {
+        firstError = firstError ?? error.localizedDescription
+      }
+      do {
+        if let fetched = try await schemaRes {
+          remoteSchema = fetched
+          anySucceeded = true
+        }
+      } catch {
+        firstError = firstError ?? error.localizedDescription
+      }
+      do {
+        if let fetched = try await gramRes {
+          remoteGrammar = fetched
+          anySucceeded = true
+        }
+      } catch {
+        firstError = firstError ?? error.localizedDescription
+      }
     }
     if let res = await momongaResult {
       switch res {
       case .success(let rel):
         remoteMomongaRelease = rel
+        anySucceeded = true
       case .failure(let err):
-        remoteMomongaRelease = nil
+        if meta.releaseRepo != cleanRepo {
+          remoteMomongaRelease = nil
+        }
         momongaError = L("小飞鼠发布源检查失败：\(err.localizedDescription)", "Failed to check Momonga updates: \(err.localizedDescription)")
       }
     } else {
@@ -335,7 +478,7 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.tableDigests = nil
     }
     isChecking = false
-    if remoteDicts != nil || remoteSchema != nil || remoteGrammar != nil || remoteMomongaRelease != nil {
+    if anySucceeded {
       let now = Date()
       lastCheckedAt = now
       meta.lastCheckedAt = now
@@ -371,6 +514,9 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   private func run(_ queue: [CloudUpdateKind], repo: String, silent: Bool, selection: PinyinScheme? = nil) {
+    if !silent {
+      cancelSilentBackgroundRunIfPossible()
+    }
     guard !isBusy, let first = queue.first else { return }
     let localOrPinned = queue.allSatisfy { $0 == .switchScheme || $0 == .icePinyin }
     guard !isChecking || localOrPinned else {
@@ -382,6 +528,7 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     let id = UUID()
     activeRunID = id
+    isSilentBackgroundRun = silent
     switchingTo = selection
     activeUpdateKind = first
     isUpdatingAll = queue.count > 1
@@ -392,8 +539,9 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     activeDownloadTask = Task {
       defer {
-        if !self.awaitingRelaunch {
+        if !self.awaitingRelaunch && self.activeRunID == id {
           self.activeRunID = nil
+          self.isSilentBackgroundRun = false
           self.switchingTo = nil
           self.activeUpdateKind = nil
           self.activePhase = ""
@@ -409,7 +557,8 @@ final class WanxiangUpdateManager: ObservableObject {
       do {
         let dataQueue = queue.filter { $0 != .momongaApp }
         if !dataQueue.isEmpty {
-          try await self.updateData(dataQueue, selection: selection)
+          try await self.updateData(dataQueue, selection: selection, silent: silent, runID: id)
+          guard self.activeRunID == id else { throw CancellationError() }
           if let selection {
             self.lastSchemeFeedback = (true, L("已切换至", "Switched to ") + selection.title)
           } else if !silent {
@@ -420,26 +569,34 @@ final class WanxiangUpdateManager: ObservableObject {
           }
         }
         if queue.contains(.momongaApp) {
+          guard self.activeRunID == id else { throw CancellationError() }
           self.batchIndex = queue.count
           self.activeUpdateKind = .momongaApp
           try await self.updateApp(repo: repo)
         }
       } catch is CancellationError {
-        if !silent {
+        if !silent && self.activeRunID == id {
           if selection != nil { self.lastSchemeFeedback = nil } else { self.lastActionFeedback = nil }
         }
       } catch {
-        let fb = (false, L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)"))
-        if selection != nil { self.lastSchemeFeedback = fb } else { self.lastActionFeedback = fb }
+        if !silent && self.activeRunID == id {
+          let fb = (false, L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)"))
+          if selection != nil { self.lastSchemeFeedback = fb } else { self.lastActionFeedback = fb }
+        }
       }
     }
   }
 
   func uninstallGrammar() async {
+    cancelSilentBackgroundRunIfPossible()
     guard !isBusy, !isChecking else { return }
+    let root = rimeDir
+    if PinyinScheme.deployed(at: root) == .wanxiang && RimeConfigManager.shared.inputMethodPID() == nil {
+      lastActionFeedback = (false, L("小飞鼠输入法未运行，请先切换至小飞鼠后再试。", "Momonga Input Method is not running. Switch to Momonga and try again."))
+      return
+    }
     isCommitting = true
     defer { isCommitting = false }
-    let root = rimeDir
     let result: Result<Bool, Error> = await RimeMutations.shared.run {
       do {
         try await Task.detached { try WanxiangInstall.removeGrammar(at: root) }.value
@@ -465,10 +622,15 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   func uninstallInactiveScheme(_ scheme: PinyinScheme) async {
+    cancelSilentBackgroundRunIfPossible()
     guard !isBusy, !isChecking else { return }
+    let root = rimeDir
+    if PinyinScheme.deployed(at: root) != nil && RimeConfigManager.shared.inputMethodPID() == nil {
+      lastActionFeedback = (false, L("小飞鼠输入法未运行，请先切换至小飞鼠后再试。", "Momonga Input Method is not running. Switch to Momonga and try again."))
+      return
+    }
     isCommitting = true
     defer { isCommitting = false }
-    let root = rimeDir
     let result: Result<Bool, Error> = await RimeMutations.shared.run {
       do {
         try await Task.detached { try WanxiangInstall.removeInactiveScheme(scheme, at: root) }.value
@@ -503,8 +665,17 @@ final class WanxiangUpdateManager: ObservableObject {
     }
   }
 
-  private func updateData(_ queue: [CloudUpdateKind], selection: PinyinScheme?) async throws {
-    guard RimeConfigManager.shared.inputMethodPID() != nil else {
+  private func dictionaryAsset() async throws -> RemoteAssetInfo {
+    #if MOMONGA_TESTS
+    if let offline { return offline.asset }
+    #endif
+    return try await Self.fetchGitHubAsset(
+      apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/dict-nightly",
+      assetName: "base-dicts.zip")
+  }
+
+  private func updateData(_ queue: [CloudUpdateKind], selection: PinyinScheme?, silent: Bool = false, runID: UUID) async throws {
+    guard inputMethodRunning else {
       throw Self.makeError(L("小飞鼠输入法未运行，请先切换至小飞鼠后再试。", "Momonga Input Method is not running. Switch to Momonga and try again."))
     }
     let stage = try Self.temporaryStage()
@@ -514,6 +685,7 @@ final class WanxiangUpdateManager: ObservableObject {
     pending.selection = selection
     for (index, kind) in queue.enumerated() {
       try Task.checkCancellation()
+      guard activeRunID == runID else { throw CancellationError() }
       activeUpdateKind = kind
       batchIndex = index + 1
       activePhase = L("正在检查版本…", "Checking version…")
@@ -521,9 +693,9 @@ final class WanxiangUpdateManager: ObservableObject {
       let asset: RemoteAssetInfo
       switch kind {
       case .wanxiangDicts:
-        asset = try await Self.fetchGitHubAsset(
-          apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/dict-nightly",
-          assetName: "base-dicts.zip")
+        asset = try await dictionaryAsset()
+        try Task.checkCancellation()
+        guard activeRunID == runID else { throw CancellationError() }
         if let date = asset.updatedAt, let prior = meta.dictAssetUpdatedAt, date < prior {
           throw Self.makeError(L("无法安装旧版词库", "Cannot install an older dictionary version"))
         }
@@ -532,6 +704,8 @@ final class WanxiangUpdateManager: ObservableObject {
         asset = try await Self.fetchGitHubAsset(
           apiURL: WanxiangInstall.schemaAPI,
           assetName: "rime-wanxiang-base.zip")
+        try Task.checkCancellation()
+        guard activeRunID == runID else { throw CancellationError() }
         guard asset.digest == WanxiangInstall.schemaDigest,
               Self.compareSemver(Self.normalizeVersion(asset.versionLabel), Self.normalizeVersion(localSchemaVersion)) >= 0 else {
           throw Self.makeError(L("该方案版本未通过本地校验，已保留现有方案", "Scheme verification failed or version is older. Kept current version."))
@@ -541,6 +715,8 @@ final class WanxiangUpdateManager: ObservableObject {
         asset = try await Self.fetchGitHubAsset(
           apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
           assetName: WanxiangInstall.grammarName)
+        try Task.checkCancellation()
+        guard activeRunID == runID else { throw CancellationError() }
         guard asset.digest == WanxiangInstall.grammarDigest else {
           throw Self.makeError(L("语法模型未通过校验", "Grammar model failed verification"))
         }
@@ -552,19 +728,26 @@ final class WanxiangUpdateManager: ObservableObject {
       }
       let dest = stage.appendingPathComponent(asset.downloadURL.lastPathComponent)
       try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
+      try Task.checkCancellation()
+      guard activeRunID == runID else { throw CancellationError() }
       activeProgress = nil
       activePhase = L("正在验证更新文件…", "Verifying update files…")
+      #if MOMONGA_TESTS
+      if let offline { await offline.prepare(); continue }
+      #endif
       pending = try await Self.prepare(pending, kind: kind, source: dest, asset: asset)
+      try Task.checkCancellation()
+      guard activeRunID == runID else { throw CancellationError() }
     }
 
-    // Nothing has touched Rime yet. Once writing starts, keep the lock until
-    // the deployment receipt or the completion of rollback.
-    try Task.checkCancellation()
-    isCommitting = true
-    defer { isCommitting = false }
-    activePhase = L("正在部署，暂不可取消…", "Deploying, cancellation unavailable…")
+    defer { if activeRunID == runID { isCommitting = false } }
     let install = pending
     let hashes = try await RimeMutations.shared.run {
+      // A different mutation may have held the queue while the user resumed typing.
+      try self.beginCommit(silent: silent, runID: runID)
+      #if MOMONGA_TESTS
+      if let offline = self.offline { try await offline.deploy(); return [String: String]() }
+      #endif
       let (hashes, rollback, failure) = await Task.detached {
         var undo = WanxiangInstall.Rollback()
         do {
@@ -596,6 +779,9 @@ final class WanxiangUpdateManager: ObservableObject {
         throw error
       }
     }
+    #if MOMONGA_TESTS
+    if offline != nil { return }
+    #endif
     if let date = install.nightlyDate {
       meta.dictAssetUpdatedAt = date
       meta.tableDigests = hashes
@@ -603,6 +789,22 @@ final class WanxiangUpdateManager: ObservableObject {
     if let date = install.grammarDate { meta.grammarAssetUpdatedAt = date }
     saveMeta()
     refreshLocalInfo()
+  }
+
+  private func beginCommit(silent: Bool, runID: UUID) throws {
+    try Task.checkCancellation()
+    guard activeRunID == runID else { throw CancellationError() }
+    if silent {
+      guard let settings = settingsProvider?(), settings.autoCheckUpdates, settings.autoUpdateWanxiangDicts,
+            wanxiangInstalled, activeScheme == .wanxiang else { throw CancellationError() }
+      guard !restartBlocked(), isUserIdle(), inputMethodRunning else {
+        scheduleSilentDictUpdateIfReady(fallbackSettings: settings, initialDelay: .seconds(15))
+        throw CancellationError()
+      }
+    }
+    isSilentBackgroundRun = false
+    isCommitting = true
+    activePhase = L("正在部署，暂不可取消…", "Deploying, cancellation unavailable…")
   }
 
   private nonisolated static func matchesTables(at root: URL, expected: [String: String]?) async -> Bool {
@@ -651,20 +853,50 @@ final class WanxiangUpdateManager: ObservableObject {
     activePhase = L("正在校验发布者和安装包…", "Verifying publisher and packages…")
     activeProgress = nil
     let plan = try await TrustedUpdate.prepare(archive: archive, signature: signature, release: release, stage: stage)
+    var startedSwap = false
     do {
-      while restartBlocked() {
+      while restartBlocked() || RimeMutations.hasActiveMutation {
         activePhase = L("等待当前操作结束后重启…", "Waiting for current work to finish…")
         try await Task.sleep(for: .milliseconds(300))
       }
       try Task.checkCancellation()
+      isSilentBackgroundRun = false
       isCommitting = true
       activePhase = L("正在后台重启…", "Restarting in the background…")
-      try plan.start()
+      let swapPID = try plan.start()
+      startedSwap = true
       awaitingRelaunch = true
       try? FileManager.default.removeItem(at: stage)
       NSApp.terminate(nil)
-    } catch {
+      // NSApp.terminate(nil) exits synchronously unless AppKit refused termination
+      // (for example, a modal panel appeared concurrently). Wait briefly, then stop
+      // the detached swapper and discard its stage before releasing busy state.
+      try? await Task.sleep(for: .seconds(2))
+      if swapPID > 1 {
+        _ = kill(swapPID, SIGTERM)
+        for _ in 0..<30 {
+          var status: Int32 = 0
+          let reaped = waitpid(swapPID, &status, WNOHANG)
+          if reaped == swapPID || kill(swapPID, 0) != 0 { break }
+          try? await Task.sleep(for: .milliseconds(50))
+        }
+        if kill(swapPID, 0) == 0 {
+          _ = kill(swapPID, SIGKILL)
+          for _ in 0..<10 {
+            var status: Int32 = 0
+            let reaped = waitpid(swapPID, &status, WNOHANG)
+            if reaped == swapPID || kill(swapPID, 0) != 0 { break }
+            try? await Task.sleep(for: .milliseconds(50))
+          }
+        }
+      }
       plan.discard()
+      awaitingRelaunch = false
+      throw Self.makeError(L("无法自动重启应用，请关闭弹窗后重试。", "Unable to restart automatically. Close open dialogs and try again."))
+    } catch {
+      if !startedSwap {
+        plan.discard()
+      }
       throw error
     }
   }
@@ -691,7 +923,23 @@ final class WanxiangUpdateManager: ObservableObject {
       throw Self.makeError(L("下载地址、文件大小或校验信息无效", "Invalid download URL, file size, or checksum"))
     }
     try Task.checkCancellation()
-    defer { activeSessionDownload = nil }
+    let transfer = UUID()
+    activeTransferID = transfer
+    defer {
+      if activeTransferID == transfer {
+        activeTransferID = nil
+        activeSessionDownload = nil
+      }
+    }
+    let progress: @MainActor @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
+      guard let self, self.activeRunID == id, self.activeTransferID == transfer, total > 0, written >= 0,
+            !self.isCommitting, self.activeDownloadTask?.isCancelled == false else { return }
+      self.activeProgress = min(0.99, Double(written) / Double(total))
+      self.activePhase = L("正在下载", "Downloading") + " · \(Self.formatBytes(written)) / \(Self.formatBytes(total))"
+    }
+    #if MOMONGA_TESTS
+    if let offline { return try await offline.download(progress) }
+    #endif
     final class CancelBox: @unchecked Sendable {
       let lock = NSLock()
       var task: URLSessionDownloadTask?
@@ -701,13 +949,8 @@ final class WanxiangUpdateManager: ObservableObject {
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
         let delegate = UpdateDownloadDelegate(destURL: dest, fallbackTotal: expectedSize,
-          onProgress: { [weak self] written, total in
-            Task { @MainActor [weak self] in
-              guard let self, self.activeRunID == id, self.activeSessionDownload != nil,
-                    !self.isCommitting, self.activeDownloadTask?.isCancelled == false else { return }
-              self.activeProgress = min(0.99, Double(written) / Double(total))
-              self.activePhase = L("正在下载", "Downloading") + " · \(Self.formatBytes(written)) / \(Self.formatBytes(total))"
-            }
+          onProgress: { written, total in
+            Task { @MainActor in progress(written, total) }
           }, onComplete: { cont.resume(with: $0) })
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
@@ -720,8 +963,10 @@ final class WanxiangUpdateManager: ObservableObject {
           cancelBox.task = task
           return cancelBox.cancelled
         }
-        activeSessionDownload = task
-        if shouldCancel {
+        if self.activeRunID == id {
+          activeSessionDownload = task
+        }
+        if shouldCancel || self.activeRunID != id {
           task.cancel()
         } else {
           task.resume()
@@ -734,9 +979,11 @@ final class WanxiangUpdateManager: ObservableObject {
       }
       taskToCancel?.cancel()
     }
-    activeSessionDownload = nil
+    if activeTransferID == transfer { activeSessionDownload = nil; activeTransferID = nil }
     try Task.checkCancellation()
     try await Self.verifyFile(dest, size: expectedSize, digest: digest)
+    try Task.checkCancellation()
+    guard activeRunID == id else { throw CancellationError() }
   }
 
   private nonisolated static func verifyFile(_ file: URL, size: Int64, digest: String) async throws {
@@ -955,9 +1202,13 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
     totalBytesWritten: Int64,
     totalBytesExpectedToWrite: Int64
   ) {
-    if totalBytesWritten > fallbackTotal {
+    if let error = UpdateArchive.downloadError(
+      status: (downloadTask.response as? HTTPURLResponse)?.statusCode, received: totalBytesWritten,
+      total: totalBytesExpectedToWrite, limit: fallbackTotal, domain: "MomongaUpdater",
+      oversized: UpdateArchive.error(L("下载超出预期大小", "Download too large"))
+    ) {
       downloadTask.cancel()
-      finish(.failure(UpdateArchive.error(L("下载超出预期大小", "Download too large"))), session: session)
+      finish(.failure(error), session: session)
       return
     }
     onProgress(totalBytesWritten, fallbackTotal)

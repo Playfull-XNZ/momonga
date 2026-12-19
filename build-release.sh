@@ -12,7 +12,9 @@ fi
 ROOT="$(cd "$(dirname "$0")" && pwd -P)"
 INPUT="$(cd "$1" && pwd -P)"
 DIST="$ROOT/dist"
-mkdir -p "$DIST"
+if [[ ! -d "$DIST" ]]; then
+  mkdir -m 0755 -p "$DIST"
+fi
 WORK="$(mktemp -d "$DIST/.momonga-release.XXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 for bundle in 小飞鼠.app Momonga.app; do
@@ -32,29 +34,93 @@ if [[ -e "$DIST/$NAME" || -e "$DIST/$NAME.sig" ]]; then
   exit 1
 fi
 
-# v1.2.0 attempts to re-sign the input method from any ZIP release asset.
-# USTAR keeps modes and excludes extended records with local metadata.
-COPYFILE_DISABLE=1 /usr/bin/tar -czf "$WORK/$NAME" --format=ustar \
-  --uid 0 --gid 0 --numeric-owner --no-acls --no-fflags --no-xattrs --no-mac-metadata \
-  --exclude '.DS_Store' --exclude '._*' -C "$INPUT" 小飞鼠.app Momonga.app
+bash "$ROOT/scripts/pack-apps.sh" "$INPUT" "$WORK/$NAME"
 bash "$ROOT/scripts/check-size.sh" "$INPUT" "$WORK/$NAME"
 cat > "$WORK/main.swift" <<'SWIFT'
 import CryptoKit
+import Darwin
 import Foundation
 
 func L(_ zh: String, _ en: String) -> String { en }
+
+func runOutput(_ command: String, _ arguments: [String]) throws -> String {
+  let task = Process()
+  task.executableURL = URL(fileURLWithPath: command)
+  task.arguments = arguments
+  let pipe = Pipe()
+  task.standardOutput = pipe
+  task.standardError = pipe
+  try task.run()
+  let data = pipe.fileHandleForReading.readDataToEndOfFile()
+  task.waitUntilExit()
+  let text = String(data: data, encoding: .utf8) ?? ""
+  guard task.terminationStatus == 0 else {
+    throw ReleaseVerifier.rejected("Command failed (\(command)): \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+  }
+  return text
+}
+
+func verifyNestedIMEComponents(in ime: URL, architecture: ReleaseVerifier.Architecture) throws {
+  let fm = FileManager.default
+  let fwDir = ime.appendingPathComponent("Contents/Frameworks")
+  let pluginsDir = fwDir.appendingPathComponent("rime-plugins")
+  let macosDir = ime.appendingPathComponent("Contents/MacOS")
+
+  let fwDylibs = try fm.contentsOfDirectory(at: fwDir, includingPropertiesForKeys: nil)
+    .filter { $0.pathExtension == "dylib" }
+  let pluginDylibs = try fm.contentsOfDirectory(at: pluginsDir, includingPropertiesForKeys: nil)
+    .filter { $0.pathExtension == "dylib" }
+  let rimeTools = try fm.contentsOfDirectory(at: macosDir, includingPropertiesForKeys: nil)
+    .filter { $0.lastPathComponent.hasPrefix("rime_") }
+  guard !fwDylibs.isEmpty, !pluginDylibs.isEmpty, !rimeTools.isEmpty else {
+    throw ReleaseVerifier.rejected("Missing expected nested Rime runtime binaries or dylibs in \(ime.path)")
+  }
+  for component in fwDylibs + pluginDylibs + rimeTools {
+    let arches = try runOutput("/usr/bin/lipo", ["-archs", component.path])
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard arches == architecture.rawValue else {
+      throw ReleaseVerifier.rejected("Unexpected architecture '\(arches)' for \(component.lastPathComponent) (expected \(architecture.rawValue))")
+    }
+    let csInfo = try runOutput("/usr/bin/codesign", ["-d", "-v", component.path])
+    let hasRuntime = csInfo.split(separator: "\n").contains {
+      $0.range(of: "flags=.*runtime", options: .regularExpression) != nil
+    }
+    guard hasRuntime else {
+      throw ReleaseVerifier.rejected("Missing Hardened Runtime flag on \(component.lastPathComponent)")
+    }
+  }
+}
+
 func sign() throws {
   let args = CommandLine.arguments
   let work = URL(fileURLWithPath: args[1])
   let archive = work.appendingPathComponent(args[4])
   let input = work.appendingPathComponent("unpacked")
-  try ReleaseVerifier.extractRelease(archive, to: input)
+  let embedded = work.appendingPathComponent("embedded")
   guard let arch = ReleaseVerifier.Architecture(rawValue: args[5]) else {
     throw ReleaseVerifier.rejected("Unsupported release architecture")
   }
-  let identity = try ReleaseVerifier.verifyPair(at: input, scratch: work.appendingPathComponent("embedded"), architecture: arch)
+  try FileManager.default.createDirectory(at: embedded, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+  // Temporarily clear umask only while extracting inside the 0700 work directory so
+  // tar --no-same-permissions and ditto preserve the archives' exact stored POSIX modes for inspection.
+  let savedMask = umask(0o000)
+  let identity: ReleaseVerifier.Identity
+  do {
+    defer { _ = umask(savedMask) }
+    try ReleaseVerifier.extractRelease(archive, to: input, normalizePermissions: false)
+    identity = try ReleaseVerifier.verifyPair(at: input, scratch: embedded, architecture: arch, normalizePermissions: false)
+  }
   guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version, architecture: arch) else {
     throw ReleaseVerifier.rejected("Archive name does not match the release version")
+  }
+  let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
+  let unpackedIME = input.appendingPathComponent("Momonga.app")
+  let embeddedIME = embedded.appendingPathComponent("Momonga.app")
+  for bundle in [unpackedStudio, unpackedIME, embeddedIME] {
+    try verifyPermissions(bundle: bundle)
+  }
+  for imeBundle in [unpackedIME, embeddedIME] {
+    try verifyNestedIMEComponents(in: imeBundle, architecture: arch)
   }
   for name in ["小飞鼠.app", "Momonga.app"] {
     try ReleaseVerifier.run("/usr/bin/xcrun", ["stapler", "validate", input.appendingPathComponent(name).path])
@@ -81,9 +147,10 @@ func sign() throws {
 do { try sign() }
 catch { fputs("Release refused: \(error.localizedDescription)\n", stderr); exit(1) }
 SWIFT
-/usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
+/usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/scripts/ReleasePermissions.swift" "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
   "$ROOT/Momonga/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
 "$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH"
+chmod 644 "$WORK/$NAME" "$WORK/$NAME.sig"
 mv "$WORK/$NAME.sig" "$DIST/$NAME.sig"
 mv "$WORK/$NAME" "$DIST/$NAME"
 printf 'Publish together:\n%s\n%s\n' "$DIST/$NAME" "$DIST/$NAME.sig"

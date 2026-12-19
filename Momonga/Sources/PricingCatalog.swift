@@ -148,6 +148,9 @@ enum PricingCatalog {
     if let ov = settings.priceOverrides[key] {
       return "\(ov.currency.symbol)\(trimRate(ov.primaryRate)) / \(L("小时", "hr"))"
     }
+    if settings.usesLocalRecognition {
+      return L("免费", "Free")
+    }
     return builtInASRRule(providerID: providerID, modelID: modelID)?.referenceLabel ?? L("未设单价", "Unpriced")
   }
 
@@ -174,236 +177,83 @@ enum PricingCatalog {
 
   // MARK: - Usage Calculation
 
-  static func computeASRUsage(
-    settings: AppSettings,
-    recordedAudioMs: Int,
-    result: ASRResult
-  ) -> ASRUsage {
-    let providerID = settings.activeASRProviderPricingID
-    let modelID = settings.activeASRModelKey
-    let baseDurationMs: Int
-    if let serverMs = result.serverAudioDurationMs, serverMs > 0 {
-      baseDurationMs = serverMs
-    } else {
-      baseDurationMs = recordedAudioMs
+  private static func micros(_ amount: Double) -> Int64? {
+    guard amount >= 0 else { return nil }
+    return Int64(exactly: (amount * 1_000_000).rounded())
+  }
+
+  static func computeASRUsage(settings: AppSettings, recordedAudioMs: Int, result: ASRResult) -> ASRUsage {
+    let provider = settings.activeASRProviderPricingID
+    let model = settings.activeASRModelKey
+    let duration = max(0, recordedAudioMs)
+    let server = result.serverAudioDurationMs ?? 0
+    let billed = server > 0 ? server : duration
+    let hours = Double(billed) / 3_600_000
+
+    func usage(_ cost: Double?, _ currency: BillingCurrency, _ accuracy: CostAccuracy,
+               minimum: Int = 0) -> ASRUsage {
+      let value = cost.flatMap(micros)
+      return ASRUsage(providerID: provider, modelID: model, recordedAudioMs: duration,
+                      billedAudioMs: max(billed, minimum), audioInputTokens: result.audioInputTokens,
+                      textInputTokens: result.textInputTokens, textOutputTokens: result.textOutputTokens,
+                      costMicros: value, currency: currency, accuracy: cost != nil && value == nil ? .unknown : accuracy)
     }
 
-    if let reportedUSD = result.providerReportedCostUSD {
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: baseDurationMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: Int64((reportedUSD * 1_000_000.0).rounded()),
-        currency: .usd,
-        accuracy: .exact
-      )
+    if let reported = result.providerReportedCostUSD { return usage(reported, .usd, .exact) }
+    if let rate = settings.priceOverrides[asrOverrideKey(providerID: provider, modelID: model)] {
+      return usage(hours * rate.primaryRate, rate.currency, rate.primaryRate == 0 ? .exact : .estimated)
     }
-
-    let overrideKey = asrOverrideKey(providerID: providerID, modelID: modelID)
-    if let ov = settings.priceOverrides[overrideKey] {
-      let hours = Double(max(0, baseDurationMs)) / 3_600_000.0
-      let micros = Int64((hours * ov.primaryRate * 1_000_000.0).rounded())
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: baseDurationMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: micros,
-        currency: ov.currency,
-        accuracy: ov.primaryRate == 0 ? .exact : .estimated
-      )
+    if settings.usesLocalRecognition { return usage(0, settings.displayCurrency, .exact) }
+    guard let rule = builtInASRRule(providerID: provider, modelID: model) else {
+      return usage(nil, settings.displayCurrency, .unknown)
     }
-
-    guard let rule = builtInASRRule(providerID: providerID, modelID: modelID) else {
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: baseDurationMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: nil,
-        currency: settings.displayCurrency,
-        accuracy: .unknown
-      )
-    }
-
     switch rule.kind {
-    case .free:
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: baseDurationMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: 0,
-        currency: settings.displayCurrency,
-        accuracy: .exact
-      )
-    case .subscription:
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: baseDurationMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: nil,
-        currency: .cny,
-        accuracy: .subscription
-      )
-    case .perHour(let rate, let currency, let minBillSeconds):
-      let billedMs = max(baseDurationMs, Int((minBillSeconds * 1000.0).rounded()))
-      let hours = Double(max(0, billedMs)) / 3_600_000.0
-      let micros = Int64((hours * rate * 1_000_000.0).rounded())
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: billedMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: micros,
-        currency: currency,
-        accuracy: .estimated
-      )
-    case .audioTokens(let audioRate, let outRate, let fallbackPerHour, let currency):
-      let micros: Int64
-      if let aTok = result.audioInputTokens, aTok > 0 {
-        let oTok = result.textOutputTokens ?? 0
-        let cost = (Double(aTok) / 1_000_000.0) * audioRate + (Double(oTok) / 1_000_000.0) * outRate
-        micros = Int64((cost * 1_000_000.0).rounded())
-      } else {
-        let hours = Double(max(0, baseDurationMs)) / 3_600_000.0
-        micros = Int64((hours * fallbackPerHour * 1_000_000.0).rounded())
+    case .free: return usage(0, settings.displayCurrency, .exact)
+    case .subscription: return usage(nil, .cny, .subscription)
+    case .perHour(let rate, let currency, let minSeconds):
+      let minimum = Int((minSeconds * 1000).rounded())
+      return usage(Double(max(billed, minimum)) / 3_600_000 * rate, currency, .estimated, minimum: minimum)
+    case .audioTokens(let audioRate, let outRate, let fallback, let currency):
+      guard let count = result.audioInputTokens, count > 0 else {
+        return usage(hours * fallback, currency, .estimated)
       }
-      return ASRUsage(
-        providerID: providerID,
-        modelID: modelID,
-        recordedAudioMs: recordedAudioMs,
-        billedAudioMs: baseDurationMs,
-        audioInputTokens: result.audioInputTokens,
-        textInputTokens: result.textInputTokens,
-        textOutputTokens: result.textOutputTokens,
-        costMicros: micros,
-        currency: currency,
-        accuracy: .estimated
-      )
+      let cost = Double(count) / 1_000_000 * audioRate + Double(max(0, result.textOutputTokens ?? 0)) / 1_000_000 * outRate
+      return usage(cost, currency, .estimated)
     }
   }
 
   static func computeLLMUsage(
-    settings: AppSettings,
-    promptTokens: Int,
-    cachedPromptTokens: Int?,
-    completionTokens: Int,
-    isEstimatedTokens: Bool,
-    reportedCostUSD: Double?
+    settings: AppSettings, promptTokens: Int, cachedPromptTokens: Int?, completionTokens: Int,
+    isEstimatedTokens: Bool, reportedCostUSD: Double?
   ) -> LLMUsage {
-    let providerID = settings.llmProvider.rawValue
-    let modelID = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let provider = settings.llmProvider.rawValue
+    let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let input = max(0, promptTokens)
+    let output = max(0, completionTokens)
+    let cached = cachedPromptTokens.map { min(input, max(0, $0)) }
 
-    if let reported = reportedCostUSD {
-      return LLMUsage(
-        providerID: providerID,
-        modelID: modelID,
-        promptTokens: promptTokens,
-        cachedPromptTokens: cachedPromptTokens,
-        completionTokens: completionTokens,
-        isEstimatedTokens: isEstimatedTokens,
-        costMicros: Int64((reported * 1_000_000.0).rounded()),
-        currency: .usd,
-        accuracy: .exact
-      )
+    func usage(_ cost: Double?, _ currency: BillingCurrency, _ accuracy: CostAccuracy) -> LLMUsage {
+      let value = cost.flatMap(micros)
+      return LLMUsage(providerID: provider, modelID: model, promptTokens: input,
+                      cachedPromptTokens: cached, completionTokens: output, isEstimatedTokens: isEstimatedTokens,
+                      costMicros: value, currency: currency, accuracy: value == nil ? .unknown : accuracy)
     }
 
-    let overrideKey = llmOverrideKey(providerID: providerID, modelID: modelID)
-    if let ov = settings.priceOverrides[overrideKey] {
-      let inRate = ov.primaryRate
-      let outRate = ov.secondaryRate ?? ov.primaryRate
-      let cost = (Double(promptTokens) * inRate + Double(completionTokens) * outRate) / 1_000_000.0
-      return LLMUsage(
-        providerID: providerID,
-        modelID: modelID,
-        promptTokens: promptTokens,
-        cachedPromptTokens: cachedPromptTokens,
-        completionTokens: completionTokens,
-        isEstimatedTokens: isEstimatedTokens,
-        costMicros: Int64((cost * 1_000_000.0).rounded()),
-        currency: ov.currency,
-        accuracy: (inRate == 0 && outRate == 0) ? .exact : .estimated
-      )
+    if let reportedCostUSD { return usage(reportedCostUSD, .usd, .exact) }
+    if let rate = settings.priceOverrides[llmOverrideKey(providerID: provider, modelID: model)] {
+      let outRate = rate.secondaryRate ?? rate.primaryRate
+      let cost = (Double(input) * rate.primaryRate + Double(output) * outRate) / 1_000_000
+      return usage(cost, rate.currency, rate.primaryRate == 0 && outRate == 0 ? .exact : .estimated)
     }
-
-    if settings.isLocalPolish {
-      return LLMUsage(
-        providerID: providerID,
-        modelID: modelID,
-        promptTokens: promptTokens,
-        cachedPromptTokens: cachedPromptTokens,
-        completionTokens: completionTokens,
-        isEstimatedTokens: isEstimatedTokens,
-        costMicros: 0,
-        currency: settings.displayCurrency,
-        accuracy: .exact
-      )
+    if settings.isLocalPolish { return usage(0, settings.displayCurrency, .exact) }
+    guard let rule = builtInLLMRule(provider: settings.llmProvider, modelID: model) else {
+      return usage(nil, settings.displayCurrency, .unknown)
     }
-
-    guard let rule = builtInLLMRule(provider: settings.llmProvider, modelID: modelID) else {
-      return LLMUsage(
-        providerID: providerID,
-        modelID: modelID,
-        promptTokens: promptTokens,
-        cachedPromptTokens: cachedPromptTokens,
-        completionTokens: completionTokens,
-        isEstimatedTokens: isEstimatedTokens,
-        costMicros: nil,
-        currency: settings.displayCurrency,
-        accuracy: .unknown
-      )
-    }
-
-    if rule.isFree {
-      return LLMUsage(
-        providerID: providerID,
-        modelID: modelID,
-        promptTokens: promptTokens,
-        cachedPromptTokens: cachedPromptTokens,
-        completionTokens: completionTokens,
-        isEstimatedTokens: isEstimatedTokens,
-        costMicros: 0,
-        currency: settings.displayCurrency,
-        accuracy: .exact
-      )
-    }
-
-    let cached = min(promptTokens, max(0, cachedPromptTokens ?? 0))
-    let uncached = max(0, promptTokens - cached)
+    if rule.isFree { return usage(0, settings.displayCurrency, .exact) }
     let cachedRate = rule.cachedInputPerMillion ?? rule.inputPerMillion
-    let cost = (Double(uncached) * rule.inputPerMillion + Double(cached) * cachedRate + Double(completionTokens) * rule.outputPerMillion) / 1_000_000.0
-    return LLMUsage(
-      providerID: providerID,
-      modelID: modelID,
-      promptTokens: promptTokens,
-      cachedPromptTokens: cachedPromptTokens,
-      completionTokens: completionTokens,
-      isEstimatedTokens: isEstimatedTokens,
-      costMicros: Int64((cost * 1_000_000.0).rounded()),
-      currency: rule.currency,
-      accuracy: .estimated
-    )
+    let cost = Double(input - (cached ?? 0)) * rule.inputPerMillion
+      + Double(cached ?? 0) * cachedRate + Double(output) * rule.outputPerMillion
+    return usage(cost / 1_000_000, rule.currency, .estimated)
   }
 
   // MARK: - Formatting

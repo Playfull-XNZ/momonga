@@ -17,7 +17,20 @@ final class SquirrelPanel: NSPanel {
   private var wasCapsuleExpanded = false
   private var pressedCapsuleTarget: SquirrelCapsuleView.HitTarget?
   weak var inputController: SquirrelInputController?
-  private var cachedPlacementKey: (bundleID: String, caretBandY: Int)?
+  // The same browser can have two windows at the same line height.
+  // Use the stable start of the preedit, not its growing right edge.
+  private struct PlacementKey: Equatable {
+    let bundleID: String
+    let x: CGFloat
+    let line: CGFloat
+
+    init(_ bundleID: String, _ start: NSRect) {
+      self.bundleID = bundleID
+      x = start.minX.rounded()
+      line = (start.midY / 12).rounded()
+    }
+  }
+  private var cachedPlacementKey: PlacementKey?
   private var cachedInlineRightResult = false
   private var cachedPlacementTime: TimeInterval = 0
 
@@ -44,22 +57,28 @@ final class SquirrelPanel: NSPanel {
   private var lastPage: Bool = true
   private var pagingUp: Bool?
 
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
   init(position: NSRect) {
     self.position = position
     self.view = SquirrelView(frame: position)
     self.back = Self.makeBackgroundView()
     self.capsuleView = SquirrelCapsuleView(frame: .zero)
-    self.capsuleBack = Self.makeCapsuleBackgroundView(contentView: capsuleView)
+    self.capsuleBack = capsuleView.makeBackgroundView()
     super.init(contentRect: position, styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
     self.level = .init(Int(max(CGShieldingWindowLevel(), Int32(CGWindowLevelForKey(.popUpMenuWindow)))) + 1)
+    self.hidesOnDeactivate = false
+    self.canHide = false
+    self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
     self.hasShadow = true
     self.isOpaque = false
     self.backgroundColor = .clear
+    self.ignoresMouseEvents = true
     back.wantsLayer = true
     back.layer?.mask = view.shape
     capsuleBack.isHidden = true
     capsuleBack.autoresizingMask = [.width, .height]
-    capsuleView.autoresizingMask = [.width, .height]
     let contentView = NSView()
     contentView.addSubview(back)
     contentView.addSubview(view)
@@ -86,6 +105,12 @@ final class SquirrelPanel: NSPanel {
   }
   var activeTheme: SquirrelTheme {
     view.currentTheme
+  }
+  var hasPendingStatusMessage: Bool {
+    !statusMessage.isEmpty
+  }
+  var isShowingStatusToast: Bool {
+    statusTimer != nil
   }
 
   // swiftlint:disable:next cyclomatic_complexity
@@ -236,10 +261,40 @@ final class SquirrelPanel: NSPanel {
   func hide() {
     statusTimer?.invalidate()
     statusTimer = nil
+    statusMessage = ""
+    pressedCapsuleTarget = nil
+    pagingUp = nil
     wasCapsuleExpanded = false
-    cachedPlacementKey = nil
-    orderOut(nil)
+    ignoresMouseEvents = true
+    if isVisible {
+      orderOut(nil)
+    }
     maxHeight = 0
+  }
+
+  /// Avoid extra IMK XPC end-of-preedit queries when the capsule is known to place below the line.
+  func needsEndPosition(for bundleID: String, startPos: NSRect, expanded: Bool) -> Bool {
+    guard usesDynamicCapsule, !expanded, startPos.height > 0 else { return false }
+    switch view.currentTheme.capsulePlacement {
+    case .below:
+      return false
+    case .inlineRight:
+      return true
+    case .auto:
+      if isLauncherBundle(bundleID) {
+        return true
+      }
+      guard isBrowserBundle(bundleID) else {
+        return false
+      }
+      let now = ProcessInfo.processInfo.systemUptime
+      let key = PlacementKey(bundleID, startPos)
+      if key == cachedPlacementKey,
+         now - cachedPlacementTime < 1.2 {
+        return cachedInlineRightResult
+      }
+      return true
+    }
   }
 
   func updateDynamicCapsule(
@@ -265,7 +320,7 @@ final class SquirrelPanel: NSPanel {
     statusTimer = nil
 
     let theme = view.currentTheme
-    currentScreen()
+    ignoresMouseEvents = false
     capsuleUsesGlobalIndices = true
     capsuleView.configureDynamic(
       theme: theme,
@@ -311,12 +366,13 @@ final class SquirrelPanel: NSPanel {
     }
 
     let theme = view.currentTheme
+    ignoresMouseEvents = false
     currentScreen()
 
     if theme.capsule && theme.linear && !theme.vertical && preedit.isEmpty && !candidates.isEmpty {
       capsuleUsesGlobalIndices = false
       let items = candidates.enumerated().map { idx, text in
-        CapsuleCandidateItem(globalIndex: idx, text: text, comment: idx < comments.count ? comments[idx] : "")
+        CapsuleCandidateItem(globalIndex: idx, text: text)
       }
       let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: false)
       capsuleView.configureDynamic(
@@ -329,7 +385,7 @@ final class SquirrelPanel: NSPanel {
         hasMoreCandidates: !lastPage || items.count > (rows.first?.items.count ?? 0),
         chevronPointsUp: false
       )
-      showCapsule(theme: theme, expanded: false)
+      showCapsule(theme: theme, expanded: false, refreshScreen: false)
       return
     }
 
@@ -389,9 +445,13 @@ final class SquirrelPanel: NSPanel {
       // Apply semantic accent/warning colors only for non-highlighted rows
       if let inputController, !inputController.specialCommentIndices.isEmpty && i != index {
         if let accent = inputController.specialCommentIndices[.commentHighlight], accent.contains(i) {
-          commentAttrs[.foregroundColor] = theme.accentCommentTextColor
+          if let color = theme.accentCommentTextColor {
+            commentAttrs[.foregroundColor] = color
+          }
         } else if let warning = inputController.specialCommentIndices[.commentWarning], warning.contains(i) {
-          commentAttrs[.foregroundColor] = theme.warningCommentTextColor
+          if let color = theme.warningCommentTextColor {
+            commentAttrs[.foregroundColor] = color
+          }
         }
       }
       let labelText = NSAttributedString(string: label, attributes: labelAttrs)
@@ -444,7 +504,7 @@ final class SquirrelPanel: NSPanel {
     view.textView.scrollToBeginningOfDocument(nil)
 
     view.drawView(candidateRanges: candidateRanges, hilightedIndex: index, preeditRange: preeditRange, highlightedPreeditRange: highlightedPreeditRange, canPageUp: page > 0, canPageDown: !lastPage)
-    show()
+    show(refreshScreen: false)
   }
 
   func updateStatus(long longMessage: String, short shortMessage: String) {
@@ -489,6 +549,14 @@ private extension SquirrelPanel {
     return capsuleView.convert(point, from: nil)
   }
 
+  private static let launcherBundlePrefixes = [
+    "com.apple.Spotlight",
+    "com.raycast.macos",
+    "com.runningwithcrayons.Alfred",
+    "at.obdev.LaunchBar",
+    "com.blacktree.Quicksilver"
+  ]
+
   private static let browserBundlePrefixes = [
     "com.google.Chrome",
     "org.chromium.Chromium",
@@ -504,11 +572,44 @@ private extension SquirrelPanel {
     "company.thebrowser.dia"
   ]
 
+  func isLauncherBundle(_ bundleID: String) -> Bool {
+    Self.launcherBundlePrefixes.contains { bundleID.hasPrefix($0) }
+  }
+
   func isBrowserBundle(_ bundleID: String) -> Bool {
     Self.browserBundlePrefixes.contains { bundleID.hasPrefix($0) }
   }
 
-  func shouldPlaceInlineRight(theme: SquirrelTheme, startPos: NSRect, endPos: NSRect) -> Bool {
+  private typealias BrowserWindow = (rect: CGRect, layer: Int)
+
+  private static func browserWindows(_ clientBundleID: String) -> [BrowserWindow]? {
+    let clientPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: clientBundleID).map(\.processIdentifier))
+    guard !clientPIDs.isEmpty else { return nil }
+
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+      return nil
+    }
+
+    var ownerWindows: [BrowserWindow] = []
+    for info in windowList {
+      guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+            clientPIDs.contains(pid),
+            let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+            let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+        continue
+      }
+      let layer = info[kCGWindowLayer as String] as? Int ?? 0
+      if rect.width < 80 || rect.height < 24 { continue }
+      ownerWindows.append((rect, layer))
+    }
+    return ownerWindows
+  }
+
+  private func shouldPlaceInlineRight(
+    theme: SquirrelTheme, startPos: NSRect, endPos: NSRect,
+    windows: (String) -> [BrowserWindow]? = SquirrelPanel.browserWindows
+  ) -> Bool {
     switch theme.capsulePlacement {
     case .below:
       return false
@@ -517,15 +618,21 @@ private extension SquirrelPanel {
     case .auto:
       guard endPos.height > 0 else { return false }
 
-      // Spotlight's floating search field expands results directly underneath.
-      if clientBundleID == "com.apple.Spotlight" {
+      // Spotlight and floating launchers expand results directly underneath.
+      if isLauncherBundle(clientBundleID) {
         return true
       }
 
+      // Only probe WindowServer geometry for browsers (address bar / omnibox popover).
+      // All other apps place cleanly below the caret with zero WindowServer IPC.
+      guard isBrowserBundle(clientBundleID) else {
+        return false
+      }
+
       let now = ProcessInfo.processInfo.systemUptime
-      let caretBandY = Int((endPos.midY / 12.0).rounded())
-      if let key = cachedPlacementKey, key.bundleID == clientBundleID, key.caretBandY == caretBandY,
-         now - cachedPlacementTime < 0.8 {
+      let key = PlacementKey(clientBundleID, startPos)
+      if key == cachedPlacementKey,
+         now - cachedPlacementTime < 1.2 {
         return cachedInlineRightResult
       }
 
@@ -536,77 +643,69 @@ private extension SquirrelPanel {
       let caretQuartzMidY = primaryHeight - endPos.midY
       let caretQuartzBottom = primaryHeight - endPos.minY
 
-      let clientPIDs: Set<pid_t>
-      if !clientBundleID.isEmpty {
-        clientPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: clientBundleID).map(\.processIdentifier))
-      } else if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-        clientPIDs = [frontPID]
-      } else {
-        clientPIDs = []
-      }
-      guard !clientPIDs.isEmpty else { return false }
-
-      let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-      guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-        return false
-      }
-
+      guard let ownerWindows = windows(clientBundleID) else { return false }
+      var hostWindowIndex: Int?
       var hostWindowRect: CGRect?
-      var hasPopupBelowCaret = false
-      let browserClient = isBrowserBundle(clientBundleID)
-
-      for info in windowList {
-        guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-              clientPIDs.contains(pid),
-              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
-          continue
-        }
-        let layer = info[kCGWindowLayer as String] as? Int ?? 0
-        if rect.width < 80 || rect.height < 24 { continue }
-
-        if hostWindowRect == nil && layer == 0 && rect.width >= 260 && rect.height >= 120 &&
+      for (idx, window) in ownerWindows.enumerated() {
+        let (rect, layer) = window
+        if layer == 0 && rect.width >= 260 && rect.height >= 120 &&
            rect.contains(CGPoint(x: caretQuartzX, y: caretQuartzMidY)) {
           hostWindowRect = rect
-          continue
+          hostWindowIndex = idx
+          break
         }
+      }
 
-        // Detect an autocomplete / suggestions popup window directly below the caret
-        // (e.g. Chrome Omnibox suggestions, Safari search popover, launchers).
+      var hasPopupBelowCaret = false
+      for (idx, win) in ownerWindows.enumerated() {
+        if idx == hostWindowIndex { continue }
+        let rect = win.rect
+        // Restrict popup detection to elevated-layer windows or compact popovers nested horizontally
+        // within the host browser window, avoiding false positives on normal sibling browser windows.
+        let isPopupWindow = win.layer > 0 || (hostWindowRect.map { host in
+          rect.minX >= host.minX - 16 && rect.maxX <= host.maxX + 16 &&
+          rect.width < host.width * 0.9 && rect.height <= 460
+        } ?? false)
+        guard isPopupWindow else { continue }
+
         let verticalGap = rect.minY - caretQuartzBottom
         let horizontalOverlap = rect.minX <= endPos.maxX + 40 && rect.maxX >= startPos.minX - 40
         if rect.height >= 36 && verticalGap >= -8 && verticalGap <= 44 && horizontalOverlap {
           hasPopupBelowCaret = true
+          break
         }
       }
 
       var placeRight = hasPopupBelowCaret
       // Browser address bar band at the top of the browser window (tabs + toolbar).
-      if !placeRight, browserClient, let hostRect = hostWindowRect {
+      if !placeRight, let hostRect = hostWindowRect {
         let offsetFromTop = caretQuartzMidY - hostRect.minY
         if offsetFromTop >= 12 && offsetFromTop <= 108 {
           placeRight = true
         }
       }
 
-      cachedPlacementKey = (clientBundleID, caretBandY)
+      cachedPlacementKey = key
       cachedInlineRightResult = placeRight
       cachedPlacementTime = now
       return placeRight
     }
   }
 
-  func showCapsule(theme: SquirrelTheme, expanded: Bool = false, animated: Bool = false) {
-    currentScreen()
+  func showCapsule(theme: SquirrelTheme, expanded: Bool = false, animated: Bool = false, refreshScreen: Bool = true) {
+    if refreshScreen {
+      currentScreen()
+    }
     guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
     let wasVisible = isVisible && isShowingCapsule
     let expandToggled = (wasCapsuleExpanded != expanded)
     wasCapsuleExpanded = expanded
     isShowingCapsule = true
-    if theme.native || view.darkTheme.available {
-      self.appearance = NSApp.effectiveAppearance
-    } else {
-      self.appearance = NSAppearance(named: .aqua)
+    let targetAppearance: NSAppearance? = (theme.native || view.darkTheme.available)
+      ? NSApp.effectiveAppearance
+      : NSAppearance(named: .aqua)
+    if self.appearance?.name != targetAppearance?.name {
+      self.appearance = targetAppearance
     }
 
     let screenPad: CGFloat = 6.0
@@ -667,23 +766,19 @@ private extension SquirrelPanel {
     back.isHidden = true
     view.isHidden = true
     view.textView.isHidden = true
-    capsuleBack.appearance = self.appearance
+    if capsuleBack.appearance?.name != self.appearance?.name {
+      capsuleBack.appearance = self.appearance
+    }
     capsuleBack.isHidden = false
-    capsuleView.appearance = self.appearance
-
-    let radius: CGFloat = expanded ? 16.0 : (panelSize.height / 2)
-    if #available(macOS 26.0, *), let glass = capsuleBack as? NSGlassEffectView {
-      glass.cornerRadius = radius
-      glass.style = .regular
-      glass.tintColor = nil
-    } else {
-      capsuleBack.wantsLayer = true
-      capsuleBack.layer?.cornerRadius = radius
-      capsuleBack.layer?.cornerCurve = .continuous
-      capsuleBack.layer?.masksToBounds = true
+    if capsuleView.appearance?.name != self.appearance?.name {
+      capsuleView.appearance = self.appearance
     }
 
+    let radius: CGFloat = expanded ? 16.0 : (panelSize.height / 2)
+    let radiusChanged = SquirrelCapsuleView.updateBackground(capsuleBack, radius: radius)
+
     let panelRect = NSRect(origin: panelOrigin, size: panelSize)
+    let frameChanged = self.frame != panelRect
     if animated && wasVisible && expandToggled {
       NSAnimationContext.runAnimationGroup { ctx in
         ctx.duration = 0.16
@@ -691,7 +786,7 @@ private extension SquirrelPanel {
         ctx.allowsImplicitAnimation = true
         self.animator().setFrame(panelRect, display: true)
       }
-    } else {
+    } else if frameChanged || !wasVisible {
       self.setFrame(panelRect, display: true)
       contentView.frame = NSRect(origin: .zero, size: panelSize)
       contentView.bounds = NSRect(origin: .zero, size: panelSize)
@@ -702,16 +797,23 @@ private extension SquirrelPanel {
     }
 
     capsuleView.needsDisplay = true
-    alphaValue = theme.alpha
-    invalidateShadow()
-    orderFront(nil)
+    if alphaValue != theme.alpha {
+      alphaValue = theme.alpha
+    }
+    if !wasVisible || frameChanged || expandToggled || radiusChanged {
+      invalidateShadow()
+    }
+    if !isVisible {
+      orderFrontRegardless()
+    }
   }
 
   func currentScreen() {
-    if let screen = NSScreen.main {
+    if let screen = NSScreen.main ?? NSScreen.screens.first {
       screenRect = screen.frame
     }
-    for screen in NSScreen.screens where screen.frame.contains(position.origin) {
+    let midPoint = NSPoint(x: position.midX, y: position.midY)
+    for screen in NSScreen.screens where screen.frame.contains(midPoint) || screen.frame.contains(position.origin) {
       screenRect = screen.frame
       break
     }
@@ -731,15 +833,19 @@ private extension SquirrelPanel {
   }
 
   // swiftlint:disable:next cyclomatic_complexity
-  func show() {
-    currentScreen()
+  func show(refreshScreen: Bool = true) {
+    if refreshScreen {
+      currentScreen()
+    }
     guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
+    let wasVisible = isVisible
     let theme = view.currentTheme
-    if theme.native || view.darkTheme.available {
-      self.appearance = NSApp.effectiveAppearance
-    } else {
+    let targetAppearance: NSAppearance? = (theme.native || view.darkTheme.available)
+      ? NSApp.effectiveAppearance
+      : NSAppearance(named: .aqua)
+    if self.appearance?.name != targetAppearance?.name {
       // user configured only a light theme, set window appearance to light.
-      self.appearance = NSAppearance(named: .aqua)
+      self.appearance = targetAppearance
     }
 
     view.textView.textContainerInset = theme.edgeInset
@@ -861,7 +967,10 @@ private extension SquirrelPanel {
       if panelRect.minY < screenRect.minY { panelRect.origin.y = screenRect.minY }
     }
 
-    self.setFrame(panelRect, display: true)
+    let frameChanged = self.frame != panelRect
+    if frameChanged || !wasVisible {
+      self.setFrame(panelRect, display: true)
+    }
 
     // Keep the window frame at the scaled physical size while drawing in natural coordinates through bounds.
     contentView.frame = NSRect(origin: .zero, size: panelRect.size)
@@ -891,19 +1000,29 @@ private extension SquirrelPanel {
       var backFrame = subviewFrame
       backFrame.size.width += theme.pagingOffset
       back.frame = backFrame
-      back.appearance = NSApp.effectiveAppearance
+      let effApp = NSApp.effectiveAppearance
+      if back.appearance?.name != effApp.name {
+        back.appearance = effApp
+      }
       back.isHidden = false
     } else {
       back.isHidden = true
     }
 
-    alphaValue = theme.alpha
-    invalidateShadow()
-    orderFront(nil)
+    if alphaValue != theme.alpha {
+      alphaValue = theme.alpha
+    }
+    if !wasVisible || frameChanged || theme.showPaging {
+      invalidateShadow()
+    }
+    if !isVisible {
+      orderFrontRegardless()
+    }
     // voila!
   }
 
   func show(status message: String) {
+    ignoresMouseEvents = true
     let theme = view.currentTheme
     if theme.capsule && theme.linear && !theme.vertical {
       capsuleView.configureStatus(theme: theme, message: message)
@@ -961,24 +1080,6 @@ private extension SquirrelPanel {
       visualEffectView.blendingMode = .behindWindow
       visualEffectView.material = .hudWindow
       visualEffectView.state = .active
-      return visualEffectView
-    }
-  }
-
-  static func makeCapsuleBackgroundView(contentView: NSView) -> NSView {
-    if #available(macOS 26.0, *) {
-      let glassView = NSGlassEffectView()
-      glassView.style = .regular
-      glassView.contentView = contentView
-      return glassView
-    } else {
-      let visualEffectView = NSVisualEffectView()
-      visualEffectView.blendingMode = .behindWindow
-      visualEffectView.material = .hudWindow
-      visualEffectView.state = .active
-      visualEffectView.wantsLayer = true
-      visualEffectView.layer?.masksToBounds = true
-      visualEffectView.addSubview(contentView)
       return visualEffectView
     }
   }

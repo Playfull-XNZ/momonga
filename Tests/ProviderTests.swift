@@ -1,14 +1,205 @@
+import AVFoundation
 import Foundation
+import zlib
 
 enum ProviderTests {
   @MainActor
   static func run() async throws {
+    try await AudioLifecycleTests.run()
+    verifyPCMLayouts()
+    verifyDelivery()
+    try await verifyBatchRequests()
+    try await verifyStreamingProperties()
     try verifyRightModifiers()
     try verifyDictationVocabulary()
     try await verifyDestinations()
     verifyPolish()
     try await verifyFinalResults()
+    try await verifyTimeoutAndProviders()
     await verifyCredentials()
+  }
+
+  private static func verifyDelivery() {
+    let chunks = [2, 4, 6, 8].map { Data(repeating: UInt8($0), count: $0) }
+    for secure in [false, true] {
+      let gate = AudioStreamGate()
+      for blocked in [secure, !secure, secure] {
+        let sink = Sink()
+        precondition(gate.beginSession(secureInput: blocked) == !blocked)
+        gate.setASR(sink)
+        gate.ingestChunk(chunks[0])
+        precondition(gate.markReadyAndFlush() == !blocked)
+        gate.ingestChunk(chunks[1])
+        let result = gate.stopAndDrainPreBuffer()
+        precondition(result.queued.isEmpty && sink.chunks == (blocked ? [] : Array(chunks.prefix(2))))
+      }
+    }
+    for limit in 0...20 {
+      let gate = AudioStreamGate(limit: limit)
+      for cut in 0...chunks.count {
+        for start in [false, true] {
+          let sink = Sink()
+          gate.ingestChunk(Data([0]))
+          gate.beginSession()
+          chunks.prefix(cut).forEach(gate.ingestChunk)
+          precondition(!gate.markReadyAndFlush())
+          gate.setASR(sink)
+          let bytes = chunks.prefix(cut).reduce(0) { $0 + $1.count }
+          let ready = start && bytes <= limit
+          if start { precondition(gate.markReadyAndFlush() == ready) }
+          chunks.dropFirst(cut).forEach(gate.ingestChunk)
+          let end = gate.stopAndDrainPreBuffer()
+          precondition(end.wasReady == ready && sink.chunks == (ready ? chunks : []))
+          let buffered = ready ? 0 : [2, 6, 12, 20].filter { $0 <= limit }.count
+          precondition(end.queued == Array(chunks.prefix(buffered)) && end.overflow == (!ready && limit < 20))
+          precondition(!gate.markReadyAndFlush() && gate.stopAndDrainPreBuffer().queued.isEmpty)
+        }
+      }
+    }
+  }
+
+  private static func verifyBatchRequests() async throws {
+    for preset in OpenAIASRPreset.allCases {
+      var settings = AppSettings()
+      settings.openAIASRPreset = preset
+      settings.openAIASRBaseURL = "https://example.test/v1"
+      let cancelled = OpenAICompatibleASRSession(settings: settings, credential: { _ in "mock" })
+      for _ in 0..<2 {
+        cancelled.cancel()
+        do {
+          try await cancelled.start()
+          preconditionFailure("A cancelled batch session restarted")
+        } catch is CancellationError {}
+      }
+      guard preset != .dashscope else { continue } // DashScope uses JSON.
+      for count in [0, 1, 39, 40, 41] {
+        settings.personalTerms = (0..<count).map { "Term\($0)" }
+        for allowed in [false, true] {
+          settings.allowCloudVocabulary = allowed
+          for probe in [false, true] {
+            let batch = OpenAICompatibleASRSession(settings: probe ? settings.connectionProbe : settings, credential: { _ in "mock" })
+            let body = batch.buildMultipartBody(wavData: Data([0, 1]), model: "whisper-1", boundary: "TESTBOUNDARY")
+            let text = String(decoding: body, as: UTF8.self)
+            let expected = allowed && !probe && preset != .siliconflow && count > 0
+            precondition(text.contains("name=\"prompt\"") == expected && text.contains("Term0") == expected)
+            if expected {
+              let prompt = settings.personalTerms.prefix(40).joined(separator: ", ")
+              precondition(text.contains("name=\"prompt\"\r\n\r\n\(prompt)\r\n"))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static func verifyPCMLayouts() {
+    let target = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+    // Fixed-point samples are exactly representable in all input formats.
+    let signal: [Int32] = [0, 1, -257, 1024, -2048, 1536, 51]
+    let energy = signal.reduce(0.0) { $0 + Double($1 * $1) }
+    let rms = (sqrt(energy / Double(signal.count)) / 32768 - 0.003) * 10
+    for channels: UInt32 in [1, 2, 8, 33] {
+      let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels)!
+      for planar in [false, true] {
+        for (width, bits, high) in [(2,16,false), (3,24,false), (4,24,false), (4,24,true), (4,32,false), (4,0,false)] {
+          for big in [false, true] where bits != 0 || !big {
+            var flags = bits == 0 ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger
+            if high { flags |= kAudioFormatFlagIsAlignedHigh }
+            if bits == 0 || bits == width * 8 { flags |= kAudioFormatFlagIsPacked }
+            if planar { flags |= kAudioFormatFlagIsNonInterleaved }
+            if big { flags |= kAudioFormatFlagIsBigEndian }
+            let stride = UInt32(width) * (planar ? 1 : channels)
+            var desc = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+              mFormatFlags: flags, mBytesPerPacket: stride, mFramesPerPacket: 1, mBytesPerFrame: stride,
+              mChannelsPerFrame: channels, mBitsPerChannel: UInt32(bits == 0 ? 32 : bits), mReserved: 0)
+            let format = AVAudioFormat(streamDescription: &desc, channelLayout: layout)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(signal.count))!
+            precondition(AudioRecorder.computeRMS(buffer: buffer) == 0)
+            buffer.frameLength = buffer.frameCapacity
+            let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            for audio in list { memset(audio.mData!, 0, Int(audio.mDataByteSize)) }
+            // Only the last input carries speech. The meter must not dilute it across silent channels.
+            let last = Int(channels) - 1
+            let base = list[planar ? last : 0].mData!
+            for (i, sample) in signal.enumerated() {
+              let offset = i * Int(stride) + (planar ? 0 : last * width)
+              let raw = bits == 0 ? (Float(sample) / 32768).bitPattern : UInt32(bitPattern: sample) << ((high ? 32 : bits) - 16)
+              for byte in 0..<width {
+                let value = UInt8(truncatingIfNeeded: raw >> ((big ? width - byte - 1 : byte) * 8))
+                base.storeBytes(of: value, toByteOffset: offset + byte, as: UInt8.self)
+              }
+            }
+            let measured = AudioRecorder.computeRMS(buffer: buffer)!
+            precondition(abs(Double(measured) - rms) < 0.00001, "Meter mismatch \(format), \(measured)")
+            let mixed = AudioRecorder.downmixToMonoFloat(buffer, targetFormat: target)!
+            precondition(mixed.frameLength == buffer.frameLength)
+            for (i, sample) in signal.enumerated() {
+              let expected = Float(sample) / 32768 / Float(channels)
+              precondition(abs(mixed.floatChannelData![0][i] - expected) < 0.000001, "Mix mismatch \(format)")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static func verifyStreamingProperties() async throws {
+    func packet(_ text: String, _ id: Int?, ended: Bool, final: Bool) throws -> Data {
+      var sentence: [String: Any] = ["sentence_end": ended, "text": text]
+      if let id { sentence["sentence_id"] = id }
+      return try JSONSerialization.data(withJSONObject: [
+        "header": ["event": final ? "task-finished" : "result-generated"],
+        "payload": ["output": ["sentence": sentence], "usage": ["duration": final ? 5 : 1]]
+      ])
+    }
+    for key in [nil, 0, 3] as [Int?] {
+      for (word, expected) in [("again", "Hello again"), ("2D", "Hello 2D"), (".", "Hello."), ("世界", "Hello世界")] {
+        for repeats in [0, 1, 5] {
+          let session = DashScopeRealtimeASRSession(settings: AppSettings(), credential: { _ in "" })
+          session.handleServerJSON(try packet("Hello", 7, ended: true, final: false))
+          if key != nil { session.handleServerJSON(try packet("mistake", key, ended: true, final: false)) }
+          for _ in 0..<repeats {
+            session.handleServerJSON(try packet("partial", key, ended: false, final: false))
+          }
+          session.handleServerJSON(try packet(word, key, ended: true, final: false))
+          session.handleServerJSON(try packet(word, key, ended: true, final: true))
+          for terminal in [false, true] {
+            session.handleServerJSON(try packet("late", 19, ended: true, final: terminal))
+            let result = try await session.waitForFinal()
+            precondition(result.text == expected && result.serverAudioDurationMs == 5000)
+          }
+        }
+      }
+    }
+    let body = Data(#"{"result":{"text":"2D"},"audio_info":{"duration":1200}}"#.utf8)
+    for compressed in [false, true] {
+      for sequence in [false, true] {
+        let payload = compressed ? gzipCompress(body) : body
+        var frame = Data([0x11, sequence ? 0x93 : 0x92, compressed ? 0x11 : 0x10, 0])
+        if sequence { frame.append(Data(repeating: 0xFF, count: 4)) }
+        withUnsafeBytes(of: UInt32(payload.count).bigEndian) { frame.append(contentsOf: $0) }
+        frame.append(payload)
+        // A terminal frame can be identified from byte 2. Every shorter-than-declared
+        // prefix must fail immediately, even when the Data slice has a nonzero startIndex.
+        let padded = Data([0]) + frame
+        for length in 2...frame.count {
+          let session = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+          session.handleServerBinaryFrame(padded[1...length])
+          if length == frame.count {
+            session.parseResponseJSON(Data(#"{"audio_info":{"duration":20}}"#.utf8), isLastPacket: true)
+            let result = try await session.waitForFinal()
+            precondition(result.text == "2D" && result.serverAudioDurationMs == 1200)
+          } else {
+            do {
+              _ = try await session.waitForFinal(timeout: 0.1)
+              preconditionFailure("Accepted truncated packet at \(length)")
+            } catch let error as URLError {
+              precondition(error.code == .cannotParseResponse, "Unexpected error at \(length): \(error)")
+            }
+          }
+        }
+      }
+    }
   }
 
   private static func verifyRightModifiers() throws {
@@ -199,10 +390,25 @@ enum ProviderTests {
     var failedStream = AIPolishService.ResponseStream()
     failedStream.consume(#"data: {"type":"response.failed","response":{"error":{"message":"rate limit"}}}"#)
     precondition(failedStream.completedText == nil && failedStream.errorMessage == "rate limit")
-    // stripThinkingTags handles paired tags, orphan leading </think>, and preserves mid-sentence literal <think>.
+
+    // Ignore SSE comments, keepalive pings, and non-JSON data lines without aborting stream.
+    var keepaliveStream = AIPolishService.ResponseStream()
+    keepaliveStream.consume(": keepalive")
+    keepaliveStream.consume("event: ping")
+    keepaliveStream.consume("data: ")
+    keepaliveStream.consume("data: ping")
+    precondition(!keepaliveStream.ended)
+    keepaliveStream.consume(#"data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"alive"}]}]}}"#)
+    precondition(keepaliveStream.completedText == "alive")
+
+    // stripThinkingTags strips leading <think> blocks ONLY; orphan </think> without opening <think> must NOT strip user text.
     precondition(AIPolishService.stripThinkingTags("<think>draft</think>hello") == "hello")
-    precondition(AIPolishService.stripThinkingTags("draft reasoning</think>hello") == "hello")
+    precondition(AIPolishService.stripThinkingTags("  \n<think>draft</think>remove the </think> tag") == "remove the </think> tag")
+    precondition(AIPolishService.stripThinkingTags("remove the </think> tag") == "remove the </think> tag")
+    precondition(AIPolishService.stripThinkingTags("draft reasoning</think>hello") == "draft reasoning</think>hello")
     precondition(AIPolishService.stripThinkingTags("Use <think> tag in XML") == "Use <think> tag in XML")
+    precondition(AIPolishService.stripThinkingTags("<think>unclosed reasoning") == "")
+
     // ServiceEndpoint rejects percent-encoded host tricks and brackets IPv6 hosts in origin.
     precondition(ServiceEndpoint("https://example.com%2f@evil.test/v1") == nil)
     precondition(ServiceEndpoint("http://[::1]:11434/v1")?.origin == "http://[::1]:11434")
@@ -218,10 +424,37 @@ enum ProviderTests {
       completionTokens: 50, isEstimatedTokens: false, reportedCostUSD: nil
     )
     precondition(localUsage.costMicros == 0 && localUsage.accuracy == .exact)
+
+    // Loopback custom/preset ASR endpoints report Free (costMicros: 0, exact) unless overridden.
+    var localCustomASR = AppSettings()
+    localCustomASR.asrProvider = .openAICompatible
+    localCustomASR.openAIASRPreset = .custom
+    localCustomASR.openAIASRBaseURL = "http://127.0.0.1:8080/v1"
+    localCustomASR.openAIASRModel = "whisper-local"
+    precondition(localCustomASR.usesLocalRecognition)
+    precondition(PricingCatalog.asrReferencePriceLabel(settings: localCustomASR) == L("免费", "Free"))
+    let localASRUsage = PricingCatalog.computeASRUsage(
+      settings: localCustomASR, recordedAudioMs: 5000, result: ASRResult(text: "hello")
+    )
+    precondition(localASRUsage.costMicros == 0 && localASRUsage.accuracy == .exact)
+    let overrideKey = PricingCatalog.asrOverrideKey(
+      providerID: localCustomASR.activeASRProviderPricingID,
+      modelID: localCustomASR.activeASRModelKey
+    )
+    localCustomASR.priceOverrides[overrideKey] = CustomUnitPrice(currency: .usd, primaryRate: 3.6, secondaryRate: nil)
+    let overriddenASRUsage = PricingCatalog.computeASRUsage(
+      settings: localCustomASR, recordedAudioMs: 1000, result: ASRResult(text: "hello")
+    )
+    precondition(overriddenASRUsage.costMicros == 1000 && overriddenASRUsage.currency == .usd && overriddenASRUsage.accuracy == .estimated)
+
     precondition(PricingCatalog.trimRate(0.07) == "0.07" && PricingCatalog.trimRate(0.0004) == "0.0004")
     for reason in ["length", "content_filter", "", "stop"] {
       let object: [String: Any] = ["choices": [["finish_reason": reason, "message": ["content": "text"]]]]
       precondition(AIPolishService.completedChatText(object) == (reason == "stop" ? "text" : nil))
+    }
+    for accepted in ["STOP", "end_turn", "eos"] {
+      let object: [String: Any] = ["choices": [["finish_reason": accepted, "message": ["content": "ok"]]]]
+      precondition(AIPolishService.completedChatText(object) == "ok")
     }
     precondition(AIPolishService.completedChatText(["choices": [["finish_reason": "stop", "message": ["content": " "]]]]) == nil)
   }
@@ -259,6 +492,239 @@ enum ProviderTests {
         precondition(timeout == nil && failed == nil)
       }
     }
+
+    // Doubao empty-speech / silence final packet returns "" cleanly instead of throwing parse error.
+    let doubaoSilent = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+    doubaoSilent.parseResponseJSON(Data(#"{"audio_info":{"duration":200}}"#.utf8), isLastPacket: true)
+    let silentRes = try await doubaoSilent.waitForFinal()
+    precondition(silentRes.text.isEmpty && silentRes.serverAudioDurationMs == 200)
+
+    // Doubao malformed / truncated final packets fail immediately instead of stalling until timeout.
+    let doubaoMalformed = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+    doubaoMalformed.parseResponseJSON(Data("not-json".utf8), isLastPacket: true)
+    var malformedCaught = false
+    do {
+      _ = try await doubaoMalformed.waitForFinal(timeout: 5.0)
+    } catch let err as URLError where err.code == .cannotParseResponse {
+      malformedCaught = true
+    }
+    precondition(malformedCaught)
+
+    let doubaoTruncated = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+    doubaoTruncated.handleServerBinaryFrame(Data([0x11, 0x92, 0x10, 0x00, 0x00, 0x00, 0x00, 0x63, 0x7B, 0x7D]))
+    var truncatedCaught = false
+    do {
+      _ = try await doubaoTruncated.waitForFinal(timeout: 5.0)
+    } catch let err as URLError where err.code == .cannotParseResponse {
+      truncatedCaught = true
+    }
+    precondition(truncatedCaught)
+
+    // Pre-cancelled OpenAI-compatible ASR session must throw CancellationError on start().
+    var compatSettings = AppSettings()
+    compatSettings.openAIASRPreset = .custom
+    compatSettings.openAIASRBaseURL = "http://127.0.0.1:9000/v1"
+    compatSettings.openAIASRModel = "whisper-1"
+    let preCancelled = OpenAICompatibleASRSession(settings: compatSettings, credential: { _ in "" })
+    preCancelled.cancel()
+    var compatCancelled = false
+    do {
+      try await preCancelled.start()
+    } catch is CancellationError {
+      compatCancelled = true
+    }
+    precondition(compatCancelled)
+
+    // DashScope deduplicates final sentence repeated in task-finished (with and without sentence_id)
+    // and does not insert a space before ASCII punctuation.
+    let dashDedupID = DashScopeRealtimeASRSession(settings: AppSettings(), credential: { _ in "" })
+    dashDedupID.handleServerJSON(Data(#"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"sentence_id":1,"text":"Hello world","sentence_end":true}}}}"#.utf8))
+    dashDedupID.handleServerJSON(Data(#"{"header":{"event":"task-finished"},"payload":{"output":{"sentence":{"sentence_id":1,"text":"Hello world","sentence_end":true}}}}"#.utf8))
+    let dedupIDRes = try await dashDedupID.waitForFinal()
+    precondition(dedupIDRes.text == "Hello world")
+
+    let dashDedupText = DashScopeRealtimeASRSession(settings: AppSettings(), credential: { _ in "" })
+    dashDedupText.handleServerJSON(Data(#"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":"Hello","sentence_end":true}}}}"#.utf8))
+    dashDedupText.handleServerJSON(Data(#"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"text":".","sentence_end":true}}}}"#.utf8))
+    dashDedupText.handleServerJSON(Data(#"{"header":{"event":"task-finished"},"payload":{"output":{"sentence":{"text":".","sentence_end":true}}}}"#.utf8))
+    let dedupTextRes = try await dashDedupText.waitForFinal()
+    precondition(dedupTextRes.text == "Hello.")
+
+    // AppleLocalASRSession ASCII boundary join inserts space between words, never before punctuation.
+    precondition(ASRTranscript.joinSegment("Hello world", "How are you") == "Hello world How are you")
+    precondition(ASRTranscript.joinSegment("Hello", ".") == "Hello.")
+    precondition(ASRTranscript.joinSegment("你好", "世界") == "你好世界")
+  }
+
+  private static func gzipCompress(_ input: Data) -> Data {
+    var stream = z_stream()
+    let rc = deflateInit2_(
+      &stream,
+      Z_DEFAULT_COMPRESSION,
+      Z_DEFLATED,
+      MAX_WBITS + 16,
+      8,
+      Z_DEFAULT_STRATEGY,
+      ZLIB_VERSION,
+      Int32(MemoryLayout<z_stream>.size)
+    )
+    precondition(rc == Z_OK)
+    defer { deflateEnd(&stream) }
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    input.withUnsafeBytes { rawPtr in
+      stream.next_in = UnsafeMutablePointer(mutating: rawPtr.bindMemory(to: Bytef.self).baseAddress)
+      stream.avail_in = uInt(input.count)
+      var status: Int32 = Z_OK
+      repeat {
+        buf.withUnsafeMutableBytes { outPtr in
+          stream.next_out = outPtr.bindMemory(to: Bytef.self).baseAddress
+          stream.avail_out = uInt(outPtr.count)
+          status = deflate(&stream, Z_FINISH)
+        }
+        let produced = buf.count - Int(stream.avail_out)
+        if produced > 0 { out.append(buf, count: produced) }
+      } while status == Z_OK
+      precondition(status == Z_STREAM_END)
+    }
+    return out
+  }
+
+  private static func verifyTimeoutAndProviders() async throws {
+    // 1. Non-blocking detached timeout invokes onTimeout BEFORE resuming the caller, even when
+    // the underlying async task ignores cancellation.
+    let timeoutFired = LockBox(false)
+    let start = ProcessInfo.processInfo.systemUptime
+    var timedOut = false
+    var cleanupCompletedBeforeResume = false
+    do {
+      _ = try await AsyncTimeout.run(
+        seconds: 0.05,
+        onTimeout: {
+          usleep(20_000)
+          timeoutFired.set(true)
+        },
+        operation: { () async throws -> String in
+          // Intentionally ignore cooperative cancellation (simulates a stuck XPC call).
+          await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
+              cont.resume(returning: "too-late")
+            }
+          }
+        }
+      )
+    } catch let err as URLError where err.code == .timedOut {
+      timedOut = true
+      cleanupCompletedBeforeResume = timeoutFired.get()
+    }
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    precondition(timedOut && cleanupCompletedBeforeResume && elapsed < 2.0)
+
+    // 2. Fast operation resolves normally before timeout.
+    let fast = try await AsyncTimeout.run(seconds: 2.0) { "fast-ok" }
+    precondition(fast == "fast-ok")
+
+    // 3. Cooperative SHA-256 cancellation interrupts immediately via isCancelled callback.
+    let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-hash-\(UUID().uuidString).bin")
+    defer { try? FileManager.default.removeItem(at: tmpFile) }
+    try Data(repeating: 0xAB, count: 2 * 1024 * 1024).write(to: tmpFile)
+    var hashCancelled = false
+    do {
+      _ = try UpdateArchive.sha256(tmpFile, isCancelled: { true })
+    } catch is CancellationError {
+      hashCancelled = true
+    }
+    precondition(hashCancelled)
+
+    // 4. GzipCodec enforces maxOutputBytes cap on decompressed output.
+    for size in [1, 512, 16_383, 16_384, 16_385, 32_768, 40_000] {
+      let body = Data(repeating: 0x41, count: size)
+      let zipped = gzipCompress(body)
+      for cap in [size - 1, size, size + 1, 32_768] {
+        precondition(GzipCodec.decompress(zipped, maxOutputBytes: cap) == (cap >= size ? body : nil))
+      }
+      precondition(GzipCodec.decompress(zipped.dropLast()) == nil)
+      for rate: UInt32 in [16_000, 44_100] {
+        let pcm = body + body
+        let wav = WAVEncoder.encode(pcm16Mono: pcm, sampleRate: rate)
+        func field(_ offset: Int) -> UInt32 {
+          wav.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+        }
+        precondition(field(4) == wav.count - 8 && field(24) == rate && field(28) == rate * 2)
+        precondition(field(40) == pcm.count && wav.dropFirst(44) == pcm)
+      }
+    }
+    for invalid: Any in [true, false, "", "1e9999", Double.infinity, "nan", NSNull()] {
+      precondition(ASRResult.number(invalid) == nil)
+    }
+
+    // Only an authentication failure can invalidate a saved session.
+    for code in ["invalid_grant", "INVALID_CLIENT", "refresh_token_reused"] {
+      for field in ["message", "error_description"] {
+        let body = try JSONSerialization.data(withJSONObject: ["error": code, field: "Retry later"])
+        for status in [400, 401, 403, 408, 409, 429, 500, 502, 503, 504] {
+          let result = OpenAIOAuthManager.classifyTokenError(statusCode: status, data: body)
+          precondition(result.isPermanentAuthFailure == [400, 401, 403].contains(status))
+        }
+      }
+    }
+
+    // 5. OAuth HTTP 400 invalid_grant / invalid_client with human-readable error_description is
+    // classified as permanent auth failure so revoked sessions are cleared cleanly.
+    let revokedBody = Data(#"{"error":"invalid_grant","error_description":"The refresh token has been revoked."}"#.utf8)
+    let revoked = OpenAIOAuthManager.classifyTokenError(statusCode: 400, data: revokedBody)
+    precondition(revoked.isPermanentAuthFailure && revoked.detail == "The refresh token has been revoked.")
+    let badClientBody = Data(#"{"error":"invalid_client","error_description":"Unknown client"}"#.utf8)
+    precondition(OpenAIOAuthManager.classifyTokenError(statusCode: 400, data: badClientBody).isPermanentAuthFailure)
+    let transientBody = Data(#"{"error":"temporarily_unavailable","error_description":"Please retry"}"#.utf8)
+    precondition(!OpenAIOAuthManager.classifyTokenError(statusCode: 400, data: transientBody).isPermanentAuthFailure)
+
+    // 6. Backward-compatible partial-JSON decoding for DailyBucket, PolishModeProfile, AppSettings, DictationRecord.
+    let decoder = JSONDecoder()
+    let partialBucket = try decoder.decode(
+      UsageLedgerStore.DailyBucket.self,
+      from: Data(#"{"dateKey":"2026-05-01","sessions":3}"#.utf8)
+    )
+    precondition(partialBucket.dateKey == "2026-05-01" && partialBucket.sessions == 3 && partialBucket.audioMs == 0 && partialBucket.unpricedCount == 0)
+
+    let partialProfile = try decoder.decode(
+      PolishModeProfile.self,
+      from: Data(#"{"llmProvider":"deepseek"}"#.utf8)
+    )
+    precondition(
+      partialProfile.llmProvider == .deepseek
+        && partialProfile.llmModel == LLMProviderPreset.deepseek.defaultModel
+        && partialProfile.llmBaseURL == LLMProviderPreset.deepseek.defaultBaseURL
+        && partialProfile.llmTemperature == 0.2
+        && partialProfile.contextAwarePolish
+    )
+
+    let missingModelSettings = try decoder.decode(
+      AppSettings.self,
+      from: Data(#"{"llmProvider":"deepseek"}"#.utf8)
+    )
+    precondition(missingModelSettings.llmModel == LLMProviderPreset.deepseek.defaultModel)
+
+    let legacyRecord = try decoder.decode(
+      DictationRecord.self,
+      from: Data(#"{"rawText":"hi","finalText":"hi","delivered":false,"failReason":"err"}"#.utf8)
+    )
+    precondition(legacyRecord.failReason == "err" && legacyRecord.failDetail == nil)
+    let detailedRecord = DictationRecord(
+      rawText: "a", finalText: "a", appName: "App", appBundleID: "com.test",
+      delivered: false, failReason: "err", failDetail: "detail",
+      providerName: "p", polishMode: .raw, durationMs: 10
+    )
+    let roundtripped = try decoder.decode(DictationRecord.self, from: JSONEncoder().encode(detailedRecord))
+    precondition(roundtripped.failDetail == "detail")
+  }
+
+  private final class LockBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func set(_ newValue: Value) { lock.withLock { value = newValue } }
+    func get() -> Value { lock.withLock { value } }
   }
 
   @MainActor

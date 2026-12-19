@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Combine
 import SwiftUI
 
 extension View {
@@ -114,6 +115,14 @@ private struct DictationControls: View {
   }
 }
 
+enum MicrophoneEvents {
+  static func changes(in center: NotificationCenter) -> some Publisher<Notification, Never> {
+    center.publisher(for: AVCaptureDevice.wasConnectedNotification)
+      .merge(with: center.publisher(for: AVCaptureDevice.wasDisconnectedNotification))
+      .receive(on: DispatchQueue.main)
+  }
+}
+
 private struct MicrophoneSetting: View {
   @ObservedObject var coordinator: DictationCoordinator
   @State private var inputDevices: [AudioInputDevice] = []
@@ -127,12 +136,7 @@ private struct MicrophoneSetting: View {
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refreshDevices()
     }
-    .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in
-      refreshDevices()
-    }
-    .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
-      refreshDevices()
-    }
+    .onReceive(MicrophoneEvents.changes(in: .default)) { _ in refreshDevices() }
     .onChange(of: coordinator.micAuthStatus) { _, status in
       if status == .authorized { refreshDevices() }
     }

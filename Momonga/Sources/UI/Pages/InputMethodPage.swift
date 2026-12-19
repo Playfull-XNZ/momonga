@@ -33,7 +33,7 @@ struct InputMethodPage: View {
         confirmReset = true
       }
       .controlSize(.small)
-      .disabled(coordinator.isInputMethodAtDefault)
+      .disabled(coordinator.isInputMethodAtDefault || !updater.controls.canEditConfiguration)
     } content: {
       statusCard
 
@@ -167,7 +167,7 @@ struct InputMethodPage: View {
           revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
           deploy: deploy
         )
-        .disabled(updater.isBusy || updater.isChecking)
+        .disabled(!updater.controls.canEditConfiguration)
         .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
@@ -191,6 +191,10 @@ struct InputMethodPage: View {
     .alert(L("恢复默认拼音与按键设置？", "Reset Pinyin & Keys to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
+        guard updater.controls.canEditConfiguration else {
+          flash(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          return
+        }
         Task {
           let ok = await coordinator.resetInputMethodToDefaults()
           flash(ok, ok ? L("已恢复默认设置并重新部署", "Defaults restored and deployed") : L("恢复或重新部署失败，请检查输入法状态及配置文件。", "Failed to reset or deploy. Check the input method status and configuration."))
@@ -255,7 +259,7 @@ struct InputMethodPage: View {
           if !isDirty {
             Button(L("重新部署", "Redeploy")) { deploy() }
               .controlSize(.small)
-              .disabled(imePID == nil || updater.isBusy || updater.isChecking)
+              .disabled(imePID == nil || !updater.controls.canEditConfiguration)
           }
         }
       }
@@ -326,6 +330,7 @@ struct InputMethodPage: View {
   }
 
   private func deploy() {
+    guard updater.controls.canEditConfiguration else { return }
     Task {
       let ok = await coordinator.deployRimeDraft()
       flash(ok, ok ? L("设置已保存并重新部署", "Settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
@@ -479,12 +484,15 @@ struct DeployBar: View {
   @State private var hoverRevert = false
   @State private var hoverDeploy = false
   @Environment(\.colorScheme) private var scheme
+  @Environment(\.isEnabled) private var isEnabled
 
   var body: some View {
+    let revertFeedback = ControlFeedback(enabled: isEnabled, hovering: hoverRevert)
+    let deployFeedback = ControlFeedback(enabled: isEnabled, hovering: hoverDeploy)
     let labelColor = scheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.86)
     let revertFill = scheme == .dark
-      ? Color.white.opacity(hoverRevert ? 0.18 : 0.11)
-      : Color.black.opacity(hoverRevert ? 0.11 : 0.065)
+      ? Color.white.opacity(revertFeedback.highlighted ? 0.18 : 0.11)
+      : Color.black.opacity(revertFeedback.highlighted ? 0.11 : 0.065)
     let revertStroke = scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
 
     HStack(spacing: 0) {
@@ -513,7 +521,7 @@ struct DeployBar: View {
             .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
-        .onHover { hoverRevert = $0 }
+        .onHover { hoverRevert = isEnabled && $0 }
 
         Button(action: deploy) {
           Text(L("重新部署", "Redeploy"))
@@ -524,12 +532,12 @@ struct DeployBar: View {
             .padding(.horizontal, 16)
             .frame(height: 32)
             .background(
-              Capsule(style: .circular).fill(Color.accentColor.opacity(hoverDeploy ? 0.88 : 1.0))
+              Capsule(style: .circular).fill(Color.accentColor.opacity(deployFeedback.highlighted ? 0.88 : 1.0))
             )
             .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
-        .onHover { hoverDeploy = $0 }
+        .onHover { hoverDeploy = isEnabled && $0 }
       }
       .padding(6)
     }
@@ -537,7 +545,14 @@ struct DeployBar: View {
     .frame(height: 44)
     .glassCapsule()
     .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.14), radius: 18, y: 8)
+    .opacity(deployFeedback.opacity(disabled: 0.45))
     .padding(.bottom, 18)
+    .onChange(of: isEnabled) { _, enabled in
+      if !enabled {
+        hoverRevert = false
+        hoverDeploy = false
+      }
+    }
   }
 }
 

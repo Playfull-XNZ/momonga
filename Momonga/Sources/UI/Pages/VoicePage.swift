@@ -175,6 +175,10 @@ struct VoicePage: View {
         }
       }
     }
+    .onDisappear {
+      tipDismissTask?.cancel()
+      tipDismissTask = nil
+    }
   }
 
   private func triggerUnsupportedStreamingTip() {
@@ -231,12 +235,12 @@ struct HotKeyRecorderCard: View {
   @State private var hoveredKey: HotKeySpec?
   @State private var pendingStandaloneModifier: StandaloneModifierKind = .none
   @State private var liveModifiers: [String] = []
-  @State private var fnSystemUsage = Self.readAppleFnUsageType()
+  @State private var fnSystemUsage = 0
   @State private var systemShortcutConflict: (HotKeySpec, String)?
 
   private var shortcuts: [HotKeySpec] { coordinator.settings.hotKeys }
   private var recording: Bool { target != nil }
-  private var canEdit: Bool { coordinator.settings.dictationEnabled && !coordinator.isRecording }
+  private var canEdit: Bool { coordinator.settings.dictationEnabled && !coordinator.isRecording && !coordinator.isProcessing }
   private let well = RoundedRectangle(cornerRadius: Metrics.innerWellRadius, style: .continuous)
 
   var body: some View {
@@ -376,11 +380,11 @@ struct HotKeyRecorderCard: View {
       }
     }
     .onAppear {
-      fnSystemUsage = Self.readAppleFnUsageType()
+      fnSystemUsage = DictationCoordinator.fnUsage()
       refreshSystemShortcutConflict()
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      fnSystemUsage = Self.readAppleFnUsageType()
+      fnSystemUsage = DictationCoordinator.fnUsage()
       refreshSystemShortcutConflict()
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in stop() }
@@ -391,8 +395,17 @@ struct HotKeyRecorderCard: View {
       stop()
       refreshSystemShortcutConflict()
     }
+    .onChange(of: coordinator.hotKeyConflicts) { _, _ in
+      refreshSystemShortcutConflict()
+    }
     .onChange(of: coordinator.settings.dictationEnabled) { _, enabled in
       if !enabled { stop() }
+    }
+    .onChange(of: coordinator.isRecording) { _, busy in
+      if busy { stop() }
+    }
+    .onChange(of: coordinator.isProcessing) { _, busy in
+      if busy { stop() }
     }
     .onDisappear { stop() }
   }
@@ -414,7 +427,7 @@ struct HotKeyRecorderCard: View {
     return Group {
       if !coordinator.settings.dictationEnabled {
         Text(L("启用听写后可修改快捷键", "Enable dictation to edit shortcuts."))
-      } else if coordinator.isRecording {
+      } else if coordinator.isRecording || coordinator.isProcessing {
         Text(L("听写结束后可修改快捷键", "Finish dictation to edit shortcuts."))
       } else if !conflicts.isEmpty {
         Text(L("\(names) 已被占用，请点按以更改", "\(names) is already in use. Click to change."))
@@ -592,10 +605,15 @@ struct HotKeyRecorderCard: View {
     if flags.contains(.shift) { mods |= UInt32(shiftKey) }
     if flags.contains(.command) { mods |= UInt32(cmdKey) }
     let spec = HotKeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: mods)
-    guard spec.isRecordable else {
-      hint = wasFnHeld
-        ? L("Fn 仅支持单独使用，请使用 ⌃ ⌥ ⇧ ⌘ 录制组合键", "Fn can only be used alone. Use ⌃ ⌥ ⇧ ⌘ to record a key combination.")
-        : L("请按下组合键，或单独按下 Fn、右 ⌥ 或右 ⌘", "Press a key combination, or tap Fn, Right ⌥, or Right ⌘")
+    let isShiftOnlyNonFunction = mods == UInt32(shiftKey) && !Self.isFunctionKeyCode(Int(event.keyCode))
+    guard spec.isRecordable && !isShiftOnlyNonFunction else {
+      if isShiftOnlyNonFunction {
+        hint = L("不能仅使用 ⇧ 组合普通按键，请搭配 ⌃、⌥ 或 ⌘", "Shift alone cannot be combined with regular keys. Add ⌃, ⌥, or ⌘.")
+      } else {
+        hint = wasFnHeld
+          ? L("Fn 仅支持单独使用，请使用 ⌃ ⌥ ⇧ ⌘ 录制组合键", "Fn can only be used alone. Use ⌃ ⌥ ⇧ ⌘ to record a key combination.")
+          : L("请按下组合键，或单独按下 Fn、右 ⌥ 或右 ⌘", "Press a key combination, or tap Fn, Right ⌥, or Right ⌘")
+      }
       NSSound.beep()
       return nil
     }
@@ -619,23 +637,31 @@ struct HotKeyRecorderCard: View {
   }
 
   private func refreshSystemShortcutConflict() {
-    systemShortcutConflict = shortcuts.lazy.compactMap { spec -> (HotKeySpec, String)? in
-      guard let name = HotKeyManager.systemConflictName(for: spec) else { return nil }
-      return (spec, name)
-    }.first
+    systemShortcutConflict = Self.firstSystemConflict(shortcuts, excluding: coordinator.hotKeyConflicts,
+                                                       lookup: HotKeyManager.systemConflictName(for:))
   }
 
-  private static func readAppleFnUsageType() -> Int {
-    guard let defaults = UserDefaults(suiteName: "com.apple.HIToolbox"),
-          let obj = defaults.object(forKey: "AppleFnUsageType") as? NSNumber else {
-      return 2
+  static func firstSystemConflict(_ shortcuts: [HotKeySpec], excluding: Set<HotKeySpec>,
+                                  lookup: (HotKeySpec) -> String?) -> (HotKeySpec, String)? {
+    for key in shortcuts where !excluding.contains(key) {
+      if let name = lookup(key) { return (key, name) }
     }
-    return obj.intValue
+    return nil
+  }
+
+  private static func isFunctionKeyCode(_ code: Int) -> Bool {
+    switch code {
+    case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+         kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12:
+      return true
+    default:
+      return false
+    }
   }
 }
 
 /// Each shortcut owns a leading separator. A row's first separator gets zero space.
-private struct ShortcutRows: Layout {
+struct ShortcutRows: Layout {
   private let gap: CGFloat = 54
   private let height: CGFloat = 54
   private let lineSpacing: CGFloat = 18

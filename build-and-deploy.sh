@@ -77,7 +77,7 @@ case "${MOMONGA_ICON:-momonga}" in
 esac
 
 cp "$OUT" "$APP/Contents/MacOS/$EXEC_NAME"
-chmod +x "$APP/Contents/MacOS/$EXEC_NAME"
+chmod 755 "$APP/Contents/MacOS/$EXEC_NAME"
 rm -f "$OUT"
 
 for pdf in rime-momonga.pdf rime-zhong.pdf; do
@@ -271,8 +271,10 @@ for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/
   if reuse_signed_component "$component"; then
     echo "Reused verified signature: ${component##*/}"
   else
+    chmod 755 "$component"
     sign_code "$component"
   fi
 done
+chmod -RP u=rwX,go=rX "$APP"
 sign_code --entitlements "$ENT" "$APP"
 stage_app

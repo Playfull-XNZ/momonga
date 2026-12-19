@@ -1,4 +1,5 @@
 # Shared by both staging scripts. Keep release metadata in one place.
+umask 022
 MOMONGA_VERSION=1.3.0
 MOMONGA_BUILD=6
 MOMONGA_ARCH="${MOMONGA_ARCH:-$(uname -m)}"
@@ -26,12 +27,22 @@ if [[ "${MOMONGA_RELEASE:-0}" == 1 ]]; then
 fi
 WORK="$(mktemp -d "$STAGE/.build.XXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+normalize_bundle_permissions() {
+  chmod -RP u=rwX,go=rX "$1"
+}
 sign_code() {
+  local target="${!#}"
+  if [[ -d "$target" ]]; then
+    normalize_bundle_permissions "$target"
+  elif [[ -f "$target" && ! -L "$target" ]]; then
+    chmod u=rwX,go=rX "$target"
+  fi
   codesign --force --options runtime "$timestamp" --sign "$SIGN_ID" "$@"
 }
 stage_app() {
   codesign --verify --deep --strict "$APP"
   cp "$ROOT/LICENSE" "$STAGE/LICENSE"
+  chmod 644 "$STAGE/LICENSE"
   mv "$APP" "$STAGE/"
   printf 'Built %s/%s\n' "$STAGE" "${APP##*/}"
 }

@@ -21,10 +21,10 @@ final class MomongaCinemaController: ObservableObject {
   private var shakeTask: Task<Void, Never>?
   private weak var shakingWindow: NSWindow?
   private var shakeBaseOrigin: NSPoint?
+  private var shakeLastWrittenOrigin: NSPoint?
   private var endTask: Task<Void, Never>?
   private var escMonitor: Any?
-
-  var isPlaying: Bool { mode != .idle }
+  private var windowCloseObserver: NSObjectProtocol?
 
   func trigger(reduceMotion: Bool) {
     if mode == .cinema {
@@ -49,6 +49,7 @@ final class MomongaCinemaController: ObservableObject {
     mode = .cinema
     startDate = Date()
     installEscapeMonitor()
+    installWindowCloseObserver()
     scheduleHaptics()
 
     endTask = Task { @MainActor [weak self] in
@@ -88,15 +89,17 @@ final class MomongaCinemaController: ObservableObject {
   /// Brief damped physical jolt on the main settings NSWindow right when Momonga crashes into the glass.
   private func triggerWindowImpactShake() {
     restoreShakingWindowIfNeeded()
-    // Never fight the user if they are currently dragging a window or in fullscreen Space.
+    // Never fight the user if they are currently dragging a window, in fullscreen Space, or have a sheet open.
     guard NSEvent.pressedMouseButtons == 0,
           let win = NSApp.windows.first(where: {
-            $0.isVisible && !$0.styleMask.contains(.fullScreen) && $0.level == .normal && $0.frame.width >= 600
+            $0.isVisible && !$0.isSheet && $0.attachedSheet == nil
+              && !$0.styleMask.contains(.fullScreen) && $0.level == .normal && $0.frame.width >= 600
           }) else { return }
 
     let base = win.frame.origin
     shakingWindow = win
     shakeBaseOrigin = base
+    shakeLastWrittenOrigin = base
 
     shakeTask = Task { @MainActor [weak self] in
       let start = Date()
@@ -104,15 +107,21 @@ final class MomongaCinemaController: ObservableObject {
       while !Task.isCancelled {
         let dt = Date().timeIntervalSince(start)
         if dt >= duration { break }
-        if NSEvent.pressedMouseButtons != 0 {
-          self?.shakingWindow = nil
-          self?.shakeBaseOrigin = nil
+        guard win.isVisible, !win.styleMask.contains(.fullScreen), win.attachedSheet == nil else {
+          self?.clearShakingWindowState()
+          return
+        }
+        let currentOrigin = win.frame.origin
+        let expectedOrigin = self?.shakeLastWrittenOrigin ?? base
+        if !Self.canMove(currentOrigin, expected: expectedOrigin, buttons: NSEvent.pressedMouseButtons) {
+          self?.clearShakingWindowState()
           return
         }
         let decay = exp(-dt * 13.5)
         let dx = round(decay * sin(dt * 72.0) * 8.5)
         let dy = round(decay * cos(dt * 58.0) * 5.5)
         win.setFrameOrigin(NSPoint(x: base.x + dx, y: base.y + dy))
+        self?.shakeLastWrittenOrigin = win.frame.origin
         try? await Task.sleep(for: .milliseconds(8))
       }
       guard !Task.isCancelled else { return }
@@ -120,14 +129,58 @@ final class MomongaCinemaController: ObservableObject {
     }
   }
 
+  static func canMove(_ origin: NSPoint, expected: NSPoint, buttons: Int) -> Bool {
+    buttons == 0 && abs(origin.x - expected.x) <= 1 && abs(origin.y - expected.y) <= 1
+  }
+
+  private func clearShakingWindowState() {
+    shakeTask?.cancel()
+    shakeTask = nil
+    shakingWindow = nil
+    shakeBaseOrigin = nil
+    shakeLastWrittenOrigin = nil
+  }
+
   private func restoreShakingWindowIfNeeded() {
     shakeTask?.cancel()
     shakeTask = nil
-    if let win = shakingWindow, let base = shakeBaseOrigin {
-      win.setFrameOrigin(base)
+    if let win = shakingWindow, let base = shakeBaseOrigin, win.isVisible {
+      let currentOrigin = win.frame.origin
+      let expectedOrigin = shakeLastWrittenOrigin ?? base
+      if Self.canMove(currentOrigin, expected: expectedOrigin, buttons: NSEvent.pressedMouseButtons) {
+        win.setFrameOrigin(base)
+      }
     }
     shakingWindow = nil
     shakeBaseOrigin = nil
+    shakeLastWrittenOrigin = nil
+  }
+
+  private func installWindowCloseObserver() {
+    removeWindowCloseObserver()
+    windowCloseObserver = NotificationCenter.default.addObserver(
+      forName: NSWindow.willCloseNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let closed = note.object as? NSWindow else { return }
+      MainActor.assumeIsolated {
+        guard let self, self.mode == .cinema else { return }
+        if closed === self.shakingWindow {
+          self.clearShakingWindowState()
+          self.finish()
+        } else if !closed.isSheet && closed.level == .normal && closed.frame.width >= 600 {
+          self.finish()
+        }
+      }
+    }
+  }
+
+  private func removeWindowCloseObserver() {
+    if let obs = windowCloseObserver {
+      NotificationCenter.default.removeObserver(obs)
+      windowCloseObserver = nil
+    }
   }
 
   private func installEscapeMonitor() {
@@ -156,11 +209,15 @@ final class MomongaCinemaController: ObservableObject {
     endTask?.cancel()
     endTask = nil
     removeEscapeMonitor()
+    removeWindowCloseObserver()
   }
 
   deinit {
     if let monitor = escMonitor {
       NSEvent.removeMonitor(monitor)
+    }
+    if let obs = windowCloseObserver {
+      NotificationCenter.default.removeObserver(obs)
     }
   }
 }
@@ -234,10 +291,6 @@ private enum M3Math {
   static func rotX(_ p: V3, _ a: Double) -> V3 {
     let c = cos(a), s = sin(a)
     return V3(x: p.x, y: p.y * c - p.z * s, z: p.y * s + p.z * c)
-  }
-  static func rotY(_ p: V3, _ a: Double) -> V3 {
-    let c = cos(a), s = sin(a)
-    return V3(x: p.x * c + p.z * s, y: p.y, z: -p.x * s + p.z * c)
   }
   static func rotZ(_ p: V3, _ a: Double) -> V3 {
     let c = cos(a), s = sin(a)

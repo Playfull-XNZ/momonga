@@ -22,10 +22,12 @@ struct AppearancePage: View {
         confirmReset = true
       }
       .controlSize(.small)
-      .disabled(coordinator.isAppearanceAtDefault)
+      .disabled(coordinator.isAppearanceAtDefault || !updater.controls.canEditConfiguration)
     } content: {
       FormSection(title: L("候选栏", "Candidate Bar")) {
-        Text(L("实际尺寸预览", "Actual Size Preview"))
+        Text(coordinator.rimeDraft.hasAppearanceOverrides
+          ? L("内置样式预览", "Built-in Style Preview")
+          : L("实际尺寸预览", "Actual Size Preview"))
           .font(.rowDetail)
           .foregroundStyle(.tertiary)
       } content: {
@@ -128,13 +130,14 @@ struct AppearancePage: View {
         DeployBar(
           revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
           deploy: {
+            guard updater.controls.canEditConfiguration else { return }
             Task {
               let ok = await coordinator.deployRimeDraft()
               flashDeploy(ok, ok ? L("输入法设置已保存并重新部署", "Input method settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
             }
           }
         )
-        .disabled(updater.isBusy || updater.isChecking)
+        .disabled(!updater.controls.canEditConfiguration)
         .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
@@ -146,13 +149,17 @@ struct AppearancePage: View {
     .alert(L("恢复默认外观？", "Reset Appearance to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
+        guard updater.controls.canEditConfiguration else {
+          flashDeploy(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          return
+        }
         Task {
           let ok = await coordinator.resetAppearanceToDefaults()
           flashDeploy(ok, ok ? L("已恢复默认外观并重新部署", "Appearance reset and redeployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
         }
       }
     } message: {
-      Text(L("此操作将把候选栏样式、尺寸、字体与状态提示还原为默认设置并重新部署，不会影响其他页面的未部署更改。", "Resets the candidate bar style, size, font, and indicators to their defaults and redeploys. Undeployed changes on other pages will not be affected."))
+      Text(L("恢复内置候选栏和默认状态提示，停用自定义外观并保留主题预设。其他页面的未保存更改会保留。", "Restore the built-in candidate bar and default indicators. Custom styling will be turned off. Saved presets and unsaved changes on other pages will be kept."))
     }
   }
 
@@ -203,16 +210,23 @@ struct CandidatePreview: View {
   }
 
   var body: some View {
-    let isRight = snap.capsuleEnabled && (snap.capsulePlacement == "inline_right" || snap.capsulePlacement == "right")
-    let fs = CGFloat(snap.fontPoint)
-    let barHeight = snap.capsuleEnabled
-      ? max(CGFloat(snap.capsuleHeight), fs + 8)
-      : max(fs + 12, 28)
-    let availableColumn = containerWidth > 0 ? min(containerWidth, Metrics.column) : Metrics.column
     let inset: CGFloat = 28
     let spacing: CGFloat = 10
-    let leading = isRight ? Self.lineWidth + spacing : Self.indent
-    let visibleWidth = min(CGFloat(snap.capsuleWidth), max(180, availableColumn - 2 * inset - leading))
+    let available = min(containerWidth, Metrics.column) - 2 * inset
+    let wantsRight = snap.capsulePlacement == "inline_right" || snap.capsulePlacement == "right"
+    let isRight = snap.capsuleEnabled && wantsRight && available >= Self.lineWidth + spacing + 240
+    let indent = isRight ? Self.lineWidth + spacing : min(Self.indent, max(0, available - 240))
+    let width = min(CGFloat(snap.capsuleWidth), max(240, available - indent))
+    let style = previewStyle(width: width)
+    let barHeight = snap.capsuleEnabled
+      ? SquirrelCapsuleView.barHeight(for: style)
+      : max(style.font.pointSize + 12, 28)
+    let words = Array(candidates.prefix(max(3, min(10, snap.pageSize))))
+    let bar = candidateBar(style: style, words: words, height: barHeight, inline: isRight)
+      .frame(width: width, height: barHeight)
+      .allowsHitTesting(false)
+      .shadow(color: .black.opacity(scheme == .dark ? 0.48 : 0.12), radius: 14, y: 6)
+      .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 2, y: 1)
 
     ZStack(alignment: .leading) {
       Color.editorSurface
@@ -220,7 +234,7 @@ struct CandidatePreview: View {
       if isRight {
         HStack(alignment: .center, spacing: spacing) {
           compositionLine
-          candidateBar(width: visibleWidth)
+          bar
         }
         .padding(.horizontal, inset)
         .padding(.vertical, 24)
@@ -228,8 +242,7 @@ struct CandidatePreview: View {
       } else {
         VStack(alignment: .leading, spacing: spacing) {
           compositionLine
-          candidateBar(width: visibleWidth)
-            .padding(.leading, Self.indent)
+          bar.padding(.leading, indent)
         }
         .padding(.horizontal, inset)
         .padding(.vertical, 24)
@@ -284,88 +297,77 @@ struct CandidatePreview: View {
     .fixedSize()
   }
 
-  private func candidateBar(width: CGFloat) -> some View {
-    let fs = CGFloat(snap.fontPoint)
-    let h = snap.capsuleEnabled
-      ? max(CGFloat(snap.capsuleHeight), fs + 8)
-      : max(fs + 12, 28)
-    let showChevron = snap.capsuleEnabled && snap.capsuleShowChevron
-    let inset: CGFloat = 3
-    let pillHeight = max(18, h - inset * 2)
-    let outerShape = RoundedRectangle(
-      cornerRadius: snap.capsuleEnabled ? h / 2 : 8,
-      style: snap.capsuleEnabled ? .circular : .continuous
-    )
-    let highlightShape = RoundedRectangle(
-      cornerRadius: snap.capsuleEnabled ? pillHeight / 2 : 5,
-      style: snap.capsuleEnabled ? .circular : .continuous
-    )
+  private func previewStyle(width: CGFloat) -> CapsuleStyle {
+    let style = CapsuleStyle(fontFace: snap.fontFace, fontPoint: snap.fontPoint)
+    style.capsuleWidth = width
+    style.capsuleHeight = CGFloat(snap.capsuleHeight)
+    style.capsuleShowChevron = snap.capsuleShowChevron
+    return style
+  }
 
-    let displayedCandidates = Array(candidates.prefix(max(3, min(10, snap.pageSize))))
-    let candidateFont: Font = NSFont(name: snap.fontFace, size: fs) != nil
-      ? .custom(snap.fontFace, size: fs)
-      : .system(size: fs, weight: .regular)
-
-    let chevronReserve: CGFloat = showChevron ? 28 : 10
-    let stripWidth = max(40, width - inset - chevronReserve)
-
-    return HStack(spacing: 0) {
-      HStack(spacing: max(11, fs * 0.65)) {
-        ForEach(Array(displayedCandidates.enumerated()), id: \.offset) { i, c in
+  @ViewBuilder
+  private func candidateBar(style: CapsuleStyle, words: [String], height: CGFloat, inline: Bool) -> some View {
+    if snap.capsuleEnabled {
+      NativeCandidatePreview(style: style, words: words, inline: inline)
+    } else {
+      // The legacy, non-capsule panel uses its own text layout.
+      HStack(spacing: max(11, style.font.pointSize * 0.65)) {
+        ForEach(Array(words.enumerated()), id: \.offset) { i, word in
           HStack(spacing: 4.5) {
             Text("\(i + 1)")
-              .font(.system(size: max(10, fs * 0.68), weight: .medium))
-              .monospacedDigit()
-              .foregroundStyle(i == 0 ? Color.white.opacity(0.84) : Color.secondary.opacity(0.8))
-            Text(c)
-              .font(candidateFont)
-              .foregroundStyle(i == 0 ? Color.white : Color.primary.opacity(0.94))
+              .font(Font(style.capsuleLabelFont))
+              .foregroundStyle(i == 0 ? Color.white.opacity(0.84) : Color.secondary)
+            Text(word)
+              .font(Font(style.font))
+              .foregroundStyle(i == 0 ? Color.white : Color.primary)
           }
-          .padding(.horizontal, i == 0 ? 11 : 1)
-          .frame(height: pillHeight)
+          .padding(.horizontal, i == 0 ? 5 : 1)
+          .frame(height: height - 5)
           .background {
-            if i == 0 {
-              highlightShape.fill(Color.accentColor)
-            }
+            if i == 0 { RoundedRectangle(cornerRadius: 5).fill(Color.accentColor) }
           }
           .fixedSize()
         }
       }
-      .frame(width: stripWidth, height: h, alignment: .leading)
+      .padding(.horizontal, 2.5)
+      .frame(width: style.capsuleWidth, height: height, alignment: .leading)
       .clipped()
-      .mask(
-        HStack(spacing: 0) {
-          Rectangle()
-          LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-            .frame(width: 16)
-        }
-      )
+      .modifier(CandidateSurface(shape: RoundedRectangle(cornerRadius: 8)))
+    }
+  }
+}
 
-      if showChevron {
-        Image(systemName: "chevron.down")
-          .font(.system(size: max(9.5, fs * 0.62), weight: .semibold))
-          .foregroundStyle(.secondary.opacity(0.7))
-          .frame(width: chevronReserve, height: h, alignment: .center)
-      }
+// The sample text is synthetic. Measurement, drawing and material come from the IME.
+struct NativeCandidatePreview: NSViewRepresentable {
+  let style: CapsuleStyle
+  let words: [String]
+  let inline: Bool
+
+  func makeCoordinator() -> SquirrelCapsuleView { SquirrelCapsuleView(frame: .zero) }
+
+  func makeNSView(context: Context) -> NSView {
+    context.coordinator.makeBackgroundView()
+  }
+
+  func updateNSView(_ surface: NSView, context: Context) {
+    let bar = context.coordinator
+    let items = words.enumerated().map { CapsuleCandidateItem(globalIndex: $0.offset, text: $0.element) }
+    let rows = SquirrelCapsuleView.packRows(items: items, theme: style, expanded: false)
+    bar.configureDynamic(theme: style, rows: rows, expanded: false, activeRow: 0, activeCol: 0,
+                         scrollTopRow: 0, hasMoreCandidates: true, chevronPointsUp: inline)
+    SquirrelCapsuleView.updateBackground(surface, radius: bar.fittedSize.height / 2)
+    bar.frame = surface.bounds
+  }
+}
+
+private struct CandidateSurface: ViewModifier {
+  let shape: RoundedRectangle
+
+  func body(content: Content) -> some View {
+    if #available(macOS 26.0, *) {
+      content.glassEffect(.regular, in: shape)
+    } else {
+      content.background(.regularMaterial, in: shape)
     }
-    .padding(.leading, inset)
-    .padding(.trailing, showChevron ? 0 : 10)
-    .frame(width: width, height: h, alignment: .leading)
-    .background {
-      outerShape.fill(
-        scheme == .dark
-          ? Color(white: 0.165, opacity: 0.94)
-          : Color(white: 0.995, opacity: 0.95)
-      )
-    }
-    .clipShape(outerShape)
-    .overlay {
-      outerShape.strokeBorder(
-        scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
-        lineWidth: 0.75
-      )
-    }
-    .shadow(color: .black.opacity(scheme == .dark ? 0.48 : 0.12), radius: 14, y: 6)
-    .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 2, y: 1)
   }
 }

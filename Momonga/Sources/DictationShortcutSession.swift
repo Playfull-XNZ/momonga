@@ -20,6 +20,8 @@ enum DictationShortcutSession: Equatable {
     case .idle:
       self = .pressed(key, mode, now)
       return .start
+    case .pressed(let owner, _, let since) where owner == key && now - since >= 0.35:
+      return .finish
     case .pressed: return .ignore
     case .locked: return .finish
     }
@@ -30,7 +32,7 @@ enum DictationShortcutSession: Equatable {
     if cancelled { return .cancel }
     let elapsed = now - since
     switch mode {
-    case .hold: return elapsed < 0.12 && !hasText ? .cancel : .finish
+    case .hold: return (!owner.requiresHold && elapsed < 0.12 && !hasText) ? .cancel : .finish
     case .smart where elapsed >= 0.35: return .finish
     case .smart, .toggle:
       self = .locked

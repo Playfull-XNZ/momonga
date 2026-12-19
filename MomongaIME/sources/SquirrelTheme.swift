@@ -7,11 +7,10 @@
 
 import AppKit
 
-final class SquirrelTheme {
+final class SquirrelTheme: CapsuleStyle {
   static let offsetHeight: CGFloat = 5
-  static let defaultFontSize: CGFloat = NSFont.systemFontSize
+  private static let defaultFontSize = CGFloat(CapsuleStyle.defaultFontPoint)
   static let showStatusDuration: Double = 1.2
-  static let defaultFont = NSFont.userFont(ofSize: defaultFontSize) ?? NSFont.systemFont(ofSize: defaultFontSize)
 
   enum StatusMessageType: String {
     case long, short, mix
@@ -33,11 +32,9 @@ final class SquirrelTheme {
   }
 
   private(set) var available = true
-  private(set) var native = true
   private(set) var memorizeSize = true
   private var colorSpace: RimeColorSpace = .sRGB
 
-  var backgroundColor: NSColor = .windowBackgroundColor
   var highlightedPreeditColor: NSColor?
   var highlightedBackColor: NSColor? = .selectedTextBackgroundColor
   var preeditBackgroundColor: NSColor?
@@ -64,36 +61,31 @@ final class SquirrelTheme {
   private(set) var borderHeight: CGFloat = 0
   private(set) var linespace: CGFloat = 0
   private(set) var preeditLinespace: CGFloat = 0
-  private(set) var baseOffset: CGFloat = 0
   private(set) var alpha: CGFloat = 1
 
   private(set) var translucency = false
   private(set) var mutualExclusive = false
   private(set) var linear = true
   private(set) var vertical = false
-  private(set) var inlinePreedit = false
+  private(set) var inlinePreedit = true
   private(set) var inlineCandidate = false
   private(set) var showPaging = false
   private(set) var capsule = true
   private(set) var capsulePlacement: CapsulePlacement = .auto
-  private(set) var capsuleInset: CGFloat = 2.5
-  private(set) var capsuleItemPaddingX: CGFloat = 7.0
-  private(set) var capsuleItemSpacing: CGFloat = 4.0
-  private(set) var capsuleLabelGap: CGFloat = 5.0
-  private(set) var capsuleHeight: CGFloat = 28.0
-  private(set) var capsuleWidth: CGFloat = 397.0
-  private(set) var capsuleExpandRows: Int = 5
-  private(set) var capsuleGridColumns: Int = 6
-  private(set) var capsuleShowChevron = true
 
-  var resolvedCandidateTextColor: NSColor { candidateTextColor }
-  var resolvedHighlightedCandidateTextColor: NSColor { highlightedCandidateTextColor }
-  var resolvedLabelColor: NSColor { candidateLabelColor ?? .secondaryLabelColor }
-  var resolvedHighlightedLabelColor: NSColor { highlightedCandidateLabelColor ?? highlightedCandidateTextColor }
+  override var showsLabels: Bool { candidateFormat.contains("[label]") }
+  override var capsuleSelectionColor: NSColor? { native ? super.capsuleSelectionColor : highlightedBackColor }
+  override var resolvedCandidateTextColor: NSColor { native ? super.resolvedCandidateTextColor : candidateTextColor }
+  override var resolvedHighlightedCandidateTextColor: NSColor {
+    native ? super.resolvedHighlightedCandidateTextColor : highlightedCandidateTextColor
+  }
+  override var resolvedLabelColor: NSColor { candidateLabelColor ?? super.resolvedLabelColor }
+  override var resolvedHighlightedLabelColor: NSColor {
+    native ? super.resolvedHighlightedLabelColor : (highlightedCandidateLabelColor ?? highlightedCandidateTextColor)
+  }
   var resolvedCommentTextColor: NSColor { commentTextColor ?? .secondaryLabelColor }
   var resolvedHighlightedCommentTextColor: NSColor { highlightedCommentTextColor ?? highlightedCandidateTextColor }
 
-  private var fonts = [NSFont]()
   private var labelFonts = [NSFont]()
   private var commentFonts = [NSFont]()
   private var preeditFonts = [NSFont]()
@@ -105,15 +97,6 @@ final class SquirrelTheme {
   private var _candidateFormat = "[label]. [candidate] [comment]"
   private(set) var statusMessageType: StatusMessageType = .mix
 
-  private var defaultFont: NSFont {
-    if let size = fontSize {
-      Self.defaultFont.withSize(size)
-    } else {
-      Self.defaultFont
-    }
-  }
-
-  private(set) lazy var font: NSFont = combineFonts(fonts, size: fontSize) ?? defaultFont
   private(set) lazy var labelFont: NSFont = {
     if let font = combineFonts(labelFonts, size: labelFontSize ?? fontSize) {
       return font
@@ -240,7 +223,8 @@ final class SquirrelTheme {
     capsule ?= config.getBool("style/capsule")
     capsulePlacement ?= config.getString("style/capsule_placement").flatMap(CapsulePlacement.init(rawValue:))
     capsuleInset ?= config.getDouble("style/capsule_inset").map { max(0, $0) }
-    capsuleItemPaddingX ?= config.getDouble("style/capsule_item_padding_x").map { max(0, $0) }
+    let padding = config.getDouble("style/capsule_item_padding_x")
+    capsuleItemPaddingX ?= padding.map { max(0, $0) }
     capsuleItemSpacing ?= config.getDouble("style/capsule_item_spacing").map { max(0, $0) }
     capsuleLabelGap ?= config.getDouble("style/capsule_label_gap").map { max(0, $0) }
     capsuleHeight ?= config.getDouble("style/capsule_height").map { max(0, $0) }
@@ -274,8 +258,9 @@ final class SquirrelTheme {
 
     let colorSchemeOption = dark ? "style/color_scheme_dark" : "style/color_scheme"
     if let colorScheme = config.getString(colorSchemeOption) {
-      if colorScheme != "native" {
+      if colorScheme != "native", config.hasColorScheme(colorScheme) {
         native = false
+        if padding == nil { capsuleItemPaddingX = 7 }
         let prefix = "preset_color_schemes/\(colorScheme)"
         colorSpace = .from(name: config.getString("\(prefix)/color_space") ?? "")
         backgroundColor ?= config.getColor("\(prefix)/back_color", inSpace: colorSpace)
@@ -340,10 +325,16 @@ final class SquirrelTheme {
       available = false
     }
 
-    fonts = decodeFonts(from: fontName)
-    self.fontSize = fontSize
+    let size = fontSize ?? Self.defaultFontSize
+    font = combineFonts(decodeFonts(from: fontName), size: size) ?? font.withSize(size)
+    self.fontSize = size
     labelFonts = decodeFonts(from: labelFontName ?? fontName)
     self.labelFontSize = labelFontSize
+    if !native || labelFontSize != nil {
+      capsuleLabelFont = labelFont
+    } else if labelFontName != nil, let custom = combineFonts(labelFonts, size: capsuleLabelFont.pointSize) {
+      capsuleLabelFont = custom
+    }
     commentFonts = decodeFonts(from: commentFontName ?? fontName)
     self.commentFontSize = commentFontSize
     preeditFonts = decodeFonts(from: preeditFontName ?? fontName)

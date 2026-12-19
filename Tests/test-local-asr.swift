@@ -10,6 +10,7 @@ struct LocalASRTests {
   }
 
   static func main() async throws {
+    if #available(macOS 26, *) { try await SpeechProbe.checkStartup() }
     let fm = FileManager.default
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     let python = CommandLine.arguments[2]
@@ -48,6 +49,22 @@ struct LocalASRTests {
     try fm.createSymbolicLink(at: w, withDestinationURL: weight)
     rejected { try pinned.checkFiles(final, hashing: false) }
     print("Local ASR catalog, model hash, unsafe path, symlink and atomic swap passed")
+
+    let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    precondition(support.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/"))
+    try await QwenLocalModelManager.checkInstallIsolation(root: root, model: pinned)
+    try await QwenLocalModelManager.checkSubprocessCancellation(root: root)
+    try await QwenMLXWorkerManager.checkReplacements(root: root, python: python, script: script, model: pinned)
+    try QwenMLXWorkerManager.checkShutdown(python: python, script: script)
+    let large = root.appendingPathComponent("hash-test")
+    try Data(repeating: 0, count: 3 << 20).write(to: large)
+    for cancelChunk in 1...3 {
+      var count = 0
+      do {
+        _ = try UpdateArchive.sha256(large) { count += 1; return count == cancelChunk }
+        preconditionFailure("File checksum ignored cancellation")
+      } catch is CancellationError { precondition(count == cancelChunk) }
+    }
 
     let scratch = root.appendingPathComponent("tmp/scratch")
     let wave = try LocalASRAudio.write(Data("audio".utf8), in: scratch)
@@ -89,9 +106,16 @@ struct LocalASRTests {
       precondition(result == "ready")
     }
     normal.stop()
-    try await Task.sleep(for: .milliseconds(800))
+    let syncStop = try worker("no-response")
+    syncStop.stopSynchronously(timeout: 0.2)
+    precondition(!syncStop.running)
+    let workers = [stuck, blockedWriter, waiting, normal]
+    let stopDeadline = ProcessInfo.processInfo.systemUptime + 3.0
+    while workers.contains(where: \.running) && ProcessInfo.processInfo.systemUptime < stopDeadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
     precondition(!stuck.running && !blockedWriter.running && !waiting.running && !normal.running)
     precondition(ProcessInfo.processInfo.systemUptime - start < 15)
-    print("Local ASR worker timeouts, cancellation, restart and reuse passed")
+    print("Local ASR worker timeouts, cancellation, synchronous stop, restart and reuse passed")
   }
 }

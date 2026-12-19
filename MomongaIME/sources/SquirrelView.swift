@@ -10,8 +10,10 @@ import AppKit
 private class SquirrelLayoutDelegate: NSObject, NSTextLayoutManagerDelegate {
   func textLayoutManager(_ textLayoutManager: NSTextLayoutManager, shouldBreakLineBefore location: any NSTextLocation, hyphenating: Bool) -> Bool {
     let index = textLayoutManager.offset(from: textLayoutManager.documentRange.location, to: location)
-    if let attributes = textLayoutManager.textContainer?.textView?.textContentStorage?.attributedString?.attributes(at: index, effectiveRange: nil),
-       let noBreak = attributes[.noBreak] as? Bool, noBreak {
+    guard let attrStr = textLayoutManager.textContainer?.textView?.textContentStorage?.attributedString,
+          index >= 0, index < attrStr.length else { return true }
+    let attributes = attrStr.attributes(at: index, effectiveRange: nil)
+    if let noBreak = attributes[.noBreak] as? Bool, noBreak {
       return false
     }
     return true
@@ -112,6 +114,7 @@ final class SquirrelView: NSView {
       y1 = max(rect.maxY, y1)
       return true
     }
+    if x1 == -CGFloat.infinity { return .zero }
     return NSRect(x: x0, y: y0, width: x1-x0, height: y1-y0)
   }
 

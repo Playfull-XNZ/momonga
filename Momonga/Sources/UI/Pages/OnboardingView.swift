@@ -38,6 +38,8 @@ struct GuideRoute: Equatable {
     }
   }
 
+  func offersExit(locked: Bool) -> Bool { step != .practice || locked }
+
   mutating func back() {
     if let last = previous.popLast() { step = last }
   }
@@ -62,7 +64,7 @@ struct OnboardingView: View {
   @State private var schemePending = true
   @State private var requestingMic = false
   @State private var error: String?
-  @State private var launchAtLogin = LaunchAgentHelper.isEnabled()
+  @State private var launchAtLogin = false
   @State private var tryItText = ""
   @FocusState private var tryItFocused: Bool
 
@@ -71,8 +73,6 @@ struct OnboardingView: View {
     self.nav = nav
     _route = State(initialValue: GuideRoute(start: nav.onboardingStep))
     _draft = State(initialValue: SpeechGuideDraft(settings: coordinator.settings))
-    _imkState = State(initialValue: RimeConfigManager.shared.imkInstallState())
-    _running = State(initialValue: RimeConfigManager.shared.inputMethodPID() != nil)
   }
 
   private var settings: AppSettings { coordinator.settings }
@@ -81,7 +81,9 @@ struct OnboardingView: View {
   private var downloadingModel: Bool {
     appleSpeech.activeInstallLocaleID != nil || qwenModels.activeInstallModelID != nil
   }
-  private var locked: Bool { installingIMK || requestingMic || updater.isBusy || downloadingModel || inSession }
+  private var locked: Bool {
+    installingIMK || requestingMic || inSession || !updater.controls.canOpenGuide(downloadingModel: downloadingModel)
+  }
   private var hasTypedText: Bool { !tryItText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   private var activeKey: HotKeySpec? {
     settings.hotKeys.first { !coordinator.hotKeyConflicts.contains($0) }
@@ -230,9 +232,10 @@ struct OnboardingView: View {
           Button { route.back() } label: {
             Label(L("上一步", "Back"), systemImage: "chevron.left")
           }
+          .disabled(locked)
         }
         Spacer()
-        if step != .practice {
+        if route.offersExit(locked: locked) {
           Button(settings.hasCompletedOnboarding ? L("关闭", "Close") : L("稍后设置", "Set Up Later")) {
             dismissLater()
           }
@@ -240,7 +243,7 @@ struct OnboardingView: View {
         }
       }
       .buttonStyle(.plain).foregroundStyle(.secondary)
-      .disabled(locked)
+      .disabled(installingIMK || requestingMic || inSession)
     }
     .padding(.horizontal, 26)
     .frame(height: 60)
@@ -264,7 +267,7 @@ struct OnboardingView: View {
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .disabled(!canProceed)
-      if step == .pinyin && !locked && !updater.isBusy {
+      if step == .pinyin && !locked && !updater.isBlockingBusy {
         if updater.activeScheme == nil {
           Button((updater.wanxiangInstalled || updater.iceInstalled) ? L("暂不更改", "Skip for Now") : L("暂不下载", "Skip for Now")) {
             route.advance()
@@ -354,7 +357,7 @@ struct OnboardingView: View {
     guard !locked else { return false }
     switch step {
     case .inputMethod: return imkState != .notInstalled || RimeConfigManager.shared.hasEmbeddedIMKArchive()
-    case .pinyin: return imkState == .ready && running && !schemePending && updater.activeScheme != nil && !updater.isBusy
+    case .pinyin: return imkState == .ready && running && !schemePending && updater.activeScheme != nil && !updater.isBlockingBusy
     case .microphone: return !inSession && coordinator.micAuthStatus != .restricted
     case .models: return localModelAvailable && !inSession
     case .shortcuts: return activeKey != nil && !inSession
@@ -611,6 +614,7 @@ struct OnboardingView: View {
   }
 
   private func proceed() {
+    SecretFieldFlusher.flushAll()
     guard canProceed else { return }
     error = nil
     switch step {

@@ -19,6 +19,23 @@ final class UsageLedgerStore: ObservableObject {
     var llmCostUSDMicros: Int64 = 0
     var unpricedCount: Int = 0
     var subscriptionCount: Int = 0
+
+    init(dateKey: String) { self.dateKey = dateKey }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      dateKey = try c.decodeIfPresent(String.self, forKey: .dateKey) ?? ""
+      sessions = try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
+      audioMs = try c.decodeIfPresent(Int.self, forKey: .audioMs) ?? 0
+      asrCostCNYMicros = try c.decodeIfPresent(Int64.self, forKey: .asrCostCNYMicros) ?? 0
+      asrCostUSDMicros = try c.decodeIfPresent(Int64.self, forKey: .asrCostUSDMicros) ?? 0
+      llmPromptTokens = try c.decodeIfPresent(Int.self, forKey: .llmPromptTokens) ?? 0
+      llmCompletionTokens = try c.decodeIfPresent(Int.self, forKey: .llmCompletionTokens) ?? 0
+      llmCostCNYMicros = try c.decodeIfPresent(Int64.self, forKey: .llmCostCNYMicros) ?? 0
+      llmCostUSDMicros = try c.decodeIfPresent(Int64.self, forKey: .llmCostUSDMicros) ?? 0
+      unpricedCount = try c.decodeIfPresent(Int.self, forKey: .unpricedCount) ?? 0
+      subscriptionCount = try c.decodeIfPresent(Int.self, forKey: .subscriptionCount) ?? 0
+    }
   }
 
   struct PeriodSummary: Equatable {
@@ -31,8 +48,8 @@ final class UsageLedgerStore: ObservableObject {
     let unpricedCount: Int
     let subscriptionCount: Int
 
-    var totalCostMicros: Int64 { asrCostMicros + llmCostMicros }
-    var totalTokens: Int { llmPromptTokens + llmCompletionTokens }
+    var totalCostMicros: Int64 { asrCostMicros.addingUsage(llmCostMicros) }
+    var totalTokens: Int { llmPromptTokens.addingUsage(llmCompletionTokens) }
     var isEmpty: Bool { sessions == 0 && audioMs == 0 && totalTokens == 0 }
   }
 
@@ -54,45 +71,27 @@ final class UsageLedgerStore: ObservableObject {
   }
 
   func record(_ usage: UsageMetrics, at date: Date = Date()) {
-    let key = Self.dayFormatter.string(from: date)
-    var b = buckets[key] ?? DailyBucket(dateKey: key)
-    b.sessions += 1
-
-    var isSubscriptionSession = false
-    var isUnpricedSession = false
-    if let asr = usage.asr {
-      b.audioMs += asr.billedAudioMs ?? asr.recordedAudioMs
-      if let cny = usage.asrCostMicros(in: .cny) { b.asrCostCNYMicros += cny }
-      if let usd = usage.asrCostMicros(in: .usd) { b.asrCostUSDMicros += usd }
-      if asr.accuracy == .unknown { isUnpricedSession = true }
-      if asr.accuracy == .subscription { isSubscriptionSession = true }
-    }
-    if let llm = usage.llm {
-      b.llmPromptTokens += llm.promptTokens
-      b.llmCompletionTokens += llm.completionTokens
-      if let cny = usage.llmCostMicros(in: .cny) { b.llmCostCNYMicros += cny }
-      if let usd = usage.llmCostMicros(in: .usd) { b.llmCostUSDMicros += usd }
-      if llm.accuracy == .unknown { isUnpricedSession = true }
-      if llm.accuracy == .subscription { isSubscriptionSession = true }
-    }
-    if isUnpricedSession { b.unpricedCount += 1 }
-    if isSubscriptionSession { b.subscriptionCount += 1 }
-
-    buckets[key] = b
-    pruneOldBuckets()
-    save()
+    accumulate(usage, at: date, newSession: true)
   }
 
   func recordLLMOnly(_ llm: LLMUsage, fxRate: Double, at date: Date = Date()) {
-    let metrics = UsageMetrics(asr: nil, llm: llm, fxRateUSDToCNY: fxRate)
+    accumulate(UsageMetrics(asr: nil, llm: llm, fxRateUSDToCNY: fxRate), at: date, newSession: false)
+  }
+
+  private func accumulate(_ usage: UsageMetrics, at date: Date, newSession: Bool) {
     let key = Self.dayFormatter.string(from: date)
     var b = buckets[key] ?? DailyBucket(dateKey: key)
-    b.llmPromptTokens += llm.promptTokens
-    b.llmCompletionTokens += llm.completionTokens
-    if let cny = metrics.llmCostMicros(in: .cny) { b.llmCostCNYMicros += cny }
-    if let usd = metrics.llmCostMicros(in: .usd) { b.llmCostUSDMicros += usd }
-    if llm.accuracy == .unknown { b.unpricedCount += 1 }
-    if llm.accuracy == .subscription { b.subscriptionCount += 1 }
+    if newSession { b.sessions = b.sessions.addingUsage(1) }
+    b.audioMs = b.audioMs.addingUsage(usage.asr?.billedAudioMs ?? usage.asr?.recordedAudioMs ?? 0)
+    b.llmPromptTokens = b.llmPromptTokens.addingUsage(usage.llm?.promptTokens ?? 0)
+    b.llmCompletionTokens = b.llmCompletionTokens.addingUsage(usage.llm?.completionTokens ?? 0)
+    b.asrCostCNYMicros = b.asrCostCNYMicros.addingUsage(usage.asrCostMicros(in: .cny) ?? 0)
+    b.asrCostUSDMicros = b.asrCostUSDMicros.addingUsage(usage.asrCostMicros(in: .usd) ?? 0)
+    b.llmCostCNYMicros = b.llmCostCNYMicros.addingUsage(usage.llmCostMicros(in: .cny) ?? 0)
+    b.llmCostUSDMicros = b.llmCostUSDMicros.addingUsage(usage.llmCostMicros(in: .usd) ?? 0)
+    let accuracies = [usage.asr?.accuracy, usage.llm?.accuracy]
+    if accuracies.contains(.unknown) { b.unpricedCount = b.unpricedCount.addingUsage(1) }
+    if accuracies.contains(.subscription) { b.subscriptionCount = b.subscriptionCount.addingUsage(1) }
     buckets[key] = b
     pruneOldBuckets()
     save()
@@ -131,14 +130,14 @@ final class UsageLedgerStore: ObservableObject {
     var unpriced = 0
     var sub = 0
     for b in list {
-      sessions += b.sessions
-      audioMs += b.audioMs
-      asrMicros += (currency == .cny ? b.asrCostCNYMicros : b.asrCostUSDMicros)
-      inTok += b.llmPromptTokens
-      outTok += b.llmCompletionTokens
-      llmMicros += (currency == .cny ? b.llmCostCNYMicros : b.llmCostUSDMicros)
-      unpriced += b.unpricedCount
-      sub += b.subscriptionCount
+      sessions = sessions.addingUsage(b.sessions)
+      audioMs = audioMs.addingUsage(b.audioMs)
+      asrMicros = asrMicros.addingUsage(currency == .cny ? b.asrCostCNYMicros : b.asrCostUSDMicros)
+      inTok = inTok.addingUsage(b.llmPromptTokens)
+      outTok = outTok.addingUsage(b.llmCompletionTokens)
+      llmMicros = llmMicros.addingUsage(currency == .cny ? b.llmCostCNYMicros : b.llmCostUSDMicros)
+      unpriced = unpriced.addingUsage(b.unpricedCount)
+      sub = sub.addingUsage(b.subscriptionCount)
     }
     return PeriodSummary(
       sessions: sessions,

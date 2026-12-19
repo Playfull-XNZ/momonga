@@ -256,10 +256,10 @@ struct FieldRow<Control: View>: View {
             .fixedSize(horizontal: false, vertical: true)
         }
       }
-      .layoutPriority(1)
-      Spacer(minLength: 12)
+      .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
       control()
         .frame(maxWidth: controlWidth, alignment: .trailing)
+        .layoutPriority(1)
     }
     .padding(.horizontal, Metrics.rowInset)
     .padding(.vertical, 10)
@@ -322,48 +322,136 @@ struct SearchBox: View {
   }
 }
 
+@MainActor
+enum SecretFieldFlusher {
+  static let notificationName = Notification.Name("app.momonga.flushSecretFields")
+  private static var handlers: [UUID: () -> Void] = [:]
+  private static var observer: NSObjectProtocol?
+
+  static func register(id: UUID, _ flush: @escaping () -> Void) {
+    if observer == nil {
+      observer = NotificationCenter.default.addObserver(
+        forName: notificationName,
+        object: nil,
+        queue: .main
+      ) { _ in
+        MainActor.assumeIsolated {
+          flushAll()
+        }
+      }
+    }
+    handlers[id] = flush
+  }
+
+  static func unregister(id: UUID) {
+    handlers.removeValue(forKey: id)
+  }
+
+  static func flushAll() {
+    for handler in Array(handlers.values) { handler() }
+  }
+}
+
+@MainActor @Observable
+final class SecretDraft {
+  private(set) var value = ""
+  private(set) var account: KeychainAccount?
+  private(set) var loadFailed = false
+  private(set) var saveFailed = false
+  private var saved = ""
+  @ObservationIgnored private(set) var timer: Task<Void, Never>?
+  @ObservationIgnored private let write: (String, KeychainAccount) -> Bool
+  @ObservationIgnored var onChange: (() -> Void)?
+
+  init(write: @escaping (String, KeychainAccount) -> Bool = KeychainStore.set) {
+    self.write = write
+  }
+
+  func load(_ target: KeychainAccount?, read: (KeychainAccount) -> KeychainReadResult = KeychainStore.readStatus) {
+    flush()
+    account = target
+    saveFailed = false
+    loadFailed = false
+    switch target.map(read) ?? .notFound {
+    case .value(let text): saved = text
+    case .notFound: saved = ""
+    case .error: saved = ""; loadFailed = true
+    }
+    value = saved
+  }
+
+  func edit(_ text: String, for target: KeychainAccount) {
+    guard account == target, target != .invalid else { return }
+    timer?.cancel()
+    let old = value
+    value = text
+    if text.trimmingCharacters(in: .whitespacesAndNewlines) == saved.trimmingCharacters(in: .whitespacesAndNewlines) {
+      saved = text
+      saveFailed = false
+    } else if SecretField.shouldDebounce(old: old, new: text) {
+      timer = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+        if !Task.isCancelled { self?.flush() }
+      }
+    } else {
+      flush()
+    }
+  }
+
+  func flush() {
+    timer?.cancel()
+    timer = nil
+    guard let account, account != .invalid, value != saved else { return }
+    let candidate = value
+    let ok = write(candidate.trimmingCharacters(in: .whitespacesAndNewlines), account)
+    guard self.account == account, value == candidate else { return }
+    saveFailed = !ok
+    if ok {
+      loadFailed = false
+      saved = candidate
+      onChange?()
+    }
+  }
+}
+
 struct SecretField: View {
   @Environment(\.isEnabled) private var isEnabled
   let placeholder: String
   let account: KeychainAccount
   var onChange: (() -> Void)? = nil
-  @State private var value: String = ""
-  @State private var lastLoadedValue: String = ""
-  @State private var loadedAccount: KeychainAccount?
-  @State private var loadFailed = false
-  @State private var saveFailed = false
+  @State private var draft = SecretDraft()
   @State private var revealed = false
-  @State private var loaded = false
-  @State private var saveDebounceTask: Task<Void, Never>?
+  @State private var flusherID = UUID()
   @FocusState private var focused: Bool
 
-  private var hasNonEmptyValue: Bool {
-    !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  static func shouldDebounce(old: String, new: String) -> Bool {
+    abs(new.count - old.count) <= 1 && !new.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   var body: some View {
-    HStack(spacing: 6) {
+    let text = Binding(get: { draft.value }, set: { draft.edit($0, for: account) })
+    return HStack(spacing: 6) {
       Group {
         if revealed && isEnabled {
-          TextField("", text: $value, prompt: Text(placeholder).foregroundStyle(.tertiary))
+          TextField("", text: text, prompt: Text(placeholder).foregroundStyle(.tertiary))
         } else {
-          SecureField("", text: $value, prompt: Text(placeholder).foregroundStyle(.tertiary))
+          SecureField("", text: text, prompt: Text(placeholder).foregroundStyle(.tertiary))
         }
       }
       .textFieldStyle(.plain)
       .font(.system(size: 12, design: .monospaced))
       .focused($focused)
-      .onSubmit { flushSave() }
+      .onSubmit { draft.flush() }
 
-      if saveFailed || loadFailed || account == .invalid {
+      if draft.saveFailed || draft.loadFailed || account == .invalid {
         Image(systemName: "exclamationmark.triangle.fill")
           .foregroundStyle(Color.warn)
           .help(account == .invalid
             ? L("请先输入有效的安全服务地址", "Enter a valid, secure endpoint first")
-            : (loadFailed && !saveFailed
+            : (draft.loadFailed && !draft.saveFailed
               ? L("无法读取钥匙串，请检查系统钥匙串权限", "Unable to read from Keychain. Check Keychain permissions.")
               : L("未能更新钥匙串，请检查权限", "Keychain update failed. Check permissions.")))
-      } else if hasNonEmptyValue {
+      } else if !draft.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         Image(systemName: "checkmark.seal.fill")
           .font(.system(size: 11))
           .foregroundStyle(Color.ok)
@@ -387,97 +475,23 @@ struct SecretField: View {
     .frame(height: 30)
     .fieldChrome(focused: focused)
     .disabled(account == .invalid)
-    .onChange(of: isEnabled, initial: true) { _, enabled in
-      guard enabled else {
-        flushSave()
-        revealed = false
-        focused = false
-        return
-      }
-      guard !loaded || loadedAccount != account else { return }
-      loadSecret(for: account)
-    }
-    .onChange(of: account) { _, newAccount in
-      flushSave()
-      if isEnabled {
-        loadSecret(for: newAccount)
-      } else {
-        value = ""
-        lastLoadedValue = ""
-        loadedAccount = nil
-        loadFailed = false
-        saveFailed = false
-        loaded = false
-      }
+    .onChange(of: isEnabled ? account : nil, initial: true) { _, target in
+      revealed = false
+      if target == nil { focused = false }
+      draft.load(target)
     }
     .onChange(of: focused) { wasFocused, isFocused in
-      if wasFocused && !isFocused {
-        flushSave()
-      }
+      if wasFocused && !isFocused { draft.flush() }
     }
-    .onChange(of: value) { oldValue, newValue in
-      guard loaded, loadedAccount == account else { return }
-      saveDebounceTask?.cancel()
-      saveDebounceTask = nil
-      guard newValue != lastLoadedValue else { return }
-      let targetAccount = account
-      // Commit paste/clear immediately so subsequent button clicks never read a stale Keychain value.
-      if newValue.isEmpty || abs(newValue.count - oldValue.count) > 1 {
-        commitSecret(newValue, for: targetAccount)
-        return
-      }
-      saveDebounceTask = Task { @MainActor in
-        try? await Task.sleep(for: .milliseconds(150))
-        guard !Task.isCancelled else { return }
-        commitSecret(newValue, for: targetAccount)
-      }
+    .onAppear {
+      draft.onChange = onChange
+      SecretFieldFlusher.register(id: flusherID) { [draft] in draft.flush() }
     }
     .onDisappear {
-      flushSave()
+      draft.flush()
+      draft.onChange = nil
+      SecretFieldFlusher.unregister(id: flusherID)
     }
-  }
-
-  private func flushSave() {
-    saveDebounceTask?.cancel()
-    saveDebounceTask = nil
-    guard loaded, let target = loadedAccount, value != lastLoadedValue else { return }
-    commitSecret(value, for: target)
-  }
-
-  private func commitSecret(_ candidate: String, for target: KeychainAccount) {
-    saveDebounceTask?.cancel()
-    saveDebounceTask = nil
-    let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-    let ok = KeychainStore.set(trimmed, for: target)
-    saveFailed = !ok
-    if ok {
-      loadFailed = false
-      lastLoadedValue = candidate
-      onChange?()
-    }
-  }
-
-  private func loadSecret(for target: KeychainAccount) {
-    saveDebounceTask?.cancel()
-    saveDebounceTask = nil
-    loaded = false
-    loadFailed = false
-    saveFailed = false
-    revealed = false
-    let fetched: String
-    switch KeychainStore.readStatus(target) {
-    case .value(let val):
-      fetched = val
-    case .notFound:
-      fetched = ""
-    case .error:
-      fetched = ""
-      loadFailed = true
-    }
-    lastLoadedValue = fetched
-    loadedAccount = target
-    value = fetched
-    loaded = true
   }
 }
 
@@ -776,26 +790,6 @@ struct StatusPill: View {
   }
 }
 
-struct InfoChip: View {
-  let symbol: String
-  let text: String
-
-  var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: symbol)
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.secondary)
-      Text(text)
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(.primary.opacity(0.85))
-    }
-    .padding(.horizontal, 10)
-    .frame(height: 26)
-    .background(Capsule(style: .circular).fill(Color.fillSubtle))
-    .overlay(Capsule(style: .circular).strokeBorder(Color.hairline, lineWidth: 0.5))
-  }
-}
-
 /// Transient inline feedback (test results, sync results).
 struct ResultLine: View {
   let ok: Bool
@@ -970,7 +964,6 @@ enum ControlScale {
   var outerRadius: CGFloat {
     self == .mini ? Metrics.controlRadiusMini : Metrics.controlRadius
   }
-  var innerRadius: CGFloat { outerRadius - Metrics.controlInset }
   var fontSize: CGFloat {
     switch self {
     case .regular: return 12.5
@@ -1260,29 +1253,43 @@ struct ToolbarMenuIcon: View {
 
 // MARK: - Small icon button
 
+struct ControlFeedback {
+  let enabled: Bool
+  let hovering: Bool
+  var highlighted: Bool { enabled && hovering }
+  func opacity(disabled: Double) -> Double { enabled ? 1 : disabled }
+}
+
 struct IconButton: View {
   let symbol: String
   var help: String = ""
   var tint: Color = .secondary
   let action: () -> Void
   @State private var hovering = false
+  @Environment(\.isEnabled) private var isEnabled
 
   var body: some View {
+    let feedback = ControlFeedback(enabled: isEnabled, hovering: hovering)
+    let activeHover = feedback.highlighted
     Button(action: action) {
       Image(systemName: symbol)
         .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(hovering ? Color.primary : tint)
+        .foregroundStyle(activeHover ? Color.primary : tint)
         .frame(width: 28, height: 28)
         .background(
           Circle()
-            .fill(hovering ? Color.fillMedium : Color.clear)
+            .fill(activeHover ? Color.fillMedium : Color.clear)
         )
         .contentShape(Circle())
     }
     .buttonStyle(.plain)
+    .opacity(feedback.opacity(disabled: 0.4))
     .help(help)
     .accessibilityLabel(help)
-    .onHover { hovering = $0 }
-    .animation(.easeOut(duration: 0.12), value: hovering)
+    .onHover { hovering = isEnabled && $0 }
+    .onChange(of: isEnabled) { _, enabled in
+      if !enabled { hovering = false }
+    }
+    .animation(.easeOut(duration: 0.12), value: activeHover)
   }
 }

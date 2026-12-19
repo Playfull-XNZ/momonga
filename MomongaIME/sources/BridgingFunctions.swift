@@ -7,7 +7,27 @@
 
 import Foundation
 
+func loadSafeRimeAPI(_ raw: UnsafeRawPointer?) -> RimeApi_stdbool {
+  var api = RimeApi_stdbool()
+  guard let rawPtr = raw else { return api }
+  let dataSize = rawPtr.load(as: Int32.self)
+  guard dataSize >= 0 else { return api }
+  let declaredBytes = Int(dataSize) + MemoryLayout<Int32>.size
+  let copyBytes = min(MemoryLayout<RimeApi_stdbool>.size, max(0, declaredBytes))
+  if copyBytes > 0 {
+    withUnsafeMutableBytes(of: &api) { dst in
+      if let base = dst.baseAddress {
+        memcpy(base, rawPtr, copyBytes)
+      }
+    }
+  }
+  return api
+}
+
+let sharedRimeAPI: RimeApi_stdbool = loadSafeRimeAPI(rime_get_api_stdbool())
+
 protocol DataSizeable {
+  init()
   // swiftlint:disable:next identifier_name
   var data_size: Int32 { get set }
 }
@@ -20,11 +40,9 @@ extension RimeModule: DataSizeable {}
 
 extension DataSizeable {
   static func rimeStructInit() -> Self {
-    let valuePointer = UnsafeMutablePointer<Self>.allocate(capacity: 1)
-    memset(valuePointer, 0, MemoryLayout<Self>.size)
-    var value = valuePointer.move()
-    valuePointer.deallocate()
-    let offset = MemoryLayout.size(ofValue: \Self.data_size)
+    // Imported C aggregates have a zero-initializing constructor.
+    var value = Self()
+    let offset = MemoryLayout<Int32>.size
     value.data_size = Int32(MemoryLayout<Self>.size - offset)
     return value
   }

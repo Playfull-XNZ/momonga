@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
 
 #if !MOMONGA_TESTS
@@ -7,9 +8,6 @@ import SwiftUI
 #endif
 @MainActor
 final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-  /// Posted by the Momonga input method menu.
-  static let openWindowNotification = Notification.Name("MomongaOpenWindowNotification")
-  static let controlNotification = Notification.Name("MomongaControlNotification")
   private static let windowAutosaveName = "MomongaWindow.v1"
 
   private var coordinator: DictationCoordinator!
@@ -17,24 +15,49 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   private var window: NSWindow?
   private var menuBarController: OptionalMenuBarController?
   private var cancellables: Set<AnyCancellable> = []
+  private var previousFrontmostApp: NSRunningApplication?
+  private var pendingAccessoryWork: DispatchWorkItem?
+  private var transition = AccessoryTransition()
+  private var windowCloseObserver: NSObjectProtocol?
+
+  private static var instanceLock: IMKEndpoint.InstanceLock = .unavailable
 
   static func main() {
     // Ignore SIGPIPE so closed loopback sockets or exited worker pipes return EPIPE cleanly.
     signal(SIGPIPE, SIG_IGN)
     let args = CommandLine.arguments
 
-    // Single instance: hand off to the running copy instead of registering a second hotkey.
+    // Single instance: serialize startup with an atomic non-blocking POSIX flock
+    // so concurrent launches never mutually exit or register duplicate hotkeys.
     let me = ProcessInfo.processInfo.processIdentifier
     let bundleID = Bundle.main.bundleIdentifier ?? "app.momonga.studio"
-    if let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-      .first(where: { $0.processIdentifier != me }) {
-      if !TrustedUpdate.launchesInBackground(args) {
-        DistributedNotificationCenter.default().postNotificationName(
-          openWindowNotification, object: nil, userInfo: nil, deliverImmediately: true
-        )
-        other.activate()
+
+    func handOffAndExit(to other: NSRunningApplication?) -> Never {
+      LaunchHandoff.forward(args) {
+        if let other, !other.isTerminated {
+          NSApplication.shared.yieldActivation(to: other)
+          other.activate()
+        }
       }
       exit(0)
+    }
+
+    let lockDirName = (bundleID.isEmpty || bundleID.contains("/")) ? "app.momonga.studio" : bundleID
+    let cache = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Caches", isDirectory: true)
+      .appendingPathComponent(lockDirName, isDirectory: true)
+    instanceLock = IMKEndpoint.studio.acquireInstanceLock(in: cache)
+    switch instanceLock {
+    case .acquired: break
+    case .alreadyLocked:
+      let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        .first(where: { $0.processIdentifier != me && !$0.isTerminated })
+      handOffAndExit(to: other)
+    case .unavailable:
+      if let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        .first(where: { $0.processIdentifier != me && !$0.isTerminated }) {
+        handOffAndExit(to: other)
+      }
     }
 
     let app = NSApplication.shared
@@ -53,6 +76,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     coordinator = DictationCoordinator()
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
+        || NSApp.modalWindow != nil
+        || QwenLocalModelManager.shared.activeInstallModelID != nil
+        || AppleSpeechModelManager.shared.activeInstallLocaleID != nil
     }
     coordinator.onRequestOpenHistory = { [weak self] in
       self?.openMainWindow(page: .home)
@@ -83,23 +109,41 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     DistributedNotificationCenter.default().addObserver(
       self,
       selector: #selector(handleOpenWindowNotification(_:)),
-      name: Self.openWindowNotification,
+      name: LaunchHandoff.openWindowNotification,
       object: nil,
       suspensionBehavior: .deliverImmediately
     )
     DistributedNotificationCenter.default().addObserver(
       self,
       selector: #selector(handleControlNotification(_:)),
-      name: Self.controlNotification,
+      name: LaunchHandoff.controlNotification,
       object: nil,
       suspensionBehavior: .deliverImmediately
     )
+    windowCloseObserver = NotificationCenter.default.addObserver(
+      forName: NSWindow.willCloseNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      MainActor.assumeIsolated {
+        guard let self,
+              let closingWindow = note.object as? NSWindow,
+              closingWindow !== self.window,
+              !closingWindow.isSheet,
+              closingWindow.level == .normal,
+              NSApp.activationPolicy() == .regular else { return }
+        self.scheduleAccessoryTransitionIfNoVisibleWindows()
+      }
+    }
 
-    // Run throttled (24h) silent update check shortly after startup if enabled, deferring while setup is open.
+    // Run throttled (24h) silent update check shortly after startup and periodically thereafter,
+    // deferring while onboarding is open and gating silent dictionary deploys on user idle.
     Task { @MainActor [weak self] in
       try? await Task.sleep(for: .seconds(4))
       guard let self, !self.nav.showOnboarding else { return }
-      WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: self.coordinator.settings)
+      WanxiangUpdateManager.shared.startAutoCheckSchedule { [weak self] in
+        self?.coordinator.settings ?? AppSettings()
+      }
     }
     nav.$showOnboarding
       .dropFirst()
@@ -108,7 +152,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         guard let self else { return }
-        WanxiangUpdateManager.shared.runAutoCheckIfNeeded(settings: self.coordinator.settings)
+        WanxiangUpdateManager.shared.startAutoCheckSchedule { [weak self] in
+          self?.coordinator.settings ?? AppSettings()
+        }
       }
       .store(in: &cancellables)
 
@@ -137,10 +183,23 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    if let observer = windowCloseObserver {
+      NotificationCenter.default.removeObserver(observer)
+      windowCloseObserver = nil
+    }
     DistributedNotificationCenter.default().removeObserver(self)
     coordinator?.prepareForTermination()
     QwenLocalModelManager.shared.cancelInstall()
-    QwenMLXWorkerManager.shared.unloadNow()
+    QwenMLXWorkerManager.shared.unloadSynchronously()
+    Self.instanceLock.release()
+    Self.instanceLock = .unavailable
+  }
+
+  func applicationDidResignActive(_ notification: Notification) {
+    previousFrontmostApp = nil
+    if transition.waiting {
+      completeDeferredAccessoryTransition()
+    }
   }
 
   @objc private func handleOpenWindowNotification(_ note: Notification) {
@@ -173,14 +232,26 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   func openMainWindow(page: StudioPage?) {
     guard coordinator != nil else { return }
     if let page { nav.selection = page }
+    transition = AccessoryTransition()
+    pendingAccessoryWork?.cancel()
+    pendingAccessoryWork = nil
+    if !NSApp.isActive,
+       let front = NSWorkspace.shared.frontmostApplication,
+       front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+      previousFrontmostApp = front
+    }
     NSApp.setActivationPolicy(.regular)
+    if NSApp.isHidden {
+      NSApp.unhideWithoutActivation()
+    }
     coordinator.refreshSystemStatus()
 
     let isNew = window == nil
     let win = window ?? makeWindow()
     window = win
+    win.orderFrontRegardless()
     win.makeKeyAndOrderFront(nil)
-    NSApp.activate()
+    NSApp.activate(ignoringOtherApps: true)
     if isNew {
       DispatchQueue.main.async { win.makeFirstResponder(nil) }
     }
@@ -239,8 +310,52 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     )
   }
 
+  private var windowsAllowAccessory: Bool {
+    AccessoryTransition.canClose(regular: NSApp.activationPolicy() == .regular, modal: NSApp.modalWindow != nil,
+                                 mainVisible: window?.isVisible == true, minimized: window?.isMiniaturized == true,
+                                 otherVisible: NSApp.windows.contains {
+      $0 !== window && $0.isVisible && !$0.isMiniaturized && !$0.isSheet && $0.level == .normal
+    })
+  }
+
+  private func completeDeferredAccessoryTransition() {
+    pendingAccessoryWork?.cancel()
+    pendingAccessoryWork = nil
+    let ready = windowsAllowAccessory
+    if transition.finish(ready: ready) { NSApp.setActivationPolicy(.accessory) }
+  }
+
+  private func scheduleAccessoryTransitionIfNoVisibleWindows() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let ready = self.windowsAllowAccessory
+      let target = self.previousFrontmostApp
+      let action = self.transition.close(ready: ready, active: NSApp.isActive, canReturn: target?.isTerminated == false)
+      switch action {
+      case .ignore: return
+      case .accessory:
+        self.previousFrontmostApp = nil
+        NSApp.setActivationPolicy(.accessory)
+      case .returnFocus, .hide:
+        self.previousFrontmostApp = nil
+        let fallback = DispatchWorkItem { [weak self] in
+          MainActor.assumeIsolated { self?.completeDeferredAccessoryTransition() }
+        }
+        self.pendingAccessoryWork = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: fallback)
+        if action == .returnFocus, let target, !target.isTerminated {
+          NSApp.yieldActivation(to: target)
+          target.activate()
+        } else {
+          NSApp.hide(nil)
+        }
+      }
+    }
+  }
+
   func windowWillClose(_ notification: Notification) {
-    NSApp.setActivationPolicy(.accessory)
+    guard (notification.object as? NSWindow) === window else { return }
+    scheduleAccessoryTransitionIfNoVisibleWindows()
   }
 
   // MARK: - Menu
@@ -451,6 +566,10 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
 
   @objc private func toggleDictation() {
     guard !coordinator.applyingConfiguration else { return }
+    if !coordinator.settings.dictationEnabled && AudioRecorder.authorizationStatus() != .authorized {
+      onOpenWindow(.recognition)
+      return
+    }
     coordinator.updateSettings { $0.dictationEnabled.toggle() }
   }
 
@@ -487,5 +606,28 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
 
   @objc private func openApp() {
     onOpenWindow(nil)
+  }
+}
+
+// AppKit can queue both the main and an auxiliary window's close callbacks in
+// the same run loop. Yield focus only once, even if both see an empty desktop.
+struct AccessoryTransition {
+  enum Action { case ignore, accessory, returnFocus, hide }
+  private(set) var waiting = false
+
+  static func canClose(regular: Bool, modal: Bool, mainVisible: Bool, minimized: Bool, otherVisible: Bool) -> Bool {
+    regular && !modal && !mainVisible && !minimized && !otherVisible
+  }
+
+  mutating func close(ready: Bool, active: Bool, canReturn: Bool) -> Action {
+    guard ready && !waiting else { return .ignore }
+    guard active else { return .accessory }
+    waiting = true
+    return canReturn ? .returnFocus : .hide
+  }
+
+  mutating func finish(ready: Bool) -> Bool {
+    defer { waiting = false }
+    return waiting && ready
   }
 }

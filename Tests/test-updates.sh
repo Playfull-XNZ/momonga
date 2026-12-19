@@ -25,8 +25,27 @@ for executable in 小飞鼠.app/Contents/MacOS/Momonga Momonga.app/Contents/MacO
 done
 COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/release.tar.gz" --format=ustar -C "$TMP" 小飞鼠.app Momonga.app
 COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/incomplete.tar.gz" --format=ustar -C "$TMP" 小飞鼠.app
+
+# Restrictive-mode fixtures (0700 dirs/executables, 0600 files, plus an external symlink)
+# to verify ReleaseVerifier.extractRelease and extractIME normalize bundle modes without following symlinks.
+printf 'secret' > "$TMP/outside-secret.txt"
+chmod 600 "$TMP/outside-secret.txt"
+mkdir -p "$TMP/restrictive/小飞鼠.app/Contents/MacOS" "$TMP/restrictive/Momonga.app/Contents/MacOS" "$TMP/restrictive/Momonga.app/Contents/Resources"
+printf 'app-bin' > "$TMP/restrictive/小飞鼠.app/Contents/MacOS/Momonga"
+printf 'ime-bin' > "$TMP/restrictive/Momonga.app/Contents/MacOS/MomongaIME"
+printf 'plist' > "$TMP/restrictive/小飞鼠.app/Contents/Info.plist"
+printf 'plist' > "$TMP/restrictive/Momonga.app/Contents/Info.plist"
+ln -s "$TMP/outside-secret.txt" "$TMP/restrictive/Momonga.app/Contents/Resources/link.txt"
+chmod 700 "$TMP/restrictive/小飞鼠.app/Contents/MacOS/Momonga" "$TMP/restrictive/Momonga.app/Contents/MacOS/MomongaIME"
+chmod 600 "$TMP/restrictive/小飞鼠.app/Contents/Info.plist" "$TMP/restrictive/Momonga.app/Contents/Info.plist"
+chmod 700 "$TMP/restrictive/小飞鼠.app/Contents/MacOS" "$TMP/restrictive/小飞鼠.app/Contents" "$TMP/restrictive/小飞鼠.app"
+chmod 700 "$TMP/restrictive/Momonga.app/Contents/Resources" "$TMP/restrictive/Momonga.app/Contents/MacOS" "$TMP/restrictive/Momonga.app/Contents" "$TMP/restrictive/Momonga.app"
+COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/restrictive-release.tar.gz" --format=ustar -C "$TMP/restrictive" 小飞鼠.app Momonga.app
+mkdir -p "$TMP/fake-studio.app/Contents/Resources"
+(cd "$TMP/restrictive" && /usr/bin/zip -q -X -y -r "$TMP/fake-studio.app/Contents/Resources/MomongaIME.zip" Momonga.app)
 cat > "$TMP/main.swift" <<'SWIFT'
 import CryptoKit
+import Darwin
 import Foundation
 
 func L(_ zh: String, _ en: String) -> String { en }
@@ -91,8 +110,19 @@ _ = try install(base, .wanxiangSchema)
 precondition(read("rime/custom_phrase.dict.yaml") == "modified")
 let table = "rime/dicts/jichu.dict.yaml"
 precondition(read(table) == read("nightly/jichu.dict.yaml"))
+// Simulate compiled build/ artifact strictly newer than original backup mtime;
+// WanxiangInstall.Rollback.restore() must bump restored YAML mtime above build/.
+let buildDir = file("rime/build")
+try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+let buildArtifact = buildDir.appendingPathComponent("default.yaml")
+try Data("compiled\n".utf8).write(to: buildArtifact)
+let buildTime = Date().addingTimeInterval(5)
+try FileManager.default.setAttributes([.modificationDate: buildTime], ofItemAtPath: buildArtifact.path)
 try undo.restore()
 precondition(read(table) == read("schema/dicts/jichu.dict.yaml"))
+let restoredMtime = try file(table).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+precondition(restoredMtime.timeIntervalSince1970.rounded(.down) > buildTime.timeIntervalSince1970.rounded(.down))
+try FileManager.default.removeItem(at: buildDir)
 
 let ice = PinyinScheme.ice
 let wanxiang = PinyinScheme.wanxiang
@@ -106,6 +136,15 @@ let custom = "patch:\r\n  schema_list:\r\n    - schema: wanxiang  # keep\r\n  me
 let changed = try ice.selecting(in: custom)
 let original = try wanxiang.selecting(in: changed)
 precondition(changed.contains("- schema: momonga_ice") && original == custom)
+// Non-ASCII / multi-byte comments + 4-space YAML must never crash or corrupt indices.
+let multiByte = "patch:\n    schema_list:\n        - schema: wanxiang  # 万象拼音 ✨\n    menu/page_size: 7\n"
+let switchedMultiByte = try ice.selecting(in: multiByte)
+precondition(switchedMultiByte.contains("        - schema: momonga_ice  # 万象拼音 ✨"))
+let backMultiByte = try wanxiang.selecting(in: switchedMultiByte)
+precondition(backMultiByte == multiByte)
+let fourSpaceEmptyList = "patch:\n    menu/page_size: 7\n"
+let fourSpaceInserted = try ice.selecting(in: fourSpaceEmptyList)
+precondition(fourSpaceInserted.contains("\n    schema_list: [{schema: momonga_ice}]"))
 let fromEmpty = try ice.selecting(in: "")
 let back = try wanxiang.selecting(in: fromEmpty)
 precondition(back == "patch:\n  schema_list: [{schema: wanxiang}]  # Momonga\n")
@@ -115,6 +154,10 @@ rejects { _ = try ice.selecting(in: "patch:\n  'schema_list/@0': {schema: other}
 let ownGrammar = "patch:\n  grammar/language: local\n"
 let unchanged = try PinyinScheme.configuringGrammar(in: ownGrammar, installed: false)
 precondition(unchanged == ownGrammar)
+// Unrelated grammar/* tuning must still allow disabling an uninstalled grammar model (preserving 4-space indent).
+let grammarTuning = "patch:\n    grammar/collocation_max_length: 5\n"
+let disabledWithTuning = try PinyinScheme.configuringGrammar(in: grammarTuning, installed: false)
+precondition(disabledWithTuning.contains("    grammar/language: null"))
 let disabled = try PinyinScheme.configuringGrammar(in: "patch: {}\n", installed: false)
 let enabled = try PinyinScheme.configuringGrammar(in: disabled, installed: true)
 precondition(disabled.contains("grammar/language: null") && enabled == "patch: {}\n")
@@ -138,6 +181,23 @@ print("Pinyin selection, model opt-in, patch preservation and rollback passed")
 
 let archive = file("release.tar.gz")
 let transactionID = UUID().uuidString
+// Verify TrustedUpdate.Swap stages IME outside ~/Library/Input Methods/.
+let fakeHome = file("fake-home")
+let fakeSwap = TrustedUpdate.Swap(
+  app: URL(fileURLWithPath: "/Applications/小飞鼠.app"),
+  ime: fakeHome.appendingPathComponent("Library/Input Methods/Momonga.app"),
+  home: fakeHome
+)
+precondition(!fakeSwap.imeStage.path.contains("/Library/Input Methods/"))
+precondition(fakeSwap.imeStage.path.hasPrefix(fakeHome.appendingPathComponent("Library/Application Support/Momonga/.update-").path))
+// Verify RimeDirectoryLock creates .momonga-rime.lock and supports reentrant calls without deadlock.
+let lockRoot = file("lock-rime")
+let lockOK = try RimeDirectoryLock.withLock(at: lockRoot) {
+  try RimeDirectoryLock.withLock(at: lockRoot) {
+    FileManager.default.fileExists(atPath: lockRoot.appendingPathComponent(RimeDirectoryLock.lockFilename).path)
+  }
+}
+precondition(lockOK)
 precondition(TrustedUpdate.launchesInBackground(["Momonga", "--momonga-update", transactionID]))
 precondition(TrustedUpdate.launchesInBackground(["Momonga", "--background", "--momonga-update", transactionID]))
 precondition(TrustedUpdate.launchesInBackground(["Momonga", "--background"]))
@@ -191,24 +251,138 @@ for path in ["小飞鼠.app/Contents/MacOS/Momonga", "Momonga.app/Contents/MacOS
   precondition(FileManager.default.isExecutableFile(atPath: unpacked.appendingPathComponent(path).path))
 }
 rejects { try ReleaseVerifier.extractRelease(file("incomplete.tar.gz"), to: file("incomplete")) }
+
+// Verify ReleaseVerifier.extractRelease and extractIME normalize 0700/0600 entries to 0755/0644
+// without following symlinks outside the bundle.
+func posixMode(_ url: URL) -> UInt16 {
+  let attrs = try! FileManager.default.attributesOfItem(atPath: url.path)
+  return (attrs[.posixPermissions] as! NSNumber).uint16Value & 0o777
+}
+let previousUmask = umask(0o077)
+do {
+  defer { _ = umask(previousUmask) }
+  let normRelease = file("norm-release")
+  try ReleaseVerifier.extractRelease(file("restrictive-release.tar.gz"), to: normRelease)
+  precondition(posixMode(normRelease.appendingPathComponent("小飞鼠.app")) == 0o755)
+  precondition(posixMode(normRelease.appendingPathComponent("小飞鼠.app/Contents/MacOS/Momonga")) == 0o755)
+  precondition(posixMode(normRelease.appendingPathComponent("小飞鼠.app/Contents/Info.plist")) == 0o644)
+  precondition(posixMode(normRelease.appendingPathComponent("Momonga.app")) == 0o755)
+  precondition(posixMode(normRelease.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o755)
+  precondition(posixMode(normRelease.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o644)
+  precondition(posixMode(file("outside-secret.txt")) == 0o600)
+
+  // Confirm raw ditto preserves restrictive 0700/0600 modes, whereas extractIME normalizes them before verify().
+  let rawIME = file("raw-ime")
+  try FileManager.default.createDirectory(at: rawIME, withIntermediateDirectories: true)
+  try ReleaseVerifier.run("/usr/bin/ditto", ["-xk", file("fake-studio.app/Contents/Resources/MomongaIME.zip").path, rawIME.path])
+  precondition(posixMode(rawIME.appendingPathComponent("Momonga.app")) == 0o700)
+  precondition(posixMode(rawIME.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o700)
+  precondition(posixMode(rawIME.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o600)
+
+  let normIME = file("norm-ime")
+  try FileManager.default.createDirectory(at: normIME, withIntermediateDirectories: true)
+  let dummyIdentity = ReleaseVerifier.Identity(team: "TEST", version: "1.3.0", build: 1, development: true, architecture: .current)
+  rejects { _ = try ReleaseVerifier.extractIME(from: file("fake-studio.app"), identity: dummyIdentity, to: normIME, assess: false) }
+  precondition(posixMode(normIME.appendingPathComponent("Momonga.app")) == 0o755)
+  precondition(posixMode(normIME.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o755)
+  precondition(posixMode(normIME.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o644)
+  precondition(posixMode(file("outside-secret.txt")) == 0o600)
+}
+
+// Verify normalizePermissions: false preserves stored 0700/0600 archive modes under umask(0o000)
+// so release packaging detects defective bundle permissions rather than masking them.
+let savedAuditMask = umask(0o000)
+do {
+  defer { _ = umask(savedAuditMask) }
+  let unnormRelease = file("unnorm-release")
+  try ReleaseVerifier.extractRelease(file("restrictive-release.tar.gz"), to: unnormRelease, normalizePermissions: false)
+  precondition(posixMode(unnormRelease.appendingPathComponent("小飞鼠.app")) == 0o700)
+  precondition(posixMode(unnormRelease.appendingPathComponent("小飞鼠.app/Contents/MacOS/Momonga")) == 0o700)
+  precondition(posixMode(unnormRelease.appendingPathComponent("小飞鼠.app/Contents/Info.plist")) == 0o600)
+  precondition(posixMode(unnormRelease.appendingPathComponent("Momonga.app")) == 0o700)
+  precondition(posixMode(unnormRelease.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o700)
+  precondition(posixMode(unnormRelease.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o600)
+
+  let unnormIME = file("unnorm-ime")
+  try FileManager.default.createDirectory(at: unnormIME, withIntermediateDirectories: true)
+  let dummyIdentity = ReleaseVerifier.Identity(team: "TEST", version: "1.3.0", build: 1, development: true, architecture: .current)
+  rejects {
+    _ = try ReleaseVerifier.extractIME(
+      from: file("fake-studio.app"),
+      identity: dummyIdentity,
+      to: unnormIME,
+      assess: false,
+      normalizePermissions: false
+    )
+  }
+  precondition(posixMode(unnormIME.appendingPathComponent("Momonga.app")) == 0o700)
+  precondition(posixMode(unnormIME.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o700)
+  precondition(posixMode(unnormIME.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o600)
+}
+
 try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encoding: .utf8)
-print("Backups, dictionaries, GitHub assets, signed tarball extraction and rollback tests passed")
+print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode normalization and rollback tests passed")
 SWIFT
 swiftc -larchive Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
-# Replace LaunchServices with a shell function. The synthetic apps contain
-# only a status probe. No GUI or system input method process is involved.
-for kind in success failure; do
+# Replace LaunchServices (`open` and `lsregister`) with local stubs.
+# No GUI or system input method process is involved.
+FAKE_LSREGISTER="$TMP/fake-lsregister"
+cat > "$FAKE_LSREGISTER" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$LSREG_LOG"
+case "$1" in
+  -u) echo "Forbidden lsregister -u invocation" >&2; exit 99 ;;
+  -f) exit 0 ;;
+  *) echo "Unexpected lsregister args: $*" >&2; exit 98 ;;
+esac
+SH
+chmod +x "$FAKE_LSREGISTER"
+
+for kind in success deploying failure; do
   stage="$TMP/$kind"
-  mkdir -p "$stage/app" "$stage/ime" "$stage/a/next.app" "$stage/i/next.app/Contents/MacOS"
+  mkdir -p "$stage/app" "$stage/ime" "$stage/a/next.app" "$stage/i/next.app/Contents/MacOS" "$stage/tmp"
   touch "$stage/app/old" "$stage/ime/old"
+  printf '0\n' > "$stage/tmp/momonga_ime_launch.json"
   probe="$stage/i/next.app/Contents/MacOS/MomongaIME"
-  printf '#!/bin/sh\nexit 0\n' > "$probe"
-  if [[ "$kind" = failure ]]; then printf '#!/bin/sh\nexit 1\n' > "$probe"; fi
+  if [[ "$kind" = success ]]; then
+    printf '#!/bin/sh\nexit 0\n' > "$probe"
+  elif [[ "$kind" = deploying ]]; then
+    # Return exit code 2 (deploying) 3 times, then 0 (healthy).
+    cat > "$probe" <<SH
+#!/bin/sh
+if [ "\$1" = "--health-check" ]; then
+  c=0
+  [ -f "$stage/deploy-count" ] && c=\$(cat "$stage/deploy-count")
+  c=\$((c+1))
+  echo "\$c" > "$stage/deploy-count"
+  if [ "\$c" -le 3 ]; then exit 2; fi
+fi
+exit 0
+SH
+  else
+    # Failure probe simulates a newly written crash-loop marker before failing health check.
+    cat > "$probe" <<SH
+#!/bin/sh
+if [ "\$1" = "--health-check" ]; then
+  printf '9999999999999\n' > "$stage/tmp/momonga_ime_launch.json"
+  exit 1
+fi
+exit 0
+SH
+  fi
   chmod +x "$probe"
-  if /bin/sh -c 'open() {
+  lsreg_log="$stage/lsreg.log"
+  : > "$lsreg_log"
+  if TMPDIR="$stage/tmp/" LSREGISTER="$FAKE_LSREGISTER" LSREG_LOG="$lsreg_log" /bin/sh -c 'open() {
       if [ "$1" != -g ]; then echo "Unexpected foreground launch" >&2; exit 2; fi
+      if [ "$2" = "$ime" ]; then
+        if [ -e "${TMPDIR%/}/momonga_ime_launch.json" ]; then
+          echo "momonga_ime_launch.json was not cleared before launching IME" >&2
+          exit 3
+        fi
+      fi
       if [ "$2" = "$app" ]; then
         if [ "$3" != --args ] || [ "$4" != --background ]; then exit 2; fi
         if [ "$#" = 6 ] && [ "$5" = --momonga-update ] && [ "$6" = "$id" ]; then
@@ -218,9 +392,165 @@ for kind in success failure; do
       fi
     }
     . "$8"' fixture "$stage/app" "$stage/ime" "$stage/a" "$stage/i" sample 99999999 0 "$TMP/swap.sh"; then
-    [[ "$kind" = success && "$(cat "$stage/app/relaunch")" = 6 && ! -e "$stage/app/old" && ! -e "$stage/ime/old" && ! -d "$stage/a" && ! -d "$stage/i" ]]
+    [[ ( "$kind" = success || "$kind" = deploying ) && "$(cat "$stage/app/relaunch")" = 6 && ! -e "$stage/app/old" && ! -e "$stage/ime/old" && ! -d "$stage/a" && ! -d "$stage/i" ]]
+    grep -Fx -- "-f $stage/ime" "$lsreg_log" >/dev/null
+    ! grep -q -- "-u" "$lsreg_log"
+    if [[ "$kind" = deploying ]]; then
+      [[ "$(cat "$stage/deploy-count")" -ge 4 ]]
+    fi
   else
     [[ "$kind" = failure && "$(cat "$stage/app/relaunch")" = 4 && -e "$stage/app/old" && -e "$stage/ime/old" && "$(cat "$stage/a/state")" = rolled-back ]]
+    [[ ! -e "$stage/tmp/momonga_ime_launch.json" ]]
+    # Both forward swap and rollback must call lsregister -f (at least 2 invocations, never -u).
+    [[ "$(grep -Fxc -- "-f $stage/ime" "$lsreg_log")" -ge 2 ]]
+    ! grep -q -- "-u" "$lsreg_log"
   fi
 done
-echo "Joint installer success and rollback tests passed"
+
+# Compile shared mock IME binary for live-process stop_ime and rollback-wait tests.
+cat > "$TMP/mock_ime.c" <<'C'
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t got_term = 0;
+static void on_term(int sig) { (void)sig; got_term = 1; }
+int main(int argc, char **argv) {
+  const char *pidfile = argc > 2 ? argv[2] : getenv("MOCK_IME_PIDFILE");
+  const char *exitedfile = argc > 3 ? argv[3] : getenv("MOCK_IME_EXITED");
+  if (argc > 1 && strcmp(argv[1], "--serve") == 0) {
+    signal(SIGTERM, on_term);
+    FILE *f = pidfile ? fopen(pidfile, "w") : NULL;
+    if (f) { fprintf(f, "%d\n", getpid()); fclose(f); }
+    for (int i = 0; i < 400 && !got_term; i++) usleep(50000);
+    const char *delay_us = getenv("MOCK_IME_EXIT_DELAY_US");
+    if (delay_us && atoi(delay_us) > 0) usleep((useconds_t)atoi(delay_us));
+    FILE *e = exitedfile ? fopen(exitedfile, "w") : NULL;
+    if (e) { fprintf(e, "exited\n"); fclose(e); }
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "--quit") == 0) {
+    FILE *f = pidfile ? fopen(pidfile, "r") : NULL;
+    int pid = 0;
+    if (f) { fscanf(f, "%d", &pid); fclose(f); }
+    if (pid > 1) kill(pid, SIGTERM);
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "--health-check") == 0) {
+    return getenv("MOCK_IME_HEALTHY") ? 0 : 1;
+  }
+  return 0;
+}
+C
+/usr/bin/cc -O2 "$TMP/mock_ime.c" -o "$TMP/mock_ime"
+
+# Verify live-oldime swap terminates a real pre-existing IME process via stop_ime "$oldime"
+# AND post-mv stop_ime 0 terminates a late-respawned pre-swap IME before launching the new bundle.
+stage="$TMP/live-oldime"
+mkdir -p "$stage/app" "$stage/ime/Contents/MacOS" "$stage/a/next.app" "$stage/i/next.app/Contents/MacOS" "$stage/tmp"
+touch "$stage/app/old" "$stage/ime/old"
+cp "$TMP/mock_ime" "$stage/ime/Contents/MacOS/MomongaIME"
+cp "$TMP/mock_ime" "$stage/i/next.app/Contents/MacOS/MomongaIME"
+chmod +x "$stage/ime/Contents/MacOS/MomongaIME" "$stage/i/next.app/Contents/MacOS/MomongaIME"
+"$stage/ime/Contents/MacOS/MomongaIME" --serve "$stage/old.pid" "$stage/old.exited" >/dev/null 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -s "$stage/old.pid" ] && break
+  sleep 0.05
+done
+old_ime_pid="$(cat "$stage/old.pid")"
+kill -0 "$old_ime_pid" 2>/dev/null
+lsreg_log="$stage/lsreg.log"
+: > "$lsreg_log"
+TMPDIR="$stage/tmp/" LSREGISTER="$FAKE_LSREGISTER" LSREG_LOG="$lsreg_log" \
+  MOCK_IME_HEALTHY=1 STAGE_DIR="$stage" OLD_IME_PID="$old_ime_pid" \
+  /bin/sh -c '
+    mv() {
+      if [ "$1" = "$ime" ] && [ "$2" = "$i/previous.app" ]; then
+        if kill -0 "$OLD_IME_PID" 2>/dev/null || [ ! -f "$STAGE_DIR/old.exited" ]; then
+          echo "stop_ime failed to terminate pre-existing oldime before mv" >&2
+          exit 4
+        fi
+        # Simulate imklaunchagent respawning the pre-swap IME binary right before mv.
+        "$ime/Contents/MacOS/MomongaIME" --serve "$STAGE_DIR/respawn.pid" "$STAGE_DIR/respawn.exited" >/dev/null 2>&1 &
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+          [ -s "$STAGE_DIR/respawn.pid" ] && break
+          sleep 0.05
+        done
+      fi
+      /bin/mv "$@"
+    }
+    open() {
+      if [ "$1" != -g ]; then echo "Unexpected foreground launch" >&2; exit 2; fi
+      if [ "$2" = "$ime" ]; then
+        rpid="$(cat "$STAGE_DIR/respawn.pid" 2>/dev/null || true)"
+        if [ -z "$rpid" ] || kill -0 "$rpid" 2>/dev/null || [ ! -f "$STAGE_DIR/respawn.exited" ]; then
+          echo "post-mv stop_ime 0 failed to stop late-respawned pre-swap IME" >&2
+          exit 5
+        fi
+      fi
+      if [ "$2" = "$app" ]; then
+        if [ "$3" != --args ] || [ "$4" != --background ]; then exit 2; fi
+        if [ "$#" = 6 ] && [ "$5" = --momonga-update ] && [ "$6" = "$id" ]; then
+          echo "$$" > "$a/ready"
+        elif [ "$#" != 4 ]; then exit 2; fi
+        echo "$#" > "$app/relaunch"
+      fi
+    }
+    . "$8"' fixture "$stage/app" "$stage/ime" "$stage/a" "$stage/i" sample 99999999 "$old_ime_pid" "$TMP/swap.sh"
+[[ "$(cat "$stage/app/relaunch")" = 6 && ! -e "$stage/app/old" && ! -e "$stage/ime/old" && ! -d "$stage/a" && ! -d "$stage/i" ]]
+[[ -f "$stage/old.exited" && -f "$stage/respawn.exited" ]]
+respawn_pid="$(cat "$stage/respawn.pid")"
+! kill -0 "$old_ime_pid" 2>/dev/null
+! kill -0 "$respawn_pid" 2>/dev/null
+
+# Verify rollback() waits for a live MomongaIME binary to exit on --quit BEFORE swapping failed.app out,
+# AND post-restore stop_ime 0 terminates any late-respawned failed IME before relaunching the restored bundle.
+stage="$TMP/rollback-wait"
+mkdir -p "$stage/app" "$stage/ime" "$stage/a/next.app" "$stage/i/next.app/Contents/MacOS" "$stage/tmp"
+touch "$stage/app/old" "$stage/ime/old"
+cp "$TMP/mock_ime" "$stage/i/next.app/Contents/MacOS/MomongaIME"
+chmod +x "$stage/i/next.app/Contents/MacOS/MomongaIME"
+lsreg_log="$stage/lsreg.log"
+: > "$lsreg_log"
+if TMPDIR="$stage/tmp/" LSREGISTER="$FAKE_LSREGISTER" LSREG_LOG="$lsreg_log" \
+   MOCK_IME_PIDFILE="$stage/live.pid" MOCK_IME_EXITED="$stage/live.exited" MOCK_IME_EXIT_DELAY_US=400000 \
+   STAGE_DIR="$stage" \
+   /bin/sh -c '
+     mv() {
+       if [ "$1" = "$ime" ] && [ "$2" = "$i/failed.app" ]; then
+         # Simulate imklaunchagent respawning the failing IME binary right before restore swaps it out.
+         MOCK_IME_EXIT_DELAY_US=0 "$ime/Contents/MacOS/MomongaIME" --serve "$STAGE_DIR/late.pid" "$STAGE_DIR/late.exited" >/dev/null 2>&1 &
+         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+           [ -s "$STAGE_DIR/late.pid" ] && break
+           sleep 0.05
+         done
+       fi
+       /bin/mv "$@"
+     }
+     open() {
+       if [ "$1" != -g ]; then exit 2; fi
+       if [ "$2" = "$ime" ]; then
+         if [ -f "$STAGE_DIR/late.pid" ]; then
+           lpid="$(cat "$STAGE_DIR/late.pid")"
+           if kill -0 "$lpid" 2>/dev/null || [ ! -f "$STAGE_DIR/late.exited" ]; then
+             echo "rollback post-restore stop_ime 0 failed to stop late-respawned IME" >&2
+             exit 6
+           fi
+         elif [ -x "$ime/Contents/MacOS/MomongaIME" ] && [ ! -f "$MOCK_IME_PIDFILE" ]; then
+           "$ime/Contents/MacOS/MomongaIME" --serve >/dev/null 2>&1 &
+           for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$MOCK_IME_PIDFILE" ] && break; sleep 0.05; done
+         fi
+       fi
+       if [ "$2" = "$app" ]; then echo "$#" > "$app/relaunch"; fi
+     }
+     . "$8"' fixture "$stage/app" "$stage/ime" "$stage/a" "$stage/i" sample 99999999 0 "$TMP/swap.sh"; then
+  echo "Expected rollback-wait test to roll back" >&2
+  exit 1
+fi
+[[ "$(cat "$stage/a/state")" = rolled-back && -e "$stage/ime/old" && -f "$stage/live.exited" && -f "$stage/late.exited" ]]
+live_pid="$(cat "$stage/live.pid")"
+late_pid="$(cat "$stage/late.pid")"
+! kill -0 "$live_pid" 2>/dev/null
+! kill -0 "$late_pid" 2>/dev/null
+echo "Joint installer success, deploying-wait, launch-guard, lsregister, live-oldime, post-mv stop_ime and rollback-wait tests passed"

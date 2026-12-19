@@ -5,16 +5,19 @@
 //  Created by Leo Liu on 5/10/24.
 //
 
+import Darwin
 import Foundation
 import InputMethodKit
 
 @main
 struct SquirrelApp {
-  static let userDir = if let pwuid = getpwuid(getuid()) {
-    URL(fileURLWithFileSystemRepresentation: pwuid.pointee.pw_dir, isDirectory: true, relativeTo: nil).appending(components: "Library", "Rime")
+  private static let homeDir: URL = if let pwuid = getpwuid(getuid()) {
+    URL(fileURLWithFileSystemRepresentation: pwuid.pointee.pw_dir, isDirectory: true, relativeTo: nil)
   } else {
-    try! FileManager.default.url(for: .libraryDirectory, in: .userDomainMask, appropriateFor: nil, create: false).appendingPathComponent("Rime", isDirectory: true)
+    FileManager.default.homeDirectoryForCurrentUser
   }
+  static let userDir = homeDir.appending(components: "Library", "Rime")
+  static let cacheDir = homeDir.appending(components: "Library", "Caches", "app.momonga.inputmethod.Momonga")
   static let appDir: URL = {
     if Bundle.main.bundleURL.pathExtension == "app" {
       return Bundle.main.bundleURL
@@ -26,7 +29,7 @@ struct SquirrelApp {
 
   // swiftlint:disable:next cyclomatic_complexity
   static func main() {
-    let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
+    let rimeAPI: RimeApi_stdbool = sharedRimeAPI
 
     let handled = autoreleasepool {
       let installer = SquirrelInstaller()
@@ -113,15 +116,29 @@ struct SquirrelApp {
         case "--health-check", "--getascii":
           let health = args[1] == "--health-check"
           let nonce = UUID().uuidString
+          let expectedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
           var responseReceived = false
           var asciiStatus = ""
+          var healthExitCode: Int32 = 1
           let observer = DistributedNotificationCenter.default().addObserver(
             forName: .init(health ? "MomongaHealthReply" : "MomongaASCIIModeResponse"),
             object: nil,
             queue: .main
           ) { notification in
             if let status = notification.object as? String {
-              if health && (status != nonce || notification.userInfo?["version"] as? String != Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) { return }
+              if health {
+                guard status == nonce,
+                      notification.userInfo?["version"] as? String == expectedVersion else { return }
+                let deploying = (notification.userInfo?["deploying"] as? Bool) == true
+                let ok = (notification.userInfo?["ok"] as? Bool) ?? !deploying
+                if deploying {
+                  healthExitCode = 2
+                } else if ok {
+                  healthExitCode = 0
+                } else {
+                  healthExitCode = 1
+                }
+              }
               asciiStatus = status
               responseReceived = true
             }
@@ -132,7 +149,12 @@ struct SquirrelApp {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
           }
           DistributedNotificationCenter.default().removeObserver(observer)
-          if health && !responseReceived { exit(1) }
+          if health {
+            if !responseReceived || healthExitCode == 1 { exit(1) }
+            if healthExitCode == 2 { exit(2) }
+            print(asciiStatus)
+            return true
+          }
           if responseReceived {
             print(asciiStatus)
           } else {
@@ -156,46 +178,39 @@ struct SquirrelApp {
       return
     }
 
-    // Guard against duplicate MomongaIME launches (e.g. accidental CLI/open invocation):
-    // a short-lived second IMKServer overwrites imklaunchagent's XPC endpoint and then wipes it on exit,
-    // leaving sandboxed/XPC apps (Safari, Settings, Momonga) with NO Endpoint until restart.
-    if let bundleId = Bundle.main.bundleIdentifier {
-      let myPID = getpid()
-      let hasLiveSibling = NSRunningApplication
-        .runningApplications(withBundleIdentifier: bundleId)
-        .contains { $0.processIdentifier != myPID && !$0.isTerminated }
-      if hasLiveSibling {
-        return
-      }
-    }
+    // An extra IMKServer overwrites the XPC endpoint, then removes it on exit.
+    // A losing launcher may still appear in LaunchServices while it exits. Checking
+    // the process list again here would let both contenders abandon startup.
+    let lock = IMKEndpoint.ime.acquireInstanceLock(in: cacheDir)
+    guard case .acquired = lock else { return }
+    defer { lock.release() }
 
     autoreleasepool {
       let main = Bundle.main
       let connectionName = main.object(forInfoDictionaryKey: "InputMethodConnectionName") as! String
-      let server = IMKServer(name: connectionName, bundleIdentifier: main.bundleIdentifier!)
       let app = NSApplication.shared
       let delegate = SquirrelApplicationDelegate()
       app.delegate = delegate
       app.setActivationPolicy(.accessory)
+      let server = IMKServer(name: connectionName, bundleIdentifier: main.bundleIdentifier!)
+
+      // Start the dictation bridge socket early before heavy Rime maintenance so v2.sock is
+      // listening within ~20ms of launch.
+      delegate.startDictationBridgeIfNeeded()
 
       // OpenCC uses relative dictionary paths from SharedSupport.
       FileManager.default.changeCurrentDirectoryPath(main.sharedSupportPath!)
 
-      if NSApp.squirrelAppDelegate.problematicLaunchDetected() {
-        print("Problematic launch detected!")
-        let args = ["Momonga restarted unexpectedly. Check your input method configuration."]
-        let task = Process()
-        task.executableURL = "/usr/bin/say".withCString { dir in
-          URL(fileURLWithFileSystemRepresentation: dir, isDirectory: false, relativeTo: nil)
-        }
-        task.arguments = args
-        try? task.run()
-      } else {
-        NSApp.squirrelAppDelegate.setupRime()
-        NSApp.squirrelAppDelegate.startRime(fullCheck: false)
-        NSApp.squirrelAppDelegate.loadSettings()
-        print("Momonga input method started.")
+      let problematic = delegate.problematicLaunchDetected()
+      if problematic {
+        print("Problematic launch detected — starting Rime without auto-maintenance.")
       }
+      // Never skip setupRime()/initialize/loadSettings(): skipping Rime setup turns MomongaIME
+      // into a permanent zombie where typing and Redeploy both fail.
+      delegate.setupRime()
+      delegate.startRime(fullCheck: false, skipMaintenance: problematic)
+      delegate.loadSettings()
+      print(problematic ? "Momonga input method started (safe mode)." : "Momonga input method started.")
 
       withExtendedLifetime(server) {
         app.run()

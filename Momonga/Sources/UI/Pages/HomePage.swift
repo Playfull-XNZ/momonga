@@ -3,25 +3,76 @@ import AVFoundation
 import Carbon
 import SwiftUI
 
+// Keep one immutable snapshot while the feed is visible. Array equality short-circuits
+// for shared storage, and full equality detects edits that keep the same record IDs.
+final class HistoryIndex {
+  private var records: [DictationRecord] = []
+  private var matches: [DictationRecord] = []
+  private var search: String?
+  private var locale: Locale?
+  private var calendar: Calendar?
+  private var day: DateInterval?
+  private var today = 0
+  private var characters = 0
+
+  typealias Result = (today: Int, characters: Int, filtered: [DictationRecord])
+
+  func read(_ history: [DictationRecord], query: String, now: Date = Date(), calendar: Calendar = .current) -> Result {
+    let changed = records != history
+    if changed {
+      records = history
+      characters = history.reduce(0) { $0 + $1.finalText.count }
+    }
+    if changed || self.calendar != calendar || day.map({ now < $0.start || now >= $0.end }) != false {
+      self.calendar = calendar
+      day = calendar.dateInterval(of: .day, for: now)
+      today = history.count { record in
+        guard let day else { return calendar.isDate(record.timestamp, inSameDayAs: now) }
+        return record.timestamp >= day.start && record.timestamp < day.end
+      }
+    }
+    let text = query.trimmingCharacters(in: .whitespaces)
+    if changed || text != search || locale != .current {
+      locale = .current
+      search = text
+      matches = text.isEmpty ? history : history.filter {
+        $0.finalText.localizedCaseInsensitiveContains(text) || $0.rawText.localizedCaseInsensitiveContains(text) ||
+          $0.appName.localizedCaseInsensitiveContains(text)
+      }
+    }
+    return (today, characters, matches)
+  }
+}
+
+enum InputMethodStatus {
+  case unknown, running, stopped
+
+  mutating func refresh(pid: pid_t?) { self = pid == nil ? .stopped : .running }
+  var showsWarning: Bool { self == .stopped }
+}
+
 struct HomePage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var ledger = UsageLedgerStore.shared
   @State private var query = ""
+  @State private var index = HistoryIndex()
   @State private var currentPage = 1
   @State private var scrollTrigger = 0
   @State private var confirmClearHistory = false
-  @State private var inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
+  @State private var inputMethodStatus = InputMethodStatus.unknown
 
   private let pageSize = 20
 
   var body: some View {
+    // Invalidate the previous snapshot even when the empty state replaces the feed.
+    let result = index.read(coordinator.history, query: query)
     Group {
       if coordinator.history.isEmpty {
-        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, inputMethodRunning: inputMethodRunning)
+        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, inputMethodStatus: inputMethodStatus)
       } else {
-        feed
+        feed(result)
       }
     }
     .onAppear(perform: refreshRuntimeStatus)
@@ -29,22 +80,25 @@ struct HomePage: View {
       refreshRuntimeStatus()
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
-      inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
+      inputMethodStatus.refresh(pid: RimeConfigManager.shared.inputMethodPID())
     }
     .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
-      inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
+      inputMethodStatus.refresh(pid: RimeConfigManager.shared.inputMethodPID())
     }
   }
 
   private func refreshRuntimeStatus() {
     coordinator.refreshSystemStatus()
-    inputMethodRunning = RimeConfigManager.shared.inputMethodPID() != nil
+    inputMethodStatus.refresh(pid: RimeConfigManager.shared.inputMethodPID())
   }
 
   // MARK: Feed
 
-  private var feed: some View {
-    Page(
+  private func feed(_ result: HistoryIndex.Result) -> some View {
+    let filtered = result.filtered
+    let totalPages = max(1, (filtered.count + pageSize - 1) / pageSize)
+    let summary = summary(todayCount: result.today, chars: result.characters)
+    return Page(
       title: L("听写记录", "Dictation History"),
       subtitle: coordinator.settings.dictationEnabled
         ? summary
@@ -90,8 +144,6 @@ struct HomePage: View {
           .help(L("更多选项", "More Options"))
         }
 
-        let filtered = filteredRecords
-        let totalPages = max(1, (filtered.count + pageSize - 1) / pageSize)
         let safePage = min(max(1, currentPage), totalPages)
         let groups = groupedRecords(from: filtered, page: safePage)
         let trimmedQuery = query.trimmingCharacters(in: .whitespaces)
@@ -162,12 +214,10 @@ struct HomePage: View {
     .onChange(of: query) { _, _ in
       currentPage = 1
     }
-    .onChange(of: coordinator.history.count) { _, _ in
-      let pages = max(1, (filteredRecords.count + pageSize - 1) / pageSize)
-      if currentPage > pages {
-        currentPage = pages
-      }
+    .onChange(of: totalPages) { _, pages in
+      if currentPage > pages { currentPage = pages }
     }
+    .onDisappear { index = HistoryIndex() }
     .alert(L("清空全部听写记录？", "Clear All Dictation History?"), isPresented: $confirmClearHistory) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("清空记录", "Clear History"), role: .destructive) {
@@ -286,7 +336,7 @@ struct HomePage: View {
         action: { nav.selection = .voice }
       )
     }
-    if !inputMethodRunning {
+    if inputMethodStatus.showsWarning {
       return FeedWarning(
         symbol: "keyboard",
         tint: .warn,
@@ -299,22 +349,13 @@ struct HomePage: View {
     return nil
   }
 
-  private var summary: String {
-    let todayCount = coordinator.history.filter { Calendar.current.isDateInToday($0.timestamp) }.count
-    let chars = coordinator.history.reduce(0) { $0 + $1.finalText.count }
+  private func summary(todayCount: Int, chars: Int) -> String {
     let todayEn = todayCount == 1 ? "1 entry today" : "\(todayCount) entries today"
     let charsEn = chars == 1 ? "1 character" : "\(chars.formatted()) characters"
     return L("今天 \(todayCount) 条 · 共 \(chars.formatted()) 字", "\(todayEn) · \(charsEn)")
   }
 
   private struct DayGroup { let title: String; var records: [DictationRecord] }
-
-  private var filteredRecords: [DictationRecord] {
-    let q = query.trimmingCharacters(in: .whitespaces)
-    return coordinator.history.filter { r in
-      q.isEmpty || r.finalText.localizedCaseInsensitiveContains(q) || r.rawText.localizedCaseInsensitiveContains(q) || r.appName.localizedCaseInsensitiveContains(q)
-    }
-  }
 
   private func groupedRecords(from filtered: [DictationRecord], page: Int) -> [DayGroup] {
     let start = (page - 1) * pageSize
@@ -889,7 +930,7 @@ private struct ReadyPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
   @ObservedObject var ledger: UsageLedgerStore
-  let inputMethodRunning: Bool
+  let inputMethodStatus: InputMethodStatus
   @ObservedObject private var qwenModels = QwenLocalModelManager.shared
   @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
   @State private var practice = ""
@@ -926,7 +967,7 @@ private struct ReadyPage: View {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
     if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
     if coordinator.micAuthStatus != .authorized { return L("需要麦克风权限", "Microphone Access Required") }
-    if !inputMethodRunning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
+    if inputMethodStatus.showsWarning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")
   }
 
@@ -1015,11 +1056,18 @@ private struct ReadyPage: View {
           FormSection(L("状态", "Status")) {
             HStack(spacing: 12) {
               micTile
+              let (imValue, imColor): (String, Color) = {
+                switch inputMethodStatus {
+                case .running: return (L("运行中", "Running"), .ok)
+                case .stopped: return (L("未运行", "Not Running"), .warn)
+                case .unknown: return ("—", .secondary)
+                }
+              }()
               StatusTile(
                 symbol: "keyboard",
                 title: L("小飞鼠输入法", "Momonga Input Method"),
-                value: inputMethodRunning ? L("运行中", "Running") : L("未运行", "Not Running"),
-                color: inputMethodRunning ? .ok : .warn
+                value: imValue,
+                color: imColor
               ) { nav.selection = .inputMethod }
             }
           }
@@ -1051,7 +1099,12 @@ private struct ReadyPage: View {
     Card {
       HStack(alignment: .center, spacing: 0) {
         VStack(spacing: 10) {
-          KeyCapsRow(parts: coordinator.preferredHotKey.keyParts, size: .large)
+          ViewThatFits(in: .horizontal) {
+            KeyCapsRow(parts: coordinator.preferredHotKey.keyParts, size: .large).fixedSize()
+            KeyCapsRow(parts: coordinator.preferredHotKey.keyParts, size: .regular).fixedSize()
+            KeyCapsRow(parts: coordinator.preferredHotKey.keyParts, size: .small)
+          }
+          .padding(.horizontal, 12)
           Text(settings.dictationEnabled ? settings.effectiveTrigger(for: coordinator.preferredHotKey).caption : L("听写已关闭", "Dictation Off"))
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
@@ -1060,6 +1113,7 @@ private struct ReadyPage: View {
         }
         .opacity(settings.dictationEnabled ? 1 : 0.5)
         .frame(minWidth: 180, idealWidth: 224, maxWidth: 244, minHeight: 145, maxHeight: 145)
+        .clipped()
         .background(
           RoundedRectangle(cornerRadius: Metrics.innerWellRadius, style: .continuous)
             .fill(Color.fillSubtle)
@@ -1221,8 +1275,6 @@ private struct CostSummaryButton: View {
   @Environment(\.displayScale) private var displayScale
 
   private var currency: BillingCurrency { coordinator.settings.displayCurrency }
-  private var today: UsageLedgerStore.PeriodSummary { ledger.todaySummary(in: currency) }
-  private var month: UsageLedgerStore.PeriodSummary { ledger.monthSummary(in: currency) }
 
   private var currencyBinding: Binding<BillingCurrency> {
     Binding(
@@ -1232,6 +1284,7 @@ private struct CostSummaryButton: View {
   }
 
   private var pillLabel: String {
+    let month = ledger.monthSummary(in: currency)
     if month.isEmpty {
       return L("本月 \(currency.symbol)0.00", "Month \(currency.symbol)0.00")
     }
@@ -1282,7 +1335,9 @@ private struct CostSummaryButton: View {
   }
 
   private var popoverContent: some View {
-    VStack(alignment: .leading, spacing: 12) {
+    let today = ledger.todaySummary(in: currency)
+    let month = ledger.monthSummary(in: currency)
+    return VStack(alignment: .leading, spacing: 12) {
       HStack(alignment: .center, spacing: 8) {
         Text(L("用量估算", "Usage Estimate"))
           .font(.system(size: 13, weight: .semibold))

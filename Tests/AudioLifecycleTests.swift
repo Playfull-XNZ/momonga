@@ -1,0 +1,402 @@
+import Darwin
+import Foundation
+
+enum AudioLifecycleTests {
+  @MainActor static func run() async throws {
+    await coldBoot()
+    await retryTiming()
+    try await previews()
+    try configuration()
+    downloadResponses()
+    try await unlock()
+    try await callbackSocket()
+    try await streaming()
+    print("Voice: cold boot, preference defaults, completion requests, local OAuth and WebSocket lifecycles passed")
+  }
+
+  @MainActor private static func retryTiming() async {
+    for foreground in [0, 25, 99, 120, 125, 126, 300, 450, 999] {
+      for cancel in [0, 110, 200, 1000] {
+        var ms = 0, activated = 0, escalated: [Int] = []
+        await DictationCoordinator.activateRetryTarget(
+          activate: { activated += 1 },
+          frontmost: { ms >= foreground },
+          valid: { ms < cancel },
+          reopen: { escalated.append(ms) },
+          now: { Double(ms) / 1000 },
+          wait: { ms += $0; precondition(ms <= 480) })
+        precondition(activated == (cancel == 0 ? 0 : 1))
+        precondition(escalated == (cancel > 125 && foreground > 125 ? [125] : []))
+        if cancel > 450 && foreground > 450 { precondition(ms == 450) }
+      }
+    }
+  }
+
+  @MainActor private static func previews() async throws {
+    var suspended: [String: CheckedContinuation<IMKReply, Never>] = [:]
+    var sent: [String] = [], callbacks: [String] = []
+    var active: [UUID: Int] = [:]
+    let bridge = IMKBridgeClient(testExchange: { request in
+      let expected = request.operation == .commit ? 4.5 : 0.8
+      precondition(abs(request.deadline - request.issued - expected) < 0.000001)
+      if request.operation == .commit { return IMKReply() }
+      precondition(request.operation == .preview)
+      active[request.session, default: 0] += 1
+      precondition(active[request.session] == 1)
+      defer { active[request.session] = nil }
+      sent.append(request.text)
+      if request.text.hasSuffix("-hold") {
+        return await withCheckedContinuation { suspended[request.text] = $0 }
+      }
+      return IMKReply()
+    })
+    @MainActor func awaitHold(_ label: String) async throws {
+      for _ in 0..<500 {
+        if suspended[label] != nil { return }
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      preconditionFailure("Preview did not start")
+    }
+    @MainActor func push(_ label: String, _ prep: IMKPrepareResult) {
+      bridge.updateMarkedText(label, prep: prep) { accepted in
+        precondition(accepted)
+        callbacks.append(label)
+      }
+    }
+    for count in [1, 2, 128, 8192, 32768] {
+      sent.removeAll()
+      callbacks.removeAll()
+      let old = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+      let current = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+      bridge.setTestSession(old)
+      push("old-hold", old)
+      try await awaitHold("old-hold")
+      let obsolete = bridge.testPreviewTask!
+      bridge.setTestSession(current)
+      push("new-hold", current)
+      try await awaitHold("new-hold")
+      let running = bridge.testPreviewTask!
+      suspended.removeValue(forKey: "old-hold")!.resume(returning: IMKReply())
+      await obsolete.value
+      precondition(bridge.testPreviewTask != nil && callbacks.isEmpty)
+      for n in 1...count {
+        push("obsolete", old)
+        push("word-\(n)", current)
+        if n.isMultiple(of: 128) { await Task.yield() }
+      }
+      precondition(sent == ["old-hold", "new-hold"])
+      suspended.removeValue(forKey: "new-hold")!.resume(returning: IMKReply())
+      await running.value
+      precondition(sent == ["old-hold", "new-hold", "word-\(count)"])
+      precondition(callbacks == ["new-hold", "word-\(count)"] && bridge.testPreviewTask == nil)
+      push("commit-hold", current)
+      try await awaitHold("commit-hold")
+      let final = bridge.testPreviewTask!
+      push("drop-on-commit", current)
+      let result = await bridge.commit(text: "fixture", prep: current)
+      precondition(result.ok)
+      suspended.removeValue(forKey: "commit-hold")!.resume(returning: IMKReply())
+      await final.value
+      push("drop-after-commit", current)
+      precondition(sent.last == "commit-hold" && callbacks.last == "word-\(count)")
+      precondition(active.isEmpty && suspended.isEmpty && bridge.testPreviewTask == nil)
+    }
+  }
+
+  @MainActor private static func coldBoot() async {
+    let abc = "com.apple.keylayout.ABC"
+    let hans = "app.momonga.inputmethod.Momonga.Hans"
+    let hant = "app.momonga.inputmethod.Momonga.Hant"
+    // Advance a virtual TIS clock. Losing focus or losing the socket while settling must abort.
+    for original in [abc, hans] {
+      for alternative in [abc, hant] {
+        for outcome in ["ready", "never", "lost", "switched", "no_source", "not_installed", "already_running"] {
+          var ms = 0, nudges = 0, selects = 0
+          var restored: [String] = []
+          var selected = original
+          let source = await DictationCoordinator.wakeInputMethod(
+            valid: { outcome != "switched" || ms < 320 },
+            installed: { outcome != "not_installed" },
+            running: { outcome == "already_running" || (outcome != "never" && ms >= 300) },
+            socketReady: { ms >= 300 && (outcome != "lost" || ms < 320) },
+            current: { original },
+            select: { value in
+              selects += 1
+              precondition(value == original)
+              if outcome == "no_source" { return nil }
+              selected = hans
+              return selected
+            },
+            alternate: { value in
+              nudges += 1
+              precondition(value == original && ms >= 200)
+              selected = alternative
+              return selected
+            },
+            restore: { restored.append($0); selected = $0 }, now: { Double(ms) / 1000 },
+            wait: { ms += $0; precondition(ms <= 1600) })
+          precondition(nudges <= 1 && selects <= 2)
+          switch outcome {
+          case "ready":
+            precondition(source == (selected == original ? "" : original) && restored.isEmpty)
+            precondition(nudges == (original == hans ? 1 : 0))
+          case "not_installed", "already_running", "no_source":
+            precondition(source == nil && restored.isEmpty && ms == 0)
+            precondition(selects == (outcome == "no_source" ? 1 : 0))
+          default:
+            precondition(source == nil && restored == [original] && selected == original)
+            if outcome == "never" { precondition(ms >= 1500) }
+          }
+        }
+      }
+    }
+    typealias Phase = DictationCoordinator.RetryPhase
+    let failures: [(String, String?, [Phase])] = [
+      ("bridge_timeout", "connect_enoent", [.coldOnly, .beforeCommit, .afterCommit]),
+      ("bridge_timeout", "connect_econnrefused", [.coldOnly, .beforeCommit, .afterCommit]),
+      ("bridge_timeout", "read_timeout", [.beforeCommit]),
+      ("bridge_timeout", nil, [.beforeCommit]),
+      ("focus_changed", "session_unknown", [.afterCommit]),
+      ("focus_changed", "client_changed", []),
+      ("secure_input", nil, []), ("no_client", nil, [.beforeCommit, .afterCommit]), ("incomplete", nil, [])
+    ]
+    for phase in [Phase.coldOnly, .beforeCommit, .afterCommit] {
+      for (reason, detail, allowed) in failures {
+        for source in [abc, "", nil] {
+          for success in [true, false] {
+            for stop in [0, 1, 2, 3] {
+              var stage = 0, wakes = 0, waits = 0, attempts = 0, sessions = 0
+              var restored: [String] = []
+              let cold = allowed.contains(.coldOnly)
+              let result = await DictationCoordinator.retryPrepare(phase, reason: reason, detail: detail,
+                valid: { stage != stop },
+                wake: { wakes += 1; stage = 1; return source },
+                wait: { waits += 1; stage = 1 },
+                prepare: { previous in
+                  precondition(previous == (cold && source == abc ? abc : nil))
+                  attempts += 1
+                  stage = 2
+                  return .fixture(ok: success, previous: previous)
+                },
+                restoreSource: { restored.append($0) },
+                restoreSession: { precondition($0.ok); sessions += 1 })
+              let entered = allowed.contains(phase) && stop != 0
+              let woke = entered && cold
+              let delayed = entered && phase == .afterCommit && (!cold || source == nil)
+              let attempt = entered && !(phase == .coldOnly && source == nil) && !(stop == 1 && (woke || delayed))
+              precondition(wakes == (woke ? 1 : 0) && waits == (delayed ? 1 : 0))
+              precondition(attempts == (attempt ? 1 : 0))
+              precondition(result?.ok == (attempt && stop != 2 ? success : nil))
+              precondition(restored == (woke && source == abc && !(attempt && success) ? [abc] : []))
+              precondition(sessions == (attempt && stop == 2 && success ? 1 : 0))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @MainActor private static func unlock() async throws {
+    for forced in [false, true] {
+      let loaded = OpenAIOAuthSession(accessToken: "loaded", refreshToken: "fixture", expiresAt: .distantFuture, clientID: "test")
+      let fresh = OpenAIOAuthSession(accessToken: "fresh", refreshToken: "fixture", expiresAt: .distantFuture, clientID: "test")
+      var reads = 0
+      let manager = OpenAIOAuthManager(session: nil, load: { reads += 1; return reads == 1 ? nil : loaded },
+        save: { _ in true }, remove: { true }, refresh: { _ in fresh }, revoke: { _ in })
+      do { _ = try await manager.accessToken(); preconditionFailure("Locked credential unexpectedly available") }
+      catch { precondition(!manager.isSignedIn) }
+      let first = try await manager.accessToken(forceRefresh: forced)
+      let second = try await manager.accessToken()
+      precondition(first == (forced ? "fresh" : "loaded") && first == second && reads == 2)
+    }
+  }
+
+  private static func downloadResponses() {
+    for domain in ["MomongaUpdater", "QwenInstall"] {
+      for status: Int? in [nil, 199, 200, 204, 206, 299, 300, 404, 429, 503] {
+        for received: Int64 in [0, 10, 11, .max] {
+          for total: Int64 in [-1, 10, 11, .max] {
+            let error = UpdateArchive.downloadError(status: status, received: received, total: total,
+              limit: 10, domain: domain, oversized: UpdateArchive.error("size"))
+            if let status, !(200...299).contains(status) {
+              precondition(error?.code == status && error?.domain == domain)
+            } else if received > 10 || total > 10 {
+              precondition(error?.localizedDescription == "size")
+            } else {
+              precondition(error == nil)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static func configuration() throws {
+    let suite = "app.momonga.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    precondition(DictationCoordinator.fnUsage(defaults: nil) == 2)
+    precondition(DictationCoordinator.fnUsage(defaults: defaults) == 2)
+    for value in [-1, 0, 1, 2, 3, 99] {
+      defaults.set(value, forKey: "AppleFnUsageType")
+      precondition(DictationCoordinator.fnUsage(defaults: defaults) == value)
+    }
+    let models = ["qwen3", "QWEN3:8b", "qwen2", "Doubao-seed-1-6-flash", "deepseek-reasoner", "o3-mini", "gpt-5", "gpt-4"]
+    for endpoint in ["http://127.0.0.1:9000/v1/chat/completions", "https://example.test/v1/chat/completions"] {
+      let service = ServiceEndpoint(endpoint)!
+      // A per-request timeout does not cap the lifetime of a trickling response.
+      for config in [ServiceTransport.session(for: service).configuration,
+                     ServiceTransport.ephemeralConfiguration(for: service)] {
+        precondition(config.timeoutIntervalForRequest == 30 && config.timeoutIntervalForResource == 60)
+      }
+      for (request, resource) in [(1.5, 5.0), (30.0, 120.0)] {
+        let config = ServiceTransport.ephemeralConfiguration(for: service, requestTimeout: request, resourceTimeout: resource)
+        precondition(config.timeoutIntervalForRequest == request && config.timeoutIntervalForResource == resource)
+      }
+      for provider in LLMProviderPreset.allCases where ![.asrBuiltIn, .appleIntelligence].contains(provider) {
+        var settings = AppSettings()
+        settings.llmProvider = provider
+        for model in models {
+          let request = AIPolishService.completionRequest(endpoint: service, settings: settings, model: model,
+            systemPrompt: "system", text: "input", apiKey: "")!
+          let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+          precondition(request.url == service.url && request.httpMethod == "POST" && body["model"] as? String == model)
+          precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+          let ark = provider == .volcArk && model == models[3]
+          let openAI = provider == .openai && [models[5], models[6]].contains(model)
+          let long = (model == models[3] && !ark) || [models[4], models[5]].contains(model) || openAI
+          precondition((body["temperature"] == nil) == openAI)
+          precondition((body["thinking"] as? [String: String]) == (ark ? ["type": "disabled"] : nil))
+          let effort = provider == .ollama && models.prefix(2).contains(model)
+          precondition(body["think"] == nil && (body["reasoning_effort"] as? String) == (effort ? "none" : nil))
+          precondition(request.timeoutInterval == (long ? 45 : service.isLoopback || provider == .ollama ? 30 : 20))
+        }
+      }
+    }
+  }
+
+  private static func connect(_ port: UInt16) -> Int32 {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    precondition(fd >= 0)
+    var peer = sockaddr_in()
+    peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    peer.sin_family = sa_family_t(AF_INET)
+    peer.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+    peer.sin_port = port.bigEndian
+    var timeout = timeval(tv_sec: 3, tv_usec: 0)
+    var one: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    let rc = withUnsafePointer(to: &peer) { p in
+      p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    precondition(rc == 0)
+    return fd
+  }
+
+  private static func callbackSocket() async throws {
+    for n in 0..<16 {
+      let target = "/test"
+      let state = UUID().uuidString
+      let listener = try LoopbackHTTPListener(preferredPort: 0, expectedPath: target, expectedState: state)
+      let fds = listener.testDescriptors
+      for fd in fds {
+        precondition(fd >= 0 && fcntl(fd, F_GETFL) & O_NONBLOCK != 0 && fcntl(fd, F_GETFD) & FD_CLOEXEC != 0)
+      }
+      let mode = n % 4
+      if mode == 0 || mode == 3 {
+        for _ in 0..<(n / 4) {
+          let fd = connect(listener.boundPort)
+          var reset = linger(l_onoff: 1, l_linger: 0)
+          setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, socklen_t(MemoryLayout<linger>.size))
+          close(fd)
+        }
+      }
+      let waiter = Task.detached { try await listener.waitForCallback(timeoutSeconds: mode == 0 ? 0.02 : 3) }
+      if mode == 3 {
+        for expected in [404, 400, 200] {
+          let fd = connect(listener.boundPort)
+          defer { close(fd) }
+          let path = expected == 404 ? "/stray" : target
+          let value = expected == 400 ? "no" : state
+          let padding = String(repeating: "x", count: 2048 * (1 + n / 4))
+          let request = "GET \(path)?state=\(value)&code=fixture HTTP/1.1\r\nX-Test: \(padding)\r\n\r\n"
+          let bytes = Array(request.utf8)
+          let sent = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, $0.count, 0) }
+          precondition(sent == bytes.count)
+          var response = Data(), buf = [UInt8](repeating: 0, count: 4096)
+          while true {
+            let len = recv(fd, &buf, buf.count, 0)
+            precondition(len >= 0)
+            if len == 0 { break }
+            response.append(contentsOf: buf.prefix(len))
+          }
+          precondition(String(decoding: response, as: UTF8.self).hasPrefix("HTTP/1.1 \(expected) "))
+        }
+        let callback = try await waiter.value
+        precondition(callback["code"] == "fixture" && callback["state"] == state)
+      } else {
+        if mode == 1 { waiter.cancel() }
+        if mode == 2 { listener.stop() }
+        do { _ = try await waiter.value; preconditionFailure("Missing OAuth failure") }
+        catch is CancellationError {}
+        catch { precondition(mode == 0 && (error as NSError).code == -12) }
+      }
+      listener.stop()
+      // Timeout/cancel can return while the accept loop is unwinding.
+      for _ in 0..<200 where fds.contains(where: { fcntl($0, F_GETFD) != -1 }) {
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      for fd in fds { precondition(fcntl(fd, F_GETFD) == -1 && errno == EBADF) }
+    }
+  }
+
+  private static func streaming() async throws {
+    let server = Process()
+    let out = Pipe()
+    let control = Pipe()
+    server.standardInput = control
+    server.standardOutput = out
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    server.arguments = ["python3", "-I", "-u", "Tests/VoiceServer.py"]
+    try server.run()
+    defer {
+      control.fileHandleForWriting.closeFile()
+      server.waitUntilExit()
+      precondition(server.terminationStatus == 0)
+    }
+    let first = out.fileHandleForReading.availableData
+    let port = UInt16(String(decoding: first, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))!
+    for doubao in [true, false] {
+      for size in [-2, -1, 0, 2, 6398, 6400, 6402, 12800, 12802] {
+        let endpoint = "ws://127.0.0.1:\(port)/\(doubao ? "doubao" : "dashscope")/\(size)"
+        var s = AppSettings()
+        s.doubaoEndpoint = endpoint
+        s.dashscopeASREndpoint = endpoint
+        let session: ASRSession
+        if doubao { session = DoubaoASRSession(settings: s, credential: { _ in "local" }) }
+        else { session = DashScopeRealtimeASRSession(settings: s, credential: { _ in "local" }) }
+        defer { session.cancel() }
+        if size == -2 {
+          do {
+            if let client = session as? DoubaoASRSession { try await client.start(handshakeTimeout: 0.15) }
+            else { try await (session as! DashScopeRealtimeASRSession).start(handshakeTimeout: 0.15) }
+            preconditionFailure("Stalled handshake did not time out")
+          } catch let error as URLError { precondition(error.code == .timedOut) }
+          continue
+        }
+        if size == -1 {
+          let task = Task { try await session.start() }
+          try await Task.sleep(for: .milliseconds(50))
+          task.cancel()
+          do { try await task.value; preconditionFailure("Handshake survived cancellation") }
+          catch is CancellationError {}
+          continue
+        }
+        try await session.start()
+        let result = try await session.finish(finalChunk: Data(repeating: 0, count: size + 1).dropFirst())
+        precondition(result.text == "2D" && result.serverAudioDurationMs == 1200)
+      }
+    }
+  }
+}

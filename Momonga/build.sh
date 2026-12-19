@@ -12,10 +12,25 @@ codesign --verify --strict --deep "$IME_APP"
 [[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {
   echo "Input method architecture does not match MOMONGA_ARCH." >&2; exit 1
 }
+bad_ime_dirs="$(find "$IME_APP" -type d \( ! -perm -0555 -o -perm -0020 -o -perm -0002 \) -print)"
+if [[ -n "$bad_ime_dirs" ]]; then
+  printf 'Staged Momonga.app has unexpected directory permissions:\n%s\n' "$bad_ime_dirs" >&2
+  exit 1
+fi
+bad_ime_files="$(find "$IME_APP" -type f \( ! -perm -0444 -o -perm -0020 -o -perm -0002 \) -print)"
+if [[ -n "$bad_ime_files" ]]; then
+  printf 'Staged Momonga.app has unexpected file permissions:\n%s\n' "$bad_ime_files" >&2
+  exit 1
+fi
+bad_ime_exec="$(find "$IME_APP/Contents/MacOS" -type f ! -perm -0555 -print; find "$IME_APP" -type f -name '*.dylib' ! -perm -0555 -print)"
+if [[ -n "$bad_ime_exec" ]]; then
+  printf 'Staged Momonga.app has non-executable binaries or dylibs:\n%s\n' "$bad_ime_exec" >&2
+  exit 1
+fi
 EXEC_NAME="Momonga"
 BUNDLE_ID="app.momonga.studio"
 BIN="$APP/Contents/MacOS/$EXEC_NAME"
-sources=("$ROOT/MomongaIME/sources/IMKTransport.swift")
+sources=("$ROOT/MomongaIME/sources/"{IMKTransport,CapsuleStyle,SquirrelCapsuleView}.swift)
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find "$SRC" -name '*.swift' -print0)
 mkdir -p "$APP/Contents/MacOS"
 swiftc -Osize \
@@ -35,6 +50,7 @@ swiftc -Osize \
   -framework Speech \
   -Xlinker -weak_framework -Xlinker FoundationModels \
   -lz -larchive "${sources[@]}" -o "$BIN"
+chmod 755 "$BIN"
 
 mkdir -p "$APP/Contents/Resources/zh-Hans.lproj" "$APP/Contents/Resources/en.lproj"
 cat > "$APP/Contents/Info.plist" << PLIST_EOF
@@ -112,5 +128,6 @@ install_notices
 if [[ -n "${MOMONGA_UPDATE_PUBLIC_KEY:-}" ]]; then
   plutil -insert MomongaUpdatePublicKey -string "$MOMONGA_UPDATE_PUBLIC_KEY" "$APP/Contents/Info.plist"
 fi
+chmod -RP u=rwX,go=rX "$APP"
 sign_code --entitlements "$APP_DIR/Momonga.entitlements" "$APP"
 stage_app

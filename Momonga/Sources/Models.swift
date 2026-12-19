@@ -438,9 +438,43 @@ struct PolishModeProfile: Codable, Equatable {
   var llmModel: String
   var llmTemperature: Double
   var contextAwarePolish: Bool
+
+  init(
+    llmProvider: LLMProviderPreset,
+    openAIAuthMode: OpenAIAuthMode = .apiKey,
+    llmBaseURL: String = "",
+    llmModel: String = "",
+    llmTemperature: Double = 0.2,
+    contextAwarePolish: Bool = true
+  ) {
+    self.llmProvider = llmProvider
+    self.openAIAuthMode = openAIAuthMode
+    self.llmBaseURL = llmBaseURL
+    self.llmModel = llmModel
+    self.llmTemperature = llmTemperature
+    self.contextAwarePolish = contextAwarePolish
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    llmProvider = try c.decodeIfPresent(LLMProviderPreset.self, forKey: .llmProvider) ?? .openai
+    openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
+    llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
+    llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? llmProvider.defaultModel
+    llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? 0.2
+    contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true
+  }
 }
 
 // MARK: - Billing & Usage Models
+
+extension FixedWidthInteger {
+  /// Counters are nonnegative, including when restored from older local data.
+  func addingUsage(_ other: Self) -> Self {
+    let (sum, overflow) = Swift.max(0, self).addingReportingOverflow(Swift.max(0, other))
+    return overflow ? .max : sum
+  }
+}
 
 enum BillingCurrency: String, Codable, CaseIterable, Identifiable {
   case cny = "CNY"
@@ -491,7 +525,7 @@ struct LLMUsage: Codable, Equatable {
   let currency: BillingCurrency
   let accuracy: CostAccuracy
 
-  var totalTokens: Int { promptTokens + completionTokens }
+  var totalTokens: Int { promptTokens.addingUsage(completionTokens) }
 }
 
 struct UsageMetrics: Codable, Equatable {
@@ -501,12 +535,9 @@ struct UsageMetrics: Codable, Equatable {
 
   func convertMicros(_ micros: Int64, from: BillingCurrency, to: BillingCurrency) -> Int64 {
     guard from != to else { return micros }
-    let rate = fxRateUSDToCNY > 0 ? fxRateUSDToCNY : 7.25
-    switch (from, to) {
-    case (.usd, .cny): return Int64((Double(micros) * rate).rounded())
-    case (.cny, .usd): return Int64((Double(micros) / rate).rounded())
-    default: return micros
-    }
+    let rate = fxRateUSDToCNY.isFinite && fxRateUSDToCNY > 0 ? fxRateUSDToCNY : 7.25
+    let amount = from == .usd ? Double(micros) * rate : Double(micros) / rate
+    return Int64(exactly: amount.rounded()) ?? (amount < 0 ? .min : .max)
   }
 
   func asrCostMicros(in target: BillingCurrency) -> Int64? {
@@ -523,7 +554,7 @@ struct UsageMetrics: Codable, Equatable {
     let a = asrCostMicros(in: target)
     let l = llmCostMicros(in: target)
     if a == nil && l == nil { return nil }
-    return (a ?? 0) + (l ?? 0)
+    return (a ?? 0).addingUsage(l ?? 0)
   }
 
   var isAllLocalFree: Bool {
@@ -544,6 +575,7 @@ struct DictationRecord: Identifiable, Codable, Equatable {
   let appBundleID: String
   let delivered: Bool
   let failReason: String?
+  var failDetail: String? = nil
   var polishError: String?
   let providerName: String
   var polishMode: PolishMode
@@ -560,6 +592,7 @@ struct DictationRecord: Identifiable, Codable, Equatable {
     appBundleID: String,
     delivered: Bool,
     failReason: String? = nil,
+    failDetail: String? = nil,
     polishError: String? = nil,
     providerName: String,
     polishMode: PolishMode,
@@ -575,6 +608,7 @@ struct DictationRecord: Identifiable, Codable, Equatable {
     self.appBundleID = appBundleID
     self.delivered = delivered
     self.failReason = failReason
+    self.failDetail = failDetail
     self.polishError = polishError
     self.providerName = providerName
     self.polishMode = polishMode
@@ -593,6 +627,7 @@ struct DictationRecord: Identifiable, Codable, Equatable {
     appBundleID = try c.decodeIfPresent(String.self, forKey: .appBundleID) ?? ""
     delivered = try c.decodeIfPresent(Bool.self, forKey: .delivered) ?? false
     failReason = try c.decodeIfPresent(String.self, forKey: .failReason)
+    failDetail = try c.decodeIfPresent(String.self, forKey: .failDetail)
     polishError = try c.decodeIfPresent(String.self, forKey: .polishError)
     providerName = try c.decodeIfPresent(String.self, forKey: .providerName) ?? ""
     polishMode = try c.decodeIfPresent(PolishMode.self, forKey: .polishMode) ?? .raw
@@ -741,7 +776,7 @@ struct AppSettings: Codable, Equatable {
     llmProvider = try c.decodeIfPresent(LLMProviderPreset.self, forKey: .llmProvider) ?? .openai
     openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
     llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
-    llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? "gpt-4.1-mini"
+    llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? llmProvider.defaultModel
     llmProviderModels = try c.decodeIfPresent([String: String].self, forKey: .llmProviderModels) ?? [:]
     llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? 0.2
     contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true

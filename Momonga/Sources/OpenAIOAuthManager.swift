@@ -56,6 +56,7 @@ final class OpenAIOAuthManager: ObservableObject {
 
   var isSignedIn: Bool { session != nil }
 
+  private let loadSession: () -> OpenAIOAuthSession?
   private let saveSession: (OpenAIOAuthSession) -> Bool
   private let removeSession: () -> Bool
   private let refresh: (OpenAIOAuthSession) async throws -> OpenAIOAuthSession
@@ -63,6 +64,7 @@ final class OpenAIOAuthManager: ObservableObject {
 
   private convenience init() {
     self.init(session: Self.loadSessionFromKeychain(),
+              load: Self.loadSessionFromKeychain,
               save: Self.saveSessionToKeychain,
               remove: {
                 let ok = KeychainStore.delete(.openAIOAuthSession)
@@ -76,17 +78,19 @@ final class OpenAIOAuthManager: ObservableObject {
   /// Re-checks Keychain if no session is loaded (e.g., if macOS Keychain was locked at launch).
   func reloadFromKeychainIfNeeded() {
     guard session == nil, !isSigningIn else { return }
-    if let loaded = Self.loadSessionFromKeychain() {
+    if let loaded = loadSession() {
       session = loaded
     }
   }
 
   init(session: OpenAIOAuthSession?,
+       load: @escaping () -> OpenAIOAuthSession? = { nil },
        save: @escaping (OpenAIOAuthSession) -> Bool,
        remove: @escaping () -> Bool,
        refresh: @escaping (OpenAIOAuthSession) async throws -> OpenAIOAuthSession,
        revoke: @escaping (OpenAIOAuthSession) async -> Void) {
     self.session = session
+    self.loadSession = load
     self.saveSession = save
     self.removeSession = remove
     self.refresh = refresh
@@ -251,6 +255,7 @@ final class OpenAIOAuthManager: ObservableObject {
 
   // Sign-out and refresh commits share the main actor. Network I/O suspends the actor.
   func accessToken(forceRefresh: Bool = false) async throws -> String {
+    reloadFromKeychainIfNeeded()
     guard let current = session else {
       throw Self.makeError(L("请先登录 ChatGPT 账号", "Sign in to ChatGPT first."))
     }
@@ -365,20 +370,15 @@ final class OpenAIOAuthManager: ObservableObject {
       throw makeError(L("授权服务响应异常", "Unexpected authorization server response"))
     }
     guard (200...299).contains(http.statusCode) else {
-      let detail = extractOAuthError(from: data) ?? L("状态码 \(http.statusCode)", "HTTP \(http.statusCode)")
-      let lower = detail.lowercased()
-      let isPermanentAuthFailure = http.statusCode == 401
-        || lower.contains("invalid_grant")
-        || lower.contains("invalid_client")
-        || lower.contains("refresh_token")
-      if existingSession != nil && isPermanentAuthFailure {
+      let classified = classifyTokenError(statusCode: http.statusCode, data: data)
+      if existingSession != nil && classified.isPermanentAuthFailure {
         throw NSError(
           domain: "OpenAIOAuth",
           code: -401,
-          userInfo: [NSLocalizedDescriptionKey: L("ChatGPT 登录已失效，请重新登录（\(detail)）", "ChatGPT session expired. Please sign in again (\(detail)).")]
+          userInfo: [NSLocalizedDescriptionKey: L("ChatGPT 登录已失效，请重新登录（\(classified.detail)）", "ChatGPT session expired. Please sign in again (\(classified.detail)).")]
         )
       }
-      throw makeError(L("登录失败：\(detail)", "Sign-in failed: \(detail)"))
+      throw makeError(L("登录失败：\(classified.detail)", "Sign-in failed: \(classified.detail)"))
     }
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let accessToken = obj["access_token"] as? String,
@@ -525,12 +525,48 @@ final class OpenAIOAuthManager: ObservableObject {
     return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
   }
 
-  private nonisolated static func extractOAuthError(from data: Data) -> String? {
-    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    if let desc = obj["error_description"] as? String, !desc.isEmpty { return desc }
-    if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String, !msg.isEmpty { return msg }
-    if let err = obj["error"] as? String, !err.isEmpty { return err }
-    return nil
+  nonisolated static func parseOAuthError(from data: Data) -> (code: String?, detail: String?) {
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return (nil, nil)
+    }
+    var code: String?
+    var detail: String?
+    if let err = obj["error"] as? String, !err.isEmpty {
+      code = err
+    } else if let errObj = obj["error"] as? [String: Any] {
+      if let c = errObj["code"] as? String, !c.isEmpty {
+        code = c
+      } else if let t = errObj["type"] as? String, !t.isEmpty {
+        code = t
+      }
+      if let msg = errObj["message"] as? String, !msg.isEmpty {
+        detail = msg
+      }
+    }
+    if let desc = obj["error_description"] as? String, !desc.isEmpty {
+      detail = desc
+    }
+    if detail == nil {
+      detail = code
+    }
+    return (code, detail)
+  }
+
+  nonisolated static func classifyTokenError(statusCode: Int, data: Data) -> (isPermanentAuthFailure: Bool, detail: String) {
+    let parsed = parseOAuthError(from: data)
+    let detail = parsed.detail ?? L("状态码 \(statusCode)", "HTTP \(statusCode)")
+    let lowerCode = parsed.code?.lowercased() ?? ""
+    let lowerDetail = detail.lowercased()
+    let permanentCodes: Set<String> = ["invalid_grant", "invalid_client"]
+    let isAuthClientStatus = statusCode == 400 || statusCode == 403
+    let isPermanent = statusCode == 401 || (isAuthClientStatus && (
+      permanentCodes.contains(lowerCode)
+      || lowerCode.contains("refresh_token")
+      || lowerDetail.contains("invalid_grant")
+      || lowerDetail.contains("invalid_client")
+      || lowerDetail.contains("refresh_token")
+    ))
+    return (isPermanent, detail)
   }
 
   fileprivate nonisolated static func makeError(_ message: String) -> NSError {
@@ -541,7 +577,7 @@ final class OpenAIOAuthManager: ObservableObject {
 
 // MARK: - Minimal POSIX 127.0.0.1 Loopback OAuth Listener
 
-private final class LoopbackHTTPListener: @unchecked Sendable {
+final class LoopbackHTTPListener: @unchecked Sendable {
   let boundPort: UInt16
   private let expectedPath: String
   private let expectedState: String
@@ -551,6 +587,10 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
   private let lock = NSLock()
   private var stopped = false
   private var acceptLoopRunning = false
+
+  #if MOMONGA_TESTS
+  var testDescriptors: [Int32] { lock.withLock { [listenFD, wakeReadFD, wakeWriteFD] } }
+  #endif
 
   init(preferredPort: UInt16, expectedPath: String, expectedState: String) throws {
     self.expectedPath = expectedPath
@@ -637,10 +677,10 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
           resolve(.failure(NSError(domain: "OpenAIOAuth", code: -12, userInfo: [NSLocalizedDescriptionKey: L("登录超时，请重试", "Sign-in timed out. Please try again.")])))
         }
 
-        let (fdOpt, wakeR): (Int32?, Int32) = self.lock.withLock {
-          guard !self.stopped, self.listenFD >= 0 else { return (nil, -1) }
+        let (fdOpt, wakeR, wakeW): (Int32?, Int32, Int32) = self.lock.withLock {
+          guard !self.stopped, self.listenFD >= 0 else { return (nil, -1, -1) }
           self.acceptLoopRunning = true
-          return (self.listenFD, self.wakeReadFD)
+          return (self.listenFD, self.wakeReadFD, self.wakeWriteFD)
         }
         guard let ownedFD = fdOpt else {
           resolve(.failure(CancellationError()))
@@ -660,7 +700,7 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
                 return (true, r, w)
               }
               return (false, r, w)
-            } ?? (true, -1, -1)
+            } ?? (true, wakeR, wakeW)
             if wR >= 0 { close(wR) }
             if wW >= 0 { close(wW) }
             if shouldClose && ownedFD >= 0 {
@@ -707,7 +747,7 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
               }
             }
             if clientFD < 0 {
-              if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+              if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED { continue }
               let wasStopped = self.lock.withLock { self.stopped }
               resolve(.failure(wasStopped
                 ? CancellationError()
@@ -741,27 +781,55 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
   }
 
   private func handleClient(_ clientFD: Int32) -> [String: String]? {
-    defer { close(clientFD) }
+    defer {
+      _ = shutdown(clientFD, SHUT_WR)
+      close(clientFD)
+    }
+    _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+    let clientFlags = fcntl(clientFD, F_GETFL, 0)
+    if clientFlags >= 0 {
+      _ = fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+    }
     var noSigPipe: Int32 = 1
     setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     var timeout = timeval(tv_sec: 2, tv_usec: 0)
     setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-    // Read only until CRLF (request line) so non-UTF8 body bytes or fragmented TCP packets cannot break parsing.
+    // Drain request headers through \r\n\r\n (capped at 16 KB) so the browser never receives
+    // a TCP RST from unread headers when we respond and close the socket.
+    let maxHeaderBytes = 16 * 1024
     var rawBytes: [UInt8] = []
-    rawBytes.reserveCapacity(1024)
+    rawBytes.reserveCapacity(2048)
     var chunk = [UInt8](repeating: 0, count: 2048)
     var lineEnd: Int? = nil
-    while rawBytes.count < 8192 {
-      let n = recv(clientFD, &chunk, chunk.count, 0)
+    var headersComplete = false
+    while rawBytes.count < maxHeaderBytes {
+      let remaining = maxHeaderBytes - rawBytes.count
+      let n = recv(clientFD, &chunk, min(chunk.count, remaining), 0)
       if n < 0 && errno == EINTR { continue }
       guard n > 0 else { break }
+      let prevCount = rawBytes.count
       rawBytes.append(contentsOf: chunk[0..<n])
-      if let idx = (0..<max(0, rawBytes.count - 1)).first(where: { rawBytes[$0] == 13 && rawBytes[$0 + 1] == 10 }) {
-        lineEnd = idx
-        break
+      if lineEnd == nil {
+        let start = max(0, prevCount - 1)
+        let limit = rawBytes.count - 1
+        if start < limit {
+          for idx in start..<limit where rawBytes[idx] == 13 && rawBytes[idx + 1] == 10 {
+            lineEnd = idx
+            break
+          }
+        }
       }
+      let hdrStart = max(0, prevCount - 3)
+      let hdrLimit = rawBytes.count - 3
+      if hdrStart < hdrLimit {
+        for idx in hdrStart..<hdrLimit where rawBytes[idx] == 13 && rawBytes[idx + 1] == 10 && rawBytes[idx + 2] == 13 && rawBytes[idx + 3] == 10 {
+          headersComplete = true
+          break
+        }
+      }
+      if headersComplete { break }
     }
     let slice = lineEnd.map { rawBytes[0..<$0] } ?? rawBytes[...]
     guard !slice.isEmpty, let firstLine = String(bytes: slice, encoding: .utf8) else {
@@ -830,6 +898,11 @@ private final class LoopbackHTTPListener: @unchecked Sendable {
   private static func createBoundSocket(port: UInt16) throws -> Int32? {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    let flags = fcntl(fd, F_GETFL, 0)
+    if flags >= 0 {
+      _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    }
     var yes: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
