@@ -54,8 +54,8 @@ enum PreparePinyin {
     let home = work.appendingPathComponent(name)
     let root = home.appendingPathComponent("Library/Rime")
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
-    try RimeConfigManager.emptyPersonal.write(to: root.appendingPathComponent("personal.dict.yaml"),
-                                              atomically: true, encoding: .utf8)
+    try PersonalDictionary.empty.write(to: root.appendingPathComponent("personal.dict.yaml"),
+                                       atomically: true, encoding: .utf8)
     if name.hasPrefix("new-") { RimeConfigManager(home: home).seedNewInstall() }
     if let scheme {
       var batch = WanxiangInstall(root: root, stage: home.appendingPathComponent("stage"))

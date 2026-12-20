@@ -30,8 +30,8 @@ enum Properties {
             for body in ["", "小飞鼠\txiao fei shu\t1", "import_tables: []\n...\n- personal"] {
               let tail = ["other:", "  - personal", "...", body].joined(separator: nl)
               let source = "---" + nl + "import_tables:" + list + " # 🐿" + nl + tail
-              let once = try RimeConfigManager.integratedDictionary(source)
-              let twice = try RimeConfigManager.integratedDictionary(once)
+              let once = try PersonalDictionary.integrated(source)
+              let twice = try PersonalDictionary.integrated(once)
               precondition(once == twice && once.hasSuffix(tail), "Non-idempotent import: \(source)")
               precondition((once == source) == already, "Wrong import scope: \(source)")
               if !already {

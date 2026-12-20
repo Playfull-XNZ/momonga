@@ -25,7 +25,7 @@ import Foundation
       let text = "---\nname: fixture\nimport_tables:\n  - personal\n  - base\n...\n"
         + String(repeating: "示例词\tshi li ci\t10\n", count: size)
       try measure("dictionary.import.\(size)") {
-        let updated = try RimeConfigManager.integratedDictionary(text)
+        let updated = try PersonalDictionary.integrated(text)
         precondition(updated == text)
         return updated.utf8.count
       }
