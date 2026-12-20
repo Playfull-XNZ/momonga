@@ -122,7 +122,6 @@ final class IMKBridgeClient {
   init(secureInput: SecureInputCheck) {
     send = Self.exchange
     self.secureInput = secureInput
-    IMKEndpoint.removeLegacyFiles()
   }
 
   static func canInterrupt() async -> Bool {

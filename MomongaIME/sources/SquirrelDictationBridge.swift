@@ -354,7 +354,6 @@ final class SquirrelDictationBridge {
       return
     }
     started = true
-    IMKEndpoint.removeLegacyFiles()
     #if !IMK_BRIDGE_TESTS
     diagnosticsObserver = DistributedNotificationCenter.default().addObserver(
       forName: IMKRequest.diagnosticsChanged, object: nil, queue: .main

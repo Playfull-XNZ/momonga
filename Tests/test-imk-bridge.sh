@@ -42,8 +42,6 @@ done
 studio="$root/Studio.app/Contents/MacOS/Momonga"
 # A listener with the companion's signature must never receive a frame.
 "$studio" "$root" wrong-server endpoints
-mkdir "$root/legacy"
-touch "$root/legacy/marked.json" "$root/legacy/req-00000000-0000-0000-0000-000000000001.json" "$root/legacy/keep"
 for scenario in \
   normal \
   same-app-recycle \
@@ -94,4 +92,3 @@ for scenario in \
   wait "$server"
   server=""
 done
-[[ ! -e "$root/legacy/marked.json" && ! -e "$root/legacy/req-00000000-0000-0000-0000-000000000001.json" && -e "$root/legacy/keep" ]]

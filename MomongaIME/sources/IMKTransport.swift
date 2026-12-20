@@ -216,10 +216,8 @@ enum IMKEndpoint {
   #if IMK_BRIDGE_TESTS
   static let root = IMKTestEnvironment.root
   static let directory = root + "/ipc"
-  static let legacy = root + "/legacy"
   #else
   static let directory = userDirectory
-  static let legacy = "/tmp/momonga-imk-bridge-\(getuid())"
   #endif
 
   static let path = directory + "/v2.sock"
@@ -241,26 +239,6 @@ enum IMKEndpoint {
     let base = self == .studio ? "/Applications/小飞鼠.app" : NSHomeDirectory() + "/Library/Input Methods/Momonga.app"
     #endif
     return URL(fileURLWithPath: base + "/Contents/MacOS/" + binary)
-  }
-
-  // Clean only files created by the retired JSON bridge. Work relative to
-  // the open directory to avoid following a substituted path.
-  static func removeLegacyFiles() {
-    let fd = open(legacy, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard fd >= 0 else { return }
-    guard let dir = fdopendir(fd) else { close(fd); return }
-    defer { closedir(dir) }
-    var st = stat()
-    guard fstat(fd, &st) == 0, st.st_uid == getuid() else { return }
-    _ = fchmod(fd, 0o700)
-    while let entry = readdir(dir) {
-      let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
-        String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
-      }
-      let transaction = (name.hasPrefix("req-") || name.hasPrefix("res-")) &&
-        name.hasSuffix(".json") && UUID(uuidString: String(name.dropFirst(4).dropLast(5))) != nil
-      if transaction || name == "marked.json" { _ = unlinkat(fd, name, 0) }
-    }
   }
 
   private static func signature(_ code: SecCode) -> NSDictionary? {
