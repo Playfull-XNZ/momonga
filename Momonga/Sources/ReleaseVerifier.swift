@@ -151,13 +151,12 @@ enum ReleaseVerifier {
     try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     try run("/usr/bin/tar", ["-xzf", archive.path, "--no-same-owner", "--no-same-permissions",
                              "--no-acls", "--no-fflags", "--no-xattrs", "--no-mac-metadata", "-C", directory.path])
-    guard Set(try fm.contentsOfDirectory(atPath: directory.path)) == ["小飞鼠.app", "Momonga.app"] else {
-      throw rejected(L("发布压缩包根目录缺少小飞鼠应用或输入法组件", "Expected the companion and input method at the release archive root"))
+    let app = directory.appendingPathComponent("小飞鼠.app")
+    guard try fm.contentsOfDirectory(atPath: directory.path) == ["小飞鼠.app"],
+          try app.resourceValues(forKeys: [.fileResourceTypeKey]).fileResourceType == .directory else {
+      throw rejected(L("安装包应只包含小飞鼠应用", "Expected only Momonga in the release archive"))
     }
-    if normalizePermissions {
-      try normalizeBundlePermissions(directory.appendingPathComponent("小飞鼠.app"))
-      try normalizeBundlePermissions(directory.appendingPathComponent("Momonga.app"))
-    }
+    if normalizePermissions { try normalizeBundlePermissions(app) }
   }
 
   static func extractIME(from app: URL, identity: Identity, to directory: URL, assess: Bool = true,
@@ -176,29 +175,20 @@ enum ReleaseVerifier {
     return ime
   }
 
-  static func verifyPair(at folder: URL, scratch: URL, architecture: Architecture = .current,
-                         normalizePermissions: Bool = true) throws -> Identity {
+  static func verifyRelease(at folder: URL, extractingIMETo destination: URL,
+                            architecture: Architecture = .current,
+                            normalizePermissions: Bool = true) throws -> (identity: Identity, ime: URL) {
     let app = folder.appendingPathComponent("小飞鼠.app")
-    let ime = folder.appendingPathComponent("Momonga.app")
     let identity = try verify(app, ime: false, architecture: architecture)
     let palette = app.appendingPathComponent("Contents/Resources/MomongaDictation.app")
-    if FileManager.default.fileExists(atPath: palette.path) {
-      guard try verifyPalette(palette, architecture: architecture) == identity else {
-        throw rejected(L("听写面板与应用签名版本不一致", "Dictation panel does not match the companion app"))
-      }
+    guard try verifyPalette(palette, architecture: architecture) == identity else {
+      throw rejected(L("听写面板与应用签名版本不一致", "Dictation panel does not match the companion app"))
     }
-    if FileManager.default.fileExists(atPath: iconPayload(in: app).path) ||
-        Bundle(url: app)?.infoDictionary?["MomongaExperimentalIcons"] != nil {
-      _ = try readIconFiles(in: app, development: false)
-      guard try !usesZhongIcon(in: ime) else { throw invalidIcon }
-    }
-    guard try verify(ime, ime: true, architecture: architecture) == identity else {
-      throw rejected(L("发布包中的应用与输入法组件不匹配", "Mismatched release bundles"))
-    }
-    let embedded = try extractIME(from: app, identity: identity, to: scratch,
-                                  normalizePermissions: normalizePermissions)
-    try run("/usr/bin/diff", ["-qr", ime.path, embedded.path])
-    return identity
+    _ = try readIconFiles(in: app, development: false)
+    let ime = try extractIME(from: app, identity: identity, to: destination,
+                             normalizePermissions: normalizePermissions)
+    guard try !usesZhongIcon(in: ime) else { throw invalidIcon }
+    return (identity, ime)
   }
 }
 

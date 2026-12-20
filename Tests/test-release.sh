@@ -5,12 +5,18 @@ stage="$(cd "${MOMONGA_STAGE:-dist/stage}" && pwd -P)"
 work="$(mktemp -d /private/tmp/momonga-release-check.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 umask 077
-bash scripts/pack-apps.sh "$stage" "$work/pair.tar.gz"
-bash scripts/check-size.sh "$stage" "$work/pair.tar.gz"
+bash scripts/pack-apps.sh "$stage" "$work/release.tar.gz"
+# Check the archive itself, independently of the updater's extraction rules.
+roots="$(LC_ALL=en_US.UTF-8 /usr/bin/tar -tzf "$work/release.tar.gz" | cut -d/ -f1 | sort -u)"
+if [[ "$roots" != "小飞鼠.app" ]]; then
+  printf 'Expected only 小飞鼠.app in Finder, got\n%s\n' "$roots" >&2
+  exit 1
+fi
+bash scripts/check-size.sh "$stage" "$work/release.tar.gz"
 swiftc -parse-as-library Tests/Lifecycle/ReleaseProperties.swift scripts/ReleasePermissions.swift \
   Momonga/Sources/ReleaseVerifier.swift scripts/IconExecutableCheck.swift -o "$work/check"
 "$work/check" "$work"
-diff -qr "$work/expanded/Momonga.app" "$work/inner/Momonga.app"
+diff -qr "$stage/Momonga.app" "$work/inner/Momonga.app"
 palette="$work/expanded/小飞鼠.app/Contents/Resources/MomongaDictation.app"
 codesign --verify --deep --strict "$palette"
 ditto "$palette" "$work/inner/dictation/MomongaDictation.app"

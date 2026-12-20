@@ -405,7 +405,8 @@ enum Properties {
       let stage = TrustedUpdate.Swap.imeStageDirectory(in: home, id: id)
       precondition(stage.path.hasPrefix(home.path + "/Library/Application Support/") && stage.path.contains(id.uuidString))
       for flags in [[], ["--other"], ["--tab", "general"]] {
-        precondition(TrustedUpdate.launchesInBackground(flags + ["--momonga-update", id.uuidString]))
+        precondition(TrustedUpdate.launchesInBackground(flags + ["--background", "--momonga-update", id.uuidString]))
+        precondition(!TrustedUpdate.launchesInBackground(flags + ["--momonga-update", id.uuidString]))
         precondition(!TrustedUpdate.launchesInBackground(flags + ["--momonga-update", "invalid"]))
       }
     }

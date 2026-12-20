@@ -101,7 +101,8 @@ struct InstanceProperties {
 
   static func checkForwarding() {
     let launchModes = [([], true), (["--background"], false),
-                       (["--momonga-update", UUID().uuidString], false),
+                       (["--momonga-update", UUID().uuidString], true),
+                       (["--background", "--momonga-update", UUID().uuidString], false),
                        (["--momonga-update", "invalid"], true)]
     for token in [UUID().uuidString, "invalid", ""] {
       for page in ["appearance", "voice", ""] {
@@ -202,7 +203,7 @@ struct InstanceProperties {
     for state in ["prepared\n", "switching\n", "launching", "recovering\n", "rolled-back\n", "launching\n"] {
       try Data(state.utf8).write(to: stage.appendingPathComponent("state"))
       for token in ["invalid", UUID().uuidString, id.uuidString] {
-        let p = try launch(["ack", "--momonga-update", token])
+        let p = try launch(["ack", "--background", "--momonga-update", token])
         p.waitUntilExit()
         precondition(p.terminationStatus == 0)
         if state == "launching\n" && token == id.uuidString {

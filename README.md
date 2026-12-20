@@ -8,7 +8,7 @@
   <a href="docs/guide.md">使用指南</a>　·　
   <a href="docs/guide.md#构建与测试">从源码构建</a>
 </p>
-<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 24 MB　·　已通过 Apple 公证</sub></p>
+<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 14 MB　·　已通过 Apple 公证</sub></p>
 
 <p align="center">
   <picture>
@@ -106,7 +106,7 @@
 
 ## 易用
 
-告别手改 YAML 配置文件。前往 [Releases](https://github.com/Playfull-XNZ/momonga/releases/latest) 下载约 24 MB 公证安装包（Apple 芯片选 `arm64`，Intel 选 `x86_64`），拖入“应用程序”按向导几步即用；应用本体与词库后续均可在设置内一键更新。
+按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)。解压后只有一个应用，拖到“应用程序”并打开，跟着向导就能开始打字。应用与词库都可以在设置里更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#用快捷键听写) · [实验性功能](docs/guide.md#实验性功能) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 

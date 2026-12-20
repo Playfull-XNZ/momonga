@@ -11,15 +11,23 @@ func L(_ zh: String, _ en: String) -> String { en }
     let embedded = root.appendingPathComponent("inner")
     let saved = umask(0)
     defer { _ = umask(saved) }
-    try ReleaseVerifier.extractRelease(root.appendingPathComponent("pair.tar.gz"), to: extracted, normalizePermissions: false)
-    let studio = extracted.appendingPathComponent("小飞鼠.app")
-    try ReleaseVerifier.run("/usr/bin/ditto", ["-xk", studio.appendingPathComponent("Contents/Resources/MomongaIME.zip").path, embedded.path])
-    for app in [studio, extracted.appendingPathComponent("Momonga.app"), embedded.appendingPathComponent("Momonga.app")] {
-      try verifyPermissions(bundle: app)
-      try ReleaseVerifier.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+    try ReleaseVerifier.extractRelease(root.appendingPathComponent("release.tar.gz"), to: extracted, normalizePermissions: false)
+    guard try fm.contentsOfDirectory(atPath: extracted.path) == ["小飞鼠.app"] else {
+      throw ReleaseVerifier.rejected("Finder should show only 小飞鼠.app after extraction")
     }
-    try checkBundleRecovery(studio: studio, ime: extracted.appendingPathComponent("Momonga.app"),
-                            embedded: embedded.appendingPathComponent("Momonga.app"), root: root)
+    func checkBundle(_ bundle: URL) throws {
+      try verifyPermissions(bundle: bundle)
+      try ReleaseVerifier.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path])
+    }
+    let studio = extracted.appendingPathComponent("小飞鼠.app")
+    try checkBundle(studio)
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-xk", studio.appendingPathComponent("Contents/Resources/MomongaIME.zip").path, embedded.path])
+    guard try fm.contentsOfDirectory(atPath: embedded.path) == ["Momonga.app"] else {
+      throw ReleaseVerifier.rejected("Expected only Momonga.app in the embedded input method archive")
+    }
+    let ime = embedded.appendingPathComponent("Momonga.app")
+    try checkBundle(ime)
+    try checkBundleRecovery(studio: studio, ime: ime, root: root)
     try checkIconPayload()
     try checkIconExecutables(in: root)
 
@@ -44,11 +52,11 @@ func L(_ zh: String, _ en: String) -> String { en }
 
   // Only mutate the re-extracted copies. A broken component must fail verification
   // independently of intact peers, and restoring the original must suffice.
-  static func checkBundleRecovery(studio: URL, ime: URL, embedded: URL, root: URL) throws {
+  static func checkBundleRecovery(studio: URL, ime: URL, root: URL) throws {
     let fm = FileManager.default
     let backup = root.appendingPathComponent("held")
     for (bundle, relative) in [(studio, "Resources/MomongaIME.zip"), (ime, "Frameworks/librime.1.dylib"),
-                               (embedded, "Resources/rime.pdf")] {
+                               (ime, "Resources/rime.pdf")] {
       let entry = bundle.appendingPathComponent("Contents/" + relative)
       let mode = try fm.attributesOfItem(atPath: entry.path)[.posixPermissions] as! NSNumber
       try fm.setAttributes([.posixPermissions: 0o666], ofItemAtPath: entry.path)

@@ -23,26 +23,41 @@ for executable in 小飞鼠.app/Contents/MacOS/Momonga Momonga.app/Contents/MacO
   printf 'fixture' > "$TMP/$executable"
   chmod 755 "$TMP/$executable"
 done
-COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/release.tar.gz" --format=ustar -C "$TMP" 小飞鼠.app Momonga.app
-COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/incomplete.tar.gz" --format=ustar -C "$TMP" 小飞鼠.app
+make_release_fixture() {
+  local output="$1" root="$2"
+  shift 2
+  COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/$output.tar.gz" --format=ustar -C "$root" "$@"
+}
+mkdir -p "$TMP/小飞鼠.app/Contents/Resources" "$TMP/linked" "$TMP/plain"
+(cd "$TMP" && /usr/bin/zip -q -X -r 小飞鼠.app/Contents/Resources/MomongaIME.zip Momonga.app)
+ln -s "$TMP/小飞鼠.app" "$TMP/linked/小飞鼠.app"
+printf 'file' > "$TMP/plain/小飞鼠.app"
+make_release_fixture release "$TMP" 小飞鼠.app
+make_release_fixture two-apps "$TMP" 小飞鼠.app Momonga.app
+make_release_fixture stray "$TMP" 小飞鼠.app backup.zip
+make_release_fixture ime-only "$TMP" Momonga.app
+make_release_fixture linked "$TMP/linked" 小飞鼠.app
+make_release_fixture plain "$TMP/plain" 小飞鼠.app
+make_release_fixture empty "$TMP" -T /dev/null
+printf 'invalid' > "$TMP/corrupt.tar.gz"
 
 # Restrictive-mode fixtures (0700 dirs/executables, 0600 files, plus an external symlink)
 # to verify ReleaseVerifier.extractRelease and extractIME normalize bundle modes without following symlinks.
 printf 'secret' > "$TMP/outside-secret.txt"
 chmod 600 "$TMP/outside-secret.txt"
-mkdir -p "$TMP/restrictive/小飞鼠.app/Contents/MacOS" "$TMP/restrictive/Momonga.app/Contents/MacOS" "$TMP/restrictive/Momonga.app/Contents/Resources"
+mkdir -p "$TMP/restrictive/"{小飞鼠,Momonga}.app/Contents/{MacOS,Resources}
 printf 'app-bin' > "$TMP/restrictive/小飞鼠.app/Contents/MacOS/Momonga"
 printf 'ime-bin' > "$TMP/restrictive/Momonga.app/Contents/MacOS/MomongaIME"
 printf 'plist' > "$TMP/restrictive/小飞鼠.app/Contents/Info.plist"
 printf 'plist' > "$TMP/restrictive/Momonga.app/Contents/Info.plist"
 ln -s "$TMP/outside-secret.txt" "$TMP/restrictive/Momonga.app/Contents/Resources/link.txt"
+ln -s "$TMP/outside-secret.txt" "$TMP/restrictive/小飞鼠.app/Contents/Resources/link.txt"
 chmod 700 "$TMP/restrictive/小飞鼠.app/Contents/MacOS/Momonga" "$TMP/restrictive/Momonga.app/Contents/MacOS/MomongaIME"
 chmod 600 "$TMP/restrictive/小飞鼠.app/Contents/Info.plist" "$TMP/restrictive/Momonga.app/Contents/Info.plist"
-chmod 700 "$TMP/restrictive/小飞鼠.app/Contents/MacOS" "$TMP/restrictive/小飞鼠.app/Contents" "$TMP/restrictive/小飞鼠.app"
-chmod 700 "$TMP/restrictive/Momonga.app/Contents/Resources" "$TMP/restrictive/Momonga.app/Contents/MacOS" "$TMP/restrictive/Momonga.app/Contents" "$TMP/restrictive/Momonga.app"
-COPYFILE_DISABLE=1 /usr/bin/tar -czf "$TMP/restrictive-release.tar.gz" --format=ustar -C "$TMP/restrictive" 小飞鼠.app Momonga.app
-mkdir -p "$TMP/fake-studio.app/Contents/Resources"
-(cd "$TMP/restrictive" && /usr/bin/zip -q -X -y -r "$TMP/fake-studio.app/Contents/Resources/MomongaIME.zip" Momonga.app)
+chmod 700 "$TMP/restrictive/"{小飞鼠,Momonga}.app{,/Contents,/Contents/MacOS,/Contents/Resources}
+(cd "$TMP/restrictive" && /usr/bin/zip -q -X -y -r 小飞鼠.app/Contents/Resources/MomongaIME.zip Momonga.app)
+chmod 600 "$TMP/restrictive/小飞鼠.app/Contents/Resources/MomongaIME.zip"
+make_release_fixture restrictive-release "$TMP/restrictive" 小飞鼠.app
 cat > "$TMP/main.swift" <<'SWIFT'
 import CryptoKit
 import Darwin
@@ -255,7 +270,7 @@ let lockOK = try RimeDirectoryLock.withLock(at: lockRoot) {
   }
 }
 precondition(lockOK)
-precondition(TrustedUpdate.launchesInBackground(["Momonga", "--momonga-update", transactionID]))
+precondition(!TrustedUpdate.launchesInBackground(["Momonga", "--momonga-update", transactionID]))
 precondition(TrustedUpdate.launchesInBackground(["Momonga", "--background", "--momonga-update", transactionID]))
 precondition(TrustedUpdate.launchesInBackground(["Momonga", "--background"]))
 precondition(!TrustedUpdate.launchesInBackground(["Momonga", "--tab", "general"]))
@@ -285,9 +300,11 @@ func releaseInfo(_ names: [String], prefix: String = baseURL) throws -> CoreRele
   let data = try JSONSerialization.data(withJSONObject: ["tag_name": "v1.3.0", "assets": assets])
   return try WanxiangUpdateManager.parseGitHubRelease(data, apiURL: apiURL)
 }
-let release = try releaseInfo([otherName, otherName + ".sig", legacyName, name + ".sig", name])
+let release = try releaseInfo([otherName, otherName + ".sig", name + ".sig", name])
 precondition(release.downloadURL?.absoluteString == baseURL + name && release.assetSizeBytes == 1234)
 precondition(release.signatureURL?.absoluteString == baseURL + name + ".sig" && release.signatureSize == 64)
+let mismatched = try releaseInfo([name, otherName + ".sig"])
+precondition(mismatched.downloadURL == release.downloadURL && mismatched.signatureURL == nil)
 let legacy = try releaseInfo([legacyName, legacyName + ".sig"])
 precondition(legacy.downloadURL == nil && legacy.signatureURL == nil)
 let wrongCPU = try releaseInfo([otherName, otherName + ".sig"])
@@ -300,14 +317,27 @@ func unpack(_ input: URL, _ sig: Data) throws {
   try TrustedUpdate.extractUpdate(input, to: unpacked, release: release, signature: sig, key: key.publicKey)
 }
 rejects { try unpack(archive, Data(repeating: 0, count: 64)) }
-rejects { try unpack(file("incomplete.tar.gz"), signature) }
+rejects { try unpack(file("restrictive-release.tar.gz"), signature) }
 precondition(!FileManager.default.fileExists(atPath: unpacked.path))
 try unpack(archive, signature)
-for path in ["小飞鼠.app/Contents/MacOS/Momonga", "Momonga.app/Contents/MacOS/MomongaIME"] {
-  precondition(read("unpacked/" + path) == "fixture")
-  precondition(FileManager.default.isExecutableFile(atPath: unpacked.appendingPathComponent(path).path))
+let roots = try FileManager.default.contentsOfDirectory(atPath: unpacked.path)
+precondition(roots == ["小飞鼠.app"])
+let executable = "unpacked/小飞鼠.app/Contents/MacOS/Momonga"
+precondition(read(executable) == "fixture" && FileManager.default.isExecutableFile(atPath: file(executable).path))
+let embedded = "小飞鼠.app/Contents/Resources/MomongaIME.zip"
+precondition(FileManager.default.contentsEqual(atPath: file(embedded).path, andPath: unpacked.appendingPathComponent(embedded).path))
+
+// A correctly signed archive must still expand to one actual app directory.
+for fixture in ["two-apps", "stray", "ime-only", "linked", "plain", "empty", "corrupt"] {
+  let input = file(fixture + ".tar.gz")
+  let hash = try UpdateArchive.sha256(input)
+  var info = release
+  info.digest = hash
+  let sig = try key.signature(for: ReleaseVerifier.manifest(version: "1.3.0", digest: hash))
+  rejects {
+    try TrustedUpdate.extractUpdate(input, to: file("rejected-" + fixture), release: info, signature: sig, key: key.publicKey)
+  }
 }
-rejects { try ReleaseVerifier.extractRelease(file("incomplete.tar.gz"), to: file("incomplete")) }
 
 // Verify ReleaseVerifier.extractRelease and extractIME normalize 0700/0600 entries to 0755/0644
 // without following symlinks outside the bundle.
@@ -323,15 +353,13 @@ do {
   precondition(posixMode(normRelease.appendingPathComponent("小飞鼠.app")) == 0o755)
   precondition(posixMode(normRelease.appendingPathComponent("小飞鼠.app/Contents/MacOS/Momonga")) == 0o755)
   precondition(posixMode(normRelease.appendingPathComponent("小飞鼠.app/Contents/Info.plist")) == 0o644)
-  precondition(posixMode(normRelease.appendingPathComponent("Momonga.app")) == 0o755)
-  precondition(posixMode(normRelease.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o755)
-  precondition(posixMode(normRelease.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o644)
+  precondition(posixMode(normRelease.appendingPathComponent(embedded)) == 0o644)
   precondition(posixMode(file("outside-secret.txt")) == 0o600)
 
   // Confirm raw ditto preserves restrictive 0700/0600 modes, whereas extractIME normalizes them before verify().
   let rawIME = file("raw-ime")
   try FileManager.default.createDirectory(at: rawIME, withIntermediateDirectories: true)
-  try ReleaseVerifier.run("/usr/bin/ditto", ["-xk", file("fake-studio.app/Contents/Resources/MomongaIME.zip").path, rawIME.path])
+  try ReleaseVerifier.run("/usr/bin/ditto", ["-xk", normRelease.appendingPathComponent(embedded).path, rawIME.path])
   precondition(posixMode(rawIME.appendingPathComponent("Momonga.app")) == 0o700)
   precondition(posixMode(rawIME.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o700)
   precondition(posixMode(rawIME.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o600)
@@ -339,7 +367,7 @@ do {
   let normIME = file("norm-ime")
   try FileManager.default.createDirectory(at: normIME, withIntermediateDirectories: true)
   let dummyIdentity = ReleaseVerifier.Identity(team: "TEST", version: "1.3.0", build: 1, development: true, architecture: .current)
-  rejects { _ = try ReleaseVerifier.extractIME(from: file("fake-studio.app"), identity: dummyIdentity, to: normIME, assess: false) }
+  rejects { _ = try ReleaseVerifier.extractIME(from: normRelease.appendingPathComponent("小飞鼠.app"), identity: dummyIdentity, to: normIME, assess: false) }
   precondition(posixMode(normIME.appendingPathComponent("Momonga.app")) == 0o755)
   precondition(posixMode(normIME.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o755)
   precondition(posixMode(normIME.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o644)
@@ -356,16 +384,14 @@ do {
   precondition(posixMode(unnormRelease.appendingPathComponent("小飞鼠.app")) == 0o700)
   precondition(posixMode(unnormRelease.appendingPathComponent("小飞鼠.app/Contents/MacOS/Momonga")) == 0o700)
   precondition(posixMode(unnormRelease.appendingPathComponent("小飞鼠.app/Contents/Info.plist")) == 0o600)
-  precondition(posixMode(unnormRelease.appendingPathComponent("Momonga.app")) == 0o700)
-  precondition(posixMode(unnormRelease.appendingPathComponent("Momonga.app/Contents/MacOS/MomongaIME")) == 0o700)
-  precondition(posixMode(unnormRelease.appendingPathComponent("Momonga.app/Contents/Info.plist")) == 0o600)
+  precondition(posixMode(unnormRelease.appendingPathComponent(embedded)) == 0o600)
 
   let unnormIME = file("unnorm-ime")
   try FileManager.default.createDirectory(at: unnormIME, withIntermediateDirectories: true)
   let dummyIdentity = ReleaseVerifier.Identity(team: "TEST", version: "1.3.0", build: 1, development: true, architecture: .current)
   rejects {
     _ = try ReleaseVerifier.extractIME(
-      from: file("fake-studio.app"),
+      from: unnormRelease.appendingPathComponent("小飞鼠.app"),
       identity: dummyIdentity,
       to: unnormIME,
       assess: false,

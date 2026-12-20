@@ -3,9 +3,8 @@ import CryptoKit
 import Darwin
 
 enum TrustedUpdate {
-  // 1.2.1 passes the transaction ID without the background flag.
   static func launchesInBackground(_ arguments: [String]) -> Bool {
-    arguments.contains("--background") || transactionID(arguments) != nil
+    arguments.contains("--background")
   }
 
   private static func transactionID(_ arguments: [String]) -> UUID? {
@@ -73,7 +72,8 @@ enum TrustedUpdate {
     }
     let extracted = stage.appendingPathComponent("extracted")
     try extractUpdate(archive, to: extracted, release: release, signature: Data(contentsOf: signature), key: key)
-    let identity = try ReleaseVerifier.verifyPair(at: extracted, scratch: stage.appendingPathComponent("embedded"))
+    let (identity, standardIME) = try ReleaseVerifier.verifyRelease(
+      at: extracted, extractingIMETo: stage.appendingPathComponent("embedded"))
     let newApp = extracted.appendingPathComponent("小飞鼠.app")
     guard identity.team == current.team, identity.version == version,
           identity.build > max(current.build, currentIME.build),
@@ -83,7 +83,7 @@ enum TrustedUpdate {
       throw ReleaseVerifier.rejected(L("更新版本或发布者与已安装版本不匹配", "Release version or publisher mismatch"))
     }
     try Task.checkCancellation()
-    let newIME = try imeForUpdate(replacing: ime, standard: extracted.appendingPathComponent("Momonga.app")) {
+    let newIME = try imeForUpdate(replacing: ime, standard: standardIME) {
       try ReleaseVerifier.extractIconIME(from: newApp, identity: identity,
                                          to: stage.appendingPathComponent("zhong"), zhong: true)
     }
@@ -117,7 +117,7 @@ enum TrustedUpdate {
   // Only acknowledge the transaction that launched this process. A flag
   // supplies a UUID, never an arbitrary file name.
   static func acknowledgeLaunch() {
-    guard let id = transactionID(CommandLine.arguments) else { return }
+    guard launchesInBackground(CommandLine.arguments), let id = transactionID(CommandLine.arguments) else { return }
     let stage = Swap.directory(for: Bundle.main.bundleURL, id: id)
     let receipt = stage.appendingPathComponent("ready")
     guard let marker = try? String(contentsOf: stage.appendingPathComponent("state"), encoding: .utf8),

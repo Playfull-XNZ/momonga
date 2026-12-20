@@ -105,29 +105,31 @@ func sign() throws {
   // tar --no-same-permissions and ditto preserve the archives' exact stored POSIX modes for inspection.
   let savedMask = umask(0o000)
   let identity: ReleaseVerifier.Identity
+  let embeddedIME: URL
   do {
     defer { _ = umask(savedMask) }
     try ReleaseVerifier.extractRelease(archive, to: input, normalizePermissions: false)
-    identity = try ReleaseVerifier.verifyPair(at: input, scratch: embedded, architecture: arch, normalizePermissions: false)
+    (identity, embeddedIME) = try ReleaseVerifier.verifyRelease(
+      at: input, extractingIMETo: embedded, architecture: arch, normalizePermissions: false)
   }
   guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version, architecture: arch) else {
     throw ReleaseVerifier.rejected("Archive name does not match the release version")
   }
   let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
   let palette = unpackedStudio.appendingPathComponent("Contents/Resources/MomongaDictation.app")
-  let unpackedIME = input.appendingPathComponent("Momonga.app")
-  let embeddedIME = embedded.appendingPathComponent("Momonga.app")
+  let stagedIME = URL(fileURLWithPath: args[6])
+  try ReleaseVerifier.run("/usr/bin/diff", ["-qr", stagedIME.path, embeddedIME.path])
   let alternate = try ReleaseVerifier.extractIconIME(from: unpackedStudio, identity: identity,
                                                      to: work.appendingPathComponent("alternate"), zhong: true)
-  try ReleaseVerifier.verifyIconExecutables(unpackedIME.appendingPathComponent("Contents/MacOS/MomongaIME"),
+  try ReleaseVerifier.verifyIconExecutables(embeddedIME.appendingPathComponent("Contents/MacOS/MomongaIME"),
                                           alternate.appendingPathComponent("Contents/MacOS/MomongaIME"))
-  for bundle in [unpackedStudio, unpackedIME, embeddedIME, alternate, palette] {
+  for bundle in [unpackedStudio, embeddedIME, alternate, palette] {
     try verifyPermissions(bundle: bundle)
   }
-  for imeBundle in [unpackedIME, embeddedIME, alternate] {
+  for imeBundle in [embeddedIME, alternate] {
     try verifyNestedIMEComponents(in: imeBundle, architecture: arch)
   }
-  for bundle in [unpackedStudio, unpackedIME, alternate, palette] {
+  for bundle in [unpackedStudio, embeddedIME, alternate, palette] {
     try ReleaseVerifier.run("/usr/bin/xcrun", ["stapler", "validate", bundle.path])
   }
   let publicKey = try ReleaseVerifier.publicKey(in: input.appendingPathComponent("小飞鼠.app"))
@@ -155,7 +157,7 @@ SWIFT
 /usr/bin/xcrun swiftc "$WORK/main.swift" "$ROOT/scripts/ReleasePermissions.swift" "$ROOT/scripts/IconExecutableCheck.swift" \
   "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
   "$ROOT/Momonga/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
-"$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH"
+"$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH" "$INPUT/Momonga.app"
 chmod 644 "$WORK/$NAME" "$WORK/$NAME.sig"
 mv "$WORK/$NAME.sig" "$DIST/$NAME.sig"
 mv "$WORK/$NAME" "$DIST/$NAME"

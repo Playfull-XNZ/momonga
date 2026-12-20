@@ -806,7 +806,7 @@ unrelated:
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .raw)
     precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
     precondition(!restored.keepTranscriptAfterSwitch && !restored.assistDictationFocus)
-    let migrated = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":"XNZ-xnz/momonga"}"#.utf8))
+    let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
     precondition(migrated.momongaReleaseRepo == AppSettings.defaultMomongaReleaseRepo)
     precondition(migrated.keepTranscriptAfterSwitch && AppSettings().keepTranscriptAfterSwitch)
     precondition(!migrated.assistDictationFocus && !AppSettings().assistDictationFocus)
