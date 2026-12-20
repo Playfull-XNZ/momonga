@@ -11,7 +11,7 @@ enum SetupProperties {
     try resumeGuide()
     try await componentChecks(home)
     await resetSequence()
-    print("Setup: defer/resume, login item integrity, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
+    print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
       for selection: PinyinScheme? in [nil, .wanxiang, .ice] {
