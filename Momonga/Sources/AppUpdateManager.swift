@@ -116,9 +116,7 @@ enum AppUpdate {
           sigSize == 64 else {
       throw error(L("缺少完整的签名更新包，请稍后重新检查", "Signed update unavailable. Check again later."))
     }
-    guard await TrustedUpdate.canSelfUpdate() else {
-      throw error(L("当前安装不支持更新，请先安装签名正式版", "Install a signed release to enable in-app updates."))
-    }
+    if let blocker = TrustedUpdate.selfUpdateBlocker() { throw error(blocker.message) }
     let stage = try temporaryStage()
     defer { try? FileManager.default.removeItem(at: stage) }
     let archive = stage.appendingPathComponent(url.lastPathComponent)

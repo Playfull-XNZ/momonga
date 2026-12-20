@@ -268,5 +268,39 @@ enum UpdateChecks {
     let rolling = await AppUpdate.awaitTransaction(running, app: app, poll: .milliseconds(10))
     precondition(rolling == nil)
     print("Updates: rollbacks reported once, stage folders swept, unfinished swaps kept, commits reported")
+    try blockers(root.appendingPathComponent("blockers"))
+  }
+
+  // V2-T6-4: a standard account, a copy run from a disk image and a development build all got
+  // "Install a signed release". Each now gets a reason and what to do instead.
+  static func blockers(_ root: URL) throws {
+    let fm = FileManager.default
+    let applications = root.appendingPathComponent("Applications")
+    let app = applications.appendingPathComponent("小飞鼠.app")
+    let home = root.appendingPathComponent("home")
+    let inputMethods = home.appendingPathComponent("Library/Input Methods")
+    for folder in [app, inputMethods] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    func blocker(_ app: URL = app, signed: Bool = true, ime: Bool = true) -> TrustedUpdate.Blocker? {
+      TrustedUpdate.selfUpdateBlocker(app: app, home: home, signed: { _ in signed }, verifiedIME: { _ in ime })
+    }
+    precondition(blocker() == nil)
+    precondition(blocker(signed: false) == .unsigned && blocker(ime: false) == .inputMethod)
+    let translocated = root.appendingPathComponent("AppTranslocation/\(UUID().uuidString)/d/小飞鼠.app")
+    try fm.createDirectory(at: translocated, withIntermediateDirectories: true)
+    precondition(blocker(translocated) == .notInApplications)
+    if getuid() != 0 {
+      for (folder, expected) in [(applications, TrustedUpdate.Blocker.noPermission), (app, .noPermission),
+                                 (inputMethods, .inputMethodFolder)] {
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        precondition(blocker() == expected, "\(folder.lastPathComponent)")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+      }
+    }
+    precondition(blocker() == nil)
+    let cases: [TrustedUpdate.Blocker] = [.notInApplications, .noPermission, .inputMethodFolder, .unsigned, .inputMethod]
+    precondition(Set(cases.map(\.message)).count == cases.count)
+    precondition(TrustedUpdate.Blocker.noPermission.message.contains("administrator"))
+    precondition(TrustedUpdate.Blocker.notInApplications.message.contains("Applications"))
+    print("Updates: blocked installs say why and what to do instead")
   }
 }
