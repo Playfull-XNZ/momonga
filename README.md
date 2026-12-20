@@ -2,17 +2,13 @@
   <img src="docs/images/momonga.png" width="104" alt="小飞鼠图标">
 </p>
 <h1 align="center">小飞鼠 Momonga</h1>
-<p align="center"><strong>小飞鼠，一个有点洁癖的Mac原生输入法</strong></p>
-<p align="center">
-  安装包约 24 MB，内置简体朙月拼音，按需下载并离线切换万象拼音与雾凇拼音。<br>
-  打字与听写共用个人词典，支持本地离线与云端识别分离配置，无需辅助功能、输入监控或屏幕录制权限。
-</p>
+<p align="center"><strong>小飞鼠，一个有点洁癖的强大原生 Mac 输入法</strong></p>
 <p align="center">
   <a href="https://github.com/Playfull-XNZ/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
   <a href="docs/guide.md">使用指南</a>　·　
   <a href="docs/guide.md#构建与测试">从源码构建</a>
 </p>
-<p align="center"><sub>macOS 15 及以上　·　Apple 芯片与 Intel　·　安装包约 24 MB（双应用 &lt; 50 MB）　·　已通过 Apple 公证</sub></p>
+<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 24 MB　·　已通过 Apple 公证</sub></p>
 
 <p align="center">
   <picture>
@@ -31,24 +27,26 @@
   </picture>
 </p>
 
-## 原生胶囊候选栏，跟随光标自适应排布
+- **原生**：简洁克制的 Mac 审美，原生 Liquid Glass 候选栏与听写浮窗。
+- **强大**：集成万象与雾凇两大顶级拼音词库，随时离线切换、一键更新。
+- **语音一体**：打字与听写合一，共用个人词典；本地或云端模型、AI 整理自由组合。
+- **隐私**：完全开源，打字不联网，日常使用零辅助功能、输入监控或录屏权限。
+- **易用**：免改配置文件，下载即用，应用与词库一键更新。
 
-输入正文时，候选栏默认贴近文字下方；切到浏览器地址栏或聚焦搜索时，会优先排在拼音右侧，为下拉建议留出空间，靠近屏幕边缘时自动调整位置。
+## 原生
 
-候选栏和听写浮窗共用深浅色、强调色和形状设置，在 macOS 26 及以上采用原生 Liquid Glass。拖动滑条可预览三档玻璃效果。候选栏的字体、字号、宽度、高度、展开箭头与显示位置均可单独调整。
+简洁克制的 Mac 原生设计，候选栏与听写浮窗跟随系统深浅色，支持 macOS 26 原生 Liquid Glass。正文输入贴近光标，地址栏与聚焦搜索自动右置，不遮挡下拉建议。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/appearance-dark.png">
-    <img src="docs/images/appearance-light.png" width="740" alt="小飞鼠“外观”设置，实时预览胶囊候选栏的字体、宽度、高度与显示位置">
+    <img src="docs/images/appearance-light.png" width="740" alt="小飞鼠“外观”设置，实时预览胶囊候选栏与听写浮窗样式">
   </picture>
 </p>
 
-## 内置基础拼音，按需切换万象与雾凇
+## 强大
 
-小飞鼠安装包约 24 MB（伴侣应用与输入法合计小于 50 MB），内置简体朙月拼音，启用输入法后即可直接打字。
-
-需要更丰富的词库与拼写规则时，可在分步向导或“拼音与按键”中按需下载[万象拼音](https://github.com/amzxyz/rime-wanxiang)或[雾凇拼音](https://github.com/iDvel/rime-ice)，安装后随时离线切换。万象拼音约 384 MB 的语法模型改为可选项，需要长句语境排序时再单独安装，不需要时也可在“通用”中卸载。两套方案共用个人词典，由 [Rime](https://rime.im) 在本机各自学习选词习惯。[了解方案差异](docs/guide.md#拼音方案)
+基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，词库持续更新。长句语法模型按需选装、随时可卸，既强又不臃肿。[了解方案差异](docs/guide.md#拼音方案)
 
 <p align="center">
   <picture>
@@ -57,34 +55,18 @@
   </picture>
 </p>
 
-## 个人词典，打字与听写共用
+## 语音一体
 
-在“个人词典”中添加常用人名、项目术语或中英混用词汇后，词条会自动同步到已安装的拼音方案；开启听写时，本地离线模型与经授权的云端识别也会参考同一份词典，减少同音词与大小写误识。
+打字与听写融进同一个输入法，共用个人词典——人名与专业术语添加一次，拼音候选和语音识别同时生效。写代码或用英文键盘时，按快捷键即可直接说中文，落字自动切回英文。
 
-使用英文键盘写代码或写文档时，同样可以直接按快捷键口述中文。启用“填入时切换输入法”后，小飞鼠仅在文字落入光标时切入输入法，填入完成后自动切回原输入源。
-
-<details>
-<summary>为自带键盘与外接键盘分别配置听写快捷键</summary>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/shortcuts-dark.png">
-    <img src="docs/images/shortcuts-light.png" width="760" alt="小飞鼠“快捷键与输入”设置，支持同时配置 Control+Option+D 与单独按 Fn 开始听写，并选择填入时切换输入法">
-  </picture>
-</p>
-
-</details>
-
-## 本地离线与云端听写，识别与整理分开选
-
-- **本地离线识别**：macOS 26 及以上版本可直接启用系统内置的 **Apple 本地听写**，支持实时流式转写；Apple 芯片 Mac 还可通过 **MLX** 在本机离线运行 Qwen3-ASR（0.6B / 1.7B）或 Whisper Large v3 Turbo。
-- **云端语音识别**：支持豆包语音、阿里云百炼，以及任意 OpenAI 兼容接口，使用自有凭据并自由指定服务地址与模型。
-- **独立 AI 整理**：可原样填入转写文本（例如中英混排口述：“自从有了 time travel，大家就不太好意思管将来完成时叫 Future Perfect 了”），也可交给 Apple 智能、本机 Ollama 或云端模型去除口语停顿、梳理要点。从云端识别切回本地离线时，云端整理会自动关闭。所有历史与原文均可在“听写记录”中随时回看对照。
+- **本地离线**：支持 macOS 内置本地听写，以及 Apple 芯片本地运行 Qwen3-ASR、Whisper。
+- **云端接入**：支持豆包语音、阿里云百炼及任意 OpenAI 兼容接口。
+- **AI 整理**：可原样上屏，也可接入本机 Ollama 或云端模型去口癖、理要点，原文随时对照。
 
 <table>
   <tr>
-    <td width="50%" align="center"><strong>选择本地离线或云端识别引擎</strong></td>
-    <td width="50%" align="center"><strong>回看中英混排听写与 AI 整理对照</strong></td>
+    <td width="50%" align="center"><strong>本地离线与云端识别引擎</strong></td>
+    <td width="50%" align="center"><strong>听写记录与原文对照</strong></td>
   </tr>
   <tr>
     <td width="50%">
@@ -99,26 +81,32 @@
       <a href="docs/images/history-light.png">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">
-          <img src="docs/images/history-light.png" alt="小飞鼠“听写记录”页面，顶部显示“本月 · 免费”，第一条为中英混排听写例句，下方展示读书会整理要点与展开的原文">
+          <img src="docs/images/history-light.png" alt="小飞鼠“听写记录”页面，顶部显示“本月 · 免费”，展示中英混排听写例句、整理要点与展开的原文">
         </picture>
       </a>
     </td>
   </tr>
 </table>
 
-## 原生填入，按需授权
+<details>
+<summary>为自带键盘与外接键盘分别配置听写快捷键</summary>
 
-小飞鼠通过 macOS 输入法框架填入文字。**日常打字和听写无需辅助功能、输入监控或屏幕录制权限**。从其他输入法开始听写，填入后还可点按浮窗复制全文。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/shortcuts-dark.png">
+    <img src="docs/images/shortcuts-light.png" width="760" alt="小飞鼠“快捷键与输入”设置，支持同时配置 Control+Option+D 与单独按 Fn 开始听写，并选择填入时切换输入法">
+  </picture>
+</p>
 
-[实验性功能](docs/guide.md#听写实验性功能)里的听写面板和系统焦点检查默认关闭，按需单独启用。小飞鼠不申请完全磁盘访问权限。
+</details>
 
-拼音输入全程在本机完成。语音听写默认关闭，启用后才请求麦克风权限；使用本地离线引擎时，录音与转写文本均留在 Mac 上。向云端服务发送个人词典默认关闭，需在“个人词典”中单独开启。[查看模型要求与数据去向](docs/guide.md#模型与隐私)
+## 隐私
 
-## 安装与更新
+代码完全开源，拼音输入全程不联网。听写通过 macOS 原生输入法框架直接落字，日常打字与听写**无需辅助功能、输入监控或屏幕录制权限**，不监听全局按键、不污染剪贴板（[实验性功能](docs/guide.md#听写实验性功能)默认关闭，按需单独启用）；听写默认关闭，选用本地模型即可全程离线。[查看数据去向](docs/guide.md#模型与隐私)
 
-前往 [Releases](https://github.com/Playfull-XNZ/momonga/releases/latest) 下载对应芯片的安装包（Apple 芯片选 `arm64`，Intel 选 `x86_64`），解压后将“小飞鼠”拖入“应用程序”。首次打开按**分步向导**即可完成输入法启用、拼音方案选择与可选的听写配置。
+## 易用
 
-后续更新小飞鼠本体、内置输入法或万象词库时，直接在**“通用 → 更新”**中检查并一键更新，应用会自动校验签名并在后台平滑重启，无需重启 Mac。
+告别手改 YAML 配置文件。前往 [Releases](https://github.com/Playfull-XNZ/momonga/releases/latest) 下载约 24 MB 公证安装包（Apple 芯片选 `arm64`，Intel 选 `x86_64`），拖入“应用程序”按向导几步即用；应用本体与词库后续均可在设置内一键更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#用快捷键听写) · [实验性功能](docs/guide.md#实验性功能) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
