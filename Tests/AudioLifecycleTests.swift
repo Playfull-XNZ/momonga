@@ -476,41 +476,45 @@ enum AudioLifecycleTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
-    // Switching away and back before prepare completes is invisible to the IME.
-    // A same-process activation is allowed. Secure input must discard any draft.
+    // After a round trip to another app, the input method decides whether the
+    // user is back in the field where the dictation started. Another field
+    // gets the copyable card and no automatic retry. Secure input must discard
+    // any draft.
     for deferred in [false, true] {
       let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: deferred)
-      for switched in [true, false] {
+      for (switched, sameField) in [(true, true), (true, false), (false, true)] {
         for secure in [false, true] {
           var sent: [IMKRequest.Operation] = []
           let bridge = IMKBridgeClient(testExchange: { request in
             sent.append(request.operation)
-            return IMKReply()
+            return request.operation == .commit && !sameField
+              ? .failure("focus_changed", detail: "focus_lost_workspace(test.other)") : IMKReply()
           })
           let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
           let apps = [prep.pid, switched ? prep.pid + 1 : prep.pid, prep.pid]
           let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: apps, secure: secure,
                                                          partial: secure ? "受保护的预览" : "")
           for _ in 0..<500 where sent.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
-          precondition(sent == [switched || secure ? .restore : .commit],
+          precondition(sent == [secure ? .restore : .commit],
                        "Unexpected submission after activation sequence \(apps), secure=\(secure): \(sent)")
           if secure {
             precondition(coordinator.history.isEmpty)
             guard case .fallback(_, _, _, _, true, false, false) = vm.state else { preconditionFailure() }
-          } else if switched {
+          } else if sameField {
+            precondition(coordinator.history.first?.delivered == true && !vm.isPresented)
+          } else {
             let record = coordinator.history.first
             precondition(record?.delivered == false && record?.failReason == "focus_changed")
             guard case .fallback(let id, "测试草稿", _, _, false, _, false) = vm.state else { preconditionFailure() }
             let board = coordinator.testPasteboard
             defer { board.releaseGlobally() }
             vm.copyFallback(id: id)
-            precondition(board.string(forType: .string) == "测试草稿" && sent == [.restore])
-          } else {
-            precondition(coordinator.history.first?.delivered == true)
+            precondition(board.string(forType: .string) == "测试草稿" && sent == [.commit])
           }
         }
       }
     }
+    print("Voice: a round trip to another app delivers only to the original field")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {

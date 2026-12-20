@@ -302,6 +302,11 @@ enum BridgeProperties {
           precondition(reply.ok)
           reply = send(IMKRequest(operation: .preview, session: id, text: "draft"))
         }
+        // Leaving the app only defers the preview. The final commit decides.
+        if boundary == .preview, failure.expected == "focus_changed" {
+          precondition(reply.ok && reply.reason == "preview_deferred", "\(boundary): \(reply)")
+          reply = send(IMKRequest(operation: .commit, session: id, text: "blocked"))
+        }
         if boundary == .commit || boundary == .insert {
           precondition(reply.ok)
           if boundary == .commit { failure.apply() }

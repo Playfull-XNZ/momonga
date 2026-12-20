@@ -1016,8 +1016,10 @@ extension SquirrelDictationBridge {
         let same = flags & 1 != 0, active = flags & 2 != 0, front = flags & 4 != 0
         if !front { IMKTestEnvironment.target = (222, "test.other") }
         bridge.appDidActivate(pid: same ? 101 : 222, bundle: nil, active: active, now: current.request.issued + age)
-        precondition(current.focusLost == (!same && (age > 0.12 || active || !front)))
-        precondition(current.lostPreviewIDs == (current.focusLost ? [token] : []))
+        // Leaving keeps the session in case the user returns to the original field.
+        let left = !same && (age > 0.12 || active || !front)
+        precondition((current.leftDetail != nil) == left && !current.focusLost)
+        precondition(current.lostPreviewIDs == (left ? [token] : []))
         current.expiry!.perform()
         precondition(bridge.session == nil && current.expiry == nil)
       }
@@ -1233,9 +1235,12 @@ extension SquirrelDictationBridge {
         if flags & 2 != 0 { IMKTestEnvironment.target = (target.0 + 1, target.1) }
       }
       let reply = send(IMKRequest(operation: .preview, session: id, text: "新稿"))
-      precondition(fresh.hook == nil && reply.ok == (flags == 0))
-      precondition(fresh.marks == ["原稿", flags == 0 ? "新稿" : ""] && fresh.inserts.isEmpty)
-      if flags != 0 { precondition(reply.reason == (flags & 1 != 0 ? "secure_input" : "focus_changed")) }
+      // Another process in front counts as leaving. The preview waits and
+      // only the final commit decides whether this field gets the text.
+      let away = flags == 2
+      precondition(fresh.hook == nil && reply.ok == (flags == 0 || away))
+      precondition(fresh.marks == (away ? ["原稿"] : ["原稿", flags == 0 ? "新稿" : ""]) && fresh.inserts.isEmpty)
+      if flags != 0 { precondition(reply.reason == (flags & 1 != 0 ? "secure_input" : "preview_deferred")) }
       controller.deactivateServer(fresh)
     }
     try bridge.checkFollowUp(original, replacement, a, b, reset: reset, prepare: prepare)

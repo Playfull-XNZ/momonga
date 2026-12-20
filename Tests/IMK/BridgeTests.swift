@@ -237,6 +237,38 @@ struct BridgeTests {
       server.controllerDidActivate(controller, client: nil)
       steps["front-app-activated"] = { server.testAppDidActivate(pid: 101, bundle: "example.first") }
       steps["panel-reactivated"] = { server.controllerDidActivate(controller, client: nil) }
+    case "return-same-field", "return-same-field-switch-first", "return-other-field", "away-at-commit":
+      IMKTestEnvironment.currentSource = hans
+      recycled.activeClientBundleID = "example.second"
+      server.controllerDidActivate(controller, client: nil)
+      steps["leave"] = {
+        IMKTestEnvironment.target = (102, "example.second")
+        server.testAppDidActivate(pid: 102, bundle: "example.second")
+        server.controllerDidDeactivate(controller)
+        server.controllerDidActivate(recycled, client: nil)
+      }
+      steps["return"] = {
+        IMKTestEnvironment.target = (101, "example.first")
+        server.testAppDidActivate(pid: 101, bundle: "example.first")
+        server.controllerDidDeactivate(recycled)
+        if scenario == "return-other-field" {
+          // Another field of the same app.
+          recycled.activeClientBundleID = "example.first"
+          server.controllerDidActivate(recycled, client: nil)
+        } else {
+          server.controllerDidActivate(controller, client: nil)
+        }
+      }
+    case "return-from-abc":
+      // Another keyboard was current, so the input method never saw the field.
+      steps["leave"] = {
+        IMKTestEnvironment.target = (102, "example.second")
+        server.testAppDidActivate(pid: 102, bundle: "example.second")
+      }
+      steps["return"] = {
+        IMKTestEnvironment.target = (101, "example.first")
+        server.testAppDidActivate(pid: 101, bundle: "example.first")
+      }
     default:
       break
     }
@@ -594,7 +626,8 @@ struct BridgeTests {
       case "back-to-back-restore":
         precondition(controller.inserted == ["first", "second", "hant-preserved", "handoff"],
                      "unexpected back-to-back inserts: \(controller.inserted)")
-      case "normal", "async-not-found-caret", "withdrawn-then-reactivated", "same-proxy-becomes-editable":
+      case "normal", "async-not-found-caret", "withdrawn-then-reactivated", "same-proxy-becomes-editable",
+           "return-same-field", "return-same-field-switch-first":
         precondition(controller.inserted == ["final"] && recycled.inserted.isEmpty, "expected one insert for \(scenario)")
       case "panel-client":
         precondition(controller.inserted == ["panel", "panel-again"] && recycled.inserted.isEmpty,
@@ -602,6 +635,8 @@ struct BridgeTests {
       default:
         precondition(controller.inserted.isEmpty && recycled.inserted.isEmpty,
                      "expected zero inserts for \(scenario), got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
+        precondition(scenario != "return-from-abc" || selectedSources.isEmpty,
+                     "switched input sources for a field it cannot write: \(selectedSources)")
       }
       for fd in p1PeerFDs { close(fd) }
       exit(0)
@@ -641,6 +676,19 @@ struct BridgeTests {
       precondition(again.ok, "panel prepare again: \(again)")
       let second = try commit(next, "panel-again")
       precondition(second.ok && second.reason == "inserted", "panel again: \(second)")
+    case "return-same-field", "return-same-field-switch-first", "return-other-field", "away-at-commit",
+         "return-from-abc":
+      let prepared = try prepare(id, switchNow: scenario.hasSuffix("switch-first"))
+      precondition(prepared.ok, "prepare: \(prepared)")
+      step("leave")
+      if scenario != "away-at-commit" { step("return") }
+      let reply = try commit(id, "final")
+      if scenario.hasPrefix("return-same-field") {
+        precondition(reply.ok && reply.reason == "inserted", "\(scenario): \(reply)")
+      } else {
+        precondition(!reply.ok && reply.reason == "focus_changed" && reply.reasonDetail?.isEmpty == false,
+                     "\(scenario): \(reply)")
+      }
     default:
       fatalError("Unknown delivery scenario \(scenario)")
     }
@@ -738,7 +786,8 @@ struct BridgeTests {
         return
       }
 
-      if scenario == "panel-client" {
+      if ["panel-client", "return-same-field", "return-same-field-switch-first", "return-other-field",
+          "away-at-commit", "return-from-abc"].contains(scenario) {
         try runDelivery(scenario)
         return
       }

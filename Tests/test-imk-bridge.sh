@@ -71,6 +71,11 @@ for scenario in \
   reentrant \
   cancel \
   panel-client \
+  return-same-field \
+  return-same-field-switch-first \
+  return-other-field \
+  away-at-commit \
+  return-from-abc \
   untrusted; do
   echo "IMK $scenario"
   rm -f "$root/done" "$root/recycle" "$root/recycled" "$root/deactivate" "$root/deactivated" \

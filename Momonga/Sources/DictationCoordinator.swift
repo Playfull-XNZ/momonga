@@ -1761,9 +1761,11 @@ final class DictationCoordinator: ObservableObject {
       }
 
       guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
-      // The user may have left and returned before the IME started observing
-      // activations. Only an explicit retry may target that app again.
-      let switched = self.sessionWorkspaceSwitched || effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+      // After the user left and came back, the input method writes only into
+      // the field where the dictation started. An editor can keep part of a
+      // visible preview when the user leaves, so that field may not be empty.
+      let switched = effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+        || (self.sessionWorkspaceSwitched && (hadInlineMarked || !effectiveCommitPrep.ok))
       guard effectiveCommitPrep.ok, !switched else {
         if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
         // An editor can commit a prefix on resign. A best-effort restore
