@@ -615,38 +615,22 @@ final class SquirrelInputController: IMKInputController {
     )
     studio.target = self
 
-    let deploy = NSMenuItem(
-      title: app.menuLocalized("Deploy", en: "Reload", zhHans: "重新载入", appLanguage: lang),
-      action: #selector(deploy),
-      keyEquivalent: "`"
-    )
-    deploy.target = self
-    deploy.keyEquivalentModifierMask = [.control, .option]
-
-    let sync = NSMenuItem(
-      title: app.menuLocalized("Sync user data", en: "Sync Now", zhHans: "立即同步", appLanguage: lang),
-      action: #selector(syncUserData),
-      keyEquivalent: ""
-    )
-    sync.target = self
-
-    let configFolder = NSMenuItem(
-      title: app.menuLocalized("menu_open_config_folder", en: "Open Config Folder", zhHans: "打开配置文件夹", appLanguage: lang),
-      action: #selector(openRimeFolder),
-      keyEquivalent: ""
-    )
-    configFolder.target = self
-
     let menu = NSMenu()
     menu.addItem(studio)
     menu.addItem(.separator())
     menu.addItem(dictation)
     menu.addItem(history)
     menu.addItem(dictionary)
-    menu.addItem(.separator())
-    menu.addItem(deploy)
-    menu.addItem(sync)
-    menu.addItem(configFolder)
+    if state.syncEnabled {
+      let sync = NSMenuItem(
+        title: app.menuLocalized("Sync user data", en: "Sync Now", zhHans: "立即同步", appLanguage: lang),
+        action: #selector(syncUserData),
+        keyEquivalent: ""
+      )
+      sync.target = self
+      menu.addItem(.separator())
+      menu.addItem(sync)
+    }
 
     return menu
   }
@@ -667,16 +651,8 @@ final class SquirrelInputController: IMKInputController {
     NSApp.squirrelAppDelegate.openCompanion(page: nil)
   }
 
-  @objc func deploy() {
-    NSApp.squirrelAppDelegate.deploy()
-  }
-
   @objc func syncUserData() {
     NSApp.squirrelAppDelegate.syncUserData()
-  }
-
-  @objc func openRimeFolder() {
-    NSApp.squirrelAppDelegate.openRimeFolder()
   }
 
   /// Repack the current composition without asking an IMK client to mark or insert text.

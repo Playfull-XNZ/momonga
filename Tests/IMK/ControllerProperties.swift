@@ -435,15 +435,39 @@ extension SquirrelInputController {
     precondition(support.resolvingSymlinksInPath().path.hasPrefix(SquirrelApp.userDir.resolvingSymlinksInPath().path + "/"))
     let dir = support.appendingPathComponent("Momonga")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    for lang in ["en", "zh-Hans", "system"] {
-      for enabled in [true, false] {
-        let data = try JSONSerialization.data(withJSONObject: ["appLanguage": lang, "dictationEnabled": enabled])
-        try data.write(to: dir.appendingPathComponent("settings.json"))
-        let items = make(IMKTextInput()).menu()!.items
-        let names = items.map { item in item.isSeparatorItem ? "|" : NSStringFromSelector(item.action!) }
-        precondition(names == ["openCompanion", "|", "toggleDictation", "openDictationHistory", "openPersonalDictionary",
-                               "|", "deploy", "syncUserData", "openRimeFolder"])
-        precondition(items[2].state == (enabled ? .on : .off))
+    // 设置 stays alone in the first group; 立即同步 appears only while sync is on.
+    let userDir = SquirrelApp.userDir
+    let installation = userDir.appendingPathComponent("installation.yaml")
+    let paused = userDir.appendingPathComponent(".momonga-auto-sync-paused")
+    let folder = userDir.appendingPathComponent("menu-sync-folder", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer {
+      for file in [installation, paused, folder] { try? FileManager.default.removeItem(at: file) }
+    }
+    let base = ["openCompanion", "|", "toggleDictation", "openDictationHistory", "openPersonalDictionary"]
+    let syncing = """
+      installation_id: "0b7c3f4e-2a52-4c8e-9a7d-3f1f6c1d2e5a"
+      sync_dir: "\(folder.path)"
+
+      """
+    for (yaml, pause, expected) in [(nil, false, base), (syncing, false, base + ["|", "syncUserData"]),
+                                    (syncing, true, base), ("installation_id: \"x\"\n", false, base)] {
+      if let yaml { try Data(yaml.utf8).write(to: installation) } else { try? FileManager.default.removeItem(at: installation) }
+      if pause { try Data().write(to: paused) } else { try? FileManager.default.removeItem(at: paused) }
+      for lang in ["en", "zh-Hans", "system"] {
+        for enabled in [true, false] {
+          let data = try JSONSerialization.data(withJSONObject: ["appLanguage": lang, "dictationEnabled": enabled])
+          try data.write(to: dir.appendingPathComponent("settings.json"))
+          let items = make(IMKTextInput()).menu()!.items
+          let names = items.map { item in item.isSeparatorItem ? "|" : NSStringFromSelector(item.action!) }
+          precondition(names == expected, "\(names)")
+          precondition(items[2].state == (enabled ? .on : .off))
+          if lang == "zh-Hans" {
+            let titles = items.filter { !$0.isSeparatorItem }.map(\.title)
+            precondition(titles.first == "设置…" && titles.dropFirst(2).prefix(2) == ["听写记录…", "个人词典…"])
+            precondition(titles.last == (expected.last == "syncUserData" ? "立即同步" : "个人词典…"))
+          }
+        }
       }
     }
   }

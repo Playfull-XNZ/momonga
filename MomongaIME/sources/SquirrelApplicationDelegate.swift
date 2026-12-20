@@ -225,6 +225,16 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     let dictationEnabled: Bool
     let hotKeyDisplay: String
     let appLanguage: String
+    var syncEnabled = false
+  }
+
+  // Sync is on while installation.yaml names this Mac and an existing folder
+  // and automatic sync is not paused, the test SquirrelICloudSync uses.
+  static func isSyncEnabled(in userDir: URL) -> Bool {
+    let paused = userDir.appendingPathComponent(".momonga-auto-sync-paused").path
+    guard !FileManager.default.fileExists(atPath: paused) else { return false }
+    let config = RimeSyncConfiguration(at: userDir.appendingPathComponent("installation.yaml"))
+    return config.installationID != nil && config.directory != nil
   }
 
   private static var companionSettingsURL: URL {
@@ -234,9 +244,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func readCompanionState() -> CompanionState {
+    let sync = Self.isSyncEnabled(in: SquirrelApp.userDir)
     guard let data = try? Data(contentsOf: Self.companionSettingsURL),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      return CompanionState(dictationEnabled: false, hotKeyDisplay: "⌃⌥D", appLanguage: "system")
+      return CompanionState(dictationEnabled: false, hotKeyDisplay: "⌃⌥D", appLanguage: "system", syncEnabled: sync)
     }
     let enabled = obj["dictationEnabled"] as? Bool ?? false
     let lang = obj["appLanguage"] as? String ?? "system"
@@ -263,7 +274,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     } else {
       hotKeyStr = formattedKeys.prefix(2).joined(separator: " / ") + (formattedKeys.count > 2 ? "…" : "")
     }
-    return CompanionState(dictationEnabled: enabled, hotKeyDisplay: hotKeyStr, appLanguage: lang)
+    return CompanionState(dictationEnabled: enabled, hotKeyDisplay: hotKeyStr, appLanguage: lang, syncEnabled: sync)
   }
 
   func resolveMenuIsEnglish(appLanguage: String) -> Bool {
