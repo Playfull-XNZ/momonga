@@ -358,6 +358,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
   func windowWillClose(_ notification: Notification) {
     guard (notification.object as? NSWindow) === window else { return }
+    nav.logoCinema.finish()
     scheduleAccessoryTransitionIfNoVisibleWindows()
   }
 

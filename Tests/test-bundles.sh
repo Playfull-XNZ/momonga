@@ -78,6 +78,8 @@ for app in "$studio" "$ime"; do
   cmp MomongaIME/MODIFICATIONS.md "$res/MODIFICATIONS.md"
 done
 diff -qr Momonga/Resources/Runtime "$studio/Contents/Resources/Runtime"
+cmp Momonga/Resources/MomongaBattle.png "$studio/Contents/Resources/MomongaBattle.png"
+[[ ! -e "$ime/Contents/Resources/MomongaBattle.png" ]]
 resources="$ime/Contents/Resources"
 cmp MomongaIME/UPSTREAM.md "$resources/UPSTREAM.md"
 for lang in zh-Hans zh-Hant en; do

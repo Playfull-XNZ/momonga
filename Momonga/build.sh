@@ -126,6 +126,7 @@ cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << 'STR_EN'
 STR_EN
 
 cp "$APP_DIR/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
+cp "$APP_DIR/Resources/MomongaBattle.png" "$APP/Contents/Resources/"
 rm -f "$APP/Contents/Resources/Rime.icns"
 if [ -f "$ROOT/MomongaIME/resources/rime-momonga.pdf" ]; then
   cp "$ROOT/MomongaIME/resources/rime-momonga.pdf" "$APP/Contents/Resources/rime-momonga.pdf"

@@ -277,9 +277,10 @@ enum UIProperties {
   @MainActor static func runPreview() {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
-    DispatchQueue.main.async {
+    Task { @MainActor in
       editorAfterClose()
       candidatePreview()
+      await logoBattle()
       precondition(!app.isActive)
       exit(0)
     }
@@ -703,6 +704,83 @@ enum UIProperties {
     }
   }
 
+  @MainActor private static func logoBattle() async {
+    let wins = (0..<20).filter { roll in
+      MomongaBattle.drawGolden { range in
+        precondition(range == 0..<20)
+        return roll
+      }
+    }
+    precondition(wins.count == 1)
+
+    let battle = MomongaBattle()!
+    for golden in [false, true] {
+      for i in 0...206 {
+        let image = battle.image(at: i, golden: golden)
+        precondition((image != nil) == (13...179).contains(i))
+        if let image { precondition(image.width == 102 && image.height == 93) }
+        let frame = MomongaBrandFrame(at: i, image: image)
+        precondition((50...186).contains(frame.height))
+        if (25...185).contains(i) { precondition(frame.height == 186) }
+        if i == 0 || i == 206 {
+          precondition(frame.height == 50 && frame.titleOpacity == 1 && frame.logo == MomongaBrandFrame().logo)
+        }
+      }
+      // The opponent's gray ear is yellow in the rare encounter. Sample the actual SwiftUI output.
+      let frame = MomongaBrandFrame(at: 95, image: battle.image(at: 95, golden: golden))
+      let renderer = ImageRenderer(content: MomongaBrandHeader(frame: frame) {})
+      renderer.scale = 1
+      let bitmap = NSBitmapImageRep(cgImage: renderer.cgImage!)
+      precondition(bitmap.pixelsWide == 204 && bitmap.pixelsHigh == 186)
+      // Read the renderer's bytes directly. colorAt returns calibrated RGB even for an sRGB bitmap.
+      var ear = [Int](repeating: 0, count: bitmap.samplesPerPixel)
+      bitmap.getPixel(&ear, atX: 140, y: 34)
+      precondition(ear.prefix(3) == (golden ? [255, 219, 64] : [170, 170, 170]))
+    }
+
+    let cinema = MomongaCinemaController()
+    let window = NSPanel(contentRect: NSRect(x: 50, y: 50, width: 204, height: 540),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    let host = NSHostingView(rootView: VStack(spacing: 0) {
+      SidebarBrandLockup(cinema: cinema)
+      Spacer()
+    })
+    window.contentView = host
+    window.orderBack(nil)
+    defer { window.orderOut(nil) }
+    try? await Task.sleep(for: .milliseconds(80))
+    host.layoutSubtreeIfNeeded()
+    let original = window.frame
+    cinema.trigger(reduceMotion: false)
+    cinema.finish()  // closing during image loading must not start a stale session
+    cinema.trigger(reduceMotion: true)
+    cinema.trigger(reduceMotion: false)
+    for _ in 0..<20 where cinema.frame.wink == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+    precondition(cinema.frame.wink == 1 && cinema.frame.image == nil)
+    cinema.finish()
+    func click(_ type: NSEvent.EventType) -> NSEvent {
+      NSEvent.mouseEvent(with: type, location: NSPoint(x: 27, y: host.bounds.height - 23),
+                        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                        clickCount: 1, pressure: 1)!
+    }
+    NSApp.postEvent(click(.leftMouseUp), atStart: true)
+    window.sendEvent(click(.leftMouseDown))
+    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      for _ in 0..<20 where cinema.frame.wink == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+      precondition(cinema.frame.wink == 1 && cinema.frame.image == nil)
+      cinema.finish()
+      cinema.trigger(reduceMotion: false)
+    }
+    for _ in 0..<150 where cinema.frame.height < 186 { try? await Task.sleep(for: .milliseconds(10)) }
+    precondition(cinema.frame.height == 186 && !window.isKeyWindow && window.frame == original)
+    precondition(cinema.frame.image != nil && cinema.frame.wink == 0)
+    cinema.finish()
+    precondition(window.frame == original && cinema.frame.image == nil && cinema.frame.height == 50)
+  }
+
   @MainActor private static func settingsEvents() async {
     for mask in 0..<4 {
       let sync = await GeneralPage.enableSync {
@@ -722,13 +800,6 @@ enum UIProperties {
           if !s.dictationEnabled { precondition(usage == .disabled) }
           else if s.allowCloudVocabulary || s.cloudASRSupportsVocabulary { precondition(usage == .cloudControl) }
           else { precondition(usage == (provider.isLocal ? .local : .pinyinOnly)) }
-        }
-      }
-      for dx in -2...2 {
-        for dy in -2...2 {
-          let moved = NSPoint(x: 700 + dx, y: 400 + dy)
-          let allowed = MomongaCinemaController.canMove(moved, expected: NSPoint(x: 700, y: 400), buttons: mask)
-          precondition(allowed == (mask == 0 && max(abs(dx), abs(dy)) < 2))
         }
       }
     }
