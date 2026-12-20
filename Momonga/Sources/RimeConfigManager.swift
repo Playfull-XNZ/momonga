@@ -1313,7 +1313,6 @@ final class RimeConfigManager: Sendable {
           imported.assistDictationFocus = current.assistDictationFocus
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
-          imported.qwenPythonPath = current.qwenPythonPath
           imported.momongaReleaseRepo = current.momongaReleaseRepo
           imported.persistHistoryToDisk = current.persistHistoryToDisk
           imported.maxHistoryCount = current.maxHistoryCount

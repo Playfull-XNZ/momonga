@@ -430,7 +430,7 @@ enum ProviderTests {
       try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     }
 
-    let defaults = ["小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"]
+    let defaults = ["小飞鼠", "Momonga"]
     var settings = AppSettings()
     precondition(settings.personalTerms == defaults && settings.dictationTerms() == defaults)
     for term in defaults {
@@ -1002,7 +1002,7 @@ enum ProviderTests {
         && partialProfile.llmModel == LLMProviderPreset.deepseek.defaultModel
         && partialProfile.llmBaseURL == LLMProviderPreset.deepseek.defaultBaseURL
         && partialProfile.llmTemperature == 0.2
-        && partialProfile.contextAwarePolish
+        && !partialProfile.contextAwarePolish
     )
 
     let missingModelSettings = try decoder.decode(
@@ -1010,6 +1010,11 @@ enum ProviderTests {
       from: Data(#"{"llmProvider":"deepseek"}"#.utf8)
     )
     precondition(missingModelSettings.llmModel == LLMProviderPreset.deepseek.defaultModel)
+    let fresh = AppSettings()
+    precondition(!fresh.contextAwarePolish && !missingModelSettings.contextAwarePolish)
+    let legacy = try decoder.decode(AppSettings.self, from: Data(#"{"qwenPythonPath":"/usr/bin/python3","contextAwarePolish":true}"#.utf8))
+    let legacyJSON = String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+    precondition(legacy.contextAwarePolish && !legacyJSON.contains("qwenPythonPath"))
 
     let legacyRecord = try decoder.decode(
       DictationRecord.self,

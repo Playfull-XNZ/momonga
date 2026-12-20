@@ -444,7 +444,7 @@ struct PolishModeProfile: Codable, Equatable {
     llmBaseURL: String = "",
     llmModel: String = "",
     llmTemperature: Double = 0.2,
-    contextAwarePolish: Bool = true
+    contextAwarePolish: Bool = false
   ) {
     self.llmProvider = llmProvider
     self.openAIAuthMode = openAIAuthMode
@@ -462,7 +462,7 @@ struct PolishModeProfile: Codable, Equatable {
     llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
     llmModel = (try? c.decode(String.self, forKey: .llmModel)) ?? llmProvider.defaultModel
     llmTemperature = (try? c.decode(Double.self, forKey: .llmTemperature)).flatMap { (0...2).contains($0) ? $0 : nil } ?? 0.2
-    contextAwarePolish = (try? c.decode(Bool.self, forKey: .contextAwarePolish)) ?? true
+    contextAwarePolish = (try? c.decode(Bool.self, forKey: .contextAwarePolish)) ?? false
   }
 }
 
@@ -706,7 +706,6 @@ struct AppSettings: Codable, Equatable {
 
   // Local MLX & Apple Speech Settings
   var qwenModelID: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
-  var qwenPythonPath: String = "/usr/bin/python3"
   var qwenIdleUnloadMinutes: Int = 5
   var appleSpeechLocale: String = "zh_CN"
 
@@ -719,7 +718,7 @@ struct AppSettings: Codable, Equatable {
   var llmProviderModels: [String: String] = [:]
   var llmProviderBaseURLs: [String: String] = [:]
   var llmTemperature: Double = 0.2
-  var contextAwarePolish: Bool = true
+  var contextAwarePolish: Bool = false
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
   var polishModeProfiles: [String: PolishModeProfile] = [:]
 
@@ -792,7 +791,6 @@ struct AppSettings: Codable, Equatable {
     openAIASRProviderBaseURLs = read(.openAIASRProviderBaseURLs, openAIASRProviderBaseURLs)
 
     qwenModelID = read(.qwenModelID, qwenModelID)
-    qwenPythonPath = read(.qwenPythonPath, qwenPythonPath)
     qwenIdleUnloadMinutes = read(.qwenIdleUnloadMinutes, qwenIdleUnloadMinutes, valid: { (0...1440).contains($0) })
     appleSpeechLocale = read(.appleSpeechLocale, appleSpeechLocale)
 
@@ -1034,9 +1032,8 @@ struct AppSettings: Codable, Equatable {
     }
   }
 
-  static let defaultPersonalTerms: [String] = [
-    "小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"
-  ]
+  /// Visible, deletable examples of personal words.
+  static let defaultPersonalTerms: [String] = ["小飞鼠", "Momonga"]
 
   static let defaultLightPrompt = """
 你是一个语音听写文字整理助手。请对用户口述的语音识别原文做轻度整理：
