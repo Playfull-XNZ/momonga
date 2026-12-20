@@ -143,6 +143,20 @@
 | 取消拼音下载后显示迟到的断网提示，相同提示连续触发时过早消失 | `UIProperties.silentUpdates` 和 `UIProperties.run` 检查取消、重新开始以及提示的归属 | 网络断开与恢复，连续点击同一操作 |
 | 自定义同步目录带引号时两个进程解析结果不同，重新启用后可能新增设备 ID | `SyncTests.configuration` 检查读写往返、重复键、注释、换行和幂等，`CoreTests.verifyDataSafety` 检查已有配置 | 真实 iCloud 传播及多设备同步 |
 | 安装报错未随语言切换，英文卡片高度不一、浮窗位置标签被截断 | `SetupProperties.systemApproval` 和 `UIProperties.choiceLayout` 检查语言切换及长短说明的同排布局 | [中英、深浅色窄窗口复核](INVARIANTS.md#重复操作与迟到回调) |
+| V2-T4-1 设置文件里一项值损坏就整份作废，听写与整理服务被换掉 | `ProviderTests.verifyDestinations` 检查坏值只重置该项、其余保留；识别或整理服务读不出时分别关闭听写或改为原文，不改用任何云端服务 | — |
+| V2-T4-2 改用本地识别（设置页、向导或导入备份）会悄悄关掉已选的云端 AI 整理 | `ProviderTests.verifyChoicesStayPut` 检查设置页与向导保留整理模式和服务；`CoreTests.verifyBackup` 检查导入后保留整理选择、听写保持关闭；`Properties` 检查向导各组合 | — |
+| V2-T4-3 换掉豆包识别后，豆包内置整理被悄悄换成别的服务并关闭 | `ProviderTests.verifyChoicesStayPut` 与 `verifyDestinations` 检查选择保留、不启用豆包内置处理，整理时保留原文并说明原因 | — |
+| V2-T4-4 换整理服务或 OpenAI 兼容预设再换回，自定义地址被清空 | `ProviderTests.verifyChoicesStayPut` 检查每个服务各自记住地址和模型，`UIProperties` 检查切换时丢弃未保存的旧地址 | — |
+| V2-T4-5 离开「语音识别」页后从本地切回云端，总是落到豆包语音 | `ProviderTests.verifyChoicesStayPut` 检查上一个云端服务写入设置并在重新读取后保留 | — |
+| V2-T4-6 经 OpenRouter 或自定义服务使用 o 系列、GPT-5 模型整理时仍发送温度，请求被拒 | `ProviderTests.verifyAuditFixes` 检查各服务的推理模型不带温度、其他模型照常带上 | 真实 OpenRouter 与自定义服务 |
+| V2-T4-7 局域网里的 Ollama 或自建服务只能用 http，地址被拒绝 | `ProviderTests.verifyAuditFixes` 检查私有地址和 .local 可用 http/ws，不经代理，且显示为另一台设备而非本机；公网 http 仍被拒绝 | [局域网服务与本地网络权限](INVARIANTS.md#语音服务与本地模型) |
+| V2-T4-8 整段上传遇到连接中断或网关繁忙就直接失败 | `ProviderTests.verifyAuditFixes` 用本机测试服务检查断开一次、503 一次各重试一次成功，401 不重试 | — |
+| V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
+| V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | `local-asr` 的 `WorkerProperties.py` 检查 Whisper 收到语言、Qwen3-ASR 不受影响；`ProviderTests.verifyAuditFixes` 检查语言取自本机听写语言 | 真实 Whisper 模型 |
+| V2-T4-11 新用户没走引导就开听写，落在需要密钥的豆包上，侧栏却显示「听写已就绪」 | `core` 的 `ProviderTests.verifyReadiness` 检查新设置默认用本机引擎、侧栏和首页按 `DictationReadiness` 显示缺密钥、缺登录、需下载和下载进度，模型下载完成前由 Apple 本地听写接手 | 真机侧栏随保存密钥、下载进度即时更新（见 `INVARIANTS.md#语音服务与本地模型`） |
+| V2-T4-12 本机模型下载中途断网就整体失败、要从头重下，下载超过一小时也会被强行中止 | `local-asr` 的 `LocalModelProperties.checkDownloads` 用本机测试服务器断开连接，检查从已下载的位置续传、服务器不支持续传时整段重下、连不上时立即报错，失败或完成后不留 `.part` 文件 | 真实网络下断开 Wi-Fi、合盖睡眠后继续下载；限速网络下下载超过一小时不中止 |
+| V2-T4-13 连不上 Hugging Face 时无法下载本机模型 | 同一测试检查 Hugging Face 连不上或过慢时改从 ModelScope 下载并沿用到其余文件，两处都失败时提示两个来源并清理暂存 | ModelScope 是否提供同样的文件（哈希不符会拒绝安装） |
+| V2-T4-14 下载或配置途中退出，暂存文件一直占用空间 | 同一测试检查下次启动时只删除以运行编号命名的暂存文件夹，其他文件夹保留 | — |
 
 ## 输入源恢复的反例与局部证明
 

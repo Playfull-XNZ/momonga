@@ -4,12 +4,8 @@ import zlib
 struct ASRResult {
   let text: String
   let serverAudioDurationMs: Int?
-  let audioInputTokens: Int?
-  let textInputTokens: Int?
-  let textOutputTokens: Int?
-  let providerReportedCostUSD: Double?
 
-  // JSON booleans also bridge to NSNumber. Durations and token counts never do.
+  // JSON booleans also bridge to NSNumber. Durations never do.
   static func number(_ value: Any?) -> Double? {
     if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
       return n.doubleValue.isFinite ? n.doubleValue : nil
@@ -19,20 +15,9 @@ struct ASRResult {
     return n
   }
 
-  init(
-    text: String,
-    serverAudioDurationMs: Int? = nil,
-    audioInputTokens: Int? = nil,
-    textInputTokens: Int? = nil,
-    textOutputTokens: Int? = nil,
-    providerReportedCostUSD: Double? = nil
-  ) {
+  init(text: String, serverAudioDurationMs: Int? = nil) {
     self.text = text
     self.serverAudioDurationMs = serverAudioDurationMs
-    self.audioInputTokens = audioInputTokens
-    self.textInputTokens = textInputTokens
-    self.textOutputTokens = textOutputTokens
-    self.providerReportedCostUSD = providerReportedCostUSD
   }
 }
 

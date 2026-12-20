@@ -79,15 +79,12 @@ private struct PolishModelSection: View {
       title: L("\(settings.polishMode.shortTitle)模式 · 模型", "\(settings.polishMode.shortTitle) Mode · Model"),
       footer: sectionFooter
     ) {
-      Text(PricingCatalog.llmReferencePriceLabel(settings: settings))
-        .font(.rowDetail)
-        .foregroundStyle(.tertiary)
-        .monospacedDigit()
+      EmptyView()
     } content: {
       Card {
         FieldRow(title: L("服务商", "Provider"), controlWidth: 230) {
           Picker("", selection: providerBinding) {
-            if settings.asrProvider == .doubao {
+            if settings.asrProvider == .doubao || settings.llmProvider == .asrBuiltIn {
               Text(LLMProviderPreset.asrBuiltIn.displayName).tag(LLMProviderPreset.asrBuiltIn)
               Divider()
             }
@@ -286,7 +283,7 @@ private struct PolishModelSection: View {
               .controlSize(.small)
           }
         } else {
-          Button(L("使用 ChatGPT 登录", "Sign In with ChatGPT")) {
+          Button(L("使用 ChatGPT 继续", "Continue with ChatGPT")) {
             openAIOAuth.startSignIn()
           }
           .buttonStyle(.borderedProminent)
@@ -362,10 +359,6 @@ private struct PolishModelSection: View {
       }
     }
 
-    if preset != .appleIntelligence && !isOpenAIOAuth {
-      RowDivider()
-      PriceOverrideRow(coordinator: coordinator, unit: .tokens)
-    }
   }
 
   // MARK: Helpers & bindings
@@ -666,7 +659,6 @@ private struct PolishTester: View {
   @State private var output: String?
   @State private var note: String?
   @State private var elapsedMs: Int?
-  @State private var usage: LLMUsage?
   @State private var probe = EndpointProbe()
   @FocusState private var editorFocused: Bool
 
@@ -767,7 +759,6 @@ private struct PolishTester: View {
     output = nil
     note = nil
     elapsedMs = nil
-    usage = nil
   }
 
   private var resultMetricsSummary: String {
@@ -775,46 +766,7 @@ private struct PolishTester: View {
     if let elapsedMs {
       parts.append("\(elapsedMs) ms")
     }
-    if let usage {
-      let prefix = usage.isEstimatedTokens ? "~" : ""
-      parts.append(L(
-        "\(prefix)\(usage.promptTokens)+\(usage.completionTokens) Token",
-        "\(prefix)\(usage.promptTokens)+\(usage.completionTokens) tokens"
-      ))
-      if let costText = formattedCost(for: usage) {
-        parts.append(costText)
-      }
-    }
     return parts.joined(separator: " · ")
-  }
-
-  private func formattedCost(for usage: LLMUsage) -> String? {
-    let targetCurrency = coordinator.settings.displayCurrency
-    if usage.accuracy == .subscription {
-      return L("订阅额度", "Subscription")
-    }
-    if usage.providerID == LLMProviderPreset.appleIntelligence.rawValue {
-      return L("本机 · 免费", "On-Device · Free")
-    }
-    if usage.providerID == LLMProviderPreset.ollama.rawValue && usage.costMicros == 0 && usage.accuracy == .exact {
-      return coordinator.settings.isLocalPolish ? L("本地 · 免费", "Local · Free") : L("免费", "Free")
-    }
-    if usage.costMicros == 0 && usage.accuracy == .exact {
-      return L("免费", "Free")
-    }
-    let metrics = UsageMetrics(
-      asr: nil,
-      llm: usage,
-      fxRateUSDToCNY: coordinator.settings.usdToCnyRate
-    )
-    if let micros = metrics.llmCostMicros(in: targetCurrency) {
-      return PricingCatalog.formatCost(
-        micros: micros,
-        currency: targetCurrency,
-        prefixApprox: usage.accuracy != .exact
-      )
-    }
-    return nil
   }
 
   private func run() {
@@ -827,7 +779,6 @@ private struct PolishTester: View {
       await AIPolishService.polish(rawText: text, settings: settings, consent: consent)
     } completion: { r in
       elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
-      usage = r.usage
       if r.error == nil {
         withAnimation(.snappy) { output = r.text }
       } else {

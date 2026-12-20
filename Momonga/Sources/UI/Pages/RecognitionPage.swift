@@ -4,7 +4,6 @@ struct RecognitionPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   let nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
-  @State private var lastCloudProvider: ASRProviderKind = .doubao
   @State private var lastLocalProvider: ASRProviderKind = .appleSpeech
   @State private var showModelGuide = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -42,8 +41,7 @@ struct RecognitionPage: View {
             selected: !settings.asrProvider.isLocal
           ) {
             if settings.asrProvider.isLocal {
-              let target = lastCloudProvider.isLocal ? .doubao : lastCloudProvider
-              coordinator.updateSettings { $0.asrProvider = target }
+              coordinator.updateSettings { $0.asrProvider = $0.lastCloudASRProvider }
             }
           }
           ChoiceTile(
@@ -53,7 +51,6 @@ struct RecognitionPage: View {
             selected: settings.asrProvider.isLocal
           ) {
             if !settings.asrProvider.isLocal {
-              lastCloudProvider = settings.asrProvider
               let useMLX = ASRProviderKind.supportsMLX &&
                 (lastLocalProvider == .qwenMLX || !AppleSpeechModelManager.shared.isOSSupported)
               coordinator.updateSettings {
@@ -75,11 +72,7 @@ struct RecognitionPage: View {
     }
     .animation(ChoiceTile.selectionAnimation(reduceMotion: reduceMotion), value: settings.asrProvider)
     .onChange(of: settings.asrProvider, initial: true) { _, newValue in
-      if newValue.isLocal {
-        lastLocalProvider = newValue
-      } else {
-        lastCloudProvider = newValue
-      }
+      if newValue.isLocal { lastLocalProvider = newValue }
     }
   }
 }
@@ -134,7 +127,7 @@ private struct CloudASRSettings: View {
 
   var body: some View {
     FormSection(title: L("云端服务", "Cloud Service"), footer: cloudSectionFooter) {
-      Text(PricingCatalog.asrReferencePriceLabel(settings: settings))
+      Text(settings.engineChoice.priceLabel)
         .font(.rowDetail)
         .foregroundStyle(.tertiary)
         .monospacedDigit()
@@ -360,9 +353,6 @@ private struct CloudASRSettings: View {
     case .qwenMLX, .appleSpeech:
       EmptyView()
     }
-
-    RowDivider()
-    PriceOverrideRow(coordinator: coordinator, unit: .hour)
   }
 
   // MARK: Bindings & helpers

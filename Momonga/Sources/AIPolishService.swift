@@ -15,17 +15,15 @@ struct PolishResult {
   let text: String
   let usedLLM: Bool
   let error: String?
-  let usage: LLMUsage?
 }
 
 enum AIPolishService {
   static func completionRequest(endpoint serviceEndpoint: ServiceEndpoint, settings: AppSettings, model: String,
                                 systemPrompt: String, text trimmed: String, apiKey: String) -> URLRequest? {
     let lowerModel = model.lowercased()
-    let isOpenAIReasoning = settings.llmProvider == .openai && (
-      lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") ||
-      lowerModel.hasPrefix("o4") || lowerModel.hasPrefix("gpt-5")
-    )
+    // These models reject a custom temperature on any service that relays them, e.g. "openai/gpt-5-mini".
+    let baseModel = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+    let isOpenAIReasoning = ["o1", "o3", "o4", "gpt-5"].contains { baseModel.hasPrefix($0) }
     let disableVolcArkThinking = settings.llmProvider == .volcArk && lowerModel.contains("seed-1-6")
     let isReasoningModel = isOpenAIReasoning
       || lowerModel.contains("deepseek-r1")
@@ -45,9 +43,6 @@ enum AIPolishService {
     ]
     if !isOpenAIReasoning {
       body["temperature"] = settings.llmTemperature
-    }
-    if settings.llmProvider == .openrouter {
-      body["usage"] = ["include": true]
     }
     if settings.llmProvider == .ollama && lowerModel.contains("qwen3") {
       body["reasoning_effort"] = "none"
@@ -89,7 +84,7 @@ enum AIPolishService {
     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     let activeMode = consent.applying(to: settings).polishMode
     guard !trimmed.isEmpty, activeMode != .raw else {
-      return PolishResult(text: trimmed, usedLLM: false, error: nil, usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: nil)
     }
 
     if settings.llmProvider == .asrBuiltIn {
@@ -97,28 +92,25 @@ enum AIPolishService {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("豆包内置仅支持轻度模式，请切换至其他整理模型。", "Doubao Built-in only supports Light Polish. Choose another Polish model."),
-          usage: nil
+          error: L("豆包内置仅支持轻度模式，请切换至其他整理模型。", "Doubao Built-in only supports Light Polish. Choose another Polish model.")
         )
       }
       guard settings.asrProvider == .doubao else {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("当前识别引擎不是豆包语音，无法使用豆包内置整理。", "Doubao Built-in requires Doubao Speech as the Recognition engine."),
-          usage: nil
+          error: L("当前识别引擎不是豆包语音，无法使用豆包内置整理。", "Doubao Built-in requires Doubao Speech as the Recognition engine.")
         )
       }
       if !fromDictationASR {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("豆包内置仅在语音转写时生效；重新整理请选择其他模型。", "Doubao Built-in only applies during live dictation. Choose another model to repolish."),
-          usage: nil
+          error: L("豆包内置仅在语音转写时生效；重新整理请选择其他模型。", "Doubao Built-in only applies during live dictation. Choose another model to repolish.")
         )
       }
       // Doubao ASR already applied `enable_ddc: true` during streaming — zero extra latency/cost!
-      return PolishResult(text: trimmed, usedLLM: false, error: nil, usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: nil)
     }
 
     if settings.llmProvider == .appleIntelligence {
@@ -153,8 +145,7 @@ enum AIPolishService {
         error: L(
           "请先在“AI 整理”中填写 \(settings.llmProvider.displayName) API Key。",
           "Enter your \(settings.llmProvider.displayName) API Key under AI Polish first."
-        ),
-        usage: nil
+        )
       )
     }
 
@@ -166,8 +157,7 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在“AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL under AI Polish first."),
-        usage: nil
+        error: L("请先在“AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL under AI Polish first.")
       )
     }
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -175,8 +165,7 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在“AI 整理”中填写模型名称。", "Enter a model name under AI Polish first."),
-        usage: nil
+        error: L("请先在“AI 整理”中填写模型名称。", "Enter a model name under AI Polish first.")
       )
     }
 
@@ -184,7 +173,7 @@ enum AIPolishService {
     let systemPrompt = authorized.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
     guard let req = completionRequest(endpoint: serviceEndpoint, settings: settings, model: model,
                                       systemPrompt: systemPrompt, text: trimmed, apiKey: apiKey) else {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"), usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"))
     }
 
     do {
@@ -194,22 +183,20 @@ enum AIPolishService {
       }
       let (data, resp) = try await ServiceTransport.session(for: serviceEndpoint).data(for: req)
       guard let http = resp as? HTTPURLResponse else {
-        return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"), usage: nil)
+        return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"))
       }
       guard (200...299).contains(http.statusCode) else {
         if let detail = extractAPIErrorMessage(from: data) {
           return PolishResult(
             text: trimmed,
             usedLLM: false,
-            error: L("请求失败（\(http.statusCode)）：\(detail)", "Request failed (\(http.statusCode)): \(detail)"),
-            usage: nil
+            error: L("请求失败（\(http.statusCode)）：\(detail)", "Request failed (\(http.statusCode)): \(detail)")
           )
         }
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("请求失败（\(http.statusCode)）", "Request failed (\(http.statusCode))"),
-          usage: nil
+          error: L("请求失败（\(http.statusCode)）", "Request failed (\(http.statusCode))")
         )
       }
       guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -217,61 +204,11 @@ enum AIPolishService {
         return incompleteResult(trimmed)
       }
 
-      let usageObj = obj["usage"] as? [String: Any]
-      let parsedPrompt = jsonInt(usageObj?["prompt_tokens"])
-      let parsedCompletion = jsonInt(usageObj?["completion_tokens"])
-
-      let cachedPromptTokens: Int?
-      if let details = usageObj?["prompt_tokens_details"] as? [String: Any],
-         let cached = jsonInt(details["cached_tokens"]) {
-        cachedPromptTokens = max(0, cached)
-      } else if let cached = jsonInt(usageObj?["prompt_cache_hit_tokens"]) {
-        cachedPromptTokens = max(0, cached)
-      } else {
-        cachedPromptTokens = nil
-      }
-
-      let reportedCostUSD: Double?
-      if let cost = jsonDouble(usageObj?["cost"]), (0...1_000_000).contains(cost) {
-        reportedCostUSD = cost
-      } else if let costStr = usageObj?["cost"] as? String, let cost = Double(costStr), (0...1_000_000).contains(cost) {
-        reportedCostUSD = cost
-      } else {
-        reportedCostUSD = nil
-      }
-
-      let promptTokens: Int
-      let completionTokens: Int
-      let isEstimatedTokens: Bool
-      if let p = parsedPrompt, let c = parsedCompletion, (p > 0 || c > 0) {
-        promptTokens = max(0, p)
-        completionTokens = max(0, c)
-        isEstimatedTokens = false
-      } else {
-        promptTokens = max(1, Int(Double(systemPrompt.count + trimmed.count) * 0.7))
-        completionTokens = max(1, Int(Double(finalText.count) * 0.7))
-        isEstimatedTokens = true
-      }
-
-      let llmUsage = PricingCatalog.computeLLMUsage(
-        settings: settings,
-        promptTokens: promptTokens,
-        cachedPromptTokens: cachedPromptTokens,
-        completionTokens: completionTokens,
-        isEstimatedTokens: isEstimatedTokens,
-        reportedCostUSD: reportedCostUSD
-      )
-
-      return PolishResult(
-        text: finalText,
-        usedLLM: true,
-        error: nil,
-        usage: llmUsage
-      )
+      return PolishResult(text: finalText, usedLLM: true, error: nil)
     } catch is CancellationError {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"), usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"))
     } catch {
-      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
     }
   }
 
@@ -335,7 +272,7 @@ enum AIPolishService {
   // MARK: - OpenAI OAuth ("Sign in with ChatGPT" -> /v1/responses SSE)
 
   private enum OAuthStreamOutcome: Sendable {
-    case completed(text: String, inputTokens: Int?, outputTokens: Int?, cachedTokens: Int?)
+    case completed(text: String)
     case failed(message: String)
     case incomplete
   }
@@ -352,7 +289,7 @@ enum AIPolishService {
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
 
     guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"), usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"))
     }
 
     @Sendable func prompt() -> String {
@@ -411,45 +348,27 @@ enum AIPolishService {
           }
           return .incomplete
         }
-        return .completed(
-          text: rawOut,
-          inputTokens: stream.inputTokens,
-          outputTokens: stream.outputTokens,
-          cachedTokens: stream.cachedTokens
-        )
+        return .completed(text: rawOut)
       }
 
       guard await OpenAIOAuthManager.shared.sessionGeneration == generation else { throw CancellationError() }
       switch outcome {
       case .failed(let message):
-        return PolishResult(text: trimmed, usedLLM: false, error: message, usage: nil)
+        return PolishResult(text: trimmed, usedLLM: false, error: message)
       case .incomplete:
         return incompleteResult(trimmed)
-      case .completed(let rawOut, let inputTokens, let outputTokens, let cachedTokens):
-        let pTok = inputTokens ?? max(1, Int(Double(prompt().count + trimmed.count) * 0.7))
-        let cTok = outputTokens ?? max(1, Int(Double(rawOut.count) * 0.7))
-        let llmUsage = LLMUsage(
-          providerID: LLMProviderPreset.openai.rawValue,
-          modelID: effectiveModel,
-          promptTokens: pTok,
-          cachedPromptTokens: cachedTokens,
-          completionTokens: cTok,
-          isEstimatedTokens: inputTokens == nil || outputTokens == nil,
-          costMicros: nil,
-          currency: settings.displayCurrency,
-          accuracy: .subscription
-        )
-        return PolishResult(text: rawOut, usedLLM: true, error: nil, usage: llmUsage)
+      case .completed(let rawOut):
+        return PolishResult(text: rawOut, usedLLM: true, error: nil)
       }
     } catch is CancellationError {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"), usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"))
     } catch {
-      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, usage: nil)
+      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
     }
   }
 
   static func incompleteResult(_ original: String) -> PolishResult {
-    PolishResult(text: original, usedLLM: false, error: L("整理未完成，已保留识别原文。", "Polish was incomplete. Kept the original transcript."), usage: nil)
+    PolishResult(text: original, usedLLM: false, error: L("整理未完成，已保留识别原文。", "Polish was incomplete. Kept the original transcript."))
   }
 
   static func completedChatText(_ object: [String: Any]) -> String? {
@@ -467,9 +386,6 @@ enum AIPolishService {
     private(set) var ended = false
     private(set) var completedText: String?
     private(set) var errorMessage: String?
-    private(set) var inputTokens: Int?
-    private(set) var outputTokens: Int?
-    private(set) var cachedTokens: Int?
     private var delta = ""
     private var done = ""
 
@@ -509,11 +425,6 @@ enum AIPolishService {
         text = stripThinkingTags(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         completedText = text
-        if let usage = response["usage"] as? [String: Any] {
-          inputTokens = jsonInt(usage["input_tokens"])
-          outputTokens = jsonInt(usage["output_tokens"])
-          cachedTokens = jsonInt((usage["input_tokens_details"] as? [String: Any])?["cached_tokens"])
-        }
       case "response.failed":
         ended = true
         if let resp = ev["response"] as? [String: Any],
@@ -611,8 +522,7 @@ enum AIPolishService {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("Apple 智能不可用：\(status.summary)", "Apple Intelligence unavailable: \(status.summary)"),
-          usage: nil
+          error: L("Apple 智能不可用：\(status.summary)", "Apple Intelligence unavailable: \(status.summary)")
         )
       }
 
@@ -633,21 +543,7 @@ enum AIPolishService {
         }
         let cleaned = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return incompleteResult(trimmed) }
-        let finalText = cleaned
-        let promptTokens = max(1, Int(Double(instructions.count + trimmed.count) * 0.7))
-        let completionTokens = max(1, Int(Double(finalText.count) * 0.7))
-        let usage = LLMUsage(
-          providerID: LLMProviderPreset.appleIntelligence.rawValue,
-          modelID: LLMProviderPreset.appleIntelligence.defaultModel,
-          promptTokens: promptTokens,
-          cachedPromptTokens: nil,
-          completionTokens: completionTokens,
-          isEstimatedTokens: true,
-          costMicros: 0,
-          currency: settings.displayCurrency,
-          accuracy: .exact
-        )
-        return PolishResult(text: finalText, usedLLM: true, error: nil, usage: usage)
+        return PolishResult(text: cleaned, usedLLM: true, error: nil)
       } catch let genErr as LanguageModelSession.GenerationError {
         let detail: String
         switch genErr {
@@ -667,17 +563,15 @@ enum AIPolishService {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("Apple 智能整理失败：\(detail)", "Apple Intelligence failed: \(detail)"),
-          usage: nil
+          error: L("Apple 智能整理失败：\(detail)", "Apple Intelligence failed: \(detail)")
         )
       } catch is CancellationError {
-        return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"), usage: nil)
+        return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"))
       } catch {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("Apple 智能整理失败：\(error.localizedDescription)", "Apple Intelligence failed: \(error.localizedDescription)"),
-          usage: nil
+          error: L("Apple 智能整理失败：\(error.localizedDescription)", "Apple Intelligence failed: \(error.localizedDescription)")
         )
       }
     }
@@ -685,8 +579,7 @@ enum AIPolishService {
     return PolishResult(
       text: trimmed,
       usedLLM: false,
-      error: L("当前系统不支持 Apple 智能（需要 macOS 26 及以上）", "Apple Intelligence requires macOS 26 or later."),
-      usage: nil
+      error: L("当前系统不支持 Apple 智能（需要 macOS 26 及以上）", "Apple Intelligence requires macOS 26 or later.")
     )
   }
 
@@ -788,20 +681,6 @@ enum AIPolishService {
       return nil
     }
     return list.compactMap { ($0["name"] as? String) ?? ($0["model"] as? String) }
-  }
-
-  private static func jsonInt(_ value: Any?) -> Int? {
-    guard let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
-      return nil
-    }
-    return (0...1_000_000_000).contains(num.doubleValue) ? num.intValue : nil
-  }
-
-  private static func jsonDouble(_ value: Any?) -> Double? {
-    guard let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
-      return nil
-    }
-    return num.doubleValue
   }
 
   private static func extractAPIErrorMessage(from data: Data) -> String? {

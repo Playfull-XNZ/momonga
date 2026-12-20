@@ -124,10 +124,10 @@ struct OnboardingView: View {
       if step != .welcome { inputSetup.resumeGuide() }
       schemePlan = updater.setupPlan
       if !settings.dictationEnabled && settings.asrProvider == .doubao {
-        if appleSpeech.isSupported(draft.localeID) {
-          draft.provider = .appleSpeech
-        } else if ASRProviderKind.supportsMLX {
+        if ASRProviderKind.supportsMLX {
           draft.provider = .qwenMLX
+        } else if appleSpeech.isSupported(draft.localeID) {
+          draft.provider = .appleSpeech
         }
       } else if (draft.provider == .appleSpeech && !appleSpeech.isOSSupported)
                   || (draft.provider == .qwenMLX && !ASRProviderKind.supportsMLX) {

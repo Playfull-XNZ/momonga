@@ -23,7 +23,8 @@ struct SpeechGuideDraft: Equatable {
         return false
       }
       return appleReady(localeID)
-    case .qwenMLX: return installingModel != modelID && modelReady(modelID)
+    // Apple's speech covers a missing local model until its download finishes.
+    case .qwenMLX: return installingModel != modelID && modelReady(modelID) || appleReady(localeID)
     default: return true
     }
   }
@@ -37,31 +38,12 @@ struct SpeechGuideDraft: Equatable {
     case .doubao: result.doubaoAuthMode = doubaoAuthMode
     case .dashscopeRealtime, .openAICompatible: break
     }
-    if result.usesLocalRecognition && !settings.usesLocalRecognition && result.polishMode != .raw && !result.isLocalPolish {
-      result.saveCurrentPolishModeProfile()
-      result.polishMode = .raw
-    }
     // First-time setup (or re-enabling dictation from off) keeps post-processing local/off until explicitly configured.
     if (!settings.dictationEnabled || !settings.hasCompletedOnboarding) && !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
       result.polishMode = .raw
     }
     result.normalizeProviders()
     return result
-  }
-}
-
-extension AppSettings {
-  var requiredSpeechAccounts: [KeychainAccount] {
-    switch asrProvider {
-    case .doubao:
-      return doubaoAuthMode == .apiKey
-        ? [doubaoAccount(.doubaoApiKey)]
-        : [doubaoAccount(.doubaoAppKey), doubaoAccount(.doubaoAccessKey)]
-    case .dashscopeRealtime: return [dashscopeAccount]
-    case .openAICompatible:
-      return openAIASRPreset.requiresAPIKey || compatibleASRAccount == .invalid ? [compatibleASRAccount] : []
-    case .appleSpeech, .qwenMLX: return []
-    }
   }
 }
 

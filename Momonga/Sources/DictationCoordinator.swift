@@ -713,14 +713,8 @@ final class DictationCoordinator: ObservableObject {
     let oldTerms = settings.personalTerms
     let oldProvider = settings.asrProvider
     let oldQwenModel = settings.qwenModelID
-    let wasLocalASR = settings.usesLocalRecognition
     var next = settings
     mutate(&next)
-    // Switching from cloud to on-device ASR automatically turns off cloud polish so transcripts never leak silently.
-    if !wasLocalASR && next.usesLocalRecognition && next.polishMode != .raw && !next.isLocalPolish {
-      next.saveCurrentPolishModeProfile()
-      next.polishMode = .raw
-    }
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
     if settings.allowCloudVocabulary && next.allowCloudVocabulary {
@@ -899,16 +893,7 @@ final class DictationCoordinator: ObservableObject {
         history[freshIdx].polishMode = mode
         history[freshIdx].polishError = nil
       }
-      if let llmUsage = res.usage {
-        let existingASR = history[freshIdx].usage?.asr
-        let fxRate = history[freshIdx].usage?.fxRateUSDToCNY ?? effectiveSettings.usdToCnyRate
-        history[freshIdx].usage = UsageMetrics(
-          asr: existingASR,
-          llm: llmUsage,
-          fxRateUSDToCNY: fxRate
-        )
-        UsageLedgerStore.shared.recordLLMOnly(llmUsage, fxRate: effectiveSettings.usdToCnyRate)
-      }
+      if res.usedLLM { UsageStats.shared.recordPolish(service: effectiveSettings.polishServiceChoice.id) }
       if settings.persistHistoryToDisk {
         persistHistory()
       }
@@ -1076,8 +1061,7 @@ final class DictationCoordinator: ObservableObject {
           providerName: old.providerName,
           polishMode: old.polishMode,
           durationMs: old.durationMs,
-          audioDurationMs: old.audioDurationMs,
-          usage: old.usage
+          audioDurationMs: old.audioDurationMs
         )
         self.persistHistory()
       }
@@ -1248,7 +1232,9 @@ final class DictationCoordinator: ObservableObject {
       return
     }
 
-    if settings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(settings) {
+    var engineSettings = settings
+    engineSettings.asrProvider = effectiveEngine
+    if engineSettings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(engineSettings) {
       shortcutSession = .idle
       audioGate.reset()
       hud.showFallback(
@@ -1270,7 +1256,7 @@ final class DictationCoordinator: ObservableObject {
     sessionTriggeredByFn = triggeredByFn
     recordingID = UUID()
     let id = recordingID
-    settingsAtStart = settings
+    settingsAtStart = engineSettings
     consentAtStart = requestConsent
     oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
     sessionAborted = false
@@ -1289,7 +1275,7 @@ final class DictationCoordinator: ObservableObject {
       placement: settings.hudScreenPlacement
     )
 
-    let currentSettings = settings
+    let currentSettings = engineSettings
     activeStartTask?.cancel()
     activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
       guard let self, self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled,
@@ -1453,7 +1439,7 @@ final class DictationCoordinator: ObservableObject {
     saveTranscript(raw: text, final: text, prep: prep, failure: ("incomplete", detail),
       polishError: nil, provider: (settingsAtStart ?? settings).activeASRDisplayName,
       polishMode: .raw, durationMs: Int(Date().timeIntervalSince(sessionStartTime) * 1000),
-      audioDurationMs: audioDurationMs, usage: nil)
+      audioDurationMs: audioDurationMs)
   }
 
   private func observePreviewLoss() {
@@ -1787,12 +1773,6 @@ final class DictationCoordinator: ObservableObject {
         }
       }
 
-      let asrUsage = PricingCatalog.computeASRUsage(
-        settings: currentSettings,
-        recordedAudioMs: stopRes.audioDurationMs,
-        result: asrResult
-      )
-
       // AI Polish (passes frontAppBundleID for context-aware style; graceful fallback on failure)
       var polished = await AIPolishService.polish(
         rawText: rawText,
@@ -1804,7 +1784,7 @@ final class DictationCoordinator: ObservableObject {
       )
       let finalMode: PolishMode = consent.allowsPolish ? polishSettings.polishMode : .raw
       if finalMode == .raw {
-        polished = PolishResult(text: rawText, usedLLM: false, error: nil, usage: polished.usage)
+        polished = PolishResult(text: rawText, usedLLM: false, error: nil)
       }
       guard !Task.isCancelled, self.processingGeneration == gen else {
         self.imkBridge.restore(prep)
@@ -1815,12 +1795,8 @@ final class DictationCoordinator: ObservableObject {
       if polished.error != nil { self.diagnostics?.capture(.processingFailed, target: targetBundle) }
       let finalText = polished.text
       let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
-      let usage = UsageMetrics(
-        asr: asrUsage,
-        llm: polished.usage,
-        fxRateUSDToCNY: currentSettings.usdToCnyRate
-      )
-      UsageLedgerStore.shared.record(usage)
+      UsageStats.shared.recordSpeech(engine: currentSettings.engineChoice.id, ms: stopRes.audioDurationMs)
+      if polished.usedLLM { UsageStats.shared.recordPolish(service: polishSettings.polishServiceChoice.id) }
 
       @MainActor func canRetry() -> Bool {
         guard self.processingGeneration == gen, !self.sessionWorkspaceSwitched,
@@ -1835,7 +1811,7 @@ final class DictationCoordinator: ObservableObject {
           raw: rawText, final: finalText, prep: effectiveCommitPrep, failure: failure,
           polishError: polished.error, provider: providerDisplay,
           polishMode: finalMode, durationMs: elapsedMs,
-          audioDurationMs: stopRes.audioDurationMs, usage: usage, triggeredByFn: triggeredByFn)
+          audioDurationMs: stopRes.audioDurationMs, triggeredByFn: triggeredByFn)
       }
 
       if !prep.ok {
@@ -1995,7 +1971,6 @@ final class DictationCoordinator: ObservableObject {
     polishMode: PolishMode,
     durationMs: Int,
     audioDurationMs: Int,
-    usage: UsageMetrics?,
     triggeredByFn: Bool = false
   ) {
     if let failure { recordFallback(failure.reason) }
@@ -2005,7 +1980,7 @@ final class DictationCoordinator: ObservableObject {
       rawText: raw, finalText: final, appName: name.isEmpty ? bundle : name, appBundleID: bundle,
       delivered: failure == nil, failReason: failure?.reason, failDetail: failure?.detail,
       polishError: polishError, providerName: provider, polishMode: polishMode,
-      durationMs: durationMs, audioDurationMs: audioDurationMs, usage: usage
+      durationMs: durationMs, audioDurationMs: audioDurationMs
     )
     appendHistory(record)
     guard let reason = failure?.reason else { return }

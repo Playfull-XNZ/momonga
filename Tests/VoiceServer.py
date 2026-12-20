@@ -34,6 +34,25 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
         assert len(payload) < 126
         self.wfile.write(bytes((0x82 if doubao_type is not None else 0x81, len(payload))) + payload)
 
+    def do_POST(self):
+        # Batch uploads: /batch/<fixture>/audio/transcriptions. Attempts are counted in the gate folder.
+        _, _, fixture, *_ = self.path.split("/")
+        self.rfile.read(int(self.headers["Content-Length"]))
+        count = Path(sys.argv[1]) / f"{fixture}.count"
+        attempt = int(count.read_text()) + 1 if count.exists() else 1
+        count.write_text(str(attempt))
+        if fixture == "drop-once" and attempt == 1:
+            self.close_connection = True
+            self.connection.shutdown(2)
+            return
+        status = 401 if fixture == "denied" else 503 if fixture == "busy-once" and attempt == 1 else 200
+        body = json.dumps({"text": "2D"} if status == 200 else {"error": {"message": "fixture"}}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         self.connection.settimeout(4)
         self.close_connection = True

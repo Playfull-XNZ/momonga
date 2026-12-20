@@ -123,17 +123,7 @@ final class EndpointDraft {
     let oldPreset = coordinator.settings.openAIASRPreset
     guard newPreset != oldPreset else { return }
     cancel()
-    coordinator.updateSettings { s in
-      let currentModel = s.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !currentModel.isEmpty {
-        s.openAIASRProviderModels[oldPreset.rawValue] = currentModel
-      }
-      s.openAIASRPreset = newPreset
-      let remembered = s.openAIASRProviderModels[newPreset.rawValue]?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      s.openAIASRModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-      s.openAIASRBaseURL = ""
-    }
+    coordinator.updateSettings { $0.selectCompatibleASRPreset(newPreset) }
   }
 
   func select(_ newPreset: LLMProviderPreset, in coordinator: EndpointSettings) {
@@ -149,19 +139,7 @@ final class EndpointDraft {
         s.saveCurrentPolishModeProfile()
         s.polishMode = .light
       }
-      let currentModel = s.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !currentModel.isEmpty {
-        s.llmProviderModels[oldPreset.rawValue] = currentModel
-      }
-      s.llmProvider = newPreset
-      let remembered = s.llmProviderModels[newPreset.rawValue]?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      s.llmModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-      if newPreset == .ollama {
-        s.llmBaseURL = newPreset.defaultBaseURL
-      } else {
-        s.llmBaseURL = ""
-      }
+      s.selectPolishService(newPreset)
     }
   }
 
@@ -275,107 +253,3 @@ struct ModelRows<Trailing: View>: View {
   }
 }
 
-enum RateEdit: Equatable {
-  case invalid, save(CustomUnitPrice?)
-
-  init(currency: BillingCurrency, input: String, output: String) {
-    let first = input.trimmingCharacters(in: .whitespacesAndNewlines)
-    let second = output.trimmingCharacters(in: .whitespacesAndNewlines)
-    if first.isEmpty && second.isEmpty {
-      self = .save(nil)
-      return
-    }
-    guard let primary = Double(first.isEmpty ? "0" : first), (0...1_000_000).contains(primary),
-          let secondary = Double(second.isEmpty ? "0" : second), (0...1_000_000).contains(secondary) else {
-      self = .invalid
-      return
-    }
-    self = .save(CustomUnitPrice(currency: currency, primaryRate: primary, secondaryRate: second.isEmpty ? nil : secondary))
-  }
-}
-
-struct PriceOverrideRow: View {
-  enum Unit { case hour, tokens }
-
-  @ObservedObject var coordinator: DictationCoordinator
-  let unit: Unit
-  private struct Draft {
-    var currency: BillingCurrency = .cny
-    var input = ""
-    var output = ""
-  }
-  @State private var draft = Draft()
-
-  private var settings: AppSettings { coordinator.settings }
-  private var key: String {
-    switch unit {
-    case .hour: PricingCatalog.asrOverrideKey(providerID: settings.activeASRProviderPricingID, modelID: settings.activeASRModelKey)
-    case .tokens: PricingCatalog.llmOverrideKey(providerID: settings.llmProvider.rawValue, modelID: settings.llmModel)
-    }
-  }
-
-  private var defaultCurrency: BillingCurrency {
-    switch unit {
-    case .hour:
-      if let rule = PricingCatalog.builtInASRRule(providerID: settings.activeASRProviderPricingID, modelID: settings.activeASRModelKey) {
-        switch rule.kind {
-        case .perHour(_, let c, _), .audioTokens(_, _, _, let c): return c
-        case .free, .subscription: break
-        }
-      }
-    case .tokens:
-      if let rule = PricingCatalog.builtInLLMRule(provider: settings.llmProvider, modelID: settings.llmModel), !rule.isFree {
-        return rule.currency
-      }
-    }
-    return settings.displayCurrency
-  }
-
-  var body: some View {
-    let hourly = unit == .hour
-    let detail = hourly
-      ? L("用于估算听写费用，留空恢复默认", "Used to estimate cost, leave blank for default")
-      : L("每百万 Token，留空恢复默认", "Per 1M tokens, leave blank for default")
-    FieldRow(title: L("自定义单价", "Custom Rate"), detail: detail) {
-      HStack(spacing: 6) {
-        SegmentedControl(selection: editing(\.currency), options: [SegmentOption(.cny, "¥"), SegmentOption(.usd, "$")],
-                         size: .regular, distribution: .fill)
-          .frame(width: 68)
-        InputField(placeholder: hourly ? L("默认", "Default") : L("输入", "Input"), text: editing(\.input), monospaced: true)
-        if hourly {
-          Text(L("/ 小时", "/ hr")).font(.rowDetail).foregroundStyle(.secondary).fixedSize()
-        } else {
-          Text("/").font(.rowDetail).foregroundStyle(.tertiary)
-          InputField(placeholder: L("输出", "Output"), text: editing(\.output), monospaced: true)
-        }
-        if settings.priceOverrides[key] != nil {
-          IconButton(symbol: "arrow.uturn.backward", help: L("恢复默认单价", "Reset to Default Rate")) {
-            let id = key
-            draft = Draft(currency: draft.currency)
-            coordinator.updateSettings { $0.priceOverrides[id] = nil }
-          }
-        }
-      }
-    }
-    .onChange(of: key, initial: true) { _, key in
-      let price = settings.priceOverrides[key]
-      draft = Draft(currency: price?.currency ?? defaultCurrency,
-                    input: price.map { PricingCatalog.trimRate($0.primaryRate) } ?? "",
-                    output: hourly ? "" : price?.secondaryRate.map { PricingCatalog.trimRate($0) } ?? "")
-    }
-  }
-
-  // Only user edits write back. Loading rounded display values must preserve stored precision.
-  private func editing<Value>(_ field: WritableKeyPath<Draft, Value>) -> Binding<Value> {
-    let id = key
-    return Binding(get: { draft[keyPath: field] }, set: { newValue in
-      guard settings.dictationEnabled, key == id else { return }
-      var next = draft
-      next[keyPath: field] = newValue
-      draft = next
-      guard case .save(let value) = RateEdit(currency: next.currency, input: next.input, output: next.output),
-            settings.priceOverrides[id] != value else { return }
-      coordinator.updateSettings { $0.priceOverrides[id] = value }
-    })
-  }
-}
