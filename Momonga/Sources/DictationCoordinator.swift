@@ -1232,7 +1232,9 @@ final class DictationCoordinator: ObservableObject {
       return
     }
 
-    if settings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(settings) {
+    var engineSettings = settings
+    engineSettings.asrProvider = effectiveEngine
+    if engineSettings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(engineSettings) {
       shortcutSession = .idle
       audioGate.reset()
       hud.showFallback(
@@ -1254,7 +1256,7 @@ final class DictationCoordinator: ObservableObject {
     sessionTriggeredByFn = triggeredByFn
     recordingID = UUID()
     let id = recordingID
-    settingsAtStart = settings
+    settingsAtStart = engineSettings
     consentAtStart = requestConsent
     oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
     sessionAborted = false
@@ -1273,7 +1275,7 @@ final class DictationCoordinator: ObservableObject {
       placement: settings.hudScreenPlacement
     )
 
-    let currentSettings = settings
+    let currentSettings = engineSettings
     activeStartTask?.cancel()
     activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
       guard let self, self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled,

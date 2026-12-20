@@ -153,6 +153,7 @@
 | V2-T4-8 整段上传遇到连接中断或网关繁忙就直接失败 | `ProviderTests.verifyAuditFixes` 用本机测试服务检查断开一次、503 一次各重试一次成功，401 不重试 | — |
 | V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
 | V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | `local-asr` 的 `WorkerProperties.py` 检查 Whisper 收到语言、Qwen3-ASR 不受影响；`ProviderTests.verifyAuditFixes` 检查语言取自本机听写语言 | 真实 Whisper 模型 |
+| V2-T4-11 新用户没走引导就开听写，落在需要密钥的豆包上，侧栏却显示「听写已就绪」 | `core` 的 `ProviderTests.verifyReadiness` 检查新设置默认用本机引擎、侧栏和首页按 `DictationReadiness` 显示缺密钥、缺登录、需下载和下载进度，模型下载完成前由 Apple 本地听写接手 | 真机侧栏随保存密钥、下载进度即时更新（见 `INVARIANTS.md#语音服务与本地模型`） |
 
 ## 输入源恢复的反例与局部证明
 

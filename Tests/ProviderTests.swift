@@ -10,6 +10,7 @@ enum ProviderTests {
     await verifyChoicesStayPut()
     try await verifyAuditFixes()
     verifyCatalog()
+    verifyReadiness()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -198,6 +199,104 @@ enum ProviderTests {
     switching.chooseEngine("custom")
     switching.chooseEngine("groq")
     precondition(switching.openAIASRBaseURL == "https://proxy.example.test/v1" && switching.asrProvider == .openAICompatible)
+  }
+
+  @MainActor static func verifyReadiness() {
+    typealias R = DictationReadiness
+    // New and unreadable settings start on a local engine, never on a service that needs a key.
+    let blank = try! JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+    for fresh in [AppSettings(), blank] {
+      precondition(fresh.asrProvider == AppSettings.defaultEngine && fresh.asrProvider.isLocal)
+    }
+    precondition(AppSettings.defaultEngine == (ASRProviderKind.supportsMLX ? .qwenMLX : .appleSpeech))
+    // A model that is no longer offered reads as the recommended one; an offered one is kept.
+    for (stored, read) in [("someone/removed-model", ServiceChoice.recommendedModelID),
+                           ("mlx-community/Qwen3-ASR-0.6B-4bit", "mlx-community/Qwen3-ASR-0.6B-4bit")] {
+      let json = Data(#"{"qwenModelID":"\#(stored)"}"#.utf8)
+      precondition(try! JSONDecoder().decode(AppSettings.self, from: json).qwenModelID == read)
+    }
+
+    // Apple's speech covers only a missing local model, and only when it is ready itself.
+    var qwen = AppSettings()
+    qwen.asrProvider = .qwenMLX
+    qwen.qwenModelID = ServiceChoice.recommendedModelID
+    for model in [true, false] {
+      for apple in [true, false] {
+        let engine = qwen.effectiveEngine(modelReady: { $0 == qwen.qwenModelID && model },
+                                          appleReady: { $0 == qwen.appleSpeechLocale && apple })
+        precondition(engine == (!model && apple ? .appleSpeech : .qwenMLX))
+      }
+    }
+    for kind in ASRProviderKind.allCases where kind != .qwenMLX {
+      var other = qwen
+      other.asrProvider = kind
+      precondition(other.effectiveEngine(modelReady: { _ in false }, appleReady: { _ in true }) == kind)
+    }
+
+    func check(_ s: AppSettings, engine: ASRProviderKind? = nil, local: R.Local = .init(),
+               keys: [KeychainAccount] = [], signedIn: Bool = false) -> R {
+      R.evaluate(s, engine: engine ?? s.asrProvider, local: local, hasKey: keys.contains, signedIn: signedIn)
+    }
+    let size = QwenModelOption.option(for: ServiceChoice.recommendedModelID)!.estimatedSize
+    precondition(check(qwen, local: .init(installed: false)) == .needsDownload(size: size) && size.contains("1.6 GB"))
+    precondition(check(qwen, local: .init(installed: false, progress: 0.425)) == .downloading(percent: 42))
+    precondition(check(qwen) == .ready && check(qwen, engine: .appleSpeech) == .ready)
+    var apple = AppSettings()
+    apple.asrProvider = .appleSpeech
+    precondition(check(apple, local: .init(supported: false, installed: false)) == .unsupported)
+    precondition(check(apple, local: .init(installed: false)) == .needsDownload(size: nil))
+    precondition(check(apple, local: .init(installed: false, progress: 1)) == .downloading(percent: 100))
+
+    // A cloud service without its key is not ready.
+    var doubao = AppSettings()
+    doubao.asrProvider = .doubao
+    let apiKey = doubao.doubaoAccount(.doubaoApiKey)
+    precondition(check(doubao) == .needsKey(.recognition) && check(doubao, keys: [apiKey]) == .ready)
+    doubao.doubaoAuthMode = .appAndAccessKey
+    let appKey = doubao.doubaoAccount(.doubaoAppKey), accessKey = doubao.doubaoAccount(.doubaoAccessKey)
+    precondition(check(doubao, keys: [appKey]) == .needsKey(.recognition) && check(doubao, keys: [appKey, accessKey]) == .ready)
+    doubao.doubaoEndpoint = "http://example.com/asr"
+    precondition(check(doubao, keys: [appKey, accessKey]) == .needsKey(.recognition))
+    var custom = AppSettings()
+    custom.asrProvider = .openAICompatible
+    custom.openAIASRPreset = .custom
+    custom.openAIASRBaseURL = "http://127.0.0.1:8000/v1"
+    precondition(check(custom) == .ready)
+
+    // Polish needs its own key or sign-in only while it is on; recognition problems come first.
+    var polish = qwen
+    polish.polishMode = .light
+    polish.llmProvider = .openai
+    polish.openAIAuthMode = .chatGPTOAuth
+    precondition(check(polish) == .needsSignIn && check(polish, signedIn: true) == .ready)
+    precondition(check(polish, local: .init(installed: false)) == .needsDownload(size: size))
+    polish.openAIAuthMode = .apiKey
+    precondition(check(polish, signedIn: true) == .needsKey(.polish) && check(polish, keys: [polish.polishAccount]) == .ready)
+    polish.llmProvider = .ollama
+    precondition(check(polish) == .ready)
+    polish.llmProvider = .deepseek
+    polish.polishMode = .raw
+    precondition(check(polish) == .ready)
+
+    let states: [R] = [.ready, .needsKey(.recognition), .needsKey(.polish), .needsSignIn,
+                       .needsDownload(size: size), .needsDownload(size: nil), .downloading(percent: 7), .unsupported]
+    precondition(Set(states.map(\.message)).count == states.count)
+    precondition(states.map(\.action) == [nil, .openRecognition, .openPolish, .signIn, .download, .download, nil, .openRecognition])
+
+    // The sidebar once said 「听写已就绪」 for a service without a key. An address that cannot be
+    // parsed has no key to look up, so this never reads the Keychain.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
+                                     testStore: SettingsStore(base: root))
+    owner.micAuthStatus = .authorized
+    owner.settings.dictationEnabled = true
+    owner.settings.polishMode = .raw
+    owner.settings.asrProvider = .doubao
+    owner.settings.doubaoEndpoint = "http://example.com/asr"
+    let status = SidebarStatus(coordinator: owner).state
+    precondition(owner.readiness == .needsKey(.recognition))
+    precondition(status.text == owner.readiness.message && status.text != R.ready.message && status.color == .warn)
   }
 
   @MainActor static func verifyCloudConsent() async throws {

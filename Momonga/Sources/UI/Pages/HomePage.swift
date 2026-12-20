@@ -918,7 +918,8 @@ private struct ReadyPage: View {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
     if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
     if coordinator.micAuthStatus != .authorized { return L("需要麦克风权限", "Microphone Access Required") }
-    if qwenModels.requiresSelection(settings) { return L("需选择模型", "Choose a Model") }
+    let readiness = coordinator.readiness
+    if readiness != .ready { return readiness.message }
     if inputMethodStatus.showsWarning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")
   }

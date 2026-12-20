@@ -588,7 +588,8 @@ struct AppSettings: Codable, Equatable {
   var duckVolumeWhileRecording: Bool = false
 
   // ASR Settings
-  var asrProvider: ASRProviderKind = .doubao {
+  /// The engine the user chose. A missing local model runs on Apple's speech meanwhile; see `effectiveEngine`.
+  var asrProvider: ASRProviderKind = AppSettings.defaultEngine {
     didSet { if !asrProvider.isLocal { lastCloudASRProvider = asrProvider } }
   }
   /// The cloud service to return to after using a local engine.
@@ -695,7 +696,7 @@ struct AppSettings: Codable, Equatable {
     openAIASRProviderModels = read(.openAIASRProviderModels, openAIASRProviderModels)
     openAIASRProviderBaseURLs = read(.openAIASRProviderBaseURLs, openAIASRProviderBaseURLs)
 
-    qwenModelID = read(.qwenModelID, qwenModelID)
+    qwenModelID = read(.qwenModelID, qwenModelID, valid: { QwenModelOption.option(for: $0) != nil })
     qwenIdleUnloadMinutes = read(.qwenIdleUnloadMinutes, qwenIdleUnloadMinutes, valid: { (0...1440).contains($0) })
     appleSpeechLocale = read(.appleSpeechLocale, appleSpeechLocale)
 

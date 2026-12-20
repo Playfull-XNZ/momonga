@@ -1576,12 +1576,15 @@ enum UIProperties {
       for locale in [nil, "zh_CN", "zh-Hans-CN", "en_US"] {
         for model in [nil, ids[0], ids[1]] {
           for available in [true, false] {
-            let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
-              appleReady: { $0 == "zh_CN" && available }, modelReady: { $0 == ids[0] && available })
-            switch provider {
-            case .appleSpeech: precondition(ready == (available && (locale == nil || locale == "en_US")))
-            case .qwenMLX: precondition(ready == (available && model != ids[0]))
-            default: precondition(ready)
+            for apple in [true, false] {
+              let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
+                appleReady: { $0 == "zh_CN" && apple }, modelReady: { $0 == ids[0] && available })
+              switch provider {
+              case .appleSpeech: precondition(ready == (apple && (locale == nil || locale == "en_US")))
+              // Apple's speech covers the model while it downloads.
+              case .qwenMLX: precondition(ready == (available && model != ids[0] || apple))
+              default: precondition(ready)
+              }
             }
           }
         }

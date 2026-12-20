@@ -23,7 +23,8 @@ struct SpeechGuideDraft: Equatable {
         return false
       }
       return appleReady(localeID)
-    case .qwenMLX: return installingModel != modelID && modelReady(modelID)
+    // Apple's speech covers a missing local model until its download finishes.
+    case .qwenMLX: return installingModel != modelID && modelReady(modelID) || appleReady(localeID)
     default: return true
     }
   }
@@ -43,21 +44,6 @@ struct SpeechGuideDraft: Equatable {
     }
     result.normalizeProviders()
     return result
-  }
-}
-
-extension AppSettings {
-  var requiredSpeechAccounts: [KeychainAccount] {
-    switch asrProvider {
-    case .doubao:
-      return doubaoAuthMode == .apiKey
-        ? [doubaoAccount(.doubaoApiKey)]
-        : [doubaoAccount(.doubaoAppKey), doubaoAccount(.doubaoAccessKey)]
-    case .dashscopeRealtime: return [dashscopeAccount]
-    case .openAICompatible:
-      return openAIASRPreset.requiresAPIKey || compatibleASRAccount == .invalid ? [compatibleASRAccount] : []
-    case .appleSpeech, .qwenMLX: return []
-    }
   }
 }
 
