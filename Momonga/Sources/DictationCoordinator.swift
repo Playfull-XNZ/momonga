@@ -65,7 +65,10 @@ final class DictationCoordinator: ObservableObject {
   private(set) var requestConsent = DictationConsent()
   private var consentAtStart = DictationConsent()
   private var oauthGenerationAtStart: UUID?
-  private var recordingID = UUID()
+  // One token per utterance, from the shortcut press to the end of processing, and per manual
+  // retry. Starting, retrying or cancelling replaces it, so a late callback holding an older
+  // token can never touch the current work.
+  private var sessionToken = UUID()
   @Published var storageError: String?
   @Published private(set) var applyingConfiguration = false
   @Published private(set) var inputIcon: InputIconChoice?
@@ -123,11 +126,8 @@ final class DictationCoordinator: ObservableObject {
   private var activeProcessingTask: Task<Void, Never>?
   private var retryCommitTask: Task<Void, Never>?
   private var quickInsertTestTask: Task<Void, Never>?
-  private var retryCommitGeneration: UInt64 = 0
   private var inFlightProcessingASR: ASRSession?
   private var inFlightPrep: IMKPrepareResult?
-  private var processingGeneration: UInt64 = 0
-  private var sessionAborted = false
   private var maxDurationTimer: Timer?
   private var silenceWatchTimer: Timer?
   private var lastVoiceActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -205,10 +205,10 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func testFireSafetyTimer(quietFor: TimeInterval?, stale: Bool, level: Float? = nil) {
-    let current = recordingID
-    if stale { recordingID = UUID() }
+    let current = sessionToken
+    if stale { sessionToken = UUID() }
     startSafetyTimers()
-    recordingID = current
+    sessionToken = current
     lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime - (quietFor ?? 0)
     if let level { audioRecorder.onLevel?(level) }
     (quietFor == nil ? maxDurationTimer : silenceWatchTimer)?.fire()
@@ -227,7 +227,7 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     let (vm, preview) = testBeginPreview(nil, inline: !prep.deferred)
     for persist in retention.dropFirst() { updateSettings { $0.persistHistoryToDisk = persist } }
-    observePartials(asr, recording: recordingID, inline: !prep.deferred)
+    observePartials(asr, recording: sessionToken, inline: !prep.deferred)
     if !partial.isEmpty { asr.onPartialText?(partial) }
     sessionTargetPID = changedTarget ? prep.pid + 1 : prep.pid
     sessionTargetBundle = changedTarget ? "original" : prep.frontApp
@@ -280,8 +280,8 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func testBeginPreview(_ prep: IMKPrepareResult?, inline: Bool) -> (HUDViewModel, (String, UInt64) -> Void) {
-    recordingID = UUID()
-    let id = recordingID
+    sessionToken = UUID()
+    let id = sessionToken
     beginRecordingCallbacks(id)
     shortcutSession = .locked
     preparedContext = prep
@@ -1001,18 +1001,18 @@ final class DictationCoordinator: ObservableObject {
     hotKeyManager.unregisterEscape()
     hud.showPolishing(label: L("重新填入…", "Retrying…"), placement: settings.hudScreenPlacement)
     retryCommitTask?.cancel()
-    retryCommitGeneration &+= 1
-    let gen = retryCommitGeneration
+    sessionToken = UUID()
+    let gen = sessionToken
     retryCommitTask = Task { [weak self] in
       defer {
-        if let self, self.retryCommitGeneration == gen {
+        if let self, self.sessionToken == gen {
           self.retryCommitTask = nil
           self.inFlightPrep = nil
         }
       }
       guard let self else { return }
       @MainActor func current() -> Bool {
-        !Task.isCancelled && self.retryCommitGeneration == gen && !self.isRecordingSessionActive
+        !Task.isCancelled && self.sessionToken == gen && !self.isRecordingSessionActive
       }
       guard current(), !self.abortIfSecure() else { return }
       self.diagnostics?.record(.voiceRetried)
@@ -1240,7 +1240,6 @@ final class DictationCoordinator: ObservableObject {
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
     retryCommitTask = nil
-    retryCommitGeneration &+= 1
     quickInsertTestTask?.cancel()
     quickInsertTestTask = nil
 
@@ -1277,12 +1276,11 @@ final class DictationCoordinator: ObservableObject {
     diagnostics?.record(settings.usesLocalRecognition ? .localSpeech : .cloudSpeech)
     sessionWorkspaceSwitched = false
     sessionTriggeredByFn = triggeredByFn
-    recordingID = UUID()
-    let id = recordingID
+    sessionToken = UUID()
+    let id = sessionToken
     settingsAtStart = settings
     consentAtStart = requestConsent
     oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
-    sessionAborted = false
     isRecording = true
     beginRecordingCallbacks(id)
     sessionStartTime = Date()
@@ -1300,8 +1298,8 @@ final class DictationCoordinator: ObservableObject {
     let currentSettings = settings
     activeStartTask?.cancel()
     activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
-      guard let self, self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled,
-            !self.sessionAborted, !self.abortIfSecure() else {
+      guard let self, self.isRecordingSessionActive, self.sessionToken == id, !Task.isCancelled,
+            !self.abortIfSecure() else {
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
       }
 
@@ -1309,7 +1307,7 @@ final class DictationCoordinator: ObservableObject {
       if AudioRecorder.authorizationStatus() != .authorized {
         let granted = await AudioRecorder.requestPermission()
         self.micAuthStatus = AudioRecorder.authorizationStatus()
-        guard self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
+        guard self.isRecordingSessionActive, self.sessionToken == id, !Task.isCancelled,
               !self.abortIfSecure() else {
           return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
         }
@@ -1326,15 +1324,15 @@ final class DictationCoordinator: ObservableObject {
       do {
         try await self.audioRecorder.start(preference: currentSettings.audioInputPreference,
                                            preferredUID: currentSettings.preferredMicUID) {
-          self.isRecordingSessionActive && self.recordingID == id && !self.sessionAborted && !self.abortIfSecure()
+          self.isRecordingSessionActive && self.sessionToken == id && !self.abortIfSecure()
         }
-        guard self.recordingID == id, !self.sessionAborted, !Task.isCancelled, !self.abortIfSecure() else {
+        guard self.sessionToken == id, !Task.isCancelled, !self.abortIfSecure() else {
           return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
         }
         // Permission prompts and device discovery do not consume the recording budget.
         if self.isRecordingSessionActive { self.startSafetyTimers() }
       } catch {
-        if self.recordingID == id, self.isRecordingSessionActive, !Task.isCancelled, !self.sessionAborted {
+        if self.sessionToken == id, self.isRecordingSessionActive, !Task.isCancelled {
           self.diagnostics?.capture(.audioFailed, target: originalBundle)
           self.abortWithError(error.localizedDescription)
         }
@@ -1348,7 +1346,7 @@ final class DictationCoordinator: ObservableObject {
       self.observePartials(asr, recording: id, inline: wantsInlineLive)
       asr.onError = { [weak weakSelf = self] error in
         Task { @MainActor in
-          guard let owner = weakSelf, owner.recordingID == id, owner.isRecordingSessionActive else { return }
+          guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
           if owner.recoverableDraft.isEmpty {
             owner.diagnostics?.capture(.recognitionFailed, target: owner.sessionTargetBundle)
             owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"))
@@ -1373,9 +1371,9 @@ final class DictationCoordinator: ObservableObject {
         }
       }()
       let prep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
-        self.recordingID == id && !self.sessionAborted && !self.sessionWorkspaceSwitched
+        self.sessionToken == id && !self.sessionWorkspaceSwitched
       }
-      guard self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
+      guard self.sessionToken == id, !Task.isCancelled,
             !self.abortIfSecure(reason: prep.reason) else {
         asr.cancel()
         if prep.ok { self.imkBridge.restore(prep) }
@@ -1387,7 +1385,7 @@ final class DictationCoordinator: ObservableObject {
         self.inFlightPrep = prep
       }
       let error = await connectionError
-      guard self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
+      guard self.sessionToken == id, !Task.isCancelled,
             !self.abortIfSecure() else {
         asr.cancel()
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
@@ -1439,13 +1437,13 @@ final class DictationCoordinator: ObservableObject {
     inlineMarkedActive = false
     inlinePreview = .atCursor
     audioRecorder.onLevel = { [weak self] level in
-      guard let self, self.recordingID == id, self.isRecording, !self.abortIfSecure() else { return }
+      guard let self, self.sessionToken == id, self.isRecording, !self.abortIfSecure() else { return }
       self.hud.updateAudioLevel(level)
       if level > 0.02 { self.lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
     }
     // AudioRecorder reports route failures on the main queue after stopping.
     audioRecorder.onDeviceError = { [weak self] message, duration in
-      guard let self, self.recordingID == id, self.isRecordingSessionActive, !self.abortIfSecure() else { return }
+      guard let self, self.sessionToken == id, self.isRecordingSessionActive, !self.abortIfSecure() else { return }
       self.diagnostics?.capture(.audioFailed, target: self.sessionTargetBundle)
       let draft = self.recoverableDraft
       guard let prep = self.preparedContext, !draft.isEmpty else {
@@ -1512,7 +1510,7 @@ final class DictationCoordinator: ObservableObject {
     focusCheck = Task { [weak self] in
       guard !Task.isCancelled else { return }
       let focus = await probe(prep.pid, prep.frontApp)
-      guard !Task.isCancelled, let self, self.recordingID == id else { return }
+      guard !Task.isCancelled, let self, self.sessionToken == id else { return }
       self.focusCheck = nil
       guard self.isRecordingSessionActive, self.settings.assistDictationFocus,
             !self.sessionWorkspaceSwitched, !self.abortIfSecure(reason: focus == .secure ? "secure_input" : nil)
@@ -1527,7 +1525,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func receivePartial(_ text: String, sequence: UInt64, recording id: UUID, inline: Bool) {
-    guard recordingID == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
+    guard sessionToken == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
     if !text.isEmpty && text != latestPartialText { lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
     if !reportedPartial && !text.isEmpty {
       reportedPartial = true
@@ -1546,7 +1544,7 @@ final class DictationCoordinator: ObservableObject {
     guard !text.isEmpty, text != lastInlineMarkedText else { return }
     lastInlineMarkedText = text
     let queued = imkBridge.updateMarkedText(text, prep: prep) { [weak self] reply in
-      guard let self, self.recordingID == id, self.isRecordingSessionActive || self.isProcessing else { return }
+      guard let self, self.sessionToken == id, self.isRecordingSessionActive || self.isProcessing else { return }
       if reply.ok && reply.reason.isEmpty {
         if !self.reportedPreview && self.inlinePreview == .atCursor {
           self.reportedPreview = true
@@ -1652,7 +1650,7 @@ final class DictationCoordinator: ObservableObject {
     // No-audio safeguard: if > 1.2s of pure silence with no text, notify user instead of silent vanish
     if stopRes.audioDurationMs > 1200 && !stopRes.containsSignal && initialPartial.isEmpty {
       diagnostics?.record(.noSpeech)
-      sessionAborted = true
+      sessionToken = UUID()
       fragments = nil
       pendingStartTask?.cancel()
       initialASR?.cancel()
@@ -1677,8 +1675,7 @@ final class DictationCoordinator: ObservableObject {
       : nil
     hud.showPolishing(label: thinkingLabel, placement: currentSettings.hudScreenPlacement)
 
-    processingGeneration &+= 1
-    let gen = processingGeneration
+    let gen = sessionToken
     inFlightProcessingASR = initialASR
     inFlightPrep = prepSnapshot
 
@@ -1686,7 +1683,7 @@ final class DictationCoordinator: ObservableObject {
     activeProcessingTask = Task { [weak self] in
       guard let self = self else { return }
       defer {
-        if self.processingGeneration == gen {
+        if self.sessionToken == gen {
           self.fragments = nil
           self.isProcessing = false
           self.activeProcessingTask = nil
@@ -1709,13 +1706,13 @@ final class DictationCoordinator: ObservableObject {
         if effectiveASR == nil { effectiveASR = outcome.asr }
         if effectivePrep == nil { effectivePrep = outcome.prep }
         startError = outcome.asrStartError
-        if self.processingGeneration == gen {
+        if self.sessionToken == gen {
           self.inFlightProcessingASR = effectiveASR
           self.inFlightPrep = effectivePrep
         }
       }
 
-      guard !Task.isCancelled, self.processingGeneration == gen else {
+      guard !Task.isCancelled, self.sessionToken == gen else {
         effectiveASR?.cancel()
         if let p = effectivePrep {
           self.imkBridge.restore(p)
@@ -1750,7 +1747,7 @@ final class DictationCoordinator: ObservableObject {
         effectiveASR?.cancel()
         self.imkBridge.restore(prep)
         // A provider can cancel its own stream while the user still wants the draft.
-        guard !Task.isCancelled, self.processingGeneration == gen else { return }
+        guard !Task.isCancelled, self.sessionToken == gen else { return }
         guard !self.abortIfSecure() else { return }
         self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         if !draft.isEmpty {
@@ -1763,7 +1760,7 @@ final class DictationCoordinator: ObservableObject {
         return
       }
 
-      guard !Task.isCancelled, self.processingGeneration == gen else {
+      guard !Task.isCancelled, self.sessionToken == gen else {
         self.imkBridge.restore(prep)
         return
       }
@@ -1789,7 +1786,7 @@ final class DictationCoordinator: ObservableObject {
       if hadInlineMarked, self.inlinePreview == .atCursor, !self.sessionWorkspaceSwitched,
          willCallExternalPolish, rawText != previousInlineText {
         self.imkBridge.updateMarkedText(rawText, prep: prep, onlyIfVisible: true) { [weak self] reply in
-          guard let self, !reply.ok, self.processingGeneration == gen, self.isProcessing else { return }
+          guard let self, !reply.ok, self.sessionToken == gen, self.isProcessing else { return }
           _ = self.abortIfSecure(reason: reply.reason)
         }
       }
@@ -1813,7 +1810,7 @@ final class DictationCoordinator: ObservableObject {
       if finalMode == .raw {
         polished = PolishResult(text: rawText, usedLLM: false, error: nil, usage: polished.usage)
       }
-      guard !Task.isCancelled, self.processingGeneration == gen else {
+      guard !Task.isCancelled, self.sessionToken == gen else {
         self.imkBridge.restore(prep)
         return
       }
@@ -1830,7 +1827,7 @@ final class DictationCoordinator: ObservableObject {
       UsageLedgerStore.shared.record(usage)
 
       @MainActor func canRetry() -> Bool {
-        guard self.processingGeneration == gen, !self.sessionWorkspaceSwitched,
+        guard self.sessionToken == gen, !self.sessionWorkspaceSwitched,
               targetPID > 0, !targetBundle.isEmpty, !self.audioGate.blockIfSecure(),
               let front = NSWorkspace.shared.frontmostApplication else { return false }
         return front.processIdentifier == targetPID && front.bundleIdentifier == targetBundle
@@ -1848,7 +1845,7 @@ final class DictationCoordinator: ObservableObject {
       if !prep.ok {
         let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
                                            expectedPID: targetPID, valid: canRetry)
-        guard !Task.isCancelled, self.processingGeneration == gen else {
+        guard !Task.isCancelled, self.sessionToken == gen else {
           if let retry { self.imkBridge.restore(retry) }
           return
         }
@@ -1873,7 +1870,7 @@ final class DictationCoordinator: ObservableObject {
       }
 
       var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
-      guard !Task.isCancelled, self.processingGeneration == gen else { return }
+      guard !Task.isCancelled, self.sessionToken == gen else { return }
 
       guard !self.abortIfSecure(reason: commitRes.reason) else { return }
 
@@ -1882,7 +1879,7 @@ final class DictationCoordinator: ObservableObject {
         let retry = await self.retryPrepare(hadInlineMarked ? .afterInlineCommit : .afterCommit,
                                            reason: commitRes.reason, detail: commitRes.reasonDetail,
                                            expectedPID: targetPID, valid: canRetry)
-        guard !Task.isCancelled, self.processingGeneration == gen else {
+        guard !Task.isCancelled, self.sessionToken == gen else {
           if let retry { self.imkBridge.restore(retry) }
           return
         }
@@ -1894,7 +1891,7 @@ final class DictationCoordinator: ObservableObject {
           self.diagnostics?.record(.voiceRetried)
           effectiveCommitPrep = retry
           commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
-          guard !Task.isCancelled, self.processingGeneration == gen else { return }
+          guard !Task.isCancelled, self.sessionToken == gen else { return }
         }
       }
 
@@ -1914,9 +1911,7 @@ final class DictationCoordinator: ObservableObject {
   // must make exactly the same late callbacks inert, regardless of HUD state.
   private func invalidateSession() {
     fragments = nil
-    sessionAborted = true
-    processingGeneration &+= 1
-    retryCommitGeneration &+= 1
+    sessionToken = UUID()
     shortcutSession = .idle
     isRecording = false
     isProcessing = false
@@ -2311,19 +2306,19 @@ final class DictationCoordinator: ObservableObject {
 
   private func startSafetyTimers() {
     stopSafetyTimers()
-    let id = recordingID
+    let id = sessionToken
     lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime
     // 3-minute hard limit prevents runaway cloud billing or unbounded RAM growth
     maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
-        guard let self, self.recordingID == id, self.isRecordingSessionActive else { return }
+        guard let self, self.sessionToken == id, self.isRecordingSessionActive else { return }
         self.stopAndCommitSession()
       }
     }
     // Non-streaming providers only return text after finish, including quiet speech.
     silenceWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
-        guard let self, self.recordingID == id, self.shortcutSession.handsFree,
+        guard let self, self.sessionToken == id, self.shortcutSession.handsFree,
               ProcessInfo.processInfo.systemUptime - self.lastVoiceActivityUptime >= 30 else { return }
         self.stopAndCommitSession()
       }
