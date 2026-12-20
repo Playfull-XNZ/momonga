@@ -44,6 +44,7 @@ enum AudioPauseTests {
 enum AudioLifecycleTests {
   @MainActor static func run() async throws {
     AudioPauseTests.run()
+    historyRetention()
     secureInput()
     secureDuringFlush()
     await revokePendingPolish()
@@ -587,6 +588,45 @@ enum AudioLifecycleTests {
       }
     }
     print("Voice: uninterrupted target receives one final even after a missing preview reply")
+  }
+
+  @MainActor private static func historyRetention() {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = SettingsStore(base: home)
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: store)
+    let entry = { (text: String) in
+      DictationRecord(rawText: text, finalText: text, appName: "Test", appBundleID: "example.test",
+                      delivered: true, providerName: "Demo", polishMode: .raw, durationMs: 1)
+    }
+    let kept = entry("保留这条"), dropped = entry("删掉这条")
+    owner.history = [kept, dropped]
+    precondition(store.saveHistory(owner.history) && owner.savedHistoryCount == 2)
+    // Memory-only mode keeps what was saved until the user confirms a delete.
+    owner.updateSettings { $0.persistHistoryToDisk = false }
+    precondition(store.loadHistory().map(\.id) == [kept.id, dropped.id] && owner.savedHistoryCount == 2)
+    // Deleting a saved entry reaches the file, so it cannot come back on the next launch.
+    owner.deleteRecord(dropped)
+    precondition(store.loadHistory().map(\.id) == [kept.id] && owner.savedHistoryCount == 1)
+    precondition(store.saveSettings(owner.settings))
+    owner.reloadSettingsFromDisk()
+    precondition(store.loadHistory().map(\.id) == [kept.id] && owner.savedHistoryCount == 1)
+    // Saving again keeps the saved entry saved.
+    owner.updateSettings { $0.persistHistoryToDisk = true }
+    owner.clearPolishError(for: kept.id)
+    precondition(store.loadHistory().map(\.id) == [kept.id])
+    // The confirmed delete removes the file and recovery copies; entries stay listed until quit.
+    owner.updateSettings { $0.persistHistoryToDisk = false }
+    let copy = store.appSupportDir.appendingPathComponent("history-unreadable-\(UUID().uuidString).json")
+    precondition(FileManager.default.createFile(atPath: copy.path, contents: Data("[]".utf8)))
+    owner.deleteSavedHistory()
+    precondition(!FileManager.default.fileExists(atPath: store.historyURL.path) && !store.hasHistoryCopies)
+    precondition(owner.history.map(\.id) == [kept.id] && owner.savedHistoryCount == 0)
+    owner.updateSettings { $0.persistHistoryToDisk = true }
+    owner.clearPolishError(for: kept.id)
+    precondition(store.loadHistory().isEmpty)
+    print("History: memory-only keeps saved entries, deletions reach the file, confirmed delete removes copies")
   }
 
   @MainActor private static func switchedTranscript() async {

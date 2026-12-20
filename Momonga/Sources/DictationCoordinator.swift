@@ -60,7 +60,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private let store: SettingsStore
-  private var volatileHistory = Set<UUID>()
+  @Published private var volatileHistory = Set<UUID>()
   private var settingsAtStart: AppSettings?
   private(set) var requestConsent = DictationConsent()
   private var consentAtStart = DictationConsent()
@@ -79,8 +79,8 @@ final class DictationCoordinator: ObservableObject {
   private var termWriter: Task<Void, Never>?
   @Published private(set) var termSync: RimeConfigManager.TermSync?
 
+  // Memory-only entries are volatile and never reach the file.
   private func persistHistory() {
-    guard settings.persistHistoryToDisk else { return }
     let records = history.filter { !volatileHistory.contains($0.id) }
     if !store.saveHistory(records) {
       storageError = L("无法保存听写记录", "Could not save history")
@@ -308,7 +308,8 @@ final class DictationCoordinator: ObservableObject {
     let loadedSettings = store.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
     self.settings = loadedSettings
-    self.history = loadedSettings.persistHistoryToDisk ? store.loadHistory() : []
+    // Memory-only mode keeps saved entries until the user deletes them, so they always load.
+    self.history = store.loadHistory()
     self.hasHistoryCopies = store.hasHistoryCopies
     let snap = rimeConfig.loadSnapshot()
     self.rimeSnapshot = snap
@@ -317,7 +318,6 @@ final class DictationCoordinator: ObservableObject {
     self.rimeSupportsWordGuard = rimeConfig.supportsWordGuard
 
     storageError = store.settingsLoadError
-    if !loadedSettings.persistHistoryToDisk && storageError == nil { clearHistoryFile() }
     setupCallbacks()
     observeSleep()
     observePreviewLoss()
@@ -682,19 +682,12 @@ final class DictationCoordinator: ObservableObject {
       return
     }
     L10n.shared.apply(preference: loaded.appLanguage)
-    let previousHistory = settings.persistHistoryToDisk
     cancelActiveSession()
     requestConsent.revoke(vocabulary: true, polish: true)
     termSync = nil
     settings = loaded
     if !loaded.dictationEnabled {
       QwenMLXWorkerManager.shared.unloadNow()
-    }
-    if !loaded.persistHistoryToDisk {
-      volatileHistory.formUnion(history.map(\.id))
-      clearHistoryFile()
-    } else if !previousHistory {
-      volatileHistory.formUnion(history.map(\.id))
     }
     let fresh = rimeConfig.loadSnapshot()
     rimeSnapshot = fresh
@@ -775,12 +768,9 @@ final class DictationCoordinator: ObservableObject {
     } else if settings.hotKeys != oldHotKeys {
       registerConfiguredHotKey()
     }
-    if settings.persistHistoryToDisk != oldPersist {
-      volatileHistory.formUnion(history.map(\.id))
-      if !settings.persistHistoryToDisk {
-        settingsAtStart?.persistHistoryToDisk = false
-        clearHistoryFile()
-      }
+    if oldPersist && !settings.persistHistoryToDisk {
+      // A recording that saw memory-only mode stays out of the file.
+      settingsAtStart?.persistHistoryToDisk = false
     }
   }
 
@@ -824,8 +814,9 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func deleteRecord(_ record: DictationRecord) {
+    let saved = !volatileHistory.contains(record.id)
     history.removeAll { $0.id == record.id }
-    if settings.persistHistoryToDisk {
+    if settings.persistHistoryToDisk || saved {
       persistHistory()
     }
   }
@@ -833,6 +824,15 @@ final class DictationCoordinator: ObservableObject {
   func clearHistory() {
     history.removeAll()
     volatileHistory.removeAll()
+    clearHistoryFile()
+  }
+
+  /// Entries saved on this Mac. Memory-only mode keeps them until the user deletes them.
+  var savedHistoryCount: Int { history.count { !volatileHistory.contains($0.id) } }
+
+  /// Deletes the saved file and its recovery copies. The entries stay listed until quit.
+  func deleteSavedHistory() {
+    volatileHistory.formUnion(history.map(\.id))
     clearHistoryFile()
   }
 

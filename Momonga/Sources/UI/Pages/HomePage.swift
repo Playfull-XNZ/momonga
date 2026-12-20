@@ -61,6 +61,7 @@ struct HomePage: View {
   @State private var currentPage = 1
   @State private var scrollTrigger = 0
   @State private var confirmClearHistory = false
+  @State private var confirmDeleteSaved = false
   @State private var inputMethodStatus = InputMethodStatus.unknown
 
   private let pageSize = 20
@@ -84,6 +85,13 @@ struct HomePage: View {
       }
     } message: {
       Text(L("将永久删除本机记录和恢复副本，用量统计不受影响。", "All local entries and recovery copies will be deleted permanently. Usage totals are kept."))
+    }
+    .alert(L("也删除已保存的 \(coordinator.savedHistoryCount) 条记录？", "Also Delete \(coordinator.savedHistoryCount) Saved Entries?"),
+           isPresented: $confirmDeleteSaved) {
+      Button(L("保留", "Keep"), role: .cancel) {}
+      Button(L("删除", "Delete"), role: .destructive) { coordinator.deleteSavedHistory() }
+    } message: {
+      Text(L("之后的新记录只存在内存里，退出后清空。", "New entries stay in memory and clear on quit."))
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refreshRuntimeStatus()
@@ -136,9 +144,12 @@ struct HomePage: View {
           SearchBox(text: $query, prompt: L("搜索记录或应用", "Search history or apps"), size: .regular)
 
           Menu {
-            Toggle(L("仅存内存（立即删除磁盘记录）", "Memory Only (Deletes Saved History Now)"), isOn: Binding(
+            Toggle(L("仅存内存", "Memory Only"), isOn: Binding(
               get: { !coordinator.settings.persistHistoryToDisk },
-              set: { clear in coordinator.updateSettings { $0.persistHistoryToDisk = !clear } }
+              set: { memoryOnly in
+                coordinator.updateSettings { $0.persistHistoryToDisk = !memoryOnly }
+                confirmDeleteSaved = memoryOnly && coordinator.savedHistoryCount > 0
+              }
             ))
             Divider()
             Button(L("清空记录…", "Clear History…"), role: .destructive) {
