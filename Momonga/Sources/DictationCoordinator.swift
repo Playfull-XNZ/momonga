@@ -1915,84 +1915,11 @@ final class DictationCoordinator: ObservableObject {
       )
       UsageLedgerStore.shared.record(usage)
 
-      @MainActor func canRetry() -> Bool {
-        guard self.sessionToken == gen, !self.sessionWorkspaceSwitched,
-              targetPID > 0, !targetBundle.isEmpty, !self.audioGate.blockIfSecure(),
-              let front = NSWorkspace.shared.frontmostApplication else { return false }
-        return front.processIdentifier == targetPID && front.bundleIdentifier == targetBundle
-      }
-
-      var effectiveCommitPrep = prep
-      @MainActor func finish(_ failure: DeliveryFailure?) {
-        self.saveTranscript(
-          raw: rawText, final: finalText, prep: effectiveCommitPrep, failure: failure,
-          polishError: polished.error, provider: providerDisplay,
-          polishMode: finalMode, durationMs: elapsedMs,
-          audioDurationMs: stopRes.audioDurationMs, usage: usage, triggeredByFn: triggeredByFn)
-      }
-
-      if self.interruptedToken == gen {
-        self.imkBridge.restore(prep)
-        finish(("interrupted", nil))
-        return
-      }
-
-      if !prep.ok {
-        let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
-                                           expectedPID: targetPID, valid: canRetry)
-        guard !Task.isCancelled, self.sessionToken == gen else {
-          if let retry { self.imkBridge.restore(retry) }
-          return
-        }
-        if let retry {
-          effectiveCommitPrep = retry
-          if retry.ok { self.inFlightPrep = retry }
-        }
-      }
-
-      guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
-      // The user may have left and returned before the IME started observing
-      // activations. Only an explicit retry may target that app again.
-      let switched = self.sessionWorkspaceSwitched || effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
-      guard effectiveCommitPrep.ok, !switched else {
-        if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
-        // An editor can commit a prefix on resign. A best-effort restore
-        // does not establish that the original field is now empty.
-        let lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
-        finish(switched ? (lostTarget, "workspace_switched")
-                        : (effectiveCommitPrep.reason, effectiveCommitPrep.reasonDetail))
-        return
-      }
-
-      var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
-      guard !Task.isCancelled, self.sessionToken == gen else { return }
-
-      guard !self.abortIfSecure(reason: commitRes.reason) else { return }
-
-      // Only retry a guaranteed non-insertion once, with an uninterrupted target.
-      if !commitRes.ok {
-        let retry = await self.retryPrepare(hadInlineMarked ? .afterInlineCommit : .afterCommit,
-                                           reason: commitRes.reason, detail: commitRes.reasonDetail,
-                                           expectedPID: targetPID, valid: canRetry)
-        guard !Task.isCancelled, self.sessionToken == gen else {
-          if let retry { self.imkBridge.restore(retry) }
-          return
-        }
-        if let retry, retry.ok {
-          self.inFlightPrep = retry
-        }
-        guard !self.abortIfSecure(reason: retry?.reason) else { return }
-        if let retry, retry.ok {
-          self.diagnostics?.record(.voiceRetried)
-          effectiveCommitPrep = retry
-          commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
-          guard !Task.isCancelled, self.sessionToken == gen else { return }
-        }
-      }
-
-      guard !self.abortIfSecure(reason: commitRes.reason) else { return }
-      finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-      if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep) }
+      await self.deliver(FinalText(
+        raw: rawText, final: finalText, prep: prep, polishError: polished.error, provider: providerDisplay,
+        polishMode: finalMode, durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs, usage: usage,
+        triggeredByFn: triggeredByFn, targetPID: targetPID, targetBundle: targetBundle,
+        hadInlineMarked: hadInlineMarked), session: gen)
     }
   }
 
@@ -2400,6 +2327,110 @@ final class DictationCoordinator: ObservableObject {
     guard current() == selected else { return .interrupted }
     if previous != selected { restore(previous) }
     return nil
+  }
+
+  /// What a finished utterance hands to delivery: the final text, the field the session prepared
+  /// and what its history record needs.
+  struct FinalText {
+    let raw: String
+    let final: String
+    let prep: IMKPrepareResult
+    let polishError: String?
+    let provider: String
+    let polishMode: PolishMode
+    let durationMs: Int
+    let audioDurationMs: Int
+    let usage: UsageMetrics
+    let triggeredByFn: Bool
+    let targetPID: pid_t
+    let targetBundle: String
+    /// The live preview was marked text in the field, so a failed commit may have left part of it.
+    let hadInlineMarked: Bool
+  }
+
+  /// Delivery takes the session's final text. It inserts it into the prepared field, retries once
+  /// when nothing was inserted, and records the outcome; a draft card covers every failure.
+  private func deliver(_ text: FinalText, session gen: UUID) async {
+    let prep = text.prep, finalText = text.final, hadInlineMarked = text.hadInlineMarked
+    let targetPID = text.targetPID, targetBundle = text.targetBundle
+    @MainActor func canRetry() -> Bool {
+      guard self.sessionToken == gen, !self.sessionWorkspaceSwitched,
+            targetPID > 0, !targetBundle.isEmpty, !self.audioGate.blockIfSecure(),
+            let front = NSWorkspace.shared.frontmostApplication else { return false }
+      return front.processIdentifier == targetPID && front.bundleIdentifier == targetBundle
+    }
+
+    var effectiveCommitPrep = prep
+    @MainActor func finish(_ failure: DeliveryFailure?) {
+      self.saveTranscript(
+        raw: text.raw, final: finalText, prep: effectiveCommitPrep, failure: failure,
+        polishError: text.polishError, provider: text.provider,
+        polishMode: text.polishMode, durationMs: text.durationMs,
+        audioDurationMs: text.audioDurationMs, usage: text.usage, triggeredByFn: text.triggeredByFn)
+    }
+
+    if self.interruptedToken == gen {
+      self.imkBridge.restore(prep)
+      finish(("interrupted", nil))
+      return
+    }
+
+    if !prep.ok {
+      let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
+                                         expectedPID: targetPID, valid: canRetry)
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        if let retry { self.imkBridge.restore(retry) }
+        return
+      }
+      if let retry {
+        effectiveCommitPrep = retry
+        if retry.ok { self.inFlightPrep = retry }
+      }
+    }
+
+    guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
+    // The user may have left and returned before the IME started observing
+    // activations. Only an explicit retry may target that app again.
+    let switched = self.sessionWorkspaceSwitched || effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+    guard effectiveCommitPrep.ok, !switched else {
+      if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
+      // An editor can commit a prefix on resign. A best-effort restore
+      // does not establish that the original field is now empty.
+      let lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
+      finish(switched ? (lostTarget, "workspace_switched")
+                      : (effectiveCommitPrep.reason, effectiveCommitPrep.reasonDetail))
+      return
+    }
+
+    var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
+    guard !Task.isCancelled, self.sessionToken == gen else { return }
+
+    guard !self.abortIfSecure(reason: commitRes.reason) else { return }
+
+    // Only retry a guaranteed non-insertion once, with an uninterrupted target.
+    if !commitRes.ok {
+      let retry = await self.retryPrepare(hadInlineMarked ? .afterInlineCommit : .afterCommit,
+                                         reason: commitRes.reason, detail: commitRes.reasonDetail,
+                                         expectedPID: targetPID, valid: canRetry)
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        if let retry { self.imkBridge.restore(retry) }
+        return
+      }
+      if let retry, retry.ok {
+        self.inFlightPrep = retry
+      }
+      guard !self.abortIfSecure(reason: retry?.reason) else { return }
+      if let retry, retry.ok {
+        self.diagnostics?.record(.voiceRetried)
+        effectiveCommitPrep = retry
+        commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
+        guard !Task.isCancelled, self.sessionToken == gen else { return }
+      }
+    }
+
+    guard !self.abortIfSecure(reason: commitRes.reason) else { return }
+    finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
+    if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep) }
   }
 
   private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult) {
