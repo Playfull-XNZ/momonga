@@ -474,7 +474,11 @@ final class HotKeyManager {
     deliver(router.unregister())
   }
 
+  /// Whether a caller holds Escape. Tests read it, since only the app's handler can register it.
+  private(set) var wantsEscape = false
+
   func registerTemporaryEscape() {
+    wantsEscape = true
     guard escapeRef == nil, handlerRef != nil else { return }
     let id = EventHotKeyID(signature: Self.signature, id: router.registerEscape())
     var ref: EventHotKeyRef?
@@ -488,6 +492,7 @@ final class HotKeyManager {
   }
 
   func unregisterEscape() {
+    wantsEscape = false
     router.unregisterEscape()
     let ref = escapeRef
     escapeRef = nil

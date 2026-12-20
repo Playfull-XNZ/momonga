@@ -192,6 +192,7 @@ final class DictationCoordinator: ObservableObject {
   /// recognizer and input method, which tests never touch.
   var testStartCapture: (() async -> Void)?
   var testPrepared = 0
+  var testWantsEscape: Bool { hotKeyManager.wantsEscape }
   func testHUDOffscreen() -> HUDViewModel {
     hud.testOffscreen = true
     return hud.viewModel
@@ -1621,11 +1622,13 @@ final class DictationCoordinator: ObservableObject {
     return true
   }
 
-  /// Escape belongs only to the recording, never to processing or a detached startup task.
+  /// Ends the recording. Escape keeps cancelling while the text is recognized and polished, under a
+  /// fresh registration, so a late press from the recording cannot reach it. Processing releases it.
   static func beginProcessing(_ session: inout DictationShortcutSession, hotKeys: HotKeyManager) -> Bool {
     guard session != .idle else { return false }
     session = .idle
     hotKeys.unregisterEscape()
+    hotKeys.registerTemporaryEscape()
     return true
   }
 

@@ -46,6 +46,7 @@ enum AudioLifecycleTests {
     AudioPauseTests.run()
     historyRetention()
     await fnChords()
+    await escapeWhileProcessing()
     secureInput()
     secureDuringFlush()
     await revokePendingPolish()
@@ -649,6 +650,35 @@ enum AudioLifecycleTests {
       owner.cancelActiveSession()
     }
     print("Fn: chords stay silent and invisible, holds and taps show the HUD within 150 ms")
+  }
+
+  // Escape while recognizing or polishing cancels the work and any later insert.
+  @MainActor private static func escapeWhileProcessing() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    var commits = 0
+    let bridge = IMKBridgeClient(testExchange: { request in
+      if request.operation == .commit { commits += 1 }
+      return IMKReply()
+    })
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testBridge: bridge, testStore: SettingsStore(base: home))
+    // An invalid endpoint would fail without contacting a service if polishing ever started.
+    owner.settings.llmBaseURL = "invalid"
+    var held = false
+    let asr = Transcript {
+      held = owner.testWantsEscape
+      owner.testShortcut([.escape])
+      return "不要填入"
+    }
+    let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
+                                             secure: false, initialPolish: .smart)
+    precondition(held, "Escape was not available while recognizing")
+    precondition(commits == 0 && owner.history.isEmpty && !owner.isProcessing && !vm.isPresented && !owner.testWantsEscape)
+    // A finished result gives Escape back to the frontmost app.
+    _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript(), activations: [], secure: false)
+    precondition(commits == 1 && owner.history.count == 1 && !owner.testWantsEscape)
+    print("Escape: cancels recognition and polishing without a later insert, then returns to the app")
   }
 
   @MainActor private static func historyRetention() {
