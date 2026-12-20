@@ -30,6 +30,8 @@ enum ProfileSyncServiceTests {
     report.renewedIdentity = true
     let notes = ProfileSyncService.notes(report)
     precondition(notes.count == 3 && notes.allSatisfy { !permission.contains(where: $0.contains) })
+    // Word frequency keeps its own ID on a copied Mac, so the note speaks only for settings.
+    precondition(notes.contains { $0.contains("设置同步记录") || $0.contains("settings sync record") })
     print("Profile sync service: back-off schedule and status wording passed")
   }
 }

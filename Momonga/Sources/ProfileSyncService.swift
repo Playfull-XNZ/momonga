@@ -258,8 +258,9 @@ final class ProfileSyncService: ObservableObject {
                      "\(report.unsupported) setting(s) come from another version of Momonga. This Mac kept its own values. They match once every Mac runs the same version."))
     }
     if report.renewedIdentity {
-      notes.append(L("这台 Mac 与另一台 Mac 使用了相同的同步身份（常见于迁移或克隆磁盘），已自动换新。",
-                     "This Mac shared its sync identity with another Mac, which happens after migrating or cloning a disk. It now has its own."))
+      // Only the settings record is renewed. Word frequency keeps the ID in installation.yaml.
+      notes.append(L("这台 Mac 的设置同步记录是从另一台 Mac 复制来的（常见于迁移或克隆磁盘），已为这台 Mac 单独建立。",
+                     "This Mac’s settings sync record was copied from another Mac, which happens after migrating or cloning a disk. This Mac now has its own."))
     }
     if report.rebuiltRecord {
       notes.append(L("本机的同步记录无法读取，已重新建立。与其他 Mac 不同的设置会列出来供你选择。",
