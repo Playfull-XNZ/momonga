@@ -27,22 +27,6 @@ struct IMKCommitResult {
   let ok: Bool
   let reason: String
   let reasonDetail: String?
-  let clientBundleID: String
-  let activationMs: Int
-
-  init(
-    ok: Bool,
-    reason: String,
-    reasonDetail: String? = nil,
-    clientBundleID: String,
-    activationMs: Int
-  ) {
-    self.ok = ok
-    self.reason = reason
-    self.reasonDetail = reasonDetail
-    self.clientBundleID = clientBundleID
-    self.activationMs = activationMs
-  }
 }
 
 /// Secure Input is one switch for the whole Mac, and another app can leave it
@@ -192,9 +176,7 @@ final class IMKBridgeClient {
       return IMKCommitResult(
         ok: false,
         reason: "focus_changed",
-        reasonDetail: prep.ok ? "session_mismatch_client" : (prep.reasonDetail ?? "prep_not_ok"),
-        clientBundleID: "",
-        activationMs: 0
+        reasonDetail: prep.ok ? "session_mismatch_client" : (prep.reasonDetail ?? "prep_not_ok")
       )
     }
     // Consume ownership before yielding. A reentrant callback cannot submit a
@@ -207,13 +189,7 @@ final class IMKBridgeClient {
       restore(prep)
       if reply.reason == "commit_reply_lost" { reply.reason = "insert_unconfirmed" }
     }
-    return IMKCommitResult(
-      ok: reply.ok,
-      reason: reply.reason,
-      reasonDetail: reply.reasonDetail,
-      clientBundleID: reply.ok ? prep.frontApp : "",
-      activationMs: reply.activationMs
-    )
+    return IMKCommitResult(ok: reply.ok, reason: reply.reason, reasonDetail: reply.reasonDetail)
   }
 
   /// Coalesces and serializes live preview updates so at most one preview IPC is in flight at a

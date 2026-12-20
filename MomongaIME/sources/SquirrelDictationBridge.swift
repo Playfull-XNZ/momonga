@@ -643,8 +643,7 @@ final class SquirrelDictationBridge {
     if let failure = localFocusFailure(s) { return failure }
     if let controller {
       guard controller === activeController else { return ("focus_changed", "controller_not_active") }
-      guard controller.hasActiveClient else { return ("focus_changed", "controller_no_client") }
-      guard let id = controller.dictationClientIdentity else { return ("focus_changed", "controller_no_identity") }
+      guard let id = controller.dictationClientIdentity else { return ("focus_changed", "controller_no_client") }
       let clientBundle: String
       if let cached = controller.cachedClientBundleID, !cached.isEmpty {
         clientBundle = cached
@@ -1103,17 +1102,10 @@ final class SquirrelDictationBridge {
     reply(.failure(reason, detail: detail))
   }
 
-  private func completeCommitReply(
-    _ s: Session,
-    ok: Bool,
-    reason: String,
-    reasonDetail: String? = nil,
-    activationMs: Int,
-    reply: @escaping Reply
-  ) {
+  private func completeCommitReply(_ s: Session, ok: Bool, reason: String, reasonDetail: String?, reply: @escaping Reply) {
     s.pendingReply = nil
     end(s, deferRestore: true)
-    reply(IMKReply(ok: ok, reason: reason, reasonDetail: ok ? nil : reasonDetail, activationMs: activationMs))
+    reply(IMKReply(ok: ok, reason: reason, reasonDetail: ok ? nil : reasonDetail))
     guard pendingRestore === s else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak s] in
       guard let self, let s, self.pendingRestore === s else { return }
@@ -1171,10 +1163,9 @@ final class SquirrelDictationBridge {
       }
       s.controllerPrepared = true
     }
-    let activationMs = Int((ProcessInfo.processInfo.systemUptime - request.issued) * 1000)
     if request.operation == .prepare {
       s.prepared = true
-      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource, activationMs: activationMs), reply: reply)
+      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource), reply: reply)
       return
     }
 
@@ -1205,8 +1196,7 @@ final class SquirrelDictationBridge {
     case .sent(let anchor):
       // No transition from here can invoke insertText again.
       let acknowledge: () -> Void = { [weak self] in
-        self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
-                          allowNextTurn: policy == .standard)
+        self?.acknowledge(s, request, socket, reply, controller, anchor, allowNextTurn: policy == .standard)
       }
       if policy.acknowledgementDelay > 0 {
         DispatchQueue.main.asyncAfter(deadline: .now() + policy.acknowledgementDelay, execute: acknowledge)
@@ -1218,7 +1208,7 @@ final class SquirrelDictationBridge {
 
   private func acknowledge(
     _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply,
-    _ controller: SquirrelInputController, _ anchor: DictationWrite.Anchor, activationMs: Int, allowNextTurn: Bool
+    _ controller: SquirrelInputController, _ anchor: DictationWrite.Anchor, allowNextTurn: Bool
   ) {
     guard session === s else { return }
     let policy = s.hostPolicy
@@ -1235,8 +1225,7 @@ final class SquirrelDictationBridge {
       // handled the write. Re-read only the evidence, once, without blocking
       // or repeating the write.
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-        self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
-                          allowNextTurn: false)
+        self?.acknowledge(s, request, socket, reply, controller, anchor, allowNextTurn: false)
       }
       return
     }
@@ -1251,8 +1240,7 @@ final class SquirrelDictationBridge {
     let ok = !secure && (receipt == .arrived || receipt == .unverified)
     completeCommitReply(s, ok: ok,
       reason: secure ? "secure_input" : receipt == .arrived ? "inserted" : ok ? "inserted_unverified" : "insert_unconfirmed",
-      reasonDetail: secure ? "secure_input_os" : receipt.detail,
-      activationMs: activationMs, reply: reply)
+      reasonDetail: secure ? "secure_input_os" : receipt.detail, reply: reply)
   }
 
   private func selectBestMomongaInputSource(preferred: String, borrowingFor s: Session? = nil) -> OSStatus {

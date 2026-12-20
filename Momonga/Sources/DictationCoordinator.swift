@@ -1000,9 +1000,7 @@ final class DictationCoordinator: ObservableObject {
         res = IMKCommitResult(
           ok: false,
           reason: prep.ok ? "focus_changed" : prep.reason,
-          reasonDetail: prep.ok ? "retry_target_mismatch" : prep.reasonDetail,
-          clientBundleID: "",
-          activationMs: 0
+          reasonDetail: prep.ok ? "retry_target_mismatch" : prep.reasonDetail
         )
       }
       guard current() else {

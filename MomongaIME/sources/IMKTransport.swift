@@ -152,7 +152,6 @@ struct IMKReply: Codable {
   var reason = ""
   var reasonDetail: String? = nil
   var previousInputSource = ""
-  var activationMs = 0
   var diagnostics: [IMETraceEvent]? = nil
 
   static func failure(_ reason: String, detail: String? = nil) -> Self {
