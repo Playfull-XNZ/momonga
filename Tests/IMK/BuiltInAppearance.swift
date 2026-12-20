@@ -91,6 +91,15 @@ enum BuiltInAppearance {
     precondition(CandidateAppearance.load() == chosen)
     precondition(FileManager.default.contents(atPath: config.path) == original)
     let encoded = try Data(contentsOf: url)
+    // Without a file the system accent applies. A file that names no accent,
+    // or only a former custom swatch, keeps the blue it was shown in.
+    precondition(CandidateAppearance().accent == .system && chosen.accent == .system)
+    var fields = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+    for accent in [nil, "custom"] as [String?] {
+      fields["accent"] = accent
+      try JSONSerialization.data(withJSONObject: fields).write(to: url, options: .atomic)
+      precondition(CandidateAppearance.load().accent == .blue)
+    }
     for invalid in [Data("{".utf8), encoded + Data(repeating: 32, count: 16_384)] {
       try invalid.write(to: url, options: .atomic)
       precondition(CandidateAppearance.load() == CandidateAppearance())
@@ -107,7 +116,7 @@ enum BuiltInAppearance {
     precondition(theme.capsuleShowChevron)
     precondition(theme.font.fontName == "PingFangSC-Regular" && theme.font.pointSize == 16)
     precondition(theme.capsuleLabelFont.pointSize == 9 && theme.capsuleItemPaddingX == 4.5)
-    precondition(theme.capsuleSelectionColor == CandidateAppearance.Accent.blue.color && theme.resolvedHighlightedCandidateTextColor == .white)
+    precondition(theme.capsuleSelectionColor == CandidateAppearance().accentFill && theme.resolvedHighlightedCandidateTextColor == .white)
     let items = (0..<6).map { CapsuleCandidateItem(globalIndex: $0, text: "小飞鼠") }
     let rows = SquirrelCapsuleView.packRows(items: items, theme: theme, expanded: false)
     precondition(rows.first?.items.count == 5)
