@@ -206,12 +206,19 @@ enum IMKEndpoint {
     }
   }
 
+  // Any account can create a name in the shared /tmp first and block the
+  // listener. Each account's own temporary folder admits no other account.
+  static let userDirectory: String = {
+    var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+    _ = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+    return String(cString: buffer) + "app.momonga.imk"
+  }()
   #if IMK_BRIDGE_TESTS
   static let root = IMKTestEnvironment.root
   static let directory = root + "/ipc"
   static let legacy = root + "/legacy"
   #else
-  static let directory = "/tmp/app.momonga.imk-\(getuid())"
+  static let directory = userDirectory
   static let legacy = "/tmp/momonga-imk-bridge-\(getuid())"
   #endif
 

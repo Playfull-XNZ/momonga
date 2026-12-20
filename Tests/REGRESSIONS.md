@@ -62,6 +62,7 @@
 | `P2-A1-P1-4` | 性质 | 外部切换后残留的 Spotlight 代理不能覆盖前台目标 | controller · checkIntegrated，imk-bridge · spotlight-overlay-rejected |
 | `P2-A1-P2-7` | 性质 | 从实际写入至确认结束标记正在插入，期间更换代理不重复提交 | controller · checkReentry、checkIntegrated，core · commitOwnership、unconfirmedInsertion |
 | `P2-A1-P2-10` | 性质 | 还原前手选 ABC、其他中文模式或第三方输入源，立即及延迟恢复均不得覆盖用户选择 | controller · checkIntegrated，imk-bridge · manual-abc-before-restore、manual-abc-before-commit |
+| `V2-T2-1` | 性质 | 听写套接字放在共享的 /tmp 时，另一个账户可先建同名文件夹，本账户的输入法从此无法监听。套接字移到本账户的临时文件夹，只有本账户可写，原有的双向签名校验不变 | imk-bridge · BridgeProperties.checkSocketLocation、wrong-server |
 
 ## 快捷键、语音服务和本地模型
 

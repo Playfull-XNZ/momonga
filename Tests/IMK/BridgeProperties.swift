@@ -81,7 +81,20 @@ enum BridgeProperties {
     }
   }
 
+  // Another account must not be able to create, replace or block the socket
+  // folder. Only this account may write to the folder that holds it.
+  private static func checkSocketLocation() {
+    let folder = IMKEndpoint.userDirectory
+    let socket = folder + "/v2.sock"
+    precondition(socket.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path), "Socket path too long: \(socket)")
+    let parent = (folder as NSString).deletingLastPathComponent
+    var info = stat()
+    precondition(stat(parent, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR, "Missing \(parent)")
+    precondition(info.st_uid == getuid() && info.st_mode & 0o022 == 0, "Another account can write to \(parent)")
+  }
+
   static func run() throws {
+    checkSocketLocation()
     try checkReadDeadline()
     try checkSendBackpressure()
     var fds: [Int32] = [0, 0]
