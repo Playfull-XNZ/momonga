@@ -1,0 +1,867 @@
+import AppKit
+import AVFoundation
+import Foundation
+import os
+
+// The per-utterance state machine: shortcuts start and end an utterance, the session records it,
+// shows its progress and failures, and produces the final text that delivery inserts.
+extension DictationCoordinator {
+  func keepDisplayAwake(_ awake: Bool) {
+    guard awake != (displayActivity != nil) else { return }
+    if awake {
+      displayActivity = ProcessInfo.processInfo.beginActivity(options: .idleDisplaySleepDisabled,
+                                                              reason: "Dictation is recording")
+    } else if let activity = displayActivity {
+      ProcessInfo.processInfo.endActivity(activity)
+      displayActivity = nil
+    }
+  }
+
+  func setupCallbacks() {
+    hotKeyManager.onMainPressed = { [weak self] key, eventTime in
+      self?.handleHotKeyPressed(key, eventTime: eventTime)
+    }
+    hotKeyManager.onMainReleased = { [weak self] key, eventTime in
+      self?.handleHotKeyReleased(key, eventTime: eventTime, cancelled: false)
+    }
+    hotKeyManager.onMainCancelled = { [weak self] key, eventTime in
+      self?.handleHotKeyReleased(key, eventTime: eventTime, cancelled: true)
+    }
+    hotKeyManager.onEscapePressed = { [weak self] in
+      self?.handleEscapePressed()
+    }
+
+    hud.viewModel.onCopyDelivered = { [weak self] text in
+      guard let self, self.settings.keepTranscriptAfterSwitch, !self.secureInput() else { return false }
+      return self.copyText(text)
+    }
+    hud.viewModel.onCopyFallback = { [weak self] copiedText, fallbackID in
+      guard let self, self.fallback?.id == fallbackID, self.copyText(copiedText) else { return false }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        self?.dismissFallbackAndHideHUD(matching: fallbackID)
+      }
+      return true
+    }
+    hud.viewModel.onFallbackAction = { [weak self] action, fallbackID in
+      // A button release can arrive after its card has been replaced.
+      guard let self, self.fallback?.id == fallbackID else { return }
+      switch action {
+      case .retry: self.retryCommitFallback()
+      case .history:
+        self.dismissFallbackAndHideHUD(matching: fallbackID)
+        self.onRequestOpenPage?(.home)
+      case .dismiss: self.dismissFallbackAndHideHUD(matching: fallbackID)
+      }
+    }
+    hud.viewModel.onErrorClick = { [weak self] card in self?.openFix(card: card) }
+
+    let gate = audioGate
+    audioRecorder.onPCMChunk = { chunk in
+      gate.ingestChunk(chunk)
+    }
+  }
+
+  func observeSleep(_ center: NotificationCenter) {
+    let interruptions: [NSNotification.Name] = [
+      NSWorkspace.willSleepNotification,
+      NSWorkspace.sessionDidResignActiveNotification,
+      NSWorkspace.screensDidSleepNotification,
+    ]
+    for name in interruptions {
+      let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.interruptSession()
+          self?.hotKeyManager.resetTransientState()
+        }
+      }
+      workspaceObservers.append(obs)
+    }
+    let wakeObs = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.hotKeyManager.resetTransientState()
+      }
+    }
+    workspaceObservers.append(wakeObs)
+    let activateObs = center.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      MainActor.assumeIsolated {
+        guard let self, self.isRecordingSessionActive || self.isProcessing, self.sessionTargetPID > 0,
+              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        self.applicationActivated(app.processIdentifier, active: app.isActive)
+      }
+    }
+    workspaceObservers.append(activateObs)
+    let lockObs = distributedCenter.addObserver(
+      forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.interruptSession()
+        self?.hotKeyManager.resetTransientState()
+      }
+    }
+    distributedObservers.append(lockObs)
+  }
+
+  /// Sleep, a lock, a closed lid, display sleep or a user switch: nobody is watching the cursor.
+  /// Recording stops, what was captured is transcribed and kept as a draft in history, and its
+  /// copyable card stays up for the user's return. Nothing is typed and no audio is kept.
+  private func interruptSession() {
+    guard isRecordingSessionActive || isProcessing else { return }
+    interruptedToken = sessionToken
+    if isRecordingSessionActive { stopAndCommitSession() }
+  }
+
+  func applicationActivated(_ pid: pid_t, active: @autoclosure () -> Bool) {
+    guard pid != sessionTargetPID else { return }
+    // Ignore a queued activation from before the shortcut was pressed.
+    if !active(), NSWorkspace.shared.frontmostApplication?.processIdentifier == sessionTargetPID,
+       Date().timeIntervalSince(sessionStartTime) < 0.12 { return }
+    if !sessionWorkspaceSwitched { diagnostics?.record(.appChanged) }
+    sessionWorkspaceSwitched = true
+    if isRecordingSessionActive, inlineMarkedActive, !abortIfSecure() {
+      showOverlayPreview(.unavailable)
+    }
+  }
+
+  func handleEscapePressed() {
+    if isRecordingSessionActive || isProcessing || retryCommitTask != nil {
+      if settings.soundFeedbackEnabled { AudioFeedback.playCancel() }
+      cancelActiveSession()
+    }
+  }
+
+  func handleHotKeyPressed(_ key: HotKeySpec, eventTime: TimeInterval) {
+    guard !applyingConfiguration, !capturingShortcut, settings.dictationEnabled,
+          !isProcessing, retryCommitTask == nil else { return }
+    if fallback != nil { dismissFallbackAndHideHUD() }
+    let action = shortcutSession.press(key, mode: settings.effectiveTrigger(for: key),
+                                       now: eventTime)
+    performShortcutAction(action, key: key, at: eventTime)
+  }
+
+  func handleHotKeyReleased(_ key: HotKeySpec, eventTime: TimeInterval, cancelled: Bool) {
+    let action = shortcutSession.release(key, now: eventTime,
+                                         hasText: !latestPartialText.isEmpty, cancelled: cancelled)
+    performShortcutAction(action, key: key, at: eventTime)
+  }
+
+  private func performShortcutAction(_ action: DictationShortcutSession.Action, key: HotKeySpec, at time: TimeInterval) {
+    switch action {
+    case .ignore: break
+    case .start:
+      diagnostics?.record(.voiceShortcut)
+      startRecordingSession(triggeredByFn: key.isStandaloneFn, pressedAt: time)
+    case .lock: hud.updateRecording(isHandsFreeLocked: true)
+    case .finish: stopAndCommitSession()
+    case .cancel: cancelActiveSession()
+    }
+  }
+
+  /// Fn is also a modifier: Fn+arrows, Fn+Delete and Fn+F-keys. Its press is confirmed after 45 ms,
+  /// often before the other key goes down. Capture starts at once, but the sound, the HUD and the
+  /// input method wait until this long after Fn went down, so a chord cancels without a trace.
+  static let fnChordWindow: TimeInterval = 0.15
+
+  private func startRecordingSession(triggeredByFn: Bool, pressedAt: TimeInterval) {
+    sessionStartUptime = ProcessInfo.processInfo.systemUptime
+    SecretFieldFlusher.flushAll()
+    retryCommitTask?.cancel()
+    retryCommitTask = nil
+    quickInsertTestTask?.cancel()
+    quickInsertTestTask = nil
+
+    // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
+    guard audioGate.beginSession() else {
+      shortcutSession = .idle
+      showFailure(L("当前位于密码框等受保护区域，无法听写。离开后再试。", "Can't dictate in a password or other secure field. Leave it and try again."),
+                  title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
+      return
+    }
+
+    if settings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(settings) {
+      shortcutSession = .idle
+      audioGate.reset()
+      showFailure(L("请在“语音识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Speech Recognition."),
+                  title: L("本地模型不可用", "Model Unavailable"), fix: .recognition)
+      return
+    }
+
+    let frontAppAtStart = NSWorkspace.shared.frontmostApplication
+    let originalPID = frontAppAtStart?.processIdentifier ?? 0
+    let originalBundle = frontAppAtStart?.bundleIdentifier ?? ""
+    sessionTargetPID = originalPID
+    sessionTargetBundle = originalBundle
+    sessionTargetName = frontAppAtStart?.localizedName ?? originalBundle
+    diagnostics?.record(.voiceStart, target: originalBundle)
+    diagnostics?.record(settings.usesLocalRecognition ? .localSpeech : .cloudSpeech)
+    sessionWorkspaceSwitched = false
+    sessionTriggeredByFn = triggeredByFn
+    sessionToken = UUID()
+    let id = sessionToken
+    settingsAtStart = settings
+    consentAtStart = requestConsent
+    oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
+    isRecording = true
+    beginRecordingCallbacks(id)
+    sessionStartTime = Date()
+    hotKeyManager.registerTemporaryEscape()
+
+    let revealAt = triggeredByFn ? pressedAt + Self.fnChordWindow : 0
+    let quiet = revealAt - ProcessInfo.processInfo.systemUptime
+    if quiet > 0 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + quiet) { [weak self] in self?.revealRecording(id) }
+    } else {
+      revealRecording(id)
+    }
+
+    let currentSettings = settings
+    activeStartTask?.cancel()
+    activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
+      guard let self, self.isRecordingSessionActive, self.sessionToken == id, !Task.isCancelled,
+            !self.abortIfSecure() else {
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
+      }
+      #if MOMONGA_TESTS
+      guard let capture = self.testStartCapture else { preconditionFailure("Unexpected microphone startup") }
+      let device = await capture()
+      guard await self.waitOutFnChord(until: revealAt, id: id) else {
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
+      }
+      self.announce(device, preference: currentSettings.audioInputPreference)
+      self.testPrepared += 1
+      return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
+      #endif
+
+      // 1. Ensure microphone permission if not yet determined
+      if AudioRecorder.authorizationStatus() != .authorized {
+        let granted = await AudioRecorder.requestPermission()
+        self.micAuthStatus = AudioRecorder.authorizationStatus()
+        guard self.isRecordingSessionActive, self.sessionToken == id, !Task.isCancelled,
+              !self.abortIfSecure() else {
+          return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
+        }
+        guard granted else {
+          self.diagnostics?.capture(.audioFailed, target: originalBundle)
+          self.abortWithError(
+            L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。", "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
+            title: L("需要麦克风权限", "Microphone Access Required"), fix: .microphoneAccess
+          )
+          return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
+        }
+      }
+      // Capture immediately after discovery, before starting ASR or waiting for IMK.
+      let standIn: AudioInputDevice?
+      do {
+        standIn = try await self.audioRecorder.start(preference: currentSettings.audioInputPreference,
+                                                     preferredUID: currentSettings.preferredMicUID) {
+          self.isRecordingSessionActive && self.sessionToken == id && !self.abortIfSecure()
+        }
+        guard self.sessionToken == id, !Task.isCancelled, !self.abortIfSecure() else {
+          return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
+        }
+        // Permission prompts and device discovery do not consume the recording budget.
+        if self.isRecordingSessionActive { self.startSafetyTimers() }
+      } catch {
+        if self.sessionToken == id, self.isRecordingSessionActive, !Task.isCancelled {
+          self.diagnostics?.capture(.audioFailed, target: originalBundle)
+          self.abortWithError(error.localizedDescription, fix: .microphone)
+        }
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: error)
+      }
+
+      guard await self.waitOutFnChord(until: revealAt, id: id) else {
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
+      }
+      self.announce(standIn, preference: currentSettings.audioInputPreference)
+
+      // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
+      let wantsInlineLive = currentSettings.inlineLivePreview && currentSettings.asrProvider.isStreaming
+      let switchNow = wantsInlineLive || (currentSettings.switchTiming == .switchFirst)
+      let asr = self.makeASRSession(for: currentSettings)
+      self.observePartials(asr, recording: id, inline: wantsInlineLive)
+      asr.onError = { [weak weakSelf = self] error in
+        Task { @MainActor in
+          guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
+          if owner.recoverableDraft.isEmpty {
+            owner.diagnostics?.capture(.recognitionFailed, target: owner.sessionTargetBundle)
+            owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"), fix: .recognition)
+          } else {
+            owner.stopAndCommitSession()
+          }
+        }
+      }
+      if self.isRecordingSessionActive {
+        self.activeASR = asr
+      }
+      self.audioGate.setASR(asr)
+
+      // Connect while IMK prepares. Keep the first syllables local until the secure-input
+      // check returns, including when the user has already released the shortcut.
+      async let connectionError: Error? = {
+        do {
+          try await asr.start()
+          return nil
+        } catch {
+          return error
+        }
+      }()
+      let prep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
+        self.sessionToken == id && !self.sessionWorkspaceSwitched
+      }
+      guard self.sessionToken == id, !Task.isCancelled,
+            !self.abortIfSecure(reason: prep.reason) else {
+        asr.cancel()
+        if prep.ok { self.imkBridge.restore(prep) }
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
+      }
+      if self.isRecordingSessionActive {
+        self.preparedContext = prep
+      } else {
+        self.inFlightPrep = prep
+      }
+      let error = await connectionError
+      guard self.sessionToken == id, !Task.isCancelled,
+            !self.abortIfSecure() else {
+        asr.cancel()
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
+      }
+      if self.isRecordingSessionActive {
+        if let error {
+          self.diagnostics?.capture(.recognitionFailed, target: originalBundle)
+          self.abortWithError(error.localizedDescription, fix: .recognition)
+        } else if self.audioGate.markReadyAndFlush() {
+          self.diagnostics?.record(.voiceReady)
+        } else if !self.abortIfSecure() {
+          self.diagnostics?.capture(.audioFailed, target: originalBundle)
+          self.abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
+        }
+      }
+      return StartSessionOutcome(prep: prep, asr: asr, asrStartError: error)
+    }
+  }
+
+  private func revealRecording(_ id: UUID) {
+    guard sessionToken == id, isRecordingSessionActive else { return }
+    if settings.soundFeedbackEnabled { AudioFeedback.playStart() }
+    hud.showRecording(isHandsFreeLocked: shortcutSession.handsFree, startedAt: sessionStartTime,
+                      placement: settings.hudScreenPlacement)
+  }
+
+  /// Names the input that stands in for an unavailable choice, so it never switches silently.
+  /// The note returns whenever the stand-in changes, not on every recording.
+  private func announce(_ standIn: AudioInputDevice?, preference: AudioInputPreference) {
+    guard let standIn else { announcedStandIn = nil; return }
+    guard standIn.id != announcedStandIn else { return }
+    announcedStandIn = standIn.id
+    hud.showNotice(preference == .preferBuiltIn
+      ? L("没有可用的内建麦克风，改用“\(standIn.name)”", "No built-in mic available. Using \(standIn.name).")
+      : L("所选麦克风不可用，改用“\(standIn.name)”", "Chosen mic unavailable. Using \(standIn.name)."))
+  }
+
+  /// Keeps the recognizer and the input method untouched until an Fn chord had its chance to cancel.
+  private func waitOutFnChord(until revealAt: TimeInterval, id: UUID) async -> Bool {
+    let delay = revealAt - ProcessInfo.processInfo.systemUptime
+    if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+    return sessionToken == id && !Task.isCancelled
+  }
+
+  // Streaming providers can emit the first words inside finish(). Capture them
+  // before the main-actor hop. Late fragments never update a submitted edit.
+  func observePartials(_ asr: ASRSession, recording id: UUID, inline: Bool) {
+    let fragments = OSAllocatedUnfairLock(initialState: (sequence: UInt64(0), draft: ""))
+    self.fragments = fragments
+    asr.onPartialText = { [weak self] partial in
+      let seq = fragments.withLock { state in
+        state.sequence &+= 1
+        if partial.contains(where: { !$0.isWhitespace }) { state.draft = partial }
+        return state.sequence
+      }
+      Task { @MainActor in
+        self?.receivePartial(partial, sequence: seq, recording: id, inline: inline)
+      }
+    }
+  }
+
+  private var recoverableDraft: String {
+    fragments?.withLock { $0.draft } ?? latestPartialText
+  }
+
+  func beginRecordingCallbacks(_ id: UUID) {
+    resetFocusCheck()
+    fragments = nil
+    latestPartialText = ""
+    latestPartialSeq = 0
+    reportedPartial = false
+    reportedPreview = false
+    lastInlineMarkedText = ""
+    inlineMarkedActive = false
+    inlinePreview = .atCursor
+    audioRecorder.onLevel = { [weak self] level in
+      guard let self, self.sessionToken == id, self.isRecording, !self.abortIfSecure() else { return }
+      self.hud.updateAudioLevel(level)
+      if level > 0.02 { self.lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
+    }
+    // AudioRecorder reports route failures on the main queue after stopping.
+    audioRecorder.onDeviceError = { [weak self] message, duration in
+      guard let self, self.sessionToken == id, self.isRecordingSessionActive, !self.abortIfSecure() else { return }
+      self.diagnostics?.capture(.audioFailed, target: self.sessionTargetBundle)
+      let draft = self.recoverableDraft
+      guard let prep = self.preparedContext, !draft.isEmpty else {
+        self.abortWithError(message, fix: .microphone)
+        return
+      }
+      self.cancelActiveSession()
+      self.saveInterruptedDraft(draft, prep: prep, detail: "device_disconnected", audioDurationMs: duration)
+    }
+  }
+
+  private func saveInterruptedDraft(_ text: String, prep: IMKPrepareResult, detail: String, audioDurationMs: Int) {
+    saveTranscript(raw: text, final: text, prep: prep, failure: ("incomplete", detail),
+      polishError: nil, provider: (settingsAtStart ?? settings).activeASRDisplayName,
+      polishMode: .raw, durationMs: Int(Date().timeIntervalSince(sessionStartTime) * 1000),
+      audioDurationMs: audioDurationMs, usage: nil)
+  }
+
+  func observePreviewLoss() {
+    let observer = distributedCenter.addObserver(forName: IMKRequest.previewLost, object: nil, queue: .main) { [weak self] note in
+      guard let token = note.object as? String else { return }
+      MainActor.assumeIsolated {
+        guard let self, self.isRecordingSessionActive || self.isProcessing,
+              self.imkBridge.consumePreviewLoss(token),
+              !self.abortIfSecure(), self.inlinePreview != .unavailable else { return }
+        self.diagnostics?.record(.focusLost)
+        self.showOverlayPreview(.deferred)
+      }
+    }
+    distributedObservers.append(observer)
+  }
+
+  private func showOverlayPreview(_ status: InlinePreview) {
+    if inlinePreview != status {
+      diagnostics?.record(.overlayShown)
+      if status == .unavailable, !sessionWorkspaceSwitched {
+        diagnostics?.capture(.previewFailed, target: sessionTargetBundle)
+      }
+    }
+    inlinePreview = status
+    lastInlineMarkedText = ""
+    hud.updateRecording(partialText: latestPartialText)
+  }
+
+  func receivePartial(_ text: String, sequence: UInt64, recording id: UUID, inline: Bool) {
+    guard sessionToken == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
+    if !text.isEmpty && text != latestPartialText { lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
+    if !reportedPartial && !text.isEmpty {
+      reportedPartial = true
+      diagnostics?.record(.voicePartial)
+    }
+    latestPartialSeq = sequence
+    latestPartialText = text
+    guard inline, !sessionWorkspaceSwitched, inlinePreview != .unavailable,
+          let prep = preparedContext, prep.ok, !prep.deferred else {
+      hud.updateRecording(partialText: text)
+      return
+    }
+    // Keep the overlay current until the editor confirms a replacement mark.
+    if inlinePreview == .deferred || mirrorToHUD { hud.updateRecording(partialText: text) }
+    if !text.isEmpty { checkFocusForPreview(prep, recording: id) }
+    guard !text.isEmpty, text != lastInlineMarkedText else { return }
+    lastInlineMarkedText = text
+    let queued = imkBridge.updateMarkedText(text, prep: prep) { [weak self] reply in
+      guard let self, self.sessionToken == id, self.isRecordingSessionActive || self.isProcessing else { return }
+      if reply.ok && reply.reason.isEmpty {
+        if !self.reportedPreview && self.inlinePreview == .atCursor {
+          self.reportedPreview = true
+          self.diagnostics?.record(.previewStarted)
+        }
+        guard self.inlinePreview == .deferred, self.latestPartialText == text else { return }
+        self.reportedPreview = true
+        self.diagnostics?.record(.inlineRestored)
+        self.inlinePreview = .atCursor
+        if !self.mirrorToHUD { self.hud.updateRecording(partialText: "") }
+      } else if !self.abortIfSecure(reason: reply.reason), self.inlinePreview != .unavailable {
+        self.showOverlayPreview(reply.ok ? .deferred : .unavailable)
+      }
+    }
+    if queued { inlineMarkedActive = true }
+    else { showOverlayPreview(.unavailable) }
+  }
+
+  func abortIfSecure(reason: String? = nil) -> Bool {
+    guard audioGate.blockIfSecure(reason: reason) else { return false }
+    latestPartialText = ""
+    abortWithError(
+      L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again."),
+      title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
+    return true
+  }
+
+  /// Ends the recording. Escape keeps cancelling while the text is recognized and polished, under a
+  /// fresh registration, so a late press from the recording cannot reach it. Processing releases it.
+  static func beginProcessing(_ session: inout DictationShortcutSession, hotKeys: HotKeyManager) -> Bool {
+    guard session != .idle else { return false }
+    session = .idle
+    hotKeys.unregisterEscape()
+    hotKeys.registerTemporaryEscape()
+    return true
+  }
+
+  private static var microphoneNotReady: String {
+    L("麦克风还没准备好，请重新开始听写。", "The microphone wasn't ready. Start dictation again.")
+  }
+
+  func stopAndCommitSession() {
+    guard Self.beginProcessing(&shortcutSession, hotKeys: hotKeyManager) else { return }
+    diagnostics?.record(.voiceStop)
+    diagnostics?.record(.processing)
+    isRecording = false
+    isProcessing = true
+    resetFocusCheck()
+    stopSafetyTimers()
+
+    // Detach activeStartTask WITHOUT cancelling it so fast key releases let `prepare()` and `asr.start()`
+    // finish cleanly before `asr.finish(...)` runs.
+    let pendingStartTask = activeStartTask
+    activeStartTask = nil
+    if settings.soundFeedbackEnabled { AudioFeedback.playStop() }
+
+    // Synchronously flush recorder first (ensures all onPCMChunk calls have entered audioGate before draining).
+    #if MOMONGA_TESTS
+    let stopRes = testAudioResult ?? audioRecorder.stopAndFlushRemaining()
+    #else
+    let stopRes = audioRecorder.stopAndFlushRemaining()
+    #endif
+    let drained = audioGate.stopAndDrainPreBuffer()
+    if abortIfSecure() {
+      pendingStartTask?.cancel()
+      return
+    }
+    diagnostics?.finishVoice(duration: stopRes.audioDurationMs, pauses: stopRes.pauseCount,
+                             pauseMs: stopRes.pauseDurationMs)
+    if drained.overflow {
+      diagnostics?.capture(.audioFailed, target: sessionTargetBundle)
+      pendingStartTask?.cancel()
+      abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
+      return
+    }
+    // A macOS permission dialog can stay open indefinitely. Only wait for
+    // startup when there is already audio, a connection or a draft to finish.
+    if let pendingStartTask, activeASR == nil, preparedContext == nil, stopRes.totalPCMBytes == 0,
+       drained.queued.isEmpty, recoverableDraft.isEmpty {
+      pendingStartTask.cancel()
+      diagnostics?.capture(.audioFailed, target: sessionTargetBundle)
+      abortWithError(Self.microphoneNotReady, autoDismissSeconds: 3.5)
+      return
+    }
+
+    let initialASR = activeASR
+    activeASR = nil
+    let prepSnapshot = preparedContext
+    preparedContext = nil
+    let hadInlineMarked = inlineMarkedActive
+    let previousInlineText = lastInlineMarkedText
+    inlineMarkedActive = false
+    lastInlineMarkedText = ""
+
+    let currentSettings = settingsAtStart ?? settings
+    let consent = consentAtStart
+    let oauthGeneration = oauthGenerationAtStart
+    let providerDisplay = currentSettings.activeASRDisplayName
+    let startedAt = sessionStartTime
+    let initialPartial = recoverableDraft
+    let targetPID = sessionTargetPID
+    let targetBundle = sessionTargetBundle
+    let triggeredByFn = sessionTriggeredByFn
+
+    // No-audio safeguard: if > 1.2s of pure silence with no text, notify user instead of silent vanish
+    if stopRes.audioDurationMs > 1200 && !stopRes.containsSignal && initialPartial.isEmpty {
+      diagnostics?.record(.noSpeech)
+      sessionToken = UUID()
+      fragments = nil
+      pendingStartTask?.cancel()
+      initialASR?.cancel()
+      isProcessing = false
+      hotKeyManager.unregisterEscape()
+      if let p = prepSnapshot {
+        imkBridge.restore(p)
+      }
+      showFailure(L("请检查麦克风是否已静音，或确认已选择正确的输入设备。", "Check that your microphone is not muted and the right input device is selected."),
+                  title: L("未检测到声音", "No Audio Detected"), fix: .microphone)
+      return
+    }
+
+    // Transition HUD to processing state immediately on release (including raw mode and local MLX cold start).
+    let thinkingLabel: String? = (currentSettings.asrProvider == .qwenMLX && !QwenLocalModelManager.shared.workerLoaded)
+      ? L("正在加载本地模型…", "Loading local model…")
+      : nil
+    hud.showPolishing(label: thinkingLabel, placement: currentSettings.hudScreenPlacement)
+
+    let gen = sessionToken
+    inFlightProcessingASR = initialASR
+    inFlightPrep = prepSnapshot
+
+    activeProcessingTask?.cancel()
+    activeProcessingTask = Task { [weak self] in
+      guard let self = self else { return }
+      defer {
+        if self.sessionToken == gen {
+          self.fragments = nil
+          self.isProcessing = false
+          self.activeProcessingTask = nil
+          self.inFlightProcessingASR = nil
+          self.inFlightPrep = nil
+          if !self.isRecordingSessionActive {
+            self.hotKeyManager.unregisterEscape()
+          }
+        }
+      }
+
+      var effectiveASR = initialASR
+      var effectivePrep = prepSnapshot
+      var startError: Error? = nil
+
+      if let startTask = pendingStartTask {
+        let outcome = await withTaskCancellationHandler {
+          await startTask.value
+        } onCancel: { startTask.cancel() }
+        if effectiveASR == nil { effectiveASR = outcome.asr }
+        if effectivePrep == nil { effectivePrep = outcome.prep }
+        startError = outcome.asrStartError
+        if self.sessionToken == gen {
+          self.inFlightProcessingASR = effectiveASR
+          self.inFlightPrep = effectivePrep
+        }
+      }
+
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        effectiveASR?.cancel()
+        if let p = effectivePrep {
+          self.imkBridge.restore(p)
+        }
+        return
+      }
+
+      guard let prep = effectivePrep else {
+        effectiveASR?.cancel()
+        self.diagnostics?.capture(.audioFailed, target: targetBundle)
+        self.showFailure(Self.microphoneNotReady, autoDismissSeconds: 3.5)
+        return
+      }
+
+      guard !self.abortIfSecure(reason: prep.reason) else { return }
+
+      let asrResult: ASRResult
+      do {
+        if let startError { throw startError }
+        guard let asr = effectiveASR else { throw CancellationError() }
+        var finalAudio = Data()
+        if !drained.wasReady {
+          for chunk in drained.queued { finalAudio.append(chunk) }
+        }
+        finalAudio.append(stopRes.remainingPCM)
+        asrResult = try await asr.finish(finalChunk: finalAudio)
+      } catch {
+        let draft = self.recoverableDraft
+        effectiveASR?.cancel()
+        self.imkBridge.restore(prep)
+        // A provider can cancel its own stream while the user still wants the draft.
+        guard !Task.isCancelled, self.sessionToken == gen else { return }
+        guard !self.abortIfSecure() else { return }
+        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
+        if !draft.isEmpty {
+          self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs)
+        } else {
+          let cancelled = error is CancellationError
+          self.showFailure(cancelled ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription,
+                           title: L("语音识别失败", "Recognition Failed"), fix: cancelled ? nil : .recognition)
+        }
+        return
+      }
+
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        self.imkBridge.restore(prep)
+        return
+      }
+
+      guard !self.abortIfSecure() else { return }
+      let rawText = asrResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !rawText.isEmpty else {
+        self.imkBridge.restore(prep)
+        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
+        let draft = self.recoverableDraft
+        if draft.isEmpty {
+          self.showFailure(L("未识别到文字，请重试。", "No speech recognized. Please try again."))
+        } else {
+          self.saveInterruptedDraft(draft, prep: prep, detail: "empty_result", audioDurationMs: stopRes.audioDurationMs)
+        }
+        return
+      }
+
+      self.diagnostics?.record(.voiceFinal)
+      let polishSettings = consent.applying(to: currentSettings)
+      let willCallExternalPolish = polishSettings.polishMode != .raw && polishSettings.llmProvider != .asrBuiltIn
+      if hadInlineMarked, self.inlinePreview == .atCursor, !self.sessionWorkspaceSwitched,
+         willCallExternalPolish, rawText != previousInlineText {
+        self.imkBridge.updateMarkedText(rawText, prep: prep, onlyIfVisible: true) { [weak self] reply in
+          guard let self, !reply.ok, self.sessionToken == gen, self.isProcessing else { return }
+          _ = self.abortIfSecure(reason: reply.reason)
+        }
+      }
+
+      let asrUsage = PricingCatalog.computeASRUsage(
+        settings: currentSettings,
+        recordedAudioMs: stopRes.audioDurationMs,
+        result: asrResult
+      )
+
+      // AI Polish (passes frontAppBundleID for context-aware style; graceful fallback on failure)
+      var polished = await AIPolishService.polish(
+        rawText: rawText,
+        settings: polishSettings,
+        frontAppBundleID: targetBundle,
+        fromDictationASR: true,
+        oauthGeneration: oauthGeneration,
+        consent: consent
+      )
+      let finalMode: PolishMode = consent.allowsPolish ? polishSettings.polishMode : .raw
+      if finalMode == .raw {
+        polished = PolishResult(text: rawText, usedLLM: false, error: nil, usage: polished.usage)
+      }
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        self.imkBridge.restore(prep)
+        return
+      }
+
+      guard !self.abortIfSecure() else { return }
+      if polished.error != nil { self.diagnostics?.capture(.processingFailed, target: targetBundle) }
+      let finalText = polished.text
+      let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+      let usage = UsageMetrics(
+        asr: asrUsage,
+        llm: polished.usage,
+        fxRateUSDToCNY: currentSettings.usdToCnyRate
+      )
+      UsageLedgerStore.shared.record(usage)
+
+      await self.deliver(FinalText(
+        raw: rawText, final: finalText, prep: prep, polishError: polished.error, provider: providerDisplay,
+        polishMode: finalMode, durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs, usage: usage,
+        triggeredByFn: triggeredByFn, targetPID: targetPID, targetBundle: targetBundle,
+        hadInlineMarked: hadInlineMarked), session: gen)
+    }
+  }
+
+  func cancelActiveSession() {
+    if isRecordingSessionActive || isProcessing { diagnostics?.record(.voiceCancel) }
+    invalidateSession()
+    hud.hide()
+  }
+
+  // Invalidate ownership before stopping providers. Cancellation and errors
+  // must make exactly the same late callbacks inert, regardless of HUD state.
+  private func invalidateSession() {
+    fragments = nil
+    sessionToken = UUID()
+    shortcutSession = .idle
+    isRecording = false
+    isProcessing = false
+    resetFocusCheck()
+    stopSafetyTimers()
+    activeStartTask?.cancel()
+    activeStartTask = nil
+    activeProcessingTask?.cancel()
+    activeProcessingTask = nil
+    retryCommitTask?.cancel()
+    retryCommitTask = nil
+    quickInsertTestTask?.cancel()
+    quickInsertTestTask = nil
+    audioGate.reset()
+    inlineMarkedActive = false
+    lastInlineMarkedText = ""
+    hotKeyManager.unregisterEscape()
+    audioRecorder.stop()
+    activeASR?.cancel()
+    activeASR = nil
+    inFlightProcessingASR?.cancel()
+    inFlightProcessingASR = nil
+    if let prep = preparedContext ?? inFlightPrep {
+      imkBridge.restore(prep)
+    }
+    preparedContext = nil
+    inFlightPrep = nil
+    fallback = nil
+  }
+
+  private func abortWithError(
+    _ message: String,
+    title: String = L("听写未完成", "Dictation Failed"),
+    fix: FailureFix? = nil,
+    autoDismissSeconds: TimeInterval = 4.5
+  ) {
+    invalidateSession()
+    showFailure(message, title: title, fix: fix, autoDismissSeconds: autoDismissSeconds)
+  }
+
+  /// The setting that fixes a failure. Clicking the failure card opens it.
+  enum FailureFix { case microphoneAccess, microphone, recognition }
+
+  /// Where each fix lives; nil is the microphone pane of System Settings. Pages move here, not at the failures.
+  private static func page(for fix: FailureFix) -> StudioPage? {
+    switch fix {
+    case .microphoneAccess: nil
+    case .microphone, .recognition: .recognition
+    }
+  }
+
+  /// Every failure card goes through here. The message says what happened and what to do next.
+  /// When a setting fixes it, the card names the setting and opens it when clicked.
+  private func showFailure(_ message: String, title: String = L("听写未完成", "Dictation Failed"),
+                           fix: FailureFix? = nil, autoDismissSeconds: TimeInterval = 4.5) {
+    let hint = fix.map { fix in
+      Self.page(for: fix).map { L("点按打开“\($0.label)”", "Click to open \($0.label)") }
+        ?? L("点按打开系统设置", "Click to open System Settings")
+    }
+    let card = hud.showFallback(text: message, title: title, hint: hint, isError: true, clickable: fix != nil,
+                                placement: settings.hudScreenPlacement,
+                                autoDismissSeconds: fix == nil ? autoDismissSeconds : 8)
+    failureFix = fix.map { (card, $0) }
+  }
+
+  private func openFix(card: UUID) {
+    guard let shown = failureFix, shown.card == card else { return }
+    failureFix = nil
+    hud.hideIfFallback(id: card)
+    if let page = Self.page(for: shown.fix) { onRequestOpenPage?(page) } else { SystemLinks.openMicrophonePrivacy() }
+  }
+
+  func startSafetyTimers() {
+    stopSafetyTimers()
+    let id = sessionToken
+    lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime
+    // 3-minute hard limit prevents runaway cloud billing or unbounded RAM growth
+    maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, self.sessionToken == id, self.isRecordingSessionActive else { return }
+        self.stopAndCommitSession()
+      }
+    }
+    // Non-streaming providers only return text after finish, including quiet speech.
+    silenceWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, self.sessionToken == id, self.shortcutSession.handsFree,
+              ProcessInfo.processInfo.systemUptime - self.lastVoiceActivityUptime >= 30 else { return }
+        self.stopAndCommitSession()
+      }
+    }
+  }
+
+  private func stopSafetyTimers() {
+    maxDurationTimer?.invalidate()
+    maxDurationTimer = nil
+    silenceWatchTimer?.invalidate()
+    silenceWatchTimer = nil
+  }
+}
