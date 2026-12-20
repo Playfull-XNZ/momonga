@@ -45,6 +45,44 @@ struct IMKCommitResult {
   }
 }
 
+/// Secure Input is one switch for the whole Mac, and another app can leave it
+/// on for minutes. macOS never lets an input method serve a password field, so
+/// while 小飞鼠 stays the current input source, a switch that was already on
+/// when the dictation started belongs to another app. The input method still
+/// checks the field before it writes. In every other case the switch counts.
+final class SecureInputCheck: @unchecked Sendable {
+  private let lock = NSLock()
+  private var heldElsewhere = false
+  private let isOn: @Sendable () -> Bool
+  private let momongaIsCurrent: @MainActor () -> Bool
+
+  init(isOn: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() },
+       momongaIsCurrent: @escaping @MainActor () -> Bool) {
+    self.isOn = isOn
+    self.momongaIsCurrent = momongaIsCurrent
+  }
+
+  /// Call before the microphone starts.
+  @MainActor func begin() {
+    let held = isOn() && momongaIsCurrent()
+    lock.withLock { heldElsewhere = held }
+  }
+
+  /// Notices macOS switching to ABC for a password field.
+  @MainActor func refresh() {
+    if !momongaIsCurrent() { lock.withLock { heldElsewhere = false } }
+  }
+
+  /// Safe on any thread.
+  var isActive: Bool {
+    let on = isOn()
+    return lock.withLock {
+      if !on { heldElsewhere = false }
+      return on && !heldElsewhere
+    }
+  }
+}
+
 @MainActor
 final class IMKBridgeClient {
   private struct PendingPreview {
@@ -64,10 +102,13 @@ final class IMKBridgeClient {
   private var currentSession: UUID?
 
   private let send: @MainActor (IMKRequest) async -> IMKReply
+  let secureInput: SecureInputCheck
 
   #if MOMONGA_TESTS
-  init(testExchange: @escaping @MainActor (IMKRequest) async -> IMKReply) {
+  init(testExchange: @escaping @MainActor (IMKRequest) async -> IMKReply,
+       secureInput: SecureInputCheck = SecureInputCheck(isOn: { false }, momongaIsCurrent: { false })) {
     send = testExchange
+    self.secureInput = secureInput
   }
 
   func setTestSession(_ prep: IMKPrepareResult) {
@@ -78,8 +119,9 @@ final class IMKBridgeClient {
   var testPreviewTask: Task<Void, Never>? { previewTask }
   #endif
 
-  init() {
+  init(secureInput: SecureInputCheck) {
     send = Self.exchange
+    self.secureInput = secureInput
     IMKEndpoint.removeLegacyFiles()
   }
 
@@ -119,7 +161,7 @@ final class IMKBridgeClient {
     guard !Task.isCancelled else { return result(.failure("no_client", detail: "client_cancelled")) }
     guard pid > 0, !bundle.isEmpty else { return result(.failure("no_client", detail: "no_frontmost_app")) }
     if let expectedPID, pid != expectedPID { return result(.failure("focus_changed", detail: "expected_pid_mismatch")) }
-    guard !IsSecureEventInputEnabled() else { return result(.failure("secure_input", detail: "secure_input_os")) }
+    guard !secureInput.isActive else { return result(.failure("secure_input", detail: "secure_input_os")) }
     cancelPendingPreview()
     currentSession = id
     let request = IMKRequest(

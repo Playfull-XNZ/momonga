@@ -76,6 +76,7 @@ for scenario in \
   return-other-field \
   away-at-commit \
   return-from-abc \
+  secure-held-elsewhere \
   untrusted; do
   echo "IMK $scenario"
   rm -f "$root/done" "$root/recycle" "$root/recycled" "$root/deactivate" "$root/deactivated" \

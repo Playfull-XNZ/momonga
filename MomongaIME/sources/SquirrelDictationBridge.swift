@@ -26,6 +26,9 @@ final class SquirrelDictationBridge {
     var leftDetail: String?
     private weak var origin: SquirrelInputController?
     private var originClientID: ObjectIdentifier?
+    // Another app may hold Secure Input for minutes. Cleared once the flag is
+    // seen off, so a later change counts as the target's own.
+    var secureBeforeStart = false
     func isTargetEditor(_ bundle: String) -> Bool {
       bundle == expectedClientBundle || bundle == "com.apple.WebKit.WebContent"
     }
@@ -214,6 +217,20 @@ final class SquirrelDictationBridge {
     #endif
   }
 
+  // macOS never lets an input method serve a secure field. A flag that was
+  // already on while this input method serves the target belongs to another
+  // app. Without a served client, or after any change, the flag decides.
+  private func isSecureInput(for s: Session) -> Bool {
+    guard isSecureInput() else {
+      s.secureBeforeStart = false
+      return false
+    }
+    guard s.secureBeforeStart, let live = activeController, live.hasActiveClient,
+          s.controller == nil || s.isBound(to: live),
+          currentInputSourceID()?.hasPrefix(Self.momongaPrefix) == true else { return true }
+    return false
+  }
+
   // Main queue only. No client queries, preference reads or I/O while typing.
   private final class TraceBuffer {
     let authorization: DiagnosticAuthorization
@@ -307,7 +324,7 @@ final class SquirrelDictationBridge {
     }
 
     if clientBundle.isEmpty {
-      guard freshActivation, !isSecureInput(), let front = frontmostTarget(), front.pid == s.request.pid else {
+      guard freshActivation, !isSecureInput(for: s), let front = frontmostTarget(), front.pid == s.request.pid else {
         return false
       }
       return true
@@ -571,7 +588,7 @@ final class SquirrelDictationBridge {
     s.deferredCommit = nil
     if let pending = s.pendingReply {
       s.pendingReply = nil
-      if isSecureInput() {
+      if isSecureInput(for: s) {
         pending(.failure("secure_input", detail: "secure_input_os"))
       } else if s.inserting {
         pending(.failure("insert_unconfirmed", detail: "session_ended_after_write"))
@@ -608,7 +625,7 @@ final class SquirrelDictationBridge {
 
   private func localFocusFailure(_ s: Session) -> (reason: String, detail: String)? {
     guard session === s else { return ("focus_changed", "session_replaced") }
-    if isSecureInput() { return ("secure_input", "secure_input_os") }
+    if isSecureInput(for: s) { return ("secure_input", "secure_input_os") }
     if let detail = s.focusLostDetail { return ("focus_changed", detail) }
     guard let target = frontmostTarget(), target.pid > 0, target.pid == s.request.pid else {
       return ("focus_changed", s.leave("front_pid_mismatch"))
@@ -723,6 +740,7 @@ final class SquirrelDictationBridge {
 
       let s = Session(req, previousSource: inheritedSource ?? currentSource, initialSource: currentSource)
       if inheritedSource != nil { s.ownedSource = currentSource }
+      s.secureBeforeStart = isSecureInput()
       session = s
       let expiry = DispatchWorkItem { [weak self, weak s] in
         if let s { self?.end(s) }
@@ -1228,7 +1246,7 @@ final class SquirrelDictationBridge {
       end(s)
       return
     }
-    let secure = isSecureInput()
+    let secure = isSecureInput(for: s)
     completeCommitReply(s, ok: confirmed && !secure,
       reason: secure ? "secure_input" : confirmed ? "inserted" : "insert_unconfirmed",
       reasonDetail: secure ? "secure_input_os" : "no_commit_evidence",

@@ -52,6 +52,7 @@ enum AudioLifecycleTests {
     await coldBoot()
     try await commitOwnership()
     try await workspaceRoundTrip()
+    secureInputElsewhere()
     try await workspaceWithDraft()
     await uninterruptedDelivery()
     await switchedTranscript()
@@ -515,6 +516,38 @@ enum AudioLifecycleTests {
       }
     }
     print("Voice: a round trip to another app delivers only to the original field")
+  }
+
+  // Another app can hold Secure Input for minutes. While 小飞鼠 is the current
+  // input source, only a change during the dictation counts.
+  @MainActor private static func secureInputElsewhere() {
+    let state = OSAllocatedUnfairLock(initialState: (on: true, momonga: true))
+    let check = SecureInputCheck(isOn: { state.withLock { $0.on } },
+                                 momongaIsCurrent: { state.withLock { $0.momonga } })
+    let gate = AudioStreamGate(isSecureInput: { check.isActive })
+    check.begin()
+    precondition(gate.beginSession() && !gate.blockIfSecure(), "Secure Input held by another app blocked dictation")
+    // macOS switches a password field to ABC.
+    state.withLock { $0.momonga = false }
+    check.refresh()
+    precondition(gate.blockIfSecure())
+    // Another keyboard was current, so no field of this input method decides.
+    check.begin()
+    precondition(!gate.beginSession())
+    // Secure Input that starts during the dictation counts.
+    state.withLock { $0 = (on: false, momonga: true) }
+    check.begin()
+    precondition(gate.beginSession() && !gate.blockIfSecure())
+    state.withLock { $0.on = true }
+    precondition(gate.blockIfSecure())
+    // So does Secure Input that stops and starts again.
+    check.begin()
+    precondition(gate.beginSession())
+    state.withLock { $0.on = false }
+    precondition(!gate.blockIfSecure())
+    state.withLock { $0.on = true }
+    precondition(gate.blockIfSecure())
+    print("Voice: Secure Input held by another app does not block dictation")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {

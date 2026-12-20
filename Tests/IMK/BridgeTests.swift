@@ -269,6 +269,16 @@ struct BridgeTests {
         IMKTestEnvironment.target = (101, "example.first")
         server.testAppDidActivate(pid: 101, bundle: "example.first")
       }
+    case "secure-held-elsewhere":
+      // Another app holds Secure Input while the target field has the input method.
+      IMKTestEnvironment.secure = true
+      IMKTestEnvironment.currentSource = hans
+      server.controllerDidActivate(controller, client: nil)
+      steps["no-client"] = {
+        server.controllerDidDeactivate(controller)
+        controller.hasActiveClient = false
+        IMKTestEnvironment.currentSource = abc
+      }
     default:
       break
     }
@@ -627,7 +637,7 @@ struct BridgeTests {
         precondition(controller.inserted == ["first", "second", "hant-preserved", "handoff"],
                      "unexpected back-to-back inserts: \(controller.inserted)")
       case "normal", "async-not-found-caret", "withdrawn-then-reactivated", "same-proxy-becomes-editable",
-           "return-same-field", "return-same-field-switch-first":
+           "return-same-field", "return-same-field-switch-first", "secure-held-elsewhere":
         precondition(controller.inserted == ["final"] && recycled.inserted.isEmpty, "expected one insert for \(scenario)")
       case "panel-client":
         precondition(controller.inserted == ["panel", "panel-again"] && recycled.inserted.isEmpty,
@@ -689,6 +699,16 @@ struct BridgeTests {
         precondition(!reply.ok && reply.reason == "focus_changed" && reply.reasonDetail?.isEmpty == false,
                      "\(scenario): \(reply)")
       }
+    case "secure-held-elsewhere":
+      let prepared = try prepare(id)
+      precondition(prepared.ok, "prepare while another app holds Secure Input: \(prepared)")
+      let reply = try commit(id, "final")
+      precondition(reply.ok && reply.reason == "inserted", "commit while another app holds Secure Input: \(reply)")
+      // Without a client served by the input method, the system flag decides.
+      step("no-client")
+      let blocked = try prepare(UUID())
+      precondition(!blocked.ok && blocked.reason == "secure_input" && blocked.reasonDetail == "secure_input_os",
+                   "no client: \(blocked)")
     default:
       fatalError("Unknown delivery scenario \(scenario)")
     }
@@ -787,7 +807,7 @@ struct BridgeTests {
       }
 
       if ["panel-client", "return-same-field", "return-same-field-switch-first", "return-other-field",
-          "away-at-commit", "return-from-abc"].contains(scenario) {
+          "away-at-commit", "return-from-abc", "secure-held-elsewhere"].contains(scenario) {
         try runDelivery(scenario)
         return
       }

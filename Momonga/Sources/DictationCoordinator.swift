@@ -283,10 +283,13 @@ final class DictationCoordinator: ObservableObject {
     store = .shared
     diagnostics = .shared
     distributedCenter = DistributedNotificationCenter.default()
-    audioGate = AudioStreamGate(isSecureInput: { IsSecureEventInputEnabled() })
+    let secureInput = SecureInputCheck(momongaIsCurrent: {
+      Self.currentTISInputSourceID()?.hasPrefix(Self.momongaInputSourcePrefix) == true
+    })
+    audioGate = AudioStreamGate(isSecureInput: { secureInput.isActive })
     micAuthStatus = AudioRecorder.authorizationStatus()
     hotKeyManager = HotKeyManager()
-    imkBridge = IMKBridgeClient()
+    imkBridge = IMKBridgeClient(secureInput: secureInput)
     self.rimeConfig = .shared
     let loadedSettings = store.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
@@ -1184,6 +1187,7 @@ final class DictationCoordinator: ObservableObject {
     quickInsertTestTask = nil
 
     // Reject Secure Event Input synchronously before sound, volume ducking, mic capture, or ASR.
+    imkBridge.secureInput.begin()
     guard audioGate.beginSession() else {
       shortcutSession = .idle
       hud.showFallback(
@@ -1468,6 +1472,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func abortIfSecure(reason: String? = nil) -> Bool {
+    imkBridge.secureInput.refresh()
     guard audioGate.blockIfSecure(reason: reason) else { return false }
     latestPartialText = ""
     abortWithError(
@@ -2136,7 +2141,7 @@ final class DictationCoordinator: ObservableObject {
   /// original and borrowed IDs so `prepare(...)` can transfer ownership to the session.
   private func wakeIMEViaTISIfColdBoot(expectedPID: pid_t) async -> ColdWake? {
     await Self.wakeInputMethod(
-      valid: { expectedPID > 0 && !IsSecureEventInputEnabled() &&
+      valid: { expectedPID > 0 && !self.imkBridge.secureInput.isActive &&
         NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID },
       installed: { RimeConfigManager.shared.imkInstallState() == .ready },
       running: { RimeConfigManager.shared.inputMethodPID() != nil },
