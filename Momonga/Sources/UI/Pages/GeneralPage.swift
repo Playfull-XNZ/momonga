@@ -11,8 +11,6 @@ struct GeneralPage: View {
   @State private var appFeedback = RowFeedback()
   @State private var backupFeedback = RowFeedback()
   @State private var managingComponents = false
-  @State private var showReleaseRepoPopover = false
-  @State private var repoDraft = ""
   @State private var confirmResetAll = false
   @State private var confirmUninstallGrammar = false
   @State private var confirmUninstallScheme: PinyinScheme?
@@ -151,8 +149,8 @@ struct GeneralPage: View {
       Text(
         (pendingImport?.hasAppSettings == true
           ? L(
-            "仅导入可信备份。将替换应用设置并关闭听写和云端词典共享。请核对服务地址后再启用。本机密钥、设备标识、更新源和记录保存偏好不变。",
-            "Only restore trusted backups. This replaces app settings and turns off dictation and cloud vocabulary sharing. Verify service URLs before re-enabling them. Local keys, device ID, update source, and history preferences are preserved."
+            "仅导入可信备份。将替换应用设置并关闭听写和云端词典共享。请核对服务地址后再启用。本机密钥、设备标识和记录保存偏好不变。",
+            "Only restore trusted backups. This replaces app settings and turns off dictation and cloud vocabulary sharing. Verify service URLs before re-enabling them. Local keys, device ID, and history preferences are preserved."
           )
           : L(
             "将从备份恢复输入法设置，保留当前应用偏好与听写设置。",
@@ -246,7 +244,7 @@ struct GeneralPage: View {
           Text(L("正在检查…", "Checking…")).foregroundStyle(.secondary)
         } else {
           Button {
-            Task { await updater.checkAll(momongaRepo: coordinator.settings.momongaReleaseRepo, silent: false) }
+            Task { await updater.checkAll(silent: false) }
           } label: {
             Label(L("检查更新", "Check for Updates"), systemImage: "arrow.clockwise")
               .foregroundStyle(.secondary)
@@ -256,7 +254,7 @@ struct GeneralPage: View {
           if list.showUpdateAll && !updater.isBlockingBusy {
             Button(L("全部更新", "Update All")) {
               managingComponents = false
-              updater.startUpdateAll(momongaRepo: coordinator.settings.momongaReleaseRepo)
+              updater.startUpdateAll()
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
@@ -364,20 +362,10 @@ struct GeneralPage: View {
         Button(L("取消", "Cancel")) { updater.cancelUpdate() }
           .disabled(updater.isCommitting)
       } else {
-        if app && list.managing {
-          Button(L("更新源…", "Source…")) {
-            repoDraft = coordinator.settings.momongaReleaseRepo
-            showReleaseRepoPopover = true
-          }
-          .disabled(!updater.controls.canEditConfiguration)
-          .popover(isPresented: $showReleaseRepoPopover, arrowEdge: .bottom) {
-            releaseRepoPopoverContent
-          }
-        }
         if pending {
           let update = Button(L("更新", "Update")) {
             managingComponents = false
-            updater.startUpdate(kind, momongaRepo: app ? coordinator.settings.momongaReleaseRepo : "")
+            updater.startUpdate(kind)
           }
           .disabled(!updater.controls.canStartUpdate)
           if list.showUpdateAll {
@@ -387,7 +375,7 @@ struct GeneralPage: View {
           }
         } else if app {
           if !list.managing && list.available.isEmpty && !hasError && !updater.isBusy && !updater.isChecking
-            && updater.remoteMomongaRelease != nil && !coordinator.settings.momongaReleaseRepo.isEmpty {
+            && updater.remoteMomongaRelease != nil {
             Text(L("已是最新", "Up to Date")).font(.rowDetail).foregroundStyle(.secondary)
           }
         } else if list.managing && inactive != .wanxiang {
@@ -462,61 +450,6 @@ struct GeneralPage: View {
       parts.append(L("未使用", "Inactive"))
     }
     return parts.joined(separator: " · ")
-  }
-
-  private var releaseRepoPopoverContent: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text(L("小飞鼠更新源", "Momonga Update Source"))
-        .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(.primary)
-
-      Text(L("默认 GitHub 仓库为 \(AppSettings.defaultMomongaReleaseRepo)", "Default GitHub repository: \(AppSettings.defaultMomongaReleaseRepo)"))
-        .font(.rowDetail)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-
-      InputField(
-        placeholder: AppSettings.defaultMomongaReleaseRepo,
-        text: $repoDraft,
-        monospaced: true
-      )
-
-      HStack(spacing: 8) {
-        if !coordinator.settings.momongaReleaseRepo.isEmpty {
-          Button(L("清除", "Clear")) {
-            repoDraft = ""
-            coordinator.updateSettings { $0.momongaReleaseRepo = "" }
-            updater.clearMomongaRelease()
-            showReleaseRepoPopover = false
-          }
-          .controlSize(.small)
-        }
-        if repoDraft.trimmingCharacters(in: .whitespacesAndNewlines) != AppSettings.defaultMomongaReleaseRepo {
-          Button(L("默认", "Default")) {
-            repoDraft = AppSettings.defaultMomongaReleaseRepo
-          }
-          .controlSize(.small)
-        }
-        Spacer(minLength: 0)
-        Button(L("保存并检查", "Save & Check")) {
-          let cleaned = repoDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-          let previous = coordinator.settings.momongaReleaseRepo.trimmingCharacters(in: .whitespacesAndNewlines)
-          coordinator.updateSettings { $0.momongaReleaseRepo = cleaned }
-          if cleaned != previous {
-            updater.clearMomongaRelease()
-          }
-          showReleaseRepoPopover = false
-          Task {
-            await updater.checkAll(momongaRepo: cleaned, silent: false)
-          }
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-      }
-    }
-    .disabled(!updater.controls.canEditConfiguration)
-    .padding(14)
-    .frame(width: 290)
   }
 
   // MARK: - Actions

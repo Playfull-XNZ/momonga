@@ -66,7 +66,6 @@ import Foundation
 func L(_ zh: String, _ en: String) -> String { en }
 struct AppSettings {
   let autoCheckUpdates = false
-  let momongaReleaseRepo = ""
   let autoUpdateWanxiangDicts = false
 }
 struct SettingsStore {
@@ -320,7 +319,7 @@ func releaseInfo(_ names: [String], prefix: String = baseURL) throws -> CoreRele
      "size": name.hasSuffix(".sig") ? signature.count : 1234, "digest": digest]
   }
   let data = try JSONSerialization.data(withJSONObject: ["tag_name": "v1.3.0", "assets": assets])
-  return try WanxiangUpdateManager.parseGitHubRelease(data, apiURL: apiURL)
+  return try AppUpdate.parseGitHubRelease(data, apiURL: apiURL)
 }
 let release = try releaseInfo([otherName, otherName + ".sig", name + ".sig", name])
 precondition(release.downloadURL?.absoluteString == baseURL + name && release.assetSizeBytes == 1234)
@@ -429,7 +428,7 @@ try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encod
 print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode normalization and rollback tests passed")
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
-  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
+  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
   Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 

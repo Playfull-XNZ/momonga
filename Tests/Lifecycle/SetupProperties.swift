@@ -436,17 +436,17 @@ enum SetupProperties {
 
   private static func componentChecks(_ home: URL) async throws {
     let root = home.appendingPathComponent("partial-checks")
-    let repo = "fixture/test"
+    // V2-T6-2: the app release is always checked. A cleared custom source used to skip it.
     let sources: [CloudUpdateKind] = [.momongaApp, .wanxiangSchema, .wanxiangDicts, .wanxiangGrammar]
     let events = WanxiangUpdateManager.OfflineUpdates()
     let manager = WanxiangUpdateManager(root: root, offline: events)
-    await manager.checkAll(momongaRepo: repo)
-    precondition(manager.lastCheckedAt != nil && manager.checkError == nil)
+    await manager.checkAll()
+    precondition(manager.lastCheckedAt != nil && manager.checkError == nil && manager.remoteMomongaRelease != nil)
     for mask in 1..<16 {
       let previous = manager.lastCheckedAt
       let dates = sources.map(manager.lastSuccess)
       events.failedChecks = Set(sources.enumerated().compactMap { (mask & (1 << $0.offset)) != 0 ? $0.element : nil })
-      await manager.checkAll(momongaRepo: repo, silent: mask.isMultiple(of: 2))
+      await manager.checkAll(silent: mask.isMultiple(of: 2))
       let fresh = WanxiangUpdateManager(root: root, offline: events)
       for state in [manager, fresh] {
         precondition(state.checkError != nil && state.lastCheckedAt == previous && !state.isChecking)
@@ -458,7 +458,7 @@ enum SetupProperties {
       }
     }
     events.failedChecks.removeAll()
-    await manager.checkAll(momongaRepo: repo, silent: true)
+    await manager.checkAll(silent: true)
     precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
     precondition(sources.allSatisfy { manager.lastSuccess(for: $0) == manager.lastCheckedAt })
   }
