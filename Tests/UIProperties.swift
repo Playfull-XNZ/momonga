@@ -35,7 +35,6 @@ enum UIProperties {
     routes()
     secretEdits()
     endpoints()
-    rates()
     await localModels()
     history()
     if ProcessInfo.processInfo.environment["MOMONGA_BENCHMARK_UI"] == "1" { benchmarkHistory() }
@@ -1561,27 +1560,6 @@ enum UIProperties {
     }
   }
 
-  private static func rates() {
-    let values = ["", " ", "0", "0.005", "1e6", "1000001", "-1", "nan", "inf", "??"]
-    for currency in BillingCurrency.allCases {
-      for input in values {
-        for output in values {
-          let parsed = RateEdit(currency: currency, input: input, output: output)
-          let first = input.trimmingCharacters(in: .whitespaces)
-          let second = output.trimmingCharacters(in: .whitespaces)
-          if [first, second].contains(where: { !$0.isEmpty && !["0", "0.005", "1e6"].contains($0) }) {
-            precondition(parsed == .invalid)
-          } else if first.isEmpty && second.isEmpty {
-            precondition(parsed == .save(nil))
-          } else {
-            let price = CustomUnitPrice(currency: currency, primaryRate: Double(first) ?? 0, secondaryRate: Double(second))
-            precondition(parsed == .save(price))
-          }
-        }
-      }
-    }
-  }
-
   @MainActor private static func localModels() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
@@ -1783,7 +1761,7 @@ enum UIProperties {
     record.finalText += "\n第二行  "
     var copied: [String] = []
     var rejectWrite = false
-    let row = RecordRow(record: record, currency: .cny, repolishChoices: [], onCopy: { text in
+    let row = RecordRow(record: record, repolishChoices: [], onCopy: { text in
       copied.append(text)
       return !rejectWrite && coordinator.copyText(text)
     }, onDelete: { preconditionFailure() }, onRepolish: { _ in preconditionFailure() },

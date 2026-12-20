@@ -273,7 +273,8 @@ extension AppSettings {
   var dictionaryRecipients: Set<String> {
     var recipients = Set<String>()
     if cloudASRSupportsVocabulary {
-      recipients.insert("\(activeASRProviderPricingID):\(audioDestination)")
+      let service = asrProvider == .openAICompatible ? "openai_compat:\(openAIASRPreset.rawValue)" : asrProvider.rawValue
+      recipients.insert("\(service):\(audioDestination)")
     }
     if cloudPolishUsesVocabulary {
       recipients.insert("polish:\(llmProvider.rawValue):\(transcriptDestination)")

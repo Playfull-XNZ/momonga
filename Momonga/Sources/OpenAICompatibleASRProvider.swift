@@ -404,30 +404,17 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       serverAudioDurationMs = Int((durSec * 1000.0).rounded())
     }
 
-    var audioInputTokens: Int?
-    var textInputTokens: Int?
-    var textOutputTokens: Int?
-
-    if let usage = obj["usage"] as? [String: Any] {
-      if let sec = ASRResult.number(usage["seconds"]), (0...86_400).contains(sec) {
-        let usageMs = Int((sec * 1000.0).rounded())
-        if usageMs > 0 || serverAudioDurationMs == nil {
-          serverAudioDurationMs = usageMs
-        }
+    if let usage = obj["usage"] as? [String: Any],
+       let sec = ASRResult.number(usage["seconds"]), (0...86_400).contains(sec) {
+      let usageMs = Int((sec * 1000.0).rounded())
+      if usageMs > 0 || serverAudioDurationMs == nil {
+        serverAudioDurationMs = usageMs
       }
-      if let details = usage["input_token_details"] as? [String: Any] {
-        audioInputTokens = Self.parseInt(details["audio_tokens"])
-        textInputTokens = Self.parseInt(details["text_tokens"])
-      }
-      textOutputTokens = Self.parseInt(usage["output_tokens"])
     }
 
     return ASRResult(
       text: rawText.trimmingCharacters(in: .whitespacesAndNewlines),
-      serverAudioDurationMs: serverAudioDurationMs,
-      audioInputTokens: audioInputTokens,
-      textInputTokens: textInputTokens,
-      textOutputTokens: textOutputTokens
+      serverAudioDurationMs: serverAudioDurationMs
     )
   }
 
@@ -457,10 +444,5 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       return String(text.prefix(200))
     }
     return nil
-  }
-
-  private static func parseInt(_ value: Any?) -> Int? {
-    guard let d = ASRResult.number(value), (0...1_000_000_000).contains(d) else { return nil }
-    return Int(d.rounded())
   }
 }

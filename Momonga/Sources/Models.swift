@@ -472,101 +472,13 @@ struct Lossy<Value: Decodable>: Decodable {
   init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
 }
 
-// MARK: - Billing & Usage Models
+// MARK: - Usage Counters
 
 extension FixedWidthInteger {
   /// Counters are nonnegative, including when restored from older local data.
   func addingUsage(_ other: Self) -> Self {
     let (sum, overflow) = Swift.max(0, self).addingReportingOverflow(Swift.max(0, other))
     return overflow ? .max : sum
-  }
-}
-
-enum BillingCurrency: String, Codable, CaseIterable, Identifiable {
-  case cny = "CNY"
-  case usd = "USD"
-
-  var id: String { rawValue }
-  var symbol: String { self == .cny ? "¥" : "$" }
-}
-
-enum CostAccuracy: String, Codable, Equatable {
-  case exact
-  case estimated
-  case subscription
-  case unknown
-}
-
-struct CustomUnitPrice: Codable, Equatable {
-  var currency: BillingCurrency
-  /// For ASR: cost per hour. For LLM: input cost per 1M tokens.
-  var primaryRate: Double
-  /// For LLM only: output cost per 1M tokens.
-  var secondaryRate: Double?
-}
-
-struct ASRUsage: Codable, Equatable {
-  let providerID: String
-  let modelID: String
-  let recordedAudioMs: Int
-  let billedAudioMs: Int?
-  let audioInputTokens: Int?
-  let textInputTokens: Int?
-  let textOutputTokens: Int?
-  /// Cost in 1e-6 units of `currency`
-  let costMicros: Int64?
-  let currency: BillingCurrency
-  let accuracy: CostAccuracy
-}
-
-struct LLMUsage: Codable, Equatable {
-  let providerID: String
-  let modelID: String
-  let promptTokens: Int
-  let cachedPromptTokens: Int?
-  let completionTokens: Int
-  let isEstimatedTokens: Bool
-  /// Cost in 1e-6 units of `currency`
-  let costMicros: Int64?
-  let currency: BillingCurrency
-  let accuracy: CostAccuracy
-
-  var totalTokens: Int { promptTokens.addingUsage(completionTokens) }
-}
-
-struct UsageMetrics: Codable, Equatable {
-  let asr: ASRUsage?
-  let llm: LLMUsage?
-  let fxRateUSDToCNY: Double
-
-  func convertMicros(_ micros: Int64, from: BillingCurrency, to: BillingCurrency) -> Int64 {
-    guard from != to else { return micros }
-    let rate = fxRateUSDToCNY.isFinite && fxRateUSDToCNY > 0 ? fxRateUSDToCNY : 7.25
-    let amount = from == .usd ? Double(micros) * rate : Double(micros) / rate
-    return Int64(exactly: amount.rounded()) ?? (amount < 0 ? .min : .max)
-  }
-
-  func asrCostMicros(in target: BillingCurrency) -> Int64? {
-    guard let asr, let c = asr.costMicros else { return nil }
-    return convertMicros(c, from: asr.currency, to: target)
-  }
-
-  func llmCostMicros(in target: BillingCurrency) -> Int64? {
-    guard let llm, let c = llm.costMicros else { return nil }
-    return convertMicros(c, from: llm.currency, to: target)
-  }
-
-  func totalCostMicros(in target: BillingCurrency) -> Int64? {
-    let a = asrCostMicros(in: target)
-    let l = llmCostMicros(in: target)
-    if a == nil && l == nil { return nil }
-    return (a ?? 0).addingUsage(l ?? 0)
-  }
-
-  var isAllLocalFree: Bool {
-    let asrFree = (asr == nil) || (asr?.costMicros == 0 && asr?.accuracy == .exact)
-    let llmFree = (llm == nil) || (llm?.costMicros == 0 && llm?.accuracy == .exact)
-    return asrFree && llmFree && (asr != nil || llm != nil)
   }
 }
 
@@ -587,7 +499,6 @@ struct DictationRecord: Identifiable, Codable, Equatable {
   var polishMode: PolishMode
   let durationMs: Int
   let audioDurationMs: Int?
-  var usage: UsageMetrics?
 
   init(
     id: UUID = UUID(),
@@ -603,8 +514,7 @@ struct DictationRecord: Identifiable, Codable, Equatable {
     providerName: String,
     polishMode: PolishMode,
     durationMs: Int,
-    audioDurationMs: Int? = nil,
-    usage: UsageMetrics? = nil
+    audioDurationMs: Int? = nil
   ) {
     self.id = id
     self.timestamp = timestamp
@@ -620,7 +530,6 @@ struct DictationRecord: Identifiable, Codable, Equatable {
     self.polishMode = polishMode
     self.durationMs = durationMs
     self.audioDurationMs = audioDurationMs
-    self.usage = usage
   }
 
   init(from decoder: Decoder) throws {
@@ -639,7 +548,6 @@ struct DictationRecord: Identifiable, Codable, Equatable {
     polishMode = try c.decodeIfPresent(PolishMode.self, forKey: .polishMode) ?? .raw
     durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
     audioDurationMs = try c.decodeIfPresent(Int.self, forKey: .audioDurationMs)
-    usage = try c.decodeIfPresent(UsageMetrics.self, forKey: .usage)
   }
 }
 
@@ -724,11 +632,6 @@ struct AppSettings: Codable, Equatable {
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
   var polishModeProfiles: [String: PolishModeProfile] = [:]
 
-  // Billing & Cost Display Settings
-  var displayCurrency: BillingCurrency = .cny
-  var usdToCnyRate: Double = 7.25
-  var priceOverrides: [String: CustomUnitPrice] = [:]
-
   // Onboarding & Updates
   static let defaultMomongaReleaseRepo = "Playfull-XNZ/momonga"
 
@@ -808,12 +711,6 @@ struct AppSettings: Codable, Equatable {
     customSystemPrompt = read(.customSystemPrompt, customSystemPrompt)
     // A profile whose service cannot be read is dropped, so switching modes never picks a service by default.
     polishModeProfiles = read(.polishModeProfiles, [String: Lossy<PolishModeProfile>]()).compactMapValues(\.value)
-
-    displayCurrency = read(.displayCurrency, displayCurrency)
-    usdToCnyRate = read(.usdToCnyRate, usdToCnyRate, valid: { (0.001...1_000).contains($0) })
-    priceOverrides = read(.priceOverrides, priceOverrides, valid: {
-      $0.values.allSatisfy { (0...1_000_000).contains($0.primaryRate) && (0...1_000_000).contains($0.secondaryRate ?? 0) }
-    })
 
     // Settings written before onboarding existed count as completed so existing users aren't interrupted.
     hasCompletedOnboarding = read(.hasCompletedOnboarding, true)
@@ -1024,16 +921,6 @@ struct AppSettings: Codable, Equatable {
     }
   }
 
-  var activeASRProviderPricingID: String {
-    switch asrProvider {
-    case .doubao: return "doubao"
-    case .dashscopeRealtime: return "dashscope_realtime"
-    case .openAICompatible: return "openai_compat:\(openAIASRPreset.rawValue)"
-    case .qwenMLX: return "local_mlx"
-    case .appleSpeech: return "apple_speech"
-    }
-  }
-
   /// Visible, deletable examples of personal words.
   static let defaultPersonalTerms: [String] = ["小飞鼠", "Momonga"]
 
@@ -1112,7 +999,6 @@ final class SettingsStore {
   let appSupportDir: URL
   let settingsURL: URL
   let historyURL: URL
-  let ledgerURL: URL
 
   private convenience init() {
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -1125,7 +1011,6 @@ final class SettingsStore {
     try? fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     settingsURL = appSupportDir.appendingPathComponent("settings.json")
     historyURL = appSupportDir.appendingPathComponent("history.json")
-    ledgerURL = appSupportDir.appendingPathComponent("usage_ledger.json")
   }
 
   private(set) var settingsLoadError: String?

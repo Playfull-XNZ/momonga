@@ -127,7 +127,7 @@ private struct CloudASRSettings: View {
 
   var body: some View {
     FormSection(title: L("云端服务", "Cloud Service"), footer: cloudSectionFooter) {
-      Text(PricingCatalog.asrReferencePriceLabel(settings: settings))
+      Text(settings.engineChoice.priceLabel)
         .font(.rowDetail)
         .foregroundStyle(.tertiary)
         .monospacedDigit()
@@ -353,9 +353,6 @@ private struct CloudASRSettings: View {
     case .qwenMLX, .appleSpeech:
       EmptyView()
     }
-
-    RowDivider()
-    PriceOverrideRow(coordinator: coordinator, unit: .hour)
   }
 
   // MARK: Bindings & helpers

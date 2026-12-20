@@ -9,6 +9,7 @@ enum ProviderTests {
     try await verifyCloudConsent()
     await verifyChoicesStayPut()
     try await verifyAuditFixes()
+    verifyCatalog()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -150,6 +151,53 @@ enum ProviderTests {
       let count = try String(contentsOf: gate.appendingPathComponent("\(fixture).count"), encoding: .utf8)
       precondition(result?.text == text && count == "\(attempts)", fixture)
     }
+  }
+
+  /// One catalog lists every engine and polish service, and each entry maps to exactly one setting.
+  static func verifyCatalog() {
+    for choice in ServiceChoice.engines {
+      var s = AppSettings()
+      s.chooseEngine(choice.id)
+      precondition(s.engineChoice == choice, choice.id)
+      precondition((choice.group == .cloud) == (choice.price != nil && choice.billingURL != nil), choice.id)
+      precondition(choice.group != .local || (choice.priceLabel == L("免费", "Free") && s.usesLocalRecognition))
+    }
+    for choice in ServiceChoice.polishServices {
+      var s = AppSettings()
+      s.choosePolishService(choice.id)
+      precondition(s.polishServiceChoice == choice, choice.id)
+    }
+    for kind in ASRProviderKind.allCases {
+      for preset in OpenAIASRPreset.allCases {
+        var s = AppSettings()
+        s.asrProvider = kind
+        s.openAIASRPreset = preset
+        precondition(ServiceChoice.engine(s.engineChoice.id) != nil)
+      }
+    }
+    for provider in LLMProviderPreset.allCases {
+      for auth in OpenAIAuthMode.allCases {
+        var s = AppSettings()
+        s.llmProvider = provider
+        s.openAIAuthMode = auth
+        _ = s.polishServiceChoice
+      }
+    }
+    // The main menu offers at most two local engines: Apple speech and the recommended model.
+    let mainLocal = ServiceChoice.engines.filter { $0.group == .local && !$0.isAdvanced }
+    precondition(mainLocal.map(\.id) == ["apple", ServiceChoice.recommendedModelID] && mainLocal[1].isRecommended)
+    precondition(ServiceChoice.engines.filter(\.isAdvanced).count == QwenModelOption.catalog.count - 1)
+    precondition(ServiceChoice.polishService("chatgpt")?.zh == "使用 ChatGPT 继续"
+                 && ServiceChoice.polishService("chatgpt")?.en == "Continue with ChatGPT")
+    precondition(ServiceChoice.engine("doubao")?.priceLabel == L("约 ¥0.017/分钟", "~¥0.017/min"))
+    precondition(ServiceChoice.engine("custom")?.priceLabel == "" && ServiceChoice.engine("siliconflow")?.priceLabel == L("免费", "Free"))
+    var switching = AppSettings()
+    switching.chooseEngine("groq")
+    switching.openAIASRBaseURL = "https://proxy.example.test/v1"
+    switching.chooseEngine("doubao")
+    switching.chooseEngine("custom")
+    switching.chooseEngine("groq")
+    precondition(switching.openAIASRBaseURL == "https://proxy.example.test/v1" && switching.asrProvider == .openAICompatible)
   }
 
   @MainActor static func verifyCloudConsent() async throws {
@@ -687,42 +735,6 @@ enum ProviderTests {
     // ServiceEndpoint rejects percent-encoded host tricks and brackets IPv6 hosts in origin.
     precondition(ServiceEndpoint("https://example.com%2f@evil.test/v1") == nil)
     precondition(ServiceEndpoint("http://[::1]:11434/v1")?.origin == "http://[::1]:11434")
-    // PricingCatalog scopes built-in LLM rules by provider, marks local custom as free, and formats rates cleanly.
-    precondition(PricingCatalog.builtInLLMRule(provider: .openrouter, modelID: "deepseek-chat") == nil)
-    precondition(PricingCatalog.builtInLLMRule(provider: .deepseek, modelID: "deepseek-chat") != nil)
-    var localCustom = AppSettings()
-    localCustom.llmProvider = .custom
-    localCustom.llmBaseURL = "http://127.0.0.1:11434/v1"
-    localCustom.llmModel = "qwen3:8b"
-    let localUsage = PricingCatalog.computeLLMUsage(
-      settings: localCustom, promptTokens: 100, cachedPromptTokens: nil,
-      completionTokens: 50, isEstimatedTokens: false, reportedCostUSD: nil
-    )
-    precondition(localUsage.costMicros == 0 && localUsage.accuracy == .exact)
-
-    // Loopback custom/preset ASR endpoints report Free (costMicros: 0, exact) unless overridden.
-    var localCustomASR = AppSettings()
-    localCustomASR.asrProvider = .openAICompatible
-    localCustomASR.openAIASRPreset = .custom
-    localCustomASR.openAIASRBaseURL = "http://127.0.0.1:8080/v1"
-    localCustomASR.openAIASRModel = "whisper-local"
-    precondition(localCustomASR.usesLocalRecognition)
-    precondition(PricingCatalog.asrReferencePriceLabel(settings: localCustomASR) == L("免费", "Free"))
-    let localASRUsage = PricingCatalog.computeASRUsage(
-      settings: localCustomASR, recordedAudioMs: 5000, result: ASRResult(text: "hello")
-    )
-    precondition(localASRUsage.costMicros == 0 && localASRUsage.accuracy == .exact)
-    let overrideKey = PricingCatalog.asrOverrideKey(
-      providerID: localCustomASR.activeASRProviderPricingID,
-      modelID: localCustomASR.activeASRModelKey
-    )
-    localCustomASR.priceOverrides[overrideKey] = CustomUnitPrice(currency: .usd, primaryRate: 3.6, secondaryRate: nil)
-    let overriddenASRUsage = PricingCatalog.computeASRUsage(
-      settings: localCustomASR, recordedAudioMs: 1000, result: ASRResult(text: "hello")
-    )
-    precondition(overriddenASRUsage.costMicros == 1000 && overriddenASRUsage.currency == .usd && overriddenASRUsage.accuracy == .estimated)
-
-    precondition(PricingCatalog.trimRate(0.07) == "0.07" && PricingCatalog.trimRate(0.0004) == "0.0004")
     for reason in ["length", "content_filter", "", "stop"] {
       let object: [String: Any] = ["choices": [["finish_reason": reason, "message": ["content": "text"]]]]
       precondition(AIPolishService.completedChatText(object) == (reason == "stop" ? "text" : nil))
@@ -1065,13 +1077,8 @@ enum ProviderTests {
     let transientBody = Data(#"{"error":"temporarily_unavailable","error_description":"Please retry"}"#.utf8)
     precondition(!OpenAIOAuthManager.classifyTokenError(statusCode: 400, data: transientBody).isPermanentAuthFailure)
 
-    // 6. Backward-compatible partial-JSON decoding for DailyBucket, PolishModeProfile, AppSettings, DictationRecord.
+    // 6. Backward-compatible partial-JSON decoding for PolishModeProfile, AppSettings, DictationRecord.
     let decoder = JSONDecoder()
-    let partialBucket = try decoder.decode(
-      UsageLedgerStore.DailyBucket.self,
-      from: Data(#"{"dateKey":"2026-05-01","sessions":3}"#.utf8)
-    )
-    precondition(partialBucket.dateKey == "2026-05-01" && partialBucket.sessions == 3 && partialBucket.audioMs == 0 && partialBucket.unpricedCount == 0)
 
     let partialProfile = try decoder.decode(
       PolishModeProfile.self,
@@ -1101,6 +1108,12 @@ enum ProviderTests {
       from: Data(#"{"rawText":"hi","finalText":"hi","delivered":false,"failReason":"err"}"#.utf8)
     )
     precondition(legacyRecord.failReason == "err" && legacyRecord.failDetail == nil)
+    let pricedRecord = try decoder.decode(
+      DictationRecord.self,
+      from: Data(#"{"rawText":"hi","finalText":"hi","usage":{"asr":{"costMicros":5,"currency":"USD"}}}"#.utf8)
+    )
+    let pricedJSON = String(decoding: try JSONEncoder().encode(pricedRecord), as: UTF8.self)
+    precondition(pricedRecord.finalText == "hi" && !pricedJSON.contains("usage"))
     let detailedRecord = DictationRecord(
       rawText: "a", finalText: "a", appName: "App", appBundleID: "com.test",
       delivered: false, failReason: "err", failDetail: "detail",
@@ -1152,23 +1165,5 @@ enum ProviderTests {
     continuation?.resume(returning: session)
     let token = try? await refresh.value
     precondition(token == nil && !manager.isSignedIn && !saved)
-
-    // UsageLedgerStore deduplicates unpricedCount per session when both ASR and LLM are unpriced.
-    let ledgerFile = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-ledger-\(UUID().uuidString).json")
-    defer { try? FileManager.default.removeItem(at: ledgerFile) }
-    let ledger = UsageLedgerStore(url: ledgerFile)
-    let unknownASR = ASRUsage(
-      providerID: "custom", modelID: "m1", recordedAudioMs: 1000, billedAudioMs: 1000,
-      audioInputTokens: nil, textInputTokens: nil, textOutputTokens: nil,
-      costMicros: nil, currency: .usd, accuracy: .unknown
-    )
-    let unknownLLM = LLMUsage(
-      providerID: "custom", modelID: "m2", promptTokens: 10, cachedPromptTokens: nil,
-      completionTokens: 5, isEstimatedTokens: false,
-      costMicros: nil, currency: .usd, accuracy: .unknown
-    )
-    ledger.record(UsageMetrics(asr: unknownASR, llm: unknownLLM, fxRateUSDToCNY: 7.2))
-    let today = ledger.todaySummary(in: .cny)
-    precondition(today.sessions == 1 && today.unpricedCount == 1)
   }
 }
