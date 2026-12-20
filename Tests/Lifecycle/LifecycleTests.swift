@@ -45,6 +45,30 @@ enum Fixture {
 
   static func version(_ bundle: URL) -> String? { info(bundle)?["CFBundleShortVersionString"] as? String }
 
+  /// Give a fake input method the icon layout of a release: the 中 or the flying-squirrel icon.
+  static func icons(_ ime: URL, zhong: Bool) throws {
+    let id = ReleaseVerifier.imeID, icon = zhong ? "rime-zhong.pdf" : "rime-momonga.pdf"
+    let ids = ["Hans", "Hant"].map { id + "." + $0 }
+    var modes: [String: Any] = [:]
+    for mode in ids {
+      let simplified = mode == ids[0]
+      modes[mode] = ["TISInputSourceID": mode, "TISIntendedLanguage": simplified ? "zh-Hans" : "zh-Hant",
+                     "tsInputModeCharacterRepertoireKey": simplified ? ["Hans", "Hant"] : ["Hant", "Hans"],
+                     "tsInputModePrimaryInScriptKey": true, "tsInputModeDefaultStateKey": simplified,
+                     "tsInputModeIsVisibleKey": true, "tsInputModeMenuIconFileKey": icon,
+                     "tsInputModeAlternateMenuIconFileKey": icon, "tsInputModePaletteIconFileKey": icon]
+    }
+    var plist = info(ime) ?? [:]
+    plist["CFBundleIdentifier"] = id
+    plist["TISInputSourceID"] = id
+    plist["ComponentInputModeDict"] = ["tsVisibleInputModeOrderedArrayKey": ids, "tsInputModeListKey": modes]
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+      .write(to: ime.appendingPathComponent("Contents/Info.plist"))
+    let resources = ime.appendingPathComponent("Contents/Resources")
+    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    for name in [icon, "rime.pdf"] { try Data(icon.utf8).write(to: resources.appendingPathComponent(name)) }
+  }
+
   /// A damaged signature is simulated with a marker file.
   static func identity(_ bundle: URL) throws -> ReleaseVerifier.Identity {
     guard !FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Contents/damaged").path),
@@ -70,6 +94,8 @@ enum InstallerChecks {
   final class Log: @unchecked Sendable {
     var stops = 0, registrations = 0, extracts = 0, launches = 0, idleChecks = 0
     var running = false
+    var savedZhong = false
+    var zhong: Bool?
     var restartsAfterStop = false
   }
 
@@ -81,8 +107,9 @@ enum InstallerChecks {
         return development && bundle.pathExtension == "app" && bundle.lastPathComponent == "小飞鼠.app"
           ? .init(team: id.team, version: id.version, build: id.build, development: true, architecture: id.architecture) : id
       },
-      extract: { stage, _ in
+      extract: { stage, zhong in
         log.extracts += 1
+        log.zhong = zhong
         let ime = stage.appendingPathComponent("Momonga.app")
         try Fixture.bundle(ime, version: newVersion, build: build, binary: "MomongaIME")
         // Archives downloaded with a browser pass their quarantine on to extracted files.
@@ -91,7 +118,7 @@ enum InstallerChecks {
         }
         return ime
       },
-      savedZhong: { false },
+      savedZhong: { log.savedZhong },
       isRunning: { _ in log.running },
       stop: { _ in
         log.stops += 1
@@ -190,6 +217,21 @@ enum InstallerChecks {
     if case .failed = await target.repair(mayRestart: { true }) {} else { preconditionFailure("Followed a symlink") }
     precondition((try? target.prepare()) == nil)
     print("Installer: outdated, damaged and rebuilt input methods are replaced at a quiet moment, quarantine removed")
+
+    // Both icons are one input source. A repair keeps the icon the installed copy shows;
+    // only when it cannot be read does the saved choice decide.
+    for (name, installed, saved) in [("zhong", Bool?.some(true), false), ("squirrel", .some(false), true),
+                                     ("unreadable-zhong", nil, true), ("unreadable-squirrel", nil, false)] {
+      let home = root.appendingPathComponent("icon-" + name)
+      let log = Log()
+      log.savedZhong = saved
+      let installer = InputMethodInstaller(home: home, app: app, system: system(log))
+      try Fixture.bundle(installer.imeURL, version: "1.4.1", build: 17, binary: "MomongaIME")
+      if let installed { try Fixture.icons(installer.imeURL, zhong: installed) }
+      let result = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+      precondition(result == .replaced(previous: "1.4.1") && log.zhong == (installed ?? saved), name)
+    }
+    print("Installer: a repair keeps the installed 中 or flying-squirrel icon")
   }
 }
 
