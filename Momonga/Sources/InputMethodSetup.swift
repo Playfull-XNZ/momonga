@@ -93,7 +93,7 @@ final class InputMethodSetup: ObservableObject {
 
   @discardableResult
   func start(retry: Bool = false, state: @escaping @MainActor () -> State = { RimeConfigManager.shared.imkInstallState() },
-             prepare: @escaping Prepare = { try RimeConfigManager.shared.prepareEmbeddedIMK() },
+             prepare: @escaping Prepare = { try InputMethodInstaller().prepare() },
              enable: @escaping Enable = { await InputMethodSession.enable(at: $0, onRequest: $1) },
              hintDelay: Duration = .seconds(6),
              resume: @escaping @MainActor () -> Void = { WanxiangUpdateManager.shared.resumeSetup() }) -> Task<Void, Never>? {
@@ -153,8 +153,8 @@ final class InputMethodSetup: ObservableObject {
 
   private static func failure(for error: Error) -> Phase {
     switch error {
-    case RimeConfigManager.IMKPreparationError.registration: return .notRegistered
-    case RimeConfigManager.IMKPreparationError.unverifiedComponent: return .failed(.installed)
+    case InputMethodInstaller.PreparationError.registration: return .notRegistered
+    case InputMethodInstaller.PreparationError.unverifiedComponent: return .failed(.installed)
     case let error as CocoaError where [.executableLoad, .executableNotLoadable, .fileReadInvalidFileName].contains(error.code):
       return .failed(.package)
     default: return .failed((error as NSError).domain == ReleaseVerifier.errorDomain ? .package : .storage)

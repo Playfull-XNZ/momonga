@@ -167,7 +167,7 @@ enum SetupProperties {
                         enable: { _, _ in fatalError() }, resume: resume)?.value
       precondition(setup.phase == .failed(reason) && setup.phase.canRetry && !setup.phase.offersHelp && resumed == 2)
     }
-    await setup.start(retry: true, state: { .ready }, prepare: { throw RimeConfigManager.IMKPreparationError.unverifiedComponent },
+    await setup.start(retry: true, state: { .ready }, prepare: { throw InputMethodInstaller.PreparationError.unverifiedComponent },
                       enable: { _, _ in fatalError() }, resume: resume)?.value
     precondition(setup.reconcile(state: { .ready }) == nil && setup.phase == .failed(.installed) && resumed == 2)
     let priorLanguage: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
@@ -176,7 +176,7 @@ enum SetupProperties {
     L10n.shared.apply(preference: .en)
     precondition(chineseFailure?.contains("验证") == true && setup.message?.contains("signature") == true)
     L10n.shared.apply(preference: priorLanguage)
-    await setup.start(retry: true, state: state, prepare: { throw RimeConfigManager.IMKPreparationError.registration },
+    await setup.start(retry: true, state: state, prepare: { throw InputMethodInstaller.PreparationError.registration },
                       enable: { _, _ in fatalError() }, resume: resume)?.value
     precondition(setup.phase == .notRegistered && !setup.busy && setup.phase.canRetry)
     var missed = 0

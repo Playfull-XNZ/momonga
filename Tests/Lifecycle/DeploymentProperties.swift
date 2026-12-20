@@ -56,7 +56,7 @@ enum DeploymentProperties {
       try Data([UInt8(version)]).write(to: source.appendingPathComponent("build"))
       var stops = 0
       do {
-        try RimeConfigManager.installBundle(source, at: dest) { stops += 1; return stopped }
+        try InputMethodInstaller.installBundle(source, at: dest) { stops += 1; return stopped }
         precondition(version != 1)
       } catch let error as POSIXError { precondition(version == 1 && error.code == .EBUSY) }
       let data = try Data(contentsOf: dest.appendingPathComponent("build"))
