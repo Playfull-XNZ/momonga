@@ -55,10 +55,12 @@ extension SquirrelApp {
     let schema = """
     schema: {schema_id: probe, name: probe, version: '1'}
     engine:
-      processors: [lua_processor@*hold_backspace, speller, punctuator, selector, navigator, express_editor]
+      processors: [lua_processor@*hold_backspace, recognizer, speller, punctuator, selector, navigator, express_editor]
       segmentors: [abc_segmentor, punct_segmentor, fallback_segmentor]
       translators: [punct_translator, script_translator]
-    menu: {page_size: 7}
+    menu: {page_size: 9}
+    recognizer:
+      patterns: {amount: "^fan[0-9]+$"}
     speller: {alphabet: abcdefghijklmnopqrstuvwxyz}
     translator: {dictionary: probe, enable_user_dict: false, enable_sentence: true, enable_completion: false}
     punctuator:
@@ -107,6 +109,7 @@ extension SquirrelApp {
     precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid())
     try SquirrelInputController.checkClients(panel)
     try SquirrelInputController.checkPaging(panel)
+    SquirrelInputController.checkRimeOwnedKeys(panel)
     SquirrelInputController.checkSentence(panel)
     SquirrelInputController.checkBackspaceWithoutComposition()
     SquirrelInputController.checkHandoffs(app, panel)
@@ -256,7 +259,7 @@ extension SquirrelInputController {
       for depth in [1, 2, 4, 9] {
         start()
         let count = c.gridRows[0].items.count
-        precondition(count < 7)
+        precondition(count < 9)
         for digit in (count + 1)...9 {
           let old = a.inserts.count
           precondition(c.key(String(digit)) && a.inserts.count == old && c.hasActiveComposition)
@@ -306,6 +309,41 @@ extension SquirrelInputController {
       c.commitComposition(a)
       precondition(a.inserts.last == "xu")
     }
+  }
+
+  // With the bar showing, numpad digits pick only what the highlighted row
+  // shows, like the top row, and a key that continues an input the schema
+  // recognizes reaches Rime instead of selecting.
+  static func checkRimeOwnedKeys(_ panel: SquirrelPanel) {
+    let a = IMKTextInput()
+    a.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(a)
+    c.activateServer(a)
+    defer { c.deactivateServer(a) }
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    func raw() -> String { sharedRimeAPI.get_input(c.session).map { String(cString: $0) } ?? "" }
+    let keypad = [kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+                  kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9]
+    func pad(_ digit: Int) -> Bool { c.key(String(digit), flags: .numericPad, code: UInt16(keypad[digit])) }
+    // V2-T1-2: Rime's page holds nine words, more than the row shows.
+    precondition(c.key("x") && c.key("u"))
+    let count = c.gridRows[0].items.count
+    precondition(count < 9 && c.gridItems.count >= 9)
+    for digit in (count + 1)...9 {
+      precondition(pad(digit) && a.inserts.isEmpty && raw() == "xu" && !c.gridExpanded)
+    }
+    // Plain pinyin keeps '=' and '-' for moving through the rows.
+    precondition(c.key("=") && c.gridExpanded && c.gridActiveRow == 1 && raw() == "xu")
+    precondition(c.key("-") && c.gridExpanded && c.gridActiveRow == 0 && raw() == "xu")
+    precondition(c.key("-") && !c.gridExpanded && c.gridActiveRow == 0 && raw() == "xu")
+    precondition(c.key("=") && c.gridActiveRow == 1)
+    let expected = c.gridRows[1].items[1].text
+    precondition(pad(2) && a.inserts == [expected] && !c.hasActiveComposition)
+    // V2-T1-1: the digit continues the recognized "fan1", not a pick of 饭.
+    precondition(c.key("f") && c.key("a") && c.key("n") && panel.isVisible && !c.gridRows.isEmpty)
+    precondition(c.key("1") && raw() == "fan1" && a.inserts == [expected])
+    c.commitComposition(a)
+    precondition(a.inserts == [expected, "fan1"] && !c.hasActiveComposition)
   }
 
 }
@@ -574,7 +612,7 @@ extension SquirrelPanel {
   }
 
   func checkOrdinaryPage() throws {
-    precondition(isVisible && page?.number == 0 && page?.items.count == 7)
+    precondition(isVisible && page?.number == 0 && page?.items.count == 9)
     precondition(preeditLine.text.string == "xu" && preeditLine.caret == 2)
     let initial = activeTheme.appearance
     let items = page!.items
