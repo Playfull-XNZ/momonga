@@ -13,6 +13,7 @@ func L(_ zh: String, _ en: String) -> String { en }
     precondition(home.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path),
                  "Run with HOME inside the test folder")
     try await InstallerChecks.run(root.appendingPathComponent("installer"))
+    try await PaletteChecks.run(root.appendingPathComponent("palette"))
     try await UpdateChecks.run(root.appendingPathComponent("updates"))
     try LoginItemChecks.run(root.appendingPathComponent("login"))
     ResidencyChecks.run()
@@ -44,6 +45,18 @@ enum Fixture {
   }
 
   static func version(_ bundle: URL) -> String? { info(bundle)?["CFBundleShortVersionString"] as? String }
+
+  /// The dictation palette as 1.3.9 to 1.4.1 installed it, or the inert stub a release carries.
+  static func palette(_ url: URL, id: String = ReleaseVerifier.paletteID, version: String = "1.4.1", build: Int = 17) throws {
+    try bundle(url, version: version, build: build, binary: "MomongaDictation")
+    var plist = info(url) ?? [:]
+    plist["CFBundleIdentifier"] = id
+    plist["InputMethodType"] = "palette"
+    plist["InputMethodServerControllerClass"] = "MomongaPaletteController"
+    plist["ComponentInvisibleInSystemUI"] = true
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+      .write(to: url.appendingPathComponent("Contents/Info.plist"))
+  }
 
   /// Give a fake input method the icon layout of a release: the 中 or the flying-squirrel icon.
   static func icons(_ ime: URL, zhong: Bool) throws {
@@ -97,6 +110,10 @@ enum InstallerChecks {
     var savedZhong = false
     var zhong: Bool?
     var restartsAfterStop = false
+    /// The old palette: whether its input source is enabled and what the fakes may do.
+    var paletteEnabled = false, paletteRunning = false
+    var disableWorks = true, stopWorks = true
+    var paletteCalls: [String] = []
   }
 
   static func system(_ log: Log, newVersion: String = "2.0.0", build: Int = 18,
@@ -127,7 +144,19 @@ enum InstallerChecks {
       },
       launch: { _ in log.launches += 1; log.running = true },
       isRegistered: { true },
-      register: { _ in log.registrations += 1; return true }
+      register: { _ in log.registrations += 1; return true },
+      disablePalette: {
+        log.paletteCalls.append("disable")
+        if log.disableWorks { log.paletteEnabled = false }
+        return !log.paletteEnabled
+      },
+      stopPalette: { palette in
+        // The bundle is still there while its process is asked to quit.
+        precondition(FileManager.default.fileExists(atPath: palette.appendingPathComponent("Contents/Info.plist").path))
+        log.paletteCalls.append("stop " + palette.lastPathComponent)
+        if log.stopWorks { log.paletteRunning = false }
+        return !log.paletteRunning
+      }
     )
   }
 
@@ -233,6 +262,118 @@ enum InstallerChecks {
       precondition(result == .replaced(previous: "1.4.1") && log.zhong == (installed ?? saved), name)
     }
     print("Installer: a repair keeps the installed 中 or flying-squirrel icon")
+  }
+}
+
+enum PaletteChecks {
+  static func exists(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0
+  }
+
+  static func run(_ root: URL) async throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    // A release carries the inert stub for the 1.3.9 to 1.4.1 updaters.
+    let app = root.appendingPathComponent("小飞鼠.app")
+    try Fixture.bundle(app, version: "2.0.0", build: 18, binary: "Momonga")
+    let stub = app.appendingPathComponent("Contents/Resources/MomongaDictation.app")
+    try Fixture.palette(stub, version: "2.0.0", build: 18)
+
+    // V2-T6-10: people who turned the palette on in 1.4.x kept it installed and enabled after
+    // updating, although this version never uses it. The launch repair retires it, whatever
+    // state the input method is in, and the stub is never installed in its place.
+    for (name, installed, expected) in [("1.4.1", ("1.4.1", 17), InputMethodInstaller.Repair.replaced(previous: "1.4.1")),
+                                        ("current", ("2.0.0", 18), .current)] {
+      let home = root.appendingPathComponent("launch-" + name)
+      let log = InstallerChecks.Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: InstallerChecks.system(log))
+      try Fixture.bundle(installer.imeURL, version: installed.0, build: installed.1, binary: "MomongaIME")
+      try Fixture.palette(installer.paletteURL)
+      log.paletteEnabled = true
+      log.paletteRunning = true
+      let result = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+      precondition(result == expected, "\(name): \(result)")
+      precondition(!exists(installer.paletteURL), "\(name): kept the old palette")
+      precondition(log.paletteCalls == ["disable", "stop MomongaDictation.app"], "\(name): \(log.paletteCalls)")
+      precondition(!log.paletteEnabled && !log.paletteRunning)
+      precondition(exists(stub) && exists(installer.imeURL) && InstallerChecks.stages(home).isEmpty, name)
+      // Nothing is left for the next launch.
+      precondition(installer.retirePalette() == .nothing)
+    }
+
+    // A fresh install, a repair and a development build never put the stub in Input Methods.
+    let fresh = root.appendingPathComponent("fresh")
+    let installer = InputMethodInstaller(home: fresh, app: app, system: InstallerChecks.system(InstallerChecks.Log()))
+    _ = try installer.prepare()
+    try Fixture.bundle(installer.imeURL, version: "1.4.1", build: 17, binary: "MomongaIME")
+    let repaired = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+    precondition(repaired == .replaced(previous: "1.4.1"))
+    let development = InputMethodInstaller(home: fresh, app: app,
+                                           system: InstallerChecks.system(InstallerChecks.Log(), development: true))
+    let skipped = await development.repair(mayRestart: { true })
+    precondition(skipped == .skipped)
+    precondition(!exists(installer.paletteURL) && exists(stub))
+    let inputMethods = try fm.contentsOfDirectory(atPath: installer.imeURL.deletingLastPathComponent().path)
+    precondition(inputMethods == ["Momonga.app"], "\(inputMethods)")
+
+    // Development builds retire the palette too: nothing in this version uses it.
+    let dev = root.appendingPathComponent("development")
+    let devLog = InstallerChecks.Log()
+    let devInstaller = InputMethodInstaller(home: dev, app: app, system: InstallerChecks.system(devLog, development: true))
+    try Fixture.palette(devInstaller.paletteURL)
+    let devResult = await devInstaller.repair(mayRestart: { true })
+    precondition(devResult == .skipped && !exists(devInstaller.paletteURL))
+
+    // A source still enabled after its bundle went away is disabled again.
+    let orphan = InstallerChecks.Log()
+    orphan.paletteEnabled = true
+    let bare = InputMethodInstaller(home: root.appendingPathComponent("orphan"), app: app, system: InstallerChecks.system(orphan))
+    precondition(bare.retirePalette() == .nothing && orphan.paletteCalls == ["disable"] && !orphan.paletteEnabled)
+
+    // Only this user's folder with the palette's identifier is deleted.
+    let foreignHome = root.appendingPathComponent("foreign")
+    let foreign = InputMethodInstaller(home: foreignHome, app: app, system: InstallerChecks.system(InstallerChecks.Log()))
+    try Fixture.palette(foreign.paletteURL, id: "com.example.palette")
+    precondition(foreign.retirePalette() == .foreign && exists(foreign.paletteURL))
+    let linkedHome = root.appendingPathComponent("linked")
+    let linkLog = InstallerChecks.Log()
+    let linked = InputMethodInstaller(home: linkedHome, app: app, system: InstallerChecks.system(linkLog))
+    let elsewhere = root.appendingPathComponent("elsewhere/MomongaDictation.app")
+    try Fixture.palette(elsewhere)
+    try fm.createDirectory(at: linked.paletteURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: linked.paletteURL, withDestinationURL: elsewhere)
+    precondition(linked.retirePalette() == .foreign && exists(linked.paletteURL) && exists(elsewhere))
+    precondition(linkLog.paletteCalls == ["disable"], "Stopped a palette behind a link")
+    print("Palette: the 1.4.x palette is disabled, quit and deleted at launch; the stub is never installed")
+
+    // Each step still runs when another fails, and the next launch finishes the job.
+    for failing in ["disable", "stop", "delete"] {
+      let home = root.appendingPathComponent("fail-" + failing)
+      let log = InstallerChecks.Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: InstallerChecks.system(log))
+      try Fixture.palette(installer.paletteURL)
+      log.paletteEnabled = true
+      log.paletteRunning = true
+      log.disableWorks = failing != "disable"
+      log.stopWorks = failing != "stop"
+      let folder = installer.paletteURL.deletingLastPathComponent()
+      let readOnly = failing == "delete" && getuid() != 0
+      if readOnly { try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path) }
+      let first = installer.retirePalette()
+      if readOnly { try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+      if failing == "delete" && !readOnly { continue }
+      precondition(first == .failed, "\(failing): \(first)")
+      precondition(log.paletteCalls == ["disable", "stop MomongaDictation.app"], "\(failing): \(log.paletteCalls)")
+      precondition(exists(installer.paletteURL) == (failing == "delete"), failing)
+      log.disableWorks = true
+      log.stopWorks = true
+      let second = installer.retirePalette()
+      precondition(second == (failing == "delete" ? .removed : .nothing), "\(failing) retry: \(second)")
+      precondition(!exists(installer.paletteURL) && !log.paletteEnabled, failing)
+      precondition(InstallerChecks.stages(home).isEmpty, failing)
+    }
+    print("Palette: a failed step is retried at the next launch")
   }
 }
 

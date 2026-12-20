@@ -47,6 +47,10 @@ private enum UninstallInputSources {
          let fallback = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
         _ = TISSelectInputSource(fallback)
       }
+      // The old palette is put away first, as 1.4.1 did when it was turned off.
+      for entry in sources where entry.id == ReleaseVerifier.paletteID && flag(entry.source, kTISPropertyInputSourceIsSelected) {
+        _ = TISDeselectInputSource(entry.source)
+      }
       // Modes before their parent, as the input method does itself.
       for entry in sources.sorted(by: { $0.id.count > $1.id.count }) where enabled(entry.source) {
         _ = TISDisableInputSource(entry.source)
@@ -73,8 +77,10 @@ private enum UninstallInputSources {
     return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
   }
 
-  private static func enabled(_ source: TISInputSource) -> Bool {
-    guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else { return false }
+  private static func enabled(_ source: TISInputSource) -> Bool { flag(source, kTISPropertyInputSourceIsEnabled) }
+
+  private static func flag(_ source: TISInputSource, _ key: CFString) -> Bool {
+    guard let raw = TISGetInputSourceProperty(source, key) else { return false }
     return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
   }
 }

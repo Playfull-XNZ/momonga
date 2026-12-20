@@ -4,6 +4,8 @@ import Foundation
 /// Installs and repairs ~/Library/Input Methods/Momonga.app from the signed copy inside
 /// the app. Input source registration and approval stay with InputMethodActivation: a
 /// replaced bundle keeps the user's enabled sources and current selection.
+/// The inert MomongaDictation.app inside the app exists only because the 1.3.9 to 1.4.1
+/// updaters refuse a release without it. Nothing here ever installs it.
 /// The system calls live in InputMethodInstallerLive.swift, which isolated tests never compile.
 struct InputMethodInstaller: Sendable {
   enum PreparationError: Error, Equatable { case registration, unverifiedComponent }
@@ -21,6 +23,17 @@ struct InputMethodInstaller: Sendable {
     case failed(String)
   }
 
+  /// What happened to the dictation palette that 1.3.9 to 1.4.1 installed for people who
+  /// turned it on. This version writes dictation through the input method alone.
+  enum PaletteCleanup: Equatable {
+    case nothing
+    case removed
+    /// Something else is at that path. It is left alone.
+    case foreign
+    /// Still enabled, running or on disk. The next launch tries again.
+    case failed
+  }
+
   /// Everything that reaches outside the file system. Tests replace it.
   struct System: Sendable {
     var verify: @Sendable (_ bundle: URL, _ ime: Bool, _ allowDevelopment: Bool) throws -> ReleaseVerifier.Identity
@@ -33,6 +46,10 @@ struct InputMethodInstaller: Sendable {
     var isRegistered: @Sendable () -> Bool
     /// Refresh LaunchServices for the bundle. This never registers an input source again.
     var register: @Sendable (_ ime: URL) -> Bool
+    /// Deselect and disable the old palette's input source. True when none is left enabled.
+    var disablePalette: @Sendable () -> Bool
+    /// Quit the palette copies running from this bundle. False if one keeps running.
+    var stopPalette: @Sendable (_ palette: URL) -> Bool
   }
 
   let home: URL
@@ -46,6 +63,7 @@ struct InputMethodInstaller: Sendable {
   }
 
   var imeURL: URL { home.appendingPathComponent("Library/Input Methods/Momonga.app", isDirectory: true) }
+  var paletteURL: URL { home.appendingPathComponent("Library/Input Methods/MomongaDictation.app", isDirectory: true) }
   private var binary: URL { imeURL.appendingPathComponent("Contents/MacOS/MomongaIME") }
   private var supportDir: URL { home.appendingPathComponent("Library/Application Support/Momonga", isDirectory: true) }
 
@@ -77,7 +95,9 @@ struct InputMethodInstaller: Sendable {
   /// built for another processor is replaced from the app. This also covers installs that
   /// started from 1.3.8, 1.3.9 or 1.4.1 and were updated by dragging the new app over the
   /// old one. A running copy is only quit once `mayRestart` reports a quiet moment.
+  /// A palette left by 1.3.9 to 1.4.1 is retired first, whatever state the input method is in.
   func repair(mayRestart: @Sendable () async -> Bool, poll: Duration = .seconds(2), attempts: Int = 300) async -> Repair {
+    retirePalette()
     guard let studio = try? system.verify(app, false, true), !studio.development else { return .skipped }
     let exists: Bool
     do { exists = try checkTarget() } catch { return .failed(error.localizedDescription) }
@@ -104,6 +124,32 @@ struct InputMethodInstaller: Sendable {
     } catch {
       return .failed(error.localizedDescription)
     }
+  }
+
+  /// Disable the old palette's input source, quit it and delete its bundle. Only a folder of
+  /// this user that carries the palette's identifier is deleted. Each step runs even when an
+  /// earlier one fails, and whatever is left is tried again at the next launch.
+  @discardableResult
+  func retirePalette() -> PaletteCleanup {
+    let disabled = system.disablePalette()
+    var info = stat()
+    guard lstat(paletteURL.path, &info) == 0 else { return disabled ? .nothing : .failed }
+    guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+          NSDictionary(contentsOf: paletteURL.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String
+            == ReleaseVerifier.paletteID else { return .foreign }
+    let stopped = system.stopPalette(paletteURL)
+    // One rename takes it out of Input Methods, so a failure never leaves half a bundle there.
+    // If the stage cannot be deleted, the launch sweep removes it with other install leftovers.
+    do {
+      try withStage { stage in
+        guard rename(paletteURL.path, stage.appendingPathComponent("MomongaDictation.app").path) == 0 else {
+          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+      }
+    } catch {
+      return .failed
+    }
+    return disabled && stopped ? .removed : .failed
   }
 
   private func matches(_ studio: ReleaseVerifier.Identity) -> Bool {
