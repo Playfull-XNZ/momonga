@@ -75,7 +75,6 @@ struct OnboardingView: View {
   @State private var schemePlan = PinyinPlan()
   @State private var pendingAction: Task<Void, Never>?
   @State private var error: String?
-  @State private var launchAtLogin = false
   @State private var tryItText = ""
   @State private var practiceEnabled = false
   @FocusState private var tryItFocused: Bool
@@ -465,17 +464,8 @@ struct OnboardingView: View {
         }
       }
       if let holdHint = settings.hotKeys.first(where: \.requiresHold)?.holdHint { hint("keyboard", holdHint) }
-      Toggle(L("登录时在后台启动，保持听写快捷键可用", "Launch in the background at login so dictation shortcuts stay ready"), isOn: $launchAtLogin)
-        .toggleStyle(.checkbox)
-        .onChange(of: launchAtLogin) { _, enabled in
-          guard enabled != LaunchAgentHelper.isEnabled() else { return }
-          if !LaunchAgentHelper.setEnabled(enabled) {
-            launchAtLogin = LaunchAgentHelper.isEnabled()
-            error = L("无法更新登录启动项，请检查文件权限。", "Could not update login item. Check file permissions.")
-          } else {
-            error = nil
-          }
-        }
+      // Launch at login follows dictation; explain it instead of offering a second switch.
+      hint("power", Residency.reason(dictation: true, loginItem: nil))
     }
   }
 
@@ -638,7 +628,6 @@ struct OnboardingView: View {
     if step == .welcome { showInstallNotice = RimeConfigManager.shared.imkInstallState() != .ready }
     updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()
-    launchAtLogin = LaunchAgentHelper.isEnabled()
     if step == .models || step == .microphone {
       qwenModels.refresh()
       appleSpeech.refresh()

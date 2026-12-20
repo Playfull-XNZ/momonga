@@ -4,7 +4,6 @@ import os
 @MainActor
 enum SetupProperties {
   static func run(home: URL) async throws {
-    try invalidLoginItems(home)
     try await defaultsAndReset(home)
     try await failedSave(home)
     try await independentDownloads(home)
@@ -222,29 +221,6 @@ enum SetupProperties {
       }
     }
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
-  }
-
-  private static func invalidLoginItems(_ home: URL) throws {
-    let local = home.appendingPathComponent("login")
-    let url = LaunchAgentHelper.plistURL(in: local)
-    precondition(LaunchAgentHelper.setEnabled(true, in: local))
-    let valid = try String(contentsOf: url, encoding: .utf8)
-    for bad in ["broken", "<plist/>", valid.replacingOccurrences(of: LaunchAgentHelper.label, with: "other"),
-                valid.replacingOccurrences(of: "--background", with: "--other"),
-                valid.replacingOccurrences(of: "<true/>", with: "<false/>"),
-                valid.replacingOccurrences(of: "<key>Label", with: "<key>Disabled</key><true/><key>Label")] {
-      try Data(bad.utf8).write(to: url)
-      precondition(!LaunchAgentHelper.isEnabled(in: local))
-      LaunchAgentHelper.refreshExecutablePathIfNeeded(in: local)
-      precondition((try? Data(contentsOf: url)) == Data(bad.utf8))
-    }
-    try FileManager.default.removeItem(at: url)
-    let outside = local.appendingPathComponent("outside")
-    try Data(valid.utf8).write(to: outside)
-    try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
-    LaunchAgentHelper.refreshExecutablePathIfNeeded(in: local)
-    precondition(!LaunchAgentHelper.isEnabled(in: local))
-    precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil)
   }
 
   private static func defaultsAndReset(_ home: URL) async throws {

@@ -8,6 +8,7 @@ work="$(mktemp -d /private/tmp/momonga-lifecycle.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$work/tmp"
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" -larchive \
-  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,InputIconChoice,InputMethodActivation}.swift \
+  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,InputIconChoice,InputMethodActivation}.swift \
+  Momonga/Sources/UI/App/LoginItem.swift \
   Tests/Lifecycle/LifecycleTests.swift -o "$work/test"
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/test" "$work"

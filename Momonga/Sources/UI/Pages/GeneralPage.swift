@@ -8,8 +8,6 @@ struct GeneralPage: View {
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @ObservedObject private var lifecycle = AppLifecycle.shared
-  @State private var launchAtLogin = false
-  @State private var appFeedback = RowFeedback()
   @State private var backupFeedback = RowFeedback()
   @State private var managingComponents = false
   @State private var confirmResetAll = false
@@ -42,33 +40,10 @@ struct GeneralPage: View {
             .frame(width: 224)
           }
           RowDivider(leading: 54)
-          SettingRow(
-            title: L("登录时启动听写", "Start Dictation at Login"),
-            detail: (coordinator.settings.dictationEnabled || launchAtLogin)
-              ? L("登录时在后台运行以监听听写快捷键；拼音输入法由系统自动管理", "Runs in the background at login to listen for dictation shortcuts; the Pinyin input method is managed automatically by macOS")
-              : L("启用语音听写后生效；拼音输入法由系统自动管理", "Available when dictation is enabled; the Pinyin input method is managed automatically by macOS"),
-            icon: "power"
-          ) {
-            Toggle(L("登录时启动听写", "Start Dictation at Login"), isOn: $launchAtLogin)
-              .toggleStyle(.switch)
-              .controlSize(.small)
-              .labelsHidden()
-              .onChange(of: launchAtLogin) { _, on in
-                guard on != LaunchAgentHelper.isEnabled() else { return }
-                if !LaunchAgentHelper.setEnabled(on) {
-                  launchAtLogin = LaunchAgentHelper.isEnabled()
-                  appFeedback.show(false, L("无法更新登录启动项，请检查文件权限。", "Unable to update login item. Check file permissions."))
-                }
-              }
+          // Launch at login and the menu bar icon follow dictation. This row only explains it.
+          SettingRow(title: L("后台运行", "Background"), detail: lifecycle.residencyReason, icon: "power") {
+            EmptyView()
           }
-          .dictationSetting(coordinator.settings.dictationEnabled || launchAtLogin)
-          RowDivider(leading: 54)
-          ToggleRow(
-            title: L("菜单栏听写图标", "Dictation Menu Bar Icon"),
-            detail: L("在菜单栏显示听写图标，便于开关听写、拷贝结果和切换整理模式", "Show a dictation menu in the menu bar to toggle dictation, copy results, and switch polish modes"),
-            icon: "menubar.rectangle",
-            isOn: coordinator.binding(\.showMenuBarIcon)
-          )
           RowDivider(leading: 54)
           SettingRow(
             title: L("设置向导", "Setup Guide"),
@@ -78,7 +53,6 @@ struct GeneralPage: View {
             Button(L("打开向导…", "Open Guide…")) { nav.openGuide(resuming: coordinator.settings) }
               .controlSize(.small)
           }
-          appFeedback.row()
         }
       }
 
@@ -462,7 +436,6 @@ struct GeneralPage: View {
   // MARK: - Actions
 
   private func refresh() {
-    launchAtLogin = LaunchAgentHelper.isEnabled()
     updater.refreshLocalInfo()
   }
 

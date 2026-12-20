@@ -14,6 +14,8 @@ func L(_ zh: String, _ en: String) -> String { en }
                  "Run with HOME inside the test folder")
     try await InstallerChecks.run(root.appendingPathComponent("installer"))
     try await UpdateChecks.run(root.appendingPathComponent("updates"))
+    try LoginItemChecks.run(root.appendingPathComponent("login"))
+    ResidencyChecks.run()
     print("Lifecycle checks passed")
   }
 }
@@ -302,5 +304,182 @@ enum UpdateChecks {
     precondition(TrustedUpdate.Blocker.noPermission.message.contains("administrator"))
     precondition(TrustedUpdate.Blocker.notInApplications.message.contains("Applications"))
     print("Updates: blocked installs say why and what to do instead")
+  }
+}
+
+enum LoginItemChecks {
+  /// The LaunchAgent that 1.3.9 to 1.4.1 wrote when launch at login was on.
+  static func legacyAgent(abandon: Bool = true, label: String = LoginItem.legacyLabel) -> String {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>\(label)</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/Applications/小飞鼠.app/Contents/MacOS/Momonga</string>
+        <string>--background</string>
+      </array>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>KeepAlive</key>
+      <false/>
+    \(abandon ? "  <key>AbandonProcessGroup</key>\n  <true/>\n" : "")  <key>ProcessType</key>
+      <string>Interactive</string>
+    </dict>
+    </plist>
+    """
+  }
+
+  /// A login item service whose state the test controls. Records every system call.
+  final class FakeService: @unchecked Sendable {
+    var status = LoginItem.Status.off
+    var applied: Bool?
+    var calls: [String] = []
+    var failRegister = false
+
+    var system: LoginItem.System {
+      LoginItem.System(
+        status: { self.status },
+        register: {
+          self.calls.append("register")
+          if self.failRegister { throw CocoaError(.featureUnsupported) }
+          self.status = .on
+        },
+        unregister: {
+          self.calls.append("unregister")
+          self.status = .off
+        },
+        applied: { self.applied },
+        remember: { self.applied = $0 }
+      )
+    }
+  }
+
+  static func run(_ root: URL) throws {
+    try migration(root.appendingPathComponent("migration"))
+    try following(root.appendingPathComponent("following"))
+  }
+
+  // V2-T6-5: the LaunchAgent from 1.x stayed behind and kept starting the app at login,
+  // whether or not dictation was on. 2.0 removes only the file 1.x wrote.
+  static func migration(_ root: URL) throws {
+    let fm = FileManager.default
+    let service = FakeService()
+    for (name, plist) in [("1.4.1", legacyAgent()), ("1.3.9", legacyAgent(abandon: false))] {
+      let home = root.appendingPathComponent(name)
+      let item = LoginItem(home: home, app: root.appendingPathComponent("小飞鼠.app"), system: service.system)
+      try fm.createDirectory(at: item.legacyAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(plist.utf8).write(to: item.legacyAgent)
+      precondition(item.removeLegacyAgent(), name)
+      precondition(!fm.fileExists(atPath: item.legacyAgent.path), name)
+      precondition(!item.removeLegacyAgent(), "Nothing left to remove")
+    }
+    // Files we did not write stay: another label, an unreadable plist or a link.
+    let home = root.appendingPathComponent("foreign")
+    let item = LoginItem(home: home, app: root.appendingPathComponent("小飞鼠.app"), system: service.system)
+    try fm.createDirectory(at: item.legacyAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
+    for foreign in [legacyAgent(label: "com.example.other"), "broken", "<plist/>"] {
+      try Data(foreign.utf8).write(to: item.legacyAgent)
+      precondition(!item.removeLegacyAgent())
+      precondition((try? Data(contentsOf: item.legacyAgent)) == Data(foreign.utf8))
+    }
+    try fm.removeItem(at: item.legacyAgent)
+    let outside = home.appendingPathComponent("outside.plist")
+    try Data(legacyAgent().utf8).write(to: outside)
+    try fm.createSymbolicLink(at: item.legacyAgent, withDestinationURL: outside)
+    precondition(!item.removeLegacyAgent())
+    precondition(fm.fileExists(atPath: outside.path))
+    precondition((try? fm.destinationOfSymbolicLink(atPath: item.legacyAgent.path)) != nil)
+    precondition(service.calls.isEmpty, "Removing the old agent never touches the login item")
+    print("Login item: the 1.3.9 and 1.4.1 LaunchAgents are removed, other files are left alone")
+  }
+
+  static func following(_ root: URL) throws {
+    let app = root.appendingPathComponent("Applications/小飞鼠.app")
+    try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+    let service = FakeService()
+    let item = LoginItem(home: root, app: app, system: service.system)
+
+    // Dictation on: registered once, then left alone at every later launch.
+    precondition(item.follow(dictation: true) == .on && service.calls == ["register"] && service.applied == true)
+    precondition(item.follow(dictation: true) == .on && service.calls == ["register"])
+    // Removed in System Settings while dictation stays on: the choice stands.
+    service.status = .off
+    precondition(item.follow(dictation: true) == .off && service.calls == ["register"])
+    // Turning dictation off and on again applies the switch again.
+    precondition(item.follow(dictation: false) == .off && service.calls == ["register"] && service.applied == false)
+    precondition(item.follow(dictation: true) == .on && service.calls == ["register", "register"])
+    precondition(item.follow(dictation: false) == .off && service.calls.last == "unregister")
+    // Added by hand while dictation is off: also left alone.
+    service.status = .on
+    precondition(item.follow(dictation: false) == .on && service.calls == ["register", "register", "unregister"])
+
+    // A failed registration is retried at the next launch.
+    let failing = FakeService()
+    failing.failRegister = true
+    let retried = LoginItem(home: root, app: app, system: failing.system)
+    precondition(retried.follow(dictation: true) == .off && failing.applied == nil)
+    failing.failRegister = false
+    precondition(retried.follow(dictation: true) == .on && failing.calls == ["register", "register"])
+
+    // Waiting for approval counts as registered.
+    let approval = FakeService()
+    approval.status = .needsApproval
+    precondition(LoginItem(home: root, app: app, system: approval.system).follow(dictation: true) == .needsApproval)
+    precondition(approval.calls.isEmpty && approval.applied == true)
+
+    // A copy that will move or vanish is never registered, and is tried again later.
+    let translocated = root.appendingPathComponent("AppTranslocation/\(UUID().uuidString)/d/小飞鼠.app")
+    try FileManager.default.createDirectory(at: translocated, withIntermediateDirectories: true)
+    let moving = FakeService()
+    precondition(LoginItem(home: root, app: translocated, system: moving.system).follow(dictation: true) == .off)
+    precondition(moving.calls.isEmpty && moving.applied == nil)
+    precondition(!LoginItem.isLasting(translocated) && LoginItem.isLasting(app))
+
+    // Uninstalling removes it for good.
+    let removed = FakeService()
+    removed.status = .on
+    removed.applied = true
+    try LoginItem(home: root, app: app, system: removed.system).remove()
+    precondition(removed.calls == ["unregister"] && removed.applied == nil && removed.status == .off)
+    print("Login item: follows dictation, keeps a choice made in System Settings, retries failures")
+  }
+}
+
+enum ResidencyChecks {
+  // V2-T6-6: with dictation off, closing the window left 小飞鼠 running with no window and
+  // no menu bar icon. Now only dictation keeps it in the background, with the icon showing.
+  @MainActor static func run() {
+    for dictation in [false, true] {
+      for window in [false, true] {
+        for work in [false, true] {
+          let next = Residency(dictation: dictation, windowOpen: window, unfinishedWork: work).next
+          let expected: Residency.Next = dictation || window ? .stay : work ? .wait : .quit
+          precondition(next == expected, "\(dictation) \(window) \(work)")
+        }
+      }
+      precondition(Residency.showsMenuBarIcon(dictation: dictation) == dictation)
+    }
+    let reasons = [Residency.reason(dictation: false, loginItem: nil),
+                   Residency.reason(dictation: true, loginItem: .on),
+                   Residency.reason(dictation: true, loginItem: .needsApproval)]
+    precondition(Set(reasons).count == reasons.count)
+    precondition(reasons[0].contains("Typing still works") && reasons[0].contains("quits"))
+    precondition(reasons[1].contains("menu bar") && reasons[1].contains("at login"))
+    precondition(reasons[2].contains("Login Items"))
+    precondition(Residency.reason(dictation: true, loginItem: nil) == reasons[1])
+
+    let lifecycle = AppLifecycle.shared
+    precondition(lifecycle.residencyReason == reasons[0])
+    lifecycle.dictationChanged(true)
+    lifecycle.loginItemChanged(.needsApproval)
+    precondition(lifecycle.residencyReason == reasons[2])
+    lifecycle.loginItemChanged(.on)
+    precondition(lifecycle.residencyReason == reasons[1])
+    lifecycle.dictationChanged(false)
+    print("Residency: only dictation keeps 小飞鼠 in the background, with a menu bar icon")
   }
 }

@@ -90,7 +90,7 @@
 
 | 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
 | --- | --- | --- | --- |
-| `R0-A4-P0-1` | 性质 | 旧进程收到 TERM 或 KILL 后，新进程组内的子进程存活，且不持有旧锁。检查登录启动配置 | instances · checkGroups、checkLockRecovery，core · verifyLaunchAgent |
+| `R0-A4-P0-1` | 性质 | 旧进程收到 TERM 或 KILL 后，新进程组内的子进程存活，且不持有旧锁。2.0 起登录启动改用系统登录项，旧版写入的启动配置被删除 | instances · checkGroups、checkLockRecovery，lifecycle · LoginItemChecks.migration |
 | `R0-A4-P0-2`、`P1-D-P1-3,4,5,6` | 性质 | 旧进程迟退、四次移包、注册、启动、回执和健康检查共 12 个故障位置。每条失败路径用新事务重试，校验两套应用及锁恢复 | updates · check_swap_recovery，instances · checkRaces、checkForwarding、checkLockRecovery |
 | `R0-A4-P0-3`、`SMOKE-P1-1` | 性质 | 重复回滚后配置时间严格晚于旧文件与编译产物，确保重建 | core · rollback、verifyRime |
 | `R0-A4-P0-4` | 性质 | 并发写入、异常和锁竞争时只允许一个写入者，静默更新须在获得锁后重新检查空闲 | core · concurrentMutations、silentUpdates、DeploymentProperties，sync · gates |
@@ -107,6 +107,8 @@
 | `V2-T6-2` | 性质 | 在“更新源”里点“清除”后，自动和手动检查都静默跳过小飞鼠自身的更新。更新源设置已删除，检查固定使用发布仓库，小飞鼠总在检查目标内 | core · SetupProperties.componentChecks |
 | `V2-T6-3` | 性质 | 更新回滚后，应用旁和支持目录里的两个暂存文件夹各留一份完整副本，恢复的旧版也不提示失败。交换脚本记下失败前的步骤，下次启动只由发起更新的版本报告一次“更新失败，已恢复 x.y.z”及原因，随后删除两边的暂存。成功提交后新版显示“已更新到 x.y.z”。进行中的交换与本次启动所属的事务保留，超过 10 分钟的残留下载、安装与交换目录清除 | lifecycle · UpdateChecks，updates · check_swap_recovery |
 | `V2-T6-4` | 性质 | 标准账户、从磁盘映像或下载文件夹直接打开、他人安装的副本和开发版点“更新”，都只提示“请先安装签名正式版”。现在分别说明原因和下一步：拖到“应用程序”后再开、用管理员账户更新或下载新版替换、检查“输入法”文件夹权限、下载正式版、重开以修复输入法 | lifecycle · UpdateChecks.blockers |
+| `V2-T6-5` | 性质 | 1.3.9 到 1.4.1 写入的 LaunchAgent 在升级后仍在，登录时不论听写是否开启都启动小飞鼠。现在登录启动改用系统登录项并跟随听写开关，旧配置只在标签相符时删除，其他文件和链接不动。用户在系统设置里改过的选择在再次开关听写前保持，注册失败下次重试，被系统转移（AppTranslocation）或在只读磁盘映像中运行的副本不注册 | lifecycle · LoginItemChecks |
+| `V2-T6-6` | 性质 | 听写关闭时关上窗口，小飞鼠仍在后台运行，菜单栏也没有图标。现在只有听写开启时留在后台并显示菜单栏图标，否则关窗口即退出；下载、未提交的更新、输入法修复和启动任务先完成。界面用一句话说明原因 | lifecycle · ResidencyChecks |
 
 ## 后续改动的回归点
 
