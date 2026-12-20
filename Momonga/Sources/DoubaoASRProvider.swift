@@ -260,8 +260,10 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
         fail(URLError(.cannotParseResponse))
         return
       }
+      // An empty final text keeps what was already recognized.
       complete {
-        .success(ASRResult(text: trimmed ?? latestText, serverAudioDurationMs: serverAudioDurationMs))
+        .success(ASRResult(text: trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? latestText,
+                           serverAudioDurationMs: serverAudioDurationMs))
       }
     }
   }

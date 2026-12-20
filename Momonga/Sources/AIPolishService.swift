@@ -22,10 +22,9 @@ enum AIPolishService {
   static func completionRequest(endpoint serviceEndpoint: ServiceEndpoint, settings: AppSettings, model: String,
                                 systemPrompt: String, text trimmed: String, apiKey: String) -> URLRequest? {
     let lowerModel = model.lowercased()
-    let isOpenAIReasoning = settings.llmProvider == .openai && (
-      lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") ||
-      lowerModel.hasPrefix("o4") || lowerModel.hasPrefix("gpt-5")
-    )
+    // These models reject a custom temperature on any service that relays them, e.g. "openai/gpt-5-mini".
+    let baseModel = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+    let isOpenAIReasoning = ["o1", "o3", "o4", "gpt-5"].contains { baseModel.hasPrefix($0) }
     let disableVolcArkThinking = settings.llmProvider == .volcArk && lowerModel.contains("seed-1-6")
     let isReasoningModel = isOpenAIReasoning
       || lowerModel.contains("deepseek-r1")

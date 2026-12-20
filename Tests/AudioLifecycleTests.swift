@@ -1269,7 +1269,7 @@ enum AudioLifecycleTests {
           precondition(request.url == service.url && request.httpMethod == "POST" && body["model"] as? String == model)
           precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
           let ark = provider == .volcArk && model == models[3]
-          let openAI = provider == .openai && [models[5], models[6]].contains(model)
+          let openAI = [models[5], models[6]].contains(model)
           let long = (model == models[3] && !ark) || [models[4], models[5]].contains(model) || openAI
           precondition((body["temperature"] == nil) == openAI)
           precondition((body["thinking"] as? [String: String]) == (ark ? ["type": "disabled"] : nil))

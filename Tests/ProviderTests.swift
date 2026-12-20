@@ -8,6 +8,7 @@ enum ProviderTests {
   static func run() async throws {
     try await verifyCloudConsent()
     await verifyChoicesStayPut()
+    try await verifyAuditFixes()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -70,6 +71,85 @@ enum ProviderTests {
     precondition(owner.settings.effectiveOpenAIASRBaseURL == OpenAIASRPreset.groq.defaultBaseURL)
     owner.updateSettings { $0.selectCompatibleASRPreset(.custom) }
     precondition(owner.settings.openAIASRBaseURL == "https://asr.example.test/v1")
+  }
+
+  /// Requests reach the service in a form it accepts, local network services included.
+  static func verifyAuditFixes() async throws {
+    // Reasoning models reject a custom temperature on any service that relays them.
+    let chat = ServiceEndpoint("https://example.test/v1/chat/completions")!
+    for (provider, model, sendsTemperature) in [(LLMProviderPreset.custom, "gpt-5-mini", false), (.openrouter, "openai/o4-mini", false),
+                                                (.openrouter, "openai/gpt-5", false), (.openai, "o3", false),
+                                                (.openrouter, "anthropic/claude-sonnet-4", true), (.deepseek, "deepseek-chat", true)] {
+      var s = AppSettings()
+      s.llmProvider = provider
+      let request = AIPolishService.completionRequest(endpoint: chat, settings: s, model: model, systemPrompt: "s", text: "t", apiKey: "")!
+      let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+      precondition((body["temperature"] != nil) == sendsTemperature, "\(provider) \(model)")
+    }
+
+    // Plain http and ws reach this Mac and the local network, never the internet. The local network
+    // is still another device: it is not shown as this Mac, and no proxy carries the request.
+    for address in ["http://192.168.1.20:11434/v1", "http://10.0.0.2/v1", "http://172.20.1.1/v1", "http://169.254.3.4/v1",
+                    "http://mini.local:8000/v1", "http://[fd12::1]:8000/v1"] {
+      let lan = ServiceEndpoint(address)
+      precondition(lan?.isLocalNetwork == true && lan?.isLoopback == false, address)
+      precondition(ServiceTransport.ephemeralConfiguration(for: lan!).connectionProxyDictionary?.isEmpty == true)
+    }
+    precondition(ServiceEndpoint("ws://192.168.1.20:9000/asr", webSocket: true)?.isLocalNetwork == true)
+    for address in ["http://8.8.8.8/v1", "http://172.32.0.1/v1", "http://example.test/v1", "http://local/v1", "http://[2001:db8::1]/v1"] {
+      precondition(ServiceEndpoint(address) == nil, address)
+    }
+    precondition(ServiceEndpoint("https://example.test/v1")?.isLocalNetwork == false)
+    var lanPolish = AppSettings()
+    lanPolish.llmProvider = .ollama
+    lanPolish.llmBaseURL = "http://192.168.1.20:11434/v1"
+    lanPolish.polishMode = .light
+    precondition(!lanPolish.isLocalPolish && lanPolish.transcriptDestination.contains("192.168.1.20"))
+
+    // Local Whisper is told the language set for local speech.
+    for (locale, language) in [("zh_CN", "zh"), ("zh_HK", "zh"), ("en_US", "en"), ("", "zh")] {
+      var s = AppSettings()
+      s.appleSpeechLocale = locale
+      precondition(s.localSpeechLanguage == language)
+    }
+
+    // An empty final from Doubao keeps the text already recognized; a silent session stays empty.
+    let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+    doubao.parseResponseJSON(Data(#"{"result":{"text":"二 D"}}"#.utf8), isLastPacket: false)
+    doubao.parseResponseJSON(Data(#"{"result":{"text":""},"audio_info":{"duration":900}}"#.utf8), isLastPacket: true)
+    let kept = try await doubao.waitForFinal()
+    precondition(kept.text == "二 D" && kept.serverAudioDurationMs == 900)
+
+    // A dropped connection or busy gateway gets exactly one more try; other errors none.
+    let gate = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: gate, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: gate) }
+    let server = Process()
+    let out = Pipe()
+    let control = Pipe()
+    server.standardInput = control
+    server.standardOutput = out
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    server.arguments = ["python3", "-I", "-u", "Tests/VoiceServer.py", gate.path]
+    try server.run()
+    defer {
+      control.fileHandleForWriting.closeFile()
+      server.waitUntilExit()
+      precondition(server.terminationStatus == 0)
+    }
+    let port = String(decoding: out.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    for (fixture, text, attempts) in [("drop-once", "2D", 2), ("busy-once", "2D", 2), ("denied", nil, 1)] {
+      var s = AppSettings()
+      s.asrProvider = .openAICompatible
+      s.openAIASRPreset = .custom
+      s.openAIASRBaseURL = "http://127.0.0.1:\(port)/batch/\(fixture)"
+      s.openAIASRModel = "fixture"
+      let batch = OpenAICompatibleASRSession(settings: s, credential: { _ in "" })
+      try await batch.start()
+      let result = try? await batch.finish(finalChunk: Data(repeating: 0, count: 3200))
+      let count = try String(contentsOf: gate.appendingPathComponent("\(fixture).count"), encoding: .utf8)
+      precondition(result?.text == text && count == "\(attempts)", fixture)
+    }
   }
 
   @MainActor static func verifyCloudConsent() async throws {

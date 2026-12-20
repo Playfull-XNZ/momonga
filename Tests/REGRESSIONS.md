@@ -148,6 +148,11 @@
 | V2-T4-3 换掉豆包识别后，豆包内置整理被悄悄换成别的服务并关闭 | `ProviderTests.verifyChoicesStayPut` 与 `verifyDestinations` 检查选择保留、不启用豆包内置处理，整理时保留原文并说明原因 | — |
 | V2-T4-4 换整理服务或 OpenAI 兼容预设再换回，自定义地址被清空 | `ProviderTests.verifyChoicesStayPut` 检查每个服务各自记住地址和模型，`UIProperties` 检查切换时丢弃未保存的旧地址 | — |
 | V2-T4-5 离开「语音识别」页后从本地切回云端，总是落到豆包语音 | `ProviderTests.verifyChoicesStayPut` 检查上一个云端服务写入设置并在重新读取后保留 | — |
+| V2-T4-6 经 OpenRouter 或自定义服务使用 o 系列、GPT-5 模型整理时仍发送温度，请求被拒 | `ProviderTests.verifyAuditFixes` 检查各服务的推理模型不带温度、其他模型照常带上 | 真实 OpenRouter 与自定义服务 |
+| V2-T4-7 局域网里的 Ollama 或自建服务只能用 http，地址被拒绝 | `ProviderTests.verifyAuditFixes` 检查私有地址和 .local 可用 http/ws，不经代理，且显示为另一台设备而非本机；公网 http 仍被拒绝 | [局域网服务与本地网络权限](INVARIANTS.md#语音服务与本地模型) |
+| V2-T4-8 整段上传遇到连接中断或网关繁忙就直接失败 | `ProviderTests.verifyAuditFixes` 用本机测试服务检查断开一次、503 一次各重试一次成功，401 不重试 | — |
+| V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
+| V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | `local-asr` 的 `WorkerProperties.py` 检查 Whisper 收到语言、Qwen3-ASR 不受影响；`ProviderTests.verifyAuditFixes` 检查语言取自本机听写语言 | 真实 Whisper 模型 |
 
 ## 输入源恢复的反例与局部证明
 

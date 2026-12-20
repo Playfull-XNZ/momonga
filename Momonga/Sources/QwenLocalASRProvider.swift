@@ -1117,10 +1117,10 @@ final class LocalASRWorker {
     }
   }
 
-  func transcribe(_ file: URL, context: String, request: LocalASRRequest,
+  func transcribe(_ file: URL, context: String, language: String = "", request: LocalASRRequest,
                   timeout: TimeInterval = 120) throws -> String {
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
-    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context])
+    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context, "language": language])
     message.append(10)
     try message.withUnsafeBytes { raw in
       var offset = 0
@@ -1271,14 +1271,17 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
 
     let terms = settings.dictationTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
     let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
+    // Whisper guesses the language from the first seconds otherwise; Qwen3-ASR detects it per word.
+    let language = family == .mlxWhisper ? settings.localSpeechLanguage : ""
 
     return try await transcribeInstalled(wavURL: wavURL, model: model, path: path, python: python, family: family,
-                                         context: context, idleMinutes: settings.qwenIdleUnloadMinutes, request: request)
+                                         context: context, language: language, idleMinutes: settings.qwenIdleUnloadMinutes,
+                                         request: request)
   }
 
   private func transcribeInstalled(
     wavURL: URL, model: LocalASRModel, path: String, python: String, family: LocalMLXFamily,
-    context: String, idleMinutes: Int, request: LocalASRRequest,
+    context: String, language: String = "", idleMinutes: Int, request: LocalASRRequest,
     script: @escaping @Sendable () throws -> URL = { try LocalASRRuntime.resource("worker.py") }
   ) async throws -> String {
     let requestID = ObjectIdentifier(request)
@@ -1328,7 +1331,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
             DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(true) }
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
-          let text = try worker.transcribe(wavURL, context: context, request: request)
+          let text = try worker.transcribe(wavURL, context: context, language: language, request: request)
           if idleMinutes > 0 {
             let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
             self.idleTimer = idle
