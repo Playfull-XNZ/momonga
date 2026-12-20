@@ -32,9 +32,6 @@ final class SquirrelDictationBridge {
     var boundFromFreshActivation = false
     var checkedEditability = false
     var preInsertRebinds = 0
-    #if MOMONGA_PALETTE_PILOT
-    var palette: PaletteRelay?
-    #endif
     var prepared = false
     var controllerPrepared = false
     var previewing = false
@@ -123,9 +120,6 @@ final class SquirrelDictationBridge {
   private var activationObserver: NSObjectProtocol?
   private var diagnosticsObserver: NSObjectProtocol?
   private var diagnostics: TraceBuffer?
-  #if MOMONGA_PALETTE_PILOT
-  private var paletteSessions: [UUID: (expires: TimeInterval, receipt: PaletteRelay.Receipt)] = [:]
-  #endif
   private var latestPrepare: TimeInterval = 0
   private var session: Session?
   // A lost editor must remain distinguishable from a cold helper restart:
@@ -402,9 +396,6 @@ final class SquirrelDictationBridge {
     }
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
-    #if MOMONGA_PALETTE_PILOT
-    if session?.palette != nil { return activeController === controller }
-    #endif
     if let s = session, !s.inserting, focusFailure(s) == nil,
        let id = controller.dictationClientIdentity,
        matchesClient(controller.activeClientBundleID, for: s, freshActivation: true),
@@ -428,9 +419,6 @@ final class SquirrelDictationBridge {
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
 
-    #if MOMONGA_PALETTE_PILOT
-    if session?.palette != nil { return }
-    #endif
     if let s = session {
       let replaced = s.clientID != nil && !s.isBound(to: controller)
       if s.inserting {
@@ -554,9 +542,6 @@ final class SquirrelDictationBridge {
     guard session === s else { return }
     if s.focusLost { lastLostSession = s.request.session }
     session = nil
-    #if MOMONGA_PALETTE_PILOT
-    s.palette?.cancel(s.request.session)
-    #endif
     // A reply or setMarkedText can synchronously prepare another session.
     // Publish the return source before either callback can take ownership.
     if s.ownedSource != nil, !s.previousSource.isEmpty { pendingRestore = s }
@@ -654,83 +639,6 @@ final class SquirrelDictationBridge {
     focusFailureWithDetail(s, controller, freshActivation: freshActivation)?.reason
   }
 
-  #if MOMONGA_PALETTE_PILOT
-  // A stale commit can arrive after an earlier focus failure retired the
-  // session. Preserve uncertainty across that boundary without retaining text.
-  private func paletteReply(_ request: IMKRequest, _ reply: @escaping Reply) -> Reply {
-    guard request.operation == .commit, let record = paletteSessions[request.session] else { return reply }
-    return { [weak self] result in
-      if !result.ok && (result.reason == "secure_input" || self?.isSecureInput() == true) {
-        reply(.failure("secure_input"))
-      } else if !result.ok && result.reason != "insert_unconfirmed" && record.receipt.needsConfirmation {
-        reply(.failure("insert_unconfirmed", detail: "palette_draft_interrupted"))
-      } else {
-        reply(result)
-      }
-    }
-  }
-
-  // Select the writer once. A connection loss after a possible write
-  // cannot be recovered by switching keyboards and trying again.
-  private func relay(_ req: IMKRequest, for s: Session, socket: IMKSocket, reply: @escaping Reply) {
-    if req.operation == .restore && s.inserting {
-      // The matching session still owns the in-flight hop. Shut it down
-      // before acknowledging cancellation, even while the palette is busy.
-      end(s)
-      reply(IMKReply())
-      return
-    }
-    guard let palette = s.palette, session === s, !s.committing,
-          s.prepared || req.operation == .prepare || req.operation == .restore else {
-      reply(.failure("focus_changed", detail: "palette_session"))
-      return
-    }
-    guard focusFailure(s) == nil, currentInputSourceID() == s.initialSource else {
-      let reason = isSecureInput() ? "secure_input" : "focus_changed"
-      end(s)
-      reply(.failure(reason, detail: "palette_target_changed"))
-      return
-    }
-    var forwarded = req
-    forwarded.paletteSource = s.initialSource
-    if req.operation == .commit || req.operation == .restore {
-      s.committing = true
-      s.inserting = req.operation == .commit
-    }
-    palette.forward(forwarded, caller: socket) { [weak self] response in
-      guard let self else { return }
-      let commit = req.operation == .commit
-      guard self.session === s, self.focusFailure(s) == nil, self.currentInputSourceID() == s.initialSource,
-            req.valid, socket.connected else {
-        // The companion cancels outstanding preview reads when it submits
-        // the final. That cancellation must not terminate the new commit.
-        if req.operation != .preview && req.operation != .refreshPreview { self.end(s) }
-        let reason = self.isSecureInput() ? "secure_input" : (commit ? "insert_unconfirmed" : "focus_changed")
-        reply(.failure(reason, detail: "palette_target_changed"))
-        return
-      }
-      if req.operation == .prepare {
-        guard response.ok, response.previousInputSource == s.initialSource else {
-          self.end(s)
-          reply(response.ok ? .failure("focus_changed", detail: "palette_source") : response)
-          return
-        }
-        s.prepared = true
-      } else if commit || req.operation == .restore {
-        if response.ok || response.reason == "insert_unconfirmed" {
-          s.palette = nil
-          palette.close()
-        }
-        self.end(s)
-        if commit && response.ok && response.reason != "inserted" {
-          reply(.failure("insert_unconfirmed", detail: "palette_receipt"))
-          return
-        }
-      }
-      reply(response)
-    }
-  }
-  #endif
 
   private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
@@ -759,13 +667,6 @@ final class SquirrelDictationBridge {
       return
     }
     if req.operation == .prepare {
-      #if MOMONGA_PALETTE_PILOT
-      paletteSessions = paletteSessions.filter { $0.value.expires > ProcessInfo.processInfo.systemUptime }
-      guard paletteSessions[req.session] == nil else {
-        reply(.failure("focus_changed", detail: "palette_session_used"))
-        return
-      }
-      #endif
       guard req.issued > latestPrepare else {
         reply(.failure("focus_changed", detail: "prepare_stale"))
         return
@@ -813,21 +714,6 @@ final class SquirrelDictationBridge {
         reply(.failure(failure.reason, detail: failure.detail))
         return
       }
-      #if MOMONGA_PALETTE_PILOT
-      if req.useDictationPanel == true, s.ownedSource == nil, !currentSource.hasPrefix(Self.momongaPrefix),
-         let palette = PaletteRelay.open(for: currentSource) {
-        guard session === s, palette.ready else {
-          palette.close()
-          end(s)
-          reply(.failure("focus_changed", detail: "palette_inactive"))
-          return
-        }
-        paletteSessions[req.session] = (req.issued + Self.sessionLifetime + 5, palette.receipt)
-        s.palette = palette
-        relay(req, for: s, socket: socket, reply: reply)
-        return
-      }
-      #endif
       // Sheets and Spotlight can leave the original app frontmost. Bind only
       // the exact panel that was active before the microphone started.
       if currentSource.hasPrefix(Self.momongaPrefix), s.ownedSource == nil,
@@ -880,16 +766,7 @@ final class SquirrelDictationBridge {
       return
     }
 
-    #if MOMONGA_PALETTE_PILOT
-    let reply = paletteReply(req, reply)
-    #endif
     guard let s = session else {
-      #if MOMONGA_PALETTE_PILOT
-      if paletteSessions[req.session] != nil {
-        reply(.failure("focus_changed", detail: "palette_session_used"))
-        return
-      }
-      #endif
       reply(.failure("focus_changed", detail: lastLostSession == req.session ? "target_retired" : "session_unknown"))
       return
     }
@@ -897,12 +774,6 @@ final class SquirrelDictationBridge {
       reply(.failure("focus_changed", detail: "session_mismatch"))
       return
     }
-    #if MOMONGA_PALETTE_PILOT
-    if s.palette != nil {
-      relay(req, for: s, socket: socket, reply: reply)
-      return
-    }
-    #endif
     if req.operation == .restore {
       end(s)
       reply(IMKReply())

@@ -71,10 +71,6 @@ final class DictationCoordinator: ObservableObject {
   @Published private(set) var applyingConfiguration = false
   @Published private(set) var inputIcon: InputIconChoice?
   @Published private(set) var changingIcon = false
-  @Published private(set) var dictationPanel = DictationPanelAccess.Status.off
-  @Published private(set) var changingDictationPanel = false
-  @Published var dictationPanelError: String?
-  private var panelCheck: Task<Void, Never>?
   @Published private(set) var iconNeedsRestart = false
   private var pendingTerms: [String]?
   private var termWriter: Task<Void, Never>?
@@ -150,13 +146,6 @@ final class DictationCoordinator: ObservableObject {
   private var inlineMarkedActive = false
   private enum InlinePreview { case atCursor, deferred, unavailable }
   private var inlinePreview: InlinePreview = .atCursor
-  private var mirrorToHUD = false
-  private var nextFocusCheck: TimeInterval = 0
-  private var focusCheck: Task<Void, Never>?
-  #if MOMONGA_TESTS
-  var testFocusProbe: ((pid_t, String) async -> DictationFocusAccess.Focus)?
-  var testFocusTask: Task<Void, Never>? { focusCheck }
-  #endif
 
   private struct Draft {
     let text: String
@@ -316,7 +305,6 @@ final class DictationCoordinator: ObservableObject {
     observeSleep()
     observePreviewLoss()
     registerConfiguredHotKey()
-    refreshDictationPanel()
     profileSync.start()
     diagnostics?.context = { [weak self] in
       self?.diagnosticContext(scheme: WanxiangUpdateManager.shared.activeScheme) ?? .init()
@@ -435,40 +423,6 @@ final class DictationCoordinator: ObservableObject {
     inputIcon = choice
     iconNeedsRestart = choice.needsRestart()
     #endif
-  }
-
-  func refreshDictationPanel() {
-    guard !changingDictationPanel, DictationPanelAccess.isBundled else { return }
-    panelCheck?.cancel()
-    panelCheck = Task { [weak self] in
-      let status = await DictationPanelAccess.shared.status()
-      guard !Task.isCancelled else { return }
-      self?.dictationPanel = status
-    }
-  }
-
-  func setDictationPanel(_ enable: Bool) async {
-    let updates = WanxiangUpdateManager.shared
-    guard !isBusyForRestart, !changingIcon, !updates.isBusy else {
-      dictationPanelError = L("请在听写或更新结束后再试。", "Finish dictating or updating and try again.")
-      return
-    }
-    panelCheck?.cancel()
-    applyingConfiguration = true
-    changingDictationPanel = true
-    defer {
-      applyingConfiguration = false
-      changingDictationPanel = false
-      refreshDictationPanel()
-    }
-    do {
-      try await DictationPanelAccess.shared.setEnabled(enable)
-      dictationPanel = enable ? .ready : .off
-    } catch {
-      dictationPanelError = enable
-        ? L("未能启用听写面板。仍可使用原有方式听写。", "Couldn’t enable the dictation panel. Regular dictation is still available.")
-        : L("未能停用听写面板，请稍后重试。", "Couldn’t disable the dictation panel. Try again later.")
-    }
   }
 
   @discardableResult
@@ -742,12 +696,6 @@ final class DictationCoordinator: ObservableObject {
       return
     }
     settings = next
-    if !settings.assistDictationFocus, focusCheck != nil || mirrorToHUD {
-      resetFocusCheck()
-      if isRecordingSessionActive, inlinePreview == .atCursor, inlineMarkedActive {
-        hud.updateRecording(partialText: "")
-      }
-    }
     if !settings.keepTranscriptAfterSwitch, case .delivered = hud.viewModel.state { hud.hide() }
     if settings.appLanguage != oldLang {
       L10n.shared.apply(preference: settings.appLanguage)
@@ -1421,7 +1369,6 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func beginRecordingCallbacks(_ id: UUID) {
-    resetFocusCheck()
     fragments = nil
     latestPartialText = ""
     latestPartialSeq = 0
@@ -1482,42 +1429,6 @@ final class DictationCoordinator: ObservableObject {
     hud.updateRecording(partialText: latestPartialText)
   }
 
-  private func resetFocusCheck() {
-    focusCheck?.cancel()
-    focusCheck = nil
-    nextFocusCheck = 0
-    mirrorToHUD = false
-  }
-
-  // A hint may mirror text in the HUD, but cannot claim or invalidate an IMK receipt.
-  // Sample only during live transcription, never on key events or an idle timer.
-  private func checkFocusForPreview(_ prep: IMKPrepareResult, recording id: UUID) {
-    guard settings.assistDictationFocus, DictationFocusAccess.supported, focusCheck == nil else { return }
-    let now = ProcessInfo.processInfo.systemUptime
-    guard now >= nextFocusCheck else { return }
-    nextFocusCheck = now + 0.5
-    #if MOMONGA_TESTS
-    guard let probe = testFocusProbe else { preconditionFailure("Unexpected system focus request") }
-    #else
-    let probe = DictationFocusAccess.check
-    #endif
-    focusCheck = Task { [weak self] in
-      guard !Task.isCancelled else { return }
-      let focus = await probe(prep.pid, prep.frontApp)
-      guard !Task.isCancelled, let self, self.recordingID == id else { return }
-      self.focusCheck = nil
-      guard self.isRecordingSessionActive, self.settings.assistDictationFocus,
-            !self.sessionWorkspaceSwitched, !self.abortIfSecure(reason: focus == .secure ? "secure_input" : nil)
-      else { return }
-      let mirror = focus == .outside
-      guard self.mirrorToHUD != mirror else { return }
-      self.mirrorToHUD = mirror
-      if self.inlinePreview == .atCursor {
-        self.hud.updateRecording(partialText: mirror ? self.latestPartialText : "")
-      }
-    }
-  }
-
   private func receivePartial(_ text: String, sequence: UInt64, recording id: UUID, inline: Bool) {
     guard recordingID == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
     if !text.isEmpty && text != latestPartialText { lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
@@ -1533,8 +1444,7 @@ final class DictationCoordinator: ObservableObject {
       return
     }
     // Keep the overlay current until the editor confirms a replacement mark.
-    if inlinePreview == .deferred || mirrorToHUD { hud.updateRecording(partialText: text) }
-    if !text.isEmpty { checkFocusForPreview(prep, recording: id) }
+    if inlinePreview == .deferred { hud.updateRecording(partialText: text) }
     guard !text.isEmpty, text != lastInlineMarkedText else { return }
     lastInlineMarkedText = text
     let queued = imkBridge.updateMarkedText(text, prep: prep) { [weak self] reply in
@@ -1548,7 +1458,7 @@ final class DictationCoordinator: ObservableObject {
         self.reportedPreview = true
         self.diagnostics?.record(.inlineRestored)
         self.inlinePreview = .atCursor
-        if !self.mirrorToHUD { self.hud.updateRecording(partialText: "") }
+        self.hud.updateRecording(partialText: "")
       } else if !self.abortIfSecure(reason: reply.reason), self.inlinePreview != .unavailable {
         self.showOverlayPreview(reply.ok ? .deferred : .unavailable)
       }
@@ -1584,7 +1494,6 @@ final class DictationCoordinator: ObservableObject {
     diagnostics?.record(.processing)
     isRecording = false
     isProcessing = true
-    resetFocusCheck()
     stopSafetyTimers()
 
     // Detach activeStartTask WITHOUT cancelling it so fast key releases let `prepare()` and `asr.start()`
@@ -1913,7 +1822,6 @@ final class DictationCoordinator: ObservableObject {
     shortcutSession = .idle
     isRecording = false
     isProcessing = false
-    resetFocusCheck()
     stopSafetyTimers()
     activeStartTask?.cancel()
     activeStartTask = nil
@@ -2141,7 +2049,7 @@ final class DictationCoordinator: ObservableObject {
   private func prepareWithColdBoot(
     switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
   ) async -> IMKPrepareResult {
-    let first = await imkBridge.prepare(switchNow: switchNow, useDictationPanel: dictationPanel.canRelay,
+    let first = await imkBridge.prepare(switchNow: switchNow,
                                         expectedPID: expectedPID, recordingStarted: sessionStartUptime)
     guard !first.ok else { return first }
     return await retryPrepare(.coldOnly, reason: first.reason, detail: first.reasonDetail,
@@ -2156,7 +2064,7 @@ final class DictationCoordinator: ObservableObject {
       wake: { await self.wakeIMEViaTISIfColdBoot(expectedPID: expectedPID) },
       wait: { try? await Task.sleep(for: .milliseconds(120)) },
       prepare: {
-        await self.imkBridge.prepare(switchNow: switchNow, useDictationPanel: self.dictationPanel.canRelay,
+        await self.imkBridge.prepare(switchNow: switchNow,
                                      expectedPID: expectedPID, fallbackPreviousSource: $0,
                                      recordingStarted: self.sessionStartUptime)
       },

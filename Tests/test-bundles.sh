@@ -44,6 +44,10 @@ if plutil -extract ComponentInputModeDict xml1 -o - "$panel/Contents/Info.plist"
   echo "The panel must not declare keyboard modes or a diagnostics endpoint" >&2
   exit 1
 fi
+if nm "$panel/Contents/MacOS/MomongaDictation" | grep -F '_OBJC_CLASS_$_' >/dev/null; then
+  echo "The update stub must contain no code" >&2
+  exit 1
+fi
 if [[ -e "$stage/dictation" ]]; then
   diff -qr "$stage/dictation/MomongaDictation.app" "$panel"
 fi
@@ -87,10 +91,7 @@ for app in "$studio" "$ime" "$panel"; do
   fi
   res="$app/Contents/Resources"
   cmp LICENSE "$res/LICENSE.txt"
-  if [[ "$app" == "$panel" ]]; then
-    cmp MomongaIME/resources/rime-momonga.pdf "$res/rime-momonga.pdf"
-    continue
-  fi
+  [[ "$app" != "$panel" ]] || continue
   cmp Momonga/Resources/Momonga.icns "$res/Momonga.icns"
   cmp THIRD_PARTY_NOTICES.md "$res/THIRD_PARTY_NOTICES.md"
   diff -qr licenses "$res/licenses"
@@ -193,4 +194,4 @@ SWIFT
   swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
   "$work/verify" "$stage" "$arch"
 fi
-echo "Bundle signatures, resources, versions, embedded input method and optional dictation panel passed"
+echo "Bundle signatures, resources, versions, embedded input method and update stub passed"

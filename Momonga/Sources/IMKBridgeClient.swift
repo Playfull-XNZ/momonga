@@ -100,7 +100,6 @@ final class IMKBridgeClient {
 
   func prepare(
     switchNow: Bool,
-    useDictationPanel: Bool = false,
     expectedPID: pid_t? = nil,
     fallbackPreviousSource: String? = nil,
     recordingStarted: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -130,8 +129,7 @@ final class IMKBridgeClient {
       bundle: bundle,
       switchNow: switchNow,
       fallbackPreviousSource: fallbackPreviousSource,
-      recordingStarted: recordingStarted,
-      useDictationPanel: useDictationPanel ? true : nil
+      recordingStarted: recordingStarted
     )
     let reply = await send(request)
     guard !Task.isCancelled, currentSession == id, reply.ok else {

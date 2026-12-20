@@ -121,10 +121,6 @@ struct IMKRequest: Codable {
   // Unlike the individual request timestamp, this precedes microphone
   // startup and stays fixed across retry attempts.
   var recordingStarted: TimeInterval? = nil
-  // Bound at preparation by the input method, never inferred by the palette.
-  var paletteSource: String? = nil
-  // Older companions never opt a recording into a separate input component.
-  var useDictationPanel: Bool? = nil
 
   // The bridge accepts strictly increasing preview timestamps per session.
   // Derive a one-use notification token only on loss, never exposing the session.
@@ -165,23 +161,7 @@ struct IMKReply: Codable {
 }
 
 enum IMKEndpoint {
-  case studio, ime, palette
-
-  fileprivate var caller: Self? {
-    switch self {
-    case .studio: nil
-    case .ime: .studio
-    case .palette: .ime
-    }
-  }
-
-  fileprivate func allows(_ operation: IMKRequest.Operation) -> Bool {
-    guard self == .palette else { return self == .ime }
-    switch operation {
-    case .prepare, .preview, .refreshPreview, .commit, .restore: return true
-    case .claimMenuToggle, .canInterrupt, .diagnostics: return false
-    }
-  }
+  case studio, ime
 
   enum InstanceLock {
     case acquired([Int32]), alreadyLocked, unavailable
@@ -210,11 +190,7 @@ enum IMKEndpoint {
   func acquireInstanceLock(in cache: URL, temporary: URL = FileManager.default.temporaryDirectory) -> InstanceLock {
     try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
-    let role = switch self {
-    case .studio: "app"
-    case .ime: "ime"
-    case .palette: "palette"
-    }
+    let role = self == .studio ? "app" : "ime"
     let primary = InstanceLock.openLock(cache.appendingPathComponent("\(role).lock"))
     guard self != .studio else { return primary }
     if case .alreadyLocked = primary { return primary }
@@ -238,49 +214,24 @@ enum IMKEndpoint {
   static let directory = "/tmp/app.momonga.imk-\(getuid())"
   static let legacy = "/tmp/momonga-imk-bridge-\(getuid())"
   #endif
-  static let path = IMKEndpoint.ime.socketPath
 
-  // Each listener holds an exclusive lock on its own directory.
-  var socketDirectory: String { self == .palette ? Self.directory + "-palette" : Self.directory }
-  var socketPath: String { socketDirectory + "/v2.sock" }
+  static let path = directory + "/v2.sock"
 
   var identifier: String {
     #if IMK_BRIDGE_TESTS
-    switch self {
-    case .studio: "app.momonga.test.studio"
-    case .ime: "app.momonga.test.ime"
-    case .palette: "app.momonga.test.palette"
-    }
+    self == .studio ? "app.momonga.test.studio" : "app.momonga.test.ime"
     #else
-    switch self {
-    case .studio: "app.momonga.studio"
-    case .ime: "app.momonga.inputmethod.Momonga"
-    case .palette: "app.momonga.inputmethod.DictationPalette"
-    }
+    self == .studio ? "app.momonga.studio" : "app.momonga.inputmethod.Momonga"
     #endif
   }
 
-  private var binary: String {
-    switch self {
-    case .studio: "Momonga"
-    case .ime: "MomongaIME"
-    case .palette: "MomongaDictation"
-    }
-  }
+  private var binary: String { self == .studio ? "Momonga" : "MomongaIME" }
 
   var executable: URL {
     #if IMK_BRIDGE_TESTS
-    let base = switch self {
-    case .studio: Self.root + "/Studio.app"
-    case .ime: Self.root + "/IME.app"
-    case .palette: Self.root + "/Palette.app"
-    }
+    let base = Self.root + (self == .studio ? "/Studio.app" : "/IME.app")
     #else
-    let base = switch self {
-    case .studio: "/Applications/小飞鼠.app"
-    case .ime: NSHomeDirectory() + "/Library/Input Methods/Momonga.app"
-    case .palette: NSHomeDirectory() + "/Library/Input Methods/MomongaDictation.app"
-    }
+    let base = self == .studio ? "/Applications/小飞鼠.app" : NSHomeDirectory() + "/Library/Input Methods/Momonga.app"
     #endif
     return URL(fileURLWithPath: base + "/Contents/MacOS/" + binary)
   }
@@ -328,13 +279,6 @@ enum IMKEndpoint {
     return requirement
   }
 
-  static func matchesPanelVersion(_ remote: [String: Any], _ local: [String: Any]) -> Bool {
-    ["CFBundleVersion", "CFBundleShortVersionString"].allSatisfy { key in
-      guard let value = local[key] as? String, !value.isEmpty else { return false }
-      return remote[key] as? String == value
-    }
-  }
-
   func accepts(_ fd: Int32) -> Bool {
     var uid = uid_t(), gid = gid_t()
     var token = audit_token_t()
@@ -354,12 +298,6 @@ enum IMKEndpoint {
       // Developer ID builds verify Team ID + Bundle ID + Apple Generic chain + binary name,
       // allowing ~/Applications or renamed app installs while rejecting any other binary.
       guard path.lastPathComponent == binary else { return false }
-      if self == .palette {
-        // An older panel can still be running after an update. Reject it before sending any text.
-        guard path.resolvingSymlinksInPath().path == executable.resolvingSymlinksInPath().path,
-              let remote = info[kSecCodeInfoPList] as? [String: Any], let local = Bundle.main.infoDictionary,
-              Self.matchesPanelVersion(remote, local) else { return false }
-      }
       requirement = developerRequirement(team: team)
       guard requirement != nil else { return false }
     } else {
@@ -436,20 +374,6 @@ final class IMKSocket: @unchecked Sendable {
     return Self.probeConnection { recv(fd, &byte, 1, MSG_PEEK) }
   }
 
-  #if MOMONGA_PALETTE_PILOT
-  // One frame per connection. Once the frame has been consumed, EOF means
-  // the requester abandoned its write. Keep the descriptor alive until teardown.
-  func cancelOnDisconnect(_ downstream: IMKSocket) -> DispatchSourceRead {
-    let watch = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
-    watch.setEventHandler { [self] in
-      if !connected { downstream.cancel() }
-    }
-    watch.setCancelHandler { [self] in _ = self }
-    watch.resume()
-    return watch
-  }
-  #endif
-
   static func probeConnection(_ peek: () -> Int) -> Bool {
     while true {
       let rc = peek()
@@ -458,9 +382,9 @@ final class IMKSocket: @unchecked Sendable {
     }
   }
 
-  private func address(_ endpoint: IMKEndpoint, _ operation: (UnsafePointer<sockaddr>, socklen_t) -> Int32) throws -> Int32 {
+  private func address(_ operation: (UnsafePointer<sockaddr>, socklen_t) -> Int32) throws -> Int32 {
     var addr = sockaddr_un()
-    let bytes = Array(endpoint.socketPath.utf8) + [UInt8(0)]
+    let bytes = Array(IMKEndpoint.path.utf8) + [UInt8(0)]
     guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure.framing }
     addr.sun_family = sa_family_t(AF_UNIX)
     addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
@@ -540,22 +464,17 @@ final class IMKSocket: @unchecked Sendable {
     }
   }
 
-  func exchange(_ request: IMKRequest, endpoint: IMKEndpoint = .ime, timeout: TimeInterval? = nil,
-                onSent: () -> Void = {}) throws -> IMKReply {
-    guard endpoint.allows(request.operation) else { throw Failure.peerAuth }
+  func exchange(_ request: IMKRequest, timeout: TimeInterval? = nil, onSent: () -> Void = {}) throws -> IMKReply {
     let connectStart = ProcessInfo.processInfo.systemUptime
     let deadline = timeout.map { min(request.deadline, connectStart + $0) } ?? request.deadline
-    // Preparing an authorized palette may launch its process. Give only this
-    // handshake the remaining startup budget, reserving time for IMK activation.
-    let launching = endpoint == .palette && request.operation == .prepare
-    let connectDeadline = min(deadline, launching ? request.deadline - 0.6 : connectStart + 0.6)
+    let connectDeadline = min(deadline, connectStart + 0.6)
     var pendingConnect = false
     var lastConnectErrno: Int32 = 0
     while true {
       var retryBackoff = false
       try lock.withLock {
         guard !cancelled else { throw Failure.cancelled }
-        let rc = try address(endpoint) { connect(fd, $0, $1) }
+        let rc = try address { connect(fd, $0, $1) }
         if rc == 0 { return }
         let err = errno
         if err == EINTR || err == EAGAIN || err == ENOENT || err == ECONNREFUSED {
@@ -584,7 +503,7 @@ final class IMKSocket: @unchecked Sendable {
       guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 else { throw Failure.connect(errno) }
       guard err == 0 else { throw Failure.connect(err) }
     }
-    guard endpoint.accepts(fd) else { throw Failure.peerAuth }
+    guard IMKEndpoint.ime.accepts(fd) else { throw Failure.peerAuth }
     try send(request, until: deadline)
     // Only a complete frame can be dispatched by the receiver.
     onSent()
@@ -592,11 +511,9 @@ final class IMKSocket: @unchecked Sendable {
   }
 
   static func listenForRequests(
-    endpoint: IMKEndpoint = .ime,
     _ handler: @escaping (IMKRequest, IMKSocket, @escaping (IMKReply) -> Void) -> Void
   ) throws -> DispatchSourceRead {
-    guard let caller = endpoint.caller else { throw Failure.peerAuth }
-    let dir = endpoint.socketDirectory
+    let dir = IMKEndpoint.directory
     guard mkdir(dir, 0o700) == 0 || errno == EEXIST else { throw Failure.connect(errno) }
     let directory = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard directory >= 0 else { throw Failure.connect(errno) }
@@ -606,11 +523,11 @@ final class IMKSocket: @unchecked Sendable {
     guard fstat(directory, &st) == 0, st.st_uid == getuid(), st.st_mode & 0o077 == 0,
           flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw Failure.connect(errno == 0 ? EACCES : errno) }
     let sock = try IMKSocket()
-    if lstat(endpoint.socketPath, &st) == 0 {
+    if lstat(IMKEndpoint.path, &st) == 0 {
       guard st.st_uid == getuid(), st.st_mode & S_IFMT == S_IFSOCK else { throw Failure.connect(EACCES) }
       _ = unlinkat(directory, "v2.sock", 0)
     }
-    guard try sock.address(endpoint, { bind(sock.fd, $0, $1) }) == 0 else { throw Failure.connect(errno) }
+    guard try sock.address({ bind(sock.fd, $0, $1) }) == 0 else { throw Failure.connect(errno) }
     guard listen(sock.fd, 16) == 0 else { throw Failure.connect(errno) }
     let queue = DispatchQueue(label: "app.momonga.imk.accept")
     let source = DispatchSource.makeReadSource(fileDescriptor: sock.fd, queue: queue)
@@ -622,9 +539,8 @@ final class IMKSocket: @unchecked Sendable {
       DispatchQueue.global(qos: .userInitiated).async {
         defer { slots.signal() }
         let timeout = ProcessInfo.processInfo.systemUptime + 3.5
-        guard let peer = try? IMKSocket(fd), caller.accepts(fd),
-              let request: IMKRequest = try? peer.read(until: timeout),
-              request.valid, endpoint.allows(request.operation) else { return }
+        guard let peer = try? IMKSocket(fd), IMKEndpoint.studio.accepts(fd),
+              let request: IMKRequest = try? peer.read(until: timeout), request.valid else { return }
         DispatchQueue.main.async {
           handler(request, peer) { response in
             DispatchQueue.global(qos: .userInitiated).async {

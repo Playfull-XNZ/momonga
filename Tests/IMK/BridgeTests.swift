@@ -92,16 +92,32 @@ struct BridgeTests {
 
   static func main() {
     let scenario = CommandLine.arguments[3]
-    if scenario == "endpoints" {
-      try! PaletteEndpointTests.run(CommandLine.arguments[2])
-    } else if scenario == "relay" {
-      try! PaletteEndpointTests.runRelay(CommandLine.arguments[2])
+    if CommandLine.arguments[2] == "wrong-server" {
+      runWrongServer()
     } else if scenario == "properties" {
       try! BridgeProperties.run()
     } else if CommandLine.arguments[2] == "server" {
       runServer(scenario: scenario)
     } else {
       runClient(scenario: scenario)
+    }
+  }
+
+  // Only the signed input method may answer the companion. A listener with
+  // the companion's own signature must never receive a frame.
+  private static func runWrongServer() {
+    let listener = try! IMKSocket.listenForRequests { _, _, _ in
+      fatalError("A peer with the wrong signing identity received the request")
+    }
+    defer { listener.cancel() }
+    do {
+      _ = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: UUID())) {
+        fatalError("Sent before authenticating the listener")
+      }
+      fatalError("Accepted a listener without the input method's signature")
+    } catch IMKSocket.Failure.peerAuth {
+    } catch {
+      fatalError("Unexpected transport error: \(error)")
     }
   }
 
