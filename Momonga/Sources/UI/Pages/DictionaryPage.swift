@@ -6,6 +6,8 @@ struct DictionaryPage: View {
   @State private var query = ""
   @State private var syncing = false
   @State private var confirmReset = false
+  @State private var readingTerm: String?
+  @State private var reading = ""
   @FocusState private var fieldFocused: Bool
 
   enum VocabularyUsage { case disabled, cloudControl, local, pinyinOnly }
@@ -95,7 +97,7 @@ struct DictionaryPage: View {
           } else {
             FlowLayout(spacing: 6, lineSpacing: 7) {
               ForEach(filtered, id: \.self) { term in
-                TermChip(term: term) { remove(term) }
+                TermChip(term: term, onEditReading: { editReading(term) }) { remove(term) }
               }
             }
             .padding(.horizontal, Metrics.rowInset)
@@ -175,6 +177,22 @@ struct DictionaryPage: View {
         "Replaces the current dictionary with the default terms and removes any terms you have added."
       ))
     }
+    .alert(L("修改拼音", "Edit Pinyin"), isPresented: Binding(
+      get: { readingTerm != nil },
+      set: { if !$0 { readingTerm = nil } }
+    ), presenting: readingTerm) { term in
+      TextField(L("例如 yin hang", "e.g. yin hang"), text: $reading)
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("保存", "Save")) { coordinator.setTermReading(reading, for: term) }
+    } message: { term in
+      Text(L("“\(term)”的拼音，每个字的拼音用空格隔开。留空则自动生成。",
+             "Pinyin for “\(term)”, one syllable per character, separated by spaces. Leave it empty to use the automatic one."))
+    }
+  }
+
+  private func editReading(_ term: String) {
+    reading = coordinator.termReading(term)?.code ?? ""
+    readingTerm = term
   }
 
   private func matches(_ saved: String, _ term: String) -> Bool {
@@ -205,6 +223,7 @@ struct DictionaryPage: View {
 
 private struct TermChip: View {
   let term: String
+  let onEditReading: () -> Void
   let onRemove: () -> Void
   @State private var hovering = false
   @State private var hoveringRemove = false
@@ -248,6 +267,7 @@ private struct TermChip: View {
     .animation(.easeOut(duration: 0.12), value: hovering)
     .animation(.easeOut(duration: 0.12), value: hoveringRemove)
     .contextMenu {
+      Button(L("修改拼音…", "Edit Pinyin…"), action: onEditReading)
       Button(L("移除“\(term)”", "Remove “\(term)”"), role: .destructive, action: onRemove)
     }
   }

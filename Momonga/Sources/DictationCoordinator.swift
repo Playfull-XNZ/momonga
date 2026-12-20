@@ -77,6 +77,7 @@ final class DictationCoordinator: ObservableObject {
   private var panelCheck: Task<Void, Never>?
   @Published private(set) var iconNeedsRestart = false
   private var pendingTerms: [String]?
+  private var pendingReadings = [String: String?]()
   private var termWriter: Task<Void, Never>?
   @Published private(set) var termSync: RimeConfigManager.TermSync?
 
@@ -103,7 +104,9 @@ final class DictationCoordinator: ObservableObject {
       defer { termWriter = nil }
       while let next = pendingTerms {
         pendingTerms = nil
-        let result = await rimeConfig.syncTermsToPersonalDict(next)
+        let readings = pendingReadings
+        pendingReadings = [:]
+        let result = await rimeConfig.syncTermsToPersonalDict(next, readings: readings)
         if pendingTerms == nil && settings.personalTerms == next { termSync = result }
       }
     }
@@ -112,6 +115,26 @@ final class DictationCoordinator: ObservableObject {
   func syncTermsNow() async {
     if termWriter == nil { enqueueTerms(settings.personalTerms) }
     await termWriter?.value
+  }
+
+  /// The pinyin a word has in the personal dictionary, and whether the user typed it.
+  func termReading(_ term: String) -> PersonalDictionary.Reading? {
+    rimeConfig.personalReading(for: term)
+  }
+
+  /// Saves the pinyin the user typed for a word. Empty text returns the word to the reading
+  /// from the dictionaries. Returns false, and says why in `termSync`, when the text can't be a reading.
+  @discardableResult
+  func setTermReading(_ input: String, for term: String) -> Bool {
+    let typed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    let code = typed.isEmpty ? nil : PersonalDictionary.reading(typed, for: term)
+    guard typed.isEmpty || code != nil else {
+      termSync = .invalidReading
+      return false
+    }
+    pendingReadings.updateValue(code, forKey: term)
+    enqueueTerms(settings.personalTerms)
+    return true
   }
 
   private let diagnostics: ProductDiagnostics?

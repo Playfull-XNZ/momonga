@@ -283,8 +283,15 @@ struct WanxiangInstall: Sendable {
         rollback.backups.append((dst, old))
       }
       if hasSchema || installingIce {
+        // Integrating can also rewrite the personal words with readings from the new dictionaries.
         let personal = root.appendingPathComponent("personal.dict.yaml")
-        if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
+        if !fm.fileExists(atPath: personal.path) {
+          rollback.backups.append((personal, nil))
+        } else if entries["personal.dict.yaml"] == nil {
+          let saved = backup.appendingPathComponent("personal.dict.yaml")
+          try fm.copyItem(at: personal, to: saved)
+          rollback.backups.append((personal, saved))
+        }
         if hasSchema { try manager.integratePinyin(at: root, scheme: .wanxiang) }
         if installingIce { try manager.integratePinyin(at: root, scheme: .ice) }
       }

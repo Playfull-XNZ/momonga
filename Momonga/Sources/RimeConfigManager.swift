@@ -666,8 +666,13 @@ final class RimeConfigManager: Sendable {
       if !fm.fileExists(atPath: personal.path) {
         // Honour edits made before installing Wanxiang, including an intentionally empty list.
         let settings = (try? JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsFile))) ?? AppSettings()
-        let initial = try PersonalDictionary.text(for: settings.dictationTerms(), existing: nil)
+        let initial = try PersonalDictionary.text(for: settings.dictationTerms(), existing: nil, lookup: phraseReadings)
         try Data(initial.text.utf8).write(to: personal, options: .withoutOverwriting)
+      } else {
+        // Words saved before this scheme arrived now take their readings from its dictionaries.
+        let saved = try String(contentsOf: personal, encoding: .utf8)
+        let refreshed = try PersonalDictionary.refreshed(saved, lookup: phraseReadings)
+        if refreshed != saved { try refreshed.write(to: personal, atomically: true, encoding: .utf8) }
       }
       let file = root.appendingPathComponent(scheme.id + ".dict.yaml")
       let text = try String(contentsOf: file, encoding: .utf8)
@@ -688,9 +693,14 @@ final class RimeConfigManager: Sendable {
     /// Saved while the input method wasn't running. It loads the words when it starts.
     case deferred(included: Int)
     case missingValidator, failure
+    /// The pinyin the user typed for a word can't be its reading.
+    case invalidReading
 
     var feedback: (ok: Bool, text: String) {
       switch self {
+      case .invalidReading:
+        return (false, L("拼音没有保存：每个字写一个拼音，用空格隔开，例如 yin hang",
+                         "Pinyin not saved. Write one syllable per character, separated by spaces, e.g. yin hang."))
       case let .deferred(count):
         return (true, L("已保存 \(count) 条，将在下次使用小飞鼠时生效", "Saved \(count) \(count == 1 ? "term" : "terms"). They’ll be ready next time you use Momonga."))
       case .missingValidator:
@@ -710,17 +720,34 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  func syncTermsToPersonalDict(_ terms: [String]) async -> TermSync {
+  /// Writes `terms` into the personal dictionary. `readings` holds pinyin the user typed, by
+  /// word; a nil reading returns the word to the one from the dictionaries.
+  func syncTermsToPersonalDict(_ terms: [String], readings: [String: String?] = [:]) async -> TermSync {
     await RimeMutations.shared.run {
-      do { return try await self.writeTerms(terms) }
+      do { return try await self.writeTerms(terms, readings: readings) }
       catch { return FileManager.default.isExecutableFile(atPath: self.imeBinPath) ? .failure : .missingValidator }
     }
   }
 
-  private func writeTerms(_ terms: [String]) async throws -> TermSync {
+  /// The pinyin a word has in the personal dictionary.
+  func personalReading(for term: String) -> PersonalDictionary.Reading? {
+    guard let word = PersonalDictionary.clean(term),
+          let text = try? String(contentsOf: personalDictURL, encoding: .utf8) else { return nil }
+    return PersonalDictionary.readings(in: text)[word]
+  }
+
+  /// Phrase lists that give a word its reading: 万象's, then 雾凇's. Not the tables of
+  /// single characters or of common mistakes: a lone character keeps its most common reading.
+  func phraseReadings(_ phrases: Set<String>) -> [String: String] {
+    let files = ["dicts/jichu", "dicts/diming", "dicts/mingren", "dicts/yiren", "momonga_ice/cn_dicts/base",
+                 "momonga_ice/cn_dicts/ext", "momonga_ice/cn_dicts/tencent", "momonga_ice/cn_dicts/others"]
+    return PersonalDictionary.readings(of: phrases, in: files.map { rimeDir.appendingPathComponent($0 + ".dict.yaml") })
+  }
+
+  private func writeTerms(_ terms: [String], readings: [String: String?]) async throws -> TermSync {
     let existingOnDisk = FileManager.default.fileExists(atPath: personalDictURL.path)
       ? try String(contentsOf: personalDictURL, encoding: .utf8) : nil
-    let output = try PersonalDictionary.text(for: terms, existing: existingOnDisk)
+    let output = try PersonalDictionary.text(for: terms, existing: existingOnDisk, changes: readings, lookup: phraseReadings)
     var changes = [URL: Data]()
     var hasScheme = false
     if output.text != existingOnDisk { changes[personalDictURL] = Data(output.text.utf8) }

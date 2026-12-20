@@ -555,6 +555,7 @@ enum CoreTests {
     await verifyTypingGuide(home)
     try await verifyInputAutoSave(home)
     try await verifyNewInstall(home)
+    try await verifyPersonalReadings(home)
 
     // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
@@ -1442,6 +1443,70 @@ unrelated:
     precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
     precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
     print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
+  }
+
+  // V2-T5-7: a personal word takes its reading from the scheme's dictionaries, the whole
+  // phrase first, so 银行 is yin hang rather than the yin xing of its characters one by one.
+  // Words saved before the dictionaries arrive are looked up again, and the user can set a reading.
+  @MainActor private static func verifyPersonalReadings(_ home: URL) async throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("personal-readings")
+    let rime = local.appendingPathComponent("Library/Rime")
+    try fm.createDirectory(at: rime.appendingPathComponent("dicts"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    let dict = rime.appendingPathComponent("personal.dict.yaml")
+    func text() -> String { (try? String(contentsOf: dict, encoding: .utf8)) ?? "" }
+    func reading(_ code: String, user: Bool = false) -> PersonalDictionary.Reading {
+      PersonalDictionary.Reading(code: code, setByUser: user)
+    }
+    let config = RimeConfigManager(home: local, request: { true })
+    try Data("---\nname: wanxiang\nimport_tables:\n  - dicts/jichu\n...\n".utf8)
+      .write(to: rime.appendingPathComponent("wanxiang.dict.yaml"))
+    let early = await config.syncTermsToPersonalDict(["银行", "音乐", "银行行长"])
+    precondition(early == .saved(included: 3, skipped: 0, hasScheme: true) && !text().contains("yin hang"))
+    try Data("""
+      ---
+      name: jichu
+      ...
+      银行\tyín xíng\t1
+      银行\tyín háng\t9
+      音乐\tyīn yuè\t5
+      重庆\tchóng qìng\t5
+      银行行长\tyín háng háng zhǎng\t2
+
+      """.utf8).write(to: rime.appendingPathComponent("dicts/jichu.dict.yaml"))
+    try config.integratePinyin(at: rime, scheme: .wanxiang)
+    precondition(config.personalReading(for: "银行") == reading("yin hang"))
+    precondition(config.personalReading(for: "音乐") == reading("yin yue"))
+    precondition(config.personalReading(for: "银行行长") == reading("yin hang hang zhang"))
+
+    let coordinator = DictationCoordinator(
+      testRimeConfig: config, testStore: SettingsStore(base: local.appendingPathComponent("Library/Application Support")))
+    coordinator.updateSettings { $0.personalTerms = ["银行", "音乐", "重庆火锅"] }
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("重庆火锅") == reading("chong qing huo guo") && coordinator.termSync?.feedback.ok == true)
+
+    let refused = coordinator.setTermReading("yinhang", for: "银行")
+    precondition(!refused && coordinator.termSync == .invalidReading && coordinator.termSync?.feedback.ok == false)
+    precondition(coordinator.setTermReading("Yín Xíng", for: "银行"))
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == reading("yin xing", user: true))
+    coordinator.addPersonalTerm("长大")
+    await coordinator.syncTermsNow()
+    precondition(text().contains("# READINGS SET BY THE USER\n银行\tyin xing\t1000\n# END"))
+    precondition(coordinator.termReading("长大")?.setByUser == false)
+    precondition(coordinator.setTermReading(" ", for: "银行"))
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == reading("yin hang") && !text().contains("SET BY THE USER"))
+    precondition(coordinator.setTermReading("yin xing", for: "银行"))
+    coordinator.updateSettings { $0.personalTerms.removeAll { $0 == "银行" } }
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == nil && !text().contains("银行\t"))
+    coordinator.addPersonalTerm("银行")
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == reading("yin hang"))
+    print("Personal dictionary: readings from the dictionaries and readings set by the user passed")
   }
 
   private static func verifyOnboardingGuide() {

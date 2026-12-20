@@ -93,10 +93,10 @@ struct RimeConfigManager {
   }
   func isWanxiangInstalled() -> Bool { false }
   func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
+    // Like the real one, it also rewrites saved words with readings from the new dictionaries.
     let personal = root.appendingPathComponent("personal.dict.yaml")
-    if !FileManager.default.fileExists(atPath: personal.path) {
-      try Data("personal".utf8).write(to: personal, options: .withoutOverwriting)
-    }
+    let saved = (try? String(contentsOf: personal, encoding: .utf8)) ?? ""
+    try Data((saved.isEmpty ? "personal" : saved + "+").utf8).write(to: personal)
   }
   func deploy() async -> Bool { false }
   func inputMethodPID() -> Int32? { nil }
@@ -149,6 +149,12 @@ precondition(read("rime/custom_phrase.dict.yaml") == "modified")
 precondition(read("rime/wanxiang.custom.yaml") == firstPatch.replacingOccurrences(of: "reset: 1", with: "reset: 0"))
 let table = "rime/dicts/jichu.dict.yaml"
 precondition(read(table) == read("nightly/jichu.dict.yaml"))
+// V2-T5-7: undoing an install also puts back the personal words it rewrote.
+let personalBefore = read("rime/personal.dict.yaml")
+let schemaUndo = try install(base, .wanxiangSchema)
+precondition(personalBefore != nil && read("rime/personal.dict.yaml") == personalBefore! + "+")
+try schemaUndo.restore()
+precondition(read("rime/personal.dict.yaml") == personalBefore)
 // Simulate compiled build/ artifact strictly newer than original backup mtime;
 // WanxiangInstall.Rollback.restore() must bump restored YAML mtime above build/.
 let buildDir = file("rime/build")

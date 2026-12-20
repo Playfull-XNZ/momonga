@@ -109,6 +109,7 @@
 | `V2-T5-4` | 性质 | 新装后按反引号，万象曾进入反查，内置拼音曾进入笔画反查。三个词库都应直接打出「·」，已有的选择保留 | core · verifyNewInstall，schemes · defaults（真实方案） |
 | `V2-T5-5` | 性质 | 新装默认在三个词库一致：左右 Shift 与 Caps Lock 输入字母并切到英文，每页 9 个候选，万象和雾凇显示 Emoji。只补文件里还没有的设置，用过的 Rime 文件夹保持原样，下载中的万象预先显示首次安装后的设置，恢复默认给出同样的设置 | core · verifyNewInstall、SetupProperties.defaultsAndReset，schemes · defaults（真实方案） |
 | `V2-T5-6` | 性质 | 万象把 Shift+空格绑定为“下一个方案”，什么都没打时也吞掉这个键，而小飞鼠只列一个方案。安装和启动时按方案自带的按键列表关掉这一项，方案更新挪动位置时跟着改，用户自己写的同一设置不动 | core · verifyNewInstall，schemes · defaults（真实万象） |
+| `V2-T5-7` | 性质 | 个人词典给多音词逐字取读音，银行写成 yin xing、音乐写成 yin le。应先在词库里查整个词，查不到再按最长的词组拆开，剩下的字才逐字取读音。词库晚到时已存的词重新查，撤销安装也还原个人词典。用户改过的拼音在同步后保留，留空恢复自动，格式不对时不保存并说明原因 | core · verifyPersonalReadings，updates，schemes（真实万象和雾凇词库） |
 
 ## 后续改动的回归点
 

@@ -65,6 +65,13 @@ enum PreparePinyin {
       }
       var rollback = WanxiangInstall.Rollback()
       _ = try batch.commit(&rollback, manager: RimeConfigManager(home: home))
+      if name.hasPrefix("new-") {
+        // V2-T5-7: personal words take their readings from this scheme's own dictionaries.
+        let expected = ["银行": "yin hang", "重庆": "chong qing", "音乐": "yin yue"]
+        let found = RimeConfigManager(home: home).phraseReadings(Set(expected.keys))
+        guard found == expected else { throw UpdateArchive.error("Readings from \(scheme.id): \(found)") }
+        print("Readings from \(scheme.id): 银行 yin hang, 重庆 chong qing, 音乐 yin yue")
+      }
     }
     try fm.moveItem(at: root, to: output.appendingPathComponent(name))
   }
