@@ -250,7 +250,7 @@ final class DiagnosticFeedbackDraft {
   typealias Feedback = DiagnosticReport.Feedback
   var issue: Feedback.Issue?
   var frequency: Feedback.Frequency = .once
-  /// The user's own words, sent as the preview shows them. Wave 2 adds the field.
+  /// The user's own words, sent as the preview shows them. No field on the page fills it yet.
   var details = ""
   private(set) var preview: ProductDiagnostics.FeedbackPreview?
   private(set) var receipt: UUID?
