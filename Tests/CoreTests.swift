@@ -441,6 +441,14 @@ enum CoreTests {
     let invalid = await manager.saveAndReload(settings)
     precondition(!invalid)
     try good.write(to: theme)
+    // V2-T5-2: installed but not running. Keep the change instead of rolling it
+    // back. The input method deploys newer files when it starts.
+    let idle = RimeConfigManager(home: home)
+    settings.asciiModeApps = ["org.test.idle"]
+    let deferred = await idle.save(settings)
+    precondition(deferred == .deferred && idle.loadSnapshot().asciiModeApps == ["org.test.idle"])
+    try good.write(to: theme)
+    settings.asciiModeApps = ["org.test.first"]
     let base = "---\nname: wanxiang\nimport_tables:\n  - dicts/zi\n..."
     try Data(base.utf8).write(to: main)
     try manager.integratePinyin(at: root, scheme: .wanxiang)

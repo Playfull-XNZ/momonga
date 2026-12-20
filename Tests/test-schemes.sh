@@ -65,6 +65,15 @@ check deploy wanxiang 万象
 switch_scheme momonga_ice 万向 202501010001
 switch_scheme wanxiang 万象 202501010002
 
+# V2-T5-2: Momonga saves while the input method is not running. Its startup
+# check must deploy the newer file without an explicit deployment request.
+# librime only looks for files newer than its last build, so use a later time.
+printf 'patch:\n  schema_list: [{schema: momonga_ice}]  # Momonga\n' > user/default.custom.yaml
+touch -t "$(date -v+2M +%Y%m%d%H%M)" user/default.custom.yaml
+check launch momonga_ice 万向
+check restart momonga_ice 万向
+switch_scheme wanxiang 万象 202501010004
+
 # Exercise the compiled prism, not only the YAML or a regex simulation.
 for scheme in wanxiang momonga_ice; do
   if [[ "$scheme" == wanxiang ]]; then word=万象; else word=万向; fi

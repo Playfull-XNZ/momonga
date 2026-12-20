@@ -108,7 +108,7 @@ static int check_emoji(RimeApi *api, RimeSessionId session, int enabled, int asc
 }
 
 int main(int argc, char **argv) {
-  if (argc != 4 || (strcmp(argv[1], "deploy") && strcmp(argv[1], "restart"))) return 2;
+  if (argc != 4 || (strcmp(argv[1], "deploy") && strcmp(argv[1], "restart") && strcmp(argv[1], "launch"))) return 2;
   RIME_STRUCT(RimeTraits, traits);
   traits.app_name = "rime.momonga_schemes_test";
   traits.shared_data_dir = "./shared";
@@ -119,7 +119,13 @@ int main(int argc, char **argv) {
   api->setup(&traits);
   api->deployer_initialize(&traits);
   api->initialize(&traits);
-  int ready = !strcmp(argv[1], "restart") || api->deploy();
+  int ready = strcmp(argv[1], "deploy") || api->deploy();
+  // "launch" runs the input method's startup check. It deploys files that
+  // changed while the input method was not running.
+  if (!strcmp(argv[1], "launch")) {
+    api->start_maintenance(False);
+    api->join_maintenance_thread();
+  }
   RimeSessionId session = ready ? api->create_session() : 0;
   char current[64] = {0};
   int ok = session && api->get_current_schema(session, current, sizeof current)

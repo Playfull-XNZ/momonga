@@ -102,13 +102,14 @@ final class RimeConfigManager: Sendable {
   private let imeBinPath: String
 
   private let home: URL
-  private let request: @Sendable () async -> Bool
+  // nil: the input method isn't running. It deploys saved files when it next starts.
+  private let request: @Sendable () async -> Bool?
   private let imePIDProvider: (@Sendable () -> Int32?)?
   private let syncNotifier: (@Sendable () -> Void)?
   private var settingsFile: URL { home.appendingPathComponent("Library/Application Support/Momonga/settings.json") }
 
   init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
-       request: @escaping @Sendable () async -> Bool = { await RimeConfigManager.requestDeployment() },
+       request: @escaping @Sendable () async -> Bool? = { await RimeConfigManager.requestDeployment() },
        imePIDProvider: (@Sendable () -> Int32?)? = nil,
        syncNotifier: (@Sendable () -> Void)? = nil) {
     self.home = home
@@ -331,21 +332,28 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil,
-                     resetting reset: ResetScope? = nil) async -> Bool {
+  /// `deferred`: the files are saved, and the input method applies them when it next starts.
+  enum SaveOutcome: Equatable, Sendable { case applied, deferred, failed }
+
+  func save(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil,
+            resetting reset: ResetScope? = nil) async -> SaveOutcome {
     await RimeMutations.shared.run {
       do {
         var files = try self.patchedFiles(snap, resetting: reset)
-        if files.isEmpty && settings == nil { return await self.deploy() }
+        if files.isEmpty && settings == nil { return await self.deploy() ? .applied : .failed }
         if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
         if reset == .all {
           try await self.commitWithSafetyBackup(files, appearance: CandidateAppearance())
-        } else {
-          try await self.commit(files)
+          return .applied
         }
-        return true
-      } catch { return false }
+        return try await self.commit(files) ? .applied : .deferred
+      } catch { return .failed }
     }
+  }
+
+  func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil,
+                     resetting reset: ResetScope? = nil) async -> Bool {
+    await save(snap, replacing: settings, resetting: reset) != .failed
   }
 
   private func readText(_ url: URL, fallback: String) throws -> String {
@@ -509,7 +517,7 @@ final class RimeConfigManager: Sendable {
     try RimeDirectoryLock.withLock(at: directory, body)
   }
 
-  func deploy() async -> Bool { await request() }
+  func deploy() async -> Bool { await request() == true }
 
   private func validateYAML(_ data: Data, for url: URL) async throws {
     guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else { throw CocoaError(.fileReadCorruptFile) }
@@ -573,7 +581,10 @@ final class RimeConfigManager: Sendable {
     try await commit(files, appearance: appearance)
   }
 
-  private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws {
+  /// Returns false when the input method isn't running. Saved files stay in place,
+  /// and the input method deploys them when it starts.
+  @discardableResult
+  private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws -> Bool {
     for (url, data) in files where url.pathExtension == "yaml" {
       try await validateYAML(data, for: url)
     }
@@ -611,11 +622,20 @@ final class RimeConfigManager: Sendable {
     }
 
     var sent = false
+    var deployed = true
     do {
       if let writeError { throw writeError }
       if files.keys.contains(where: { $0.pathExtension == "yaml" }) {
         sent = true
-        guard await deploy() else { throw UpdateArchive.error(L("输入法尚未确认更改", "The input method hasn’t confirmed the changes.")) }
+        switch await request() {
+        case true?: break
+        case nil:
+          // librime compares file times at startup and deploys these changes then.
+          sent = false
+          deployed = false
+        case false?:
+          throw UpdateArchive.error(L("输入法尚未确认更改", "The input method hasn’t confirmed the changes."))
+        }
       }
       // Publish appearance last. A failed atomic write leaves the old preferences
       // intact and rolls back the YAML/settings transaction below.
@@ -648,6 +668,7 @@ final class RimeConfigManager: Sendable {
       if failed { throw UpdateArchive.error(L("恢复原文件失败，请检查备份", "Could not restore original files. Check your backup.")) }
       throw error
     }
+    return deployed
   }
 
   private func triggerSync() -> Bool {
@@ -757,10 +778,14 @@ final class RimeConfigManager: Sendable {
 
   enum TermSync: Equatable, Sendable {
     case saved(included: Int, skipped: Int, hasScheme: Bool)
+    /// Saved while the input method wasn't running. It loads the words when it starts.
+    case deferred(included: Int)
     case missingValidator, failure
 
     var feedback: (ok: Bool, text: String) {
       switch self {
+      case let .deferred(count):
+        return (true, L("已保存 \(count) 条，将在下次使用小飞鼠时生效", "Saved \(count) \(count == 1 ? "term" : "terms"). They’ll be ready next time you use Momonga."))
       case .missingValidator:
         return (false, L("请先安装小飞鼠输入法，再同步词典", "Install Momonga Input Method before syncing."))
       case .failure:
@@ -800,8 +825,10 @@ final class RimeConfigManager: Sendable {
       let integrated = try Self.integratedDictionary(text)
       if integrated != text { changes[main] = Data(integrated.utf8) }
     }
-    if !changes.isEmpty { try await commit(changes) }
-    return .saved(included: output.count, skipped: terms.count - output.count, hasScheme: hasScheme)
+    let deployed = changes.isEmpty ? true : try await commit(changes)
+    let skipped = terms.count - output.count
+    if !deployed && skipped == 0 { return .deferred(included: output.count) }
+    return .saved(included: output.count, skipped: skipped, hasScheme: hasScheme)
   }
 
   private func personalDictionary(_ terms: [String], existing existingOnDisk: String?) throws -> (text: String, count: Int) {

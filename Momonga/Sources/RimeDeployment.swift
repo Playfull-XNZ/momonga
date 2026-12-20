@@ -185,9 +185,10 @@ final class DeployReceipt {
 }
 
 extension RimeConfigManager {
+  /// nil when the input method isn't running. It deploys changed files when it starts.
   @MainActor
-  static func requestDeployment() async -> Bool {
-    guard let pid = shared.inputMethodPID() else { return false }
+  static func requestDeployment() async -> Bool? {
+    guard let pid = shared.inputMethodPID() else { return nil }
     return await DeployReceipt().send(targetPID: Int32(pid))
   }
 }
