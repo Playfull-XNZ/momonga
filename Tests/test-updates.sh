@@ -506,6 +506,7 @@ SH
     fi
   else
     [[ "$kind" = failure && "$(cat "$stage/app/relaunch")" = 4 && -e "$stage/app/old" && -e "$stage/ime/old" && "$(cat "$stage/a/state")" = rolled-back ]]
+    [[ "$(cat "$stage/a/failed-at")" = launching ]]
     [[ ! -e "$stage/tmp/momonga_ime_launch.json" ]]
     # Both forward swap and rollback must call lsregister -f (at least 2 invocations, never -u).
     [[ "$(grep -Fxc -- "-f $stage/ime" "$lsreg_log")" -ge 2 ]]
@@ -515,6 +516,14 @@ done
 
 # Run the production swap with synthetic PIDs, no real signals and no wall-clock
 # delays. Fail each move or launch once, then retry with a fresh transaction.
+# The restored app reads the last step before the rollback from failed-at.
+failed_step() {
+  case "$1" in
+    ime-timeout) echo prepared ;;
+    move-*) echo switching ;;
+    *) echo launching ;;
+  esac
+}
 check_swap_recovery() {
   local fault="$1" stage="$TMP/fault-$1" attempt status
   mkdir -p "$stage/app" "$stage/ime" "$stage/tmp"
@@ -572,6 +581,7 @@ SH
         [[ ! -e "$stage/a" && ! -e "$stage/i" && ! -e "$stage/restarted" && ! -e "$stage/log" ]]
       else
         [[ "$(cat "$stage/a/state")" = rolled-back && -e "$stage/restarted" ]]
+        [[ "$(cat "$stage/a/failed-at")" = "$(failed_step "$attempt")" ]]
         mv "$stage/a" "$stage/failed-app"
         mv "$stage/i" "$stage/failed-ime"
       fi

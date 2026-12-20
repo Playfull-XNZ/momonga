@@ -231,7 +231,10 @@ enum TrustedUpdate {
       let pid = NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseVerifier.imeID)
         .first(where: { !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == expectedIMEPath })?.processIdentifier ?? 0
       let journal = appStage.appendingPathComponent("transaction.plist")
-      let record = ["application": app.path, "inputMethod": ime.path, "inputMethodStage": imeStage.path]
+      // The version lets a restored app recognise its own rollback at the next launch.
+      let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+      let record = ["application": app.path, "inputMethod": ime.path, "inputMethodStage": imeStage.path,
+                    "fromVersion": version]
       try PropertyListEncoder().encode(record).write(to: journal, options: .atomic)
       // Clear any pre-update IME crash-loop marker so the updated bundle starts cleanly.
       try? FileManager.default.removeItem(
@@ -340,6 +343,7 @@ enum TrustedUpdate {
     rollback() {
       trap - EXIT INT TERM HUP
       set +e
+      cp -f "$a/state" "$a/failed-at" 2>/dev/null
       state recovering
       if [ -f "$a/ready" ]; then
         newpid=$(cat "$a/ready")

@@ -105,7 +105,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       .store(in: &cancellables)
     updater.resumeSetup()
     // The update swapper installs both bundles itself and may still roll back.
-    if TrustedUpdate.transactionID(args) == nil { Self.repairInputMethod() }
+    let transaction = TrustedUpdate.transactionID(args)
+    if transaction == nil { Self.repairInputMethod() }
+    reviewUpdates(launchedBy: transaction)
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
         || NSApp.modalWindow != nil
@@ -190,7 +192,10 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
       .store(in: &cancellables)
 
-    if !TrustedUpdate.launchesInBackground(args) {
+    if transaction != nil {
+      // Continue where the update was started. The result appears once it commits.
+      openMainWindow(page: .general)
+    } else if !TrustedUpdate.launchesInBackground(args) {
       var page: StudioPage = .appearance
       if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let p = StudioPage(rawValue: args[i + 1]) {
         page = p
@@ -203,6 +208,23 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       claimMenuToggle(args[index + 1])
     }
     TrustedUpdate.acknowledgeLaunch()
+  }
+
+  /// Clear what earlier updates left behind and show how the last one went, once.
+  /// After the swapper launched this version, wait until it commits before saying so.
+  private func reviewUpdates(launchedBy transaction: UUID?) {
+    Task { @MainActor [weak self] in
+      let restored = await Task.detached(priority: .utility) { AppUpdate.sweep(except: transaction) }.value
+      if let restored { self?.showUpdateOutcome(restored) }
+      guard let transaction else { return }
+      if let updated = await AppUpdate.awaitTransaction(transaction) { self?.showUpdateOutcome(updated) }
+      Self.repairInputMethod()
+    }
+  }
+
+  private func showUpdateOutcome(_ outcome: AppUpdate.Outcome) {
+    AppLifecycle.shared.show(outcome)
+    openMainWindow(page: .general)
   }
 
   /// Replace an installed input method that does not match this app, for example after
@@ -391,6 +413,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   func windowWillClose(_ notification: Notification) {
     guard (notification.object as? NSWindow) === window else { return }
     nav.logoCinema.finish()
+    AppLifecycle.shared.dismissUpdateOutcome()
     scheduleAccessoryTransitionIfNoVisibleWindows()
   }
 

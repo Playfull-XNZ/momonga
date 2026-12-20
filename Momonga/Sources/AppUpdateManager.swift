@@ -183,4 +183,110 @@ enum AppUpdate {
     try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     return stage
   }
+
+  // MARK: - Outcome
+
+  /// How the last update went. Shown once, in the update list.
+  enum Outcome: Equatable {
+    case updated(version: String)
+    case restored(version: String, reason: String)
+
+    var succeeded: Bool { if case .updated = self { return true } else { return false } }
+
+    var message: String {
+      switch self {
+      case .updated(let version):
+        return L("已更新到 \(version)", "Updated to \(version)")
+      case .restored(let version, let reason):
+        return L("更新失败，已恢复 \(version)。", "Update failed. Restored \(version). ") + reason
+      }
+    }
+  }
+
+  static var shortVersion: String { normalize(localVersion) }
+
+  /// The swapper's last step before a rollback, recorded as failed-at since 2.0.
+  static func reason(failedAt step: String?, restored: Bool) -> String {
+    guard restored else {
+      return L("部分文件没能恢复，如有异常请下载新版重新安装。", "Some files couldn’t be restored. If anything looks wrong, download and reinstall Momonga.")
+    }
+    switch step {
+    case "prepared":
+      return L("输入法没有及时退出，请结束输入后再试。", "The input method didn’t quit in time. Finish typing and try again.")
+    case "switching":
+      return L("无法替换应用文件，请确认“应用程序”文件夹可以写入后再试。", "Couldn’t replace the app. Make sure the Applications folder is writable, then try again.")
+    case "launching":
+      return L("新版本没有正常启动，请稍后再试。", "The new version didn’t start. Try again later.")
+    default:
+      return L("请稍后再试。", "Try again later.")
+    }
+  }
+
+  /// Clear what earlier updates left behind and report a rollback that restored this
+  /// version. The transaction that launched this process belongs to the running swapper.
+  /// Folders of unfinished transactions are kept for `grace`, the swapper's longest run.
+  static func sweep(app: URL = Bundle.main.bundleURL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                    temporary: URL = FileManager.default.temporaryDirectory, except launching: UUID? = nil,
+                    version: String = shortVersion, now: Date = Date(), grace: TimeInterval = 600) -> Outcome? {
+    let fm = FileManager.default
+    func age(_ url: URL) -> TimeInterval {
+      let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+      return now.timeIntervalSince(date)
+    }
+    func ids(in folder: URL, prefix: String) -> [(UUID, URL)] {
+      ((try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+        .compactMap { url in
+          let name = url.lastPathComponent
+          guard name.hasPrefix(prefix), let id = UUID(uuidString: String(name.dropFirst(prefix.count))) else { return nil }
+          return (id, url)
+        }
+    }
+    var outcome: Outcome?
+    var swept = Set<UUID>()
+    for (id, stage) in ids(in: app.deletingLastPathComponent(), prefix: ".momonga-update-") where id != launching {
+      let state = (try? String(contentsOf: stage.appendingPathComponent("state"), encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let finished = ["committed", "rolled-back", "recovery-required"].contains(state ?? "")
+      guard finished || age(stage) > grace else { continue }
+      let record = (try? Data(contentsOf: stage.appendingPathComponent("transaction.plist")))
+        .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
+      // Only the version that started the update was restored. Older folders stay silent.
+      if state == "rolled-back" || state == "recovery-required", record?["fromVersion"] == version {
+        let step = (try? String(contentsOf: stage.appendingPathComponent("failed-at"), encoding: .utf8))?
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        outcome = .restored(version: version, reason: reason(failedAt: step, restored: state == "rolled-back"))
+      }
+      try? fm.removeItem(at: stage)
+      try? fm.removeItem(at: TrustedUpdate.Swap.imeStageDirectory(in: home, id: id))
+      swept.insert(id)
+    }
+    let support = home.appendingPathComponent("Library/Application Support/Momonga", isDirectory: true)
+    for (id, stage) in ids(in: support, prefix: ".update-") where id != launching && !swept.contains(id) {
+      let partner = TrustedUpdate.Swap.directory(for: app, id: id)
+      if !fm.fileExists(atPath: partner.path), age(stage) > grace { try? fm.removeItem(at: stage) }
+    }
+    // Downloads and input method installs only run inside this single instance.
+    for (_, stage) in ids(in: support, prefix: ".install-") + ids(in: temporary, prefix: "momonga-update-")
+    where age(stage) > grace {
+      try? fm.removeItem(at: stage)
+    }
+    return outcome
+  }
+
+  /// After the swapper launched this version: wait until it commits, then report success.
+  /// A rollback quits this process, so there is nothing to report in that case.
+  static func awaitTransaction(_ id: UUID, app: URL = Bundle.main.bundleURL, version: String = shortVersion,
+                               poll: Duration = .milliseconds(500), timeout: Duration = .seconds(300)) async -> Outcome? {
+    let stage = TrustedUpdate.Swap.directory(for: app, id: id)
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+      guard FileManager.default.fileExists(atPath: stage.path) else { return .updated(version: version) }
+      let state = (try? String(contentsOf: stage.appendingPathComponent("state"), encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if state == "committed" { return .updated(version: version) }
+      if ["recovering", "rolled-back", "recovery-required"].contains(state ?? "") { return nil }
+      try? await Task.sleep(for: poll)
+    }
+    return nil
+  }
 }

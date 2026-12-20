@@ -7,6 +7,7 @@ struct GeneralPage: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
+  @ObservedObject private var lifecycle = AppLifecycle.shared
   @State private var launchAtLogin = false
   @State private var appFeedback = RowFeedback()
   @State private var backupFeedback = RowFeedback()
@@ -244,6 +245,7 @@ struct GeneralPage: View {
           Text(L("正在检查…", "Checking…")).foregroundStyle(.secondary)
         } else {
           Button {
+            lifecycle.dismissUpdateOutcome()
             Task { await updater.checkAll(silent: false) }
           } label: {
             Label(L("检查更新", "Check for Updates"), systemImage: "arrow.clockwise")
@@ -271,6 +273,11 @@ struct GeneralPage: View {
         if let failure, !updater.isBusy {
           RowDivider(leading: 0)
           ResultLine(ok: false, text: failure)
+            .padding(.horizontal, Metrics.rowInset)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+        } else if let outcome = lifecycle.updateOutcome, !updater.isBusy {
+          RowDivider(leading: 0)
+          ResultLine(ok: outcome.succeeded, text: outcome.message)
             .padding(.horizontal, Metrics.rowInset)
             .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
         }
