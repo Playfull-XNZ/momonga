@@ -206,7 +206,7 @@ struct MicrophonePickerRow: View {
         return L("跟随系统默认音频输入设备", "Follow macOS default audio input device")
       case .specific:
         return isSelectedMicDisconnected
-          ? L("未连接，听写时暂用系统默认", "Not connected. Dictation uses the system default for now.")
+          ? L("未连接，暂用系统默认。请重新连接或选择其他麦克风", "Not connected, using the system default. Reconnect it or choose another.")
           : L("使用所选麦克风", "Uses the selected microphone")
       }
     case .notDetermined:
