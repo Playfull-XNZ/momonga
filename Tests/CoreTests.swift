@@ -1078,7 +1078,7 @@ unrelated:
     precondition(manager.loadSnapshot().appearance == savedLook)
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
-    precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .raw)
+    precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
     precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
     precondition(!restored.keepTranscriptAfterSwitch && !restored.assistDictationFocus)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))

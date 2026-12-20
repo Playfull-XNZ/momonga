@@ -123,17 +123,7 @@ final class EndpointDraft {
     let oldPreset = coordinator.settings.openAIASRPreset
     guard newPreset != oldPreset else { return }
     cancel()
-    coordinator.updateSettings { s in
-      let currentModel = s.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !currentModel.isEmpty {
-        s.openAIASRProviderModels[oldPreset.rawValue] = currentModel
-      }
-      s.openAIASRPreset = newPreset
-      let remembered = s.openAIASRProviderModels[newPreset.rawValue]?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      s.openAIASRModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-      s.openAIASRBaseURL = ""
-    }
+    coordinator.updateSettings { $0.selectCompatibleASRPreset(newPreset) }
   }
 
   func select(_ newPreset: LLMProviderPreset, in coordinator: EndpointSettings) {
@@ -149,19 +139,7 @@ final class EndpointDraft {
         s.saveCurrentPolishModeProfile()
         s.polishMode = .light
       }
-      let currentModel = s.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !currentModel.isEmpty {
-        s.llmProviderModels[oldPreset.rawValue] = currentModel
-      }
-      s.llmProvider = newPreset
-      let remembered = s.llmProviderModels[newPreset.rawValue]?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      s.llmModel = (remembered?.isEmpty == false) ? remembered! : newPreset.defaultModel
-      if newPreset == .ollama {
-        s.llmBaseURL = newPreset.defaultBaseURL
-      } else {
-        s.llmBaseURL = ""
-      }
+      s.selectPolishService(newPreset)
     }
   }
 

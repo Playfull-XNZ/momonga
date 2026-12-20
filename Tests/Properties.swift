@@ -717,8 +717,10 @@ enum Properties {
             fixed.normalizeProviders()
             precondition(fixed == selected && fixed.dictationEnabled == s.dictationEnabled)
             precondition(fixed.shouldEnableDoubaoDDC == (fixed.asrProvider == .doubao && llm == .asrBuiltIn && mode == .light))
-            if !s.dictationEnabled || !s.hasCompletedOnboarding || selected.usesLocalRecognition {
+            if !s.dictationEnabled || !s.hasCompletedOnboarding {
               precondition(!selected.cloudPolishUsesVocabulary)
+            } else {
+              precondition(selected.polishMode == s.polishMode && selected.llmProvider == s.llmProvider)
             }
             let probe = selected.connectionProbe
             precondition(probe.personalTerms.isEmpty && probe.cloudTerms.isEmpty && probe.doubaoBoostingTableID.isEmpty)

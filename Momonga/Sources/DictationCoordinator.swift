@@ -713,14 +713,8 @@ final class DictationCoordinator: ObservableObject {
     let oldTerms = settings.personalTerms
     let oldProvider = settings.asrProvider
     let oldQwenModel = settings.qwenModelID
-    let wasLocalASR = settings.usesLocalRecognition
     var next = settings
     mutate(&next)
-    // Switching from cloud to on-device ASR automatically turns off cloud polish so transcripts never leak silently.
-    if !wasLocalASR && next.usesLocalRecognition && next.polishMode != .raw && !next.isLocalPolish {
-      next.saveCurrentPolishModeProfile()
-      next.polishMode = .raw
-    }
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
     if settings.allowCloudVocabulary && next.allowCloudVocabulary {

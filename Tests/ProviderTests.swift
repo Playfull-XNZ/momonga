@@ -7,6 +7,7 @@ enum ProviderTests {
   @MainActor
   static func run() async throws {
     try await verifyCloudConsent()
+    await verifyChoicesStayPut()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -20,6 +21,55 @@ enum ProviderTests {
     try await verifyStreamingCancellation()
     try await verifyTimeoutAndProviders()
     await verifyCredentials()
+  }
+
+  /// Changing one choice never rewrites another behind the user's back.
+  @MainActor static func verifyChoicesStayPut() async {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
+                                     testStore: SettingsStore(base: root))
+    owner.settings.dictationEnabled = true
+    owner.settings.hasCompletedOnboarding = true
+    owner.settings.asrProvider = .dashscopeRealtime
+    owner.settings.polishMode = .smart
+    owner.settings.llmProvider = .deepseek
+
+    // Choosing local recognition keeps the chosen polish service, in settings and in the guide.
+    owner.updateSettings { $0.asrProvider = .appleSpeech }
+    precondition(owner.settings.polishMode == .smart && owner.settings.llmProvider == .deepseek)
+    var guide = SpeechGuideDraft(settings: owner.settings)
+    guide.provider = .appleSpeech
+    precondition(guide.applying(to: owner.settings).polishMode == .smart)
+
+    // Doubao's built-in cleanup stays chosen when the engine changes and says why it is not applied.
+    owner.updateSettings { $0.asrProvider = .doubao; $0.polishMode = .light; $0.llmProvider = .asrBuiltIn }
+    owner.updateSettings { $0.asrProvider = .appleSpeech }
+    precondition(owner.settings.polishMode == .light && owner.settings.llmProvider == .asrBuiltIn)
+    let skipped = await AIPolishService.polish(rawText: "原文", settings: owner.settings)
+    precondition(skipped.text == "原文" && !skipped.usedLLM && skipped.error != nil)
+
+    // Returning to the cloud picks the last cloud service, even after leaving the page.
+    precondition(owner.settings.lastCloudASRProvider == .doubao)
+    owner.updateSettings { $0.asrProvider = .openAICompatible }
+    owner.updateSettings { $0.asrProvider = .qwenMLX }
+    let reloaded = try! JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(owner.settings))
+    precondition(reloaded.lastCloudASRProvider == .openAICompatible)
+
+    // Each service keeps its own address and model when switching away and back.
+    owner.updateSettings { $0.selectPolishService(.custom); $0.llmBaseURL = "https://proxy.example.test/v1"; $0.llmModel = "m1" }
+    owner.updateSettings { $0.selectPolishService(.ollama) }
+    precondition(owner.settings.llmBaseURL == LLMProviderPreset.ollama.defaultBaseURL)
+    owner.updateSettings { $0.llmBaseURL = "http://127.0.0.1:9999/v1" }
+    owner.updateSettings { $0.selectPolishService(.custom) }
+    precondition(owner.settings.llmBaseURL == "https://proxy.example.test/v1" && owner.settings.llmModel == "m1")
+    owner.updateSettings { $0.selectPolishService(.ollama) }
+    precondition(owner.settings.llmBaseURL == "http://127.0.0.1:9999/v1")
+    owner.updateSettings { $0.selectCompatibleASRPreset(.custom); $0.openAIASRBaseURL = "https://asr.example.test/v1" }
+    owner.updateSettings { $0.selectCompatibleASRPreset(.groq) }
+    precondition(owner.settings.effectiveOpenAIASRBaseURL == OpenAIASRPreset.groq.defaultBaseURL)
+    owner.updateSettings { $0.selectCompatibleASRPreset(.custom) }
+    precondition(owner.settings.openAIASRBaseURL == "https://asr.example.test/v1")
   }
 
   @MainActor static func verifyCloudConsent() async throws {
@@ -484,11 +534,11 @@ enum ProviderTests {
     settings.polishMode = .light
     settings.switchPolishMode(to: .light)
     settings.normalizeProviders()
-    precondition(settings.polishMode == .raw && settings.llmProvider != .asrBuiltIn)
-    settings.llmProvider = .asrBuiltIn
-    settings.polishMode = .light
+    precondition(settings.polishMode == .light && settings.llmProvider == .asrBuiltIn && !settings.shouldEnableDoubaoDDC)
     let restored = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
-    precondition(restored.polishMode == .raw && restored.llmProvider != .asrBuiltIn)
+    precondition(restored.polishMode == .light && restored.llmProvider == .asrBuiltIn && !restored.shouldEnableDoubaoDDC)
+    let builtInElsewhere = await AIPolishService.polish(rawText: "original", settings: settings)
+    precondition(builtInElsewhere.text == "original" && !builtInElsewhere.usedLLM && builtInElsewhere.error != nil)
 
     var portable = AppSettings()
     portable.asrProvider = .qwenMLX
@@ -498,7 +548,7 @@ enum ProviderTests {
     #if arch(arm64)
     precondition(imported.asrProvider == .qwenMLX)
     #else
-    precondition(imported.asrProvider == .appleSpeech && imported.polishMode == .raw)
+    precondition(imported.asrProvider == .appleSpeech && imported.polishMode == .light)
     #endif
   }
 

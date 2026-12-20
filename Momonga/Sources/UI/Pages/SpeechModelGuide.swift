@@ -37,10 +37,6 @@ struct SpeechGuideDraft: Equatable {
     case .doubao: result.doubaoAuthMode = doubaoAuthMode
     case .dashscopeRealtime, .openAICompatible: break
     }
-    if result.usesLocalRecognition && !settings.usesLocalRecognition && result.polishMode != .raw && !result.isLocalPolish {
-      result.saveCurrentPolishModeProfile()
-      result.polishMode = .raw
-    }
     // First-time setup (or re-enabling dictation from off) keeps post-processing local/off until explicitly configured.
     if (!settings.dictationEnabled || !settings.hasCompletedOnboarding) && !result.isLocalPolish && result.llmProvider != .asrBuiltIn {
       result.polishMode = .raw

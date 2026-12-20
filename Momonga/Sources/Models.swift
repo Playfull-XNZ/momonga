@@ -680,7 +680,11 @@ struct AppSettings: Codable, Equatable {
   var duckVolumeWhileRecording: Bool = false
 
   // ASR Settings
-  var asrProvider: ASRProviderKind = .doubao
+  var asrProvider: ASRProviderKind = .doubao {
+    didSet { if !asrProvider.isLocal { lastCloudASRProvider = asrProvider } }
+  }
+  /// The cloud service to return to after using a local engine.
+  var lastCloudASRProvider: ASRProviderKind = .doubao
   var doubaoAuthMode: DoubaoAuthMode = .apiKey
   var doubaoEndpoint: String = AppSettings.defaultDoubaoEndpoint
   var doubaoResourceID: String = "volc.seedasr.sauc.duration"
@@ -698,6 +702,7 @@ struct AppSettings: Codable, Equatable {
   var openAIASRModel: String = "whisper-large-v3-turbo"
   var openAIASRLanguage: String = ""
   var openAIASRProviderModels: [String: String] = [:]
+  var openAIASRProviderBaseURLs: [String: String] = [:]
 
   // Local MLX & Apple Speech Settings
   var qwenModelID: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
@@ -712,6 +717,7 @@ struct AppSettings: Codable, Equatable {
   var llmBaseURL: String = "https://api.openai.com/v1"
   var llmModel: String = "gpt-4.1-mini"
   var llmProviderModels: [String: String] = [:]
+  var llmProviderBaseURLs: [String: String] = [:]
   var llmTemperature: Double = 0.2
   var contextAwarePolish: Bool = true
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
@@ -767,6 +773,7 @@ struct AppSettings: Codable, Equatable {
     duckVolumeWhileRecording = read(.duckVolumeWhileRecording, duckVolumeWhileRecording)
 
     asrProvider = read(.asrProvider, Self.defaultEngine)
+    lastCloudASRProvider = read(.lastCloudASRProvider, lastCloudASRProvider, valid: { !$0.isLocal })
     doubaoAuthMode = read(.doubaoAuthMode, doubaoAuthMode)
     doubaoEndpoint = read(.doubaoEndpoint, doubaoEndpoint)
     doubaoResourceID = read(.doubaoResourceID, doubaoResourceID)
@@ -782,6 +789,7 @@ struct AppSettings: Codable, Equatable {
     openAIASRModel = read(.openAIASRModel, openAIASRPreset.defaultModel)
     openAIASRLanguage = read(.openAIASRLanguage, openAIASRLanguage)
     openAIASRProviderModels = read(.openAIASRProviderModels, openAIASRProviderModels)
+    openAIASRProviderBaseURLs = read(.openAIASRProviderBaseURLs, openAIASRProviderBaseURLs)
 
     qwenModelID = read(.qwenModelID, qwenModelID)
     qwenPythonPath = read(.qwenPythonPath, qwenPythonPath)
@@ -794,6 +802,7 @@ struct AppSettings: Codable, Equatable {
     llmBaseURL = read(.llmBaseURL, llmProvider.defaultBaseURL)
     llmModel = read(.llmModel, llmProvider.defaultModel)
     llmProviderModels = read(.llmProviderModels, llmProviderModels)
+    llmProviderBaseURLs = read(.llmProviderBaseURLs, llmProviderBaseURLs)
     llmTemperature = read(.llmTemperature, llmTemperature, valid: { (0...2).contains($0) })
     contextAwarePolish = read(.contextAwarePolish, contextAwarePolish)
     customSystemPrompt = read(.customSystemPrompt, customSystemPrompt)
@@ -905,22 +914,34 @@ struct AppSettings: Codable, Equatable {
     return probe
   }
 
-  /// Switching recognition engines must never silently send transcripts to an unrelated cloud provider.
+  /// A local model chosen on a Mac that cannot run it stays on this Mac. Other choices are never
+  /// rewritten here: a polish service that does not fit the engine reports why instead.
   mutating func normalizeProviders() {
-    if asrProvider == .qwenMLX && !ASRProviderKind.supportsMLX {
-      // Keep imported on-device preferences local even if Apple Speech is unavailable.
-      asrProvider = .appleSpeech
-      if polishMode != .raw && !isLocalPolish {
-        saveCurrentPolishModeProfile()
-        polishMode = .raw
-      }
-    }
-    if llmProvider == .asrBuiltIn && (asrProvider != .doubao || polishMode != .light) {
-      polishMode = .raw
-      llmProvider = Self.localPolishProvider
-      llmModel = llmProvider.defaultModel
-      llmBaseURL = llmProvider == .ollama ? llmProvider.defaultBaseURL : ""
-    }
+    if asrProvider == .qwenMLX && !ASRProviderKind.supportsMLX { asrProvider = .appleSpeech }
+  }
+
+  /// Switches the polish service. Each service keeps the model and address last used with it.
+  mutating func selectPolishService(_ preset: LLMProviderPreset) {
+    guard preset != llmProvider else { return }
+    let model = llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !model.isEmpty { llmProviderModels[llmProvider.rawValue] = model }
+    llmProviderBaseURLs[llmProvider.rawValue] = llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    llmProvider = preset
+    let remembered = llmProviderModels[preset.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    llmModel = remembered.isEmpty ? preset.defaultModel : remembered
+    llmBaseURL = llmProviderBaseURLs[preset.rawValue] ?? (preset == .ollama ? preset.defaultBaseURL : "")
+  }
+
+  /// Switches the OpenAI-compatible preset. Each preset keeps the model and address last used with it.
+  mutating func selectCompatibleASRPreset(_ preset: OpenAIASRPreset) {
+    guard preset != openAIASRPreset else { return }
+    let model = openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !model.isEmpty { openAIASRProviderModels[openAIASRPreset.rawValue] = model }
+    openAIASRProviderBaseURLs[openAIASRPreset.rawValue] = openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    openAIASRPreset = preset
+    let remembered = openAIASRProviderModels[preset.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    openAIASRModel = remembered.isEmpty ? preset.defaultModel : remembered
+    openAIASRBaseURL = openAIASRProviderBaseURLs[preset.rawValue] ?? ""
   }
 
   mutating func switchPolishMode(to newMode: PolishMode) {
@@ -949,7 +970,8 @@ struct AppSettings: Codable, Equatable {
       llmBaseURL = ""
     }
 
-    if llmProvider == .asrBuiltIn && (asrProvider != .doubao || newMode != .light) {
+    // The built-in cleanup only does light polish; other modes start from a local service.
+    if llmProvider == .asrBuiltIn && newMode != .light {
       let preferredLocal = Self.localPolishProvider
       llmProvider = preferredLocal
       let remembered = llmProviderModels[preferredLocal.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)

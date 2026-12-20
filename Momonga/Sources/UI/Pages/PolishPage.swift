@@ -87,7 +87,7 @@ private struct PolishModelSection: View {
       Card {
         FieldRow(title: L("服务商", "Provider"), controlWidth: 230) {
           Picker("", selection: providerBinding) {
-            if settings.asrProvider == .doubao {
+            if settings.asrProvider == .doubao || settings.llmProvider == .asrBuiltIn {
               Text(LLMProviderPreset.asrBuiltIn.displayName).tag(LLMProviderPreset.asrBuiltIn)
               Divider()
             }
