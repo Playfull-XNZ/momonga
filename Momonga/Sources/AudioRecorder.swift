@@ -438,7 +438,7 @@ final class AudioRecorder {
       throw NSError(
         domain: "AudioRecorder",
         code: -1,
-        userInfo: [NSLocalizedDescriptionKey: L("未检测到可用麦克风输入设备", "No microphone input device available")]
+        userInfo: [NSLocalizedDescriptionKey: L("没有可用的麦克风。请连接麦克风后再试。", "No microphone available. Connect one and try again.")]
       )
     }
     guard let targetFormat = AVAudioFormat(
@@ -450,7 +450,7 @@ final class AudioRecorder {
       throw NSError(
         domain: "AudioRecorder",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("无法初始化 16kHz PCM 转换器", "Unable to initialize audio converter")]
+        userInfo: [NSLocalizedDescriptionKey: L("无法处理这个麦克风的声音。请换一个麦克风再试。", "Can't process sound from this microphone. Choose another and try again.")]
       )
     }
     let pipeline = ConverterPipeline(targetFormat: targetFormat)
@@ -458,7 +458,7 @@ final class AudioRecorder {
       throw NSError(
         domain: "AudioRecorder",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("无法初始化 16kHz PCM 转换器", "Unable to initialize audio converter")]
+        userInfo: [NSLocalizedDescriptionKey: L("无法处理这个麦克风的声音。请换一个麦克风再试。", "Can't process sound from this microphone. Choose another and try again.")]
       )
     }
 
@@ -646,7 +646,7 @@ final class AudioRecorder {
     }
     let errorCallback = onDeviceError
     let stopped = stopAndFlushRemaining()
-    errorCallback?(L("音频输入设备已断开或配置变更，录音已停止", "Audio input device disconnected. Recording stopped."),
+    errorCallback?(L("麦克风已断开，录音已停止。请重新连接或换一个麦克风再试。", "Microphone disconnected. Recording stopped. Reconnect it or choose another, then try again."),
                    stopped.audioDurationMs)
   }
 

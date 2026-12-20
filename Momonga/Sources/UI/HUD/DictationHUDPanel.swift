@@ -68,6 +68,10 @@ final class HUDViewModel: ObservableObject {
   var onCopyFallback: ((String, UUID) -> Bool)?
   enum FallbackAction: CaseIterable { case retry, history, dismiss }
   var onFallbackAction: ((FallbackAction, UUID) -> Void)?
+
+  /// The failure card that opens the setting that fixes it when clicked. Other failure cards let clicks through.
+  var clickableError: UUID?
+  var onErrorClick: ((UUID) -> Void)?
 }
 
 // MARK: - Waveform model (display-synced, frame-rate independent smoothing)
@@ -209,14 +213,16 @@ final class DictationHUDPanel: NSPanel {
     title: String? = nil,
     hint: String? = nil,
     isError: Bool = false,
+    clickable: Bool = false,
     canRetryInsert: Bool = false,
     alreadyCopied: Bool = false,
     placement: HUDScreenPlacement = .mouseScreen,
     autoDismissSeconds: TimeInterval? = nil
   ) -> UUID {
-    ignoresMouseEvents = isError
+    ignoresMouseEvents = isError && !clickable
     viewModel.fallbackCardSize = .zero
     let fallbackID = UUID()
+    viewModel.clickableError = isError && clickable ? fallbackID : nil
     let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Unable to Insert"))
     present(
       .fallback(
@@ -374,7 +380,7 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
       cardW = min(measured.width, HUDMetrics.maxPillWidth)
       cardH = HUDMetrics.pillHeight
       radius = vm.appearance.cornerRadius(for: cardH)
-    case .fallback(_, _, _, _, false, _, _):
+    case .fallback(let id, _, _, _, let isError, _, _) where !isError || id == vm.clickableError:
       cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
       let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
       cardH = measured.height > 0 ? min(measured.height, maxH) : 120

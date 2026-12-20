@@ -47,6 +47,7 @@ enum AudioLifecycleTests {
     historyRetention()
     await fnChords()
     await microphoneStandIn()
+    failureCards()
     await escapeWhileProcessing()
     await systemInterruptions()
     secureInput()
@@ -693,6 +694,42 @@ enum AudioLifecycleTests {
     print("Microphone: a stand-in input is named above the pill, again whenever it changes")
   }
 
+  // A failure card says what to do next. One that a setting fixes opens it when clicked, once,
+  // and only from the card on screen. Other failure cards let clicks through.
+  @MainActor private static func failureCards() {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: home))
+    owner.settings.dictationEnabled = true
+    owner.settings.soundFeedbackEnabled = false
+    owner.testSetupCallbacks()
+    let vm = owner.testHUDOffscreen()
+    var opened: [StudioPage] = []
+    owner.onRequestOpenPage = { opened.append($0) }
+    func press() { owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)]) }
+    owner.testSecureInput.withLock { $0 = true }
+    press()
+    guard case .fallback(let secure, let text, _, nil, true, _, _) = vm.state, vm.clickableError == nil else {
+      preconditionFailure("Secure input card")
+    }
+    precondition(text.hasSuffix(L("离开后再试。", "Leave it and try again.")))
+    owner.testSecureInput.withLock { $0 = false }
+    owner.settings.asrProvider = .qwenMLX
+    precondition(QwenLocalModelManager.shared.requiresSelection(owner.settings))
+    press()
+    guard case .fallback(let model, _, _, let hint?, true, _, _) = vm.state, vm.clickableError == model else {
+      preconditionFailure("A missing model card does not open its setting")
+    }
+    precondition(hint == L("点按打开“\(StudioPage.recognition.label)”", "Click to open \(StudioPage.recognition.label)"))
+    vm.onErrorClick?(secure)
+    precondition(opened.isEmpty && vm.isPresented)
+    vm.onErrorClick?(model)
+    vm.onErrorClick?(model)
+    precondition(opened == [.recognition] && !vm.isPresented)
+    print("Failure cards: next steps; a click opens the setting that fixes the failure")
+  }
+
   // Escape while recognizing or polishing cancels the work and any later insert.
   @MainActor private static func escapeWhileProcessing() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -891,7 +928,10 @@ enum AudioLifecycleTests {
       coordinator.testRejectCopy = false
       precondition(vm.copyFallback(id: id) && board.string(forType: .string) == "测试草稿")
       var openings = 0
-      coordinator.onRequestOpenHistory = { openings += 1 }
+      coordinator.onRequestOpenPage = { page in
+        precondition(page == .home)
+        openings += 1
+      }
       let oldAction = vm.onFallbackAction
       let next = await coordinator.testFinishRecording(prep, asr: Transcript { "下一条" }, activations: [], secure: false)
       try? await Task.sleep(for: .milliseconds(350))

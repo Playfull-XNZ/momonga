@@ -48,7 +48,7 @@ final class DictationCoordinator: ObservableObject {
   }
   @Published var micAuthStatus: AVAuthorizationStatus
 
-  var onRequestOpenHistory: (() -> Void)?
+  var onRequestOpenPage: ((StudioPage) -> Void)?
 
   private let hotKeyManager: HotKeyManager
   private let imkBridge: IMKBridgeClient
@@ -75,6 +75,8 @@ final class DictationCoordinator: ObservableObject {
   private var interruptedToken: UUID?
   // The stand-in microphone the HUD last named.
   private var announcedStandIn: String?
+  // The failure card on screen that opens its fix when clicked.
+  private var failureFix: (card: UUID, fix: FailureFix)?
   // Idle display sleep would lock the screen mid-sentence. Held while recording, and only then.
   private var displayActivity: NSObjectProtocol?
 
@@ -217,6 +219,7 @@ final class DictationCoordinator: ObservableObject {
     hud.testOffscreen = true
     return hud.viewModel
   }
+  func testSetupCallbacks() { setupCallbacks() }
   func testShortcut(_ events: [HotKeyRouter.Event]) {
     for event in events {
       switch event {
@@ -1179,10 +1182,11 @@ final class DictationCoordinator: ObservableObject {
       case .retry: self.retryCommitFallback()
       case .history:
         self.dismissFallbackAndHideHUD(matching: fallbackID)
-        self.onRequestOpenHistory?()
+        self.onRequestOpenPage?(.home)
       case .dismiss: self.dismissFallbackAndHideHUD(matching: fallbackID)
       }
     }
+    hud.viewModel.onErrorClick = { [weak self] card in self?.openFix(card: card) }
 
     let gate = audioGate
     audioRecorder.onPCMChunk = { chunk in
@@ -1305,23 +1309,16 @@ final class DictationCoordinator: ObservableObject {
     // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
     guard audioGate.beginSession() else {
       shortcutSession = .idle
-      hud.showFallback(
-        text: L("当前位于密码框等受保护区域，无法自动填入。", "Cannot insert into a password or secure input field."),
-        title: L("安全输入保护", "Secure Input Active"),
-        isError: true,
-        placement: settings.hudScreenPlacement,
-        autoDismissSeconds: 3.5
-      )
+      showFailure(L("当前位于密码框等受保护区域，无法听写。离开后再试。", "Can't dictate in a password or other secure field. Leave it and try again."),
+                  title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
       return
     }
 
     if settings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(settings) {
       shortcutSession = .idle
       audioGate.reset()
-      hud.showFallback(
-        text: L("请在“语音识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Speech Recognition."),
-        title: L("本地模型不可用", "Model Unavailable"),
-        isError: true, placement: settings.hudScreenPlacement, autoDismissSeconds: 4.5)
+      showFailure(L("请在“语音识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Speech Recognition."),
+                  title: L("本地模型不可用", "Model Unavailable"), fix: .recognition)
       return
     }
 
@@ -1383,7 +1380,7 @@ final class DictationCoordinator: ObservableObject {
           self.diagnostics?.capture(.audioFailed, target: originalBundle)
           self.abortWithError(
             L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。", "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
-            title: L("需要麦克风权限", "Microphone Access Required")
+            title: L("需要麦克风权限", "Microphone Access Required"), fix: .microphoneAccess
           )
           return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
         }
@@ -1403,7 +1400,7 @@ final class DictationCoordinator: ObservableObject {
       } catch {
         if self.sessionToken == id, self.isRecordingSessionActive, !Task.isCancelled {
           self.diagnostics?.capture(.audioFailed, target: originalBundle)
-          self.abortWithError(error.localizedDescription)
+          self.abortWithError(error.localizedDescription, fix: .microphone)
         }
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: error)
       }
@@ -1423,7 +1420,7 @@ final class DictationCoordinator: ObservableObject {
           guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
           if owner.recoverableDraft.isEmpty {
             owner.diagnostics?.capture(.recognitionFailed, target: owner.sessionTargetBundle)
-            owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"))
+            owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"), fix: .recognition)
           } else {
             owner.stopAndCommitSession()
           }
@@ -1467,7 +1464,7 @@ final class DictationCoordinator: ObservableObject {
       if self.isRecordingSessionActive {
         if let error {
           self.diagnostics?.capture(.recognitionFailed, target: originalBundle)
-          self.abortWithError(error.localizedDescription)
+          self.abortWithError(error.localizedDescription, fix: .recognition)
         } else if self.audioGate.markReadyAndFlush() {
           self.diagnostics?.record(.voiceReady)
         } else if !self.abortIfSecure() {
@@ -1546,7 +1543,7 @@ final class DictationCoordinator: ObservableObject {
       self.diagnostics?.capture(.audioFailed, target: self.sessionTargetBundle)
       let draft = self.recoverableDraft
       guard let prep = self.preparedContext, !draft.isEmpty else {
-        self.abortWithError(message)
+        self.abortWithError(message, fix: .microphone)
         return
       }
       self.cancelActiveSession()
@@ -1666,7 +1663,7 @@ final class DictationCoordinator: ObservableObject {
     guard audioGate.blockIfSecure(reason: reason) else { return false }
     latestPartialText = ""
     abortWithError(
-      L("当前位于密码框等受保护区域，已停止听写。", "Dictation stopped because secure input is active."),
+      L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again."),
       title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
     return true
   }
@@ -1760,13 +1757,8 @@ final class DictationCoordinator: ObservableObject {
       if let p = prepSnapshot {
         imkBridge.restore(p)
       }
-      hud.showFallback(
-        text: L("请检查麦克风是否已静音，或确认已选择正确的输入设备。", "Check that your microphone is not muted and the right input device is selected."),
-        title: L("未检测到声音", "No Audio Detected"),
-        isError: true,
-        placement: currentSettings.hudScreenPlacement,
-        autoDismissSeconds: 3.0
-      )
+      showFailure(L("请检查麦克风是否已静音，或确认已选择正确的输入设备。", "Check that your microphone is not muted and the right input device is selected."),
+                  title: L("未检测到声音", "No Audio Detected"), fix: .microphone)
       return
     }
 
@@ -1824,10 +1816,7 @@ final class DictationCoordinator: ObservableObject {
       guard let prep = effectivePrep else {
         effectiveASR?.cancel()
         self.diagnostics?.capture(.audioFailed, target: targetBundle)
-        self.hud.showFallback(
-          text: Self.microphoneNotReady,
-          title: L("听写未完成", "Dictation Failed"), isError: true,
-          placement: currentSettings.hudScreenPlacement, autoDismissSeconds: 3.5)
+        self.showFailure(Self.microphoneNotReady, autoDismissSeconds: 3.5)
         return
       }
 
@@ -1854,9 +1843,9 @@ final class DictationCoordinator: ObservableObject {
         if !draft.isEmpty {
           self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs)
         } else {
-          let message = error is CancellationError ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription
-          self.hud.showFallback(text: message, title: L("语音识别失败", "Recognition Failed"),
-                                isError: true, placement: currentSettings.hudScreenPlacement)
+          let cancelled = error is CancellationError
+          self.showFailure(cancelled ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription,
+                           title: L("语音识别失败", "Recognition Failed"), fix: cancelled ? nil : .recognition)
         }
         return
       }
@@ -1873,8 +1862,7 @@ final class DictationCoordinator: ObservableObject {
         self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         let draft = self.recoverableDraft
         if draft.isEmpty {
-          self.hud.showFallback(text: L("未识别到文字，请重试。", "No speech recognized. Please try again."),
-            title: L("听写未完成", "Dictation Failed"), isError: true, placement: currentSettings.hudScreenPlacement)
+          self.showFailure(L("未识别到文字，请重试。", "No speech recognized. Please try again."))
         } else {
           self.saveInterruptedDraft(draft, prep: prep, detail: "empty_result", audioDurationMs: stopRes.audioDurationMs)
         }
@@ -2052,16 +2040,43 @@ final class DictationCoordinator: ObservableObject {
   private func abortWithError(
     _ message: String,
     title: String = L("听写未完成", "Dictation Failed"),
+    fix: FailureFix? = nil,
     autoDismissSeconds: TimeInterval = 4.5
   ) {
     invalidateSession()
-    hud.showFallback(
-      text: message,
-      title: title,
-      isError: true,
-      placement: settings.hudScreenPlacement,
-      autoDismissSeconds: autoDismissSeconds
-    )
+    showFailure(message, title: title, fix: fix, autoDismissSeconds: autoDismissSeconds)
+  }
+
+  /// The setting that fixes a failure. Clicking the failure card opens it.
+  enum FailureFix { case microphoneAccess, microphone, recognition }
+
+  /// Where each fix lives; nil is the microphone pane of System Settings. Pages move here, not at the failures.
+  private static func page(for fix: FailureFix) -> StudioPage? {
+    switch fix {
+    case .microphoneAccess: nil
+    case .microphone, .recognition: .recognition
+    }
+  }
+
+  /// Every failure card goes through here. The message says what happened and what to do next.
+  /// When a setting fixes it, the card names the setting and opens it when clicked.
+  private func showFailure(_ message: String, title: String = L("听写未完成", "Dictation Failed"),
+                           fix: FailureFix? = nil, autoDismissSeconds: TimeInterval = 4.5) {
+    let hint = fix.map { fix in
+      Self.page(for: fix).map { L("点按打开“\($0.label)”", "Click to open \($0.label)") }
+        ?? L("点按打开系统设置", "Click to open System Settings")
+    }
+    let card = hud.showFallback(text: message, title: title, hint: hint, isError: true, clickable: fix != nil,
+                                placement: settings.hudScreenPlacement,
+                                autoDismissSeconds: fix == nil ? autoDismissSeconds : 8)
+    failureFix = fix.map { (card, $0) }
+  }
+
+  private func openFix(card: UUID) {
+    guard let shown = failureFix, shown.card == card else { return }
+    failureFix = nil
+    hud.hideIfFallback(id: card)
+    if let page = Self.page(for: shown.fix) { onRequestOpenPage?(page) } else { SystemLinks.openMicrophonePrivacy() }
   }
 
   private func canRetryInsert(reason: String, bundleID: String, pid: pid_t) -> Bool {
