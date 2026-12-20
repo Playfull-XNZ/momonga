@@ -5,9 +5,9 @@
 #include <string.h>
 
 // A new install that Momonga's own code set up, with the real pinned schemes. Every
-// 词库 gets the same settings: the backtick types 「·」, nine candidates a page, Shift
-// and Caps Lock commit the code and switch to English, and emoji wherever the scheme
-// has emoji data.
+// 词库 gets the same settings: Shift+space reaches the app, the backtick types 「·」,
+// nine candidates a page, Shift and Caps Lock commit the code and switch to English,
+// and emoji wherever the scheme has emoji data.
 enum { kShift = 1 << 0, kRelease = 1 << 30, kShiftL = 0xffe1, kShiftR = 0xffe2 };
 
 static RimeApi *api;
@@ -70,6 +70,11 @@ static int check(const char *schema) {
   if (!api->get_current_schema(session, current, sizeof current) || strcmp(current, schema))
     return fail("wrong schema");
   api->set_option(session, "ascii_mode", False);
+  // V2-T5-6: 万象 bound Shift+space to "next scheme" even with nothing typed.
+  if (api->process_key(session, ' ', kShift) || api->process_key(session, ' ', kShift | kRelease) ||
+      !committed(NULL)) return fail("Shift+space did not reach the app");
+  if (!api->get_current_schema(session, current, sizeof current) || strcmp(current, schema))
+    return fail("Shift+space switched the scheme");
   // V2-T5-5: nine candidates a page and emoji on. Check before anything is typed:
   // 万象 puts a space before English that follows English it committed.
   int pinyin = !strcmp(schema, "luna_pinyin_simp");

@@ -56,6 +56,7 @@ final class RimeConfigManager: Sendable {
     manager.migrateAppearanceIfNeeded()
     #if !MOMONGA_TESTS
     manager.seedNewInstall()
+    Task.detached(priority: .utility) { await manager.freeShiftSpace() }
     #endif
     return manager
   }()
@@ -256,6 +257,20 @@ final class RimeConfigManager: Sendable {
         let after = try RimeDefaults.seeding(groups, into: before)
         if after != before { try after.write(to: url, atomically: true, encoding: .utf8) }
       }
+    }
+  }
+
+  /// Applies `RimeDefaults.freeingShiftSpace` to a 万象 installed before Momonga had it.
+  /// nil: nothing to change.
+  @discardableResult
+  func freeShiftSpace() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      guard let schema = try? String(contentsOf: self.wanxiangSchemaURL, encoding: .utf8),
+            let before = try? self.readText(self.wanxiangCustomURL, fallback: ""),
+            let after = try? RimeDefaults.freeingShiftSpace(in: before, schema: schema), after != before
+      else { return nil }
+      do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
+      catch { return .failed }
     }
   }
 

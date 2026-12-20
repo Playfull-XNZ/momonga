@@ -237,7 +237,7 @@ struct WanxiangInstall: Sendable {
       try edit("wanxiang.custom.yaml") { text in
         var text = try PinyinScheme.configuringGrammar(in: text, installed: installed)
         if firstInstall { text = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: schema), into: text) }
-        return text
+        return try RimeDefaults.freeingShiftSpace(in: text, schema: schema)
       }
     }
   }

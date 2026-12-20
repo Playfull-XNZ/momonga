@@ -1339,8 +1339,9 @@ unrelated:
     print("Input settings: immediate saving, merged edits, refused and deferred deployments passed")
   }
 
-  // V2-T5-4, V2-T5-5: a new install starts with the same settings in every 词库. A choice
-  // already in a file stays, and a folder another input method used keeps what it has.
+  // V2-T5-4, V2-T5-5, V2-T5-6: a new install starts with the same settings in every 词库.
+  // A choice already in a file stays, a folder another input method used keeps what it
+  // has, and 万象 lets Shift+space reach the app.
   private static func verifyNewInstall(_ home: URL) async throws {
     let fm = FileManager.default
     func folder(_ name: String) throws -> (home: URL, rime: URL) {
@@ -1403,7 +1404,44 @@ unrelated:
     let page = values(used.rime.appendingPathComponent("default.custom.yaml"))
     precondition(reset == .applied && dot["'punctuator/full_shape/`'"] == "'·'" && page["menu/page_size"] == "9")
 
-    print("New installs: same settings in every scheme, kept choices and reset passed")
+    // The binding is found in the schema's own list, whatever its style. The patch
+    // follows the schema when an update moves it and leaves the user's own keys alone.
+    func schema(_ extra: String = "") -> String {
+      "switches: []\nkey_binder:\n  import_preset: default\n  bindings:\n" + extra
+        + "    - {when: has_menu, accept: minus, send: Page_Up}\n"
+        + "    #- {when: always, accept: Shift+space, select: other}\n"
+        + "    - when: composing\n      accept: Tab\n      send: Control+Right\n"
+        + "    - {when: always, accept: \"Shift+space\", select: .next}  # next\n"
+        + "editor:\n  bindings:\n    - {when: always, accept: Shift+space, select: .next}\n"
+    }
+    let moved = schema("    - {when: always, accept: Control+Shift+space, select: .next}\n")
+    precondition(RimeDefaults.shiftSpaceBindings(in: schema()) == [2] && RimeDefaults.shiftSpaceBindings(in: moved) == [3])
+    let freed = try RimeDefaults.freeingShiftSpace(in: "", schema: schema())
+    precondition(freed == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n")
+    let again = try RimeDefaults.freeingShiftSpace(in: freed, schema: schema())
+    precondition(again == freed)
+    let followed = try RimeDefaults.freeingShiftSpace(in: freed, schema: moved)
+    precondition(followed == "patch:\n  key_binder/bindings/@3/when: never  # Momonga\n")
+    let dropped = try RimeDefaults.freeingShiftSpace(in: followed, schema: "key_binder:\n  bindings: []\n")
+    precondition(dropped == "patch: {}\n")
+    for own in ["patch:\n  key_binder/bindings/@2/when: always\n", "patch:\n  \"key_binder/bindings\": []\n",
+                "patch:\n  key_binder:\n    bindings: []\n"] {
+      let kept = try RimeDefaults.freeingShiftSpace(in: own, schema: schema())
+      precondition(kept == own)
+    }
+
+    // A 万象 installed before this fix gets the patch once, at launch, and deploys it.
+    let earlier = try folder("shift-space")
+    let custom = earlier.rime.appendingPathComponent("wanxiang.custom.yaml")
+    try Data(schema().utf8).write(to: earlier.rime.appendingPathComponent("wanxiang.schema.yaml"))
+    try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: custom)
+    let asked = OSAllocatedUnfairLock(initialState: 0)
+    let repair = RimeConfigManager(home: earlier.home, request: { asked.withLock { $0 += 1 }; return true })
+    let first = await repair.freeShiftSpace()
+    let second = await repair.freeShiftSpace()
+    precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
+    precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
+    print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
   }
 
   private static func verifyOnboardingGuide() {

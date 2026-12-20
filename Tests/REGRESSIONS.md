@@ -108,6 +108,7 @@
 | `V2-T5-3` | 性质 | 去掉每页候选、翻页键和记住新词后，旧版本或其他 Mac 的同步资料仍带这些设置。应忽略它们，其余设置照常同步 | core · ProfilePreferencesTests、ProfileSyncTests |
 | `V2-T5-4` | 性质 | 新装后按反引号，万象曾进入反查，内置拼音曾进入笔画反查。三个词库都应直接打出「·」，已有的选择保留 | core · verifyNewInstall，schemes · defaults（真实方案） |
 | `V2-T5-5` | 性质 | 新装默认在三个词库一致：左右 Shift 与 Caps Lock 输入字母并切到英文，每页 9 个候选，万象和雾凇显示 Emoji。只补文件里还没有的设置，用过的 Rime 文件夹保持原样，下载中的万象预先显示首次安装后的设置，恢复默认给出同样的设置 | core · verifyNewInstall、SetupProperties.defaultsAndReset，schemes · defaults（真实方案） |
+| `V2-T5-6` | 性质 | 万象把 Shift+空格绑定为“下一个方案”，什么都没打时也吞掉这个键，而小飞鼠只列一个方案。安装和启动时按方案自带的按键列表关掉这一项，方案更新挪动位置时跟着改，用户自己写的同一设置不动 | core · verifyNewInstall，schemes · defaults（真实万象） |
 
 ## 后续改动的回归点
 

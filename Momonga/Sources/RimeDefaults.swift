@@ -55,6 +55,63 @@ enum RimeDefaults {
     return missing.isEmpty ? text : try RimePatchText.applying(missing.reversed(), to: text)
   }
 
+  private static let off = "never  # Momonga"
+
+  /// 万象 binds Shift+space to the next scheme, even with nothing typed. Momonga lists one
+  /// scheme, so the key did nothing and never reached the app. This switches each such
+  /// binding off and follows the schema when an update moves it. To keep the binding, set
+  /// the same key yourself: a key Momonga didn't write stays as it is.
+  static func freeingShiftSpace(in custom: String, schema: String) throws -> String {
+    let keys = Set(RimePatchText.values(in: custom).keys.map(bare))
+    // A list of the user's own replaces the schema's, so its positions mean something else.
+    guard !keys.contains("key_binder"), !keys.contains("key_binder/bindings") else { return custom }
+    let wanted = shiftSpaceBindings(in: schema).map { "key_binder/bindings/@\($0)" }
+    let ours = custom.components(separatedBy: "\n").compactMap { line -> String? in
+      let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard line.hasPrefix(" "), text.hasPrefix("key_binder/bindings/@"), text.hasSuffix(": " + off) else { return nil }
+      return String(text.dropLast(off.count + 2))
+    }
+    var edits: Edits = ours.filter { !wanted.contains(String($0.dropLast("/when".count))) }.map { ($0, nil) }
+    for item in wanted where !keys.contains(where: { $0 == item || $0.hasPrefix(item + "/") }) {
+      edits.append((item + "/when", off))
+    }
+    return edits.isEmpty ? custom : try RimePatchText.applying(edits, to: custom)
+  }
+
+  /// Positions in the schema's own `key_binder/bindings` list that select a scheme on Shift+space.
+  static func shiftSpaceBindings(in schema: String) -> [Int] {
+    let lines = schema.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    guard let start = lines.firstIndex(where: { YAMLScalar.withoutComment($0) == "key_binder:" }) else { return [] }
+    var childIndent: Int?
+    var listIndent: Int?
+    var bindings: Int?
+    var items: [String] = []
+    for line in lines[(start + 1)...] {
+      let text = YAMLScalar.withoutComment(line)
+      if text.isEmpty { continue }
+      let indent = line.prefix { $0 == " " }.count
+      if indent == 0 { break }
+      if childIndent == nil { childIndent = indent }
+      if let list = listIndent {
+        if indent == list, text.hasPrefix("-") { items.append(text) }
+        else if indent > list { items[items.count - 1] += "," + text }
+        else { break }
+      } else if let key = bindings {
+        guard indent >= key, text.hasPrefix("-") else { break }
+        listIndent = indent
+        items.append(text)
+      } else if indent == childIndent, text == "bindings:" {
+        bindings = indent
+      }
+    }
+    return items.indices.filter { index in
+      let fields = items[index].components(separatedBy: CharacterSet(charactersIn: "{},-"))
+        .map { $0.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "'", with: "")
+                 .trimmingCharacters(in: .whitespaces) }
+      return fields.contains("accept: Shift+space") && fields.contains { $0.hasPrefix("select:") }
+    }
+  }
+
   private static func bare(_ key: String) -> String {
     key.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
   }

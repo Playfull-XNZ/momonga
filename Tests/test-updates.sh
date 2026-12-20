@@ -8,7 +8,7 @@ mkdir -p "$TMP/backup/app" "$TMP/schema/dicts" "$TMP/nightly"
 printf '{}' > "$TMP/backup/app/settings.json"
 printf '18.4.1\n' > "$TMP/schema/version.txt"
 printf 'import_tables:\n' > "$TMP/schema/wanxiang.dict.yaml"
-printf 'schema:\n' > "$TMP/schema/wanxiang.schema.yaml"
+printf 'schema:\nkey_binder:\n  bindings:\n    - {when: always, accept: Shift+space, select: .next}\n' > "$TMP/schema/wanxiang.schema.yaml"
 printf 'template' > "$TMP/schema/custom_phrase.dict.yaml"
 printf 'ignored' > "$TMP/schema/README.md"
 for name in abbrev cuoyin diming duoyin en jichu mingren mixed t9_abbrev yiren zi; do
@@ -135,10 +135,10 @@ func install(_ asset: RemoteAssetInfo, _ kind: CloudUpdateKind) throws -> Wanxia
 _ = try install(base, .wanxiangSchema)
 precondition(read("rime/README.md") == nil)
 precondition(read("rime/custom_phrase.dict.yaml") == "template")
-// V2-T5-4, V2-T5-5: a first install starts with emoji and 「·」. An update keeps what
-// the user chose since.
+// V2-T5-4..6: a first install starts with emoji, 「·」 and Shift+space left to the app.
+// An update keeps what the user chose since.
 let firstPatch = read("rime/wanxiang.custom.yaml") ?? ""
-for line in ["switches/@3/reset: 1", "'punctuator/half_shape/`': '·'"] {
+for line in ["switches/@3/reset: 1", "'punctuator/half_shape/`': '·'", "key_binder/bindings/@0/when: never  # Momonga"] {
   precondition(firstPatch.contains("  " + line + "\n"))
 }
 try Data(firstPatch.replacingOccurrences(of: "reset: 1", with: "reset: 0").utf8).write(to: file("rime/wanxiang.custom.yaml"))
