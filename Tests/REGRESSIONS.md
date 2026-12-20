@@ -154,6 +154,9 @@
 | V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
 | V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | `local-asr` 的 `WorkerProperties.py` 检查 Whisper 收到语言、Qwen3-ASR 不受影响；`ProviderTests.verifyAuditFixes` 检查语言取自本机听写语言 | 真实 Whisper 模型 |
 | V2-T4-11 新用户没走引导就开听写，落在需要密钥的豆包上，侧栏却显示「听写已就绪」 | `core` 的 `ProviderTests.verifyReadiness` 检查新设置默认用本机引擎、侧栏和首页按 `DictationReadiness` 显示缺密钥、缺登录、需下载和下载进度，模型下载完成前由 Apple 本地听写接手 | 真机侧栏随保存密钥、下载进度即时更新（见 `INVARIANTS.md#语音服务与本地模型`） |
+| V2-T4-12 本机模型下载中途断网就整体失败、要从头重下，下载超过一小时也会被强行中止 | `local-asr` 的 `LocalModelProperties.checkDownloads` 用本机测试服务器断开连接，检查从已下载的位置续传、服务器不支持续传时整段重下、连不上时立即报错，失败或完成后不留 `.part` 文件 | 真实网络下断开 Wi-Fi、合盖睡眠后继续下载；限速网络下下载超过一小时不中止 |
+| V2-T4-13 连不上 Hugging Face 时无法下载本机模型 | 同一测试检查 Hugging Face 连不上或过慢时改从 ModelScope 下载并沿用到其余文件，两处都失败时提示两个来源并清理暂存 | ModelScope 是否提供同样的文件（哈希不符会拒绝安装） |
+| V2-T4-14 下载或配置途中退出，暂存文件一直占用空间 | 同一测试检查下次启动时只删除以运行编号命名的暂存文件夹，其他文件夹保留 | — |
 
 ## 输入源恢复的反例与局部证明
 
