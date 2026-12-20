@@ -188,6 +188,24 @@ final class DictationCoordinator: ObservableObject {
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
   let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
+  /// Stands in for microphone startup. `testPrepared` counts startups that reached the
+  /// recognizer and input method, which tests never touch.
+  var testStartCapture: (() async -> Void)?
+  var testPrepared = 0
+  func testHUDOffscreen() -> HUDViewModel {
+    hud.testOffscreen = true
+    return hud.viewModel
+  }
+  func testShortcut(_ events: [HotKeyRouter.Event]) {
+    for event in events {
+      switch event {
+      case .press(let key, let time): handleHotKeyPressed(key, eventTime: time)
+      case .release(let key, let time): handleHotKeyReleased(key, eventTime: time, cancelled: false)
+      case .cancel(let key, let time): handleHotKeyReleased(key, eventTime: time, cancelled: true)
+      case .escape: handleEscapePressed()
+      }
+    }
+  }
 
   enum TimerLimit: CaseIterable { case silence, duration }
 
@@ -1214,28 +1232,33 @@ final class DictationCoordinator: ObservableObject {
     if fallback != nil { dismissFallbackAndHideHUD() }
     let action = shortcutSession.press(key, mode: settings.effectiveTrigger(for: key),
                                        now: eventTime)
-    performShortcutAction(action, key: key)
+    performShortcutAction(action, key: key, at: eventTime)
   }
 
   private func handleHotKeyReleased(_ key: HotKeySpec, eventTime: TimeInterval, cancelled: Bool) {
     let action = shortcutSession.release(key, now: eventTime,
                                          hasText: !latestPartialText.isEmpty, cancelled: cancelled)
-    performShortcutAction(action, key: key)
+    performShortcutAction(action, key: key, at: eventTime)
   }
 
-  private func performShortcutAction(_ action: DictationShortcutSession.Action, key: HotKeySpec) {
+  private func performShortcutAction(_ action: DictationShortcutSession.Action, key: HotKeySpec, at time: TimeInterval) {
     switch action {
     case .ignore: break
     case .start:
       diagnostics?.record(.voiceShortcut)
-      startRecordingSession(handsFreeLocked: shortcutSession.handsFree, triggeredByFn: key.isStandaloneFn)
+      startRecordingSession(triggeredByFn: key.isStandaloneFn, pressedAt: time)
     case .lock: hud.updateRecording(isHandsFreeLocked: true)
     case .finish: stopAndCommitSession()
     case .cancel: cancelActiveSession()
     }
   }
 
-  private func startRecordingSession(handsFreeLocked: Bool, triggeredByFn: Bool) {
+  /// Fn is also a modifier: Fn+arrows, Fn+Delete and Fn+F-keys. Its press is confirmed after 45 ms,
+  /// often before the other key goes down. Capture starts at once, but the sound, the HUD and the
+  /// input method wait until this long after Fn went down, so a chord cancels without a trace.
+  static let fnChordWindow: TimeInterval = 0.15
+
+  private func startRecordingSession(triggeredByFn: Bool, pressedAt: TimeInterval) {
     sessionStartUptime = ProcessInfo.processInfo.systemUptime
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
@@ -1286,14 +1309,13 @@ final class DictationCoordinator: ObservableObject {
     sessionStartTime = Date()
     hotKeyManager.registerTemporaryEscape()
 
-    if settings.soundFeedbackEnabled { AudioFeedback.playStart() }
-
-    hud.showRecording(
-      partialText: "",
-      isHandsFreeLocked: handsFreeLocked,
-      startedAt: sessionStartTime,
-      placement: settings.hudScreenPlacement
-    )
+    let revealAt = triggeredByFn ? pressedAt + Self.fnChordWindow : 0
+    let quiet = revealAt - ProcessInfo.processInfo.systemUptime
+    if quiet > 0 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + quiet) { [weak self] in self?.revealRecording(id) }
+    } else {
+      revealRecording(id)
+    }
 
     let currentSettings = settings
     activeStartTask?.cancel()
@@ -1302,6 +1324,15 @@ final class DictationCoordinator: ObservableObject {
             !self.abortIfSecure() else {
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
       }
+      #if MOMONGA_TESTS
+      guard let capture = self.testStartCapture else { preconditionFailure("Unexpected microphone startup") }
+      await capture()
+      guard await self.waitOutFnChord(until: revealAt, id: id) else {
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
+      }
+      self.testPrepared += 1
+      return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
+      #endif
 
       // 1. Ensure microphone permission if not yet determined
       if AudioRecorder.authorizationStatus() != .authorized {
@@ -1337,6 +1368,10 @@ final class DictationCoordinator: ObservableObject {
           self.abortWithError(error.localizedDescription)
         }
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: error)
+      }
+
+      guard await self.waitOutFnChord(until: revealAt, id: id) else {
+        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
       }
 
       // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
@@ -1403,6 +1438,20 @@ final class DictationCoordinator: ObservableObject {
       }
       return StartSessionOutcome(prep: prep, asr: asr, asrStartError: error)
     }
+  }
+
+  private func revealRecording(_ id: UUID) {
+    guard sessionToken == id, isRecordingSessionActive else { return }
+    if settings.soundFeedbackEnabled { AudioFeedback.playStart() }
+    hud.showRecording(isHandsFreeLocked: shortcutSession.handsFree, startedAt: sessionStartTime,
+                      placement: settings.hudScreenPlacement)
+  }
+
+  /// Keeps the recognizer and the input method untouched until an Fn chord had its chance to cancel.
+  private func waitOutFnChord(until revealAt: TimeInterval, id: UUID) async -> Bool {
+    let delay = revealAt - ProcessInfo.processInfo.systemUptime
+    if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+    return sessionToken == id && !Task.isCancelled
   }
 
   // Streaming providers can emit the first words inside finish(). Capture them

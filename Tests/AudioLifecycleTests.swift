@@ -45,6 +45,7 @@ enum AudioLifecycleTests {
   @MainActor static func run() async throws {
     AudioPauseTests.run()
     historyRetention()
+    await fnChords()
     secureInput()
     secureDuringFlush()
     await revokePendingPolish()
@@ -588,6 +589,66 @@ enum AudioLifecycleTests {
       }
     }
     print("Voice: uninterrupted target receives one final even after a missing preview reply")
+  }
+
+  // Fn also works as a modifier. A chord must end without a sound, a HUD or an input method
+  // change, while a plain hold or tap still shows the HUD within 150 ms of Fn going down.
+  @MainActor private static func fnChords() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: home))
+    owner.settings.dictationEnabled = true
+    owner.settings.soundFeedbackEnabled = false
+    owner.settings.asrProvider = .appleSpeech
+    owner.testStartCapture = {}
+    let vm = owner.testHUDOffscreen()
+    let fn = CGEventFlags.maskSecondaryFn
+    func router() -> HotKeyRouter {
+      var router = HotKeyRouter()
+      precondition(router.register([.fnSpec]) { _, _ in noErr }.isEmpty)
+      return router
+    }
+    func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+    func wait(until time: TimeInterval) async {
+      let delay = time - now()
+      if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+    }
+    // Fn+arrows, Fn+Delete and Fn+F-keys: the other key goes down after the 45 ms press.
+    for keyAt in [0.05, 0.08, 0.12] {
+      var keys = router()
+      let start = now()
+      owner.testShortcut(keys.update(flags: fn, now: start, keyIdle: 60, source: .event))
+      let press = keys.update(flags: fn, now: start + 0.05, keyIdle: 60, source: .poll)
+      precondition(press == [.press(.fnSpec, start)])
+      owner.testShortcut(press)
+      precondition(owner.isRecording && !vm.isPresented, "Fn showed the HUD before a chord could cancel it")
+      await wait(until: start + keyAt)
+      let at = max(now(), start + keyAt)
+      let cancel = keys.update(flags: fn, now: at, keyIdle: at - start - keyAt, source: .poll)
+      precondition(cancel == [.cancel(.fnSpec, at)])
+      owner.testShortcut(cancel)
+      owner.testShortcut(keys.update(flags: [], now: at + 0.05, keyIdle: 0.05, source: .event))
+      await wait(until: start + 0.3)
+      precondition(!vm.isPresented && vm.state == .hidden && !owner.isRecording && owner.history.isEmpty)
+      precondition(owner.testPrepared == 0, "An Fn chord reached the input method")
+    }
+    // A hold and a quick tap still show the HUD, 150 ms after Fn went down.
+    for tap in [false, true] {
+      var keys = router()
+      let start = now()
+      owner.testShortcut(keys.update(flags: fn, now: start, keyIdle: 60, source: .event))
+      owner.testShortcut(keys.update(flags: tap ? [] : fn, now: start + (tap ? 0.03 : 0.05), keyIdle: 60,
+                                     source: tap ? .event : .poll))
+      precondition(owner.isRecording && !vm.isPresented)
+      await wait(until: start + 0.25)
+      guard case .recording(_, let locked, _) = vm.state, vm.isPresented, locked == tap else {
+        preconditionFailure("Fn hold or tap did not show the HUD")
+      }
+      precondition(owner.testPrepared == (tap ? 2 : 1))
+      owner.cancelActiveSession()
+    }
+    print("Fn: chords stay silent and invisible, holds and taps show the HUD within 150 ms")
   }
 
   @MainActor private static func historyRetention() {
