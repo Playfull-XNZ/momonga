@@ -49,7 +49,7 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   var fontPoint = 16
   var capsuleShowChevron = true
   var hideMenuStatusIcon = true
-  var hideStatusPopup = true
+  var hideStatusPopup = false
   var mode: Mode = .system
   var accent: Accent = .system
   var shape: Shape = .capsule

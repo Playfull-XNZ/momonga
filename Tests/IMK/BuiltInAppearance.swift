@@ -86,7 +86,7 @@ enum BuiltInAppearance {
     let config = root.appendingPathComponent("squirrel.custom.yaml")
     let original = try Data(contentsOf: config)
     var chosen = CandidateAppearance(capsulePlacement: "inline_right", capsuleWidth: 530, fontPoint: 24)
-    chosen.hideStatusPopup = false
+    chosen.hideStatusPopup = true
     try chosen.save(in: root)
     precondition(CandidateAppearance.load() == chosen)
     precondition(FileManager.default.contents(atPath: config.path) == original)
@@ -94,6 +94,8 @@ enum BuiltInAppearance {
     // Without a file the system accent applies. A file that names no accent,
     // or only a former custom swatch, keeps the blue it was shown in.
     precondition(CandidateAppearance().accent == .system && chosen.accent == .system)
+    // The 中/英 hint is on unless a saved file turns it off.
+    precondition(!CandidateAppearance().hideStatusPopup)
     var fields = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
     for accent in [nil, "custom"] as [String?] {
       fields["accent"] = accent

@@ -571,8 +571,14 @@ extension SquirrelPanel {
     (position, endPosition) = (saved.1, saved.2)
     applyAppearance(saved.0)
     hide()
+    // Reports outside a switch the person makes, such as those on activation, are dropped.
+    updateStatus(long: "中文", short: "中")
+    precondition(!hasPendingStatusMessage)
+    acceptingStatus { updateStatus(long: "中文", short: "中") }
+    discardPendingStatus()
+    precondition(!hasPendingStatusMessage)
     for _ in 0...2 {
-      updateStatus(long: "中文", short: "中")
+      acceptingStatus { updateStatus(long: "中文", short: "中") }
       precondition(hasPendingStatusMessage)
       updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
       precondition(isVisible && isShowingStatusToast && !hasPendingStatusMessage)
@@ -582,7 +588,7 @@ extension SquirrelPanel {
       applyAppearance(saved.0)
       updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: false)
       precondition(statusTimer === timer && isVisible)
-      updateStatus(long: "ABC", short: "A")
+      acceptingStatus { updateStatus(long: "ABC", short: "A") }
       hide()
       precondition(!hasPendingStatusMessage && !timer.isValid && !isShowingStatusToast && !isVisible && ignoresMouseEvents)
     }
@@ -593,7 +599,7 @@ extension SquirrelPanel {
           let old = statusTimer
           switch action {
           case .message:
-            updateStatus(long: "中文", short: "中")
+            acceptingStatus { updateStatus(long: "中文", short: "中") }
             updateDynamicCapsule(rows: [], expanded: false, activeRow: 0, activeCol: 0,
                                  scrollTopRow: 0, hasMoreCandidates: false)
           case .candidates, .expanded:

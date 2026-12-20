@@ -245,26 +245,31 @@ final class SquirrelInputController: IMKInputController {
       let wasAscii = rimeAPI.get_option(session, "ascii_mode")
       var anyHandled = false
 
-      if trackedChanges.contains(.capsLock) {
-        // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
-        if processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue) {
-          anyHandled = true
+      // macOS shows its own indicator at the caret when Caps Lock changes,
+      // unless that is turned off. Never add a second one.
+      let hint = !trackedChanges.contains(.capsLock) || !Self.systemIndicatesCapsLock
+      announcingModeSwitch(hint) {
+        if trackedChanges.contains(.capsLock) {
+          // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
+          if processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue) {
+            anyHandled = true
+          }
         }
-      }
 
-      // Process releases first because some modifier releases arrive with the next keydown.
-      var buffer = [(keycode: UInt32, modifier: UInt32)]()
-      for flag in [NSEvent.ModifierFlags.shift, .control, .option, .command] where trackedChanges.contains(flag) {
-        let kc = rimeKeycode(for: flag)
-        if modifiers.contains(flag) {
-          buffer.append((keycode: kc, modifier: rimeModifiers))
-        } else {
-          buffer.insert((keycode: kc, modifier: rimeModifiers | kReleaseMask.rawValue), at: 0)
+        // Process releases first because some modifier releases arrive with the next keydown.
+        var buffer = [(keycode: UInt32, modifier: UInt32)]()
+        for flag in [NSEvent.ModifierFlags.shift, .control, .option, .command] where trackedChanges.contains(flag) {
+          let kc = rimeKeycode(for: flag)
+          if modifiers.contains(flag) {
+            buffer.append((keycode: kc, modifier: rimeModifiers))
+          } else {
+            buffer.insert((keycode: kc, modifier: rimeModifiers | kReleaseMask.rawValue), at: 0)
+          }
         }
-      }
-      for (keycode, modifier) in buffer {
-        if processKey(keycode, modifiers: modifier) {
-          anyHandled = true
+        for (keycode, modifier) in buffer {
+          if processKey(keycode, modifiers: modifier) {
+            anyHandled = true
+          }
         }
       }
 
@@ -1744,8 +1749,24 @@ private extension SquirrelInputController {
     guard let enableASCII = notification.object as? Bool else { return }
     guard session != 0 && rimeAPI.find_session(session) else { return }
 
-    rimeAPI.set_option(session, "ascii_mode", enableASCII)
+    announcingModeSwitch { rimeAPI.set_option(session, "ascii_mode", enableASCII) }
     rimeUpdate()
+  }
+
+  // Switching between Chinese and English with Shift, Caps Lock or an explicit
+  // request may show a short hint. Activation, app rules and schema loads change
+  // modes without one, and so does a request that leaves the mode as it was.
+  private func announcingModeSwitch(_ allowed: Bool = true, _ body: () -> Void) {
+    guard allowed, let panel = NSApp.squirrelAppDelegate.panel else { body(); return }
+    let wasAscii = rimeAPI.get_option(session, "ascii_mode")
+    panel.acceptingStatus(body)
+    if rimeAPI.get_option(session, "ascii_mode") == wasAscii { panel.discardPendingStatus() }
+  }
+
+  // macOS 14 and later show the input source and Caps Lock state at the caret
+  // unless this indicator is turned off.
+  static var systemIndicatesCapsLock: Bool {
+    CFPreferencesCopyAppValue("TSMLanguageIndicatorEnabled" as CFString, kCFPreferencesAnyApplication) as? Bool ?? true
   }
 
   private func reportASCIIMode(_: Notification) {

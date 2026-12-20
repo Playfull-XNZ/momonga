@@ -35,6 +35,9 @@ final class SquirrelPanel: NSPanel {
   private var statusMessage = ""
   private var visibleStatus = ""
   private var statusTimer: Timer?
+  // Rime reports every option change, including those made on activation, by
+  // app rules and by loading a schema. Only a switch the person makes shows.
+  private var acceptsStatus = false
 
   // The same browser can have two windows at the same line height.
   // Use the stable start of the preedit, not its growing right edge.
@@ -287,7 +290,21 @@ final class SquirrelPanel: NSPanel {
     ignoresMouseEvents = false
   }
 
+  /// Lets a switch made while `body` runs show its hint. Rime reports options
+  /// synchronously, so reports at any other time are dropped.
+  func acceptingStatus(_ body: () -> Void) {
+    let outer = acceptsStatus
+    acceptsStatus = true
+    defer { acceptsStatus = outer }
+    body()
+  }
+
+  func discardPendingStatus() {
+    statusMessage = ""
+  }
+
   func updateStatus(long longMessage: String, short shortMessage: String) {
+    guard acceptsStatus else { return }
     statusMessage = shortMessage.isEmpty ? longMessage : shortMessage
   }
 
