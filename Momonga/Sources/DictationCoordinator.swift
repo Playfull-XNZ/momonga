@@ -792,6 +792,10 @@ final class DictationCoordinator: ObservableObject {
     return settings.hotKeys == keys
   }
 
+  /// A preset replaces every start key. Adding another key stays a separate capture step.
+  @discardableResult
+  func applyHotKeyPreset(_ spec: HotKeySpec) -> Bool { setHotKeys([spec]) }
+
   func suspendHotKeyForRecording() {
     capturingShortcut = true
     hotKeyManager.unregisterMain()

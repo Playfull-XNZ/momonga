@@ -477,8 +477,8 @@ struct HotKeyRecorderCard: View {
   }
 
   private func preset(_ spec: HotKeySpec, _ title: String) -> some View {
-    Button(title) { _ = coordinator.setHotKeys(shortcuts + [spec]) }
-      .disabled(shortcuts.contains(spec))
+    Button(title) { coordinator.applyHotKeyPreset(spec) }
+      .disabled(shortcuts == [spec])
   }
 
   private func start(_ newTarget: Target) {

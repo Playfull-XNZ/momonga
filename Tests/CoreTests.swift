@@ -42,6 +42,7 @@ enum CoreTests {
     HotKeyManagerTests.run()
     try verifyShortcutSettings()
     verifyShortcutSessions()
+    verifyHotKeyPresets()
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
     print("Provider, credential, final result and shortcut tests passed")
@@ -339,6 +340,19 @@ enum CoreTests {
     session = .idle
     precondition(session.press(.defaultSpec, mode: .smart, now: 0) == .start)
     precondition(session.release(.defaultSpec, now: 0.4, hasText: false, cancelled: false) == .finish)
+  }
+
+  @MainActor private static func verifyHotKeyPresets() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: root))
+    precondition(owner.setHotKeys([.defaultSpec, .fnSpec]))
+    // Picking a preset replaces every key; adding one stays an explicit step.
+    precondition(owner.applyHotKeyPreset(.rightOptionSpec) && owner.settings.hotKeys == [.rightOptionSpec])
+    precondition(owner.setHotKeys(owner.settings.hotKeys + [.fnSpec]))
+    precondition(owner.applyHotKeyPreset(.fnSpec) && owner.settings.hotKeys == [.fnSpec])
+    precondition(owner.applyHotKeyPreset(.defaultSpec) && owner.settings.hotKeys == [.defaultSpec])
   }
 
   private static func verifyAudio() {
