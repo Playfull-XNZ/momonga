@@ -585,7 +585,8 @@ final class RimeConfigManager: Sendable {
   /// and the input method deploys them when it starts.
   @discardableResult
   private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws -> Bool {
-    for (url, data) in files where url.pathExtension == "yaml" {
+    // An untouched file is not part of this change. Never let it block the save.
+    for (url, data) in files where url.pathExtension == "yaml" && (try? Data(contentsOf: url)) != data {
       try await validateYAML(data, for: url)
     }
 

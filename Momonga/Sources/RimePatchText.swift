@@ -112,7 +112,6 @@ enum RimePatchText {
   // Apply a transaction in one pass, preserving the first occurrence of a key and
   // the insertion order produced by prepending each missing key to the map.
   static func applying(_ changes: [(String, String?)], to text: String, asciiApps: [String]? = nil) throws -> String {
-    if changes.isEmpty && asciiApps == nil { return text }
     let edits = Dictionary(uniqueKeysWithValues: changes)
     let editsMenu = edits.keys.contains("menu/page_size")
     let newline = (editsMenu || asciiApps != nil) && text.contains("\r\n") ? "\r\n" : "\n"
@@ -134,7 +133,16 @@ enum RimePatchText {
     var seen = Set<String>()
     var paths = PatchKeys()
     var groups = Set<String>()
+    // A replaced or removed key takes its nested value lines with it. Leaving
+    // them behind would attach them to the new value and break the file.
+    var replacedIndent: Int?
     var updated = try lines[range].compactMap { line -> String? in
+      let depth = line.prefix { $0 == " " }.count
+      if let parent = replacedIndent {
+        if line.trimmingCharacters(in: .whitespaces).isEmpty { return line }
+        if depth > parent { return nil }
+        replacedIndent = nil
+      }
       guard line.hasPrefix(indent), let colon = line.firstIndex(of: ":") else { return line }
       let key = paths.resolve(String(line[..<colon].dropFirst(indent.count)), value: line[line.index(after: colon)...])
       if editsMenu && (key == "menu" || key == "menu/+") {
@@ -147,6 +155,7 @@ enum RimePatchText {
         return enabled || apps.contains(app) ? nil : line
       }
       guard let value = edits[key] else { return line }
+      replacedIndent = depth
       guard seen.insert(key).inserted, let value else { return nil }
       return "\(line[..<colon]): \(value)"
     }
@@ -171,7 +180,8 @@ enum RimePatchText {
     }
     updated.insert(contentsOf: added + rules, at: insertion)
     if !updated.contains(where: { !YAMLScalar.withoutComment($0).isEmpty }) {
-      // Removing the last app rule must leave a valid Rime patch map.
+      // A bare "patch:" is null, not an empty map, and the input method rejects
+      // the file. Removing the last entry must leave a valid patch map.
       let header = range.lowerBound - 1
       let end = lines[header].index(lines[header].startIndex, offsetBy: "patch:".count)
       lines[header].insert(contentsOf: " {}", at: end)

@@ -447,6 +447,20 @@ enum CoreTests {
     settings.asciiModeApps = ["org.test.idle"]
     let deferred = await idle.save(settings)
     precondition(deferred == .deferred && idle.loadSnapshot().asciiModeApps == ["org.test.idle"])
+    // V2-T5-1: an older version could leave a bare "patch:", which is null rather
+    // than a map and fails validation. It must not block saving another file, and
+    // an edited file keeps a valid map. A replaced key takes its nested value along.
+    try Data("patch:\n".utf8).write(to: schema)
+    settings.asciiModeApps = ["org.test.bare"]
+    let besideBare = await manager.saveAndReload(settings)
+    precondition(besideBare && manager.loadSnapshot().asciiModeApps == ["org.test.bare"])
+    let emptied = try RimePatchText.applying([("a", nil)], to: "patch:\n  a: 1\n")
+    let untouched = try RimePatchText.applying([], to: "patch:\n")
+    precondition(emptied == "patch: {}\n" && untouched == "patch: {}\n")
+    let nested = try RimePatchText.applying([("'punctuator/half_shape/`'", "'·'")],
+                                            to: "patch:\n  'punctuator/half_shape/`':\n    commit: '`'\n\n  other: 1\n")
+    precondition(nested == "patch:\n  'punctuator/half_shape/`': '·'\n\n  other: 1\n")
+    try Data(updated.utf8).write(to: schema)
     try good.write(to: theme)
     settings.asciiModeApps = ["org.test.first"]
     let base = "---\nname: wanxiang\nimport_tables:\n  - dicts/zi\n..."
