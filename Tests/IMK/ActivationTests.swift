@@ -8,6 +8,8 @@ let kTISPropertyBundleID = "bundle" as CFString
 let kTISPropertyInputSourceID = "id" as CFString
 let kTISPropertyInputSourceIsEnabled = "enabled" as CFString
 let kTISPropertyInputSourceIsEnableCapable = "enableable" as CFString
+let kTISPropertyInputSourceIsSelected = "selected" as CFString
+let kTISPropertyInputSourceIsSelectCapable = "selectable" as CFString
 let parent = "app.momonga.inputmethod.Momonga"
 let hans = parent + ".Hans"
 let hant = parent + ".Hant"
@@ -16,6 +18,8 @@ final class TISInputSource: NSObject {
   let id: CFString
   let on: Bool?
   let enableable: Bool
+  var selected = false
+  var selectable = true
   init(_ id: String, _ on: Bool?, enableable: Bool = true) {
     self.id = id as CFString
     self.on = on
@@ -37,8 +41,10 @@ func TISCreateInputSourceList(_ filter: CFDictionary?, _ all: Bool) -> Unmanaged
 }
 func TISGetInputSourceProperty(_ item: TISInputSource, _ key: CFString) -> UnsafeMutableRawPointer? {
   if key == kTISPropertyInputSourceID { return Unmanaged.passUnretained(item.id).toOpaque() }
-  precondition(key == kTISPropertyInputSourceIsEnableCapable || key == kTISPropertyInputSourceIsEnabled)
-  guard let flag = key == kTISPropertyInputSourceIsEnabled ? item.on : item.enableable else { return nil }
+  let flags: [CFString: Bool?] = [kTISPropertyInputSourceIsEnabled: item.on, kTISPropertyInputSourceIsEnableCapable: item.enableable,
+                                   kTISPropertyInputSourceIsSelected: item.selected, kTISPropertyInputSourceIsSelectCapable: item.selectable]
+  guard let entry = flags[key] else { preconditionFailure("Unexpected property \(key)") }
+  guard let flag = entry else { return nil }
   return Unmanaged.passUnretained(flag ? kCFBooleanTrue! : kCFBooleanFalse!).toOpaque()
 }
 func TISRegisterInputSource(_ url: CFURL) -> OSStatus {
@@ -51,7 +57,15 @@ func TISEnableInputSource(_ item: TISInputSource) -> OSStatus {
   changes.append(item.id as String)
   return status // An accepted request changes nothing until the system answers.
 }
-// No selection or disable API is provided. Using either fails compilation.
+func TISSelectInputSource(_ item: TISInputSource) -> OSStatus {
+  precondition(catalog.contains { $0 === item }, "A stale source was retained")
+  precondition(item.on == true && item.selectable, "Only an enabled, selectable mode may be selected")
+  changes.append("select " + (item.id as String))
+  guard status == noErr else { return status }
+  for source in catalog { source.selected = source === item }
+  return noErr
+}
+// No disable API is provided. Using it fails compilation.
 
 let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as CFString
 @MainActor enum KeyboardApproval {
@@ -203,9 +217,34 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     print("202 delayed Hans/Hant sequences and one shared 120s confirmation window passed")
   }
 
+  /// Enabling never selects. The separate step after the user enabled 小飞鼠 does, once.
+  static func testSelection() {
+    reset(parentEnabled: true)
+    precondition(Activation.selectAfterEnabling() && changes == ["select " + hans] && catalog[1].selected)
+    precondition(Activation.selectAfterEnabling() && changes.count == 1, "An already selected mode stays")
+    reset(parentEnabled: true, traditional: true)
+    catalog[2].selected = true
+    precondition(Activation.selectAfterEnabling() && changes.isEmpty, "The user's Traditional choice stays")
+    // macOS 27: Hans reports enabled under a disabled parent. That is not ready.
+    reset(parentEnabled: false)
+    precondition(!Activation.selectAfterEnabling() && changes.isEmpty)
+    reset(parentEnabled: true, simplified: false, traditional: true)
+    precondition(Activation.selectAfterEnabling() && changes == ["select " + hant])
+    reset(parentEnabled: true, traditional: true)
+    catalog[1].selectable = false
+    precondition(Activation.selectAfterEnabling() && changes == ["select " + hant])
+    reset(parentEnabled: true)
+    status = -50
+    precondition(!Activation.selectAfterEnabling() && changes == ["select " + hans] && !catalog[1].selected)
+    reset(false)
+    precondition(!Activation.selectAfterEnabling() && changes.isEmpty)
+    print("Selection after enabling: once, keeps a selected mode, never under a disabled parent")
+  }
+
   @MainActor static func main() async {
     await testSession()
     testDelayedModes()
+    testSelection()
     // The user can remove Momonga while macOS is enabling its first mode.
     // That must never trigger another request to add it.
     reset(parentEnabled: true, simplified: false)

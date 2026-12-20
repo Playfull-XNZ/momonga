@@ -91,7 +91,10 @@ enum SetupProperties {
     try Data().write(to: binary)
     precondition(incomplete.imkInstallState() == .notInstalled)
 
-    let restored = InputMethodSetup()
+    // V2-T6-8: after the user enabled 小飞鼠, another keyboard stayed current, so typing
+    // went elsewhere. Each request that makes it ready now selects it once.
+    var selections = 0
+    let restored = InputMethodSetup(select: { selections += 1 })
     restored.resumeGuide(state: { .ready })
     precondition(restored.phase == .idle)
     restored.resumeGuide(state: { .notInstalled })
@@ -105,9 +108,11 @@ enum SetupProperties {
     let followup = restored.reconcile(state: late, interval: .zero, resume: { recovered += 1 })
     precondition(followup != nil && restored.reconcile(state: late) == followup)
     await followup?.value
-    precondition(restored.phase == .ready && recovered == 1 && reads == 4)
+    precondition(restored.phase == .ready && recovered == 1 && reads == 4 && selections == 1)
+    restored.refresh(state: { .ready })
+    precondition(selections == 1, "Staying ready selects nothing")
 
-    let setup = InputMethodSetup()
+    let setup = InputMethodSetup(select: { selections += 1 })
     let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
     let files = OSAllocatedUnfairLock(initialState: 0)
     var requests = 0, resumed = 0
@@ -127,7 +132,7 @@ enum SetupProperties {
     precondition(setup.busy && setup.phase == .preparing && setup.message != nil && resumed == 0)
     precondition(setup.start(retry: true, state: state, prepare: { fatalError() }) == nil)
     await first?.value
-    precondition(!setup.busy && setup.phase == .pending && requests == 1 && resumed == 0)
+    precondition(!setup.busy && setup.phase == .pending && requests == 1 && resumed == 0 && selections == 1)
     for _ in 0..<10 {
       setup.refresh(state: state)
       precondition(setup.start(state: state, prepare: { fatalError() }) == nil)
@@ -136,9 +141,10 @@ enum SetupProperties {
     // A system notification delivered after the guide closed is read-only.
     enabled = true
     setup.refresh(state: state)
-    precondition(setup.phase == .ready && requests == 1)
+    precondition(setup.phase == .ready && requests == 1 && selections == 2)
     let ready = setup.start(state: state, prepare: { fatalError() }, resume: resume)
     precondition(ready == nil && resumed == 1 && files.withLock { $0 } == 1)
+    precondition(selections == 2, "A source that was already on is left as it is")
     enabled = false
     setup.refresh(state: state)
     precondition(setup.phase == .idle)
@@ -153,7 +159,7 @@ enum SetupProperties {
       return .enabled
     }, resume: resume)
     await retry?.value
-    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready)
+    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready && selections == 3)
     enabled = false
     for outcome in [InputMethodActivation.Outcome.notRegistered, .cancelled, .rejected, .enabled, .pending] {
       let failed = setup.start(retry: true, state: state, prepare: prepare, enable: { _, _ in outcome }, resume: resume)
@@ -207,7 +213,7 @@ enum SetupProperties {
     }, resume: resume)
     await next?.value
     await waiting?.value
-    precondition(setup.phase == .ready && resumed == 3)
+    precondition(setup.phase == .ready && resumed == 3 && selections == 4)
     let saved: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
     defer { L10n.shared.apply(preference: saved) }
     for language: AppLanguage in [.zhHans, .en] {

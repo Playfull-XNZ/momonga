@@ -3,7 +3,12 @@ import AppKit
 /// A single installation may outlive the guide and finish on the settings page.
 @MainActor
 final class InputMethodSetup: ObservableObject {
-  static let shared = InputMethodSetup()
+  static let shared = InputMethodSetup(select: {
+    // Test builds drive this flow with fake states and must never touch the real catalog.
+    #if !MOMONGA_TESTS
+    InputMethodActivation.selectAfterEnabling()
+    #endif
+  })
   typealias State = RimeConfigManager.IMKInstallState
   typealias Prepare = @Sendable () throws -> URL
   typealias Enable = @MainActor (URL, @MainActor () -> Void) async -> InputMethodActivation.Outcome
@@ -51,6 +56,21 @@ final class InputMethodSetup: ObservableObject {
   @Published private(set) var phase: Phase = .idle
   private var attempt: Task<Void, Never>?
   private var followup: Task<Void, Never>?
+  private let select: @MainActor () -> Void
+
+  /// `select` runs once each time the user's own request makes 小飞鼠 ready. Its result
+  /// is ignored: a failed selection, or a system prompt about it, never blocks setup.
+  init(select: @escaping @MainActor () -> Void = {}) {
+    self.select = select
+  }
+
+  /// Ready after a request or approval that was in flight: select 小飞鼠 so the user can
+  /// type at once. A source that was already on when setup started is left as it is.
+  private func becomeReady() {
+    let requested = busy || phase.waitingForApproval
+    phase = .ready
+    if requested { select() }
+  }
   var busy: Bool { phase == .preparing || phase == .registering || phase == .awaiting || phase == .delayed }
   var message: String? { phase.message }
 
@@ -63,7 +83,7 @@ final class InputMethodSetup: ObservableObject {
   func refresh(state: () -> State = { RimeConfigManager.shared.imkInstallState() }) {
     guard phase.waitingForApproval || phase == .ready else { return }
     if state() == .ready {
-      if phase != .ready { phase = .ready }
+      if phase != .ready { becomeReady() }
     } else if phase == .ready {
       phase = .idle
     }
@@ -102,7 +122,7 @@ final class InputMethodSetup: ObservableObject {
     attempt = nil
     previous?.cancel()
     if !phase.needsVerification, state() == .ready {
-      phase = .ready
+      becomeReady()
       resume()
       return nil
     }
@@ -134,7 +154,7 @@ final class InputMethodSetup: ObservableObject {
         }
         try Task.checkCancellation()
         if state() == .ready {
-          phase = .ready
+          becomeReady()
           resume()
         } else {
           switch outcome {
