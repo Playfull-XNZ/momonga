@@ -625,6 +625,10 @@ enum AudioLifecycleTests {
               owner.testRejectCopy = true
               precondition(!vm.copyDelivered(id: id) && board.string(forType: .string) == "original")
               owner.testRejectCopy = false
+              // Secure Input refuses the copy through the same probe the stream gate uses.
+              owner.testSecureInput.withLock { $0 = true }
+              precondition(!vm.copyDelivered(id: id) && board.string(forType: .string) == "original")
+              owner.testSecureInput.withLock { $0 = false }
               precondition(vm.copyDelivered(id: id) && board.string(forType: .string) == text && commits == 1)
               staleID = id
             } else {

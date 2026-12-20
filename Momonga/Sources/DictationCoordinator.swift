@@ -115,6 +115,9 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private let diagnostics: ProductDiagnostics?
+  // One Secure Input probe for the stream gate and the HUD copy guard. Tests own the switch,
+  // because a locked screen holds Secure Input for the whole login session.
+  private let secureInput: @Sendable () -> Bool
   private let audioGate: AudioStreamGate
   private var activeASR: ASRSession?
   private var activeStartTask: Task<StartSessionOutcome, Never>?
@@ -184,6 +187,7 @@ final class DictationCoordinator: ObservableObject {
   var testRejectCopy = false
   var testPrepareRetry: (() -> IMKPrepareResult)?
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
+  let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
 
   enum TimerLimit: CaseIterable { case silence, duration }
@@ -259,7 +263,9 @@ final class DictationCoordinator: ObservableObject {
     store = testStore
     self.diagnostics = diagnostics
     distributedCenter = testCenter
-    audioGate = AudioStreamGate()
+    let secure = testSecureInput
+    secureInput = { secure.withLock { $0 } }
+    audioGate = AudioStreamGate(isSecureInput: secureInput)
     micAuthStatus = .notDetermined
     hotKeyManager = HotKeyManager(testCenter: NotificationCenter())
     imkBridge = testBridge ?? IMKBridgeClient(testExchange: { _ in preconditionFailure("Unexpected IMK request") })
@@ -294,7 +300,8 @@ final class DictationCoordinator: ObservableObject {
     store = .shared
     diagnostics = .shared
     distributedCenter = DistributedNotificationCenter.default()
-    audioGate = AudioStreamGate(isSecureInput: { IsSecureEventInputEnabled() })
+    secureInput = { IsSecureEventInputEnabled() }
+    audioGate = AudioStreamGate(isSecureInput: secureInput)
     micAuthStatus = AudioRecorder.authorizationStatus()
     hotKeyManager = HotKeyManager()
     imkBridge = IMKBridgeClient()
@@ -1107,7 +1114,7 @@ final class DictationCoordinator: ObservableObject {
     }
 
     hud.viewModel.onCopyDelivered = { [weak self] text in
-      guard let self, self.settings.keepTranscriptAfterSwitch, !IsSecureEventInputEnabled() else { return false }
+      guard let self, self.settings.keepTranscriptAfterSwitch, !self.secureInput() else { return false }
       return self.copyText(text)
     }
     hud.viewModel.onCopyFallback = { [weak self] copiedText, fallbackID in
