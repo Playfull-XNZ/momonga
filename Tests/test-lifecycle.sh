@@ -8,7 +8,12 @@ work="$(mktemp -d /private/tmp/momonga-lifecycle.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$work/tmp"
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" -larchive \
-  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,InputIconChoice,InputMethodActivation}.swift \
+  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,Uninstaller,InputIconChoice,InputMethodActivation}.swift \
   Momonga/Sources/UI/App/LoginItem.swift \
   Tests/Lifecycle/LifecycleTests.swift -o "$work/test"
+# The live login item, Keychain and input source calls are in *Live.swift and must stay out.
+if nm -u "$work/test" | grep -E '_TISSelectInputSource|_TISDisableInputSource|_SecItemDelete|SMAppService'; then
+  echo "Refusing to run lifecycle tests linked against system changes" >&2
+  exit 1
+fi
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/test" "$work"

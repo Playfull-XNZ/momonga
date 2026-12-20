@@ -20,6 +20,33 @@ import Foundation
   func dismissUpdateOutcome() { updateOutcome = nil }
   func dictationChanged(_ enabled: Bool) { dictationEnabled = enabled }
   func loginItemChanged(_ status: LoginItem.Status) { loginItem = status }
+
+  // MARK: Uninstall
+
+  @Published private(set) var uninstalling = false
+  /// Set by the app delegate at launch.
+  var uninstaller: Uninstaller?
+  /// Set by the app delegate. Stops dictation and background work, or says why it cannot yet.
+  var prepareUninstall: () -> String? = { nil }
+  /// Set by the app delegate. Shows what is left, if anything, then quits.
+  var finishUninstall: (Uninstaller.Report) -> Void = { _ in }
+
+  /// Whether Squirrel may still use ~/Library/Rime, so the UI can word the choice.
+  var rimeIsShared: Bool { uninstaller.map { Uninstaller.squirrelInstalled(home: $0.home) } ?? false }
+
+  /// Remove everything 小飞鼠 installed, move it to the Trash and quit. `rime` decides what
+  /// happens to ~/Library/Rime. Returns a line saying why it cannot start now, if so.
+  @discardableResult
+  func uninstall(rime: Uninstaller.Rime = .ownFiles) -> String? {
+    guard !uninstalling, let uninstaller else { return nil }
+    if let reason = prepareUninstall() { return reason }
+    uninstalling = true
+    Task {
+      let report = await Task.detached(priority: .userInitiated) { uninstaller.run(rime: rime) }.value
+      finishUninstall(report)
+    }
+    return nil
+  }
 }
 
 /// When 小飞鼠 keeps running without a window. Typing never needs the app, because the

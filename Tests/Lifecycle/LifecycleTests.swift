@@ -16,6 +16,7 @@ func L(_ zh: String, _ en: String) -> String { en }
     try await UpdateChecks.run(root.appendingPathComponent("updates"))
     try LoginItemChecks.run(root.appendingPathComponent("login"))
     ResidencyChecks.run()
+    try await UninstallChecks.run(root.appendingPathComponent("uninstall"))
     print("Lifecycle checks passed")
   }
 }
@@ -481,5 +482,183 @@ enum ResidencyChecks {
     precondition(lifecycle.residencyReason == reasons[1])
     lifecycle.dictationChanged(false)
     print("Residency: only dictation keeps 小飞鼠 in the background, with a menu bar icon")
+  }
+}
+
+enum UninstallChecks {
+  final class Recorder: @unchecked Sendable {
+    var calls: [String] = []
+    var fail = false
+    let login = LoginItemChecks.FakeService()
+
+    func system(trashTo trash: URL) -> Uninstaller.System {
+      login.status = .on
+      login.applied = true
+      return Uninstaller.System(
+        leaveInputSources: { self.calls.append("sources"); return !self.fail },
+        stopProcesses: { self.calls.append("stop"); return !self.fail },
+        loginItem: LoginItem.System(
+          status: { self.login.status },
+          register: { preconditionFailure("Uninstalling never registers") },
+          unregister: {
+            self.calls.append("login")
+            if self.fail { throw CocoaError(.featureUnsupported) }
+            self.login.status = .off
+          },
+          applied: { self.login.applied },
+          remember: { self.login.applied = $0 }
+        ),
+        deleteKeychainItems: { self.calls.append("keychain"); return !self.fail },
+        removeDefaults: { self.calls.append("defaults " + $0.joined(separator: ",")) },
+        trash: { app in
+          self.calls.append("trash")
+          if self.fail { throw CocoaError(.fileWriteNoPermission) }
+          try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+          try FileManager.default.moveItem(at: app, to: trash.appendingPathComponent(app.lastPathComponent))
+        }
+      )
+    }
+  }
+
+  struct Install {
+    let root: URL
+    var home: URL { root.appendingPathComponent("home") }
+    var app: URL { root.appendingPathComponent("Applications/小飞鼠.app") }
+    var temporary: URL { root.appendingPathComponent("tmp") }
+    var trash: URL { home.appendingPathComponent(".Trash") }
+
+    /// What 1.3.9 and 1.4.1 leave on a Mac, plus files of other apps that must stay.
+    static func make(_ root: URL, palette: Bool, legacyAgent: String) throws -> (Install, owned: [String], kept: [String]) {
+      let install = Install(root: root)
+      var owned = ["home/Library/Input Methods/Momonga.app/Contents/Info.plist",
+                   "home/Library/Application Support/Momonga/settings.json",
+                   "home/Library/Application Support/Momonga/Models/model.safetensors",
+                   "home/Library/Application Support/.momonga-icon-\(UUID().uuidString)/Momonga.app/x",
+                   "home/Library/Caches/app.momonga.studio/lock",
+                   "home/Library/Caches/app.momonga.inputmethod.Momonga/x",
+                   "home/Library/HTTPStorages/app.momonga.studio/x",
+                   "home/Library/Saved Application State/app.momonga.studio.savedState/x",
+                   "home/Library/LaunchAgents/app.momonga.studio.plist",
+                   "home/Library/Rime/momonga_ice.schema.yaml",
+                   "home/Library/Rime/momonga_ice/cn_dicts/base.dict.yaml",
+                   "home/Library/Rime/momonga_ice.userdb/CURRENT",
+                   "home/Library/Rime/.momonga-rime.lock",
+                   "home/Library/Rime/.momonga-wanxiang-files.json",
+                   "home/Library/Rime/build/momonga_ice.prism.bin",
+                   "Applications/.momonga-update-\(UUID().uuidString)/state",
+                   "tmp/momonga-update-\(UUID().uuidString)/x",
+                   "tmp/momonga_ime_launch.json"]
+      if palette { owned.append("home/Library/Input Methods/MomongaDictation.app/Contents/Info.plist") }
+      let kept = ["home/Library/Application Support/Other/keep",
+                  "home/Library/Caches/com.example.other/keep",
+                  "home/Library/LaunchAgents/com.example.other.plist",
+                  "home/Library/Input Methods/Other.app/keep",
+                  "home/Library/Mobile Documents/com~apple~CloudDocs/Momonga/sync.yaml",
+                  "home/Library/Rime/squirrel.custom.yaml",
+                  "home/Library/Rime/default.custom.yaml",
+                  "home/Library/Rime/wanxiang.dict.yaml",
+                  "home/Library/Rime/build/wanxiang.prism.bin",
+                  "Applications/Other.app/keep",
+                  "tmp/other"]
+      for path in owned + kept + ["Applications/小飞鼠.app/Contents/Info.plist"] {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(path.hasSuffix("app.momonga.studio.plist") ? legacyAgent.utf8 : path.utf8).write(to: url)
+      }
+      return (install, owned, kept)
+    }
+
+    func uninstaller(_ recorder: Recorder) -> Uninstaller {
+      Uninstaller(home: home, app: app, temporary: temporary, system: recorder.system(trashTo: trash))
+    }
+  }
+
+  static func exists(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0
+  }
+
+  static func run(_ root: URL) async throws {
+    try everything(root)
+    try failures(root.appendingPathComponent("failures"))
+    try await lifecycle(root.appendingPathComponent("lifecycle"))
+  }
+
+  // V2-T6-7: there was no way to remove 小飞鼠. Uninstalling removes what 1.3.9 and 1.4.1
+  // installed and leaves Squirrel's files, the iCloud folder and other apps alone.
+  static func everything(_ root: URL) throws {
+    let fm = FileManager.default
+    for (name, palette, agent, rime) in [("1.4.1", true, LoginItemChecks.legacyAgent(), Uninstaller.Rime.ownFiles),
+                                         ("1.3.9", false, LoginItemChecks.legacyAgent(abandon: false), .everything),
+                                         ("keep", true, LoginItemChecks.legacyAgent(), .keep)] {
+      let (install, owned, kept) = try Install.make(root.appendingPathComponent(name), palette: palette, legacyAgent: agent)
+      let recorder = Recorder()
+      let report = install.uninstaller(recorder).run(rime: rime)
+      precondition(report.failures.isEmpty && report.trashedApp, "\(name): \(report.failures)")
+      precondition(recorder.calls == ["sources", "stop", "login", "keychain",
+                                      "defaults app.momonga.studio,app.momonga.inputmethod.Momonga,app.momonga.inputmethod.DictationPalette",
+                                      "trash"], "\(name): \(recorder.calls)")
+      precondition(recorder.login.status == .off && recorder.login.applied == nil)
+      precondition(exists(install.trash.appendingPathComponent("小飞鼠.app")) && !exists(install.app))
+      for path in owned where !(rime == .keep && path.hasPrefix("home/Library/Rime/")) {
+        precondition(!exists(install.root.appendingPathComponent(path)), "\(name) left \(path)")
+      }
+      for path in kept where !(rime == .everything && path.hasPrefix("home/Library/Rime/")) {
+        precondition(exists(install.root.appendingPathComponent(path)), "\(name) removed \(path)")
+      }
+      switch rime {
+      case .everything: precondition(!exists(install.home.appendingPathComponent("Library/Rime")))
+      case .keep: precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
+      case .ownFiles:
+        let left = try fm.contentsOfDirectory(atPath: install.home.appendingPathComponent("Library/Rime").path)
+        precondition(left.allSatisfy { !$0.lowercased().contains("momonga") }, "\(left)")
+      }
+    }
+    let home = root.appendingPathComponent("squirrel")
+    precondition(!Uninstaller.squirrelInstalled(home: home) || fm.fileExists(atPath: "/Library/Input Methods/Squirrel.app"))
+    try fm.createDirectory(at: home.appendingPathComponent("Library/Input Methods/Squirrel.app"), withIntermediateDirectories: true)
+    precondition(Uninstaller.squirrelInstalled(home: home))
+    print("Uninstall: 1.3.9 and 1.4.1 installs removed; Squirrel, iCloud and other apps left alone")
+  }
+
+  /// Every step still runs when the others fail, and each failure says what to do.
+  static func failures(_ root: URL) throws {
+    let (install, owned, _) = try Install.make(root, palette: true, legacyAgent: LoginItemChecks.legacyAgent())
+    let recorder = Recorder()
+    recorder.fail = true
+    let caches = install.home.appendingPathComponent("Library/Caches")
+    let locked = getuid() != 0
+    if locked { try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: caches.path) }
+    let report = install.uninstaller(recorder).run(rime: .ownFiles)
+    if locked { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: caches.path) }
+    precondition(recorder.calls.count == 6 && !report.trashedApp)
+    precondition(report.failures.count == (locked ? 6 : 5), "\(report.failures)")
+    precondition(Set(report.failures).count == report.failures.count)
+    precondition(report.failures.last!.contains("Trash") && report.failures.contains { $0.contains("log out") })
+    if locked {
+      precondition(report.failures.contains { $0.contains("~/Library/Caches/app.momonga.studio") })
+    }
+    for path in owned where !path.contains("Library/Caches/") {
+      precondition(!exists(install.root.appendingPathComponent(path)), "Left \(path)")
+    }
+    print("Uninstall: each failed step is reported with what to do, the rest still runs")
+  }
+
+  @MainActor static func lifecycle(_ root: URL) async throws {
+    let (install, _, _) = try Install.make(root, palette: false, legacyAgent: LoginItemChecks.legacyAgent())
+    let recorder = Recorder()
+    let lifecycle = AppLifecycle.shared
+    lifecycle.uninstaller = install.uninstaller(recorder)
+    lifecycle.prepareUninstall = { "Busy" }
+    precondition(lifecycle.uninstall() == "Busy" && !lifecycle.uninstalling && recorder.calls.isEmpty)
+    var finished: Uninstaller.Report?
+    lifecycle.prepareUninstall = { nil }
+    lifecycle.finishUninstall = { finished = $0 }
+    precondition(lifecycle.uninstall(rime: .keep) == nil && lifecycle.uninstalling)
+    precondition(lifecycle.uninstall() == nil, "A second request is ignored")
+    for _ in 0..<500 where finished == nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(finished?.trashedApp == true && recorder.calls.filter { $0 == "trash" }.count == 1)
+    precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
+    print("Uninstall: the model refuses while busy, runs once and hands the report back")
   }
 }

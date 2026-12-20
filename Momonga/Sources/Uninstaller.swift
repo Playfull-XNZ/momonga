@@ -1,0 +1,141 @@
+import Darwin
+import Foundation
+
+/// Removes what 小飞鼠 put on this Mac, including what 1.3.8 to 1.4.1 left behind: the input
+/// method and dictation palette bundles and their input sources, the login item and the old
+/// LaunchAgent, Keychain items, preferences, caches and update leftovers. The app goes to the
+/// Trash last. The iCloud sync folder stays, because other Macs may still use it.
+/// ~/Library/Rime may be shared with Squirrel, so the caller decides what happens to it.
+/// The system calls live in UninstallerLive.swift, which the isolated tests never compile.
+struct Uninstaller: Sendable {
+  enum Rime: Sendable, Equatable {
+    /// Leave ~/Library/Rime as it is.
+    case keep
+    /// Remove only what is named after Momonga: its schema and dictionaries, its typing
+    /// history, build output and state files. Shared settings and 万象 files stay.
+    case ownFiles
+    /// Remove the whole folder, including anything Squirrel keeps there.
+    case everything
+  }
+
+  struct Report: Equatable, Sendable {
+    /// One line per thing that is left, each saying what to do about it.
+    var failures: [String] = []
+    var trashedApp = false
+  }
+
+  struct System: Sendable {
+    /// Switch away from Momonga's input sources and turn them off. True when none stays on.
+    var leaveInputSources: @Sendable () -> Bool
+    /// Quit the input method and the palette. True when neither still runs.
+    var stopProcesses: @Sendable () -> Bool
+    var loginItem: LoginItem.System
+    /// Delete the Keychain items of `keychainService`. True when none is left.
+    var deleteKeychainItems: @Sendable () -> Bool
+    var removeDefaults: @Sendable ([String]) -> Void
+    var trash: @Sendable (URL) throws -> Void
+  }
+
+  static let keychainService = "app.momonga.studio"
+  static let domains = ["app.momonga.studio", "app.momonga.inputmethod.Momonga", "app.momonga.inputmethod.DictationPalette"]
+
+  let home: URL
+  let app: URL
+  let temporary: URL
+  let system: System
+
+  init(home: URL, app: URL, temporary: URL, system: System) {
+    self.home = home
+    self.app = app
+    self.temporary = temporary
+    self.system = system
+  }
+
+  private var library: URL { home.appendingPathComponent("Library", isDirectory: true) }
+  var rimeFolder: URL { library.appendingPathComponent("Rime", isDirectory: true) }
+
+  /// Files and folders that only 小飞鼠 uses.
+  var ownedItems: [URL] {
+    var items = ["Input Methods/Momonga.app", "Input Methods/MomongaDictation.app", "Application Support/Momonga",
+                 "HTTPStorages/app.momonga.studio", "HTTPStorages/app.momonga.studio.binarycookies",
+                 "WebKit/app.momonga.studio", "Saved Application State/app.momonga.studio.savedState"]
+      .map { library.appendingPathComponent($0) }
+    items += Self.domains.map { library.appendingPathComponent("Caches/\($0)") }
+    items += Self.children(of: library.appendingPathComponent("Application Support"), prefix: ".momonga-")
+    items += Self.children(of: app.deletingLastPathComponent(), prefix: ".momonga-update-")
+    items += Self.children(of: temporary, prefix: "momonga")
+    return items
+  }
+
+  func rimeItems(_ choice: Rime) -> [URL] {
+    switch choice {
+    case .keep: return []
+    case .everything: return [rimeFolder]
+    case .ownFiles:
+      return Self.children(of: rimeFolder, prefix: "momonga") + Self.children(of: rimeFolder, prefix: ".momonga")
+        + Self.children(of: rimeFolder.appendingPathComponent("build"), prefix: "momonga")
+    }
+  }
+
+  /// Every step runs even when an earlier one fails. Input sources come first, so the
+  /// system does not start the input method again while its files go.
+  func run(rime: Rime) -> Report {
+    var report = Report()
+    func left(_ zh: String, _ en: String) { report.failures.append(L(zh, en)) }
+
+    if !system.leaveInputSources() {
+      left("小飞鼠输入法没能停用，注销并重新登录后它会消失。",
+           "The Momonga input method could not be turned off. It disappears after you log out and back in.")
+    }
+    if !system.stopProcesses() {
+      left("输入法仍在运行，注销并重新登录后会退出。", "The input method is still running. It quits when you log out and back in.")
+    }
+    let login = LoginItem(home: home, app: app, system: system.loginItem)
+    login.removeLegacyAgent()
+    do { try login.remove() } catch {
+      left("没能移除登录项，请在“登录项”里删除小飞鼠。", "The login item could not be removed. Remove Momonga from Login Items.")
+    }
+    if !system.deleteKeychainItems() {
+      left("钥匙串里还有小飞鼠的密钥，可在“钥匙串访问”里搜索 momonga 删除。",
+           "Some Momonga keys remain. Search for “momonga” in Keychain Access to delete them.")
+    }
+    system.removeDefaults(Self.domains)
+    var stuck: [String] = []
+    for item in ownedItems + rimeItems(rime) where Self.exists(item) {
+      do { try FileManager.default.removeItem(at: item) } catch { stuck.append(display(item)) }
+    }
+    if !stuck.isEmpty {
+      left("这些文件没能删除，可以手动移到废纸篓：\(stuck.joined(separator: "、"))",
+           "These could not be deleted. Move them to the Trash yourself: \(stuck.joined(separator: ", "))")
+    }
+    do {
+      try system.trash(app)
+      report.trashedApp = true
+    } catch {
+      left("小飞鼠没能移到废纸篓，请把它从“应用程序”拖到废纸篓。",
+           "Momonga could not be moved to the Trash. Drag it from Applications to the Trash.")
+    }
+    return report
+  }
+
+  /// Whether Squirrel is installed and may still use ~/Library/Rime.
+  static func squirrelInstalled(home: URL) -> Bool {
+    ["/Library/Input Methods/Squirrel.app", home.appendingPathComponent("Library/Input Methods/Squirrel.app").path]
+      .contains { FileManager.default.fileExists(atPath: $0) }
+  }
+
+  private func display(_ url: URL) -> String {
+    let path = url.path, root = home.path
+    return path.hasPrefix(root + "/") ? "~" + path.dropFirst(root.count) : path
+  }
+
+  private static func exists(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0
+  }
+
+  private static func children(of folder: URL, prefix: String) -> [URL] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    return names.filter { $0.hasPrefix(prefix) }.sorted().map { folder.appendingPathComponent($0) }
+  }
+}

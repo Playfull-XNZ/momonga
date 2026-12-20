@@ -1,8 +1,8 @@
 import Foundation
-import ServiceManagement
 
 /// Opens 小飞鼠 at login while dictation is on, and only then. Typing never needs the app:
 /// macOS loads the input method by itself. Versions before 2.0 wrote a LaunchAgent instead.
+/// The system calls live in LoginItemLive.swift, which the isolated tests never compile.
 struct LoginItem: Sendable {
   enum Status: Equatable, Sendable { case on, needsApproval, off }
 
@@ -22,8 +22,7 @@ struct LoginItem: Sendable {
   let app: URL
   let system: System
 
-  init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
-       app: URL = Bundle.main.bundleURL, system: System = .live) {
+  init(home: URL, app: URL, system: System) {
     self.home = home
     self.app = app
     self.system = system
@@ -79,23 +78,4 @@ struct LoginItem: Sendable {
     let readOnly = (try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
     return !readOnly && !app.resolvingSymlinksInPath().path.contains("/AppTranslocation/")
   }
-}
-
-extension LoginItem.System {
-  static let live = LoginItem.System(
-    status: {
-      switch SMAppService.mainApp.status {
-      case .enabled: .on
-      case .requiresApproval: .needsApproval
-      default: .off
-      }
-    },
-    register: { try SMAppService.mainApp.register() },
-    unregister: { try SMAppService.mainApp.unregister() },
-    applied: { UserDefaults.standard.object(forKey: LoginItem.appliedKey) as? Bool },
-    remember: { value in
-      if let value { UserDefaults.standard.set(value, forKey: LoginItem.appliedKey) }
-      else { UserDefaults.standard.removeObject(forKey: LoginItem.appliedKey) }
-    }
-  )
 }

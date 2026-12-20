@@ -25,6 +25,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   private var startupWork = 0
   private var pendingTransaction: UUID?
   private var launchedAtLogin = false
+  private var uninstalling = false
   private static let loginQueue = DispatchQueue(label: "app.momonga.studio.login-item")
 
   private static var instanceLock: IMKEndpoint.InstanceLock = .unavailable
@@ -129,6 +130,10 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     coordinator.onRequestOpenHistory = { [weak self] in
       self?.openMainWindow(page: .home)
     }
+    let lifecycle = AppLifecycle.shared
+    lifecycle.uninstaller = Uninstaller()
+    lifecycle.prepareUninstall = { [weak self] in self?.prepareUninstall() }
+    lifecycle.finishUninstall = { [weak self] report in self?.finishUninstall(report) }
 
     setupMainMenu()
     L10n.shared.$revision
@@ -250,7 +255,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   private var hasUnfinishedWork: Bool {
     let updater = WanxiangUpdateManager.shared
     let downloading = updater.packageStates.values.contains { if case .fetching = $0 { true } else { false } }
-    return startupWork > 0 || pendingTransaction != nil || InputMethodInstaller.repairing != nil
+    return uninstalling || startupWork > 0 || pendingTransaction != nil || InputMethodInstaller.repairing != nil
       || updater.isBusy || updater.waitingForIdle || downloading
       || QwenLocalModelManager.shared.activeInstallModelID != nil
       || AppleSpeechModelManager.shared.activeInstallLocaleID != nil
@@ -275,6 +280,32 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
       }
     }
+  }
+
+  /// Stop everything that could write files while they are being removed.
+  private func prepareUninstall() -> String? {
+    if WanxiangUpdateManager.shared.isBusy {
+      return L("正在更新，更新完成后再卸载。", "An update is in progress. Uninstall once it finishes.")
+    }
+    uninstalling = true
+    quitCheck?.cancel()
+    quitCheck = nil
+    coordinator.prepareForTermination()
+    QwenLocalModelManager.shared.cancelInstall()
+    QwenMLXWorkerManager.shared.unloadSynchronously()
+    menuBarController?.setVisible(false)
+    return nil
+  }
+
+  private func finishUninstall(_ report: Uninstaller.Report) {
+    if !report.failures.isEmpty {
+      let alert = NSAlert()
+      alert.messageText = L("小飞鼠已卸载，还有几项没能删除", "Momonga is uninstalled, but a few items are left")
+      alert.informativeText = report.failures.joined(separator: "\n")
+      alert.addButton(withTitle: L("退出", "Quit"))
+      alert.runModal()
+    }
+    NSApp.terminate(nil)
   }
 
   /// macOS marks the launch event of an app it opens as a login item.
