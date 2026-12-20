@@ -1447,7 +1447,8 @@ unrelated:
 
   // V2-T5-7: a personal word takes its reading from the scheme's dictionaries, the whole
   // phrase first, so 银行 is yin hang rather than the yin xing of its characters one by one.
-  // Words saved before the dictionaries arrive are looked up again, and the user can set a reading.
+  // Words saved before the dictionaries arrive are looked up again, and the user can set a
+  // reading. Only the two examples are preset, and several words can be added at once.
   @MainActor private static func verifyPersonalReadings(_ home: URL) async throws {
     let fm = FileManager.default
     let local = home.appendingPathComponent("personal-readings")
@@ -1481,10 +1482,14 @@ unrelated:
     precondition(config.personalReading(for: "音乐") == reading("yin yue"))
     precondition(config.personalReading(for: "银行行长") == reading("yin hang hang zhang"))
 
+    precondition(AppSettings.defaultPersonalTerms == ["小飞鼠", "Momonga"])
+    let older = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"personalTerms":["ChatGPT","SwiftUI"]}"#.utf8))
+    precondition(older.personalTerms == ["ChatGPT", "SwiftUI"])
     let coordinator = DictationCoordinator(
       testRimeConfig: config, testStore: SettingsStore(base: local.appendingPathComponent("Library/Application Support")))
-    coordinator.updateSettings { $0.personalTerms = ["银行", "音乐", "重庆火锅"] }
+    let added = coordinator.addPersonalTerms("银行\n音乐\r\n\n 重庆火锅 \nmomonga\n银行")
     await coordinator.syncTermsNow()
+    precondition(added == 3 && coordinator.settings.personalTerms == ["小飞鼠", "Momonga", "银行", "音乐", "重庆火锅"])
     precondition(coordinator.termReading("重庆火锅") == reading("chong qing huo guo") && coordinator.termSync?.feedback.ok == true)
 
     let refused = coordinator.setTermReading("yinhang", for: "银行")
@@ -1506,7 +1511,7 @@ unrelated:
     coordinator.addPersonalTerm("银行")
     await coordinator.syncTermsNow()
     precondition(coordinator.termReading("银行") == reading("yin hang"))
-    print("Personal dictionary: readings from the dictionaries and readings set by the user passed")
+    print("Personal dictionary: readings from the dictionaries, readings set by the user, presets and adding several passed")
   }
 
   private static func verifyOnboardingGuide() {

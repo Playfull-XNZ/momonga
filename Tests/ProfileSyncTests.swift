@@ -53,7 +53,7 @@ enum ProfileSyncTests {
     first.snapshot.appearance.accent = .green
     first.snapshot.enableCorrection = true
     first.snapshot.asciiModeApps = ["private.application"]
-    first.terms.removeAll { $0 == "ChatGPT" }
+    first.terms.removeAll { $0 == "Momonga" }
     first.terms.append("上海站")
     first.terms.append("本机多行\n备注")
     try first.sync()
@@ -67,7 +67,7 @@ enum ProfileSyncTests {
     let result = try second.sync()
     precondition(result.isEmpty && second.snapshot.appearance.accent == .green)
     precondition(second.snapshot.shiftRAction == .noop && !second.snapshot.enableCorrection)
-    precondition(second.snapshot.asciiModeApps.isEmpty && !second.terms.contains("ChatGPT"))
+    precondition(second.snapshot.asciiModeApps.isEmpty && !second.terms.contains("Momonga"))
     precondition(second.terms.contains("上海站") && second.terms.contains("Platform"))
     second.snapshot.target = .scheme(.wanxiang)
     try second.sync()
@@ -94,7 +94,7 @@ enum ProfileSyncTests {
     precondition(Set(converged.values).count == 1)
     for data in converged.values {
       let text = String(decoding: data, as: UTF8.self)
-      for forbidden in ["private.application", "ChatGPT", "default.yaml", folder.path] {
+      for forbidden in ["private.application", "Momonga", "default.yaml", folder.path] {
         precondition(!text.contains(forbidden))
       }
     }
@@ -136,7 +136,7 @@ enum ProfileSyncTests {
     precondition(!second.terms.contains("Platform"))
     try restoreCloud(delayed)
     try second.sync()
-    precondition(!second.terms.contains("Platform") && !second.terms.contains("ChatGPT"))
+    precondition(!second.terms.contains("Platform") && !second.terms.contains("Momonga"))
     second.terms.append("Platform")
     try second.sync()
     try first.sync()

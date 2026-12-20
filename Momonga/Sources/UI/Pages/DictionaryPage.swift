@@ -6,6 +6,8 @@ struct DictionaryPage: View {
   @State private var query = ""
   @State private var syncing = false
   @State private var confirmReset = false
+  @State private var addingMany = false
+  @State private var manyTerms = ""
   @State private var readingTerm: String?
   @State private var reading = ""
   @FocusState private var fieldFocused: Bool
@@ -39,11 +41,16 @@ struct DictionaryPage: View {
       title: L("个人词典", "Personal Dictionary"),
       subtitle: pageSubtitle
     ) {
-      Button(L("恢复默认…", "Reset…")) {
-        confirmReset = true
+      HStack(spacing: 8) {
+        Button(L("批量添加…", "Add Several…")) {
+          addingMany = true
+        }
+        Button(L("恢复默认…", "Reset…")) {
+          confirmReset = true
+        }
+        .disabled(terms == AppSettings.defaultPersonalTerms)
       }
       .controlSize(.small)
-      .disabled(terms == AppSettings.defaultPersonalTerms)
     } content: {
       Card {
         HStack(spacing: 10) {
@@ -187,6 +194,31 @@ struct DictionaryPage: View {
     } message: { term in
       Text(L("“\(term)”的拼音，每个字的拼音用空格隔开。留空则自动生成。",
              "Pinyin for “\(term)”, one syllable per character, separated by spaces. Leave it empty to use the automatic one."))
+    }
+    .sheet(isPresented: $addingMany) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text(L("批量添加", "Add Several Terms")).font(.headline)
+        Text(L("每行一个词。已有的词会跳过。", "One term per line. Terms already in the list are skipped."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+        TextEditor(text: $manyTerms)
+          .font(.system(size: 13))
+          .frame(width: 360, height: 200)
+          .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.cardBorder))
+        HStack {
+          Spacer()
+          Button(L("取消", "Cancel"), role: .cancel) { addingMany = false }
+            .keyboardShortcut(.cancelAction)
+          Button(L("添加", "Add")) {
+            withAnimation(.snappy) { _ = coordinator.addPersonalTerms(manyTerms) }
+            manyTerms = ""
+            addingMany = false
+          }
+          .keyboardShortcut(.defaultAction)
+          .disabled(manyTerms.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+      .padding(20)
     }
   }
 

@@ -908,16 +908,21 @@ final class DictationCoordinator: ObservableObject {
     return copied
   }
 
+  /// Adds each line of `text` as a word, skipping words already listed. Returns how many were added.
   @discardableResult
-  func addPersonalTerm(_ rawTerm: String, syncToRime: Bool = true) -> Bool {
-    let clean = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !clean.isEmpty else { return false }
-    if settings.dictationTerms().contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
-      return false
-    }
-    // `updateSettings` automatically syncs personalTerms to Rime's personal.dict.yaml
-    updateSettings { $0.personalTerms.append(clean) }
-    return true
+  func addPersonalTerms(_ text: String) -> Int {
+    var known = Set(settings.dictationTerms().map { $0.lowercased() })
+    let added = text.components(separatedBy: .newlines)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty && known.insert($0.lowercased()).inserted }
+    // `updateSettings` syncs the words to the Pinyin personal dictionary.
+    if !added.isEmpty { updateSettings { $0.personalTerms += added } }
+    return added.count
+  }
+
+  @discardableResult
+  func addPersonalTerm(_ rawTerm: String) -> Bool {
+    addPersonalTerms(rawTerm) > 0
   }
 
   func clearPolishError(for recordID: UUID) {

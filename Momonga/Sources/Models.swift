@@ -984,9 +984,7 @@ struct AppSettings: Codable, Equatable {
     }
   }
 
-  static let defaultPersonalTerms: [String] = [
-    "小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"
-  ]
+  static let defaultPersonalTerms: [String] = ["小飞鼠", "Momonga"]
 
   static let defaultLightPrompt = """
 你是一个语音听写文字整理助手。请对用户口述的语音识别原文做轻度整理：

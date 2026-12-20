@@ -380,7 +380,7 @@ enum ProviderTests {
       try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     }
 
-    let defaults = ["小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"]
+    let defaults = ["小飞鼠", "Momonga"]
     var settings = AppSettings()
     precondition(settings.personalTerms == defaults && settings.dictationTerms() == defaults)
     for term in defaults {
