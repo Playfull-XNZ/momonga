@@ -159,6 +159,15 @@ final class SquirrelInputController: IMKInputController {
     dictationMarkedTextActive || !preedit.isEmpty || hasNonEmptyRimeInput
   }
 
+  // A menu can remain without input, such as Wanxiang's next-word suggestions.
+  private var hasRimeMenu: Bool {
+    guard session != 0, rimeAPI.find_session(session) else { return false }
+    var ctx = RimeContext_stdbool.rimeStructInit()
+    guard rimeAPI.get_context(session, &ctx) else { return false }
+    defer { _ = rimeAPI.free_context(&ctx) }
+    return ctx.menu.num_candidates > 0
+  }
+
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
     guard let event = event else { return false }
@@ -290,6 +299,11 @@ final class SquirrelInputController: IMKInputController {
       if rimeKeycode != 0 {
         if handleDynamicCapsuleKey(rimeKeycode: rimeKeycode, modifiers: modifiers) {
           handled = true
+        } else if rimeKeycode == UInt32(XK_BackSpace) && !hasActiveComposition && !hasRimeMenu {
+          // Nothing to edit, so the app deletes. macOS never sends key releases to
+          // input methods, and Wanxiang's Backspace limit waits for one before it
+          // stops swallowing the key.
+          handled = false
         } else {
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
           let wasAscii = rimeAPI.get_option(session, "ascii_mode")

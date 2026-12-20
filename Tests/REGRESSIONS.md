@@ -22,6 +22,7 @@
 | 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
 | --- | --- | --- | --- |
 | `R0-A1-P0-1`、`R0-A1-P0-2` | 性质 | 空组合接收删除、方向键或空刷新时，保留选区，不写入标记 | controller · checkInput |
+| `V2-BS-1` | 性质 | 用退格删空拼音后，万象 18.4.1 的退格限制要等按键松开才放行，macOS 不向输入法发送松开事件，此后空组合的退格一直被吞，网页只剩选中删除可用。空组合且无候选时，退格及其 Shift、Control、Option 组合交给应用 | controller · checkBackspaceWithoutComposition |
 | `R0-A1-P0-3`、`R0-A1-P0-4`、`P1-A-P1-5`、`P1-F1-P0-5 / F2-2` | 性质 | 客户端换绑后旧提交、失活和面板回调交错，只有新客户端拥有组合与面板 | controller · checkLateSequences、checkCompositionOwnership、checkHandoffs |
 | `R0-A1-P0-5`、`SMOKE-P0-PANEL` | 性质 | 16 组候选、提示、展开、关闭再显示的真实 AppKit 窗口切换。旧定时器不能隐藏新面板，窗口不得激活应用 | controller · runPanelChecks、checkStatus |
 | `R0-A1-P0-6`、`P1-A-P0-1`、`P1-D-P0-1`、`R0-LIVE-P1-TIS` | 性质 | 父源、简繁模式分别缺失、关闭、启用时，读取属性后释放，禁用父源不能报告就绪 | input-sources · SourceProperties、ActivationTests |

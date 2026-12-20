@@ -37,10 +37,25 @@ extension SquirrelApp {
       lite: {candidate_text_color: '0x111111'}
       dark: {candidate_text_color: '0xEEEEEE'}
     """
+    // Like Wanxiang 18.4.1's Backspace limit: once a Backspace empties the input,
+    // later ones are accepted until a key release, which macOS never delivers.
+    let holdBackspace = """
+    local M = {}
+    function M.init(env) env.previous = -1 end
+    function M.func(key, env)
+      local input = env.engine.context.input
+      if key:release() then env.previous = -1 return 2 end
+      if key.keycode ~= 0xff08 then return 2 end
+      if env.previous == 1 and #input == 0 then return 1 end
+      env.previous = #input
+      return 2
+    end
+    return M
+    """
     let schema = """
     schema: {schema_id: probe, name: probe, version: '1'}
     engine:
-      processors: [speller, punctuator, selector, navigator, express_editor]
+      processors: [lua_processor@*hold_backspace, speller, punctuator, selector, navigator, express_editor]
       segmentors: [abc_segmentor, punct_segmentor, fallback_segmentor]
       translators: [punct_translator, script_translator]
     menu: {page_size: 7}
@@ -59,7 +74,9 @@ extension SquirrelApp {
     let words = (0..<96).map { "\(UnicodeScalar(0x4e00 + $0)!)\txu\t\(1000 - $0)\n" }.joined()
       + zip(sentence, syllables).map { "\($0)\t\($1)\t100\n" }.joined()
     try FileManager.default.createDirectory(at: userDir.appendingPathComponent("shared"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: userDir.appendingPathComponent("lua"), withIntermediateDirectories: true)
     for (file, text) in [
+      ("lua/hold_backspace.lua", holdBackspace),
       ("shared/default.yaml", "config_version: '1'\nschema_list: [{schema: probe}]\n"),
       ("shared/squirrel.yaml", theme), ("probe.schema.yaml", schema),
       ("probe.dict.yaml", "---\nname: probe\nversion: '1'\n...\n" + words)
@@ -91,6 +108,7 @@ extension SquirrelApp {
     try SquirrelInputController.checkClients(panel)
     try SquirrelInputController.checkPaging(panel)
     SquirrelInputController.checkSentence(panel)
+    SquirrelInputController.checkBackspaceWithoutComposition()
     SquirrelInputController.checkHandoffs(app, panel)
     app.checkMaintenance(panel)
     app.checkStartup()
@@ -118,6 +136,26 @@ extension SquirrelInputController {
     let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
         context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: code)!
     return handle(e, client: client)
+  }
+
+  // Production fault: in Safari, Backspace stopped deleting until a modifier was
+  // pressed. Selecting text still worked because the page deleted it itself.
+  static func checkBackspaceWithoutComposition() {
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    c.activateServer(field)
+    defer { c.deactivateServer(field) }
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    let backspace = "\u{8}", code = UInt16(kVK_Delete)
+    for flags: NSEvent.ModifierFlags in [[], .shift, .control, .option] {
+      precondition(c.key("x") && c.hasActiveComposition)
+      precondition(c.key(backspace, code: code) && !c.hasActiveComposition)
+      for _ in 0..<3 { precondition(!c.key(backspace, flags: flags, code: code)) }
+      precondition(c.key("x") && c.key("u") && c.key(" ") && !c.hasActiveComposition && !field.inserts.isEmpty)
+      precondition(!c.key(backspace, flags: flags, code: code))
+    }
+    print("Backspace: an empty composition leaves deletion to the app, with or without modifiers")
   }
 
   static func checkSentence(_ panel: SquirrelPanel) {
