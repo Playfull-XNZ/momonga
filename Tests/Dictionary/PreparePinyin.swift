@@ -85,11 +85,10 @@ enum PreparePinyin {
   }
 
   static func prepare() throws {
-    let tag = URL(string: WanxiangInstall.schemaAPI)!.lastPathComponent
     let wanted = Set(roots)
     let base = wanted.isDisjoint(with: ["base", "with-model", "new-base"]) ? nil
-      : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/\(tag)/rime-wanxiang-base.zip")!,
-                  version: tag, size: 26_093_027, digest: WanxiangInstall.schemaDigest)
+      : try asset(WanxiangInstall.baseURL, version: WanxiangInstall.version, size: WanxiangInstall.baseSize,
+                  digest: WanxiangInstall.schemaDigest)
     let model = !wanted.contains("with-model") ? nil
       : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
                   version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)

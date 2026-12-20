@@ -440,7 +440,7 @@ final class WanxiangUpdateManager: ObservableObject {
       case .wanxiangDicts:
         return .asset(try await Self.nightlyAsset())
       case .wanxiangSchema:
-        return .asset(try await Self.schemaAsset())
+        return .asset(Self.wanxiangBase)
       case .wanxiangGrammar:
         return .asset(try await grammarAsset())
       case .icePinyin, .switchScheme: return .failed
@@ -532,18 +532,14 @@ final class WanxiangUpdateManager: ObservableObject {
                     sizeBytes: IcePinyin.size, releasePageURL: nil, digest: IcePinyin.digest)
   }
 
-  private nonisolated static func schemaAsset() async throws -> RemoteAssetInfo {
-    try await fetchGitHubAsset(apiURL: WanxiangInstall.schemaAPI, assetName: "rime-wanxiang-base.zip")
+  /// Its address, size and digest are fixed, so installing asks GitHub for nothing else.
+  private nonisolated static var wanxiangBase: RemoteAssetInfo {
+    RemoteAssetInfo(versionLabel: WanxiangInstall.version, updatedAt: nil, downloadURL: WanxiangInstall.baseURL,
+                    sizeBytes: WanxiangInstall.baseSize, releasePageURL: nil, digest: WanxiangInstall.schemaDigest)
   }
 
   private nonisolated static func schemeAssets(_ scheme: PinyinScheme) async throws -> PinyinPackageDownloads.Packages {
-    if scheme == .ice { return [(.icePinyin, iceAsset)] }
-    async let dict = nightlyAsset()
-    let schema = try await schemaAsset()
-    guard schema.digest == WanxiangInstall.schemaDigest else {
-      throw makeError(L("拼音方案校验失败", "Scheme verification failed"))
-    }
-    return [(.wanxiangSchema, schema), (.wanxiangDicts, try await dict)]
+    scheme == .ice ? [(.icePinyin, iceAsset)] : [(.wanxiangSchema, wanxiangBase)]
   }
 
   private var enabledForSetup: Bool {
@@ -927,7 +923,7 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         remoteDicts = asset
       case .wanxiangSchema:
-        if let cached { asset = cached } else { asset = try await Self.schemaAsset() }
+        asset = cached ?? Self.wanxiangBase
         try checkRun(runID)
         guard asset.digest == WanxiangInstall.schemaDigest,
               Self.compareSemver(Self.normalizeVersion(asset.versionLabel), Self.normalizeVersion(localSchemaVersion)) >= 0 else {

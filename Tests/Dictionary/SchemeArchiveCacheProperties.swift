@@ -43,10 +43,10 @@ enum SchemeArchiveCacheProperties {
     try await check(.wanxiangSchema, second, expected: nil)
     for kind in [CloudUpdateKind.wanxiangDicts, .icePinyin, .wanxiangGrammar, .momongaApp, .switchScheme] {
       try await cache.store(source, for: kind, asset: first)
-      try await check(kind, first, expected: kind == .icePinyin || kind == .wanxiangDicts ? a : nil)
+      try await check(kind, first, expected: kind == .icePinyin ? a : nil)
     }
     let files = try fm.contentsOfDirectory(atPath: directory.path)
-    precondition(Set(files) == ["wanxiangSchema.zip", "wanxiangDicts.zip", "icePinyin.zip"])
+    precondition(Set(files) == ["wanxiangSchema.zip", "icePinyin.zip"])
 
     // Invalid writes and stale cleanup cannot replace or delete the last valid package.
     do {
@@ -128,10 +128,10 @@ enum SchemeArchiveCacheProperties {
     try await check(.wanxiangSchema, first, expected: a)
     await cache.remove(.wanxiangSchema, asset: first)
     try await check(.wanxiangSchema, first, expected: nil)
-    try await check(.wanxiangDicts, first, expected: a)
+    try await check(.icePinyin, first, expected: a)
     let remaining = try fm.contentsOfDirectory(atPath: directory.path)
     let sourceBytes = try Data(contentsOf: source), newerBytes = try Data(contentsOf: newer)
-    precondition(Set(remaining) == ["wanxiangDicts.zip", "icePinyin.zip"] && sourceBytes == a && newerBytes == b)
+    precondition(Set(remaining) == ["icePinyin.zip"] && sourceBytes == a && newerBytes == b)
     print("Scheme archives: interrupted installation, replacement, cancellation and path isolation passed")
   }
 }

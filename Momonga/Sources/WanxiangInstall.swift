@@ -3,7 +3,10 @@ import Foundation
 /// Only reviewed releases may supply executable Lua or a new grammar model.
 /// Nightly releases are restricted to known data tables.
 struct WanxiangInstall: Sendable {
-  static let schemaAPI = "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/v18.4.1"
+  /// The pinned base. It brings its own dictionaries, so a first install needs nothing else.
+  static let version = "v18.4.1"
+  static let baseURL = URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/\(version)/rime-wanxiang-base.zip")!
+  static let baseSize: Int64 = 26_093_027
   static let schemaDigest = "sha256:505f97a4cf66fc53a309c94107e76cec276492d0539b81f5ae189421d842b6de"
   static let grammarDigest = "sha256:8faf066988a00fdd31e0d80f231e0b8db8ea78f3412b3214c700fd3ebb53af0e"
   static let grammarName = "wanxiang-lts-zh-hans.gram"

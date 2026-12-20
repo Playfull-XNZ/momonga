@@ -172,8 +172,9 @@ try FileManager.default.removeItem(at: buildDir)
 let ice = PinyinScheme.ice
 let wanxiang = PinyinScheme.wanxiang
 precondition(ice.steps(installed: false, downloadGrammar: true) == [.icePinyin])
-precondition(wanxiang.steps(installed: false, downloadGrammar: false) == [.wanxiangSchema, .wanxiangDicts])
-precondition(wanxiang.steps(installed: false, downloadGrammar: true) == [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar])
+// V2-T5-8: a first install is the pinned base alone. Daily dictionaries are an update the user asks for.
+precondition(wanxiang.steps(installed: false, downloadGrammar: false) == [.wanxiangSchema])
+precondition(wanxiang.steps(installed: false, downloadGrammar: true) == [.wanxiangSchema, .wanxiangGrammar])
 for scheme in PinyinScheme.allCases {
   precondition(scheme.steps(installed: true, downloadGrammar: true) == [.switchScheme])
 }

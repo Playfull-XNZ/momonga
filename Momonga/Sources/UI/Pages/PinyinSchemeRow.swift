@@ -74,7 +74,7 @@ struct PinyinSchemeRow: View {
       return L("下载未完成", "Incomplete")
     case nil: break
     }
-    return scheme == .ice ? L("未安装 · 约 16 MB", "Not installed · ~16 MB") : L("未安装 · 约 48 MB", "Not installed · ~48 MB")
+    return scheme == .ice ? L("未安装 · 约 16 MB", "Not installed · ~16 MB") : L("未安装 · 约 26 MB", "Not installed · ~26 MB")
   }
 
   private var isSchemeBusy: Bool {
