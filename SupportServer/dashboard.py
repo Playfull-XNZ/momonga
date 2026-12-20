@@ -1,42 +1,82 @@
+"""Server-rendered, authenticated reports. No scripts or external assets."""
 from datetime import datetime, timezone
 from html import escape
 import json
+from urllib.parse import urlencode
 
-from report import EVENTS, HOSTS, REASONS, SCHEMES, STAGES, VOICES
+from report import EVENTS, FREQUENCIES, HOSTS, ISSUES, REASONS, SCHEMES, STAGES, VOICES
 
 PAGE_SIZE = 30
+GROUPS = {"": "全部报告", "manual": "手动反馈", "fault": "自动故障", "usage": "使用汇总"}
+FAULTS = {k: v for k, v in REASONS.items() if k not in ("manual", "usage")}
 CSS = """
+:root {color-scheme:light dark; --bg:#f5f6f8; --paper:white; --line:#e0e4eb; --ink:#192333; --muted:#536277;
+ --blue:#075fc2; --tint:#eaf3ff; --red:#ae3b24; --amber:#864d06}
+@media(prefers-color-scheme:dark) {
+ :root {--bg:#111318; --paper:#1e2128; --line:#353a44; --ink:#e9edf5; --muted:#a3b0c4;
+ --blue:#78b7ff; --tint:#203650; --red:#ff9986; --amber:#ffca78}
+}
 * {box-sizing:border-box}
-body {margin:0; background:#f5f6f8; color:#1c222e; font:15px/1.6 system-ui,sans-serif}
-main {max-width:940px; padding:5vh 5vw; margin:auto}
-a {color:#135ac1; text-decoration:none}
+body {margin:0; background:var(--bg); color:var(--ink); font:15px/1.6 system-ui,sans-serif}
+main {max-width:1080px; padding:32px clamp(14px,4vw,52px) 64px; margin:auto}
+a {color:var(--blue); text-decoration:none}
 a:hover {text-decoration:underline}
-nav, header, article {display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px}
-h1 {font-size:26px; margin:16px 0}
-h2 {font-size:17px; margin:0 0 4px; overflow-wrap:anywhere}
-p {color:#526073; margin:4px 0; font-size:14px; overflow-wrap:anywhere}
-section {background:white; border-radius:16px; border:1px solid #e0e6ed; margin-bottom:16px}
-article,li {padding:14px 20px}
-article+article, li+li {border-top:1px solid #edf0f5}
+nav, header, article, footer {display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px}
+nav {font-size:14px}
+nav a {font-weight:650}
+h1 {font-size:28px; margin:24px 0 14px}
+h2 {font-size:16px; margin:0; overflow-wrap:anywhere}
+p {color:var(--muted); margin:3px 0; font-size:14px; overflow-wrap:anywhere}
+section, form, .group {background:var(--paper); border-radius:16px; border:1px solid var(--line)}
+section, form, .groups {margin-bottom:18px}
+.groups {display:grid; grid-template-columns:repeat(4,1fr); gap:10px}
+.group {padding:12px 16px; color:var(--muted); font-size:14px}
+.group[aria-current],.group:hover {color:var(--blue); border-color:var(--blue); text-decoration:none; background:var(--tint)}
+strong {display:block; font-size:24px; font-variant-numeric:tabular-nums}
+form {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); align-items:end; gap:12px; padding:16px}
+label {font-size:13px; color:var(--muted)}
+input,select,button {width:100%; background:var(--paper); color:var(--ink); padding:0 10px; height:36px;
+ font:14px system-ui,sans-serif; border:1px solid var(--line); border-radius:9px; margin-top:4px}
+button {background:var(--blue); color:var(--paper); font-weight:600; border:none; cursor:pointer}
+.wide {grid-column:span 2}
+article,li {padding:16px 20px}
+article+article, li+li {border-top:1px solid var(--line)}
+article>div {flex:1 1 250px}
+article>a {font-size:14px}
+article h2 a {color:inherit}
+article h2 a:hover {color:var(--blue)}
+code,time {font:13px ui-monospace,monospace; color:var(--muted); overflow-wrap:anywhere}
+header {margin:18px 4px 8px}
+footer {justify-content:center; gap:24px}
 ol {margin:0; padding:0; list-style:none}
-li {display:grid; grid-template-columns:7em 1fr; gap:12px; align-items:baseline}
-li:last-child {background:#e6efff; color:#103a82; border-radius:0 0 16px 16px}
-time {text-align:right; font-variant-numeric:tabular-nums; font-size:14px}
-span {font:13px ui-monospace,monospace; color:#58657b; overflow-wrap:anywhere}
-dl {display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; padding:14px 20px; margin:0}
-dt {font-size:13px; color:#526073}
+li {display:grid; grid-template-columns:7em 1fr; gap:14px; align-items:baseline}
+li time {text-align:right; white-space:nowrap}
+li.hit {background:var(--tint)}
+.timeline {overflow:hidden}
+.fault {color:var(--red)}
+.manual {color:var(--blue)}
+.usage {color:var(--muted)}
+.badge {font-size:13px; margin-right:10px}
+.warn {color:var(--amber)}
+dl {display:grid; grid-template-columns:repeat(auto-fit,minmax(195px,1fr)); gap:16px; padding:16px 20px; margin:0}
+dt {font-size:13px; color:var(--muted)}
 dd {margin:0; font-weight:550}
 article div,li div {min-width:0}
 li p {font-size:13px; margin-bottom:0}
-@media(max-width:520px) {li {grid-template-columns:5.8em minmax(0,1fr); padding:10px 12px; gap:10px}}
+.empty {padding:42px 20px; text-align:center}
+@media(max-width:700px) {
+ .groups, form {grid-template-columns:repeat(2,minmax(0,1fr))}
+ .group {padding:10px 14px}
+ li {grid-template-columns:5.8em minmax(0,1fr); padding:12px; gap:10px}
+}
 """
 
 
 def page(content):
     return f"""<!doctype html><html lang="zh-Hans"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>小飞鼠 · Get Help</title><style>{CSS}</style>
-<main><nav><a href="/">小飞鼠 / Get Help</a><p>仅维护者可见 · 最多保留 14 天</p></nav>
+<title>小飞鼠 · 诊断收件箱</title><style>{CSS}</style>
+<main><nav><a href="/">小飞鼠　/　诊断收件箱</a><p>仅维护者可见 · 保留 14 天</p></nav>
 {content}</main></html>""".encode()
 
 
@@ -48,27 +88,83 @@ def target(data):
 def render_entry(row, detail=False):
     key, created, body = row
     data = json.loads(body)
-    reason = escape(REASONS[data["reason"]])
+    reason = data["reason"]
+    group = reason if reason in ("manual", "usage") else "fault"
+    feedback = data.get("feedback")
+    if feedback:
+        title = ISSUES[feedback["issue"]] + " · " + FREQUENCIES[feedback["frequency"]]
+    elif group == "fault":
+        title = REASONS[reason]
+    else:
+        title = "未指定问题" if group == "manual" else "近期活动"
     app = target(data)
+    if app:
+        title += " · " + app
     date = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     url = "/reports/" + escape(key)
-    system = f'macOS {escape(data["macOS"])} · {escape(data["arch"])} · 小飞鼠 {escape(data["version"])}'
+    system = f'小飞鼠 {escape(data["version"])}'
     if "context" in data:
         system += f' ({escape(data["context"]["build"])})'
-    title = f'{reason} · {app}' if app else reason
+    system += f' · macOS {escape(data["macOS"])} · {escape(data["arch"])}'
     if not detail:
         title = f'<a href="{url}">{title}</a>'
-    return f"""<article><div><h2>{title}</h2><p>{system}</p>
-<p>{date} · {len(data['events'])} 条事件</p><span>{escape(key)}</span></div>
+    return f"""<article><div><h2><span class="badge {group}">{GROUPS[group]}</span>{title}</h2>
+<p>{system} · {len(data['events'])} 条事件</p><p>{date}　<code>{escape(key)}</code></p></div>
 <a href="{url}.json" download>下载 JSON</a></article>"""
 
 
-def inbox(rows, number):
-    entries = "".join(render_entry(row) for row in rows[:PAGE_SIZE])
-    previous = f'<a href="/?page={number - 1}">上一页</a>' if number > 1 else ""
-    following = f'<a href="/?page={number + 1}">下一页</a>' if len(rows) > PAGE_SIZE else ""
-    return page(f"""<h1>诊断收件箱</h1><section>{entries or '<article>暂无报告</article>'}</section>
-<nav>{previous}<p>第 {number} 页</p>{following}</nav>""")
+def link(params):
+    return "/?" + escape(urlencode(params)) if params else "/"
+
+
+def groups(params, totals, quotas):
+    tabs = []
+    for name, label in GROUPS.items():
+        args = {k: v for k, v in params.items() if k in ("version", "host", "q")}
+        count = totals.get(name, 0) if name else sum(totals.values())
+        if name:
+            args["bucket"] = name
+        active = ' aria-current="page"' if name == params.get("bucket", "") else ""
+        tabs.append(f'<a class="group" href="{link(args)}"{active}>{label}<strong>{count:,}</strong></a>')
+    warnings = []
+    for name in ("manual", "fault"):
+        remaining = quotas[name] - totals.get(name, 0)
+        if remaining <= quotas[name] // 10:
+            text = f"仅余 {remaining} 份" if remaining > 0 else "已满，暂停接收"
+            warnings.append(f'<p class="warn">{GROUPS[name]}配额{text}</p>')
+    return '<div class="groups">' + "".join(tabs) + '</div>' + "".join(warnings)
+
+
+def filters(params):
+    def select(key, label, choices):
+        options = "".join(f'<option value="{k}"{" selected" if params.get(key) == k else ""}>{value}</option>'
+                          for k, value in choices.items())
+        return f'<label>{label}<select name="{key}"><option value="">全部</option>{options}</select></label>'
+
+    bucket = params.get("bucket", "")
+    controls = select("host", "目标应用", HOSTS)
+    if bucket in ("", "manual"):
+        controls += select("issue", "反馈问题", ISSUES) + select("frequency", "出现频率", FREQUENCIES)
+    if bucket in ("", "fault"):
+        controls += select("reason", "故障原因", FAULTS)
+    return rf"""<form method="get" action="/" autocomplete="off">
+<input type="hidden" name="bucket" value="{escape(bucket)}">
+<label class="wide">报告编号<input name="q" placeholder="粘贴完整编号或前几位" maxlength="36"
+ pattern="[0-9A-Fa-f\-]+" value="{escape(params.get('q',''))}" spellcheck="false"></label>
+<label>小飞鼠版本<input name="version" maxlength="17" placeholder="如 1.4.0"
+ pattern="[0-9]{{1,5}}[.][0-9]{{1,5}}[.][0-9]{{1,5}}" value="{escape(params.get('version',''))}"></label>
+{controls}<button type="submit">查找报告</button></form>"""
+
+
+def inbox(rows, number, params, count, totals, quotas):
+    entries = "".join(render_entry(row) for row in rows)
+    message = "暂无报告" if not sum(totals.values()) else "没有匹配的报告"
+    previous = f'<a href="{link(dict(params, page=number-1))}">上一页</a>' if number > 1 else ""
+    following = f'<a href="{link(dict(params, page=number+1))}">下一页</a>' if number * PAGE_SIZE < count else ""
+    return page(f"""<h1>诊断收件箱</h1>{groups(params, totals, quotas)}{filters(params)}
+<header><h2>匹配 {count:,} 份</h2><a href="/">清空筛选</a></header>
+<section>{entries or f'<p class="empty">{message}</p>'}</section>
+<footer>{previous}<p>第 {number} 页</p>{following}</footer>""")
 
 
 def seconds(ms):
@@ -97,17 +193,19 @@ def render_context(context, audio):
     return f'<h2>触发时的设置与状态</h2><section><dl>{details}</dl></section>'
 
 
-def render_event(event):
+def render_event(event, reason):
     app = target(event)
     detail = f'<p>{app}</p>' if app else ""
-    return (f'<li><time>{event["ms"]:,} ms</time><div>{escape(EVENTS[event["kind"]])} '
-            f'<span>{escape(event["kind"])}</span>{detail}</div></li>')
+    kind = event["kind"]
+    mark = ' class="hit"' if kind == reason else ""
+    return (f'<li{mark}><time>{event["ms"]:,} ms</time><div>{escape(EVENTS[kind])} '
+            f'<code>{escape(kind)}</code>{detail}</div></li>')
 
 
 def report_detail(row):
     data = json.loads(row[2])
-    timeline = "".join(render_event(event) for event in data["events"])
+    timeline = "".join(render_event(event, data["reason"]) for event in data["events"])
     return page(f"""<h1>报告详情</h1><section>{render_entry(row, True)}</section>
 {render_context(data.get("context"), data.get("audio"))}
-<header><h2>事件时间线</h2><p>0 ms 为生成报告的时刻</p></header>
-<section><ol>{timeline}</ol></section>""")
+<header><h2>事件时间线</h2><p>高亮标记触发原因 · 0 ms 为生成报告的时刻</p></header>
+<section class="timeline"><ol>{timeline}</ol></section>""")

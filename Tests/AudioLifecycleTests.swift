@@ -55,6 +55,7 @@ enum AudioLifecycleTests {
     await switchedTranscript()
     await failedInsertion()
     await interruptedDrafts()
+    await interruptionDiagnostics()
     await unconfirmedInsertion()
     await manualRetry()
     await retryTiming()
@@ -335,6 +336,57 @@ enum AudioLifecycleTests {
     }
     precondition(failures.isEmpty, "Missing interruption handling: \(failures)")
     print("Voice: late fragments, empty final, device loss, target changes and cancellation passed")
+  }
+
+  @MainActor private static func interruptionDiagnostics() async {
+    // Saving a partial is recovery, not a second fault. Silence has its own non-failure event.
+    enum Input: CaseIterable { case device, deviceWithDraft, streamError, emptyFinal, silence, boundary, quietDraft }
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let domain = "app.momonga.tests.interruption." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    var failures: [String] = []
+    for input in Input.allCases {
+      var uploads: [String] = []
+      let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: "https://example.test/v1/reports",
+        trace: { _ in [] }, upload: { data, _, _ in
+          let report = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+          uploads.append(report["reason"] as! String)
+          return UUID()
+        }, notify: {}, secure: { false }, delay: { _ in })
+      diagnostics.setEnabled(true)
+      defer { diagnostics.setEnabled(false) }
+      let bridge = IMKBridgeClient(testExchange: { request in
+        precondition(request.operation == .restore)
+        return IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, diagnostics: diagnostics)
+      let device = input == .device || input == .deviceWithDraft
+      let draft = [.deviceWithDraft, .streamError, .emptyFinal, .quietDraft].contains(input)
+      if [.silence, .boundary, .quietDraft].contains(input) {
+        var activity = AudioRecorder.VoiceActivity()
+        activity.record(rms: 0, pcmBytes: (input == .boundary ? 1200 : 1201) * 32)
+        owner.testAudioResult = activity.result(remainingPCM: Data())
+      }
+      let asr = Transcript {
+        if input == .streamError { throw URLError(.timedOut) }
+        precondition(input != .silence, "Silence should stop before recognition")
+        return ""
+      }
+      let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
+        secure: false, partial: draft ? "保留这句" : "", deviceFailure: device)
+      while let task = diagnostics.testTask { await task.value }
+      let expected: DiagnosticKind = device ? .audioFailed : (input == .silence ? .noSpeech : .recognitionFailed)
+      let report = await diagnostics.export()!
+      let events = report.events.map(\.kind).filter { [.audioFailed, .recognitionFailed, .noSpeech, .voiceFallback].contains($0) }
+      if uploads != (input == .silence ? [] : [expected.rawValue]) || events != [expected] + (draft ? [.voiceFallback] : [])
+          || !vm.isPresented || owner.history.count != (draft ? 1 : 0) {
+        failures.append("\(input) events=\(events) uploads=\(uploads)")
+      }
+    }
+    precondition(failures.isEmpty, "Unexpected interruption reports: \(failures)")
   }
 
   @MainActor private static func workspaceRoundTrip() async throws {
@@ -635,6 +687,9 @@ enum AudioLifecycleTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let domain = "app.momonga.tests.retry." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
     var failures: [Outcome] = []
     for outcome in Outcome.allCases {
       var commits = 0
@@ -654,7 +709,17 @@ enum AudioLifecycleTests {
         case .lateSecure, .lateSuccess: return await withCheckedContinuation { delayed = $0 }
         }
       })
-      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: "https://example.test/v1/reports",
+        trace: { _ in preconditionFailure() }, upload: { _, _, _ in preconditionFailure() }, notify: {}, secure: { false })
+      func expectTimeline(_ result: [DiagnosticKind]) async {
+        let report = await diagnostics.export()!
+        let sequence: [DiagnosticKind] = [.voiceStop, .processing, .voiceFinal, .focusLost, .voiceFallback, .voiceRetried]
+        precondition(report.events.map(\.kind) == sequence + result + [.manual])
+        precondition(diagnostics.testTask == nil && report.app == nil && report.events.allSatisfy { $0.app == nil })
+        let json = String(decoding: report.json, as: UTF8.self)
+        precondition(!["测试草稿", "previous", "read_timeout", "activation_timeout"].contains(where: json.contains))
+      }
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, diagnostics: diagnostics)
       owner.testPrepareRetry = { [weak owner] in
         if outcome == .securePrepare { owner?.testEnterSecureInput() }
         return .fixture(ok: true, previous: nil)
@@ -694,12 +759,21 @@ enum AudioLifecycleTests {
               nextID != id, retry != unknown, vm.isPresented, commits == 2 else { preconditionFailure() }
         if unknown {
           vm.onFallbackAction?(.retry, nextID)
-          precondition(owner.testRetryTask == nil && vm.copyFallback(id: nextID))
+          owner.testRejectCopy = true
+          precondition(owner.testRetryTask == nil && !vm.copyFallback(id: nextID))
+          precondition(board.string(forType: .string) == "previous")
+          await expectTimeline([.receiptUncertain, .insertFailed, .voiceFallback])
+          owner.testRejectCopy = false
+          precondition(vm.copyFallback(id: nextID) && board.string(forType: .string) == "测试草稿")
+          await expectTimeline([.receiptUncertain, .insertFailed, .voiceFallback, .clipboardCopy])
+        } else {
+          await expectTimeline([.noClient, .voiceFallback])
         }
         let record = owner.history[0]
         if !record.delivered && record.failReason == (unknown ? "insert_unconfirmed" : "no_client")
            && record.failDetail == (unknown ? "read_timeout" : "activation_timeout") { continue }
       case .accepted:
+        await expectTimeline([.voiceInserted])
         if !vm.isPresented && owner.history[0].delivered && owner.history[0].failReason == nil &&
            owner.history[0].failDetail == nil && commits == 2 { continue }
       case .lateSecure, .lateSuccess: preconditionFailure()

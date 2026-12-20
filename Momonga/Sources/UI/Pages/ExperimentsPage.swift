@@ -5,11 +5,6 @@ import UniformTypeIdentifiers
 struct ExperimentsPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
-  @ObservedObject private var diagnostics = ProductDiagnostics.shared
-  @State private var permission: DiagnosticPermission?
-  @State private var preview: ReportPreview?
-  @State private var exporting = false
-  @State private var exportFailed = false
 
   var body: some View {
     Page(title: StudioPage.experiments.label) {
@@ -23,11 +18,50 @@ struct ExperimentsPage: View {
         }
       }
       DictationExperiments(coordinator: coordinator)
+      DiagnosticSection(diagnostics: .shared)
+    }
+    .onAppear { coordinator.refreshInputIcon() }
+  }
+}
+
+struct DiagnosticSection: View {
+  @ObservedObject var diagnostics: ProductDiagnostics
+  @State private var permission: DiagnosticPermission?
+  @State private var feedback: DiagnosticPermission?
+  @State private var preview: ReportPreview?
+  @State private var exporting = false
+  @State private var exportFailed = false
+
+  private var sharingDetail: String {
+    guard diagnostics.enabled, let status = diagnostics.lastDelivery else {
+      return L("自动分享脱敏的使用日志和故障报告。", "Automatically share redacted usage and error reports.")
+    }
+    let format = Date.FormatStyle().locale(L10n.shared.locale).month().day().hour().minute()
+    switch status {
+    case .sent(let date):
+      let time = date.formatted(format)
+      return L("上次自动发送于 \(time)", "Last shared automatically on \(time)")
+    case .failed(let date):
+      let time = date.formatted(format)
+      return L("\(time) 自动发送失败", "Automatic sharing failed on \(time)")
+    }
+  }
+
+  var body: some View {
+    FormSection(title: diagnostics.endpoint == nil ? nil : L("诊断与反馈", "Diagnostics & Feedback")) {
+      if let endpoint = diagnostics.endpoint {
+        Button(L("报告问题…", "Report an Issue…")) {
+          feedback = DiagnosticPermission(endpoint: endpoint)
+        }
+        .buttonStyle(.link)
+        .font(.rowDetail)
+      }
+    } content: {
       Card {
         if let endpoint = diagnostics.endpoint {
           ToggleRow(
             title: L("帮助改进小飞鼠", "Help Improve Momonga"),
-            detail: L("自动分享脱敏的使用日志和故障报告。", "Automatically share redacted usage and error reports."),
+            detail: sharingDetail,
             icon: "waveform.path.ecg",
             isOn: Binding(get: { diagnostics.enabled }, set: { on in
               if on { permission = DiagnosticPermission(endpoint: endpoint) }
@@ -39,23 +73,23 @@ struct ExperimentsPage: View {
         SettingRow(title: L("诊断日志", "Diagnostic Log"),
                    detail: L("预览、复制或保存最近两分钟的记录。", "Review, copy or save the last two minutes."),
                    icon: "doc.text") {
-          Button(L("导出日志…", "Export Log…")) {
-            exporting = true
-            Task {
-              defer { exporting = false }
-              if let report = await diagnostics.export() {
-                preview = ReportPreview(json: report.json)
-              } else {
-                exportFailed = true
-              }
-            }
-          }
-          .disabled(exporting)
-          .controlSize(.small)
+          Button(L("导出日志…", "Export Log…")) { exporting = true }
+            .controlSize(.small)
         }
       }
     }
-    .onAppear { coordinator.refreshInputIcon() }
+    .disabled(exporting)
+    .task(id: exporting) {
+      guard exporting else { return }
+      defer { exporting = false }
+      let report = await diagnostics.export()
+      guard !Task.isCancelled else { return }
+      if let report { preview = ReportPreview(json: report.json) }
+      else { exportFailed = true }
+    }
+    .sheet(item: $feedback) { request in
+      DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request)
+    }
     .sheet(item: $permission) { request in
       DiagnosticConsent(request: request) {
         if request.endpoint == diagnostics.endpoint { diagnostics.setEnabled(true) }
@@ -207,6 +241,17 @@ struct DiagnosticPermission: Identifiable {
   let id = UUID()
   let endpoint: URL
 
+  func feedbackMessage(sharing: Bool) -> String {
+    let host = endpoint.host ?? ""
+    let scope = sharing
+      ? L("自动分享已开启，记录可包含目标 App 标识和输入法事件。",
+          "Automatic sharing is on. Events may include target app IDs and input method activity.")
+      : L("仅附主程序的脱敏记录，不含目标 App 标识和输入法事件。本次发送不会开启自动分享。",
+          "Only redacted activity from the main app is included. No target app IDs or input method events. Automatic sharing stays off.")
+    return L("报告包含系统与应用信息、最近两分钟的操作记录，以及语音时长和停顿统计，不含输入内容或录音。\(scope)\n\n发送至 \(host)，最多保留 14 天。",
+             "Includes system and app details, two minutes of activity, speech duration and pause counts. No text, transcripts or recordings. \(scope)\n\nSent to \(host) and kept for up to 14 days.")
+  }
+
   var message: String {
     let host = endpoint.host ?? ""
     return L("""
@@ -222,6 +267,214 @@ struct DiagnosticPermission: Identifiable {
 
       No keystrokes, pinyin, candidates, typed text, transcripts, audio or credentials. Turn off anytime. Reports are retained for up to 14 days.
       """)
+  }
+}
+
+extension DiagnosticReport.Feedback.Issue {
+  var label: String {
+    switch self {
+    case .pinyin: L("拼音输入", "Pinyin input")
+    case .candidates: L("候选栏", "Candidate bar")
+    case .switching: L("输入法切换", "Input method switching")
+    case .dictation: L("语音识别", "Speech recognition")
+    case .missingText: L("听写文字未填入", "Dictation didn’t insert text")
+    case .wrongTarget: L("听写文字填错位置", "Text inserted in the wrong place")
+    case .duplicateText: L("听写文字重复填入", "Text inserted twice")
+    case .voiceShortcut: L("听写快捷键", "Dictation shortcut")
+    case .audio: L("麦克风或录音", "Microphone or recording")
+    case .slow: L("响应缓慢", "Slow response")
+    case .crash: L("意外退出", "Unexpected quit")
+    case .update: L("安装或更新", "Installation or update")
+    case .other: L("其他", "Other")
+    }
+  }
+}
+
+extension DiagnosticReport.Feedback.Frequency {
+  var label: String {
+    switch self {
+    case .once: L("一次", "Once")
+    case .sometimes: L("偶尔", "Sometimes")
+    case .always: L("每次", "Every time")
+    }
+  }
+}
+
+@MainActor @Observable
+final class DiagnosticFeedbackDraft {
+  typealias Feedback = DiagnosticReport.Feedback
+  var issue: Feedback.Issue?
+  var frequency: Feedback.Frequency = .once
+  private(set) var preview: ProductDiagnostics.FeedbackPreview?
+  private(set) var receipt: UUID?
+  private(set) var work: Task<Void, Never>?
+  private(set) var rejected = false
+  private(set) var saved = false
+  var errorMessage: String?
+
+  func clearPreview() {
+    work?.cancel()
+    work = nil
+    preview = nil
+    rejected = false
+    saved = false
+    errorMessage = nil
+  }
+
+  private func expirePreview() {
+    clearPreview()
+    errorMessage = L("预览已过期或正在安全输入，请稍后重新预览。", "The preview expired or secure input is active. Preview again to continue.")
+  }
+
+  func saveFailedReport(using diagnostics: ProductDiagnostics, chooseFile: () -> URL?) {
+    guard work == nil, errorMessage != nil, let report = preview else { return }
+    guard diagnostics.isCurrentFeedback(report) else { expirePreview(); return }
+    let destination = chooseFile()
+    // The save panel can stay open beyond the preview lifetime.
+    guard preview?.id == report.id else { return }
+    guard diagnostics.isCurrentFeedback(report) else { expirePreview(); return }
+    guard let destination else { return }
+    do {
+      try DiagnosticExport.save(report.json, to: destination)
+      saved = true
+    } catch {
+      errorMessage = L("日志保存失败，请重试。", "Couldn’t save the log. Try again.")
+    }
+  }
+
+  func prepare(using diagnostics: ProductDiagnostics) {
+    guard let issue, work == nil, receipt == nil, preview == nil else { return }
+    errorMessage = nil
+    let feedback = Feedback(issue: issue, frequency: frequency)
+    work = Task {
+      let result = await diagnostics.previewFeedback(feedback)
+      guard !Task.isCancelled else { return }
+      work = nil
+      preview = result
+      if result == nil {
+        errorMessage = L("暂时无法预览，请在安全输入结束后重试。", "Preview unavailable. Try again after secure input ends.")
+      }
+    }
+  }
+
+  func submit(using diagnostics: ProductDiagnostics) {
+    guard work == nil, receipt == nil, !rejected, let report = preview else { return }
+    errorMessage = nil
+    work = Task {
+      defer { if !Task.isCancelled { work = nil } }
+      do {
+        let id = try await diagnostics.submitFeedback(report)
+        guard !Task.isCancelled else { return }
+        receipt = id
+        preview = nil
+      } catch {
+        guard !Task.isCancelled else { return }
+        guard diagnostics.isCurrentFeedback(report), (error as? URLError)?.code != .cancelled else {
+          expirePreview()
+          return
+        }
+        switch error {
+        case DiagnosticUpload.Rejection.busy:
+          errorMessage = L("收件箱暂时无法接收报告，请稍后重试或先保存日志。", "The inbox is busy. Try again later or save the log now.")
+        case DiagnosticUpload.Rejection.invalid:
+          rejected = true
+          errorMessage = L("无法接收此报告，请保存日志并联系开发者。", "This report was rejected. Save the log and contact the developers.")
+        default:
+          errorMessage = L("未收到回执。请检查网络后重试。", "No receipt received. Check your connection and try again.")
+        }
+      }
+    }
+  }
+}
+
+struct DiagnosticFeedbackSheet: View {
+  private typealias Feedback = DiagnosticReport.Feedback
+  @ObservedObject var diagnostics: ProductDiagnostics
+  let request: DiagnosticPermission
+  @Environment(\.dismiss) private var dismiss
+  @State private var draft = DiagnosticFeedbackDraft()
+  @State private var copied = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      if let receipt = draft.receipt {
+        Label(L("报告已发送", "Report Sent"), systemImage: "checkmark.circle.fill")
+          .font(.headline).foregroundStyle(Color.ok)
+        Text(L("联系开发者时，可以提供这个报告编号。", "You can share this report ID with the developers."))
+        Text(verbatim: receipt.uuidString).font(.system(.body, design: .monospaced))
+          .textSelection(.enabled)
+      } else {
+        Label(L("报告问题", "Report an Issue"), systemImage: "bubble.left.and.exclamationmark.bubble.right")
+          .font(.headline)
+        if let preview = draft.preview, let issue = draft.issue {
+          Text("\(issue.label) · \(draft.frequency.label)").font(.rowTitle)
+          ReportContents(json: preview.json).frame(height: 180)
+        } else {
+          Card {
+            FieldRow(title: L("问题类型", "Issue"), controlWidth: 266) {
+              Picker(L("问题类型", "Issue"), selection: $draft.issue) {
+                Text(L("请选择…", "Choose an issue…")).tag(Feedback.Issue?.none)
+                ForEach(Feedback.Issue.allCases, id: \.self) { item in
+                  Text(item.label).tag(Optional(item))
+                }
+              }
+              .labelsHidden()
+              .frame(width: 266)
+            }
+            RowDivider()
+            FieldRow(title: L("出现频率", "Frequency"), controlWidth: 266) {
+              SegmentedControl(selection: $draft.frequency, items: Feedback.Frequency.allCases) { $0.label }
+            }
+          }
+          .disabled(draft.work != nil)
+        }
+        Text(verbatim: request.feedbackMessage(sharing: diagnostics.enabled))
+          .font(.rowDetail).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let errorMessage = draft.errorMessage { ResultLine(ok: false, text: errorMessage) }
+      HStack {
+        if let receipt = draft.receipt {
+          Button(copied ? L("已复制", "Copied") : L("复制编号", "Copy ID")) {
+            copied = DiagnosticExport.copy(Data(receipt.uuidString.utf8), to: .general)
+            draft.errorMessage = copied ? nil : L("复制失败，请重试。", "Couldn’t copy the ID. Try again.")
+          }
+          Spacer()
+          Button(L("完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction)
+        } else {
+          if draft.preview != nil {
+            Button(L("返回", "Back")) { draft.clearPreview() }
+            if draft.errorMessage != nil {
+              Button(draft.saved ? L("已保存", "Saved") : L("保存日志…", "Save Log…")) {
+                draft.saveFailedReport(using: diagnostics, chooseFile: DiagnosticExport.chooseFile)
+              }
+              .disabled(draft.saved)
+            }
+          }
+          Spacer()
+          if draft.work != nil { ProgressView().controlSize(.small) }
+          Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+          if draft.preview != nil && !draft.rejected {
+            Button(draft.errorMessage == nil ? L("发送报告", "Send Report") : L("重试", "Retry")) {
+              draft.submit(using: diagnostics)
+            }
+            .buttonStyle(.borderedProminent)
+          } else if draft.preview == nil {
+            Button(L("预览报告", "Preview Report")) { draft.prepare(using: diagnostics) }
+              .buttonStyle(.borderedProminent).disabled(draft.issue == nil)
+          }
+        }
+      }
+      .disabled(draft.work != nil)
+    }
+    .padding(22)
+    .frame(width: 510)
+    .presentationSizing(.fitted)
+    .interactiveDismissDisabled(draft.work != nil)
+    .onDisappear { draft.clearPreview() }
+    .onChange(of: diagnostics.enabled) { _, _ in
+      if draft.receipt == nil { draft.clearPreview() }
+    }
   }
 }
 
@@ -252,6 +505,22 @@ private struct ReportPreview: Identifiable {
   let json: Data
 }
 
+private struct ReportContents: View {
+  let json: Data
+
+  var body: some View {
+    ScrollView {
+      Text(verbatim: String(decoding: json, as: UTF8.self))
+        .font(.system(size: 12, design: .monospaced))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+    }
+    .background(Color.editorSurface, in: RoundedRectangle(cornerRadius: 10))
+  }
+}
+
 private struct DiagnosticPreview: View {
   let snapshot: ReportPreview
   @Environment(\.dismiss) private var dismiss
@@ -261,15 +530,7 @@ private struct DiagnosticPreview: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text(L("诊断日志", "Diagnostic Log")).font(.headline)
-      ScrollView {
-        Text(verbatim: String(decoding: snapshot.json, as: UTF8.self))
-          .font(.system(size: 12, design: .monospaced))
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(12)
-      }
-      .background(Color.editorSurface, in: RoundedRectangle(cornerRadius: 10))
+      ReportContents(json: snapshot.json)
       if exportFailed {
         ResultLine(ok: false, text: L("导出失败，请重试。", "Export failed. Try again."))
       }
@@ -288,11 +549,7 @@ private struct DiagnosticPreview: View {
   }
 
   private func export() {
-    let panel = NSSavePanel()
-    panel.allowedContentTypes = [.json]
-    panel.nameFieldStringValue = "Momonga-Diagnostics.json"
-    panel.title = L("导出日志", "Export Log")
-    guard panel.runModal() == .OK, let url = panel.url else { return }
+    guard let url = DiagnosticExport.chooseFile() else { return }
     do {
       try DiagnosticExport.save(snapshot.json, to: url)
       exportFailed = false
@@ -303,6 +560,14 @@ private struct DiagnosticPreview: View {
 }
 
 enum DiagnosticExport {
+  @MainActor static func chooseFile() -> URL? {
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.json]
+    panel.nameFieldStringValue = "Momonga-Diagnostics.json"
+    panel.title = L("导出日志", "Export Log")
+    return panel.runModal() == .OK ? panel.url : nil
+  }
+
   @MainActor static func copy(_ json: Data, to board: NSPasteboard) -> Bool {
     board.clearContents()
     return board.setString(String(decoding: json, as: UTF8.self), forType: .string)

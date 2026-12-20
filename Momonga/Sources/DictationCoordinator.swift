@@ -133,6 +133,8 @@ final class DictationCoordinator: ObservableObject {
   private var preparedContext: IMKPrepareResult?
   private var latestPartialText: String = ""
   private var latestPartialSeq: UInt64 = 0
+  private var reportedPartial = false
+  private var reportedPreview = false
   private var fragments: OSAllocatedUnfairLock<(sequence: UInt64, draft: String)>?
   private var lastInlineMarkedText: String = ""
   private var inlineMarkedActive = false
@@ -163,6 +165,7 @@ final class DictationCoordinator: ObservableObject {
 
   #if MOMONGA_TESTS
   var testHUDStyle: CandidateAppearance { hud.viewModel.appearance }
+  var testAudioResult: AudioStopResult?
   lazy var testPasteboard = NSPasteboard.withUniqueName()
   var testRejectCopy = false
   var testPrepareRetry: (() -> IMKPrepareResult)?
@@ -697,7 +700,9 @@ final class DictationCoordinator: ObservableObject {
     let pb = NSPasteboard.general
     #endif
     pb.clearContents()
-    return pb.setString(text, forType: .string)
+    let copied = pb.setString(text, forType: .string)
+    if copied { diagnostics?.record(.clipboardCopy) }
+    return copied
   }
 
   @discardableResult
@@ -859,6 +864,7 @@ final class DictationCoordinator: ObservableObject {
       }
       guard let self, !Task.isCancelled, self.retryCommitGeneration == gen,
             !self.isRecordingSessionActive, !self.abortIfSecure() else { return }
+      self.diagnostics?.record(.voiceRetried)
 
       #if MOMONGA_TESTS
       guard let prepare = self.testPrepareRetry else { preconditionFailure("Unexpected retry activation") }
@@ -938,6 +944,7 @@ final class DictationCoordinator: ObservableObject {
       if res.ok {
         self.didDeliver(text, original: ctx.prep, successful: prep)
       } else {
+        self.recordFallback(res.reason, retry: true)
         self.isFallbackVisible = true
         let canRetry = self.canRetryInsert(reason: res.reason, bundleID: bundleID, pid: expectedPID)
         if !canRetry { self.lastFallbackContext = nil }
@@ -1089,7 +1096,9 @@ final class DictationCoordinator: ObservableObject {
   private func performShortcutAction(_ action: DictationShortcutSession.Action, key: HotKeySpec) {
     switch action {
     case .ignore: break
-    case .start: startRecordingSession(handsFreeLocked: shortcutSession.handsFree, triggeredByFn: key.isStandaloneFn)
+    case .start:
+      diagnostics?.record(.voiceShortcut)
+      startRecordingSession(handsFreeLocked: shortcutSession.handsFree, triggeredByFn: key.isStandaloneFn)
     case .lock: hud.updateRecording(isHandsFreeLocked: true)
     case .finish: stopAndCommitSession()
     case .cancel: cancelActiveSession()
@@ -1246,7 +1255,10 @@ final class DictationCoordinator: ObservableObject {
         if let error {
           self.diagnostics?.capture(.recognitionFailed, target: originalBundle)
           self.abortWithError(error.localizedDescription)
-        } else if !self.audioGate.markReadyAndFlush(), !self.abortIfSecure() {
+        } else if self.audioGate.markReadyAndFlush() {
+          self.diagnostics?.record(.voiceReady)
+        } else if !self.abortIfSecure() {
+          self.diagnostics?.capture(.audioFailed, target: originalBundle)
           self.abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
         }
       }
@@ -1280,6 +1292,8 @@ final class DictationCoordinator: ObservableObject {
     fragments = nil
     latestPartialText = ""
     latestPartialSeq = 0
+    reportedPartial = false
+    reportedPreview = false
     lastInlineMarkedText = ""
     inlineMarkedActive = false
     inlinePreview = .atCursor
@@ -1368,7 +1382,10 @@ final class DictationCoordinator: ObservableObject {
 
   private func receivePartial(_ text: String, sequence: UInt64, recording id: UUID, inline: Bool) {
     guard recordingID == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
-    if latestPartialSeq == 0 && !text.isEmpty { diagnostics?.record(.voicePartial) }
+    if !reportedPartial && !text.isEmpty {
+      reportedPartial = true
+      diagnostics?.record(.voicePartial)
+    }
     latestPartialSeq = sequence
     latestPartialText = text
     guard inline, !sessionWorkspaceSwitched, inlinePreview != .unavailable,
@@ -1384,7 +1401,12 @@ final class DictationCoordinator: ObservableObject {
     let queued = imkBridge.updateMarkedText(text, prep: prep) { [weak self] reply in
       guard let self, self.recordingID == id, self.isRecordingSessionActive || self.isProcessing else { return }
       if reply.ok && reply.reason.isEmpty {
+        if !self.reportedPreview && self.inlinePreview == .atCursor {
+          self.reportedPreview = true
+          self.diagnostics?.record(.previewStarted)
+        }
         guard self.inlinePreview == .deferred, self.latestPartialText == text else { return }
+        self.reportedPreview = true
         self.diagnostics?.record(.inlineRestored)
         self.inlinePreview = .atCursor
         if !self.mirrorToHUD { self.hud.updateRecording(partialText: "") }
@@ -1430,7 +1452,11 @@ final class DictationCoordinator: ObservableObject {
     if settings.soundFeedbackEnabled { AudioFeedback.playStop() }
 
     // Synchronously flush recorder first (ensures all onPCMChunk calls have entered audioGate before draining).
+    #if MOMONGA_TESTS
+    let stopRes = testAudioResult ?? audioRecorder.stopAndFlushRemaining()
+    #else
     let stopRes = audioRecorder.stopAndFlushRemaining()
+    #endif
     let drained = audioGate.stopAndDrainPreBuffer()
     if abortIfSecure() {
       pendingStartTask?.cancel()
@@ -1465,6 +1491,7 @@ final class DictationCoordinator: ObservableObject {
 
     // No-audio safeguard: if > 1.2s of pure silence with no text, notify user instead of silent vanish
     if stopRes.audioDurationMs > 1200 && stopRes.peakRMS < 0.02 && stopRes.activeVoiceFrames == 0 && initialPartial.isEmpty {
+      diagnostics?.record(.noSpeech)
       sessionAborted = true
       fragments = nil
       pendingStartTask?.cancel()
@@ -1538,6 +1565,7 @@ final class DictationCoordinator: ObservableObject {
 
       guard let prep = effectivePrep else {
         effectiveASR?.cancel()
+        self.diagnostics?.capture(.audioFailed, target: targetBundle)
         self.hud.showFallback(
           text: L("麦克风还没准备好，请重新开始听写。", "The microphone wasn't ready. Start dictation again."),
           title: L("听写未完成", "Dictation Failed"), isError: true,
@@ -1566,10 +1594,10 @@ final class DictationCoordinator: ObservableObject {
         // A provider can cancel its own stream while the user still wants the draft.
         guard !Task.isCancelled, self.processingGeneration == gen else { return }
         guard !self.abortIfSecure() else { return }
+        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         if !draft.isEmpty {
           self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs)
         } else {
-          self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
           let message = error is CancellationError ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription
           self.hud.showFallback(text: message, title: L("语音识别失败", "Recognition Failed"),
                                 isError: true, placement: currentSettings.hudScreenPlacement)
@@ -1586,9 +1614,9 @@ final class DictationCoordinator: ObservableObject {
       rawText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !rawText.isEmpty else {
         self.imkBridge.restore(prep)
+        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         let draft = self.recoverableDraft
         if draft.isEmpty {
-          self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
           self.hud.showFallback(text: L("未识别到文字，请重试。", "No speech recognized. Please try again."),
             title: L("听写未完成", "Dictation Failed"), isError: true, placement: currentSettings.hudScreenPlacement)
         } else {
@@ -1597,6 +1625,7 @@ final class DictationCoordinator: ObservableObject {
         return
       }
 
+      self.diagnostics?.record(.voiceFinal)
       let willCallExternalPolish = currentSettings.polishMode != .raw && currentSettings.llmProvider != .asrBuiltIn
       if hadInlineMarked, self.inlinePreview == .atCursor, !self.sessionWorkspaceSwitched,
          willCallExternalPolish, rawText != previousInlineText {
@@ -1697,6 +1726,7 @@ final class DictationCoordinator: ObservableObject {
         }
         guard !self.abortIfSecure(reason: retry?.reason) else { return }
         if let retry, retry.ok {
+          self.diagnostics?.record(.voiceRetried)
           effectiveCommitPrep = retry
           commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
           guard !Task.isCancelled, self.processingGeneration == gen else { return }
@@ -1705,7 +1735,6 @@ final class DictationCoordinator: ObservableObject {
 
       guard !self.abortIfSecure(reason: commitRes.reason) else { return }
       if commitRes.ok {
-        self.diagnostics?.record(.voiceInserted)
         self.appendHistory(DictationRecord(
           rawText: rawText,
           finalText: finalText,
@@ -1837,6 +1866,15 @@ final class DictationCoordinator: ObservableObject {
     #endif
   }
 
+  private func recordFallback(_ reason: String, retry: Bool = false) {
+    guard reason != "secure_input", let diagnostics else { return }
+    if reason == "insert_unconfirmed" { diagnostics.record(.receiptUncertain) }
+    // An interrupted draft already has a device or recognition report from its source.
+    if retry { diagnostics.record(.insertionFailure(reason)) }
+    else if reason != "incomplete" { diagnostics.capture(.insertionFailure(reason), target: sessionTargetBundle) }
+    diagnostics.record(.voiceFallback)
+  }
+
   private func showFallbackAndSave(
     raw: String,
     final: String,
@@ -1851,9 +1889,7 @@ final class DictationCoordinator: ObservableObject {
     usage: UsageMetrics?,
     triggeredByFn: Bool = false
   ) {
-    if reason != "secure_input" {
-      diagnostics?.capture(.insertionFailure(reason), target: sessionTargetBundle)
-    }
+    recordFallback(reason)
     fallbackText = final
     var record = DictationRecord(
       rawText: raw,
@@ -2111,6 +2147,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult) {
+    diagnostics?.record(.voiceInserted)
     clearFallbackContext()
     let source = original.previousInputSource.isEmpty ? successful.previousInputSource : original.previousInputSource
     if settings.keepTranscriptAfterSwitch, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) {

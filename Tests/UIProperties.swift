@@ -11,6 +11,7 @@ enum UIProperties {
     await secretWrites()
     await settingsEvents()
     await microphoneNotifications()
+    await diagnosticFeedback()
     renderedControls()
     glassSlider()
     updateList()
@@ -507,6 +508,122 @@ enum UIProperties {
     }
   }
 
+  @MainActor static func diagnosticFeedback() async {
+    let domain = "test.momonga.feedback." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let destination = URL(string: "https://reports.example.test/v1/reports")!
+    let request = DiagnosticPermission(endpoint: destination)
+    var secure = true
+    var now = 0.0
+    var rejection: DiagnosticUpload.Rejection?
+    var uploads: [(UUID, Data)] = []
+    let receipt = UUID()
+    let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: destination.absoluteString,
+      trace: { _ in preconditionFailure("Manual reports must not opt in to IME events") },
+      upload: { json, _, id in
+        uploads.append((id, json))
+        if let rejection { throw rejection }
+        if uploads.count == 1 { throw URLError(.timedOut) }
+        return receipt
+      }, notify: { preconditionFailure("Manual reports must not change consent") },
+      now: { now }, secure: { secure })
+    typealias Feedback = DiagnosticReport.Feedback
+    for language in [AppLanguage.zhHans, .en] {
+      let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+      L10n.shared.apply(preference: language)
+      defer { L10n.shared.apply(preference: saved) }
+      precondition(Set(Feedback.Issue.allCases.map(\.label)).count == Feedback.Issue.allCases.count)
+      precondition(Set(Feedback.Frequency.allCases.map(\.label)).count == Feedback.Frequency.allCases.count)
+      for sharing in [false, true] {
+        let message = request.feedbackMessage(sharing: sharing)
+        precondition(message.contains("reports.example.test") && message.contains("14") && !message.contains("/v1/"))
+        precondition(message.contains(sharing ? L("已开启", "is on") : L("不会开启", "stays off")))
+        if !sharing {
+          precondition(message.contains(L("脱敏", "redacted")) && !message.contains(L("匿名", "anonymous")))
+        }
+      }
+      let sheet = DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request)
+      let size = NSHostingView(rootView: sheet).fittingSize
+      precondition(size.width == 510 && (190...470).contains(size.height))
+    }
+    let draft = DiagnosticFeedbackDraft()
+    draft.prepare(using: diagnostics)
+    precondition(draft.work == nil && uploads.isEmpty)
+    draft.issue = .missingText
+    draft.frequency = .sometimes
+    func prepare() async {
+      draft.prepare(using: diagnostics)
+      await draft.work?.value
+    }
+    await prepare()
+    precondition(draft.errorMessage != nil && draft.preview == nil)
+    secure = false
+    await prepare()
+    let expired = draft.preview!.id
+    now += 121
+    draft.submit(using: diagnostics)
+    await draft.work?.value
+    precondition(draft.errorMessage != nil && draft.preview == nil && uploads.isEmpty)
+    draft.prepare(using: diagnostics)
+    let dismissed = draft.work
+    draft.clearPreview()
+    await dismissed?.value
+    precondition(draft.work == nil && draft.preview == nil && uploads.isEmpty)
+    await prepare()
+    let snapshot = draft.preview!
+    precondition(snapshot.id != expired && draft.issue == .missingText && draft.frequency == .sometimes)
+    for attempt in 1...2 {
+      draft.submit(using: diagnostics)
+      draft.submit(using: diagnostics)
+      await draft.work?.value
+      precondition(uploads.count == attempt && uploads.last?.0 == snapshot.id && uploads.last?.1 == snapshot.json)
+      if attempt == 1 { precondition(draft.preview?.id == snapshot.id && draft.errorMessage != nil) }
+    }
+    draft.submit(using: diagnostics)
+    precondition(draft.work == nil && draft.receipt == receipt && draft.preview == nil && !diagnostics.enabled)
+
+    let files = FileManager.default
+    for reason in [DiagnosticUpload.Rejection.busy, .invalid] {
+      rejection = reason
+      let failed = DiagnosticFeedbackDraft()
+      failed.issue = .voiceShortcut
+      failed.prepare(using: diagnostics)
+      await failed.work?.value
+      let report = failed.preview!
+      failed.submit(using: diagnostics)
+      await failed.work?.value
+      let explanation = reason == .busy ? L("稍后重试", "Try again later") : L("联系开发者", "contact the developers")
+      precondition(failed.errorMessage?.contains(explanation) == true && failed.preview?.id == report.id)
+      let count = uploads.count
+      failed.submit(using: diagnostics)
+      await failed.work?.value
+      precondition(uploads.count == count + (reason == .busy ? 1 : 0))
+      let output = files.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+      defer { try? files.removeItem(at: output) }
+      failed.saveFailedReport(using: diagnostics) { nil }
+      precondition(!failed.saved)
+      diagnostics.record(.settingsOpen)
+      failed.saveFailedReport(using: diagnostics) { output }
+      precondition(failed.saved && files.contents(atPath: output.path) == report.json)
+      let attrs = try! files.attributesOfItem(atPath: output.path)
+      precondition((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+      // Reopen a report and change privacy conditions while the save panel is open.
+      failed.clearPreview()
+      failed.prepare(using: diagnostics)
+      await failed.work?.value
+      failed.submit(using: diagnostics)
+      await failed.work?.value
+      precondition(!failed.saved && failed.preview != nil)
+      failed.saveFailedReport(using: diagnostics) {
+        if reason == .busy { now += 121 } else { secure = true }
+        return output
+      }
+      precondition(failed.preview == nil && !failed.saved && files.contents(atPath: output.path) == report.json)
+      secure = false
+    }
+  }
+
   @MainActor private final class Suspension {
     private var parked: CheckedContinuation<Void, Never>?
 
@@ -537,6 +654,8 @@ enum UIProperties {
       let offline = WanxiangUpdateManager.OfflineUpdates()
       offline.settings.autoUpdateWanxiangDicts = true
       let updates = WanxiangUpdateManager(root: root, offline: offline)
+      var stages: [WanxiangUpdateManager.UpdateStage] = []
+      updates.onUpdateStage = { stages.append($0) }
       let old = Suspension(), manual = Suspension(), committing = Suspension()
       var transfers: [@MainActor (Int64, Int64) -> Void] = []
       var prepared = 0
@@ -589,6 +708,22 @@ enum UIProperties {
       }
       precondition(updates.lastActionFeedback?.ok == true && !updates.isBusy && updates.activePhase.isEmpty)
       precondition(updates.testDownload == nil && updates.activeProgress == nil && prepared == 1)
+      precondition(stages == [.started, .started, .completed], "A superseded update must not report its outcome")
+    }
+
+    // URLSession can finish cancellation with URLError instead of CancellationError.
+    do {
+      let offline = WanxiangUpdateManager.OfflineUpdates()
+      let updates = WanxiangUpdateManager(root: root, offline: offline)
+      var stages: [WanxiangUpdateManager.UpdateStage] = []
+      updates.onUpdateStage = { stages.append($0) }
+      offline.download = { [weak updates] _ in
+        updates?.cancelUpdate()
+        throw URLError(.cancelled)
+      }
+      updates.startUpdate(.wanxiangDicts)
+      await updates.testDownload!.value
+      precondition(stages == [.started] && !updates.isBusy, "User cancellation must not be reported as a failure")
     }
 
     // Different assets share a run ID. The first must no longer report progress.

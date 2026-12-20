@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 import uuid
 
 import report
@@ -21,6 +22,11 @@ SAMPLE = {
                 "polish": False, "stage": "processing", "ime": True},
     "reason": "insertFailed", "host": "safari",
     "events": [{"ms": -50, "kind": "voiceStart"}, {"ms": 0, "kind": "insertFailed"}]
+}
+MANUAL = {
+    **SAMPLE, "reason": "manual", "version": "1.4.0",
+    "events": [{"ms": -800, "kind": "receiptUncertain"}, {"ms": 0, "kind": "manual"}],
+    "feedback": {"issue": "missingText", "frequency": "sometimes"},
 }
 
 
@@ -38,7 +44,8 @@ class InboxTests(unittest.TestCase):
     def request(self, path, status, *, body=None, auth=None, headers=None):
         client = HTTPConnection(*self.inbox.server_address, timeout=2)
         try:
-            client.putrequest("GET" if body is None else "POST", path)
+            client.putrequest("GET" if body is None else "POST", path,
+                              skip_host=any(k.lower() == "host" for k, _ in headers or []))
             if auth is not None:
                 client.putheader("Authorization", auth)
             if headers is None and body is not None:
@@ -60,6 +67,171 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(set(receipt), {"id"})
         self.assertEqual(uuid.UUID(receipt["id"]).version, 4)
         return "/reports/" + receipt["id"]
+
+    def post_keyed(self, data, *keys, status=201):
+        body = json.dumps(data).encode()
+        headers = [("Content-Type", "application/json"), ("Content-Length", str(len(body)))]
+        headers.extend(("Idempotency-Key", key) for key in keys)
+        return self.request("/v1/reports", status, body=body, headers=headers)[0]
+
+    def test_retries_do_not_duplicate_extend_or_evict_reports(self):
+        key = str(uuid.uuid4())
+        now = int(time.time())
+        with patch.dict(server.QUOTAS, manual=1), patch.object(server.time, "time", return_value=now) as clock:
+            raw = self.post_keyed(MANUAL, key)
+            path = "/reports/" + json.loads(raw)["id"]
+            clock.return_value += server.RETENTION - 1
+            self.assertEqual(self.post_keyed(dict(reversed(list(MANUAL.items()))), key.upper()), raw)
+            self.post_keyed(SAMPLE, key, status=409)
+            self.post_keyed(MANUAL, str(uuid.uuid4()), status=429)
+            self.assertEqual(self.inbox.db.execute("SELECT count(*), min(created) FROM reports").fetchone(), (1, now))
+            self.inbox.server_close()
+            self.inbox = server.Inbox(self.directory, self.secret, port=0)
+            self.addCleanup(self.inbox.server_close)
+            self.assertEqual(self.post_keyed(MANUAL, key), raw)
+            for route in ("/", path, path + ".json"):
+                body, _ = self.request(route, 200, auth=self.auth)
+                self.assertNotIn(key.encode(), body)
+            self.assertNotIn(key.encode(), (self.directory / "reports.sqlite3").read_bytes())
+            clock.return_value += 1
+            self.request(path, 404, auth=self.auth)
+            self.assertNotEqual(self.post_keyed(MANUAL, key), raw)
+        usage = {**SAMPLE, "reason": "usage", "events": [{"ms": 0, "kind": "usage"}]}
+        with patch.dict(server.QUOTAS, usage=1):
+            key = str(uuid.uuid4())
+            original = self.post_keyed(usage, key)
+            self.assertEqual(self.post_keyed(usage, key), original)
+            self.post_keyed(usage, str(uuid.uuid4()))
+            self.assertNotEqual(self.post_keyed(usage, key), original)
+
+    def test_reject_invalid_or_duplicate_retry_header(self):
+        key = str(uuid.uuid4())
+        for keys in [("",), ("not-a-uuid",), (key.replace("-", ""),), (key, key),
+                     (key + "," + key,), (key[:14] + "1" + key[15:],), (key[:19] + "0" + key[20:],)]:
+            with self.subTest(keys=keys):
+                self.post_keyed(MANUAL, *keys, status=400)
+        self.assertEqual(self.inbox.db.execute("SELECT count(*) FROM reports").fetchone(), (0,))
+
+    def test_proxy_may_only_submit_and_retries_still_require_valid_data(self):
+        key = str(uuid.uuid4())
+        body = json.dumps(MANUAL).encode()
+        proxy = [("Host", "example.invalid"), ("X-Forwarded-Proto", "https")]
+        raw, _ = self.request("/v1/reports", 201, body=body, headers=proxy + [
+            ("Content-Type", "application/json"), ("Content-Length", str(len(body))), ("Idempotency-Key", key)])
+        self.post_keyed({**MANUAL, "text": "private"}, key, status=400)
+        self.post_keyed({**MANUAL, "version": "1.4.1"}, key, status=409)
+        self.assertEqual(self.post_keyed(MANUAL, key), raw)
+        path = "/reports/" + json.loads(raw)["id"]
+        self.request(path, 403, auth=self.auth, headers=proxy)
+        self.request(path + ".json", 403, auth=self.auth, headers=proxy)
+        self.request("/", 403, auth=self.auth, headers=[("Host", "localhost"), ("Host", "localhost")])
+        self.request("/", 403, auth=self.auth, headers=[("Host", "localhost.example.invalid")])
+
+    def test_feedback_enums_and_timeline(self):
+        events = ("noSpeech", "voiceReady", "voiceFinal", "voiceFallback", "receiptUncertain", "clipboardCopy",
+                  "voiceShortcut", "voiceRetried", "previewStarted", "updateStart", "updateDone",
+                  "schemeChanged", "appStarted")
+        for issue in ("pinyin", "candidates", "switching", "dictation", "missingText", "wrongTarget",
+                      "duplicateText", "voiceShortcut", "audio", "slow", "crash", "update", "other"):
+            for frequency in ("once", "sometimes", "always"):
+                data = {**MANUAL, "feedback": {"issue": issue, "frequency": frequency},
+                        "events": [{"ms": i - len(events), "kind": kind} for i, kind in enumerate(events)]
+                                  + [{"ms": 0, "kind": "manual"}]}
+                path = self.submit(data)
+                body, _ = self.request(path + ".json", 200, auth=self.auth)
+                self.assertEqual(json.loads(body), data)
+                page = self.request(path, 200, auth=self.auth)[0].decode()
+                self.assertIn(report.ISSUES[issue], page)
+                self.assertIn(report.FREQUENCIES[frequency], page)
+                self.assertEqual(sorted(events, key=page.index), list(events))
+        for kind in events:
+            bad = {**SAMPLE, "reason": kind, "events": [{"ms": 0, "kind": kind}]}
+            self.request("/v1/reports", 400, body=json.dumps(bad).encode())
+
+    def test_feedback_rejects_text_extra_fields_and_nonmanual_reports(self):
+        feedback = MANUAL["feedback"]
+        bad = [None, [], "private", {}, {"issue": "audio"}, {"frequency": "once"},
+               {**feedback, "text": "private"}, {**feedback, "issue": "voiceFinal"}]
+        bad += [{**feedback, field: value} for field in feedback
+                for value in ("", "private", 10, False, None, {}, [])]
+        for item in bad:
+            self.request("/v1/reports", 400, body=json.dumps({**MANUAL, "feedback": item}).encode())
+        for reason in report.REASONS.keys() - {"manual"}:
+            data = {**MANUAL, "reason": reason, "events": [{"ms": 0, "kind": reason}]}
+            self.request("/v1/reports", 400, body=json.dumps(data).encode())
+        encoded = json.dumps(MANUAL).encode()
+        self.request("/v1/reports", 400, body=encoded.replace(b'"issue":', b'"issue": "other", "issue":'))
+        self.assertEqual(self.inbox.db.execute("SELECT count(*) FROM reports").fetchone(), (0,))
+
+    def test_maximum_manual_window_fits(self):
+        app = "a" * 63 + "." + "b" * 62 + ".c"
+        event = {"ms": -120000, "kind": "compositionCancel", "app": app, "host": "textedit"}
+        data = {**MANUAL, "app": app, "arch": "x86_64", "host": "textedit",
+                "version": "99999.99999.99999", "macOS": "99999.99999.99999",
+                "feedback": {"issue": "duplicateText", "frequency": "sometimes"},
+                "context": {**SAMPLE["context"], "build": "1234567890", "voice": "dashscope"},
+                "audio": {"durationMs": 86400000, "pauses": 172800, "pauseMs": 86400000},
+                "events": [event] * 63 + [{**event, "ms": 0, "kind": "manual"}]}
+        raw = json.dumps(data, separators=(",", ":")).encode()
+        self.assertLessEqual(len(raw), report.LIMIT)
+        self.request("/v1/reports", 201, body=raw.ljust(report.LIMIT))
+
+    def test_dashboard_search_filters_pagination_and_expiry(self):
+        now = int(time.time())
+        with patch.object(server.time, "time", return_value=now) as clock:
+            old = self.submit(MANUAL)
+            clock.return_value += 1
+            fault = self.submit()
+            automatic = self.submit({**SAMPLE, "version": MANUAL["version"]})
+            first = self.submit(MANUAL)
+            second = self.submit(MANUAL)
+            latest = self.submit({**MANUAL, "host": "chrome", "feedback": {"issue": "audio", "frequency": "once"}})
+            def listing(**query):
+                return self.request("/?" + urlencode(query), 200, auth=self.auth)[0].decode()
+            receipt = first.split("/")[-1]
+            for query in (receipt, receipt.upper(), receipt.replace("-", ""), receipt[:8], receipt[:12]):
+                page = listing(q=query)
+                self.assertIn(first, page)
+                self.assertNotIn(second, page)
+            self.assertIn(fault, listing(reason="insertFailed", version="1.3.3"))
+            self.assertNotIn(automatic, listing(reason="insertFailed", version="1.3.3"))
+            self.assertNotIn(fault, listing(bucket="manual"))
+            self.assertIn(latest, listing(issue="audio"))
+            self.assertNotIn(first, listing(frequency="once"))
+            self.assertNotIn(latest, listing(host="safari"))
+            query = dict(bucket="manual", version="1.4.0", issue="missingText", frequency="sometimes")
+            with patch.object(server.dashboard, "PAGE_SIZE", 1):
+                page = listing(**query)
+                self.assertIn(second, page)
+                self.assertNotIn(first, page)
+                self.assertIn("page=2", page)
+                self.assertIn("issue=missingText", page)
+                self.assertIn("frequency=sometimes", page)
+                self.assertIn(first, listing(page=2, **query))
+                self.assertIn(old, listing(page=3, **query))
+            clock.return_value = now + server.RETENTION
+            page = listing(**query)
+            self.assertNotIn(old, page)
+            self.assertIn("匹配 2 份", page)
+            self.assertNotIn(old, listing(q=old.split("/")[-1]))
+            self.request(old + ".json", 404, auth=self.auth)
+            clock.return_value += 1
+            self.assertIn("暂无报告", self.request("/", 200, auth=self.auth)[0].decode())
+
+    def test_dashboard_filter_guard_and_admin_boundary(self):
+        path = self.submit(MANUAL)
+        for query in ("q=ZZZZ", "q=---", "q=" + "a"*37, "page=0", "page=2&page=1", "period=all",
+                      "issue=private", "frequency=10", "version=../", "host=abc", "bucket=fake",
+                      "q=a%00", "q=<script>", "reason=voiceFinal", "q=a&q=", "q=%FF"):
+            self.request("/?" + query, 401)
+            self.request("/?" + query, 404, auth=self.auth)
+        for url in ("/", "/?bucket=manual", path, path + ".json"):
+            self.request(url, 401, auth=self.auth, headers=[("Authorization", self.auth)])
+            for header in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "Host"):
+                self.request(url, 403, auth=self.auth, headers=[(header, "example.invalid")])
+        html, headers = self.request("/", 200, auth=self.auth, headers=[("Host", "localhost:18765")])
+        self.assertIn("form-action 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn(b"<script", html)
 
     def test_private_dashboard_and_download(self):
         self.assertEqual(self.inbox.server_address[0], "127.0.0.1")
@@ -164,6 +336,7 @@ class InboxTests(unittest.TestCase):
         self.submit({**SAMPLE, "audio": {"durationMs": 86400000, "pauses": 172800, "pauseMs": 86400000}})
         bad = [None, [], "raw", {**audio, "raw": "private"}, {**audio, "waveform": []},
                {**audio, "pauseOffsets": [42]}, {**audio, "durationMs": 86400001},
+               {"durationMs": 0, "pauses": 1, "pauseMs": 0}, {**audio, "pauseMs": 999},
                {**audio, "pauses": 172801}, {**audio, "pauseMs": 8401}]
         for key in audio:
             bad.append({k: v for k, v in audio.items() if k != key})
@@ -312,6 +485,30 @@ class InboxTests(unittest.TestCase):
             for key, created, _ in rows:
                 self.request("/reports/" + key, 200 if created >= now - 2 else 404, auth=self.auth)
             self.assertEqual(self.inbox.db.execute("SELECT MIN(created) FROM reports").fetchone(), (now - 2,))
+
+    def test_existing_quota_inbox_is_searchable_across_migration_batches(self):
+        self.inbox.server_close()
+        now = int(time.time())
+        with sqlite3.connect(self.directory / "reports.sqlite3") as db:
+            db.execute("DROP TABLE reports")
+            db.execute("CREATE TABLE reports (id TEXT PRIMARY KEY, created INTEGER, body TEXT, bucket TEXT NOT NULL)")
+            reports = [(str(uuid.uuid4()), now, json.dumps(SAMPLE), "fault") for _ in range(105)]
+            db.executemany("INSERT INTO reports VALUES (?, ?, ?, ?)", reports)
+            db.execute("INSERT INTO reports VALUES (?, ?, ?, ?)",
+                       (str(uuid.uuid4()), now-server.RETENTION, json.dumps(SAMPLE), "fault"))
+        db.close()
+        self.inbox = server.Inbox(self.directory, self.secret, port=0)
+        self.addCleanup(self.inbox.server_close)
+        query = "/?bucket=fault&version=1.3.3&reason=insertFailed&host=safari"
+        html, _ = self.request(query, 200, auth=self.auth)
+        self.assertIn("匹配 105 份", html.decode())
+        self.assertIn(reports[-1][0].encode(), html)
+        self.assertNotIn(reports[0][0].encode(), html)
+        html, _ = self.request(query + "&page=4", 200, auth=self.auth)
+        self.assertIn(reports[0][0].encode(), html)
+        self.assertEqual(self.inbox.db.execute("SELECT count(*), min(created) FROM reports").fetchone(), (105, now))
+        key = str(uuid.uuid4())
+        self.assertEqual(self.post_keyed(SAMPLE, key), self.post_keyed(SAMPLE, key))
 
     def test_no_insecure_defaults(self):
         for secret in (None, "", "password", " " * 64):

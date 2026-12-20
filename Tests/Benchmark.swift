@@ -188,10 +188,11 @@ extension Benchmark {
       trace: { [receiver] _ in
         receiver.traces += 1
         return [.init(time: IMETraceEvent.now, kind: .imeEnter, host: "other", app: "org.example.Editor")]
-      }, upload: { [receiver] data, url in
+      }, upload: { [receiver] data, url, requestID in
         precondition(url.absoluteString == endpoint && receiver.payload == nil)
         receiver.payload = data
-      }, notify: {}, secure: { false }, delay: {})
+        return requestID
+      }, notify: {}, secure: { false }, delay: { _ in })
     if mode == .enabled { diagnostics.setEnabled(true) }
     precondition(diagnostics.enabled == (mode == .enabled) && (diagnostics.endpoint == nil) == (mode == .offline))
     bridge = IMKBridgeClient(testExchange: { [receiver] request in

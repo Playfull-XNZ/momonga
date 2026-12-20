@@ -5,6 +5,8 @@ enum DiagnosticKind: String, Encodable, CaseIterable {
   case imeEnter, imeLeave, compositionStart, compositionCommit, compositionCancel, clientChange
   case voiceStart, voiceStop, voiceCancel, voiceInserted, voicePartial, overlayShown, inlineRestored
   case processing, localSpeech, cloudSpeech, appChanged, settingsOpen, iconChanged
+  case noSpeech, voiceReady, voiceFinal, voiceFallback, receiptUncertain, clipboardCopy, voiceShortcut
+  case voiceRetried, previewStarted, updateStart, updateDone, schemeChanged, appStarted
   case manual, insertFailed, recognitionFailed, noClient, bridgeTimeout, deploymentFailed
   case focusLost, previewFailed, audioFailed, processingFailed, updateFailed, iconFailed, usage, reportReady
 
@@ -21,6 +23,16 @@ enum DiagnosticKind: String, Encodable, CaseIterable {
 
 /// Only typed operations, timing summaries and app metadata cross the diagnostic boundary.
 struct DiagnosticReport: Encodable, Sendable {
+  struct Feedback: Encodable, Sendable, Equatable {
+    enum Issue: String, CaseIterable, Encodable, Sendable {
+      case pinyin, candidates, switching, dictation, missingText, wrongTarget, duplicateText
+      case voiceShortcut, audio, slow, crash, update, other
+    }
+    enum Frequency: String, CaseIterable, Encodable, Sendable { case once, sometimes, always }
+    let issue: Issue
+    let frequency: Frequency
+  }
+
   struct Event: Encodable {
     let ms: Int
     let kind: DiagnosticKind
@@ -76,10 +88,11 @@ struct DiagnosticReport: Encodable, Sendable {
   let app: String?
   let context: Context
   let audio: Audio?
+  var feedback: Feedback?
 
   var json: Data {
     let encoder = JSONEncoder()
-    encoder.outputFormatting = reason == .manual ? [.sortedKeys, .prettyPrinted] : [.sortedKeys]
+    encoder.outputFormatting = reason == .manual && feedback == nil ? [.sortedKeys, .prettyPrinted] : [.sortedKeys]
     return (try? encoder.encode(self)) ?? Data()
   }
 }
@@ -90,12 +103,25 @@ final class ProductDiagnostics: ObservableObject {
     defaults: .standard,
     destination: Bundle.main.object(forInfoDictionaryKey: "MomongaDiagnosticsURL") as? String,
     trace: { await IMKBridgeClient.diagnostics(consent: $0) },
-    upload: { try await DiagnosticUpload.send($0, to: $1) },
+    upload: { try await DiagnosticUpload.send($0, to: $1, requestID: $2) },
     notify: {
       DistributedNotificationCenter.default().postNotificationName(
         IMKRequest.diagnosticsChanged, object: nil, userInfo: nil, deliverImmediately: true)
     })
 
+  enum Delivery: Equatable { case sent(Date), failed(Date) }
+  @Published private(set) var lastDelivery: Delivery?
+
+  struct FeedbackPreview: Identifiable {
+    let id = UUID()
+    let json: Data
+    fileprivate let generation: UUID
+    fileprivate let created: TimeInterval
+  }
+
+  private var generation = UUID()
+  private var previewID: UUID?
+  private var manualUpload: Task<UUID, Error>?
   @Published private var consent: UUID?
   var enabled: Bool { consent != nil }
   let endpoint: URL?
@@ -111,14 +137,14 @@ final class ProductDiagnostics: ObservableObject {
     let context: DiagnosticReport.Context
     let audio: DiagnosticReport.Audio?
   }
-  private var queuedFailure: Failure?
+  private var failures: [Failure] = []
   private let defaults: UserDefaults
   private let trace: (UUID) async -> [IMETraceEvent]
-  private let upload: (Data, URL) async throws -> Void
+  private let upload: (Data, URL, UUID) async throws -> UUID
   private let notify: () -> Void
   private let now: () -> TimeInterval
   private let secure: () -> Bool
-  private let delay: () async throws -> Void
+  private let delay: (Int) async throws -> Void
   private var timeline: [Entry] = []
   private var audio: (time: TimeInterval, stats: DiagnosticReport.Audio)?
   private var startOfVoice: TimeInterval?
@@ -129,10 +155,10 @@ final class ProductDiagnostics: ObservableObject {
 
   init(defaults: UserDefaults, domain: String = DiagnosticAuthorization.domain,
        destination: String?, trace: @escaping (UUID) async -> [IMETraceEvent],
-       upload: @escaping (Data, URL) async throws -> Void, notify: @escaping () -> Void,
+       upload: @escaping (Data, URL, UUID) async throws -> UUID, notify: @escaping () -> Void,
        now: @escaping () -> TimeInterval = { IMETraceEvent.now },
        secure: @escaping () -> Bool = { IsSecureEventInputEnabled() },
-       delay: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }) {
+       delay: @escaping (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
     self.defaults = defaults
     self.trace = trace
     self.upload = upload
@@ -154,6 +180,7 @@ final class ProductDiagnostics: ObservableObject {
   deinit {
     periodic?.cancel()
     pending?.cancel()
+    manualUpload?.cancel()
     expiry?.cancel()
   }
 
@@ -168,7 +195,12 @@ final class ProductDiagnostics: ObservableObject {
     periodic = nil
     pending?.cancel()
     pending = nil
-    queuedFailure = nil
+    failures.removeAll()
+    generation = UUID()
+    previewID = nil
+    manualUpload?.cancel()
+    manualUpload = nil
+    lastDelivery = nil
     expiry?.cancel()
     expiry = nil
     timeline.removeAll()
@@ -238,7 +270,7 @@ final class ProductDiagnostics: ObservableObject {
     }
     let failure = Failure(event: event, context: context(), audio: stats)
     if pending == nil { enqueue(failure) }
-    else if queuedFailure == nil { queuedFailure = failure }
+    else if failures.count < 8 { failures.append(failure) }
   }
 
   private func enqueue(_ failure: Failure? = nil) {
@@ -249,15 +281,29 @@ final class ProductDiagnostics: ObservableObject {
       do {
         // Include the immediate recovery without changing the triggering session.
         if let failure, let time = self?.now(), time - failure.event.time < 2 {
-          try await delay()
+          try await delay(2)
         }
         guard !Task.isCancelled, self?.consent == consent,
               let result = await self?.snapshot(failure?.event.kind ?? .usage, failure: failure, state: state),
               self?.consent == consent, !Task.isCancelled, self?.secure() == false else { return }
-        try await upload(result.report.json, endpoint)
-        if let self, self.consent == consent { self.sentThrough = max(self.sentThrough, result.through) }
+        let bytes = result.report.json
+        let requestID = UUID()
+        do {
+          _ = try await upload(bytes, endpoint, requestID)
+        } catch let error as URLError where failure != nil && DiagnosticUpload.retryable(error.code) {
+          // Retry one transient failure. Keep exactly the same report and receipt key.
+          try await delay(3)
+          guard !Task.isCancelled, self?.consent == consent, self?.secure() == false,
+                let now = self?.now(), now - result.through < 120 else { return }
+          _ = try await upload(bytes, endpoint, requestID)
+        }
+        if let self, self.consent == consent, !Task.isCancelled {
+          self.sentThrough = max(self.sentThrough, result.through)
+          self.lastDelivery = .sent(Date())
+        }
       } catch {
-        // The next batch retries unsent events while they are still in the rolling window.
+        guard self?.consent == consent, !Task.isCancelled else { return }
+        self?.lastDelivery = .failed(Date())
       }
     }
   }
@@ -265,10 +311,44 @@ final class ProductDiagnostics: ObservableObject {
   private func finishBatch(_ id: UUID) {
     guard consent == id else { return }
     pending = nil
-    if let failure = queuedFailure {
-      queuedFailure = nil
-      enqueue(failure)
+    if secure() { failures.removeAll(); return }
+    if !failures.isEmpty { enqueue(failures.removeFirst()) }
+  }
+
+  // Bind one explicit submission to the exact bytes reviewed by the user.
+  func previewFeedback(_ feedback: DiagnosticReport.Feedback) async -> FeedbackPreview? {
+    guard endpoint != nil, manualUpload == nil else { return nil }
+    let current = generation
+    guard var report = await export(), generation == current, manualUpload == nil else { return nil }
+    report.feedback = feedback
+    let json = report.json
+    guard (1...16384).contains(json.count) else { return nil }
+    let ticket = FeedbackPreview(json: json, generation: current, created: now())
+    previewID = ticket.id
+    return ticket
+  }
+
+  func isCurrentFeedback(_ preview: FeedbackPreview) -> Bool {
+    endpoint != nil && preview.generation == generation && previewID == preview.id
+      && (0...120).contains(now() - preview.created) && !secure()
+  }
+
+  func submitFeedback(_ preview: FeedbackPreview) async throws -> UUID {
+    guard let endpoint, isCurrentFeedback(preview),
+          !Task.isCancelled, manualUpload == nil else { throw URLError(.cancelled) }
+    let task = Task { [weak self, upload] in
+      guard !Task.isCancelled, self?.generation == preview.generation,
+            self?.secure() == false else { throw URLError(.cancelled) }
+      return try await upload(preview.json, endpoint, preview.id)
     }
+    manualUpload = task
+    defer { if generation == preview.generation { manualUpload = nil } }
+    let receipt = try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: { task.cancel() }
+    guard generation == preview.generation, !Task.isCancelled else { throw URLError(.cancelled) }
+    previewID = nil
+    return receipt
   }
 
   func export() async -> DiagnosticReport? {
@@ -323,6 +403,18 @@ final class ProductDiagnostics: ObservableObject {
 }
 
 enum DiagnosticUpload {
+  enum Rejection: Error { case busy, invalid }
+
+  static func validateResponse(_ status: Int?) throws {
+    switch status {
+    case 201: return
+    case 429: throw Rejection.busy
+    case 400, 409, 413, 415: throw Rejection.invalid
+    case 502, 503, 504: throw URLError(.resourceUnavailable)
+    default: throw URLError(.badServerResponse)
+    }
+  }
+
   private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -334,7 +426,15 @@ enum DiagnosticUpload {
     DiagnosticAuthorization.endpoint(raw)
   }
 
-  static func send(_ data: Data, to url: URL) async throws {
+  static func retryable(_ code: URLError.Code) -> Bool {
+    switch code {
+    case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+         .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable: return true
+    default: return false
+    }
+  }
+
+  static func send(_ data: Data, to url: URL, requestID: UUID) async throws -> UUID {
     guard endpoint(url.absoluteString) == url, (1...16384).contains(data.count) else { throw URLError(.badURL) }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.httpCookieStorage = nil
@@ -347,16 +447,25 @@ enum DiagnosticUpload {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("MomongaDiagnostics/1", forHTTPHeaderField: "User-Agent")
+    request.setValue(requestID.uuidString, forHTTPHeaderField: "Idempotency-Key")
     request.httpBody = data
     try Task.checkCancellation()
     let (bytes, response) = try await session.bytes(for: request)
-    guard (response as? HTTPURLResponse)?.statusCode == 201 else { throw URLError(.badServerResponse) }
+    try validateResponse((response as? HTTPURLResponse)?.statusCode)
     var body = Data()
     for try await byte in bytes {
       guard body.count < 256 else { throw URLError(.badServerResponse) }
       body.append(byte)
     }
-    struct Receipt: Decodable { let id: UUID }
-    _ = try JSONDecoder().decode(Receipt.self, from: body)
+    return try receipt(body)
+  }
+
+  static func receipt(_ body: Data) throws -> UUID {
+    guard body.count <= 256,
+          let fields = try? JSONDecoder().decode([String: String].self, from: body),
+          fields.count == 1, let raw = fields["id"], let id = UUID(uuidString: raw) else {
+      throw URLError(.badServerResponse)
+    }
+    return id
   }
 }

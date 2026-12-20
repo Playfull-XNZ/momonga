@@ -26,16 +26,27 @@ REASONS = {
     "audioFailed": "录音失败", "processingFailed": "文字处理失败", "updateFailed": "更新失败",
     "focusLost": "失去焦点", "previewFailed": "预览失败",
 }
+ISSUES = {
+    "pinyin": "拼音输入", "candidates": "候选栏", "switching": "输入法切换",
+    "dictation": "语音听写", "missingText": "文字未填入", "wrongTarget": "填入位置错误",
+    "duplicateText": "重复填入", "voiceShortcut": "听写快捷键", "audio": "麦克风与录音",
+    "slow": "响应缓慢", "crash": "应用崩溃", "update": "安装与更新", "other": "其他问题",
+}
+FREQUENCIES = {"once": "仅一次", "sometimes": "偶尔出现", "always": "每次出现"}
 EVENTS = {
     **REASONS, "imeEnter": "进入输入法", "imeLeave": "离开输入法",
     "compositionStart": "开始组词", "compositionCommit": "组词上屏",
     "compositionCancel": "取消组词", "clientChange": "输入目标变化",
     "voiceStart": "开始听写", "voiceStop": "停止听写", "voiceCancel": "取消听写",
-    "voiceInserted": "听写上屏", "voicePartial": "收到中间识别结果",
+    "noSpeech": "未检测到声音", "voiceInserted": "听写上屏", "voicePartial": "收到中间识别结果",
     "overlayShown": "显示浮窗", "inlineRestored": "恢复行内预览",
     "processing": "开始处理", "localSpeech": "本地识别", "cloudSpeech": "云端识别",
     "appChanged": "切换应用", "settingsOpen": "打开设置", "iconChanged": "更换输入法图标",
-    "reportReady": "生成报告",
+    "reportReady": "生成报告", "voiceReady": "听写就绪", "voiceFinal": "收到识别终稿",
+    "voiceFallback": "听写转入备用流程", "receiptUncertain": "无法确认填入结果",
+    "clipboardCopy": "复制听写结果", "voiceShortcut": "触发听写快捷键",
+    "voiceRetried": "重试填入", "previewStarted": "开始预览", "updateStart": "开始更新",
+    "updateDone": "更新完成", "schemeChanged": "切换拼音方案", "appStarted": "启动小飞鼠",
 }
 
 
@@ -75,13 +86,13 @@ def check_audio(audio):
     require(isinstance(audio, dict) and audio.keys() == {"durationMs", "pauses", "pauseMs"})
     require(all(type(value) is int for value in audio.values()))
     require(0 <= audio["pauseMs"] <= audio["durationMs"] <= 86400000)
-    require(0 <= audio["pauses"] <= 172800)
+    require(0 <= audio["pauses"] <= audio["pauseMs"] // 500)
 
 
 def parse(body):
     require(0 < len(body) <= LIMIT)
     data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields)
-    check_fields(data, FIELDS, {"host", "app", "audio"})
+    check_fields(data, FIELDS, {"host", "app", "audio", "feedback"})
     require(type(data["schema"]) is int and data["schema"] == 2)
     check_context(data["context"])
     if "audio" in data:
@@ -90,6 +101,11 @@ def parse(body):
         require(isinstance(data[key], str) and VERSION.fullmatch(data[key]))
     require(allowed(data["arch"], ("arm64", "x86_64")))
     require(allowed(data["reason"], REASONS))
+    if "feedback" in data:
+        feedback = data["feedback"]
+        require(data["reason"] == "manual")
+        check_fields(feedback, {"issue", "frequency"}, set())
+        require(allowed(feedback["issue"], ISSUES) and allowed(feedback["frequency"], FREQUENCIES))
     events = data["events"]
     require(isinstance(events, list) and 1 <= len(events) <= 64)
     previous = -120000

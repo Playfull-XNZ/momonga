@@ -522,6 +522,7 @@ final class WanxiangUpdateManager: ObservableObject {
       return
     }
     let id = UUID()
+    let previousScheme = activeScheme
     activeRunID = id
     isSilentBackgroundRun = silent
     switchingTo = selection
@@ -550,11 +551,15 @@ final class WanxiangUpdateManager: ObservableObject {
         }
       }
       do {
+        if self.activeRunID == id && !Task.isCancelled { self.onUpdateStage(.started) }
         let dataQueue = queue.filter { $0 != .momongaApp }
         if !dataQueue.isEmpty {
           try await self.updateData(dataQueue, selection: selection, silent: silent, runID: id)
           guard self.activeRunID == id else { throw CancellationError() }
           if let selection {
+            if selection != previousScheme && self.activeScheme == selection {
+              self.onUpdateStage(.schemeChanged)
+            }
             self.lastSchemeFeedback = (true, L("已切换至", "Switched to ") + selection.title)
           } else if !silent {
             let msg = dataQueue == [.icePinyin]
@@ -568,13 +573,16 @@ final class WanxiangUpdateManager: ObservableObject {
           self.batchIndex = queue.count
           self.activeUpdateKind = .momongaApp
           try await self.updateApp(repo: repo)
+        } else {
+          // The external app swapper can still roll back after this process exits.
+          self.onUpdateStage(.completed)
         }
       } catch is CancellationError {
         if !silent && self.activeRunID == id {
           if selection != nil { self.lastSchemeFeedback = nil } else { self.lastActionFeedback = nil }
         }
       } catch {
-        if self.activeRunID == id { self.onUpdateFailure() }
+        if self.activeRunID == id && !Task.isCancelled { self.onUpdateStage(.failed) }
         if !silent && self.activeRunID == id {
           let fb = (false, L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)"))
           if selection != nil { self.lastSchemeFeedback = fb } else { self.lastActionFeedback = fb }
@@ -826,7 +834,8 @@ final class WanxiangUpdateManager: ObservableObject {
 
   private var awaitingRelaunch = false
   var restartBlocked: () -> Bool = { false }
-  var onUpdateFailure: () -> Void = {}
+  enum UpdateStage { case started, completed, schemeChanged, failed }
+  var onUpdateStage: (UpdateStage) -> Void = { _ in }
 
   var inputMethodReady: () async -> Bool = { false }
   var keyboardQuiet: () -> Bool = {

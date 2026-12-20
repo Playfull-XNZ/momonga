@@ -5,6 +5,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/Momonga"
 SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
+if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
+  # Validate with the same parser as the signed client before compiling the app.
+  cat "$ROOT/MomongaIME/sources/IMKTransport.swift" - <<'SWIFT' | swift -
+
+if DiagnosticAuthorization.endpoint(ProcessInfo.processInfo.environment["MOMONGA_DIAGNOSTICS_URL"] ?? "") == nil {
+  fputs("Invalid diagnostics URL. Expected https://host/v1/reports\n", stderr)
+  exit(1)
+}
+SWIFT
+fi
 APP="$WORK/小飞鼠.app"
 IME_APP="$STAGE/Momonga.app"
 PANEL="$STAGE/dictation/MomongaDictation.app"
@@ -162,10 +172,6 @@ if [[ -n "${MOMONGA_UPDATE_PUBLIC_KEY:-}" ]]; then
   plutil -insert MomongaUpdatePublicKey -string "$MOMONGA_UPDATE_PUBLIC_KEY" "$APP/Contents/Info.plist"
 fi
 if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
-  [[ "$MOMONGA_DIAGNOSTICS_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/v1/reports$ ]] || {
-    echo "Expected an HTTPS diagnostics endpoint ending in /v1/reports" >&2
-    exit 1
-  }
   plutil -insert MomongaDiagnosticsURL -string "$MOMONGA_DIAGNOSTICS_URL" "$APP/Contents/Info.plist"
 fi
 chmod -RP u=rwX,go=rX "$APP"

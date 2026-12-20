@@ -48,13 +48,14 @@ from test_inbox import InboxTests
 suite = InboxTests()
 try:
     suite.setUp()
-    sample = pathlib.Path(sys.argv[1]).read_bytes()
-    receipt, _ = suite.request("/v1/reports", 201, body=sample)
-    path = "/reports/" + json.loads(receipt)["id"]
-    suite.request(path, 401)
-    suite.request(path, 200, auth=suite.auth)
-    downloaded, _ = suite.request(path + ".json", 200, auth=suite.auth)
-    suite.assertEqual(json.loads(downloaded), json.loads(sample))
+    for name in ("synthetic-report.json", "synthetic-feedback.json", "synthetic-events.json"):
+        sample = pathlib.Path(sys.argv[1]).with_name(name).read_bytes()
+        receipt, _ = suite.request("/v1/reports", 201, body=sample)
+        path = "/reports/" + json.loads(receipt)["id"]
+        suite.request(path, 401)
+        suite.request(path, 200, auth=suite.auth)
+        downloaded, _ = suite.request(path + ".json", 200, auth=suite.auth)
+        suite.assertEqual(json.loads(downloaded), json.loads(sample))
     print("Diagnostics: Swift → private loopback inbox → authenticated download passed")
 finally:
     suite.doCleanups()

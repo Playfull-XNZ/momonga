@@ -7,7 +7,7 @@ import Security
 // exact destination before a trace may leave the input method.
 struct DiagnosticAuthorization: Codable, Equatable {
   static let domain = "app.momonga.studio"
-  static let key = "diagnostics.consent.v2"
+  static let key = "diagnostics.consent.v3"
   let id: UUID
   let destination: String
 

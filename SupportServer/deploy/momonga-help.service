@@ -1,0 +1,32 @@
+[Unit]
+Description=Momonga private diagnostics inbox
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=momonga-help
+StateDirectoryMode=0700
+WorkingDirectory=/opt/momonga-help
+EnvironmentFile=/etc/momonga-help/admin.env
+ExecStart=/usr/bin/python3 -B /opt/momonga-help/server.py --data-dir /var/lib/momonga-help/inbox --port 8765
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=192M
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target

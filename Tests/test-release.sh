@@ -37,6 +37,12 @@ codesign --verify --deep --strict "$work/expanded/小飞鼠.app"
 mkdir "$work/bin"
 printf '%s\n' '#!/bin/sh' 'echo reached-compiler >&2' 'exit 73' > "$work/bin/swiftc"
 chmod 700 "$work/bin/swiftc"
+if MOMONGA_STAGE="$work/inner" MOMONGA_RELEASE=0 MOMONGA_SIGN_ID=- \
+    MOMONGA_DIAGNOSTICS_URL=https://invalid..example:65536/v1/reports \
+    bash Momonga/build.sh > "$work/gate.log" 2>&1 || ! grep -Fq 'Invalid diagnostics URL' "$work/gate.log"; then
+  echo "Build must reject diagnostic endpoints that the runtime cannot use" >&2
+  exit 1
+fi
 directory="$work/inner/Momonga.app/Contents/Resources"
 for mode in 0755 0700 0777; do
   chmod "$mode" "$directory"

@@ -74,7 +74,16 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     LaunchAgentHelper.refreshExecutablePathIfNeeded()
 
     coordinator = DictationCoordinator()
-    WanxiangUpdateManager.shared.onUpdateFailure = { ProductDiagnostics.shared.capture(.updateFailed) }
+    ProductDiagnostics.shared.record(.appStarted)
+    WanxiangUpdateManager.shared.onUpdateStage = { stage in
+      let diagnostics = ProductDiagnostics.shared
+      switch stage {
+      case .started: diagnostics.record(.updateStart)
+      case .completed: diagnostics.record(.updateDone)
+      case .schemeChanged: diagnostics.record(.schemeChanged)
+      case .failed: diagnostics.capture(.updateFailed)
+      }
+    }
     WanxiangUpdateManager.shared.inputMethodReady = { await IMKBridgeClient.canInterrupt() }
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
