@@ -283,7 +283,7 @@ private struct PolishModelSection: View {
               .controlSize(.small)
           }
         } else {
-          Button(L("使用 ChatGPT 登录", "Sign In with ChatGPT")) {
+          Button(L("使用 ChatGPT 继续", "Continue with ChatGPT")) {
             openAIOAuth.startSignIn()
           }
           .buttonStyle(.borderedProminent)
