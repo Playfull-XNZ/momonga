@@ -8,7 +8,7 @@ work="$(mktemp -d /private/tmp/momonga-lifecycle.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$work/tmp"
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" -larchive \
-  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,Uninstaller,InputIconChoice}.swift \
+  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,Uninstaller,SwitchShortcut,InputIconChoice}.swift \
   Momonga/Sources/UI/App/LoginItem.swift \
   Tests/Lifecycle/LifecycleTests.swift -o "$work/test"
 # The live input source, login item, Keychain and LaunchServices calls are in *Live.swift files

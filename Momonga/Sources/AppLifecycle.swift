@@ -1,8 +1,8 @@
 import Foundation
 
 /// What the settings window shows about the app's own lifecycle: the result of the last
-/// update and why 小飞鼠 is or is not running in the background. Views observe this object
-/// and never touch the underlying system state.
+/// update, why 小飞鼠 is or is not running in the background, how this Mac switches input
+/// methods, and uninstalling. Views observe this object and never touch system state.
 @MainActor final class AppLifecycle: ObservableObject {
   static let shared = AppLifecycle()
 
@@ -20,6 +20,18 @@ import Foundation
   func dismissUpdateOutcome() { updateOutcome = nil }
   func dictationChanged(_ enabled: Bool) { dictationEnabled = enabled }
   func loginItemChanged(_ status: LoginItem.Status) { loginItem = status }
+
+  // MARK: Switching input methods
+
+  /// Read again whenever the app becomes active, since the user may have changed it.
+  @Published private(set) var switchShortcut = SwitchShortcut.current()
+  /// One line that teaches the shortcut this Mac really uses, or the input menu.
+  var switchShortcutDescription: String { switchShortcut.description }
+
+  func refreshSwitchShortcut(_ read: () -> SwitchShortcut = SwitchShortcut.current) {
+    let value = read()
+    if value != switchShortcut { switchShortcut = value }
+  }
 
   // MARK: Uninstall
 

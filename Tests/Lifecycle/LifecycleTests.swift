@@ -17,6 +17,7 @@ func L(_ zh: String, _ en: String) -> String { en }
     try LoginItemChecks.run(root.appendingPathComponent("login"))
     ResidencyChecks.run()
     try await UninstallChecks.run(root.appendingPathComponent("uninstall"))
+    try SwitchShortcutChecks.run()
     print("Lifecycle checks passed")
   }
 }
@@ -660,5 +661,52 @@ enum UninstallChecks {
     precondition(finished?.trashedApp == true && recorder.calls.filter { $0 == "trash" }.count == 1)
     precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
     print("Uninstall: the model refuses while busy, runs once and hands the report back")
+  }
+}
+
+enum SwitchShortcutChecks {
+  /// AppleSymbolicHotKeys entries the way com.apple.symbolichotkeys stores them.
+  static func table(_ entries: [String: String]) throws -> [String: Any] {
+    let body = entries.map { "<key>\($0.key)</key>\($0.value)" }.joined()
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\(body)</dict></plist>"
+    return try PropertyListSerialization.propertyList(from: Data(xml.utf8), format: nil) as! [String: Any]
+  }
+
+  static func entry(enabled: Bool, _ character: Int, _ code: Int, _ flags: Int) -> String {
+    "<dict><key>enabled</key><\(enabled)/><key>value</key><dict><key>parameters</key><array>"
+      + "<integer>\(character)</integer><integer>\(code)</integer><integer>\(flags)</integer></array>"
+      + "<key>type</key><string>standard</string></dict></dict>"
+  }
+
+  // The guide must teach the shortcut this Mac really uses, never send people to System Settings.
+  @MainActor static func run() throws {
+    // Nothing stored yet: the macOS defaults.
+    let defaults = SwitchShortcut(hotKeys: nil, fnUsage: nil)
+    precondition(defaults.keys == ["⌃Space", "⌃⌥Space"] && !defaults.globe)
+    precondition(defaults.description == "Press ⌃Space to switch input methods.")
+    // 🌐 only when it is set to change the input source; 2 is Emoji & Symbols.
+    precondition(SwitchShortcut(hotKeys: nil, fnUsage: 1).description == "Press ⌃Space or 🌐 to switch input methods.")
+    precondition(!SwitchShortcut(hotKeys: nil, fnUsage: 2).globe && !SwitchShortcut(hotKeys: nil, fnUsage: 0).globe)
+    // The previous-source shortcut turned off: teach the next-source one.
+    let next = SwitchShortcut(hotKeys: try table(["60": entry(enabled: false, 32, 49, 262_144),
+                                                  "61": entry(enabled: true, 32, 49, 786_432)]), fnUsage: nil)
+    precondition(next.keys == ["⌃⌥Space"] && next.description == "Press ⌃⌥Space to switch input methods.")
+    // A changed shortcut is shown as set: ⌘⇧ and a letter, an F key with fn.
+    let custom = SwitchShortcut(hotKeys: try table(["60": entry(enabled: true, 107, 40, 1_179_648),
+                                                    "61": entry(enabled: true, 65_535, 122, 8_388_608)]), fnUsage: 1)
+    precondition(custom.keys == ["⇧⌘K", "fnF1"] && custom.description == "Press ⇧⌘K or 🌐 to switch input methods.")
+    // Both off and no 🌐: the input menu, which always works.
+    let none = SwitchShortcut(hotKeys: try table(["60": entry(enabled: false, 32, 49, 262_144),
+                                                  "61": entry(enabled: false, 32, 49, 786_432)]), fnUsage: 2)
+    precondition(none.keys.isEmpty && none.description.contains("input menu") && !none.description.contains("Settings"))
+    // A key that cannot be named is left out rather than shown wrong.
+    let unnamed = SwitchShortcut(hotKeys: try table(["60": entry(enabled: true, 65_535, 200, 262_144)]), fnUsage: nil)
+    precondition(unnamed.keys == ["⌃⌥Space"])
+
+    let lifecycle = AppLifecycle.shared
+    lifecycle.refreshSwitchShortcut { custom }
+    precondition(lifecycle.switchShortcut == custom && lifecycle.switchShortcutDescription == custom.description)
+    lifecycle.refreshSwitchShortcut { defaults }
+    print("Switch shortcut: follows this Mac's shortcuts and 🌐 key, falls back to the input menu")
   }
 }

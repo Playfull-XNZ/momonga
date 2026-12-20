@@ -114,6 +114,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         InputMethodSetup.shared.reconcile()
         updater.resumeSetup()
         if InputMethodInstaller.lastRepair == .busy { Self.repairInputMethod() }
+        AppLifecycle.shared.refreshSwitchShortcut()
       }
       .store(in: &cancellables)
     updater.resumeSetup()
@@ -142,6 +143,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       .sink { [weak self] _ in
         self?.setupMainMenu()
         self?.window?.title = L("小飞鼠", "Momonga")
+        AppLifecycle.shared.refreshSwitchShortcut()
       }
       .store(in: &cancellables)
 
