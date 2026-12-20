@@ -424,10 +424,23 @@ enum ProviderTests {
 
   private static func verifyDestinations() async throws {
     let decoder = JSONDecoder()
-    for json in [#"{"asrProvider":"unsupported"}"#, #"{"llmProvider":"unsupported"}"#,
-                 #"{"maxHistoryCount":-1}"#] {
-      precondition((try? decoder.decode(AppSettings.self, from: Data(json.utf8))) == nil)
-    }
+    // One bad value resets only that field; a field that picks a service leaves its feature off instead.
+    func decode(_ json: String) -> AppSettings { try! decoder.decode(AppSettings.self, from: Data(json.utf8)) }
+    let kept = #""dictationEnabled":true,"polishMode":"smart","maxHistoryCount":7,"personalTerms":["Kept"]"#
+    let badEngine = decode("{\(kept),\"llmProvider\":\"deepseek\",\"asrProvider\":\"unsupported\"}")
+    precondition(!badEngine.dictationEnabled && badEngine.asrProvider.isLocal && badEngine.polishMode == .smart &&
+                 badEngine.maxHistoryCount == 7 && badEngine.personalTerms == ["Kept"])
+    let badEndpoint = decode(#"{"dictationEnabled":true,"asrProvider":"openai_compatible","openAIASRBaseURL":7}"#)
+    precondition(!badEndpoint.dictationEnabled)
+    let badPolish = decode("{\(kept),\"asrProvider\":\"doubao\",\"llmProvider\":\"unsupported\"}")
+    precondition(badPolish.dictationEnabled && badPolish.asrProvider == .doubao && badPolish.polishMode == .raw &&
+                 badPolish.isLocalPolish && badPolish.personalTerms == ["Kept"])
+    let badCount = decode(#"{"dictationEnabled":true,"polishMode":"smart","llmProvider":"deepseek","asrProvider":"doubao","maxHistoryCount":-1,"llmTemperature":"hot"}"#)
+    precondition(badCount.dictationEnabled && badCount.maxHistoryCount == 100 && badCount.llmTemperature == 0.2 &&
+                 badCount.polishMode == .smart && badCount.llmProvider == .deepseek)
+    let badProfile = decode(#"{"polishModeProfiles":{"smart":{"llmProvider":"gone"},"light":{"llmProvider":"deepseek"}}}"#)
+    precondition(badProfile.polishModeProfiles.keys.sorted() == ["light"])
+    precondition(decode(#"{"futureSetting":{"x":1},"hotKey":"bad","soundFeedbackEnabled":false}"#).soundFeedbackEnabled == false)
     var settings = AppSettings()
     settings.personalTerms = ["SyntheticVocabulary"]
     precondition(settings.doubaoAccount(.doubaoApiKey) == .doubaoApiKey)

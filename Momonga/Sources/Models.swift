@@ -454,15 +454,22 @@ struct PolishModeProfile: Codable, Equatable {
     self.contextAwarePolish = contextAwarePolish
   }
 
+  /// The service decides where transcripts go, so a profile without a readable one is rejected.
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    llmProvider = try c.decodeIfPresent(LLMProviderPreset.self, forKey: .llmProvider) ?? .openai
+    llmProvider = try c.decode(LLMProviderPreset.self, forKey: .llmProvider)
     openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
     llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
-    llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? llmProvider.defaultModel
-    llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? 0.2
-    contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true
+    llmModel = (try? c.decode(String.self, forKey: .llmModel)) ?? llmProvider.defaultModel
+    llmTemperature = (try? c.decode(Double.self, forKey: .llmTemperature)).flatMap { (0...2).contains($0) ? $0 : nil } ?? 0.2
+    contextAwarePolish = (try? c.decode(Bool.self, forKey: .contextAwarePolish)) ?? true
   }
+}
+
+/// Decodes one element of a collection without failing the rest.
+struct Lossy<Value: Decodable>: Decodable {
+  let value: Value?
+  init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
 }
 
 // MARK: - Billing & Usage Models
@@ -732,82 +739,101 @@ struct AppSettings: Codable, Equatable {
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    dictationEnabled = try c.decodeIfPresent(Bool.self, forKey: .dictationEnabled) ?? false
-    let first = try c.decodeIfPresent(HotKeySpec.self, forKey: .hotKey) ?? .defaultSpec
-    let others = try c.decodeIfPresent([HotKeySpec].self, forKey: .additionalHotKeys) ?? []
-    hotKeys = [first] + others
-    triggerMode = try c.decodeIfPresent(TriggerMode.self, forKey: .triggerMode) ?? .smart
-    switchTiming = try c.decodeIfPresent(SwitchTiming.self, forKey: .switchTiming) ?? .switchLate
-    inlineLivePreview = try c.decodeIfPresent(Bool.self, forKey: .inlineLivePreview) ?? false
-    persistHistoryToDisk = try c.decodeIfPresent(Bool.self, forKey: .persistHistoryToDisk) ?? true
-    maxHistoryCount = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? 100
+    // Each field is read on its own: a bad value falls back to its default and the rest keep theirs.
+    var unreadable = Set<CodingKeys>()
+    func read<T: Decodable>(_ key: CodingKeys, _ fallback: T, valid: (T) -> Bool = { _ in true }) -> T {
+      guard c.contains(key), (try? c.decodeNil(forKey: key)) != true else { return fallback }
+      if let value = try? c.decode(T.self, forKey: key), valid(value) { return value }
+      unreadable.insert(key)
+      return fallback
+    }
+    dictationEnabled = read(.dictationEnabled, dictationEnabled)
+    hotKeys = [read(.hotKey, hotKey)] + read(.additionalHotKeys, additionalHotKeys)
+    triggerMode = read(.triggerMode, triggerMode)
+    switchTiming = read(.switchTiming, switchTiming)
+    inlineLivePreview = read(.inlineLivePreview, inlineLivePreview)
+    persistHistoryToDisk = read(.persistHistoryToDisk, persistHistoryToDisk)
+    maxHistoryCount = read(.maxHistoryCount, maxHistoryCount, valid: { (0...100_000).contains($0) })
 
-    appLanguage = try c.decodeIfPresent(AppLanguage.self, forKey: .appLanguage) ?? .system
-    audioInputPreference = try c.decodeIfPresent(AudioInputPreference.self, forKey: .audioInputPreference) ?? .preferBuiltIn
-    preferredMicUID = try c.decodeIfPresent(String.self, forKey: .preferredMicUID) ?? ""
-    soundFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundFeedbackEnabled) ?? true
-    autoCopyOnFallback = try c.decodeIfPresent(Bool.self, forKey: .autoCopyOnFallback) ?? false
-    assistDictationFocus = try c.decodeIfPresent(Bool.self, forKey: .assistDictationFocus) ?? false
-    keepTranscriptAfterSwitch = try c.decodeIfPresent(Bool.self, forKey: .keepTranscriptAfterSwitch) ?? true
-    hudScreenPlacement = try c.decodeIfPresent(HUDScreenPlacement.self, forKey: .hudScreenPlacement) ?? .mouseScreen
-    showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? false
-    duckVolumeWhileRecording = try c.decodeIfPresent(Bool.self, forKey: .duckVolumeWhileRecording) ?? false
+    appLanguage = read(.appLanguage, appLanguage)
+    audioInputPreference = read(.audioInputPreference, audioInputPreference)
+    preferredMicUID = read(.preferredMicUID, preferredMicUID)
+    soundFeedbackEnabled = read(.soundFeedbackEnabled, soundFeedbackEnabled)
+    autoCopyOnFallback = read(.autoCopyOnFallback, autoCopyOnFallback)
+    assistDictationFocus = read(.assistDictationFocus, assistDictationFocus)
+    keepTranscriptAfterSwitch = read(.keepTranscriptAfterSwitch, keepTranscriptAfterSwitch)
+    hudScreenPlacement = read(.hudScreenPlacement, hudScreenPlacement)
+    showMenuBarIcon = read(.showMenuBarIcon, showMenuBarIcon)
+    duckVolumeWhileRecording = read(.duckVolumeWhileRecording, duckVolumeWhileRecording)
 
-    asrProvider = try c.decodeIfPresent(ASRProviderKind.self, forKey: .asrProvider) ?? .doubao
-    doubaoAuthMode = try c.decodeIfPresent(DoubaoAuthMode.self, forKey: .doubaoAuthMode) ?? .apiKey
-    doubaoEndpoint = try c.decodeIfPresent(String.self, forKey: .doubaoEndpoint) ?? AppSettings.defaultDoubaoEndpoint
-    doubaoResourceID = try c.decodeIfPresent(String.self, forKey: .doubaoResourceID) ?? "volc.seedasr.sauc.duration"
-    doubaoBoostingTableID = try c.decodeIfPresent(String.self, forKey: .doubaoBoostingTableID) ?? ""
-    doubaoAutoPunctuation = try c.decodeIfPresent(Bool.self, forKey: .doubaoAutoPunctuation) ?? true
-    doubaoEnableNonstream = try c.decodeIfPresent(Bool.self, forKey: .doubaoEnableNonstream) ?? true
+    asrProvider = read(.asrProvider, Self.defaultEngine)
+    doubaoAuthMode = read(.doubaoAuthMode, doubaoAuthMode)
+    doubaoEndpoint = read(.doubaoEndpoint, doubaoEndpoint)
+    doubaoResourceID = read(.doubaoResourceID, doubaoResourceID)
+    doubaoBoostingTableID = read(.doubaoBoostingTableID, doubaoBoostingTableID)
+    doubaoAutoPunctuation = read(.doubaoAutoPunctuation, doubaoAutoPunctuation)
+    doubaoEnableNonstream = read(.doubaoEnableNonstream, doubaoEnableNonstream)
 
-    dashscopeASREndpoint = try c.decodeIfPresent(String.self, forKey: .dashscopeASREndpoint) ?? AppSettings.defaultDashscopeEndpoint
-    dashscopeASRModel = try c.decodeIfPresent(String.self, forKey: .dashscopeASRModel) ?? "paraformer-realtime-v2"
+    dashscopeASREndpoint = read(.dashscopeASREndpoint, dashscopeASREndpoint)
+    dashscopeASRModel = read(.dashscopeASRModel, dashscopeASRModel)
 
-    openAIASRPreset = try c.decodeIfPresent(OpenAIASRPreset.self, forKey: .openAIASRPreset) ?? .groq
-    openAIASRBaseURL = try c.decodeIfPresent(String.self, forKey: .openAIASRBaseURL) ?? openAIASRPreset.defaultBaseURL
-    openAIASRModel = try c.decodeIfPresent(String.self, forKey: .openAIASRModel) ?? openAIASRPreset.defaultModel
-    openAIASRLanguage = try c.decodeIfPresent(String.self, forKey: .openAIASRLanguage) ?? ""
-    openAIASRProviderModels = try c.decodeIfPresent([String: String].self, forKey: .openAIASRProviderModels) ?? [:]
+    openAIASRPreset = read(.openAIASRPreset, openAIASRPreset)
+    openAIASRBaseURL = read(.openAIASRBaseURL, openAIASRPreset.defaultBaseURL)
+    openAIASRModel = read(.openAIASRModel, openAIASRPreset.defaultModel)
+    openAIASRLanguage = read(.openAIASRLanguage, openAIASRLanguage)
+    openAIASRProviderModels = read(.openAIASRProviderModels, openAIASRProviderModels)
 
-    qwenModelID = try c.decodeIfPresent(String.self, forKey: .qwenModelID) ?? "mlx-community/Qwen3-ASR-1.7B-4bit"
-    qwenPythonPath = try c.decodeIfPresent(String.self, forKey: .qwenPythonPath) ?? "/usr/bin/python3"
-    qwenIdleUnloadMinutes = try c.decodeIfPresent(Int.self, forKey: .qwenIdleUnloadMinutes) ?? 5
-    appleSpeechLocale = try c.decodeIfPresent(String.self, forKey: .appleSpeechLocale) ?? "zh_CN"
+    qwenModelID = read(.qwenModelID, qwenModelID)
+    qwenPythonPath = read(.qwenPythonPath, qwenPythonPath)
+    qwenIdleUnloadMinutes = read(.qwenIdleUnloadMinutes, qwenIdleUnloadMinutes, valid: { (0...1440).contains($0) })
+    appleSpeechLocale = read(.appleSpeechLocale, appleSpeechLocale)
 
-    polishMode = try c.decodeIfPresent(PolishMode.self, forKey: .polishMode) ?? .raw
-    llmProvider = try c.decodeIfPresent(LLMProviderPreset.self, forKey: .llmProvider) ?? .openai
-    openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
-    llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
-    llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? llmProvider.defaultModel
-    llmProviderModels = try c.decodeIfPresent([String: String].self, forKey: .llmProviderModels) ?? [:]
-    llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? 0.2
-    contextAwarePolish = try c.decodeIfPresent(Bool.self, forKey: .contextAwarePolish) ?? true
-    customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt) ?? AppSettings.defaultLightPrompt
-    polishModeProfiles = try c.decodeIfPresent([String: PolishModeProfile].self, forKey: .polishModeProfiles) ?? [:]
+    polishMode = read(.polishMode, polishMode)
+    llmProvider = read(.llmProvider, llmProvider)
+    openAIAuthMode = read(.openAIAuthMode, openAIAuthMode)
+    llmBaseURL = read(.llmBaseURL, llmProvider.defaultBaseURL)
+    llmModel = read(.llmModel, llmProvider.defaultModel)
+    llmProviderModels = read(.llmProviderModels, llmProviderModels)
+    llmTemperature = read(.llmTemperature, llmTemperature, valid: { (0...2).contains($0) })
+    contextAwarePolish = read(.contextAwarePolish, contextAwarePolish)
+    customSystemPrompt = read(.customSystemPrompt, customSystemPrompt)
+    // A profile whose service cannot be read is dropped, so switching modes never picks a service by default.
+    polishModeProfiles = read(.polishModeProfiles, [String: Lossy<PolishModeProfile>]()).compactMapValues(\.value)
 
-    displayCurrency = try c.decodeIfPresent(BillingCurrency.self, forKey: .displayCurrency) ?? .cny
-    usdToCnyRate = try c.decodeIfPresent(Double.self, forKey: .usdToCnyRate) ?? 7.25
-    priceOverrides = try c.decodeIfPresent([String: CustomUnitPrice].self, forKey: .priceOverrides) ?? [:]
+    displayCurrency = read(.displayCurrency, displayCurrency)
+    usdToCnyRate = read(.usdToCnyRate, usdToCnyRate, valid: { (0.001...1_000).contains($0) })
+    priceOverrides = read(.priceOverrides, priceOverrides, valid: {
+      $0.values.allSatisfy { (0...1_000_000).contains($0.primaryRate) && (0...1_000_000).contains($0.secondaryRate ?? 0) }
+    })
 
-    // Existing settings.json predating onboarding defaults to completed so existing users aren't interrupted.
-    hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? true
-    onboardingStep = try c.decodeIfPresent(Int.self, forKey: .onboardingStep)
-    autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
-    autoUpdateWanxiangDicts = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateWanxiangDicts) ?? false
-    momongaReleaseRepo = try c.decodeIfPresent(String.self, forKey: .momongaReleaseRepo) ?? AppSettings.defaultMomongaReleaseRepo
+    // Settings written before onboarding existed count as completed so existing users aren't interrupted.
+    hasCompletedOnboarding = read(.hasCompletedOnboarding, true)
+    onboardingStep = read(.onboardingStep, onboardingStep)
+    autoCheckUpdates = read(.autoCheckUpdates, autoCheckUpdates)
+    autoUpdateWanxiangDicts = read(.autoUpdateWanxiangDicts, autoUpdateWanxiangDicts)
+    momongaReleaseRepo = read(.momongaReleaseRepo, momongaReleaseRepo)
 
-    personalTerms = try c.decodeIfPresent([String].self, forKey: .personalTerms) ?? AppSettings.defaultPersonalTerms
-    allowCloudVocabulary = try c.decodeIfPresent(Bool.self, forKey: .allowCloudVocabulary) ?? false
-    guard (0...100_000).contains(maxHistoryCount), (0.001...1_000).contains(usdToCnyRate),
-          (0...2).contains(llmTemperature), (0...1440).contains(qwenIdleUnloadMinutes),
-          polishModeProfiles.values.allSatisfy({ (0...2).contains($0.llmTemperature) }),
-          priceOverrides.values.allSatisfy({ (0...1_000_000).contains($0.primaryRate) &&
-            (0...1_000_000).contains($0.secondaryRate ?? 0) }) else {
-      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Settings outside supported range"))
+    personalTerms = read(.personalTerms, personalTerms)
+    allowCloudVocabulary = read(.allowCloudVocabulary, allowCloudVocabulary)
+
+    // A default here could name a cloud service the user never chose, so leave the affected feature off.
+    if !unreadable.isDisjoint(with: [.asrProvider, .doubaoEndpoint, .dashscopeASREndpoint, .openAIASRPreset, .openAIASRBaseURL]) {
+      dictationEnabled = false
+    }
+    if !unreadable.isDisjoint(with: [.llmProvider, .openAIAuthMode, .llmBaseURL]) {
+      polishMode = .raw
+      if unreadable.contains(.llmProvider) {
+        llmProvider = Self.localPolishProvider
+        llmBaseURL = llmProvider == .ollama ? llmProvider.defaultBaseURL : ""
+        llmModel = llmProvider.defaultModel
+      }
     }
     normalizeProviders()
   }
+
+  /// The engine a fresh install starts with. It is always on this Mac: the recommended local model on
+  /// Apple silicon (Apple speech runs until it is downloaded), otherwise Apple speech.
+  static var defaultEngine: ASRProviderKind { ASRProviderKind.supportsMLX ? .qwenMLX : .appleSpeech }
 
   var effectiveOpenAIASRBaseURL: String {
     let custom = openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -891,7 +917,7 @@ struct AppSettings: Codable, Equatable {
     }
     if llmProvider == .asrBuiltIn && (asrProvider != .doubao || polishMode != .light) {
       polishMode = .raw
-      llmProvider = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
+      llmProvider = Self.localPolishProvider
       llmModel = llmProvider.defaultModel
       llmBaseURL = llmProvider == .ollama ? llmProvider.defaultBaseURL : ""
     }
@@ -912,7 +938,7 @@ struct AppSettings: Codable, Equatable {
       llmTemperature = saved.llmTemperature
       contextAwarePolish = saved.contextAwarePolish
     } else if usesLocalRecognition {
-      let preferredLocal: LLMProviderPreset = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
+      let preferredLocal = Self.localPolishProvider
       llmProvider = preferredLocal
       let remembered = llmProviderModels[preferredLocal.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
       llmModel = (remembered?.isEmpty == false) ? remembered! : preferredLocal.defaultModel
@@ -924,7 +950,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     if llmProvider == .asrBuiltIn && (asrProvider != .doubao || newMode != .light) {
-      let preferredLocal: LLMProviderPreset = Self.isAppleIntelligenceAvailable ? .appleIntelligence : .ollama
+      let preferredLocal = Self.localPolishProvider
       llmProvider = preferredLocal
       let remembered = llmProviderModels[preferredLocal.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
       llmModel = (remembered?.isEmpty == false) ? remembered! : preferredLocal.defaultModel
@@ -932,6 +958,8 @@ struct AppSettings: Codable, Equatable {
     }
     saveCurrentPolishModeProfile()
   }
+
+  private static var localPolishProvider: LLMProviderPreset { isAppleIntelligenceAvailable ? .appleIntelligence : .ollama }
 
   private static var isAppleIntelligenceAvailable: Bool {
     #if canImport(FoundationModels)

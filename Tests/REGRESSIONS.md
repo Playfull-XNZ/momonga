@@ -143,6 +143,7 @@
 | 取消拼音下载后显示迟到的断网提示，相同提示连续触发时过早消失 | `UIProperties.silentUpdates` 和 `UIProperties.run` 检查取消、重新开始以及提示的归属 | 网络断开与恢复，连续点击同一操作 |
 | 自定义同步目录带引号时两个进程解析结果不同，重新启用后可能新增设备 ID | `SyncTests.configuration` 检查读写往返、重复键、注释、换行和幂等，`CoreTests.verifyDataSafety` 检查已有配置 | 真实 iCloud 传播及多设备同步 |
 | 安装报错未随语言切换，英文卡片高度不一、浮窗位置标签被截断 | `SetupProperties.systemApproval` 和 `UIProperties.choiceLayout` 检查语言切换及长短说明的同排布局 | [中英、深浅色窄窗口复核](INVARIANTS.md#重复操作与迟到回调) |
+| V2-T4-1 设置文件里一项值损坏就整份作废，听写与整理服务被换掉 | `ProviderTests.verifyDestinations` 检查坏值只重置该项、其余保留；识别或整理服务读不出时分别关闭听写或改为原文，不改用任何云端服务 | — |
 
 ## 输入源恢复的反例与局部证明
 
