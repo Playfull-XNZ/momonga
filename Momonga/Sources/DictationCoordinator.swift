@@ -1033,7 +1033,7 @@ final class DictationCoordinator: ObservableObject {
         self.persistHistory()
       }
       if res.ok {
-        self.didDeliver(text, original: ctx.prep, successful: prep)
+        self.didDeliver(text, original: ctx.prep, successful: prep, receipt: res.reason)
       } else {
         self.recordFallback(res.reason, retry: true)
         self.presentDraft(ctx, reason: res.reason)
@@ -1809,7 +1809,7 @@ final class DictationCoordinator: ObservableObject {
 
       guard !self.abortIfSecure(reason: commitRes.reason) else { return }
       finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-      if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep) }
+      if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep, receipt: commitRes.reason) }
     }
   }
 
@@ -2190,11 +2190,16 @@ final class DictationCoordinator: ObservableObject {
     return nil
   }
 
-  private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult) {
+  private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult, receipt: String) {
     diagnostics?.record(.voiceInserted)
+    // The editor did not say whether the text arrived. Nothing shows it is
+    // missing, so keep the text one tap away instead of warning.
+    let unverified = receipt == "inserted_unverified"
+    if unverified { diagnostics?.record(.receiptUncertain) }
     clearFallbackContext()
     let source = original.previousInputSource.isEmpty ? successful.previousInputSource : original.previousInputSource
-    if settings.keepTranscriptAfterSwitch, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) {
+    let switched = !source.isEmpty && !source.hasPrefix(Self.momongaInputSourcePrefix)
+    if settings.keepTranscriptAfterSwitch, switched || unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
       hud.hide()

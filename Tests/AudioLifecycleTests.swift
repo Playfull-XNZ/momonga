@@ -53,6 +53,7 @@ enum AudioLifecycleTests {
     try await commitOwnership()
     try await workspaceRoundTrip()
     secureInputElsewhere()
+    await unverifiedDelivery()
     try await workspaceWithDraft()
     await uninterruptedDelivery()
     await switchedTranscript()
@@ -548,6 +549,34 @@ enum AudioLifecycleTests {
     state.withLock { $0.on = true }
     precondition(gate.blockIfSecure())
     print("Voice: Secure Input held by another app does not block dictation")
+  }
+
+  // An editor that cannot confirm the text gets no warning. The text stays one
+  // tap away for five seconds instead.
+  @MainActor private static func unverifiedDelivery() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    for reason in ["inserted", "inserted_unverified"] {
+      let bridge = IMKBridgeClient(testExchange: { request in
+        request.operation == .commit ? IMKReply(reason: reason) : IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      let board = owner.testPasteboard
+      defer { board.releaseGlobally() }
+      board.setString("original", forType: .string)
+      let prep = IMKPrepareResult.fixture(ok: true, previous: "app.momonga.inputmethod.Momonga.Hans")
+      let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false)
+      precondition(owner.history.first?.delivered == true && board.string(forType: .string) == "original")
+      if reason == "inserted" {
+        precondition(!vm.isPresented && vm.state == .hidden)
+      } else {
+        guard case .delivered(_, "测试草稿") = vm.state, vm.isPresented else {
+          preconditionFailure("An unconfirmed insert left nothing to copy: \(vm.state)")
+        }
+      }
+    }
+    print("Voice: an editor without read-back gets no warning and keeps the text one tap away")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {

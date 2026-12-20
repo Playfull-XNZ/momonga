@@ -27,8 +27,9 @@ final class SquirrelInputController {
   private var effectiveCaretGeometry: Bool {
     hasCaretGeometry || caretRect.width > 0 || caretRect.height > 0
   }
-  func matchesDictation(_ text: String, in span: NSRange) -> Bool {
-    inserted.last == text && span == NSRange(location: 0, length: text.utf16.count)
+  func dictationText(in span: NSRange) -> String? {
+    guard let last = inserted.last, span == NSRange(location: 0, length: last.utf16.count) else { return nil }
+    return last
   }
 
   func hasLiveDictationCaret(allowed: () -> Bool) -> Bool {

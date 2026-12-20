@@ -66,6 +66,7 @@
 | `V2-T2-2` | 性质 | Raycast、Alfred 等不激活的面板不会成为前台应用，终稿因此送不进面板。已在小飞鼠时，绑定开始录音前小飞鼠正在服务的那个输入框，且它须晚于前台应用的激活。早于前台激活的旧面板客户端仍被拒绝 | imk-bridge · panel-client、spotlight-overlay-rejected |
 | `V2-T2-3` | 性质 | 录音中切到别的应用，一次切换就让本轮不再自动填入。输入法记住开始时的输入框，回到同一输入框照常写入一次。回到别的输入框或停止时仍在别处，不写入，保留可复制的草稿，不自动重试。从其他键盘开始且填入时才切换时，输入法没见过该输入框，同样给草稿。切走前显示过预览时仍按可能残留处理 | imk-bridge · return-same-field、return-same-field-switch-first、return-other-field、away-at-commit、return-from-abc、BridgeProperties，core · workspaceRoundTrip、workspaceWithDraft |
 | `V2-T2-4` | 性质 | 其他应用长期开着系统安全输入时，普通输入框也被拦下并提示安全输入保护。小飞鼠为当前输入源且服务目标输入框时，开始前已开启的标志不再拦截。没有可用客户端、换成其他键盘或录音中新开启时，仍按系统标志拦截，不写入并保留错误原因 | imk-bridge · secure-held-elsewhere、secure、reentrant、activation-masks-secure，core · secureInputElsewhere、secureInput、secureDuringFlush |
+| `V2-T2-5` | 性质 | Chrome、VS Code、终端等编辑器回读滞后、把光标移走或不回报时，文字已写入却提示核对输入框。只有编辑器给出相反证据才提醒：光标没动、标记残留、Safari 读回别的文字。无从确认时照常算送达，保留 5 秒可复制结果。终稿仍只提交一次 | controller · IntegratedProperties 的 late、elsewhere、unsupported、ignored 及 Safari 终稿结果，core · unverifiedDelivery |
 
 ## 快捷键、语音服务和本地模型
 

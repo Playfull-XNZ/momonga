@@ -1224,17 +1224,18 @@ final class SquirrelDictationBridge {
     guard session === s else { return }
     let policy = s.hostPolicy
     let source = s.expectedSource
-    let confirmed = anchor.confirmed(by: controller, text: request.text, policy: policy) {
+    let receipt = anchor.receipt(by: controller, text: request.text, policy: policy) {
       // A manual source switch can precede its notification, even during
       // the synchronous calls to the editor. Never query a retired client.
       request.valid && socket.connected && self.focusFailure(s, controller) == nil
         && (policy != .webKit || self.currentInputSourceID() == source)
     }
     guard session === s else { return }
-    if allowNextTurn && !confirmed && request.valid && socket.connected && focusFailure(s, controller) == nil {
-      // Some clients publish the new selection after returning from insertText.
-      // Re-read only the evidence, once, without blocking or repeating the write.
-      DispatchQueue.main.async { [weak self] in
+    if allowNextTurn && receipt != .arrived && request.valid && socket.connected && focusFailure(s, controller) == nil {
+      // Chromium and Electron publish the new selection only after their page
+      // handled the write. Re-read only the evidence, once, without blocking
+      // or repeating the write.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
         self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
                           allowNextTurn: false)
       }
@@ -1246,10 +1247,12 @@ final class SquirrelDictationBridge {
       end(s)
       return
     }
+    // Only an answer that shows the text is missing warns the user.
     let secure = isSecureInput(for: s)
-    completeCommitReply(s, ok: confirmed && !secure,
-      reason: secure ? "secure_input" : confirmed ? "inserted" : "insert_unconfirmed",
-      reasonDetail: secure ? "secure_input_os" : "no_commit_evidence",
+    let ok = !secure && (receipt == .arrived || receipt == .unverified)
+    completeCommitReply(s, ok: ok,
+      reason: secure ? "secure_input" : receipt == .arrived ? "inserted" : ok ? "inserted_unverified" : "insert_unconfirmed",
+      reasonDetail: secure ? "secure_input_os" : receipt.detail,
       activationMs: activationMs, reply: reply)
   }
 
