@@ -59,6 +59,44 @@ enum SetupProperties {
     manager.cancelSetup(.ice)
     await late?.value
     precondition(manager.pendingScheme == nil && deployments == 1)
+    try await defaultScheme(home)
+  }
+
+  // The guide starts 万象 on a Mac without a scheme. Choosing it isn't installing it:
+  // the download, the installation and switching to it report separately, and nothing is
+  // deployed before the input method is ready, so the built-in pinyin keeps working.
+  private static func defaultScheme(_ home: URL) async throws {
+    typealias Progress = WanxiangUpdateManager.SchemeProgress
+    let root = home.appendingPathComponent("setup-default")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let events = WanxiangUpdateManager.OfflineUpdates()
+    events.startsWithWanxiang = false
+    events.enabled = false
+    var deployments = 0
+    events.packages = { _ in [] }
+    let manager = WanxiangUpdateManager(root: root, offline: events)
+    precondition(manager.progress(of: .wanxiang) == Progress())
+    await manager.startDefaultScheme()?.value
+    precondition(manager.pendingScheme == .wanxiang && manager.activeScheme == nil && deployments == 0)
+    precondition(manager.progress(of: .wanxiang) == Progress(download: .done, install: .waiting))
+    precondition(manager.progress(of: .ice) == Progress() && manager.startDefaultScheme() == nil)
+
+    var during: Progress?
+    events.deploy = { during = manager.progress(of: .wanxiang); throw CocoaError(.fileWriteUnknown) }
+    events.enabled = true
+    await manager.resumeSetup()?.value
+    guard case .running = during?.install, case .failed = manager.progress(of: .wanxiang).install else {
+      preconditionFailure("A failed installation must say so")
+    }
+    precondition(manager.pendingScheme == .wanxiang && !manager.progress(of: .wanxiang).inUse)
+
+    events.deploy = { deployments += 1 }
+    await manager.resumeSetup()?.value
+    precondition(deployments == 1 && manager.pendingScheme == nil && manager.activeScheme == .wanxiang)
+    precondition(manager.progress(of: .wanxiang) == Progress(download: .done, install: .done, inUse: true))
+    precondition(manager.startDefaultScheme() == nil)
+    let chosen = WanxiangUpdateManager(root: root, offline: WanxiangUpdateManager.OfflineUpdates())
+    precondition(chosen.startDefaultScheme() == nil && chosen.pendingScheme == nil)
   }
 
   private static func systemApproval(_ home: URL) async throws {

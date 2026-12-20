@@ -181,6 +181,7 @@ final class WanxiangUpdateManager: ObservableObject {
     var startup: () async throws -> Void = {}
     var packages: ((PinyinScheme) async throws -> PinyinPackageDownloads.Packages)?
     var settings = AppSettings()
+    var startsWithWanxiang = true
     var download: (@escaping @MainActor (Int64, Int64) -> Void) async throws -> Void = { _ in }
     var prepare: () async -> Void = {}
     var deploy: () async throws -> Void = {}
@@ -197,8 +198,8 @@ final class WanxiangUpdateManager: ObservableObject {
     self.offline = offline
     rimeDir = root
     metaURL = root.appendingPathComponent("meta.json")
-    wanxiangInstalled = true
-    activeScheme = .wanxiang
+    wanxiangInstalled = offline.startsWithWanxiang
+    activeScheme = offline.startsWithWanxiang ? .wanxiang : nil
     remoteDicts = offline.asset
     settingsProvider = { offline.settings }
     isUserIdle = { true }
@@ -557,6 +558,42 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   var setupPlan: PinyinPlan { PinyinPlan(choice: pendingScheme, includeGrammar: pendingGrammar) }
+
+  /// For the guide on a Mac that has no scheme yet: choose 万象, download it in the background
+  /// and install it once the input method is ready. The built-in pinyin keeps working until then.
+  @discardableResult
+  func startDefaultScheme() -> Task<Void, Never>? {
+    guard pendingScheme == nil, activeScheme == nil, !wanxiangInstalled, !iceInstalled else { return nil }
+    return useScheme(.wanxiang, includeGrammar: false)
+  }
+
+  /// Where a scheme stands. Choosing one doesn't install it: the download, the installation into
+  /// the input method and switching to it each report their own state.
+  struct SchemeProgress: Equatable {
+    enum Step: Equatable { case notStarted, waiting, running(Double?), done, failed(String) }
+    var download = Step.notStarted
+    var install = Step.notStarted
+    var inUse = false
+  }
+
+  func progress(of scheme: PinyinScheme) -> SchemeProgress {
+    let installed = installed(scheme)
+    var result = SchemeProgress(inUse: installed && activeScheme == scheme)
+    switch packageStates[scheme] {
+    case .fetching(let fraction): result.download = .running(fraction)
+    case .failed(let message): result.download = .failed(message)
+    case .ready: result.download = .done
+    case nil: if installed || cachedAssets[scheme] != nil { result.download = .done }
+    }
+    if switchingTo == scheme {
+      result.install = .running(activeProgress)
+    } else if installed {
+      result.install = .done
+    } else if pendingScheme == scheme && result.download == .done {
+      result.install = lastSchemeFeedback.map { $0.ok ? .waiting : .failed($0.text) } ?? .waiting
+    }
+    return result
+  }
 
   func preload(_ scheme: PinyinScheme) {
     guard !installed(scheme), packageStates[scheme] != .ready else { return }
