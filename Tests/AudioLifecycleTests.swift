@@ -713,7 +713,7 @@ enum AudioLifecycleTests {
     guard case .fallback(let secure, let text, _, nil, true, _, _) = vm.state, vm.clickableError == nil else {
       preconditionFailure("Secure input card")
     }
-    precondition(text.hasSuffix(L("离开后再试。", "Leave it and try again.")))
+    precondition(text.hasSuffix(L("切换到小飞鼠后再试。", "switch to Momonga and try again.")))
     owner.testSecureInput.withLock { $0 = false }
     owner.settings.asrProvider = .qwenMLX
     precondition(QwenLocalModelManager.shared.requiresSelection(owner.settings))

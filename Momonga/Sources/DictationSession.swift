@@ -176,7 +176,8 @@ extension DictationCoordinator {
     // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
     guard audioGate.beginSession() else {
       shortcutSession = .idle
-      showFailure(L("当前位于密码框等受保护区域，无法听写。离开后再试。", "Can't dictate in a password or other secure field. Leave it and try again."),
+      showFailure(L("密码框等受保护的位置无法听写。如果这里不是密码框，切换到小飞鼠后再试。",
+                    "Dictation can't start in a password or other protected field. If this isn't one, switch to Momonga and try again."),
                   title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
       return
     }
