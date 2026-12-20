@@ -8,11 +8,12 @@ work="$(mktemp -d /private/tmp/momonga-lifecycle.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$work/tmp"
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" -larchive \
-  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,Uninstaller,InputIconChoice,InputMethodActivation}.swift \
+  Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,Uninstaller,InputIconChoice}.swift \
   Momonga/Sources/UI/App/LoginItem.swift \
   Tests/Lifecycle/LifecycleTests.swift -o "$work/test"
-# The live login item, Keychain and input source calls are in *Live.swift and must stay out.
-if nm -u "$work/test" | grep -E '_TISSelectInputSource|_TISDisableInputSource|_SecItemDelete|SMAppService'; then
+# The live input source, login item, Keychain and LaunchServices calls are in *Live.swift files
+# and must stay out of this binary.
+if nm -u "$work/test" | grep -E '_TIS[A-Za-z]*InputSource|_SecItemDelete|SMAppService|_LSRegisterURL'; then
   echo "Refusing to run lifecycle tests linked against system changes" >&2
   exit 1
 fi
