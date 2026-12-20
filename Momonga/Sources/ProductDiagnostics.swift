@@ -8,7 +8,7 @@ enum DiagnosticKind: String, Encodable, CaseIterable {
   case noSpeech, voiceReady, voiceFinal, voiceFallback, receiptUncertain, clipboardCopy, voiceShortcut
   case voiceRetried, previewStarted, updateStart, updateDone, schemeChanged, appStarted
   case manual, insertFailed, recognitionFailed, noClient, bridgeTimeout, deploymentFailed
-  case focusLost, previewFailed, audioFailed, processingFailed, updateFailed, iconFailed, usage, reportReady
+  case focusLost, previewFailed, audioFailed, processingFailed, updateFailed, iconFailed
 
   static func insertionFailure(_ reason: String) -> Self {
     switch reason {
@@ -21,7 +21,9 @@ enum DiagnosticKind: String, Encodable, CaseIterable {
   }
 }
 
-/// Only typed operations, timing summaries and app metadata cross the diagnostic boundary.
+/// Only typed operations, timing summaries, app metadata and the user's own
+/// description cross the diagnostic boundary. Never audio, typed or dictated
+/// text, or the identity of other apps.
 struct DiagnosticReport: Encodable, Sendable {
   struct Feedback: Encodable, Sendable, Equatable {
     enum Issue: String, CaseIterable, Encodable, Sendable {
@@ -29,15 +31,33 @@ struct DiagnosticReport: Encodable, Sendable {
       case voiceShortcut, audio, slow, crash, update, other
     }
     enum Frequency: String, CaseIterable, Encodable, Sendable { case once, sometimes, always }
+    /// Unicode scalars, the unit the inbox counts.
+    static let detailsLimit = 500
     let issue: Issue
     let frequency: Frequency
+    /// What the user wrote, sent exactly as the preview shows it. Omitted when empty.
+    let details: String?
+
+    init(issue: Issue, frequency: Frequency, details: String = "") {
+      self.issue = issue
+      self.frequency = frequency
+      // Keep line breaks. Drop control and format characters, which include
+      // the direction overrides that could make the text read differently.
+      func clean(_ scalars: some Sequence<Unicode.Scalar>) -> String {
+        let kept = scalars.filter { $0 == "\n" || !CharacterSet.controlCharacters.contains($0) }
+        return String(String.UnicodeScalarView(kept)).trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      var text = clean(details.unicodeScalars)
+      if text.unicodeScalars.count > Self.detailsLimit {
+        text = clean(text.unicodeScalars.prefix(Self.detailsLimit))
+      }
+      self.details = text.isEmpty ? nil : text
+    }
   }
 
   struct Event: Encodable {
     let ms: Int
     let kind: DiagnosticKind
-    let host: String?
-    let app: String?
   }
 
   struct Audio: Encodable, Equatable {
@@ -84,144 +104,83 @@ struct DiagnosticReport: Encodable, Sendable {
   #endif
   let reason: DiagnosticKind
   let events: [Event]
-  let host: String?
-  let app: String?
   let context: Context
   let audio: Audio?
   var feedback: Feedback?
 
   var json: Data {
     let encoder = JSONEncoder()
-    encoder.outputFormatting = reason == .manual && feedback == nil ? [.sortedKeys, .prettyPrinted] : [.sortedKeys]
+    encoder.outputFormatting = feedback == nil ? [.sortedKeys, .prettyPrinted] : [.sortedKeys]
     return (try? encoder.encode(self)) ?? Data()
   }
 }
 
+/// Keeps the last two minutes of typed events in memory for a report the user
+/// chooses to preview and send, or to export. Nothing is sent automatically.
 @MainActor
 final class ProductDiagnostics: ObservableObject {
   static let shared = ProductDiagnostics(
     defaults: .standard,
     destination: Bundle.main.object(forInfoDictionaryKey: "MomongaDiagnosticsURL") as? String,
-    trace: { await IMKBridgeClient.diagnostics(consent: $0) },
     upload: { try await DiagnosticUpload.send($0, to: $1, requestID: $2) },
     notify: {
       DistributedNotificationCenter.default().postNotificationName(
         IMKRequest.diagnosticsChanged, object: nil, userInfo: nil, deliverImmediately: true)
     })
 
-  enum Delivery: Equatable { case sent(Date), failed(Date) }
-  @Published private(set) var lastDelivery: Delivery?
-
   struct FeedbackPreview: Identifiable {
     let id = UUID()
     let json: Data
-    fileprivate let generation: UUID
     fileprivate let created: TimeInterval
   }
 
-  private var generation = UUID()
   private var previewID: UUID?
   private var manualUpload: Task<UUID, Error>?
-  @Published private var consent: UUID?
-  var enabled: Bool { consent != nil }
   let endpoint: URL?
   var context: () -> DiagnosticReport.Context = { .init() }
 
   private struct Entry {
     let time: TimeInterval
     let kind: DiagnosticKind
-    let app: String?
   }
-  private struct Failure {
-    let event: Entry
-    let context: DiagnosticReport.Context
-    let audio: DiagnosticReport.Audio?
-  }
-  private var failures: [Failure] = []
-  private let defaults: UserDefaults
-  private let trace: (UUID) async -> [IMETraceEvent]
   private let upload: (Data, URL, UUID) async throws -> UUID
-  private let notify: () -> Void
   private let now: () -> TimeInterval
   private let secure: () -> Bool
-  private let delay: (Int) async throws -> Void
   private var timeline: [Entry] = []
   private var audio: (time: TimeInterval, stats: DiagnosticReport.Audio)?
   private var startOfVoice: TimeInterval?
-  private var sentThrough: TimeInterval = -.infinity
-  private var pending: Task<Void, Never>?
-  private var periodic: Task<Void, Never>?
   private var expiry: Task<Void, Never>?
 
-  init(defaults: UserDefaults, domain: String = DiagnosticAuthorization.domain,
-       destination: String?, trace: @escaping (UUID) async -> [IMETraceEvent],
+  init(defaults: UserDefaults, domain: String = DiagnosticAuthorization.domain, destination: String?,
        upload: @escaping (Data, URL, UUID) async throws -> UUID, notify: @escaping () -> Void,
        now: @escaping () -> TimeInterval = { IMETraceEvent.now },
-       secure: @escaping () -> Bool = { IsSecureEventInputEnabled() },
-       delay: @escaping (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
-    self.defaults = defaults
-    self.trace = trace
+       secure: @escaping () -> Bool = { IsSecureEventInputEnabled() }) {
     self.upload = upload
-    self.notify = notify
     self.now = now
     self.secure = secure
-    self.delay = delay
     endpoint = destination.flatMap(DiagnosticUpload.endpoint)
-    let preferences = defaults.persistentDomain(forName: domain)
-    if let stored = DiagnosticAuthorization.read(from: preferences), stored.destination == endpoint?.absoluteString {
-      consent = stored.id
-      scheduleUsage()
-    } else if preferences?[DiagnosticAuthorization.key] != nil {
+    // Automatic sharing was removed. Withdraw a consent stored by an earlier
+    // version, which also stops the input method from keeping its trace.
+    if defaults.persistentDomain(forName: domain)?[DiagnosticAuthorization.key] != nil {
       defaults.removeObject(forKey: DiagnosticAuthorization.key)
       notify()
     }
   }
 
   deinit {
-    periodic?.cancel()
-    pending?.cancel()
     manualUpload?.cancel()
     expiry?.cancel()
   }
 
-  func setEnabled(_ value: Bool) {
-    guard value != enabled, !value || endpoint != nil else { return }
-    let grant = endpoint.flatMap { url in
-      value ? DiagnosticAuthorization(id: UUID(), destination: url.absoluteString) : nil
-    }
-    let bytes = grant.flatMap { try? JSONEncoder().encode($0) }
-    guard !value || bytes != nil else { return }
-    periodic?.cancel()
-    periodic = nil
-    pending?.cancel()
-    pending = nil
-    failures.removeAll()
-    generation = UUID()
-    previewID = nil
-    manualUpload?.cancel()
-    manualUpload = nil
-    lastDelivery = nil
-    expiry?.cancel()
-    expiry = nil
-    timeline.removeAll()
-    audio = nil
-    startOfVoice = nil
-    sentThrough = -.infinity
-    defaults.set(bytes, forKey: DiagnosticAuthorization.key)
-    consent = grant?.id
-    notify()
-    if value { scheduleUsage() }
-  }
-
-  // Export works without enabling uploads. Local events have no app identity,
-  // never leave memory automatically and are discarded at every permission change.
+  /// Local only. Events carry no app identity and expire after two minutes.
+  /// `target` is accepted for existing callers and never stored.
   func record(_ kind: DiagnosticKind, target: String? = nil) {
     guard !secure() else { return }
     let time = now()
     if kind == .voiceStart { audio = nil; startOfVoice = time }
     if kind == .voiceCancel { startOfVoice = nil }
     if timeline.count >= 64 { timeline.removeFirst() }
-    timeline.append(Entry(time: time, kind: kind, app: enabled ? IMETraceEvent.appID(target) : nil))
+    timeline.append(Entry(time: time, kind: kind))
     if expiry == nil { scheduleExpiry() }
   }
 
@@ -244,162 +203,57 @@ final class ProductDiagnostics: ObservableObject {
     }
   }
 
-  private func scheduleUsage() {
-    periodic = Task { [weak self] in
-      while !Task.isCancelled {
-        do { try await Task.sleep(for: .seconds(110)) } catch { return }
-        guard let self, self.enabled else { return }
-        self.enqueue()
-      }
-    }
-  }
-
+  /// Keeps a failure in the local timeline so a report the user sends explains it.
   func capture(_ reason: DiagnosticKind, target: String? = nil) {
     switch reason {
     case .insertFailed, .recognitionFailed, .noClient, .bridgeTimeout, .deploymentFailed,
-         .focusLost, .previewFailed, .iconFailed, .processingFailed, .audioFailed, .updateFailed: break
+         .focusLost, .previewFailed, .iconFailed, .processingFailed, .audioFailed, .updateFailed:
+      record(reason)
     default: return
     }
-    guard !secure() else { return }
-    record(reason, target: target)
-    guard enabled, let event = timeline.last, event.kind == reason else { return }
-    let stats: DiagnosticReport.Audio?
-    switch reason {
-    case .deploymentFailed, .updateFailed, .iconFailed: stats = nil
-    default: stats = audio.flatMap { event.time - $0.time <= 120 ? $0.stats : nil }
-    }
-    let failure = Failure(event: event, context: context(), audio: stats)
-    if pending == nil { enqueue(failure) }
-    else if failures.count < 8 { failures.append(failure) }
-  }
-
-  private func enqueue(_ failure: Failure? = nil) {
-    guard let consent, let endpoint, !secure(), pending == nil else { return }
-    let state = failure?.context ?? context()
-    pending = Task { [weak self, upload, delay] in
-      defer { self?.finishBatch(consent) }
-      do {
-        // Include the immediate recovery without changing the triggering session.
-        if let failure, let time = self?.now(), time - failure.event.time < 2 {
-          try await delay(2)
-        }
-        guard !Task.isCancelled, self?.consent == consent,
-              let result = await self?.snapshot(failure?.event.kind ?? .usage, failure: failure, state: state),
-              self?.consent == consent, !Task.isCancelled, self?.secure() == false else { return }
-        let bytes = result.report.json
-        let requestID = UUID()
-        do {
-          _ = try await upload(bytes, endpoint, requestID)
-        } catch let error as URLError where failure != nil && DiagnosticUpload.retryable(error.code) {
-          // Retry one transient failure. Keep exactly the same report and receipt key.
-          try await delay(3)
-          guard !Task.isCancelled, self?.consent == consent, self?.secure() == false,
-                let now = self?.now(), now - result.through < 120 else { return }
-          _ = try await upload(bytes, endpoint, requestID)
-        }
-        if let self, self.consent == consent, !Task.isCancelled {
-          self.sentThrough = max(self.sentThrough, result.through)
-          self.lastDelivery = .sent(Date())
-        }
-      } catch {
-        guard self?.consent == consent, !Task.isCancelled else { return }
-        self?.lastDelivery = .failed(Date())
-      }
-    }
-  }
-
-  private func finishBatch(_ id: UUID) {
-    guard consent == id else { return }
-    pending = nil
-    if secure() { failures.removeAll(); return }
-    if !failures.isEmpty { enqueue(failures.removeFirst()) }
   }
 
   // Bind one explicit submission to the exact bytes reviewed by the user.
   func previewFeedback(_ feedback: DiagnosticReport.Feedback) async -> FeedbackPreview? {
-    guard endpoint != nil, manualUpload == nil else { return nil }
-    let current = generation
-    guard var report = await export(), generation == current, manualUpload == nil else { return nil }
+    guard endpoint != nil, manualUpload == nil, var report = await export(), manualUpload == nil else { return nil }
     report.feedback = feedback
     let json = report.json
     guard (1...16384).contains(json.count) else { return nil }
-    let ticket = FeedbackPreview(json: json, generation: current, created: now())
+    let ticket = FeedbackPreview(json: json, created: now())
     previewID = ticket.id
     return ticket
   }
 
   func isCurrentFeedback(_ preview: FeedbackPreview) -> Bool {
-    endpoint != nil && preview.generation == generation && previewID == preview.id
-      && (0...120).contains(now() - preview.created) && !secure()
+    endpoint != nil && previewID == preview.id && (0...120).contains(now() - preview.created) && !secure()
   }
 
   func submitFeedback(_ preview: FeedbackPreview) async throws -> UUID {
     guard let endpoint, isCurrentFeedback(preview),
           !Task.isCancelled, manualUpload == nil else { throw URLError(.cancelled) }
     let task = Task { [weak self, upload] in
-      guard !Task.isCancelled, self?.generation == preview.generation,
-            self?.secure() == false else { throw URLError(.cancelled) }
+      guard !Task.isCancelled, self?.secure() == false else { throw URLError(.cancelled) }
       return try await upload(preview.json, endpoint, preview.id)
     }
     manualUpload = task
-    defer { if generation == preview.generation { manualUpload = nil } }
+    defer { manualUpload = nil }
     let receipt = try await withTaskCancellationHandler {
       try await task.value
     } onCancel: { task.cancel() }
-    guard generation == preview.generation, !Task.isCancelled else { throw URLError(.cancelled) }
+    guard !Task.isCancelled else { throw URLError(.cancelled) }
     previewID = nil
     return receipt
   }
 
   func export() async -> DiagnosticReport? {
-    await snapshot(.manual, failure: nil, state: context())?.report
-  }
-
-  private func snapshot(_ reason: DiagnosticKind, failure: Failure?, state: DiagnosticReport.Context)
-    async -> (report: DiagnosticReport, through: TimeInterval)? {
     guard !secure(), !Task.isCancelled else { return nil }
-    let grant = consent
-    var ime: [IMETraceEvent] = []
-    if let grant { ime = await trace(grant) }
-    guard consent == grant, !Task.isCancelled, !secure() else { return nil }
     let end = now()
-    let minimum = end - 120
-    let fromIME = ime.suffix(64).compactMap { event -> Entry? in
-      guard event.time >= minimum, event.time <= end,
-            let kind = DiagnosticKind(rawValue: event.kind.rawValue) else { return nil }
-      return Entry(time: event.time, kind: kind, app: IMETraceEvent.appID(event.app))
-    }
-    var recent = (timeline + fromIME).filter {
-      $0.time >= minimum && $0.time <= end && (reason != .usage || $0.time > sentThrough)
-    }.sorted { $0.time < $1.time }.suffix(63)
-    guard reason != .usage || !recent.isEmpty else { return nil }
-    if let failure {
-      let event = failure.event
-      guard event.time >= minimum, event.time <= end else { return nil }
-      if !recent.contains(where: { $0.kind == event.kind && $0.time == event.time }) {
-        recent = ([event] + recent.suffix(62)).sorted { $0.time < $1.time }[...]
-      }
-    }
-    let target = failure == nil ? recent.last(where: { $0.app != nil })?.app : failure?.event.app
-    var events = recent.map {
-      DiagnosticReport.Event(ms: Int((($0.time - end) * 1000).rounded()), kind: $0.kind,
-                             host: $0.app.map(IMETraceEvent.hostCategory), app: $0.app)
-    }
-    events.append(.init(ms: 0, kind: failure == nil ? reason : .reportReady, host: nil, app: nil))
-    var info = state
-    info.ime = !fromIME.isEmpty
-    let stats = failure == nil ? audio.flatMap {
-      $0.time >= minimum && (reason != .usage || $0.time > sentThrough) ? $0.stats : nil
-    } : failure?.audio
-    let report = DiagnosticReport(reason: reason, events: events, host: target.map(IMETraceEvent.hostCategory),
-                                  app: target, context: info, audio: stats)
-    return (report, recent.last?.time ?? sentThrough)
+    let recent = timeline.filter { $0.time >= end - 120 && $0.time <= end }.suffix(63)
+    var events = recent.map { DiagnosticReport.Event(ms: Int((($0.time - end) * 1000).rounded()), kind: $0.kind) }
+    events.append(.init(ms: 0, kind: .manual))
+    let stats = audio.flatMap { $0.time >= end - 120 ? $0.stats : nil }
+    return DiagnosticReport(reason: .manual, events: events, context: context(), audio: stats)
   }
-
-  #if MOMONGA_TESTS
-  var testTask: Task<Void, Never>? { pending }
-  func testUsage() { enqueue() }
-  #endif
 }
 
 enum DiagnosticUpload {

@@ -593,11 +593,8 @@ enum UIProperties {
   @MainActor private static func diagnosticControls() {
     let destination = URL(string: "https://reports.example.test/private")!
     let request = DiagnosticPermission(endpoint: destination)
-    precondition(request.message.contains("reports.example.test") && !request.message.contains("/private"))
-    precondition(request.message.contains("14"))
-    let consent = DiagnosticConsent(request: request) { preconditionFailure("Rendering must never give consent") }
-    let size = NSHostingView(rootView: consent).fittingSize
-    precondition(size.width == 430 && (120...550).contains(size.height))
+    precondition(request.feedbackMessage.contains("reports.example.test") && !request.feedbackMessage.contains("/private"))
+    precondition(request.feedbackMessage.contains("14"))
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     precondition(DiagnosticExport.copy(Data("{}".utf8), to: board))
@@ -637,7 +634,6 @@ enum UIProperties {
     var uploads: [(UUID, Data)] = []
     let receipt = UUID()
     let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: destination.absoluteString,
-      trace: { _ in preconditionFailure("Manual reports must not opt in to IME events") },
       upload: { json, _, id in
         uploads.append((id, json))
         if let rejection { throw rejection }
@@ -652,14 +648,10 @@ enum UIProperties {
       defer { L10n.shared.apply(preference: saved) }
       precondition(Set(Feedback.Issue.allCases.map(\.label)).count == Feedback.Issue.allCases.count)
       precondition(Set(Feedback.Frequency.allCases.map(\.label)).count == Feedback.Frequency.allCases.count)
-      for sharing in [false, true] {
-        let message = request.feedbackMessage(sharing: sharing)
-        precondition(message.contains("reports.example.test") && message.contains("14") && !message.contains("/v1/"))
-        precondition(message.contains(sharing ? L("已开启", "is on") : L("不会开启", "stays off")))
-        if !sharing {
-          precondition(message.contains(L("脱敏", "redacted")) && !message.contains(L("匿名", "anonymous")))
-        }
-      }
+      let message = request.feedbackMessage
+      precondition(message.contains("reports.example.test") && message.contains("14") && !message.contains("/v1/"))
+      precondition(message.contains(L("脱敏", "redacted")) && !message.contains(L("匿名", "anonymous")))
+      precondition(!message.contains(L("自动", "utomatic")))
       let sheet = DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request)
       let size = NSHostingView(rootView: sheet).fittingSize
       precondition(size.width == 510 && (190...470).contains(size.height))
@@ -698,7 +690,7 @@ enum UIProperties {
       if attempt == 1 { precondition(draft.preview?.id == snapshot.id && draft.errorMessage != nil) }
     }
     draft.submit(using: diagnostics)
-    precondition(draft.work == nil && draft.receipt == receipt && draft.preview == nil && !diagnostics.enabled)
+    precondition(draft.work == nil && draft.receipt == receipt && draft.preview == nil)
 
     let files = FileManager.default
     for reason in [DiagnosticUpload.Rejection.busy, .invalid] {

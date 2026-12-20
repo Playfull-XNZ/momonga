@@ -650,7 +650,6 @@ final class DictationCoordinator: ObservableObject {
     defaults.emojiEnabled = false
     guard await rimeConfig.saveAndReload(defaults, replacing: fresh, resetting: .all) else { return false }
     supersedePendingTyping()
-    diagnostics?.setEnabled(false)
     updateSettings { $0 = fresh }
     rimeSnapshot = rimeConfig.loadSnapshot()
     rimeDraft = rimeSnapshot

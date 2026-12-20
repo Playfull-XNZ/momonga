@@ -111,6 +111,7 @@
 | `V2-T7-6` | 复现（9b36800 失败） | 一台 Mac 删除词条后，另一台 Mac 更晚明确添加同一个词时保留它。延迟到达的旧副本仍不能恢复已删除的词 | sync · ProfileSyncTests.laterReAdd、threeMacs，ProfileMergeTests |
 | `V2-T7-7` | 复现（9b36800 失败） | 冲突未决时在本机直接修改该项，修改会同步出去并结束冲突，不再被悄悄丢弃 | sync · ProfileSyncTests.changeDuringConflict |
 | `V2-T7-8` | 审阅 9b36800 代码 | 同步连续出错时从 30 秒起倍增，最长 30 分钟再试。状态文字只在权限被拒时提到权限，其他错误说明实际原因和下一步 | sync · ProfileSyncServiceTests |
+| `V2-T7-9` | 复现（9b36800 失败） | 自动分享已删除。1.x 保存的同意在启动时撤回，并通知输入法停止记录。之后出错只记在本机，不再自动上传，只有用户预览并发送的报告会离开这台 Mac | core · DiagnosticsTests.withdrawnConsent |
 
 ## 后续改动的回归点
 

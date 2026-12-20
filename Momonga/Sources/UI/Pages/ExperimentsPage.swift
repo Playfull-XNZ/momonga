@@ -26,26 +26,10 @@ struct ExperimentsPage: View {
 
 struct DiagnosticSection: View {
   @ObservedObject var diagnostics: ProductDiagnostics
-  @State private var permission: DiagnosticPermission?
   @State private var feedback: DiagnosticPermission?
   @State private var preview: ReportPreview?
   @State private var exporting = false
   @State private var exportFailed = false
-
-  private var sharingDetail: String {
-    guard diagnostics.enabled, let status = diagnostics.lastDelivery else {
-      return L("自动分享脱敏的使用日志和故障报告。", "Automatically share redacted usage and error reports.")
-    }
-    let format = Date.FormatStyle().locale(L10n.shared.locale).month().day().hour().minute()
-    switch status {
-    case .sent(let date):
-      let time = date.formatted(format)
-      return L("上次自动发送于 \(time)", "Last shared automatically on \(time)")
-    case .failed(let date):
-      let time = date.formatted(format)
-      return L("\(time) 自动发送失败", "Automatic sharing failed on \(time)")
-    }
-  }
 
   var body: some View {
     FormSection(title: diagnostics.endpoint == nil ? nil : L("诊断与反馈", "Diagnostics & Feedback")) {
@@ -58,18 +42,6 @@ struct DiagnosticSection: View {
       }
     } content: {
       Card {
-        if let endpoint = diagnostics.endpoint {
-          ToggleRow(
-            title: L("帮助改进小飞鼠", "Help Improve Momonga"),
-            detail: sharingDetail,
-            icon: "waveform.path.ecg",
-            isOn: Binding(get: { diagnostics.enabled }, set: { on in
-              if on { permission = DiagnosticPermission(endpoint: endpoint) }
-              else { diagnostics.setEnabled(false) }
-            })
-          )
-          RowDivider(leading: 54)
-        }
         SettingRow(title: L("诊断日志", "Diagnostic Log"),
                    detail: L("预览、复制或保存最近两分钟的记录。", "Review, copy or save the last two minutes."),
                    icon: "doc.text") {
@@ -89,11 +61,6 @@ struct DiagnosticSection: View {
     }
     .sheet(item: $feedback) { request in
       DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request)
-    }
-    .sheet(item: $permission) { request in
-      DiagnosticConsent(request: request) {
-        if request.endpoint == diagnostics.endpoint { diagnostics.setEnabled(true) }
-      }
     }
     .sheet(item: $preview) { snapshot in
       DiagnosticPreview(snapshot: snapshot)
@@ -241,32 +208,10 @@ struct DiagnosticPermission: Identifiable {
   let id = UUID()
   let endpoint: URL
 
-  func feedbackMessage(sharing: Bool) -> String {
+  var feedbackMessage: String {
     let host = endpoint.host ?? ""
-    let scope = sharing
-      ? L("自动分享已开启，记录可包含目标 App 标识和输入法事件。",
-          "Automatic sharing is on. Events may include target app IDs and input method activity.")
-      : L("仅附主程序的脱敏记录，不含目标 App 标识和输入法事件。本次发送不会开启自动分享。",
-          "Only redacted activity from the main app is included. No target app IDs or input method events. Automatic sharing stays off.")
-    return L("报告包含系统与应用信息、最近两分钟的操作记录，以及语音时长和停顿统计，不含输入内容或录音。\(scope)\n\n发送至 \(host)，最多保留 14 天。",
-             "Includes system and app details, two minutes of activity, speech duration and pause counts. No text, transcripts or recordings. \(scope)\n\nSent to \(host) and kept for up to 14 days.")
-  }
-
-  var message: String {
-    let host = endpoint.host ?? ""
-    return L("""
-      小飞鼠会把最近两分钟的操作和故障发送给开发者（\(host)），用于排查问题和改进体验。使用时约每两分钟发送一次，遇到故障会提前发送。
-
-      包含系统与小飞鼠版本、芯片类型、输入目标应用标识、拼音方案、听写服务和状态、操作顺序、耗时和错误类型。语音只统计录音时长、停顿次数和总时长。
-
-      不含按键、拼音、候选词、输入文字、听写原文、录音或密钥。可随时关闭，已发送的日志最多保留 14 天。
-      """, """
-      Momonga sends the last two minutes of activity and errors to the developers (\(host)) to diagnose problems and improve the app. Reports are sent about every two minutes during use and sooner on failure.
-
-      Reports include macOS and app versions, CPU architecture, target app IDs, pinyin scheme, dictation service and state, event order, timing and error types. Audio statistics cover duration, pause count and total pause time only.
-
-      No keystrokes, pinyin, candidates, typed text, transcripts, audio or credentials. Turn off anytime. Reports are retained for up to 14 days.
-      """)
+    return L("报告包含系统与应用信息、最近两分钟的脱敏操作记录，以及语音时长和停顿统计，不含输入内容、录音或其他 App 的标识。只在你点按「发送报告」时发送这一份。\n\n发送至 \(host)，最多保留 14 天。",
+             "Includes system and app details, two minutes of redacted activity, speech duration and pause counts. No text, recordings or other apps’ IDs. Only this report is sent, when you click Send Report.\n\nSent to \(host) and kept for up to 14 days.")
   }
 }
 
@@ -305,6 +250,8 @@ final class DiagnosticFeedbackDraft {
   typealias Feedback = DiagnosticReport.Feedback
   var issue: Feedback.Issue?
   var frequency: Feedback.Frequency = .once
+  /// The user's own words, sent as the preview shows them. Wave 2 adds the field.
+  var details = ""
   private(set) var preview: ProductDiagnostics.FeedbackPreview?
   private(set) var receipt: UUID?
   private(set) var work: Task<Void, Never>?
@@ -345,7 +292,7 @@ final class DiagnosticFeedbackDraft {
   func prepare(using diagnostics: ProductDiagnostics) {
     guard let issue, work == nil, receipt == nil, preview == nil else { return }
     errorMessage = nil
-    let feedback = Feedback(issue: issue, frequency: frequency)
+    let feedback = Feedback(issue: issue, frequency: frequency, details: details)
     work = Task {
       let result = await diagnostics.previewFeedback(feedback)
       guard !Task.isCancelled else { return }
@@ -428,7 +375,7 @@ struct DiagnosticFeedbackSheet: View {
           }
           .disabled(draft.work != nil)
         }
-        Text(verbatim: request.feedbackMessage(sharing: diagnostics.enabled))
+        Text(verbatim: request.feedbackMessage)
           .font(.rowDetail).foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -472,31 +419,6 @@ struct DiagnosticFeedbackSheet: View {
     .presentationSizing(.fitted)
     .interactiveDismissDisabled(draft.work != nil)
     .onDisappear { draft.clearPreview() }
-    .onChange(of: diagnostics.enabled) { _, _ in
-      if draft.receipt == nil { draft.clearPreview() }
-    }
-  }
-}
-
-struct DiagnosticConsent: View {
-  let request: DiagnosticPermission
-  let enable: () -> Void
-  @Environment(\.dismiss) private var dismiss
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Label(L("分享使用日志和故障报告？", "Share usage and error reports?"), systemImage: "hand.raised")
-        .font(.headline)
-      Text(verbatim: request.message).fixedSize(horizontal: false, vertical: true)
-      HStack {
-        Spacer()
-        Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
-        Button(L("同意并开启", "Agree and Enable")) { enable(); dismiss() }
-          .buttonStyle(.borderedProminent)
-      }
-    }
-    .padding(22)
-    .frame(width: 430)
   }
 }
 

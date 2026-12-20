@@ -160,12 +160,11 @@ extension Benchmark {
 
 /// Real offscreen HUD and preview queue. Only the editor, audio and receiver are synthetic.
 @MainActor private final class SpeechProbe {
-  enum Mode: String, CaseIterable { case offline, declined, enabled }
+  enum Mode: String, CaseIterable { case offline, declined }
   private final class Receiver {
     var preview: IMKRequest?
     var exchanges = 0
     var payload: Data?
-    var traces = 0
   }
   private let mode: Mode
   private let domain = "app.momonga.bench." + UUID().uuidString
@@ -185,16 +184,12 @@ extension Benchmark {
     let endpoint = "https://reports.example.test/v1/reports"
     diagnostics = ProductDiagnostics(
       defaults: UserDefaults(suiteName: domain)!, domain: domain, destination: mode == .offline ? nil : endpoint,
-      trace: { [receiver] _ in
-        receiver.traces += 1
-        return [.init(time: IMETraceEvent.now, kind: .imeEnter, host: "other", app: "org.example.Editor")]
-      }, upload: { [receiver] data, url, requestID in
+      upload: { [receiver] data, url, requestID in
         precondition(url.absoluteString == endpoint && receiver.payload == nil)
         receiver.payload = data
         return requestID
-      }, notify: {}, secure: { false }, delay: { _ in })
-    if mode == .enabled { diagnostics.setEnabled(true) }
-    precondition(diagnostics.enabled == (mode == .enabled) && (diagnostics.endpoint == nil) == (mode == .offline))
+      }, notify: {}, secure: { false })
+    precondition((diagnostics.endpoint == nil) == (mode == .offline))
     bridge = IMKBridgeClient(testExchange: { [receiver] request in
       precondition(request.operation == .preview)
       receiver.preview = request
@@ -207,7 +202,6 @@ extension Benchmark {
   }
 
   func close() {
-    diagnostics.setEnabled(false)
     UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain)
   }
 
@@ -252,22 +246,11 @@ extension Benchmark {
     precondition(audio.audioDurationMs == 5000 && audio.pauseCount == 2 && audio.pauseDurationMs == 1200)
 
     receiver.payload = nil
-    receiver.traces = 0
     start = DispatchTime.now().uptimeNanoseconds
     diagnostics.capture(.insertFailed, target: target)
     elapsed("faultEnqueue", since: start)
-    if mode == .enabled {
-      await diagnostics.testTask?.value
-      elapsed("faultToMockReceiver", since: start)
-      let bytes = receiver.payload!
-      precondition(receiver.traces == 1 && bytes.count <= 16_384)
-      let report = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
-      precondition(report["reason"] as? String == "insertFailed" && report["app"] as? String == target)
-      precondition(report["audio"] as? [String: Int] == ["durationMs": 5000, "pauses": 2, "pauseMs": 1200])
-      precondition(!String(decoding: bytes, as: UTF8.self).contains("bench-transcript"))
-    } else {
-      precondition(diagnostics.testTask == nil && receiver.payload == nil && receiver.traces == 0)
-    }
+    // Failures stay in the local timeline. Nothing is sent without a report.
+    precondition(receiver.payload == nil)
   }
 
   func report() {
