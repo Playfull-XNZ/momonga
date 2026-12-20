@@ -7,9 +7,7 @@ struct ProfilePreferences {
   private typealias Title = (String, String)
 
   static func values(_ snapshot: RimeSettingsSnapshot) -> [String: String] {
-    var fields = fields
-    if !snapshot.canEditWordGuard { fields.removeValue(forKey: "wanxiang.userDictGuardMinCommits") }
-    return fields.compactMapValues { field in
+    fields.compactMapValues { field in
       guard field.applies(to: snapshot) else { return nil }
       let value = field.read(snapshot)
       return field.format(value) == nil ? nil : value
@@ -18,13 +16,18 @@ struct ProfilePreferences {
 
   static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) throws -> RimeSettingsSnapshot {
     var result = original
-    for (key, value) in values {
+    for (key, value) in values where !retired.contains(key) {
       guard let field = fields[key], field.format(value) != nil else { throw InvalidPreference() }
-      if key == "wanxiang.userDictGuardMinCommits" && !original.canEditWordGuard { continue }
       if field.applies(to: original) { try field.write(value, &result) }
     }
     return result
   }
+
+  // Settings that are no longer offered. Other Macs and older profiles may still
+  // list them. Ignore them so they cannot stop the rest of the profile from syncing.
+  private static let retired: Set<String> = [
+    "keys.pageSize", "wanxiang.userDictGuardMinCommits", "wanxiang.pagingKeyPreset", "ice.pagingKeyPreset",
+  ]
 
   static func label(_ key: String) -> String {
     guard let field = fields[key] else { return L("未知设置", "Unknown Setting") }
@@ -155,7 +158,6 @@ struct ProfilePreferences {
       "appearance.capsuleShowChevron": .toggle(\.appearance.capsuleShowChevron, ("翻页箭头", "Paging Arrow")),
       "appearance.hideMenuStatusIcon": .toggle(\.appearance.hideMenuStatusIcon, ("菜单栏中英文图标", "Menu Bar Mode Indicator"), inverted: true),
       "appearance.hideStatusPopup": .toggle(\.appearance.hideStatusPopup, ("切换提示", "Switch Indicator"), inverted: true),
-      "keys.pageSize": .number(\.pageSize, ("每页候选", "Candidates per Page"), 3...10),
       "keys.shiftLAction": .choice(\.shiftLAction, ("左 Shift", "Left Shift")) { $0.displayName },
       "keys.shiftRAction": .choice(\.shiftRAction, ("右 Shift", "Right Shift")) { $0.displayName },
       "keys.capsLockAction": .choice(\.capsLockAction, ("Caps Lock", "Caps Lock")) { $0.displayName },
@@ -163,7 +165,6 @@ struct ProfilePreferences {
       "wanxiang.enableCorrection": .toggle(\.enableCorrection, ("自动纠错", "Auto-Correction"), target: wanxiang),
       "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
-      "wanxiang.userDictGuardMinCommits": .number(\.userDictGuardMinCommits, ("记住新词所需次数", "Uses to Remember a Word"), 1...10, target: wanxiang),
     ]
     let pairs: [(String, FuzzyPinyinPair)] = [
       ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),
@@ -176,7 +177,6 @@ struct ProfilePreferences {
       }
       if target != .bundled {
         fields[prefix + ".emojiEnabled"] = .toggle(\.emojiEnabled, ("Emoji 候选", "Emoji Candidates"), target: target)
-        fields[prefix + ".pagingKeyPreset"] = .choice(\.pagingKeyPreset, ("翻页键", "Paging Keys"), target: target) { $0.displayName }
       }
     }
     return fields

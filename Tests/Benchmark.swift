@@ -43,12 +43,12 @@ import Foundation
       try text.write(to: file, atomically: true, encoding: .utf8)
       try measure("settings.fresh.\(size)") {
         let value = RimeConfigManager(home: home, request: { false }).loadSnapshot()
-        precondition(value.asciiModeApps.count == size && value.pageSize == 7)
+        precondition(value.asciiModeApps.count == size)
         return value.asciiModeApps.count
       }
       try measure("settings.snapshot.\(size)") {
         let value = manager.loadSnapshot()
-        precondition(value.asciiModeApps.count == size && value.pageSize == 7)
+        precondition(value.asciiModeApps.count == size)
         return value.asciiModeApps.count
       }
       #if !BENCHMARK_LEGACY
@@ -58,7 +58,7 @@ import Foundation
       try measure("settings.appearance.same.\(size)") {
         let value = manager.loadSnapshot()
         precondition(value.appearance.capsuleWidth == 390 && value.asciiModeApps.count == size)
-        return value.pageSize
+        return value.asciiModeApps.count
       }
       var samples = [Double]()
       for step in 1...101 {
@@ -67,7 +67,7 @@ import Foundation
         let start = DispatchTime.now().uptimeNanoseconds
         let value = manager.loadSnapshot()
         samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1000)
-        precondition(value.appearance.capsuleWidth == width && value.asciiModeApps.count == size && value.pageSize == 7)
+        precondition(value.appearance.capsuleWidth == width && value.asciiModeApps.count == size)
       }
       samples.sort()
       print("settings.appearance.changed.\(size) median_us=\(samples[50]) p90_us=\(samples[90])")

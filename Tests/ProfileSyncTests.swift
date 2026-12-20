@@ -60,13 +60,13 @@ enum ProfileSyncTests {
     precondition(first.terms.contains("本机多行\n备注"))
     let delayed = try hideCloud()
     second.snapshot.target = .scheme(.ice)
-    second.snapshot.pageSize = 9
+    second.snapshot.shiftRAction = .noop
     second.terms.append("Platform")
     try second.sync()
     try restoreCloud(delayed)
     let result = try second.sync()
     precondition(result.isEmpty && second.snapshot.appearance.accent == .green)
-    precondition(second.snapshot.pageSize == 9 && !second.snapshot.enableCorrection)
+    precondition(second.snapshot.shiftRAction == .noop && !second.snapshot.enableCorrection)
     precondition(second.snapshot.asciiModeApps.isEmpty && !second.terms.contains("ChatGPT"))
     precondition(second.terms.contains("上海站") && second.terms.contains("Platform"))
     second.snapshot.target = .scheme(.wanxiang)
@@ -75,7 +75,7 @@ enum ProfileSyncTests {
     try first.sync()
     precondition(!second.terms.contains("本机多行\n备注"))
     first.terms.removeAll { $0 == "本机多行\n备注" }
-    precondition(first.snapshot.pageSize == 9 && Set(first.terms) == Set(second.terms))
+    precondition(first.snapshot.shiftRAction == .noop && Set(first.terms) == Set(second.terms))
     precondition(first.snapshot.asciiModeApps == ["private.application"])
 
     // A failed local deployment retries the downloaded plan without writing
@@ -106,11 +106,11 @@ enum ProfileSyncTests {
     let conflicts = try second.sync()
     precondition(conflicts.count == 1 && conflicts[0].key == "appearance.accent")
     precondition(conflicts[0].values == ["purple", "yellow"] && second.snapshot.appearance.accent == .yellow)
-    second.snapshot.pageSize = 6
+    second.snapshot.shiftRAction = .clear
     let unrelated = try second.sync()
     precondition(unrelated == conflicts)
     let repeated = try first.sync()
-    precondition(repeated == conflicts && first.snapshot.pageSize == 6)
+    precondition(repeated == conflicts && first.snapshot.shiftRAction == .clear)
     let resolved = try first.sync(.init(conflict: conflicts[0], value: "purple"))
     let stale = try second.sync(.init(conflict: conflicts[0], value: "yellow"))
     precondition(resolved.isEmpty && stale.isEmpty && second.snapshot.appearance.accent == .purple)
@@ -142,11 +142,21 @@ enum ProfileSyncTests {
     try first.sync()
     precondition(first.terms.contains("Platform"))
 
+    // V2-T5-3: a Mac with an older version still shares a setting this version
+    // no longer offers. Ignore it and keep syncing everything else.
+    var older = ProfileMerge()
+    try older.edit("keys.pageSize", value: "9", device: UUID().uuidString)
+    try files.write(JSONEncoder().encode(older), device: UUID().uuidString)
+    first.terms.append("旧版同步")
+    try first.sync()
+    try second.sync()
+    precondition(second.terms.contains("旧版同步") && second.snapshot.shiftRAction == first.snapshot.shiftRAction)
+
     // Reject an invalid cloud file before writing a journal or publishing.
     let invalid = UUID().uuidString
     for (key, value, device) in [
       ("term:bad", "word", invalid), ("term:" + String(repeating: "0", count: 64), "word", invalid),
-      ("appearance.accent", "unknown", invalid), ("keys.pageSize", "9", "bad-id"),
+      ("appearance.accent", "unknown", invalid), ("keys.shiftRAction", "noop", "bad-id"),
       ("extra.yaml", "text", invalid)
     ] {
       var bad = ProfileMerge()

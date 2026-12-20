@@ -16,8 +16,9 @@ struct InputMethodPage: View {
   @State private var runningApps: [AsciiAppOption] = []
   @State private var confirmReset = false
 
-  private var isDirty: Bool { coordinator.isRimeDraftDirty }
   private var existingAsciiSet: Set<String> { Set(coordinator.rimeDraft.asciiModeApps) }
+  // Each change is saved right away, so wait while an update writes the same files.
+  private var settingsLocked: Bool { !updater.controls.canEditConfiguration }
 
   static func statusLabel(_ state: RimeConfigManager.IMKInstallState, pid: Int32?) -> String {
     switch state {
@@ -28,21 +29,19 @@ struct InputMethodPage: View {
   }
 
   enum SchemeBlock {
-    case needsActivation, edits, recording, processing, updating
+    case needsActivation, recording, processing, updating
 
-    static func current(state: RimeConfigManager.IMKInstallState, dirty: Bool,
+    static func current(state: RimeConfigManager.IMKInstallState,
                         recording: Bool, processing: Bool, blocking: Bool) -> Self? {
       if blocking { return .updating }
       if recording { return .recording }
       if processing { return .processing }
-      if state != .ready { return .needsActivation }
-      return dirty ? .edits : nil
+      return state != .ready ? .needsActivation : nil
     }
 
     var reason: String {
       switch self {
       case .needsActivation: L("可先下载拼音方案，启用小飞鼠后再使用。", "You can download a scheme now and use it after enabling Momonga.")
-      case .edits: L("请先应用或还原更改。", "Apply or revert your changes first.")
       case .recording: L("请在听写结束后切换拼音方案。", "Finish dictation before switching schemes.")
       case .processing: L("正在处理听写结果，请稍候。", "Wait for dictation to finish processing.")
       case .updating: L("更新完成后即可切换拼音方案。", "Wait for the update to finish before switching schemes.")
@@ -70,7 +69,7 @@ struct InputMethodPage: View {
     Page(
       title: L("拼音与按键", "Pinyin & Keys"),
       subtitle: L("拼音方案、按键切换与应用规则", "Pinyin schemes, key switching, and app rules"),
-      bottomPadding: isDirty ? 96 : Metrics.pageBottom
+      bottomPadding: Metrics.pageBottom
     ) {
       Button(L("恢复默认…", "Reset…")) {
         confirmReset = true
@@ -84,6 +83,7 @@ struct InputMethodPage: View {
         FormSection(L("拼音输入", "Pinyin Input")) {
           PinyinOptionsCard(settings: $coordinator.rimeDraft)
         }
+        .disabled(settingsLocked)
       }
 
       FormSection(L("按键与切换", "Keys & Switching")) {
@@ -114,30 +114,9 @@ struct InputMethodPage: View {
             }
             .labelsHidden()
           }
-          RowDivider()
-          SettingRow(
-            title: L("每页候选", "Candidates per Page"),
-            detail: L("候选栏较窄时，一行显示的词会少一些", "A narrow bar shows fewer words per row.")
-          ) {
-            ValueStepper(value: $coordinator.rimeDraft.pageSize, range: 3...10, unit: L("个", ""))
-          }
-          if updater.activeScheme == .wanxiang || updater.activeScheme == .ice {
-            RowDivider()
-            FieldRow(
-              title: L("翻页键", "Paging Keys"),
-              detail: L("除 - 和 = 外，还可以再选一组翻页键", "You can add a second pair of keys alongside - and =."),
-              controlWidth: 240
-            ) {
-              Picker("", selection: $coordinator.rimeDraft.pagingKeyPreset) {
-                ForEach(RimePagingKeyPreset.allCases) { preset in
-                  Text(preset.displayName).tag(preset)
-                }
-              }
-              .labelsHidden()
-            }
-          }
         }
       }
+      .disabled(settingsLocked)
 
       if updater.activeScheme == .wanxiang {
         FormSection(L("万象拼音", "Wanxiang Pinyin")) {
@@ -159,17 +138,9 @@ struct InputMethodPage: View {
               detail: L("按语境调整候选顺序", "Reorder candidates based on surrounding context"),
               isOn: $coordinator.rimeDraft.contextReorderEnabled
             )
-            if coordinator.rimeSupportsWordGuard {
-              RowDivider()
-              SettingRow(
-                title: L("记住新词", "Remember New Words"),
-                detail: L("输入次数达到设定值后记住新词。按 ⌃⇧⌫ 可移除选中的词", "Save a word after this many uses. Press ⌃⇧⌫ to remove the highlighted word.")
-              ) {
-                ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
-              }
-            }
           }
         }
+        .disabled(settingsLocked)
       }
 
       FormSection(title: L("默认使用英文的应用", "Default to English in Apps")) {
@@ -200,18 +171,16 @@ struct InputMethodPage: View {
           }
         }
       }
+      .disabled(settingsLocked)
     }
-    .overlay(alignment: .bottom) {
-      if isDirty {
-        DeployBar(
-          revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
-          deploy: deploy, canDeploy: updater.controls.canEditConfiguration
-        )
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+    .onAppear(perform: refresh)
+    .onChange(of: coordinator.inputSaveStatus) { _, status in
+      switch status {
+      case .failed: feedback.show(false, L("更改未能保存，已恢复为原来的设置。请确认小飞鼠已启用，再试一次。", "Couldn’t save the change, so the previous setting is back. Make sure Momonga is enabled and try again."))
+      case .deferred: feedback.show(true, L("已保存，下次使用小飞鼠时生效", "Saved. It takes effect next time you use Momonga."))
+      default: break
       }
     }
-    .animation(.snappy(duration: 0.25), value: isDirty)
-    .onAppear(perform: refresh)
     .onChange(of: setup.phase) { _, _ in refreshInputMethod() }
     .onChange(of: updater.activeScheme) { _, _ in
       coordinator.refreshSystemStatus()
@@ -237,15 +206,15 @@ struct InputMethodPage: View {
         }
       }
     } message: {
-      Text(L("将重置按键、每页候选数、拼音选项和默认使用英文的应用列表。词库和个人词典会保留。",
-             "Resets key actions, candidates per page, Pinyin options and the list of apps that start in English. Keeps your dictionaries."))
+      Text(L("将重置按键、拼音选项和默认使用英文的应用列表。词库和个人词典会保留。",
+             "Resets key actions, Pinyin options and the list of apps that start in English. Keeps your dictionaries."))
     }
   }
 
   // MARK: Status
 
   private var statusCard: some View {
-    let block = SchemeBlock.current(state: imkState, dirty: isDirty, recording: coordinator.isRecording,
+    let block = SchemeBlock.current(state: imkState, recording: coordinator.isRecording,
                                     processing: coordinator.isProcessing, blocking: updater.isBlockingBusy)
     return Card {
       HStack(spacing: 12) {
@@ -297,8 +266,8 @@ struct InputMethodPage: View {
             }
             .controlSize(.small)
             .disabled(updater.isCommitting)
-          } else if imkState == .ready && !isDirty && imePID != nil {
-            Button(L("重新载入", "Reload")) { deploy() }
+          } else if imkState == .ready && imePID != nil {
+            Button(L("重新载入", "Reload")) { reload() }
               .controlSize(.small)
               .disabled(!updater.controls.canEditConfiguration)
           }
@@ -387,11 +356,11 @@ struct InputMethodPage: View {
     runningApps = Self.loadRunningApps()
   }
 
-  private func deploy() {
+  private func reload() {
     guard updater.controls.canEditConfiguration else { return }
     Task {
-      let ok = await coordinator.deployRimeDraft()
-      feedback.show(ok, ok ? L("设置已生效", "Settings applied") : L("更改未生效。请确认小飞鼠已启用，再试一次。", "Couldn’t apply changes. Make sure Momonga is enabled and try again."))
+      let ok = await coordinator.reloadInputMethod()
+      feedback.show(ok, ok ? L("已重新载入", "Reloaded") : L("未能重新载入。请确认小飞鼠已启用，再试一次。", "Couldn’t reload. Make sure Momonga is enabled and try again."))
       refreshInputMethod()
     }
   }
@@ -526,111 +495,6 @@ private struct AsciiAppRow: View {
     .onHover { hovering = $0 }
     .animation(.easeOut(duration: 0.14), value: hovering)
   }
-}
-
-// MARK: - Pending input settings
-
-struct DeployBar: View {
-  let revert: () -> Void
-  let deploy: () -> Void
-  let canDeploy: Bool
-  @State private var hoverRevert = false
-  @State private var hoverDeploy = false
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.isEnabled) private var isEnabled
-
-  var body: some View {
-    let revertFeedback = ControlFeedback(enabled: isEnabled, hovering: hoverRevert)
-    let deployFeedback = ControlFeedback(enabled: isEnabled && canDeploy, hovering: hoverDeploy)
-    let labelColor = scheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.86)
-    let revertFill = scheme == .dark
-      ? Color.white.opacity(revertFeedback.highlighted ? 0.18 : 0.11)
-      : Color.black.opacity(revertFeedback.highlighted ? 0.11 : 0.065)
-    let revertStroke = scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
-
-    HStack(spacing: 0) {
-      HStack(spacing: 8) {
-        StatusDot(color: .warn, size: 6.5)
-        Text(L("更改尚未生效", "Pending changes"))
-          .font(.system(size: 12.5, weight: .medium))
-          .foregroundStyle(labelColor)
-          .lineLimit(1)
-          .fixedSize()
-      }
-      .padding(.leading, 18)
-      .padding(.trailing, 18)
-
-      HStack(spacing: 6) {
-        Button(action: revert) {
-          Text(L("还原", "Revert"))
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(labelColor)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 14)
-            .frame(height: 32)
-            .background(Capsule(style: .circular).fill(revertFill))
-            .overlay(Capsule(style: .circular).strokeBorder(revertStroke, lineWidth: 0.5))
-            .contentShape(Capsule(style: .circular))
-        }
-        .buttonStyle(.plain)
-        .onHover { hoverRevert = isEnabled && $0 }
-
-        Button(action: deploy) {
-          Text(L("应用更改", "Apply"))
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 16)
-            .frame(height: 32)
-            .background(
-              Capsule(style: .circular).fill(Color.accentColor.opacity(deployFeedback.highlighted ? 0.88 : 1.0))
-            )
-            .contentShape(Capsule(style: .circular))
-        }
-        .buttonStyle(.plain)
-        .disabled(!canDeploy)
-        .opacity(deployFeedback.opacity(disabled: 0.45))
-        .onHover { hoverDeploy = isEnabled && canDeploy && $0 }
-      }
-      .padding(6)
-    }
-    .fixedSize()
-    .frame(height: 44)
-    .glassCapsule()
-    .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.14), radius: 18, y: 8)
-    .padding(.bottom, 18)
-    .onChange(of: isEnabled) { _, enabled in
-      if !enabled {
-        hoverRevert = false
-        hoverDeploy = false
-      }
-    }
-  }
-}
-
-private struct GlassCapsule: ViewModifier {
-  @Environment(\.colorScheme) private var scheme
-
-  func body(content: Content) -> some View {
-    if #available(macOS 26.0, *) {
-      content.glassEffect(.regular, in: Capsule(style: .circular))
-    } else {
-      content
-        .background(.regularMaterial, in: Capsule(style: .circular))
-        .overlay(
-          Capsule(style: .circular).strokeBorder(
-            scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
-            lineWidth: 0.75
-          )
-        )
-    }
-  }
-}
-
-extension View {
-  func glassCapsule() -> some View { modifier(GlassCapsule()) }
 }
 
 struct PinyinOptionsCard: View {

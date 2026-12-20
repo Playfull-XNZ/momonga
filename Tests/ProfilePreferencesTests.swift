@@ -27,7 +27,6 @@ enum ProfilePreferencesTests {
     source.appearance.mode = .dark
     source.appearance.glass = .clear
     source.appearance.shape = .rounded
-    source.pageSize = 10
     source.capsLockAction = .noop
     source.shiftLAction = .clear
     source.shiftRAction = .inlineAscii
@@ -36,7 +35,7 @@ enum ProfilePreferencesTests {
       "appearance.capsuleShowChevron", "appearance.fontFace", "appearance.fontPoint",
       "appearance.hideStatusPopup", "appearance.hideMenuStatusIcon",
       "appearance.mode", "appearance.glass", "appearance.shape", "appearance.accent",
-      "keys.pageSize", "keys.capsLockAction", "keys.shiftLAction", "keys.shiftRAction",
+      "keys.capsLockAction", "keys.shiftLAction", "keys.shiftRAction",
     ]
     var local = Snapshot()
     local.asciiModeApps = ["local.application"]
@@ -66,18 +65,15 @@ enum ProfilePreferencesTests {
       let local = Snapshot(target: target)
       var source = local
       source.asciiPunctuation = true
-      source.pagingKeyPreset = .brackets
       source.emojiEnabled = true
       source.enableCorrection = true
       source.contextReorderEnabled = true
       source.contextualSuggestions = true
-      source.userDictGuardMinCommits = 10
       source.backtickMiddleDot = true
       let scheme = Profile.values(source).filter { $0.key.hasPrefix(prefix + ".") }
       checkDisplay(scheme)
       let applied = try Profile.applying(scheme, to: local)
       precondition(applied.asciiPunctuation && applied.emojiEnabled == (target != .bundled))
-      precondition(applied.pagingKeyPreset == (target == .bundled ? .arrows : .brackets))
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
       if target == .scheme(.wanxiang) { precondition(applied == source) }
       for other in [nil] + targets.filter({ $0.1 != target }).map({ Optional($0.1) }) {
@@ -99,9 +95,14 @@ enum ProfilePreferencesTests {
       let preserved = try Profile.applying([prefix + ".fuzzy.z": "false"], to: source)
       precondition(preserved == source)
     }
+    // V2-T5-3: another Mac or an older profile may still list settings that are no
+    // longer offered. They change nothing and must not stop the rest from applying.
     let mixed = try Profile.applying(["ice.asciiPunctuation": "true", "wanxiang.asciiPunctuation": "false",
-                                      "keys.pageSize": "3"], to: Snapshot(target: .scheme(.ice)))
-    precondition(mixed.asciiPunctuation && mixed.pageSize == 3)
+                                      "keys.pageSize": "3", "ice.pagingKeyPreset": "brackets",
+                                      "wanxiang.userDictGuardMinCommits": "11"], to: Snapshot(target: .scheme(.ice)))
+    var punctuated = Snapshot(target: .scheme(.ice))
+    punctuated.asciiPunctuation = true
+    precondition(mixed == punctuated)
   }
 
   private static func checkDisplay(_ values: [String: String]) {
@@ -116,9 +117,9 @@ enum ProfilePreferencesTests {
       "asciiModeApps": "private.application", "keys.hotKey": "fn", "target": "ice",
       "appearance.fontFace": "private-font", "appearance.fontPoint": "29", "appearance.mode": "unknown",
       "appearance.capsuleHeight": "21", "appearance.capsuleWidth": "601",
-      "keys.pageSize": "03", "keys.capsLockAction": "invalid", "keys.shiftLAction": "clear\n",
+      "keys.capsLockAction": "invalid", "keys.shiftLAction": "clear\n",
       "ice.enableCorrection": "true", "bundled.emojiEnabled": "false", "ice.fuzzy.z": "yes",
-      "wanxiang.userDictGuardMinCommits": "11", "wanxiang.emojiEnabled": "1",
+      "wanxiang.emojiEnabled": "1",
     ]
     for (key, value) in invalid {
       precondition(Profile.display(value, for: key) == L("不可用", "Unavailable"))

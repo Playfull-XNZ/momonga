@@ -85,10 +85,8 @@ final class ProfileSyncService: ObservableObject {
       let plan = try await Task.detached(priority: .utility) { [manager] in
         try manager.withProfile(at: state) { root, folder in
           guard manager.loadSnapshot() == original else { throw RimeConfigManager.SyncFailure.changed }
-          var snapshot = original
-          snapshot.canEditWordGuard = manager.supportsWordGuard
-          return try ProfileSync.exchange(root: root, folder: folder, snapshot: snapshot,
-                                          defaults: manager.inputDefaults(for: snapshot.target),
+          return try ProfileSync.exchange(root: root, folder: folder, snapshot: original,
+                                          defaults: manager.inputDefaults(for: original.target),
                                           terms: terms, choice: decision)
         }
       }.value

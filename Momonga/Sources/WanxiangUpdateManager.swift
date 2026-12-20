@@ -128,7 +128,6 @@ final class WanxiangUpdateManager: ObservableObject {
   private struct PendingSetup: Codable, Equatable {
     var scheme: PinyinScheme?
     var grammar = false
-    var typing: TypingChanges?
   }
 
   private struct PersistedMeta: Codable {
@@ -153,7 +152,6 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var packageStates = [PinyinScheme: PinyinPackageDownloads.State]()
   @Published private var setup = PendingSetup()
   var pendingScheme: PinyinScheme? { setup.scheme }
-  var pendingTyping: TypingChanges? { setup.typing }
   var pendingGrammar: Bool { setup.grammar }
   @Published private(set) var waitingForIdle = false
   @Published private(set) var setupStorageError: String?
@@ -178,7 +176,6 @@ final class WanxiangUpdateManager: ObservableObject {
                                 downloadURL: URL(string: "https://github.com/fixture/test/releases/download/v1/dict.zip")!,
                                 sizeBytes: 100, releasePageURL: nil, digest: "sha256:" + String(repeating: "0", count: 64))
     var failedChecks = Set<CloudUpdateKind>()
-    var typingConfig: RimeConfigManager?
     var running = true
     var enabled = true
     var startup: () async throws -> Void = {}
@@ -623,23 +620,8 @@ final class WanxiangUpdateManager: ObservableObject {
   @discardableResult
   func useScheme(_ scheme: PinyinScheme, includeGrammar: Bool) -> Task<Void, Never>? {
     if let previous = pendingScheme, previous != scheme, !cancelSetup(previous) { return nil }
-    let changes = pendingTyping?.scheme == scheme ? pendingTyping : nil
-    guard storeSetup(PendingSetup(scheme: scheme, grammar: scheme == .wanxiang && includeGrammar,
-                                  typing: changes)) else { return nil }
+    guard storeSetup(PendingSetup(scheme: scheme, grammar: scheme == .wanxiang && includeGrammar)) else { return nil }
     return resumeSetup()
-  }
-
-  @discardableResult
-  func saveTyping(_ changes: TypingChanges) -> Task<Void, Never>? {
-    guard replacePendingTyping(with: changes) else { return nil }
-    return resumeSetup()
-  }
-
-  @discardableResult
-  func replacePendingTyping(with changes: TypingChanges?) -> Bool {
-    var next = setup
-    next.typing = changes
-    return storeSetup(next)
   }
 
   func retrySetup() {
@@ -650,33 +632,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func cancelPendingGrammar() {
     guard pendingScheme == nil, pendingGrammar, !isCommitting else { return }
     if activeUpdateKind == .wanxiangGrammar { active?.task.cancel() }
-    if storeSetup(PendingSetup(typing: pendingTyping)), pendingTyping == nil { lastSchemeFeedback = nil }
-  }
-
-  private func applyTyping(_ changes: TypingChanges) async throws {
-    let config: RimeConfigManager
-    #if MOMONGA_TESTS
-    if let offline {
-      guard let fixture = offline.typingConfig else { preconditionFailure("Missing isolated typing configuration") }
-      config = fixture
-    } else { config = RimeConfigManager.shared }
-    #else
-    config = RimeConfigManager.shared
-    #endif
-    let pid = inputMethodPID
-    let applied = await config.applyTyping(changes) {
-      guard self.pendingTyping == changes, !Task.isCancelled, self.enabledForSetup else { return false }
-      let ready = await self.inputMethodReady()
-      guard self.pendingTyping == changes, !Task.isCancelled, self.enabledForSetup else { return false }
-      guard ready, pid != nil, self.inputMethodPID == pid, !self.isBusy, !self.changesBlocked() else {
-        self.needsAnotherPass = true
-        return false
-      }
-      return true
-    }
-    if !applied {
-      throw Self.makeError(L("按键设置尚未生效，请在“拼音与按键”中重试。", "Retry your typing changes in Pinyin & Keys."))
-    }
+    if storeSetup(PendingSetup()) { lastSchemeFeedback = nil }
   }
 
   /// Only resume choices the user confirmed. The guide and Settings can both close mid-download.
@@ -726,23 +682,7 @@ final class WanxiangUpdateManager: ObservableObject {
           packageStates[scheme] = nil
           let cache = archiveCache
           Task { for (kind, asset) in files { await cache.remove(kind, asset: asset) } }
-          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && localGrammarDate == nil,
-                                        typing: pendingTyping)) else { return }
-          didApplySetup()
-        }
-        while pendingScheme == nil, let changes = pendingTyping {
-          try await waitUntilReady()
-          guard pendingScheme == nil, changes == pendingTyping else { continue }
-          do { try await applyTyping(changes) }
-          catch {
-            try Task.checkCancellation()
-            if needsAnotherPass { return }
-            guard changes == pendingTyping else { continue }
-            lastSchemeFeedback = (false, error.localizedDescription)
-            break // Grammar can still install even if a keyboard patch failed.
-          }
-          try Task.checkCancellation()
-          if changes == pendingTyping, !replacePendingTyping(with: nil) { return }
+          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && localGrammarDate == nil)) else { return }
           didApplySetup()
         }
         if pendingGrammar, pendingScheme == nil {
@@ -760,7 +700,7 @@ final class WanxiangUpdateManager: ObservableObject {
               }
             }
           }
-          storeSetup(PendingSetup(typing: pendingTyping))
+          storeSetup(PendingSetup())
         }
       } catch is CancellationError {
       } catch {

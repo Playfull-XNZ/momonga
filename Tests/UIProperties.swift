@@ -295,7 +295,6 @@ enum UIProperties {
       candidatePreview()
       await logoBattle()
       await historyCopy()
-      await pendingEdits()
       await deliveredPill()
       precondition(!app.isActive)
       exit(0)
@@ -1178,10 +1177,9 @@ enum UIProperties {
         case .ready: precondition(label == (pid == nil ? L("已启用", "Enabled") : L("运行中", "Running")))
         }
       }
-      for mask in 0..<16 {
-        let dirty = mask & 1 != 0, recording = mask & 2 != 0
-        let processing = mask & 4 != 0, blocking = mask & 8 != 0
-        let block = Block.current(state: state, dirty: dirty, recording: recording, processing: processing, blocking: blocking)
+      for mask in 0..<8 {
+        let recording = mask & 1 != 0, processing = mask & 2 != 0, blocking = mask & 4 != 0
+        let block = Block.current(state: state, recording: recording, processing: processing, blocking: blocking)
         precondition((block == nil) == (state == .ready && mask == 0))
         precondition((block == .needsActivation) == (state != .ready && !recording && !processing && !blocking))
         if let block { precondition(!block.reason.isEmpty) }
@@ -1740,36 +1738,6 @@ enum UIProperties {
     precondition(timeout.ignoresMouseEvents && !timeout.viewModel.copyDelivered(id: id))
     precondition(vm.isPresented && vm.state == recording && panel.ignoresMouseEvents && copies.isEmpty)
     print("Dictation result: one-line copy, stale clicks, five-second expiry and recording handoff passed")
-  }
-
-  @MainActor private static func pendingEdits() async {
-    let initial = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
-    defer { L10n.shared.apply(preference: initial) }
-    for language in [AppLanguage.en, .zhHans] {
-      L10n.shared.apply(preference: language)
-      for checking in [true, false] {
-        var reverted = 0, deployed = 0
-        let controls = UpdateControls(busy: false, checking: checking, blocking: false)
-        let bar = DeployBar(revert: { reverted += 1 }, deploy: { deployed += 1 },
-                            canDeploy: controls.canEditConfiguration)
-        let host = NSHostingView(rootView: bar)
-        let box = NSRect(origin: .zero, size: host.fittingSize)
-        let panel = NSPanel(contentRect: box, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.alphaValue = 0
-        panel.ignoresMouseEvents = true
-        panel.contentView = host
-        panel.orderBack(nil)
-        defer { panel.orderOut(nil) }
-        try? await Task.sleep(for: .milliseconds(75))
-        host.layoutSubtreeIfNeeded()
-        for offset: CGFloat in [118, 40] {
-          clickPanel(panel, at: NSPoint(x: box.width - offset, y: box.height - 22))
-          try? await Task.sleep(for: .milliseconds(50))
-        }
-        precondition(reverted == 1 && deployed == (checking ? 0 : 1), "Revert must remain available while checking for updates")
-      }
-    }
-    print("Pending edits: Revert enabled during checks, Redeploy guarded in both languages")
   }
 
   @MainActor private static func historyCopy() async {

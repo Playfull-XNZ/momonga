@@ -79,9 +79,6 @@ struct PinyinPlan {
   let choice: PinyinScheme?
   let includeGrammar: Bool
 }
-struct TypingChanges: Codable, Equatable {
-  let scheme: PinyinScheme?
-}
 enum InputMethodStartup {
   enum Failure: Error { case unavailable }
   @MainActor static func ensureRunning() async throws -> Int32 {
@@ -93,9 +90,6 @@ struct RimeConfigManager {
   enum IMKInstallState { case ready }
   func imkInstallState() -> IMKInstallState {
     preconditionFailure("Archive tests must not inspect the system keyboard")
-  }
-  func applyTyping(_ changes: TypingChanges, ready: @escaping @MainActor () async -> Bool) async -> Bool {
-    preconditionFailure("Archive tests must not apply typing preferences")
   }
   func isWanxiangInstalled() -> Bool { false }
   func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
