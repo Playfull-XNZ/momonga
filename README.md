@@ -2,7 +2,7 @@
   <img src="docs/images/momonga.png" width="104" alt="小飞鼠图标">
 </p>
 <h1 align="center">小飞鼠 Momonga</h1>
-<p align="center"><strong>小飞鼠，一个有点洁癖的强大原生 Mac 输入法</strong></p>
+<p align="center"><strong>小飞鼠，一个有点洁癖的 Mac 原生输入法</strong></p>
 <p align="center">
   <a href="https://github.com/Playfull-XNZ/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
   <a href="docs/guide.md">使用指南</a>　·　
