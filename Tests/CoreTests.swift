@@ -554,6 +554,7 @@ enum CoreTests {
     precondition(!reloadedIce.emojiEnabled)
     await verifyTypingGuide(home)
     try await verifyInputAutoSave(home)
+    try await verifyNewInstall(home)
 
     // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
@@ -1336,6 +1337,73 @@ unrelated:
     let restored = await config.saveAndReload(initial)
     precondition(restored && !coordinator.isBusyForRestart)
     print("Input settings: immediate saving, merged edits, refused and deferred deployments passed")
+  }
+
+  // V2-T5-4, V2-T5-5: a new install starts with the same settings in every 词库. A choice
+  // already in a file stays, and a folder another input method used keeps what it has.
+  private static func verifyNewInstall(_ home: URL) async throws {
+    let fm = FileManager.default
+    func folder(_ name: String) throws -> (home: URL, rime: URL) {
+      let local = home.appendingPathComponent(name)
+      let rime = local.appendingPathComponent("Library/Rime")
+      try fm.createDirectory(at: rime, withIntermediateDirectories: true)
+      try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                                withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+      return (local, rime)
+    }
+    func text(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+    func values(_ url: URL) -> [String: String] { RimePatchText.values(in: text(url)) }
+
+    let fresh = try folder("new-install")
+    let keys = fresh.rime.appendingPathComponent("default.custom.yaml")
+    let bundled = fresh.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml")
+    let wanxiang = fresh.rime.appendingPathComponent("wanxiang.custom.yaml")
+    try Data("patch:\n  ascii_composer/switch_key/Shift_L: inline_ascii  # mine\n".utf8).write(to: keys)
+    let manager = RimeConfigManager(home: fresh.home, request: { true })
+    manager.seedNewInstall()
+    var seeded = values(keys)
+    precondition(seeded["ascii_composer/switch_key/Shift_L"] == "inline_ascii" && text(keys).contains("# mine"))
+    precondition(seeded["ascii_composer/switch_key/Shift_R"] == "commit_code" && seeded["menu/page_size"] == "9")
+    precondition(seeded["ascii_composer/switch_key/Caps_Lock"] == "commit_code")
+    seeded = values(bundled)
+    precondition(seeded["'punctuator/half_shape/`'"] == "'·'" && seeded["recognizer/patterns/reverse_lookup"] == "\"\"")
+    let once = text(keys) + text(bundled)
+    manager.seedNewInstall()
+    let snapshot = manager.loadSnapshot()
+    precondition(text(keys) + text(bundled) == once && snapshot.shiftLAction == .inlineAscii)
+    precondition(snapshot.shiftRAction == .commitCode && snapshot.capsLockAction == .commitCode)
+
+    // Before 万象 arrives, its settings show what the first install adds. Saving them
+    // unchanged writes nothing, and a choice made now survives the install.
+    var pending = manager.snapshot(for: .scheme(.wanxiang))
+    precondition(pending.emojiEnabled && pending.backtickMiddleDot)
+    let unchanged = await manager.save(pending)
+    precondition(unchanged == .applied && !fm.fileExists(atPath: wanxiang.path))
+    pending.emojiEnabled = false
+    let chosen = await manager.save(pending)
+    let installed = RimePatchText.values(in: try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: ""), into: text(wanxiang)))
+    precondition(chosen == .applied && installed["switches/@3/reset"] == "0" && installed["'punctuator/half_shape/`'"] == "'·'")
+    precondition(!manager.snapshot(for: .scheme(.wanxiang)).emojiEnabled)
+
+    // Squirrel or an earlier version leaves user.yaml. That folder keeps what it has,
+    // and 恢复默认 in the built-in pinyin gives 「·」 and nine candidates.
+    let used = try folder("used-install")
+    try Data("var: {}\n".utf8).write(to: used.rime.appendingPathComponent("user.yaml"))
+    let usedManager = RimeConfigManager(home: used.home, request: { true })
+    usedManager.seedNewInstall()
+    let left = try fm.contentsOfDirectory(atPath: used.rime.path).filter { $0 != RimeDirectoryLock.lockFilename }
+    precondition(left == ["user.yaml"])
+    let build = used.rime.appendingPathComponent("build")
+    try fm.createDirectory(at: build, withIntermediateDirectories: true)
+    try Data("schema_list:\n  - schema: luna_pinyin_simp\n".utf8).write(to: build.appendingPathComponent("default.yaml"))
+    try Data().write(to: build.appendingPathComponent("luna_pinyin_simp.schema.yaml"))
+    precondition(usedManager.loadSnapshot().target == .bundled)
+    let reset = await usedManager.save(usedManager.inputDefaults(for: .bundled), resetting: .inputMethod)
+    let dot = values(used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
+    let page = values(used.rime.appendingPathComponent("default.custom.yaml"))
+    precondition(reset == .applied && dot["'punctuator/full_shape/`'"] == "'·'" && page["menu/page_size"] == "9")
+
+    print("New installs: same settings in every scheme, kept choices and reset passed")
   }
 
   private static func verifyOnboardingGuide() {

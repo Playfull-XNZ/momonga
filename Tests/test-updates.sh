@@ -135,10 +135,18 @@ func install(_ asset: RemoteAssetInfo, _ kind: CloudUpdateKind) throws -> Wanxia
 _ = try install(base, .wanxiangSchema)
 precondition(read("rime/README.md") == nil)
 precondition(read("rime/custom_phrase.dict.yaml") == "template")
+// V2-T5-4, V2-T5-5: a first install starts with emoji and 「·」. An update keeps what
+// the user chose since.
+let firstPatch = read("rime/wanxiang.custom.yaml") ?? ""
+for line in ["switches/@3/reset: 1", "'punctuator/half_shape/`': '·'"] {
+  precondition(firstPatch.contains("  " + line + "\n"))
+}
+try Data(firstPatch.replacingOccurrences(of: "reset: 1", with: "reset: 0").utf8).write(to: file("rime/wanxiang.custom.yaml"))
 try Data("modified".utf8).write(to: file("rime/custom_phrase.dict.yaml"))
 let undo = try install(nightly, .wanxiangDicts)
 _ = try install(base, .wanxiangSchema)
 precondition(read("rime/custom_phrase.dict.yaml") == "modified")
+precondition(read("rime/wanxiang.custom.yaml") == firstPatch.replacingOccurrences(of: "reset: 1", with: "reset: 0"))
 let table = "rime/dicts/jichu.dict.yaml"
 precondition(read(table) == read("nightly/jichu.dict.yaml"))
 // Simulate compiled build/ artifact strictly newer than original backup mtime;
@@ -424,7 +432,8 @@ print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode nor
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
   Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
-  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
+  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,RimePatchText,FuzzyPinyin,RimeSyncConfiguration}.swift \
+  "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
 # Replace LaunchServices (`open` and `lsregister`) with local stubs.

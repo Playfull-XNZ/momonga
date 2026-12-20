@@ -29,7 +29,8 @@ enum SetupProperties {
     let base = config.snapshot(for: .scheme(.wanxiang))
     precondition(ice.target == .scheme(.ice) && base.target == .scheme(.wanxiang))
     precondition(ice.emojiEnabled && ice.shiftLAction == .inlineAscii && ice.shiftRAction == .commitText)
-    precondition(!base.emojiEnabled && base.shiftLAction == .commitCode && base.shiftRAction == .commitCode)
+    // A 万象 still downloading shows the settings its first install adds.
+    precondition(base.emojiEnabled && base.backtickMiddleDot && base.shiftLAction == .commitCode && base.shiftRAction == .commitCode)
     let events = WanxiangUpdateManager.OfflineUpdates()
     events.running = false
     events.enabled = false
@@ -224,6 +225,8 @@ enum SetupProperties {
     precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil)
   }
 
+  // Settings an earlier version left implicit come from the scheme's own file. 恢复默认
+  // gives what a new install starts with, in every scheme, and keeps keys it doesn't manage.
   private static func defaultsAndReset(_ home: URL) async throws {
     let fm = FileManager.default
     for scheme in PinyinScheme.allCases {
@@ -253,20 +256,22 @@ enum SetupProperties {
       offline.enabled = false
       let manager = WanxiangUpdateManager(root: local, offline: offline)
       let c = DictationCoordinator(testRimeConfig: config, testUpdates: manager)
-      let clean = c.rimeDraft
-      precondition(clean.capsLockAction == .clear && c.isInputMethodAtDefault)
-      precondition(config.snapshot(for: .scheme(scheme)) == clean)
+      let before = c.rimeDraft
+      precondition(before.capsLockAction == .clear && !c.isInputMethodAtDefault)
+      precondition(config.snapshot(for: .scheme(scheme)) == before)
       let custom = rime.appendingPathComponent("default.custom.yaml")
-      try Data("patch:\n  menu/page_size: 9\n  ascii_composer/switch_key/Shift_L: noop\n  ascii_composer/switch_key/Caps_Lock: commit_code\n  unrelated: keep\n".utf8).write(to: custom)
+      try Data("patch:\n  menu/page_size: 6\n  ascii_composer/switch_key/Shift_L: noop\n  ascii_composer/switch_key/Caps_Lock: commit_code\n  unrelated: keep\n".utf8).write(to: custom)
       c.refreshSystemStatus()
-      precondition(!c.isInputMethodAtDefault)
+      precondition(c.rimeDraft.shiftLAction == .noop && !c.isInputMethodAtDefault)
       // An edit still waiting to be saved gives way to the reset.
       c.rimeDraft.asciiPunctuation.toggle()
       let ok = await c.resetInputMethodToDefaults()
-      precondition(ok && c.rimeDraft == clean && c.isInputMethodAtDefault && !c.isBusyForRestart)
-      precondition(config.loadSnapshot() == clean)
-      let after = try String(contentsOf: custom, encoding: .utf8)
-      precondition(after.contains("unrelated: keep"))
+      let reset = c.rimeDraft
+      precondition(ok && c.isInputMethodAtDefault && !c.isBusyForRestart && config.loadSnapshot() == reset)
+      precondition([reset.shiftLAction, reset.shiftRAction, reset.capsLockAction] == [.commitCode, .commitCode, .commitCode])
+      precondition(reset.emojiEnabled && !reset.asciiPunctuation && (scheme == .ice || reset.backtickMiddleDot))
+      let after = RimePatchText.values(in: try String(contentsOf: custom, encoding: .utf8))
+      precondition(after["unrelated"] == "keep" && after["menu/page_size"] == "9")
     }
   }
 

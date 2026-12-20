@@ -54,6 +54,9 @@ final class RimeConfigManager: Sendable {
   static let shared: RimeConfigManager = {
     let manager = RimeConfigManager()
     manager.migrateAppearanceIfNeeded()
+    #if !MOMONGA_TESTS
+    manager.seedNewInstall()
+    #endif
     return manager
   }()
   enum ResetScope: Sendable { case inputMethod, all }
@@ -71,6 +74,7 @@ final class RimeConfigManager: Sendable {
   private let frontendConfigURL: URL
   private let defaultCustomURL: URL
   private let wanxiangCustomURL: URL
+  private let wanxiangSchemaURL: URL
   private let iceCustomURL: URL
   private let bundledCustomURL: URL
   private let installationYAMLURL: URL
@@ -99,6 +103,7 @@ final class RimeConfigManager: Sendable {
     frontendConfigURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
     wanxiangCustomURL = rimeDir.appendingPathComponent("wanxiang.custom.yaml")
+    wanxiangSchemaURL = rimeDir.appendingPathComponent("wanxiang.schema.yaml")
     iceCustomURL = rimeDir.appendingPathComponent("momonga_ice.custom.yaml")
     bundledCustomURL = rimeDir.appendingPathComponent("luna_pinyin_simp.custom.yaml")
     installationYAMLURL = rimeDir.appendingPathComponent("installation.yaml")
@@ -201,8 +206,14 @@ final class RimeConfigManager: Sendable {
     guard target != current.target else { return current }
     func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
     let alternate = target == .bundled ? read(bundledCustomURL) : target == .scheme(.ice) ? read(iceCustomURL) : Data()
+    var wanxiang = read(wanxiangCustomURL)
+    // Installing 万象 adds the new-install settings, so show them before it arrives.
+    if target == .scheme(.wanxiang), !FileManager.default.fileExists(atPath: wanxiangSchemaURL.path),
+       let seeded = try? RimeDefaults.seeding(RimeDefaults.wanxiang(schema: ""), into: String(decoding: wanxiang, as: UTF8.self)) {
+      wanxiang = Data(seeded.utf8)
+    }
     let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL), compiled: Data(),
-                               wanxiang: read(wanxiangCustomURL), alternate: alternate,
+                               wanxiang: wanxiang, alternate: alternate,
                                selection: nil, bundledDefault: false, target: target)
     var snap = parseSnapshot(input, compiled: keyboardSeed(for: target))
     snap.appearance = current.appearance
@@ -223,10 +234,29 @@ final class RimeConfigManager: Sendable {
       ?? "ascii_composer:\n  switch_key:\n    Shift_L: inline_ascii\n    Shift_R: commit_text\n    Caps_Lock: clear"
   }
 
+  /// What 恢复默认 restores: the settings a new install starts with.
   func inputDefaults(for target: RimeSettingsSnapshot.Target?) -> RimeSettingsSnapshot {
-    let input = SnapshotSource(frontend: Data(), defaults: Data(), compiled: Data(), wanxiang: Data(),
-                               alternate: Data(), selection: nil, bundledDefault: false, target: target)
-    return parseSnapshot(input, compiled: keyboardSeed(for: target))
+    var defaults = RimeSettingsSnapshot()
+    defaults.target = target
+    defaults.emojiEnabled = target != .bundled
+    defaults.backtickMiddleDot = true
+    return defaults
+  }
+
+  /// A folder no input method has used yet gets the new-install settings in every 词库.
+  /// Squirrel or an earlier Momonga leaves `user.yaml` behind, and that folder keeps what it has.
+  func seedNewInstall() {
+    let fm = FileManager.default
+    guard !fm.fileExists(atPath: rimeDir.appendingPathComponent("user.yaml").path),
+          !fm.fileExists(atPath: installationYAMLURL.path) else { return }
+    try? withRimeDirectoryLock {
+      for (url, groups) in [(defaultCustomURL, RimeDefaults.keys.map { [$0] }), (bundledCustomURL, [RimeDefaults.bundledMiddleDot])] {
+        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
+        let before = try readText(url, fallback: "")
+        let after = try RimeDefaults.seeding(groups, into: before)
+        if after != before { try after.write(to: url, atomically: true, encoding: .utf8) }
+      }
+    }
   }
 
   func loadSnapshot() -> RimeSettingsSnapshot {
@@ -359,6 +389,7 @@ final class RimeConfigManager: Sendable {
     if changed(\.shiftLAction) { defaults.append(("ascii_composer/switch_key/Shift_L", snap.shiftLAction.rawValue)) }
     if changed(\.shiftRAction) { defaults.append(("ascii_composer/switch_key/Shift_R", snap.shiftRAction.rawValue)) }
     if changed(\.capsLockAction) { defaults.append(("ascii_composer/switch_key/Caps_Lock", snap.capsLockAction.rawValue)) }
+    if reset != nil { defaults.append(RimeDefaults.pageSize) }
     var result: [URL: Data] = [:]
     if !defaults.isEmpty || fm.fileExists(atPath: defaultCustomURL.path) {
       let source = try readText(defaultCustomURL, fallback: "patch:\n")
@@ -386,6 +417,7 @@ final class RimeConfigManager: Sendable {
     if snap.target == .bundled || (resetAllSchemes && fm.fileExists(atPath: bundledCustomURL.path)) {
       let source = try readText(bundledCustomURL, fallback: "patch:\n")
       let edits = try pinyinEdits(RimePatchText.values(in: source), bundled: true)
+        + (reset != nil ? RimeDefaults.bundledMiddleDot : [])
       if !edits.isEmpty { result[bundledCustomURL] = Data(try RimePatchText.applying(edits, to: source).utf8) }
     }
 
@@ -405,31 +437,16 @@ final class RimeConfigManager: Sendable {
     if snap.target == .scheme(.wanxiang) || (resetAllSchemes && (isWanxiangInstalled() || hasWanxiangCustom)) {
       var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
       var edits: [(String, String?)] = []
-      if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", snap.emojiEnabled ? "1" : "0")) }
+      if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0")) }
       if changed(\.contextReorderEnabled) { edits.append(("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0")) }
       if changed(\.enableCorrection) { edits.append(("translator/enable_correction", String(snap.enableCorrection))) }
       if changed(\.contextualSuggestions) { edits.append(("translator/contextual_suggestions", String(snap.contextualSuggestions))) }
       let wxValues = RimePatchText.values(in: wxText)
       edits += try pinyinEdits(wxValues)
-      let oldDot = wxValues["'punctuator/half_shape/`'"]?.contains("·") ?? false
-      if snap.backtickMiddleDot != oldDot {
-        let source = try readText(rimeDir.appendingPathComponent("wanxiang.schema.yaml"), fallback: "")
-        let rawAlphabet = (wxValues["speller/alphabet"]
-          ?? RimePatchText.values(in: source)["alphabet"]
-          ?? "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA1234567890`;/\\")
-          .trimmingCharacters(in: .whitespaces)
-        let alphabet = YAMLScalar.unquote(rawAlphabet)
-        let value = alphabet.replacingOccurrences(of: "`", with: "") + (snap.backtickMiddleDot ? "" : "`")
-        edits.append(("speller/alphabet", "'" + value.replacingOccurrences(of: "'", with: "''") + "'"))
-      }
-      if snap.backtickMiddleDot {
-        edits.append(("'punctuator/half_shape/`'", "'·'"))
-        edits.append(("'punctuator/full_shape/`'", "'·'"))
-        edits.append(("recognizer/patterns/wanxiang_reverse", "\"\""))
-      } else if oldDot {
-        edits.append(("'punctuator/half_shape/`'", nil))
-        edits.append(("'punctuator/full_shape/`'", nil))
-        edits.append(("recognizer/patterns/wanxiang_reverse", nil))
+      if changed(\.backtickMiddleDot) {
+        let schema = try readText(wanxiangSchemaURL, fallback: "")
+        edits += RimeDefaults.wanxiangMiddleDot(snap.backtickMiddleDot,
+                                                alphabet: RimeDefaults.wanxiangAlphabet(custom: wxValues, schema: schema))
       }
       wxText = try RimePatchText.applying(edits, to: wxText)
       if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {

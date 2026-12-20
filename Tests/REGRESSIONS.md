@@ -106,6 +106,8 @@
 | `V2-T5-1` | 性质 | 旧版本可能留下没有内容的 `patch:`，输入法会拒绝这个文件。它不能挡住其他文件的保存。删掉最后一项后仍写成有效的空表，替换的键连同下面的嵌套值一起替换 | core · verifyRime |
 | `V2-T5-2` | 性质 | 输入法已安装但没有运行时修改设置，曾被当成部署失败而回滚。应保留改动，输入法启动时按文件时间自动部署 | core · verifyRime，schemes · launch |
 | `V2-T5-3` | 性质 | 去掉每页候选、翻页键和记住新词后，旧版本或其他 Mac 的同步资料仍带这些设置。应忽略它们，其余设置照常同步 | core · ProfilePreferencesTests、ProfileSyncTests |
+| `V2-T5-4` | 性质 | 新装后按反引号，万象曾进入反查，内置拼音曾进入笔画反查。三个词库都应直接打出「·」，已有的选择保留 | core · verifyNewInstall，schemes · defaults（真实方案） |
+| `V2-T5-5` | 性质 | 新装默认在三个词库一致：左右 Shift 与 Caps Lock 输入字母并切到英文，每页 9 个候选，万象和雾凇显示 Emoji。只补文件里还没有的设置，用过的 Rime 文件夹保持原样，下载中的万象预先显示首次安装后的设置，恢复默认给出同样的设置 | core · verifyNewInstall、SetupProperties.defaultsAndReset，schemes · defaults（真实方案） |
 
 ## 后续改动的回归点
 

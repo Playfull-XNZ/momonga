@@ -230,7 +230,15 @@ struct WanxiangInstall: Sendable {
     }
     if hasSchema || grammarDate != nil || selection == .wanxiang {
       let installed = exists(Self.grammarName)
-      try edit("wanxiang.custom.yaml") { try PinyinScheme.configuringGrammar(in: $0, installed: installed) }
+      let schemaURL = root.appendingPathComponent("wanxiang.schema.yaml")
+      let schema = (try? String(contentsOf: entries["wanxiang.schema.yaml"] ?? schemaURL, encoding: .utf8)) ?? ""
+      // A first install starts with the new-install settings. Updates leave the file to the user.
+      let firstInstall = hasSchema && !fm.fileExists(atPath: schemaURL.path)
+      try edit("wanxiang.custom.yaml") { text in
+        var text = try PinyinScheme.configuringGrammar(in: text, installed: installed)
+        if firstInstall { text = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: schema), into: text) }
+        return text
+      }
     }
   }
 

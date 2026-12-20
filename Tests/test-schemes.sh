@@ -5,9 +5,25 @@ frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" 
 work="$(mktemp -d /private/tmp/momonga-schemes.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{shared,user,log,home,tmp}
+# New installs with the real pinned schemes, set up by Momonga's own code from the
+# cached assets the continuous-input suite uses.
+MOMONGA_TEST_ASSETS="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}" \
+  bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
-clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/schemes.c \
-  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/schemes"
+for probe in schemes defaults; do
+  clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
+    "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
+done
+(
+  cd "$work/new"
+  for root in new-base:wanxiang new-ice:momonga_ice new-bundled:luna_pinyin_simp; do
+    mkdir "${root%%:*}-run" "${root%%:*}-run/log"
+    ln -s "$frameworks/../SharedSupport" "${root%%:*}-run/shared"
+    mv "${root%%:*}" "${root%%:*}-run/user"
+    echo "New install: ${root#*:}"
+    (cd "${root%%:*}-run" && "$work/defaults" "${root#*:}") 2>"$work/log/defaults" || { cat "$work/log/defaults" >&2; exit 1; }
+  done
+)
 swiftc -parse-as-library Momonga/Sources/FuzzyPinyin.swift Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
 cd "$work"
 printf 'config_version: "1"\nschema_list: [{schema: wanxiang}]\n' > shared/default.yaml
