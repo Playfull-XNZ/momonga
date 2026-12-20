@@ -5,6 +5,7 @@
 
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -15,8 +16,11 @@ struct RimeSyncLocation: Equatable {
 }
 
 // Track each peer separately. A newer timestamp on one Mac must not hide a
-// replacement, deletion or delayed download from another Mac. This Mac's own
-// export folder is librime's to write and is never a reason to sync again.
+// replacement, deletion or delayed download from another Mac. Compare peer
+// exports by content: librime rewrites its export on every pass, and a new
+// date alone would have two Macs start each other's sync for as long as both
+// are awake. This Mac's own export folder is librime's to write and is never
+// a reason to sync again.
 struct RimeSyncSnapshot {
   struct Stamp: Equatable {
     let modified: Date
@@ -28,7 +32,7 @@ struct RimeSyncSnapshot {
   enum Availability { case ready, download, conflict, unavailable }
   let location: RimeSyncLocation
   private(set) var local: [String: Stamp] = [:]
-  private(set) var remote: [String: Stamp] = [:]
+  private(set) var remote: [String: SHA256.Digest] = [:]
 
   private static let ignoredDBFiles: Set<String> = ["LOCK", "LOG", "LOG.old"]
   private static let watchedYAMLs: Set<String> = [
@@ -66,6 +70,14 @@ struct RimeSyncSnapshot {
             let size = attrs[.size] as? NSNumber, let inode = attrs[.systemFileNumber] as? NSNumber
       else { throw ScanError.unavailable }
       return Stamp(modified: modified, size: size.intValue, inode: inode.uint64Value)
+    }
+    func digest(_ url: URL) throws -> SHA256.Digest {
+      _ = try stamp(url)  // Regular files only.
+      let handle = try FileHandle(forReadingFrom: url)
+      defer { try? handle.close() }
+      var hash = SHA256()
+      while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hash.update(data: chunk) }
+      return hash.finalize()
     }
     for entry in try entries(location.userDir) {
       let name = entry.lastPathComponent
@@ -108,7 +120,7 @@ struct RimeSyncSnapshot {
         let name = file.lastPathComponent
         guard name.hasSuffix(".userdb.txt") || name.hasSuffix(".userdb.txt.icloud") else { continue }
         guard try ready(file) else { continue }
-        snapshot.remote[peer + "/" + name] = try stamp(file)
+        snapshot.remote[peer + "/" + name] = try digest(file)
       }
     }
     if pending { throw ScanError.pending }

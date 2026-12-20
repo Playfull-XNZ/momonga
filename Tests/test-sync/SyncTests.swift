@@ -111,6 +111,27 @@ enum SyncTests {
   }
 
   @MainActor
+  // librime rewrites its export on every pass. Another Mac's export with the
+  // same words under a new date must not start a pass here, or two Macs would
+  // keep starting each other's sync for as long as both are awake.
+  static func peerRewrites() throws {
+    let words = try String(contentsOf: remote, encoding: .utf8)
+    var progress = RimeSyncProgress()
+    let now = Date()
+    progress.complete(try RimeSyncSnapshot.read(location), at: now)
+    try put(remote, words)
+    let later = now.addingTimeInterval(120)
+    try fm.setAttributes([.modificationDate: later], ofItemAtPath: remote.path)
+    let rewritten = try RimeSyncSnapshot.read(location)
+    precondition(!progress.needsSync(rewritten, at: now.addingTimeInterval(180)),
+                 "Another Mac's unchanged export started a sync")
+    // New words count even when the size and the date stay the same.
+    try put(remote, String(words.dropLast()) + "!")
+    try fm.setAttributes([.modificationDate: later], ofItemAtPath: remote.path)
+    let edited = try RimeSyncSnapshot.read(location)
+    precondition(progress.needsSync(edited, at: now.addingTimeInterval(180)))
+  }
+
   static func wait(_ condition: () -> Bool) async throws {
     let end = Date().addingTimeInterval(3)
     while !condition() {
@@ -410,6 +431,7 @@ enum SyncTests {
             "installation_id: local\nsync_dir: \"\(directory.path)\"\n")
     try await Task.detached { try configuration() }.value
     try scanTests()
+    try peerRewrites()
     try await gates()
     try await linkSafety()
     try await lifecycleTests()
