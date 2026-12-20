@@ -1015,7 +1015,7 @@ extension SquirrelDictationBridge {
         let token = preview(id)
         let same = flags & 1 != 0, active = flags & 2 != 0, front = flags & 4 != 0
         if !front { IMKTestEnvironment.target = (222, "test.other") }
-        bridge.recordActivation(pid: same ? 101 : 222, bundle: nil, active: active, now: current.request.issued + age)
+        bridge.appDidActivate(pid: same ? 101 : 222, bundle: nil, active: active, now: current.request.issued + age)
         precondition(current.focusLost == (!same && (age > 0.12 || active || !front)))
         precondition(current.lostPreviewIDs == (current.focusLost ? [token] : []))
         current.expiry!.perform()

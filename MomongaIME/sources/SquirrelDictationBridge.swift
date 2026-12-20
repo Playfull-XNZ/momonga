@@ -129,6 +129,7 @@ final class SquirrelDictationBridge {
     didSet { activatedClientID = activeController?.dictationClientIdentity }
   }
   private var activatedClientID: ObjectIdentifier?
+  private var lastAppActivationUptime: TimeInterval = 0
   private var transitionGraceUntil: TimeInterval = 0
   private var lastActivationUptime: TimeInterval = 0
   private var activationCallback: ((SquirrelInputController?) -> Void)?
@@ -265,18 +266,12 @@ final class SquirrelDictationBridge {
       return bundle == panel && s.controller === activeController && s.clientID != nil
         && s.clientID == activeController?.dictationClientIdentity
     }
-    if Self.isPanel(bundle) { return false }
     if s.hostPolicy == .webKit { return s.isTargetEditor(bundle) }
-    return clientBundleMatchesRequest(bundle, expected: s.expectedClientBundle,
-                                      expectedPID: s.request.pid, freshActivation: freshActivation)
+    return clientBundleMatchesRequest(bundle, for: s, freshActivation: freshActivation)
   }
 
-  private func clientBundleMatchesRequest(
-    _ clientBundle: String,
-    expected: String,
-    expectedPID: pid_t,
-    freshActivation: Bool
-  ) -> Bool {
+  private func clientBundleMatchesRequest(_ clientBundle: String, for s: Session, freshActivation: Bool) -> Bool {
+    let expected = s.expectedClientBundle
     guard !expected.isEmpty else { return false }
 
     if clientBundle == "com.apple.UserNotificationCenter" || clientBundle == "com.apple.controlcenter" {
@@ -287,7 +282,7 @@ final class SquirrelDictationBridge {
     }
 
     if clientBundle.isEmpty {
-      guard freshActivation, !isSecureInput(), let front = frontmostTarget(), front.pid == expectedPID else {
+      guard freshActivation, !isSecureInput(), let front = frontmostTarget(), front.pid == s.request.pid else {
         return false
       }
       return true
@@ -309,11 +304,6 @@ final class SquirrelDictationBridge {
     return false
   }
 
-  private static func isPanel(_ bundle: String) -> Bool {
-    bundle == "com.apple.appkit.xpc.openAndSavePanelService" || bundle == "com.apple.ViewBridgeAuxiliary"
-      || bundle == "com.apple.Spotlight"
-  }
-
   func start() {
     guard !started else {
       if listener == nil && listenerRetryWork == nil {
@@ -333,7 +323,7 @@ final class SquirrelDictationBridge {
       ) { [weak self] note in
         guard let self,
               let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        self.recordActivation(pid: app.processIdentifier, bundle: app.bundleIdentifier, active: app.isActive)
+        self.appDidActivate(pid: app.processIdentifier, bundle: app.bundleIdentifier, active: app.isActive)
       }
     }
     #endif
@@ -344,8 +334,9 @@ final class SquirrelDictationBridge {
   private static let sessionLifetime: TimeInterval = 600
 
   // A notification queued before prepare can arrive after the session starts.
-  private func recordActivation(pid: pid_t, bundle: String?, active: Bool,
-                                now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+  private func appDidActivate(pid: pid_t, bundle: String?, active: Bool,
+                              now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    lastAppActivationUptime = now
     guard let s = session, pid != s.request.pid else { return }
     if now - s.request.issued < 0.12, !active, frontmostTarget()?.pid == s.request.pid { return }
     s.focusLostDetail = "focus_lost_workspace(\(bundle ?? "pid_\(pid)"))"
@@ -714,12 +705,15 @@ final class SquirrelDictationBridge {
         reply(.failure(failure.reason, detail: failure.detail))
         return
       }
-      // Sheets and Spotlight can leave the original app frontmost. Bind only
-      // the exact panel that was active before the microphone started.
+      // Spotlight, Raycast, sheets and other panels leave another app frontmost.
+      // Bind only the exact client that this input method served before the
+      // microphone started, and after the frontmost app became active.
       if currentSource.hasPrefix(Self.momongaPrefix), s.ownedSource == nil,
          let ctrl = activeController, ctrl.hasActiveClient,
-         let bundle = ctrl.cachedClientBundleID, Self.isPanel(bundle) {
+         case let bundle = ctrl.activeClientBundleID, !bundle.isEmpty,
+         !matchesClient(bundle, for: s, freshActivation: false) {
         guard let start = req.recordingStarted, start <= req.issued, lastActivationUptime <= start,
+              lastActivationUptime >= lastAppActivationUptime,
               let activatedClientID, ctrl.dictationClientIdentity == activatedClientID else {
           end(s)
           reply(.failure("focus_changed", detail: "panel_changed"))
@@ -1020,7 +1014,8 @@ final class SquirrelDictationBridge {
           self.sendPendingReply(s, IMKReply(previousInputSource: s.previousSource), reply: reply)
           return
         }
-        let lost = s.history == .established || Self.isPanel(self.activeController?.cachedClientBundleID ?? "")
+        // Another client holding this input method is a change of target, not a missing editor.
+        let lost = s.history == .established || self.activeController?.hasActiveClient == true
         let failure = reason == .editable ? "non_editable" : lost ? "focus_changed" : "no_client"
         self.failAcquire(s, reason: failure, detail: "activation_timeout", reply: reply)
         return
@@ -1215,6 +1210,9 @@ final class SquirrelDictationBridge {
   #if IMK_BRIDGE_TESTS
   func testInjectRequest(_ request: IMKRequest, socket: IMKSocket, reply: @escaping (IMKReply) -> Void) {
     handle(request, socket: socket, reply: reply)
+  }
+  func testAppDidActivate(pid: pid_t, bundle: String) {
+    appDidActivate(pid: pid, bundle: bundle, active: true)
   }
   private func currentInputSourceID() -> String? { IMKTestEnvironment.currentSource }
   private func selectEnabledSource(_ ids: [String], borrowingFor s: Session? = nil) -> OSStatus {

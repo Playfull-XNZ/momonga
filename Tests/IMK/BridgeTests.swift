@@ -144,6 +144,8 @@ struct BridgeTests {
     let server = SquirrelDictationBridge()
     let controller = SquirrelInputController()
     let recycled = SquirrelInputController()
+    // Named steps the client requests by file. Each runs once on the main queue.
+    var steps: [String: () -> Void] = [:]
     var selectedSources: [String] = []
     var settleSecurePartStarted = false
     IMKTestEnvironment.onSelectSource = { selectedSources.append($0) }
@@ -228,6 +230,13 @@ struct BridgeTests {
       server.controllerDidActivate(controller, client: nil)
     case "activation-masks-secure":
       IMKTestEnvironment.currentSource = hans
+    case "panel-client":
+      // Raycast or Alfred leaves another app frontmost while its field has the input method.
+      IMKTestEnvironment.currentSource = hans
+      controller.activeClientBundleID = "com.raycast.macos"
+      server.controllerDidActivate(controller, client: nil)
+      steps["front-app-activated"] = { server.testAppDidActivate(pid: 101, bundle: "example.first") }
+      steps["panel-reactivated"] = { server.controllerDidActivate(controller, client: nil) }
     default:
       break
     }
@@ -331,6 +340,12 @@ struct BridgeTests {
     }
     check.schedule(deadline: .now(), repeating: .milliseconds(10))
     check.setEventHandler {
+      for (name, step) in steps where FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/" + name) {
+        try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/" + name)
+        steps[name] = nil
+        step()
+        IMKTestEnvironment.signal(name + "-ready")
+      }
       if (scenario == "same-app-recycle" || scenario == "helper-xpc-bundle-match"), !recycledTriggered,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/recycle") {
         recycledTriggered = true
@@ -581,6 +596,9 @@ struct BridgeTests {
                      "unexpected back-to-back inserts: \(controller.inserted)")
       case "normal", "async-not-found-caret", "withdrawn-then-reactivated", "same-proxy-becomes-editable":
         precondition(controller.inserted == ["final"] && recycled.inserted.isEmpty, "expected one insert for \(scenario)")
+      case "panel-client":
+        precondition(controller.inserted == ["panel", "panel-again"] && recycled.inserted.isEmpty,
+                     "expected two panel inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
       default:
         precondition(controller.inserted.isEmpty && recycled.inserted.isEmpty,
                      "expected zero inserts for \(scenario), got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
@@ -590,6 +608,42 @@ struct BridgeTests {
     }
     check.resume()
     withExtendedLifetime(check) { dispatchMain() }
+  }
+
+  private static func step(_ name: String) {
+    IMKTestEnvironment.signal(name)
+    IMKTestEnvironment.consume(name + "-ready")
+  }
+
+  private static func runDelivery(_ scenario: String) throws {
+    func prepare(_ id: UUID, switchNow: Bool = false, started: TimeInterval? = nil) throws -> IMKReply {
+      try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: "example.first",
+                                          switchNow: switchNow, recordingStarted: started))
+    }
+    func commit(_ id: UUID, _ text: String) throws -> IMKReply {
+      try IMKSocket().exchange(IMKRequest(operation: .commit, session: id, text: text))
+    }
+    let id = UUID()
+    switch scenario {
+    case "panel-client":
+      // The panel had the input method before recording started.
+      let first = try prepare(id, started: ProcessInfo.processInfo.systemUptime)
+      precondition(first.ok, "panel prepare: \(first)")
+      let inserted = try commit(id, "panel")
+      precondition(inserted.ok && inserted.reason == "inserted", "panel: \(inserted)")
+      // A client that predates the frontmost app's activation is stale.
+      step("front-app-activated")
+      let stale = try prepare(UUID(), started: ProcessInfo.processInfo.systemUptime)
+      precondition(!stale.ok && stale.reason == "focus_changed", "stale panel: \(stale)")
+      step("panel-reactivated")
+      let next = UUID()
+      let again = try prepare(next, started: ProcessInfo.processInfo.systemUptime)
+      precondition(again.ok, "panel prepare again: \(again)")
+      let second = try commit(next, "panel-again")
+      precondition(second.ok && second.reason == "inserted", "panel again: \(second)")
+    default:
+      fatalError("Unknown delivery scenario \(scenario)")
+    }
   }
 
   private static func runClient(scenario: String) {
@@ -681,6 +735,11 @@ struct BridgeTests {
         precondition(prep2.ok, "prep2 failed: \(prep2)")
         let commit2 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id2, text: "second"))
         precondition(commit2.ok && commit2.reason == "inserted", "commit2 failed: \(commit2)")
+        return
+      }
+
+      if scenario == "panel-client" {
+        try runDelivery(scenario)
         return
       }
 

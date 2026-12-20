@@ -70,6 +70,7 @@ for scenario in \
   secure \
   reentrant \
   cancel \
+  panel-client \
   untrusted; do
   echo "IMK $scenario"
   rm -f "$root/done" "$root/recycle" "$root/recycled" "$root/deactivate" "$root/deactivated" \

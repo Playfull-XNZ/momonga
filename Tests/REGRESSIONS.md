@@ -63,6 +63,7 @@
 | `P2-A1-P2-7` | 性质 | 从实际写入至确认结束标记正在插入，期间更换代理不重复提交 | controller · checkReentry、checkIntegrated，core · commitOwnership、unconfirmedInsertion |
 | `P2-A1-P2-10` | 性质 | 还原前手选 ABC、其他中文模式或第三方输入源，立即及延迟恢复均不得覆盖用户选择 | controller · checkIntegrated，imk-bridge · manual-abc-before-restore、manual-abc-before-commit |
 | `V2-T2-1` | 性质 | 听写套接字放在共享的 /tmp 时，另一个账户可先建同名文件夹，本账户的输入法从此无法监听。套接字移到本账户的临时文件夹，只有本账户可写，原有的双向签名校验不变 | imk-bridge · BridgeProperties.checkSocketLocation、wrong-server |
+| `V2-T2-2` | 性质 | Raycast、Alfred 等不激活的面板不会成为前台应用，终稿因此送不进面板。已在小飞鼠时，绑定开始录音前小飞鼠正在服务的那个输入框，且它须晚于前台应用的激活。早于前台激活的旧面板客户端仍被拒绝 | imk-bridge · panel-client、spotlight-overlay-rejected |
 
 ## 快捷键、语音服务和本地模型
 
