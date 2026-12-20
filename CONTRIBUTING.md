@@ -4,6 +4,8 @@ Build both components from the [repository root](docs/guide.md#构建与测试).
 
 ## Testing
 
+Command Line Tools for macOS 27 do not ship the SwiftUI macro plugin, so the companion fails to compile with “plugin for module 'SwiftUIMacros' not found”. Build with Xcode, or point `SDKROOT` at an installed macOS 26 SDK, such as `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`.
+
 Normal Apple Development and Developer ID builds include both signed input method icons. The single picker in Experiments defaults to the flying squirrel. Changes take effect after restarting the Mac. For compile-only tests, `MOMONGA_SIGN_ID=-` stages just the default icon. To test a fixed 中 icon locally, set `MOMONGA_ICON=zhong` for both build scripts and tests. Release builds require the default flying squirrel and its signed 中 variant.
 
 For each architecture, keep both the release archive and the combined app bundles below 50,000,000 bytes each. Bundle size includes the embedded input method. Separately downloaded dictionaries and models are excluded.
