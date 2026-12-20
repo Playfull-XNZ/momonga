@@ -4,6 +4,7 @@ from http.client import HTTPConnection
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -72,6 +73,14 @@ class InboxTests(unittest.TestCase):
         body = json.dumps(data).encode()
         headers = [("Content-Type", "application/json"), ("Content-Length", str(len(body)))]
         headers.extend(("Idempotency-Key", key) for key in keys)
+        return self.request("/v1/reports", status, body=body, headers=headers)[0]
+
+    def post_from(self, data, *addresses, status=201, key=None):
+        body = json.dumps(data).encode()
+        headers = [("Content-Type", "application/json"), ("Content-Length", str(len(body)))]
+        headers.extend(("X-Real-IP", address) for address in addresses)
+        if key:
+            headers.append(("Idempotency-Key", key))
         return self.request("/v1/reports", status, body=body, headers=headers)[0]
 
     def test_retries_do_not_duplicate_extend_or_evict_reports(self):
@@ -509,6 +518,116 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.inbox.db.execute("SELECT count(*), min(created) FROM reports").fetchone(), (105, now))
         key = str(uuid.uuid4())
         self.assertEqual(self.post_keyed(SAMPLE, key), self.post_keyed(SAMPLE, key))
+
+    def test_feedback_description(self):
+        details = "切换到备忘录后没有出字。\n<script>alert(1)</script> & “引号” \u2028 😀"
+        data = {**MANUAL, "feedback": {**MANUAL["feedback"], "details": details}}
+        path = self.submit(data)
+        body, _ = self.request(path + ".json", 200, auth=self.auth)
+        self.assertEqual(json.loads(body), data)
+        page = self.request(path, 200, auth=self.auth)[0].decode()
+        self.assertIn("用户的描述", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp;", page)
+        self.assertNotIn("<script", page)
+        self.assertIn("附说明", self.request("/", 200, auth=self.auth)[0].decode())
+        self.submit({**data, "feedback": {**data["feedback"], "details": "😀" * report.DETAILS}})
+        for bad in ("", "a" * (report.DETAILS + 1), "tab\there", "line\r\n", "nul\x00", "del\x7f",
+                    "next\x85line", "rtl\u202eevil", "iso\u2066late", None, 1, [], {}):
+            with self.subTest(details=bad):
+                changed = {**data, "feedback": {**data["feedback"], "details": bad}}
+                self.request("/v1/reports", 400, body=json.dumps(changed).encode())
+        raw = json.dumps({**data, "feedback": {**data["feedback"], "details": "x"}})
+        self.request("/v1/reports", 400, body=raw.replace('"details": "x"', '"details": "\\ud800"').encode())
+        self.request("/v1/reports", 400, body=raw.replace('"details":', '"details": "y", "details":').encode())
+        self.request("/v1/reports", 400, body=json.dumps({**MANUAL, "details": details}).encode())
+        self.request("/v1/reports", 400, body=json.dumps({**SAMPLE, "feedback": data["feedback"]}).encode())
+        self.assertEqual(self.inbox.db.execute("SELECT count(*) FROM reports").fetchone(), (2,))
+
+    def test_rate_limits_per_client_and_inbox(self):
+        rates = {"client": {"manual": 2, "automatic": 3}, "inbox": {"manual": 5, "automatic": 100}}
+        clock = [1000.0]
+        key = str(uuid.uuid4())
+        with patch.dict(server.RATES, rates), patch.object(server.time, "monotonic", side_effect=lambda: clock[0]):
+            first = self.post_from(MANUAL, "192.0.2.1", key=key)
+            self.post_from(MANUAL, "192.0.2.1")
+            self.post_from(MANUAL, "192.0.2.1", status=429)
+            # A retry of a stored report is answered and not counted.
+            self.assertEqual(self.post_from(MANUAL, "192.0.2.1", key=key), first)
+            self.post_from(SAMPLE, "192.0.2.1")
+            self.post_from(MANUAL, "::ffff:192.0.2.1", status=429)
+            # One host usually holds a whole IPv6 /64.
+            self.post_from(MANUAL, "2001:db8::1")
+            self.post_from(MANUAL, "2001:db8::ffff")
+            self.post_from(MANUAL, "2001:db8::2", status=429)
+            self.post_from(MANUAL, "2001:db8:0:1::1")
+            self.post_from(MANUAL, "198.51.100.7", status=429)
+            self.post_from(MANUAL, status=429)
+            for _ in range(3):
+                self.post_from(SAMPLE, "198.51.100.7")
+            self.post_from(SAMPLE, "198.51.100.7", status=429)
+            for bad in (("not-an-ip",), ("192.0.2.1:443",), ("",), ("192.0.2.1", "192.0.2.1")):
+                self.post_from(SAMPLE, *bad, status=400)
+            clock[0] += server.Limits.WINDOW
+            self.post_from(MANUAL, "198.51.100.7")
+            self.post_from(MANUAL, "192.0.2.1")
+            self.inbox.limits.sweep(clock[0])
+            # The inbox-wide manual window and the two clients that just reported.
+            self.assertEqual(len(self.inbox.limits.recent), 3)
+            clock[0] += server.Limits.WINDOW
+            self.inbox.next_cleanup = 0
+            self.inbox.service_actions()
+            self.assertEqual(self.inbox.limits.recent, {})
+            # Past the table size, new clients only meet the inbox-wide limit.
+            with patch.object(server, "TRACKED_CLIENTS", 1):
+                self.post_from(MANUAL, "192.0.2.1")
+                for _ in range(3):
+                    self.post_from(MANUAL, "203.0.113.5")
+        stored = (self.directory / "reports.sqlite3").read_bytes()
+        for address in (b"192.0.2.1", b"2001:db8", b"198.51.100.7", b"203.0.113.5"):
+            self.assertNotIn(address, stored)
+            self.assertNotIn(address, repr(self.inbox.limits.recent).encode())
+
+    def test_admin_can_delete_a_report(self):
+        key = str(uuid.uuid4())
+        with patch.dict(server.QUOTAS, manual=1):
+            raw = self.post_keyed(MANUAL, key)
+            path = "/reports/" + json.loads(raw)["id"]
+            other = self.submit()
+            self.post_keyed(MANUAL, str(uuid.uuid4()), status=429)
+            page = self.request(path, 200, auth=self.auth)[0].decode()
+            token = re.search(r'name="token" value="([0-9a-f]{64})"', page)[1]
+            form = urlencode({"token": token, "confirm": "1"}).encode()
+
+            def delete(target, status, body=form, auth=self.auth, extra=(), kind="application/x-www-form-urlencoded"):
+                headers = [("Content-Type", kind), ("Content-Length", str(len(body))), *extra]
+                return self.request(target + "/delete", status, body=body, auth=auth, headers=headers)[0]
+
+            delete(path, 401, auth=None)
+            delete(path, 401, auth="Basic wrong")
+            for header in (("Host", "example.invalid"), ("X-Forwarded-For", "203.0.113.9"),
+                           ("X-Real-IP", "203.0.113.9"), ("Forwarded", "for=203.0.113.9")):
+                delete(path, 403, extra=[header])
+            # Browsers attach cached credentials to cross-site form posts.
+            delete(path, 403, extra=[("Origin", "https://attacker.example")])
+            delete(path, 403, extra=[("Sec-Fetch-Site", "cross-site")])
+            delete(other, 403)
+            for body in (urlencode({"token": token}), urlencode({"token": token, "confirm": "0"}),
+                         urlencode({"token": token, "confirm": "1", "extra": "1"}),
+                         urlencode({"token": "é", "confirm": "1"}), "token=" + token + "&confirm=1&confirm=1"):
+                delete(path, 400, body=body.encode())
+            delete(path, 413, body=form + b"&" + b"a" * server.FORM_LIMIT)
+            delete(path, 415, kind="multipart/form-data")
+            self.request(path + ".json", 200, auth=self.auth)
+            html = delete(path, 200, extra=[("Origin", "null"), ("Sec-Fetch-Site", "same-origin")]).decode()
+            self.assertIn("报告已删除", html)
+            for route in (path, path + ".json"):
+                self.request(route, 404, auth=self.auth)
+            delete(path, 404)
+            self.request(other, 200, auth=self.auth)
+            self.assertNotIn(path.split("/")[-1], self.request("/", 200, auth=self.auth)[0].decode())
+            # The quota slot and the retry key are free again.
+            self.assertNotEqual(self.post_keyed(MANUAL, key), raw)
+        self.assertNotIn(raw, (self.directory / "reports.sqlite3").read_bytes())
 
     def test_no_insecure_defaults(self):
         for secret in (None, "", "password", " " * 64):
