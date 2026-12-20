@@ -38,7 +38,9 @@ final class DictationCoordinator: ObservableObject {
   private let setupUpdates: WanxiangUpdateManager?
   private var appearanceSave: Task<Void, Never>?
   @Published private(set) var rimeSupportsWordGuard: Bool = false
-  @Published var isRecording: Bool = false
+  @Published var isRecording: Bool = false {
+    didSet { keepDisplayAwake(isRecording) }
+  }
   @Published var isProcessing: Bool = false
   @Published private(set) var hotKeyConflicts: Set<HotKeySpec> = []
   var preferredHotKey: HotKeySpec {
@@ -69,6 +71,21 @@ final class DictationCoordinator: ObservableObject {
   // retry. Starting, retrying or cancelling replaces it, so a late callback holding an older
   // token can never touch the current work.
   private var sessionToken = UUID()
+  // The utterance that sleep, a lock or a user switch interrupted. It ends as a draft.
+  private var interruptedToken: UUID?
+  // Idle display sleep would lock the screen mid-sentence. Held while recording, and only then.
+  private var displayActivity: NSObjectProtocol?
+
+  private func keepDisplayAwake(_ awake: Bool) {
+    guard awake != (displayActivity != nil) else { return }
+    if awake {
+      displayActivity = ProcessInfo.processInfo.beginActivity(options: .idleDisplaySleepDisabled,
+                                                              reason: "Dictation is recording")
+    } else if let activity = displayActivity {
+      ProcessInfo.processInfo.endActivity(activity)
+      displayActivity = nil
+    }
+  }
   @Published var storageError: String?
   @Published private(set) var applyingConfiguration = false
   @Published private(set) var inputIcon: InputIconChoice?
@@ -193,6 +210,7 @@ final class DictationCoordinator: ObservableObject {
   var testStartCapture: (() async -> Void)?
   var testPrepared = 0
   var testWantsEscape: Bool { hotKeyManager.wantsEscape }
+  var testKeepsDisplayAwake: Bool { displayActivity != nil }
   func testHUDOffscreen() -> HUDViewModel {
     hud.testOffscreen = true
     return hud.viewModel
@@ -236,7 +254,8 @@ final class DictationCoordinator: ObservableObject {
   func testFinishRecording(_ prep: IMKPrepareResult, asr: ASRSession, activations: [pid_t], secure: Bool,
                            partial: String = "", deviceFailure: Bool = false, changedTarget: Bool = false,
                            stopTimer: TimerLimit? = nil, initialPolish: PolishMode = .raw,
-                           retention: [Bool] = [false], previewBeforeActivation: String? = nil) async -> HUDViewModel {
+                           retention: [Bool] = [false], previewBeforeActivation: String? = nil,
+                           interruption: NSNotification.Name? = nil) async -> HUDViewModel {
     settings.persistHistoryToDisk = retention.first ?? false
     settings.soundFeedbackEnabled = false
     settings.asrProvider = .appleSpeech
@@ -266,6 +285,11 @@ final class DictationCoordinator: ObservableObject {
     }
     if let stopTimer {
       testFireSafetyTimer(quietFor: stopTimer == .silence ? 30 : nil, stale: false)
+    } else if let interruption {
+      distributedCenter.post(name: interruption, object: nil)
+      for _ in 0..<50 where activeProcessingTask == nil && isRecordingSessionActive {
+        try? await Task.sleep(for: .milliseconds(2))
+      }
     } else {
       stopAndCommitSession()
     }
@@ -294,6 +318,7 @@ final class DictationCoordinator: ObservableObject {
     self.rimeSnapshot = snap
     self.rimeDraft = snap
     hud.applyAppearance(snap.appearance)
+    observeSleep(testCenter)
     observePreviewLoss()
     diagnostics?.context = { [weak self] in self?.diagnosticContext(scheme: nil) ?? .init() }
   }
@@ -338,7 +363,7 @@ final class DictationCoordinator: ObservableObject {
 
     storageError = store.settingsLoadError
     setupCallbacks()
-    observeSleep()
+    observeSleep(NSWorkspace.shared.notificationCenter)
     observePreviewLoss()
     registerConfiguredHotKey()
     refreshDictationPanel()
@@ -1163,17 +1188,16 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func observeSleep() {
-    let center = NSWorkspace.shared.notificationCenter
-    let cancelNames: [NSNotification.Name] = [
+  private func observeSleep(_ center: NotificationCenter) {
+    let interruptions: [NSNotification.Name] = [
       NSWorkspace.willSleepNotification,
       NSWorkspace.sessionDidResignActiveNotification,
       NSWorkspace.screensDidSleepNotification,
     ]
-    for name in cancelNames {
+    for name in interruptions {
       let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
         MainActor.assumeIsolated {
-          self?.cancelActiveSession()
+          self?.interruptSession()
           self?.hotKeyManager.resetTransientState()
         }
       }
@@ -1201,11 +1225,20 @@ final class DictationCoordinator: ObservableObject {
       forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
     ) { [weak self] _ in
       MainActor.assumeIsolated {
-        self?.cancelActiveSession()
+        self?.interruptSession()
         self?.hotKeyManager.resetTransientState()
       }
     }
     distributedObservers.append(lockObs)
+  }
+
+  /// Sleep, a lock, a closed lid, display sleep or a user switch: nobody is watching the cursor.
+  /// Recording stops, what was captured is transcribed and kept as a draft in history, and its
+  /// copyable card stays up for the user's return. Nothing is typed and no audio is kept.
+  private func interruptSession() {
+    guard isRecordingSessionActive || isProcessing else { return }
+    interruptedToken = sessionToken
+    if isRecordingSessionActive { stopAndCommitSession() }
   }
 
   private func applicationActivated(_ pid: pid_t, active: @autoclosure () -> Bool) {
@@ -1894,6 +1927,12 @@ final class DictationCoordinator: ObservableObject {
           audioDurationMs: stopRes.audioDurationMs, usage: usage, triggeredByFn: triggeredByFn)
       }
 
+      if self.interruptedToken == gen {
+        self.imkBridge.restore(prep)
+        finish(("interrupted", nil))
+        return
+      }
+
       if !prep.ok {
         let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
                                            expectedPID: targetPID, valid: canRetry)
@@ -2051,7 +2090,10 @@ final class DictationCoordinator: ObservableObject {
     usage: UsageMetrics?,
     triggeredByFn: Bool = false
   ) {
-    if let failure { recordFallback(failure.reason) }
+    if let failure {
+      // An interruption is not an insertion fault.
+      if failure.reason == "interrupted" { diagnostics?.record(.voiceFallback) } else { recordFallback(failure.reason) }
+    }
     let name = failure == nil ? prep.frontAppName : sessionTargetName
     let bundle = failure == nil ? prep.frontApp : sessionTargetBundle
     let record = DictationRecord(
@@ -2064,7 +2106,8 @@ final class DictationCoordinator: ObservableObject {
     guard let reason = failure?.reason else { return }
 
     // The editor may have accepted the text. Leave both the field and clipboard alone.
-    let copied = settings.autoCopyOnFallback && reason != "incomplete" && reason != "insert_unconfirmed" && copyText(final)
+    let copied = settings.autoCopyOnFallback && !["incomplete", "insert_unconfirmed", "interrupted"].contains(reason)
+      && copyText(final)
     let fnHint: String? = (triggeredByFn && (reason == "focus_changed" || reason == "no_client") && Self.fnUsage() != 0)
       ? L(
         "提示：检测到 Fn / 🌐 键仍绑定了系统功能，请在“系统设置 › 键盘”中将“按下 🌐 键时”设为“不执行任何操作”。",
@@ -2415,6 +2458,7 @@ final class DictationCoordinator: ObservableObject {
     switch reason {
     case "insert_unconfirmed": return L("请先检查输入框，未填入再复制", "Check the field before copying")
     case "incomplete": return L("识别中断，可复制草稿", "Recognition stopped · Copy draft")
+    case "interrupted": return L("听写被打断，可复制下方文字", "Dictation interrupted · Copy the text below")
     default: return copied ? L("未能填入，已复制", "Couldn't insert · Copied")
                            : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
     }

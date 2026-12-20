@@ -47,6 +47,7 @@ enum AudioLifecycleTests {
     historyRetention()
     await fnChords()
     await escapeWhileProcessing()
+    await systemInterruptions()
     secureInput()
     secureDuringFlush()
     await revokePendingPolish()
@@ -624,6 +625,7 @@ enum AudioLifecycleTests {
       precondition(press == [.press(.fnSpec, start)])
       owner.testShortcut(press)
       precondition(owner.isRecording && !vm.isPresented, "Fn showed the HUD before a chord could cancel it")
+      precondition(owner.testKeepsDisplayAwake)
       await wait(until: start + keyAt)
       let at = max(now(), start + keyAt)
       let cancel = keys.update(flags: fn, now: at, keyIdle: at - start - keyAt, source: .poll)
@@ -633,6 +635,7 @@ enum AudioLifecycleTests {
       await wait(until: start + 0.3)
       precondition(!vm.isPresented && vm.state == .hidden && !owner.isRecording && owner.history.isEmpty)
       precondition(owner.testPrepared == 0, "An Fn chord reached the input method")
+      precondition(!owner.testKeepsDisplayAwake)
     }
     // A hold and a quick tap still show the HUD, 150 ms after Fn went down.
     for tap in [false, true] {
@@ -646,8 +649,9 @@ enum AudioLifecycleTests {
       guard case .recording(_, let locked, _) = vm.state, vm.isPresented, locked == tap else {
         preconditionFailure("Fn hold or tap did not show the HUD")
       }
-      precondition(owner.testPrepared == (tap ? 2 : 1))
+      precondition(owner.testPrepared == (tap ? 2 : 1) && owner.testKeepsDisplayAwake)
       owner.cancelActiveSession()
+      precondition(!owner.testKeepsDisplayAwake)
     }
     print("Fn: chords stay silent and invisible, holds and taps show the HUD within 150 ms")
   }
@@ -679,6 +683,46 @@ enum AudioLifecycleTests {
     _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript(), activations: [], secure: false)
     precondition(commits == 1 && owner.history.count == 1 && !owner.testWantsEscape)
     print("Escape: cancels recognition and polishing without a later insert, then returns to the app")
+  }
+
+  // Sleep, lock, display sleep or a user switch keeps the words as a draft, instead of
+  // discarding them or typing into a Mac nobody is watching.
+  @MainActor private static func systemInterruptions() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let names = [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                 NSWorkspace.sessionDidResignActiveNotification, Notification.Name("com.apple.screenIsLocked")]
+    for name in names {
+      for processing in [false, true] {
+        var commits = 0
+        let bridge = IMKBridgeClient(testExchange: { request in
+          if request.operation == .commit { commits += 1 }
+          return IMKReply()
+        })
+        let center = NotificationCenter()
+        let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testCenter: center,
+                                         testStore: SettingsStore(base: home))
+        owner.settings.autoCopyOnFallback = true
+        let board = owner.testPasteboard
+        defer { board.releaseGlobally() }
+        board.setString("original", forType: .string)
+        let text = "锁屏前说完的话"
+        let asr = Transcript {
+          if processing { center.post(name: name, object: nil) }
+          return text
+        }
+        let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
+                                                 secure: false, interruption: processing ? nil : name)
+        precondition(commits == 0, "Typed into an unattended Mac after \(name.rawValue)")
+        guard case .fallback(_, text, _, _, false, false, false) = vm.state, vm.isPresented,
+              let record = owner.history.first, record.finalText == text, !record.delivered,
+              board.string(forType: .string) == "original", !owner.isProcessing else {
+          preconditionFailure("Lost the draft after \(name.rawValue)")
+        }
+      }
+    }
+    print("Interruptions: sleep, lock, display sleep and user switch keep a copyable draft and type nothing")
   }
 
   @MainActor private static func historyRetention() {
