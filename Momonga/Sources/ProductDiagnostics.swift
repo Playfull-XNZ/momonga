@@ -115,6 +115,31 @@ struct DiagnosticReport: Encodable, Sendable {
   }
 }
 
+extension DiagnosticReport.Context {
+  /// What was set up when something failed. During a dictation, pass the
+  /// settings it started with.
+  init(scheme: PinyinScheme?, recording: Bool, processing: Bool, settings: AppSettings) {
+    self.init()
+    switch scheme {
+    case .wanxiang: self.scheme = .wanxiang
+    case .ice: self.scheme = .rimeIce
+    case nil: break
+    }
+    stage = recording ? .recording : processing ? .processing : .idle
+    if settings.dictationEnabled {
+      stream = settings.inlineLivePreview && settings.asrProvider.isStreaming
+      polish = settings.polishMode != .raw
+      switch settings.asrProvider {
+      case .doubao: voice = .doubao
+      case .appleSpeech: voice = .apple
+      case .qwenMLX: voice = .qwen
+      case .openAICompatible: voice = .openAI
+      case .dashscopeRealtime: voice = .dashscope
+      }
+    }
+  }
+}
+
 /// Keeps the last two minutes of typed events in memory for a report the user
 /// chooses to preview and send, or to export. Nothing is sent automatically.
 @MainActor
