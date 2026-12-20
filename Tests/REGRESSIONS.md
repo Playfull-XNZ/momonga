@@ -103,6 +103,14 @@
 | `P2-A4-P2-3` | 性质 | 卸载中模型行保持不可重装，观察者收到状态变化 | core · updateGates |
 | `P2-A4-P2-4`、`P2-A4-P2-5`、`P2-A4-P2-7`、`P3-A4-P1-1` | 性质 | 更新、检查和下载期间，恢复、导入、悬停和引导退出状态一致。首次探测前不误报离线 | core · updateGates、routes |
 | `P2-A3-P2-4` | 性质 | 手工操作可抢占静默任务，已取消任务不能覆盖新结果 | core · silentUpdates |
+| `V2-T7-1` | 复现（9b36800 失败） | 另一版本写入的同步文件含本机不认识的设置、字段或顶层键时，同步不再整体停止。认识的设置照常应用，其余留在文件夹里，状态如实说明 | sync · ProfileSyncTests.versionSkew、ProfilePreferencesTests.invalidProfiles、compatibility |
+| `V2-T7-2` | 复现（9b36800 失败） | 某台 Mac 的同步文件损坏、无法读取或仍在下载时，只跳过并报告这个文件，其余照常合并 | sync · ProfileSyncTests.corruptPeer、threeMacs，ProfileFilesTests |
+| `V2-T7-3` | 复现（9b36800 失败） | 恢复默认和导入备份默认只作用于本机，其他 Mac 不跟随。之后两边的新改动照常同步，选择全部 Mac 时才共享 | sync · ProfileSyncTests.localReset |
+| `V2-T7-4` | 复现（9b36800 失败） | 一台 Mac 保持不了收到的值（例如缺少字体）时，不再把本机的值发回去，两台 Mac 不再来回改写。共享值再变时重新尝试 | sync · ProfileSyncTests.valueThatDoesNotStick |
+| `V2-T7-5` | 复现（9b36800 失败） | 迁移助理或克隆磁盘复制了设备 ID。本机记录到了其他硬件上，或自己的文件里出现没见过的内容时换新 ID，同一项的不同改动列为冲突，同步不再永久停止 | sync · ProfileSyncTests.copiedDevice、statusAndIdentity，ProfileMergeTests |
+| `V2-T7-6` | 复现（9b36800 失败） | 一台 Mac 删除词条后，另一台 Mac 更晚明确添加同一个词时保留它。延迟到达的旧副本仍不能恢复已删除的词 | sync · ProfileSyncTests.laterReAdd、threeMacs，ProfileMergeTests |
+| `V2-T7-7` | 复现（9b36800 失败） | 冲突未决时在本机直接修改该项，修改会同步出去并结束冲突，不再被悄悄丢弃 | sync · ProfileSyncTests.changeDuringConflict |
+| `V2-T7-8` | 审阅 9b36800 代码 | 同步连续出错时从 30 秒起倍增，最长 30 分钟再试。状态文字只在权限被拒时提到权限，其他错误说明实际原因和下一步 | sync · ProfileSyncServiceTests |
 
 ## 后续改动的回归点
 

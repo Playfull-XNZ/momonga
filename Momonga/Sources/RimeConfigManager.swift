@@ -899,6 +899,11 @@ final class RimeConfigManager: Sendable {
     }
   }
 
+  /// Keeps a reset or import on this Mac, or lets the next sync share it.
+  func keepProfileLocal(_ keep: Bool) throws {
+    try RimeDirectoryLock.withLock(at: rimeDir) { try ProfileSync.keepLocal(root: rimeDir, keep) }
+  }
+
   func syncDisplayPath(_ folder: URL) -> String {
     if folder.path == cloudRoot.appendingPathComponent("RimeSync").path {
       return L("iCloud 云盘中的原同步文件夹", "Existing folder in iCloud Drive")
@@ -931,6 +936,8 @@ final class RimeConfigManager: Sendable {
         try Data().write(to: autoSyncPauseFile, options: .atomic)
         return .saved
       case .disconnect:
+        // Withdraw this Mac's name from the folder. Documents and merged results stay.
+        if let folder = current.folder { try? ProfileSync.leave(root: rimeDir, folder: folder) }
         let old = try String(contentsOf: installationYAMLURL, encoding: .utf8)
         try RimeSyncConfiguration.disconnecting(old).write(to: installationYAMLURL, atomically: true, encoding: .utf8)
         try? FileManager.default.removeItem(at: syncReceipt)
