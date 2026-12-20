@@ -48,6 +48,8 @@ final class HUDViewModel: ObservableObject {
   @Published fileprivate(set) var appearance = CandidateAppearance()
   @Published var state: HUDVisualState = .hidden
   @Published var isPresented = false
+  /// A short line above the pill, such as which microphone stands in for the chosen one.
+  @Published var notice: String?
   var fallbackCardSize: CGSize = .zero
   let wave = WaveformModel()
 
@@ -114,6 +116,7 @@ final class WaveformModel {
 final class DictationHUDPanel: NSPanel {
   let viewModel = HUDViewModel()
   private var generation = 0
+  private var noticeID = UUID()
 
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
@@ -171,6 +174,17 @@ final class DictationHUDPanel: NSPanel {
       startedAt: startedAt
     )
     if next != viewModel.state { viewModel.state = next }
+  }
+
+  /// Shows `text` above the recording or thinking pill for a few seconds.
+  func showNotice(_ text: String, seconds: TimeInterval = 4) {
+    let id = UUID()
+    noticeID = id
+    viewModel.notice = text
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+      guard let self, self.noticeID == id else { return }
+      self.viewModel.notice = nil
+    }
   }
 
   func updateAudioLevel(_ level: Float) {
@@ -239,6 +253,7 @@ final class DictationHUDPanel: NSPanel {
     let token = generation
     ignoresMouseEvents = true
     viewModel.fallbackCardSize = .zero
+    viewModel.notice = nil
     guard isVisible else {
       viewModel.state = .hidden
       viewModel.isPresented = false

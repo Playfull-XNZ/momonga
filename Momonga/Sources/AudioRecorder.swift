@@ -4,6 +4,7 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+import IOKit
 
 // MARK: - Audio Models
 
@@ -317,24 +318,28 @@ final class AudioRecorder {
         "Microphone unavailable. Reconnect it or choose another in Speech Recognition.")])
   }
 
-  // Only “System Default” leaves device selection to the audio engine.
+  // Only “System Default” leaves device selection to the audio engine. When the chosen input is
+  // missing, or there is no usable built-in mic, the system default stands in and is bound, so
+  // the caller can name it and a later default change cannot switch it silently.
   private static func resolveTargetDevice(
     preference: AudioInputPreference, preferredUID: String
-  ) throws -> AudioInputDevice? {
-    switch preference {
-    case .systemDefault: return nil
-    case .specific:
-      guard !preferredUID.isEmpty,
-            let device = availableInputDevices().first(where: { $0.id == preferredUID }) else { throw deviceUnavailable }
-      return device
-    case .preferBuiltIn:
-      let devices = availableInputDevices()
-      if let builtIn = devices.first(where: { $0.isBuiltIn }) { return builtIn }
-      guard let id = defaultInputDeviceID(),
-            let device = devices.first(where: { $0.deviceID == id && !$0.isVirtual }),
-            transportType(of: id) != kAudioDeviceTransportTypeUnknown else { throw deviceUnavailable }
-      return device
-    }
+  ) throws -> (device: AudioInputDevice, standIn: Bool)? {
+    if preference == .systemDefault { return nil }
+    let lidClosed = isLidClosed()
+    let devices = availableInputDevices().filter { !($0.isBuiltIn && lidClosed) }
+    let chosen = preference == .specific ? devices.first { $0.id == preferredUID } : devices.first { $0.isBuiltIn }
+    if let chosen { return (chosen, false) }
+    let defaultID = defaultInputDeviceID()
+    guard let standIn = devices.first(where: { $0.deviceID == defaultID }) ?? devices.first else { throw deviceUnavailable }
+    return (standIn, true)
+  }
+
+  // A closed lid disconnects the built-in mic, which can stay listed and even stay the default.
+  private static func isLidClosed() -> Bool {
+    let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    defer { IOObjectRelease(root) }
+    let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+    return state?.takeRetainedValue() as? Bool ?? false
   }
 
   private static func matches(_ device: AudioInputDevice, on input: AVAudioInputNode) -> Bool {
@@ -364,6 +369,7 @@ final class AudioRecorder {
     let format: AVAudioFormat
     let boundDevice: AudioInputDevice?
     let activeDevice: AudioDeviceID?
+    let standIn: Bool
   }
 
   private static func discoverInput(preference: AudioInputPreference, preferredUID: String) throws -> Input {
@@ -371,9 +377,9 @@ final class AudioRecorder {
     let engine = AVAudioEngine()
     let input = engine.inputNode
     // Bind before requesting the format to avoid activating a Bluetooth headset.
-    if let target, !bind(target, to: input) { throw deviceUnavailable }
-    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0),
-                 boundDevice: target, activeDevice: target?.deviceID ?? defaultInputDeviceID())
+    if let target, !bind(target.device, to: input) { throw deviceUnavailable }
+    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0), boundDevice: target?.device,
+                 activeDevice: target?.device.deviceID ?? defaultInputDeviceID(), standIn: target?.standIn == true)
   }
 
   // Completion, cancellation, stop and timeout all consume the same waiter
@@ -393,8 +399,10 @@ final class AudioRecorder {
   @MainActor private static var discovering = false
   private var startup: Startup?
 
+  /// Returns the input that stands in for an unavailable choice, so the caller can name it.
+  @discardableResult
   @MainActor func start(preference: AudioInputPreference = .preferBuiltIn, preferredUID: String = "",
-                        timeout: TimeInterval = 3, isCurrent: () -> Bool = { true }) async throws {
+                        timeout: TimeInterval = 3, isCurrent: () -> Bool = { true }) async throws -> AudioInputDevice? {
     try Task.checkCancellation()
     let unavailable = NSError(domain: "AudioRecorder", code: -3, userInfo: [NSLocalizedDescriptionKey:
       L("麦克风暂未响应，请稍后重试。", "The microphone isn't responding. Try again shortly.")])
@@ -421,6 +429,7 @@ final class AudioRecorder {
     guard !Task.isCancelled, startup === pending, isCurrent() else { throw CancellationError() }
     guard DispatchTime.now() < deadline else { throw unavailable }
     try beginRecording(setup)
+    return setup.standIn ? setup.boundDevice : nil
   }
 
   private func beginRecording(_ setup: Input) throws {

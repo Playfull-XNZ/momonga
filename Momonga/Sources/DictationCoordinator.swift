@@ -73,6 +73,8 @@ final class DictationCoordinator: ObservableObject {
   private var sessionToken = UUID()
   // The utterance that sleep, a lock or a user switch interrupted. It ends as a draft.
   private var interruptedToken: UUID?
+  // The stand-in microphone the HUD last named.
+  private var announcedStandIn: String?
   // Idle display sleep would lock the screen mid-sentence. Held while recording, and only then.
   private var displayActivity: NSObjectProtocol?
 
@@ -205,9 +207,9 @@ final class DictationCoordinator: ObservableObject {
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
   let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
-  /// Stands in for microphone startup. `testPrepared` counts startups that reached the
-  /// recognizer and input method, which tests never touch.
-  var testStartCapture: (() async -> Void)?
+  /// Stands in for microphone startup and returns the stand-in input, if any. `testPrepared`
+  /// counts startups that reached the recognizer and input method, which tests never touch.
+  var testStartCapture: (() async -> AudioInputDevice?)?
   var testPrepared = 0
   var testWantsEscape: Bool { hotKeyManager.wantsEscape }
   var testKeepsDisplayAwake: Bool { displayActivity != nil }
@@ -1360,10 +1362,11 @@ final class DictationCoordinator: ObservableObject {
       }
       #if MOMONGA_TESTS
       guard let capture = self.testStartCapture else { preconditionFailure("Unexpected microphone startup") }
-      await capture()
+      let device = await capture()
       guard await self.waitOutFnChord(until: revealAt, id: id) else {
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
       }
+      self.announce(device, preference: currentSettings.audioInputPreference)
       self.testPrepared += 1
       return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
       #endif
@@ -1386,9 +1389,10 @@ final class DictationCoordinator: ObservableObject {
         }
       }
       // Capture immediately after discovery, before starting ASR or waiting for IMK.
+      let standIn: AudioInputDevice?
       do {
-        try await self.audioRecorder.start(preference: currentSettings.audioInputPreference,
-                                           preferredUID: currentSettings.preferredMicUID) {
+        standIn = try await self.audioRecorder.start(preference: currentSettings.audioInputPreference,
+                                                     preferredUID: currentSettings.preferredMicUID) {
           self.isRecordingSessionActive && self.sessionToken == id && !self.abortIfSecure()
         }
         guard self.sessionToken == id, !Task.isCancelled, !self.abortIfSecure() else {
@@ -1407,6 +1411,7 @@ final class DictationCoordinator: ObservableObject {
       guard await self.waitOutFnChord(until: revealAt, id: id) else {
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
       }
+      self.announce(standIn, preference: currentSettings.audioInputPreference)
 
       // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
       let wantsInlineLive = currentSettings.inlineLivePreview && currentSettings.asrProvider.isStreaming
@@ -1479,6 +1484,17 @@ final class DictationCoordinator: ObservableObject {
     if settings.soundFeedbackEnabled { AudioFeedback.playStart() }
     hud.showRecording(isHandsFreeLocked: shortcutSession.handsFree, startedAt: sessionStartTime,
                       placement: settings.hudScreenPlacement)
+  }
+
+  /// Names the input that stands in for an unavailable choice, so it never switches silently.
+  /// The note returns whenever the stand-in changes, not on every recording.
+  private func announce(_ standIn: AudioInputDevice?, preference: AudioInputPreference) {
+    guard let standIn else { announcedStandIn = nil; return }
+    guard standIn.id != announcedStandIn else { return }
+    announcedStandIn = standIn.id
+    hud.showNotice(preference == .preferBuiltIn
+      ? L("没有可用的内建麦克风，改用“\(standIn.name)”", "No built-in mic available. Using \(standIn.name).")
+      : L("所选麦克风不可用，改用“\(standIn.name)”", "Chosen mic unavailable. Using \(standIn.name)."))
   }
 
   /// Keeps the recognizer and the input method untouched until an Fn chord had its chance to cancel.

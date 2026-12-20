@@ -18,6 +18,12 @@ struct DictationHUDView: View {
   var body: some View {
     VStack(spacing: 0) {
       Spacer(minLength: 0)
+      if let notice = vm.notice, pillMode != nil {
+        HUDNotice(text: notice, appearance: vm.appearance)
+          .padding(.bottom, 8)
+          .opacity(vm.isPresented ? 1 : 0)
+          .transition(.opacity)
+      }
       Group {
         if let mode = pillMode {
           VoicePill(mode: mode, appearance: vm.appearance, isPresented: vm.isPresented)
@@ -203,6 +209,25 @@ private struct VoicePill: View {
     .hudGlass(shape, appearance: appearance)
     .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.86), value: hasTrailingContent)
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: thinking)
+  }
+}
+
+/// A short line above the pill, such as which microphone stands in for the chosen one.
+private struct HUDNotice: View {
+  let text: String
+  let appearance: CandidateAppearance
+
+  var body: some View {
+    Text(text)
+      .font(.system(size: 12, weight: .medium))
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      .truncationMode(.middle)
+      .padding(.horizontal, 12)
+      .frame(height: 26)
+      .frame(maxWidth: HUDMetrics.maxPillWidth)
+      .hudGlass(RoundedRectangle(cornerRadius: appearance.cornerRadius(for: 26), style: .circular),
+                appearance: appearance, shadowRadius: 10, shadowY: 4)
   }
 }
 

@@ -46,6 +46,7 @@ enum AudioLifecycleTests {
     AudioPauseTests.run()
     historyRetention()
     await fnChords()
+    await microphoneStandIn()
     await escapeWhileProcessing()
     await systemInterruptions()
     secureInput()
@@ -603,7 +604,7 @@ enum AudioLifecycleTests {
     owner.settings.dictationEnabled = true
     owner.settings.soundFeedbackEnabled = false
     owner.settings.asrProvider = .appleSpeech
-    owner.testStartCapture = {}
+    owner.testStartCapture = { nil }
     let vm = owner.testHUDOffscreen()
     let fn = CGEventFlags.maskSecondaryFn
     func router() -> HotKeyRouter {
@@ -654,6 +655,42 @@ enum AudioLifecycleTests {
       precondition(!owner.testKeepsDisplayAwake)
     }
     print("Fn: chords stay silent and invisible, holds and taps show the HUD within 150 ms")
+  }
+
+  // A stand-in microphone is named above the pill, again whenever it changes, never silently.
+  @MainActor private static func microphoneStandIn() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: home))
+    owner.settings.dictationEnabled = true
+    owner.settings.soundFeedbackEnabled = false
+    owner.settings.asrProvider = .appleSpeech
+    let vm = owner.testHUDOffscreen()
+    func mic(_ name: String) -> AudioInputDevice {
+      AudioInputDevice(id: name, deviceID: 4, name: name, isBuiltIn: false, isBluetooth: false, isVirtual: false)
+    }
+    let runs: [(AudioInputPreference, AudioInputDevice?)] = [
+      (.specific, mic("USB")), (.specific, mic("USB")), (.specific, nil), (.preferBuiltIn, mic("USB")),
+      (.preferBuiltIn, mic("Desk")),
+    ]
+    var notices: [String?] = []
+    for (preference, standIn) in runs {
+      owner.settings.audioInputPreference = preference
+      owner.testStartCapture = { standIn }
+      let prepared = owner.testPrepared
+      owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)])
+      for _ in 0..<100 where owner.testPrepared == prepared { try? await Task.sleep(for: .milliseconds(2)) }
+      precondition(owner.testPrepared == prepared + 1 && owner.isRecording && vm.isPresented)
+      notices.append(vm.notice)
+      owner.cancelActiveSession()
+      precondition(vm.notice == nil)
+    }
+    let expected = [L("所选麦克风不可用，改用“USB”", "Chosen mic unavailable. Using USB."), nil, nil,
+                    L("没有可用的内建麦克风，改用“USB”", "No built-in mic available. Using USB."),
+                    L("没有可用的内建麦克风，改用“Desk”", "No built-in mic available. Using Desk.")]
+    precondition(notices == expected, "A stand-in microphone was not named: \(notices)")
+    print("Microphone: a stand-in input is named above the pill, again whenever it changes")
   }
 
   // Escape while recognizing or polishing cancels the work and any later insert.

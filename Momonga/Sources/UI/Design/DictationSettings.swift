@@ -201,13 +201,13 @@ struct MicrophonePickerRow: View {
     case .authorized:
       switch settings.audioInputPreference {
       case .preferBuiltIn:
-        return L("无内建麦克风时使用系统默认的实体麦克风", "Uses the default physical mic if no built-in mic is available")
+        return L("没有可用的内建麦克风时改用系统默认", "Uses the system default if no built-in mic is available")
       case .systemDefault:
         return L("跟随系统默认音频输入设备", "Follow macOS default audio input device")
       case .specific:
         return isSelectedMicDisconnected
-          ? L("请重新连接或选择其他麦克风", "Reconnect the selected mic or choose another.")
-          : L("始终使用所选麦克风", "Always use the selected microphone")
+          ? L("未连接，听写时暂用系统默认", "Not connected. Dictation uses the system default for now.")
+          : L("使用所选麦克风", "Uses the selected microphone")
       }
     case .notDetermined:
       return L("首次听写前需要授权", "Required before your first dictation")

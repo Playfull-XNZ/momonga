@@ -14,6 +14,7 @@ enum Device {
   static var wrongBinding = false
   static var reusedDeviceID = false
   static var failStart = false
+  static var lidClosed = false
   static var onPrepare: (() -> Void)?
   static var onInputNode: (() -> Void)?
 }
@@ -47,6 +48,12 @@ func AudioObjectGetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObje
   default: preconditionFailure("Unexpected selector")
   }
   return noErr
+}
+
+func IORegistryEntryCreateCFProperty(_ entry: io_registry_entry_t, _ key: CFString, _ allocator: CFAllocator?,
+                                     _ options: IOOptionBits) -> Unmanaged<CFTypeRef>? {
+  precondition(key as String == "AppleClamshellState")
+  return .passRetained((Device.lidClosed ? kCFBooleanTrue : kCFBooleanFalse) as CFTypeRef)
 }
 
 func AudioUnitSetProperty(_ unit: String, _ key: UInt32, _ scope: UInt32, _ bus: UInt32,
@@ -120,37 +127,49 @@ extension AudioRecorder {
   @MainActor static func checkSelectionOwnership() async throws {
     let probe = AudioRecorder()
     var failures: [String] = []
-    for inputs: [AudioDeviceID] in [[9], [4], [4, 7], [9, 7], [7, 4, 9]] {
+    let rank: [AudioDeviceID: Int] = [7: 0, 4: 1, 9: 3] // built-in, USB, virtual
+    for inputs: [AudioDeviceID] in [[9], [4], [7], [4, 7], [9, 7], [7, 4, 9]] {
       Device.inputs = inputs
       Device.defaultInput = inputs[0]
-      for failure in 0...2 {
-        Device.rejectBind = failure == 1
-        Device.wrongBinding = failure == 2
-        for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
-          for uid in ["", "input-4", "missing", "fixture"] {
-            let requested: AudioDeviceID?
-            switch preference {
-            case .preferBuiltIn: requested = inputs.contains(7) ? 7 : (inputs[0] == 4 ? 4 : nil)
-            case .specific: requested = inputs.first { ($0 == 9 ? "fixture" : "input-\($0)") == uid }
-            case .systemDefault: requested = nil
-            }
-            Device.events = []
-            Device.bound = []
-            let mayStart = preference == .systemDefault || (requested != nil && failure == 0)
-            do {
-              try await probe.start(preference: preference, preferredUID: uid)
-              if !mayStart || probe.boundDevice?.deviceID != requested || probe.activeDeviceID != (requested ?? inputs[0]) {
-                failures.append("\(preference) \(uid) \(inputs) failure=\(failure)")
+      for lidClosed in [false, true] {
+        Device.lidClosed = lidClosed
+        // A closed lid disconnects the built-in mic (7), even while it is listed or is the default.
+        let usable = inputs.filter { !(lidClosed && $0 == 7) }
+        let fallback = usable.contains(inputs[0]) ? inputs[0] : usable.min { rank[$0]! < rank[$1]! }
+        for failure in 0...2 {
+          Device.rejectBind = failure == 1
+          Device.wrongBinding = failure == 2
+          for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
+            for uid in ["", "input-4", "input-7", "missing", "fixture"] {
+              let chosen: AudioDeviceID?
+              switch preference {
+              case .preferBuiltIn: chosen = usable.first { $0 == 7 }
+              case .specific: chosen = usable.first { ($0 == 9 ? "fixture" : "input-\($0)") == uid }
+              case .systemDefault: chosen = nil
               }
-              probe.stop()
-            } catch {
-              precondition(!mayStart && !Device.events.contains("tap") && !Device.events.contains("start"))
-              precondition(probe.engine == nil && !error.localizedDescription.isEmpty)
+              // Without the chosen input, the system default stands in, bound and reported.
+              let standIn = preference == .systemDefault || chosen != nil ? nil : fallback
+              let requested = chosen ?? standIn
+              Device.events = []
+              Device.bound = []
+              let mayStart = preference == .systemDefault || (requested != nil && failure == 0)
+              do {
+                let reported = try await probe.start(preference: preference, preferredUID: uid)
+                if !mayStart || probe.boundDevice?.deviceID != requested ||
+                    probe.activeDeviceID != (requested ?? inputs[0]) || reported?.deviceID != standIn {
+                  failures.append("\(preference) \(uid) \(inputs) lid=\(lidClosed) failure=\(failure)")
+                }
+                probe.stop()
+              } catch {
+                precondition(!mayStart && !Device.events.contains("tap") && !Device.events.contains("start"))
+                precondition(probe.engine == nil && !error.localizedDescription.isEmpty)
+              }
             }
           }
         }
       }
     }
+    Device.lidClosed = false
     Device.inputs = [9]
     Device.defaultInput = 4
     Device.rejectBind = false
@@ -172,7 +191,7 @@ extension AudioRecorder {
       Device.wrongBinding = false
       Device.reusedDeviceID = false
     }
-    print("Microphone selection: missing UID, virtual default, built-in priority, failed bind, readback and recovery passed")
+    print("Microphone selection: stand-in for a missing choice or closed lid, built-in priority, failed bind, readback and recovery passed")
   }
 
   @MainActor static func checkStartup() async throws {
