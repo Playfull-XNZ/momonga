@@ -740,3 +740,61 @@ late_pid="$(cat "$stage/late.pid")"
 ! kill -0 "$live_pid" 2>/dev/null
 ! kill -0 "$late_pid" 2>/dev/null
 echo "Joint installer success, deploying-wait, launch-guard, lsregister, live-oldime, post-mv stop_ime and rollback-wait tests passed"
+
+# A 1.4.1 install updates to this version with its own, frozen swapper. Run that script
+# against this version's launch receipt: the new app must write `ready` and still be alive
+# at the swapper's one-second check, or 1.4.1 rolls the update back. The new input method
+# must also keep the flags the old swapper runs. It is never started here.
+for flag in --register-input-source --health-check --quit; do
+  grep -Fq "\"$flag\"" MomongaIME/sources/Main.swift || { echo "The 1.4.1 updater runs MomongaIME $flag" >&2; exit 1; }
+done
+cat > "$TMP/ack.swift" <<'SWIFT'
+import Foundation
+func L(_ zh: String, _ en: String) -> String { en }
+@main enum Receipt {
+  static func main() {
+    TrustedUpdate.acknowledgeLaunch()
+    // Stands in for the app staying open until the swap commits, or quitting at once.
+    if ProcessInfo.processInfo.environment["RECEIPT_EXIT_AT_ONCE"] == nil { Thread.sleep(forTimeInterval: 3) }
+  }
+}
+SWIFT
+swiftc -parse-as-library -larchive Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive}.swift \
+  "$TMP/ack.swift" -o "$TMP/receipt"
+legacy_swap() {
+  local stage="$1" id
+  id="$(uuidgen)"
+  mkdir -p "$stage/Applications/小飞鼠.app" "$stage/Input Methods/Momonga.app" "$stage/tmp"
+  touch "$stage/Applications/小飞鼠.app/old" "$stage/Input Methods/Momonga.app/old"
+  local app="$stage/Applications/小飞鼠.app" a="$stage/Applications/.momonga-update-$id" i="$stage/ime-stage/.update-$id"
+  mkdir -p "$a/next.app/Contents/MacOS" "$i/next.app/Contents/MacOS"
+  cp "$TMP/receipt" "$a/next.app/Contents/MacOS/Momonga"
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.momonga.test.receipt</string><key>CFBundleExecutable</key><string>Momonga</string></dict></plist>' \
+    > "$a/next.app/Contents/Info.plist"
+  printf '#!/bin/sh\necho "$*" >> "%s/ime.log"\nexit 0\n' "$stage" > "$i/next.app/Contents/MacOS/MomongaIME"
+  chmod +x "$i/next.app/Contents/MacOS/MomongaIME"
+  : > "$stage/lsreg.log"
+  TMPDIR="$stage/tmp/" LSREGISTER="$FAKE_LSREGISTER" LSREG_LOG="$stage/lsreg.log" STAGE="$stage" /bin/sh -c '
+    open() {
+      [ "$1" = -g ] || exit 2
+      if [ "$2" = "$app" ]; then
+        echo "$*" >> "$STAGE/open.log"
+        [ "$#" = 4 ] && return 0
+        [ "$3 $4 $5 $6" = "--args --background --momonga-update $id" ] || exit 2
+        "$app/Contents/MacOS/Momonga" --background --momonga-update "$id" &
+      fi
+    }
+    . "$8"' fixture "$app" "$stage/Input Methods/Momonga.app" "$a" "$i" "$id" 99999999 0 scripts/legacy/v1.4.1/swap.sh
+}
+stage="$TMP/legacy-commit"
+legacy_swap "$stage"
+[[ -x "$stage/Applications/小飞鼠.app/Contents/MacOS/Momonga" && ! -e "$stage/Applications/小飞鼠.app/old" ]]
+[[ -z "$(ls -A "$stage/Applications" | grep -v '^小飞鼠.app$')" && ! -e "$stage/ime-stage/.update-"* ]]
+grep -Fxq -- "--register-input-source" "$stage/ime.log"
+stage="$TMP/legacy-quit"
+if RECEIPT_EXIT_AT_ONCE=1 legacy_swap "$stage" 2>"$TMP/legacy-quit.log"; then
+  echo "The 1.4.1 swapper must roll back when the new app quits right after its receipt" >&2
+  exit 1
+fi
+[[ -e "$stage/Applications/小飞鼠.app/old" && "$(cat "$stage/Applications/.momonga-update-"*/state)" = rolled-back ]]
+echo "1.4.1 swapper: commits this version's launch receipt, rolls back an app that quits at once"
