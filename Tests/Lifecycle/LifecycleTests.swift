@@ -142,9 +142,9 @@ enum InstallerChecks {
     let app = root.appendingPathComponent("小飞鼠.app")
     try Fixture.bundle(app, version: "2.0.0", build: 18, binary: "Momonga")
 
-    // V2-T6-1: an install that started from 1.3.8 or 1.4.1 keeps its old input method
+    // V2-T6-1: an install that started from 1.3.8, 1.3.9 or 1.4.1 keeps its old input method
     // when the new app is dragged over the old one. It must be replaced from the app.
-    for old in [("1.3.8", 14), ("1.4.1", 17)] {
+    for old in [("1.3.8", 14), ("1.3.9", 15), ("1.4.1", 17)] {
       let home = root.appendingPathComponent("home-" + old.0)
       let log = Log()
       let installer = InputMethodInstaller(home: home, app: app, system: system(log))
@@ -185,6 +185,7 @@ enum InstallerChecks {
     _ = try await launchCheck("missing", installed: nil, expected: .notInstalled, replaced: false)
     _ = try await launchCheck("current", installed: ("2.0.0", 18), expected: .current, replaced: false)
     _ = try await launchCheck("old", installed: ("1.4.1", 17), expected: .replaced(previous: "1.4.1"), replaced: true)
+    _ = try await launchCheck("1.3.9", installed: ("1.3.9", 15), expected: .replaced(previous: "1.3.9"), replaced: true)
     _ = try await launchCheck("newer", installed: ("2.1.0", 19), expected: .replaced(previous: "2.1.0"), replaced: true)
     _ = try await launchCheck("rebuilt", installed: ("2.0.0", 17), expected: .replaced(previous: "2.0.0"), replaced: true)
     _ = try await launchCheck("damaged", installed: ("2.0.0", 18), damaged: true,
