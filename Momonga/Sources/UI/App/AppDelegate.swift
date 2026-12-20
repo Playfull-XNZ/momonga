@@ -214,7 +214,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       // Continue where the update was started. The result appears once it commits.
       openMainWindow(page: .general)
     } else if !TrustedUpdate.launchesInBackground(args) && !launchedAtLogin {
-      var page: StudioPage = .appearance
+      var page = Self.firstPage
       if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let p = StudioPage(rawValue: args[i + 1]) {
         page = p
       }
@@ -407,7 +407,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     ProductDiagnostics.shared.record(.settingsOpen)
     quitCheck?.cancel()
     quitCheck = nil
-    if let page { nav.selection = page }
+    if let page { nav.selection = page } else if window == nil { nav.selection = Self.firstPage }
     transition = AccessoryTransition()
     pendingAccessoryWork?.cancel()
     pendingAccessoryWork = nil
@@ -433,6 +433,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
   }
 
+  /// The window opens on the input page, which leads with the input method's status.
+  private static let firstPage = StudioPage.inputMethod
   private static let defaultWindowSize = NSSize(width: 980, height: 680)
   private static let minWindowSize = NSSize(width: 780, height: 540)
 
