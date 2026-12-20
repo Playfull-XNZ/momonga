@@ -117,6 +117,10 @@ func sign() throws {
   }
   let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
   let palette = unpackedStudio.appendingPathComponent("Contents/Resources/MomongaDictation.app")
+  // Updaters in 1.3.9 to 1.4.1 reject a release unless this inert bundle passes their checks.
+  guard try ReleaseVerifier.verifyPalette(palette, architecture: arch) == identity else {
+    throw ReleaseVerifier.rejected("The update stub does not match the companion app")
+  }
   let stagedIME = URL(fileURLWithPath: args[6])
   try ReleaseVerifier.run("/usr/bin/diff", ["-qr", stagedIME.path, embeddedIME.path])
   let alternate = try ReleaseVerifier.extractIconIME(from: unpackedStudio, identity: identity,

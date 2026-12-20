@@ -1797,12 +1797,13 @@ extension SquirrelInputController {
   var dictationSelectedRange: NSRange { client?.selectedRange() ?? .empty }
   var dictationDocumentLength: Int { client?.length() ?? NSNotFound }
 
-  func matchesDictation(_ text: String, in span: NSRange) -> Bool {
-    guard let client else { return false }
+  /// The editor's text in the span, or nil when the editor does not say.
+  func dictationText(in span: NSRange) -> String? {
+    guard let client else { return nil }
     let generation = updateGeneration
     let value = client.attributedSubstring(from: span)
-    return self.client === client && generation == updateGeneration
-      && value?.length == span.length && value?.string == text
+    guard self.client === client, generation == updateGeneration else { return nil }
+    return value?.string
   }
 
   // Used only when a source switch did not produce an activation. Both

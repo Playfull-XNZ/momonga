@@ -22,7 +22,7 @@ swiftc Tests/IMK/InputInventory.swift -o "$inventory/check"
 echo yes > "$inventory/ready"
 # Run every suite even after a failure, then report all failures together.
 # Pass suite names to run a subset, e.g. `bash Tests/run.sh controller sync`.
-suites=(bundles release instances input-sources core support-server fallback schemes imk-bridge palette controller continuous-input capsule appearance audio-devices local-asr scrollbars sync updates benchmark)
+suites=(bundles release instances input-sources core support-server fallback schemes imk-bridge controller continuous-input capsule appearance audio-devices local-asr scrollbars sync updates benchmark)
 [[ $# -eq 0 ]] || suites=("$@")
 failed=()
 for suite in "${suites[@]}"; do

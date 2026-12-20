@@ -688,7 +688,7 @@ extension SquirrelInputController {
           precondition(result == (geometry ? .sent(.document(length: 0)) : .notEditable))
           precondition(field.inserts == (geometry ? [text] : []))
           if case .sent(let anchor) = result {
-            precondition(anchor.confirmed(by: c, text: text, policy: .standard) { true })
+            precondition(anchor.receipt(by: c, text: text, policy: .standard) { true } == .arrived)
           }
         }
       }
