@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(mktemp -d /private/tmp/momonga-audio.XXXXXXXX)"
 trap 'rm -rf "$root"' EXIT
-# The fixture replaces the hardware APIs, never the recorder or ducker logic.
+# The fixture replaces the hardware APIs, never the recorder logic.
 cat Momonga/Sources/AudioRecorder.swift Tests/AudioDevices.swift > "$root/Devices.swift"
 swiftc -parse-as-library "$root/Devices.swift" -o "$root/probe"
 nm -u "$root/probe" > "$root/imports"

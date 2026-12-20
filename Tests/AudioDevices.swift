@@ -6,13 +6,7 @@ func L(_ chinese: String, _ english: String) -> String { english }
 enum Device {
   static var rate = 48000.0
   static var nextRate: Double?
-  static var output: AudioDeviceID = 5
-  static var volume: Float = 1
-  static var muted = false
-  static var writable = true
-  static var steps: Float = 8
   static var events: [String] = []
-  static var writes = 0
   static var bound: [AudioDeviceID] = []
   static var inputs: [AudioDeviceID] = [9]
   static var defaultInput: AudioDeviceID = 4
@@ -26,13 +20,7 @@ enum Device {
 
 func AudioObjectHasProperty(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>) -> Bool {
   if address.pointee.mSelector == kAudioDevicePropertyDeviceIsAlive { return id != 9 }
-  return address.pointee.mSelector != kAudioHardwareServiceDeviceProperty_VirtualMainVolume || Device.writable
-}
-
-func AudioObjectIsPropertySettable(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
-                                   _ writable: UnsafeMutablePointer<DarwinBoolean>) -> OSStatus {
-  writable.pointee = DarwinBoolean(Device.writable)
-  return noErr
+  return true
 }
 
 func AudioObjectGetPropertyDataSize(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
@@ -45,7 +33,6 @@ func AudioObjectGetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObje
                                 _ n: UInt32, _ query: UnsafeRawPointer?, _ size: UnsafeMutablePointer<UInt32>,
                                 _ data: UnsafeMutableRawPointer) -> OSStatus {
   switch address.pointee.mSelector {
-  case kAudioHardwarePropertyDefaultOutputDevice: data.storeBytes(of: Device.output, as: UInt32.self)
   case kAudioHardwarePropertyDefaultInputDevice: data.storeBytes(of: Device.defaultInput, as: UInt32.self)
   case kAudioHardwarePropertyDevices:
     for (i, device) in Device.inputs.enumerated() { data.storeBytes(of: device, toByteOffset: i * 4, as: UInt32.self) }
@@ -57,19 +44,8 @@ func AudioObjectGetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObje
   case kAudioDevicePropertyDeviceUID, kAudioDevicePropertyDeviceNameCFString:
     let uid = id == 9 && !Device.reusedDeviceID ? "fixture" : "input-\(id)"
     data.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee = .passRetained(uid as CFString)
-  case kAudioDevicePropertyMute: data.storeBytes(of: Device.muted ? 1 : 0, as: UInt32.self)
-  case kAudioHardwareServiceDeviceProperty_VirtualMainVolume: data.storeBytes(of: Device.volume, as: Float.self)
   default: preconditionFailure("Unexpected selector")
   }
-  return noErr
-}
-
-func AudioObjectSetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
-                                _ n: UInt32, _ query: UnsafeRawPointer?, _ size: UInt32,
-                                _ data: UnsafeRawPointer) -> OSStatus {
-  precondition(id == 5 && !Device.muted && Device.writable)
-  Device.volume = (data.load(as: Float.self) * Device.steps).rounded() / Device.steps
-  Device.writes += 1
   return noErr
 }
 
@@ -323,60 +299,12 @@ extension AudioRecorder {
   }
 }
 
-extension VolumeDucker {
-  static func checkLevels() {
-    for steps: Float in [4, 8, 16, 100] {
-      for ticks in 0...6 {
-        for mode in 0...4 {
-          let duck = VolumeDucker()
-          duck.queue.sync {
-            Device.steps = steps
-            Device.volume = 1
-            Device.muted = mode == 0
-            Device.output = 5
-            Device.writable = true
-            Device.writes = 0
-            duck.duckLocked()
-            for _ in 0..<ticks { duck.rampTimer?.fire() }
-            precondition(Device.writes == (mode == 0 ? 0 : ticks))
-            let ducked = Device.volume
-            switch mode {
-            case 1: Device.volume = 0
-            case 2: Device.muted = true
-            case 3:
-              Device.output = 0
-              Device.writable = false
-              duck.restoreLocked()
-              precondition(duck.pendingRestore?.deviceID == 5)
-              Device.writable = true
-              duck.retryWorkItem?.perform()
-            default: break
-            }
-            duck.restoreImmediately()
-            precondition(Device.volume == (mode == 1 ? 0 : mode == 2 ? ducked : 1))
-          }
-        }
-      }
-    }
-    var object: VolumeDucker? = VolumeDucker()
-    let released = { [weak object] in object == nil }
-    let queue = object!.queue
-    queue.sync {
-      object!.duckLocked()
-      object!.rampTimer?.fire()
-      object = nil
-    }
-    precondition(released() && Device.volume == 1)
-  }
-}
-
 @main enum AudioDevices {
   static func main() async throws {
     try await AudioRecorder.checkSelectionOwnership()
     try await AudioRecorder.checkStartup()
     try await AudioRecorder.checkDevices()
-    VolumeDucker.checkLevels()
-    print("Audio engine restart, device binding, volume quantization, mute, route retry and queue teardown passed")
+    print("Audio engine restart, device binding, route retry and queue teardown passed")
   }
 }
 enum WAVEncoder { static func encode(pcm16Mono: Data, sampleRate: UInt32) -> Data { preconditionFailure("Unexpected audio feedback") } }

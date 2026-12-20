@@ -51,7 +51,6 @@ final class DictationCoordinator: ObservableObject {
   private let hotKeyManager: HotKeyManager
   private let imkBridge: IMKBridgeClient
   private let audioRecorder = AudioRecorder()
-  private let volumeDucker = VolumeDucker()
   private let hud = DictationHUDPanel()
 
   private struct StartSessionOutcome {
@@ -362,14 +361,13 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  /// Called from `applicationWillTerminate` to ensure system audio volume and input source are restored synchronously.
+  /// Called from `applicationWillTerminate` to ensure the input source is restored synchronously.
   func prepareForTermination() {
     flushAppearance()
     let prepToRestore = preparedContext ?? inFlightPrep
     cancelActiveSession()
     hotKeyManager.unregisterMain()
     hotKeyManager.unregisterEscape()
-    volumeDucker.restoreImmediately()
     if let prep = prepToRestore {
       imkBridge.restoreSyncBestEffort(prep)
     }
@@ -1242,7 +1240,7 @@ final class DictationCoordinator: ObservableObject {
     quickInsertTestTask?.cancel()
     quickInsertTestTask = nil
 
-    // Reject Secure Event Input synchronously before sound, volume ducking, mic capture, or ASR.
+    // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
     guard audioGate.beginSession() else {
       shortcutSession = .idle
       hud.showFallback(
@@ -1287,7 +1285,6 @@ final class DictationCoordinator: ObservableObject {
     hotKeyManager.registerTemporaryEscape()
 
     if settings.soundFeedbackEnabled { AudioFeedback.playStart() }
-    if settings.duckVolumeWhileRecording { volumeDucker.duck() }
 
     hud.showRecording(
       partialText: "",
@@ -1598,7 +1595,6 @@ final class DictationCoordinator: ObservableObject {
     // finish cleanly before `asr.finish(...)` runs.
     let pendingStartTask = activeStartTask
     activeStartTask = nil
-    volumeDucker.restore()
     if settings.soundFeedbackEnabled { AudioFeedback.playStop() }
 
     // Synchronously flush recorder first (ensures all onPCMChunk calls have entered audioGate before draining).
@@ -1933,7 +1929,6 @@ final class DictationCoordinator: ObservableObject {
     audioGate.reset()
     inlineMarkedActive = false
     lastInlineMarkedText = ""
-    volumeDucker.restore()
     hotKeyManager.unregisterEscape()
     audioRecorder.stop()
     activeASR?.cancel()

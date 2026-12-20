@@ -165,13 +165,6 @@ struct VoicePage: View {
             icon: "speaker.wave.2",
             isOn: coordinator.binding(\.soundFeedbackEnabled)
           )
-          RowDivider(leading: 54)
-          ToggleRow(
-            title: L("录音时降低媒体音量", "Lower Media Volume While Recording"),
-            detail: L("听写期间自动降低其他音频音量，结束后恢复", "Temporarily lower other audio during dictation and restore it afterward"),
-            icon: "speaker.minus",
-            isOn: coordinator.binding(\.duckVolumeWhileRecording)
-          )
         }
       }
     }
