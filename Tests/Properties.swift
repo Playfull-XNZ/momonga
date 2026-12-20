@@ -320,7 +320,7 @@ enum Properties {
   private static func appearanceFormats(_ home: URL, original: CandidateAppearance) async throws {
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
     let defaults = CandidateAppearance()
-    precondition(defaults.mode == .system && defaults.accent == .blue)
+    precondition(defaults.mode == .system && defaults.accent == .system)
     precondition(defaults.shape == .capsule && defaults.glass == .regular)
 
     // The first native preferences file predates color, shape and glass controls.
@@ -334,7 +334,10 @@ enum Properties {
     try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
     try legacy.write(to: file)
     manager.migrateAppearanceIfNeeded()
-    precondition(manager.loadSnapshot().appearance == original)
+    // The file names no accent, so it keeps the blue it was shown in.
+    var shown = original
+    shown.accent = .blue
+    precondition(manager.loadSnapshot().appearance == shown)
 
     let fixture = home.appendingPathComponent("legacy")
     let backup = home.appendingPathComponent("legacy.zip")
@@ -371,7 +374,7 @@ enum Properties {
     let preview = try manager.previewBackup(from: backup, current: AppSettings())
     precondition(!preview.hasAppSettings && !preview.details.isEmpty)
     _ = try await manager.restoreBackup(preview).get()
-    precondition(manager.loadSnapshot().appearance == original)
+    precondition(manager.loadSnapshot().appearance == shown)
     precondition(!fm.fileExists(atPath: home.appendingPathComponent("Library/Rime").path))
   }
 

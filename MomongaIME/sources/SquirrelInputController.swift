@@ -147,6 +147,7 @@ final class SquirrelInputController: IMKInputController {
   private var cachedConfigID: ObjectIdentifier?
   private var pendingReadAhead = false
   private var cachedPagingBindings: [CapsulePagingKey: CapsulePagingBinding] = [:]
+  private var cachedRecognizerPatterns: [NSRegularExpression] = []
   private var observerTokens: [NSObjectProtocol] = []
   private var isDeactivating = false
 
@@ -244,26 +245,31 @@ final class SquirrelInputController: IMKInputController {
       let wasAscii = rimeAPI.get_option(session, "ascii_mode")
       var anyHandled = false
 
-      if trackedChanges.contains(.capsLock) {
-        // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
-        if processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue) {
-          anyHandled = true
+      // macOS shows its own indicator at the caret when Caps Lock changes,
+      // unless that is turned off. Never add a second one.
+      let hint = !trackedChanges.contains(.capsLock) || !Self.systemIndicatesCapsLock
+      announcingModeSwitch(hint) {
+        if trackedChanges.contains(.capsLock) {
+          // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
+          if processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue) {
+            anyHandled = true
+          }
         }
-      }
 
-      // Process releases first because some modifier releases arrive with the next keydown.
-      var buffer = [(keycode: UInt32, modifier: UInt32)]()
-      for flag in [NSEvent.ModifierFlags.shift, .control, .option, .command] where trackedChanges.contains(flag) {
-        let kc = rimeKeycode(for: flag)
-        if modifiers.contains(flag) {
-          buffer.append((keycode: kc, modifier: rimeModifiers))
-        } else {
-          buffer.insert((keycode: kc, modifier: rimeModifiers | kReleaseMask.rawValue), at: 0)
+        // Process releases first because some modifier releases arrive with the next keydown.
+        var buffer = [(keycode: UInt32, modifier: UInt32)]()
+        for flag in [NSEvent.ModifierFlags.shift, .control, .option, .command] where trackedChanges.contains(flag) {
+          let kc = rimeKeycode(for: flag)
+          if modifiers.contains(flag) {
+            buffer.append((keycode: kc, modifier: rimeModifiers))
+          } else {
+            buffer.insert((keycode: kc, modifier: rimeModifiers | kReleaseMask.rawValue), at: 0)
+          }
         }
-      }
-      for (keycode, modifier) in buffer {
-        if processKey(keycode, modifiers: modifier) {
-          anyHandled = true
+        for (keycode, modifier) in buffer {
+          if processKey(keycode, modifiers: modifier) {
+            anyHandled = true
+          }
         }
       }
 
@@ -293,9 +299,14 @@ final class SquirrelInputController: IMKInputController {
          (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
         keyChars = event.characters
       }
-      let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: keyChars?.first,
+      var rimeKeycode = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: keyChars?.first,
                                                          shift: modifiers.contains(.shift),
                                                          caps: modifiers.contains(.capsLock))
+      // Numpad digits pick from the candidates exactly like the top row. Without
+      // this, Wanxiang appends them to the input and Ice selects from Rime's page.
+      if (UInt32(XK_KP_0)...UInt32(XK_KP_9)).contains(rimeKeycode), !gridRows.isEmpty || hasRimeMenu {
+        rimeKeycode = rimeKeycode - UInt32(XK_KP_0) + UInt32(XK_0)
+      }
       if rimeKeycode != 0 {
         if handleDynamicCapsuleKey(rimeKeycode: rimeKeycode, modifiers: modifiers) {
           handled = true
@@ -609,38 +620,22 @@ final class SquirrelInputController: IMKInputController {
     )
     studio.target = self
 
-    let deploy = NSMenuItem(
-      title: app.menuLocalized("Deploy", en: "Reload", zhHans: "重新载入", appLanguage: lang),
-      action: #selector(deploy),
-      keyEquivalent: "`"
-    )
-    deploy.target = self
-    deploy.keyEquivalentModifierMask = [.control, .option]
-
-    let sync = NSMenuItem(
-      title: app.menuLocalized("Sync user data", en: "Sync Now", zhHans: "立即同步", appLanguage: lang),
-      action: #selector(syncUserData),
-      keyEquivalent: ""
-    )
-    sync.target = self
-
-    let configFolder = NSMenuItem(
-      title: app.menuLocalized("menu_open_config_folder", en: "Open Config Folder", zhHans: "打开配置文件夹", appLanguage: lang),
-      action: #selector(openRimeFolder),
-      keyEquivalent: ""
-    )
-    configFolder.target = self
-
     let menu = NSMenu()
     menu.addItem(studio)
     menu.addItem(.separator())
     menu.addItem(dictation)
     menu.addItem(history)
     menu.addItem(dictionary)
-    menu.addItem(.separator())
-    menu.addItem(deploy)
-    menu.addItem(sync)
-    menu.addItem(configFolder)
+    if state.syncEnabled {
+      let sync = NSMenuItem(
+        title: app.menuLocalized("Sync user data", en: "Sync Now", zhHans: "立即同步", appLanguage: lang),
+        action: #selector(syncUserData),
+        keyEquivalent: ""
+      )
+      sync.target = self
+      menu.addItem(.separator())
+      menu.addItem(sync)
+    }
 
     return menu
   }
@@ -661,16 +656,8 @@ final class SquirrelInputController: IMKInputController {
     NSApp.squirrelAppDelegate.openCompanion(page: nil)
   }
 
-  @objc func deploy() {
-    NSApp.squirrelAppDelegate.deploy()
-  }
-
   @objc func syncUserData() {
     NSApp.squirrelAppDelegate.syncUserData()
-  }
-
-  @objc func openRimeFolder() {
-    NSApp.squirrelAppDelegate.openRimeFolder()
   }
 
   /// Repack the current composition without asking an IMK client to mark or insert text.
@@ -751,6 +738,7 @@ private extension SquirrelInputController {
     cachedConfigID = nil
     pendingReadAhead = false
     cachedPagingBindings.removeAll()
+    cachedRecognizerPatterns.removeAll()
 
     if session != 0 {
       updateAppOptions()
@@ -1243,12 +1231,14 @@ private extension SquirrelInputController {
     cachedSchemaID = schemaId
     cachedConfigID = currentConfigID
     cachedPagingBindings = [:]
+    cachedRecognizerPatterns = []
     pendingReadAhead = false
     guard !schemaId.isEmpty, schemaId.first != ".",
           let schemaOpen = rimeAPI.schema_open, let configClose = rimeAPI.config_close else { return }
     var config = RimeConfig()
     guard schemaOpen(schemaId, &config) else { return }
     defer { _ = configClose(&config) }
+    cachedRecognizerPatterns = parseRecognizerPatterns(from: &config)
 
     if schemaId == "wanxiang", let getCString = rimeAPI.config_get_cstring,
        let language = getCString(&config, "grammar/language") {
@@ -1269,6 +1259,54 @@ private extension SquirrelInputController {
       }
     }
     cachedPagingBindings = bindings
+  }
+
+  // Deployment merges the preset's patterns into the schema, like key_binder.
+  private func parseRecognizerPatterns(from config: inout RimeConfig) -> [NSRegularExpression] {
+    guard let beginMap = rimeAPI.config_begin_map,
+          let next = rimeAPI.config_next,
+          let end = rimeAPI.config_end,
+          let getCString = rimeAPI.config_get_cstring else {
+      return []
+    }
+    var iterator = RimeConfigIterator()
+    guard beginMap(&iterator, &config, "recognizer/patterns") else { return [] }
+    defer { end(&iterator) }
+    var result: [NSRegularExpression] = []
+    while next(&iterator) {
+      // A pattern ICU cannot read only keeps the candidate bar's own handling.
+      guard let path = iterator.path, let pattern = getCString(&config, path),
+            let regex = try? NSRegularExpression(pattern: String(cString: pattern)) else { continue }
+      result.append(regex)
+    }
+    return result
+  }
+
+  /// Whether Rime's recognizer takes this key as part of what is being typed:
+  /// Ice's `v1` symbols, Wanxiang's `V` expressions, `R` amounts, `U` code
+  /// points and `N` dates, email addresses and URLs. librime asks this by
+  /// matching the input plus the key against recognizer/patterns, with the
+  /// match running to the end, so the candidate bar asks the same question.
+  private func continuesRecognizedInput(_ rimeKeycode: UInt32) -> Bool {
+    guard rimeKeycode > 0x20 && rimeKeycode < 0x7f, !cachedRecognizerPatterns.isEmpty,
+          let input = rimeAPI.get_input(session) else { return false }
+    let text = String(cString: input) + String(UnicodeScalar(UInt8(rimeKeycode)))
+    let length = text.utf16.count
+    return cachedRecognizerPatterns.contains { pattern in
+      guard let match = pattern.firstMatch(in: text, range: NSRange(location: 0, length: length)) else { return false }
+      return NSMaxRange(match.range) == length
+    }
+  }
+
+  /// Plain pinyin is typed as lowercase letters and the `'` separator only.
+  private var isPlainPinyinInput: Bool {
+    guard var byte = rimeAPI.get_input(session) else { return true }
+    while byte.pointee != 0 {
+      let char = UInt8(bitPattern: byte.pointee)
+      guard (0x61...0x7a).contains(char) || char == 0x27 else { return false }
+      byte += 1
+    }
+    return true
   }
 
   private func parseCapsulePagingBindings(from config: inout RimeConfig) -> [CapsulePagingKey: CapsulePagingBinding] {
@@ -1436,20 +1474,28 @@ private extension SquirrelInputController {
       return false
     }
     let hasShift = modifiers.contains(.shift)
+    // Keys the bar selects or moves with stay Rime's while they are part of what is being typed.
+    let isBarKey = (UInt32(XK_1)...UInt32(XK_9)).contains(rimeKeycode)
+      || [XK_minus, XK_equal, XK_plus].contains(Int32(rimeKeycode))
+      || cachedPagingBindings[CapsulePagingKey(keyval: Int32(rimeKeycode), shift: hasShift)] != nil
+    if isBarKey && continuesRecognizedInput(rimeKeycode) { return false }
     let theme = panel.activeTheme
     let visRows = max(2, theme.capsuleExpandRows)
-
-    // '=' or '+' (Shift+=) expands into Apple-style grid, then steps down ONE row per press.
-    if rimeKeycode == UInt32(XK_equal) || rimeKeycode == UInt32(XK_plus) {
-      stepGridRowDown(theme: theme, resetCol: true)
-      return true
-    }
 
     // Shifted keys bypass normal navigation but can still have paging bindings.
     func handleBindingOrPunctuation() -> Bool {
       if handleBoundCapsulePagingKey(rimeKeycode: rimeKeycode, hasShift: hasShift, theme: theme) { return true }
       if isPunctuationKey(rimeKeycode) { syncHighlightedCandidateToRime() }
       return false
+    }
+
+    // In plain pinyin, '=' or '+' (Shift+=) expands into Apple-style grid, then steps down
+    // ONE row per press, and '-' steps back. In any other composition, such as English
+    // with capitals ("C++"), these keys are Rime's unless the schema pages with them.
+    if rimeKeycode == UInt32(XK_equal) || rimeKeycode == UInt32(XK_plus) {
+      guard isPlainPinyinInput else { return handleBindingOrPunctuation() }
+      stepGridRowDown(theme: theme, resetCol: true)
+      return true
     }
     if hasShift { return handleBindingOrPunctuation() }
 
@@ -1475,6 +1521,7 @@ private extension SquirrelInputController {
       return true
 
     case XK_minus:
+      guard isPlainPinyinInput else { return handleBindingOrPunctuation() }
       stepGridRowUp(resetCol: true)
       return true
 
@@ -1543,6 +1590,9 @@ private extension SquirrelInputController {
       return false
 
     case XK_1...XK_9:
+      // A digit picks only from the active row. Past the row it does nothing, since
+      // Rime's page can hold a word the bar does not show. Rime gets a digit only
+      // when the composition has fewer candidates than that digit.
       guard gridRows.indices.contains(gridActiveRow) else { return false }
       let col = Int(rimeKeycode - UInt32(XK_1))
       if col >= gridRows[gridActiveRow].items.count {
@@ -1699,8 +1749,24 @@ private extension SquirrelInputController {
     guard let enableASCII = notification.object as? Bool else { return }
     guard session != 0 && rimeAPI.find_session(session) else { return }
 
-    rimeAPI.set_option(session, "ascii_mode", enableASCII)
+    announcingModeSwitch { rimeAPI.set_option(session, "ascii_mode", enableASCII) }
     rimeUpdate()
+  }
+
+  // Switching between Chinese and English with Shift, Caps Lock or an explicit
+  // request may show a short hint. Activation, app rules and schema loads change
+  // modes without one, and so does a request that leaves the mode as it was.
+  private func announcingModeSwitch(_ allowed: Bool = true, _ body: () -> Void) {
+    guard allowed, let panel = NSApp.squirrelAppDelegate.panel else { body(); return }
+    let wasAscii = rimeAPI.get_option(session, "ascii_mode")
+    panel.acceptingStatus(body)
+    if rimeAPI.get_option(session, "ascii_mode") == wasAscii { panel.discardPendingStatus() }
+  }
+
+  // macOS 14 and later show the input source and Caps Lock state at the caret
+  // unless this indicator is turned off.
+  static var systemIndicatesCapsLock: Bool {
+    CFPreferencesCopyAppValue("TSMLanguageIndicatorEnabled" as CFString, kCFPreferencesAnyApplication) as? Bool ?? true
   }
 
   private func reportASCIIMode(_: Notification) {

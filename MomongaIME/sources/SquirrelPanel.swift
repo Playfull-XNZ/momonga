@@ -20,6 +20,7 @@ final class SquirrelPanel: NSPanel {
   }
   private var pressedTarget: Target?
   weak var inputController: SquirrelInputController?
+  static var reducesMotion = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
   // A Rime page is indexed locally. A dynamically fetched grid uses global
   // candidate indices, even after duplicate display strings are filtered.
@@ -35,6 +36,9 @@ final class SquirrelPanel: NSPanel {
   private var statusMessage = ""
   private var visibleStatus = ""
   private var statusTimer: Timer?
+  // Rime reports every option change, including those made on activation, by
+  // app rules and by loading a schema. Only a switch the person makes shows.
+  private var acceptsStatus = false
 
   // The same browser can have two windows at the same line height.
   // Use the stable start of the preedit, not its growing right edge.
@@ -231,6 +235,8 @@ final class SquirrelPanel: NSPanel {
     animated: Bool = false
   ) {
     guard !rows.isEmpty else { showPendingStatusOrHide(); return }
+    // With Reduce Motion, the grid moves and expands in place.
+    let animated = animated && !Self.reducesMotion()
     beginCandidates()
     page = nil
     preeditLine.clear()
@@ -287,7 +293,21 @@ final class SquirrelPanel: NSPanel {
     ignoresMouseEvents = false
   }
 
+  /// Lets a switch made while `body` runs show its hint. Rime reports options
+  /// synchronously, so reports at any other time are dropped.
+  func acceptingStatus(_ body: () -> Void) {
+    let outer = acceptsStatus
+    acceptsStatus = true
+    defer { acceptsStatus = outer }
+    body()
+  }
+
+  func discardPendingStatus() {
+    statusMessage = ""
+  }
+
   func updateStatus(long longMessage: String, short shortMessage: String) {
+    guard acceptsStatus else { return }
     statusMessage = shortMessage.isEmpty ? longMessage : shortMessage
   }
 

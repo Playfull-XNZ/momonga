@@ -49,9 +49,9 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   var fontPoint = 16
   var capsuleShowChevron = true
   var hideMenuStatusIcon = true
-  var hideStatusPopup = true
+  var hideStatusPopup = false
   var mode: Mode = .system
-  var accent: Accent = .blue
+  var accent: Accent = .system
   var shape: Shape = .capsule
   var glass: Glass = .regular
 
@@ -133,13 +133,13 @@ extension CandidateAppearance {
     hideMenuStatusIcon = try values.decode(Bool.self, forKey: .hideMenuStatusIcon)
     hideStatusPopup = try values.decode(Bool.self, forKey: .hideStatusPopup)
     mode = try values.decodeIfPresent(Mode.self, forKey: .mode) ?? mode
+    // Files that name no accent were shown in blue, the default before the
+    // system accent. Keep them as they look instead of reading them as new.
     if try values.decodeIfPresent(String.self, forKey: .accent) == "custom" {
       let legacy = try decoder.container(keyedBy: LegacyKeys.self)
-      if let rgb = try legacy.decodeIfPresent(UInt32.self, forKey: .customRGB) {
-        accent = .nearest(to: rgb)
-      }
+      accent = try legacy.decodeIfPresent(UInt32.self, forKey: .customRGB).map { .nearest(to: $0) } ?? .blue
     } else {
-      accent = try values.decodeIfPresent(Accent.self, forKey: .accent) ?? accent
+      accent = try values.decodeIfPresent(Accent.self, forKey: .accent) ?? .blue
     }
     shape = try values.decodeIfPresent(Shape.self, forKey: .shape) ?? shape
     glass = try values.decodeIfPresent(Glass.self, forKey: .glass) ?? glass
