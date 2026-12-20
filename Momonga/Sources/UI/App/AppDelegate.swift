@@ -115,6 +115,11 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         updater.resumeSetup()
         if InputMethodInstaller.lastRepair == .busy { Self.repairInputMethod() }
         AppLifecycle.shared.refreshSwitchShortcut()
+        // The login item may have been changed in System Settings meanwhile.
+        Self.loginQueue.async {
+          let status = LoginItem.System.live.status()
+          Task { @MainActor in AppLifecycle.shared.loginItemChanged(status) }
+        }
       }
       .store(in: &cancellables)
     updater.resumeSetup()

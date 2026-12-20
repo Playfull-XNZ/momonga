@@ -509,8 +509,10 @@ enum ResidencyChecks {
     }
     let reasons = [Residency.reason(dictation: false, loginItem: nil),
                    Residency.reason(dictation: true, loginItem: .on),
-                   Residency.reason(dictation: true, loginItem: .needsApproval)]
+                   Residency.reason(dictation: true, loginItem: .needsApproval),
+                   Residency.reason(dictation: true, loginItem: .off)]
     precondition(Set(reasons).count == reasons.count)
+    precondition(!reasons[3].contains("at login") && reasons[3].contains("menu bar"), "Never promise a login item that is off")
     precondition(reasons[0].contains("Typing still works") && reasons[0].contains("quits"))
     precondition(reasons[1].contains("menu bar") && reasons[1].contains("at login"))
     precondition(reasons[2].contains("Login Items"))

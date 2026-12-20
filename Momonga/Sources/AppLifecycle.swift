@@ -85,9 +85,15 @@ struct Residency: Equatable {
       return L("听写关闭时，关闭窗口即退出小飞鼠，进行中的下载会先完成。打字不受影响。",
                "While dictation is off, closing this window quits Momonga once any download finishes. Typing still works.")
     }
-    if loginItem == .needsApproval {
+    switch loginItem {
+    case .needsApproval:
       return L("听写开启时，小飞鼠在后台等待快捷键，菜单栏显示图标。登录时启动还需在系统“登录项”中允许。",
                "While dictation is on, Momonga waits in the background for the shortcut, with an icon in the menu bar. Allow it in Login Items to open it at login.")
+    case .off:
+      // Removed in System Settings, or a copy that cannot be a login item.
+      return L("听写开启时，小飞鼠在后台等待快捷键，菜单栏显示图标。",
+               "While dictation is on, Momonga waits in the background for the shortcut, with an icon in the menu bar.")
+    case .on, nil: break
     }
     return L("听写开启时，小飞鼠随登录启动，在后台等待快捷键，菜单栏显示图标。",
              "While dictation is on, Momonga opens at login and waits in the background for the shortcut, with an icon in the menu bar.")
