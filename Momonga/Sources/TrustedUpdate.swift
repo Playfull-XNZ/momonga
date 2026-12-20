@@ -2,12 +2,26 @@ import AppKit
 import CryptoKit
 import Darwin
 
+/// The latest app release as GitHub lists it. Persisted in update_state.json.
+struct CoreReleaseInfo: Equatable, Codable {
+  let latestTag: String
+  let publishedAt: Date?
+  let releaseURL: URL?
+  var downloadURL: URL? = nil
+  var assetSizeBytes: Int64? = nil
+  var digest: String?
+  var signatureURL: URL?
+  var signatureSize: Int64?
+  var signatureDigest: String?
+}
+
 enum TrustedUpdate {
   static func launchesInBackground(_ arguments: [String]) -> Bool {
     arguments.contains("--background")
   }
 
-  private static func transactionID(_ arguments: [String]) -> UUID? {
+  /// The update transaction that launched this process, if any.
+  static func transactionID(_ arguments: [String]) -> UUID? {
     guard let i = arguments.firstIndex(of: "--momonga-update"), i + 1 < arguments.count else { return nil }
     return UUID(uuidString: arguments[i + 1])
   }

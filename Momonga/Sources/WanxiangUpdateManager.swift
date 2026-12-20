@@ -36,18 +36,6 @@ struct RemoteAssetInfo: Equatable, Codable {
   var digest: String?
 }
 
-struct CoreReleaseInfo: Equatable, Codable {
-  let latestTag: String
-  let publishedAt: Date?
-  let releaseURL: URL?
-  var downloadURL: URL? = nil
-  var assetSizeBytes: Int64? = nil
-  var digest: String?
-  var signatureURL: URL?
-  var signatureSize: Int64?
-  var signatureDigest: String?
-}
-
 /// Serializes app updates, language downloads and explicit scheme changes.
 @MainActor
 final class WanxiangUpdateManager: ObservableObject {

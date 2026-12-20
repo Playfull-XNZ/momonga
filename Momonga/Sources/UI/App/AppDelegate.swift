@@ -100,9 +100,12 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       .sink { _ in
         InputMethodSetup.shared.reconcile()
         updater.resumeSetup()
+        if InputMethodInstaller.lastRepair == .busy { Self.repairInputMethod() }
       }
       .store(in: &cancellables)
     updater.resumeSetup()
+    // The update swapper installs both bundles itself and may still roll back.
+    if TrustedUpdate.transactionID(args) == nil { Self.repairInputMethod() }
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
         || NSApp.modalWindow != nil
@@ -200,6 +203,12 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       claimMenuToggle(args[index + 1])
     }
     TrustedUpdate.acknowledgeLaunch()
+  }
+
+  /// Replace an installed input method that does not match this app, for example after
+  /// the new app was dragged over an older one. A running copy is quit at a quiet moment.
+  private static func repairInputMethod() {
+    InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
