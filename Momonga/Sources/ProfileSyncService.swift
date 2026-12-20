@@ -72,6 +72,8 @@ final class ProfileSyncService: ObservableObject {
   private var choice: ProfileSync.Choice?
   private var failures = 0
   private var retryAt: Date?
+  /// Settings sync renewed a copied record and word sync still uses the copied ID.
+  private var renewWordSyncID = false
 
   init(owner: DictationCoordinator, manager: RimeConfigManager) {
     self.owner = owner
@@ -206,6 +208,12 @@ final class ProfileSyncService: ObservableObject {
       }.value
       guard generation == version else { return }
       succeeded(plan.report, delivery: delivery, state: state)
+      if plan.report.renewedIdentity || renewWordSyncID {
+        // The copy carried librime's installation ID too. Retried after the next sync if this fails.
+        renewWordSyncID = (try? await Task.detached(priority: .utility) { [manager] in
+          try manager.renewSyncIdentity(from: state)
+        }.value) == nil
+      }
     } catch {
       guard generation == version else { return }
       failed(error)
@@ -258,9 +266,8 @@ final class ProfileSyncService: ObservableObject {
                      "\(report.unsupported) setting(s) come from another version of Momonga. This Mac kept its own values. They match once every Mac runs the same version."))
     }
     if report.renewedIdentity {
-      // Only the settings record is renewed. Word frequency keeps the ID in installation.yaml.
-      notes.append(L("这台 Mac 的设置同步记录是从另一台 Mac 复制来的（常见于迁移或克隆磁盘），已为这台 Mac 单独建立。",
-                     "This Mac’s settings sync record was copied from another Mac, which happens after migrating or cloning a disk. This Mac now has its own."))
+      notes.append(L("这台 Mac 的同步记录是从另一台 Mac 复制来的（常见于迁移或克隆磁盘），已为这台 Mac 单独建立。",
+                     "This Mac’s sync record was copied from another Mac, which happens after migrating or cloning a disk. This Mac now has its own."))
     }
     if report.rebuiltRecord {
       notes.append(L("本机的同步记录无法读取，已重新建立。与其他 Mac 不同的设置会列出来供你选择。",

@@ -904,6 +904,24 @@ final class RimeConfigManager: Sendable {
     try RimeDirectoryLock.withLock(at: rimeDir) { try ProfileSync.keepLocal(root: rimeDir, keep) }
   }
 
+  /// Gives this Mac its own word-sync ID after settings sync found the Rime
+  /// folder copied from another Mac. The confirmation moves to the new ID.
+  func renewSyncIdentity(from expected: SyncState) throws {
+    try RimeDirectoryLock.withLock(at: rimeDir) {
+      guard syncState() == expected, let path = expected.path, let date = expected.confirmed else { throw SyncFailure.changed }
+      let old = try String(contentsOf: installationYAMLURL, encoding: .utf8)
+      try RimeSyncConfiguration.renewingID(old, directory: path).write(to: installationYAMLURL, atomically: true, encoding: .utf8)
+      do {
+        let config = RimeSyncConfiguration(at: installationYAMLURL)
+        guard config.path == path, let device = config.installationID, device != expected.device else { throw SyncFailure.access }
+        try JSONEncoder().encode(SyncConfirmation(path: path, device: device, date: date)).write(to: syncReceipt, options: .atomic)
+      } catch {
+        try? old.write(to: installationYAMLURL, atomically: true, encoding: .utf8)
+        throw error
+      }
+    }
+  }
+
   func syncDisplayPath(_ folder: URL) -> String {
     if folder.path == cloudRoot.appendingPathComponent("RimeSync").path {
       return L("iCloud 云盘中的原同步文件夹", "Existing folder in iCloud Drive")

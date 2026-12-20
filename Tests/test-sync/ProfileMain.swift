@@ -7,5 +7,6 @@ enum ProfileMain {
     try ProfilePreferencesTests.run()
     try ProfileSyncTests.run()
     ProfileSyncServiceTests.run()
+    try await ProfileSyncServiceTests.copiedRimeFolder()
   }
 }

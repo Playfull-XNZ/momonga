@@ -423,6 +423,19 @@ enum SyncTests {
       try put(yaml, "installation_id: \(id)\nsync_dir: \(root.path)\n")
       precondition(SquirrelICloudSync.testConfiguration(root) == nil)
     }
+    // A copied Mac keeps its folder line, comments and line endings under one new ID.
+    let folder = root.appendingPathComponent("资料 #1", isDirectory: true).path
+    for newline in ["\n", "\r\n"] {
+      let lines = ["# kept", "installation_id: 'copied' # device", "sync_dir: '\(folder)' # location",
+                   "installation_id : copied", "rime_version: 1.13.1"]
+      let renewed = RimeSyncConfiguration.renewingID(lines.joined(separator: newline) + newline, directory: folder)
+      let kept = renewed.components(separatedBy: newline)
+      precondition(Array(kept.prefix(3)) == [lines[0], lines[2], lines[4]] && kept.count == 5 && kept[4].isEmpty)
+      try put(yaml, renewed)
+      let read = SquirrelICloudSync.testConfiguration(root)
+      precondition(read?.syncDir.path == folder && read?.installationId != "copied")
+      precondition(UUID(uuidString: read?.installationId ?? "") != nil && !renewed.contains("\r\n") == (newline == "\n"))
+    }
   }
 
   @MainActor
