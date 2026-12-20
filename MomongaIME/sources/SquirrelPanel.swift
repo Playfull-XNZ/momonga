@@ -20,6 +20,7 @@ final class SquirrelPanel: NSPanel {
   }
   private var pressedTarget: Target?
   weak var inputController: SquirrelInputController?
+  static var reducesMotion = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
   // A Rime page is indexed locally. A dynamically fetched grid uses global
   // candidate indices, even after duplicate display strings are filtered.
@@ -234,6 +235,8 @@ final class SquirrelPanel: NSPanel {
     animated: Bool = false
   ) {
     guard !rows.isEmpty else { showPendingStatusOrHide(); return }
+    // With Reduce Motion, the grid moves and expands in place.
+    let animated = animated && !Self.reducesMotion()
     beginCandidates()
     page = nil
     preeditLine.clear()

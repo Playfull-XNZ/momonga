@@ -104,6 +104,7 @@ extension SquirrelApp {
     precondition(panel.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]))
     panel.checkPlacement()
     panel.checkStatus()
+    panel.checkReducedMotion()
     try panel.checkGlassSettings()
     precondition(!NSApp.isActive && !NSApp.isHidden)
     precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid())
@@ -615,6 +616,27 @@ extension SquirrelPanel {
         }
       }
     }
+  }
+
+  // With Reduce Motion, moving through the grid changes it in place.
+  func checkReducedMotion() {
+    let items = (0..<48).map { CapsuleCandidateItem(globalIndex: $0, text: "字") }
+    let rows = SquirrelCapsuleView.packRows(items: items, theme: activeTheme, expanded: true)
+    precondition(rows.count > activeTheme.capsuleExpandRows)
+    func slides() -> Bool {
+      updateDynamicCapsule(rows: rows, expanded: true, activeRow: 0, activeCol: 0, scrollTopRow: 0, hasMoreCandidates: true)
+      let layers = (capsuleView.layer?.sublayers ?? []) + capsuleView.subviews.compactMap(\.layer)
+      layers.forEach { $0.removeAllAnimations() }
+      updateDynamicCapsule(rows: rows, expanded: true, activeRow: 5, activeCol: 1, scrollTopRow: 1,
+                           hasMoreCandidates: true, animated: true)
+      return layers.contains { $0.animation(forKey: "rowSlide") != nil }
+    }
+    let saved = Self.reducesMotion
+    defer { Self.reducesMotion = saved; hide() }
+    Self.reducesMotion = { false }
+    precondition(slides(), "Rows slide when motion is allowed")
+    Self.reducesMotion = { true }
+    precondition(!slides(), "Reduce Motion keeps the grid still")
   }
 
   func checkOrdinaryPage() throws {
