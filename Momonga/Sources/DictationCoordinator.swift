@@ -34,8 +34,8 @@ final class DictationCoordinator: ObservableObject {
       }
     }
   }
-  private let rimeConfig: RimeConfigManager
-  private let setupUpdates: WanxiangUpdateManager?
+  let rimeConfig: RimeConfigManager
+  let setupUpdates: WanxiangUpdateManager?
   private var appearanceSave: Task<Void, Never>?
   @Published private(set) var rimeSupportsWordGuard: Bool = false
   @Published var isRecording: Bool = false
@@ -60,7 +60,7 @@ final class DictationCoordinator: ObservableObject {
     let asrStartError: Error?
   }
 
-  private let store: SettingsStore
+  let store: SettingsStore
   private var volatileHistory = Set<UUID>()
   private var settingsAtStart: AppSettings?
   private(set) var requestConsent = DictationConsent()
@@ -68,12 +68,12 @@ final class DictationCoordinator: ObservableObject {
   private var oauthGenerationAtStart: UUID?
   private var recordingID = UUID()
   @Published var storageError: String?
-  @Published private(set) var applyingConfiguration = false
+  @Published var applyingConfiguration = false
   @Published private(set) var inputIcon: InputIconChoice?
   @Published private(set) var changingIcon = false
   @Published private(set) var iconNeedsRestart = false
   private var pendingTerms: [String]?
-  private var termWriter: Task<Void, Never>?
+  var termWriter: Task<Void, Never>?
   @Published private(set) var termSync: RimeConfigManager.TermSync?
 
   private func persistHistory() {
@@ -315,26 +315,9 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func diagnosticContext(scheme: PinyinScheme?) -> DiagnosticReport.Context {
-    var context = DiagnosticReport.Context()
-    switch scheme {
-    case .wanxiang: context.scheme = .wanxiang
-    case .ice: context.scheme = .rimeIce
-    case nil: break
-    }
-    context.stage = isRecording ? .recording : isProcessing ? .processing : .idle
-    let config = (isRecording || isProcessing) ? settingsAtStart ?? settings : settings
-    if config.dictationEnabled {
-      context.stream = config.inlineLivePreview && config.asrProvider.isStreaming
-      context.polish = config.polishMode != .raw
-      switch config.asrProvider {
-      case .doubao: context.voice = .doubao
-      case .appleSpeech: context.voice = .apple
-      case .qwenMLX: context.voice = .qwen
-      case .openAICompatible: context.voice = .openAI
-      case .dashscopeRealtime: context.voice = .dashscope
-      }
-    }
-    return context
+    let busy = isRecording || isProcessing
+    return .init(scheme: scheme, recording: isRecording, processing: isProcessing,
+                 settings: busy ? settingsAtStart ?? settings : settings)
   }
 
   deinit {
@@ -482,50 +465,10 @@ final class DictationCoordinator: ObservableObject {
     rimeDraft = rimeSnapshot
   }
 
-  private func supersedePendingTyping(with newer: TypingChanges? = nil) {
+  func supersedePendingTyping(with newer: TypingChanges? = nil) {
     guard let setupUpdates, let pending = setupUpdates.pendingTyping else { return }
     let remaining = newer.flatMap { pending.remaining(after: $0) }
     if remaining != pending { setupUpdates.replacePendingTyping(with: remaining) }
-  }
-
-  var readyForProfile: Bool {
-    !isBusyForRestart && rimeDraft == rimeSnapshot && setupUpdates?.isBusy != true &&
-      !changingIcon && store.settingsLoadError == nil
-  }
-
-  func applyProfile(_ plan: ProfileSync.Plan, original: RimeSettingsSnapshot, terms: [String],
-                    state: RimeConfigManager.SyncState) async -> Bool {
-    var next = plan.snapshot
-    next.canEditWordGuard = original.canEditWordGuard
-    var typing = next
-    typing.appearance = original.appearance
-    if typing != original || terms != plan.terms {
-      if let setupUpdates, !(await setupUpdates.mayRestartNow()) { return false }
-    }
-    let current = await Task.detached(priority: .utility) { [rimeConfig] in
-      rimeConfig.syncState() == state && rimeConfig.loadSnapshot() == original
-    }.value
-    guard current, readyForProfile, rimeSnapshot == original, settings.personalTerms == terms else { return false }
-    if typing != original {
-      applyingConfiguration = true
-      let saved = await rimeConfig.saveAndReload(typing)
-      applyingConfiguration = false
-      guard saved else { return false }
-      let fresh = rimeConfig.loadSnapshot()
-      rimeSnapshot = fresh
-      guard rimeDraft == original else { return false }
-      rimeDraft = fresh
-      guard fresh == typing, readyForProfile, settings.personalTerms == terms else { return false }
-    }
-    if original.appearance != next.appearance {
-      rimeDraft.appearance = next.appearance
-      guard flushAppearance() else { return false }
-    }
-    if terms != plan.terms {
-      updateSettings { $0.personalTerms = plan.terms }
-      guard settings.personalTerms == plan.terms else { return false }
-    }
-    return true
   }
 
   func deployRimeDraft() async -> Bool {
@@ -565,66 +508,6 @@ final class DictationCoordinator: ObservableObject {
     fresh.appearance = rimeDraft.appearance
     rimeDraft = fresh
     return true
-  }
-
-  enum ResetOutcome { case complete, failed, iconUnchanged }
-
-  func resetAllSettingsToDefaults() async -> ResetOutcome {
-    guard !applyingConfiguration, !changingIcon, flushAppearance() else { return .failed }
-    refreshInputIcon()
-    return await Self.resetSettings(restore: restoreDefaultPreferences) {
-      guard self.inputIcon == .zhong else { return true }
-      return await self.setInputIcon(.momonga)
-    }
-  }
-
-  // A signed component swap is separate from the backed-up settings transaction.
-  static func resetSettings(restore: () async -> Bool, resetIcon: () async -> Bool) async -> ResetOutcome {
-    guard await restore() else { return .failed }
-    return await resetIcon() ? .complete : .iconUnchanged
-  }
-
-  private func restoreDefaultPreferences() async -> Bool {
-    applyingConfiguration = true
-    defer { applyingConfiguration = false }
-    cancelActiveSession()
-    await termWriter?.value
-    var fresh = AppSettings()
-    fresh.hasCompletedOnboarding = settings.hasCompletedOnboarding
-    fresh.onboardingStep = settings.onboardingStep
-    fresh.personalTerms = settings.personalTerms
-    fresh.momongaReleaseRepo = settings.momongaReleaseRepo
-    fresh.persistHistoryToDisk = settings.persistHistoryToDisk
-    var defaults = rimeConfig.inputDefaults(for: rimeSnapshot.target)
-    // The all-schemes writer restores Ice emoji independently of Wanxiang.
-    defaults.emojiEnabled = false
-    guard await rimeConfig.saveAndReload(defaults, replacing: fresh, resetting: .all) else { return false }
-    supersedePendingTyping()
-    diagnostics?.setEnabled(false)
-    updateSettings { $0 = fresh }
-    rimeSnapshot = rimeConfig.loadSnapshot()
-    rimeDraft = rimeSnapshot
-    return true
-  }
-
-  func importConfiguration(_ preview: RimeConfigManager.BackupPreview) async -> Result<Int, Error> {
-    guard !applyingConfiguration else { return .failure(CocoaError(.userCancelled)) }
-    guard flushAppearance() else { return .failure(CocoaError(.fileWriteUnknown)) }
-    applyingConfiguration = true
-    defer { applyingConfiguration = false }
-    cancelActiveSession()
-    await termWriter?.value
-    switch await rimeConfig.restoreBackup(preview) {
-    case .failure(let error): return .failure(error)
-    case .success(let result):
-      supersedePendingTyping()
-      if result.restoredAppSettings { reloadSettingsFromDisk() }
-      else {
-        rimeSnapshot = rimeConfig.loadSnapshot()
-        rimeDraft = rimeSnapshot
-      }
-      return .success(result.filesRestored)
-    }
   }
 
   func reloadSettingsFromDisk() {

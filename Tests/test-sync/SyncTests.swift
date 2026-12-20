@@ -39,8 +39,10 @@ enum SyncTests {
     precondition(missing == nil && !fm.fileExists(atPath: directory.path))
     try put(directory.appendingPathComponent("local/installation.yaml"))
     let empty = try RimeSyncSnapshot.read(location)
-    precondition(empty.confirmsExport(after: empty))
+    precondition(empty.local.isEmpty && empty.remote.isEmpty)
+    let journal = dbFile.deletingLastPathComponent().appendingPathComponent("000002.log")
     try put(dbFile)
+    try put(journal)
     try put(remote)
     try put(export)
     let placeholder = directory.appendingPathComponent("peer/.other.userdb.txt.icloud")
@@ -50,34 +52,51 @@ enum SyncTests {
     let pending = try? RimeSyncSnapshot.read(location, download: { downloads.append($0) })
     precondition(pending == nil && downloads.map(\.lastPathComponent) == [placeholder.lastPathComponent])
     try fm.removeItem(at: placeholder)
-    for state: RimeSyncSnapshot.Availability in [.download, .conflict, .unavailable, .uploading] {
+    for state: RimeSyncSnapshot.Availability in [.download, .conflict, .unavailable] {
       downloads.removeAll()
       let blocked = try? RimeSyncSnapshot.read(location, download: { downloads.append($0) },
-        inspect: { url, own in
-          if state == .uploading { return own ? .uploading : .ready }
-          return url.path == remote.path ? state : .ready
-        })
+        inspect: { $0.path == remote.path ? state : .ready })
       precondition(blocked == nil && downloads.count == (state == .download ? 1 : 0))
     }
-    let snapshot = try RimeSyncSnapshot.read(location)
-    precondition(!snapshot.confirmsExport(after: snapshot))
-    try put(export, "new export")
-    let newer = try RimeSyncSnapshot.read(location)
-    precondition(newer.confirmsExport(after: snapshot))
+    // This Mac's own export folder is librime's to write. It is never inspected or counted.
+    let own = directory.appendingPathComponent("local")
+    let snapshot = try RimeSyncSnapshot.read(location, inspect: { url in
+      precondition(!url.path.hasPrefix(own.path + "/") && url.path != own.path, "Inspected this Mac's own export")
+      return .ready
+    })
+    precondition(snapshot.remote.keys.sorted() == ["peer/wanxiang.userdb.txt"] && snapshot.local.count == 2)
     var progress = RimeSyncProgress()
     let now = Date()
     progress.complete(snapshot, at: now)
-    precondition(!progress.needsSync(newer, at: now))
-    try put(dbFile, "new local")
-    let local = try RimeSyncSnapshot.read(location)
-    precondition(!progress.needsSync(local, at: now))
-    precondition(progress.needsSync(local, at: now.addingTimeInterval(901)))
-    try fm.setAttributes([.modificationDate: now.addingTimeInterval(60)], ofItemAtPath: dbFile.path)
-    let later = try RimeSyncSnapshot.read(location)
-    precondition(snapshot.checkpoint(afterExport: later).local != later.local)
-    try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 12)], ofItemAtPath: dbFile.path)
+    try put(export, "new export")
+    let exported = try RimeSyncSnapshot.read(location)
+    precondition(!progress.needsSync(exported, at: now.addingTimeInterval(901)))
+    // The deployer rewrites its databases before it reports success.
+    try put(dbFile, "rotated by the sync")
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(-1)], ofItemAtPath: dbFile.path)
+    try fm.removeItem(at: journal)
     let rotated = try RimeSyncSnapshot.read(location)
-    precondition(snapshot.checkpoint(afterExport: rotated).local == rotated.local)
+    precondition(rotated.local != snapshot.local && !progress.needsSync(rotated, at: now.addingTimeInterval(901)))
+    // Typing afterwards counts once the quiet period has passed.
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(60)], ofItemAtPath: dbFile.path)
+    let typed = try RimeSyncSnapshot.read(location)
+    precondition(!progress.needsSync(typed, at: now.addingTimeInterval(899)))
+    precondition(progress.needsSync(typed, at: now.addingTimeInterval(901)))
+    // A restored dictionary keeps its old date and still counts.
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(-1)], ofItemAtPath: dbFile.path)
+    let yaml = user.appendingPathComponent("personal.dict.yaml")
+    try put(yaml, "restored")
+    try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 12)], ofItemAtPath: yaml.path)
+    let restored = try RimeSyncSnapshot.read(location)
+    precondition(progress.needsSync(restored, at: now.addingTimeInterval(901)))
+    try fm.removeItem(at: yaml)
+    // Another Mac's export counts at once, whatever its date.
+    try put(remote, "peer update")
+    try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 12)], ofItemAtPath: remote.path)
+    let newer = try RimeSyncSnapshot.read(location)
+    precondition(progress.needsSync(newer, at: now))
+    precondition(!progress.needsSync(rotated, at: now.addingTimeInterval(86399)))
+    precondition(progress.needsSync(rotated, at: now.addingTimeInterval(86400)))
     var date = now
     for delay: Double in [300, 600, 1200, 2400, 3600, 3600] {
       progress.fail(at: date)
@@ -92,6 +111,27 @@ enum SyncTests {
   }
 
   @MainActor
+  // librime rewrites its export on every pass. Another Mac's export with the
+  // same words under a new date must not start a pass here, or two Macs would
+  // keep starting each other's sync for as long as both are awake.
+  static func peerRewrites() throws {
+    let words = try String(contentsOf: remote, encoding: .utf8)
+    var progress = RimeSyncProgress()
+    let now = Date()
+    progress.complete(try RimeSyncSnapshot.read(location), at: now)
+    try put(remote, words)
+    let later = now.addingTimeInterval(120)
+    try fm.setAttributes([.modificationDate: later], ofItemAtPath: remote.path)
+    let rewritten = try RimeSyncSnapshot.read(location)
+    precondition(!progress.needsSync(rewritten, at: now.addingTimeInterval(180)),
+                 "Another Mac's unchanged export started a sync")
+    // New words count even when the size and the date stay the same.
+    try put(remote, String(words.dropLast()) + "!")
+    try fm.setAttributes([.modificationDate: later], ofItemAtPath: remote.path)
+    let edited = try RimeSyncSnapshot.read(location)
+    precondition(progress.needsSync(edited, at: now.addingTimeInterval(180)))
+  }
+
   static func wait(_ condition: () -> Bool) async throws {
     let end = Date().addingTimeInterval(3)
     while !condition() {
@@ -199,17 +239,19 @@ enum SyncTests {
 
   @MainActor
   static func lifecycleTests() async throws {
-    for scenario in ["refused", "failure", "timeout", "no-start", "no-export", "maintenance", "stopped", "complete"] {
+    let lock = user.appendingPathComponent(SquirrelICloudSync.lockFileName)
+    for scenario in ["refused", "failure", "timeout", "no-start", "stopped", "maintenance", "complete"] {
       let delegate = SquirrelApplicationDelegate()
       delegate.rimeAPI.starts = scenario != "refused"
-      let sync = SquirrelICloudSync(delegate: delegate, timeout: scenario == "complete" ? 2 : 0.6,
-                                   idle: { true })
+      var ended = 0
+      let sync = SquirrelICloudSync(delegate: delegate, timeout: 0.6, idle: { true },
+                                   onLibrimeSyncEnded: { ended += 1 })
       sync.checkAndSyncIfNeeded()
       try await wait { delegate.rimeAPI.calls == 1 }
       if scenario != "refused" {
-        precondition(sync.isAwaitingCompletion && delegate.suppressDeployNotifications)
+        precondition(sync.isLibrimeSyncActive && delegate.suppressDeployNotifications)
         if scenario != "no-start" { sync.observeDeployment("start") }
-        if scenario != "no-export" { try put(export, "export " + scenario) }
+        try put(export, "export " + scenario)
         if scenario == "maintenance" { delegate.rimeAPI.busy = true }
         if scenario == "stopped" { sync.stop() }
         if scenario == "complete" {
@@ -219,12 +261,22 @@ enum SyncTests {
         }
         if scenario != "timeout" { sync.observeDeployment(scenario == "failure" ? "failure" : "success") }
       }
-      try await wait { !sync.isAwaitingCompletion }
+      try await wait { !sync.isLibrimeSyncActive }
       precondition(!delegate.suppressDeployNotifications)
-      if scenario == "complete" {
-        precondition(sync.progress.completedAt != nil && sync.progress.retryAfter == nil)
+      if scenario == "complete" || scenario == "maintenance" {
+        // librime's success completes the pass. Uploading the export is iCloud's job.
+        precondition(sync.progress.completedAt != nil && sync.progress.retryAfter == nil && ended == 1)
         let after = try RimeSyncSnapshot.read(location)
-        precondition(sync.progress.needsSync(after, at: Date()))
+        // A peer file that arrived during the pass starts another one.
+        precondition(sync.progress.needsSync(after, at: Date()) == (scenario == "complete"))
+        if scenario == "maintenance" {
+          // The write lock stays with librime until its maintenance ends.
+          let fd = open(lock.path, O_RDWR | O_NOFOLLOW)
+          precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0)
+          delegate.rimeAPI.busy = false
+          try await wait { flock(fd, LOCK_EX | LOCK_NB) == 0 }
+          close(fd)
+        }
       } else {
         sync.observeDeployment("success")
         precondition(sync.progress.completedAt == nil && sync.progress.confirmed == nil)
@@ -301,7 +353,7 @@ enum SyncTests {
     sync.observeDeployment("start")
     delegate.rimeAPI.busy = true
     sync.observeDeployment("success")
-    precondition(completions == 1 && !sync.isAwaitingCompletion && delegate.rimeAPI.calls == 1)
+    precondition(completions == 1 && !sync.isLibrimeSyncActive && delegate.rimeAPI.calls == 1)
     precondition(flock(fd, LOCK_EX | LOCK_NB) != 0)
     delegate.rimeAPI.busy = false
     try await wait { flock(fd, LOCK_EX | LOCK_NB) == 0 }
@@ -327,7 +379,7 @@ enum SyncTests {
         precondition(client.suppressDeployNotifications && flock(fd, LOCK_EX | LOCK_NB) != 0)
         manual.observeDeployment("start")
         if scenario != "timeout" { manual.observeDeployment(scenario) }
-        try await wait { !manual.isAwaitingCompletion }
+        try await wait { !manual.isLibrimeSyncActive }
       }
       precondition(client.rimeAPI.calls == (["blocked", "cancelled", "stopped"].contains(scenario) ? 0 : 1))
       precondition(!client.suppressDeployNotifications && manual.progress.retryAfter == nil)
@@ -371,6 +423,19 @@ enum SyncTests {
       try put(yaml, "installation_id: \(id)\nsync_dir: \(root.path)\n")
       precondition(SquirrelICloudSync.testConfiguration(root) == nil)
     }
+    // A copied Mac keeps its folder line, comments and line endings under one new ID.
+    let folder = root.appendingPathComponent("资料 #1", isDirectory: true).path
+    for newline in ["\n", "\r\n"] {
+      let lines = ["# kept", "installation_id: 'copied' # device", "sync_dir: '\(folder)' # location",
+                   "installation_id : copied", "rime_version: 1.13.1"]
+      let renewed = RimeSyncConfiguration.renewingID(lines.joined(separator: newline) + newline, directory: folder)
+      let kept = renewed.components(separatedBy: newline)
+      precondition(Array(kept.prefix(3)) == [lines[0], lines[2], lines[4]] && kept.count == 5 && kept[4].isEmpty)
+      try put(yaml, renewed)
+      let read = SquirrelICloudSync.testConfiguration(root)
+      precondition(read?.syncDir.path == folder && read?.installationId != "copied")
+      precondition(UUID(uuidString: read?.installationId ?? "") != nil && !renewed.contains("\r\n") == (newline == "\n"))
+    }
   }
 
   @MainActor
@@ -379,6 +444,7 @@ enum SyncTests {
             "installation_id: local\nsync_dir: \"\(directory.path)\"\n")
     try await Task.detached { try configuration() }.value
     try scanTests()
+    try peerRewrites()
     try await gates()
     try await linkSafety()
     try await lifecycleTests()

@@ -71,6 +71,16 @@ struct RimeSyncConfiguration {
     return result.joined(separator: newline) + newline
   }
 
+  /// The same folder under a fresh installation ID, for a Mac that copied
+  /// another Mac's Rime folder.
+  static func renewingID(_ text: String, directory: String) -> String {
+    let newline = text.contains("\r\n") ? "\r\n" : "\n"
+    let kept = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+      .filter { field($0)?.0 != .id }
+      .joined(separator: newline)
+    return updating(kept, directory: directory)
+  }
+
   private static func quoted(_ value: String) -> String {
     let escaped = value
       .replacingOccurrences(of: "\\", with: "\\\\")

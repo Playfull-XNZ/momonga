@@ -1,8 +1,13 @@
-"""Report schema 2. Only bounded identifiers, enumerated events and typed context."""
+"""Report schema 2. Bounded identifiers, enumerated events, typed context, and the
+description a person writes into a manual report."""
 import json
 import re
+import unicodedata
 
 LIMIT = 16 * 1024
+DETAILS = 500
+# Direction overrides and isolates could make a description read differently.
+BIDI = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 VERSION = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}")
 APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}(?:\.[A-Za-z0-9][A-Za-z0-9-]{0,62})+")
 FIELDS = {"schema", "version", "macOS", "arch", "reason", "context", "events"}
@@ -82,6 +87,12 @@ def check_context(context):
     require(isinstance(context["build"], str) and re.fullmatch(r"[0-9]{1,10}", context["build"]))
 
 
+def check_details(text):
+    # Code points, the unit the client counts. Line breaks are the only control kept.
+    require(isinstance(text, str) and 0 < len(text) <= DETAILS)
+    require(all(c == "\n" or (unicodedata.category(c) not in ("Cc", "Cs") and c not in BIDI) for c in text))
+
+
 def check_audio(audio):
     require(isinstance(audio, dict) and audio.keys() == {"durationMs", "pauses", "pauseMs"})
     require(all(type(value) is int for value in audio.values()))
@@ -104,8 +115,10 @@ def parse(body):
     if "feedback" in data:
         feedback = data["feedback"]
         require(data["reason"] == "manual")
-        check_fields(feedback, {"issue", "frequency"}, set())
+        check_fields(feedback, {"issue", "frequency"}, {"details"})
         require(allowed(feedback["issue"], ISSUES) and allowed(feedback["frequency"], FREQUENCIES))
+        if "details" in feedback:
+            check_details(feedback["details"])
     events = data["events"]
     require(isinstance(events, list) and 1 <= len(events) <= 64)
     previous = -120000

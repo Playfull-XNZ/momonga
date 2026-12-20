@@ -2,6 +2,8 @@ import Foundation
 
 /// Only explicitly listed preferences can cross devices. A scheme's settings
 /// remain in the shared profile when that scheme is not active on this Mac.
+/// Keys and values from other versions of 小飞鼠 are never an error: this Mac
+/// leaves them in the shared profile and keeps its own value.
 struct ProfilePreferences {
   private typealias Snapshot = RimeSettingsSnapshot
   private typealias Title = (String, String)
@@ -16,12 +18,24 @@ struct ProfilePreferences {
     }
   }
 
-  static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) throws -> RimeSettingsSnapshot {
+  /// True when this version understands both the key and the value.
+  static func supports(_ key: String, _ value: String) -> Bool {
+    fields[key]?.format(value) != nil
+  }
+
+  static var keys: [String] { Array(fields.keys) }
+
+  /// Settings that 1.x shared and this version no longer has. They stay in the
+  /// folder for Macs still on 1.x and are not reported as unsupported here.
+  static let retired = Set(["keys.pageSize"] + ["wanxiang", "ice", "bundled"].map { $0 + ".pagingKeyPreset" })
+
+  /// Applies what this Mac supports and skips the rest.
+  static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) -> RimeSettingsSnapshot {
     var result = original
     for (key, value) in values {
-      guard let field = fields[key], field.format(value) != nil else { throw InvalidPreference() }
+      guard let field = fields[key], field.format(value) != nil, field.applies(to: original) else { continue }
       if key == "wanxiang.userDictGuardMinCommits" && !original.canEditWordGuard { continue }
-      if field.applies(to: original) { try field.write(value, &result) }
+      field.write(value, &result)
     }
     return result
   }
@@ -41,18 +55,12 @@ struct ProfilePreferences {
     fields[key]?.format(value) ?? L("不可用", "Unavailable")
   }
 
-  private struct InvalidPreference: LocalizedError {
-    var errorDescription: String? {
-      L("同步的设置有误，已保留本机设置。", "Some synced settings are invalid. Settings on this Mac are unchanged.")
-    }
-  }
-
   private struct Field: Sendable {
     let title: Title
     let target: Snapshot.Target?
     let fuzzy: Bool
     let read: @Sendable (Snapshot) -> String
-    let write: @Sendable (String, inout Snapshot) throws -> Void
+    let write: @Sendable (String, inout Snapshot) -> Void
     let format: @Sendable (String) -> String?
 
     func applies(to snapshot: Snapshot) -> Bool {
@@ -68,8 +76,7 @@ struct ProfilePreferences {
       self.fuzzy = fuzzy
       read = { encode($0[keyPath: path]) }
       write = { raw, snapshot in
-        guard let value = decode(raw) else { throw InvalidPreference() }
-        snapshot[keyPath: path] = value
+        if let value = decode(raw) { snapshot[keyPath: path] = value }
       }
       format = { raw in
         guard let value = decode(raw), encode(value) == raw else { return nil }
@@ -155,7 +162,6 @@ struct ProfilePreferences {
       "appearance.capsuleShowChevron": .toggle(\.appearance.capsuleShowChevron, ("翻页箭头", "Paging Arrow")),
       "appearance.hideMenuStatusIcon": .toggle(\.appearance.hideMenuStatusIcon, ("菜单栏中英文图标", "Menu Bar Mode Indicator"), inverted: true),
       "appearance.hideStatusPopup": .toggle(\.appearance.hideStatusPopup, ("切换提示", "Switch Indicator"), inverted: true),
-      "keys.pageSize": .number(\.pageSize, ("每页候选", "Candidates per Page"), 3...10),
       "keys.shiftLAction": .choice(\.shiftLAction, ("左 Shift", "Left Shift")) { $0.displayName },
       "keys.shiftRAction": .choice(\.shiftRAction, ("右 Shift", "Right Shift")) { $0.displayName },
       "keys.capsLockAction": .choice(\.capsLockAction, ("Caps Lock", "Caps Lock")) { $0.displayName },
@@ -176,7 +182,6 @@ struct ProfilePreferences {
       }
       if target != .bundled {
         fields[prefix + ".emojiEnabled"] = .toggle(\.emojiEnabled, ("Emoji 候选", "Emoji Candidates"), target: target)
-        fields[prefix + ".pagingKeyPreset"] = .choice(\.pagingKeyPreset, ("翻页键", "Paging Keys"), target: target) { $0.displayName }
       }
     }
     return fields

@@ -5,6 +5,7 @@
 
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -15,7 +16,11 @@ struct RimeSyncLocation: Equatable {
 }
 
 // Track each peer separately. A newer timestamp on one Mac must not hide a
-// replacement, deletion or delayed download from another Mac.
+// replacement, deletion or delayed download from another Mac. Compare peer
+// exports by content: librime rewrites its export on every pass, and a new
+// date alone would have two Macs start each other's sync for as long as both
+// are awake. This Mac's own export folder is librime's to write and is never
+// a reason to sync again.
 struct RimeSyncSnapshot {
   struct Stamp: Equatable {
     let modified: Date
@@ -24,12 +29,10 @@ struct RimeSyncSnapshot {
   }
 
   enum ScanError: Error { case unavailable, pending, conflict }
-  enum Availability { case ready, download, uploading, conflict, unavailable }
+  enum Availability { case ready, download, conflict, unavailable }
   let location: RimeSyncLocation
   private(set) var local: [String: Stamp] = [:]
-  private(set) var remote: [String: Stamp] = [:]
-  private(set) var exports: [String: Stamp] = [:]
-  private var requiredExports = Set<String>()
+  private(set) var remote: [String: SHA256.Digest] = [:]
 
   private static let ignoredDBFiles: Set<String> = ["LOCK", "LOG", "LOG.old"]
   private static let watchedYAMLs: Set<String> = [
@@ -37,35 +40,19 @@ struct RimeSyncSnapshot {
     "wanxiang.custom.yaml", "momonga_ice.custom.yaml", "default.custom.yaml"
   ]
 
-  func confirmsExport(after before: Self) -> Bool {
-    guard location == before.location else { return false }
-    // A new installation without any user DB only produces installation.yaml.
-    if before.requiredExports.isEmpty { return exports["installation.yaml"] != nil }
-    return before.requiredExports.allSatisfy { name in
-      guard let current = exports[name], current.size > 0 else { return false }
-      return current != before.exports[name]
+  /// Local changes since `before`. The deployer rewrites LevelDB journals each
+  /// time it opens a database, so database files the sync left behind by `end`
+  /// don't count. Later writes, YAML and restored files with old dates do.
+  func changedLocally(since before: Self, syncedAt end: Date) -> Bool {
+    Set(local.keys).union(before.local.keys).contains { key in
+      guard local[key] != before.local[key] else { return false }
+      return !key.contains(".userdb/") || (local[key]?.modified ?? .distantPast) > end
     }
-  }
-
-  func checkpoint(afterExport after: Self) -> Self {
-    var checkpoint = self
-    // The deployer rotates LevelDB journals each time it opens a database.
-    // Absorb only that database's changes through its own confirmed export.
-    // Peer files, YAML and later writes must remain eligible for another pass.
-    for name in requiredExports.intersection(after.requiredExports) {
-      guard let exported = after.exports[name] else { continue }
-      let prefix = String(name.dropLast(".txt".count)) + "/"
-      let database = after.local.filter { $0.key.hasPrefix(prefix) }
-      guard database.values.allSatisfy({ $0.modified <= exported.modified }) else { continue }
-      checkpoint.local = checkpoint.local.filter { !$0.key.hasPrefix(prefix) }
-      checkpoint.local.merge(database) { _, next in next }
-    }
-    return checkpoint
   }
 
   static func read(_ location: RimeSyncLocation,
                    download: (URL) throws -> Void = FileManager.default.startDownloadingUbiquitousItem,
-                   inspect: (URL, Bool) throws -> Availability = cloudState) throws -> Self {
+                   inspect: (URL) throws -> Availability = cloudState) throws -> Self {
     let fm = FileManager.default
     var snapshot = Self(location: location)
     func entries(_ url: URL) throws -> [URL] {
@@ -84,11 +71,18 @@ struct RimeSyncSnapshot {
       else { throw ScanError.unavailable }
       return Stamp(modified: modified, size: size.intValue, inode: inode.uint64Value)
     }
+    func digest(_ url: URL) throws -> SHA256.Digest {
+      _ = try stamp(url)  // Regular files only.
+      let handle = try FileHandle(forReadingFrom: url)
+      defer { try? handle.close() }
+      var hash = SHA256()
+      while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hash.update(data: chunk) }
+      return hash.finalize()
+    }
     for entry in try entries(location.userDir) {
       let name = entry.lastPathComponent
       if name == SquirrelICloudSync.lockFileName { continue }
       if entry.pathExtension == "userdb", try isDirectory(entry) {
-        snapshot.requiredExports.insert(name + ".txt")
         for file in try entries(entry) where !ignoredDBFiles.contains(file.lastPathComponent) {
           guard try !isDirectory(file) else { continue }
           snapshot.local[name + "/" + file.lastPathComponent] = try stamp(file)
@@ -99,19 +93,15 @@ struct RimeSyncSnapshot {
     }
 
     var pending = false
-    func ready(_ url: URL, ownExport: Bool = false) throws -> Bool {
+    func ready(_ url: URL) throws -> Bool {
       let name = url.lastPathComponent
       let placeholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
-      let state = try placeholder ? .download : inspect(url, ownExport)
-      switch state {
+      switch try placeholder ? .download : inspect(url) {
       case .ready: return true
       case .conflict: throw ScanError.conflict
       case .unavailable: throw ScanError.unavailable
       case .download:
         try download(url)
-        pending = true
-        return false
-      case .uploading:
         pending = true
         return false
       }
@@ -122,37 +112,28 @@ struct RimeSyncSnapshot {
     guard try ready(location.syncDir) else { throw ScanError.pending }
     for dir in try entries(location.syncDir) {
       let peer = dir.lastPathComponent
-      if peer.hasPrefix(".") && !peer.hasSuffix(".icloud") { continue }
+      if peer == location.installationId || (peer.hasPrefix(".") && !peer.hasSuffix(".icloud")) { continue }
       guard try ready(dir) else { continue }
       // Skip non-directory or symlinked unrelated files placed in RimeSync.
       guard (try? isDirectory(dir)) == true else { continue }
-      let own = peer == location.installationId
       for file in try entries(dir) {
         let name = file.lastPathComponent
-        guard name.hasSuffix(".userdb.txt") || name.hasSuffix(".userdb.txt.icloud") ||
-              (own && ["installation.yaml", ".installation.yaml.icloud"].contains(name)) else { continue }
-        guard try ready(file, ownExport: own) else { continue }
-        if own {
-          snapshot.exports[name] = try stamp(file)
-        } else {
-          snapshot.remote[peer + "/" + name] = try stamp(file)
-        }
+        guard name.hasSuffix(".userdb.txt") || name.hasSuffix(".userdb.txt.icloud") else { continue }
+        guard try ready(file) else { continue }
+        snapshot.remote[peer + "/" + name] = try digest(file)
       }
     }
     if pending { throw ScanError.pending }
     return snapshot
   }
 
-  private static func cloudState(_ url: URL, ownExport: Bool) throws -> Availability {
+  private static func cloudState(_ url: URL) throws -> Availability {
     let state = try url.resourceValues(forKeys: [
       .ubiquitousItemDownloadingStatusKey, .ubiquitousItemDownloadingErrorKey,
-      .ubiquitousItemHasUnresolvedConflictsKey, .ubiquitousItemUploadingErrorKey,
-      .ubiquitousItemIsUploadedKey
+      .ubiquitousItemHasUnresolvedConflictsKey
     ])
     if state.ubiquitousItemHasUnresolvedConflicts == true { return .conflict }
-    if state.ubiquitousItemDownloadingError != nil ||
-        (ownExport && state.ubiquitousItemUploadingError != nil) { return .unavailable }
-    if ownExport && state.ubiquitousItemIsUploaded == false { return .uploading }
+    if state.ubiquitousItemDownloadingError != nil { return .unavailable }
     if let status = state.ubiquitousItemDownloadingStatus, status != .current { return .download }
     return .ready
   }
@@ -171,7 +152,7 @@ struct RimeSyncProgress {
     guard let confirmed, let completedAt, confirmed.location == snapshot.location else { return true }
     let elapsed = now.timeIntervalSince(completedAt)
     return retryAfter != nil || snapshot.remote != confirmed.remote ||
-      (snapshot.local != confirmed.local && elapsed >= 900) || elapsed >= 86400
+      (elapsed >= 900 && snapshot.changedLocally(since: confirmed, syncedAt: completedAt)) || elapsed >= 86400
   }
 
   mutating func fail(at now: Date) {
@@ -179,8 +160,10 @@ struct RimeSyncProgress {
     retryDelay = min(retryDelay * 2, 3600)
   }
 
-  mutating func complete(_ checkpoint: RimeSyncSnapshot, at now: Date) {
-    confirmed = checkpoint
+  /// `before` is the snapshot that started the sync. Peer files that arrived
+  /// since then still differ from it and start another pass.
+  mutating func complete(_ before: RimeSyncSnapshot, at now: Date) {
+    confirmed = before
     completedAt = now
     retryAfter = nil
     retryDelay = 300
@@ -192,11 +175,10 @@ final class SquirrelICloudSync {
   private static func autoSyncPaused(_ userDir: URL) -> Bool {
     FileManager.default.fileExists(atPath: userDir.appendingPathComponent(".momonga-auto-sync-paused").path)
   }
-  private enum Deployment { case awaitingStart, running, succeeded }
+  private enum Deployment { case awaitingStart, running }
   private enum LockResult { case acquired(Int32), busy, unavailable }
   private enum ScanOutcome {
     case unconfigured
-    case configChanged
     case locked
     case snapshot(RimeSyncLocation, RimeSyncSnapshot)
     case pending
@@ -215,13 +197,14 @@ final class SquirrelICloudSync {
   private var checkID: UUID?
   private var deployment: Deployment?
   private var manualSync = false
+  private var baseline: RimeSyncSnapshot?
   private var pendingManual: (id: UUID, quiet: Bool, deadline: TimeInterval)?
   private var syncLockFD: Int32 = -1
   private var lockReleaseWork: DispatchWorkItem?
   private(set) var progress = RimeSyncProgress()
-  var isAwaitingCompletion: Bool { deployment != nil }
-  /// True only while librime itself is executing maintenance/sync, not while waiting for iCloud upload.
-  var isLibrimeSyncActive: Bool { deployment == .awaitingStart || deployment == .running }
+  /// True from the sync request until librime reports the result. Its success
+  /// completes the pass. iCloud uploads the export on its own schedule.
+  var isLibrimeSyncActive: Bool { deployment != nil }
 
   init(delegate: SquirrelApplicationDelegate, timeout: TimeInterval = 60,
        idle: @escaping () -> Bool = {
@@ -329,7 +312,7 @@ final class SquirrelICloudSync {
     let id = UUID()
     checkID = id
     scheduleTimeout(id)
-    scan(expectedLocation: nil, id: id) { sync, location, before in
+    scan(id: id) { sync, location, before in
       guard sync.pendingManual == nil, sync.canStart(),
             sync.progress.needsSync(before, at: Date()) else {
         sync.endCheck()
@@ -413,13 +396,13 @@ final class SquirrelICloudSync {
     guard let delegate else { close(fd); endCheck(); return }
     syncLockFD = fd
     manualSync = before == nil
+    baseline = before
     let request = UUID()
     checkID = request
     deployment = .awaitingStart
     delegate.suppressDeployNotifications = quiet
     scheduleTimeout(request)
     guard delegate.rimeAPI.sync_user_data() else { fail(); return }
-    if let before { poll(request, before: before) }
   }
 
   func observeDeployment(_ event: String) {
@@ -434,17 +417,8 @@ final class SquirrelICloudSync {
     case (.awaitingStart, "start"):
       self.deployment = .running
     case (.running, "success"):
-      if manualSync { endCheck(); return }
-      self.deployment = .succeeded
-      if delegate?.rimeAPI.is_maintenance_mode() == true {
-        scheduleDeferredLockRelease()
-      } else {
-        releaseSyncLock()
-      }
-      onLibrimeSyncEnded()
-    case (.succeeded, "start"), (.succeeded, "success"), (.succeeded, "failure"):
-      // Librime sync has already finished; ignore unrelated deployments while waiting for iCloud upload.
-      break
+      if let baseline { progress.complete(baseline, at: Date()) }
+      endCheck()
     case (_, "failure"), (_, "start"):
       fail()
     default:
@@ -459,28 +433,9 @@ final class SquirrelICloudSync {
     }
   }
 
-  private func poll(_ id: UUID, before: RimeSyncSnapshot) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-      guard let self, self.checkID == id, let delegate = self.delegate else { return }
-      guard self.deployment == .succeeded, !delegate.rimeAPI.is_maintenance_mode() else {
-        self.poll(id, before: before)
-        return
-      }
-      self.scan(expectedLocation: before.location, id: id, waitingFor: before) { sync, _, after in
-        guard after.confirmsExport(after: before) else {
-          sync.poll(id, before: before)
-          return
-        }
-        sync.progress.complete(before.checkpoint(afterExport: after), at: Date())
-        sync.endCheck()
-      }
-    }
-  }
-
-  private func scan(expectedLocation: RimeSyncLocation?, id: UUID, waitingFor before: RimeSyncSnapshot? = nil,
-                    pendingRetries: Int = 0,
+  private func scan(id: UUID, pendingRetries: Int = 0,
                     then: @escaping (SquirrelICloudSync, RimeSyncLocation, RimeSyncSnapshot) -> Void) {
-    let userDir = expectedLocation?.userDir ?? SquirrelApp.userDir
+    let userDir = SquirrelApp.userDir
     DispatchQueue.global(qos: .utility).async { [weak self] in
       let outcome: ScanOutcome = {
         let lockResult = Self.tryAcquireRimeLock(in: userDir, exclusive: false)
@@ -496,12 +451,7 @@ final class SquirrelICloudSync {
         defer {
           if sharedFD >= 0 { close(sharedFD) }
         }
-        guard let location = Self.readSyncConfig(userDir: userDir) else {
-          return expectedLocation == nil ? .unconfigured : .configChanged
-        }
-        if let expectedLocation, location != expectedLocation {
-          return .configChanged
-        }
+        guard let location = Self.readSyncConfig(userDir: userDir) else { return .unconfigured }
         do {
           let snapshot = try RimeSyncSnapshot.read(location)
           return .snapshot(location, snapshot)
@@ -514,23 +464,15 @@ final class SquirrelICloudSync {
       DispatchQueue.main.async {
         guard let self, self.checkID == id else { return }
         switch outcome {
-        case .unconfigured, .configChanged:
+        case .unconfigured, .locked:
           self.endCheck()
-        case .locked:
-          if let before {
-            self.poll(id, before: before)
-          } else {
-            self.endCheck()
-          }
         case .snapshot(let location, let snapshot):
           then(self, location, snapshot)
-        case .pending where before != nil:
-          if let before { self.poll(id, before: before) }
-        case .pending where before == nil && pendingRetries < 4:
+        case .pending where pendingRetries < 4:
           // Peer .icloud placeholders just triggered download; re-check briefly instead of escalating to 5-60m backoff.
           DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self, self.checkID == id else { return }
-            self.scan(expectedLocation: expectedLocation, id: id, waitingFor: nil, pendingRetries: pendingRetries + 1, then: then)
+            self.scan(id: id, pendingRetries: pendingRetries + 1, then: then)
           }
         case .pending, .failed:
           self.fail()
@@ -571,9 +513,10 @@ final class SquirrelICloudSync {
 
   private func endCheck(forceReleaseLock: Bool = false) {
     let wasLibrimeActive = isLibrimeSyncActive
-    if isAwaitingCompletion { delegate?.suppressDeployNotifications = false }
+    if wasLibrimeActive { delegate?.suppressDeployNotifications = false }
     deployment = nil
     manualSync = false
+    baseline = nil
     checkID = nil
     if !forceReleaseLock && syncLockFD >= 0 && delegate?.rimeAPI.is_maintenance_mode() == true {
       scheduleDeferredLockRelease()

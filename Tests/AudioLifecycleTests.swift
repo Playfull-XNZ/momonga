@@ -436,13 +436,11 @@ enum AudioLifecycleTests {
     for input in Input.allCases {
       var uploads: [String] = []
       let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: "https://example.test/v1/reports",
-        trace: { _ in [] }, upload: { data, _, _ in
+        upload: { data, _, _ in
           let report = try JSONSerialization.jsonObject(with: data) as! [String: Any]
           uploads.append(report["reason"] as! String)
           return UUID()
-        }, notify: {}, secure: { false }, delay: { _ in })
-      diagnostics.setEnabled(true)
-      defer { diagnostics.setEnabled(false) }
+        }, notify: {}, secure: { false })
       let bridge = IMKBridgeClient(testExchange: { request in
         precondition(request.operation == .restore)
         return IMKReply()
@@ -462,11 +460,11 @@ enum AudioLifecycleTests {
       }
       let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
         secure: false, partial: draft ? "保留这句" : "", deviceFailure: device)
-      while let task = diagnostics.testTask { await task.value }
       let expected: DiagnosticKind = device ? .audioFailed : (input == .silence ? .noSpeech : .recognitionFailed)
       let report = await diagnostics.export()!
       let events = report.events.map(\.kind).filter { [.audioFailed, .recognitionFailed, .noSpeech, .voiceFallback].contains($0) }
-      if uploads != (input == .silence ? [] : [expected.rawValue]) || events != [expected] + (draft ? [.voiceFallback] : [])
+      // Failures stay on this Mac until the user sends a report.
+      if !uploads.isEmpty || events != [expected] + (draft ? [.voiceFallback] : [])
           || !vm.isPresented || owner.history.count != (draft ? 1 : 0) {
         failures.append("\(input) events=\(events) uploads=\(uploads)")
       }
@@ -859,14 +857,13 @@ enum AudioLifecycleTests {
         }
       })
       let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: "https://example.test/v1/reports",
-        trace: { _ in preconditionFailure() }, upload: { _, _, _ in preconditionFailure() }, notify: {}, secure: { false })
+        upload: { _, _, _ in preconditionFailure() }, notify: {}, secure: { false })
       func expectTimeline(_ result: [DiagnosticKind]) async {
         let report = await diagnostics.export()!
         let sequence: [DiagnosticKind] = [.voiceStop, .processing, .voiceFinal, .focusLost, .voiceFallback, .voiceRetried]
         precondition(report.events.map(\.kind) == sequence + result + [.manual])
-        precondition(diagnostics.testTask == nil && report.app == nil && report.events.allSatisfy { $0.app == nil })
         let json = String(decoding: report.json, as: UTF8.self)
-        precondition(!["测试草稿", "previous", "read_timeout", "activation_timeout"].contains(where: json.contains))
+        precondition(!["测试草稿", "previous", "read_timeout", "activation_timeout", "\"app\"", "\"host\""].contains(where: json.contains))
       }
       let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, diagnostics: diagnostics)
       owner.testPrepareRetry = { [weak owner] in
