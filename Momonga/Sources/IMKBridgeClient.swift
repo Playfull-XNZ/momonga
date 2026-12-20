@@ -100,8 +100,10 @@ final class IMKBridgeClient {
 
   func prepare(
     switchNow: Bool,
+    useDictationPanel: Bool = false,
     expectedPID: pid_t? = nil,
-    fallbackPreviousSource: String? = nil
+    fallbackPreviousSource: String? = nil,
+    recordingStarted: TimeInterval = ProcessInfo.processInfo.systemUptime
   ) async -> IMKPrepareResult {
     let id = UUID()
     let target = NSWorkspace.shared.frontmostApplication
@@ -127,7 +129,9 @@ final class IMKBridgeClient {
       pid: pid,
       bundle: bundle,
       switchNow: switchNow,
-      fallbackPreviousSource: fallbackPreviousSource
+      fallbackPreviousSource: fallbackPreviousSource,
+      recordingStarted: recordingStarted,
+      useDictationPanel: useDictationPanel ? true : nil
     )
     let reply = await send(request)
     guard !Task.isCancelled, currentSession == id, reply.ok else {

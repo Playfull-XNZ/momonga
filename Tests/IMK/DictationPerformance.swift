@@ -3,7 +3,7 @@ import AppKit
 // Exercise the real bridge and input controller with a simulated editor.
 // Enforce call budgets deterministically. Timings exclude external XPC latency.
 private final class ClientCalls {
-  var values = [Int](repeating: 0, count: 7)
+  var values = [Int](repeating: 0, count: 8)
 }
 extension SquirrelDictationBridge {
   @MainActor static func measureDictation(_ app: SquirrelApplicationDelegate) throws {
@@ -15,7 +15,7 @@ extension SquirrelDictationBridge {
     precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
     let socket = try IMKSocket(pair[0])
     defer { close(pair[1]) }
-    let operations = ["preview", "marked", "selected", "bundle", "length", "rect", "insert"]
+    let operations = ["preview", "marked", "selected", "bundle", "length", "rect", "insert", "readback"]
     func time() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
     func summary(_ values: [UInt64]) -> String {
       let sorted = values.sorted()
@@ -98,9 +98,9 @@ extension SquirrelDictationBridge {
         precondition(switches == 0)
       }
       let web = host == "com.apple.Safari"
-      precondition(frameCounts.values == [frames.count, web ? frames.count : 0, 0, 0, 0, 0, 0])
-      precondition(repeatCounts.values == [0, web ? repeated.count : 0, 0, 0, 0, 0, 0])
-      precondition(commitCounts.values == [0, 2 * commit.count, commit.count, 0, 0, 0, commit.count])
+      precondition(frameCounts.values == [frames.count, web ? 2 * frames.count : 0, 0, 0, 0, 0, 0, 0])
+      precondition(repeatCounts.values == [0, web ? repeated.count : 0, 0, 0, 0, 0, 0, 0])
+      precondition(commitCounts.values == [0, 2 * commit.count, commit.count, 0, 0, 0, commit.count, web ? commit.count : 0])
       print("\(host) preview \(summary(frames)) calls/frame \(counts(frameCounts.values, frames.count))")
       print("\(host) refresh \(summary(repeated)) calls/frame \(counts(repeatCounts.values, repeated.count))")
       print("\(host) commit->insert \(summary(commit)) calls/commit \(counts(commitCounts.values, commit.count))")

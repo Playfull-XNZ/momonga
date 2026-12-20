@@ -18,7 +18,6 @@ final class SquirrelInputController {
   var caretRect = NSRect.zero
   var hasCaretGeometry = false
   var simulateAbort = false
-  var canRebindLiveClient = false
   var prepareCount = 0
   var onPrepareForDictation: (() -> Void)?
   var onBeforeInsert: (() -> Void)?
@@ -27,6 +26,13 @@ final class SquirrelInputController {
 
   private var effectiveCaretGeometry: Bool {
     hasCaretGeometry || caretRect.width > 0 || caretRect.height > 0
+  }
+  func matchesDictation(_ text: String, in span: NSRange) -> Bool {
+    inserted.last == text && span == NSRange(location: 0, length: text.utf16.count)
+  }
+
+  func hasLiveDictationCaret(allowed: () -> Bool) -> Bool {
+    hasActiveClient && rangeBefore.location != NSNotFound && caretRect.height > 0 && allowed()
   }
 
   func prepareForDictation() {
@@ -39,7 +45,10 @@ final class SquirrelInputController {
     onClearPreview?()
   }
   @discardableResult
-  func updateDictationMarkedText(_ text: String, allowed: () -> Bool) -> Bool {
+  func updateDictationMarkedText(
+    _ text: String, policy: DictationHostPolicy = .standard,
+    canConfirmWebDraft: () -> Bool = { false }, allowed: () -> Bool
+  ) -> Bool {
     guard hasActiveClient, allowed() else { return false }
     preview = text
     onDuringPreview?(text)
@@ -72,12 +81,6 @@ final class SquirrelInputController {
     return hasSelection ? .sent(.selection(start: 0)) : .sent(.document(length: 0))
   }
 
-  func tryRebindLiveClient(expectedMatch: (String) -> Bool) -> Bool {
-    guard canRebindLiveClient, !hasActiveClient, expectedMatch(activeClientBundleID),
-          rangeBefore.location != NSNotFound || effectiveCaretGeometry else { return false }
-    hasActiveClient = true
-    return true
-  }
 }
 
 @main
@@ -89,7 +92,11 @@ struct BridgeTests {
 
   static func main() {
     let scenario = CommandLine.arguments[3]
-    if scenario == "properties" {
+    if scenario == "endpoints" {
+      try! PaletteEndpointTests.run(CommandLine.arguments[2])
+    } else if scenario == "relay" {
+      try! PaletteEndpointTests.runRelay(CommandLine.arguments[2])
+    } else if scenario == "properties" {
       try! BridgeProperties.run()
     } else if CommandLine.arguments[2] == "server" {
       runServer(scenario: scenario)
@@ -137,7 +144,6 @@ struct BridgeTests {
     case "same-app-recycle", "same-app-recycle-switch-first", "commit-with-lost-client",
          "lost-focus-after-prepare", "manual-abc-before-commit":
       IMKTestEnvironment.currentSource = hans
-      controller.canRebindLiveClient = scenario == "lost-focus-after-prepare"
       server.controllerDidActivate(controller, client: nil)
     case "manual-abc-before-restore":
       IMKTestEnvironment.currentSource = "test.previous"
@@ -185,9 +191,8 @@ struct BridgeTests {
       controller.rangeBefore = NSRange(location: NSNotFound, length: 0)
       controller.caretRect = NSRect(x: 120, y: 80, width: 0, height: 0)
       server.controllerDidActivate(controller, client: nil)
-    case "last-deactivated-live-rebind":
+    case "withdrawn-then-reactivated":
       IMKTestEnvironment.currentSource = hans
-      controller.canRebindLiveClient = true
       server.controllerDidActivate(controller, client: nil)
       server.controllerDidDeactivate(controller)
       controller.hasActiveClient = false
@@ -212,7 +217,7 @@ struct BridgeTests {
     }
 
     IMKTestEnvironment.activate = {
-      if scenario == "last-deactivated-live-rebind" {
+      if scenario == "withdrawn-then-reactivated" {
         // Recycle the client without a new activateServer callback.
         return
       }
@@ -242,7 +247,7 @@ struct BridgeTests {
     var dropClientTriggered = false
     var spotlightActivated = false
     var staleSpotlightTriggered = false
-    var staleDeactivateTriggered = false
+    var resumed = false
     var momongaOnlyUnverifiedTriggered = false
     var momongaOnlyEmptyTriggered = false
     var prepareSettleFlickerTriggered = false
@@ -357,15 +362,12 @@ struct BridgeTests {
         IMKTestEnvironment.currentSource = abc
         IMKTestEnvironment.signal("stale-spotlight-abc-ready")
       }
-      if scenario == "last-deactivated-live-rebind", !staleDeactivateTriggered,
-         FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/stale-deactivate") {
-        staleDeactivateTriggered = true
-        try? FileManager.default.removeItem(atPath: IMKTestEnvironment.root + "/stale-deactivate")
-        IMKTestEnvironment.currentSource = hans
-        server.controllerDidDeactivate(controller)
-        controller.hasActiveClient = false
-        server.testAgeLastDeactivatedController(by: 11.0)
-        IMKTestEnvironment.signal("stale-deactivated")
+      if scenario == "withdrawn-then-reactivated", !resumed,
+         FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/resume-editor") {
+        resumed = true
+        controller.hasActiveClient = true
+        server.controllerDidActivate(controller, client: nil)
+        IMKTestEnvironment.signal("editor-returned")
       }
       if scenario == "non-editable-handoff", !momongaOnlyUnverifiedTriggered,
          FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/momonga-only-unverified") {
@@ -561,7 +563,7 @@ struct BridgeTests {
       case "back-to-back-restore":
         precondition(controller.inserted == ["first", "second", "hant-preserved", "handoff"],
                      "unexpected back-to-back inserts: \(controller.inserted)")
-      case "normal", "async-not-found-caret", "last-deactivated-live-rebind", "same-proxy-becomes-editable":
+      case "normal", "async-not-found-caret", "withdrawn-then-reactivated", "same-proxy-becomes-editable":
         precondition(controller.inserted == ["final"] && recycled.inserted.isEmpty, "expected one insert for \(scenario)")
       default:
         precondition(controller.inserted.isEmpty && recycled.inserted.isEmpty,
@@ -673,15 +675,20 @@ struct BridgeTests {
                                                         bundle: "com.apple.Safari", switchNow: false))
         precondition(prep1.ok, "spotlight part1 prepare failed: \(prep1)")
         let commit1 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id1, text: "blocked"))
-        precondition(!commit1.ok && commit1.reason == "no_client",
-                     "expected cross-app Spotlight rejection with no_client, got \(commit1)")
+        precondition(!commit1.ok && commit1.reason == "focus_changed",
+                     "an unexpected panel must not allow automatic retry, got \(commit1)")
 
-        // Keep the Spotlight client if it was active when preparation began.
+        // Even an active panel cannot claim a recording without a start timestamp.
         IMKTestEnvironment.signal("activate-spotlight")
         IMKTestEnvironment.waitFor("spotlight-active")
+        let old = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: UUID(), pid: 101,
+                                                     bundle: "com.apple.Safari"))
+        precondition(!old.ok && old.reason == "focus_changed" && old.reasonDetail == "panel_changed")
+        // Keep the Spotlight client if it was active when recording began.
         let id2 = UUID()
         let prep2 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id2, pid: 101,
-                                                        bundle: "com.apple.Safari", switchNow: false))
+                                                        bundle: "com.apple.Safari", switchNow: false,
+                                                        recordingStarted: ProcessInfo.processInfo.systemUptime))
         precondition(prep2.ok, "spotlight part2 prepare failed: \(prep2)")
         let commit2 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id2, text: "spotlight-ok"))
         precondition(commit2.ok && commit2.reason == "inserted",
@@ -695,7 +702,7 @@ struct BridgeTests {
                                                         bundle: "com.apple.Safari", switchNow: false))
         precondition(prep3.ok, "spotlight part3 prepare failed: \(prep3)")
         let commit3 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id3, text: "stale-spotlight-blocked"))
-        precondition(!commit3.ok && commit3.reason == "no_client",
+        precondition(!commit3.ok && commit3.reason == "focus_changed",
                      "expected stale Spotlight ignored when current source is non-Momonga, got \(commit3)")
         return
       }
@@ -801,8 +808,10 @@ struct BridgeTests {
       case "normal", "same-app-recycle", "same-app-recycle-switch-first",
            "async-not-found-caret", "non-editable-handoff", "same-proxy-becomes-editable",
            "commit-with-lost-client", "pre-insert-xpc-same-app-recycle",
-           "no-double-insert-on-unverified-outer", "last-deactivated-live-rebind":
+           "no-double-insert-on-unverified-outer":
         expected = "inserted"
+      case "withdrawn-then-reactivated":
+        expected = "no_client"
       case "zero-size-origin-rect-not-editable":
         expected = "non_editable"
       case "secure", "reentrant", "activation-masks-secure":
@@ -896,17 +905,15 @@ struct BridgeTests {
         precondition(commit3.ok && commit3.reason == "inserted",
                      "expected Momonga-only empty-bundle commit to insert, got \(commit3)")
       }
-      if scenario == "last-deactivated-live-rebind" {
-        // Stale lastDeactivatedController (>10s old) must be rejected.
-        IMKTestEnvironment.signal("stale-deactivate")
-        IMKTestEnvironment.consume("stale-deactivated")
-        let id2 = UUID()
-        let prep2 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id2, pid: 101,
-                                                        bundle: "example.first", switchNow: false))
-        precondition(prep2.ok, "stale-rebind prepare failed: \(prep2)")
-        let commit2 = try IMKSocket().exchange(IMKRequest(operation: .commit, session: id2, text: "stale-blocked"))
-        precondition(!commit2.ok && commit2.reason == "no_client",
-                     "expected stale lastDeactivatedController (>10s) to fail with no_client, got \(commit2)")
+      if scenario == "withdrawn-then-reactivated" {
+        IMKTestEnvironment.signal("resume-editor")
+        IMKTestEnvironment.consume("editor-returned")
+        let next = UUID()
+        let prep = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: next, pid: 101,
+                                                       bundle: "example.first", switchNow: false))
+        precondition(prep.ok)
+        let resumed = try IMKSocket().exchange(IMKRequest(operation: .commit, session: next, text: "final"))
+        precondition(resumed.ok && resumed.reason == "inserted")
       }
     } catch {
       fputs("Test exchange failed: \(error)\n", stderr)

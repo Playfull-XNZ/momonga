@@ -7,7 +7,13 @@ enum HUDVisualState: Equatable {
   case hidden
   case recording(partialText: String, isHandsFreeLocked: Bool, startedAt: Date)
   case polishing(label: String?)
+  case delivered(id: UUID, text: String)
   case fallback(id: UUID, text: String, title: String, hint: String?, isError: Bool, canRetryInsert: Bool, alreadyCopied: Bool)
+
+  var reusesScreen: Bool {
+    if case .recording = self { return false }
+    return true
+  }
 }
 
 enum HUDMetrics {
@@ -45,15 +51,21 @@ final class HUDViewModel: ObservableObject {
   var fallbackCardSize: CGSize = .zero
   let wave = WaveformModel()
 
-  func copyFallback(id: UUID) {
-    guard case .fallback(let current, let text, _, _, false, _, _) = state, current == id else { return }
-    onCopyFallback?(text, id)
+  var onCopyDelivered: ((String) -> Bool)?
+  func copyDelivered(id: UUID) -> Bool {
+    guard isPresented, case .delivered(let current, let text) = state, current == id else { return false }
+    return onCopyDelivered?(text) ?? false
   }
 
-  var onCopyFallback: ((String, UUID) -> Void)?
-  var onRetryFallback: (() -> Void)?
-  var onOpenHistory: (() -> Void)?
-  var onDismissFallback: ((UUID?) -> Void)?
+  @discardableResult
+  func copyFallback(id: UUID) -> Bool {
+    guard case .fallback(let current, let text, _, _, false, _, _) = state, current == id else { return false }
+    return onCopyFallback?(text, id) ?? false
+  }
+
+  var onCopyFallback: ((String, UUID) -> Bool)?
+  enum FallbackAction: CaseIterable { case retry, history, dismiss }
+  var onFallbackAction: ((FallbackAction, UUID) -> Void)?
 }
 
 // MARK: - Waveform model (display-synced, frame-rate independent smoothing)
@@ -170,6 +182,13 @@ final class DictationHUDPanel: NSPanel {
     present(.polishing(label: label), placement: placement)
   }
 
+  func showDelivered(_ text: String, placement: HUDScreenPlacement) {
+    ignoresMouseEvents = false
+    viewModel.fallbackCardSize = .zero
+    present(.delivered(id: UUID(), text: text), placement: placement)
+    dismissAfter(5)
+  }
+
   @discardableResult
   func showFallback(
     text: String,
@@ -197,15 +216,16 @@ final class DictationHUDPanel: NSPanel {
       ),
       placement: placement
     )
-    let dismissAfter = autoDismissSeconds ?? (isError ? 4.5 : nil)
-    if let delay = dismissAfter {
-      let token = generation
-      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-        guard let self, self.generation == token else { return }
-        self.hide()
-      }
-    }
+    if let delay = autoDismissSeconds ?? (isError ? 4.5 : nil) { dismissAfter(delay) }
     return fallbackID
+  }
+
+  private func dismissAfter(_ delay: TimeInterval) {
+    let token = generation
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self, self.generation == token else { return }
+      self.hide()
+    }
   }
 
   func hideIfFallback(id: UUID) {
@@ -254,15 +274,8 @@ final class DictationHUDPanel: NSPanel {
     }
     #endif
     let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    let wasFallback: Bool = {
-      if case .fallback = viewModel.state { return true }
-      return false
-    }()
-    let isNewRecording: Bool = {
-      if case .recording = state { return true }
-      return false
-    }()
-    if isVisible && viewModel.isPresented && !(wasFallback && isNewRecording) {
+    // A new recording can start on a different display before the previous result expires.
+    if isVisible && viewModel.isPresented && state.reusesScreen {
       if reduceMotion {
         viewModel.state = state
       } else {
@@ -337,18 +350,24 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
   override var mouseDownCanMoveWindow: Bool { false }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
-    guard let vm = viewModel,
-          case .fallback(_, _, _, _, let isError, _, _) = vm.state,
-          !isError else {
-      return nil
-    }
+    guard let vm = viewModel, vm.isPresented else { return nil }
     let measured = vm.fallbackCardSize
-    let cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
-    let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
-    let cardH = measured.height > 0 ? min(measured.height, maxH) : 120
+    let cardW, cardH, radius: CGFloat
+    switch vm.state {
+    case .delivered:
+      guard measured.width > 0 else { return nil }
+      cardW = min(measured.width, HUDMetrics.maxPillWidth)
+      cardH = HUDMetrics.pillHeight
+      radius = vm.appearance.cornerRadius(for: cardH)
+    case .fallback(_, _, _, _, false, _, _):
+      cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
+      let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
+      cardH = measured.height > 0 ? min(measured.height, maxH) : 120
+      radius = HUDMetrics.cardRadius(vm.appearance)
+    default: return nil
+    }
     let originX = (bounds.width - cardW) * 0.5
     let cardRect = NSRect(x: originX, y: HUDMetrics.bottomInset, width: cardW, height: cardH)
-    let radius = HUDMetrics.cardRadius(vm.appearance)
     guard NSBezierPath(roundedRect: cardRect, xRadius: radius, yRadius: radius).contains(point) else {
       return nil
     }

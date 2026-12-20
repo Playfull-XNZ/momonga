@@ -24,6 +24,7 @@ final class IMKTextInput: NSObject {
   var marked = NSRange(location: NSNotFound, length: 0)
   var advanceOnInsert = false
   var documentLength: Int?
+  var readback: ((NSRange) -> String?)?
   var rect = NSRect.zero
   var rectForIndex: ((Int) -> NSRect)?
   var hook: ((String) -> Void)?
@@ -31,6 +32,11 @@ final class IMKTextInput: NSObject {
   func selectedRange() -> NSRange { hook?("selected"); return selection }
   func markedRange() -> NSRange { hook?("marked"); return marked }
   func length() -> Int { hook?("length"); return documentLength ?? inserts.joined().utf16.count }
+  func attributedSubstring(from range: NSRange) -> NSAttributedString? {
+    hook?("readback")
+    let text = readback == nil ? inserts.last : readback?(range)
+    return text.map { NSAttributedString(string: $0) }
+  }
   func attributes(forCharacterIndex i: Int, lineHeightRectangle: inout NSRect) -> [AnyHashable: Any]? {
     hook?("rect"); lineHeightRectangle = rectForIndex?(i) ?? rect; return nil
   }
@@ -347,9 +353,16 @@ extension SquirrelInputController {
 
   private static func checkCaretPositions() {
     let field = IMKTextInput(), controller = make(field)
+    let start = NSRect(x: 120, y: 200, width: 1, height: 16)
+    // A layout switch can keep the editor and its nonzero document offset.
+    // Without a composition, IMK only accepts index zero for that caret.
+    field.rectForIndex = { $0 == 0 ? start : .zero }
+    for prefix in ["", "前", "前📝"] {
+      field.selection = .init(location: prefix.utf16.count, length: 0)
+      precondition(controller.hasLiveDictationCaret { true }, "Lost caret at UTF-16 offset \(prefix.utf16.count)")
+    }
     let text = "shu ru fa"
     controller.show(preedit: text, selRange: .init(location: 0, length: 0), caretPos: text.utf16.count)
-    let start = NSRect(x: 120, y: 200, width: 1, height: 16)
     for width: CGFloat in [0, 1, 7] {
       var calls: [Int] = []
       var last = NSRect(x: start.minX, y: start.minY - 16, width: width, height: 16)
@@ -433,6 +446,32 @@ extension SquirrelInputController {
   }
 
   static func checkReentry() {
+    // A live-looking WebKit rectangle cannot locate a write. An existing
+    // composition can belong to a different input method even at that caret.
+    let foreign = NSRange(location: 3, length: 2)
+    let caret = NSRange(location: NSMaxRange(foreign), length: 0)
+    let unsafe: [(NSRange, NSRange)] = [
+      (.empty, .empty), (caret, foreign), (foreign, foreign),
+      (.init(location: NSNotFound - 1, length: 0), .empty),
+      (caret, .init(location: 3, length: NSNotFound))
+    ]
+    var violations = [String]()
+    for (selection, mark) in unsafe {
+      let field = IMKTextInput(), c = make(field)
+      field.selection = selection
+      field.marked = mark
+      field.rect = .init(x: 12, y: 20, width: 1, height: 18)
+      var attempts = 0
+      let result = c.insertDictationText("终稿", policy: .webKit, beginWrite: { _ in
+        attempts += 1
+        return true
+      }) { true }
+      if result != .notEditable || attempts != 0 || !field.inserts.isEmpty || !field.marks.isEmpty {
+        violations.append("selection=\(selection), mark=\(mark), result=\(result)")
+      }
+    }
+    precondition(violations.isEmpty, "Unsafe WebKit writes: \(violations)")
+
     // A terminal may require a marked string before direct insertion. Abort
     // without clearing a newer preview delivered by that same synchronous call.
     for replaced in [false, true] {
@@ -468,31 +507,15 @@ extension SquirrelInputController {
           precondition(result == (geometry ? .sent(.document(length: 0)) : .notEditable))
           precondition(field.inserts == (geometry ? [text] : []))
           if case .sent(let anchor) = result {
-            precondition(anchor.confirmed(by: c, size: text.utf16.count) { true })
+            precondition(anchor.confirmed(by: c, text: text, policy: .standard) { true })
           }
         }
-      }
-    }
-    for step in ["bundle", "selected", "rect"] {
-      for invalidate in [true, false] {
-        let a = IMKTextInput(), c = make(a)
-        c.deactivateServer(a)
-        a.selection = .init(location: NSNotFound, length: 0)
-        a.rect = .init(x: 0, y: 0, width: 1, height: 18)
-        a.hook = { event in
-          if event == step {
-            a.hook = nil
-            if invalidate { c.deactivateServer(a) }
-          }
-        }
-        let rebound = c.tryRebindLiveClient { $0 == a.bundle }
-        precondition(a.hook == nil && rebound == !invalidate && rebound == c.hasActiveClient)
       }
     }
     for step in ["bundle", "selected", "marked", "rect", "length", "insert", "preview"] {
       for text in ["2D", "小飞鼠", "👋🏾"] {
         let a = IMKTextInput(), b = IMKTextInput()
-        a.selection = .init(location: NSNotFound, length: 0)
+        a.selection = step == "insert" ? NSRange(location: 3, length: 0) : .empty
         a.rect = .init(x: 1, y: 2, width: 1, height: 18)
         b.bundle = "test.other"
         let c = make(a)
@@ -501,7 +524,8 @@ extension SquirrelInputController {
           a.hook = nil
           c.deactivateServer(a)
           c.proxy = b
-          precondition(c.tryRebindLiveClient(expectedMatch: { $0 == b.bundle }))
+          c.activateServer(b)
+          precondition(c.hasActiveClient)
         }
         if step == "preview" {
           precondition(!c.updateDictationMarkedText(text) { true })
@@ -509,12 +533,13 @@ extension SquirrelInputController {
         } else {
           var inserting = false
           c.cachedClientBundleID = nil
-          let result = c.insertDictationText(text, policy: .webKit, beginWrite: { inserting = $0 == .insert; return true }) {
+          let policy: DictationHostPolicy = step == "length" || step == "rect" ? .standard : .webKit
+          let result = c.insertDictationText(text, policy: policy, beginWrite: { inserting = $0 == .insert; return true }) {
             _ = c.activeClientBundleID
             return true
           }
           precondition(inserting == (step == "insert"))
-          precondition(result == (step == "insert" ? .sent(.document(length: 0)) : .interrupted))
+          precondition(result == (step == "insert" ? .sent(.selection(start: 3)) : .interrupted))
         }
         precondition(a.hook == nil && c.client === b && c.activeClientBundleID == b.bundle)
         precondition(a.inserts == (step == "insert" ? [text] : []) && b.inserts.isEmpty && b.marks.isEmpty)

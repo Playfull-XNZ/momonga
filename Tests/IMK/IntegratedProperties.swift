@@ -71,11 +71,11 @@ extension SquirrelDictationBridge {
     func prepare(_ id: UUID) -> IMKReply {
       send(IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1, switchNow: true))
     }
-    @discardableResult func preview(_ id: UUID, _ text: String = "初稿") -> IMKRequest.PreviewID {
+    @discardableResult func preview(_ id: UUID, _ text: String = "初稿", line: Int = #line) -> IMKRequest.PreviewID {
       let request = IMKRequest(operation: .preview, session: id, text: text)
       let token = request.previewID
       let reply = send(request)
-      precondition(reply.ok && reply.reason.isEmpty && bridge.session?.visiblePreviewID == token)
+      precondition(reply.ok && reply.reason.isEmpty && bridge.session?.visiblePreviewID == token, "Preview at \(line): \(reply)")
       return token
     }
     func commit(_ id: UUID) -> IMKReply {
@@ -259,11 +259,569 @@ extension SquirrelDictationBridge {
     }
     precondition(broken.isEmpty, "Nested callback failures: \(broken)")
     reset()
+    func exchange(_ request: IMKRequest, whileWaiting: () -> Void) -> IMKReply {
+      var results = [IMKReply]()
+      bridge.testInjectRequest(request, socket: socket) { results.append($0) }
+      if results.isEmpty { whileWaiting() }
+      let deadline = Date().addingTimeInterval(2)
+      while (results.isEmpty || bridge.pendingRestore != nil) && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      precondition(results.count == 1)
+      return results[0]
+    }
+    // Identical event order must produce the same result for an app editor
+    // and a browser using a separate web process.
+    let hosts = [("com.apple.Safari", "com.apple.WebKit.WebContent"), ("test.editor", "test.editor")]
+    // File sheets and Spotlight can leave the original app frontmost. A panel
+    // must already own the editor when recording starts, even across retries.
+    enum PanelArrival: CaseIterable {
+      case first, replacesEditor, original, replacesPanel, beforePrepare, beforeRetry, reusedController
+    }
+    var panelFailures = [String]()
+    let panels = ["com.apple.appkit.xpc.openAndSavePanelService", "com.apple.ViewBridgeAuxiliary", "com.apple.Spotlight"]
+    for (host, panelBundle) in hosts.flatMap({ h in panels.map { (h, $0) } }) {
+      for (arrival, inline) in PanelArrival.allCases.flatMap({ [($0, true), ($0, false)] }) {
+        reset()
+        let id = UUID()
+        IMKTestEnvironment.target = (101, host.0)
+        let startsInPanel = arrival == .original || arrival == .replacesPanel
+        let latePanel = arrival == .beforePrepare || arrival == .beforeRetry || arrival == .reusedController
+        let alreadyActive = startsInPanel || latePanel || (!inline && arrival == .replacesEditor)
+        let source = alreadyActive ? Self.squirrelHansID : Self.abcID
+        IMKTestEnvironment.currentSource = source
+        let first = IMKTextInput(), panel = IMKTextInput()
+        first.bundle = startsInPanel ? panelBundle : host.1
+        panel.bundle = panelBundle
+        first.advanceOnInsert = true
+        panel.advanceOnInsert = true
+        let initial = SquirrelInputController(server: nil, delegate: nil, client: first)!
+        let sheet = SquirrelInputController(server: nil, delegate: nil, client: panel)!
+        defer { initial.deactivateServer(nil); sheet.deactivateServer(panel) }
+        if alreadyActive && (!latePanel || arrival == .reusedController) { initial.activateServer(first) }
+        let started = ProcessInfo.processInfo.systemUptime
+        if arrival == .beforeRetry {
+          // No connection was granted for the original attempt. A sheet
+          // appears in the same app before the next prepare request.
+          let old = UUID()
+          precondition(send(IMKRequest(operation: .prepare, session: old, pid: 101, bundle: host.0,
+                                       recordingStarted: started)).ok)
+          let failed = exchange(IMKRequest(operation: .commit, session: old, text: "完成")) {
+            bridge.activationTimer?.perform()
+          }
+          precondition(!failed.ok && failed.reason == "no_client")
+        }
+        if arrival == .reusedController {
+          let key = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [],
+            timestamp: 1, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 59)!
+          _ = initial.handle(key, client: panel)
+          precondition(initial.dictationClientIdentity == ObjectIdentifier(panel))
+        } else if latePanel { sheet.activateServer(panel) }
+        let request = IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host.0,
+                                 switchNow: inline, recordingStarted: started)
+        let prep: IMKReply
+        if alreadyActive || !inline {
+          prep = send(request)
+        } else {
+          prep = exchange(request) {
+            if arrival == .first { sheet.activateServer(panel) } else { initial.activateServer(first) }
+            bridge.activationTimer?.perform()
+          }
+        }
+        if !prep.ok, (arrival != .first && !latePanel) || prep.reason != "focus_changed" {
+          panelFailures.append("\(arrival) \(panelBundle) inline=\(inline) prepare=\(prep.reason)")
+        }
+        if arrival == .replacesEditor || arrival == .replacesPanel {
+          if inline { _ = send(IMKRequest(operation: .preview, session: id, text: "初稿")) }
+          sheet.activateServer(panel)
+        }
+        if prep.ok {
+          if inline { _ = send(IMKRequest(operation: .preview, session: id, text: "续稿")) }
+          let result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) {
+            if !inline && arrival == .first { sheet.activateServer(panel) }
+            bridge.activationTimer?.perform()
+          }
+          let expected = arrival == .original ? "inserted" : "focus_changed"
+          if result.ok != (arrival == .original) || result.reason != expected {
+            panelFailures.append("\(arrival) \(panelBundle) inline=\(inline) commit=\(result.reason)")
+          }
+        }
+        if !panel.marks.isEmpty || !panel.inserts.isEmpty {
+          panelFailures.append("\(arrival) \(panelBundle) inline=\(inline) marks=\(panel.marks.count) inserts=\(panel.inserts.count)")
+        }
+        precondition(first.inserts == (arrival == .original ? ["完成"] : []))
+        precondition(bridge.session == nil && IMKTestEnvironment.currentSource == source)
+      }
+    }
+    precondition(panelFailures.isEmpty, "Panel ownership failures: \(panelFailures)")
+    // Safari can retire its outer proxy during the ABC switch. WebContent
+    // may receive the shortcut's modifier release without activateServer.
+    enum EditorArrival: CaseIterable {
+      case absent, noSender, withdrawn, committing, preparing
+      case atDeadline, afterTimeout, neverReturns, manualSwitch, secure, filePanel, noInitialActivation, lostAfterPreview
+
+      var expiresWhilePreparing: Bool {
+        switch self {
+        case .absent, .noSender, .withdrawn, .committing, .preparing: return false
+        default: return true
+        }
+      }
+    }
+    for (host, arrival) in hosts.flatMap({ h in EditorArrival.allCases.map { (h, $0) } }) {
+      reset()
+      IMKTestEnvironment.target = (101, host.0)
+      IMKTestEnvironment.currentSource = Self.abcID
+      let outer = IMKTextInput(), editor = IMKTextInput(), id = UUID()
+      outer.bundle = host.0
+      editor.bundle = host.1
+      let parent = SquirrelInputController(server: nil, delegate: nil, client: outer)!
+      let web = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+      var switches = [String]()
+      IMKTestEnvironment.onSelectSource = { switches.append($0) }
+      defer {
+        IMKTestEnvironment.onSelectSource = nil
+        editor.hook = nil
+        web.deactivateServer(editor)
+      }
+      editor.selection = NSRange(location: 0, length: 0)
+      editor.advanceOnInsert = true
+      editor.hook = { event in
+        if event == "preview" { editor.marked = NSRange(location: 0, length: editor.marks.last!.utf16.count) }
+        if event == "insert" { editor.marked = .empty }
+      }
+      func releaseModifier() {
+        let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [],
+          timestamp: 1, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+          isARepeat: false, keyCode: 59)!
+        _ = web.handle(event, client: arrival == .noSender ? nil : editor)
+        if arrival != .noSender { precondition(bridge.activeController === web) }
+        precondition(editor.inserts.isEmpty)
+      }
+      let prep = exchange(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: outer.bundle, switchNow: true)) {
+        if arrival == .noInitialActivation {
+          bridge.activationTimer?.perform()
+          return
+        }
+        parent.activateServer(outer)
+        if arrival == .preparing {
+          parent.deactivateServer(outer)
+          releaseModifier()
+          precondition(bridge.pendingSettledController === web)
+        } else if arrival.expiresWhilePreparing {
+          parent.deactivateServer(outer)
+          bridge.activationTimer?.perform()
+          if arrival == .atDeadline { web.activateServer(editor) }
+        }
+      }
+      precondition(prep.ok && prep.previousInputSource == Self.abcID, "Editor prepare \(arrival): \(prep)")
+      if arrival == .preparing || arrival == .atDeadline {
+        preview(id)
+        precondition(editor.marks == ["初稿"])
+      } else {
+        if !arrival.expiresWhilePreparing { parent.deactivateServer(outer) }
+        precondition(send(IMKRequest(operation: .preview, session: id, text: "初稿")).reason == "preview_deferred")
+        precondition(IMKTestEnvironment.currentSource == Self.squirrelHansID)
+        if arrival == .manualSwitch || arrival == .secure {
+          if arrival == .manualSwitch {
+            IMKTestEnvironment.currentSource = "test.user"
+            bridge.inputSourceDidChange()
+          } else {
+            IMKTestEnvironment.secure = true
+          }
+          web.activateServer(editor)
+          let rejected = commit(id)
+          precondition(!rejected.ok && rejected.reason == (arrival == .secure ? "secure_input" : "focus_changed"))
+          precondition(outer.inserts.isEmpty && editor.inserts.isEmpty && editor.marks.isEmpty && bridge.session == nil)
+          precondition(IMKTestEnvironment.currentSource == (arrival == .secure ? Self.abcID : "test.user"))
+          continue
+        }
+        if arrival == .filePanel {
+          editor.bundle = "com.apple.appkit.xpc.openAndSavePanelService"
+          web.activateServer(editor)
+          precondition(send(IMKRequest(operation: .preview, session: id, text: "新稿")).reason == "preview_deferred")
+          precondition(editor.marks.isEmpty && editor.inserts.isEmpty)
+        } else if [.afterTimeout, .noInitialActivation, .lostAfterPreview].contains(arrival) {
+          web.activateServer(editor)
+          preview(id, "恢复")
+          precondition(editor.marks == ["恢复"])
+          if arrival == .lostAfterPreview { web.deactivateServer(editor) }
+        }
+      }
+      let result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) {
+        if arrival == .committing || arrival == .noSender || arrival == .withdrawn {
+          releaseModifier()
+          if arrival == .withdrawn { web.deactivateServer(editor) }
+        }
+      }
+      let delivered = [.committing, .preparing, .atDeadline, .afterTimeout, .noInitialActivation].contains(arrival)
+      let failure = arrival == .neverReturns ? "no_client" : "focus_changed"
+      precondition(result.ok == delivered && result.reason == (delivered ? "inserted" : failure),
+                   "Editor commit \(arrival): \(result)")
+      precondition(outer.inserts.isEmpty && outer.marks.isEmpty && !commit(id).ok)
+      precondition(editor.inserts == (delivered ? ["完成"] : []) && bridge.session == nil)
+      precondition(switches == [Self.squirrelHansID, Self.abcID] && IMKTestEnvironment.currentSource == Self.abcID)
+      if arrival == .neverReturns {
+        // A single fresh request is allowed after a guaranteed non-write.
+        // A file dialog in the same Safari process must not receive it.
+        let next = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: next, pid: 101,
+                                    bundle: outer.bundle, switchNow: false)).ok)
+        editor.bundle = "com.apple.appkit.xpc.openAndSavePanelService"
+        let retry = exchange(IMKRequest(operation: .commit, session: next, text: "完成")) {
+          web.activateServer(editor)
+          bridge.activationTimer?.perform()
+        }
+        precondition(!retry.ok && editor.marks.isEmpty && editor.inserts.isEmpty)
+        precondition(bridge.session == nil && IMKTestEnvironment.currentSource == Self.abcID)
+      }
+    }
+    // A complete draft can survive both an automatic retry and a click on
+    // Retry, even when the disconnected proxy still reports a valid caret.
+    enum Attempt: CaseIterable { case first, automatic, manual, refocused }
+    for (host, client) in hosts {
+      reset()
+      IMKTestEnvironment.target = (101, host)
+      IMKTestEnvironment.currentSource = Self.abcID
+      let editor = IMKTextInput()
+      editor.bundle = client
+      editor.selection = NSRange(location: 15, length: 0)
+      editor.rect = NSRect(x: 140, y: 220, width: 1, height: 18)
+      editor.advanceOnInsert = true
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+      defer { ctrl.deactivateServer(editor) }
+      for attempt in Attempt.allCases {
+        let id = UUID()
+        let prep = exchange(IMKRequest(operation: .prepare, session: id, pid: 101,
+                                       bundle: host, switchNow: attempt == .first)) {
+          ctrl.activateServer(editor)
+          ctrl.deactivateServer(editor)
+          bridge.activationTimer?.perform()
+        }
+        precondition(prep.ok)
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {
+          if attempt == .manual || attempt == .refocused { ctrl.activateServer(editor) }
+          if attempt == .manual { ctrl.deactivateServer(editor) }
+          bridge.activationTimer?.perform()
+        }
+        let delivered = attempt == .refocused
+        precondition(result.ok == delivered && result.reason == (delivered ? "inserted" : "no_client"),
+                     "Retry after disconnected editor: \(host) \(attempt) \(result)")
+        precondition(!commit(id).ok && editor.inserts == (delivered ? ["固定短句"] : []))
+        precondition(bridge.session == nil && bridge.pendingRestore == nil && IMKTestEnvironment.currentSource == Self.abcID)
+      }
+    }
+    reset()
+    // Switching out of ABC may leave a controller continuously active
+    // without sending a second activation. A cached selection alone is stale.
+    let states = ["live", "noGeometry", "noSelection", "withdrawn", "secure", "switch"]
+    for (host, state) in hosts.flatMap({ h in states.map { (h, $0) } }) {
+      reset()
+      IMKTestEnvironment.target = (101, host.0)
+      IMKTestEnvironment.currentSource = Self.abcID
+      let field = IMKTextInput(), id = UUID()
+      field.bundle = host.0
+      field.advanceOnInsert = true
+      if state != "noGeometry" { field.rect = NSRect(x: 20, y: 300, width: 1, height: 17) }
+      if state == "noSelection" { field.selection = .empty }
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+      ctrl.activateServer(field)
+      defer { field.hook = nil; ctrl.deactivateServer(field) }
+      field.hook = { op in
+        guard op == "rect" else { return }
+        if state == "withdrawn" { ctrl.deactivateServer(field) }
+        if state == "secure" { IMKTestEnvironment.secure = true }
+        if state == "switch" {
+          IMKTestEnvironment.currentSource = "test.user"
+          bridge.inputSourceDidChange()
+        }
+      }
+      precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101,
+                                  bundle: field.bundle, switchNow: false)).ok)
+      var replies = [IMKReply]()
+      bridge.testInjectRequest(IMKRequest(operation: .commit, session: id, text: "完成"), socket: socket) {
+        replies.append($0)
+      }
+      bridge.activationTimer?.perform()
+      let deadline = Date().addingTimeInterval(2)
+      while (replies.isEmpty || bridge.pendingRestore != nil) && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      precondition(replies.count == 1 && replies[0].ok == (state == "live"), "Editor continuous focus: \(state)")
+      precondition(field.inserts == (state == "live" ? ["完成"] : []) && bridge.session == nil)
+      precondition(IMKTestEnvironment.currentSource == (state == "switch" ? "test.user" : Self.abcID))
+    }
+    // A late activation can arrive *inside* either IMK query on the original
+    // editor. Never reuse that query's result or lose the newly bound editor.
+    enum CaretEvent: CaseIterable {
+      case same, replacement, withdrawn, secure, switched, beforeNotification, otherApp, panel
+    }
+    var caretFailures = [String]()
+    for (host, client) in hosts {
+      for (query, inline) in [("selected", true), ("selected", false), ("rect", true), ("rect", false)] {
+        for event in CaretEvent.allCases {
+          reset()
+          IMKTestEnvironment.target = (101, host)
+          IMKTestEnvironment.currentSource = Self.abcID
+          let field = IMKTextInput(), other = IMKTextInput(), id = UUID()
+          field.bundle = host
+          field.advanceOnInsert = true
+          field.rect = NSRect(x: 20, y: 300, width: 1, height: 17)
+          other.bundle = event == .panel ? "com.apple.appkit.xpc.openAndSavePanelService" : client
+          other.advanceOnInsert = true
+          let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+          let next = SquirrelInputController(server: nil, delegate: nil, client: other)!
+          ctrl.activateServer(field)
+          defer { field.hook = nil; ctrl.deactivateServer(field); next.deactivateServer(other) }
+          field.hook = { op in
+            guard op == query else { return }
+            field.hook = nil
+            if event == .replacement || event == .panel { next.activateServer(other) }
+            else { ctrl.activateServer(field) }
+            if event == .withdrawn { ctrl.deactivateServer(field) }
+            if event == .secure { IMKTestEnvironment.secure = true }
+            if event == .otherApp { IMKTestEnvironment.target = (202, "other.app") }
+            if event == .switched || event == .beforeNotification {
+              IMKTestEnvironment.currentSource = "test.user"
+              if event == .switched { bridge.inputSourceDidChange() }
+            }
+          }
+          var result = exchange(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchNow: inline)) {
+            bridge.activationTimer?.perform()
+          }
+          let delivered = event == .same || event == .replacement
+          precondition(result.ok == (!inline || delivered))
+          if result.ok {
+            result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) {
+              bridge.activationTimer?.perform()
+            }
+          }
+          let expected = delivered ? "inserted" : event == .secure ? "secure_input" : "focus_changed"
+          precondition(field.hook == nil && bridge.session == nil && !commit(id).ok)
+          precondition(field.marks.isEmpty && other.marks.isEmpty)
+          if result.ok != delivered || result.reason != expected ||
+             field.inserts != (event == .same ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
+            caretFailures.append("\(host) \(query) inline=\(inline) \(event) \(result.reason) \(result.reasonDetail ?? "-")")
+          }
+          let manual = event == .switched || event == .beforeNotification
+          precondition(IMKTestEnvironment.currentSource == (manual ? "test.user" : Self.abcID))
+        }
+      }
+    }
+    precondition(caretFailures.isEmpty, "Activation during caret query: \(caretFailures)")
+    reset()
+    // WebKit can leave both the proxy and the old caret alive when an editor
+    // drops a visible draft. No terminal or cleanup call may target a new mark.
+    enum MissingDraft: CaseIterable { case absent, moved, replaced, foreignAtStart }
+    for loss in MissingDraft.allCases {
+      for next in [IMKRequest.Operation.preview, .refreshPreview, .commit, .restore] {
+        reset()
+        let safari = "com.apple.Safari"
+        let id = UUID()
+        IMKTestEnvironment.target = (101, safari)
+        let editor = IMKTextInput()
+        editor.bundle = "com.apple.WebKit.WebContent"
+        editor.selection = NSRange(location: 3, length: 0)
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+        ctrl.activateServer(editor)
+        defer { editor.hook = nil; ctrl.deactivateServer(editor) }
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: safari, switchNow: true)).ok)
+        if loss != .foreignAtStart {
+          editor.hook = { operation in
+            if operation == "preview" { editor.marked = NSRange(location: 3, length: 2) }
+          }
+          preview(id, "草稿")
+          editor.hook = nil
+        }
+        switch loss {
+        case .absent: editor.marked = .empty
+        case .moved: editor.marked = NSRange(location: 0, length: 2)
+        case .replaced, .foreignAtStart: editor.marked = NSRange(location: 3, length: 1)
+        }
+        let before = editor.marks
+        let change = IMKRequest(operation: next, session: id, text: next == .restore ? "" : "新草稿")
+        _ = exchange(change) { bridge.activationTimer?.perform() }
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) { bridge.activationTimer?.perform() }
+        if next == .preview || (next == .refreshPreview && loss != .foreignAtStart) {
+          precondition(result.reasonDetail != "session_unknown", "Known loss could trigger a fresh automatic write")
+        }
+        precondition(!result.ok && editor.inserts.isEmpty && editor.marks == before,
+                     "Touched an editor without the confirmed mark, \(loss) then \(next)")
+      }
+    }
+    // Stopping dictation cancels the preview socket. WebKit may already have
+    // applied the draft while its IMK call is still running a nested event loop.
+    enum PreviewRace: CaseIterable {
+      case commit, disconnect, secure, otherApp, manualSource, movedMark, cancel, expire
+    }
+    for stage in ["preview", "marked"] {
+      for prior in ["", "初稿", "初稿 🎙️"] {
+        for race in PreviewRace.allCases {
+          reset()
+          let safari = "com.apple.Safari", id = UUID()
+          IMKTestEnvironment.target = (101, safari)
+          let editor = IMKTextInput()
+          editor.bundle = "com.apple.WebKit.WebContent"
+          let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+          ctrl.activateServer(editor)
+          defer { editor.hook = nil; ctrl.deactivateServer(editor) }
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: safari, switchNow: true)).ok)
+          var fds = [Int32](repeating: -1, count: 2)
+          precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+          let previewSocket = try IMKSocket(fds[0])
+          defer { close(fds[1]) }
+          let draft = "草稿 🎙️", final = IMKRequest(operation: .commit, session: id, text: "终稿。")
+          var triggered = false, replies = [IMKReply]()
+          func finish() {
+            bridge.testInjectRequest(final, socket: socket) { replies.append($0) }
+          }
+          editor.hook = { op in
+            if op == "preview" {
+              editor.marked = NSRange(location: 1, length: editor.marks.last!.utf16.count)
+              editor.selection = NSRange(location: NSMaxRange(editor.marked), length: 0)
+            } else if op == "insert" {
+              editor.marked = .empty
+              editor.selection = NSRange(location: 1 + final.text.utf16.count, length: 0)
+            }
+            guard !triggered, op == stage, editor.marks.last == draft else { return }
+            triggered = true
+            if race == .disconnect {
+              shutdown(fds[1], SHUT_RDWR)
+              return
+            }
+            finish()
+            precondition(replies.isEmpty && editor.inserts.isEmpty)
+            switch race {
+            case .secure: IMKTestEnvironment.secure = true
+            case .otherApp: IMKTestEnvironment.target = (202, "other.app")
+            case .manualSource: IMKTestEnvironment.currentSource = "test.user"
+            case .movedMark: editor.marked = NSRange(location: 7, length: prior.isEmpty ? 1 : draft.utf16.count)
+            case .cancel: precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+            case .expire: bridge.session!.expiry!.perform()
+            default: break
+            }
+          }
+          if !prior.isEmpty { preview(id, prior) }
+          let request = IMKRequest(operation: .preview, session: id, text: draft)
+          bridge.testInjectRequest(request, socket: previewSocket) { _ in }
+          if race == .disconnect {
+            precondition(bridge.session?.visiblePreviewID != request.previewID)
+            finish()
+          }
+          let until = Date().addingTimeInterval(1)
+          while replies.isEmpty && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+          let delivered = race == .commit || race == .disconnect
+          precondition(triggered && replies.count == 1 && replies[0].ok == delivered &&
+                       editor.inserts == (delivered ? [final.text] : []) && bridge.session == nil,
+                       "WebKit preview race \(stage) prior=\(prior) \(race): \(replies), writes=\(editor.inserts)")
+          let cancelled = race == .cancel || race == .expire
+          let cleared = cancelled && prior.utf16.count == draft.utf16.count
+          precondition(editor.marks == (prior.isEmpty ? [] : [prior]) + [draft] + (cleared ? [""] : []),
+                       "WebKit preview race \(stage) prior=\(prior) \(race) changed the composition")
+          if delivered { precondition(editor.marked == .empty && replies[0].reason == "inserted") }
+          if race == .manualSource { precondition(IMKTestEnvironment.currentSource == "test.user") }
+          if race == .secure { precondition(replies[0].reason == "secure_input") }
+          precondition(!commit(id).ok && !ctrl.hasActiveComposition)
+        }
+      }
+    }
+    reset()
     // Safari can keep the same proxy and a valid selection when the editor
     // ignores every write. Count dispatched calls separately from DOM updates.
-    enum WebEditor: CaseIterable { case ignoresPreview, displaysPreview, recovers, direct, geometryOnly }
-    enum WebCommit: CaseIterable { case ignored, accepted, delayed, cleared, rolledBack, detached, secure }
+    enum WebEditor: CaseIterable { case ignoresPreview, displaysPreview, selectedPreview, recovers, direct }
+    enum WebCommit: CaseIterable {
+      case ignored, accepted, delayed, cleared, rolledBack, detached, secure
+      case staleCaret, substituted, unreadable, secureDuringRead
+      case switchedBeforeRead, switchedDuringRead
+    }
     for clientBundle in ["com.apple.Safari", "com.apple.WebKit.WebContent"] {
+      // A rectangle alone cannot support a WebKit receipt. Neither a
+      // selected nor a collapsed foreign composition may be overwritten.
+      let foreign = NSRange(location: 3, length: 2)
+      let caret = NSRange(location: NSMaxRange(foreign), length: 0)
+      let blocked: [(NSRange, NSRange)] = [(.empty, .empty), (caret, foreign), (foreign, foreign)]
+      for (selection, mark) in blocked {
+        reset()
+        let safari = "com.apple.Safari"
+        IMKTestEnvironment.target = (101, safari)
+        let editor = IMKTextInput()
+        editor.bundle = clientBundle
+        editor.rect = NSRect(x: 18, y: 22, width: 1, height: 18)
+        editor.selection = selection
+        editor.marked = mark
+        editor.readback = { _ in preconditionFailure("Read unrelated text without a WebKit write") }
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+        ctrl.activateServer(editor)
+        defer { ctrl.deactivateServer(editor) }
+        let id = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: safari)).ok)
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "测试👋🏾")) {
+          bridge.activationTimer?.perform()
+        }
+        precondition(!result.ok && result.reason == "non_editable" && result.reasonDetail == "no_editable_range")
+        precondition(bridge.session == nil && !commit(id).ok)
+        precondition(editor.inserts.isEmpty && editor.marks.isEmpty && editor.marked == mark && editor.selection == selection)
+
+        // A fresh session may deliver normally after the editor exposes a
+        // concrete selection and the other composition has ended.
+        editor.selection = caret
+        editor.marked = .empty
+        editor.readback = nil
+        editor.advanceOnInsert = true
+        let next = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: next, pid: 101, bundle: safari)).ok)
+        let restored = exchange(IMKRequest(operation: .commit, session: next, text: "完成")) {}
+        precondition(restored.ok && restored.reason == "inserted" && !commit(next).ok)
+        precondition(editor.inserts == ["完成"] && editor.marks.isEmpty && bridge.session == nil)
+      }
+      // One activation, ten consecutive recordings. The ASR result may get
+      // shorter or replace the preview. Compare the field to each final,
+      // including its UTF-16 position, without re-focusing or clearing it.
+      for inline in [false, true] {
+        reset()
+        let safari = "com.apple.Safari"
+        IMKTestEnvironment.target = (101, safari)
+        IMKTestEnvironment.onSelectSource = { _ in preconditionFailure("Unexpected keyboard switch") }
+        let editor = IMKTextInput()
+        editor.bundle = clientBundle
+        var document = "🎙️ ", expected = document
+        editor.selection = NSRange(location: document.utf16.count, length: 0)
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+        ctrl.activateServer(editor)
+        defer {
+          editor.hook = nil
+          editor.readback = nil
+          ctrl.deactivateServer(editor)
+          IMKTestEnvironment.onSelectSource = nil
+        }
+        editor.hook = { operation in
+          let offset = document.utf16.count
+          if operation == "preview" {
+            editor.marked = NSRange(location: offset, length: editor.marks.last!.utf16.count)
+            editor.selection = NSRange(location: NSMaxRange(editor.marked), length: 0)
+          } else if operation == "insert" {
+            document += editor.inserts.last!
+            editor.marked = .empty
+            editor.selection = NSRange(location: document.utf16.count, length: 0)
+          }
+        }
+        editor.readback = { range in
+          precondition(range.location == expected.utf16.count && NSMaxRange(range) == document.utf16.count)
+          return (document as NSString).substring(with: range)
+        }
+        for round in 1...10 {
+          let id = UUID()
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: safari, switchNow: inline)).ok)
+          if inline { preview(id, "连续听写"); preview(id, "连续听写第\(round)句") }
+          let text = round.isMultiple(of: 3) ? "简短。" : "连续听写第\(round)句 👋🏾"
+          let reply = exchange(IMKRequest(operation: .commit, session: id, text: text)) {}
+          expected += text
+          precondition(reply.ok && reply.reason == "inserted" && !commit(id).ok)
+          precondition(document == expected && editor.inserts.count == round && editor.marked == .empty)
+          precondition(editor.selection == NSRange(location: expected.utf16.count, length: 0))
+          precondition(IMKTestEnvironment.currentSource == Self.squirrelHansID && bridge.activeController === ctrl)
+        }
+      }
       for mode in WebEditor.allCases {
         for outcome in WebCommit.allCases {
           reset()
@@ -271,11 +829,10 @@ extension SquirrelDictationBridge {
           IMKTestEnvironment.target = (101, safari)
           let editor = IMKTextInput()
           editor.bundle = clientBundle
-          let offset = mode == .displaysPreview ? 3 : 0
-          let geometryOnly = mode == .geometryOnly
-          let inline = mode != .direct && !geometryOnly
-          editor.selection = geometryOnly ? .empty : NSRange(location: offset, length: 0)
-          if geometryOnly { editor.rect = NSRect(x: 18, y: 22, width: 1, height: 18) }
+          let showsPreview = mode == .displaysPreview || mode == .selectedPreview
+          let offset = showsPreview ? 3 : 0
+          let inline = mode != .direct
+          editor.selection = NSRange(location: offset, length: 0)
           editor.documentLength = offset
           let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
           // Returning to Safari can activate the web client before the old
@@ -292,19 +849,30 @@ extension SquirrelDictationBridge {
           let text = "测试👋🏾"
           let end = NSRange(location: offset + text.utf16.count, length: 0)
           var document = "", dispatches = 0
+          var reads = 0
+          editor.readback = { range in
+            reads += 1
+            precondition(dispatches == 1 && !IMKTestEnvironment.secure)
+            precondition(IMKTestEnvironment.currentSource == Self.squirrelHansID, "Read from a deselected input source")
+            precondition(range == NSRange(location: offset, length: text.utf16.count))
+            if outcome == .secureDuringRead { IMKTestEnvironment.secure = true }
+            if outcome == .switchedDuringRead { IMKTestEnvironment.currentSource = Self.abcID }
+            return outcome == .unreadable ? nil : document
+          }
           editor.hook = { operation in
-            if operation == "length" { precondition(geometryOnly) }
-            if operation == "preview", mode == .displaysPreview || (mode == .recovers && editor.marks.count > 1),
+            precondition(operation != "length")
+            if operation == "preview", showsPreview || (mode == .recovers && editor.marks.count > 1),
                let draft = editor.marks.last {
               editor.marked = NSRange(location: offset, length: draft.utf16.count)
-              editor.selection = NSRange(location: offset + draft.utf16.count, length: 0)
+              // A Safari editor may select the entire composition.
+              editor.selection = mode == .selectedPreview ? editor.marked : NSRange(location: NSMaxRange(editor.marked), length: 0)
             }
             guard operation == "insert" else { return }
             dispatches += 1
             let accept = {
               document = text
               editor.marked = .empty
-              editor.selection = geometryOnly ? .empty : end
+              editor.selection = end
               editor.documentLength = end.location
             }
             switch outcome {
@@ -316,11 +884,23 @@ extension SquirrelDictationBridge {
               DispatchQueue.main.async {
                 document = ""
                 editor.documentLength = offset
-                editor.selection = geometryOnly ? .empty : NSRange(location: offset, length: 0)
+                editor.selection = NSRange(location: offset, length: 0)
               }
             case .cleared:
               editor.marked = .empty
               editor.selection = NSRange(location: offset, length: 0)
+            case .staleCaret:
+              // WebKit can clear a preview while keeping the old end offset.
+              editor.marked = .empty
+              editor.selection = end
+            case .substituted:
+              accept()
+              document = "别字👋🏾"
+            case .unreadable, .secureDuringRead, .switchedDuringRead: accept()
+            case .switchedBeforeRead:
+              accept()
+              // The TIS change may precede its notification.
+              IMKTestEnvironment.currentSource = Self.abcID
             case .detached: ctrl.deactivateServer(editor)
             case .secure: IMKTestEnvironment.secure = true
             }
@@ -328,7 +908,7 @@ extension SquirrelDictationBridge {
           let count = outcome == .ignored ? 27 : 2
           var previews = [IMKReply]()
           for n in 1...count where inline {
-            let draft = n == count ? text : "测试\(n)"
+            let draft = n == count && mode != .selectedPreview ? text : "测试\(n)"
             previews.append(send(IMKRequest(operation: .preview, session: id, text: draft)))
           }
           var replies = [IMKReply]()
@@ -339,12 +919,18 @@ extension SquirrelDictationBridge {
           while replies.isEmpty && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
           precondition(replies.count == 1 && dispatches == 1 && bridge.session == nil)
           let delivered = outcome == .accepted || outcome == .delayed
-          precondition(replies[0].ok == delivered && document == (delivered ? text : ""),
+          let manualSwitch = outcome == .switchedBeforeRead || outcome == .switchedDuringRead
+          if manualSwitch { precondition(IMKTestEnvironment.currentSource == Self.abcID) }
+          let retained = manualSwitch || [.accepted, .delayed, .unreadable, .secureDuringRead].contains(outcome)
+          precondition(document == (retained ? text : outcome == .substituted ? "别字👋🏾" : ""))
+          precondition(replies[0].ok == delivered,
                        "Safari dispatch did not prove delivery: \(outcome), \(mode)")
-          let expected = delivered ? "inserted" : outcome == .secure ? "secure_input" : "insert_unconfirmed"
+          let protected = outcome == .secure || outcome == .secureDuringRead
+          let expected = delivered ? "inserted" : protected ? "secure_input" : "insert_unconfirmed"
           precondition(replies[0].reason == expected)
+          precondition(reads <= 1)
           for (index, result) in previews.enumerated() {
-            let visible = mode == .displaysPreview || (mode == .recovers && index > 0)
+            let visible = showsPreview || (mode == .recovers && index > 0)
             precondition(result.ok && result.reason == (visible ? "" : "preview_deferred"))
           }
           precondition(!commit(id).ok && dispatches == 1 && a.inserts.isEmpty)
@@ -590,20 +1176,38 @@ extension SquirrelDictationBridge {
       precondition(!result.ok && result.reason == (flags & 1 != 0 ? "secure_input" : "focus_changed"))
       precondition(before == a.inserts)
     }
-    for age in [0.0, 0.1, 2.0, 9.5, 10.1, 30.0] {
+    // A withdrawn client can keep both a real-looking range and rectangle.
+    // Its answers are irrelevant until the host explicitly resumes editing.
+    for (host, client) in hosts {
       for during in [false, true] {
-        reset()
-        original.activateServer(a)
-        let id = UUID()
-        if during { precondition(prepare(id).ok) }
-        original.deactivateServer(a)
-        bridge.testAgeLastDeactivatedController(by: age)
-        if !during {
-          precondition(send(IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1)).ok)
+        for reactivate in [false, true] {
+          reset()
+          IMKTestEnvironment.target = (101, host)
+          let field = IMKTextInput(), id = UUID()
+          field.bundle = client
+          field.selection = NSRange(location: 15, length: 0)
+          field.rect = NSRect(x: 20, y: 300, width: 1, height: 17)
+          field.advanceOnInsert = true
+          let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+          defer { ctrl.deactivateServer(field) }
+          ctrl.activateServer(field)
+          if !during { ctrl.deactivateServer(field) }
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host)).ok)
+          if during { ctrl.deactivateServer(field) }
+          var staleQueries = 0
+          field.hook = { _ in staleQueries += 1 }
+          let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {
+            if reactivate {
+              field.hook = nil
+              ctrl.activateServer(field)
+            }
+            bridge.activationTimer?.perform()
+          }
+          field.hook = nil
+          precondition(staleQueries == 0 && result.ok == reactivate,
+                       "Inactive client queried: \(host) during=\(during) reads=\(staleQueries) reply=\(result.reason)")
+          precondition(field.inserts == (reactivate ? ["固定短句"] : []) && bridge.session == nil)
         }
-        let rebound = bridge.tryRebindLastDeactivatedController(for: bridge.session!)
-        precondition((rebound === original) == (!during && age < 10))
-        if age > 10 { precondition(bridge.lastDeactivatedController == nil) }
       }
     }
 
@@ -645,7 +1249,9 @@ extension SquirrelDictationBridge {
       let overlay = IMKTextInput(), deferred = UUID()
       overlay.bundle = "com.apple.Spotlight"
       original.activateServer(overlay)
-      precondition(send(IMKRequest(operation: .prepare, session: deferred, pid: target.0, bundle: target.1)).ok)
+      let started = ProcessInfo.processInfo.systemUptime
+      precondition(send(IMKRequest(operation: .prepare, session: deferred, pid: target.0,
+                                   bundle: target.1, recordingStarted: started)).ok)
       precondition(bridge.session?.expectedClientBundle == (modes.contains(source) ? overlay.bundle : target.1))
       precondition(send(IMKRequest(operation: .restore, session: deferred)).ok)
       precondition(overlay.inserts.isEmpty && overlay.marks.isEmpty)

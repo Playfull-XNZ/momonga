@@ -6,6 +6,7 @@ work="$(mktemp -d /private/tmp/momonga-bundles.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 studio="$stage/小飞鼠.app"
 ime="$stage/Momonga.app"
+panel="$studio/Contents/Resources/MomongaDictation.app"
 arch="${MOMONGA_ARCH:-$(uname -m)}"
 check_permissions() {
   local dir="$1" bad
@@ -33,6 +34,19 @@ check_permissions() {
 
 [[ "$(lipo -archs "$studio/Contents/MacOS/Momonga")" = "$arch" ]]
 [[ "$(lipo -archs "$ime/Contents/MacOS/MomongaIME")" = "$arch" ]]
+[[ "$(lipo -archs "$panel/Contents/MacOS/MomongaDictation")" = "$arch" ]]
+[[ ! -L "$panel" && -z "$(find "$panel" -type l -print -quit)" ]]
+[[ "$(plutil -extract CFBundleIdentifier raw "$panel/Contents/Info.plist")" == app.momonga.inputmethod.DictationPalette ]]
+[[ "$(plutil -extract InputMethodType raw "$panel/Contents/Info.plist")" == palette ]]
+[[ "$(plutil -extract ComponentInvisibleInSystemUI raw "$panel/Contents/Info.plist")" == true ]]
+if plutil -extract ComponentInputModeDict xml1 -o - "$panel/Contents/Info.plist" >/dev/null 2>&1 ||
+   plutil -extract MomongaDiagnosticsURL raw "$panel/Contents/Info.plist" >/dev/null 2>&1; then
+  echo "The panel must not declare keyboard modes or a diagnostics endpoint" >&2
+  exit 1
+fi
+if [[ -e "$stage/dictation" ]]; then
+  diff -qr "$stage/dictation/MomongaDictation.app" "$panel"
+fi
 if plutil -extract MomongaDiagnosticsURL raw -o - "$ime/Contents/Info.plist" >/dev/null 2>&1; then
   echo "The input method must not have a diagnostics endpoint" >&2
   exit 1
@@ -48,8 +62,9 @@ for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/r
 done
 check_permissions "$studio"
 check_permissions "$ime"
+check_permissions "$panel"
 bash scripts/check-size.sh "$stage"
-for app in "$studio" "$ime"; do
+for app in "$studio" "$ime" "$panel"; do
   codesign --verify --deep --strict "$app"
   codesign -d -v "$app" 2>&1 | grep 'flags=.*runtime' >/dev/null
   codesign -d --entitlements - --xml "$app" > "$work/entitlements" 2>/dev/null
@@ -71,8 +86,12 @@ for app in "$studio" "$ime"; do
     fi
   fi
   res="$app/Contents/Resources"
-  cmp Momonga/Resources/Momonga.icns "$res/Momonga.icns"
   cmp LICENSE "$res/LICENSE.txt"
+  if [[ "$app" == "$panel" ]]; then
+    cmp MomongaIME/resources/rime-momonga.pdf "$res/rime-momonga.pdf"
+    continue
+  fi
+  cmp Momonga/Resources/Momonga.icns "$res/Momonga.icns"
   cmp THIRD_PARTY_NOTICES.md "$res/THIRD_PARTY_NOTICES.md"
   diff -qr licenses "$res/licenses"
   cmp MomongaIME/MODIFICATIONS.md "$res/MODIFICATIONS.md"
@@ -98,6 +117,7 @@ cmp MomongaIME/data/squirrel.yaml "$ime/Contents/SharedSupport/squirrel.yaml"
 for key in CFBundleShortVersionString CFBundleVersion; do
   value="$(plutil -extract "$key" raw "$ime/Contents/Info.plist")"
   [[ -n "$value" && "$value" == "$(plutil -extract "$key" raw "$studio/Contents/Info.plist")" ]]
+  [[ "$value" == "$(plutil -extract "$key" raw "$panel/Contents/Info.plist")" ]]
 done
 ditto -xk "$studio/Contents/Resources/MomongaIME.zip" "$work/embedded"
 diff -qr "$ime" "$work/embedded/Momonga.app"
@@ -122,6 +142,7 @@ if [[ "$icon_mode" != none ]]; then
   fi
   if [[ "$icon_mode" == release ]]; then
     xcrun stapler validate "$alternate"
+    xcrun stapler validate "$panel"
   fi
   env -u MOMONGA_ICON_SNAPSHOTS swift Tests/IMK/InputIcons.swift "$alternate/Contents" zhong
   codesign --verify --deep --strict "$alternate"
@@ -139,11 +160,13 @@ let app = stage.appendingPathComponent("小飞鼠.app")
 // A staging build may still be awaiting notarization. Packaging performs the full policy check.
 let arch = ReleaseVerifier.Architecture(rawValue: CommandLine.arguments[2])!
 let studio = try ReleaseVerifier.verify(app, ime: false, assess: false, architecture: arch)
+let panel = try ReleaseVerifier.verifyPalette(app.appendingPathComponent("Contents/Resources/MomongaDictation.app"),
+                                               assess: false, architecture: arch)
 let ime = try ReleaseVerifier.verify(stage.appendingPathComponent("Momonga.app"), ime: true, assess: false, architecture: arch)
 let other: ReleaseVerifier.Architecture = arch == .arm64 ? .x86_64 : .arm64
 let mismatch = try? ReleaseVerifier.verify(app, ime: false, assess: false, architecture: other)
 precondition(mismatch == nil)
-precondition(studio == ime && !studio.development)
+precondition(studio == ime && studio == panel && !studio.development)
 let key = try ReleaseVerifier.publicKey(in: app)
 if let expected = ProcessInfo.processInfo.environment["MOMONGA_UPDATE_PUBLIC_KEY"] {
   precondition(key.rawRepresentation.base64EncodedString() == expected, "Unexpected update key")
@@ -159,8 +182,10 @@ func L(_ zh: String, _ en: String) -> String { en }
 let stage = URL(fileURLWithPath: CommandLine.arguments[1])
 let arch = ReleaseVerifier.Architecture(rawValue: CommandLine.arguments[2])!
 let studio = try ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, allowDevelopment: true, architecture: arch)
+let panel = try ReleaseVerifier.verifyPalette(stage.appendingPathComponent("小飞鼠.app/Contents/Resources/MomongaDictation.app"),
+                                               allowDevelopment: true, architecture: arch)
 let ime = try ReleaseVerifier.verify(stage.appendingPathComponent("Momonga.app"), ime: true, allowDevelopment: true, architecture: arch)
-precondition(studio == ime && studio.development)
+precondition(studio == ime && studio == panel && studio.development)
 let release = try? ReleaseVerifier.verify(stage.appendingPathComponent("小飞鼠.app"), ime: false, assess: false, architecture: arch)
 precondition(release == nil)
 print("Development identities match and cannot pass the distribution check")
@@ -168,4 +193,4 @@ SWIFT
   swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
   "$work/verify" "$stage" "$arch"
 fi
-echo "Bundle signatures, resources, versions and embedded input method passed"
+echo "Bundle signatures, resources, versions, embedded input method and optional dictation panel passed"

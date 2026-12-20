@@ -50,7 +50,13 @@ enum AudioLifecycleTests {
     await coldBoot()
     try await commitOwnership()
     try await workspaceRoundTrip()
+    try await workspaceWithDraft()
+    await uninterruptedDelivery()
+    await switchedTranscript()
+    await failedInsertion()
+    await interruptedDrafts()
     await unconfirmedInsertion()
+    await manualRetry()
     await retryTiming()
     try await previews()
     try configuration()
@@ -252,14 +258,86 @@ enum AudioLifecycleTests {
     }
   }
 
-  @MainActor private static func workspaceRoundTrip() async throws {
-    final class Transcript: ASRSession {
-      var onPartialText: ((String) -> Void)?
-      func start() async throws {}
-      func sendAudioChunk(_ data: Data) {}
-      func finish(finalChunk: Data) async throws -> ASRResult { ASRResult(text: "测试草稿") }
-      func cancel() {}
+  private final class Transcript: ASRSession {
+    let final: @MainActor () throws -> String
+    var duringFinish: [String] = []
+    init(_ final: @escaping @MainActor () throws -> String = { "测试草稿" }) { self.final = final }
+    var onPartialText: ((String) -> Void)?
+    func start() async throws {}
+    func sendAudioChunk(_ data: Data) {}
+    func finish(finalChunk: Data) async throws -> ASRResult {
+      for text in duringFinish { onPartialText?(text) }
+      return ASRResult(text: try await final())
     }
+    func cancel() {}
+  }
+
+  @MainActor private static func interruptedDrafts() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    var failures: [String] = []
+    for mode in ["empty", "late", "disconnect", "device", "secureDevice", "cancel", "final", "foreign"] {
+      var commits: [String] = []
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .commit { commits.append(request.text) }
+        return IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      let board = owner.testPasteboard
+      defer { board.releaseGlobally() }
+      owner.settings.autoCopyOnFallback = true
+      board.setString("original", forType: .string)
+      let device = mode == "device" || mode == "secureDevice"
+      let foreign = mode == "foreign"
+      let asr = Transcript {
+        if mode == "cancel" { owner.cancelActiveSession() }
+        if mode == "disconnect" || mode == "cancel" { throw CancellationError() }
+        return mode == "final" || foreign ? "终稿" : "   "
+      }
+      if !device && mode != "empty" { asr.duringFinish = ["起初", "保留这句", ""] }
+      let prep = IMKPrepareResult.fixture(ok: !foreign, previous: nil)
+      let vm = await owner.testFinishRecording(prep, asr: asr, activations: foreign ? [prep.pid] : [],
+        secure: mode == "secureDevice", partial: device ? "保留这句" : "",
+        deviceFailure: device, changedTarget: foreign)
+      try? await Task.sleep(for: .milliseconds(20))
+      if commits != (mode == "final" ? ["终稿"] : []) { failures.append(mode + "-commit") }
+      if mode == "device", owner.history.first?.audioDurationMs != 1350 { failures.append("device-duration") }
+      switch mode {
+      case "empty", "secureDevice":
+        if case .fallback(_, _, _, _, true, false, false) = vm.state, owner.history.isEmpty, vm.isPresented { break }
+        failures.append(mode)
+      case "cancel":
+        if vm.isPresented || !owner.history.isEmpty { failures.append(mode) }
+      case "final":
+        if owner.history.first?.delivered != true { failures.append(mode) }
+      case "foreign":
+        if case .fallback(_, "终稿", _, _, false, false, _) = vm.state,
+           owner.history.first?.appBundleID == "original" { break }
+        failures.append(mode)
+      default:
+        if case .fallback(_, "保留这句", _, _, false, false, false) = vm.state, vm.isPresented,
+           owner.history.first?.failReason == "incomplete", board.string(forType: .string) == "original" { break }
+        failures.append(mode)
+      }
+    }
+    let store = SettingsStore(base: home)
+    for retention in [[false, true], [true, false, true], [true], [true, false]] {
+      precondition(store.deletePersistedHistory())
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }),
+                                       testStore: store)
+      let prep = IMKPrepareResult.fixture(ok: true, previous: nil)
+      _ = await owner.testFinishRecording(prep, asr: Transcript { "" }, activations: [], secure: false,
+         partial: "断开前的草稿", deviceFailure: true, retention: retention)
+      precondition(owner.settings.persistHistoryToDisk == retention.last && owner.history.count == 1)
+      let expected = retention.contains(false) ? [] : owner.history.map(\.id)
+      if store.loadHistory().map(\.id) != expected { failures.append("device-retention-\(retention)") }
+    }
+    precondition(failures.isEmpty, "Missing interruption handling: \(failures)")
+    print("Voice: late fragments, empty final, device loss, target changes and cancellation passed")
+  }
+
+  @MainActor private static func workspaceRoundTrip() async throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
@@ -276,12 +354,14 @@ enum AudioLifecycleTests {
           })
           let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
           let apps = [prep.pid, switched ? prep.pid + 1 : prep.pid, prep.pid]
-          let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: apps, secure: secure)
+          let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: apps, secure: secure,
+                                                         partial: secure ? "受保护的预览" : "")
           for _ in 0..<500 where sent.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
           precondition(sent == [switched || secure ? .restore : .commit],
                        "Unexpected submission after activation sequence \(apps), secure=\(secure): \(sent)")
           if secure {
             precondition(coordinator.history.isEmpty)
+            guard case .fallback(_, _, _, _, true, false, false) = vm.state else { preconditionFailure() }
           } else if switched {
             let record = coordinator.history.first
             precondition(record?.delivered == false && record?.failReason == "focus_changed")
@@ -296,6 +376,211 @@ enum AudioLifecycleTests {
         }
       }
     }
+  }
+
+  @MainActor private static func workspaceWithDraft() async throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    // The host can keep the preedit as ordinary text when it resigns.
+    // Even a lost preview reply cannot prove that the field is empty.
+    for reply in [IMKReply(), .failure("bridge_timeout", detail: "peer_closed")] {
+      for autoCopy in [false, true] {
+        for secure in [false, true] {
+          let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+          var sent: [IMKRequest.Operation] = []
+          let bridge = IMKBridgeClient(testExchange: { request in
+            sent.append(request.operation)
+            return request.operation == .preview ? reply : IMKReply()
+          })
+          let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+          owner.settings.autoCopyOnFallback = autoCopy
+          owner.testPrepareRetry = { preconditionFailure("May duplicate an existing prefix") }
+          let board = owner.testPasteboard
+          defer { board.releaseGlobally() }
+          board.setString("original", forType: .string)
+          let vm = await owner.testFinishRecording(prep, asr: Transcript(),
+            activations: [prep.pid + 1, prep.pid], secure: secure, previewBeforeActivation: "测试")
+          for _ in 0..<500 where sent.count < 2 { try await Task.sleep(for: .milliseconds(2)) }
+          precondition(sent == [.preview, .restore] && board.string(forType: .string) == "original")
+          if secure {
+            precondition(owner.history.isEmpty)
+            guard case .fallback(_, _, _, _, true, false, false) = vm.state else { preconditionFailure() }
+            continue
+          }
+          precondition(owner.history.first?.failReason == "insert_unconfirmed", "Unsafe retry after preview and workspace switch")
+          guard case .fallback(let id, "测试草稿", _, _, false, false, false) = vm.state else { preconditionFailure() }
+          vm.onFallbackAction?(.retry, id)
+          precondition(vm.isPresented && sent == [.preview, .restore])
+          precondition(vm.copyFallback(id: id) && board.string(forType: .string) == "测试草稿")
+        }
+      }
+    }
+    print("Voice: interrupted drafts preserve the clipboard and suppress whole-sentence retries")
+  }
+
+  @MainActor private static func uninterruptedDelivery() async {
+    // A lost preview reply alone must never block a final to the same target.
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    for preview in [IMKReply(), IMKReply(reason: "preview_deferred"),
+                    .failure("bridge_timeout", detail: "peer_closed")] {
+      for autoCopy in [false, true] {
+        let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+        var sent: [IMKRequest.Operation] = []
+        var previewSession: UUID?
+        let bridge = IMKBridgeClient(testExchange: { request in
+          sent.append(request.operation)
+          if request.operation == .preview {
+            previewSession = request.session
+            return preview
+          }
+          precondition(request.session == previewSession)
+          precondition(request.operation == .commit && request.text == "测试草稿")
+          return IMKReply(reason: "inserted")
+        })
+        let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+        owner.settings.autoCopyOnFallback = autoCopy
+        let board = owner.testPasteboard
+        defer { board.releaseGlobally() }
+        board.setString("original", forType: .string)
+        let vm = await owner.testFinishRecording(prep, asr: Transcript(),
+          activations: [prep.pid, prep.pid], secure: false, previewBeforeActivation: "测试")
+        precondition(sent == [.preview, .commit] && board.string(forType: .string) == "original")
+        precondition(owner.history.count == 1 && owner.history.first?.delivered == true && !vm.isPresented)
+      }
+    }
+    print("Voice: uninterrupted target receives one final even after a missing preview reply")
+  }
+
+  @MainActor private static func switchedTranscript() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let store = SettingsStore(base: home)
+    let abc = "com.apple.keylayout.ABC"
+    let text = String(repeating: "保留完整的听写 🎙️ ", count: 12) + "\n第二行"
+    precondition(AppSettings().keepTranscriptAfterSwitch)
+    for deferred in [false, true] {
+      for autoCopy in [false, true] {
+        for source in [abc, "app.momonga.inputmethod.Momonga.Hans", "app.momonga.inputmethod.Momonga.Hant", "com.apple.keylayout.US", "test.other.ime", ""] {
+          for enabled in [false, true] {
+            var commits = 0
+            let bridge = IMKBridgeClient(testExchange: { request in
+              if request.operation == .preview || request.operation == .restore { return IMKReply() }
+              precondition(request.operation == .commit)
+              commits += 1
+              return commits == 1 ? IMKReply(reason: "inserted") : .failure("insert_unconfirmed")
+            })
+            let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testStore: store)
+            owner.settings.keepTranscriptAfterSwitch = enabled
+            owner.settings.autoCopyOnFallback = autoCopy
+            let board = owner.testPasteboard
+            defer { board.releaseGlobally() }
+            board.setString("original", forType: .string)
+            let prep = IMKPrepareResult.fixture(ok: true, previous: source, deferred: deferred)
+            let vm = await owner.testFinishRecording(prep, asr: Transcript { text }, activations: [], secure: false,
+                                                     previewBeforeActivation: deferred ? nil : "预览")
+            precondition(commits == 1 && owner.history.first?.delivered == true && board.string(forType: .string) == "original")
+            var staleID: UUID?
+            if (source == abc || source == "com.apple.keylayout.US" || source == "test.other.ime") && enabled {
+              guard case .delivered(let id, let full) = vm.state else { preconditionFailure("Missing transcript after switching") }
+              precondition(vm.isPresented && full == text && !vm.copyDelivered(id: UUID()))
+              owner.testRejectCopy = true
+              precondition(!vm.copyDelivered(id: id) && board.string(forType: .string) == "original")
+              owner.testRejectCopy = false
+              precondition(vm.copyDelivered(id: id) && board.string(forType: .string) == text && commits == 1)
+              staleID = id
+            } else {
+              precondition(!vm.isPresented && vm.state == .hidden)
+            }
+            guard source == abc else { continue }
+            // A later failure still owns its full recovery card, even with the success pill disabled.
+            let next = IMKPrepareResult.fixture(ok: true, previous: abc, deferred: deferred)
+            _ = await owner.testFinishRecording(next, asr: Transcript(), activations: [], secure: false)
+            guard case .fallback(_, "测试草稿", _, _, false, false, false) = vm.state else { preconditionFailure() }
+            if let staleID { precondition(!vm.copyDelivered(id: staleID)) }
+            precondition(commits == 2 && vm.isPresented && board.string(forType: .string) == (enabled ? text : "original"))
+            _ = await owner.testFinishRecording(next, asr: Transcript { text }, activations: [], secure: true)
+            guard case .fallback(_, let warning, _, _, true, false, false) = vm.state else { preconditionFailure() }
+            precondition(!warning.contains(text) && commits == 2 && owner.history.count == 2 && store.loadHistory().isEmpty)
+          }
+        }
+      }
+    }
+    print("Voice: optional transcript after switching, manual copy, stale clicks, recovery and secure input passed")
+  }
+
+  @MainActor private static func failedInsertion() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let prep = IMKPrepareResult.fixture(ok: true, previous: nil)
+    // A WebKit editor can miss the activation deadline with the same app still in front.
+    for autoCopy in [true, false] {
+      var commits = 0
+      let bridge = IMKBridgeClient(testExchange: { request in
+        precondition(request.operation == .commit)
+        commits += 1
+        return .failure("focus_changed", detail: "activation_timeout")
+      })
+      let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      let board = coordinator.testPasteboard
+      defer { board.releaseGlobally() }
+      board.setString("previous", forType: .string)
+      coordinator.settings.autoCopyOnFallback = autoCopy
+      coordinator.testRejectCopy = true
+      let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: [prep.pid], secure: false)
+      guard case .fallback(let id, "测试草稿", let title, _, false, _, false) = vm.state else { preconditionFailure() }
+      precondition(title == L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"), "Same-window timeout: \(title)")
+      precondition(vm.isPresented && coordinator.history.first?.failDetail == "activation_timeout")
+      precondition(!vm.copyFallback(id: id))
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(vm.isPresented && board.string(forType: .string) == "previous")
+      coordinator.testRejectCopy = false
+      precondition(vm.copyFallback(id: id) && board.string(forType: .string) == "测试草稿")
+      var openings = 0
+      coordinator.onRequestOpenHistory = { openings += 1 }
+      let oldAction = vm.onFallbackAction
+      let next = await coordinator.testFinishRecording(prep, asr: Transcript { "下一条" }, activations: [], secure: false)
+      try? await Task.sleep(for: .milliseconds(350))
+      guard case .fallback(let nextID, "下一条", _, _, false, _, let copied) = next.state else { preconditionFailure() }
+      precondition(!next.copyFallback(id: id) && next.isPresented && commits == 2 && copied == autoCopy)
+      precondition(board.string(forType: .string) == (autoCopy ? "下一条" : "测试草稿"))
+      let nextDraft = next.state
+      for action in HUDViewModel.FallbackAction.allCases {
+        oldAction?(action, id)
+        precondition(next.isPresented && next.state == nextDraft && openings == 0 && commits == 2,
+                     "Stale action affected a different draft")
+      }
+      next.onFallbackAction?(.history, nextID)
+      precondition(!next.isPresented && openings == 1)
+    }
+    for cancelSession in [false, true] {
+      let bridge = IMKBridgeClient(testExchange: { request in
+        precondition(request.operation == .restore)
+        return IMKReply()
+      })
+      let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      coordinator.settings.autoCopyOnFallback = true
+      let board = coordinator.testPasteboard
+      defer { board.releaseGlobally() }
+      board.setString("previous", forType: .string)
+      let asr = Transcript {
+        if cancelSession { coordinator.cancelActiveSession() }
+        throw CancellationError()
+      }
+      let vm = await coordinator.testFinishRecording(prep, asr: asr, activations: [], secure: false, partial: "还没说完")
+      precondition(board.string(forType: .string) == "previous")
+      if cancelSession {
+        precondition(!vm.isPresented && coordinator.history.isEmpty)
+      } else {
+        guard case .fallback(let id, "还没说完", _, _, false, false, false) = vm.state else { preconditionFailure() }
+        precondition(vm.isPresented && coordinator.history.first?.failReason == "incomplete")
+        precondition(vm.copyFallback(id: id) && board.string(forType: .string) == "还没说完")
+      }
+    }
+    print("Voice: same-window timeout, copy failure and provider cancellation passed")
   }
 
   @MainActor private static func unconfirmedInsertion() async {
@@ -319,30 +604,110 @@ enum AudioLifecycleTests {
             commits += 1
             return reply
           })
-          bridge.setTestSession(prep)
           let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
           coordinator.settings.autoCopyOnFallback = autoCopy
           let board = coordinator.testPasteboard
           defer { board.releaseGlobally() }
           board.setString("previous", forType: .string)
-          let result = await bridge.commit(text: text, prep: prep)
-          let vm = coordinator.testInsertionFallback(result, text: text, prep: prep)
+          let vm = await coordinator.testFinishRecording(prep, asr: Transcript { text }, activations: [prep.pid], secure: false)
           precondition(board.string(forType: .string) == "previous", "Unconfirmed insertion overwrote clipboard")
           guard case .fallback(let id, let draft, let title, _, false, false, false) = vm.state else {
             preconditionFailure("Expected a copyable draft without retry or automatic copy")
           }
-          precondition(title == L("请检查原输入框，确认是否已填入", "Check the original field for your text"))
+          precondition(title == L("请先检查输入框，未填入再复制", "Check the field before copying"))
           precondition(vm.isPresented && draft == text && coordinator.history.count == 1)
           let record = coordinator.history[0]
           precondition(!record.delivered && record.finalText == text && record.failReason == "insert_unconfirmed")
           precondition(record.failDetail == reply.reasonDetail)
-          vm.onRetryFallback?()
+          vm.onFallbackAction?(.retry, id)
           precondition(vm.isPresented && commits == 1)
           vm.copyFallback(id: id)
           precondition(board.string(forType: .string) == text && commits == 1)
         }
       }
     }
+  }
+
+  @MainActor private static func manualRetry() async {
+    // Retrying a visible draft is a new write attempt. Its acknowledgement, not
+    // the first failure, controls both the card and the existing history entry.
+    enum Outcome: CaseIterable { case securePrepare, secureCommit, lost, rejected, accepted, lateSecure, lateSuccess }
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    var failures: [Outcome] = []
+    for outcome in Outcome.allCases {
+      var commits = 0
+      var delayed: CheckedContinuation<IMKReply, Never>?
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .restore { return IMKReply() }
+        precondition(request.operation == .commit)
+        commits += 1
+        if commits == 1 { return .failure("focus_changed", detail: "activation_timeout") }
+        if commits == 3 { return .failure("focus_changed", detail: "next_failure") }
+        precondition(request.text == "测试草稿")
+        switch outcome {
+        case .securePrepare, .secureCommit: return .failure("secure_input")
+        case .lost: return .failure("commit_reply_lost", detail: "read_timeout")
+        case .rejected: return .failure("no_client", detail: "activation_timeout")
+        case .accepted: return IMKReply(reason: "inserted")
+        case .lateSecure, .lateSuccess: return await withCheckedContinuation { delayed = $0 }
+        }
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      owner.testPrepareRetry = { [weak owner] in
+        if outcome == .securePrepare { owner?.testEnterSecureInput() }
+        return .fixture(ok: true, previous: nil)
+      }
+      let board = owner.testPasteboard
+      defer { board.releaseGlobally() }
+      board.setString("previous", forType: .string)
+      let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript(),
+                                               activations: [], secure: false)
+      guard case .fallback(let id, "测试草稿", _, _, false, true, false) = vm.state else { preconditionFailure() }
+      let initial = owner.history
+      vm.onFallbackAction?(.retry, id)
+      vm.onFallbackAction?(.retry, id)
+      guard let pending = owner.testRetryTask else { preconditionFailure() }
+      if outcome == .lateSecure || outcome == .lateSuccess {
+        for _ in 0..<500 where delayed == nil { await Task.yield() }
+        guard let delayed else { preconditionFailure("Retry was never submitted") }
+        owner.cancelActiveSession()
+        _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript { "下一条" },
+                                             activations: [], secure: false)
+        let next = vm.state, records = owner.history
+        delayed.resume(returning: outcome == .lateSecure ? .failure("secure_input") : IMKReply(reason: "inserted"))
+        await pending.value
+        precondition(commits == 3 && vm.state == next && vm.isPresented && owner.history == records)
+        continue
+      }
+      await pending.value
+      precondition(owner.history.count == 1 && owner.history[0].id == initial[0].id)
+      precondition(board.string(forType: .string) == "previous")
+      switch outcome {
+      case .securePrepare, .secureCommit:
+        if case .fallback(_, let message, _, _, true, false, false) = vm.state, !message.contains("测试草稿"),
+           commits == (outcome == .securePrepare ? 1 : 2), owner.history == initial { continue }
+      case .lost, .rejected:
+        let unknown = outcome == .lost
+        guard case .fallback(let nextID, "测试草稿", _, _, false, let retry, false) = vm.state,
+              nextID != id, retry != unknown, vm.isPresented, commits == 2 else { preconditionFailure() }
+        if unknown {
+          vm.onFallbackAction?(.retry, nextID)
+          precondition(owner.testRetryTask == nil && vm.copyFallback(id: nextID))
+        }
+        let record = owner.history[0]
+        if !record.delivered && record.failReason == (unknown ? "insert_unconfirmed" : "no_client")
+           && record.failDetail == (unknown ? "read_timeout" : "activation_timeout") { continue }
+      case .accepted:
+        if !vm.isPresented && owner.history[0].delivered && owner.history[0].failReason == nil &&
+           owner.history[0].failDetail == nil && commits == 2 { continue }
+      case .lateSecure, .lateSuccess: preconditionFailure()
+      }
+      failures.append(outcome)
+    }
+    precondition(failures.isEmpty, "Manual retry: \(failures)")
+    print("Voice: retry receipts, secure input and superseded retries passed")
   }
 
   @MainActor private static func retryTiming() async {

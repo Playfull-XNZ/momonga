@@ -27,16 +27,25 @@ enum DictationWrite: Equatable {
     case selection(start: Int)
     case document(length: Int)
 
-    func confirmed(by controller: SquirrelInputController, size: Int, current: () -> Bool) -> Bool {
+    func confirmed(
+      by controller: SquirrelInputController, text: String, policy: DictationHostPolicy, current: () -> Bool
+    ) -> Bool {
+      let size = text.utf16.count
       guard size > 0, current() else { return false }
       let mark = controller.dictationMarkedRange
       guard current(), mark.location == NSNotFound || mark.length == 0 else { return false }
       switch self {
       case .selection(let start):
         guard start >= 0, start < NSNotFound - size else { return false }
-        return controller.dictationSelectedRange == NSRange(location: start + size, length: 0) && current()
+        guard controller.dictationSelectedRange == NSRange(location: start + size, length: 0),
+              current() else { return false }
+        // A discarded preedit can leave the caret at exactly the expected end.
+        // Only verify the submitted span, once, after the editor settled.
+        guard policy == .webKit else { return true }
+        let span = NSRange(location: start, length: size)
+        return controller.matchesDictation(text, in: span) && current()
       case .document(let before):
-        guard before >= 0, before < NSNotFound - size else { return false }
+        guard policy == .standard, before >= 0, before < NSNotFound - size else { return false }
         return controller.dictationDocumentLength == before + size && current()
       }
     }

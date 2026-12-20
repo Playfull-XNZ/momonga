@@ -43,7 +43,7 @@
 
 | 历史编号 | 证据 | 触发条件与预期行为 | 测试入口 |
 | --- | --- | --- | --- |
-| `R0-A2-P0-1`、`P1-F1-P0-4 / F3-P0-4,5` | 性质 | 无标记、无选区且矩形只有原点时禁止插入。仅有有效光标矩形时可写一次并核对 UTF-16 长度增量 | controller · checkReentry、checkClients，imk-bridge · async-not-found-caret、zero-size-origin-rect-not-editable、no-double-insert-on-unverified-outer |
+| `R0-A2-P0-1`、`P1-F1-P0-4 / F3-P0-4,5` | 性质 | 无标记、无选区且矩形只有原点时禁止插入。仅有有效光标矩形时可写一次。普通客户端核对 UTF-16 长度增量，WebKit 缺少范围时保留草稿 | controller · checkReentry、checkClients，imk-bridge · async-not-found-caret、zero-size-origin-rect-not-editable、no-double-insert-on-unverified-outer |
 | `R0-A2-P0-2`、`P2-A1-P2-9`、`P3-A1-P2-1`、`P3-A1-P2-2` | 性质 | 旧会话取消、超时、被替代或提交时，接手会话继承原输入源。延迟切回不得覆盖手选来源 | controller · checkIntegrated，imk-bridge · back-to-back-restore |
 | `R0-A2-P0-3`、`P1-A-P1-3`、`P2-A1-P1-5` | 性质 | 清预览、失活、旧包和换代理交错，最后可见版本只通知丢失一次，整理回包不能复活标记 | controller · checkIntegrated，core · verifyDictationPreview |
 | `R0-A2-P0-4` | 性质 | 回复晚于 3 秒且仍在截止时间内可接收。按帧前缀、截止时间及取消状态，区分读完、超时和取消 | imk-bridge · socket-wait-over-3s、BridgeProperties.checkReadDeadline |
@@ -53,7 +53,7 @@
 | `P1-F1-P0-1`、`P2-A1-P2-8` | 性质 | 等待重绑的激活栈内不插字，空标识代理获得检查期，回调后再决定目标 | controller · checkFollowUp |
 | `P1-F1-P0-2 / F3-P0-1`、`P2-A1-P1-1`、`P3-A1-P1-3` | 性质 | 准备、预览、插入前换代理，嵌套终稿等待预览返回，取消或换进程时不提交 | imk-bridge · BridgeProperties、same-app-recycle-switch-first |
 | `P1-F1-P0-6`、`P2-A1-P1-2` | 性质 | 已在小飞鼠时等待原编辑器恢复或新编辑器激活，禁止借切换 ABC 恢复焦点 | controller · checkIntegrated，imk-bridge · non-editable-handoff、same-proxy-becomes-editable |
-| `P1-F1-P0-7`、`P2-A1-P1-3` | 性质 | 仅当本轮尚未见过编辑器时，才可检查录音前 10 秒内失活的同应用代理。要求存活且可编辑，WebKit 除外。本轮失活后必须重新激活 | controller · checkIntegrated、checkReentry，imk-bridge · last-deactivated-live-rebind、lost-focus-after-prepare |
+| `P1-F1-P0-7`、`P2-A1-P1-3` | 性质 | 所有编辑器失活后均须等新的激活或明确的客户端输入事件。旧选区和光标矩形不能证明仍有焦点 | controller · checkIntegrated、checkReentry，imk-bridge · withdrawn-then-reactivated、lost-focus-after-prepare |
 | `P1-F3-P0-6,7`、`P2-A1-P2-6` | 性质 | 冷启动唤醒后重试，失败或取消时归还之前输入源，不重发可能已提交的正文 | core · coldBoot、retryTiming |
 | `P1-F2-P0-1`、`P2-A3-P2-3` | 性质 | 32 种关窗条件与 32,768 条五步序列涵盖重开、失活、模态与超时回调。离屏 AppKit 关闭两个窗口后，原编辑器仍能响应换行 | core · windowEvents、deferredCloseSequences、editorAfterClose、hudEvents |
 | `P2-A1-P1-4` | 性质 | 外部切换后残留的 Spotlight 代理不能覆盖前台目标 | controller · checkIntegrated，imk-bridge · spotlight-overlay-rejected |
@@ -119,7 +119,22 @@
 | 取消下载后其他可用模型变成需要修复 | `checkUpgrade` 在已取消的任务中扫描旧版标记和可用模型，核对路径与可用性 | 真实推理 |
 | 修复或删除时遇到与模型文件同名的目录 | `checkInstallIsolation`、`checkUpgrade` 在下载中插入目录，并测试权重、标记和说明文件的同名目录及链接 | 外部进程并发修改文件系统 |
 | 预览中听写比拼音晚结束 | `verifyDictationPreview` 检查十个拼音阶段、完整听写序列、同步完成、尾帧停留 15 秒、重播及减少动态效果时的终帧 | 实际屏幕刷新时间 |
-| Safari 输入框空白却报告已送达 | `checkIntegrated` 覆盖 70 组 WebKit 状态组合，`WebEditorTests` 在离屏网页核实四种编辑结果，`unconfirmedInsertion` 验证草稿与剪贴板 | 真实 Safari 和 ChatGPT 的编辑器行为 |
+| Safari 输入框空白却报告已送达 | `checkIntegrated` 覆盖 130 组 WebKit 终稿组合及 6 组不可写状态与恢复，`WebEditorTests` 在离屏网页核实五种编辑结果，包括光标位置未变的等长替换，`unconfirmedInsertion` 验证草稿与剪贴板 | 真实 Safari 和 ChatGPT 的编辑器行为 |
+| Safari 撤掉已显示的草稿后，听写写到其他位置 | `checkIntegrated` 交叉验证组字失效、移动、替换及外部组字，禁止继续改动旧目标。无组字时验证光标相对索引 | 同网页多个编辑器共用一个代理时须实测 |
+| 从其他输入法开始听写，编辑器报告成功但实际未见文字 | `switchedTranscript` 交叉测试 6 种起始来源、切换时机、成功浮窗与失败拷贝开关。只在点按时复制完整终稿，失败草稿独立保留 | [终稿浮窗](INVARIANTS.md#听写终稿浮窗与焦点检查) |
+| 两次终稿同宽时第二条点不动，复制后也无法再点 | `UIProperties.deliveredPill` 用真实窗口内的鼠标事件覆盖整行、长句、换行、表情、拒写、重试、复点、到期与下一次录音 | 多屏间的指针移动需实测 |
+| 查询旧客户的选区或光标时，新的输入连接被旧结果覆盖 | `CaretEvent` 交叉检查 64 组重入激活时序。有效客户只写一次，切源、撤销、跨应用、系统面板和安全输入不写入 | 系统是否交付新连接仍取决于宿主 |
+| Safari 的首条组字或同长修正尚未返回就收到终稿，造成漏填或误清空 | `PreviewRace` 验证 48 组抢占、断线、撤销、安全输入、组字移动与过期次序 | 同一代理内无任何焦点信号的等长替换无法单靠范围区分 |
+| 更新时同一路径仍读到旧包版本，已启用的旧面板可能继续接收文字 | `palette` 重签临时面板并在同路径升降级，核对签名元数据。仅匹配版本可接收，授权失败回滚。缺少明确选择的客户端不转发 | [面板实机验收](INVARIANTS.md#abc-下的独立听写面板) |
+| ABC 下听写面板重试误绑定第二个编辑器，等长旧草稿被判定为新预览 | `palette` 验证会话、预览与终稿回读及 AppKit 文本框，`imk-bridge` 验证三进程转交、丢回执和新会话恢复 | [面板实机验收](INVARIANTS.md#abc-下的独立听写面板) |
+| ABC 下网页已清空，面板仍报告正在组字，之后连续两轮无法写入 | `imk-bridge` 检查每轮只收回自己激活的面板，首次启动延迟 850 毫秒也能准备成功。下一轮保持原键盘 | 真实系统的面板激活和网页组字状态 |
+| 预览后切换应用或键盘，输入框已保留半句，浮窗仍允许重新填入整句 | `workspaceWithDraft`、`palette`、`imk-bridge` 检查首次预览中断、切走再返回、回执丢失和安全输入。可能残留时保留手动拷贝，禁用重填和自动复制 | 失焦时网页怎样处理未完成的组字 |
+| 听写已取消，排队中的面板仍写入文字 | `imk-bridge` 暂停接收端，用断开连接、撤销及其组合取消待处理提交，恢复后检查零写入与下一轮交付 | 编辑器已执行的修改不能由取消操作撤销 |
+| 从 ABC 连续听写时，第二句及手动重试均未填入 | `checkIntegrated` 对照持续连接、撤销、迟到激活及重试。断开时保留草稿，恢复连接后只插入一次 | 真实切换没有激活事件时，自动填入仍可能失败。按 [Safari 验收步骤](INVARIANTS.md#safari-富文本听写) 核对实际新增内容 |
+| 录音启动或自动重试期间弹出文件面板或 Spotlight | `PanelArrival` 检查 84 组次序，拒绝新弹出的面板和已被复用的客户端 | 真实系统面板的激活顺序 |
+| 手动重试时进入安全输入或丢失回执 | `manualRetry` 覆盖 7 种顺序，检查隐藏原文、历史结果与迟到回执隔离 | 宿主触发安全输入的时机 |
+| 旧浮窗按钮影响新草稿，复制失败仍提示成功 | `failedInsertion`、`UIProperties` 检查草稿身份、延迟关闭、复制失败和整行复制 | 窗口层级和剪贴板被其他应用改写 |
+| 麦克风启动阻塞或设备中途断开 | `audio-devices` 检查响应、单次探测、取消和恢复。`interruptedDrafts` 核对未完成的文字及存储偏好变更 | 真实麦克风驱动、蓝牙和识别服务 |
 | 听写期间切应用、手动切换输入源或回执丢失 | `workspaceRoundTrip`、`checkIntegrated`、`commitOwnership` 验证切走再切回、强制标记、延迟恢复与迟到终稿。`DictationPerformance` 限制逐帧查询次数 | 跨进程时延与系统通知顺序 |
 
 ## 输入源恢复的反例与局部证明

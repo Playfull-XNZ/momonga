@@ -22,6 +22,14 @@ struct DictationHUDView: View {
         if let mode = pillMode {
           VoicePill(mode: mode, appearance: vm.appearance, isPresented: vm.isPresented)
             .transition(.opacity)
+        } else if case .delivered(let id, let text) = vm.state {
+          DeliveredPill(text: text, appearance: vm.appearance) { vm.copyDelivered(id: id) }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+              guard case .delivered(let current, _) = vm.state, current == id else { return }
+              vm.fallbackCardSize = size
+            }
+            .id(id)
+            .transition(.opacity)
         } else if case .fallback(let id, let text, let title, let hint, let isError, let canRetryInsert, let alreadyCopied) = vm.state {
           FallbackCard(
             appearance: vm.appearance,
@@ -33,16 +41,17 @@ struct DictationHUDView: View {
             canRetryInsert: canRetryInsert,
             alreadyCopied: alreadyCopied,
             onCopy: { vm.copyFallback(id: id) },
-            onRetry: { vm.onRetryFallback?() },
-            onHistory: { vm.onOpenHistory?() },
-            onDismiss: { vm.onDismissFallback?(id) }
+            onRetry: { vm.onFallbackAction?(.retry, id) },
+            onHistory: { vm.onFallbackAction?(.history, id) },
+            onDismiss: { vm.onFallbackAction?(.dismiss, id) }
           )
-          .id(id)
           .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
-            if newSize.width > 0 && newSize.height > 0 {
+            if case .fallback(let current, _, _, _, _, _, _) = vm.state, current == id,
+               newSize.width > 0 && newSize.height > 0 {
               vm.fallbackCardSize = newSize
             }
           }
+          .id(id)
           .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
         }
       }
@@ -292,19 +301,52 @@ private struct TailText: View {
   }
 }
 
+private struct DeliveredPill: View {
+  let text: String
+  let appearance: CandidateAppearance
+  let onCopy: () -> Bool
+  @State private var copied: Bool?
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: appearance.cornerRadius(for: HUDMetrics.pillHeight), style: .circular)
+    let label = copied == true ? L("已复制", "Copied") :
+      copied == false ? L("复制失败，点按重试", "Copy failed · Try again") : L("复制全文", "Copy Full Text")
+    Button {
+      copied = onCopy()
+    } label: {
+      HStack(spacing: HUDMetrics.textGap) {
+        TailText(text: text.components(separatedBy: .newlines).joined(separator: " "),
+                 maxWidth: HUDMetrics.maxPillWidth - 2 * HUDMetrics.textPadding - HUDMetrics.textGap - 16)
+        Image(systemName: copied == nil ? "doc.on.doc" : copied == true ? "checkmark" : "arrow.clockwise")
+          .contentTransition(.symbolEffect(.replace))
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(Color(nsColor: appearance.accentColor))
+          .frame(width: 16)
+      }
+      .padding(.horizontal, HUDMetrics.textPadding)
+      .frame(minWidth: HUDMetrics.idleWidth, minHeight: HUDMetrics.pillHeight)
+      .hudGlass(shape, appearance: appearance)
+      .contentShape(shape)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(label)
+    .accessibilityValue(text)
+    .help(label)
+  }
+}
+
 // MARK: - Fallback card
 
-struct FallbackCopyAction {
-  private(set) var copied: Bool
-  private var triggered = false
+enum FallbackCopyAction {
+  case ready, autoCopied, failed, dismissing
 
-  init(alreadyCopied: Bool) { copied = alreadyCopied }
+  init(alreadyCopied: Bool) { self = alreadyCopied ? .autoCopied : .ready }
 
-  mutating func trigger(_ action: () -> Void) {
-    guard !triggered else { return }
-    triggered = true
-    copied = true
-    action()
+  var copied: Bool { self == .autoCopied || self == .dismissing }
+
+  mutating func trigger(_ action: () -> Bool) {
+    guard self != .dismissing else { return }
+    self = action() ? .dismissing : .failed
   }
 }
 
@@ -316,7 +358,7 @@ private struct FallbackCard: View {
   let hint: String?
   let isError: Bool
   let canRetryInsert: Bool
-  let onCopy: () -> Void
+  let onCopy: () -> Bool
   let onRetry: () -> Void
   let onHistory: () -> Void
   let onDismiss: () -> Void
@@ -333,7 +375,7 @@ private struct FallbackCard: View {
     isError: Bool,
     canRetryInsert: Bool,
     alreadyCopied: Bool = false,
-    onCopy: @escaping () -> Void,
+    onCopy: @escaping () -> Bool,
     onRetry: @escaping () -> Void,
     onHistory: @escaping () -> Void,
     onDismiss: @escaping () -> Void
@@ -360,7 +402,7 @@ private struct FallbackCard: View {
         Circle()
           .fill(isError ? Color.danger : Color.warn)
           .frame(width: 6, height: 6)
-        Text(title)
+        Text(copy == .failed ? L("复制失败，请重试", "Couldn't copy · Try again") : title)
           .font(.system(size: 11.5, weight: .semibold))
           .foregroundStyle(.secondary)
           .lineLimit(1)
@@ -421,7 +463,7 @@ private struct FallbackCard: View {
             HStack(spacing: 5) {
               Image(systemName: copy.copied ? "checkmark" : "doc.on.doc")
                 .font(.system(size: 10.5, weight: .semibold))
-              Text(copy.copied ? L("已拷贝", "Copied") : L("拷贝", "Copy"))
+              Text(copy.copied ? L("已复制", "Copied") : L("复制", "Copy"))
                 .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(.white)

@@ -11,6 +11,20 @@ swiftc -parse-as-library Tests/Lifecycle/ReleaseProperties.swift scripts/Release
   Momonga/Sources/ReleaseVerifier.swift scripts/IconExecutableCheck.swift -o "$work/check"
 "$work/check" "$work"
 diff -qr "$work/expanded/Momonga.app" "$work/inner/Momonga.app"
+palette="$work/expanded/小飞鼠.app/Contents/Resources/MomongaDictation.app"
+codesign --verify --deep --strict "$palette"
+ditto "$palette" "$work/inner/dictation/MomongaDictation.app"
+# A damaged embedded panel must invalidate both the payload and its host.
+binary="$palette/Contents/MacOS/MomongaDictation"
+mv "$binary" "$work/held-panel"
+for bundle in "$palette" "$work/expanded/小飞鼠.app"; do
+  if codesign --verify --deep --strict "$bundle" 2>/dev/null; then
+    echo "Accepted a missing dictation panel executable" >&2
+    exit 1
+  fi
+done
+mv "$work/held-panel" "$binary"
+codesign --verify --deep --strict "$work/expanded/小飞鼠.app"
 
 # Exercise the companion's BSD find checks on the disposable embedded copy.
 # Stop at the compiler so the positive control cannot build or sign an app.

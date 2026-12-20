@@ -179,8 +179,7 @@ struct HomePage: View {
                       record: record,
                       currency: coordinator.settings.displayCurrency,
                       canRepolish: coordinator.settings.dictationEnabled,
-                      onCopy: { coordinator.copyText(record.finalText) },
-                      onCopyRaw: { coordinator.copyText(record.rawText) },
+                      onCopy: coordinator.copyText,
                       onDelete: { withAnimation(.snappy) { coordinator.deleteRecord(record) } },
                       onRepolish: { mode in _ = await coordinator.repolishRecord(record.id, mode: mode) },
                       onRestoreOriginal: { coordinator.restoreOriginalText(for: record.id) },
@@ -412,12 +411,11 @@ struct HomePage: View {
 
 // MARK: - Record row
 
-private struct RecordRow: View {
+struct RecordRow: View {
   let record: DictationRecord
   let currency: BillingCurrency
   let canRepolish: Bool
-  let onCopy: () -> Void
-  let onCopyRaw: () -> Void
+  let onCopy: (String) -> Bool
   let onDelete: () -> Void
   let onRepolish: (PolishMode) async -> Void
   let onRestoreOriginal: () -> Void
@@ -428,7 +426,7 @@ private struct RecordRow: View {
   @State private var repolishHovering = false
   @State private var rawToggleHovering = false
   @State private var showRaw = false
-  @State private var copied = false
+  @State private var copyFeedback: CopyFeedback?
   @State private var repolishing = false
   @State private var showAddTermPopover = false
   @State private var newTerm = ""
@@ -439,7 +437,7 @@ private struct RecordRow: View {
   }
 
   private var showActions: Bool {
-    hovering || copied || repolishing || showAddTermPopover
+    hovering || repolishing || showAddTermPopover
   }
 
   private var suggestedTerm: String {
@@ -559,17 +557,66 @@ private struct RecordRow: View {
     return lines.joined(separator: "\n")
   }
 
+  private struct CopyFeedback {
+    let id = UUID()
+    let success: Bool
+    var title: String { success ? L("已复制", "Copied") : L("复制失败", "Copy failed") }
+  }
+
+  private func copy(_ text: String) {
+    let feedback = CopyFeedback(success: onCopy(text))
+    copyFeedback = feedback
+    AccessibilityNotification.Announcement(feedback.title).post()
+  }
+
+  private var transcript: some View {
+    Text(record.finalText)
+      .font(.system(size: 13.5))
+      .lineSpacing(2.5)
+      .foregroundStyle(.primary)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+      // Let the native text view handle drag selection alongside single clicks.
+      .simultaneousGesture(TapGesture().onEnded { copy(record.finalText) })
+      .focusable(interactions: .activate)
+      .onKeyPress(keys: [.space, .return], phases: .down) { key in
+        guard key.modifiers.isEmpty else { return .ignored }
+        copy(record.finalText)
+        return .handled
+      }
+      .accessibilityAddTraits(.isButton)
+      .accessibilityHint(L("复制整条记录", "Copy entire entry"))
+      .accessibilityAction { copy(record.finalText) }
+      .opacity(copyFeedback == nil ? 1 : 0.23)
+      .overlay {
+        if let feedback = copyFeedback {
+          Label(feedback.title, systemImage: feedback.success ? "checkmark" : "exclamationmark.circle")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.editorSurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.hairline, lineWidth: 1 / max(displayScale, 1)))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(.opacity)
+            .task(id: feedback.id) {
+              try? await Task.sleep(for: .milliseconds(1200))
+              guard !Task.isCancelled, copyFeedback?.id == feedback.id else { return }
+              copyFeedback = nil
+            }
+        }
+      }
+      .animation(.easeInOut(duration: 0.16), value: copyFeedback != nil)
+  }
+
   var body: some View {
     let px = 1 / max(displayScale, 1)
     VStack(alignment: .leading, spacing: 4) {
-      // Transcript text
-      Text(record.finalText)
-        .font(.system(size: 13.5))
-        .lineSpacing(2.5)
-        .foregroundStyle(.primary)
-        .textSelection(.enabled)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      transcript
 
       // Metadata and hover actions
       HStack(spacing: 0) {
@@ -656,20 +703,6 @@ private struct RecordRow: View {
           }
 
           HStack(spacing: 2) {
-            RowActionButton(
-              symbol: copied ? "checkmark" : "doc.on.doc",
-              help: L("拷贝", "Copy"),
-              tint: copied ? .ok : .secondary,
-              hoverTint: copied ? .ok : .primary
-            ) {
-              onCopy()
-              copied = true
-              Task {
-                try? await Task.sleep(for: .milliseconds(1200))
-                copied = false
-              }
-            }
-
             Menu {
               Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }.disabled(!canRepolish)
               Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }.disabled(!canRepolish)
@@ -799,9 +832,9 @@ private struct RecordRow: View {
     .onHover { hovering = $0 }
     .animation(.easeOut(duration: 0.14), value: hovering || showAddTermPopover)
     .contextMenu {
-      Button(L("拷贝", "Copy")) { onCopy() }
+      Button(L("复制", "Copy")) { copy(record.finalText) }
       if hasRaw {
-        Button(L("拷贝原文", "Copy Original")) { onCopyRaw() }
+        Button(L("复制原文", "Copy Original")) { copy(record.rawText) }
       }
       Menu(L("重新整理", "Repolish")) {
         Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }.disabled(!canRepolish)

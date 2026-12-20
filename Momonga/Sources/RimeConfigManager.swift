@@ -1091,6 +1091,8 @@ final class RimeConfigManager: Sendable {
           let current = fm.fileExists(atPath: self.settingsFile.path)
             ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: self.settingsFile)) : AppSettings()
           imported.autoCopyOnFallback = current.autoCopyOnFallback
+          imported.keepTranscriptAfterSwitch = current.keepTranscriptAfterSwitch
+          imported.assistDictationFocus = current.assistDictationFocus
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
           imported.qwenPythonPath = current.qwenPythonPath

@@ -31,7 +31,7 @@ struct AudioStopResult {
 final class AudioRecorder {
   var onPCMChunk: ((Data) -> Void)?
   var onLevel: ((Float) -> Void)?
-  var onDeviceError: ((String) -> Void)?
+  var onDeviceError: ((String, Int) -> Void)?
 
   struct VoiceActivity {
     // Count converted PCM bytes so route changes and variable tap sizes share one clock.
@@ -345,8 +345,17 @@ final class AudioRecorder {
 
   // MARK: - Recording Lifecycle
 
-  func start(preference: AudioInputPreference = .preferBuiltIn, preferredUID: String = "") throws {
-    stop()
+  // Reading inputNode can block inside CoreAudio. Only the worker touches
+  // this engine until discovery returns. It never starts capturing audio.
+  private struct Input {
+    let engine: AVAudioEngine
+    let node: AVAudioInputNode
+    let format: AVAudioFormat
+    let boundDevice: AudioDeviceID?
+    let activeDevice: AudioDeviceID?
+  }
+
+  private static func discoverInput(preference: AudioInputPreference, preferredUID: String) -> Input {
     let engine = AVAudioEngine()
     let input = engine.inputNode
 
@@ -369,7 +378,59 @@ final class AudioRecorder {
       }
     }
 
-    let inputFormat = input.outputFormat(forBus: 0)
+    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0),
+                 boundDevice: boundDeviceID, activeDevice: boundDeviceID ?? Self.defaultInputDeviceID())
+  }
+
+  // Completion, cancellation, stop and timeout all consume the same waiter
+  // on the main queue. A timeout cannot cancel a synchronous HAL call.
+  @MainActor private final class Startup {
+    var waiter: CheckedContinuation<Input, Error>?
+    func finish(_ result: Result<Input, Error>) {
+      let pending = waiter
+      waiter = nil
+      pending?.resume(with: result)
+    }
+    nonisolated func cancel() {
+      DispatchQueue.main.async { self.finish(.failure(CancellationError())) }
+    }
+  }
+  private static let discoveryQueue = DispatchQueue(label: "app.momonga.studio.input", qos: .userInitiated)
+  @MainActor private static var discovering = false
+  private var startup: Startup?
+
+  @MainActor func start(preference: AudioInputPreference = .preferBuiltIn, preferredUID: String = "",
+                        timeout: TimeInterval = 3, isCurrent: () -> Bool = { true }) async throws {
+    try Task.checkCancellation()
+    let unavailable = NSError(domain: "AudioRecorder", code: -3, userInfo: [NSLocalizedDescriptionKey:
+      L("麦克风暂未响应，请稍后重试。", "The microphone isn't responding. Try again shortly.")])
+    guard !Self.discovering, startup == nil else { throw unavailable }
+    stop()
+    Self.discovering = true
+    let pending = Startup()
+    startup = pending
+    defer { if startup === pending { startup = nil } }
+    let deadline = DispatchTime.now() + timeout
+    let setup = try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Input, Error>) in
+        pending.waiter = waiter
+        Self.discoveryQueue.async {
+          let input = Self.discoverInput(preference: preference, preferredUID: preferredUID)
+          DispatchQueue.main.async {
+            Self.discovering = false
+            pending.finish(.success(input))
+          }
+        }
+        DispatchQueue.main.asyncAfter(deadline: deadline) { pending.finish(.failure(unavailable)) }
+      }
+    } onCancel: { pending.cancel() }
+    guard !Task.isCancelled, startup === pending, isCurrent() else { throw CancellationError() }
+    guard DispatchTime.now() < deadline else { throw unavailable }
+    try beginRecording(setup)
+  }
+
+  private func beginRecording(_ setup: Input) throws {
+    let engine = setup.engine, input = setup.node, inputFormat = setup.format
     guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
       throw NSError(
         domain: "AudioRecorder",
@@ -405,8 +466,8 @@ final class AudioRecorder {
     }
 
     self.engine = engine
-    self.explicitBoundDeviceID = boundDeviceID
-    self.activeDeviceID = boundDeviceID ?? Self.defaultInputDeviceID()
+    self.explicitBoundDeviceID = setup.boundDevice
+    self.activeDeviceID = setup.activeDevice
     self.configuredInputFormat = inputFormat
     self.activePipeline = pipeline
 
@@ -489,6 +550,8 @@ final class AudioRecorder {
   }
 
   func stopAndFlushRemaining() -> AudioStopResult {
+    startup?.cancel()
+    startup = nil
     removeConfigChangeObserver()
     if let engine = engine {
       // Stop the engine BEFORE removing the tap so IOProc halts cleanly without racing tap removal.
@@ -599,8 +662,9 @@ final class AudioRecorder {
       }
     }
     let errorCallback = onDeviceError
-    stop()
-    errorCallback?(L("音频输入设备已断开或配置变更，录音已停止", "Audio input device disconnected. Recording stopped."))
+    let stopped = stopAndFlushRemaining()
+    errorCallback?(L("音频输入设备已断开或配置变更，录音已停止", "Audio input device disconnected. Recording stopped."),
+                   stopped.audioDurationMs)
   }
 
   private static func hasInputStreams(_ deviceID: AudioDeviceID) -> Bool {

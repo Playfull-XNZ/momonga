@@ -174,6 +174,55 @@ enum CoreTests {
       guard case .recording("", true, _) = vm.state else { preconditionFailure("Replayed a stale transcript") }
     }
 
+    // AX is advisory for display. It can never turn a dropped IMK mark into a successful one.
+    typealias Focus = DictationFocusAccess.Focus
+    precondition(DictationFocusAccess.classify(role: "AXTextArea", subrole: nil, focused: true) == .editor)
+    precondition(DictationFocusAccess.classify(role: "AXWebArea", subrole: nil, focused: true) == .outside)
+    precondition(DictationFocusAccess.classify(role: "AXTextField", subrole: nil, focused: false) == .outside)
+    precondition(DictationFocusAccess.classify(role: nil, subrole: "AXSecureTextField", focused: nil) == .secure)
+    precondition(DictationFocusAccess.classify(role: "custom", subrole: nil, focused: true) == .unknown)
+    for focus in [Focus.editor, .outside, .unknown, .secure] {
+      for deferred in [false, true] {
+        var writes = [String]()
+        let input = IMKBridgeClient(testExchange: { request in
+          if request.operation == .restore { return IMKReply() }
+          precondition(request.operation == .preview)
+          writes.append(request.text)
+          return IMKReply(reason: deferred ? "preview_deferred" : "")
+        })
+        let owner = DictationCoordinator(testRimeConfig: manager, testBridge: input)
+        var probes = 0
+        owner.settings.assistDictationFocus = true
+        owner.testFocusProbe = { pid, bundle in
+          precondition(pid == ready.pid && bundle == ready.frontApp)
+          probes += 1
+          return focus
+        }
+        let (hud, update) = owner.testBeginPreview(ready, inline: true)
+        update("草稿", 1)
+        update("草稿", 2)
+        await input.testPreviewTask?.value
+        await owner.testFocusTask?.value
+        precondition(probes == 1 && writes.count <= 1)
+        if focus == .secure {
+          guard case .fallback(_, let warning, _, _, true, false, false) = hud.state else { preconditionFailure() }
+          precondition(!warning.contains("草稿"))
+          continue
+        }
+        guard case .recording(let shown, _, _) = hud.state else { preconditionFailure() }
+        precondition(shown == (deferred || focus == .outside ? "草稿" : "") && writes == ["草稿"])
+        owner.testFocusProbe = { _, _ in
+          _ = owner.testBeginPreview(nil, inline: false)
+          return .outside
+        }
+        let (_, old) = owner.testBeginPreview(ready, inline: true)
+        old("前一轮", 1)
+        await owner.testFocusTask?.value
+        guard case .recording("", _, _) = hud.state else { preconditionFailure("Replayed a late focus response") }
+        owner.testFocusProbe = nil
+      }
+    }
+
     // A loss notification can beat the success reply for the very same mark.
     let center = NotificationCenter()
     let bridge = IMKBridgeClient(testExchange: { request in
@@ -722,6 +771,7 @@ unrelated:
       llmTemperature: 0.2,
       contextAwarePolish: true
     )
+    imported.assistDictationFocus = true
     precondition(store.saveSettings(imported))
     let savedLook = CandidateAppearance(capsulePlacement: "below", capsuleWidth: 340, fontPoint: 17)
     let currentLook = CandidateAppearance(capsuleWidth: 462, fontPoint: 23)
@@ -735,6 +785,7 @@ unrelated:
     precondition(manager.saveAppearance(currentLook))
     var current = AppSettings()
     current.persistHistoryToDisk = false
+    current.keepTranscriptAfterSwitch = false
     precondition(store.saveSettings(current))
     let preview = try manager.previewBackup(from: archive, current: current)
     precondition(preview.hasAppSettings)
@@ -754,8 +805,11 @@ unrelated:
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .raw)
     precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
+    precondition(!restored.keepTranscriptAfterSwitch && !restored.assistDictationFocus)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":"XNZ-xnz/momonga"}"#.utf8))
     precondition(migrated.momongaReleaseRepo == AppSettings.defaultMomongaReleaseRepo)
+    precondition(migrated.keepTranscriptAfterSwitch && AppSettings().keepTranscriptAfterSwitch)
+    precondition(!migrated.assistDictationFocus && !AppSettings().assistDictationFocus)
     let cleared = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":""}"#.utf8))
     precondition(cleared.momongaReleaseRepo.isEmpty)
     precondition(restored.doubaoEndpoint == imported.doubaoEndpoint && (try? Data(contentsOf: identity)) == device)

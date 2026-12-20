@@ -47,9 +47,12 @@ final class SquirrelInputController: IMKInputController {
   }
   private let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   private var preedit: String = ""
+  // nil outside WebKit, .empty while a web editor has never echoed the draft.
+  private var webDraft: NSRange?
   private var dictationMarkedTextActive = false {
     didSet {
       if oldValue && !dictationMarkedTextActive {
+        webDraft = nil
         NSApp.squirrelAppDelegate.dictationBridge?.controllerDidClearPreview(self)
       }
     }
@@ -162,12 +165,16 @@ final class SquirrelInputController: IMKInputController {
     // Return true to consume the key event; return false to pass it to the client app.
     var handled = false
 
-    guard let incoming = (sender as? IMKTextInput) ?? self.client() ?? self.client,
+    let eventClient = sender as? IMKTextInput
+    guard let incoming = eventClient ?? self.client() ?? self.client,
           prepareClient(incoming, activating: false) else { return false }
     if let bridge = NSApp.squirrelAppDelegate.dictationBridge, bridge.activeController !== self {
+      // A cached proxy is not evidence that a recording regained focus.
+      if eventClient == nil && bridge.hasActiveSession { return false }
       let gen = updateGeneration
       let bound = self.client
-      guard bridge.syncActiveController(self), gen == updateGeneration, self.client === bound else { return false }
+      guard bridge.syncActiveController(self, modifierEvent: event.type == .flagsChanged),
+            gen == updateGeneration, self.client === bound else { return false }
     }
 
     switch event.type {
@@ -1723,6 +1730,29 @@ extension SquirrelInputController {
   var dictationSelectedRange: NSRange { client?.selectedRange() ?? .empty }
   var dictationDocumentLength: Int { client?.length() ?? NSNotFound }
 
+  func matchesDictation(_ text: String, in span: NSRange) -> Bool {
+    guard let client else { return false }
+    let generation = updateGeneration
+    let value = client.attributedSubstring(from: span)
+    return self.client === client && generation == updateGeneration
+      && value?.length == span.length && value?.string == text
+  }
+
+  // Used only when a source switch did not produce an activation. Both
+  // queries may synchronously replace the client or invalidate the session.
+  func hasLiveDictationCaret(allowed: () -> Bool) -> Bool {
+    guard let client, !hasActiveComposition else { return false }
+    let generation = updateGeneration
+    let range = client.selectedRange()
+    guard range.location >= 0, range.location != NSNotFound, range.length == 0,
+          generation == updateGeneration, self.client === client, allowed() else { return false }
+    var rect = NSRect.zero
+    // IMK uses inline-session offsets. Without a composition, zero means the current selection.
+    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+    return rect.validCaretGeometry && rect.height > 0 && generation == updateGeneration
+      && self.client === client && allowed()
+  }
+
   var activeClientBundleID: String {
     guard let current = client else { return "" }
     if let cached = cachedClientBundleID, !cached.isEmpty {
@@ -1762,20 +1792,46 @@ extension SquirrelInputController {
         rimeAPI.clear_composition(session)
       }
     }
-    if !preedit.isEmpty || dictationMarkedTextActive {
+    if dictationMarkedTextActive {
+      guard clearDictationMarkedText() else { return }
+    } else if !preedit.isEmpty {
       let gen = updateGeneration
-      let wasDictating = dictationMarkedTextActive
-      dictationMarkedTextActive = false
-      resetPreedit(ending: wasDictating ? nil : .compositionCancel)
+      resetPreedit()
       initialClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
       guard gen == updateGeneration, self.client === initialClient else { return }
     }
     hidePalettes()
   }
 
+  private func ownsWebMark(_ mark: NSRange) -> Bool {
+    if let webDraft, webDraft.location != NSNotFound { return mark == webDraft }
+    return mark.location == NSNotFound || mark.length == 0
+  }
+
+  // Losing a confirmed mark is a change of target, even when WebKit reuses
+  // the same proxy. Forget local state without erasing the current editor.
+  private func abandonWebDraft() {
+    NSApp.squirrelAppDelegate.dictationBridge?.controllerDidInterruptDictation(self, detail: "web_mark_changed")
+    if dictationMarkedTextActive {
+      updateGeneration &+= 1
+      dictationMarkedTextActive = false
+      resetPreedit(ending: nil)
+    }
+  }
+
   @discardableResult
-  func updateDictationMarkedText(_ text: String, allowed: () -> Bool) -> Bool {
-    guard let client = client else { return false }
+  func updateDictationMarkedText(
+    _ text: String, policy: DictationHostPolicy = .standard,
+    canConfirmWebDraft: () -> Bool = { false }, allowed: () -> Bool
+  ) -> Bool {
+    guard let client else { return false }
+    if policy == .webKit, !text.isEmpty {
+      let gen = updateGeneration
+      let mark = client.markedRange()
+      guard gen == updateGeneration, self.client === client, allowed() else { return false }
+      guard ownsWebMark(mark) else { abandonWebDraft(); return false }
+      if dictationMarkedTextActive && preedit == text { return mark.location != NSNotFound && mark.length > 0 }
+    }
     if text.isEmpty {
       if dictationMarkedTextActive {
         guard allowed(), self.client === client else { return false }
@@ -1796,6 +1852,7 @@ extension SquirrelInputController {
     guard allowed(), self.client === client else { return false }
     updateGeneration &+= 1
     let gen = updateGeneration
+    if policy == .webKit, webDraft == nil { webDraft = .empty }
     dictationMarkedTextActive = true
     preedit = text
     selRange = NSRange(location: 0, length: attrString.length)
@@ -1806,18 +1863,42 @@ extension SquirrelInputController {
       selectionRange: NSRange(location: attrString.length, length: 0),
       replacementRange: .empty
     )
-    // setMarkedText is a remote XPC call; abort if commit, deactivation, or newer preview re-entered.
-    guard gen == updateGeneration, self.client === client else {
-      return false
-    }
-    guard allowed() else {
-      if gen == updateGeneration && self.client === client {
-        clearDictationMarkedText()
+    // A commit can retire this request inside either WebKit call. Finish
+    // tracking the applied mark for that commit, without publishing a stale preview.
+    var publish = true
+    func mayFinish(_ generation: UInt64) -> Bool {
+      guard generation == updateGeneration, self.client === client else { return false }
+      publish = publish && allowed()
+      let authorized = publish || (policy == .webKit && canConfirmWebDraft())
+      guard generation == updateGeneration, self.client === client else { return false }
+      if !authorized {
+        if policy == .webKit {
+          abandonWebDraft()
+        } else {
+          clearDictationMarkedText()
+        }
       }
-      return false
+      return authorized
     }
+    guard mayFinish(gen) else { return false }
     hidePalettes()
-    return dictationMarkedTextActive && self.client === client && preedit == text
+    if policy == .webKit {
+      guard dictationMarkedTextActive, self.client === client, preedit == text else { return false }
+      let check = updateGeneration
+      let mark = client.markedRange()
+      guard mayFinish(check) else { return false }
+      if mark.location == NSNotFound || mark.length == 0 {
+        if let webDraft, webDraft.location != NSNotFound { abandonWebDraft() }
+        return false
+      }
+      guard mark.location >= 0, mark.length == attrString.length, mark.location < NSNotFound - mark.length,
+            webDraft == nil || webDraft?.location == NSNotFound || webDraft?.location == mark.location else {
+        abandonWebDraft()
+        return false
+      }
+      webDraft = mark
+    }
+    return publish && dictationMarkedTextActive && self.client === client && preedit == text
   }
 
   @discardableResult
@@ -1826,6 +1907,15 @@ extension SquirrelInputController {
     updateGeneration &+= 1
     let gen = updateGeneration
     let targetClient = client
+    if let webDraft {
+      let mark = targetClient?.markedRange()
+      guard gen == updateGeneration, self.client === targetClient else { return false }
+      if webDraft.location == NSNotFound || mark != webDraft {
+        dictationMarkedTextActive = false
+        resetPreedit(ending: nil)
+        return true
+      }
+    }
     dictationMarkedTextActive = false
     resetPreedit(ending: nil)
     targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
@@ -1847,24 +1937,38 @@ extension SquirrelInputController {
     let wasMarked = dictationMarkedTextActive
     let mark = wasMarked || policy == .webKit ? client.markedRange() : NSRange.empty
     guard current() else { return .interrupted }
-    let anchor: DictationWrite.Anchor
-    if mark.location != NSNotFound && mark.length > 0 && mark.length != NSNotFound {
-      anchor = .selection(start: mark.location)
+    if policy == .webKit, webDraft != nil, !ownsWebMark(mark) {
+      abandonWebDraft()
+      return .interrupted
+    }
+    let hasMark = mark.location != NSNotFound && mark.length > 0 && mark.length != NSNotFound
+    if policy == .webKit, mark.location != NSNotFound, mark.length != 0 {
+      // A direct commit must never replace another input method's composition.
+      guard wasMarked, hasMark else { return .notEditable }
+    }
+    let range: NSRange
+    if hasMark {
+      range = mark
     } else {
-      let selection = client.selectedRange()
+      range = client.selectedRange()
       guard current() else { return .interrupted }
-      if selection.location != NSNotFound && selection.location >= 0 {
-        anchor = .selection(start: selection.location)
-      } else {
-        // Some clients expose a caret but no offset. A valid rectangle admits
-        // one write, and document growth is checked separately after dispatch.
-        var rect = NSRect.zero
-        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
-        guard current() else { return .interrupted }
-        guard rect.validCaretGeometry, rect.width > 0 || rect.height > 0 else { return .notEditable }
-        anchor = .document(length: client.length())
-        guard current() else { return .interrupted }
-      }
+    }
+    // WebKit requires a readable target span for the receipt. A rectangle
+    // alone cannot tell us where the submitted text should appear.
+    if policy == .webKit {
+      guard range.location >= 0, range.length >= 0,
+            range.location < NSNotFound - max(range.length, text.utf16.count) else { return .notEditable }
+    }
+    let anchor: DictationWrite.Anchor
+    if range.location != NSNotFound && range.location >= 0 {
+      anchor = .selection(start: range.location)
+    } else {
+      var rect = NSRect.zero
+      _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+      guard current() else { return .interrupted }
+      guard rect.validCaretGeometry, rect.width > 0 || rect.height > 0 else { return .notEditable }
+      anchor = .document(length: client.length())
+      guard current() else { return .interrupted }
     }
     let forceMarkedText = !wasMarked && !text.isEmpty
       && session != 0 && rimeAPI.find_session(session)
@@ -1893,30 +1997,6 @@ extension SquirrelInputController {
       hidePalettes()
     }
     return .sent(anchor)
-  }
-
-  func tryRebindLiveClient(expectedMatch: (String) -> Bool) -> Bool {
-    guard self.client == nil else { return false }
-    let gen = updateGeneration
-    guard let raw = self.client() else { return false }
-    let bid = raw.bundleIdentifier() ?? ""
-    guard gen == updateGeneration, self.client == nil else { return false }
-    guard expectedMatch(bid) else { return false }
-    let range = raw.selectedRange()
-    guard gen == updateGeneration, self.client == nil else { return false }
-    var editable = range.location != NSNotFound
-    if !editable {
-      var rect = NSRect.zero
-      _ = raw.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
-      guard gen == updateGeneration, self.client == nil else { return false }
-      editable = rect.validCaretGeometry && (rect.height > 0 || rect.width > 0)
-    }
-    guard editable, gen == updateGeneration, self.client == nil else { return false }
-    self.cachedClientBundleID = nil
-    self.cachedCaretContext = nil
-    self.client = raw
-    if !bid.isEmpty { self.cachedClientBundleID = bid }
-    return true
   }
 
 }

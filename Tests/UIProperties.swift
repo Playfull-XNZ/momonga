@@ -281,6 +281,8 @@ enum UIProperties {
       editorAfterClose()
       candidatePreview()
       await logoBattle()
+      await historyCopy()
+      await deliveredPill()
       precondition(!app.isActive)
       exit(0)
     }
@@ -957,6 +959,7 @@ enum UIProperties {
       vm.onCopyFallback = { text, id in
         precondition(text == "sample")
         calls.append(id)
+        return true
       }
       let id = panel.showFallback(text: "sample", canRetryInsert: retry, alreadyCopied: copied)
       precondition(!panel.ignoresMouseEvents && !panel.isVisible && host.acceptsFirstMouse(for: nil))
@@ -968,8 +971,10 @@ enum UIProperties {
       precondition(host.hitTest(NSPoint(x: 69, y: 25)) == nil)
       var copy = FallbackCopyAction(alreadyCopied: copied)
       precondition(copy.copied == copied)
+      copy.trigger { false }
+      precondition(copy == .failed && !copy.copied)
       for _ in 0...mask { copy.trigger { vm.copyFallback(id: id) } }
-      precondition(copy.copied && calls == [id])
+      precondition(copy == .dismissing && copy.copied && calls == [id])
       switch mask >> 2 {
       case 0:
         panel.showRecording(partialText: "sample", isHandsFreeLocked: retry)
@@ -1283,6 +1288,161 @@ enum UIProperties {
                       rawText: "语音 \(i)", finalText: "第 \(i) 条 👨‍👩‍👧‍👦 • café", appName: "Test", appBundleID: "example.test",
                       delivered: true, providerName: "Test", polishMode: .raw, durationMs: 0)
     }
+  }
+
+  // Only enqueue events in the non-activating test process. Text selection can
+  // consume the mouse-up in a nested tracking loop during mouse-down.
+  @MainActor private static func clickPanel(_ panel: NSPanel, at point: NSPoint, drag: CGFloat = 0) {
+    func event(_ type: NSEvent.EventType, offset: CGFloat = 0) -> NSEvent {
+      NSEvent.mouseEvent(with: type, location: NSPoint(x: point.x + offset, y: point.y), modifierFlags: [],
+                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                         context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+    NSApp.postEvent(event(.leftMouseUp, offset: drag), atStart: true)
+    if drag != 0 { NSApp.postEvent(event(.leftMouseDragged, offset: drag), atStart: true) }
+    panel.sendEvent(event(.leftMouseDown))
+  }
+
+  @MainActor private static func deliveredPill() async {
+    precondition(HUDVisualState.delivered(id: UUID(), text: "上一轮").reusesScreen)
+    precondition(!HUDVisualState.recording(partialText: "", isHandsFreeLocked: false, startedAt: Date()).reusesScreen)
+    let panel = DictationHUDPanel()
+    panel.testOffscreen = true
+    panel.alphaValue = 0
+    panel.orderBack(nil)
+    defer { panel.orderOut(nil) }
+    let host = panel.contentView!, vm = panel.viewModel
+    precondition(!panel.canBecomeKey && !panel.canBecomeMain && host.acceptsFirstMouse(for: nil))
+    var copies: [String] = []
+    var reject = false
+    vm.onCopyDelivered = { copies.append($0); return !reject }
+    let long = String(repeating: "中文 👨‍👩‍👧‍👦 café ", count: 60) + "\n最后一行  "
+    let middle = NSPoint(x: host.bounds.midX, y: HUDMetrics.bottomInset + HUDMetrics.pillHeight / 2)
+    // Consecutive results can have identical geometry. Replacing the result
+    // must invalidate the old action without losing the new hit area.
+    for _ in 0..<2 {
+      panel.showFallback(text: "未填入的草稿")
+      try? await Task.sleep(for: .milliseconds(100))
+      host.layoutSubtreeIfNeeded()
+      precondition(vm.fallbackCardSize.width == HUDMetrics.cardWidth && vm.fallbackCardSize.height > 0)
+    }
+    var previous: UUID?
+    for text in ["好", long] {
+      let width = text == long ? HUDMetrics.maxPillWidth : HUDMetrics.idleWidth
+      for offset in [16 - width / 2, 0, width / 2 - 16] {
+        panel.showDelivered(text, placement: .mainScreen)
+        guard case .delivered(let id, _) = vm.state else { preconditionFailure() }
+        if let previous { precondition(!vm.copyDelivered(id: previous)) }
+        previous = id
+        try? await Task.sleep(for: .milliseconds(400))
+        host.layoutSubtreeIfNeeded()
+        let expected = CGSize(width: width, height: HUDMetrics.pillHeight)
+        precondition(vm.fallbackCardSize == expected, "Missing hit area for a repeated result")
+        let target = NSPoint(x: middle.x + offset, y: middle.y)
+        precondition(!panel.ignoresMouseEvents && host.hitTest(target) != nil)
+        precondition(host.hitTest(NSPoint(x: middle.x - width / 2 - 1, y: middle.y)) == nil)
+        precondition(host.hitTest(NSPoint(x: middle.x, y: HUDMetrics.bottomInset - 1)) == nil)
+        precondition(copies.isEmpty)
+        // In the middle, reject the first write, retry it, then copy again.
+        for fail in offset == 0 ? [true, false, false] : [false] {
+          reject = fail
+          clickPanel(panel, at: target)
+          try? await Task.sleep(for: .milliseconds(60))
+          precondition(copies == [text] && !panel.isKeyWindow && !NSApp.isActive)
+          precondition(vm.fallbackCardSize == expected && vm.isPresented)
+          copies.removeAll()
+        }
+      }
+    }
+
+    // A timer from any of the earlier results must leave the next recording alone.
+    let timeout = DictationHUDPanel()
+    timeout.testOffscreen = true
+    timeout.alphaValue = 0
+    timeout.orderBack(nil)
+    defer { timeout.orderOut(nil) }
+    timeout.viewModel.onCopyDelivered = { _ in preconditionFailure("Expired transcript copied") }
+    let start = ContinuousClock.now
+    timeout.showDelivered("untouched", placement: .mainScreen)
+    guard case .delivered(let id, _) = timeout.viewModel.state else { preconditionFailure() }
+    panel.showRecording(partialText: "next")
+    let recording = vm.state
+    guard let previous else { preconditionFailure() }
+    precondition(!vm.copyDelivered(id: previous) && host.hitTest(middle) == nil)
+    try? await Task.sleep(until: start + .seconds(4), clock: .continuous)
+    precondition(timeout.viewModel.isPresented && !timeout.ignoresMouseEvents)
+    try? await Task.sleep(until: start + .milliseconds(5500), clock: .continuous)
+    precondition(timeout.viewModel.state == .hidden && !timeout.viewModel.isPresented)
+    precondition(timeout.ignoresMouseEvents && !timeout.viewModel.copyDelivered(id: id))
+    precondition(vm.isPresented && vm.state == recording && panel.ignoresMouseEvents && copies.isEmpty)
+    print("Dictation result: one-line copy, stale clicks, five-second expiry and recording handoff passed")
+  }
+
+  @MainActor private static func historyCopy() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let coordinator = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
+    let board = coordinator.testPasteboard
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    precondition(board.setString("sentinel", forType: .string))
+    var record = samples(1, at: Date())[0]
+    record.finalText += "\n第二行  "
+    var copied: [String] = []
+    var rejectWrite = false
+    let row = RecordRow(record: record, currency: .cny, canRepolish: true, onCopy: { text in
+      copied.append(text)
+      return !rejectWrite && coordinator.copyText(text)
+    }, onDelete: { preconditionFailure() }, onRepolish: { _ in preconditionFailure() },
+       onRestoreOriginal: { preconditionFailure() }, onDismissPolishError: { preconditionFailure() },
+       onAddTerm: { _ in preconditionFailure() })
+    let host = NSHostingView(rootView: row.frame(width: 500))
+    let box = NSRect(origin: .zero, size: host.fittingSize)
+    let panel = NSPanel(contentRect: box, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.alphaValue = 0
+    panel.ignoresMouseEvents = true
+    panel.contentView = host
+    panel.orderBack(nil)
+    defer { panel.orderOut(nil) }
+    func settle(_ delay: Duration) async {
+      try? await Task.sleep(for: delay)
+      host.layoutSubtreeIfNeeded()
+      precondition(!panel.isKeyWindow && !NSApp.isActive)
+    }
+    // The sample text leaves the middle of the transcript blank.
+    func badge() -> Data {
+      let rect = NSRect(x: box.midX - 50, y: 15, width: 100, height: 28)
+      let bitmap = host.bitmapImageRepForCachingDisplay(in: rect)!
+      host.cacheDisplay(in: rect, to: bitmap)
+      return bitmap.representation(using: .png, properties: [:])!
+    }
+    func click(_ x: CGFloat, fromTop y: CGFloat, drag: CGFloat = 0) async {
+      clickPanel(panel, at: NSPoint(x: x, y: box.height - y), drag: drag)
+      await settle(.milliseconds(50))
+    }
+    await settle(.milliseconds(80))
+    let size = host.fittingSize
+    let initial = badge()
+    await click(24, fromTop: 18, drag: 65)
+    precondition(copied.isEmpty && board.string(forType: .string) == "sentinel")
+    await click(24, fromTop: 18)
+    precondition(copied == [record.finalText] && board.string(forType: .string) == record.finalText)
+    await settle(.milliseconds(700))
+    let success = badge()
+    precondition(success != initial)
+    await click(box.width - 40, fromTop: 38)
+    precondition(copied == [record.finalText, record.finalText])
+    await settle(.milliseconds(700))
+    precondition(badge() != initial, "The first timeout must not clear a newer confirmation")
+    precondition(host.fittingSize == size)
+    await settle(.milliseconds(850))
+    precondition(badge() == initial)
+    rejectWrite = true
+    let previous = board.changeCount
+    await click(24, fromTop: 38)
+    await settle(.milliseconds(250))
+    let failure = badge()
+    precondition(copied.count == 3 && board.changeCount == previous && failure != initial && failure != success)
+    print("History: drag, full-width copy, repeated clicks and failure feedback passed")
   }
 
   private static func history() {

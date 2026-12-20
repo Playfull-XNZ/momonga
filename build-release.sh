@@ -114,19 +114,20 @@ func sign() throws {
     throw ReleaseVerifier.rejected("Archive name does not match the release version")
   }
   let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
+  let palette = unpackedStudio.appendingPathComponent("Contents/Resources/MomongaDictation.app")
   let unpackedIME = input.appendingPathComponent("Momonga.app")
   let embeddedIME = embedded.appendingPathComponent("Momonga.app")
   let alternate = try ReleaseVerifier.extractIconIME(from: unpackedStudio, identity: identity,
                                                      to: work.appendingPathComponent("alternate"), zhong: true)
   try ReleaseVerifier.verifyIconExecutables(unpackedIME.appendingPathComponent("Contents/MacOS/MomongaIME"),
                                           alternate.appendingPathComponent("Contents/MacOS/MomongaIME"))
-  for bundle in [unpackedStudio, unpackedIME, embeddedIME, alternate] {
+  for bundle in [unpackedStudio, unpackedIME, embeddedIME, alternate, palette] {
     try verifyPermissions(bundle: bundle)
   }
   for imeBundle in [unpackedIME, embeddedIME, alternate] {
     try verifyNestedIMEComponents(in: imeBundle, architecture: arch)
   }
-  for bundle in [unpackedStudio, unpackedIME, alternate] {
+  for bundle in [unpackedStudio, unpackedIME, alternate, palette] {
     try ReleaseVerifier.run("/usr/bin/xcrun", ["stapler", "validate", bundle.path])
   }
   let publicKey = try ReleaseVerifier.publicKey(in: input.appendingPathComponent("小飞鼠.app"))

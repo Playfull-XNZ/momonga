@@ -666,6 +666,8 @@ struct AppSettings: Codable, Equatable {
   var preferredMicUID: String = ""
   var soundFeedbackEnabled: Bool = true
   var autoCopyOnFallback: Bool = false
+  var keepTranscriptAfterSwitch: Bool = true
+  var assistDictationFocus: Bool = false
   var hudScreenPlacement: HUDScreenPlacement = .mouseScreen
   var showMenuBarIcon: Bool = false
   var duckVolumeWhileRecording: Bool = false
@@ -745,6 +747,8 @@ struct AppSettings: Codable, Equatable {
     preferredMicUID = try c.decodeIfPresent(String.self, forKey: .preferredMicUID) ?? ""
     soundFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundFeedbackEnabled) ?? true
     autoCopyOnFallback = try c.decodeIfPresent(Bool.self, forKey: .autoCopyOnFallback) ?? false
+    assistDictationFocus = try c.decodeIfPresent(Bool.self, forKey: .assistDictationFocus) ?? false
+    keepTranscriptAfterSwitch = try c.decodeIfPresent(Bool.self, forKey: .keepTranscriptAfterSwitch) ?? true
     hudScreenPlacement = try c.decodeIfPresent(HUDScreenPlacement.self, forKey: .hudScreenPlacement) ?? .mouseScreen
     showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? false
     duckVolumeWhileRecording = try c.decodeIfPresent(Bool.self, forKey: .duckVolumeWhileRecording) ?? false

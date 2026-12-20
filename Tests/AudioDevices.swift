@@ -16,6 +16,7 @@ enum Device {
   static var bound: [AudioDeviceID] = []
   static var failStart = false
   static var onPrepare: (() -> Void)?
+  static var onInputNode: (() -> Void)?
 }
 
 func AudioObjectHasProperty(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>) -> Bool {
@@ -85,7 +86,11 @@ final class AVAudioInputNode {
 }
 
 final class AVAudioEngine: NSObject {
-  let inputNode = AVAudioInputNode()
+  private let input = AVAudioInputNode()
+  var inputNode: AVAudioInputNode {
+    Device.onInputNode?()
+    return input
+  }
   var isRunning = false
   func prepare() { Device.events.append("prepare"); Device.onPrepare?() }
   func start() throws {
@@ -114,20 +119,77 @@ final class DispatchSourceTimer {
 }
 
 extension AudioRecorder {
-  static func checkDevices() throws {
+  @MainActor static func checkStartup() async throws {
+    // Some devices can stall in AVAudioEngine.inputNode before tap installation.
+    // The main queue must keep handling shortcut releases during that call.
+    let probe = AudioRecorder()
+    Device.onInputNode = {
+      let released = DispatchSemaphore(value: 0)
+      DispatchQueue.main.async { released.signal() }
+      precondition(released.wait(timeout: .now() + 1) == .success, "Input discovery blocked the main queue")
+    }
+    try await probe.start(preference: .systemDefault)
+    Device.onInputNode = nil
+    probe.stop()
+
+    enum Outcome: CaseIterable { case timeout, cancel, release, stale }
+    for outcome in Outcome.allCases {
+      Device.events = []
+      let release = DispatchSemaphore(value: 0)
+      var attempt: Task<Void, Error>!
+      await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+        Device.onInputNode = {
+          started.resume()
+          precondition(release.wait(timeout: .now() + 2) == .success, "Startup waited for the stuck device")
+        }
+        attempt = Task {
+          try await probe.start(preference: .systemDefault, timeout: outcome == .timeout ? 0.1 : 3) {
+            outcome != .stale
+          }
+        }
+      }
+      switch outcome {
+      case .timeout: break
+      case .cancel: attempt.cancel()
+      case .release: _ = probe.stopAndFlushRemaining()
+      case .stale: release.signal()
+      }
+      do { try await attempt.value; preconditionFailure("Unexpected microphone start") }
+      catch {
+        precondition(outcome == .timeout ? (error as NSError).code == -3 : error is CancellationError)
+      }
+      if outcome != .stale {
+        // No queue of additional probes while the first HAL call is still stuck.
+        do { try await probe.start(preference: .systemDefault); preconditionFailure() }
+        catch { precondition((error as NSError).code == -3) }
+        release.signal()
+      }
+      await withCheckedContinuation { drained in
+        discoveryQueue.async { DispatchQueue.main.async { drained.resume() } }
+      }
+      Device.onInputNode = nil
+      precondition(Device.events.isEmpty && probe.engine == nil && probe.configChangeObserver == nil)
+      try await probe.start(preference: .systemDefault)
+      precondition(Device.events == ["tap", "prepare", "start"])
+      probe.stop()
+    }
+    print("Audio startup: main queue responsive, timeout, cancellation, key release, stale result and recovery passed")
+  }
+
+  @MainActor static func checkDevices() async throws {
     for explicit in [false, true] {
       for nextRate in [0.0, 16000, 44100, 48000] {
         for failure in [false, true] {
           let recorder = AudioRecorder()
           var errors = 0
-          recorder.onDeviceError = { _ in errors += 1 }
+          recorder.onDeviceError = { _, _ in errors += 1 }
           Device.rate = 48000
           Device.nextRate = nil
           Device.failStart = false
           Device.events = []
           Device.bound = []
           Device.onPrepare = { [weak recorder] in precondition(recorder?.configChangeObserver != nil) }
-          try recorder.start(preference: explicit ? .specific : .systemDefault, preferredUID: "fixture")
+          try await recorder.start(preference: explicit ? .specific : .systemDefault, preferredUID: "fixture")
           guard let engine = recorder.engine else { preconditionFailure() }
           let before = Device.events
           NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
@@ -151,7 +213,7 @@ extension AudioRecorder {
           Device.rate = 48000
           Device.nextRate = nil
           Device.bound = []
-          try recorder.start(preference: explicit ? .systemDefault : .specific, preferredUID: "fixture")
+          try await recorder.start(preference: explicit ? .systemDefault : .specific, preferredUID: "fixture")
           let fresh = recorder.engine!
           let resumed = Device.events
           Device.rate = 16000
@@ -170,7 +232,7 @@ extension AudioRecorder {
     Device.onPrepare = nil
     Device.rate = 0
     Device.events = []
-    do { try AudioRecorder().start(preference: .systemDefault); preconditionFailure() }
+    do { try await AudioRecorder().start(preference: .systemDefault); preconditionFailure() }
     catch { precondition(Device.events.isEmpty && (error as NSError).code == -1) }
     var object: AudioRecorder? = AudioRecorder()
     let released = { [weak object] in object == nil }
@@ -228,8 +290,9 @@ extension VolumeDucker {
 }
 
 @main enum AudioDevices {
-  static func main() throws {
-    try AudioRecorder.checkDevices()
+  static func main() async throws {
+    try await AudioRecorder.checkStartup()
+    try await AudioRecorder.checkDevices()
     VolumeDucker.checkLevels()
     print("Audio engine restart, device binding, volume quantization, mute, route retry and queue teardown passed")
   }

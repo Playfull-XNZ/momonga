@@ -1,0 +1,374 @@
+import Foundation
+
+// Run with three distinct local signatures. Keep both listeners alive so a
+// wrong route cannot pass simply because the other endpoint was offline.
+enum PaletteEndpointTests {
+  private static let source = "test.keyboard"
+  private static let abc = "com.apple.keylayout.ABC"
+  private static let hans = "app.momonga.inputmethod.Momonga.Hans"
+  private static let target = (pid_t(101), "com.apple.Safari")
+  private static let allowed: [IMKRequest.Operation] = [.prepare, .preview, .refreshPreview, .commit, .restore]
+
+  private static func assertRejected(_ request: IMKRequest, by endpoint: IMKEndpoint) throws {
+    do {
+      _ = try IMKSocket().exchange(request, endpoint: endpoint)
+      fatalError("Accepted a request from the wrong client role")
+    } catch IMKSocket.Failure.peerClosed, IMKSocket.Failure.peerAuth {}
+  }
+
+  static func run(_ role: String) throws {
+    let probe = IMKRequest(operation: .prepare, session: UUID(), paletteSource: source)
+    switch role {
+    case "risk-keyboard", "risk-palette", "risk-studio":
+      try runRisk(role, scenario: CommandLine.arguments[4])
+    case "cold-keyboard":
+      let socket = try IMKSocket()
+      let request = IMKRequest(operation: .prepare, session: UUID(), pid: target.0, bundle: target.1, paletteSource: abc)
+      IMKTestEnvironment.signal("cold-prepare")
+      let result = try socket.exchange(request, endpoint: .palette)
+      precondition(result.ok && result.previousInputSource == abc)
+      IMKTestEnvironment.signal("cold-replied")
+    case "cold-palette":
+      let started = ProcessInfo.processInfo.systemUptime
+      let listener = try IMKSocket.listenForRequests(endpoint: .palette) { req, _, reply in
+        precondition(started - req.issued >= 0.85 && req.valid)
+        precondition(req.operation == .prepare && req.paletteSource == abc)
+        reply(IMKReply(previousInputSource: abc))
+      }
+      DispatchQueue.global().async {
+        IMKTestEnvironment.waitFor("cold-replied")
+        listener.cancel()
+        print("IMK: first prepare reached the signed palette after a 0.85 s cold launch")
+        exit(0)
+      }
+      dispatchMain()
+    case "offline":
+      IMKTestEnvironment.waitFor("keyboard-ready")
+      do {
+        _ = try IMKSocket().exchange(probe, endpoint: .palette, timeout: 0.08) {
+          fatalError("An offline palette request was sent to the keyboard")
+        }
+        fatalError("Connected to an offline palette")
+      } catch IMKSocket.Failure.connect(ENOENT) {}
+    case "studio":
+      IMKTestEnvironment.waitFor("keyboard-ready")
+      IMKTestEnvironment.waitFor("palette-ready")
+      try assertRejected(probe, by: .palette)
+      for operation in allowed {
+        let request = IMKRequest(operation: operation, session: probe.session)
+        let reply = try IMKSocket().exchange(request)
+        precondition(reply.ok && reply.reason == operation.rawValue && reply.previousInputSource == source)
+      }
+      for operation in [IMKRequest.Operation.canInterrupt, .diagnostics, .claimMenuToggle] {
+        let result = try IMKSocket().exchange(IMKRequest(operation: operation, session: probe.session))
+        precondition(!result.ok && result.reason == "rejected")
+      }
+    case "keyboard", "palette":
+      let endpoint: IMKEndpoint = role == "keyboard" ? .ime : .palette
+      let cache = URL(fileURLWithPath: IMKTestEnvironment.root)
+      let lock = endpoint.acquireInstanceLock(in: cache, temporary: cache)
+      guard case .acquired = lock, case .alreadyLocked = endpoint.acquireInstanceLock(in: cache, temporary: cache)
+        else { fatalError("Instance locks collided or allowed a duplicate") }
+      let listener = try IMKSocket.listenForRequests(endpoint: endpoint) { request, _, reply in
+        if endpoint == .palette {
+          precondition(allowed.contains(request.operation) && request.paletteSource == source)
+          reply(IMKReply(reason: request.operation.rawValue, previousInputSource: source))
+        } else {
+          precondition(request.paletteSource == nil)
+          var forwarded = request
+          forwarded.paletteSource = source
+          do {
+            let response = try IMKSocket().exchange(forwarded, endpoint: .palette) {
+              precondition(allowed.contains(request.operation))
+            }
+            reply(response)
+          } catch IMKSocket.Failure.peerAuth {
+            reply(.failure("rejected"))
+          } catch {
+            fatalError("Unexpected transport error: \(error)")
+          }
+        }
+      }
+      if endpoint == .palette {
+        try assertRejected(probe, by: .ime)
+      }
+      IMKTestEnvironment.signal(role + "-ready")
+      DispatchQueue.global().async {
+        IMKTestEnvironment.waitFor("endpoints-done")
+        listener.cancel()
+        lock.release()
+        exit(0)
+      }
+      dispatchMain()
+    case "wrong-server":
+      // Even an authentic IME at the palette address cannot receive a frame.
+      let listener = try IMKSocket.listenForRequests(endpoint: .palette) { _, _, _ in
+        fatalError("A peer with the wrong signing identity received the request")
+      }
+      defer { listener.cancel() }
+      do {
+        _ = try IMKSocket().exchange(probe, endpoint: .palette) { fatalError("Sent before authenticating") }
+        fatalError("Accepted the wrong server role")
+      } catch IMKSocket.Failure.peerAuth {}
+      print("IMK: separate keyboard and palette listeners, roles, operations and locks passed")
+    default: fatalError("Unknown transport role")
+    }
+  }
+
+  // A WebKit editor with an insertion point at the end of its draft.
+  private final class RelayEditor: PaletteEditor {
+    let bundle = "com.apple.WebKit.WebContent"
+    var writes: [String] = []
+    var draft = ""
+    var selection: NSRange { NSRange(location: (writes.joined() + draft).utf16.count, length: 0) }
+    var mark: NSRange {
+      NSRange(location: draft.isEmpty ? NSNotFound : writes.joined().utf16.count, length: draft.utf16.count)
+    }
+    func matches(_ text: String, at range: NSRange) -> Bool {
+      let document = (writes.joined() + draft) as NSString
+      return NSMaxRange(range) <= document.length && document.substring(with: range) == text
+    }
+    func preview(_ text: String) { draft = text }
+    func insert(_ text: String) { draft = ""; writes.append(text) }
+  }
+
+  // A new process for each loss sequence keeps the old editor and any
+  // asynchronous cleanup separate from the next recording.
+  private static func runRisk(_ role: String, scenario: String) throws {
+    let cancellation = ["cancelled", "restored", "disconnected"].contains(scenario)
+    func signal(_ event: String) { IMKTestEnvironment.signal(scenario + "-" + event) }
+    func wait(_ event: String) { IMKTestEnvironment.waitFor(scenario + "-" + event) }
+    let finish: () -> Void
+    switch role {
+    case "risk-keyboard":
+      PaletteRelay.testEnabled = true
+      IMKTestEnvironment.target = target
+      IMKTestEnvironment.onSelectSource = { _ in fatalError("Switched keyboards after losing the editor") }
+      let bridge = SquirrelDictationBridge()
+      bridge.maintenanceBlocked = {
+        switch scenario {
+        case "source": IMKTestEnvironment.currentSource = hans
+        case "secure": IMKTestEnvironment.secure = true
+        case "app", "retired", "untouched", "cleared": IMKTestEnvironment.target = (102, "example.other")
+        default: break
+        }
+        return false
+      }
+      bridge.start()
+      finish = {
+        precondition(!bridge.hasActiveSession && !PaletteRelay.testSelected)
+        bridge.stop()
+      }
+    case "risk-palette":
+      let editor = RelayEditor()
+      let session = PaletteSession()
+      session.activate(editor)
+      let listener = try IMKSocket.listenForRequests(endpoint: .palette) { req, peer, reply in
+        if req.operation == .commit {
+          if scenario == "panel" {
+            // A replacement panel has no memory of its predecessor's draft.
+            reply(.failure("focus_changed", detail: "palette_session"))
+            return
+          }
+          precondition(cancellation, "A commit reached the wrong editor")
+          signal("paused")
+          wait("resume")
+          if scenario == "disconnected" {
+            let limit = ProcessInfo.processInfo.systemUptime + 1
+            while peer.connected && ProcessInfo.processInfo.systemUptime < limit { usleep(1_000) }
+          }
+        }
+        session.handle(req, current: { peer.connected ? nil : "cancelled" }) { response in
+          reply(response)
+          if req.operation == .commit { signal("handled") }
+        }
+      }
+      finish = {
+        precondition(editor.writes.isEmpty, "The cancelled second hop still inserted text")
+        listener.cancel()
+      }
+    case "risk-studio":
+      wait("risk-keyboard")
+      wait("risk-palette")
+      let id = UUID()
+      func send(_ op: IMKRequest.Operation, _ text: String = "") -> IMKReply {
+        try! IMKSocket().exchange(IMKRequest(operation: op, session: id, pid: target.0,
+                                            bundle: target.1, switchNow: true, text: text, useDictationPanel: op == .prepare ? true : nil))
+      }
+      precondition(send(.prepare).ok)
+      if cancellation {
+        let first = try IMKSocket()
+        DispatchQueue.global().async {
+          _ = try? first.exchange(IMKRequest(operation: .commit, session: id, text: "已取消"))
+          signal("returned")
+        }
+        wait("paused")
+        if scenario != "restored" { first.cancel() }
+        if scenario != "disconnected" { _ = send(.restore) }
+        signal("resume")
+        wait("handled")
+        wait("returned")
+      } else {
+        if scenario != "untouched" { precondition(send(.preview, "草稿").ok) }
+        if scenario == "cleared" { precondition(send(.preview, "").ok) }
+        precondition(send(.canInterrupt).reason == "input_busy")
+        if scenario == "retired" {
+          // Focus loss during a later partial retires the live relay before commit.
+          precondition(!send(.preview, "草稿续").ok)
+          precondition(send(.canInterrupt).ok)
+        }
+        let result = send(.commit, "草稿结束")
+        let expected = scenario == "secure" ? "secure_input" :
+          (["untouched", "cleared"].contains(scenario) ? "focus_changed" : "insert_unconfirmed")
+        precondition(!result.ok && result.reason == expected,
+                     "\(scenario) expected \(expected), received \(result.reason)")
+      }
+      return
+    default: fatalError("Unknown loss fixture")
+    }
+    signal(role)
+    DispatchQueue.global().async {
+      wait("done")
+      DispatchQueue.main.async { finish(); exit(0) }
+    }
+    dispatchMain()
+  }
+
+  // Exercise the production bridge, relay and palette session over both
+  // signed socket hops, with simulated keyboard and editor callbacks.
+  static func runRelay(_ role: String) throws {
+    let finish: () -> Void
+    switch role {
+    case "studio":
+      IMKTestEnvironment.waitFor("relay-keyboard")
+      IMKTestEnvironment.waitFor("relay-palette")
+      exerciseRelay()
+      return
+    case "keyboard":
+      precondition(!PaletteRelay.testEnabled && !PaletteRelay.testSelected && PaletteRelay.testSelections.isEmpty)
+      IMKTestEnvironment.currentSource = abc
+      IMKTestEnvironment.target = target
+      IMKTestEnvironment.onSelectSource = { _ in fatalError("Relay switched keyboards") }
+      IMKTestEnvironment.activate = { fatalError("Relay fell back to the IME controller") }
+      let bridge = SquirrelDictationBridge()
+      // A panel left open after losing activation can retain the preceding
+      // draft and block the next recording. Probe the owner after each reply.
+      var controls = [abc, hans, abc]
+      bridge.maintenanceBlocked = { [weak bridge] in
+        let busy = bridge?.hasActiveSession == true
+        precondition(IMKTestEnvironment.currentSource == (controls.first ?? abc))
+        if controls.isEmpty {
+          precondition(PaletteRelay.testSelected == busy, "Palette must only be open during dictation")
+        } else {
+          precondition(PaletteRelay.testEnabled == (controls.count < 3))
+          precondition(!PaletteRelay.testSelected && PaletteRelay.testSelections.isEmpty)
+          if !busy {
+            controls.removeFirst()
+            PaletteRelay.testEnabled = true
+            IMKTestEnvironment.currentSource = controls.first ?? abc
+          }
+        }
+        return false
+      }
+      bridge.start()
+      finish = {
+        precondition(controls.isEmpty && IMKTestEnvironment.currentSource == abc && !bridge.hasActiveSession)
+        bridge.stop()
+        precondition(!PaletteRelay.testSelected)
+        precondition(PaletteRelay.testSelections == [true, false, true, false, true, false, true, false])
+      }
+    case "palette":
+      let session = PaletteSession()
+      let editor = RelayEditor()
+      session.activate(editor)
+      var operations: [IMKRequest.Operation] = []
+      let listener = try IMKSocket.listenForRequests(endpoint: .palette) { req, peer, reply in
+        operations.append(req.operation)
+        if req.operation == .prepare {
+          precondition(req.pid == target.0 && req.bundle == target.1 && req.paletteSource == abc)
+          precondition(session.prepared == nil && editor.draft.isEmpty)
+        }
+        session.handle(req, current: { peer.connected && req.valid ? nil : "cancelled" }) { response in
+          // Cut the connection only after the editor has verified insertion.
+          if req.operation == .commit && req.text == "回执丢失" {
+            precondition(response.ok && response.reason == "inserted")
+            peer.cancel()
+            return
+          }
+          reply(response)
+        }
+      }
+      finish = {
+        precondition(session.prepared == nil && editor.draft.isEmpty)
+        precondition(operations == [.prepare, .preview, .refreshPreview, .commit,
+                                    .prepare, .preview, .restore, .prepare, .commit, .prepare, .commit])
+        precondition(editor.writes == ["成功", "回执丢失", "已恢复"])
+        listener.cancel()
+        print("IMK: relay opened and closed once per authorized ABC session, avoided duplicate writes and recovered")
+      }
+    default: fatalError("Unknown relay role")
+    }
+    IMKTestEnvironment.signal("relay-" + role)
+    DispatchQueue.global().async {
+      IMKTestEnvironment.waitFor("relay-done")
+      DispatchQueue.main.async { finish(); exit(0) }
+    }
+    dispatchMain()
+  }
+
+  private static func exerciseRelay() {
+    let local = ["CFBundleVersion": "15", "CFBundleShortVersionString": "1.0.1"]
+    precondition(IMKEndpoint.matchesPanelVersion(local, local))
+    for key in local.keys {
+      var peer = local
+      peer[key] = nil
+      precondition(!IMKEndpoint.matchesPanelVersion(peer, local))
+      peer[key] = "14"
+      precondition(!IMKEndpoint.matchesPanelVersion(peer, local))
+    }
+    func begin(stream: Bool, source: String = abc, allowPanel: Bool? = true) -> UUID {
+      let id = UUID()
+      let req = IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1, switchNow: stream, useDictationPanel: allowPanel)
+      let result = try! IMKSocket().exchange(req)
+      precondition(result.ok && result.previousInputSource == source)
+      precondition(send(id, .canInterrupt).reason == "input_busy")
+      return id
+    }
+    func send(_ id: UUID, _ operation: IMKRequest.Operation, _ text: String = "") -> IMKReply {
+      try! IMKSocket().exchange(IMKRequest(operation: operation, session: id, text: text))
+    }
+    // First an unapproved palette on ABC, then an approved palette while
+    // typing with Momonga. Neither may enable, open or close the palette.
+    // A third control is a legacy or opted-out client with a previously authorized panel.
+    for (source, allow) in [(abc, true), (hans, true), (abc, nil)] {
+      let id = begin(stream: false, source: source, allowPanel: allow)
+      precondition(send(id, .restore).ok)
+      precondition(send(id, .canInterrupt).ok)
+    }
+    let normal = begin(stream: true)
+    precondition(send(normal, .preview, "草稿").ok)
+    precondition(send(normal, .refreshPreview, "草稿").ok)
+    precondition(send(normal, .canInterrupt).reason == "input_busy")
+    precondition(send(normal, .commit, "成功").ok)
+    precondition(send(normal, .canInterrupt).ok)
+
+    let cancelled = begin(stream: true)
+    precondition(send(cancelled, .preview, "草稿").ok)
+    precondition(send(cancelled, .canInterrupt).reason == "input_busy")
+    precondition(send(cancelled, .restore).ok)
+    precondition(send(cancelled, .canInterrupt).ok)
+
+    let dropped = begin(stream: false)
+    let result = send(dropped, .commit, "回执丢失")
+    precondition(!result.ok && result.reason == "insert_unconfirmed")
+    precondition(send(dropped, .canInterrupt).ok)
+    let retry = send(dropped, .commit, "回执丢失")
+    precondition(!retry.ok && retry.reason == "insert_unconfirmed")
+    let recovery = begin(stream: false)
+    let stale = IMKRequest(operation: .prepare, session: dropped, pid: target.0, bundle: target.1)
+    let replay = try! IMKSocket().exchange(stale)
+    precondition(!replay.ok)
+    precondition(send(recovery, .commit, "已恢复").ok)
+    precondition(send(recovery, .canInterrupt).ok)
+  }
+}

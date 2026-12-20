@@ -20,7 +20,8 @@
     ['正常输入', 'normal'],
     ['每次输入后清空文字', 'clear'],
     ['首次输入后替换编辑器', 'replace'],
-    ['结束预览后异步清空文字', 'rollback']
+    ['结束预览后异步清空文字', 'rollback'],
+    ['换成等长文本，光标留在末尾', 'substitute']
   ]
   for (const [name, mode] of scenarios) {
     const section = document.createElement('section')
@@ -42,6 +43,13 @@
     section.addEventListener('compositionend', () => {
       ends++
       if (mode === 'rollback') setTimeout(() => { field.textContent = ''; show() }, 0)
+      if (mode === 'substitute') setTimeout(() => {
+        field.textContent = '例'.repeat(field.textContent.length)
+        if (field.firstChild && document.activeElement === field) {
+          getSelection().collapse(field.firstChild, field.textContent.length)
+        }
+        show()
+      }, 0)
       show()
     })
     section.addEventListener('input', () => {

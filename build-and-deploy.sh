@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 source "$ROOT/scripts/build-common.sh"
 APP="$WORK/Momonga.app"
-[[ ! -e "$STAGE/Momonga.app" && ! -e "$STAGE/icon-zhong" && ! -L "$STAGE/icon-zhong" ]] || {
+[[ ! -e "$STAGE/Momonga.app" && ! -e "$STAGE/icon-zhong" && ! -L "$STAGE/icon-zhong" &&
+   ! -e "$STAGE/dictation" && ! -L "$STAGE/dictation" ]] || {
   echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1
 }
 BUNDLE_ID="app.momonga.inputmethod.Momonga"
@@ -49,7 +50,7 @@ install_notices
 FW="$APP/Contents/Frameworks"
 
 echo "==> Compiling $EXEC_NAME (module-name: $EXEC_NAME)..."
-swiftc -Osize \
+swiftc -Osize -D MOMONGA_PALETTE_PILOT \
   -module-name "$EXEC_NAME" \
   -enable-bare-slash-regex \
   -target "$MOMONGA_ARCH-apple-macos15.0" \
@@ -246,6 +247,10 @@ if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
   codesign --verify --deep --strict "$alternate"
 fi
 sign_code --entitlements "$ENT" "$APP"
+# Like the IMEs, the panel needs its own ticket before the companion is sealed.
+MOMONGA_SIGN_ID="$SIGN_ID" MOMONGA_STAGE="$WORK/dictation" bash "$ROOT/scripts/build-dictation-palette.sh" >/dev/null
+mv "$WORK/dictation" "$STAGE/"
+printf 'Built %s/dictation/MomongaDictation.app\n' "$STAGE"
 if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
   mv "$WORK/icon-zhong" "$STAGE/"
   printf 'Built %s/icon-zhong/Momonga.app\n' "$STAGE"

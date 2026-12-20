@@ -7,6 +7,7 @@ SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
 APP="$WORK/小飞鼠.app"
 IME_APP="$STAGE/Momonga.app"
+PANEL="$STAGE/dictation/MomongaDictation.app"
 [[ ! -e "$STAGE/小飞鼠.app" ]] || { echo "Use a fresh MOMONGA_STAGE directory" >&2; exit 1; }
 if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
   alternate="$STAGE/icon-zhong/Momonga.app"
@@ -14,11 +15,21 @@ if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
     echo "Missing staged icon variant. Build both input methods first." >&2; exit 1
   }
   if [[ "${MOMONGA_RELEASE:-0}" == 1 ]]; then
-    for bundle in "$IME_APP" "$alternate"; do
+    for bundle in "$IME_APP" "$alternate" "$PANEL"; do
       xcrun stapler validate "$bundle"
     done
   fi
 fi
+[[ -d "$PANEL" && ! -L "$STAGE/dictation" && ! -L "$PANEL" && -z "$(find "$PANEL" -type l -print -quit)" ]] || {
+  echo "Missing or unsafe dictation panel. Run build-and-deploy.sh in a fresh stage." >&2; exit 1
+}
+codesign --verify --strict --deep -R='identifier "app.momonga.inputmethod.DictationPalette"' "$PANEL"
+[[ "$(lipo -archs "$PANEL/Contents/MacOS/MomongaDictation")" == "$MOMONGA_ARCH" &&
+   "$(plutil -extract CFBundleShortVersionString raw "$PANEL/Contents/Info.plist")" == "$MOMONGA_VERSION" &&
+   "$(plutil -extract CFBundleVersion raw "$PANEL/Contents/Info.plist")" == "$MOMONGA_BUILD" &&
+   "$(codesign -dvv "$PANEL" 2>&1 | grep '^TeamIdentifier=')" == "$(codesign -dvv "$IME_APP" 2>&1 | grep '^TeamIdentifier=')" ]] || {
+  echo "Dictation panel architecture, version or signer mismatch." >&2; exit 1
+}
 codesign --verify --strict --deep "$IME_APP"
 [[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {
   echo "Input method architecture does not match MOMONGA_ARCH." >&2; exit 1
@@ -135,6 +146,10 @@ if [ -f "$ROOT/MomongaIME/resources/rime-zhong.pdf" ]; then
   cp "$ROOT/MomongaIME/resources/rime-zhong.pdf" "$APP/Contents/Resources/rime-zhong.pdf"
 fi
 ditto "$APP_DIR/Resources/Runtime" "$APP/Contents/Resources/Runtime"
+ditto "$PANEL" "$APP/Contents/Resources/MomongaDictation.app"
+if [[ "$SIGN_ID" != - ]]; then
+  plutil -insert MomongaSupportsDictationPanel -bool true "$APP/Contents/Info.plist"
+fi
 install_notices
 (cd "$STAGE" && /usr/bin/zip -9 -q -X -y -r "$APP/Contents/Resources/MomongaIME.zip" Momonga.app -x '*/.DS_Store' '*/._*')
 if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then

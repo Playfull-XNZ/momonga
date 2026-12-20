@@ -6,6 +6,7 @@ import Security
 enum ReleaseVerifier {
   static let studioID = "app.momonga.studio"
   static let imeID = "app.momonga.inputmethod.Momonga"
+  static let paletteID = "app.momonga.inputmethod.DictationPalette"
 
   enum Architecture: String, CaseIterable {
     case arm64, x86_64
@@ -53,7 +54,18 @@ enum ReleaseVerifier {
 
   static func verify(_ app: URL, ime: Bool, allowDevelopment: Bool = false, assess: Bool = true,
                      architecture: Architecture = .current) throws -> Identity {
-    let expectedID = ime ? imeID : studioID
+    try verify(app, expectedID: ime ? imeID : studioID, binary: ime ? "MomongaIME" : "Momonga",
+               allowDevelopment: allowDevelopment, assess: assess, architecture: architecture)
+  }
+
+  static func verifyPalette(_ app: URL, allowDevelopment: Bool = false, assess: Bool = true,
+                            architecture: Architecture = .current) throws -> Identity {
+    try verify(app, expectedID: paletteID, binary: "MomongaDictation",
+               allowDevelopment: allowDevelopment, assess: assess, architecture: architecture)
+  }
+
+  private static func verify(_ app: URL, expectedID: String, binary: String, allowDevelopment: Bool,
+                             assess: Bool, architecture: Architecture) throws -> Identity {
     let invalid = rejected(L("发布者签名、权限或应用包格式无效（\(expectedID)）", "Invalid publisher, permissions or bundle format (\(expectedID))"))
     var staticCode: SecStaticCode?
     var details: CFDictionary?
@@ -79,17 +91,35 @@ enum ReleaseVerifier {
     }
     guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess,
           SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess,
-          let bundle = Bundle(url: app), bundle.bundleIdentifier == expectedID,
-          bundle.executableArchitectures?.map({ $0.intValue }) == [architecture.cpuType],
-          let executable = bundle.executableURL,
-          executable.lastPathComponent == (ime ? "MomongaIME" : "Momonga"),
-          FileManager.default.isExecutableFile(atPath: executable.path),
-          let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
-          version.range(of: #"^[0-9]{1,9}(\.[0-9]{1,9}){2,3}$"#, options: .regularExpression) != nil,
-          let raw = bundle.infoDictionary?["CFBundleVersion"] as? String,
-          let build = Int(raw), build > 0 else { throw invalid }
+          let value = componentVersion(info, expectedID: expectedID, binary: binary, architecture: architecture)
+    else { throw invalid }
     if !development && assess { try run("/usr/bin/syspolicy_check", ["distribution", app.path]) }
-    return Identity(team: team, version: version, build: build, development: development, architecture: architecture)
+    return Identity(team: team, version: value.version, build: value.build, development: development, architecture: architecture)
+  }
+
+  // NSBundle can cache old versions across an atomic replacement at the same URL.
+  // Read the metadata from the same code object used for signature verification.
+  static func componentVersion(_ info: [String: Any], expectedID: String, binary: String,
+                               architecture: Architecture) -> (version: String, build: Int)? {
+    guard let plist = info[kSecCodeInfoPList as String] as? [String: Any],
+          plist["CFBundleIdentifier"] as? String == expectedID,
+          plist["CFBundleExecutable"] as? String == binary,
+          let executable = info[kSecCodeInfoMainExecutable as String] as? URL,
+          executable.lastPathComponent == binary,
+          let arches = CFBundleCopyExecutableArchitecturesForURL(executable as CFURL) as? [NSNumber],
+          arches.map(\.intValue) == [architecture.cpuType],
+          FileManager.default.isExecutableFile(atPath: executable.path),
+          let version = plist["CFBundleShortVersionString"] as? String,
+          version.range(of: #"^[0-9]{1,9}(\.[0-9]{1,9}){2,3}$"#, options: .regularExpression) != nil,
+          let raw = plist["CFBundleVersion"] as? String,
+          let build = Int(raw), build > 0 else { return nil }
+    if expectedID == paletteID {
+      guard plist["InputMethodType"] as? String == "palette",
+            plist["InputMethodServerControllerClass"] as? String == "MomongaPaletteController",
+            plist["ComponentInvisibleInSystemUI"] as? Bool == true,
+            plist["ComponentInputModeDict"] == nil else { return nil }
+    }
+    return (version, build)
   }
 
   static func publicKey(in app: URL) throws -> Curve25519.Signing.PublicKey {
@@ -151,6 +181,12 @@ enum ReleaseVerifier {
     let app = folder.appendingPathComponent("小飞鼠.app")
     let ime = folder.appendingPathComponent("Momonga.app")
     let identity = try verify(app, ime: false, architecture: architecture)
+    let palette = app.appendingPathComponent("Contents/Resources/MomongaDictation.app")
+    if FileManager.default.fileExists(atPath: palette.path) {
+      guard try verifyPalette(palette, architecture: architecture) == identity else {
+        throw rejected(L("听写面板与应用签名版本不一致", "Dictation panel does not match the companion app"))
+      }
+    }
     if FileManager.default.fileExists(atPath: iconPayload(in: app).path) ||
         Bundle(url: app)?.infoDictionary?["MomongaExperimentalIcons"] != nil {
       _ = try readIconFiles(in: app, development: false)
