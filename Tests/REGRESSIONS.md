@@ -62,6 +62,11 @@
 | `P2-A1-P1-4` | 性质 | 外部切换后残留的 Spotlight 代理不能覆盖前台目标 | controller · checkIntegrated，imk-bridge · spotlight-overlay-rejected |
 | `P2-A1-P2-7` | 性质 | 从实际写入至确认结束标记正在插入，期间更换代理不重复提交 | controller · checkReentry、checkIntegrated，core · commitOwnership、unconfirmedInsertion |
 | `P2-A1-P2-10` | 性质 | 还原前手选 ABC、其他中文模式或第三方输入源，立即及延迟恢复均不得覆盖用户选择 | controller · checkIntegrated，imk-bridge · manual-abc-before-restore、manual-abc-before-commit |
+| `V2-T2-1` | 性质 | 听写套接字放在共享的 /tmp 时，另一个账户可先建同名文件夹，本账户的输入法从此无法监听。套接字移到本账户的临时文件夹，只有本账户可写，原有的双向签名校验不变 | imk-bridge · BridgeProperties.checkSocketLocation、wrong-server |
+| `V2-T2-2` | 性质 | Raycast、Alfred 等不激活的面板不会成为前台应用，终稿因此送不进面板。已在小飞鼠时，绑定开始录音前小飞鼠正在服务的那个输入框，且它须晚于前台应用的激活。早于前台激活的旧面板客户端仍被拒绝 | imk-bridge · panel-client、spotlight-overlay-rejected |
+| `V2-T2-3` | 性质 | 录音中切到别的应用，一次切换就让本轮不再自动填入。输入法记住开始时的输入框，回到同一输入框照常写入一次。回到别的输入框或停止时仍在别处，不写入，保留可复制的草稿，不自动重试。从其他键盘开始且填入时才切换时，输入法没见过该输入框，同样给草稿。切走前显示过预览时仍按可能残留处理 | imk-bridge · return-same-field、return-same-field-switch-first、return-other-field、away-at-commit、return-from-abc、BridgeProperties，core · workspaceRoundTrip、workspaceWithDraft |
+| `V2-T2-4` | 性质 | 其他应用长期开着系统安全输入时，普通输入框也被拦下并提示安全输入保护。小飞鼠为当前输入源且服务目标输入框时，开始前已开启的标志不再拦截。没有可用客户端、换成其他键盘或录音中新开启时，仍按系统标志拦截，不写入并保留错误原因 | imk-bridge · secure-held-elsewhere、secure、reentrant、activation-masks-secure，core · secureInputElsewhere、secureInput、secureDuringFlush |
+| `V2-T2-5` | 性质 | Chrome、VS Code、终端等编辑器回读滞后、把光标移走或不回报时，文字已写入却提示核对输入框。只有编辑器给出相反证据才提醒：光标没动、标记残留、Safari 读回别的文字。无从确认时照常算送达，保留 5 秒可复制结果。终稿仍只提交一次 | controller · IntegratedProperties 的 late、elsewhere、unsupported、ignored 及 Safari 终稿结果，core · unverifiedDelivery |
 
 ## 快捷键、语音服务和本地模型
 
@@ -133,15 +138,15 @@
 | 预览中听写比拼音晚结束 | `verifyDictationPreview` 检查十个拼音阶段、完整听写序列、同步完成、尾帧停留 15 秒、重播及减少动态效果时的终帧 | 实际屏幕刷新时间 |
 | Safari 输入框空白却报告已送达 | `checkIntegrated` 覆盖 130 组 WebKit 终稿组合及 6 组不可写状态与恢复，`WebEditorTests` 在离屏网页核实五种编辑结果，包括光标位置未变的等长替换，`unconfirmedInsertion` 验证草稿与剪贴板 | 真实 Safari 和 ChatGPT 的编辑器行为 |
 | Safari 撤掉已显示的草稿后，听写写到其他位置 | `checkIntegrated` 交叉验证组字失效、移动、替换及外部组字，禁止继续改动旧目标。无组字时验证光标相对索引 | 同网页多个编辑器共用一个代理时须实测 |
-| 从其他输入法开始听写，编辑器报告成功但实际未见文字 | `switchedTranscript` 交叉测试 6 种起始来源、切换时机、成功浮窗与失败拷贝开关。只在点按时复制完整终稿，失败草稿独立保留 | [终稿浮窗](INVARIANTS.md#听写终稿浮窗与焦点检查) |
+| 从其他输入法开始听写，编辑器报告成功但实际未见文字 | `switchedTranscript` 交叉测试 6 种起始来源、切换时机、成功浮窗与失败拷贝开关。只在点按时复制完整终稿，失败草稿独立保留 | [终稿浮窗](INVARIANTS.md#听写终稿浮窗) |
 | 两次终稿同宽时第二条点不动，复制后也无法再点 | `UIProperties.deliveredPill` 用真实窗口内的鼠标事件覆盖整行、长句、换行、表情、拒写、重试、复点、到期与下一次录音 | 多屏间的指针移动需实测 |
 | 查询旧客户的选区或光标时，新的输入连接被旧结果覆盖 | `CaretEvent` 交叉检查 64 组重入激活时序。有效客户只写一次，切源、撤销、跨应用、系统面板和安全输入不写入 | 系统是否交付新连接仍取决于宿主 |
 | Safari 的首条组字或同长修正尚未返回就收到终稿，造成漏填或误清空 | `PreviewRace` 验证 48 组抢占、断线、撤销、安全输入、组字移动与过期次序 | 同一代理内无任何焦点信号的等长替换无法单靠范围区分 |
-| 更新时同一路径仍读到旧包版本，已启用的旧面板可能继续接收文字 | `palette` 重签临时面板并在同路径升降级，核对签名元数据。仅匹配版本可接收，授权失败回滚。缺少明确选择的客户端不转发 | [面板实机验收](INVARIANTS.md#abc-下的独立听写面板) |
-| ABC 下听写面板重试误绑定第二个编辑器，等长旧草稿被判定为新预览 | `palette` 验证会话、预览与终稿回读及 AppKit 文本框，`imk-bridge` 验证三进程转交、丢回执和新会话恢复 | [面板实机验收](INVARIANTS.md#abc-下的独立听写面板) |
-| ABC 下网页已清空，面板仍报告正在组字，之后连续两轮无法写入 | `imk-bridge` 检查每轮只收回自己激活的面板，首次启动延迟 850 毫秒也能准备成功。下一轮保持原键盘 | 真实系统的面板激活和网页组字状态 |
-| 预览后切换应用或键盘，输入框已保留半句，浮窗仍允许重新填入整句 | `workspaceWithDraft`、`palette`、`imk-bridge` 检查首次预览中断、切走再返回、回执丢失和安全输入。可能残留时保留手动拷贝，禁用重填和自动复制 | 失焦时网页怎样处理未完成的组字 |
-| 听写已取消，排队中的面板仍写入文字 | `imk-bridge` 暂停接收端，用断开连接、撤销及其组合取消待处理提交，恢复后检查零写入与下一轮交付 | 编辑器已执行的修改不能由取消操作撤销 |
+| 更新时同一路径仍读到旧包版本，已启用的旧面板可能继续接收文字 | 2.0 已删除听写面板，输入法不再监听面板套接字 | 不适用 |
+| ABC 下听写面板重试误绑定第二个编辑器，等长旧草稿被判定为新预览 | 2.0 已删除听写面板 | 不适用 |
+| ABC 下网页已清空，面板仍报告正在组字，之后连续两轮无法写入 | 2.0 已删除听写面板 | 不适用 |
+| 预览后切换应用或键盘，输入框已保留半句，浮窗仍允许重新填入整句 | `workspaceWithDraft`、`imk-bridge` 检查首次预览中断、切走再返回、回执丢失和安全输入。可能残留时保留手动拷贝，禁用重填和自动复制 | 失焦时网页怎样处理未完成的组字 |
+| 听写已取消，排队中的面板仍写入文字 | 2.0 已删除听写面板。`imk-bridge` 的 `cancel` 仍检查取消待处理提交后零写入 | 编辑器已执行的修改不能由取消操作撤销 |
 | 从 ABC 连续听写时，第二句及手动重试均未填入 | `checkIntegrated` 对照持续连接、撤销、迟到激活及重试。断开时保留草稿，恢复连接后只插入一次 | 真实切换没有激活事件时，自动填入仍可能失败。按 [Safari 验收步骤](INVARIANTS.md#safari-富文本听写) 核对实际新增内容 |
 | 录音启动或自动重试期间弹出文件面板或 Spotlight | `PanelArrival` 检查 84 组次序，拒绝新弹出的面板和已被复用的客户端 | 真实系统面板的激活顺序 |
 | 手动重试时进入安全输入或丢失回执 | `manualRetry` 覆盖 7 种顺序，检查隐藏原文、历史结果与迟到回执隔离 | 宿主触发安全输入的时机 |
@@ -152,6 +157,25 @@
 | 取消拼音下载后显示迟到的断网提示，相同提示连续触发时过早消失 | `UIProperties.silentUpdates` 和 `UIProperties.run` 检查取消、重新开始以及提示的归属 | 网络断开与恢复，连续点击同一操作 |
 | 自定义同步目录带引号时两个进程解析结果不同，重新启用后可能新增设备 ID | `SyncTests.configuration` 检查读写往返、重复键、注释、换行和幂等，`CoreTests.verifyDataSafety` 检查已有配置 | 真实 iCloud 传播及多设备同步 |
 | 安装报错未随语言切换，英文卡片高度不一、浮窗位置标签被截断 | `SetupProperties.systemApproval` 和 `UIProperties.choiceLayout` 检查语言切换及长短说明的同排布局 | [中英、深浅色窄窗口复核](INVARIANTS.md#重复操作与迟到回调) |
+| V2-T4-1 设置文件里一项值损坏就整份作废，听写与整理服务被换掉 | `ProviderTests.verifyDestinations` 检查坏值只重置该项、其余保留；识别或整理服务读不出时分别关闭听写或改为原文，不改用任何云端服务 | — |
+| V2-T4-2 改用本地识别（设置页、向导或导入备份）会悄悄关掉已选的云端 AI 整理 | `ProviderTests.verifyChoicesStayPut` 检查设置页与向导保留整理模式和服务；`CoreTests.verifyBackup` 检查导入后保留整理选择、听写保持关闭；`Properties` 检查向导各组合 | — |
+| V2-T4-3 换掉豆包识别后，豆包内置整理被悄悄换成别的服务并关闭 | `ProviderTests.verifyChoicesStayPut` 与 `verifyDestinations` 检查选择保留、不启用豆包内置处理，整理时保留原文并说明原因 | — |
+| V2-T4-4 换整理服务或 OpenAI 兼容预设再换回，自定义地址被清空 | `ProviderTests.verifyChoicesStayPut` 检查每个服务各自记住地址和模型，`UIProperties` 检查切换时丢弃未保存的旧地址 | — |
+| V2-T4-5 离开「语音识别」页后从本地切回云端，总是落到豆包语音 | `ProviderTests.verifyChoicesStayPut` 检查上一个云端服务写入设置并在重新读取后保留 | — |
+| V2-T4-6 经 OpenRouter 或自定义服务使用 o 系列、GPT-5 模型整理时仍发送温度，请求被拒 | `ProviderTests.verifyAuditFixes` 检查各服务的推理模型不带温度、其他模型照常带上 | 真实 OpenRouter 与自定义服务 |
+| V2-T4-7 局域网里的 Ollama 或自建服务只能用 http，地址被拒绝 | `ProviderTests.verifyAuditFixes` 检查私有地址和 .local 可用 http/ws，不经代理，且显示为另一台设备而非本机；公网 http 仍被拒绝 | [局域网服务与本地网络权限](INVARIANTS.md#语音服务与本地模型) |
+| V2-T4-8 整段上传遇到连接中断或网关繁忙就直接失败 | `ProviderTests.verifyAuditFixes` 用本机测试服务检查断开一次、503 一次各重试一次成功，401 不重试 | — |
+| V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
+| V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | `local-asr` 的 `WorkerProperties.py` 检查 Whisper 收到语言、Qwen3-ASR 不受影响；`ProviderTests.verifyAuditFixes` 检查语言取自本机听写语言 | 真实 Whisper 模型 |
+| V2-T4-11 新用户没走引导就开听写，落在需要密钥的豆包上，侧栏却显示「听写已就绪」 | `core` 的 `ProviderTests.verifyReadiness` 检查新设置默认用本机引擎、侧栏和首页按 `DictationReadiness` 显示缺密钥、缺登录、需下载和下载进度，模型下载完成前由 Apple 本地听写接手 | 真机侧栏随保存密钥、下载进度即时更新（见 `INVARIANTS.md#语音服务与本地模型`） |
+| V2-T4-12 本机模型下载中途断网就整体失败、要从头重下，下载超过一小时也会被强行中止 | `local-asr` 的 `LocalModelProperties.checkDownloads` 用本机测试服务器断开连接，检查从已下载的位置续传、服务器不支持续传时整段重下、连不上时立即报错，失败或完成后不留 `.part` 文件 | 真实网络下断开 Wi-Fi、合盖睡眠后继续下载；限速网络下下载超过一小时不中止 |
+| V2-T4-13 连不上 Hugging Face 时无法下载本机模型 | 同一测试检查 Hugging Face 连不上或过慢时改从 ModelScope 下载并沿用到其余文件，两处都失败时提示两个来源并清理暂存 | ModelScope 是否提供同样的文件（哈希不符会拒绝安装） |
+| V2-T4-14 下载或配置途中退出，暂存文件一直占用空间 | 同一测试检查下次启动时只删除以运行编号命名的暂存文件夹，其他文件夹保留 | — |
+| `V2-T1-1` 候选栏显示时，数字、`-`、`=`、`+` 先被候选栏处理，雾凇 `v1` 符号、万象 `V` 算式、`R` 金额、`U` 编码和 `/` 符号打不出来，大写英文后的 `+` 也被吞掉 | `checkRimeOwnedKeys` 在探针方案中用识别模式检查数字归 Rime。`continuous-input` 在两种万象和雾凇的真实方案中输入 `V1+2=`、`R123`、`U4e00`、`/1`、`v1` 后按 3、`C++`，核对原始输入和上屏结果。纯拼音中 `=`、`-` 仍逐行移动 | 用户自写方案中的其他识别模式 |
+| `V2-T1-2` 小键盘数字不按可见行选词：万象把它接在拼音后面，雾凇按 Rime 的整页选词，行移动后上屏的词与高亮不一致 | `checkRimeOwnedKeys` 和 `continuous-input` 检查超出可见行的小键盘数字不提交，`=` 移到下一行后小键盘 2 提交高亮行的第 2 个词 | 实体小键盘和不同键盘布局 |
+| `V2-T1-3` 新装默认强调色改为跟随系统。已保存的选择保持不变；没有写强调色的旧文件和旧自定义色块缺少色值时，继续显示原来的蓝色 | `appearance` 的 `checkPreferences` 检查无文件时跟随系统、缺少强调色的文件读成蓝色。`core` 的 `appearanceFormats` 检查旧八字段文件读成蓝色，每种强调色保存后原样读回 | 升级后已有用户的候选栏颜色不变 |
+| `V2-T1-4` 中英切换提示开启时，激活输入法、切换应用和应用规则都会弹出「中」或「英」，与系统在光标旁的输入源提示同时出现。现改为默认开启，只在按 Shift、Caps Lock 或明确请求切换且模式确实改变时显示；系统的大写锁定提示开启时，Caps Lock 交给系统提示 | `controller` 的 `checkAppLanguage` 经真实 Rime 通知检查激活、切换应用和应用规则不出提示，Shift 切换显示「中」或「英」。`checkModeSwitches` 检查 Caps Lock 与系统提示设置一致，重复请求同一模式不提示。`PanelProperties.checkStatus` 检查切换以外的报告被丢弃 | 真机上系统大写锁定提示与本提示不同时出现 |
+| `V2-T1-5` 系统开启减少动态效果时，候选栏展开后逐行移动仍上下滑动，选中块也滑到新位置 | `PanelProperties.checkReducedMotion` 在允许动态效果时确认行会滑动，开启减少动态效果后同样的移动不再添加滑动动画 | 真机开启减少动态效果后的展开与翻行 |
 
 ## 输入源恢复的反例与局部证明
 

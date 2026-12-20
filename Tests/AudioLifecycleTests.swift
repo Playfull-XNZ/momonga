@@ -52,6 +52,8 @@ enum AudioLifecycleTests {
     await coldBoot()
     try await commitOwnership()
     try await workspaceRoundTrip()
+    secureInputElsewhere()
+    await unverifiedDelivery()
     try await workspaceWithDraft()
     await uninterruptedDelivery()
     await switchedTranscript()
@@ -476,41 +478,105 @@ enum AudioLifecycleTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
-    // Switching away and back before prepare completes is invisible to the IME.
-    // A same-process activation is allowed. Secure input must discard any draft.
+    // After a round trip to another app, the input method decides whether the
+    // user is back in the field where the dictation started. Another field
+    // gets the copyable card and no automatic retry. Secure input must discard
+    // any draft.
     for deferred in [false, true] {
       let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: deferred)
-      for switched in [true, false] {
+      for (switched, sameField) in [(true, true), (true, false), (false, true)] {
         for secure in [false, true] {
           var sent: [IMKRequest.Operation] = []
           let bridge = IMKBridgeClient(testExchange: { request in
             sent.append(request.operation)
-            return IMKReply()
+            return request.operation == .commit && !sameField
+              ? .failure("focus_changed", detail: "focus_lost_workspace(test.other)") : IMKReply()
           })
           let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
           let apps = [prep.pid, switched ? prep.pid + 1 : prep.pid, prep.pid]
           let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: apps, secure: secure,
                                                          partial: secure ? "受保护的预览" : "")
           for _ in 0..<500 where sent.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
-          precondition(sent == [switched || secure ? .restore : .commit],
+          precondition(sent == [secure ? .restore : .commit],
                        "Unexpected submission after activation sequence \(apps), secure=\(secure): \(sent)")
           if secure {
             precondition(coordinator.history.isEmpty)
             guard case .fallback(_, _, _, _, true, false, false) = vm.state else { preconditionFailure() }
-          } else if switched {
+          } else if sameField {
+            precondition(coordinator.history.first?.delivered == true && !vm.isPresented)
+          } else {
             let record = coordinator.history.first
             precondition(record?.delivered == false && record?.failReason == "focus_changed")
             guard case .fallback(let id, "测试草稿", _, _, false, _, false) = vm.state else { preconditionFailure() }
             let board = coordinator.testPasteboard
             defer { board.releaseGlobally() }
             vm.copyFallback(id: id)
-            precondition(board.string(forType: .string) == "测试草稿" && sent == [.restore])
-          } else {
-            precondition(coordinator.history.first?.delivered == true)
+            precondition(board.string(forType: .string) == "测试草稿" && sent == [.commit])
           }
         }
       }
     }
+    print("Voice: a round trip to another app delivers only to the original field")
+  }
+
+  // Another app can hold Secure Input for minutes. While 小飞鼠 is the current
+  // input source, only a change during the dictation counts.
+  @MainActor private static func secureInputElsewhere() {
+    let state = OSAllocatedUnfairLock(initialState: (on: true, momonga: true))
+    let check = SecureInputCheck(isOn: { state.withLock { $0.on } },
+                                 momongaIsCurrent: { state.withLock { $0.momonga } })
+    let gate = AudioStreamGate(isSecureInput: { check.isActive })
+    check.begin()
+    precondition(gate.beginSession() && !gate.blockIfSecure(), "Secure Input held by another app blocked dictation")
+    // macOS switches a password field to ABC.
+    state.withLock { $0.momonga = false }
+    check.refresh()
+    precondition(gate.blockIfSecure())
+    // Another keyboard was current, so no field of this input method decides.
+    check.begin()
+    precondition(!gate.beginSession())
+    // Secure Input that starts during the dictation counts.
+    state.withLock { $0 = (on: false, momonga: true) }
+    check.begin()
+    precondition(gate.beginSession() && !gate.blockIfSecure())
+    state.withLock { $0.on = true }
+    precondition(gate.blockIfSecure())
+    // So does Secure Input that stops and starts again.
+    check.begin()
+    precondition(gate.beginSession())
+    state.withLock { $0.on = false }
+    precondition(!gate.blockIfSecure())
+    state.withLock { $0.on = true }
+    precondition(gate.blockIfSecure())
+    print("Voice: Secure Input held by another app does not block dictation")
+  }
+
+  // An editor that cannot confirm the text gets no warning. The text stays one
+  // tap away for five seconds instead.
+  @MainActor private static func unverifiedDelivery() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    for reason in ["inserted", "inserted_unverified"] {
+      let bridge = IMKBridgeClient(testExchange: { request in
+        request.operation == .commit ? IMKReply(reason: reason) : IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      let board = owner.testPasteboard
+      defer { board.releaseGlobally() }
+      board.setString("original", forType: .string)
+      let prep = IMKPrepareResult.fixture(ok: true, previous: "app.momonga.inputmethod.Momonga.Hans")
+      let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false)
+      precondition(owner.history.first?.delivered == true && board.string(forType: .string) == "original")
+      if reason == "inserted" {
+        precondition(!vm.isPresented && vm.state == .hidden)
+      } else {
+        guard case .delivered(_, "测试草稿") = vm.state, vm.isPresented else {
+          preconditionFailure("An unconfirmed insert left nothing to copy: \(vm.state)")
+        }
+      }
+    }
+    print("Voice: an editor without read-back gets no warning and keeps the text one tap away")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {
@@ -1269,7 +1335,7 @@ enum AudioLifecycleTests {
           precondition(request.url == service.url && request.httpMethod == "POST" && body["model"] as? String == model)
           precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
           let ark = provider == .volcArk && model == models[3]
-          let openAI = provider == .openai && [models[5], models[6]].contains(model)
+          let openAI = [models[5], models[6]].contains(model)
           let long = (model == models[3] && !ark) || [models[4], models[5]].contains(model) || openAI
           precondition((body["temperature"] == nil) == openAI)
           precondition((body["thinking"] as? [String: String]) == (ark ? ["type": "disabled"] : nil))

@@ -150,7 +150,7 @@ final class RimeConfigManager: Sendable {
       capsuleWidth: width ?? defaults.capsuleWidth, capsuleHeight: height ?? defaults.capsuleHeight,
       fontFace: font ?? defaults.fontFace, fontPoint: size ?? defaults.fontPoint,
       capsuleShowChevron: arrow ?? defaults.capsuleShowChevron,
-      hideMenuStatusIcon: icon != true, hideStatusPopup: popup == nil || popup == "never"
+      hideMenuStatusIcon: icon != true, hideStatusPopup: popup.map { $0 == "never" } ?? defaults.hideStatusPopup
     ).normalized
   }
 
@@ -1239,9 +1239,6 @@ final class RimeConfigManager: Sendable {
         details.append(L("将替换自定义提示词", "Replaces the custom prompt."))
       }
       next.allowCloudVocabulary = false
-      if next.usesLocalRecognition && next.polishMode != .raw && !next.isLocalPolish {
-        next.polishMode = .raw
-      }
       next.normalizeProviders()
       for (label, before, after) in [
         (L("音频", "Audio"), current.audioDestination, next.audioDestination),
@@ -1307,9 +1304,6 @@ final class RimeConfigManager: Sendable {
           var imported = try self.decodedBackupSettings(at: src)
           imported.allowCloudVocabulary = false
           imported.dictationEnabled = false
-          if imported.usesLocalRecognition && imported.polishMode != .raw && !imported.isLocalPolish {
-            imported.polishMode = .raw
-          }
           let current = fm.fileExists(atPath: self.settingsFile.path)
             ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: self.settingsFile)) : AppSettings()
           imported.hasCompletedOnboarding = current.hasCompletedOnboarding
@@ -1319,7 +1313,6 @@ final class RimeConfigManager: Sendable {
           imported.assistDictationFocus = current.assistDictationFocus
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
-          imported.qwenPythonPath = current.qwenPythonPath
           imported.momongaReleaseRepo = current.momongaReleaseRepo
           imported.persistHistoryToDisk = current.persistHistoryToDisk
           imported.maxHistoryCount = current.maxHistoryCount

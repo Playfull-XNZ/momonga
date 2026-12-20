@@ -30,15 +30,16 @@ if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
     done
   fi
 fi
+# Updaters in 1.3.9 to 1.4.1 require this inert bundle. Nothing installs or runs it.
 [[ -d "$PANEL" && ! -L "$STAGE/dictation" && ! -L "$PANEL" && -z "$(find "$PANEL" -type l -print -quit)" ]] || {
-  echo "Missing or unsafe dictation panel. Run build-and-deploy.sh in a fresh stage." >&2; exit 1
+  echo "Missing or unsafe update stub. Run build-and-deploy.sh in a fresh stage." >&2; exit 1
 }
 codesign --verify --strict --deep -R='identifier "app.momonga.inputmethod.DictationPalette"' "$PANEL"
 [[ "$(lipo -archs "$PANEL/Contents/MacOS/MomongaDictation")" == "$MOMONGA_ARCH" &&
    "$(plutil -extract CFBundleShortVersionString raw "$PANEL/Contents/Info.plist")" == "$MOMONGA_VERSION" &&
    "$(plutil -extract CFBundleVersion raw "$PANEL/Contents/Info.plist")" == "$MOMONGA_BUILD" &&
    "$(codesign -dvv "$PANEL" 2>&1 | grep '^TeamIdentifier=')" == "$(codesign -dvv "$IME_APP" 2>&1 | grep '^TeamIdentifier=')" ]] || {
-  echo "Dictation panel architecture, version or signer mismatch." >&2; exit 1
+  echo "Update stub architecture, version or signer mismatch." >&2; exit 1
 }
 codesign --verify --strict --deep "$IME_APP"
 [[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {
@@ -157,9 +158,6 @@ if [ -f "$ROOT/MomongaIME/resources/rime-zhong.pdf" ]; then
 fi
 ditto "$APP_DIR/Resources/Runtime" "$APP/Contents/Resources/Runtime"
 ditto "$PANEL" "$APP/Contents/Resources/MomongaDictation.app"
-if [[ "$SIGN_ID" != - ]]; then
-  plutil -insert MomongaSupportsDictationPanel -bool true "$APP/Contents/Info.plist"
-fi
 install_notices
 (cd "$STAGE" && /usr/bin/zip -9 -q -X -y -r "$APP/Contents/Resources/MomongaIME.zip" Momonga.app -x '*/.DS_Store' '*/._*')
 if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then

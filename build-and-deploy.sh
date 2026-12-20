@@ -50,7 +50,7 @@ install_notices
 FW="$APP/Contents/Frameworks"
 
 echo "==> Compiling $EXEC_NAME (module-name: $EXEC_NAME)..."
-swiftc -Osize -D MOMONGA_PALETTE_PILOT \
+swiftc -Osize \
   -module-name "$EXEC_NAME" \
   -enable-bare-slash-regex \
   -target "$MOMONGA_ARCH-apple-macos15.0" \
@@ -247,8 +247,8 @@ if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
   codesign --verify --deep --strict "$alternate"
 fi
 sign_code --entitlements "$ENT" "$APP"
-# Like the IMEs, the panel needs its own ticket before the companion is sealed.
-MOMONGA_SIGN_ID="$SIGN_ID" MOMONGA_STAGE="$WORK/dictation" bash "$ROOT/scripts/build-dictation-palette.sh" >/dev/null
+# Like the IMEs, the update stub needs its own ticket before the companion is sealed.
+MOMONGA_SIGN_ID="$SIGN_ID" MOMONGA_STAGE="$WORK/dictation" bash "$ROOT/scripts/build-update-stub.sh" >/dev/null
 mv "$WORK/dictation" "$STAGE/"
 printf 'Built %s/dictation/MomongaDictation.app\n' "$STAGE"
 if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then

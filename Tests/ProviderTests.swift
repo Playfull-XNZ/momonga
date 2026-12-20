@@ -7,6 +7,10 @@ enum ProviderTests {
   @MainActor
   static func run() async throws {
     try await verifyCloudConsent()
+    await verifyChoicesStayPut()
+    try await verifyAuditFixes()
+    verifyCatalog()
+    verifyReadiness()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -20,6 +24,279 @@ enum ProviderTests {
     try await verifyStreamingCancellation()
     try await verifyTimeoutAndProviders()
     await verifyCredentials()
+  }
+
+  /// Changing one choice never rewrites another behind the user's back.
+  @MainActor static func verifyChoicesStayPut() async {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
+                                     testStore: SettingsStore(base: root))
+    owner.settings.dictationEnabled = true
+    owner.settings.hasCompletedOnboarding = true
+    owner.settings.asrProvider = .dashscopeRealtime
+    owner.settings.polishMode = .smart
+    owner.settings.llmProvider = .deepseek
+
+    // Choosing local recognition keeps the chosen polish service, in settings and in the guide.
+    owner.updateSettings { $0.asrProvider = .appleSpeech }
+    precondition(owner.settings.polishMode == .smart && owner.settings.llmProvider == .deepseek)
+    var guide = SpeechGuideDraft(settings: owner.settings)
+    guide.provider = .appleSpeech
+    precondition(guide.applying(to: owner.settings).polishMode == .smart)
+
+    // Doubao's built-in cleanup stays chosen when the engine changes and says why it is not applied.
+    owner.updateSettings { $0.asrProvider = .doubao; $0.polishMode = .light; $0.llmProvider = .asrBuiltIn }
+    owner.updateSettings { $0.asrProvider = .appleSpeech }
+    precondition(owner.settings.polishMode == .light && owner.settings.llmProvider == .asrBuiltIn)
+    let skipped = await AIPolishService.polish(rawText: "原文", settings: owner.settings)
+    precondition(skipped.text == "原文" && !skipped.usedLLM && skipped.error != nil)
+
+    // Returning to the cloud picks the last cloud service, even after leaving the page.
+    precondition(owner.settings.lastCloudASRProvider == .doubao)
+    owner.updateSettings { $0.asrProvider = .openAICompatible }
+    owner.updateSettings { $0.asrProvider = .qwenMLX }
+    let reloaded = try! JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(owner.settings))
+    precondition(reloaded.lastCloudASRProvider == .openAICompatible)
+
+    // Each service keeps its own address and model when switching away and back.
+    owner.updateSettings { $0.selectPolishService(.custom); $0.llmBaseURL = "https://proxy.example.test/v1"; $0.llmModel = "m1" }
+    owner.updateSettings { $0.selectPolishService(.ollama) }
+    precondition(owner.settings.llmBaseURL == LLMProviderPreset.ollama.defaultBaseURL)
+    owner.updateSettings { $0.llmBaseURL = "http://127.0.0.1:9999/v1" }
+    owner.updateSettings { $0.selectPolishService(.custom) }
+    precondition(owner.settings.llmBaseURL == "https://proxy.example.test/v1" && owner.settings.llmModel == "m1")
+    owner.updateSettings { $0.selectPolishService(.ollama) }
+    precondition(owner.settings.llmBaseURL == "http://127.0.0.1:9999/v1")
+    owner.updateSettings { $0.selectCompatibleASRPreset(.custom); $0.openAIASRBaseURL = "https://asr.example.test/v1" }
+    owner.updateSettings { $0.selectCompatibleASRPreset(.groq) }
+    precondition(owner.settings.effectiveOpenAIASRBaseURL == OpenAIASRPreset.groq.defaultBaseURL)
+    owner.updateSettings { $0.selectCompatibleASRPreset(.custom) }
+    precondition(owner.settings.openAIASRBaseURL == "https://asr.example.test/v1")
+  }
+
+  /// Requests reach the service in a form it accepts, local network services included.
+  static func verifyAuditFixes() async throws {
+    // Reasoning models reject a custom temperature on any service that relays them.
+    let chat = ServiceEndpoint("https://example.test/v1/chat/completions")!
+    for (provider, model, sendsTemperature) in [(LLMProviderPreset.custom, "gpt-5-mini", false), (.openrouter, "openai/o4-mini", false),
+                                                (.openrouter, "openai/gpt-5", false), (.openai, "o3", false),
+                                                (.openrouter, "anthropic/claude-sonnet-4", true), (.deepseek, "deepseek-chat", true)] {
+      var s = AppSettings()
+      s.llmProvider = provider
+      let request = AIPolishService.completionRequest(endpoint: chat, settings: s, model: model, systemPrompt: "s", text: "t", apiKey: "")!
+      let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+      precondition((body["temperature"] != nil) == sendsTemperature, "\(provider) \(model)")
+    }
+
+    // Plain http and ws reach this Mac and the local network, never the internet. The local network
+    // is still another device: it is not shown as this Mac, and no proxy carries the request.
+    for address in ["http://192.168.1.20:11434/v1", "http://10.0.0.2/v1", "http://172.20.1.1/v1", "http://169.254.3.4/v1",
+                    "http://mini.local:8000/v1", "http://[fd12::1]:8000/v1"] {
+      let lan = ServiceEndpoint(address)
+      precondition(lan?.isLocalNetwork == true && lan?.isLoopback == false, address)
+      precondition(ServiceTransport.ephemeralConfiguration(for: lan!).connectionProxyDictionary?.isEmpty == true)
+    }
+    precondition(ServiceEndpoint("ws://192.168.1.20:9000/asr", webSocket: true)?.isLocalNetwork == true)
+    for address in ["http://8.8.8.8/v1", "http://172.32.0.1/v1", "http://example.test/v1", "http://local/v1", "http://[2001:db8::1]/v1"] {
+      precondition(ServiceEndpoint(address) == nil, address)
+    }
+    precondition(ServiceEndpoint("https://example.test/v1")?.isLocalNetwork == false)
+    var lanPolish = AppSettings()
+    lanPolish.llmProvider = .ollama
+    lanPolish.llmBaseURL = "http://192.168.1.20:11434/v1"
+    lanPolish.polishMode = .light
+    precondition(!lanPolish.isLocalPolish && lanPolish.transcriptDestination.contains("192.168.1.20"))
+
+    // Local Whisper is told the language set for local speech.
+    for (locale, language) in [("zh_CN", "zh"), ("zh_HK", "zh"), ("en_US", "en"), ("", "zh")] {
+      var s = AppSettings()
+      s.appleSpeechLocale = locale
+      precondition(s.localSpeechLanguage == language)
+    }
+
+    // An empty final from Doubao keeps the text already recognized; a silent session stays empty.
+    let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
+    doubao.parseResponseJSON(Data(#"{"result":{"text":"二 D"}}"#.utf8), isLastPacket: false)
+    doubao.parseResponseJSON(Data(#"{"result":{"text":""},"audio_info":{"duration":900}}"#.utf8), isLastPacket: true)
+    let kept = try await doubao.waitForFinal()
+    precondition(kept.text == "二 D" && kept.serverAudioDurationMs == 900)
+
+    // A dropped connection or busy gateway gets exactly one more try; other errors none.
+    let gate = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: gate, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: gate) }
+    let server = Process()
+    let out = Pipe()
+    let control = Pipe()
+    server.standardInput = control
+    server.standardOutput = out
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    server.arguments = ["python3", "-I", "-u", "Tests/VoiceServer.py", gate.path]
+    try server.run()
+    defer {
+      control.fileHandleForWriting.closeFile()
+      server.waitUntilExit()
+      precondition(server.terminationStatus == 0)
+    }
+    let port = String(decoding: out.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    for (fixture, text, attempts) in [("drop-once", "2D", 2), ("busy-once", "2D", 2), ("denied", nil, 1)] {
+      var s = AppSettings()
+      s.asrProvider = .openAICompatible
+      s.openAIASRPreset = .custom
+      s.openAIASRBaseURL = "http://127.0.0.1:\(port)/batch/\(fixture)"
+      s.openAIASRModel = "fixture"
+      let batch = OpenAICompatibleASRSession(settings: s, credential: { _ in "" })
+      try await batch.start()
+      let result = try? await batch.finish(finalChunk: Data(repeating: 0, count: 3200))
+      let count = try String(contentsOf: gate.appendingPathComponent("\(fixture).count"), encoding: .utf8)
+      precondition(result?.text == text && count == "\(attempts)", fixture)
+    }
+  }
+
+  /// One catalog lists every engine and polish service, and each entry maps to exactly one setting.
+  static func verifyCatalog() {
+    for choice in ServiceChoice.engines {
+      var s = AppSettings()
+      s.chooseEngine(choice.id)
+      precondition(s.engineChoice == choice, choice.id)
+      precondition((choice.group == .cloud) == (choice.price != nil && choice.billingURL != nil), choice.id)
+      precondition(choice.group != .local || (choice.priceLabel == L("免费", "Free") && s.usesLocalRecognition))
+    }
+    for choice in ServiceChoice.polishServices {
+      var s = AppSettings()
+      s.choosePolishService(choice.id)
+      precondition(s.polishServiceChoice == choice, choice.id)
+    }
+    for kind in ASRProviderKind.allCases {
+      for preset in OpenAIASRPreset.allCases {
+        var s = AppSettings()
+        s.asrProvider = kind
+        s.openAIASRPreset = preset
+        precondition(ServiceChoice.engine(s.engineChoice.id) != nil)
+      }
+    }
+    for provider in LLMProviderPreset.allCases {
+      for auth in OpenAIAuthMode.allCases {
+        var s = AppSettings()
+        s.llmProvider = provider
+        s.openAIAuthMode = auth
+        _ = s.polishServiceChoice
+      }
+    }
+    // The main menu offers at most two local engines: Apple speech and the recommended model.
+    let mainLocal = ServiceChoice.engines.filter { $0.group == .local && !$0.isAdvanced }
+    precondition(mainLocal.map(\.id) == ["apple", ServiceChoice.recommendedModelID] && mainLocal[1].isRecommended)
+    precondition(ServiceChoice.engines.filter(\.isAdvanced).count == QwenModelOption.catalog.count - 1)
+    precondition(ServiceChoice.polishService("chatgpt")?.zh == "使用 ChatGPT 继续"
+                 && ServiceChoice.polishService("chatgpt")?.en == "Continue with ChatGPT")
+    precondition(ServiceChoice.engine("doubao")?.priceLabel == L("约 ¥0.017/分钟", "~¥0.017/min"))
+    precondition(ServiceChoice.engine("custom")?.priceLabel == "" && ServiceChoice.engine("siliconflow")?.priceLabel == L("免费", "Free"))
+    var switching = AppSettings()
+    switching.chooseEngine("groq")
+    switching.openAIASRBaseURL = "https://proxy.example.test/v1"
+    switching.chooseEngine("doubao")
+    switching.chooseEngine("custom")
+    switching.chooseEngine("groq")
+    precondition(switching.openAIASRBaseURL == "https://proxy.example.test/v1" && switching.asrProvider == .openAICompatible)
+  }
+
+  @MainActor static func verifyReadiness() {
+    typealias R = DictationReadiness
+    // New and unreadable settings start on a local engine, never on a service that needs a key.
+    let blank = try! JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+    for fresh in [AppSettings(), blank] {
+      precondition(fresh.asrProvider == AppSettings.defaultEngine && fresh.asrProvider.isLocal)
+    }
+    precondition(AppSettings.defaultEngine == (ASRProviderKind.supportsMLX ? .qwenMLX : .appleSpeech))
+    // A model that is no longer offered reads as the recommended one; an offered one is kept.
+    for (stored, read) in [("someone/removed-model", ServiceChoice.recommendedModelID),
+                           ("mlx-community/Qwen3-ASR-0.6B-4bit", "mlx-community/Qwen3-ASR-0.6B-4bit")] {
+      let json = Data(#"{"qwenModelID":"\#(stored)"}"#.utf8)
+      precondition(try! JSONDecoder().decode(AppSettings.self, from: json).qwenModelID == read)
+    }
+
+    // Apple's speech covers only a missing local model, and only when it is ready itself.
+    var qwen = AppSettings()
+    qwen.asrProvider = .qwenMLX
+    qwen.qwenModelID = ServiceChoice.recommendedModelID
+    for model in [true, false] {
+      for apple in [true, false] {
+        let engine = qwen.effectiveEngine(modelReady: { $0 == qwen.qwenModelID && model },
+                                          appleReady: { $0 == qwen.appleSpeechLocale && apple })
+        precondition(engine == (!model && apple ? .appleSpeech : .qwenMLX))
+      }
+    }
+    for kind in ASRProviderKind.allCases where kind != .qwenMLX {
+      var other = qwen
+      other.asrProvider = kind
+      precondition(other.effectiveEngine(modelReady: { _ in false }, appleReady: { _ in true }) == kind)
+    }
+
+    func check(_ s: AppSettings, engine: ASRProviderKind? = nil, local: R.Local = .init(),
+               keys: [KeychainAccount] = [], signedIn: Bool = false) -> R {
+      R.evaluate(s, engine: engine ?? s.asrProvider, local: local, hasKey: keys.contains, signedIn: signedIn)
+    }
+    let size = QwenModelOption.option(for: ServiceChoice.recommendedModelID)!.estimatedSize
+    precondition(check(qwen, local: .init(installed: false)) == .needsDownload(size: size) && size.contains("1.6 GB"))
+    precondition(check(qwen, local: .init(installed: false, progress: 0.425)) == .downloading(percent: 42))
+    precondition(check(qwen) == .ready && check(qwen, engine: .appleSpeech) == .ready)
+    var apple = AppSettings()
+    apple.asrProvider = .appleSpeech
+    precondition(check(apple, local: .init(supported: false, installed: false)) == .unsupported)
+    precondition(check(apple, local: .init(installed: false)) == .needsDownload(size: nil))
+    precondition(check(apple, local: .init(installed: false, progress: 1)) == .downloading(percent: 100))
+
+    // A cloud service without its key is not ready.
+    var doubao = AppSettings()
+    doubao.asrProvider = .doubao
+    let apiKey = doubao.doubaoAccount(.doubaoApiKey)
+    precondition(check(doubao) == .needsKey(.recognition) && check(doubao, keys: [apiKey]) == .ready)
+    doubao.doubaoAuthMode = .appAndAccessKey
+    let appKey = doubao.doubaoAccount(.doubaoAppKey), accessKey = doubao.doubaoAccount(.doubaoAccessKey)
+    precondition(check(doubao, keys: [appKey]) == .needsKey(.recognition) && check(doubao, keys: [appKey, accessKey]) == .ready)
+    doubao.doubaoEndpoint = "http://example.com/asr"
+    precondition(check(doubao, keys: [appKey, accessKey]) == .needsKey(.recognition))
+    var custom = AppSettings()
+    custom.asrProvider = .openAICompatible
+    custom.openAIASRPreset = .custom
+    custom.openAIASRBaseURL = "http://127.0.0.1:8000/v1"
+    precondition(check(custom) == .ready)
+
+    // Polish needs its own key or sign-in only while it is on; recognition problems come first.
+    var polish = qwen
+    polish.polishMode = .light
+    polish.llmProvider = .openai
+    polish.openAIAuthMode = .chatGPTOAuth
+    precondition(check(polish) == .needsSignIn && check(polish, signedIn: true) == .ready)
+    precondition(check(polish, local: .init(installed: false)) == .needsDownload(size: size))
+    polish.openAIAuthMode = .apiKey
+    precondition(check(polish, signedIn: true) == .needsKey(.polish) && check(polish, keys: [polish.polishAccount]) == .ready)
+    polish.llmProvider = .ollama
+    precondition(check(polish) == .ready)
+    polish.llmProvider = .deepseek
+    polish.polishMode = .raw
+    precondition(check(polish) == .ready)
+
+    let states: [R] = [.ready, .needsKey(.recognition), .needsKey(.polish), .needsSignIn,
+                       .needsDownload(size: size), .needsDownload(size: nil), .downloading(percent: 7), .unsupported]
+    precondition(Set(states.map(\.message)).count == states.count)
+    precondition(states.map(\.action) == [nil, .openRecognition, .openPolish, .signIn, .download, .download, nil, .openRecognition])
+
+    // The sidebar once said 「听写已就绪」 for a service without a key. An address that cannot be
+    // parsed has no key to look up, so this never reads the Keychain.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
+                                     testStore: SettingsStore(base: root))
+    owner.micAuthStatus = .authorized
+    owner.settings.dictationEnabled = true
+    owner.settings.polishMode = .raw
+    owner.settings.asrProvider = .doubao
+    owner.settings.doubaoEndpoint = "http://example.com/asr"
+    let status = SidebarStatus(coordinator: owner).state
+    precondition(owner.readiness == .needsKey(.recognition))
+    precondition(status.text == owner.readiness.message && status.text != R.ready.message && status.color == .warn)
   }
 
   @MainActor static func verifyCloudConsent() async throws {
@@ -380,7 +657,7 @@ enum ProviderTests {
       try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     }
 
-    let defaults = ["小飞鼠", "Momonga", "ChatGPT", "Claude", "GitHub", "macOS", "Apple Silicon", "SwiftUI"]
+    let defaults = ["小飞鼠", "Momonga"]
     var settings = AppSettings()
     precondition(settings.personalTerms == defaults && settings.dictationTerms() == defaults)
     for term in defaults {
@@ -424,10 +701,23 @@ enum ProviderTests {
 
   private static func verifyDestinations() async throws {
     let decoder = JSONDecoder()
-    for json in [#"{"asrProvider":"unsupported"}"#, #"{"llmProvider":"unsupported"}"#,
-                 #"{"maxHistoryCount":-1}"#] {
-      precondition((try? decoder.decode(AppSettings.self, from: Data(json.utf8))) == nil)
-    }
+    // One bad value resets only that field; a field that picks a service leaves its feature off instead.
+    func decode(_ json: String) -> AppSettings { try! decoder.decode(AppSettings.self, from: Data(json.utf8)) }
+    let kept = #""dictationEnabled":true,"polishMode":"smart","maxHistoryCount":7,"personalTerms":["Kept"]"#
+    let badEngine = decode("{\(kept),\"llmProvider\":\"deepseek\",\"asrProvider\":\"unsupported\"}")
+    precondition(!badEngine.dictationEnabled && badEngine.asrProvider.isLocal && badEngine.polishMode == .smart &&
+                 badEngine.maxHistoryCount == 7 && badEngine.personalTerms == ["Kept"])
+    let badEndpoint = decode(#"{"dictationEnabled":true,"asrProvider":"openai_compatible","openAIASRBaseURL":7}"#)
+    precondition(!badEndpoint.dictationEnabled)
+    let badPolish = decode("{\(kept),\"asrProvider\":\"doubao\",\"llmProvider\":\"unsupported\"}")
+    precondition(badPolish.dictationEnabled && badPolish.asrProvider == .doubao && badPolish.polishMode == .raw &&
+                 badPolish.isLocalPolish && badPolish.personalTerms == ["Kept"])
+    let badCount = decode(#"{"dictationEnabled":true,"polishMode":"smart","llmProvider":"deepseek","asrProvider":"doubao","maxHistoryCount":-1,"llmTemperature":"hot"}"#)
+    precondition(badCount.dictationEnabled && badCount.maxHistoryCount == 100 && badCount.llmTemperature == 0.2 &&
+                 badCount.polishMode == .smart && badCount.llmProvider == .deepseek)
+    let badProfile = decode(#"{"polishModeProfiles":{"smart":{"llmProvider":"gone"},"light":{"llmProvider":"deepseek"}}}"#)
+    precondition(badProfile.polishModeProfiles.keys.sorted() == ["light"])
+    precondition(decode(#"{"futureSetting":{"x":1},"hotKey":"bad","soundFeedbackEnabled":false}"#).soundFeedbackEnabled == false)
     var settings = AppSettings()
     settings.personalTerms = ["SyntheticVocabulary"]
     precondition(settings.doubaoAccount(.doubaoApiKey) == .doubaoApiKey)
@@ -471,11 +761,11 @@ enum ProviderTests {
     settings.polishMode = .light
     settings.switchPolishMode(to: .light)
     settings.normalizeProviders()
-    precondition(settings.polishMode == .raw && settings.llmProvider != .asrBuiltIn)
-    settings.llmProvider = .asrBuiltIn
-    settings.polishMode = .light
+    precondition(settings.polishMode == .light && settings.llmProvider == .asrBuiltIn && !settings.shouldEnableDoubaoDDC)
     let restored = try decoder.decode(AppSettings.self, from: JSONEncoder().encode(settings))
-    precondition(restored.polishMode == .raw && restored.llmProvider != .asrBuiltIn)
+    precondition(restored.polishMode == .light && restored.llmProvider == .asrBuiltIn && !restored.shouldEnableDoubaoDDC)
+    let builtInElsewhere = await AIPolishService.polish(rawText: "original", settings: settings)
+    precondition(builtInElsewhere.text == "original" && !builtInElsewhere.usedLLM && builtInElsewhere.error != nil)
 
     var portable = AppSettings()
     portable.asrProvider = .qwenMLX
@@ -485,7 +775,7 @@ enum ProviderTests {
     #if arch(arm64)
     precondition(imported.asrProvider == .qwenMLX)
     #else
-    precondition(imported.asrProvider == .appleSpeech && imported.polishMode == .raw)
+    precondition(imported.asrProvider == .appleSpeech && imported.polishMode == .light)
     #endif
   }
 
@@ -544,42 +834,6 @@ enum ProviderTests {
     // ServiceEndpoint rejects percent-encoded host tricks and brackets IPv6 hosts in origin.
     precondition(ServiceEndpoint("https://example.com%2f@evil.test/v1") == nil)
     precondition(ServiceEndpoint("http://[::1]:11434/v1")?.origin == "http://[::1]:11434")
-    // PricingCatalog scopes built-in LLM rules by provider, marks local custom as free, and formats rates cleanly.
-    precondition(PricingCatalog.builtInLLMRule(provider: .openrouter, modelID: "deepseek-chat") == nil)
-    precondition(PricingCatalog.builtInLLMRule(provider: .deepseek, modelID: "deepseek-chat") != nil)
-    var localCustom = AppSettings()
-    localCustom.llmProvider = .custom
-    localCustom.llmBaseURL = "http://127.0.0.1:11434/v1"
-    localCustom.llmModel = "qwen3:8b"
-    let localUsage = PricingCatalog.computeLLMUsage(
-      settings: localCustom, promptTokens: 100, cachedPromptTokens: nil,
-      completionTokens: 50, isEstimatedTokens: false, reportedCostUSD: nil
-    )
-    precondition(localUsage.costMicros == 0 && localUsage.accuracy == .exact)
-
-    // Loopback custom/preset ASR endpoints report Free (costMicros: 0, exact) unless overridden.
-    var localCustomASR = AppSettings()
-    localCustomASR.asrProvider = .openAICompatible
-    localCustomASR.openAIASRPreset = .custom
-    localCustomASR.openAIASRBaseURL = "http://127.0.0.1:8080/v1"
-    localCustomASR.openAIASRModel = "whisper-local"
-    precondition(localCustomASR.usesLocalRecognition)
-    precondition(PricingCatalog.asrReferencePriceLabel(settings: localCustomASR) == L("免费", "Free"))
-    let localASRUsage = PricingCatalog.computeASRUsage(
-      settings: localCustomASR, recordedAudioMs: 5000, result: ASRResult(text: "hello")
-    )
-    precondition(localASRUsage.costMicros == 0 && localASRUsage.accuracy == .exact)
-    let overrideKey = PricingCatalog.asrOverrideKey(
-      providerID: localCustomASR.activeASRProviderPricingID,
-      modelID: localCustomASR.activeASRModelKey
-    )
-    localCustomASR.priceOverrides[overrideKey] = CustomUnitPrice(currency: .usd, primaryRate: 3.6, secondaryRate: nil)
-    let overriddenASRUsage = PricingCatalog.computeASRUsage(
-      settings: localCustomASR, recordedAudioMs: 1000, result: ASRResult(text: "hello")
-    )
-    precondition(overriddenASRUsage.costMicros == 1000 && overriddenASRUsage.currency == .usd && overriddenASRUsage.accuracy == .estimated)
-
-    precondition(PricingCatalog.trimRate(0.07) == "0.07" && PricingCatalog.trimRate(0.0004) == "0.0004")
     for reason in ["length", "content_filter", "", "stop"] {
       let object: [String: Any] = ["choices": [["finish_reason": reason, "message": ["content": "text"]]]]
       precondition(AIPolishService.completedChatText(object) == (reason == "stop" ? "text" : nil))
@@ -922,13 +1176,8 @@ enum ProviderTests {
     let transientBody = Data(#"{"error":"temporarily_unavailable","error_description":"Please retry"}"#.utf8)
     precondition(!OpenAIOAuthManager.classifyTokenError(statusCode: 400, data: transientBody).isPermanentAuthFailure)
 
-    // 6. Backward-compatible partial-JSON decoding for DailyBucket, PolishModeProfile, AppSettings, DictationRecord.
+    // 6. Backward-compatible partial-JSON decoding for PolishModeProfile, AppSettings, DictationRecord.
     let decoder = JSONDecoder()
-    let partialBucket = try decoder.decode(
-      UsageLedgerStore.DailyBucket.self,
-      from: Data(#"{"dateKey":"2026-05-01","sessions":3}"#.utf8)
-    )
-    precondition(partialBucket.dateKey == "2026-05-01" && partialBucket.sessions == 3 && partialBucket.audioMs == 0 && partialBucket.unpricedCount == 0)
 
     let partialProfile = try decoder.decode(
       PolishModeProfile.self,
@@ -939,7 +1188,7 @@ enum ProviderTests {
         && partialProfile.llmModel == LLMProviderPreset.deepseek.defaultModel
         && partialProfile.llmBaseURL == LLMProviderPreset.deepseek.defaultBaseURL
         && partialProfile.llmTemperature == 0.2
-        && partialProfile.contextAwarePolish
+        && !partialProfile.contextAwarePolish
     )
 
     let missingModelSettings = try decoder.decode(
@@ -947,12 +1196,23 @@ enum ProviderTests {
       from: Data(#"{"llmProvider":"deepseek"}"#.utf8)
     )
     precondition(missingModelSettings.llmModel == LLMProviderPreset.deepseek.defaultModel)
+    let fresh = AppSettings()
+    precondition(!fresh.contextAwarePolish && !missingModelSettings.contextAwarePolish)
+    let legacy = try decoder.decode(AppSettings.self, from: Data(#"{"qwenPythonPath":"/usr/bin/python3","contextAwarePolish":true}"#.utf8))
+    let legacyJSON = String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+    precondition(legacy.contextAwarePolish && !legacyJSON.contains("qwenPythonPath"))
 
     let legacyRecord = try decoder.decode(
       DictationRecord.self,
       from: Data(#"{"rawText":"hi","finalText":"hi","delivered":false,"failReason":"err"}"#.utf8)
     )
     precondition(legacyRecord.failReason == "err" && legacyRecord.failDetail == nil)
+    let pricedRecord = try decoder.decode(
+      DictationRecord.self,
+      from: Data(#"{"rawText":"hi","finalText":"hi","usage":{"asr":{"costMicros":5,"currency":"USD"}}}"#.utf8)
+    )
+    let pricedJSON = String(decoding: try JSONEncoder().encode(pricedRecord), as: UTF8.self)
+    precondition(pricedRecord.finalText == "hi" && !pricedJSON.contains("usage"))
     let detailedRecord = DictationRecord(
       rawText: "a", finalText: "a", appName: "App", appBundleID: "com.test",
       delivered: false, failReason: "err", failDetail: "detail",
@@ -1004,23 +1264,5 @@ enum ProviderTests {
     continuation?.resume(returning: session)
     let token = try? await refresh.value
     precondition(token == nil && !manager.isSignedIn && !saved)
-
-    // UsageLedgerStore deduplicates unpricedCount per session when both ASR and LLM are unpriced.
-    let ledgerFile = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-ledger-\(UUID().uuidString).json")
-    defer { try? FileManager.default.removeItem(at: ledgerFile) }
-    let ledger = UsageLedgerStore(url: ledgerFile)
-    let unknownASR = ASRUsage(
-      providerID: "custom", modelID: "m1", recordedAudioMs: 1000, billedAudioMs: 1000,
-      audioInputTokens: nil, textInputTokens: nil, textOutputTokens: nil,
-      costMicros: nil, currency: .usd, accuracy: .unknown
-    )
-    let unknownLLM = LLMUsage(
-      providerID: "custom", modelID: "m2", promptTokens: 10, cachedPromptTokens: nil,
-      completionTokens: 5, isEstimatedTokens: false,
-      costMicros: nil, currency: .usd, accuracy: .unknown
-    )
-    ledger.record(UsageMetrics(asr: unknownASR, llm: unknownLLM, fxRateUSDToCNY: 7.2))
-    let today = ledger.todaySummary(in: .cny)
-    precondition(today.sessions == 1 && today.unpricedCount == 1)
   }
 }

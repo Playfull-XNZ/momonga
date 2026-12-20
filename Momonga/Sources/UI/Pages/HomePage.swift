@@ -55,7 +55,7 @@ struct HomePage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
-  @ObservedObject private var ledger = UsageLedgerStore.shared
+  @ObservedObject private var usage = UsageStats.shared
   @State private var query = ""
   @State private var index = HistoryIndex()
   @State private var currentPage = 1
@@ -70,7 +70,7 @@ struct HomePage: View {
     let result = index.read(coordinator.history, query: query)
     Group {
       if coordinator.history.isEmpty {
-        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, inputMethodStatus: inputMethodStatus,
+        ReadyPage(coordinator: coordinator, nav: nav, usage: usage, inputMethodStatus: inputMethodStatus,
                   clearCopies: { confirmClearHistory = true })
       } else {
         feed(result)
@@ -115,7 +115,7 @@ struct HomePage: View {
         : L("听写已关闭 · \(summary)", "Dictation Off · \(summary)"),
       scrollToTopTrigger: scrollTrigger
     ) {
-      CostSummaryButton(coordinator: coordinator, ledger: ledger)
+      UsageSummaryButton(usage: usage)
     } content: {
       VStack(alignment: .leading, spacing: Metrics.toolbarGap) {
         if let warning = feedWarning {
@@ -187,7 +187,6 @@ struct HomePage: View {
                     }
                     RecordRow(
                       record: record,
-                      currency: coordinator.settings.displayCurrency,
                       repolishChoices: choices,
                       onCopy: coordinator.copyText,
                       onDelete: { withAnimation(.snappy) { coordinator.deleteRecord(record) } },
@@ -414,7 +413,6 @@ struct HomePage: View {
 
 struct RecordRow: View {
   let record: DictationRecord
-  let currency: BillingCurrency
   let repolishChoices: [PolishChoice]
   let onCopy: (String) -> Bool
   let onDelete: () -> Void
@@ -456,106 +454,23 @@ struct RecordRow: View {
     }
     let ms = record.audioDurationMs ?? record.durationMs
     if ms > 0 {
-      parts.append(PricingCatalog.formatDuration(ms))
-    }
-    if let usage = record.usage {
-      let hasSubscription = usage.asr?.accuracy == .subscription || usage.llm?.accuracy == .subscription
-      let hasUnknown = usage.asr?.accuracy == .unknown || usage.llm?.accuracy == .unknown
-      if usage.isAllLocalFree {
-        parts.append(L("免费", "Free"))
-      } else if let totalMicros = usage.totalCostMicros(in: currency), totalMicros > 0 {
-        let isExact = (usage.asr?.accuracy == .exact) && (usage.llm == nil || usage.llm?.accuracy == .exact)
-        parts.append(PricingCatalog.formatCost(micros: totalMicros, currency: currency, prefixApprox: !isExact))
-      } else if hasSubscription {
-        parts.append(L("订阅/并发包", "Plan"))
-      } else if hasUnknown {
-        parts.append(L("未设单价", "Unpriced"))
-      } else if let totalMicros = usage.totalCostMicros(in: currency) {
-        parts.append(PricingCatalog.formatCost(micros: totalMicros, currency: currency, prefixApprox: false))
-      }
+      parts.append(Self.durationText(ms))
     }
     return parts.joined(separator: " · ")
   }
 
   private var metadataTooltip: String {
-    var lines: [String] = []
+    let base = record.providerName.isEmpty ? L("听写记录", "Dictation") : record.providerName
     let ms = record.audioDurationMs ?? record.durationMs
-    if let usage = record.usage {
-      if let asr = usage.asr {
-        let billed = asr.billedAudioMs ?? asr.recordedAudioMs
-        var line = "\(L("识别", "Recognition")) · \(asr.modelID) · \(PricingCatalog.formatDuration(asr.recordedAudioMs))"
-        if billed != asr.recordedAudioMs {
-          line += L(" / 计费 \(PricingCatalog.formatDuration(billed))", " / Billed \(PricingCatalog.formatDuration(billed))")
-        }
-        if let c = usage.asrCostMicros(in: currency) {
-          let costStr = (asr.costMicros == 0 && asr.accuracy == .exact)
-            ? L("免费", "Free")
-            : PricingCatalog.formatCost(micros: c, currency: currency, prefixApprox: asr.accuracy != .exact)
-          line += " · \(costStr)"
-        } else if asr.accuracy == .subscription {
-          line += L(" · 并发包", " · Plan")
-        } else {
-          line += L(" · 未设单价", " · Unpriced")
-        }
-        lines.append(line)
-      }
-      if let llm = usage.llm {
-        let tokStr: String
-        if L10n.shared.isEnglish {
-          var s = "In \(llm.promptTokens)"
-          if let cached = llm.cachedPromptTokens, cached > 0 {
-            s += " (\(cached) cached)"
-          }
-          s += " / Out \(llm.completionTokens) tokens"
-          if llm.isEstimatedTokens {
-            s += " · est."
-          }
-          tokStr = s
-        } else {
-          var s = "输入 \(llm.promptTokens)"
-          if let cached = llm.cachedPromptTokens, cached > 0 {
-            s += "（含缓存 \(cached)）"
-          }
-          s += " / 输出 \(llm.completionTokens) Token"
-          if llm.isEstimatedTokens {
-            s += " · 估算"
-          }
-          tokStr = s
-        }
-        var line = "\(L("整理", "Polish")) · \(llm.modelID) · \(tokStr)"
-        if let c = usage.llmCostMicros(in: currency) {
-          let costStr = (llm.costMicros == 0 && llm.accuracy == .exact)
-            ? L("免费", "Free")
-            : PricingCatalog.formatCost(micros: c, currency: currency, prefixApprox: llm.accuracy != .exact)
-          line += " · \(costStr)"
-        } else if llm.accuracy == .subscription {
-          line += L(" · 订阅额度", " · Subscription")
-        } else {
-          line += L(" · 未设单价", " · Unpriced")
-        }
-        lines.append(line)
-      }
-      if let total = usage.totalCostMicros(in: currency) {
-        let hasSubscription = usage.asr?.accuracy == .subscription || usage.llm?.accuracy == .subscription
-        let hasUnknown = usage.asr?.accuracy == .unknown || usage.llm?.accuracy == .unknown
-        if usage.isAllLocalFree {
-          lines.append(L("合计：免费", "Total: Free"))
-        } else if total == 0 && (hasSubscription || hasUnknown) {
-          let label = hasSubscription ? L("订阅/并发包", "Plan") : L("未设单价", "Unpriced")
-          lines.append(L("合计：\(label)", "Total: \(label)"))
-        } else {
-          let totalStr = PricingCatalog.formatCost(micros: total, currency: currency, prefixApprox: true)
-          lines.append(L("合计：\(totalStr)", "Total: \(totalStr)"))
-        }
-      }
-    } else {
-      var base = record.providerName.isEmpty ? L("听写记录", "Dictation") : record.providerName
-      if ms > 0 {
-        base += " · \(PricingCatalog.formatDuration(ms))"
-      }
-      lines.append(base)
+    return ms > 0 ? "\(base) · \(Self.durationText(ms))" : base
+  }
+
+  static func durationText(_ ms: Int) -> String {
+    let sec = Double(max(0, ms)) / 1000.0
+    if sec < 60 {
+      return L(String(format: "%.1f 秒", sec), String(format: "%.1fs", sec))
     }
-    return lines.joined(separator: "\n")
+    return L("\(Int(sec) / 60) 分 \(Int(sec) % 60) 秒", "\(Int(sec) / 60)m \(Int(sec) % 60)s")
   }
 
   private struct CopyFeedback {
@@ -961,7 +876,7 @@ private struct AddTermPopoverContent: View {
 private struct ReadyPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
-  @ObservedObject var ledger: UsageLedgerStore
+  @ObservedObject var usage: UsageStats
   let inputMethodStatus: InputMethodStatus
   let clearCopies: () -> Void
   @ObservedObject private var qwenModels = QwenLocalModelManager.shared
@@ -1003,7 +918,8 @@ private struct ReadyPage: View {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
     if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
     if coordinator.micAuthStatus != .authorized { return L("需要麦克风权限", "Microphone Access Required") }
-    if qwenModels.requiresSelection(settings) { return L("需选择模型", "Choose a Model") }
+    let readiness = coordinator.readiness
+    if readiness != .ready { return readiness.message }
     if inputMethodStatus.showsWarning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")
   }
@@ -1013,7 +929,7 @@ private struct ReadyPage: View {
       title: L("听写记录", "Dictation History"),
       subtitle: readySubtitle
     ) {
-      CostSummaryButton(coordinator: coordinator, ledger: ledger)
+      UsageSummaryButton(usage: usage)
     } content: {
       VStack(alignment: .leading, spacing: 20) {
         if coordinator.hasHistoryCopies {
@@ -1323,52 +1239,24 @@ private struct StatusTile: View {
   }
 }
 
-// MARK: - Cost summary & popover
+// MARK: - Usage summary & popover
 
-private struct CostSummaryButton: View {
-  @ObservedObject var coordinator: DictationCoordinator
-  @ObservedObject var ledger: UsageLedgerStore
+private struct UsageSummaryButton: View {
+  @ObservedObject var usage: UsageStats
   @State private var showPopover = false
   @State private var hovering = false
   @State private var confirmResetUsage = false
   @Environment(\.displayScale) private var displayScale
 
-  private var currency: BillingCurrency { coordinator.settings.displayCurrency }
-
-  private var currencyBinding: Binding<BillingCurrency> {
-    Binding(
-      get: { coordinator.settings.displayCurrency },
-      set: { next in coordinator.updateSettings { $0.displayCurrency = next } }
-    )
-  }
-
-  private var pillLabel: String {
-    let month = ledger.monthSummary(in: currency)
-    if month.isEmpty {
-      return L("本月 \(currency.symbol)0.00", "Month \(currency.symbol)0.00")
-    }
-    if month.totalCostMicros == 0 {
-      if month.subscriptionCount > 0 && month.unpricedCount == 0 {
-        return L("本月 · 订阅/并发包", "Month · Plan")
-      }
-      if month.unpricedCount > 0 {
-        return L("本月 · 未设单价", "Month · Unpriced")
-      }
-      return L("本月 · 免费", "Month · Free")
-    }
-    let formatted = PricingCatalog.formatSummaryCost(micros: month.totalCostMicros, currency: currency)
-    return formatted.hasPrefix("<")
-      ? L("本月 \(formatted)", "Month \(formatted)")
-      : L("本月约 \(formatted)", "Month ~\(formatted)")
-  }
-
   var body: some View {
     let px = 1 / max(displayScale, 1)
+    let month = usage.month()
     Button {
       showPopover.toggle()
     } label: {
       HStack(spacing: 4) {
-        Text(pillLabel)
+        Text(L("本月 \(UsageStats.minutesText(month.speechMs.values.reduce(0, +)))",
+               "\(UsageStats.minutesText(month.speechMs.values.reduce(0, +))) this month"))
           .font(.system(size: 11.5, weight: .medium))
           .monospacedDigit()
           .foregroundStyle(hovering || showPopover ? .primary : .secondary)
@@ -1387,84 +1275,43 @@ private struct CostSummaryButton: View {
     .onHover { hovering = $0 }
     .animation(.easeOut(duration: 0.14), value: hovering)
     .animation(.snappy(duration: 0.2), value: showPopover)
-    .help(L("查看用量估算", "View Usage Estimate"))
+    .help(L("查看本月用量", "View This Month's Usage"))
     .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-      popoverContent
+      popoverContent(month)
     }
   }
 
-  private var popoverContent: some View {
-    let today = ledger.todaySummary(in: currency)
-    let month = ledger.monthSummary(in: currency)
+  private func popoverContent(_ month: UsageStats.Month) -> some View {
+    let engines = month.speechMs.sorted { $0.value > $1.value }
+    let polish = month.polishCalls.sorted { $0.value > $1.value }
     return VStack(alignment: .leading, spacing: 12) {
-      HStack(alignment: .center, spacing: 8) {
-        Text(L("用量估算", "Usage Estimate"))
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(.primary)
-        Spacer(minLength: 8)
-        SegmentedControl(
-          selection: currencyBinding,
-          options: [SegmentOption(.cny, "¥"), SegmentOption(.usd, "$")],
-          size: .mini,
-          distribution: .fill
-        )
-        .frame(width: 68)
-      }
+      Text(L("本月用量", "This Month"))
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(.primary)
 
       HStack(spacing: 8) {
-        metricWell(
-          title: L("今日", "Today"),
-          value: summaryWellValue(for: today),
-          detail: L("\(today.sessions) 次", today.sessions == 1 ? "1 session" : "\(today.sessions) sessions")
-        )
-        metricWell(
-          title: L("本月", "This Month"),
-          value: summaryWellValue(for: month),
-          detail: L("\(month.sessions) 次", month.sessions == 1 ? "1 session" : "\(month.sessions) sessions")
-        )
+        metricWell(title: L("听写", "Dictation"), value: UsageStats.minutesText(month.speechMs.values.reduce(0, +)),
+                   detail: L("AI 整理 \(month.polishCalls.values.reduce(0, +)) 次",
+                             "\(month.polishCalls.values.reduce(0, +)) AI polish requests"))
+        metricWell(title: L("估算费用", "Estimated Cost"), value: UsageStats.estimateText(UsageStats.estimate(month)),
+                   detail: L("按标价估算", "At list prices"))
       }
 
-      VStack(spacing: 0) {
-        breakdownRow(
-          title: L("语音识别", "Recognition"),
-          value: "\(PricingCatalog.formatDuration(month.audioMs)) · \(PricingCatalog.formatCost(micros: month.asrCostMicros, currency: currency, prefixApprox: false))"
-        )
-        RowDivider(leading: 0)
-        breakdownRow(
-          title: L("AI 整理", "AI Polish"),
-          value: "\(PricingCatalog.formatTokens(month.totalTokens)) · \(PricingCatalog.formatCost(micros: month.llmCostMicros, currency: currency, prefixApprox: false))"
-        )
-      }
-
-      if month.unpricedCount > 0 || month.subscriptionCount > 0 {
-        let noteText: String = {
-          if L10n.shared.isEnglish {
-            let notes = [
-              month.subscriptionCount > 0
-                ? (month.subscriptionCount == 1 ? "1 plan session" : "\(month.subscriptionCount) plan sessions")
-                : nil,
-              month.unpricedCount > 0
-                ? (month.unpricedCount == 1 ? "1 unpriced session" : "\(month.unpricedCount) unpriced sessions")
-                : nil
-            ].compactMap { $0 }
-            return "Excludes \(notes.joined(separator: ", "))"
-          } else {
-            let notes = [
-              month.subscriptionCount > 0 ? "\(month.subscriptionCount) 次订阅/并发包" : nil,
-              month.unpricedCount > 0 ? "\(month.unpricedCount) 次未设单价" : nil
-            ].compactMap { $0 }
-            return "另含 \(notes.joined(separator: "、"))，未计入合计"
+      if !engines.isEmpty || !polish.isEmpty {
+        VStack(spacing: 0) {
+          ForEach(engines, id: \.key) { id, ms in
+            serviceRow(ServiceChoice.engine(id), fallback: id, value: UsageStats.minutesText(ms))
           }
-        }()
-        Text(noteText)
-          .font(.system(size: 10.5))
-          .foregroundStyle(.tertiary)
+          ForEach(polish, id: \.key) { id, calls in
+            serviceRow(ServiceChoice.polishService(id), fallback: id, value: L("整理 \(calls) 次", "\(calls) polish"))
+          }
+        }
       }
 
       RowDivider(leading: 0)
 
       HStack(alignment: .center, spacing: 8) {
-        Text(L("费用仅供参考，用量统计不保存听写文本", "Cost estimates only · Usage stats do not store transcript text"))
+        Text(L("实际费用以各服务账单为准。不保存听写内容。", "Your provider's bill is final. Transcripts are not stored here."))
           .font(.system(size: 10.5))
           .foregroundStyle(.tertiary)
           .fixedSize(horizontal: false, vertical: true)
@@ -1473,7 +1320,7 @@ private struct CostSummaryButton: View {
           confirmResetUsage = true
         }
         .controlSize(.small)
-        .disabled(ledger.buckets.isEmpty)
+        .disabled(usage.months.isEmpty)
       }
     }
     .padding(14)
@@ -1481,23 +1328,31 @@ private struct CostSummaryButton: View {
     .alert(L("重置用量统计？", "Reset Usage Statistics?"), isPresented: $confirmResetUsage) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("重置", "Reset"), role: .destructive) {
-        ledger.reset()
+        usage.reset()
       }
     } message: {
-      Text(L("将清零所有已累计的时长、Token 与费用估算统计，不会删除听写记录。", "Clears all accumulated duration, token, and cost totals. Your dictation history will not be deleted."))
+      Text(L("将清零已累计的听写时长和整理次数，不会删除听写记录。", "Clears the dictation minutes and polish counts. Your dictation history will not be deleted."))
     }
   }
 
-  private func summaryWellValue(for summary: UsageLedgerStore.PeriodSummary) -> String {
-    if summary.totalCostMicros == 0 && !summary.isEmpty {
-      if summary.subscriptionCount > 0 && summary.unpricedCount == 0 {
-        return L("订阅/并发包", "Plan")
-      }
-      if summary.unpricedCount > 0 {
-        return L("未设单价", "Unpriced")
+  private func serviceRow(_ choice: ServiceChoice?, fallback: String, value: String) -> some View {
+    HStack(spacing: 8) {
+      Text(choice?.name ?? fallback)
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+      Spacer(minLength: 8)
+      Text(value)
+        .font(.system(size: 12, weight: .medium))
+        .monospacedDigit()
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+      if let url = choice?.billingURL {
+        Link(L("账单", "Billing"), destination: url)
+          .font(.system(size: 11))
       }
     }
-    return PricingCatalog.formatSummaryCost(micros: summary.totalCostMicros, currency: currency)
+    .padding(.vertical, 6)
   }
 
   private func metricWell(title: String, value: String, detail: String) -> some View {
@@ -1526,21 +1381,6 @@ private struct CostSummaryButton: View {
       RoundedRectangle(cornerRadius: 9, style: .continuous)
         .strokeBorder(Color.hairline, lineWidth: 0.5)
     )
-  }
-
-  private func breakdownRow(title: String, value: String) -> some View {
-    HStack(spacing: 8) {
-      Text(title)
-        .font(.system(size: 12))
-        .foregroundStyle(.secondary)
-      Spacer(minLength: 8)
-      Text(value)
-        .font(.system(size: 12, weight: .medium))
-        .monospacedDigit()
-        .foregroundStyle(.primary)
-        .lineLimit(1)
-    }
-    .padding(.vertical, 8)
   }
 }
 

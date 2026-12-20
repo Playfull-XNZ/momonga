@@ -113,7 +113,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     let data: Data
     let response: URLResponse
     do {
-      (data, response) = try await performRequest(req, endpoint: endpoint)
+      (data, response) = try await sendWithRetry(req, endpoint: endpoint)
     } catch {
       let cancelled = lock.withLock { isCancelled }
       if cancelled {
@@ -327,6 +327,17 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     return body
   }
 
+  /// A dropped connection or a busy gateway gets one more try. Timeouts and other errors are
+  /// reported at once, so a stalled service never doubles the wait.
+  private func sendWithRetry(_ request: URLRequest, endpoint: ServiceEndpoint) async throws -> (Data, URLResponse) {
+    do {
+      let reply = try await performRequest(request, endpoint: endpoint)
+      guard let http = reply.1 as? HTTPURLResponse, [502, 503, 504].contains(http.statusCode) else { return reply }
+    } catch let error as URLError where [.networkConnectionLost, .cannotConnectToHost].contains(error.code) {}
+    try await Task.sleep(for: .milliseconds(300))
+    return try await performRequest(request, endpoint: endpoint)
+  }
+
   private func performRequest(_ request: URLRequest, endpoint: ServiceEndpoint) async throws -> (Data, URLResponse) {
     let cfg = ServiceTransport.ephemeralConfiguration(for: endpoint)
     let session = URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
@@ -393,30 +404,17 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       serverAudioDurationMs = Int((durSec * 1000.0).rounded())
     }
 
-    var audioInputTokens: Int?
-    var textInputTokens: Int?
-    var textOutputTokens: Int?
-
-    if let usage = obj["usage"] as? [String: Any] {
-      if let sec = ASRResult.number(usage["seconds"]), (0...86_400).contains(sec) {
-        let usageMs = Int((sec * 1000.0).rounded())
-        if usageMs > 0 || serverAudioDurationMs == nil {
-          serverAudioDurationMs = usageMs
-        }
+    if let usage = obj["usage"] as? [String: Any],
+       let sec = ASRResult.number(usage["seconds"]), (0...86_400).contains(sec) {
+      let usageMs = Int((sec * 1000.0).rounded())
+      if usageMs > 0 || serverAudioDurationMs == nil {
+        serverAudioDurationMs = usageMs
       }
-      if let details = usage["input_token_details"] as? [String: Any] {
-        audioInputTokens = Self.parseInt(details["audio_tokens"])
-        textInputTokens = Self.parseInt(details["text_tokens"])
-      }
-      textOutputTokens = Self.parseInt(usage["output_tokens"])
     }
 
     return ASRResult(
       text: rawText.trimmingCharacters(in: .whitespacesAndNewlines),
-      serverAudioDurationMs: serverAudioDurationMs,
-      audioInputTokens: audioInputTokens,
-      textInputTokens: textInputTokens,
-      textOutputTokens: textOutputTokens
+      serverAudioDurationMs: serverAudioDurationMs
     )
   }
 
@@ -446,10 +444,5 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       return String(text.prefix(200))
     }
     return nil
-  }
-
-  private static func parseInt(_ value: Any?) -> Int? {
-    guard let d = ASRResult.number(value), (0...1_000_000_000).contains(d) else { return nil }
-    return Int(d.rounded())
   }
 }

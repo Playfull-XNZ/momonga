@@ -159,6 +159,20 @@ final class IMKTextInput: NSObject {
   }
 }
 
+#if PANEL_TESTS
+// Forward only mode reports to the input method's handler. Deployment reports
+// would post user notifications.
+private func forwardModeReports(_ context: UnsafeMutableRawPointer?, _ session: RimeSessionId,
+                                _ type: UnsafePointer<CChar>?, _ value: UnsafePointer<CChar>?) {
+  guard let type, ["option", "schema"].contains(String(cString: type)) else { return }
+  notificationHandler(contextObject: context, sessionId: session, messageTypeC: type, messageValueC: value)
+}
+
+extension SquirrelPanel {
+  var shownStatus: String { visibleStatus }
+}
+#endif
+
 extension SquirrelInputController {
   #if PANEL_TESTS
   // Opening the Apps view in Spotlight used to force English even with
@@ -172,6 +186,13 @@ extension SquirrelInputController {
     let legacy = "config_version: '1.2'\napp_options:\n  \(spotlight): {ascii_mode: true}\n"
     let optIn = "patch:\n  app_options/\(spotlight)/ascii_mode: true\n"
     let api = sharedRimeAPI
+    // The 中/英 hint follows only a switch the person makes. Activation and
+    // app rules change the mode without one.
+    app.createTestPanel()
+    let panel = app.panel!
+    panel.alphaValue = 0
+    defer { api.set_notification_handler(nil, nil); panel.hide(); app.panel = nil }
+    func hinted() -> Bool { panel.isShowingStatusToast || panel.hasPendingStatusMessage }
     func install(_ data: Data, age: TimeInterval, upgrade: Bool = false) throws {
       app.shutdownRime()
       try data.write(to: shared)
@@ -179,10 +200,13 @@ extension SquirrelInputController {
       if app.startRime(fullCheck: !upgrade) { api.join_maintenance_thread() }
       app.loadSettings()
       precondition(app.config?.isOpen == true)
+      precondition(app.enableNotifications, "The hint is on by default")
+      let reports: @convention(c) (UnsafeMutableRawPointer?, RimeSessionId, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void = forwardModeReports
+      api.set_notification_handler(reports, Unmanaged.passUnretained(app).toOpaque())
     }
-    try Data("patch:\n  ascii_composer/switch_key: {Shift_L: commit_code, Shift_R: inline_ascii}\n".utf8)
+    try Data("patch:\n  ascii_composer/switch_key: {Shift_L: commit_code, Shift_R: inline_ascii, Caps_Lock: clear}\n".utf8)
       .write(to: root.appendingPathComponent("default.custom.yaml"))
-    try Data("patch:\n  engine/processors/@before 0: ascii_composer\n".utf8)
+    try Data("patch:\n  engine/processors/@before 0: ascii_composer\n  switches: [{name: ascii_mode, states: [中, 英]}]\n".utf8)
       .write(to: root.appendingPathComponent("probe.custom.yaml"))
     func shift(_ c: SquirrelInputController, code: Int = kVK_Shift) {
       for modifiers in [NSEvent.ModifierFlags.shift, []] {
@@ -192,8 +216,12 @@ extension SquirrelInputController {
       }
     }
     func choose(_ ascii: Bool, _ c: SquirrelInputController) {
-      if api.get_option(c.session, "ascii_mode") != ascii { shift(c) }
+      precondition(!hinted(), "Activation must not show the hint")
+      let switching = api.get_option(c.session, "ascii_mode") != ascii
+      if switching { shift(c) }
       precondition(api.get_option(c.session, "ascii_mode") == ascii, "Shift must select the requested language")
+      precondition(hinted() == switching && (!switching || panel.shownStatus == (ascii ? "英" : "中")))
+      panel.hide()
     }
     try install(Data(legacy.utf8), age: 120)
     precondition(app.config?.getAppOptions(spotlight)["ascii_mode"] == true)
@@ -213,6 +241,7 @@ extension SquirrelInputController {
           c.deactivateServer(original)
           c.activateServer(other)
           precondition(api.get_option(c.session, "ascii_mode") == (ascii || optedIn), "Unexpected language in \(bundle)")
+          precondition(!hinted(), "Switching apps must not show the hint")
           precondition(c.inlinePreedit == !["com.apple.Terminal", "org.vim.MacVim"].contains(bundle))
           if bundle == "org.vim.MacVim" {
             _ = c.processKey(UInt32(XK_Escape), modifiers: 0)
@@ -227,11 +256,11 @@ extension SquirrelInputController {
             precondition(api.get_option(c.session, "ascii_mode"))
             choose(false, c)
             c.activateServer(other)
-            precondition(!api.get_option(c.session, "ascii_mode"))
+            precondition(!api.get_option(c.session, "ascii_mode") && !hinted())
           }
           c.deactivateServer(other)
           c.activateServer(original)
-          precondition(c.inlinePreedit && api.get_option(c.session, "ascii_mode") == ascii)
+          precondition(c.inlinePreedit && api.get_option(c.session, "ascii_mode") == ascii && !hinted())
         }
         if !ascii {
           precondition(c.key("x"))
@@ -246,11 +275,42 @@ extension SquirrelInputController {
         choose(!ascii, second)
         second.deactivateServer(other)
         c.activateServer(original)
-        precondition(api.get_option(c.session, "ascii_mode") != ascii)
+        precondition(api.get_option(c.session, "ascii_mode") != ascii && !hinted())
       }
     }
+    try checkModeSwitches(app, hinted: hinted)
     app.config?.close()
-    print("App language: Spotlight upgrade, explicit opt-in, removal, return and terminal inline settings passed")
+    print("App language: Spotlight upgrade, explicit opt-in, removal, return, terminal inline settings and switch hints passed")
+  }
+
+  // Caps Lock leaves the hint to macOS while its own indicator is on. An explicit
+  // request, as from a menu, shows it only when the mode changes.
+  private static func checkModeSwitches(_ app: SquirrelApplicationDelegate, hinted: () -> Bool) throws {
+    let api = sharedRimeAPI, panel = app.panel!
+    let bridge = SquirrelDictationBridge()
+    app.dictationBridge = bridge
+    defer { app.dictationBridge = nil }
+    let client = IMKTextInput(), c = make(client)
+    c.activateServer(client)
+    defer { c.deactivateServer(client); c.destroySession() }
+    precondition(bridge.activeController === c)
+    api.set_option(c.session, "ascii_mode", false)
+    precondition(!hinted())
+    for caps in [true, false] {
+      let e = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: caps ? .capsLock : [], timestamp: 1,
+        windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(kVK_CapsLock))!
+      _ = c.handle(e, client: client)
+      precondition(api.get_option(c.session, "ascii_mode") == caps, "Caps Lock must switch the language")
+      precondition(hinted() == !systemIndicatesCapsLock)
+      panel.hide()
+    }
+    for ascii in [true, true, false] {
+      let switching = api.get_option(c.session, "ascii_mode") != ascii
+      c.handleASCIIModeToggle(Notification(name: .init("SquirrelSetASCIIModeNotification"), object: ascii))
+      precondition(api.get_option(c.session, "ascii_mode") == ascii && hinted() == switching)
+      precondition(!switching || panel.shownStatus == (ascii ? "英" : "中"))
+      panel.hide()
+    }
   }
 
   static func checkDictationKeyboard(reset: () -> Void, send: (IMKRequest) -> IMKReply) {
@@ -435,15 +495,39 @@ extension SquirrelInputController {
     precondition(support.resolvingSymlinksInPath().path.hasPrefix(SquirrelApp.userDir.resolvingSymlinksInPath().path + "/"))
     let dir = support.appendingPathComponent("Momonga")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    for lang in ["en", "zh-Hans", "system"] {
-      for enabled in [true, false] {
-        let data = try JSONSerialization.data(withJSONObject: ["appLanguage": lang, "dictationEnabled": enabled])
-        try data.write(to: dir.appendingPathComponent("settings.json"))
-        let items = make(IMKTextInput()).menu()!.items
-        let names = items.map { item in item.isSeparatorItem ? "|" : NSStringFromSelector(item.action!) }
-        precondition(names == ["openCompanion", "|", "toggleDictation", "openDictationHistory", "openPersonalDictionary",
-                               "|", "deploy", "syncUserData", "openRimeFolder"])
-        precondition(items[2].state == (enabled ? .on : .off))
+    // 设置 stays alone in the first group; 立即同步 appears only while sync is on.
+    let userDir = SquirrelApp.userDir
+    let installation = userDir.appendingPathComponent("installation.yaml")
+    let paused = userDir.appendingPathComponent(".momonga-auto-sync-paused")
+    let folder = userDir.appendingPathComponent("menu-sync-folder", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer {
+      for file in [installation, paused, folder] { try? FileManager.default.removeItem(at: file) }
+    }
+    let base = ["openCompanion", "|", "toggleDictation", "openDictationHistory", "openPersonalDictionary"]
+    let syncing = """
+      installation_id: "0b7c3f4e-2a52-4c8e-9a7d-3f1f6c1d2e5a"
+      sync_dir: "\(folder.path)"
+
+      """
+    for (yaml, pause, expected) in [(nil, false, base), (syncing, false, base + ["|", "syncUserData"]),
+                                    (syncing, true, base), ("installation_id: \"x\"\n", false, base)] {
+      if let yaml { try Data(yaml.utf8).write(to: installation) } else { try? FileManager.default.removeItem(at: installation) }
+      if pause { try Data().write(to: paused) } else { try? FileManager.default.removeItem(at: paused) }
+      for lang in ["en", "zh-Hans", "system"] {
+        for enabled in [true, false] {
+          let data = try JSONSerialization.data(withJSONObject: ["appLanguage": lang, "dictationEnabled": enabled])
+          try data.write(to: dir.appendingPathComponent("settings.json"))
+          let items = make(IMKTextInput()).menu()!.items
+          let names = items.map { item in item.isSeparatorItem ? "|" : NSStringFromSelector(item.action!) }
+          precondition(names == expected, "\(names)")
+          precondition(items[2].state == (enabled ? .on : .off))
+          if lang == "zh-Hans" {
+            let titles = items.filter { !$0.isSeparatorItem }.map(\.title)
+            precondition(titles.first == "设置…" && titles.dropFirst(2).prefix(2) == ["听写记录…", "个人词典…"])
+            precondition(titles.last == (expected.last == "syncUserData" ? "立即同步" : "个人词典…"))
+          }
+        }
       }
     }
   }
@@ -604,7 +688,7 @@ extension SquirrelInputController {
           precondition(result == (geometry ? .sent(.document(length: 0)) : .notEditable))
           precondition(field.inserts == (geometry ? [text] : []))
           if case .sent(let anchor) = result {
-            precondition(anchor.confirmed(by: c, text: text, policy: .standard) { true })
+            precondition(anchor.receipt(by: c, text: text, policy: .standard) { true } == .arrived)
           }
         }
       }

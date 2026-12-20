@@ -71,10 +71,6 @@ final class DictationCoordinator: ObservableObject {
   @Published private(set) var applyingConfiguration = false
   @Published private(set) var inputIcon: InputIconChoice?
   @Published private(set) var changingIcon = false
-  @Published private(set) var dictationPanel = DictationPanelAccess.Status.off
-  @Published private(set) var changingDictationPanel = false
-  @Published var dictationPanelError: String?
-  private var panelCheck: Task<Void, Never>?
   @Published private(set) var iconNeedsRestart = false
   private var pendingTerms: [String]?
   private var termWriter: Task<Void, Never>?
@@ -150,13 +146,6 @@ final class DictationCoordinator: ObservableObject {
   private var inlineMarkedActive = false
   private enum InlinePreview { case atCursor, deferred, unavailable }
   private var inlinePreview: InlinePreview = .atCursor
-  private var mirrorToHUD = false
-  private var nextFocusCheck: TimeInterval = 0
-  private var focusCheck: Task<Void, Never>?
-  #if MOMONGA_TESTS
-  var testFocusProbe: ((pid_t, String) async -> DictationFocusAccess.Focus)?
-  var testFocusTask: Task<Void, Never>? { focusCheck }
-  #endif
 
   private struct Draft {
     let text: String
@@ -294,10 +283,13 @@ final class DictationCoordinator: ObservableObject {
     store = .shared
     diagnostics = .shared
     distributedCenter = DistributedNotificationCenter.default()
-    audioGate = AudioStreamGate(isSecureInput: { IsSecureEventInputEnabled() })
+    let secureInput = SecureInputCheck(momongaIsCurrent: {
+      Self.currentTISInputSourceID()?.hasPrefix(Self.momongaInputSourcePrefix) == true
+    })
+    audioGate = AudioStreamGate(isSecureInput: { secureInput.isActive })
     micAuthStatus = AudioRecorder.authorizationStatus()
     hotKeyManager = HotKeyManager()
-    imkBridge = IMKBridgeClient()
+    imkBridge = IMKBridgeClient(secureInput: secureInput)
     self.rimeConfig = .shared
     let loadedSettings = store.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
@@ -316,7 +308,6 @@ final class DictationCoordinator: ObservableObject {
     observeSleep()
     observePreviewLoss()
     registerConfiguredHotKey()
-    refreshDictationPanel()
     profileSync.start()
     diagnostics?.context = { [weak self] in
       self?.diagnosticContext(scheme: WanxiangUpdateManager.shared.activeScheme) ?? .init()
@@ -435,40 +426,6 @@ final class DictationCoordinator: ObservableObject {
     inputIcon = choice
     iconNeedsRestart = choice.needsRestart()
     #endif
-  }
-
-  func refreshDictationPanel() {
-    guard !changingDictationPanel, DictationPanelAccess.isBundled else { return }
-    panelCheck?.cancel()
-    panelCheck = Task { [weak self] in
-      let status = await DictationPanelAccess.shared.status()
-      guard !Task.isCancelled else { return }
-      self?.dictationPanel = status
-    }
-  }
-
-  func setDictationPanel(_ enable: Bool) async {
-    let updates = WanxiangUpdateManager.shared
-    guard !isBusyForRestart, !changingIcon, !updates.isBusy else {
-      dictationPanelError = L("请在听写或更新结束后再试。", "Finish dictating or updating and try again.")
-      return
-    }
-    panelCheck?.cancel()
-    applyingConfiguration = true
-    changingDictationPanel = true
-    defer {
-      applyingConfiguration = false
-      changingDictationPanel = false
-      refreshDictationPanel()
-    }
-    do {
-      try await DictationPanelAccess.shared.setEnabled(enable)
-      dictationPanel = enable ? .ready : .off
-    } catch {
-      dictationPanelError = enable
-        ? L("未能启用听写面板。仍可使用原有方式听写。", "Couldn’t enable the dictation panel. Regular dictation is still available.")
-        : L("未能停用听写面板，请稍后重试。", "Couldn’t disable the dictation panel. Try again later.")
-    }
   }
 
   @discardableResult
@@ -713,14 +670,8 @@ final class DictationCoordinator: ObservableObject {
     let oldTerms = settings.personalTerms
     let oldProvider = settings.asrProvider
     let oldQwenModel = settings.qwenModelID
-    let wasLocalASR = settings.usesLocalRecognition
     var next = settings
     mutate(&next)
-    // Switching from cloud to on-device ASR automatically turns off cloud polish so transcripts never leak silently.
-    if !wasLocalASR && next.usesLocalRecognition && next.polishMode != .raw && !next.isLocalPolish {
-      next.saveCurrentPolishModeProfile()
-      next.polishMode = .raw
-    }
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
     if settings.allowCloudVocabulary && next.allowCloudVocabulary {
@@ -742,12 +693,6 @@ final class DictationCoordinator: ObservableObject {
       return
     }
     settings = next
-    if !settings.assistDictationFocus, focusCheck != nil || mirrorToHUD {
-      resetFocusCheck()
-      if isRecordingSessionActive, inlinePreview == .atCursor, inlineMarkedActive {
-        hud.updateRecording(partialText: "")
-      }
-    }
     if !settings.keepTranscriptAfterSwitch, case .delivered = hud.viewModel.state { hud.hide() }
     if settings.appLanguage != oldLang {
       L10n.shared.apply(preference: settings.appLanguage)
@@ -899,16 +844,7 @@ final class DictationCoordinator: ObservableObject {
         history[freshIdx].polishMode = mode
         history[freshIdx].polishError = nil
       }
-      if let llmUsage = res.usage {
-        let existingASR = history[freshIdx].usage?.asr
-        let fxRate = history[freshIdx].usage?.fxRateUSDToCNY ?? effectiveSettings.usdToCnyRate
-        history[freshIdx].usage = UsageMetrics(
-          asr: existingASR,
-          llm: llmUsage,
-          fxRateUSDToCNY: fxRate
-        )
-        UsageLedgerStore.shared.recordLLMOnly(llmUsage, fxRate: effectiveSettings.usdToCnyRate)
-      }
+      if res.usedLLM { UsageStats.shared.recordPolish(service: effectiveSettings.polishServiceChoice.id) }
       if settings.persistHistoryToDisk {
         persistHistory()
       }
@@ -1049,9 +985,7 @@ final class DictationCoordinator: ObservableObject {
         res = IMKCommitResult(
           ok: false,
           reason: prep.ok ? "focus_changed" : prep.reason,
-          reasonDetail: prep.ok ? "retry_target_mismatch" : prep.reasonDetail,
-          clientBundleID: "",
-          activationMs: 0
+          reasonDetail: prep.ok ? "retry_target_mismatch" : prep.reasonDetail
         )
       }
       guard current() else {
@@ -1076,13 +1010,12 @@ final class DictationCoordinator: ObservableObject {
           providerName: old.providerName,
           polishMode: old.polishMode,
           durationMs: old.durationMs,
-          audioDurationMs: old.audioDurationMs,
-          usage: old.usage
+          audioDurationMs: old.audioDurationMs
         )
         self.persistHistory()
       }
       if res.ok {
-        self.didDeliver(text, original: ctx.prep, successful: prep)
+        self.didDeliver(text, original: ctx.prep, successful: prep, receipt: res.reason)
       } else {
         self.recordFallback(res.reason, retry: true)
         self.presentDraft(ctx, reason: res.reason)
@@ -1236,6 +1169,7 @@ final class DictationCoordinator: ObservableObject {
     quickInsertTestTask = nil
 
     // Reject Secure Event Input synchronously before sound, volume ducking, mic capture, or ASR.
+    imkBridge.secureInput.begin()
     guard audioGate.beginSession() else {
       shortcutSession = .idle
       hud.showFallback(
@@ -1248,7 +1182,9 @@ final class DictationCoordinator: ObservableObject {
       return
     }
 
-    if settings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(settings) {
+    var engineSettings = settings
+    engineSettings.asrProvider = effectiveEngine
+    if engineSettings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(engineSettings) {
       shortcutSession = .idle
       audioGate.reset()
       hud.showFallback(
@@ -1270,7 +1206,7 @@ final class DictationCoordinator: ObservableObject {
     sessionTriggeredByFn = triggeredByFn
     recordingID = UUID()
     let id = recordingID
-    settingsAtStart = settings
+    settingsAtStart = engineSettings
     consentAtStart = requestConsent
     oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
     sessionAborted = false
@@ -1289,7 +1225,7 @@ final class DictationCoordinator: ObservableObject {
       placement: settings.hudScreenPlacement
     )
 
-    let currentSettings = settings
+    let currentSettings = engineSettings
     activeStartTask?.cancel()
     activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
       guard let self, self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled,
@@ -1421,7 +1357,6 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func beginRecordingCallbacks(_ id: UUID) {
-    resetFocusCheck()
     fragments = nil
     latestPartialText = ""
     latestPartialSeq = 0
@@ -1453,7 +1388,7 @@ final class DictationCoordinator: ObservableObject {
     saveTranscript(raw: text, final: text, prep: prep, failure: ("incomplete", detail),
       polishError: nil, provider: (settingsAtStart ?? settings).activeASRDisplayName,
       polishMode: .raw, durationMs: Int(Date().timeIntervalSince(sessionStartTime) * 1000),
-      audioDurationMs: audioDurationMs, usage: nil)
+      audioDurationMs: audioDurationMs)
   }
 
   private func observePreviewLoss() {
@@ -1482,42 +1417,6 @@ final class DictationCoordinator: ObservableObject {
     hud.updateRecording(partialText: latestPartialText)
   }
 
-  private func resetFocusCheck() {
-    focusCheck?.cancel()
-    focusCheck = nil
-    nextFocusCheck = 0
-    mirrorToHUD = false
-  }
-
-  // A hint may mirror text in the HUD, but cannot claim or invalidate an IMK receipt.
-  // Sample only during live transcription, never on key events or an idle timer.
-  private func checkFocusForPreview(_ prep: IMKPrepareResult, recording id: UUID) {
-    guard settings.assistDictationFocus, DictationFocusAccess.supported, focusCheck == nil else { return }
-    let now = ProcessInfo.processInfo.systemUptime
-    guard now >= nextFocusCheck else { return }
-    nextFocusCheck = now + 0.5
-    #if MOMONGA_TESTS
-    guard let probe = testFocusProbe else { preconditionFailure("Unexpected system focus request") }
-    #else
-    let probe = DictationFocusAccess.check
-    #endif
-    focusCheck = Task { [weak self] in
-      guard !Task.isCancelled else { return }
-      let focus = await probe(prep.pid, prep.frontApp)
-      guard !Task.isCancelled, let self, self.recordingID == id else { return }
-      self.focusCheck = nil
-      guard self.isRecordingSessionActive, self.settings.assistDictationFocus,
-            !self.sessionWorkspaceSwitched, !self.abortIfSecure(reason: focus == .secure ? "secure_input" : nil)
-      else { return }
-      let mirror = focus == .outside
-      guard self.mirrorToHUD != mirror else { return }
-      self.mirrorToHUD = mirror
-      if self.inlinePreview == .atCursor {
-        self.hud.updateRecording(partialText: mirror ? self.latestPartialText : "")
-      }
-    }
-  }
-
   private func receivePartial(_ text: String, sequence: UInt64, recording id: UUID, inline: Bool) {
     guard recordingID == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
     if !text.isEmpty && text != latestPartialText { lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
@@ -1533,8 +1432,7 @@ final class DictationCoordinator: ObservableObject {
       return
     }
     // Keep the overlay current until the editor confirms a replacement mark.
-    if inlinePreview == .deferred || mirrorToHUD { hud.updateRecording(partialText: text) }
-    if !text.isEmpty { checkFocusForPreview(prep, recording: id) }
+    if inlinePreview == .deferred { hud.updateRecording(partialText: text) }
     guard !text.isEmpty, text != lastInlineMarkedText else { return }
     lastInlineMarkedText = text
     let queued = imkBridge.updateMarkedText(text, prep: prep) { [weak self] reply in
@@ -1548,7 +1446,7 @@ final class DictationCoordinator: ObservableObject {
         self.reportedPreview = true
         self.diagnostics?.record(.inlineRestored)
         self.inlinePreview = .atCursor
-        if !self.mirrorToHUD { self.hud.updateRecording(partialText: "") }
+        self.hud.updateRecording(partialText: "")
       } else if !self.abortIfSecure(reason: reply.reason), self.inlinePreview != .unavailable {
         self.showOverlayPreview(reply.ok ? .deferred : .unavailable)
       }
@@ -1558,6 +1456,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private func abortIfSecure(reason: String? = nil) -> Bool {
+    imkBridge.secureInput.refresh()
     guard audioGate.blockIfSecure(reason: reason) else { return false }
     latestPartialText = ""
     abortWithError(
@@ -1584,7 +1483,6 @@ final class DictationCoordinator: ObservableObject {
     diagnostics?.record(.processing)
     isRecording = false
     isProcessing = true
-    resetFocusCheck()
     stopSafetyTimers()
 
     // Detach activeStartTask WITHOUT cancelling it so fast key releases let `prepare()` and `asr.start()`
@@ -1787,12 +1685,6 @@ final class DictationCoordinator: ObservableObject {
         }
       }
 
-      let asrUsage = PricingCatalog.computeASRUsage(
-        settings: currentSettings,
-        recordedAudioMs: stopRes.audioDurationMs,
-        result: asrResult
-      )
-
       // AI Polish (passes frontAppBundleID for context-aware style; graceful fallback on failure)
       var polished = await AIPolishService.polish(
         rawText: rawText,
@@ -1804,7 +1696,7 @@ final class DictationCoordinator: ObservableObject {
       )
       let finalMode: PolishMode = consent.allowsPolish ? polishSettings.polishMode : .raw
       if finalMode == .raw {
-        polished = PolishResult(text: rawText, usedLLM: false, error: nil, usage: polished.usage)
+        polished = PolishResult(text: rawText, usedLLM: false, error: nil)
       }
       guard !Task.isCancelled, self.processingGeneration == gen else {
         self.imkBridge.restore(prep)
@@ -1815,12 +1707,8 @@ final class DictationCoordinator: ObservableObject {
       if polished.error != nil { self.diagnostics?.capture(.processingFailed, target: targetBundle) }
       let finalText = polished.text
       let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
-      let usage = UsageMetrics(
-        asr: asrUsage,
-        llm: polished.usage,
-        fxRateUSDToCNY: currentSettings.usdToCnyRate
-      )
-      UsageLedgerStore.shared.record(usage)
+      UsageStats.shared.recordSpeech(engine: currentSettings.engineChoice.id, ms: stopRes.audioDurationMs)
+      if polished.usedLLM { UsageStats.shared.recordPolish(service: polishSettings.polishServiceChoice.id) }
 
       @MainActor func canRetry() -> Bool {
         guard self.processingGeneration == gen, !self.sessionWorkspaceSwitched,
@@ -1835,7 +1723,7 @@ final class DictationCoordinator: ObservableObject {
           raw: rawText, final: finalText, prep: effectiveCommitPrep, failure: failure,
           polishError: polished.error, provider: providerDisplay,
           polishMode: finalMode, durationMs: elapsedMs,
-          audioDurationMs: stopRes.audioDurationMs, usage: usage, triggeredByFn: triggeredByFn)
+          audioDurationMs: stopRes.audioDurationMs, triggeredByFn: triggeredByFn)
       }
 
       if !prep.ok {
@@ -1852,9 +1740,11 @@ final class DictationCoordinator: ObservableObject {
       }
 
       guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
-      // The user may have left and returned before the IME started observing
-      // activations. Only an explicit retry may target that app again.
-      let switched = self.sessionWorkspaceSwitched || effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+      // After the user left and came back, the input method writes only into
+      // the field where the dictation started. An editor can keep part of a
+      // visible preview when the user leaves, so that field may not be empty.
+      let switched = effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+        || (self.sessionWorkspaceSwitched && (hadInlineMarked || !effectiveCommitPrep.ok))
       guard effectiveCommitPrep.ok, !switched else {
         if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
         // An editor can commit a prefix on resign. A best-effort restore
@@ -1893,7 +1783,7 @@ final class DictationCoordinator: ObservableObject {
 
       guard !self.abortIfSecure(reason: commitRes.reason) else { return }
       finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-      if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep) }
+      if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep, receipt: commitRes.reason) }
     }
   }
 
@@ -1913,7 +1803,6 @@ final class DictationCoordinator: ObservableObject {
     shortcutSession = .idle
     isRecording = false
     isProcessing = false
-    resetFocusCheck()
     stopSafetyTimers()
     activeStartTask?.cancel()
     activeStartTask = nil
@@ -1995,7 +1884,6 @@ final class DictationCoordinator: ObservableObject {
     polishMode: PolishMode,
     durationMs: Int,
     audioDurationMs: Int,
-    usage: UsageMetrics?,
     triggeredByFn: Bool = false
   ) {
     if let failure { recordFallback(failure.reason) }
@@ -2005,7 +1893,7 @@ final class DictationCoordinator: ObservableObject {
       rawText: raw, finalText: final, appName: name.isEmpty ? bundle : name, appBundleID: bundle,
       delivered: failure == nil, failReason: failure?.reason, failDetail: failure?.detail,
       polishError: polishError, providerName: provider, polishMode: polishMode,
-      durationMs: durationMs, audioDurationMs: audioDurationMs, usage: usage
+      durationMs: durationMs, audioDurationMs: audioDurationMs
     )
     appendHistory(record)
     guard let reason = failure?.reason else { return }
@@ -2141,7 +2029,7 @@ final class DictationCoordinator: ObservableObject {
   private func prepareWithColdBoot(
     switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
   ) async -> IMKPrepareResult {
-    let first = await imkBridge.prepare(switchNow: switchNow, useDictationPanel: dictationPanel.canRelay,
+    let first = await imkBridge.prepare(switchNow: switchNow,
                                         expectedPID: expectedPID, recordingStarted: sessionStartUptime)
     guard !first.ok else { return first }
     return await retryPrepare(.coldOnly, reason: first.reason, detail: first.reasonDetail,
@@ -2156,7 +2044,7 @@ final class DictationCoordinator: ObservableObject {
       wake: { await self.wakeIMEViaTISIfColdBoot(expectedPID: expectedPID) },
       wait: { try? await Task.sleep(for: .milliseconds(120)) },
       prepare: {
-        await self.imkBridge.prepare(switchNow: switchNow, useDictationPanel: self.dictationPanel.canRelay,
+        await self.imkBridge.prepare(switchNow: switchNow,
                                      expectedPID: expectedPID, fallbackPreviousSource: $0,
                                      recordingStarted: self.sessionStartUptime)
       },
@@ -2226,7 +2114,7 @@ final class DictationCoordinator: ObservableObject {
   /// original and borrowed IDs so `prepare(...)` can transfer ownership to the session.
   private func wakeIMEViaTISIfColdBoot(expectedPID: pid_t) async -> ColdWake? {
     await Self.wakeInputMethod(
-      valid: { expectedPID > 0 && !IsSecureEventInputEnabled() &&
+      valid: { expectedPID > 0 && !self.imkBridge.secureInput.isActive &&
         NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID },
       installed: { RimeConfigManager.shared.imkInstallState() == .ready },
       running: { RimeConfigManager.shared.inputMethodPID() != nil },
@@ -2275,11 +2163,16 @@ final class DictationCoordinator: ObservableObject {
     return nil
   }
 
-  private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult) {
+  private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult, receipt: String) {
     diagnostics?.record(.voiceInserted)
+    // The editor did not say whether the text arrived. Nothing shows it is
+    // missing, so keep the text one tap away instead of warning.
+    let unverified = receipt == "inserted_unverified"
+    if unverified { diagnostics?.record(.receiptUncertain) }
     clearFallbackContext()
     let source = original.previousInputSource.isEmpty ? successful.previousInputSource : original.previousInputSource
-    if settings.keepTranscriptAfterSwitch, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) {
+    let switched = !source.isEmpty && !source.hasPrefix(Self.momongaInputSourcePrefix)
+    if settings.keepTranscriptAfterSwitch, switched || unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
       hud.hide()

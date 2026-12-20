@@ -1,0 +1,75 @@
+"""Loopback file server for the model downloader tests. It never reaches the network."""
+import http.server
+import sys
+import threading
+import time
+
+BODY = bytes(range(256)) * 4096
+HALF = len(BODY) // 2
+seen = {}
+lock = threading.Lock()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def send(self, status, body, length=None, start=0):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body) if length is None else length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{len(BODY) - 1}/{len(BODY)}")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def drop(self):
+        self.close_connection = True
+
+    def do_GET(self):
+        scenario = self.path.strip("/")
+        ranged = self.headers.get("Range", "")
+        start = int(ranged[6:-1]) if ranged.startswith("bytes=") and ranged.endswith("-") else 0
+        with lock:
+            seen[scenario] = seen.get(scenario, 0) + 1
+            first = seen[scenario] == 1
+        if scenario == "missing":
+            return self.send(404, b"")
+        if scenario == "dead":
+            return self.drop()
+        if scenario == "oversize":
+            return self.send(200, BODY + b"x")
+        if scenario in ("slow", "slow-small"):
+            body = BODY if scenario == "slow" else BODY[:4000]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for offset in range(0, len(body), 1000):
+                self.wfile.write(body[offset:offset + 1000])
+                self.wfile.flush()
+                time.sleep(0.1)
+            return
+        if first:
+            # Promise the whole file, deliver half, then lose the connection.
+            self.send(200, BODY[:HALF], length=len(BODY))
+            return self.drop()
+        if not ranged:
+            return self.send(500, b"")
+        if scenario == "ignore-range":
+            return self.send(200, BODY)
+        return self.send(206, BODY[start:], start=start)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, *_):
+        pass
+
+
+server = Server(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+threading.Thread(target=lambda: (sys.stdin.read(), server.shutdown()), daemon=True).start()
+server.serve_forever()

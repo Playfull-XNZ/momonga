@@ -97,6 +97,11 @@ enum LocalASRRuntime {
     UpdateArchive.error(L("本地模型或运行环境校验失败，请重新安装", "Local model or runtime verification failed. Reinstall the model."))
   }
 
+  static var unreachable: NSError {
+    UpdateArchive.error(L("无法从 Hugging Face 或 ModelScope 下载模型，请检查网络后重试",
+                          "Couldn't download the model from Hugging Face or ModelScope. Check your connection and try again."))
+  }
+
   static func fileSize(_ file: URL) -> Int64? {
     var info = stat()
     guard lstat(file.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG else { return nil }
@@ -315,7 +320,20 @@ final class QwenLocalModelManager: ObservableObject {
     pythonDir = rootDir.appendingPathComponent("python", isDirectory: true)
     modelsDir = rootDir.appendingPathComponent("models", isDirectory: true)
     uvCacheDir = rootDir.appendingPathComponent("uv-cache", isDirectory: true)
+    removeLeftovers()
     refresh()
+  }
+
+  /// Nothing installs yet at launch, so any staging folder belongs to a download or setup that
+  /// quitting interrupted. Only folders named by a run ID are touched.
+  private func removeLeftovers() {
+    for (dir, suffix) in [(modelsDir, ".downloading"), (rootDir, ".installing")] where LocalASRRuntime.directory(dir) {
+      for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        where name.hasSuffix(suffix) && UUID(uuidString: String(name.dropLast(suffix.count).suffix(36))) != nil {
+        let item = dir.appendingPathComponent(name)
+        if LocalASRRuntime.directory(item) { try? FileManager.default.removeItem(at: item) }
+      }
+    }
   }
 
   func modelDir(for repoID: String) -> URL {
@@ -555,20 +573,37 @@ final class QwenLocalModelManager: ObservableObject {
     defer { try? fm.removeItem(at: staging) }
     let totalBytes = model.size
     var completed: Int64 = 0
+    var fromMirror = false
     for file in model.files {
       try Task.checkCancellation()
-      guard let url = URL(string: "https://huggingface.co/\(modelID)/resolve/\(model.revision)/\(file.path)")
+      // ModelScope mirrors Hugging Face for mainland China. The pinned hashes decide what is
+      // installed, so the mirror's main branch is safe to use.
+      guard let primary = URL(string: "https://huggingface.co/\(modelID)/resolve/\(model.revision)/\(file.path)"),
+            let mirror = URL(string: "https://www.modelscope.cn/models/\(modelID)/resolve/master/\(file.path)")
       else { throw LocalASRRuntime.invalid }
       let base = completed
-      try await download(url, staging.appendingPathComponent(file.path), file.size) { [weak self] written, _ in
-        Task { @MainActor in
-          guard let self, self.activeInstallRunID == runID else { return }
-          let current = base + written
-          self.installProgress = min(0.99, Double(current) / Double(totalBytes))
-          self.installPhase = L(
-            "下载模型 · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))",
-            "Downloading model · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))"
-          )
+      while true {
+        let source = fromMirror ? "ModelScope" : "Hugging Face"
+        do {
+          try await download(fromMirror ? mirror : primary, staging.appendingPathComponent(file.path), file.size) {
+            [weak self] written, _ in
+            Task { @MainActor in
+              guard let self, self.activeInstallRunID == runID else { return }
+              let current = base + written
+              self.installProgress = min(0.99, Double(current) / Double(totalBytes))
+              self.installPhase = L(
+                "从 \(source) 下载模型 · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))",
+                "Downloading model from \(source) · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))"
+              )
+            }
+          }
+          break
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch where !fromMirror {
+          fromMirror = true // The remaining files come from the mirror too.
+        } catch {
+          throw LocalASRRuntime.unreachable
         }
       }
       completed += file.size
@@ -676,7 +711,8 @@ final class QwenLocalModelManager: ObservableObject {
     size: Int64,
     onProgress: @escaping @Sendable (Int64, Int64) -> Void
   ) async throws {
-    let downloader = StreamingFileDownloader(expectedSize: size)
+    // Only Hugging Face has a mirror to switch to, so only it gives up on a slow connection.
+    let downloader = StreamingFileDownloader(expectedSize: size, giveUpWhenSlow: url.host == "huggingface.co")
     activeDownloader = downloader
     defer {
       if activeDownloader === downloader { activeDownloader = nil }
@@ -845,51 +881,102 @@ final class QwenLocalModelManager: ObservableObject {
   }
 }
 
-// MARK: - Native Streaming Downloader with Byte Progress & Cancellation
+// MARK: - Resumable Streaming Downloader
 
-private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// Streams one file to `<destination>.part` and moves it into place once it has the expected size.
+/// A connection that drops after delivering bytes continues from what is on disk with a range
+/// request, while it keeps making progress within `patience`, so sleep or a Wi-Fi change costs only
+/// what was in flight. A request fails after `idleTimeout` seconds without data; there is no
+/// overall time limit. With `giveUpWhenSlow`, a source that stays very slow fails early so the
+/// caller can switch to its mirror. The partial file never outlives the call.
+private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  static let idleTimeout: TimeInterval = 30
+  static let slowBytesPerSecond: Double = 100_000
+  static var tooSlow: NSError { UpdateArchive.error(L("下载速度过慢", "Download too slow")) }
+
   private let expectedSize: Int64
+  private let giveUpWhenSlow: Bool
+  private let slowWindow: TimeInterval
+  private let patience: TimeInterval
 
-  init(expectedSize: Int64) { self.expectedSize = expectedSize }
+  init(expectedSize: Int64, giveUpWhenSlow: Bool, slowWindow: TimeInterval = 20, patience: TimeInterval = 120) {
+    self.expectedSize = expectedSize
+    self.giveUpWhenSlow = giveUpWhenSlow
+    self.slowWindow = slowWindow
+    self.patience = patience
+  }
 
-  private var session: URLSession?
-  private var task: URLSessionDownloadTask?
-  private var destination: URL?
-  private var onProgress: (@Sendable (Int64, Int64) -> Void)?
-  private var continuation: CheckedContinuation<Void, Error>?
   private let lock = NSLock()
-  private var finished = false
   private var cancelled = false
+  private var task: URLSessionDataTask?
+  private var continuation: CheckedContinuation<Void, Error>?
+  private var failure: Error?
+  private var handle: FileHandle?
+  private var written: Int64 = 0
+  private var attemptStart = Date()
+  private var attemptBytes: Int64 = 0
+  private var onProgress: (@Sendable (Int64, Int64) -> Void)?
 
   func download(
     from url: URL,
     to destination: URL,
     onProgress: @escaping @Sendable (Int64, Int64) -> Void
   ) async throws {
-    self.destination = destination
+    let fm = FileManager.default
+    let partial = destination.appendingPathExtension("part")
+    try? fm.removeItem(at: partial)
+    defer { try? fm.removeItem(at: partial) }
+    guard fm.createFile(atPath: partial.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+      throw LocalASRRuntime.invalid
+    }
     self.onProgress = onProgress
+    var lastProgress = Date()
+    while true {
+      let before = lock.withLock { written }
+      do {
+        try await attempt(url, partial: partial)
+        break
+      } catch let error as URLError {
+        let now = lock.withLock { written }
+        if now > before { lastProgress = Date() }
+        // A source that never delivered is unreachable: say so at once instead of waiting.
+        guard now > 0, Date().timeIntervalSince(lastProgress) < patience else { throw error }
+        try await Task.sleep(for: .seconds(2))
+      }
+    }
+    guard lock.withLock({ written }) == expectedSize else { throw LocalASRRuntime.invalid }
+    try fm.moveItem(at: partial, to: destination)
+  }
 
+  private func attempt(_ url: URL, partial: URL) async throws {
+    let file = try FileHandle(forWritingTo: partial)
+    defer { try? file.close() }
+    let offset = Int64(try file.seekToEnd())
+    var request = URLRequest(url: url)
+    request.setValue("Momonga/1.2", forHTTPHeaderField: "User-Agent")
+    if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = Self.idleTimeout
+    let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    defer { session.finishTasksAndInvalidate() }
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
         lock.lock()
         if cancelled {
-          finished = true
           lock.unlock()
           cont.resume(throwing: CancellationError())
           return
         }
-        self.continuation = cont
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 3600
-        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        self.session = sess
-        var req = URLRequest(url: url)
-        req.setValue("Momonga/1.2", forHTTPHeaderField: "User-Agent")
-        let t = sess.downloadTask(with: req)
-        self.task = t
+        continuation = cont
+        failure = nil
+        handle = file
+        written = offset
+        attemptStart = Date()
+        attemptBytes = 0
+        let task = session.dataTask(with: request)
+        self.task = task
         lock.unlock()
-        t.resume()
+        task.resume()
       }
     } onCancel: {
       self.cancel()
@@ -897,94 +984,90 @@ private final class StreamingFileDownloader: NSObject, URLSessionDownloadDelegat
   }
 
   func cancel() {
-    lock.lock()
-    cancelled = true
-    let t = task
-    lock.unlock()
-    t?.cancel()
+    let task = lock.withLock { () -> URLSessionDataTask? in
+      cancelled = true
+      return self.task
+    }
+    task?.cancel()
   }
 
-  private func finish(_ result: Result<Void, Error>) {
-    lock.lock()
-    guard !finished else {
-      lock.unlock()
-      return
-    }
-    finished = true
-    let cont = continuation
-    continuation = nil
-    let sess = session
-    session = nil
-    task = nil
-    lock.unlock()
-    sess?.finishTasksAndInvalidate()
-    switch result {
-    case .success: cont?.resume(returning: ())
-    case .failure(let err): cont?.resume(throwing: err)
-    }
+  private func stop(_ task: URLSessionTask, _ error: Error) {
+    lock.withLock { if failure == nil { failure = error } }
+    task.cancel()
+  }
+
+  /// Downloads stay on HTTPS; the tests use a plain server on this Mac.
+  private static func allowed(_ url: URL?) -> Bool {
+    #if MOMONGA_TESTS
+    if url?.scheme == "http" && url?.host == "127.0.0.1" { return true }
+    #endif
+    return url?.scheme == "https"
+  }
+
+  private static func rangeStart(_ response: HTTPURLResponse) -> Int64? {
+    guard let range = response.value(forHTTPHeaderField: "Content-Range"), range.hasPrefix("bytes ") else { return nil }
+    return Int64(range.dropFirst(6).prefix { $0 != "-" })
   }
 
   func urlSession(
     _ session: URLSession,
-    downloadTask: URLSessionDownloadTask,
-    didWriteData bytesWritten: Int64,
-    totalBytesWritten: Int64,
-    totalBytesExpectedToWrite: Int64
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
   ) {
-    if let error = UpdateArchive.downloadError(
-      status: (downloadTask.response as? HTTPURLResponse)?.statusCode, received: totalBytesWritten,
-      total: totalBytesExpectedToWrite, limit: expectedSize, domain: "QwenInstall",
-      oversized: LocalASRRuntime.invalid
-    ) {
-      downloadTask.cancel()
-      finish(.failure(error))
-      return
+    guard let http = response as? HTTPURLResponse, Self.allowed(http.url) else {
+      stop(dataTask, LocalASRRuntime.invalid)
+      return completionHandler(.cancel)
     }
-    onProgress?(totalBytesWritten, totalBytesExpectedToWrite)
+    let offset = lock.withLock { written }
+    if http.statusCode == 200 {
+      // The whole file is coming again: start it over.
+      do { try lock.withLock { try handle?.truncate(atOffset: 0); written = 0 } }
+      catch {
+        stop(dataTask, error)
+        return completionHandler(.cancel)
+      }
+    } else if http.statusCode != 206 || Self.rangeStart(http) != offset {
+      stop(dataTask, UpdateArchive.downloadError(
+        status: http.statusCode, received: 0, total: 0, limit: expectedSize, domain: "QwenInstall",
+        oversized: LocalASRRuntime.invalid) ?? LocalASRRuntime.invalid)
+      return completionHandler(.cancel)
+    }
+    guard lock.withLock({ written }) + max(http.expectedContentLength, 0) <= expectedSize else {
+      stop(dataTask, LocalASRRuntime.invalid)
+      return completionHandler(.cancel)
+    }
+    completionHandler(.allow)
   }
 
-  func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-    guard let http = downloadTask.response as? HTTPURLResponse, http.url?.scheme == "https" else {
-      finish(.failure(LocalASRRuntime.invalid))
-      return
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    let file = lock.withLock { handle }
+    do { try file?.write(contentsOf: data) }
+    catch { return stop(dataTask, error) }
+    let (total, slow) = lock.withLock { () -> (Int64, Bool) in
+      written += Int64(data.count)
+      attemptBytes += Int64(data.count)
+      let elapsed = Date().timeIntervalSince(attemptStart)
+      return (written, giveUpWhenSlow && elapsed >= slowWindow && Double(attemptBytes) / elapsed < Self.slowBytesPerSecond)
     }
-    if !(200...299).contains(http.statusCode) {
-      finish(.failure(NSError(
-        domain: "QwenInstall",
-        code: http.statusCode,
-        userInfo: [NSLocalizedDescriptionKey: L("下载失败 (HTTP \(http.statusCode))", "Download failed (HTTP \(http.statusCode))")]
-      )))
-      return
-    }
-    guard let size = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-          Int64(size) == expectedSize else {
-      finish(.failure(LocalASRRuntime.invalid))
-      return
-    }
-    guard let dest = destination else {
-      finish(.failure(NSError(domain: "QwenInstall", code: -10, userInfo: [NSLocalizedDescriptionKey: L("缺少目标路径", "Missing destination path")])))
-      return
-    }
-    do {
-      let fm = FileManager.default
-      try fm.moveItem(at: location, to: dest)
-      finish(.success(()))
-    } catch {
-      finish(.failure(error))
-    }
+    if total > expectedSize { return stop(dataTask, LocalASRRuntime.invalid) }
+    if slow { return stop(dataTask, Self.tooSlow) }
+    onProgress?(total, expectedSize)
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if let error = error {
-      let ns = error as NSError
-      if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
-        finish(.failure(CancellationError()))
-      } else {
-        finish(.failure(error))
+    let (cont, failure, cancelled) = lock.withLock { () -> (CheckedContinuation<Void, Error>?, Error?, Bool) in
+      defer {
+        continuation = nil
+        self.task = nil
+        handle = nil
       }
-    } else {
-      finish(.failure(LocalASRRuntime.invalid))
+      return (continuation, self.failure, self.cancelled)
     }
+    if cancelled { cont?.resume(throwing: CancellationError()) }
+    else if let failure { cont?.resume(throwing: failure) }
+    else if let error { cont?.resume(throwing: error) }
+    else { cont?.resume() }
   }
 }
 
@@ -1117,10 +1200,10 @@ final class LocalASRWorker {
     }
   }
 
-  func transcribe(_ file: URL, context: String, request: LocalASRRequest,
+  func transcribe(_ file: URL, context: String, language: String = "", request: LocalASRRequest,
                   timeout: TimeInterval = 120) throws -> String {
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
-    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context])
+    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context, "language": language])
     message.append(10)
     try message.withUnsafeBytes { raw in
       var offset = 0
@@ -1271,14 +1354,17 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
 
     let terms = settings.dictationTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
     let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
+    // Whisper guesses the language from the first seconds otherwise; Qwen3-ASR detects it per word.
+    let language = family == .mlxWhisper ? settings.localSpeechLanguage : ""
 
     return try await transcribeInstalled(wavURL: wavURL, model: model, path: path, python: python, family: family,
-                                         context: context, idleMinutes: settings.qwenIdleUnloadMinutes, request: request)
+                                         context: context, language: language, idleMinutes: settings.qwenIdleUnloadMinutes,
+                                         request: request)
   }
 
   private func transcribeInstalled(
     wavURL: URL, model: LocalASRModel, path: String, python: String, family: LocalMLXFamily,
-    context: String, idleMinutes: Int, request: LocalASRRequest,
+    context: String, language: String = "", idleMinutes: Int, request: LocalASRRequest,
     script: @escaping @Sendable () throws -> URL = { try LocalASRRuntime.resource("worker.py") }
   ) async throws -> String {
     let requestID = ObjectIdentifier(request)
@@ -1328,7 +1414,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
             DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(true) }
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
-          let text = try worker.transcribe(wavURL, context: context, request: request)
+          let text = try worker.transcribe(wavURL, context: context, language: language, request: request)
           if idleMinutes > 0 {
             let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
             self.idleTimer = idle

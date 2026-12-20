@@ -17,7 +17,7 @@ enum CapsuleProperties {
     checkLayouts()
     checkExpandedBounds()
     let native = CapsuleStyle()
-    precondition(native.capsuleSelectionColor == CandidateAppearance.Accent.blue.color)
+    precondition(native.appearance.accent == .system && native.capsuleSelectionColor == CandidateAppearance().accentFill)
     precondition(native.resolvedHighlightedCandidateTextColor == .white)
     precondition(native.resolvedHighlightedLabelColor == NSColor.white.withAlphaComponent(0.84))
     checkAppearance(native)

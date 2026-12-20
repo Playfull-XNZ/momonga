@@ -227,14 +227,20 @@ private struct SidebarItemRow: View {
 }
 
 /// Show status here and route changes to the main dictation switch.
-private struct SidebarStatus: View {
+struct SidebarStatus: View {
   @ObservedObject var coordinator: DictationCoordinator
+  // Observed so the status follows downloads, sign-in and saved keys.
   @ObservedObject private var models = QwenLocalModelManager.shared
+  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
+  @ObservedObject private var oauth = OpenAIOAuthManager.shared
   @ObservedObject private var l10n = L10n.shared
   @Environment(\.displayScale) private var displayScale
   @State private var hovering = false
+  @State private var keyChanges = 0
 
-  private var state: (text: String, color: Color, glow: Bool) {
+  init(coordinator: DictationCoordinator) { _coordinator = ObservedObject(wrappedValue: coordinator) }
+
+  var state: (text: String, color: Color, glow: Bool) {
     if !coordinator.settings.dictationEnabled { return (L("听写已关闭", "Dictation Off"), .secondary.opacity(0.45), false) }
     if coordinator.isRecording { return (L("正在听写…", "Dictating…"), .danger, true) }
     if coordinator.isProcessing {
@@ -249,13 +255,12 @@ private struct SidebarStatus: View {
     if coordinator.micAuthStatus != .authorized {
       return (L("需要麦克风权限", "Microphone Required"), .warn, true)
     }
-    if models.requiresSelection(coordinator.settings) {
-      return (L("需选择模型", "Choose a Model"), .warn, true)
-    }
-    return (L("听写已就绪", "Dictation Ready"), .ok, true)
+    let readiness = coordinator.readiness
+    return (readiness.message, readiness == .ready ? .ok : .warn, true)
   }
 
   var body: some View {
+    let _ = keyChanges
     let s = state
     let px = 1 / max(displayScale, 1)
     VStack(spacing: 0) {
@@ -282,6 +287,9 @@ private struct SidebarStatus: View {
     }
     .onHover { over in
       withAnimation(.easeOut(duration: 0.12)) { hovering = over }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: KeychainStore.didChange).receive(on: RunLoop.main)) { _ in
+      keyChanges &+= 1
     }
     .animation(.easeOut(duration: 0.2), value: s.text)
   }
