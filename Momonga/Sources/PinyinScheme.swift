@@ -1,6 +1,6 @@
 import Foundation
 
-enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
+enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
   case wanxiang
   case ice = "momonga_ice"
 
@@ -8,7 +8,7 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
   var title: String {
     switch self {
     case .wanxiang: return L("万象拼音", "Wanxiang Pinyin")
-    case .ice: return L("雾凇拼音", "Rime Ice")
+    case .ice: return L("雾凇拼音", "Wusong Pinyin")
     }
   }
 
@@ -55,8 +55,8 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable {
 
   private static let modelPatchSuffix = "grammar/language: null  # Momonga"
   private static var conflict: Error {
-    UpdateArchive.error(L("已有自定义拼音方案列表，已保留原配置。请检查 default.custom.yaml。",
-                          "A custom schema list was preserved. Check default.custom.yaml."))
+    UpdateArchive.error(L("无法自动切换拼音方案。请先检查自定义的方案列表，原设置已保留。",
+                          "Couldn’t switch Pinyin schemes. Check your custom scheme list. Your settings are unchanged."))
   }
 
   private static func parseSingleSchemaEntry(_ content: String, inlineList: Bool) -> Self? {

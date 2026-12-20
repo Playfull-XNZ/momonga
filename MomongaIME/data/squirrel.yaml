@@ -1,7 +1,7 @@
 # Momonga keyboard and per-app Rime options. Appearance is managed by the app.
 # encoding: utf-8
 
-config_version: '1.2'
+config_version: '1.3'
 
 # options: last | default | _custom_
 # last: the last used latin keyboard layout
@@ -12,47 +12,19 @@ keyboard_layout: last
 # for veteran chord-typist
 chord_duration: 0.1  # seconds
 
+# English mode is opt-in per app in squirrel.custom.yaml. Keep only client workarounds here.
 app_options:
-  com.apple.Spotlight:
-    ascii_mode: true
-  com.alfredapp.Alfred:
-    ascii_mode: true
-  com.runningwithcrayons.Alfred-2:
-    ascii_mode: true
-  com.blacktree.Quicksilver:
-    ascii_mode: true
   com.apple.Terminal:
-    ascii_mode: true
     no_inline: true
   org.alacritty:
     # Work around https://github.com/rime/squirrel/issues/741
     force_marked_text_for_direct_commit: true
   com.googlecode.iterm2:
-    ascii_mode: true
     no_inline: true
   org.vim.MacVim:
-    ascii_mode: true  # 初始爲西文模式
     no_inline: true   # 不使用行內編輯
-    vim_mode: true    # 退出VIM插入模式自動切換輸入法狀態
-  com.apple.dt.Xcode:
-    ascii_mode: true
-  com.barebones.textwrangler:
-    ascii_mode: true
-  com.macromates.TextMate.preview:
-    ascii_mode: true
-  com.github.atom:
-    ascii_mode: true
-  com.microsoft.VSCode:
-    ascii_mode: true
-  com.sublimetext.2:
-    ascii_mode: true
-  org.gnu.Aquamacs:
-    ascii_mode: true
   org.gnu.Emacs:
-    ascii_mode: true
     no_inline: true
-  co.zeit.hyper:
-    ascii_mode: true
   com.google.Chrome:
     # 規避 https://github.com/rime/squirrel/issues/435
     inline: true

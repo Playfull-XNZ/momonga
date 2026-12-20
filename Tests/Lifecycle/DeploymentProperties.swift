@@ -48,28 +48,7 @@ enum DeploymentProperties {
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
     try crossProcess(root)
-    let parent = "app.momonga.inputmethod.Momonga"
-    for mask in 0..<8 {
-      let ids = [parent, parent + ".Hans", parent + ".Hant"].enumerated().compactMap {
-        mask & (1 << $0.offset) == 0 ? nil : $0.element
-      }
-      let state = RimeConfigManager.installState(ids.contains)
-      precondition(state == (mask == 3 || mask == 5 || mask == 7 ? .ready : .installedDisabled))
-    }
-    for appears in 0...17 {
-      for firstSucceeds in [false, true] {
-        var calls = 0
-        var registration = RimeConfigManager.SourceRegistration()
-        for attempt in 0...16 {
-          registration.attempt(allowed: attempt == 0 || attempt == 5, known: attempt >= appears) {
-            precondition(attempt < appears)
-            calls += 1
-            return firstSucceeds || calls > 1
-          }
-        }
-        precondition(calls == (appears == 0 ? 0 : (!firstSucceeds && appears > 5 ? 2 : 1)))
-      }
-    }
+    // Registration and approval run against the isolated TIS catalog in ActivationTests.
     let dest = root.appendingPathComponent("target.app")
     for (version, stopped) in [(0, false), (1, false), (2, true)] {
       let source = root.appendingPathComponent("new\(version).app")
@@ -106,6 +85,6 @@ enum DeploymentProperties {
       precondition(actual == (test == 0 || test == 3), "Deployment reply \(test)")
       precondition(receipt.reply == nil && receipt.timeout == nil && receipt.observer == nil && receipt.termObserver == nil)
     }
-    print("Deployment: cross-process locks, registration retries, replacement and receipt ownership passed")
+    print("Deployment: cross-process locks, replacement and receipt ownership passed")
   }
 }

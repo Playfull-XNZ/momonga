@@ -7,6 +7,7 @@ enum Properties {
     try dictionaries()
     try schemes()
     try snapshots(root)
+    try await pinyinPreferences(home)
     try await appearanceReset(home)
     try installation(root)
     try schemeRemoval(root)
@@ -196,6 +197,124 @@ enum Properties {
     precondition(reader.loadSnapshot().emojiEnabled)
     try Data().write(to: artifact)
     precondition(!reader.loadSnapshot().emojiEnabled)
+  }
+
+  private static func pinyinPreferences(_ testHome: URL) async throws {
+    let fm = FileManager.default
+    let home = testHome.appendingPathComponent("properties/pinyin-\(UUID())")
+    let root = home.appendingPathComponent("Library/Rime")
+    let build = root.appendingPathComponent("build")
+    try fm.createDirectory(at: build, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: home) }
+    try fm.createSymbolicLink(at: home.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: testHome.appendingPathComponent("Library/Input Methods"))
+    let manager = RimeConfigManager(home: home, request: { true })
+    let samples: [(id: String, target: RimeSettingsSnapshot.Target, punctuation: Int, pairs: Set<FuzzyPinyinPair>)] = [
+      ("wanxiang", .scheme(.wanxiang), 1, [.z, .an]),
+      ("momonga_ice", .scheme(.ice), 1, [.n, .f]),
+      ("luna_pinyin_simp", .bundled, 3, FuzzyPinyinPair.recommended)
+    ]
+    func patch(_ id: String) -> URL { root.appendingPathComponent(id + ".custom.yaml") }
+    func contents(_ id: String) throws -> String { try String(contentsOf: patch(id), encoding: .utf8) }
+    func activate(_ id: String) throws {
+      let compiled = """
+      schema_list:
+        - schema: \(id)
+      menu:
+        page_size: 8
+      ascii_composer:
+        switch_key:
+          Shift_L: inline_ascii
+          Shift_R: commit_text
+          Caps_Lock: clear
+      """
+      try Data(compiled.utf8).write(to: build.appendingPathComponent("default.yaml"))
+    }
+    let defaults = "patch:\n  menu/page_size: 8  # retained\n  menu/alternative_select_keys: abcdefgh\n"
+    let frontend = "patch:\n  app_options/org.example/ascii_mode: true  # per-app\n"
+    let unrelated = "  translator/max_phrase_length: 7  # retained\n"
+    try Data(defaults.utf8).write(to: patch("default"))
+    try Data(frontend.utf8).write(to: patch("squirrel"))
+    for sample in samples {
+      try Data("schema:\n  schema_id: \(sample.id)\n".utf8)
+        .write(to: build.appendingPathComponent(sample.id + ".schema.yaml"))
+      try Data(("patch:\n" + unrelated).utf8).write(to: patch(sample.id))
+    }
+
+    for sample in samples {
+      let id = sample.id
+      let untouched = ["default", "squirrel"] + samples.map(\.id).filter { $0 != id }
+      let before = try untouched.map(contents)
+      try activate(id)
+      let initial = manager.loadSnapshot()
+      precondition(initial.target == sample.target && initial.supportsPinyinOptions)
+      precondition(initial.canEditFuzzyPinyin && initial.fuzzyPinyin.isEmpty && !initial.asciiPunctuation)
+      precondition(initial.shiftLAction == .inlineAscii && initial.shiftRAction == .commitText && initial.capsLockAction == .clear)
+      precondition(initial.emojiEnabled == (sample.target == .scheme(.ice)) && !initial.enableCorrection)
+
+      var draft = initial
+      draft.fuzzyPinyin = sample.pairs
+      draft.asciiPunctuation = true
+      if sample.target != .bundled { draft.emojiEnabled.toggle() }
+      if sample.target == .scheme(.wanxiang) { draft.enableCorrection = true }
+      let enabled = await manager.saveAndReload(draft)
+      let written = try contents(id)
+      precondition(enabled && written.contains("switches/@\(sample.punctuation)/reset: 1"))
+      precondition(written.contains("speller/algebra/+: [") && written.contains(unrelated))
+      if sample.target == .bundled {
+        precondition(!written.contains("switches/@1/"))
+      } else {
+        precondition(written.contains("switches/@3/reset: \(draft.emojiEnabled ? 1 : 0)"))
+      }
+      let fresh = RimeConfigManager(home: home, request: { true }).loadSnapshot()
+      precondition(fresh == draft && manager.loadSnapshot() == fresh)
+      precondition((try? untouched.map(contents)) == before, "Pinyin edits changed unrelated settings or pinned Shift defaults")
+
+      // A setup window can outlive a scheme change. Its draft must not be applied to either scheme.
+      var stale = draft
+      stale.fuzzyPinyin = [.inIng]
+      stale.shiftRAction = .noop
+      for next in samples where next.target != sample.target {
+        try activate(next.id)
+        let accepted = await manager.saveAndReload(stale)
+        precondition(!accepted && (try? contents(id)) == written && (try? untouched.map(contents)) == before,
+                     "A stale pinyin draft survived the switch from \(id) to \(next.id)")
+      }
+      try activate(id)
+      precondition(manager.loadSnapshot() == fresh)
+      let disabled = await manager.saveAndReload(initial)
+      let restored = try contents(id)
+      precondition(disabled && !restored.contains("speller/algebra/+") && restored.contains(unrelated))
+      precondition(manager.loadSnapshot() == initial)
+
+      // A hand-written list must survive unrelated edits even when it contains valid Rime rules.
+      let custom = sample.target == .bundled
+        ? "  'speller/algebra/+': ['derive/^zh/z/']  # personal\n"
+        : "  speller/algebra/+:\n    - 'derive/^zh/z/'  # personal\n"
+      try Data(("patch:\n" + custom + unrelated).utf8).write(to: patch(id))
+      let overwritten = await manager.saveAndReload(draft)
+      precondition(!overwritten && (try? contents(id)) == "patch:\n" + custom + unrelated)
+      var manual = manager.loadSnapshot()
+      precondition(!manual.canEditFuzzyPinyin && manual.fuzzyPinyin.isEmpty)
+      manual.asciiPunctuation = true
+      let saved = await manager.saveAndReload(manual)
+      let preserved = try contents(id)
+      precondition(saved && preserved.contains(custom) && preserved.contains(unrelated))
+      precondition(manager.loadSnapshot() == manual && (try? untouched.map(contents)) == before)
+      // Keep this scheme editable, so later stale writes cannot fail just because of a custom list.
+      try Data(restored.utf8).write(to: patch(id))
+    }
+
+    // Changing one Shift key must not pin its sibling or replace the user's own annotation.
+    let left = "  ascii_composer/switch_key/Shift_L: clear  # left key\n"
+    try Data((defaults + left).utf8).write(to: patch("default"))
+    var keys = manager.loadSnapshot()
+    precondition(keys.shiftLAction == .clear && keys.shiftRAction == .commitText)
+    keys.shiftRAction = .noop
+    let saved = await manager.saveAndReload(keys)
+    let updated = try contents("default")
+    precondition(saved && updated.contains(left) && updated.contains("Shift_R: noop") && !updated.contains("Caps_Lock"))
+    precondition(manager.loadSnapshot() == keys)
   }
 
   private static func appearanceFormats(_ home: URL, original: CandidateAppearance) async throws {

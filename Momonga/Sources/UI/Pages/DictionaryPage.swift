@@ -5,7 +5,6 @@ struct DictionaryPage: View {
   @ObservedObject private var l10n = L10n.shared
   @State private var query = ""
   @State private var syncing = false
-  @State private var syncResult: (ok: Bool, text: String)?
   @State private var confirmReset = false
   @FocusState private var fieldFocused: Bool
 
@@ -116,7 +115,7 @@ struct DictionaryPage: View {
               .font(.rowDetail)
               .foregroundStyle(.secondary)
               .monospacedDigit()
-          } else if let syncResult {
+          } else if let syncResult = coordinator.termSync?.feedback {
             ResultLine(ok: syncResult.ok, text: syncResult.text)
           } else {
             Text(L("更改会自动同步到小飞鼠输入法词典", "Changes sync automatically to Momonga Input Method"))
@@ -133,10 +132,12 @@ struct DictionaryPage: View {
             .buttonStyle(.plain)
             .font(.rowDetail)
             .foregroundStyle(Color.accentColor)
+            .fixedSize()
           }
         }
         .padding(.horizontal, Metrics.rowInset)
-        .frame(height: 48)
+        .padding(.vertical, 8)
+        .frame(minHeight: 48)
       }
 
       if usage == .cloudControl {
@@ -167,7 +168,6 @@ struct DictionaryPage: View {
       Button(L("恢复默认", "Reset"), role: .destructive) {
         coordinator.updateSettings { $0.personalTerms = AppSettings.defaultPersonalTerms }
         query = ""
-        syncResult = nil
       }
     } message: {
       Text(L(
@@ -185,28 +185,19 @@ struct DictionaryPage: View {
     let added = withAnimation(.snappy) { coordinator.addPersonalTerm(trimmedQuery) }
     guard added else { return }
     query = ""
-    syncResult = nil
   }
 
   private func remove(_ term: String) {
     withAnimation(.snappy) {
       coordinator.updateSettings { $0.personalTerms.removeAll { matches($0, term) } }
     }
-    syncResult = nil
   }
 
   private func sync() {
     syncing = true
     Task {
-      let count = await coordinator.syncTermsNow()
+      await coordinator.syncTermsNow()
       syncing = false
-      withAnimation(.snappy) {
-        if count >= 0 {
-          syncResult = (true, L("已同步到小飞鼠输入法", "Synced to Momonga Input Method"))
-        } else {
-          syncResult = (false, L("同步失败，请检查本地配置目录权限。", "Sync failed. Check the local configuration folder."))
-        }
-      }
     }
   }
 

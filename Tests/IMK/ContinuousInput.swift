@@ -175,10 +175,114 @@ extension SquirrelInputController {
         }
       }
     }
+    // No English word has been learned. Check the prefix and full spelling in
+    // the same composition, after the timed runs to preserve cold-start metrics.
+    field.hook = nil
+    // Relay the controller's actual marked-text and insertion ranges to AppKit
+    // without selecting an input source or taking keyboard focus.
+    let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 80))
+    editor.isRichText = false
+    field.onMark = { editor.setMarkedText($0, selectedRange: $1, replacementRange: $2) }
+    field.onInsert = { editor.insertText($0, replacementRange: $1) }
+    var document = ""
+    func checkEditor(_ appended: String) {
+      document += appended
+      precondition(editor.string.utf8.elementsEqual(document.utf8) && !editor.hasMarkedText())
+      precondition(editor.selectedRange() == NSRange(location: document.utf16.count, length: 0))
+    }
+    field.inserts.removeAll()
+    field.marks.removeAll()
+    var spelling = ""
+    for letter in "passenger" {
+      spelling.append(letter)
+      precondition(c.key(String(letter)))
+      check(spelling)
+      if spelling == "passen" || spelling == "passenger" {
+        let pair = c.gridRows.first?.items.prefix(2).map(\.text) ?? []
+        print("English completion: \(scheme) \(spelling) [\(c.preedit)] → \(pair)")
+        precondition(c.preedit == spelling && pair == ["passenger", "passengers"])
+      }
+    }
+    precondition(c.key(" ", code: UInt16(kVK_Space)))
+    precondition(field.inserts == ["passenger"] && !c.hasActiveComposition && !panel.isVisible)
+    checkEditor("passenger")
+    verifyComposition(.compositionCommit)
+
+    // A fresh deployment must use the managed scheme's punctuation. The
+    // bundled profile would open a look-alike character menu on these keys.
+    for (value, code, expected) in [("\\", kVK_ANSI_Backslash, "、"), ("~", kVK_ANSI_Grave, "~")] {
+      field.inserts.removeAll()
+      field.marks.removeAll()
+      let handled = c.key(value, flags: value == "~" ? .shift : [], code: UInt16(code))
+      print("Punctuation: \(scheme) \(value) handled=\(handled) inserts=\(field.inserts)")
+      precondition(handled && field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible)
+      checkEditor(expected)
+      clientResults.append([field.marks, field.inserts])
+    }
+    func select(_ input: String, _ expected: String, number: Int = 1) {
+      field.inserts.removeAll()
+      field.marks.removeAll()
+      for letter in input {
+        precondition(c.key(String(letter), flags: letter.isUppercase ? .shift : []))
+      }
+      let items = c.gridRows.first?.items.map(\.text) ?? []
+      print("Select: \(scheme) \(input) #\(number) \(items)")
+      precondition(field.inserts.isEmpty && items.indices.contains(number - 1))
+      precondition(items[number - 1].utf8.elementsEqual(expected.utf8))
+      let code = [kVK_Space, kVK_ANSI_2, kVK_ANSI_3][number - 1]
+      precondition(c.key(number == 1 ? " " : String(number), code: UInt16(code)))
+      precondition(field.inserts.count == 1 && field.inserts[0].utf8.elementsEqual(expected.utf8))
+      checkEditor(expected)
+      precondition(!c.hasActiveComposition && !panel.isVisible)
+      verifyComposition(.compositionCommit)
+    }
+    // Account for both ways a text client receives plain ASCII. The host
+    // inserts a key itself only when the input method returns unhandled.
+    select("nihao", "你好")
+    sharedRimeAPI.set_option(c.session, "ascii_mode", true)
+    field.inserts.removeAll()
+    field.marks.removeAll()
+    for letter in "Mac2026" {
+      if !c.key(String(letter), flags: letter.isUppercase ? .shift : []) {
+        field.insertText(String(letter), replacementRange: .empty)
+      }
+      precondition(!c.hasActiveComposition && !panel.isVisible)
+    }
+    precondition(field.inserts.joined() == "Mac2026")
+    checkEditor("Mac2026")
+    clientResults.append([field.marks, field.inserts])
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    select("shijie", "世界")
+    if scheme == "momonga_ice" {
+      select("compu", "computer", number: 3)
+      select("iPhone", "iPhone")
+      select("email", "email")
+      // Verify the complete Unicode sequence reaching the client, including
+      // variation selectors, joined glyphs, flags and keycaps.
+      select("kaixin", "😄", number: 2)
+      select("zhongguo", "🇨🇳", number: 2)
+      select("chengxuyuan", "👩‍💻", number: 3)
+      select("hongxin", "❤️", number: 2)
+      select("yi", "1️⃣", number: 2)
+      // Short English words can also be Pinyin. Return must preserve the
+      // exact spelling even when Space would choose a Chinese candidate.
+      for word in ["test", "app", "you"] {
+        field.inserts.removeAll()
+        field.marks.removeAll()
+        for letter in word { precondition(c.key(String(letter))) }
+        precondition(raw() == word && field.inserts.isEmpty)
+        precondition(c.key("\r", code: UInt16(kVK_Return)))
+        precondition(field.inserts == [word] && !c.hasActiveComposition && !panel.isVisible)
+        checkEditor(word)
+        verifyComposition(.compositionCommit)
+      }
+    }
+    print("AppKit client: \(scheme) \(editor.string)")
     c.deactivateServer(field)
     trace.append(.imeLeave)
     bridge.checkContinuousTrace(profile == "on" ? trace : nil)
-    precondition(clientResults.count == 8 + 9 * CandidateAppearance.Glass.allCases.count)
+    let extraIceCases = scheme == "momonga_ice" ? 11 : 0
+    precondition(clientResults.count == 14 + 9 * CandidateAppearance.Glass.allCases.count + extraIceCases)
     let data = try! JSONEncoder().encode(clientResults)
     try! data.write(to: SquirrelApp.userDir.appendingPathComponent("synthetic-client.json"))
     for suffix in [".x", ".u", ".commit", ".commit.insert"] {

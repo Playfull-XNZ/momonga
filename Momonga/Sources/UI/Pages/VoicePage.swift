@@ -36,7 +36,7 @@ struct VoicePage: View {
       }
 
       FormSection(L("触发方式", "Trigger Mode"), footer: settings.hotKeys.first(where: \.requiresHold)?.holdHint) {
-        HStack(spacing: 12) {
+        ChoiceTileRow {
           ForEach(TriggerMode.allCases) { mode in
             ChoiceTile(
               symbol: mode.symbol,
@@ -154,9 +154,9 @@ struct VoicePage: View {
                 SegmentOption(.mainScreen, L("主屏幕", "Main Screen")),
               ],
               size: .compact,
-              distribution: .fill
+              distribution: .equalFit
             )
-            .frame(width: 196)
+            .fixedSize(horizontal: true, vertical: false)
           }
           RowDivider(leading: 54)
           ToggleRow(

@@ -66,7 +66,7 @@ final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unche
     req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
     try await open(req, service: service, timeout: handshakeTimeout,
-                   initial: .string(try buildRunTaskJSON(model: model))) { [weak self] message in
+                   initial: { .string(try buildRunTaskJSON(model: model)) }) { [weak self] message in
       switch message {
       case .string(let text): self?.handleServerJSON(Data(text.utf8))
       case .data(let data): self?.handleServerJSON(data)

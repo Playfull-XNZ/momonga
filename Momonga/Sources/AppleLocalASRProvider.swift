@@ -86,7 +86,7 @@ final class AppleSpeechModelManager: ObservableObject {
     }
   }
 
-  func install(localeID: String, onComplete: (() -> Void)? = nil) {
+  func install(localeID: String) {
     guard activeInstallLocaleID == nil else { return }
     guard #available(macOS 26.0, *) else {
       lastError = L("Apple 本地听写需要 macOS 26 或更高版本", "Apple Dictation requires macOS 26 or later")
@@ -127,8 +127,8 @@ final class AppleSpeechModelManager: ObservableObject {
         if status == .installed {
           guard self.activeInstallID == runID else { return }
           let installed = await DictationTranscriber.installedLocales
+          guard self.activeInstallID == runID else { return }
           self.installedLocaleKeys = Set(installed.map { AppleSpeechLocaleOption.normalizedKey($0.identifier) })
-          onComplete?()
           return
         }
         if let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -142,8 +142,8 @@ final class AppleSpeechModelManager: ObservableObject {
         }
         guard self.activeInstallID == runID else { return }
         let installed = await DictationTranscriber.installedLocales
+        guard self.activeInstallID == runID else { return }
         self.installedLocaleKeys = Set(installed.map { AppleSpeechLocaleOption.normalizedKey($0.identifier) })
-        onComplete?()
       } catch is CancellationError {
         // Cancelled by user
       } catch {

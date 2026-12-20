@@ -54,31 +54,26 @@ final class SquirrelInstaller {
     print("Registered input source from \(SquirrelApp.appDir)")
   }
 
-  func enable(modes: [InputMode] = []) {
+  @discardableResult
+  func enable(modes: [InputMode] = [], parentOnly: Bool = false) -> Bool {
     var liveSources = fetchAllInputSources()
-    guard let parent = liveSources[Self.parentID] else { return }
-    let parentWasEnabled = getBool(for: parent, key: kTISPropertyInputSourceIsEnabled) == true
-    if !parentWasEnabled {
-      let error = TISEnableInputSource(parent)
-      print("Enable \(error == noErr ? "succeeds" : "fails") for input source: \(Self.parentID)")
+    guard let parent = liveSources[Self.parentID] else { return false }
+    if getBool(for: parent, key: kTISPropertyInputSourceIsEnabled) != true {
+      guard TISEnableInputSource(parent) == noErr else { return false }
+      if parentOnly { return true }
       liveSources = fetchAllInputSources()
       guard let updated = liveSources[Self.parentID],
-            getBool(for: updated, key: kTISPropertyInputSourceIsEnabled) == true else { return }
+            getBool(for: updated, key: kTISPropertyInputSourceIsEnabled) == true else { return false }
     }
-    let enabledInputModes = enabledModes(from: liveSources)
-    if !enabledInputModes.isEmpty && modes.isEmpty {
-      print("Enabled Momonga input sources: \(enabledInputModes.map { $0.rawValue })")
-      // Preserve manually enabled input modes.
-      return
-    }
+    if parentOnly || (modes.isEmpty && !enabledModes(from: liveSources).isEmpty) { return true }
     let modesToEnable = modes.isEmpty ? [.primary] : modes
+    var accepted = true
     for mode in modesToEnable {
-      if let inputSource = liveSources[mode.rawValue],
-         getBool(for: inputSource, key: kTISPropertyInputSourceIsEnabled) != true {
-        let error = TISEnableInputSource(inputSource)
-        print("Enable \(error == noErr ? "succeeds" : "fails") for input source: \(mode.rawValue)")
-      }
+      guard let inputSource = liveSources[mode.rawValue] else { accepted = false; continue }
+      if getBool(for: inputSource, key: kTISPropertyInputSourceIsEnabled) != true,
+         TISEnableInputSource(inputSource) != noErr { accepted = false }
     }
+    return accepted
   }
 
   func select(mode: InputMode? = nil) {

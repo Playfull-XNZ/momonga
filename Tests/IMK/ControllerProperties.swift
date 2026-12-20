@@ -28,6 +28,8 @@ final class IMKTextInput: NSObject {
   var rect = NSRect.zero
   var rectForIndex: ((Int) -> NSRect)?
   var hook: ((String) -> Void)?
+  var onMark: ((Any, NSRange, NSRange) -> Void)?
+  var onInsert: ((Any, NSRange) -> Void)?
   func bundleIdentifier() -> String? { queries += 1; hook?("bundle"); return bundle }
   func selectedRange() -> NSRange { hook?("selected"); return selection }
   func markedRange() -> NSRange { hook?("marked"); return marked }
@@ -45,11 +47,13 @@ final class IMKTextInput: NSObject {
     let value = (text as? NSAttributedString)?.string ?? (text as! String)
     precondition((0...value.utf16.count).contains(selectionRange.location))
     marks.append(value)
+    onMark?(text, selectionRange, replacementRange)
     hook?("preview")
   }
   func insertText(_ text: Any, replacementRange: NSRange) {
     let value = text as! String
     inserts.append(value)
+    onInsert?(text, replacementRange)
     if advanceOnInsert && selection.location != NSNotFound {
       selection = NSRange(location: selection.location + value.utf16.count, length: 0)
     }
@@ -108,6 +112,7 @@ final class IMKTextInput: NSObject {
       SquirrelInputController.checkLateSequences(delegate)
       try runPanelChecks(delegate)
       try SquirrelDictationBridge.checkIntegrated(delegate)
+      try SquirrelInputController.checkAppLanguage(delegate)
       #endif
     }
     if CommandLine.arguments.count == 2 {
@@ -156,6 +161,98 @@ final class IMKTextInput: NSObject {
 
 extension SquirrelInputController {
   #if PANEL_TESTS
+  // Opening the Apps view in Spotlight used to force English even with
+  // an empty app list. Exercise the old compiled config across an upgrade.
+  static func checkAppLanguage(_ app: SquirrelApplicationDelegate) throws {
+    let fm = FileManager.default, root = SquirrelApp.userDir
+    let shared = root.appendingPathComponent("shared/squirrel.yaml")
+    let custom = root.appendingPathComponent("squirrel.custom.yaml")
+    let factory = try Data(contentsOf: root.appendingPathComponent("factory.yaml"))
+    let spotlight = "com.apple.Spotlight"
+    let legacy = "config_version: '1.2'\napp_options:\n  \(spotlight): {ascii_mode: true}\n"
+    let optIn = "patch:\n  app_options/\(spotlight)/ascii_mode: true\n"
+    let api = sharedRimeAPI
+    func install(_ data: Data, age: TimeInterval, upgrade: Bool = false) throws {
+      app.shutdownRime()
+      try data.write(to: shared)
+      try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: shared.path)
+      if app.startRime(fullCheck: !upgrade) { api.join_maintenance_thread() }
+      app.loadSettings()
+      precondition(app.config?.isOpen == true)
+    }
+    try Data("patch:\n  ascii_composer/switch_key: {Shift_L: commit_code, Shift_R: inline_ascii}\n".utf8)
+      .write(to: root.appendingPathComponent("default.custom.yaml"))
+    try Data("patch:\n  engine/processors/@before 0: ascii_composer\n".utf8)
+      .write(to: root.appendingPathComponent("probe.custom.yaml"))
+    func shift(_ c: SquirrelInputController, code: Int = kVK_Shift) {
+      for modifiers in [NSEvent.ModifierFlags.shift, []] {
+        let e = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifiers, timestamp: 1,
+          windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))!
+        _ = c.handle(e, client: c.client)
+      }
+    }
+    func choose(_ ascii: Bool, _ c: SquirrelInputController) {
+      if api.get_option(c.session, "ascii_mode") != ascii { shift(c) }
+      precondition(api.get_option(c.session, "ascii_mode") == ascii, "Shift must select the requested language")
+    }
+    try install(Data(legacy.utf8), age: 120)
+    precondition(app.config?.getAppOptions(spotlight)["ascii_mode"] == true)
+    for step in 0...2 {
+      if step == 1 { try Data(optIn.utf8).write(to: custom) }
+      if step == 2 { try fm.removeItem(at: custom) }
+      try install(factory, age: 60, upgrade: step == 0)
+      for ascii in [false, true] {
+        let original = IMKTextInput(), other = IMKTextInput()
+        let c = make(original)
+        c.activateServer(original)
+        defer { c.deactivateServer(original); c.destroySession() }
+        choose(ascii, c)
+        for bundle in [spotlight, "com.apple.Terminal", "com.microsoft.VSCode", "com.alfredapp.Alfred", "org.vim.MacVim"] {
+          let optedIn = step == 1 && bundle == spotlight
+          other.bundle = bundle
+          c.deactivateServer(original)
+          c.activateServer(other)
+          precondition(api.get_option(c.session, "ascii_mode") == (ascii || optedIn), "Unexpected language in \(bundle)")
+          precondition(c.inlinePreedit == !["com.apple.Terminal", "org.vim.MacVim"].contains(bundle))
+          if bundle == "org.vim.MacVim" {
+            _ = c.processKey(UInt32(XK_Escape), modifiers: 0)
+            precondition(api.get_option(c.session, "ascii_mode") == ascii)
+          }
+          if optedIn {
+            let unidentified = IMKTextInput()
+            unidentified.bundle = ""
+            c.activateServer(unidentified)
+            precondition(api.get_option(c.session, "ascii_mode") == ascii, "Do not leak an app rule to an unidentified client")
+            c.activateServer(other)
+            precondition(api.get_option(c.session, "ascii_mode"))
+            choose(false, c)
+            c.activateServer(other)
+            precondition(!api.get_option(c.session, "ascii_mode"))
+          }
+          c.deactivateServer(other)
+          c.activateServer(original)
+          precondition(c.inlinePreedit && api.get_option(c.session, "ascii_mode") == ascii)
+        }
+        if !ascii {
+          precondition(c.key("x"))
+          shift(c, code: kVK_RightShift)
+          precondition(c.hasNonEmptyRimeInput && api.get_option(c.session, "ascii_mode"))
+        }
+        let second = make(other)
+        other.bundle = "test.other"
+        second.activateServer(other)
+        c.deactivateServer(original) // Old client leaves after the next one becomes active.
+        precondition(api.get_option(second.session, "ascii_mode") == ascii)
+        choose(!ascii, second)
+        second.deactivateServer(other)
+        c.activateServer(original)
+        precondition(api.get_option(c.session, "ascii_mode") != ascii)
+      }
+    }
+    app.config?.close()
+    print("App language: Spotlight upgrade, explicit opt-in, removal, return and terminal inline settings passed")
+  }
+
   static func checkDictationKeyboard(reset: () -> Void, send: (IMKRequest) -> IMKReply) {
     for streaming in [false, true] {
       for composing in [false, true] {

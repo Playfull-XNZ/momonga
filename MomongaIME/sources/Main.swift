@@ -49,6 +49,10 @@ struct SquirrelApp {
           installer.register()
           return true
         case "--enable-input-source":
+          if args.dropFirst(2).elementsEqual(["--parent-only"]) {
+            guard installer.enable(parentOnly: true) else { exit(1) }
+            return true
+          }
           if args.count > 2 {
             let modes = args[2...].map { SquirrelInstaller.InputMode(rawValue: $0) }.compactMap { $0 }
             if !modes.isEmpty {
@@ -56,7 +60,7 @@ struct SquirrelApp {
               return true
             }
           }
-          installer.enable()
+          guard installer.enable() else { exit(1) }
           return true
         case "--disable-input-source":
           if args.count > 2 {

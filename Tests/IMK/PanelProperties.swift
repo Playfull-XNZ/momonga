@@ -244,6 +244,20 @@ extension SquirrelInputController {
         precondition(!c.hasActiveComposition)
       }
     }
+    // Refreshing the same Rime page must preserve both the highlighted
+    // candidate and the cached caret. A page change steps exactly one row.
+    start()
+    let first = c.gridRows[0].items[0]
+    for row in [1, 2, 3, 2, 1, 0] {
+      precondition(c.page(up: c.gridActiveRow > row))
+      precondition(c.gridExpanded && c.gridActiveRow == row && c.gridActiveCol == 0)
+      precondition(c.key("", code: UInt16(kVK_RightArrow)))
+      let item = c.gridRows[row].items[1]
+      c.rimeUpdate()
+      precondition(c.gridActiveRow == row && c.gridActiveCol == 1 && c.gridRows[row].items[1] == item)
+      precondition(c.gridRows[0].items[0] == first && !events.contains("rect"))
+    }
+    c.commitComposition(a)
     for _ in 0...2 {
       start()
       for _ in 0...4 { c.scrollCapsuleGrid(down: true) }
@@ -279,10 +293,10 @@ extension SquirrelPanel {
       clientBundleID = bundle
       let start = NSRect(x: x, y: height - y - 10, width: 1, height: 20)
       let end = start.offsetBy(dx: width, dy: 0)
-      return shouldPlaceInlineRight(theme: activeTheme, startPos: start, endPos: end) { _ in
+      return inlineAnchor(for: bundle, start: start, end: end) { _ in
         calls += 1
         return windows
-      }
+      } != nil
     }
     let browser = "com.google.Chrome"
     for w in stride(from: CGFloat(1), through: 120, by: 5) {
@@ -295,11 +309,22 @@ extension SquirrelPanel {
     precondition(!probe(browser, 660, 244) && calls == 3)
     let start = NSRect(x: 660, y: height - 254, width: 1, height: 20)
     precondition(!needsEndPosition(for: browser, startPos: start, expanded: false))
-    cachedPlacementTime -= 2
+    cachedPlacement?.time -= 2
     precondition(needsEndPosition(for: browser, startPos: start, expanded: false))
     windows.append((NSRect(x: 600, y: 260, width: 220, height: 80), 1))
     precondition(probe(browser, 660, 244) && calls == 4)
     precondition(!probe(browser, 660, 344) && calls == 5)
+    // The cheap preflight and placement decision must agree. Only an
+    // uncached browser field needs to inspect window geometry.
+    let at = NSRect(x: 660, y: height - 354, width: 1, height: 20)
+    precondition(!needsEndPosition(for: browser, startPos: at, expanded: false))
+    for bundle in ["com.apple.Spotlight", "com.apple.Safari", "com.apple.Terminal"] {
+      precondition(!needsEndPosition(for: bundle, startPos: at, expanded: true))
+      let inline = probe(bundle, 120, 220)
+      let other = NSRect(x: 120, y: height - 230, width: 1, height: 20)
+      precondition(needsEndPosition(for: bundle, startPos: other, expanded: false) == inline)
+    }
+    precondition(calls == 6)
     for x: CGFloat in [-50000, 50000] {
       position = .init(x: x, y: x, width: 1, height: 18)
       currentScreen()
@@ -355,7 +380,7 @@ extension SquirrelPanel {
 
   private func checkInlineAnchors(_ present: () -> Void) {
     let bundle = clientBundleID
-    defer { clientBundleID = bundle; cachedPlacementKey = nil }
+    defer { clientBundleID = bundle; cachedPlacement = nil }
     let screen = screenRect
     let safe = screen.insetBy(dx: 6, dy: 6)
     let browser = "com.apple.Safari"
@@ -366,9 +391,7 @@ extension SquirrelPanel {
       position = start
       endPosition = NSRect(x: start.minX + dx, y: start.minY + dy, width: 0, height: start.height)
       clientBundleID = browser
-      cachedPlacementKey = PlacementKey(browser, start)
-      cachedPlacementTime = ProcessInfo.processInfo.systemUptime
-      cachedInlineRightResult = true
+      cachedPlacement = (PlacementKey(browser, start), ProcessInfo.processInfo.systemUptime, .addressBar)
       present()
       precondition(safe.contains(frame))
     }

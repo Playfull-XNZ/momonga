@@ -45,6 +45,7 @@ enum SyncTests {
     try put(export)
     let placeholder = directory.appendingPathComponent("peer/.other.userdb.txt.icloud")
     try put(placeholder)
+    try RimeSyncSafety.validate(userDir: user, syncDir: directory)
     var downloads: [URL] = []
     let pending = try? RimeSyncSnapshot.read(location, download: { downloads.append($0) })
     precondition(pending == nil && downloads.map(\.lastPathComponent) == [placeholder.lastPathComponent])
@@ -114,9 +115,15 @@ enum SyncTests {
     delegate.panel?.isVisible = false
     delegate.rimeAPI.busy = false
     let lock = user.appendingPathComponent(SquirrelICloudSync.lockFileName)
+    let sync = SquirrelICloudSync(delegate: delegate, idle: { true })
+    let paused = user.appendingPathComponent(".momonga-auto-sync-paused")
+    try put(paused, "")
+    sync.checkAndSyncIfNeeded()
+    try await wait { !sync.checking }
+    precondition(delegate.rimeAPI.calls == 0 && sync.progress.retryAfter == nil)
+    try fm.removeItem(at: paused)
     let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
     precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
-    let sync = SquirrelICloudSync(delegate: delegate, idle: { true })
     sync.checkAndSyncIfNeeded()
     try await wait { !sync.checking }
     precondition(delegate.rimeAPI.calls == 0 && sync.progress.retryAfter == nil)
@@ -133,6 +140,61 @@ enum SyncTests {
     reentrant.checkAndSyncIfNeeded()
     try await wait { !reentrant.checking }
     precondition(preparing && delegate.rimeAPI.calls == 0)
+  }
+
+  @MainActor
+  static func linkSafety() async throws {
+    // librime copies even unlisted *.txt and *.yaml files into its device
+    // backup. No sync entry point may forward a linked file to librime.
+    let outside = SquirrelApp.root.appendingPathComponent("outside.txt")
+    try put(outside, "synthetic")
+    let redirected = SquirrelApp.root.appendingPathComponent("redirected")
+    try fm.createSymbolicLink(at: redirected, withDestinationURL: directory)
+    defer { try? fm.removeItem(at: redirected) }
+    let fresh = directory.appendingPathComponent("new-folder")
+    try RimeSyncSafety.validate(userDir: user, syncDir: fresh)
+    precondition(!fm.fileExists(atPath: fresh.path))
+    for target in [redirected, redirected.appendingPathComponent("new-folder")] {
+      do {
+        try RimeSyncSafety.validate(userDir: user, syncDir: target)
+        preconditionFailure("Accepted a redirected sync destination")
+      } catch RimeSyncSafety.Issue.symbolicLink {}
+    }
+    for link in [
+      user.appendingPathComponent("note.txt"), user.appendingPathComponent(".extra.yaml"),
+      user.appendingPathComponent("other.userdb"), dbFile.deletingLastPathComponent().appendingPathComponent("LOCK"),
+      directory.appendingPathComponent("anotherDevice"), directory.appendingPathComponent("peer/other.userdb.txt"),
+      directory.appendingPathComponent("local/personal.dict.yaml")
+    ] {
+      try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+      defer { try? fm.removeItem(at: link) }
+      for quiet in [nil, true, false] {
+        let delegate = SquirrelApplicationDelegate()
+        let sync = SquirrelICloudSync(delegate: delegate, idle: { true })
+        if let quiet { sync.requestManualSync(quiet: quiet) }
+        else { sync.checkAndSyncIfNeeded() }
+        try await wait { delegate.rimeAPI.calls > 0 || (!sync.checking && !sync.manualQueued) }
+        precondition(delegate.rimeAPI.calls == 0, "Followed a link during sync: \(link.lastPathComponent)")
+      }
+    }
+    precondition((try? String(contentsOf: outside, encoding: .utf8)) == "synthetic")
+
+    // A user-requested menu sync remains available after removing a link,
+    // even if auto-sync has since been paused.
+    let paused = user.appendingPathComponent(".momonga-auto-sync-paused")
+    try put(paused, "")
+    defer { try? fm.removeItem(at: paused) }
+    let delegate = SquirrelApplicationDelegate()
+    let sync = SquirrelICloudSync(delegate: delegate, idle: { false })
+    sync.requestManualSync(quiet: true)
+    try await wait { !sync.manualQueued }
+    precondition(delegate.rimeAPI.calls == 0)
+    sync.requestManualSync(quiet: false)
+    try await wait { !sync.manualQueued }
+    precondition(delegate.rimeAPI.calls == 1)
+    sync.observeDeployment("start")
+    sync.observeDeployment("success")
+    precondition(!sync.checking)
   }
 
   @MainActor
@@ -177,8 +239,34 @@ enum SyncTests {
 
   @MainActor
   static func manualSyncTests() async throws {
+    let yaml = user.appendingPathComponent("installation.yaml")
+    let original = try String(contentsOf: yaml, encoding: .utf8)
+    // librime takes a tilde literally. Never validate an expanded path and
+    // then invoke the exporter with a relative path to a different folder.
+    for path in ["~/sync", "relative", "/", directory.appendingPathComponent("missing").path] {
+      let text = "installation_id: local\nsync_dir: \"\(path)\"\n"
+      try put(yaml, text)
+      let config = RimeSyncConfiguration(at: yaml)
+      precondition(config.path == path && config.directory == nil)
+      let delegate = SquirrelApplicationDelegate()
+      let sync = SquirrelICloudSync(delegate: delegate)
+      sync.requestManualSync(quiet: false)
+      try await wait { !sync.manualQueued }
+      precondition(delegate.rimeAPI.calls == 0)
+      let repaired = RimeSyncConfiguration.updating(text, directory: directory.path)
+      precondition(repaired == original)
+    }
+
     // Explicit sync also supports librime's default directory without iCloud.
-    try fm.removeItem(at: user.appendingPathComponent("installation.yaml"))
+    try fm.removeItem(at: yaml)
+    let local = user.appendingPathComponent("sync")
+    try fm.createSymbolicLink(at: local, withDestinationURL: directory)
+    let denied = SquirrelApplicationDelegate()
+    let redirected = SquirrelICloudSync(delegate: denied)
+    redirected.requestManualSync(quiet: false)
+    try await wait { !redirected.manualQueued }
+    precondition(denied.rimeAPI.calls == 0)
+    try fm.removeItem(at: local)
     let lock = user.appendingPathComponent(SquirrelICloudSync.lockFileName)
     let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
     precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
@@ -190,6 +278,14 @@ enum SyncTests {
     let sync = SquirrelICloudSync(delegate: delegate, idle: { false },
       isDictationActive: { dictating }, prepareForSync: { preparations += 1 },
       onLibrimeSyncEnded: { completions += 1 })
+    let paused = user.appendingPathComponent(".momonga-auto-sync-paused")
+    sync.requestManualSync(quiet: true)
+    try put(paused, "")
+    precondition(flock(fd, LOCK_UN) == 0)
+    try await wait { !sync.manualQueued }
+    precondition(preparations == 0 && delegate.rimeAPI.calls == 0)
+    try fm.removeItem(at: paused)
+    precondition(flock(fd, LOCK_EX | LOCK_NB) == 0)
     sync.requestManualSync(quiet: true)
     sync.requestManualSync(quiet: false)
     precondition(preparations == 0 && delegate.rimeAPI.calls == 0)
@@ -211,7 +307,8 @@ enum SyncTests {
     try await wait { flock(fd, LOCK_EX | LOCK_NB) == 0 }
     precondition(flock(fd, LOCK_UN) == 0)
 
-    for scenario in ["blocked", "stopped", "refused", "timeout", "failure", "success"] {
+    let unstarted = ["blocked", "cancelled", "stopped", "refused"]
+    for scenario in unstarted + ["timeout", "failure", "success"] {
       let client = SquirrelApplicationDelegate()
       client.panel?.isVisible = scenario == "blocked"
       client.rimeAPI.starts = scenario != "refused"
@@ -219,22 +316,60 @@ enum SyncTests {
       let manual = SquirrelICloudSync(delegate: client, timeout: 0.4, idle: { false },
         isDictationActive: { busy }, prepareForSync: { busy = scenario == "stopped" })
       manual.requestManualSync(quiet: true)
-      if scenario == "stopped" {
+      if scenario == "cancelled" || scenario == "stopped" {
+        if scenario == "stopped" { try await wait { busy } }
         manual.stop()
         busy = false
         try await Task.sleep(nanoseconds: 300_000_000)
-      } else if scenario == "blocked" {
-        try await wait { !manual.manualQueued }
-      } else if scenario != "refused" {
+      }
+      try await wait { !manual.manualQueued }
+      if !unstarted.contains(scenario) {
         precondition(client.suppressDeployNotifications && flock(fd, LOCK_EX | LOCK_NB) != 0)
         manual.observeDeployment("start")
         if scenario != "timeout" { manual.observeDeployment(scenario) }
         try await wait { !manual.isAwaitingCompletion }
       }
-      precondition(client.rimeAPI.calls == (["blocked", "stopped"].contains(scenario) ? 0 : 1))
+      precondition(client.rimeAPI.calls == (["blocked", "cancelled", "stopped"].contains(scenario) ? 0 : 1))
       precondition(!client.suppressDeployNotifications && manual.progress.retryAfter == nil)
       precondition(!manual.checking && !manual.manualQueued && flock(fd, LOCK_EX | LOCK_NB) == 0)
       precondition(flock(fd, LOCK_UN) == 0)
+    }
+  }
+
+  static func configuration() throws {
+    let root = SquirrelApp.root.appendingPathComponent("quoted", isDirectory: true)
+    let yaml = root.appendingPathComponent("installation.yaml")
+    for name in ["plain", "资料 #1", "Mac's", #"a"b"#, #"a\b"#, "trailing "] {
+      let dir = root.appendingPathComponent(name, isDirectory: true)
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      let single = "'" + dir.path.replacingOccurrences(of: "'", with: "''") + "'"
+      let double = "\"" + dir.path.replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+      for newline in ["\n", "\r\n"] {
+        let id = "installation_id : '中文' # device"
+        let untouched = "other: 'untouched # value'"
+        for keys in [[id], ["installation_id: old", id, "sync_dir: /old", "sync_dir : /stale"]] {
+          let text = ([untouched] + keys).joined(separator: newline)
+          let updated = RimeSyncConfiguration.updating(text, directory: dir.path)
+          precondition(updated.hasPrefix(untouched + newline + id + newline))
+          precondition(updated.components(separatedBy: newline).count == 4)
+          precondition(RimeSyncConfiguration.updating(updated, directory: dir.path) == updated)
+          try put(yaml, updated)
+          let read = SquirrelICloudSync.testConfiguration(root)
+          precondition(read?.installationId == "中文" && read?.syncDir.path == dir.path)
+        }
+      }
+      for path in [double, single] {
+        try put(yaml, "installation_id: '中文' # id\nsync_dir: \(path) # location\n")
+        let config = SquirrelICloudSync.testConfiguration(root)
+        guard config?.syncDir.path == dir.path && config?.installationId == "中文" else {
+          throw NSError(domain: "Quoted sync folder \(name) failed to resolve", code: 1)
+        }
+      }
+    }
+    for id in ["'   '", "' .hidden'", "' .. '", "''", "'.'", "'..'", "'../peer'", "id/peer"] {
+      try put(yaml, "installation_id: \(id)\nsync_dir: \(root.path)\n")
+      precondition(SquirrelICloudSync.testConfiguration(root) == nil)
     }
   }
 
@@ -242,8 +377,10 @@ enum SyncTests {
   static func main() async throws {
     try put(user.appendingPathComponent("installation.yaml"),
             "installation_id: local\nsync_dir: \"\(directory.path)\"\n")
+    try await Task.detached { try configuration() }.value
     try scanTests()
     try await gates()
+    try await linkSafety()
     try await lifecycleTests()
     try await manualSyncTests()
     print("Sync tests passed")
@@ -251,6 +388,7 @@ enum SyncTests {
 }
 
 extension SquirrelICloudSync {
+  static func testConfiguration(_ user: URL) -> RimeSyncLocation? { readSyncConfig(userDir: user) }
   var checking: Bool { checkID != nil }
   var manualQueued: Bool { pendingManual != nil }
   var timeoutForTest: TimeInterval { timeout }

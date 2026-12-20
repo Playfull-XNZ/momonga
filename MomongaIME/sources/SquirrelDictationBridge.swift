@@ -45,8 +45,9 @@ final class SquirrelDictationBridge {
     #if IMK_BRIDGE_TESTS
     var lostPreviewIDs: [IMKRequest.PreviewID] = []
     #endif
-    var focusLost = false
     var focusLostDetail: String?
+    var focusLost: Bool { focusLostDetail != nil }
+    var expectedSource: String { ownedSource ?? initialSource }
     var expiry: DispatchWorkItem?
     var pendingReply: Reply?
     var deferredCommit: (() -> Void)?
@@ -55,6 +56,10 @@ final class SquirrelDictationBridge {
       self.initialSource = initialSource
       self.request = request
       self.previousSource = previousSource
+    }
+
+    func isBound(to candidate: SquirrelInputController) -> Bool {
+      controller === candidate && clientID == candidate.dictationClientIdentity
     }
 
     func bind(_ controller: SquirrelInputController, freshActivation: Bool = false) {
@@ -349,7 +354,6 @@ final class SquirrelDictationBridge {
                                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     guard let s = session, pid != s.request.pid else { return }
     if now - s.request.issued < 0.12, !active, frontmostTarget()?.pid == s.request.pid { return }
-    s.focusLost = true
     s.focusLostDetail = "focus_lost_workspace(\(bundle ?? "pid_\(pid)"))"
     s.losePreview()
   }
@@ -405,12 +409,12 @@ final class SquirrelDictationBridge {
        let id = controller.dictationClientIdentity,
        matchesClient(controller.activeClientBundleID, for: s, freshActivation: true),
        session === s, activeController === controller, controller.dictationClientIdentity == id {
-      if s.controller !== controller || s.clientID != id {
+      if !s.isBound(to: controller) {
         s.handOff(to: controller)
       }
       // A replacement editor can receive the shortcut's modifier release
       // without another activateServer. Use the same wait as an activation.
-      if modifierEvent, s.controller === controller, s.clientID == id, controller.dictationClientIdentity == id {
+      if modifierEvent, s.clientID == id, s.isBound(to: controller) {
         scheduleSettledActivation(controller, for: s)
       }
     }
@@ -428,32 +432,20 @@ final class SquirrelDictationBridge {
     if session?.palette != nil { return }
     #endif
     if let s = session {
+      let replaced = s.clientID != nil && !s.isBound(to: controller)
       if s.inserting {
-        if s.clientID != nil,
-           s.controller !== controller || s.clientID != controller.dictationClientIdentity {
-          s.focusLost = true
-          s.focusLostDetail = "focus_lost_inserting"
+        if replaced { s.focusLostDetail = "focus_lost_inserting" }
+      } else if replaced {
+        if focusFailure(s) == nil, matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
+          s.handOff(to: controller)
+        } else {
+          s.handOff(to: nil)
+          guard session === s else { return }
+          recordBindingLoss(s)
         }
-      } else {
-        if s.clientID != nil,
-           s.controller !== controller || s.clientID != controller.dictationClientIdentity {
-          if focusFailure(s) == nil,
-             matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
-            s.handOff(to: controller)
-          } else {
-            s.handOff(to: nil)
-            guard session === s else { return }
-            if let failure = focusFailureWithDetail(s) {
-              s.focusLost = true
-              s.focusLostDetail = s.focusLostDetail ?? failure.detail
-            }
-          }
-        } else if s.clientID == nil, (s.request.switchNow || s.committing), activationCallback == nil {
-          if focusFailure(s) == nil,
-             matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
-            s.bind(controller, freshActivation: true)
-          }
-        }
+      } else if s.clientID == nil, (s.request.switchNow || s.committing), activationCallback == nil,
+                focusFailure(s) == nil, matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
+        s.bind(controller, freshActivation: true)
       }
 
       guard session === s else { return }
@@ -465,6 +457,12 @@ final class SquirrelDictationBridge {
         }
       }
     }
+  }
+
+  // Losing the editor proxy alone is recoverable. Only a lost session,
+  // secure input or a changed foreground target prevents a new binding.
+  private func recordBindingLoss(_ s: Session) {
+    if s.focusLostDetail == nil { s.focusLostDetail = localFocusFailure(s)?.detail }
   }
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
@@ -484,14 +482,10 @@ final class SquirrelDictationBridge {
     if let s = session, s.controller === controller {
       s.losePreview()
       if s.inserting && s.clientID != nil {
-        s.focusLost = true
         s.focusLostDetail = "focus_lost_inserting"
       } else {
         s.clearBinding()
-        if let failure = focusFailureWithDetail(s) {
-          s.focusLost = true
-          s.focusLostDetail = s.focusLostDetail ?? failure.detail
-        }
+        recordBindingLoss(s)
       }
     }
     if activeController === controller { activeController = nil }
@@ -500,14 +494,13 @@ final class SquirrelDictationBridge {
   func controllerDidInterruptDictation(_ controller: SquirrelInputController, detail: String = "focus_lost_key_interrupt") {
     guard let s = session else { return }
     if s.controller === controller || (s.controller == nil && activeController === controller) {
-      s.focusLost = true
       s.focusLostDetail = detail
       s.losePreview()
     }
   }
 
   func controllerDidClearPreview(_ controller: SquirrelInputController) {
-    guard let s = session, s.controller === controller, s.clientID == controller.dictationClientIdentity else { return }
+    guard let s = session, s.isBound(to: controller) else { return }
     s.losePreview()
   }
 
@@ -612,7 +605,7 @@ final class SquirrelDictationBridge {
   private func localFocusFailure(_ s: Session) -> (reason: String, detail: String)? {
     guard session === s else { return ("focus_changed", "session_replaced") }
     if isSecureInput() { return ("secure_input", "secure_input_os") }
-    guard !s.focusLost else { return ("focus_changed", s.focusLostDetail ?? "focus_lost") }
+    if let detail = s.focusLostDetail { return ("focus_changed", detail) }
     guard let target = frontmostTarget(), target.pid > 0, target.pid == s.request.pid else {
       return ("focus_changed", "front_pid_mismatch")
     }
@@ -929,97 +922,7 @@ final class SquirrelDictationBridge {
       return
     }
     if req.operation == .preview || req.operation == .refreshPreview {
-      // The loss notification may still be in transit when recording stops.
-      if req.operation == .refreshPreview && s.visiblePreviewID == nil {
-        reply(IMKReply(reason: "preview_deferred"))
-        return
-      }
-      guard s.request.switchNow else {
-        reply(.failure("focus_changed", detail: "preview_not_enabled"))
-        return
-      }
-      if req.issued <= s.lastPreview || s.previewing {
-        reply(IMKReply(ok: true, reason: "preview_skipped"))
-        return
-      }
-      guard socket.connected, req.valid else { return }
-
-      if s.controller == nil,
-         let ctrl = activeController,
-         ctrl.hasActiveClient,
-         matchesClient(ctrl.activeClientBundleID, for: s, freshActivation: false),
-         focusFailure(s, ctrl, freshActivation: false) == nil {
-        s.bind(ctrl, freshActivation: false)
-      }
-      guard let controller = s.controller, focusFailure(s, controller, freshActivation: s.boundFromFreshActivation) == nil else {
-        if let failure = focusFailureWithDetail(s) {
-          end(s)
-          reply(.failure(failure.reason, detail: failure.detail))
-        } else {
-          // Temporarily unbound mid same-app IMK proxy recycle: do NOT end the session so
-          // recording and final commit survive cleanly.
-          reply(IMKReply(ok: true, reason: "preview_deferred"))
-        }
-        return
-      }
-      s.lastPreview = req.issued
-      s.previewing = true
-      if !s.controllerPrepared {
-        controller.prepareForDictation()
-        if self.session === s, s.controller === controller {
-          s.controllerPrepared = true
-        }
-        if self.session !== s || s.committing {
-          s.previewing = false
-          let deferred = (self.session === s) ? s.deferredCommit : nil
-          s.deferredCommit = nil
-          reply(.failure("focus_changed", detail: "preview_superseded_by_commit"))
-          deferred?()
-          return
-        }
-        guard socket.connected, req.valid else {
-          s.previewing = false
-          return
-        }
-        if focusFailure(s, controller, freshActivation: s.boundFromFreshActivation) != nil {
-          s.previewing = false
-          if let failure = focusFailureWithDetail(s) {
-            end(s)
-            reply(.failure(failure.reason, detail: failure.detail))
-          } else {
-            reply(IMKReply(ok: true, reason: "preview_deferred"))
-          }
-          return
-        }
-      }
-      let updated = controller.updateDictationMarkedText(req.text, policy: s.hostPolicy, canConfirmWebDraft: {
-        // A cancelled preview can still own the mark that the final must replace.
-        self.currentInputSourceID() == (s.ownedSource ?? s.initialSource)
-          && self.focusFailure(s, controller) == nil && s.controller === controller
-          && s.clientID == controller.dictationClientIdentity
-      }) {
-        self.focusFailure(s, controller, freshActivation: s.boundFromFreshActivation) == nil
-          && socket.connected && req.valid && !s.committing
-      }
-      s.previewing = false
-      if self.session !== s || s.committing {
-        let deferred = (self.session === s) ? s.deferredCommit : nil
-        s.deferredCommit = nil
-        reply(.failure("focus_changed", detail: "preview_superseded_by_commit"))
-        deferred?()
-        return
-      }
-      guard updated, !s.focusLost, s.controller === controller, s.clientID == controller.dictationClientIdentity else {
-        if let failure = focusFailureWithDetail(s) {
-          end(s)
-          reply(.failure(failure.reason, detail: failure.detail))
-        } else {
-          reply(IMKReply(ok: true, reason: "preview_deferred"))
-        }
-        return
-      }
-      s.visiblePreviewID = req.text.isEmpty ? nil : req.previewID
-      reply(IMKReply())
+      preview(req, for: s, socket: socket, reply: reply)
       return
     }
 
@@ -1037,6 +940,89 @@ final class SquirrelDictationBridge {
     }
   }
 
+  private func preview(_ req: IMKRequest, for s: Session, socket: IMKSocket, reply: Reply) {
+    // An IMK call can replace the editor without changing the app. Keep the
+    // session for a final commit unless focus itself was lost.
+    func deferPreview() {
+      if let failure = localFocusFailure(s) {
+        end(s)
+        reply(.failure(failure.reason, detail: failure.detail))
+      } else {
+        reply(IMKReply(ok: true, reason: "preview_deferred"))
+      }
+    }
+
+    // Preparation and marked-text writes both reenter IMK. A nested commit
+    // must run exactly once, after we release ownership of the preview.
+    func superseded() -> Bool {
+      guard session !== s || s.committing else { return false }
+      s.previewing = false
+      let deferred = session === s ? s.deferredCommit : nil
+      s.deferredCommit = nil
+      reply(.failure("focus_changed", detail: "preview_superseded_by_commit"))
+      deferred?()
+      return true
+    }
+
+    // The loss notification may still be in transit when recording stops.
+    if req.operation == .refreshPreview && s.visiblePreviewID == nil {
+      reply(IMKReply(reason: "preview_deferred"))
+      return
+    }
+    guard s.request.switchNow else {
+      reply(.failure("focus_changed", detail: "preview_not_enabled"))
+      return
+    }
+    if req.issued <= s.lastPreview || s.previewing {
+      reply(IMKReply(ok: true, reason: "preview_skipped"))
+      return
+    }
+    guard socket.connected, req.valid else { return }
+
+    if s.controller == nil,
+       let ctrl = activeController,
+       ctrl.hasActiveClient,
+       matchesClient(ctrl.activeClientBundleID, for: s, freshActivation: false),
+       focusFailure(s, ctrl, freshActivation: false) == nil {
+      s.bind(ctrl, freshActivation: false)
+    }
+    guard let controller = s.controller, focusFailure(s, controller) == nil else {
+      deferPreview()
+      return
+    }
+    s.lastPreview = req.issued
+    s.previewing = true
+    if !s.controllerPrepared {
+      controller.prepareForDictation()
+      if session === s, s.controller === controller { s.controllerPrepared = true }
+      if superseded() { return }
+      guard socket.connected, req.valid else {
+        s.previewing = false
+        return
+      }
+      guard focusFailure(s, controller) == nil else {
+        s.previewing = false
+        deferPreview()
+        return
+      }
+    }
+    let updated = controller.updateDictationMarkedText(req.text, policy: s.hostPolicy, canConfirmWebDraft: {
+      // A cancelled preview can still own the mark that the final must replace.
+      self.currentInputSourceID() == s.expectedSource
+        && self.focusFailure(s, controller) == nil && s.isBound(to: controller)
+    }) {
+      self.focusFailure(s, controller) == nil && socket.connected && req.valid && !s.committing
+    }
+    s.previewing = false
+    if superseded() { return }
+    guard updated, !s.focusLost, s.isBound(to: controller) else {
+      deferPreview()
+      return
+    }
+    s.visiblePreviewID = req.text.isEmpty ? nil : req.previewID
+    reply(IMKReply())
+  }
+
   // A manual switch may bypass deactivateServer. Observe changes without
   // polling TIS for every partial, and check once at the write boundary.
   func inputSourceDidChange() {
@@ -1044,10 +1030,9 @@ final class SquirrelDictationBridge {
           let source = currentInputSourceID() else { return }
     if pendingRestore?.ownedSource != source { pendingRestore = nil }
     if returningSource?.borrowed != source { returningSource = nil }
-    guard let s = session, source != (s.ownedSource ?? s.initialSource) else { return }
+    guard let s = session, source != s.expectedSource else { return }
     s.ownedSource = nil
     guard !s.focusLost else { return }
-    s.focusLost = true
     s.focusLostDetail = "input_source_changed"
     if !s.inserting { s.handOff(to: nil) }
   }
@@ -1056,7 +1041,7 @@ final class SquirrelDictationBridge {
     s.pendingReply = reply
     guard canContinue(s, request, socket, reply) else { return }
     guard let source = currentInputSourceID(), !source.isEmpty,
-          source == (s.ownedSource ?? s.initialSource) else {
+          source == s.expectedSource else {
       failAcquire(s, reason: "focus_changed", detail: "input_source_changed", reply: reply)
       return
     }
@@ -1130,7 +1115,7 @@ final class SquirrelDictationBridge {
     let activation = lastActivationUptime
     activationCallback = { [weak self, weak existing] activated in
       guard let self, self.canContinue(s, request, socket, reply) else { return }
-      guard let source = self.currentInputSourceID(), source == (s.ownedSource ?? s.initialSource) else {
+      guard let source = self.currentInputSourceID(), source == s.expectedSource else {
         self.failAcquire(s, reason: "focus_changed", detail: "input_source_changed", reply: reply)
         return
       }
@@ -1224,7 +1209,7 @@ final class SquirrelDictationBridge {
     // A nested callback may have already reactivated the very same proxy.
     // Recheck its live range instead of waiting for another notification.
     if let live = matchingClient(s) {
-      if live !== s.controller || live.dictationClientIdentity != s.clientID {
+      if !s.isBound(to: live) {
         s.handOff(to: live)
       }
       finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
@@ -1269,8 +1254,7 @@ final class SquirrelDictationBridge {
 
     let policy = s.hostPolicy
     let result = controller.insertDictationText(request.text, policy: policy, beginWrite: { phase in
-      guard self.currentInputSourceID() == (s.ownedSource ?? s.initialSource) else {
-        s.focusLost = true
+      guard self.currentInputSourceID() == s.expectedSource else {
         s.focusLostDetail = "input_source_changed"
         s.ownedSource = nil
         return false
@@ -1312,7 +1296,7 @@ final class SquirrelDictationBridge {
   ) {
     guard session === s else { return }
     let policy = s.hostPolicy
-    let source = s.ownedSource ?? s.initialSource
+    let source = s.expectedSource
     let confirmed = anchor.confirmed(by: controller, text: request.text, policy: policy) {
       // A manual source switch can precede its notification, even during
       // the synchronous calls to the editor. Never query a retired client.

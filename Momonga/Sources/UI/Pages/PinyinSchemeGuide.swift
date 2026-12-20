@@ -1,14 +1,5 @@
 import SwiftUI
 
-struct PinyinSchemeGuide: View {
-  var canApply = true
-  var pending: Binding<Bool> = .constant(false)
-
-  var body: some View {
-    PinyinSchemeRow(canApply: canApply, guided: true, pending: pending)
-  }
-}
-
 struct GuideChoiceCard: View {
   let symbol: String
   let title: String

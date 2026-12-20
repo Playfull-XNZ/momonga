@@ -13,6 +13,21 @@ struct SpeechGuideDraft: Equatable {
     doubaoAuthMode = settings.doubaoAuthMode
   }
 
+  /// A download only gates confirmation of that exact local model or language.
+  func canConfirm(installingLocale: String?, installingModel: String?,
+                  appleReady: (String) -> Bool, modelReady: (String) -> Bool) -> Bool {
+    switch provider {
+    case .appleSpeech:
+      if let installingLocale,
+         AppleSpeechLocaleOption.matchesLocale(localeID, in: [AppleSpeechLocaleOption.normalizedKey(installingLocale)]) {
+        return false
+      }
+      return appleReady(localeID)
+    case .qwenMLX: return installingModel != modelID && modelReady(modelID)
+    default: return true
+    }
+  }
+
   func applying(to settings: AppSettings) -> AppSettings {
     var result = settings
     result.asrProvider = provider
@@ -50,7 +65,7 @@ extension AppSettings {
   }
 }
 
-private enum SpeechChoice: CaseIterable {
+enum SpeechChoice: CaseIterable {
   case apple, mlx, service
 
   init(_ provider: ASRProviderKind) {
@@ -72,7 +87,7 @@ private enum SpeechChoice: CaseIterable {
   var title: String {
     switch self {
     case .apple: return L("Apple 本地听写", "Apple Dictation")
-    case .mlx: return L("本地模型", "On-Device Models")
+    case .mlx: return L("本地模型", "Local Models")
     case .service: return L("云端服务", "Cloud")
     }
   }
@@ -89,23 +104,23 @@ private enum SpeechChoice: CaseIterable {
     switch self {
     case .apple: return L("系统内置，实时离线", "Built-in live dictation")
     case .mlx: return L("完全离线，支持中英混合", "Offline bilingual models")
-    case .service: return L("高精度识别，无需下载模型", "High accuracy, no downloads")
+    case .service: return L("无需下载模型", "No model download")
     }
   }
 
   var benefit: String {
     switch self {
-    case .apple: return L("由 macOS 实时离线转写，无需配置密钥。", "Live on-device macOS transcription; no API key.")
+    case .apple: return L("音频留在本机，无需密钥。", "Audio stays on this Mac. No API key needed.")
     case .mlx: return L("音频仅在本机处理，可选 Qwen3-ASR 或 Whisper。", "Audio stays on this Mac via Qwen3-ASR or Whisper.")
-    case .service: return L("豆包语音与阿里云百炼支持低延迟实时转写，内存占用低。", "Fast live transcription via Doubao or DashScope.")
+    case .service: return L("豆包、百炼支持实时转写。", "Live dictation with Doubao or DashScope.")
     }
   }
 
   var tradeoff: String {
     switch self {
-    case .apple: return L("需 macOS 26 或更高版本，首次使用须下载语言包。", "Requires macOS 26+ and a one-time language pack.")
-    case .mlx: return L("需要下载模型文件，录音结束后一次性转写。", "Requires a download; transcribes after recording.")
-    case .service: return L("音频将发送至所选服务商，可能按用量计费。", "Audio is sent to your provider; usage fees may apply.")
+    case .apple: return L("首次使用需下载语言包。", "Download a language pack before first use.")
+    case .mlx: return L("需下载模型，录音结束后转写。", "Download first. Text appears after recording.")
+    case .service: return L("音频将发送至所选服务商，可能按用量计费。", "Your provider receives audio and may charge fees.")
     }
   }
 }
@@ -148,7 +163,6 @@ struct SpeechModelGuide: View {
   @State private var requestedLocale: String?
 
   private var choice: SpeechChoice { SpeechChoice(draft.provider) }
-  private var isDownloading: Bool { apple.activeInstallLocaleID != nil || mlx.activeInstallModelID != nil }
 
   var body: some View {
     let proposal = draft.applying(to: settings)
@@ -162,7 +176,7 @@ struct SpeechModelGuide: View {
             audience: option.audience, benefit: option.benefit, tradeoff: option.tradeoff,
             selected: choice == option, compact: true
           ) { select(option) }
-          .disabled(isDownloading || (option == .apple && !apple.isOSSupported) || (option == .mlx && !ASRProviderKind.supportsMLX))
+          .disabled((option == .apple && !apple.isOSSupported) || (option == .mlx && !ASRProviderKind.supportsMLX))
         }
       }
       .fixedSize(horizontal: false, vertical: true)
@@ -208,7 +222,6 @@ struct SpeechModelGuide: View {
           ForEach(AppleSpeechLocaleOption.catalog) { item in Text(item.title).tag(item.id) }
         }
         .fixedSize()
-        .disabled(apple.activeInstallLocaleID != nil)
         Spacer(minLength: 0)
         if apple.isInstalled(draft.localeID) {
           installed
@@ -223,8 +236,8 @@ struct SpeechModelGuide: View {
       if let error = apple.lastError, requestedLocale == draft.localeID {
         ResultLine(ok: false, text: error)
       } else if !apple.isInstalled(draft.localeID) && apple.activeInstallLocaleID == nil {
-        detail(L("请先安装所选语言包后继续。普通话语音建议选择“简体中文”，同时支持识别常用英文词汇。",
-                 "Install the selected language pack to continue. Choose Chinese (Simplified) for Mandarin; common English terms are also recognized."))
+        detail(L("听写前需安装语言包。普通话请选择“简体中文”，也能识别常用英文。",
+                 "Install a language pack for dictation. For Mandarin, choose Chinese (Simplified)."))
       } else {
         detail(L("普通话语音建议选择“简体中文”，同时支持识别常用英文词汇。",
                  "Choose Chinese (Simplified) for Mandarin; common English terms are also recognized."))
@@ -247,7 +260,6 @@ struct SpeechModelGuide: View {
           }
         }
         .fixedSize()
-        .disabled(mlx.activeInstallModelID != nil)
         Spacer(minLength: 0)
         if state == .ready {
           installed

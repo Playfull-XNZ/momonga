@@ -64,7 +64,7 @@ swiftc -Osize -D MOMONGA_PALETTE_PILOT \
   -framework Carbon \
   -framework UserNotifications \
   -framework QuartzCore \
-  "$SRC"/*.swift \
+  "$ROOT/Momonga/Sources/RimeSyncConfiguration.swift" "$SRC"/*.swift \
   -o "$OUT"
 
 echo "==> Verifying ObjC controller class name matches Info.plist (${EXEC_NAME}.SquirrelInputController)..."

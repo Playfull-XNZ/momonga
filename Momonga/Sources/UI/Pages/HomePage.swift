@@ -70,12 +70,21 @@ struct HomePage: View {
     let result = index.read(coordinator.history, query: query)
     Group {
       if coordinator.history.isEmpty {
-        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, inputMethodStatus: inputMethodStatus)
+        ReadyPage(coordinator: coordinator, nav: nav, ledger: ledger, inputMethodStatus: inputMethodStatus,
+                  clearCopies: { confirmClearHistory = true })
       } else {
         feed(result)
       }
     }
     .onAppear(perform: refreshRuntimeStatus)
+    .alert(L("清空全部听写记录？", "Clear All Dictation History?"), isPresented: $confirmClearHistory) {
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("清空记录", "Clear History"), role: .destructive) {
+        coordinator.clearHistory()
+      }
+    } message: {
+      Text(L("将永久删除本机记录和恢复副本，用量统计不受影响。", "All local entries and recovery copies will be deleted permanently. Usage totals are kept."))
+    }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refreshRuntimeStatus()
     }
@@ -96,6 +105,7 @@ struct HomePage: View {
 
   private func feed(_ result: HistoryIndex.Result) -> some View {
     let filtered = result.filtered
+    let choices = [PolishMode.light, .smart, .custom].map { PolishChoice(mode: $0, settings: coordinator.settings) }
     let totalPages = max(1, (filtered.count + pageSize - 1) / pageSize)
     let summary = summary(todayCount: result.today, chars: result.characters)
     return Page(
@@ -126,7 +136,7 @@ struct HomePage: View {
           SearchBox(text: $query, prompt: L("搜索记录或应用", "Search history or apps"), size: .regular)
 
           Menu {
-            Toggle(L("退出后清空记录", "Clear History on Quit"), isOn: Binding(
+            Toggle(L("仅存内存（立即删除磁盘记录）", "Memory Only (Deletes Saved History Now)"), isOn: Binding(
               get: { !coordinator.settings.persistHistoryToDisk },
               set: { clear in coordinator.updateSettings { $0.persistHistoryToDisk = !clear } }
             ))
@@ -178,10 +188,10 @@ struct HomePage: View {
                     RecordRow(
                       record: record,
                       currency: coordinator.settings.displayCurrency,
-                      canRepolish: coordinator.settings.dictationEnabled,
+                      repolishChoices: choices,
                       onCopy: coordinator.copyText,
                       onDelete: { withAnimation(.snappy) { coordinator.deleteRecord(record) } },
-                      onRepolish: { mode in _ = await coordinator.repolishRecord(record.id, mode: mode) },
+                      onRepolish: { choice in _ = await coordinator.repolishRecord(record.id, choice: choice) },
                       onRestoreOriginal: { coordinator.restoreOriginalText(for: record.id) },
                       onDismissPolishError: { coordinator.clearPolishError(for: record.id) },
                       onAddTerm: { term in coordinator.addPersonalTerm(term, syncToRime: true) }
@@ -201,7 +211,7 @@ struct HomePage: View {
             HStack(spacing: 6) {
               Image(systemName: "lock")
                 .font(.system(size: 10.5, weight: .medium))
-              Text(L("记录仅临时保留，退出后清空", "History is temporary and cleared on quit"))
+              Text(L("临时记录退出后清空，重新开启保存只影响新记录", "Temporary entries clear on quit. Turning saving back on applies to new entries only."))
                 .font(.rowDetail)
             }
             .foregroundStyle(.tertiary)
@@ -217,15 +227,6 @@ struct HomePage: View {
       if currentPage > pages { currentPage = pages }
     }
     .onDisappear { index = HistoryIndex() }
-    .alert(L("清空全部听写记录？", "Clear All Dictation History?"), isPresented: $confirmClearHistory) {
-      Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("清空记录", "Clear History"), role: .destructive) {
-        coordinator.clearHistory()
-      }
-    } message: {
-      let count = coordinator.history.count
-      Text(L("将永久删除全部 \(count) 条本地记录，用量统计不受影响。", count == 1 ? "This permanently deletes 1 local entry. Usage totals are kept." : "This permanently deletes all \(count) local entries. Usage totals are kept."))
-    }
   }
 
   private func goToPage(_ target: Int, totalPages: Int) {
@@ -414,10 +415,10 @@ struct HomePage: View {
 struct RecordRow: View {
   let record: DictationRecord
   let currency: BillingCurrency
-  let canRepolish: Bool
+  let repolishChoices: [PolishChoice]
   let onCopy: (String) -> Bool
   let onDelete: () -> Void
-  let onRepolish: (PolishMode) async -> Void
+  let onRepolish: (PolishChoice) async -> Void
   let onRestoreOriginal: () -> Void
   let onDismissPolishError: () -> Void
   let onAddTerm: (String) -> Bool
@@ -704,13 +705,7 @@ struct RecordRow: View {
 
           HStack(spacing: 2) {
             Menu {
-              Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }.disabled(!canRepolish)
-              Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }.disabled(!canRepolish)
-              Button(L("自定义整理", "Custom Polish")) { triggerRepolish(.custom) }.disabled(!canRepolish)
-              if hasRaw {
-                Divider()
-                Button(L("恢复原文", "Restore Original"), action: onRestoreOriginal)
-              }
+              repolishMenu
             } label: {
               Group {
                 if repolishing {
@@ -837,13 +832,7 @@ struct RecordRow: View {
         Button(L("复制原文", "Copy Original")) { copy(record.rawText) }
       }
       Menu(L("重新整理", "Repolish")) {
-        Button(L("轻度整理", "Light Polish")) { triggerRepolish(.light) }.disabled(!canRepolish)
-        Button(L("智能整理", "Smart Polish")) { triggerRepolish(.smart) }.disabled(!canRepolish)
-        Button(L("自定义整理", "Custom Polish")) { triggerRepolish(.custom) }.disabled(!canRepolish)
-        if hasRaw {
-          Divider()
-          Button(L("恢复原文", "Restore Original"), action: onRestoreOriginal)
-        }
+        repolishMenu
       }
       Button(L("加入个人词典…", "Add to Dictionary…")) {
         openAddTermPopover()
@@ -858,12 +847,22 @@ struct RecordRow: View {
     showAddTermPopover = true
   }
 
-  private func triggerRepolish(_ mode: PolishMode) {
-    guard !repolishing else { return }
-    repolishing = true
-    Task {
-      await onRepolish(mode)
-      repolishing = false
+  @ViewBuilder private var repolishMenu: some View {
+    ForEach(repolishChoices, id: \.mode) { choice in
+      Button(choice.title) {
+        guard !repolishing else { return }
+        repolishing = true
+        Task {
+          await onRepolish(choice)
+          repolishing = false
+        }
+      }
+      .disabled(!choice.canRepolish || repolishing)
+    }
+    if hasRaw {
+      Divider()
+      Button(L("恢复原文", "Restore Original"), action: onRestoreOriginal)
+        .disabled(repolishing)
     }
   }
 }
@@ -964,6 +963,7 @@ private struct ReadyPage: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject var ledger: UsageLedgerStore
   let inputMethodStatus: InputMethodStatus
+  let clearCopies: () -> Void
   @ObservedObject private var qwenModels = QwenLocalModelManager.shared
   @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
   @State private var practice = ""
@@ -1003,6 +1003,7 @@ private struct ReadyPage: View {
     if !settings.dictationEnabled { return L("听写已关闭", "Dictation Off") }
     if settings.asrProvider.isLocal, let reason = ASRProviderKind.onDeviceUnavailableReason { return reason }
     if coordinator.micAuthStatus != .authorized { return L("需要麦克风权限", "Microphone Access Required") }
+    if qwenModels.requiresSelection(settings) { return L("需选择模型", "Choose a Model") }
     if inputMethodStatus.showsWarning { return L("小飞鼠输入法未运行", "Momonga Input Method Not Running") }
     return L("准备就绪", "Ready")
   }
@@ -1015,6 +1016,15 @@ private struct ReadyPage: View {
       CostSummaryButton(coordinator: coordinator, ledger: ledger)
     } content: {
       VStack(alignment: .leading, spacing: 20) {
+        if coordinator.hasHistoryCopies {
+          Card {
+            SettingRow(title: L("有未清除的记录文件", "History files remain on disk"),
+                       detail: L("清空记录会同时删除恢复副本。", "Clearing history also removes recovery copies."),
+                       icon: "doc.badge.ellipsis") {
+              Button(L("清空记录…", "Clear History…"), role: .destructive, action: clearCopies)
+            }
+          }
+        }
         if !settings.dictationEnabled {
           Card {
             SettingRow(
@@ -1054,9 +1064,9 @@ private struct ReadyPage: View {
                 coordinator.updateSettings { $0.persistHistoryToDisk = false }
               } label: {
                 if !settings.persistHistoryToDisk {
-                  Label(L("退出后清空", "Cleared on Quit"), systemImage: "checkmark")
+                  Label(L("仅在内存保留", "Keep in Memory"), systemImage: "checkmark")
                 } else {
-                  Text(L("退出后清空", "Cleared on Quit"))
+                  Text(L("仅在内存保留", "Keep in Memory"))
                 }
               }
             } label: {
@@ -1217,25 +1227,38 @@ private struct ReadyPage: View {
   }
 }
 
-private struct PipelineRow: View {
+struct PipelineRow: View {
   let step: String
   let symbol: String
   let value: String
   let action: () -> Void
   @State private var hovering = false
 
+  private var heading: some View {
+    Text(step).font(.rowTitle).foregroundStyle(.secondary).fixedSize()
+  }
+
+  private var detail: some View {
+    Text(value).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
+  }
+
   var body: some View {
     Button(action: action) {
-      HStack(spacing: 12) {
+      HStack(spacing: 8) {
         RowIcon(symbol: symbol)
-        Text(step)
-          .font(.rowTitle)
-          .foregroundStyle(.secondary)
-        Spacer(minLength: 8)
-        Text(value)
-          .font(.system(size: 13, weight: .medium))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 0) {
+            heading
+            Spacer(minLength: 8)
+            detail.fixedSize()
+          }
+          VStack(alignment: .leading, spacing: 2) {
+            heading
+            detail.fixedSize(horizontal: false, vertical: true)
+          }
+          .padding(.vertical, 5)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         Image(systemName: "chevron.right")
           .font(.system(size: 10, weight: .semibold))
           .foregroundStyle(.tertiary)
@@ -1530,10 +1553,9 @@ enum SystemLinks {
     }
   }
 
-  static func openKeyboardSettings() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
-      NSWorkspace.shared.open(url)
-    }
+  @discardableResult static func openKeyboardSettings() -> Bool {
+    guard let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") else { return false }
+    return NSWorkspace.shared.open(url)
   }
 
   static func openAppleIntelligenceSettings() {

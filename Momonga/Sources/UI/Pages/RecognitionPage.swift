@@ -34,7 +34,7 @@ struct RecognitionPage: View {
           SpeechModelComparison()
             .transition(reduceMotion ? .identity : .opacity)
         }
-        HStack(spacing: 12) {
+        ChoiceTileRow {
           ChoiceTile(
             symbol: "cloud",
             title: L("云端识别", "Cloud"),
@@ -70,18 +70,11 @@ struct RecognitionPage: View {
           LocalASRSettings(coordinator: coordinator)
         }
       } else {
-        CloudASRSettings(coordinator: coordinator, nav: nav)
+        CloudASRSettings(coordinator: coordinator)
       }
     }
     .animation(ChoiceTile.selectionAnimation(reduceMotion: reduceMotion), value: settings.asrProvider)
-    .onAppear {
-      if settings.asrProvider.isLocal {
-        lastLocalProvider = settings.asrProvider
-      } else {
-        lastCloudProvider = settings.asrProvider
-      }
-    }
-    .onChange(of: settings.asrProvider) { _, newValue in
+    .onChange(of: settings.asrProvider, initial: true) { _, newValue in
       if newValue.isLocal {
         lastLocalProvider = newValue
       } else {
@@ -106,7 +99,6 @@ extension DictationCoordinator {
 
 private struct CloudASRSettings: View {
   @ObservedObject var coordinator: DictationCoordinator
-  let nav: NavigationModel
   @State private var showAdvanced = false
   @State private var probe = EndpointProbe()
   @State private var result: (ok: Bool, text: String)?
@@ -479,15 +471,16 @@ enum LocalModelPolicy {
     return installed ? .installed : .available
   }
 
-  static func canActivateDownload(_ settings: AppSettings, busy: Bool, hasActiveModel: Bool) -> Bool {
-    settings.dictationEnabled && settings.asrProvider.isLocal && !busy && !hasActiveModel
+  @MainActor static func remove(_ id: String, coordinator: DictationCoordinator, manager: QwenLocalModelManager) {
+    guard !coordinator.isRecording, !coordinator.isProcessing else { return }
+    manager.uninstall(modelID: id)
   }
 
-  static func afterRemoval(_ id: String, from settings: AppSettings, installed: [String], appleAvailable: Bool)
-    -> (provider: ASRProviderKind, model: String)? {
-    guard settings.asrProvider == .qwenMLX, settings.qwenModelID == id else { return nil }
-    if let model = installed.first(where: { $0 != id }) { return (.qwenMLX, model) }
-    return appleAvailable ? (.appleSpeech, settings.qwenModelID) : nil
+  static func removalMessage(active: Bool) -> String {
+    let files = L("删除最后一个模型会一并移除运行环境。",
+                  "Deleting the last model also removes its runtime.")
+    guard active else { return files }
+    return L("删除后，请重新安装或选择其他模型再听写。", "To dictate again, reinstall this model or choose another. ") + files
   }
 }
 
@@ -503,19 +496,6 @@ private struct LocalASRSettings: View {
   private var selectedAppleLocale: String { settings.appleSpeechLocale.isEmpty ? "zh_CN" : settings.appleSpeechLocale }
 
   private var busy: Bool { coordinator.isRecording || coordinator.isProcessing }
-
-  private var hasInstalledActiveLocalEngine: Bool {
-    let current = coordinator.settings
-    switch current.asrProvider {
-    case .appleSpeech:
-      let locale = current.appleSpeechLocale.isEmpty ? "zh_CN" : current.appleSpeechLocale
-      return appleSpeech.isOSSupported && appleSpeech.isInstalled(locale)
-    case .qwenMLX:
-      return modelManager.isInstalled(current.qwenModelID)
-    default:
-      return false
-    }
-  }
 
   private struct IdleUnloadOption: Hashable {
     let minutes: Int
@@ -557,10 +537,7 @@ private struct LocalASRSettings: View {
               coordinator.updateSettings { $0.asrProvider = .appleSpeech }
             },
             onInstall: {
-              appleSpeech.install(localeID: selectedAppleLocale) {
-                guard LocalModelPolicy.canActivateDownload(settings, busy: busy, hasActiveModel: hasInstalledActiveLocalEngine) else { return }
-                coordinator.updateSettings { $0.asrProvider = .appleSpeech }
-              }
+              appleSpeech.install(localeID: selectedAppleLocale)
             },
             onCancel: {
               appleSpeech.cancelInstall()
@@ -592,13 +569,7 @@ private struct LocalASRSettings: View {
               }
             },
             onInstall: {
-              modelManager.install(modelID: option.id) {
-                guard LocalModelPolicy.canActivateDownload(settings, busy: busy, hasActiveModel: hasInstalledActiveLocalEngine) else { return }
-                coordinator.updateSettings {
-                  $0.asrProvider = .qwenMLX
-                  $0.qwenModelID = option.id
-                }
-              }
+              modelManager.install(modelID: option.id)
             },
             onCancel: {
               modelManager.cancelInstall()
@@ -725,23 +696,13 @@ private struct LocalASRSettings: View {
     ) {
       Button(L("取消", "Cancel"), role: .cancel) { pendingUninstall = nil }
       Button(L("删除模型", "Delete Model"), role: .destructive) {
-        guard let opt = pendingUninstall, !busy else { return }
+        guard let opt = pendingUninstall else { return }
         pendingUninstall = nil
-        modelManager.uninstall(modelID: opt.id)
-        guard modelManager.isUninstalling(opt.id) else { return }
-        let installed = QwenModelOption.catalog.map(\.id).filter(modelManager.isInstalled)
-        if let fallback = LocalModelPolicy.afterRemoval(opt.id, from: settings, installed: installed,
-                                                       appleAvailable: appleSpeech.isOSSupported && appleSpeech.isInstalled(selectedAppleLocale)) {
-          coordinator.updateSettings {
-            $0.asrProvider = fallback.provider
-            $0.qwenModelID = fallback.model
-          }
-        }
+        LocalModelPolicy.remove(opt.id, coordinator: coordinator, manager: modelManager)
       }
       .disabled(busy)
     } message: {
-      Text(L("将删除此模型的本地文件。删除最后一个模型时，运行环境也会一并移除。",
-             "Deletes the model files and removes the runtime if this is the last model."))
+      Text(LocalModelPolicy.removalMessage(active: !isAppleActive && pendingUninstall?.id == selectedModelID))
     }
   }
 
@@ -777,7 +738,7 @@ private struct LocalASRSettings: View {
     case .ready: return L("已安装，当前未占用内存", "Installed · Not using memory")
     case .downloaded: return L("完成安装后即可离线使用", "Finish setup to use the downloaded model")
     case .incomplete: return L("修复模型后即可离线使用", "Repair the model to use it offline")
-    case .missing: return L("安装任意模型即可离线使用", "Install a model to dictate offline")
+    case .missing: return L("请选择已安装的模型，或安装所选模型", "Choose an installed model or install the selected one")
     }
   }
 }
@@ -817,15 +778,9 @@ private struct AppleDictationRow: View {
                   .font(.rowDetail)
                   .foregroundStyle(.secondary)
                   .lineLimit(1)
-                if let progress = installProgress {
-                  ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .controlSize(.small)
-                } else {
-                  ProgressView()
-                    .progressViewStyle(.linear)
-                    .controlSize(.small)
-                }
+                ProgressView(value: installProgress)
+                  .progressViewStyle(.linear)
+                  .controlSize(.small)
               }
               .padding(.trailing, 8)
             } else {
@@ -958,15 +913,9 @@ struct QwenModelRow: View {
               .foregroundStyle(.secondary)
               .monospacedDigit()
               .lineLimit(1)
-            if let progress = installProgress {
-              ProgressView(value: progress)
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            } else {
-              ProgressView()
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            }
+            ProgressView(value: installProgress)
+              .progressViewStyle(.linear)
+              .controlSize(.small)
           }
           .padding(.trailing, 8)
         } else {

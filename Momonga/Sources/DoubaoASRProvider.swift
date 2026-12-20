@@ -5,6 +5,7 @@ import Foundation
 // Resource IDs: volc.seedasr.sauc.duration (hourly) / volc.seedasr.sauc.concurrent (concurrent)
 final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendable {
   private let settings: AppSettings
+  private let consent: DictationConsent
   private let apiKey: String
   private let appKey: String
   private let accessKey: String
@@ -12,8 +13,9 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
   private var latestText: String = ""
   private var serverAudioDurationMs: Int?
 
-  init(settings: AppSettings, credential: (KeychainAccount) -> String = KeychainStore.get) {
+  init(settings: AppSettings, consent: DictationConsent = .init(), credential: (KeychainAccount) -> String = KeychainStore.get) {
     self.settings = settings
+    self.consent = consent
     self.apiKey = credential(settings.doubaoAccount(.doubaoApiKey))
     self.appKey = credential(settings.doubaoAccount(.doubaoAppKey))
     self.accessKey = credential(settings.doubaoAccount(.doubaoAccessKey))
@@ -50,7 +52,7 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
     }
 
     try await open(req, service: service, timeout: handshakeTimeout,
-                   initial: .data(try buildFullClientRequestFrame())) { [weak self] message in
+                   initial: { .data(try buildFullClientRequestFrame()) }) { [weak self] message in
       switch message {
       case .data(let data): self?.handleServerBinaryFrame(data)
       case .string(let text): self?.parseResponseJSON(Data(text.utf8), isLastPacket: false)
@@ -90,7 +92,7 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
       "model_name": "bigmodel",
       "enable_itn": true,
       "enable_punc": settings.doubaoAutoPunctuation,
-      "enable_ddc": settings.shouldEnableDoubaoDDC,
+      "enable_ddc": consent.allowsPolish && settings.shouldEnableDoubaoDDC,
       "show_utterances": true
     ]
     if settings.doubaoEnableNonstream && (settings.doubaoService?.url.path ?? "").contains("bigmodel_async") {
@@ -102,7 +104,7 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
     if !tableID.isEmpty {
       corpus["boosting_table_id"] = tableID
     }
-    let hotwords = settings.cloudTerms
+    let hotwords = consent.applying(to: settings).cloudTerms
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .prefix(50)

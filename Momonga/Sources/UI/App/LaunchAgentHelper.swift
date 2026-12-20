@@ -25,7 +25,24 @@ enum LaunchAgentHelper {
   }
 
   static func isEnabled(in home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
-    FileManager.default.fileExists(atPath: plistURL(in: home).path)
+    enabledArguments(in: home) != nil
+  }
+
+  // Only refresh a recognized, enabled login item. Never turn an unreadable,
+  // disabled or unrelated plist into a new login preference.
+  private static func enabledArguments(in home: URL) -> (path: String, abandon: Bool)? {
+    let url = plistURL(in: home)
+    guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+          info.isRegularFile == true, info.isSymbolicLink == false,
+          let data = try? Data(contentsOf: url),
+          let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+          plist["Label"] as? String == label, plist["RunAtLoad"] as? Bool == true,
+          plist["Disabled"] == nil || plist["Disabled"] as? Bool == false,
+          plist["Program"] == nil,
+          let args = plist["ProgramArguments"] as? [String], args.count == 2,
+          args[0].hasPrefix("/"), args[0] == executablePath || args[0].hasSuffix(".app/Contents/MacOS/Momonga"),
+          args[1] == "--background" else { return nil }
+    return (args[0], plist["AbandonProcessGroup"] as? Bool == true)
   }
 
   private static func xmlEscaped(_ value: String) -> String {
@@ -36,13 +53,8 @@ enum LaunchAgentHelper {
   }
 
   static func refreshExecutablePathIfNeeded(in home: URL = FileManager.default.homeDirectoryForCurrentUser) {
-    let url = plistURL(in: home)
-    guard let data = try? Data(contentsOf: url) else { return }
-    let expected = "<string>\(xmlEscaped(executablePath))</string>"
-    let existing = String(data: data, encoding: .utf8) ?? ""
-    let parsed = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
-    let hasAbandonProcessGroup = (parsed?["AbandonProcessGroup"] as? Bool) == true
-    if !existing.contains(expected) || !hasAbandonProcessGroup {
+    guard let item = enabledArguments(in: home) else { return }
+    if item.path != executablePath || !item.abandon {
       _ = writePlist(in: home)
     }
   }

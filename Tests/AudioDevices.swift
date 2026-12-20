@@ -14,6 +14,11 @@ enum Device {
   static var events: [String] = []
   static var writes = 0
   static var bound: [AudioDeviceID] = []
+  static var inputs: [AudioDeviceID] = [9]
+  static var defaultInput: AudioDeviceID = 4
+  static var rejectBind = false
+  static var wrongBinding = false
+  static var reusedDeviceID = false
   static var failStart = false
   static var onPrepare: (() -> Void)?
   static var onInputNode: (() -> Void)?
@@ -32,7 +37,7 @@ func AudioObjectIsPropertySettable(_ id: UInt32, _ address: UnsafePointer<AudioO
 
 func AudioObjectGetPropertyDataSize(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
                                     _ n: UInt32, _ query: UnsafeRawPointer?, _ size: UnsafeMutablePointer<UInt32>) -> OSStatus {
-  size.pointee = 4
+  size.pointee = address.pointee.mSelector == kAudioHardwarePropertyDevices ? UInt32(4 * Device.inputs.count) : 4
   return noErr
 }
 
@@ -41,12 +46,17 @@ func AudioObjectGetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObje
                                 _ data: UnsafeMutableRawPointer) -> OSStatus {
   switch address.pointee.mSelector {
   case kAudioHardwarePropertyDefaultOutputDevice: data.storeBytes(of: Device.output, as: UInt32.self)
-  case kAudioHardwarePropertyDefaultInputDevice: data.storeBytes(of: 4, as: UInt32.self)
-  case kAudioHardwarePropertyDevices: data.storeBytes(of: 9, as: UInt32.self)
-  case kAudioDevicePropertyTransportType: data.storeBytes(of: kAudioDeviceTransportTypeVirtual, as: UInt32.self)
+  case kAudioHardwarePropertyDefaultInputDevice: data.storeBytes(of: Device.defaultInput, as: UInt32.self)
+  case kAudioHardwarePropertyDevices:
+    for (i, device) in Device.inputs.enumerated() { data.storeBytes(of: device, toByteOffset: i * 4, as: UInt32.self) }
+  case kAudioDevicePropertyTransportType:
+    let transport = id == 9 ? kAudioDeviceTransportTypeVirtual :
+      id == 7 ? kAudioDeviceTransportTypeBuiltIn : kAudioDeviceTransportTypeUSB
+    data.storeBytes(of: transport, as: UInt32.self)
   case kAudioDevicePropertyDeviceIsAlive: data.storeBytes(of: 1, as: UInt32.self)
   case kAudioDevicePropertyDeviceUID, kAudioDevicePropertyDeviceNameCFString:
-    data.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee = .passRetained("fixture" as CFString)
+    let uid = id == 9 && !Device.reusedDeviceID ? "fixture" : "input-\(id)"
+    data.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee = .passRetained(uid as CFString)
   case kAudioDevicePropertyMute: data.storeBytes(of: Device.muted ? 1 : 0, as: UInt32.self)
   case kAudioHardwareServiceDeviceProperty_VirtualMainVolume: data.storeBytes(of: Device.volume, as: Float.self)
   default: preconditionFailure("Unexpected selector")
@@ -67,20 +77,32 @@ func AudioUnitSetProperty(_ unit: String, _ key: UInt32, _ scope: UInt32, _ bus:
                           _ device: UnsafePointer<UInt32>, _ size: UInt32) -> OSStatus {
   Device.bound.append(device.pointee)
   Device.events.append("bind")
+  return Device.rejectBind ? -1 : noErr
+}
+
+func AudioUnitGetProperty(_ unit: String, _ key: UInt32, _ scope: UInt32, _ bus: UInt32,
+                          _ device: UnsafeMutablePointer<UInt32>, _ size: UnsafeMutablePointer<UInt32>) -> OSStatus {
+  precondition(key == kAudioOutputUnitProperty_CurrentDevice)
+  device.pointee = Device.wrongBinding ? 19 : (Device.bound.last ?? Device.defaultInput)
   return noErr
 }
 
 final class AVAudioInputNode {
   let audioUnit: String? = "fixture"
+  private(set) var tapped = false
   func outputFormat(forBus: Int) -> AVAudioFormat {
     AVAudioFormat(standardFormatWithSampleRate: Device.rate, channels: 1)!
   }
   func installTap(onBus: Int, bufferSize: Int, format: AVAudioFormat?, block: (AVAudioPCMBuffer, AVAudioTime) -> Void) {
     precondition(format == nil && Device.rate > 0)
+    precondition(!tapped, "Installed a second tap without removing the first")
+    tapped = true
     Device.events.append("tap")
   }
   func removeTap(onBus: Int) {
     precondition(Device.events.last == "stop")
+    precondition(tapped, "Removed a tap twice after a failed configuration change")
+    tapped = false
     Device.events.append("remove")
   }
 }
@@ -119,6 +141,64 @@ final class DispatchSourceTimer {
 }
 
 extension AudioRecorder {
+  @MainActor static func checkSelectionOwnership() async throws {
+    let probe = AudioRecorder()
+    var failures: [String] = []
+    for inputs: [AudioDeviceID] in [[9], [4], [4, 7], [9, 7], [7, 4, 9]] {
+      Device.inputs = inputs
+      Device.defaultInput = inputs[0]
+      for failure in 0...2 {
+        Device.rejectBind = failure == 1
+        Device.wrongBinding = failure == 2
+        for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
+          for uid in ["", "input-4", "missing", "fixture"] {
+            let requested: AudioDeviceID?
+            switch preference {
+            case .preferBuiltIn: requested = inputs.contains(7) ? 7 : (inputs[0] == 4 ? 4 : nil)
+            case .specific: requested = inputs.first { ($0 == 9 ? "fixture" : "input-\($0)") == uid }
+            case .systemDefault: requested = nil
+            }
+            Device.events = []
+            Device.bound = []
+            let mayStart = preference == .systemDefault || (requested != nil && failure == 0)
+            do {
+              try await probe.start(preference: preference, preferredUID: uid)
+              if !mayStart || probe.boundDevice?.deviceID != requested || probe.activeDeviceID != (requested ?? inputs[0]) {
+                failures.append("\(preference) \(uid) \(inputs) failure=\(failure)")
+              }
+              probe.stop()
+            } catch {
+              precondition(!mayStart && !Device.events.contains("tap") && !Device.events.contains("start"))
+              precondition(probe.engine == nil && !error.localizedDescription.isEmpty)
+            }
+          }
+        }
+      }
+    }
+    Device.inputs = [9]
+    Device.defaultInput = 4
+    Device.rejectBind = false
+    Device.wrongBinding = false
+    precondition(failures.isEmpty, "Unexpected microphone selection in \(failures.count) cases: \(failures.prefix(3))")
+    for failure in 0..<3 {
+      var errors = 0
+      probe.onDeviceError = { _, _ in errors += 1 }
+      Device.rate = 48000
+      try await probe.start(preference: .specific, preferredUID: "fixture")
+      let engine = probe.engine!
+      Device.rate = 16000
+      Device.rejectBind = failure == 0
+      Device.wrongBinding = failure == 1
+      Device.reusedDeviceID = failure == 2
+      NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+      precondition(errors == 1 && !engine.isRunning && probe.engine == nil && !engine.inputNode.tapped)
+      Device.rejectBind = false
+      Device.wrongBinding = false
+      Device.reusedDeviceID = false
+    }
+    print("Microphone selection: missing UID, virtual default, built-in priority, failed bind, readback and recovery passed")
+  }
+
   @MainActor static func checkStartup() async throws {
     // Some devices can stall in AVAudioEngine.inputNode before tap installation.
     // The main queue must keep handling shortcut releases during that call.
@@ -204,6 +284,7 @@ extension AudioRecorder {
           if ready { precondition(recorder.configuredInputFormat?.sampleRate == nextRate) }
           precondition(Device.events.filter { $0 == "tap" }.count == (nextRate > 0 ? 2 : 1))
           recorder.stop()
+          precondition(!engine.inputNode.tapped)
           let events = Device.events
           NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
           precondition(events == Device.events && recorder.configChangeObserver == nil)
@@ -291,6 +372,7 @@ extension VolumeDucker {
 
 @main enum AudioDevices {
   static func main() async throws {
+    try await AudioRecorder.checkSelectionOwnership()
     try await AudioRecorder.checkStartup()
     try await AudioRecorder.checkDevices()
     VolumeDucker.checkLevels()

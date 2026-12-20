@@ -73,8 +73,30 @@ struct SettingsStore {
   static let shared = Self()
   let appSupportDir = FileManager.default.temporaryDirectory
 }
+// Setup state is exercised in the core suite. Keep this archive fixture isolated
+// from the system keyboard and the user's typing preferences.
+struct PinyinPlan {
+  let choice: PinyinScheme?
+  let includeGrammar: Bool
+}
+struct TypingChanges: Codable, Equatable {
+  let scheme: PinyinScheme?
+}
+enum InputMethodStartup {
+  enum Failure: Error { case unavailable }
+  @MainActor static func ensureRunning() async throws -> Int32 {
+    preconditionFailure("Archive tests must not start the input method")
+  }
+}
 struct RimeConfigManager {
   static let shared = Self()
+  enum IMKInstallState { case ready }
+  func imkInstallState() -> IMKInstallState {
+    preconditionFailure("Archive tests must not inspect the system keyboard")
+  }
+  func applyTyping(_ changes: TypingChanges, ready: @escaping @MainActor () async -> Bool) async -> Bool {
+    preconditionFailure("Archive tests must not apply typing preferences")
+  }
   func isWanxiangInstalled() -> Bool { false }
   func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
     let personal = root.appendingPathComponent("personal.dict.yaml")
@@ -407,7 +429,8 @@ try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encod
 print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode normalization and rollback tests passed")
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
-  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
+  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
+  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
 # Replace LaunchServices (`open` and `lsregister`) with local stubs.

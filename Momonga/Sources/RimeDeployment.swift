@@ -31,12 +31,13 @@ enum RimeDirectoryLock {
 
   /// Acquires an exclusive advisory `flock(LOCK_EX)` on `<directory>/.momonga-rime.lock`.
   /// Reentrant on the same thread and serialized across threads in the same process.
-  static func withLock<T>(at directory: URL, _ body: () throws -> T) throws -> T {
+  static func withLock<T>(at directory: URL, wait: Bool = true, _ body: () throws -> T) throws -> T {
     let dir = directory.standardizedFileURL
     let key = dir.appendingPathComponent(lockFilename).path
     let slot = registry.slot(for: key)
 
-    slot.mutex.lock()
+    if wait { slot.mutex.lock() }
+    else if !slot.mutex.try() { throw POSIXError(.EAGAIN) }
     defer { slot.mutex.unlock() }
 
     if slot.depth == 0 {
@@ -45,7 +46,7 @@ enum RimeDirectoryLock {
       guard fd >= 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
       }
-      while flock(fd, LOCK_EX) != 0 {
+      while flock(fd, wait ? LOCK_EX : (LOCK_EX | LOCK_NB)) != 0 {
         let err = errno
         if err == EINTR { continue }
         _ = close(fd)

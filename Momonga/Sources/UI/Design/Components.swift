@@ -790,6 +790,35 @@ struct StatusPill: View {
   }
 }
 
+/// A new result owns its full display interval, even when its text repeats.
+@MainActor @Observable
+final class RowFeedback {
+  private(set) var result: (ok: Bool, text: String)?
+  @ObservationIgnored private var dismissal: Task<Void, Never>?
+
+  @discardableResult
+  func show(_ ok: Bool, _ text: String, duration: Duration = .seconds(4)) -> Task<Void, Never> {
+    dismissal?.cancel()
+    withAnimation(.snappy) { result = (ok, text) }
+    let task = Task { [weak self] in
+      do { try await Task.sleep(for: duration) } catch { return }
+      guard !Task.isCancelled else { return }
+      withAnimation(.snappy) { self?.result = nil }
+    }
+    dismissal = task
+    return task
+  }
+
+  @ViewBuilder func row(minHeight: CGFloat = 38) -> some View {
+    if let result {
+      RowDivider(leading: 0)
+      ResultLine(ok: result.ok, text: result.text)
+        .padding(.horizontal, Metrics.rowInset)
+        .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+    }
+  }
+}
+
 /// Transient inline feedback (test results, sync results).
 struct ResultLine: View {
   let ok: Bool
@@ -830,7 +859,16 @@ struct SelectionMark: View {
   }
 }
 
-/// Large selectable tile used for provider / mode / trigger choices.
+/// Let the longest caption determine the height of every choice in the row.
+struct ChoiceTileRow<Content: View>: View {
+  @ViewBuilder let content: Content
+
+  var body: some View {
+    HStack(spacing: 12) { content }
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
 struct ChoiceTile: View {
   let symbol: String
   let title: String
@@ -878,7 +916,7 @@ struct ChoiceTile: View {
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 12)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .background {
         ZStack {
           shape

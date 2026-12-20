@@ -11,7 +11,7 @@ if [[ ${1:-} == --continuous-input ]]; then
   bash Tests/Dictionary/prepare-pinyin.sh "$work"
 fi
 src=MomongaIME/sources
-sources=()
+sources=(Momonga/Sources/RimeSyncConfiguration.swift)
 for f in "$src"/*.swift; do
   case "$f" in
     */Main.swift|*/SquirrelDictationBridge.swift|*/SquirrelInputController.swift|*/SquirrelApplicationDelegate.swift|*/SquirrelPanel.swift) ;;
@@ -47,6 +47,7 @@ if [[ ${1:-} == --continuous-input ]]; then
   done
   exit 0
 fi
+cp "$fw/../SharedSupport/squirrel.yaml" "$work/factory.yaml"
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/test" "$work"
 swiftc -parse-as-library "$root/Tests/IMK/WebEditorTests.swift" -o "$work/web-editor"
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/web-editor" "$root/Tests/IMK/Fixtures/SafariDictation.html"

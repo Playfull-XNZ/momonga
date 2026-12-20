@@ -49,9 +49,8 @@ final class SquirrelPanel: NSPanel {
       line = (start.midY / 12).rounded()
     }
   }
-  private var cachedPlacementKey: PlacementKey?
-  private var cachedInlineRightResult = false
-  private var cachedPlacementTime: TimeInterval = 0
+  private enum InlineAnchor { case caret, addressBar }
+  private var cachedPlacement: (key: PlacementKey, time: TimeInterval, anchor: InlineAnchor?)?
 
   var position: NSRect
   var endPosition: NSRect = .zero
@@ -213,29 +212,8 @@ final class SquirrelPanel: NSPanel {
     if isVisible { orderOut(nil) }
   }
 
-  /// Avoid extra IMK XPC end-of-preedit queries when the capsule is known to place below the line.
   func needsEndPosition(for bundleID: String, startPos: NSRect, expanded: Bool) -> Bool {
-    guard !expanded, startPos.height > 0 else { return false }
-    switch activeTheme.capsulePlacement {
-    case .below:
-      return false
-    case .inlineRight:
-      return true
-    case .auto:
-      if isLauncherBundle(bundleID) {
-        return true
-      }
-      guard isBrowserBundle(bundleID) else {
-        return false
-      }
-      let now = ProcessInfo.processInfo.systemUptime
-      let key = PlacementKey(bundleID, startPos)
-      if key == cachedPlacementKey,
-         now - cachedPlacementTime < 1.2 {
-        return cachedInlineRightResult
-      }
-      return true
-    }
+    !expanded && startPos.height > 0 && inlineAnchor(for: bundleID, start: startPos) != nil
   }
 
   // IMK can report slightly different line heights for adjacent glyphs.
@@ -358,14 +336,6 @@ private extension SquirrelPanel {
     "company.thebrowser.dia"
   ]
 
-  func isLauncherBundle(_ bundleID: String) -> Bool {
-    Self.launcherBundlePrefixes.contains { bundleID.hasPrefix($0) }
-  }
-
-  func isBrowserBundle(_ bundleID: String) -> Bool {
-    Self.browserBundlePrefixes.contains { bundleID.hasPrefix($0) }
-  }
-
   private typealias BrowserWindow = (rect: CGRect, layer: Int)
 
   private static func browserWindows(_ clientBundleID: String) -> [BrowserWindow]? {
@@ -392,89 +362,52 @@ private extension SquirrelPanel {
     return ownerWindows
   }
 
-  private func shouldPlaceInlineRight(
-    theme: CapsuleStyle, startPos: NSRect, endPos: NSRect,
+  /// Without an end rect this is a preflight. Only an uncached browser field
+  /// needs a second IMK query before we can resolve its window geometry.
+  private func inlineAnchor(
+    for bundleID: String, start: NSRect, end: NSRect? = nil,
     windows: (String) -> [BrowserWindow]? = SquirrelPanel.browserWindows
-  ) -> Bool {
-    switch theme.capsulePlacement {
-    case .below:
-      return false
-    case .inlineRight:
-      return endPos.height > 0
-    case .auto:
-      guard endPos.height > 0 else { return false }
+  ) -> InlineAnchor? {
+    if let end, end.height <= 0 { return nil }
+    switch activeTheme.capsulePlacement {
+    case .below: return nil
+    case .inlineRight: return .caret
+    case .auto: break
+    }
+    if Self.launcherBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) { return .caret }
+    guard Self.browserBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) else { return nil }
+    let now = ProcessInfo.processInfo.systemUptime
+    let key = PlacementKey(bundleID, start)
+    if let cachedPlacement, cachedPlacement.key == key, now - cachedPlacement.time < 1.2 {
+      return cachedPlacement.anchor
+    }
+    guard let end else { return .addressBar }
+    let screens = NSScreen.screens
+    guard let height = (screens.first { $0.frame.origin == .zero } ?? screens.first)?.frame.height,
+          height > 0, let ownerWindows = windows(bundleID) else { return nil }
+    let inline = Self.isAddressBar(start: start, end: end, height: height, windows: ownerWindows)
+    let anchor: InlineAnchor? = inline ? .addressBar : nil
+    cachedPlacement = (key, now, anchor)
+    return anchor
+  }
 
-      // Spotlight and floating launchers expand results directly underneath.
-      if isLauncherBundle(clientBundleID) {
-        return true
-      }
+  private static func isAddressBar(start: NSRect, end: NSRect, height: CGFloat, windows: [BrowserWindow]) -> Bool {
+    let caret = CGPoint(x: end.maxX, y: height - end.midY)
+    let host = windows.first { rect, layer in
+      layer == 0 && rect.width >= 260 && rect.height >= 120 && rect.contains(caret)
+    }?.rect
+    if let host, (12...108).contains(caret.y - host.minY) { return true }
 
-      // Only probe WindowServer geometry for browsers (address bar / omnibox popover).
-      // All other apps place cleanly below the caret with zero WindowServer IPC.
-      guard isBrowserBundle(clientBundleID) else {
-        return false
-      }
-
-      let now = ProcessInfo.processInfo.systemUptime
-      let key = PlacementKey(clientBundleID, startPos)
-      if key == cachedPlacementKey,
-         now - cachedPlacementTime < 1.2 {
-        return cachedInlineRightResult
-      }
-
-      let primaryHeight = (NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first)?.frame.height ?? 0
-      guard primaryHeight > 0 else { return false }
-
-      let caretQuartzX = endPos.maxX
-      let caretQuartzMidY = primaryHeight - endPos.midY
-      let caretQuartzBottom = primaryHeight - endPos.minY
-
-      guard let ownerWindows = windows(clientBundleID) else { return false }
-      var hostWindowIndex: Int?
-      var hostWindowRect: CGRect?
-      for (idx, window) in ownerWindows.enumerated() {
-        let (rect, layer) = window
-        if layer == 0 && rect.width >= 260 && rect.height >= 120 &&
-           rect.contains(CGPoint(x: caretQuartzX, y: caretQuartzMidY)) {
-          hostWindowRect = rect
-          hostWindowIndex = idx
-          break
-        }
-      }
-
-      var hasPopupBelowCaret = false
-      for (idx, win) in ownerWindows.enumerated() {
-        if idx == hostWindowIndex { continue }
-        let rect = win.rect
-        // Restrict popup detection to elevated-layer windows or compact popovers nested horizontally
-        // within the host browser window, avoiding false positives on normal sibling browser windows.
-        let isPopupWindow = win.layer > 0 || (hostWindowRect.map { host in
-          rect.minX >= host.minX - 16 && rect.maxX <= host.maxX + 16 &&
-          rect.width < host.width * 0.9 && rect.height <= 460
-        } ?? false)
-        guard isPopupWindow else { continue }
-
-        let verticalGap = rect.minY - caretQuartzBottom
-        let horizontalOverlap = rect.minX <= endPos.maxX + 40 && rect.maxX >= startPos.minX - 40
-        if rect.height >= 36 && verticalGap >= -8 && verticalGap <= 44 && horizontalOverlap {
-          hasPopupBelowCaret = true
-          break
-        }
-      }
-
-      var placeRight = hasPopupBelowCaret
-      // Browser address bar band at the top of the browser window (tabs + toolbar).
-      if !placeRight, let hostRect = hostWindowRect {
-        let offsetFromTop = caretQuartzMidY - hostRect.minY
-        if offsetFromTop >= 12 && offsetFromTop <= 108 {
-          placeRight = true
-        }
-      }
-
-      cachedPlacementKey = key
-      cachedInlineRightResult = placeRight
-      cachedPlacementTime = now
-      return placeRight
+    // Look for a suggestions popover immediately below the line. A normal
+    // window must fit inside the host and be narrower, excluding the host itself.
+    let bottom = height - end.minY
+    return windows.contains { rect, layer in
+      guard rect.height >= 36, (-8...44).contains(rect.minY - bottom),
+            rect.minX <= end.maxX + 40, rect.maxX >= start.minX - 40 else { return false }
+      if layer > 0 { return true }
+      guard let host else { return false }
+      return rect.minX >= host.minX - 16 && rect.maxX <= host.maxX + 16 &&
+        rect.width < host.width * 0.9 && rect.height <= 460
     }
   }
 
@@ -502,11 +435,11 @@ private extension SquirrelPanel {
 
     // The start rect doubles as a sentinel when IMK was not asked for the end.
     // Keep the bar below until the next keystroke provides a real end position.
-    if !expanded && preeditLine.isHidden && !wrapped && endPos != startPos && endPos.maxX > startPos.minX &&
-        shouldPlaceInlineRight(theme: theme, startPos: startPos, endPos: endPos) {
+    if !expanded, preeditLine.isHidden, !wrapped, endPos != startPos, endPos.maxX > startPos.minX,
+       let anchor = inlineAnchor(for: clientBundleID, start: startPos, end: endPos) {
       // Browser address bars align the leading edge with the caret and the
       // vertical center with the underline. AppKit screen coordinates grow upward.
-      let addressBar = theme.capsulePlacement == .auto && isBrowserBundle(clientBundleID)
+      let addressBar = anchor == .addressBar
       let x = endPos.maxX + (addressBar ? -1 : 4)
       let centerY = addressBar ? endPos.minY + min(2, endPos.height / 2) : endPos.midY
       let origin = NSPoint(x: round(x), y: round(centerY - panelSize.height / 2))
@@ -523,13 +456,7 @@ private extension SquirrelPanel {
       let offset = followsComposition ? theme.firstCandidateInset : 0
       let gap = followsComposition ? CapsuleStyle.compositionGap : 5
       let anchorX = round(startPos.minX - offset)
-      var candidateX = anchorX
-      if candidateX + panelSize.width > screenRect.maxX - screenPad {
-        candidateX = screenRect.maxX - screenPad - panelSize.width
-      }
-      if candidateX < screenRect.minX + screenPad {
-        candidateX = screenRect.minX + screenPad
-      }
+      let candidateX = max(screenRect.minX + screenPad, min(anchorX, screenRect.maxX - screenPad - panelSize.width))
 
       // The end caret can have zero width. Use both line heights explicitly.
       let bottom = wrapped ? min(startPos.minY, endPos.minY) : startPos.minY
@@ -539,12 +466,7 @@ private extension SquirrelPanel {
         candidateY = round(top + gap)
         placedAbove = true
       }
-      if candidateY + panelSize.height > screenRect.maxY - screenPad {
-        candidateY = screenRect.maxY - screenPad - panelSize.height
-      }
-      if candidateY < screenRect.minY + screenPad {
-        candidateY = screenRect.minY + screenPad
-      }
+      candidateY = max(screenRect.minY + screenPad, min(candidateY, screenRect.maxY - screenPad - panelSize.height))
       panelOrigin = NSPoint(x: candidateX, y: candidateY)
     }
 

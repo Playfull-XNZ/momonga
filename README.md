@@ -108,7 +108,7 @@
 
 ## 易用
 
-按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)。解压后只有一个应用，拖到“应用程序”并打开，跟着向导就能开始打字。应用与词库都可以在设置里更新。
+按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)。将解压后的小飞鼠拖到“应用程序”并打开，点“开始设置”。安装期间可以继续配置，准备打字时再从菜单栏选择“小飞鼠”。应用与词库都可以在设置里更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#用快捷键听写) · [实验性功能](docs/guide.md#实验性功能) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 

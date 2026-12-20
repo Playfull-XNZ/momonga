@@ -189,6 +189,9 @@ struct RimeSyncProgress {
 
 final class SquirrelICloudSync {
   static let lockFileName = ".momonga-rime.lock"
+  private static func autoSyncPaused(_ userDir: URL) -> Bool {
+    FileManager.default.fileExists(atPath: userDir.appendingPathComponent(".momonga-auto-sync-paused").path)
+  }
   private enum Deployment { case awaitingStart, running, succeeded }
   private enum LockResult { case acquired(Int32), busy, unavailable }
   private enum ScanOutcome {
@@ -308,15 +311,8 @@ final class SquirrelICloudSync {
     if checkID == nil, canStart(manual: true) {
       switch Self.tryAcquireRimeLock(in: SquirrelApp.userDir, exclusive: true) {
       case .acquired(let fd):
-        prepareForSync()
-        guard pendingManual?.id == id else { close(fd); return }
-        if canStart(manual: true) {
-          let quiet = pendingManual?.quiet ?? pending.quiet
-          pendingManual = nil
-          beginSync(fd: fd, quiet: quiet, before: nil)
-          return
-        }
-        close(fd)
+        preflight(id: id, fd: fd, before: nil)
+        return
       case .busy: break
       case .unavailable:
         pendingManual = nil
@@ -341,13 +337,7 @@ final class SquirrelICloudSync {
       }
       switch Self.tryAcquireRimeLock(in: location.userDir, exclusive: true) {
       case .acquired(let fd):
-        sync.prepareForSync()
-        guard sync.checkID == id, sync.pendingManual == nil, sync.canStart() else {
-          close(fd)
-          if sync.checkID == id { sync.endCheck() }
-          return
-        }
-        sync.beginSync(fd: fd, quiet: true, before: before)
+        sync.preflight(id: id, fd: fd, before: before)
       case .busy:
         // Another process holds .momonga-rime.lock (e.g. Momonga updating Rime config); defer without backoff.
         sync.endCheck()
@@ -355,6 +345,66 @@ final class SquirrelICloudSync {
       case .unavailable:
         sync.fail()
         return
+      }
+    }
+  }
+
+  private static func safeToExport(in userDir: URL, expected: RimeSyncLocation?) -> Bool {
+    dispatchPrecondition(condition: .notOnQueue(.main))
+    let config = RimeSyncConfiguration(at: userDir.appendingPathComponent("installation.yaml"))
+    let target: URL
+    if config.path != nil {
+      guard let directory = config.directory, let id = config.installationID else { return false }
+      if let expected, id != expected.installationId || directory != expected.syncDir { return false }
+      target = directory
+    } else {
+      // Manual sync without sync_dir uses Rime's local default.
+      guard expected == nil else { return false }
+      target = userDir.appendingPathComponent("sync", isDirectory: true)
+    }
+    do {
+      try RimeSyncSafety.validate(userDir: userDir, syncDir: target)
+      return true
+    } catch { return false }
+  }
+
+  // Check only when about to export. Keep the write lock until librime takes
+  // over so a change in the settings app cannot redirect a queued request.
+  private func preflight(id: UUID, fd: Int32, before: RimeSyncSnapshot?) {
+    let userDir = SquirrelApp.userDir
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      let safe = Self.safeToExport(in: userDir, expected: before?.location)
+      let paused = Self.autoSyncPaused(userDir)
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { close(fd); return }
+        let manual = before == nil
+        func current() -> Bool { (manual ? self.pendingManual?.id : self.checkID) == id }
+        guard current() else { close(fd); return }
+        let quiet = !manual || self.pendingManual?.quiet == true
+        // A quiet request from Settings respects a later pause. The explicit
+        // input menu action still works while auto-sync is paused.
+        let expired = manual && ProcessInfo.processInfo.systemUptime >= (self.pendingManual?.deadline ?? 0)
+        guard safe, !(quiet && paused), !expired else {
+          close(fd)
+          if manual { self.pendingManual = nil }
+          else if safe { self.endCheck() }
+          else { self.fail() }
+          return
+        }
+        func ready() -> Bool {
+          self.canStart(manual: manual) && (manual || self.pendingManual == nil)
+        }
+        let prepared = ready()
+        if prepared { self.prepareForSync() }
+        guard current() else { close(fd); return }
+        guard prepared, ready() else {
+          close(fd)
+          if manual { self.attemptManualSync(id) }
+          else { self.endCheck() }
+          return
+        }
+        if manual { self.pendingManual = nil }
+        self.beginSync(fd: fd, quiet: quiet, before: before)
       }
     }
   }
@@ -557,52 +607,9 @@ final class SquirrelICloudSync {
 
   private static func readSyncConfig(userDir: URL) -> RimeSyncLocation? {
     dispatchPrecondition(condition: .notOnQueue(.main))
-    let yamlURL = userDir.appendingPathComponent("installation.yaml")
-    guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
-    var installationId: String?
-    var syncDir: String?
-    for rawLine in text.split(whereSeparator: \.isNewline) {
-      let line = rawLine.trimmingCharacters(in: .whitespaces)
-      if line.hasPrefix("installation_id:") {
-        installationId = parseYAMLStringValue(String(line.dropFirst("installation_id:".count)))
-      } else if line.hasPrefix("sync_dir:") {
-        syncDir = parseYAMLStringValue(String(line.dropFirst("sync_dir:".count)))
-      }
-    }
-    guard let id = installationId, !id.isEmpty, !id.hasPrefix("."), !id.contains("/"),
-          let syncDir, !syncDir.isEmpty else { return nil }
-    let expanded = (syncDir as NSString).expandingTildeInPath
-    guard expanded.hasPrefix("/"), expanded != "/" else { return nil }
-    return RimeSyncLocation(installationId: id, syncDir: URL(fileURLWithPath: expanded, isDirectory: true),
-                            userDir: userDir)
-  }
-
-  private static func parseYAMLStringValue(_ raw: String) -> String {
-    var inSingle = false
-    var inDouble = false
-    var escaped = false
-    var endIndex = raw.endIndex
-    var idx = raw.startIndex
-    while idx < raw.endIndex {
-      let ch = raw[idx]
-      if escaped {
-        escaped = false
-      } else if ch == "\\" && inDouble {
-        escaped = true
-      } else if ch == "'" && !inDouble {
-        inSingle.toggle()
-      } else if ch == "\"" && !inSingle {
-        inDouble.toggle()
-      } else if ch == "#" && !inSingle && !inDouble {
-        endIndex = idx
-        break
-      }
-      idx = raw.index(after: idx)
-    }
-    var s = String(raw[..<endIndex]).trimmingCharacters(in: .whitespaces)
-    if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
-      if s.count >= 2 { s = String(s.dropFirst().dropLast()) }
-    }
-    return s.trimmingCharacters(in: .whitespaces)
+    guard !autoSyncPaused(userDir) else { return nil }
+    let config = RimeSyncConfiguration(at: userDir.appendingPathComponent("installation.yaml"))
+    guard let id = config.installationID, let directory = config.directory else { return nil }
+    return RimeSyncLocation(installationId: id, syncDir: directory, userDir: userDir)
   }
 }

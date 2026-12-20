@@ -81,13 +81,13 @@ enum AIPolishService {
   static func polish(
     rawText: String,
     settings: AppSettings,
-    modeOverride: PolishMode? = nil,
     frontAppBundleID: String? = nil,
     fromDictationASR: Bool = false,
-    oauthGeneration: UUID? = nil
+    oauthGeneration: UUID? = nil,
+    consent: DictationConsent = .init()
   ) async -> PolishResult {
     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-    let activeMode = modeOverride ?? settings.polishMode
+    let activeMode = consent.applying(to: settings).polishMode
     guard !trimmed.isEmpty, activeMode != .raw else {
       return PolishResult(text: trimmed, usedLLM: false, error: nil, usage: nil)
     }
@@ -139,7 +139,8 @@ enum AIPolishService {
         settings: settings,
         activeMode: activeMode,
         frontAppBundleID: frontAppBundleID,
-        generation: generation
+        generation: generation,
+        consent: consent
       )
     }
 
@@ -179,7 +180,8 @@ enum AIPolishService {
       )
     }
 
-    let systemPrompt = settings.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
+    let authorized = consent.applying(to: settings)
+    let systemPrompt = authorized.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
     guard let req = completionRequest(endpoint: serviceEndpoint, settings: settings, model: model,
                                       systemPrompt: systemPrompt, text: trimmed, apiKey: apiKey) else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"), usage: nil)
@@ -187,6 +189,9 @@ enum AIPolishService {
 
     do {
       try Task.checkCancellation()
+      guard consent.allowsPolish, !authorized.allowCloudVocabulary || consent.allowsVocabulary else {
+        throw CancellationError()
+      }
       let (data, resp) = try await ServiceTransport.session(for: serviceEndpoint).data(for: req)
       guard let http = resp as? HTTPURLResponse else {
         return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"), usage: nil)
@@ -340,37 +345,36 @@ enum AIPolishService {
     settings: AppSettings,
     activeMode: PolishMode,
     frontAppBundleID: String?,
-    generation: UUID
+    generation: UUID,
+    consent: DictationConsent
   ) async -> PolishResult {
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
-    let systemPrompt = settings.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
 
     guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"), usage: nil)
     }
 
-    let body: [String: Any] = [
-      "model": effectiveModel,
-      "instructions": systemPrompt,
-      "input": [
-        ["role": "user", "content": trimmed]
-      ],
-      "store": false,
-      "stream": true
-    ]
-    guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"), usage: nil)
+    @Sendable func prompt() -> String {
+      consent.applying(to: settings).effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
     }
 
-    @Sendable func buildRequest(token: String) -> URLRequest {
+    // Refreshing the token can suspend. Check consent on each actual attempt.
+    @Sendable func buildRequest(token: String) throws -> URLRequest {
+      guard consent.allowsPolish else { throw CancellationError() }
       var req = URLRequest(url: endpoint)
       req.httpMethod = "POST"
       req.timeoutInterval = 30.0
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-      req.httpBody = jsonData
+      req.httpBody = try JSONSerialization.data(withJSONObject: [
+        "model": effectiveModel,
+        "instructions": prompt(),
+        "input": [["role": "user", "content": trimmed]],
+        "store": false,
+        "stream": true
+      ])
       return req
     }
 
@@ -422,7 +426,7 @@ enum AIPolishService {
       case .incomplete:
         return incompleteResult(trimmed)
       case .completed(let rawOut, let inputTokens, let outputTokens, let cachedTokens):
-        let pTok = inputTokens ?? max(1, Int(Double(systemPrompt.count + trimmed.count) * 0.7))
+        let pTok = inputTokens ?? max(1, Int(Double(prompt().count + trimmed.count) * 0.7))
         let cTok = outputTokens ?? max(1, Int(Double(rawOut.count) * 0.7))
         let llmUsage = LLMUsage(
           providerID: LLMProviderPreset.openai.rawValue,

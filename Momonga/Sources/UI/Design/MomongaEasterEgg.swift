@@ -11,7 +11,7 @@ struct MomongaBattle {
   private let sheet: CGImage
 
   static func drawGolden(using draw: (Range<Int>) -> Int = { Int.random(in: $0) }) -> Bool {
-    draw(0..<20) == 0
+    draw(0..<10) == 0
   }
 
   init?() {

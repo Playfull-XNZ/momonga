@@ -24,7 +24,7 @@
 | `R0-A1-P0-1`、`R0-A1-P0-2` | 性质 | 空组合接收删除、方向键或空刷新时，保留选区，不写入标记 | controller · checkInput |
 | `R0-A1-P0-3`、`R0-A1-P0-4`、`P1-A-P1-5`、`P1-F1-P0-5 / F2-2` | 性质 | 客户端换绑后旧提交、失活和面板回调交错，只有新客户端拥有组合与面板 | controller · checkLateSequences、checkCompositionOwnership、checkHandoffs |
 | `R0-A1-P0-5`、`SMOKE-P0-PANEL` | 性质 | 16 组候选、提示、展开、关闭再显示的真实 AppKit 窗口切换。旧定时器不能隐藏新面板，窗口不得激活应用 | controller · runPanelChecks、checkStatus |
-| `R0-A1-P0-6`、`P1-A-P0-1`、`P1-D-P0-1`、`R0-LIVE-P1-TIS` | 性质 | 父源、简繁模式分别缺失、关闭、启用时，读取属性后释放，禁用父源不能报告就绪 | input-sources · SourceProperties，core · DeploymentProperties |
+| `R0-A1-P0-6`、`P1-A-P0-1`、`P1-D-P0-1`、`R0-LIVE-P1-TIS` | 性质 | 父源、简繁模式分别缺失、关闭、启用时，读取属性后释放，禁用父源不能报告就绪 | input-sources · SourceProperties、ActivationTests |
 | `R0-A1-P0-7` | 性质 | 窗口、行或时间变化后不得复用过期光标锚点 | controller · checkPlacement、checkInlineAnchors |
 | `R0-A1-P1-1`、`R0-A1-P1-2` | 性质 | 同应用替换代理保留英文模式，空标识可恢复，活跃输入不反复查标识 | controller · checkInput、checkClients |
 | `R0-A1-P1-3` | 性质 | 128 种设备和修饰键组合从相反的残留位再激活，下一次相同修饰键事件透传，不创建组合或写入文本 | controller · checkClients，capsule · checkModifiers |
@@ -37,7 +37,9 @@
 | `R0-A4-TEST` | 性质 | 合成清单忽略顺序和无关输入源，能检出 ID、重数、启用位和图标 URL 变化。全量测试还比较运行前后清单，无法检测中间瞬态 | run.sh · InputInventory.checkInventory |
 | `P1-A-P0-2`、`P1-A-P1-4` | 性质 | 短函数表不得越界，Rime 接口结构体声明的长度与内存布局一致 | capsule · checkAPITable、checkSize |
 | `P1-A-MENU` | 性质 | 切换语言与听写状态时设置独占首组，个人词典位于听写记录之后 | controller · checkMenu |
-| `R0-LIVE-P1-TIS-DUP` | 性质 | 27 种目录状态及 192 组重复记录历史，反转目录顺序、延迟注册、切换简繁时不得重注或覆盖手选 | input-sources · SourceProperties，core · DeploymentProperties |
+| `R0-LIVE-P1-TIS-DUP` | 性质 | 27 种目录状态及 192 组重复记录历史，反转目录顺序、延迟注册、切换简繁时不得重注或覆盖手选 | input-sources · SourceProperties、ActivationTests |
+| macOS 27.0.1 输入法安装确认 | 独立安装器实测与隔离回归 | 键盘设置收到旧面板文件时可能只打开页面。安装器只传入启用参数，由系统弹框。用户允许后重查父源和模式，超时不得重复请求或报告成功 | input-sources · KeyboardApprovalTests、ActivationTests |
+| 启用迟到、无弹窗、撤销与重试 | 性质 | 没有确认时提供重试和其他方式。恢复后按实际状态更新。撤销父源不能再次请求。旧结果不能覆盖新操作 | input-sources · ActivationTests，core · SetupProperties.systemApproval |
 
 ## 听写、焦点与会话交接
 
@@ -136,6 +138,10 @@
 | 旧浮窗按钮影响新草稿，复制失败仍提示成功 | `failedInsertion`、`UIProperties` 检查草稿身份、延迟关闭、复制失败和整行复制 | 窗口层级和剪贴板被其他应用改写 |
 | 麦克风启动阻塞或设备中途断开 | `audio-devices` 检查响应、单次探测、取消和恢复。`interruptedDrafts` 核对未完成的文字及存储偏好变更 | 真实麦克风驱动、蓝牙和识别服务 |
 | 听写期间切应用、手动切换输入源或回执丢失 | `workspaceRoundTrip`、`checkIntegrated`、`commitOwnership` 验证切走再切回、强制标记、延迟恢复与迟到终稿。`DictationPerformance` 限制逐帧查询次数 | 跨进程时延与系统通知顺序 |
+| 设备重配失败后再次停止录音，同一监听被移除两次 | `audio-devices` 检查监听安装、重配失败、再次停止和恢复 | 蓝牙设备和驱动的真实回调 |
+| 取消拼音下载后显示迟到的断网提示，相同提示连续触发时过早消失 | `UIProperties.silentUpdates` 和 `UIProperties.run` 检查取消、重新开始以及提示的归属 | 网络断开与恢复，连续点击同一操作 |
+| 自定义同步目录带引号时两个进程解析结果不同，重新启用后可能新增设备 ID | `SyncTests.configuration` 检查读写往返、重复键、注释、换行和幂等，`CoreTests.verifyDataSafety` 检查已有配置 | 真实 iCloud 传播及多设备同步 |
+| 安装报错未随语言切换，英文卡片高度不一、浮窗位置标签被截断 | `SetupProperties.systemApproval` 和 `UIProperties.choiceLayout` 检查语言切换及长短说明的同排布局 | [中英、深浅色窄窗口复核](INVARIANTS.md#重复操作与迟到回调) |
 
 ## 输入源恢复的反例与局部证明
 

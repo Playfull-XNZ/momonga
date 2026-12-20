@@ -31,7 +31,7 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
 
   func open(
     _ request: URLRequest, service: ServiceEndpoint, timeout: TimeInterval,
-    initial: URLSessionWebSocketTask.Message,
+    initial: () throws -> URLSessionWebSocketTask.Message,
     receive: @escaping @Sendable (URLSessionWebSocketTask.Message) -> Void
   ) async throws {
     // Reserve this single-use session before creating a socket. A second start
@@ -69,7 +69,8 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
 
       // Register the receive loop before sending so immediate errors and task-started are visible.
       startReceiveLoop(receive)
-      try await send(initial, using: socket)
+      // Sharing can be revoked during the handshake. Build the first packet only now.
+      try await send(initial(), using: socket)
       if provider == .doubao { try markReady() }
     } catch {
       cleanup()

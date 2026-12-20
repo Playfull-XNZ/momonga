@@ -1,5 +1,6 @@
 #include <rime_api.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // A live Rime session can return a non-null pointer for an empty composition.
@@ -52,6 +53,60 @@ static int check_word(RimeApi *api, RimeSessionId session, const char *input, co
   return ok;
 }
 
+// ASCII punctuation passes through to the client. Chinese punctuation and
+// numeric selections must each produce exactly one complete commit.
+static int check_key(RimeApi *api, RimeSessionId session, int key, const char *expected) {
+  int handled = api->process_key(session, key, 0);
+  RIME_STRUCT(RimeCommit, commit);
+  int received = api->get_commit(session, &commit);
+  int ok = expected ? handled && received && commit.text && !strcmp(commit.text, expected)
+                    : !handled && !received;
+  if (received) api->free_commit(&commit);
+  const char *raw = api->get_input(session);
+  if (!ok || (raw && *raw) || api->get_caret_pos(session)) return 0;
+  RIME_STRUCT(RimeCommit, extra);
+  if (!api->get_commit(session, &extra)) return 1;
+  api->free_commit(&extra);
+  return 0;
+}
+
+static int check_emoji(RimeApi *api, RimeSessionId session, int enabled, int ascii) {
+  if (!!api->get_option(session, "emoji") != enabled ||
+      !!api->get_option(session, "ascii_punct") != ascii) return 0;
+  const char *examples[][4] = {
+    {"kaixin", "开心", "😄", NULL}, {"hongxin", "红心", "❤️", NULL},
+    {"chengxuyuan", "程序员", "👨‍💻", "👩‍💻"}, {"zhongguo", "中国", "🇨🇳", NULL},
+    {"yi", "一", "1️⃣", NULL}
+  };
+  for (size_t i = 0; i < sizeof examples / sizeof examples[0]; ++i) {
+    const char **item = examples[i];
+    int count = !enabled ? 1 : item[3] ? 3 : 2;
+    for (int j = 0; j < count; ++j) {
+      for (const char *p = item[0]; *p; ++p)
+        if (!api->process_key(session, *p, 0)) return 0;
+      // Two entries per page force a round trip before selecting 👩‍💻.
+      int page = j / 2, index = j % 2;
+      if (page && (!api->change_page(session, 0) || !api->change_page(session, 1) ||
+                   !api->change_page(session, 0))) return 0;
+      RIME_STRUCT(RimeContext, context);
+      if (!api->get_context(session, &context)) return 0;
+      RimeMenu menu = context.menu;
+      int remaining = count - page * 2;
+      int ok = menu.page_no == page && menu.num_candidates == (remaining > 2 ? 2 : remaining)
+            && !!menu.is_last_page == (remaining <= 2) && menu.candidates
+            && menu.candidates[index].text && !strcmp(menu.candidates[index].text, item[j + 1]);
+      api->free_context(&context);
+      if (!ok || !check_key(api, session, '1' + index, item[j + 1]) ||
+          !check_key(api, session, ',', ascii ? NULL : "，")) {
+        fprintf(stderr, "Emoji selection %s[%d] expected %s, emoji=%d ascii_punct=%d\n",
+                item[0], j, item[j + 1], enabled, ascii);
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 int main(int argc, char **argv) {
   if (argc != 4 || (strcmp(argv[1], "deploy") && strcmp(argv[1], "restart"))) return 2;
   RIME_STRUCT(RimeTraits, traits);
@@ -79,6 +134,33 @@ int main(int argc, char **argv) {
   }
   ok = ok && check_word(api, session, "wanxiang", argv[3])
           && check_word(api, session, "xiaofeishu", "小飞鼠");
+  const char *fuzzy = getenv("CHECK_FUZZY");
+  if (ok && fuzzy) {
+    int enabled = !strcmp(fuzzy, "on");
+    ok = !!api->get_option(session, "ascii_punct") == enabled
+      && check_word(api, session, "wuanxiang", argv[3])
+      && check_word(api, session, "zhongguo", "中国");
+    const char *examples[][2] = {{"zongguo", "中国"}, {"cifan", "吃饭"}, {"chihan", "吃饭"},
+                                  {"sanshen", "上升"}, {"lihao", "你好"}, {"sengling", "森林"}};
+    for (size_t i = 0; ok && i < sizeof examples / sizeof examples[0]; ++i) {
+      if (enabled) {
+        ok = check_word(api, session, examples[i][0], examples[i][1]);
+      } else {
+        for (const char *p = examples[i][0]; *p; ++p) api->process_key(session, *p, 0);
+        RIME_STRUCT(RimeContext, context);
+        if (api->get_context(session, &context)) {
+          for (int j = 0; j < context.menu.num_candidates; ++j)
+            if (!strcmp(context.menu.candidates[j].text, examples[i][1])) ok = 0;
+          api->free_context(&context);
+        }
+        api->clear_composition(session);
+      }
+      if (!ok) fprintf(stderr, "Fuzzy %s failed for %s\n", fuzzy, examples[i][0]);
+    }
+  }
+  const char *emoji = getenv("CHECK_EMOJI");
+  if (ok && emoji)
+    ok = !strcmp(current, "momonga_ice") && check_emoji(api, session, emoji[0] == '1', emoji[1] == '1');
   if (!ok) fprintf(stderr, "%s failed: expected %s (%s), active schema '%s'\n",
                    argv[1], argv[2], argv[3], current);
   if (session) api->destroy_session(session);

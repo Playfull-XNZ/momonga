@@ -48,9 +48,19 @@ enum CoreTests {
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
     let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    try ProfileFilesTests.run()
+    try ProfileMergeTests.run()
+    try ProfilePreferencesTests.run()
+    try ProfileSyncTests.run()
+    try await verifyProfileService(home)
+    print("Cloud Sync: file safety, preference scope, offline merge and conflict resolution passed")
     try await InputIconInstallerTests.run()
     try await DiagnosticsTests.run(home: home)
     try await DeploymentProperties.run(home: home)
+    try await InputMethodStartupProperties.run()
+    try await SchemeArchiveCacheProperties.run(home: home)
+    try await PinyinPackageDownloadsProperties.run(home: home)
+    try await SetupProperties.run(home: home)
     try await Properties.run(home: home)
     await UIProperties.run()
     await verifyDictationPreview(home)
@@ -58,6 +68,7 @@ enum CoreTests {
     try await verifyAppearanceEdits(home)
     try verifyLaunchAgent(home)
     try await verifyRime(home)
+    try await verifyDataSafety(home)
     try await verifyBackup(home)
     try await verifyTrustedUpdateSwap(home)
     verifyOnboardingGuide()
@@ -448,7 +459,7 @@ enum CoreTests {
     precondition(flowAgain == flow)
     // Verify Mandarin ü -> v normalization in personal dictionary codes and CRLF asciiModeApps loading.
     let umlautCount = await manager.syncTermsToPersonalDict(["旅游", "绿联", "女士"])
-    precondition(umlautCount == 3)
+    precondition(umlautCount == .saved(included: 3, skipped: 0, hasScheme: true))
     let umlautDict = try String(contentsOf: dict, encoding: .utf8)
     precondition(umlautDict.contains("旅游\tlv you\t1000\n"))
     precondition(umlautDict.contains("绿联\tlv lian\t1000\n"))
@@ -462,19 +473,25 @@ enum CoreTests {
     precondition(customized.contains("Momonga\tmomonga\t400\n") && !customized.contains("Momonga\tmomonga\t1000"))
     let withoutName = AppSettings.defaultPersonalTerms.filter { $0 != "Momonga" }
     let count = await manager.syncTermsToPersonalDict(withoutName)
-    precondition(count == withoutName.count)
+    precondition(count == .saved(included: withoutName.count, skipped: 0, hasScheme: true))
     try Data(base.utf8).write(to: main)
     try manager.integratePinyin(at: root, scheme: .wanxiang)
     let afterUpdate = try String(contentsOf: dict, encoding: .utf8)
     precondition(!afterUpdate.contains("Momonga") && afterUpdate.contains("小飞鼠"))
     let result = await manager.syncTermsToPersonalDict(AppSettings.defaultPersonalTerms + ["蓝汀测试", "蓝汀测试"])
-    precondition(result == AppSettings.defaultPersonalTerms.count + 1)
+    precondition(result == .saved(included: AppSettings.defaultPersonalTerms.count + 1, skipped: 1, hasScheme: true))
     let added = try Data(contentsOf: dict)
     let rollback = await failing.syncTermsToPersonalDict([])
-    precondition(rollback == -1 && (try? Data(contentsOf: dict)) == added)
+    precondition(rollback == .failure && (try? Data(contentsOf: dict)) == added)
     let removed = await manager.syncTermsToPersonalDict([])
     let empty = Data(RimeConfigManager.emptyPersonal.utf8)
-    precondition(removed == 0 && (try? Data(contentsOf: dict)) == empty)
+    precondition(removed == .saved(included: 0, skipped: 0, hasScheme: true) && (try? Data(contentsOf: dict)) == empty)
+    let none = await manager.syncTermsToPersonalDict(["🙂", "123"])
+    let mixed = await manager.syncTermsToPersonalDict(["中文Mac", "test", "🙂", "123", "test", "bad\nrecord"])
+    precondition(none == .saved(included: 0, skipped: 2, hasScheme: true) && !none.feedback.ok)
+    precondition(mixed == .saved(included: 2, skipped: 4, hasScheme: true) && !mixed.feedback.ok)
+    let cleanup = await manager.syncTermsToPersonalDict([])
+    precondition(cleanup == removed && cleanup.feedback.ok)
     try manager.integratePinyin(at: root, scheme: .wanxiang)
     precondition((try? Data(contentsOf: dict)) == empty)
     let store = SettingsStore(base: home.appendingPathComponent("Library/Application Support"))
@@ -517,6 +534,7 @@ enum CoreTests {
     precondition(!FileManager.default.fileExists(atPath: schema.path))
     let reloadedIce = manager.loadSnapshot()
     precondition(!reloadedIce.emojiEnabled && reloadedIce.pagingKeyPreset == .commaPeriod)
+    await verifyTypingGuide(home)
 
     // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
@@ -596,9 +614,9 @@ enum CoreTests {
     try manager.integratePinyin(at: root, scheme: .ice)
     let iceAdded = await manager.syncTermsToPersonalDict(["小飞鼠", "Momonga"])
     let text = try String(contentsOf: dict, encoding: .utf8)
-    precondition(iceAdded == 2 && text.contains("小飞鼠") && text.contains("Momonga"))
+    precondition(iceAdded == .saved(included: 2, skipped: 0, hasScheme: true) && text.contains("小飞鼠") && text.contains("Momonga"))
     let iceDeleted = await manager.syncTermsToPersonalDict([])
-    precondition(iceDeleted == 0 && (try? Data(contentsOf: dict)) == empty)
+    precondition(iceDeleted == .saved(included: 0, skipped: 0, hasScheme: true) && (try? Data(contentsOf: dict)) == empty)
     precondition(!FileManager.default.fileExists(atPath: main.path))
 
     // Verify grammar removal and inactive scheme uninstall preserve personal.dict.yaml and user customizations.
@@ -701,7 +719,7 @@ unrelated:
     precondition(manager.loadSnapshot().asciiModeApps == ["com.apple.Safari", "com.apple.Terminal"])
     try savedThemeBeforeAsciiDup.write(to: theme)
 
-    // Verify enableICloudSync uses custom `home` and replaces invalid `installation_id:` in place
+    // Verify folder confirmation uses custom `home` and replaces invalid `installation_id:` in place
     // without appending duplicate YAML keys.
     let syncHome = home.appendingPathComponent("icloud-sync-test-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: syncHome) }
@@ -718,15 +736,15 @@ unrelated:
       imePIDProvider: { 42424 },
       syncNotifier: { syncCounter.increment() }
     )
-    let expectedDefaultSyncURL = syncHome.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/RimeSync", isDirectory: true)
-    precondition(syncManager.iCloudSyncDirectoryURL().standardizedFileURL.path == expectedDefaultSyncURL.standardizedFileURL.path)
+    let expectedDefaultSyncURL = syncHome.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Momonga", isDirectory: true)
+    precondition(syncManager.suggestedSyncFolder.standardizedFileURL.path == expectedDefaultSyncURL.standardizedFileURL.path)
     let syncRimeDir = syncHome.appendingPathComponent("Library/Rime", isDirectory: true)
     let customSyncTarget = syncHome.appendingPathComponent("CustomRimeSync", isDirectory: true)
     try FileManager.default.createDirectory(at: syncRimeDir, withIntermediateDirectories: true)
     let installYAML = syncRimeDir.appendingPathComponent("installation.yaml")
     let brokenInstall = "distribution_code_name: Squirrel\ninstallation_id: \"../bad\"\ninstallation_id: \"\"\nsync_dir: \"\(customSyncTarget.path)\"\n"
     try Data(brokenInstall.utf8).write(to: installYAML)
-    precondition(syncManager.enableICloudSync())
+    precondition((try? syncManager.changeSync(.connect(customSyncTarget), from: syncManager.syncState())) == .requested)
     precondition(syncCounter.value == 1)
     precondition(FileManager.default.fileExists(atPath: customSyncTarget.path))
     let repairedInstall = try String(contentsOf: installYAML, encoding: .utf8)
@@ -737,7 +755,7 @@ unrelated:
     precondition(syncDirLines.count == 1)
     precondition(installLines.count >= 3 && installLines[0] == "distribution_code_name: Squirrel" && installLines[1] == idLines[0])
     precondition(!idLines[0].contains("../bad"))
-    precondition(syncManager.enableICloudSync())
+    precondition((try? syncManager.changeSync(.connect(customSyncTarget), from: syncManager.syncState())) == .requested)
     precondition(syncCounter.value == 2)
     let repairedInstallAgain = try String(contentsOf: installYAML, encoding: .utf8)
     precondition(repairedInstallAgain == repairedInstall)
@@ -746,6 +764,263 @@ unrelated:
     try? FileManager.default.removeItem(at: iceCustom)
     try? FileManager.default.removeItem(at: root.appendingPathComponent("wanxiang.schema.yaml"))
     try? FileManager.default.removeItem(at: buildDir)
+  }
+
+  @MainActor private static func verifyProfileService(_ home: URL) async throws {
+    let fm = FileManager.default
+    let root = home.appendingPathComponent("profile-service")
+    let folder = root.appendingPathComponent("Cloud")
+    defer { try? fm.removeItem(at: root) }
+    let validator = "Library/Input Methods/Momonga.app"
+    func device(_ name: String) throws -> DictationCoordinator {
+      let local = root.appendingPathComponent(name)
+      let target = local.appendingPathComponent(validator)
+      try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try fm.copyItem(at: home.appendingPathComponent(validator), to: target)
+      let config = RimeConfigManager(home: local, request: { true }, imePIDProvider: { nil })
+      return DictationCoordinator(testRimeConfig: config, testStore: SettingsStore(base: local))
+    }
+    let a = try device("A"), b = try device("B")
+    let first = a.profileSync.manager, second = b.profileSync.manager
+    await a.profileSync.run()
+    precondition(!fm.fileExists(atPath: folder.path) && !first.syncState().enabled)
+    a.rimeDraft.appearance.fontPoint = 19
+    precondition(a.flushAppearance())
+    a.settings.personalTerms.append("蓝莓奶茶")
+    try first.changeSync(.connect(folder), from: first.syncState())
+    await a.profileSync.run()
+    precondition(a.profileSync.issue == nil)
+    try second.changeSync(.connect(folder), from: second.syncState())
+    b.rimeDraft.pageSize = 8
+    await b.profileSync.run()
+    precondition(b.rimeDraft.pageSize == 8 && !b.settings.personalTerms.contains("蓝莓奶茶"))
+    b.revertRimeDraft()
+    await b.profileSync.run()
+    await b.syncTermsNow()
+    precondition(b.profileSync.issue == nil && b.profileSync.conflicts.isEmpty)
+    precondition(b.rimeSnapshot.appearance.fontPoint == 19 && second.loadSnapshot() == b.rimeSnapshot)
+    precondition(b.settings.personalTerms.contains("蓝莓奶茶"))
+    let text = try String(contentsOf: root.appendingPathComponent("B/Library/Rime/personal.dict.yaml"), encoding: .utf8)
+    precondition(text.contains("蓝莓奶茶"))
+    let active = second.syncState()
+    try second.changeSync(.pause, from: active)
+    precondition((try? second.withProfile(at: active) { _, _ in true }) == nil)
+    a.rimeDraft.appearance.fontPoint = 21
+    precondition(a.flushAppearance())
+    await a.profileSync.run()
+    await b.profileSync.run()
+    precondition(b.rimeSnapshot.appearance.fontPoint == 19)
+    try second.changeSync(.connect(folder), from: second.syncState())
+    await b.profileSync.run()
+    precondition(b.rimeSnapshot.appearance.fontPoint == 21)
+    try second.changeSync(.disconnect, from: second.syncState())
+    let before = try ProfileFiles(folder: folder).read()
+    b.rimeDraft.appearance.fontPoint = 18
+    precondition(b.flushAppearance())
+    await b.profileSync.run()
+    let after = try ProfileFiles(folder: folder).read()
+    precondition(before == after)
+    let receipt = root.appendingPathComponent("A/Library/Rime/.momonga-sync-confirmation.json")
+    try fm.removeItem(at: receipt)
+    precondition(first.syncState().enabled && !first.syncState().syncsProfile)
+    a.settings.personalTerms.append("未授权")
+    await a.profileSync.run()
+    let legacy = try ProfileFiles(folder: folder).read()
+    precondition(legacy == after, "An existing vocabulary folder cannot opt into new settings sync")
+  }
+
+  private static func verifySyncConsent(_ root: URL, rime: URL, manager: RimeConfigManager, target: URL) throws {
+    let fm = FileManager.default
+    let install = rime.appendingPathComponent("installation.yaml")
+    let receipt = rime.appendingPathComponent(".momonga-sync-confirmation.json")
+    let original = try Data(contentsOf: install)
+    try fm.removeItem(at: receipt)
+    let legacy = manager.syncState()
+    precondition(legacy.enabled && legacy.confirmed == nil && legacy.path == target.path)
+    precondition((try? Data(contentsOf: install)) == original && !fm.fileExists(atPath: receipt.path))
+    let alternate = root.appendingPathComponent("私人 #2 'sync'", isDirectory: true)
+    let inactive = RimeConfigManager(home: root, request: { true }, imePIDProvider: { nil },
+                                     syncNotifier: { preconditionFailure() })
+    // Saving a destination is independent of which keyboard is running.
+    precondition((try? inactive.changeSync(.connect(alternate), from: legacy)) == .deferred)
+    let active = manager.syncState()
+    precondition(active.enabled && active.confirmed != nil && active.path == alternate.path && active.device == legacy.device)
+    let fd = open(rime.appendingPathComponent(RimeDirectoryLock.lockFilename).path, O_RDWR)
+    precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+    do {
+      try manager.changeSync(.pause, from: active)
+      preconditionFailure("A busy dictionary must not lock up the sheet")
+    } catch let error as POSIXError {
+      precondition(error.code.rawValue == EWOULDBLOCK)
+    }
+    close(fd)
+    precondition(manager.syncState() == active)
+    precondition((try? manager.changeSync(.disconnect, from: legacy)) == nil, "Reject a stale dialog")
+    precondition((try? inactive.changeSync(.request, from: active)) == .deferred)
+    for invalid in [root, rime, rime.appendingPathComponent("build"), URL(fileURLWithPath: "/")] {
+      precondition((try? manager.changeSync(.connect(invalid), from: active)) == nil)
+      precondition(manager.syncState() == active)
+    }
+    let outside = root.appendingPathComponent("outside")
+    let link = rime.appendingPathComponent("linked.txt")
+    try Data("test".utf8).write(to: outside)
+    try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+    do {
+      try manager.changeSync(.request, from: active)
+      preconditionFailure("A linked text file would be copied by Rime")
+    } catch RimeSyncSafety.Issue.symbolicLink {}
+    try fm.removeItem(at: link)
+    try manager.changeSync(.pause, from: active)
+    let paused = manager.syncState()
+    precondition(paused.paused && paused.confirmed == active.confirmed && !paused.enabled)
+    precondition((try? manager.changeSync(.request, from: paused)) == nil)
+    try manager.changeSync(.disconnect, from: paused)
+    let disconnected = manager.syncState()
+    precondition(disconnected.path == nil && !disconnected.enabled && disconnected.confirmed == nil)
+    precondition(disconnected.device == legacy.device && !fm.fileExists(atPath: receipt.path))
+    precondition(fm.fileExists(atPath: target.appendingPathComponent("local.userdb.txt").path))
+    precondition(fm.fileExists(atPath: alternate.path))
+    try manager.changeSync(.connect(target), from: disconnected)
+    precondition(manager.syncState().enabled)
+    try original.write(to: install)
+    let other = "installation_id: new-id\nsync_dir: \(target.path)\n"
+    try Data(other.utf8).write(to: install)
+    precondition(manager.syncState().confirmed == nil, "A different installation cannot inherit the confirmation")
+    let edited = "installation_id: local\r\nsync_dir: /old\r\nsync_dir : '/old/2'\r\nother: retained\r\n"
+    precondition(RimeSyncConfiguration.disconnecting(edited) == "installation_id: local\r\nother: retained\r\n")
+  }
+
+  @MainActor private static func verifyDataSafety(_ home: URL) async throws {
+    let fm = FileManager.default
+    let root = home.appendingPathComponent("data-safety")
+    defer { try? fm.removeItem(at: root) }
+    let rime = root.appendingPathComponent("Library/Rime")
+    let settings = root.appendingPathComponent("Library/Application Support/Momonga/settings.json")
+    try fm.createDirectory(at: rime, withIntermediateDirectories: true)
+    try fm.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let install = rime.appendingPathComponent("installation.yaml")
+    let target = root.appendingPathComponent("sync")
+    let config = Data("installation_id: local\r\nsync_dir: '\(target.path)'  # preserve custom configuration\r\n".utf8)
+    try config.write(to: install)
+    try Data("private".utf8).write(to: target)
+    let manager = RimeConfigManager(home: root, request: { true }, imePIDProvider: { 33 }, syncNotifier: {})
+    precondition(!manager.syncState().enabled, "A regular file is not a usable sync directory")
+    try fm.removeItem(at: target)
+    final class DisappearingIME: @unchecked Sendable {
+      private let lock = NSLock()
+      private var remaining: Int
+      init(_ remaining: Int) { self.remaining = remaining }
+      func pid() -> Int32? {
+        lock.withLock {
+          defer { remaining -= 1 }
+          return remaining > 0 ? 33 : nil
+        }
+      }
+    }
+    for lifetime in 1...2 {
+      let process = DisappearingIME(lifetime)
+      let disappearing = RimeConfigManager(home: root, request: { true }, imePIDProvider: { process.pid() },
+                                            syncNotifier: { preconditionFailure() })
+      precondition((try? disappearing.changeSync(.connect(target), from: disappearing.syncState())) == nil && !manager.syncState().enabled)
+      precondition((try? Data(contentsOf: install)) == config && !fm.fileExists(atPath: target.path))
+    }
+    precondition((try? manager.changeSync(.connect(target), from: manager.syncState())) == .requested && manager.syncState().enabled)
+    let deviceData = target.appendingPathComponent("local.userdb.txt")
+    try Data("local".utf8).write(to: deviceData)
+    precondition((try? manager.changeSync(.pause, from: manager.syncState())) == .saved && !manager.syncState().enabled)
+    precondition((try? Data(contentsOf: install)) == config && fm.fileExists(atPath: deviceData.path))
+    precondition((try? manager.changeSync(.connect(target), from: manager.syncState())) == .requested && manager.syncState().enabled)
+    precondition(manager.syncState().path == target.path)
+    for space in [" ", "  ", "\t"] {
+      let spaced = Data("installation_id\(space): local\r\nsync_dir\(space): '\(target.path)' # retain\r\n".utf8)
+      try spaced.write(to: install)
+      precondition((try? manager.changeSync(.connect(target), from: manager.syncState())) == .requested && manager.syncState().enabled)
+      precondition((try? Data(contentsOf: install)) == spaced)
+    }
+    try config.write(to: install)
+    try verifySyncConsent(root, rime: rime, manager: manager, target: target)
+    try config.write(to: install)
+    let unavailable = await manager.syncTermsToPersonalDict(["test"])
+    precondition(unavailable == .missingValidator)
+
+    var backup = AppSettings()
+    backup.personalTerms = ["incoming"]
+    try JSONEncoder().encode(backup).write(to: settings)
+    let archive = root.appendingPathComponent("backup.zip")
+    let dict = rime.appendingPathComponent("personal.dict.yaml")
+    let external = root.appendingPathComponent("outside")
+    try Data("outside".utf8).write(to: external)
+    for link in [dict, rime.appendingPathComponent("default.custom.yaml")] {
+      try fm.createSymbolicLink(at: link, withDestinationURL: external)
+      if case .success = manager.exportBackup(to: archive) { preconditionFailure("Followed a link in a backup") }
+      try fm.removeItem(at: link)
+    }
+
+    _ = try manager.exportBackup(to: archive).get()
+    var current = backup
+    current.hasCompletedOnboarding = true
+    current.onboardingStep = 3
+    current.maxHistoryCount = 23
+    current.personalTerms = ["existing"]
+    try JSONEncoder().encode(current).write(to: settings)
+    defer { L10n.shared.apply(preference: .system) }
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      let preview = try manager.previewBackup(from: archive, current: current)
+      precondition(preview.details.contains(language == .en ? "personal" : "个人词"))
+      precondition(!preview.details.contains("incoming") && !preview.details.contains("existing"))
+      let partial = RimeConfigManager.TermSync.saved(included: 1, skipped: 2, hasScheme: true)
+      precondition(partial.feedback.text.contains(language == .en ? "2 skipped" : "跳过 2"))
+      precondition(unavailable.feedback.text.contains(language == .en ? "Install" : "安装"))
+      precondition(!RimeConfigManager.TermSync.saved(included: 1, skipped: 0, hasScheme: false).feedback.ok)
+    }
+    let preview = try manager.previewBackup(from: archive, current: current)
+    _ = try await manager.restoreBackup(preview).get()
+    let restored = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settings))
+    precondition(restored.hasCompletedOnboarding && restored.personalTerms == backup.personalTerms)
+    precondition(restored.onboardingStep == current.onboardingStep)
+    precondition(restored.maxHistoryCount == current.maxHistoryCount)
+
+    // Reset must abort if its private safety archive cannot be created. A
+    // successful archive must be usable by the same importer as a manual one.
+    try fm.createSymbolicLink(at: root.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    let backups = settings.deletingLastPathComponent().appendingPathComponent("Backups")
+    func archives() throws -> Set<String> { Set(try fm.contentsOfDirectory(atPath: backups.path)) }
+    let previous = try archives()
+    let custom = rime.appendingPathComponent("default.custom.yaml")
+    let patch = Data("patch:\n  menu/page_size: 4\n".utf8)
+    try patch.write(to: custom)
+    let look = CandidateAppearance(capsuleWidth: 420, fontPoint: 21)
+    precondition(manager.saveAppearance(look))
+    var fresh = AppSettings()
+    fresh.personalTerms = restored.personalTerms
+    fresh.hasCompletedOnboarding = restored.hasCompletedOnboarding
+    fresh.onboardingStep = restored.onboardingStep
+    fresh.maxHistoryCount = restored.maxHistoryCount
+    var original = restored
+    original.showMenuBarIcon = true
+    let originalSettings = try JSONEncoder().encode(original)
+    try originalSettings.write(to: settings)
+    try fm.createSymbolicLink(at: dict, withDestinationURL: external)
+    let unsafe = await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetting: .all)
+    precondition(!unsafe && (try? archives()) == previous && (try? Data(contentsOf: custom)) == patch)
+    precondition((try? Data(contentsOf: settings)) == originalSettings && manager.loadSnapshot().appearance == look)
+    try fm.removeItem(at: dict)
+    let contents = Data((RimeConfigManager.emptyPersonal + "测试\tce shi\t1000\n").utf8)
+    try contents.write(to: dict)
+    let reset = await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetting: .all)
+    let newArchives = try archives().subtracting(previous)
+    precondition(reset && newArchives.count == 1 && manager.loadSnapshot().isAppearanceAtDefault)
+    let safety = try manager.previewBackup(from: backups.appendingPathComponent(newArchives.first!), current: fresh)
+    precondition(safety.details.contains("personal Pinyin dictionary"))
+    try Data(RimeConfigManager.emptyPersonal.utf8).write(to: dict)
+    _ = try await manager.restoreBackup(safety).get()
+    let recovered = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settings))
+    precondition(recovered.showMenuBarIcon && recovered.hasCompletedOnboarding && recovered.onboardingStep == 3)
+    precondition(manager.loadSnapshot().appearance == look && manager.loadSnapshot().pageSize == 4)
+    precondition((try? Data(contentsOf: dict)) == contents && (try? Data(contentsOf: install)) == config)
+    print("Sync, dictionary coverage, backup boundaries and reset recovery passed")
   }
 
   private static func verifyBackup(_ home: URL) async throws {
@@ -937,8 +1212,53 @@ unrelated:
     precondition(!fm.fileExists(atPath: swap.imeStage.path))
   }
 
+  @MainActor private static func verifyTypingGuide(_ home: URL) async {
+    for target: RimeSettingsSnapshot.Target? in [nil, .bundled, .scheme(.wanxiang), .scheme(.ice)] {
+      for left in AsciiSwitchAction.allCases {
+        for right in AsciiSwitchAction.allCases {
+          var initial = RimeSettingsSnapshot()
+          initial.target = target
+          initial.shiftLAction = left
+          initial.shiftRAction = right
+          var guide = TypingGuideDraft(initial)
+          guide.settings.asciiPunctuation.toggle()
+          guide.settings.asciiPunctuation.toggle()
+          precondition(!guide.hasChanges && guide.changes.applying(to: initial) == initial)
+          guide.settings.shiftLAction = left == .noop ? .clear : .noop
+          var reopened = TypingGuideDraft(initial, pending: guide.changes)
+          precondition(!reopened.hasChanges && reopened.settings == guide.settings)
+          reopened.settings.shiftRAction = right == .noop ? .clear : .noop
+          precondition(reopened.changes.applying(to: initial) == reopened.settings)
+        }
+      }
+    }
+
+    let config = RimeConfigManager(home: home, request: { true })
+    let initial = config.loadSnapshot()
+    let offline = WanxiangUpdateManager.OfflineUpdates()
+    let root = home.appendingPathComponent("typing-test")
+    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let updater = WanxiangUpdateManager(root: root, offline: offline)
+    var guide = TypingGuideDraft(initial)
+    guide.settings.shiftLAction = .noop
+    guide.settings.fuzzyPinyin = [.n, .an]
+    guide.settings.asciiPunctuation.toggle()
+    offline.enabled = false
+    await updater.saveTyping(guide.changes)?.value
+    precondition(config.loadSnapshot() == initial && updater.pendingTyping == guide.changes)
+    offline.enabled = true
+    offline.typingConfig = RimeConfigManager(home: home, request: { false })
+    await updater.resumeSetup()?.value
+    precondition(config.loadSnapshot() == initial && updater.pendingTyping == guide.changes)
+    offline.typingConfig = config
+    await updater.resumeSetup()?.value
+    precondition(config.loadSnapshot() == guide.settings && updater.pendingTyping == nil)
+    let restored = await config.saveAndReload(initial)
+    precondition(restored)
+  }
+
   private static func verifyOnboardingGuide() {
-    precondition(GuideStep.allCases == [.welcome, .inputMethod, .pinyin, .dictation, .microphone, .models, .shortcuts, .practice])
+    precondition(GuideStep.allCases == [.welcome, .pinyin, .typing, .dictation, .microphone, .models, .shortcuts, .practice])
 
     var skippedAtChoice = GuideRoute(start: GuideStep.dictation.rawValue)
     skippedAtChoice.advance(skipDictation: true)

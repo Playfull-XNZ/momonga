@@ -35,8 +35,10 @@ enum ReleaseVerifier {
     let architecture: Architecture
   }
 
+  static let errorDomain = "Momonga.Release"
+
   static func rejected(_ reason: String) -> NSError {
-    NSError(domain: "Momonga.Release", code: 1, userInfo: [NSLocalizedDescriptionKey: reason])
+    NSError(domain: errorDomain, code: 1, userInfo: [NSLocalizedDescriptionKey: reason])
   }
 
   static func run(_ command: String, _ arguments: [String]) throws {

@@ -1,28 +1,56 @@
 import SwiftUI
 
+/// Selecting a card can prepare packages. Only a confirmed deployment
+/// makes that scheme current, even if a previous build is still on disk.
+struct PinyinPlan {
+  enum Action: Equatable { case download, activate, proceed }
+  var choice: PinyinScheme?
+  var includeGrammar = false
+
+  func selected(active: PinyinScheme?) -> PinyinScheme {
+    choice ?? active ?? .wanxiang
+  }
+
+  func action(active: PinyinScheme?, installed: Bool) -> Action {
+    guard installed else { return .download }
+    return selected(active: active) == active ? .proceed : .activate
+  }
+
+  @MainActor mutating func choose(_ scheme: PinyinScheme, updater: WanxiangUpdateManager) {
+    if let pending = updater.pendingScheme, pending != scheme, !updater.cancelSetup(pending) { return }
+    if let choice, choice != scheme, !updater.cancelSetup(choice) { return }
+    choice = scheme
+    if !updater.installed(scheme) { updater.preload(scheme) }
+    updater.lastSchemeFeedback = nil
+  }
+
+  @MainActor func action(_ updater: WanxiangUpdateManager) -> Action {
+    let selected = selected(active: updater.activeScheme)
+    return action(active: updater.activeScheme, installed: updater.installed(selected))
+  }
+}
+
 struct PinyinSchemeRow: View {
   var canApply = true
   var guided = false
-  var pending: Binding<Bool> = .constant(false)
+  @Binding var plan: PinyinPlan
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @State private var choice: PinyinScheme?
   @State private var compare = false
-  @State private var includeGrammar = false
   @State private var feedback: (ok: Bool, text: String)?
   @State private var initiatedGrammar = false
 
   private var expanded: Bool { guided || compare }
   private var selection: PinyinScheme {
-    updater.switchingTo ?? choice ?? updater.activeScheme ?? .wanxiang
+    plan.choice ?? updater.pendingScheme ?? updater.activeScheme ?? .wanxiang
   }
 
   private func installed(_ scheme: PinyinScheme) -> Bool {
-    scheme == .wanxiang ? updater.wanxiangInstalled : updater.iceInstalled
+    updater.installed(scheme)
   }
 
-  private var needsApply: Bool { !installed(selection) || selection != updater.activeScheme }
+  private var needsApply: Bool { selection != updater.activeScheme || !installed(selection) }
   private var offerGrammar: Bool {
     selection == .wanxiang && !installed(selection) && updater.localGrammarDate == nil
   }
@@ -37,8 +65,16 @@ struct PinyinSchemeRow: View {
       }
       return L("已下载", "Downloaded")
     }
-    // The Wanxiang base and daily tables are separate downloads.
-    return scheme == .ice ? L("需下载约 16 MB", "About 16 MB download") : L("需下载约 48 MB", "About 48 MB download")
+    switch updater.packageStates[scheme] {
+    case .fetching(let progress):
+      return L("正在下载", "Downloading") + (progress.map { " · \(Int($0 * 100))%" } ?? "")
+    case .ready:
+      return L("已下载，待应用", "Downloaded · Pending")
+    case .failed:
+      return L("下载未完成", "Incomplete")
+    case nil: break
+    }
+    return scheme == .ice ? L("未安装 · 约 16 MB", "Not installed · ~16 MB") : L("未安装 · 约 48 MB", "Not installed · ~48 MB")
   }
 
   private var isSchemeBusy: Bool {
@@ -54,7 +90,7 @@ struct PinyinSchemeRow: View {
   }
 
   private func select(_ scheme: PinyinScheme) {
-    choice = scheme
+    plan.choose(scheme, updater: updater)
     feedback = nil
   }
 
@@ -68,11 +104,15 @@ struct PinyinSchemeRow: View {
           VStack(spacing: 10) { options }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .disabled(updater.isBlockingBusy)
         .transition(reduceMotion ? .identity : .opacity)
       }
 
-      if isSchemeBusy {
+      if case .fetching(let progress) = updater.packageStates[selection] {
+        HStack(spacing: 14) {
+          ProgressView(value: progress).progressViewStyle(.linear).controlSize(.small)
+          Button(L("取消", "Cancel")) { updater.cancelSetup(selection) }.controlSize(.small)
+        }
+      } else if isSchemeBusy {
         HStack(spacing: 16) {
           VStack(alignment: .leading, spacing: 5) {
             Text(progressDetail).font(.rowDetail).foregroundStyle(.secondary)
@@ -88,7 +128,7 @@ struct PinyinSchemeRow: View {
         }
         .padding(.leading, expanded ? 0 : 38)
       }
-      if !isSchemeBlockingBusy {
+      if !isSchemeBlockingBusy || needsApply {
         if expanded {
           HStack(spacing: 16) {
             if offerGrammar {
@@ -103,14 +143,33 @@ struct PinyinSchemeRow: View {
             if canInstallGrammar {
               installGrammarButton.controlSize(guided ? .large : .regular)
             }
-            applyButton.controlSize(guided ? .large : .regular)
+            if !guided { applyButton.controlSize(.regular) }
           }
           .frame(minHeight: 48)
         } else if offerGrammar {
           grammarToggle.padding(.leading, 38)
         }
       }
-      if let feedback, !feedback.ok {
+      if updater.pendingScheme == nil, !isSchemeBusy {
+        HStack {
+          if updater.lastSchemeFeedback?.ok == false && (updater.pendingTyping != nil || updater.pendingGrammar) {
+            Button(L("重试", "Retry")) { updater.retrySetup() }
+          }
+          if updater.pendingTyping != nil && (updater.waitingForIdle || updater.lastSchemeFeedback?.ok == false || !canApply) {
+            Button(L("取消待应用的按键设置", "Cancel Pending Typing Changes")) {
+              updater.replacePendingTyping(with: nil)
+            }
+          }
+        }.controlSize(.small)
+      }
+      if let issue = updater.setupStorageError {
+        ResultLine(ok: false, text: issue)
+      } else if updater.waitingForIdle {
+        Text(L("输入法空闲后会自动应用设置。", "Settings will apply when the input method is idle."))
+          .font(.rowDetail).foregroundStyle(.secondary)
+      } else if case .failed(let reason) = updater.packageStates[selection] {
+        ResultLine(ok: false, text: reason)
+      } else if let feedback = feedback ?? updater.lastSchemeFeedback, !feedback.ok, !isSchemeBlockingBusy {
         ResultLine(ok: false, text: feedback.text)
           .padding(.leading, expanded ? 0 : 38)
       } else if expanded {
@@ -125,10 +184,11 @@ struct PinyinSchemeRow: View {
     }
     .padding(.horizontal, guided ? 0 : Metrics.rowInset)
     .padding(.vertical, guided ? 0 : 10)
-    .onChange(of: needsApply, initial: true) { _, value in pending.wrappedValue = value }
-    .onChange(of: updater.activeScheme) { _, _ in choice = nil }
-    .onChange(of: updater.switchingTo) { _, target in
-      if target == nil { feedback = updater.lastSchemeFeedback } else { feedback = nil }
+    .onAppear {
+      if !guided && updater.pendingScheme != nil { plan = updater.setupPlan }
+    }
+    .onChange(of: updater.activeScheme) { _, active in
+      if plan.choice == active { plan.choice = nil }
     }
     .onChange(of: updater.isBusy) { _, busy in
       if !busy && initiatedGrammar {
@@ -153,25 +213,25 @@ struct PinyinSchemeRow: View {
       inUse: installed(scheme) && scheme == updater.activeScheme,
       audience: wanxiang
         ? L("适合日常高频输入", "Recommended for daily typing")
-        : L("精简轻量，占用空间小", "Lightweight with minimal footprint"),
+        : L("适合轻量输入", "For a smaller download"),
       benefit: wanxiang
         ? L("支持上下文学习、拼音纠错及每日词库更新。", "Includes contextual learning, typo correction, and daily dictionary updates.")
-        : L("支持全拼、中英混输与 Emoji，体积小巧，部署迅速。", "Supports full Pinyin, mixed English, and emoji with fast deployment."),
+        : L("支持全拼、中英混输和 Emoji。", "Supports full Pinyin, English words, and emoji."),
       tradeoff: wanxiang
-        ? L("基础方案可独立使用；可选安装约 384 MB 语法模型以提升长句准确度。", "Works on its own; an optional 384 MB grammar model improves long-sentence accuracy.")
-        : L("采用固定版本词库，不提供每日更新、上下文联想及语法模型。", "Uses a fixed dictionary without daily updates, contextual suggestions, or a grammar model."),
+        ? L("无需额外模型即可使用，也可增强长句预测。", "Works on its own. Add a grammar model for longer sentences.")
+        : L("词库版本固定，无每日更新和上下文联想。", "No daily dictionary updates or contextual suggestions."),
       selected: selection == scheme
     ) { select(scheme) }
   }
 
   private var grammarToggle: some View {
-    Toggle(isOn: $includeGrammar) {
+    Toggle(isOn: $plan.includeGrammar) {
       VStack(alignment: .leading, spacing: 3) {
         Text(L("同时安装万象语法模型（可选，约 384 MB）", "Also install Wanxiang Grammar Model (optional, ~384 MB)"))
           .font(.rowTitle)
           .fixedSize(horizontal: false, vertical: true)
-        Text(L("提升长句预测与上下文排序准确度。此项为可选项，稍后可在“通用”中下载。",
-               "Improves long-sentence prediction and contextual ranking. You can download it later in General."))
+        Text(L("改善长句选词，也可稍后在“通用”中下载。",
+               "Improves word choices in long sentences. Also available later in General."))
           .font(.rowDetail)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -184,8 +244,8 @@ struct PinyinSchemeRow: View {
   private var schemeHint: String {
     if installed(selection) && selection != updater.activeScheme {
       return guided
-        ? L("已安装于本机，点按右侧“切换”即可生效，或重新选择当前方案继续。",
-            "Installed on this Mac. Click Switch to activate it, or select your active scheme to continue.")
+        ? L("已安装于本机，点按“切换并继续”即可生效。",
+            "Installed on this Mac. Click Switch and Continue to activate it.")
         : L("已安装于本机，点按右侧“切换”即可生效。",
             "Installed on this Mac. Click Switch to activate it.")
     }
@@ -197,11 +257,7 @@ struct PinyinSchemeRow: View {
       return selection == .wanxiang
         ? L("万象拼音及语法模型均已安装，可离线使用。",
             "Wanxiang Pinyin and the grammar model are installed for offline use.")
-        : L("雾凇拼音已就绪，可离线使用。", "Rime Ice is ready for offline use.")
-    }
-    if guided && updater.activeScheme != nil {
-      return L("点按右侧“下载并使用”以切换，或重新选择当前方案继续。",
-               "Click Download & Use to switch, or select your active scheme to continue.")
+        : L("雾凇拼音已就绪，可离线使用。", "Wusong Pinyin is ready for offline use.")
     }
     return L("完成首次下载后即可离线使用。", "Available offline after the initial download.")
   }
@@ -253,21 +309,24 @@ struct PinyinSchemeRow: View {
     }
   }
 
+  static func picker(selection: Binding<PinyinScheme>) -> some View {
+    SegmentedControl(
+      selection: selection,
+      options: [
+        SegmentOption(PinyinScheme.wanxiang, L("万象", "Wanxiang")),
+        SegmentOption(PinyinScheme.ice, L("雾凇", "Wusong")),
+      ],
+      size: .compact,
+      distribution: .equalFit
+    )
+    .fixedSize(horizontal: true, vertical: false)
+  }
+
   @ViewBuilder private var controls: some View {
     if !compare {
       HStack(spacing: 10) {
-        SegmentedControl(
-          selection: Binding(get: { selection }, set: select),
-          options: [
-            SegmentOption(PinyinScheme.wanxiang, L("万象", "Wanxiang")),
-            SegmentOption(PinyinScheme.ice, L("雾凇", "Rime Ice")),
-          ],
-          size: .compact,
-          distribution: .fill
-        )
-        .frame(width: 156)
-        .disabled(updater.isBlockingBusy)
-        if !isSchemeBlockingBusy {
+        Self.picker(selection: Binding(get: { selection }, set: select))
+        if !isSchemeBlockingBusy || needsApply {
           if canInstallGrammar {
             installGrammarButton.controlSize(.small)
           }
@@ -277,7 +336,15 @@ struct PinyinSchemeRow: View {
     }
   }
 
-  private var installGrammarButton: some View {
+  @ViewBuilder private var installGrammarButton: some View {
+    if updater.pendingGrammar && updater.pendingScheme == nil {
+      Button(L("取消语法模型下载", "Cancel Grammar Download")) { updater.cancelPendingGrammar() }
+    } else {
+      grammarDownloadButton
+    }
+  }
+
+  private var grammarDownloadButton: some View {
     Button(L("安装语法模型", "Install Grammar Model")) {
       feedback = nil
       initiatedGrammar = true
@@ -292,26 +359,40 @@ struct PinyinSchemeRow: View {
     .help(applyDisabledHelp)
   }
 
+  private var applyTitle: String {
+    switch updater.packageStates[selection] {
+    case .fetching: return L("下载后使用", "Use When Ready")
+    case .failed: return L("重试下载", "Retry Download")
+    case .ready: return L("使用", "Use")
+    case nil: return installed(selection) ? L("切换", "Switch") : L("下载并使用", "Download & Use")
+    }
+  }
+
   @ViewBuilder private var applyButton: some View {
-    if needsApply {
-      Button(installed(selection) ? L("切换", "Switch") : L("下载并使用", "Download & Use")) {
-        feedback = nil
-        updater.useScheme(selection, includeGrammar: offerGrammar && includeGrammar)
-        if updater.switchingTo == nil { feedback = updater.lastSchemeFeedback ?? updater.lastActionFeedback }
+    if needsApply && updater.switchingTo != selection {
+      if updater.pendingScheme == selection && (updater.lastSchemeFeedback?.ok != false || updater.setupStorageError != nil) {
+        if case .fetching = updater.packageStates[selection] {
+          EmptyView()
+        } else {
+          Button(L("取消待应用", "Cancel Pending")) { updater.cancelSetup(selection) }
+        }
+      } else {
+        Button(applyTitle) {
+          feedback = nil
+          updater.useScheme(selection, includeGrammar: offerGrammar && plan.includeGrammar)
+        }
+        .buttonStyle(.borderedProminent)
+        .fixedSize()
       }
-      .buttonStyle(.borderedProminent)
-      .fixedSize()
-      .disabled(!canApply || updater.isBlockingBusy || (updater.isChecking && !installed(selection) && selection == .wanxiang))
-      .help(applyDisabledHelp)
     }
   }
 
   private var applyDisabledHelp: String {
     if !canApply {
-      return L("请先部署或还原未保存的输入法更改，并确保小飞鼠输入法正在运行。",
-               "Deploy or revert unsaved input method changes and ensure Momonga Input Method is running.")
+      return L("请先启用输入法并完成未保存的更改。",
+               "Enable the input method and apply any pending changes first.")
     }
-    if updater.isChecking && !installed(selection) && selection == .wanxiang {
+    if updater.isChecking && canInstallGrammar {
       return L("正在检查更新，请稍候。", "Checking for updates. Please wait.")
     }
     return ""

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// The origin is derived from the exact URL sent to URLSession.
 struct ServiceEndpoint {
@@ -38,154 +39,74 @@ struct ServiceEndpoint {
 /// Races an async operation against a bounded wall-clock timeout without waiting for the
 /// operation to cooperate with cancellation (preventing permanent hangs on stalled XPC calls).
 enum AsyncTimeout {
+  private struct Pending<T: Sendable>: Sendable {
+    let continuation: CheckedContinuation<T, Error>
+    let work: Task<Void, Never>
+    let timer: Task<Void, Never>
+  }
+
   static func run<T: Sendable>(
     seconds: TimeInterval,
     onTimeout: (@Sendable () -> Void)? = nil,
     operation: @escaping @Sendable () async throws -> T
   ) async throws -> T {
-    try Task.checkCancellation()
-    let state = RaceState<T>()
+    let pending = OSAllocatedUnfairLock<Pending<T>?>(initialState: nil)
+
+    // Completion, cancellation and timeout all compete for the same continuation.
+    // Release the lock before cancelling tasks, invoking client code or resuming.
+    @Sendable func finish(_ result: Result<T, Error>, interrupted: Bool = false) {
+      guard let winner = pending.withLock({ slot in
+        defer { slot = nil }
+        return slot
+      }) else { return }
+      winner.timer.cancel()
+      if interrupted {
+        winner.work.cancel()
+        onTimeout?()
+      }
+      winner.continuation.resume(with: result)
+    }
+
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        guard state.install(continuation) else { return }
-
-        let workTask = Task.detached(priority: .userInitiated) {
-          do {
-            let value = try await operation()
-            state.finish(.success(value))
-          } catch {
-            state.finish(.failure(error))
+        // Check cancellation under the same lock as publication. Even an
+        // immediately completing task cannot win before its handles are stored.
+        let started = pending.withLock { slot in
+          guard !Task.isCancelled else { return false }
+          let work = Task.detached(priority: .userInitiated) {
+            do {
+              try Task.checkCancellation()
+              let value = try await operation()
+              finish(.success(value))
+            } catch { finish(.failure(error)) }
           }
+          let timer = Task.detached(priority: .userInitiated) {
+            do { try await Task.sleep(for: .seconds(max(0, seconds))) } catch { return }
+            finish(.failure(URLError(.timedOut)), interrupted: true)
+          }
+          slot = Pending(continuation: continuation, work: work, timer: timer)
+          return true
         }
-
-        let timeoutTask = Task.detached(priority: .userInitiated) {
-          let ns = UInt64(max(0, seconds) * 1_000_000_000)
-          try? await Task.sleep(nanoseconds: ns)
-          guard !Task.isCancelled else { return }
-          state.finish(.failure(URLError(.timedOut)), beforeResume: {
-            workTask.cancel()
-            onTimeout?()
-          })
-        }
-
-        state.attach(work: workTask, timeout: timeoutTask)
+        if !started { continuation.resume(throwing: CancellationError()) }
       }
     } onCancel: {
-      state.cancel(onTimeout: onTimeout)
-    }
-  }
-
-  private final class RaceState<T: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Error>?
-    private var workTask: Task<Void, Never>?
-    private var timeoutTask: Task<Void, Never>?
-    private var resolved = false
-    private var cancelledBeforeInstall = false
-
-    func install(_ continuation: CheckedContinuation<T, Error>) -> Bool {
-      lock.lock()
-      if cancelledBeforeInstall || resolved {
-        resolved = true
-        lock.unlock()
-        continuation.resume(throwing: CancellationError())
-        return false
-      }
-      self.continuation = continuation
-      lock.unlock()
-      return true
-    }
-
-    func attach(work: Task<Void, Never>, timeout: Task<Void, Never>) {
-      lock.lock()
-      if resolved {
-        lock.unlock()
-        work.cancel()
-        timeout.cancel()
-        return
-      }
-      self.workTask = work
-      self.timeoutTask = timeout
-      lock.unlock()
-    }
-
-    @discardableResult
-    func finish(_ result: Result<T, Error>, beforeResume: (() -> Void)? = nil) -> Bool {
-      lock.lock()
-      guard !resolved else {
-        lock.unlock()
-        return false
-      }
-      resolved = true
-      let cont = continuation
-      continuation = nil
-      let work = workTask
-      let timeout = timeoutTask
-      workTask = nil
-      timeoutTask = nil
-      lock.unlock()
-
-      work?.cancel()
-      timeout?.cancel()
-      beforeResume?()
-      if let cont {
-        switch result {
-        case .success(let value): cont.resume(returning: value)
-        case .failure(let error): cont.resume(throwing: error)
-        }
-      }
-      return true
-    }
-
-    func cancel(onTimeout: (@Sendable () -> Void)?) {
-      lock.lock()
-      if resolved {
-        lock.unlock()
-        return
-      }
-      if continuation == nil {
-        cancelledBeforeInstall = true
-        lock.unlock()
-        return
-      }
-      resolved = true
-      let cont = continuation
-      continuation = nil
-      let work = workTask
-      let timeout = timeoutTask
-      workTask = nil
-      timeoutTask = nil
-      lock.unlock()
-
-      work?.cancel()
-      timeout?.cancel()
-      onTimeout?()
-      cont?.resume(throwing: CancellationError())
+      finish(.failure(CancellationError()), interrupted: true)
     }
   }
 }
 
 /// Authenticated requests must never forward credentials or dictation on redirects.
 class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-  static let session: URLSession = {
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 30
-    cfg.timeoutIntervalForResource = 60
-    return URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
-  }()
-  /// Proxy-free session for loopback endpoints (Ollama, LM Studio, local Whisper/vLLM) so
-  /// system HTTP/SOCKS proxies never intercept or break 127.0.0.1 / localhost traffic.
-  static let loopbackSession: URLSession = {
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.connectionProxyDictionary = [:]
-    cfg.waitsForConnectivity = false
-    cfg.timeoutIntervalForRequest = 30
-    cfg.timeoutIntervalForResource = 60
-    return URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
-  }()
+  static let session = makeSession(loopback: false)
+  private static let loopbackSession = makeSession(loopback: true)
 
   static func session(for endpoint: ServiceEndpoint) -> URLSession {
     endpoint.isLoopback ? loopbackSession : session
+  }
+
+  private static func makeSession(loopback: Bool) -> URLSession {
+    URLSession(configuration: configuration(loopback: loopback, request: 30, resource: 60),
+               delegate: ServiceTransport(), delegateQueue: nil)
   }
 
   static func ephemeralConfiguration(
@@ -193,53 +114,33 @@ class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     requestTimeout: TimeInterval = 30,
     resourceTimeout: TimeInterval = 60
   ) -> URLSessionConfiguration {
+    configuration(loopback: endpoint.isLoopback, request: requestTimeout, resource: resourceTimeout)
+  }
+
+  private static func configuration(loopback: Bool, request: TimeInterval, resource: TimeInterval) -> URLSessionConfiguration {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.waitsForConnectivity = false
-    cfg.timeoutIntervalForRequest = requestTimeout
-    cfg.timeoutIntervalForResource = resourceTimeout
-    if endpoint.isLoopback {
-      cfg.connectionProxyDictionary = [:]
-    }
+    cfg.timeoutIntervalForRequest = request
+    cfg.timeoutIntervalForResource = resource
+    // Local engines must not send requests through a configured HTTP or SOCKS proxy.
+    if loopback { cfg.connectionProxyDictionary = [:] }
     return cfg
   }
 
-  private final class PendingSend: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    init(_ continuation: CheckedContinuation<Void, Error>) {
-      self.continuation = continuation
-    }
-
-    func finish(_ error: Error?) {
-      let pending = lock.withLock {
-        defer { continuation = nil }
-        return continuation
-      }
-      if let error { pending?.resume(throwing: error) }
-      else { pending?.resume() }
-    }
-  }
-
-  // A WebSocket send can stall before the provider's final-response timer starts.
+  // The handshake and final sends need their own deadline before the response timer starts.
   func send(
     _ message: URLSessionWebSocketTask.Message,
     using socket: URLSessionWebSocketTask?,
     timeout: TimeInterval = 6
   ) async throws {
     guard let socket else { throw URLError(.notConnectedToInternet) }
-    let effectiveTimeout = max(0.05, timeout)
-    try await withTaskCancellationHandler {
-      try Task.checkCancellation()
-      try await withCheckedThrowingContinuation { continuation in
-        let pending = PendingSend(continuation)
-        socket.send(message) { pending.finish($0) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + effectiveTimeout) {
-          pending.finish(URLError(.timedOut))
-        }
+    do {
+      try await AsyncTimeout.run(seconds: max(0.05, timeout)) {
+        try await socket.send(message)
       }
-    } onCancel: {
+    } catch is CancellationError {
       socket.cancel(with: .goingAway, reason: nil)
+      throw CancellationError()
     }
   }
 
@@ -349,8 +250,20 @@ extension AppSettings {
     cloudASRSupportsVocabulary || cloudPolishUsesVocabulary
   }
 
+  // A dictionary grant covers the services shown when the user enabled sharing.
+  // Removing a service leaves the other grant intact. Adding a destination needs fresh consent.
+  var dictionaryRecipients: Set<String> {
+    var recipients = Set<String>()
+    if cloudASRSupportsVocabulary {
+      recipients.insert("\(activeASRProviderPricingID):\(audioDestination)")
+    }
+    if cloudPolishUsesVocabulary {
+      recipients.insert("polish:\(llmProvider.rawValue):\(transcriptDestination)")
+    }
+    return recipients
+  }
+
   var vocabularyDestination: String {
-    guard allowCloudVocabulary else { return L("不发送给云服务", "Excluded from cloud requests") }
     var targets = [String]()
     if cloudASRSupportsVocabulary {
       let dest = audioDestinationDisplay
@@ -365,10 +278,73 @@ extension AppSettings {
       }
     }
     if targets.isEmpty {
-      return usesLocalRecognition
-        ? L("已开启；当前使用本地识别，不会上传云端", "Enabled; nothing is uploaded while using on-device recognition")
-        : L("当前识别与整理配置未发送个人词典", "Not sent by the current recognition and polish setup")
+      return L("当前配置不发送个人词典", "This configuration does not send your dictionary")
     }
-    return L("随请求发送至：\(targets.joined(separator: "、"))", "Sent with requests to: \(targets.joined(separator: ", "))")
+    return allowCloudVocabulary
+      ? L("随请求发送至\(targets.joined(separator: "、"))", "Shared with \(targets.joined(separator: ", "))")
+      : L("开启后发送至\(targets.joined(separator: "、"))", "If enabled, shared with \(targets.joined(separator: ", "))")
+  }
+}
+
+/// Captured with each recording or history action. Copies share revocations, never new grants.
+struct DictationConsent: Sendable {
+  private var vocabulary = OSAllocatedUnfairLock(initialState: true)
+  private var polish = OSAllocatedUnfairLock(initialState: true)
+
+  mutating func revoke(vocabulary revokeWords: Bool, polish revokePolish: Bool) {
+    if revokeWords {
+      vocabulary.withLock { $0 = false }
+      vocabulary = OSAllocatedUnfairLock(initialState: true)
+    }
+    if revokePolish {
+      polish.withLock { $0 = false }
+      polish = OSAllocatedUnfairLock(initialState: true)
+    }
+  }
+
+  var allowsVocabulary: Bool { vocabulary.withLock { $0 } }
+  var allowsPolish: Bool { polish.withLock { $0 } }
+
+  func applying(to snapshot: AppSettings) -> AppSettings {
+    var result = snapshot
+    if !allowsVocabulary { result.allowCloudVocabulary = false }
+    if !allowsPolish { result.polishMode = .raw }
+    return result
+  }
+}
+
+struct PolishChoice: Equatable {
+  let mode: PolishMode
+  let title: String
+  let canRepolish: Bool
+  private let destination: String
+
+  init(mode: PolishMode, settings: AppSettings) {
+    self.mode = mode
+    var target = settings
+    target.switchPolishMode(to: mode)
+    destination = target.transcriptDestination
+    canRepolish = settings.dictationEnabled && mode != .raw && target.llmProvider != .asrBuiltIn
+    if mode == .raw {
+      title = mode.title
+    } else if target.llmProvider == .asrBuiltIn {
+      title = "\(mode.title) · \(L("仅实时听写", "Live dictation only"))"
+    } else if target.isLocalPolish {
+      title = "\(mode.title) · \(target.transcriptDestinationDisplay)"
+    } else {
+      let host = target.transcriptDestinationDisplay
+      title = L("\(mode.title) · 发送至\(host)", "\(mode.title) · Send to \(host)")
+    }
+  }
+
+  // Recheck the menu selection after pending endpoint edits have been committed.
+  func resolve(in current: AppSettings) -> AppSettings? {
+    guard canRepolish, self == PolishChoice(mode: mode, settings: current) else { return nil }
+    var target = current
+    target.switchPolishMode(to: mode)
+    if target.allowCloudVocabulary && !target.dictionaryRecipients.isSubset(of: current.dictionaryRecipients) {
+      target.allowCloudVocabulary = false
+    }
+    return target
   }
 }

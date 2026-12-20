@@ -8,6 +8,7 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
 clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/schemes.c \
   "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/schemes"
+swiftc -parse-as-library Momonga/Sources/FuzzyPinyin.swift Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
 cd "$work"
 printf 'config_version: "1"\nschema_list: [{schema: wanxiang}]\n' > shared/default.yaml
 printf '%s\n' '---' 'name: personal' 'version: "1"' '...' > user/personal.dict.yaml
@@ -19,12 +20,16 @@ schema:
   schema_id: $1
   name: $1
   version: "1"
+switches:
+  - {name: ascii_mode}
+  - {name: ascii_punct, reset: 0}
 engine:
   processors: [speller, selector, navigator, express_editor]
   segmentors: [abc_segmentor, fallback_segmentor]
   translators: [script_translator]
 speller:
   alphabet: abcdefghijklmnopqrstuvwxyz
+  algebra: ["derive/^wan$/wuan/"]
 translator:
   dictionary: $1
   enable_user_dict: false
@@ -33,11 +38,13 @@ translator:
 YAML
   printf '%s\n' '---' "name: $1" 'version: "1"' 'import_tables: [personal]' '...' > "user/$1.dict.yaml"
   printf '%s\twan xiang\t1000\n' "$2" >> "user/$1.dict.yaml"
+  printf '中国\tzhong guo\t1000\n吃饭\tchi fan\t1000\n上升\tshang sheng\t1000\n你好\tni hao\t1000\n森林\tsen lin\t1000\n' >> "user/$1.dict.yaml"
 }
 
 # Different words for the same input expose stale dictionaries after switching.
 make_scheme wanxiang 万象
 make_scheme momonga_ice 万向
+printf '开心\tkai xin\t1000\n红心\thong xin\t1000\n程序员\tcheng xu yuan\t1000\n一\tyi\t1000\n' >> user/momonga_ice.dict.yaml
 printf 'grammar:\n  language: wanxiang-lts-zh-hans\n' >> user/wanxiang.schema.yaml
 printf 'patch:\n  grammar/language: null\n' > user/wanxiang.custom.yaml
 
@@ -57,3 +64,63 @@ switch_scheme() {
 check deploy wanxiang 万象
 switch_scheme momonga_ice 万向 202501010001
 switch_scheme wanxiang 万象 202501010002
+
+# Exercise the compiled prism, not only the YAML or a regex simulation.
+for scheme in wanxiang momonga_ice; do
+  if [[ "$scheme" == wanxiang ]]; then word=万象; else word=万向; fi
+  patch="user/$scheme.custom.yaml"
+  [[ -f "$patch" ]] || echo 'patch:' > "$patch"
+  cp "$patch" "$patch.clean"
+  echo '  switches/@1/reset: 1' >> "$patch"
+  ./fuzzy >> "$patch"
+  touch -t 202501010005 "$patch"
+  export CHECK_FUZZY=on
+  switch_scheme "$scheme" "$word" 202501010005
+  mv "$patch.clean" "$patch"
+  touch -t 202501010006 "$patch"
+  export CHECK_FUZZY=off
+  switch_scheme "$scheme" "$word" 202501010006
+done
+unset CHECK_FUZZY
+
+# A small offline OpenCC dictionary exercises the same simplifier and switch
+# positions as Rime Ice. Keep the Chinese entry alongside each emoji.
+mkdir -p user/opencc
+cat > user/opencc/momonga_ice_emoji.json <<'JSON'
+{
+  "name": "Emoji",
+  "segmentation": {"type":"mmseg","dict":{"type":"text","file":"momonga_ice_emoji.txt"}},
+  "conversion_chain": [{"dict":{"type":"text","file":"momonga_ice_emoji.txt"}}]
+}
+JSON
+printf '开心\t开心 😄\n红心\t红心 ❤️\n程序员\t程序员 👨‍💻 👩‍💻\n中国\t中国 🇨🇳\n一\t一 1️⃣\n' > user/opencc/momonga_ice_emoji.txt
+patch=user/momonga_ice.custom.yaml
+cat > "$patch.base" <<'YAML'
+patch:
+  switches/+:
+    - {name: traditionalization}
+    - {name: emoji, reset: 1}
+  engine/processors: [speller, punctuator, selector, navigator, express_editor]
+  engine/segmentors: [abc_segmentor, punct_segmentor, fallback_segmentor]
+  engine/translators: [punct_translator, script_translator]
+  engine/filters: [simplifier@emoji, uniquifier]
+  emoji: {option_name: emoji, opencc_config: momonga_ice_emoji.json}
+  punctuator/half_shape: {",": {commit: "，"}}
+  menu/page_size: 2
+YAML
+
+# Each pair is (emoji, ascii_punct). Verify defaults, disable, then re-enable.
+stamp=10
+for options in default 00 01 11 10; do
+  cp "$patch.base" "$patch"
+  if [[ "$options" == default ]]; then
+    export CHECK_EMOJI=10
+  else
+    export CHECK_EMOJI="$options"
+    printf '  switches/@3/reset: %s\n  switches/@1/reset: %s\n' "${options:0:1}" "${options:1:1}" >> "$patch"
+  fi
+  echo "Rime Ice (emoji, ascii_punct) $options"
+  touch -t "2025010100$stamp" "$patch"
+  switch_scheme momonga_ice 万向 "2025010100$stamp"
+  stamp=$((stamp + 1))
+done

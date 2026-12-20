@@ -1,3 +1,4 @@
+import Carbon
 import AppKit
 import Combine
 import Darwin
@@ -85,6 +86,23 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
     }
     WanxiangUpdateManager.shared.inputMethodReady = { await IMKBridgeClient.canInterrupt() }
+    let updater = WanxiangUpdateManager.shared
+    updater.changesBlocked = { [weak coordinator] in
+      coordinator?.isBusyForRestart == true || coordinator?.isRimeDraftDirty == true
+    }
+    updater.didApplySetup = { [weak coordinator] in coordinator?.refreshSystemStatus() }
+    // The system confirmation may arrive after the setup window is gone.
+    DistributedNotificationCenter.default()
+      .publisher(for: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String))
+      .map { _ in () }
+      .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).map { _ in () })
+      .receive(on: DispatchQueue.main)
+      .sink { _ in
+        InputMethodSetup.shared.reconcile()
+        updater.resumeSetup()
+      }
+      .store(in: &cancellables)
+    updater.resumeSetup()
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
         || NSApp.modalWindow != nil
@@ -176,11 +194,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
       openMainWindow(page: page)
 
-      let needsInstall = RimeConfigManager.shared.imkInstallState() == .notInstalled
-      if !coordinator.settings.hasCompletedOnboarding || needsInstall {
-        nav.onboardingStep = 0
-        nav.showOnboarding = true
-      }
+      if !coordinator.settings.hasCompletedOnboarding { nav.openGuide(resuming: coordinator.settings) }
     }
     if let index = args.firstIndex(of: "--menu-toggle"), index + 1 < args.count {
       claimMenuToggle(args[index + 1])
@@ -511,9 +525,10 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     let polishParent = NSMenuItem(title: L("AI 整理：\(coordinator.settings.polishMode.shortTitle)", "AI Polish: \(coordinator.settings.polishMode.shortTitle)"), action: nil, keyEquivalent: "")
     let polishMenu = NSMenu()
     for mode in PolishMode.allCases {
-      let item = NSMenuItem(title: mode.title, action: #selector(selectPolishMode(_:)), keyEquivalent: "")
+      let choice = PolishChoice(mode: mode, settings: coordinator.settings)
+      let item = NSMenuItem(title: choice.title, action: #selector(selectPolishMode(_:)), keyEquivalent: "")
       item.target = self
-      item.representedObject = mode.rawValue
+      item.representedObject = choice
       item.state = coordinator.settings.polishMode == mode ? .on : .off
       polishMenu.addItem(item)
     }
@@ -538,7 +553,6 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     let devices = (coordinator.settings.dictationEnabled && micAuthorized) ? AudioRecorder.availableInputDevices() : []
     let selectedDisconnected = micAuthorized
       && coordinator.settings.audioInputPreference == .specific
-      && !coordinator.settings.preferredMicUID.isEmpty
       && !devices.contains(where: { $0.id == coordinator.settings.preferredMicUID })
     if !devices.isEmpty || selectedDisconnected {
       micMenu.addItem(.separator())
@@ -588,8 +602,9 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
 
   @objc private func selectPolishMode(_ sender: NSMenuItem) {
     guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
-    guard let raw = sender.representedObject as? String, let mode = PolishMode(rawValue: raw) else { return }
-    coordinator.updateSettings { $0.switchPolishMode(to: mode) }
+    guard let choice = sender.representedObject as? PolishChoice,
+          choice == PolishChoice(mode: choice.mode, settings: coordinator.settings) else { return }
+    coordinator.updateSettings { $0.switchPolishMode(to: choice.mode) }
   }
 
   @objc private func selectMicBuiltIn() {

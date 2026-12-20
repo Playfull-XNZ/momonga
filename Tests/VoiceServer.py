@@ -3,9 +3,11 @@ import base64
 import hashlib
 import http.server
 import json
+from pathlib import Path
 import struct
 import sys
 import threading
+import time
 
 
 class VoiceHandler(http.server.BaseHTTPRequestHandler):
@@ -40,6 +42,15 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
             # Hold the opening handshake until the client cancels.
             self.rfile.read(1)
             return
+        waiting_for_consent = amount == "revoke"
+        if waiting_for_consent:
+            gate = Path(sys.argv[1])
+            (gate / "opening").touch()
+            deadline = time.monotonic() + 3
+            while not (gate / "revoked").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            amount = "0"
         challenge = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         reply = base64.b64encode(hashlib.sha1(challenge.encode()).digest()).decode()
         self.send_response(101)
@@ -52,6 +63,8 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
         if kind == "doubao":
             assert opcode == 2 and first[:2] == b"\x11\x10"
             assert json.loads(first[8:])["audio"]["rate"] == 16000
+            if waiting_for_consent:
+                assert "corpus" not in json.loads(first[8:])["request"], "Revoked words reached the server"
         else:
             assert opcode == 1 and json.loads(first)["header"]["action"] == "run-task"
             self.send_json({"header": {"event": "task-started"}})

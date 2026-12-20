@@ -21,7 +21,7 @@ struct PolishPage: View {
           ? L("直接输出语音识别原文，不经 AI 处理，不向整理服务发送文本。", "Inserts the raw transcript directly without AI processing or uploading text.")
           : nil
       ) {
-        HStack(spacing: 12) {
+        ChoiceTileRow {
           ForEach(PolishMode.allCases) { mode in
             ChoiceTile(
               symbol: mode.symbol,
@@ -821,8 +821,10 @@ private struct PolishTester: View {
     invalidateTest()
     let text = input
     let started = Date()
+    endpoint.flush(coordinator)
+    let consent = coordinator.requestConsent
     probe.run(.polish, draft: endpoint, store: coordinator) { settings in
-      await AIPolishService.polish(rawText: text, settings: settings)
+      await AIPolishService.polish(rawText: text, settings: settings, consent: consent)
     } completion: { r in
       elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
       usage = r.usage

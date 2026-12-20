@@ -1,17 +1,60 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct InputMethodPage: View {
   @ObservedObject var coordinator: DictationCoordinator
+  @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @State private var feedback: (ok: Bool, text: String)?
+  @State private var feedback = RowFeedback()
+  @ObservedObject private var setup = InputMethodSetup.shared
+  @State private var imkState: RimeConfigManager.IMKInstallState = .notInstalled
   @State private var imePID: Int32?
+  @State private var translocated = false
+  @State private var schemePlan = PinyinPlan()
   @State private var runningApps: [AsciiAppOption] = []
   @State private var confirmReset = false
 
   private var isDirty: Bool { coordinator.isRimeDraftDirty }
   private var existingAsciiSet: Set<String> { Set(coordinator.rimeDraft.asciiModeApps) }
+
+  static func statusLabel(_ state: RimeConfigManager.IMKInstallState, pid: Int32?) -> String {
+    switch state {
+    case .notInstalled: L("未安装", "Not Installed")
+    case .installedDisabled: L("未启用", "Not Enabled")
+    case .ready: pid == nil ? L("已启用", "Enabled") : L("运行中", "Running")
+    }
+  }
+
+  enum SchemeBlock {
+    case needsActivation, edits, recording, processing, updating
+
+    static func current(state: RimeConfigManager.IMKInstallState, dirty: Bool,
+                        recording: Bool, processing: Bool, blocking: Bool) -> Self? {
+      if blocking { return .updating }
+      if recording { return .recording }
+      if processing { return .processing }
+      if state != .ready { return .needsActivation }
+      return dirty ? .edits : nil
+    }
+
+    var reason: String {
+      switch self {
+      case .needsActivation: L("可先下载拼音方案，启用小飞鼠后再使用。", "You can download a scheme now and use it after enabling Momonga.")
+      case .edits: L("请先应用或还原更改。", "Apply or revert your changes first.")
+      case .recording: L("请在听写结束后切换拼音方案。", "Finish dictation before switching schemes.")
+      case .processing: L("正在处理听写结果，请稍候。", "Wait for dictation to finish processing.")
+      case .updating: L("更新完成后即可切换拼音方案。", "Wait for the update to finish before switching schemes.")
+      }
+    }
+  }
+
+  // LSUIElement processes do not post workspace launch/termination notifications.
+  static func processChanges(_ apps: some Publisher<[NSRunningApplication], Never>, center: NotificationCenter = .default)
+    -> some Publisher<Void, Never> {
+    apps.map { _ in () }.merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification).map { _ in () })
+  }
 
   private var availableRunningApps: [AsciiAppOption] {
     let added = existingAsciiSet
@@ -36,6 +79,12 @@ struct InputMethodPage: View {
       .disabled(coordinator.isInputMethodAtDefault || !updater.controls.canEditConfiguration)
     } content: {
       statusCard
+
+      if coordinator.rimeDraft.supportsPinyinOptions {
+        FormSection(L("拼音输入", "Pinyin Input")) {
+          PinyinOptionsCard(settings: $coordinator.rimeDraft)
+        }
+      }
 
       FormSection(L("按键与切换", "Keys & Switching")) {
         Card {
@@ -68,7 +117,7 @@ struct InputMethodPage: View {
           RowDivider()
           SettingRow(
             title: L("每页候选", "Candidates per Page"),
-            detail: L("设置 Rime 分页数量，单行候选按可用宽度排列", "Sets the Rime page size. The single-row bar fits as many candidates as space allows.")
+            detail: L("候选栏较窄时，一行显示的词会少一些", "A narrow bar shows fewer words per row.")
           ) {
             ValueStepper(value: $coordinator.rimeDraft.pageSize, range: 3...10, unit: L("个", ""))
           }
@@ -76,7 +125,7 @@ struct InputMethodPage: View {
             RowDivider()
             FieldRow(
               title: L("翻页键", "Paging Keys"),
-              detail: L("- 与 = 键始终可用于翻页，可额外选择一组翻页键", "- and = always page candidates; choose an additional key pair"),
+              detail: L("除 - 和 = 外，还可以再选一组翻页键", "You can add a second pair of keys alongside - and =."),
               controlWidth: 240
             ) {
               Picker("", selection: $coordinator.rimeDraft.pagingKeyPreset) {
@@ -93,8 +142,6 @@ struct InputMethodPage: View {
       if updater.activeScheme == .wanxiang {
         FormSection(L("万象拼音", "Wanxiang Pinyin")) {
           Card {
-            ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $coordinator.rimeDraft.emojiEnabled)
-            RowDivider()
             ToggleRow(
               title: L("按 ` 输入间隔号", "Backtick (`) Inserts Middle Dot"),
               detail: L("按下反引号键直接输出 ·", "Press ` to insert · directly"),
@@ -108,12 +155,6 @@ struct InputMethodPage: View {
             )
             RowDivider()
             ToggleRow(
-              title: L("自动纠错", "Auto-Correction"),
-              detail: L("自动修正常见拼音输入错误", "Automatically correct common Pinyin typos"),
-              isOn: $coordinator.rimeDraft.enableCorrection
-            )
-            RowDivider()
-            ToggleRow(
               title: L("上下文调序", "Contextual Ranking"),
               detail: L("按语境调整候选顺序", "Reorder candidates based on surrounding context"),
               isOn: $coordinator.rimeDraft.contextReorderEnabled
@@ -121,20 +162,12 @@ struct InputMethodPage: View {
             if coordinator.rimeSupportsWordGuard {
               RowDivider()
               SettingRow(
-                title: L("新词保护", "New Word Guard"),
-                detail: L("同一词语输入达到指定次数后再记入用户词库；在候选栏按 ⌃⇧⌫ 可移除误记词条", "Saves new words after repeated use; press ⌃⇧⌫ on a candidate to remove it")
+                title: L("记住新词", "Remember New Words"),
+                detail: L("输入次数达到设定值后记住新词。按 ⌃⇧⌫ 可移除选中的词", "Save a word after this many uses. Press ⌃⇧⌫ to remove the highlighted word.")
               ) {
                 ValueStepper(value: $coordinator.rimeDraft.userDictGuardMinCommits, range: 1...10, unit: L("次", "×"))
               }
             }
-          }
-        }
-      }
-
-      if updater.activeScheme == .ice {
-        FormSection(L("雾凇拼音", "Rime Ice")) {
-          Card {
-            ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $coordinator.rimeDraft.emojiEnabled)
           }
         }
       }
@@ -144,7 +177,7 @@ struct InputMethodPage: View {
       } content: {
         Card {
           if coordinator.rimeDraft.asciiModeApps.isEmpty {
-            Text(L("尚未添加应用。切换至列表中的应用时，将自动使用英文输入。", "No apps added. Momonga automatically switches to English mode when these apps are active."))
+            Text(L("切换应用时保持当前输入模式。可在这里添加默认使用英文的应用。", "Switching apps keeps your current input mode. Add an app to start in English."))
               .font(.rowDetail)
               .foregroundStyle(.secondary)
               .multilineTextAlignment(.center)
@@ -172,51 +205,49 @@ struct InputMethodPage: View {
       if isDirty {
         DeployBar(
           revert: { withAnimation(.snappy(duration: 0.22)) { coordinator.revertRimeDraft() } },
-          deploy: deploy
+          deploy: deploy, canDeploy: updater.controls.canEditConfiguration
         )
-        .disabled(!updater.controls.canEditConfiguration)
         .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
     .animation(.snappy(duration: 0.25), value: isDirty)
     .onAppear(perform: refresh)
+    .onChange(of: setup.phase) { _, _ in refreshInputMethod() }
     .onChange(of: updater.activeScheme) { _, _ in
       coordinator.refreshSystemStatus()
     }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      runningApps = Self.loadRunningApps()
-      imePID = RimeConfigManager.shared.inputMethodPID()
+    .onChange(of: nav.showOnboarding) { _, shown in
+      if !shown { refresh() }
     }
-    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+    .onReceive(Self.processChanges(NSWorkspace.shared.publisher(for: \.runningApplications, options: [.new]))
+      .receive(on: DispatchQueue.main)) { _ in
       runningApps = Self.loadRunningApps()
-      imePID = RimeConfigManager.shared.inputMethodPID()
-    }
-    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
-      runningApps = Self.loadRunningApps()
-      imePID = RimeConfigManager.shared.inputMethodPID()
+      refreshInputMethod()
     }
     .alert(L("恢复默认拼音与按键设置？", "Reset Pinyin & Keys to Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
         guard updater.controls.canEditConfiguration else {
-          flash(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          feedback.show(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
           return
         }
         Task {
           let ok = await coordinator.resetInputMethodToDefaults()
-          flash(ok, ok ? L("已恢复默认设置并重新部署", "Defaults restored and deployed") : L("恢复或重新部署失败，请检查输入法状态及配置文件。", "Failed to reset or deploy. Check the input method status and configuration."))
+          feedback.show(ok, ok ? L("已恢复默认设置", "Defaults restored") : L("未能恢复默认设置。请确认小飞鼠已启用，再试一次。", "Couldn’t reset these settings. Make sure Momonga is enabled and try again."))
         }
       }
     } message: {
-      Text(L("将按键、候选分页、拼音选项和应用英文规则恢复为默认设置。词库和个人词典会保留。",
-             "Resets key switching, candidate paging, Pinyin options, and app rules. Dictionaries and personal vocabulary are preserved."))
+      Text(L("将重置按键、每页候选数、拼音选项和默认使用英文的应用列表。词库和个人词典会保留。",
+             "Resets key actions, candidates per page, Pinyin options and the list of apps that start in English. Keeps your dictionaries."))
     }
   }
 
   // MARK: Status
 
   private var statusCard: some View {
-    Card {
+    let block = SchemeBlock.current(state: imkState, dirty: isDirty, recording: coordinator.isRecording,
+                                    processing: coordinator.isProcessing, blocking: updater.isBlockingBusy)
+    return Card {
       HStack(spacing: 12) {
         Image(nsImage: NSApp.applicationIconImage)
           .resizable()
@@ -228,8 +259,8 @@ struct InputMethodPage: View {
             .font(.system(size: 14, weight: .semibold))
           HStack(spacing: 10) {
             HStack(spacing: 6) {
-              StatusDot(color: imePID != nil ? .ok : .warn, size: 6)
-              Text(imePID != nil ? L("运行中", "Running") : L("未运行", "Not Running"))
+              StatusDot(color: imkState == .ready ? .ok : .warn, size: 6)
+              Text(translocated ? L("运行中", "Running") : Self.statusLabel(imkState, pid: imePID))
             }
             if let active = updater.activeScheme {
               Text("·")
@@ -241,6 +272,8 @@ struct InputMethodPage: View {
               } else {
                 Text(active.title)
               }
+            } else if coordinator.rimeSnapshot.target == .bundled {
+              Text(L("· 内置简体拼音", "· Built-in Simplified Pinyin"))
             }
           }
           .font(.rowDetail)
@@ -258,23 +291,39 @@ struct InputMethodPage: View {
             RimeConfigManager.shared.openRimeDirectory()
           }
 
-          if !isDirty {
-            Button(L("重新部署", "Redeploy")) { deploy() }
+          if imkState != .ready && (setup.phase == .idle || setup.phase == .ready) {
+            Button(imkState == .notInstalled ? L("安装输入法", "Install Input Method") : L("启用输入法", "Enable Input Method")) {
+              setup.start(retry: true)
+            }
+            .controlSize(.small)
+            .disabled(updater.isCommitting)
+          } else if imkState == .ready && !isDirty && imePID != nil {
+            Button(L("重新载入", "Reload")) { deploy() }
               .controlSize(.small)
-              .disabled(imePID == nil || !updater.controls.canEditConfiguration)
+              .disabled(!updater.controls.canEditConfiguration)
           }
         }
       }
       .padding(16)
 
+      if imkState != .ready && setup.phase != .idle && setup.phase != .ready {
+        InputMethodNotice(setup: setup, canRetry: !updater.isCommitting)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, Metrics.rowInset).padding(.bottom, 12)
+      }
       RowDivider(leading: 54)
-      PinyinSchemeRow(canApply: imePID != nil && !isDirty && !coordinator.isRecording && !coordinator.isProcessing)
+      PinyinSchemeRow(canApply: block == nil, plan: $schemePlan)
 
-      if let feedback {
-        RowDivider(leading: 0)
-        ResultLine(ok: feedback.ok, text: feedback.text)
+      if feedback.result != nil {
+        feedback.row(minHeight: 40)
+      } else if let block, block != .updating || updater.activeUpdateKind == .momongaApp {
+        Text(block.reason)
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, Metrics.rowInset)
-          .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+          .padding(.bottom, 12)
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
   }
@@ -324,9 +373,16 @@ struct InputMethodPage: View {
     }
   }
 
+  private func refreshInputMethod() {
+    imkState = RimeConfigManager.shared.imkInstallState()
+    imePID = RimeConfigManager.shared.inputMethodPID()
+    translocated = imkState == .ready && imePID == nil
+      && InputIconInstaller.hasTranslocatedIME(at: RimeConfigManager.shared.imeAppURL)
+  }
+
   private func refresh() {
     coordinator.refreshSystemStatus()
-    imePID = RimeConfigManager.shared.inputMethodPID()
+    refreshInputMethod()
     updater.refreshLocalInfo()
     runningApps = Self.loadRunningApps()
   }
@@ -335,20 +391,14 @@ struct InputMethodPage: View {
     guard updater.controls.canEditConfiguration else { return }
     Task {
       let ok = await coordinator.deployRimeDraft()
-      flash(ok, ok ? L("设置已保存并重新部署", "Settings saved and deployed") : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
-      imePID = RimeConfigManager.shared.inputMethodPID()
-    }
-  }
-
-  private func flash(_ ok: Bool, _ text: String) {
-    withAnimation(.snappy) { feedback = (ok, text) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-      if feedback?.text == text { withAnimation(.snappy) { feedback = nil } }
+      feedback.show(ok, ok ? L("设置已生效", "Settings applied") : L("更改未生效。请确认小飞鼠已启用，再试一次。", "Couldn’t apply changes. Make sure Momonga is enabled and try again."))
+      refreshInputMethod()
     }
   }
 
   private static var presetApps: [AsciiAppOption] {
     [
+      AsciiAppOption(bundleID: "com.apple.Spotlight", name: L("聚焦", "Spotlight")),
       AsciiAppOption(bundleID: "com.apple.Terminal", name: L("终端", "Terminal")),
       AsciiAppOption(bundleID: "com.googlecode.iterm2", name: "iTerm2"),
       AsciiAppOption(bundleID: "com.mitchellh.ghostty", name: "Ghostty"),
@@ -480,9 +530,10 @@ private struct AsciiAppRow: View {
 
 // MARK: - Pending input settings
 
-private struct DeployBar: View {
+struct DeployBar: View {
   let revert: () -> Void
   let deploy: () -> Void
+  let canDeploy: Bool
   @State private var hoverRevert = false
   @State private var hoverDeploy = false
   @Environment(\.colorScheme) private var scheme
@@ -490,7 +541,7 @@ private struct DeployBar: View {
 
   var body: some View {
     let revertFeedback = ControlFeedback(enabled: isEnabled, hovering: hoverRevert)
-    let deployFeedback = ControlFeedback(enabled: isEnabled, hovering: hoverDeploy)
+    let deployFeedback = ControlFeedback(enabled: isEnabled && canDeploy, hovering: hoverDeploy)
     let labelColor = scheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.86)
     let revertFill = scheme == .dark
       ? Color.white.opacity(revertFeedback.highlighted ? 0.18 : 0.11)
@@ -500,7 +551,7 @@ private struct DeployBar: View {
     HStack(spacing: 0) {
       HStack(spacing: 8) {
         StatusDot(color: .warn, size: 6.5)
-        Text(L("有未部署的更改", "Undeployed changes"))
+        Text(L("更改尚未生效", "Pending changes"))
           .font(.system(size: 12.5, weight: .medium))
           .foregroundStyle(labelColor)
           .lineLimit(1)
@@ -526,7 +577,7 @@ private struct DeployBar: View {
         .onHover { hoverRevert = isEnabled && $0 }
 
         Button(action: deploy) {
-          Text(L("重新部署", "Redeploy"))
+          Text(L("应用更改", "Apply"))
             .font(.system(size: 12.5, weight: .semibold))
             .foregroundStyle(.white)
             .lineLimit(1)
@@ -539,7 +590,9 @@ private struct DeployBar: View {
             .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
-        .onHover { hoverDeploy = isEnabled && $0 }
+        .disabled(!canDeploy)
+        .opacity(deployFeedback.opacity(disabled: 0.45))
+        .onHover { hoverDeploy = isEnabled && canDeploy && $0 }
       }
       .padding(6)
     }
@@ -547,7 +600,6 @@ private struct DeployBar: View {
     .frame(height: 44)
     .glassCapsule()
     .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.14), radius: 18, y: 8)
-    .opacity(deployFeedback.opacity(disabled: 0.45))
     .padding(.bottom, 18)
     .onChange(of: isEnabled) { _, enabled in
       if !enabled {
@@ -579,4 +631,79 @@ private struct GlassCapsule: ViewModifier {
 
 extension View {
   func glassCapsule() -> some View { modifier(GlassCapsule()) }
+}
+
+struct PinyinOptionsCard: View {
+  @Binding var settings: RimeSettingsSnapshot
+
+  var body: some View {
+    Card {
+      if settings.canEditFuzzyPinyin {
+        FuzzyPinyinRow(pairs: $settings.fuzzyPinyin)
+          .id(settings.target)
+        RowDivider()
+      }
+      ToggleRow(title: L("英文标点", "English Punctuation"),
+                detail: L("输入中文时使用英文逗号、句号等标点", "Use English punctuation when typing Chinese"),
+                isOn: $settings.asciiPunctuation)
+      if settings.target == .scheme(.wanxiang) {
+        RowDivider()
+        ToggleRow(title: L("自动纠错", "Auto-Correction"),
+                  detail: L("自动修正常见拼音输入错误", "Correct common Pinyin typos"),
+                  isOn: $settings.enableCorrection)
+      }
+      if settings.target != .bundled {
+        RowDivider()
+        ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $settings.emojiEnabled)
+      }
+    }
+  }
+}
+
+struct FuzzyPinyinRow: View {
+  @Binding var pairs: Set<FuzzyPinyinPair>
+  @State private var showingPairs = false
+  @State private var previous = FuzzyPinyinPair.recommended
+
+  var body: some View {
+    let title = L("模糊拼音", "Fuzzy Pinyin")
+    SettingRow(title: title, detail: L("允许相近的声母或韵母互相匹配", "Match similar initials and finals")) {
+      if !pairs.isEmpty {
+        Button(L("选择模糊音…", "Choose Pairs…")) { showingPairs = true }
+          .controlSize(.small)
+          .popover(isPresented: $showingPairs, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 14) {
+              group(L("声母", "Initials"), [.z, .c, .s, .n, .f])
+              Divider()
+              group(L("韵母", "Finals"), [.an, .en, .inIng])
+            }
+            .padding(16)
+            .frame(width: 314)
+          }
+      }
+      Toggle(title, isOn: Binding(get: { !pairs.isEmpty }, set: { enabled in
+        if !enabled { previous = pairs }
+        pairs = enabled ? previous : []
+      }))
+      .toggleStyle(.switch)
+      .controlSize(.small)
+      .labelsHidden()
+    }
+  }
+
+  private func group(_ title: String, _ values: [FuzzyPinyinPair]) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(title).font(.rowDetail).foregroundStyle(.secondary)
+      LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3), spacing: 10) {
+        ForEach(values, id: \.self) { pair in
+          Toggle(pair.rawValue, isOn: Binding(get: { pairs.contains(pair) }, set: { selected in
+            if selected { pairs.insert(pair) }
+            else { pairs.remove(pair) }
+          }))
+          .toggleStyle(.checkbox)
+          .disabled(pairs.count == 1 && pairs.contains(pair))
+        }
+      }
+    }
+  }
 }

@@ -1,0 +1,193 @@
+import Foundation
+
+/// Only explicitly listed preferences can cross devices. A scheme's settings
+/// remain in the shared profile when that scheme is not active on this Mac.
+struct ProfilePreferences {
+  private typealias Snapshot = RimeSettingsSnapshot
+  private typealias Title = (String, String)
+
+  static func values(_ snapshot: RimeSettingsSnapshot) -> [String: String] {
+    var fields = fields
+    if !snapshot.canEditWordGuard { fields.removeValue(forKey: "wanxiang.userDictGuardMinCommits") }
+    return fields.compactMapValues { field in
+      guard field.applies(to: snapshot) else { return nil }
+      let value = field.read(snapshot)
+      return field.format(value) == nil ? nil : value
+    }
+  }
+
+  static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) throws -> RimeSettingsSnapshot {
+    var result = original
+    for (key, value) in values {
+      guard let field = fields[key], field.format(value) != nil else { throw InvalidPreference() }
+      if key == "wanxiang.userDictGuardMinCommits" && !original.canEditWordGuard { continue }
+      if field.applies(to: original) { try field.write(value, &result) }
+    }
+    return result
+  }
+
+  static func label(_ key: String) -> String {
+    guard let field = fields[key] else { return L("未知设置", "Unknown Setting") }
+    let name = L(field.title.0, field.title.1)
+    switch field.target {
+    case .scheme(.wanxiang): return L("万象", "Wanxiang") + " · " + name
+    case .scheme(.ice): return L("雾凇", "Wusong") + " · " + name
+    case .bundled: return L("基础拼音", "Basic Pinyin") + " · " + name
+    case nil: return name
+    }
+  }
+
+  static func display(_ value: String, for key: String) -> String {
+    fields[key]?.format(value) ?? L("不可用", "Unavailable")
+  }
+
+  private struct InvalidPreference: LocalizedError {
+    var errorDescription: String? {
+      L("同步的设置有误，已保留本机设置。", "Some synced settings are invalid. Settings on this Mac are unchanged.")
+    }
+  }
+
+  private struct Field: Sendable {
+    let title: Title
+    let target: Snapshot.Target?
+    let fuzzy: Bool
+    let read: @Sendable (Snapshot) -> String
+    let write: @Sendable (String, inout Snapshot) throws -> Void
+    let format: @Sendable (String) -> String?
+
+    func applies(to snapshot: Snapshot) -> Bool {
+      (target == nil || target == snapshot.target) && (!fuzzy || snapshot.canEditFuzzyPinyin)
+    }
+
+    init<T>(_ path: WritableKeyPath<Snapshot, T> & Sendable, _ title: Title,
+            target: Snapshot.Target? = nil, fuzzy: Bool = false,
+            encode: @escaping @Sendable (T) -> String, decode: @escaping @Sendable (String) -> T?,
+            display: @escaping @Sendable (T) -> String?) {
+      self.title = title
+      self.target = target
+      self.fuzzy = fuzzy
+      read = { encode($0[keyPath: path]) }
+      write = { raw, snapshot in
+        guard let value = decode(raw) else { throw InvalidPreference() }
+        snapshot[keyPath: path] = value
+      }
+      format = { raw in
+        guard let value = decode(raw), encode(value) == raw else { return nil }
+        return display(value)
+      }
+    }
+
+    static func toggle(_ path: WritableKeyPath<Snapshot, Bool> & Sendable, _ title: Title,
+                       target: Snapshot.Target? = nil, fuzzy: Bool = false, inverted: Bool = false) -> Field {
+      Field(path, title, target: target, fuzzy: fuzzy, encode: { String($0) }, decode: { Bool($0) }) {
+        $0 != inverted ? L("开启", "On") : L("关闭", "Off")
+      }
+    }
+
+    static func number(_ path: WritableKeyPath<Snapshot, Int> & Sendable, _ title: Title,
+                       _ range: ClosedRange<Int>, unit: String = "", target: Snapshot.Target? = nil) -> Field {
+      Field(path, title, target: target, encode: { String($0) }, decode: { Int($0) }) {
+        range.contains($0) ? String($0) + unit : nil
+      }
+    }
+
+    static func choice<T: RawRepresentable & Sendable>(_ path: WritableKeyPath<Snapshot, T> & Sendable, _ title: Title,
+                                             target: Snapshot.Target? = nil,
+                                             display: @escaping @Sendable (T) -> String) -> Field where T.RawValue == String {
+      Field(path, title, target: target, encode: { $0.rawValue }, decode: { T(rawValue: $0) }, display: display)
+    }
+
+    static func named(_ path: WritableKeyPath<Snapshot, String> & Sendable, _ title: Title, _ options: [String: Title]) -> Field {
+      Field(path, title, encode: { $0 }, decode: { $0 }) { options[$0].map { L($0.0, $0.1) } }
+    }
+  }
+
+  private static let fields: [String: Field] = {
+    let wanxiang = Snapshot.Target.scheme(.wanxiang)
+    var fields: [String: Field] = [
+      "appearance.mode": .choice(\.appearance.mode, ("显示模式", "Appearance")) {
+        switch $0 {
+        case .system: return L("跟随系统", "System")
+        case .light: return L("浅色", "Light")
+        case .dark: return L("深色", "Dark")
+        }
+      },
+      "appearance.accent": .choice(\.appearance.accent, ("强调色", "Accent Color")) {
+        switch $0 {
+        case .system: return L("跟随系统", "System")
+        case .blue: return L("蓝色", "Blue")
+        case .purple: return L("紫色", "Purple")
+        case .pink: return L("粉色", "Pink")
+        case .red: return L("红色", "Red")
+        case .orange: return L("橙色", "Orange")
+        case .yellow: return L("黄色", "Yellow")
+        case .green: return L("绿色", "Green")
+        case .graphite: return L("石墨色", "Graphite")
+        }
+      },
+      "appearance.shape": .choice(\.appearance.shape, ("形状", "Shape")) {
+        $0 == .capsule ? L("胶囊", "Capsule") : L("圆角矩形", "Rounded")
+      },
+      "appearance.glass": .choice(\.appearance.glass, ("玻璃效果", "Glass")) {
+        switch $0 {
+        case .clear: return L("通透", "Clear")
+        case .regular: return L("标准", "Regular")
+        case .dense: return L("厚实", "Dense")
+        }
+      },
+      "appearance.capsulePlacement": .named(\.appearance.capsulePlacement, ("候选栏位置", "Candidate Bar Position"), [
+        "auto": ("自动", "Auto"), "below": ("下方", "Below"), "inline_right": ("右侧", "Right"),
+      ]),
+      "appearance.capsuleWidth": .number(\.appearance.capsuleWidth, ("候选栏宽度", "Candidate Bar Width"), 240...600, unit: " pt"),
+      "appearance.capsuleHeight": .number(\.appearance.capsuleHeight, ("候选栏高度", "Candidate Bar Height"), 22...48, unit: " pt"),
+      "appearance.fontPoint": .number(\.appearance.fontPoint, ("字号", "Font Size"), 12...28, unit: " pt"),
+      "appearance.fontFace": .named(\.appearance.fontFace, ("字体", "Font"), [
+        "PingFangSC-Regular": ("苹方 · 常规", "PingFang SC Regular"),
+        "PingFangSC-Medium": ("苹方 · 中等", "PingFang SC Medium"),
+        "HiraginoSansGB-W3": ("冬青黑体", "Hiragino Sans GB"),
+        "STHeitiSC-Light": ("华文黑体", "Heiti SC"),
+        "STSongti-SC-Regular": ("宋体", "Songti SC"),
+        "STKaitiSC-Regular": ("楷体", "Kaiti SC"),
+        "LXGWWenKai-Regular": ("霞鹜文楷", "LXGW WenKai"),
+        "MiSans-Regular": ("MiSans", "MiSans"),
+        "SourceHanSansSC-Regular": ("思源黑体", "Source Han Sans"),
+      ]),
+      "appearance.capsuleShowChevron": .toggle(\.appearance.capsuleShowChevron, ("翻页箭头", "Paging Arrow")),
+      "appearance.hideMenuStatusIcon": .toggle(\.appearance.hideMenuStatusIcon, ("菜单栏中英文图标", "Menu Bar Mode Indicator"), inverted: true),
+      "appearance.hideStatusPopup": .toggle(\.appearance.hideStatusPopup, ("切换提示", "Switch Indicator"), inverted: true),
+      "keys.pageSize": .number(\.pageSize, ("每页候选", "Candidates per Page"), 3...10),
+      "keys.shiftLAction": .choice(\.shiftLAction, ("左 Shift", "Left Shift")) { $0.displayName },
+      "keys.shiftRAction": .choice(\.shiftRAction, ("右 Shift", "Right Shift")) { $0.displayName },
+      "keys.capsLockAction": .choice(\.capsLockAction, ("Caps Lock", "Caps Lock")) { $0.displayName },
+      "wanxiang.backtickMiddleDot": .toggle(\.backtickMiddleDot, ("反引号输入间隔号", "Backtick Inserts Middle Dot"), target: wanxiang),
+      "wanxiang.enableCorrection": .toggle(\.enableCorrection, ("自动纠错", "Auto-Correction"), target: wanxiang),
+      "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
+      "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
+      "wanxiang.userDictGuardMinCommits": .number(\.userDictGuardMinCommits, ("记住新词所需次数", "Uses to Remember a Word"), 1...10, target: wanxiang),
+    ]
+    let pairs: [(String, FuzzyPinyinPair)] = [
+      ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),
+    ]
+    for (prefix, target) in [("wanxiang", wanxiang), ("ice", .scheme(.ice)), ("bundled", .bundled)] {
+      fields[prefix + ".asciiPunctuation"] = .toggle(\.asciiPunctuation, ("英文标点", "English Punctuation"), target: target)
+      for (id, pair) in pairs {
+        fields[prefix + ".fuzzy." + id] = .toggle(\.[fuzzy: pair], ("模糊音 " + pair.rawValue, "Fuzzy " + pair.rawValue),
+                                                  target: target, fuzzy: true)
+      }
+      if target != .bundled {
+        fields[prefix + ".emojiEnabled"] = .toggle(\.emojiEnabled, ("Emoji 候选", "Emoji Candidates"), target: target)
+        fields[prefix + ".pagingKeyPreset"] = .choice(\.pagingKeyPreset, ("翻页键", "Paging Keys"), target: target) { $0.displayName }
+      }
+    }
+    return fields
+  }()
+}
+
+private extension RimeSettingsSnapshot {
+  subscript(fuzzy pair: FuzzyPinyinPair) -> Bool {
+    get { fuzzyPinyin.contains(pair) }
+    set {
+      if newValue { fuzzyPinyin.insert(pair) } else { fuzzyPinyin.remove(pair) }
+    }
+  }
+}

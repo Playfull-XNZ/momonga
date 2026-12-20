@@ -304,6 +304,7 @@ final class QwenLocalModelManager: ObservableObject {
   private var activeProcess: Process?
   convenience init(testRoot: URL) { self.init(base: testRoot) }
   func testSetUninstalling(_ ids: Set<String>) { uninstallingModelIDs = ids }
+  func testSetModels(_ states: [String: LocalModelState]) { models = states }
   #endif
 
   private convenience init() { self.init(base: SettingsStore.shared.appSupportDir) }
@@ -333,6 +334,10 @@ final class QwenLocalModelManager: ObservableObject {
 
   func isInstalled(_ repoID: String) -> Bool {
     !isUninstalling(repoID) && state(of: repoID) == .ready
+  }
+
+  func requiresSelection(_ settings: AppSettings) -> Bool {
+    settings.asrProvider == .qwenMLX && !isInstalled(settings.qwenModelID)
   }
 
   func isUninstalling(_ modelID: String) -> Bool {
@@ -389,7 +394,7 @@ final class QwenLocalModelManager: ObservableObject {
 
   // MARK: - Explicit User-Triggered Install
 
-  func install(modelID: String, onCompleted: (() -> Void)? = nil) {
+  func install(modelID: String) {
     guard ASRProviderKind.supportsMLX else {
       lastError = (modelID, LocalASRRuntime.unsupported.localizedDescription)
       return
@@ -417,7 +422,6 @@ final class QwenLocalModelManager: ObservableObject {
           lastError = (modelID, LocalASRRuntime.invalid.localizedDescription)
           return
         }
-        onCompleted?()
       } catch {
         guard activeInstallRunID == runID else {
           if activeInstallRunID == nil { refresh() }

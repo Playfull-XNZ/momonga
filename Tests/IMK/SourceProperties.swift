@@ -17,6 +17,7 @@ final class TISInputSource: NSObject {
 }
 private var catalog = [TISInputSource]()
 private var registrations = 0
+private var deferApproval = false
 private var selection: String?
 private var selected: String?
 private var changes = [String]()
@@ -45,6 +46,7 @@ func TISGetInputSourceProperty(_ item: TISInputSource, _ key: CFString) -> Unsaf
 }
 func TISEnableInputSource(_ s: TISInputSource) -> OSStatus {
   changes.append(s.name as String)
+  if deferApproval { return noErr }
   s.enabled = true
   return noErr
 }
@@ -68,6 +70,20 @@ func TISSelectInputSource(_ s: TISInputSource) -> OSStatus {
     let ids = [SquirrelInstaller.parentID] + modes
     precondition(Mode.allCases.map(\.rawValue) == modes && Mode.primary == .hans,
                  "Only the two script modes may be selected. The default must be Simplified.")
+    // On a fresh Mac the default child may already be marked as enabled.
+    // The parent's noErr precedes the user responding to a system dialog.
+    for childEnabled in [true, false] {
+      catalog = [TISInputSource(ids[0], false), TISInputSource(ids[1], childEnabled)]
+      deferApproval = true
+      changes.removeAll()
+      precondition(installer.enable(parentOnly: true))
+      precondition(changes == [ids[0]] && installer.enabledModes().isEmpty && selection == nil)
+      catalog[0].enabled = true
+      precondition(installer.enable(parentOnly: true))
+      precondition(changes == [ids[0]] && catalog[1].enabled == childEnabled)
+    }
+    changes.removeAll()
+    deferApproval = false
     for order in [[true, false], [false, true], [true, true]] {
       selected = nil
       catalog = ids.flatMap { id in order.map { TISInputSource(id, $0) } }

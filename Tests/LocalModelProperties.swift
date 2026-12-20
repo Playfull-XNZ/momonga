@@ -71,16 +71,15 @@ extension QwenLocalModelManager {
       let weight = dir.appendingPathComponent("model.safetensors")
       func inode() throws -> NSNumber { try fm.attributesOfItem(atPath: weight.path)[.systemFileNumber] as! NSNumber }
       let before = try inode()
-      var completions = 0
-      manager.install(modelID: id) { completions += 1 }
+      manager.install(modelID: id)
       let cancelled = manager.installTask
       manager.cancelInstall()
       await cancelled?.value
-      precondition(manager.state(of: id) == .downloaded && completions == 0)
-      manager.install(modelID: id) { completions += 1 }
+      precondition(manager.state(of: id) == .downloaded && manager.activeInstallModelID == nil)
+      manager.install(modelID: id)
       await manager.installTask?.value
       let after = try inode()
-      precondition(completions == 1 && before == after && manager.installedLocalPath(for: id) == dir.path)
+      precondition(manager.activeInstallModelID == nil && before == after && manager.installedLocalPath(for: id) == dir.path)
       precondition(!fm.fileExists(atPath: legacy.path))
       // A cancelled install can still refresh the inventory in its catch block.
       let cancelledRefresh = Task { @MainActor in
@@ -89,9 +88,17 @@ extension QwenLocalModelManager {
       }
       await cancelledRefresh.value
       precondition(manager.installedLocalPath(for: id) == dir.path, "Cancellation invalidated a working model")
+      var settings = AppSettings()
+      settings.asrProvider = .qwenMLX
+      settings.qwenModelID = id
+      precondition(!manager.requiresSelection(settings))
       let keep = dir.appendingPathComponent("unrelated")
       try Data("keep".utf8).write(to: keep)
-      manager.refresh()
+      // A foreign file appears after the user chose Delete. No switch to a different installed model.
+      manager.uninstall(modelID: id)
+      precondition(manager.isUninstalling(id) && manager.requiresSelection(settings))
+      for _ in 0..<200 where manager.isUninstalling(id) { try await Task.sleep(for: .milliseconds(5)) }
+      precondition(manager.lastError?.modelID == id && manager.requiresSelection(settings))
       precondition(manager.state(of: id) == .incomplete && !manager.isInstalled(id))
       do { try manager.removeModel(id); preconditionFailure("Deleted unrelated file") }
       catch { precondition(fm.fileExists(atPath: keep.path)) }
@@ -114,7 +121,7 @@ extension QwenLocalModelManager {
         try saved?.write(to: entry)
       }
       manager.refresh()
-      precondition(manager.isInstalled(id))
+      precondition(manager.isInstalled(id) && !manager.requiresSelection(settings))
     }
     try Data().write(to: manager.modelsDir.appendingPathComponent(".DS_Store"))
     for (i, option) in QwenModelOption.catalog.enumerated() {

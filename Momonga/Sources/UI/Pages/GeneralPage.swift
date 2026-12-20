@@ -7,14 +7,9 @@ struct GeneralPage: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @ObservedObject private var qwenModels = QwenLocalModelManager.shared
-  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
   @State private var launchAtLogin = false
-  @State private var appFeedback: (ok: Bool, text: String)?
-  @State private var iCloudEnabled = false
-  @State private var iCloudDisplayPath = ""
-  @State private var enablingICloudSync = false
-  @State private var backupFeedback: (ok: Bool, text: String)?
+  @State private var appFeedback = RowFeedback()
+  @State private var backupFeedback = RowFeedback()
   @State private var managingComponents = false
   @State private var showReleaseRepoPopover = false
   @State private var repoDraft = ""
@@ -63,7 +58,7 @@ struct GeneralPage: View {
                 guard on != LaunchAgentHelper.isEnabled() else { return }
                 if !LaunchAgentHelper.setEnabled(on) {
                   launchAtLogin = LaunchAgentHelper.isEnabled()
-                  flashApp(false, L("无法更新登录启动项，请检查文件权限。", "Unable to update login item. Check file permissions."))
+                  appFeedback.show(false, L("无法更新登录启动项，请检查文件权限。", "Unable to update login item. Check file permissions."))
                 }
               }
           }
@@ -81,19 +76,10 @@ struct GeneralPage: View {
             detail: L("重新配置输入法安装、拼音方案与语音听写", "Review input method, Pinyin scheme, and dictation setup"),
             icon: "sparkles.rectangle.stack"
           ) {
-            Button(L("打开向导…", "Open Guide…")) {
-              nav.onboardingStep = 0
-              nav.showOnboarding = true
-            }
-            .controlSize(.small)
-            .disabled(!updater.controls.canOpenGuide(downloadingModel: qwenModels.activeInstallModelID != nil || appleSpeech.activeInstallLocaleID != nil))
+            Button(L("打开向导…", "Open Guide…")) { nav.openGuide(resuming: coordinator.settings) }
+              .controlSize(.small)
           }
-          if let appFeedback {
-            RowDivider(leading: 0)
-            ResultLine(ok: appFeedback.ok, text: appFeedback.text)
-              .padding(.horizontal, Metrics.rowInset)
-              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-          }
+          appFeedback.row()
         }
       }
 
@@ -101,42 +87,11 @@ struct GeneralPage: View {
 
       FormSection(L("同步与备份", "Sync & Backup")) {
         Card {
-          SettingRow(
-            title: L("iCloud 同步", "iCloud Sync"),
-            detail: iCloudEnabled
-              ? L("\(iCloudDisplayPath) · 在多台 Mac 间合并用户词库，不覆盖其他设备数据", "\(iCloudDisplayPath) · Merges user vocabulary across Macs without overwriting other devices")
-              : L("通过 iCloud 云盘按设备目录合并多台 Mac 的用户词库并备份本机配置", "Merges user vocabulary across Macs and backs up local settings in iCloud Drive"),
-            icon: "icloud"
-          ) {
-            if iCloudEnabled {
-              HStack(spacing: 8) {
-                Button(L("立即同步", "Sync Now")) {
-                  let ok = RimeConfigManager.shared.triggerSync()
-                  flashBackup(ok, ok ? L("已开始同步用户词库", "User dictionary sync started") : L("小飞鼠输入法未运行", "Momonga Input Method is not running"))
-                }
-                .controlSize(.small)
-                Button(L("打开文件夹", "Open Folder")) {
-                  RimeConfigManager.shared.openICloudSyncDirectory()
-                }
-                .controlSize(.small)
-              }
-            } else {
-              HStack(spacing: 8) {
-                if enablingICloudSync {
-                  ProgressView().controlSize(.mini)
-                }
-                Button(L("启用同步", "Enable Sync")) {
-                  enableICloudSync()
-                }
-                .controlSize(.small)
-                .disabled(enablingICloudSync)
-              }
-            }
-          }
+          VocabularySyncRow(coordinator: coordinator)
           RowDivider(leading: 54)
           SettingRow(
             title: L("配置备份", "Configuration Backup"),
-            detail: L("导出或还原输入法配置与偏好，不含密钥", "Export or restore settings and preferences (excludes API keys)"),
+            detail: L("包含个人词典、服务地址和自定义提示词", "Includes your dictionary, service URLs, and custom prompts"),
             icon: "archivebox"
           ) {
             HStack(spacing: 8) {
@@ -147,12 +102,7 @@ struct GeneralPage: View {
                 .disabled(!updater.controls.canEditConfiguration)
             }
           }
-          if let backupFeedback {
-            RowDivider(leading: 0)
-            ResultLine(ok: backupFeedback.ok, text: backupFeedback.text)
-              .padding(.horizontal, Metrics.rowInset)
-              .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-          }
+          backupFeedback.row()
         }
       }
 
@@ -192,7 +142,7 @@ struct GeneralPage: View {
         guard let preview = pendingImport else { return }
         pendingImport = nil
         guard updater.controls.canEditConfiguration else {
-          flashBackup(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          backupFeedback.show(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
           return
         }
         performImportBackup(preview)
@@ -201,12 +151,12 @@ struct GeneralPage: View {
       Text(
         (pendingImport?.hasAppSettings == true
           ? L(
-            "请仅导入来源可信的备份文件。导入应用设置将替换现有服务地址，并自动关闭语音听写与云端词典共享（本地识别模式将同步关闭云端整理），请在核对服务地址后再重新启用。本机密钥、更新源、记录保存偏好及设备标识将被保留。",
-            "Only restore backups from trusted sources. Importing app settings replaces existing service URLs and disables dictation and cloud vocabulary sharing (cloud polish is turned off for local recognition); verify the URLs before re-enabling them. Local keys, update source, history preferences, and device identity will remain on this Mac."
+            "仅导入可信备份。将替换应用设置并关闭听写和云端词典共享。请核对服务地址后再启用。本机密钥、设备标识、更新源和记录保存偏好不变。",
+            "Only restore trusted backups. This replaces app settings and turns off dictation and cloud vocabulary sharing. Verify service URLs before re-enabling them. Local keys, device ID, update source, and history preferences are preserved."
           )
           : L(
-            "将还原此备份中的输入法配置文件并重新部署，不会改动当前应用偏好与听写设置。",
-            "Restores the input method configuration files from this backup and redeploys. Your current app preferences and dictation settings will not be changed."
+            "将从备份恢复输入法设置，保留当前应用偏好与听写设置。",
+            "Restores input method settings from this backup. Your app preferences and dictation settings stay the same."
           )
         ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? "")
       )
@@ -218,8 +168,8 @@ struct GeneralPage: View {
       }
     } message: {
       Text(L(
-        "将移除约 384 MB 的语法模型文件并重新部署。万象基础方案、个人词典及学习记录均会保留，稍后可随时重新下载。",
-        "Removes the ~384 MB grammar model file and redeploys. Wanxiang base Pinyin, your personal dictionary, and learned words are preserved, and you can download it again anytime."
+        "将释放约 384 MB 空间。万象拼音、个人词典和选词习惯会保留。你可以随时重新下载语法模型。",
+        "Frees about 384 MB. You’ll keep Wanxiang Pinyin, your personal dictionary and word rankings. You can download the model again anytime."
       ))
     }
     .alert(
@@ -239,10 +189,10 @@ struct GeneralPage: View {
       if let scheme = confirmUninstallScheme {
         Text(
           scheme == .wanxiang && updater.localGrammarDate != nil
-            ? L("将移除万象拼音的方案、词库及语法模型文件并重新部署。当前正在使用的拼音方案、个人词典与学习记录均会保留。",
-                "Removes Wanxiang scheme, dictionary, and grammar model files and redeploys. Your active Pinyin scheme, personal dictionary, and learned words are preserved.")
-            : L("将移除\(scheme.title)的方案与词库文件并重新部署。当前正在使用的拼音方案、个人词典与学习记录均会保留。",
-                "Removes \(scheme.title) scheme and dictionary files and redeploys. Your active Pinyin scheme, personal dictionary, and learned words are preserved.")
+            ? L("将移除万象拼音、词库和语法模型。当前拼音方案、个人词典和选词习惯会保留。",
+                "Removes Wanxiang Pinyin, its dictionary and grammar model. You’ll keep your current scheme, personal dictionary and word rankings.")
+            : L("将移除\(scheme.title)及其词库。当前拼音方案、个人词典和选词习惯会保留。",
+                "Removes \(scheme.title) and its dictionary. You’ll keep your current scheme, personal dictionary and word rankings.")
         )
       }
     }
@@ -250,22 +200,27 @@ struct GeneralPage: View {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("恢复默认", "Reset"), role: .destructive) {
         guard updater.controls.canEditConfiguration else {
-          flashBackup(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
+          backupFeedback.show(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
           return
         }
         Task {
-          let ok = await coordinator.resetAllSettingsToDefaults()
+          let outcome = await coordinator.resetAllSettingsToDefaults()
           refresh()
           let restored = coordinator.iconNeedsRestart
             ? L("已恢复默认设置。重启 Mac 后将显示飞鼠头像。", "Settings restored. Restart your Mac to use the Momonga icon.")
             : L("已恢复默认设置（已自动保存重置前备份）", "Settings restored (safety backup saved)")
-          flashBackup(ok, ok ? restored : L("保存或部署失败，请检查输入法状态及配置文件。", "Failed to save or deploy. Check the input method status and configuration."))
+          switch outcome {
+          case .complete: backupFeedback.show(true, restored)
+          case .failed: backupFeedback.show(false, L("无法备份或应用设置，图标未更改。", "Backup or reset failed. The icon was left unchanged."))
+          case .iconUnchanged:
+            backupFeedback.show(false, L("设置已恢复，图标未更改。请在“实验性功能”中重试。", "Settings reset. Retry the icon change in Experiments."))
+          }
         }
       }
     } message: {
       Text(L(
-        "重置前将自动保存一份安全备份。钥匙串中的 API Key、ChatGPT 登录状态、个人词典、用户词库、听写记录及已下载的本地模型均会完整保留。",
-        "A backup will be saved automatically before resetting. Your Keychain API keys, ChatGPT sign-in, personal dictionary, learned vocabulary, dictation history, and downloaded local models will be preserved."
+        "小飞鼠会在重置前自动备份。你的密钥、ChatGPT 登录状态、个人词典、选词习惯、听写记录和已下载的模型会保留。",
+        "Momonga will back up your settings first. You’ll keep your API keys, ChatGPT sign-in, personal dictionary, word rankings, dictation history and downloaded models."
       ))
     }
   }
@@ -325,7 +280,7 @@ struct GeneralPage: View {
       HStack(spacing: 8) {
         if let date = updater.lastCheckedAt {
           let when = Calendar.current.isDateInToday(date) ? L("今天", "Today") : WanxiangUpdateManager.formatDate(date)
-          Text(L("上次检查　\(when)", "Last checked  \(when)"))
+          Text(L("上次完整检查　\(when)", "Last full check  \(when)"))
         }
         Spacer(minLength: 0)
         Button { managingComponents.toggle() } label: {
@@ -387,6 +342,11 @@ struct GeneralPage: View {
           if app && !active {
             Text(version(updater.localAppVersion)).font(.rowDetail).foregroundStyle(.secondary)
           }
+        }
+        if updater.failedChecks.contains(kind), let date = updater.lastSuccess(for: kind), !active {
+          let dateText = WanxiangUpdateManager.formatDate(date)
+          Text(L("上次检查成功　\(dateText)", "Last successful check  \(dateText)"))
+            .font(.rowDetail).foregroundStyle(.secondary)
         }
         if active {
           Text(updater.activePhase).font(.rowDetail).foregroundStyle(.secondary).monospacedDigit()
@@ -563,36 +523,7 @@ struct GeneralPage: View {
 
   private func refresh() {
     launchAtLogin = LaunchAgentHelper.isEnabled()
-    iCloudEnabled = RimeConfigManager.shared.isICloudSyncEnabled()
-    iCloudDisplayPath = RimeConfigManager.shared.iCloudSyncDisplayPath()
     updater.refreshLocalInfo()
-  }
-
-  typealias SyncResult = (ok: Bool, enabled: Bool, path: String)
-
-  static func enableSync(_ operation: @escaping @Sendable () -> SyncResult) async -> SyncResult {
-    await Task.detached(priority: .userInitiated, operation: operation).value
-  }
-
-  private func enableICloudSync() {
-    guard !enablingICloudSync else { return }
-    enablingICloudSync = true
-    Task { @MainActor in
-      let result = await Self.enableSync {
-        let mgr = RimeConfigManager.shared
-        let ok = mgr.enableICloudSync()
-        return (ok, mgr.isICloudSyncEnabled(), mgr.iCloudSyncDisplayPath())
-      }
-      enablingICloudSync = false
-      iCloudEnabled = result.enabled
-      iCloudDisplayPath = result.path
-      flashBackup(
-        result.ok,
-        result.ok
-          ? L("已启用 iCloud 同步", "iCloud Sync enabled")
-          : L("无法启用 iCloud 同步", "Unable to enable iCloud Sync")
-      )
-    }
   }
 
   private func exportBackup() {
@@ -603,6 +534,8 @@ struct GeneralPage: View {
     df.dateFormat = "yyyyMMdd-HHmm"
     panel.nameFieldStringValue = "Momonga-Backup-\(df.string(from: Date())).zip"
     panel.title = L("导出配置备份", "Export Configuration Backup")
+    panel.message = L("备份含个人词典、服务地址和提示词。反馈问题请使用“实验性功能”中的脱敏日志。",
+                      "Includes personal vocabulary, service URLs, and prompts. For troubleshooting, use Export Log in Experiments.")
     guard panel.runModal() == .OK, let url = panel.url else { return }
     Task {
       let result = await Task.detached(priority: .userInitiated) {
@@ -610,9 +543,9 @@ struct GeneralPage: View {
       }.value
       switch result {
       case .success(let count):
-        flashBackup(true, L("已导出 \(count) 项配置文件", count == 1 ? "Exported 1 configuration file" : "Exported \(count) configuration files"))
+        backupFeedback.show(true, L("已导出 \(count) 项配置文件", count == 1 ? "Exported 1 configuration file" : "Exported \(count) configuration files"))
       case .failure(let err):
-        flashBackup(false, L("导出失败：\(err.localizedDescription)", "Export failed: \(err.localizedDescription)"))
+        backupFeedback.show(false, L("导出失败：\(err.localizedDescription)", "Export failed: \(err.localizedDescription)"))
       }
     }
   }
@@ -631,7 +564,7 @@ struct GeneralPage: View {
         pendingImport = try await Task.detached {
           try RimeConfigManager.shared.previewBackup(from: url, current: current)
         }.value
-      } catch { flashBackup(false, error.localizedDescription) }
+      } catch { backupFeedback.show(false, error.localizedDescription) }
     }
   }
 
@@ -640,26 +573,13 @@ struct GeneralPage: View {
       switch await coordinator.importConfiguration(preview) {
       case .success(let count):
         refresh()
-        flashBackup(true, L("已还原 \(count) 项配置文件", count == 1 ? "Restored 1 configuration file" : "Restored \(count) configuration files"))
+        backupFeedback.show(true, L("已还原 \(count) 项配置文件", count == 1 ? "Restored 1 configuration file" : "Restored \(count) configuration files"))
       case .failure(let err):
-        flashBackup(false, L("还原失败：\(err.localizedDescription)", "Restore failed: \(err.localizedDescription)"))
+        backupFeedback.show(false, L("还原失败：\(err.localizedDescription)", "Restore failed: \(err.localizedDescription)"))
       }
     }
   }
 
-  private func flashApp(_ ok: Bool, _ text: String) {
-    withAnimation(.snappy) { appFeedback = (ok, text) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-      if appFeedback?.text == text { withAnimation(.snappy) { appFeedback = nil } }
-    }
-  }
-
-  private func flashBackup(_ ok: Bool, _ text: String) {
-    withAnimation(.snappy) { backupFeedback = (ok, text) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-      if backupFeedback?.text == text { withAnimation(.snappy) { backupFeedback = nil } }
-    }
-  }
 }
 
 /// The updater owns eligibility and install order. Display order always puts the app first.

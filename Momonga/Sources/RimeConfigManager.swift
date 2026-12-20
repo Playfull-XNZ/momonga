@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import os
 
-enum AsciiSwitchAction: String, CaseIterable, Identifiable, Sendable {
+enum AsciiSwitchAction: String, CaseIterable, Identifiable, Sendable, Codable {
   case commitCode = "commit_code"
   case commitText = "commit_text"
   case inlineAscii = "inline_ascii"
@@ -55,12 +55,20 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   var shiftRAction: AsciiSwitchAction = .commitCode
   var capsLockAction: AsciiSwitchAction = .commitCode
 
+  enum Target: Hashable, Sendable { case scheme(PinyinScheme), bundled }
+  var target: Target?
+  var supportsPinyinOptions: Bool { target != nil }
+  var fuzzyPinyin: Set<FuzzyPinyinPair> = []
+  var canEditFuzzyPinyin = true
+  var canEditWordGuard = true
+  var asciiPunctuation = false
+
   // wanxiang.custom.yaml
   var pagingKeyPreset: RimePagingKeyPreset = .arrows
-  var emojiEnabled: Bool = true             // switches/@3/reset: 1
+  var emojiEnabled: Bool = false            // Rime Ice defaults to on
   var contextReorderEnabled: Bool = false   // switches/@5/reset: 0
   var enableCorrection: Bool = false        // translator/enable_correction: false
-  var contextualSuggestions: Bool = true    // translator/contextual_suggestions: true
+  var contextualSuggestions: Bool = false   // translator/contextual_suggestions: false
   var userDictGuardMinCommits: Int = 3      // user_dict_guard/min_commits: 3
   var backtickMiddleDot: Bool = false       // punctuator/half_shape/`: '·'
 }
@@ -71,7 +79,7 @@ final class RimeConfigManager: Sendable {
     manager.migrateAppearanceIfNeeded()
     return manager
   }()
-  enum ResetScope: Sendable { case all }
+  enum ResetScope: Sendable { case inputMethod, all }
 
   // Reserve the writer during restore and reset. Ordinary appearance edits
   // do not wait on dictionary installs, sync or input method deployment.
@@ -87,6 +95,7 @@ final class RimeConfigManager: Sendable {
   private let defaultCustomURL: URL
   private let wanxiangCustomURL: URL
   private let iceCustomURL: URL
+  private let bundledCustomURL: URL
   private let installationYAMLURL: URL
   private let personalDictURL: URL
   let imeAppURL: URL
@@ -113,6 +122,7 @@ final class RimeConfigManager: Sendable {
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
     wanxiangCustomURL = rimeDir.appendingPathComponent("wanxiang.custom.yaml")
     iceCustomURL = rimeDir.appendingPathComponent("momonga_ice.custom.yaml")
+    bundledCustomURL = rimeDir.appendingPathComponent("luna_pinyin_simp.custom.yaml")
     installationYAMLURL = rimeDir.appendingPathComponent("installation.yaml")
     personalDictURL = rimeDir.appendingPathComponent("personal.dict.yaml")
     imeAppURL = home.appendingPathComponent("Library/Input Methods/Momonga.app", isDirectory: true)
@@ -123,7 +133,7 @@ final class RimeConfigManager: Sendable {
   // themes, layout switches, colors and schema-specific styles untouched.
   private func importedAppearance(from text: String) -> CandidateAppearance? {
     let values = yamlValues(in: text)
-    func value(_ key: String) -> String? { values[key].map(unquoteYAMLScalar) }
+    func value(_ key: String) -> String? { values[key].map(YAMLScalar.unquote) }
     let defaults = CandidateAppearance()
     let placement = value("style/capsule_placement")
     let width = value("style/capsule_width").flatMap(Int.init)
@@ -181,26 +191,74 @@ final class RimeConfigManager: Sendable {
   }
 
   private struct SnapshotSource: Equatable, Sendable {
-    let frontend, defaults, compiled, wanxiang, ice: Data
+    let frontend, defaults, compiled, wanxiang, alternate: Data
     let selection: PinyinScheme?
-    let useIce: Bool
+    let bundledDefault: Bool
+    let target: RimeSettingsSnapshot.Target?
   }
 
   // The Rime files and appearance JSON change independently. Compare bytes, not timestamps.
   private typealias CacheEntry = (source: SnapshotSource, appearance: Data?, snapshot: RimeSettingsSnapshot)
   private let snapshotCache = OSAllocatedUnfairLock<CacheEntry?>(initialState: nil)
 
+  // The bundled schema list also includes non-Pinyin layouts. Only manage
+  // its Simplified Pinyin entry, never a custom or unknown schema.
+  private func target(_ selection: PinyinScheme?, bundled: Bool) -> RimeSettingsSnapshot.Target? {
+    if let deployed = selection?.verified(at: rimeDir) { return .scheme(deployed) }
+    if bundled, FileManager.default.fileExists(atPath: rimeDir.appendingPathComponent("build/luna_pinyin_simp.schema.yaml").path) {
+      return .bundled
+    }
+    return nil
+  }
+
+  private func bundledDefault(in text: String) -> Bool {
+    let start = "schema_list:\n  - schema: luna_pinyin_simp\n"
+    return text.hasPrefix(start) || text.contains("\n" + start)
+  }
+
+  // Read the destination's own preferences while its dictionaries are still downloading.
+  func setupSnapshot(for scheme: PinyinScheme) -> RimeSettingsSnapshot {
+    func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
+    let input = SnapshotSource(frontend: Data(), defaults: read(defaultCustomURL), compiled: Data(),
+                               wanxiang: read(wanxiangCustomURL), alternate: read(iceCustomURL),
+                               selection: scheme, bundledDefault: false, target: .scheme(scheme))
+    return parseSnapshot(input, compiled: keyboardSeed(for: input.target))
+  }
+
+  // Use the unpatched base file, never build/default.yaml (which contains the
+  // user's edits). A pre-existing default.yaml remains shared across schemes.
+  private func keyboardSeed(for target: RimeSettingsSnapshot.Target?) -> String {
+    if let original = try? String(contentsOf: rimeDir.appendingPathComponent("default.yaml"), encoding: .utf8) {
+      return original
+    }
+    guard let target else { return "" }
+    if target == .scheme(.wanxiang) {
+      return "menu:\n  page_size: 6\nascii_composer:\n  switch_key:\n    Caps_Lock: clear"
+    }
+    return (try? String(contentsOf: imeAppURL.appendingPathComponent("Contents/SharedSupport/default.yaml"), encoding: .utf8))
+      ?? "menu:\n  page_size: 5\nascii_composer:\n  switch_key:\n    Shift_L: inline_ascii\n    Shift_R: commit_text\n    Caps_Lock: clear"
+  }
+
+  func inputDefaults(for target: RimeSettingsSnapshot.Target?) -> RimeSettingsSnapshot {
+    let input = SnapshotSource(frontend: Data(), defaults: Data(), compiled: Data(), wanxiang: Data(),
+                               alternate: Data(), selection: nil, bundledDefault: false, target: target)
+    return parseSnapshot(input, compiled: keyboardSeed(for: target))
+  }
+
   func loadSnapshot() -> RimeSettingsSnapshot {
     func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
     let compiled = read(compiledDefaultURL)
     let cached = snapshotCache.withLock { $0 }
     lazy var buildDefText = String(data: compiled, encoding: .utf8) ?? ""
-    let selection = cached?.source.compiled == compiled ? cached?.source.selection : PinyinScheme.compiledSelection(in: buildDefText)
-    let scheme = selection?.verified(at: rimeDir)
-    let useIce = scheme == .ice || (scheme == nil && IcePinyin.isInstalled(at: rimeDir) && !isWanxiangInstalled())
+    let unchanged = cached?.source.compiled == compiled
+    let selection = unchanged ? cached?.source.selection : PinyinScheme.compiledSelection(in: buildDefText)
+    let bundled = unchanged ? cached?.source.bundledDefault == true : selection == nil && bundledDefault(in: buildDefText)
+    let active = target(selection, bundled: bundled)
+    let useIce = active == .scheme(.ice) || (active == nil && IcePinyin.isInstalled(at: rimeDir) && !isWanxiangInstalled())
     let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL),
                                compiled: compiled, wanxiang: read(wanxiangCustomURL),
-                               ice: useIce ? read(iceCustomURL) : Data(), selection: selection, useIce: useIce)
+                               alternate: useIce ? read(iceCustomURL) : active == .bundled ? read(bundledCustomURL) : Data(),
+                               selection: selection, bundledDefault: bundled, target: useIce ? .scheme(.ice) : active)
     let bytes = try? CandidateAppearance.contents(of: appearanceFile)
     var snap: RimeSettingsSnapshot
     if let cached, cached.source == input {
@@ -220,14 +278,15 @@ final class RimeConfigManager: Sendable {
 
   private func parseSnapshot(_ input: SnapshotSource, compiled buildDefText: String) -> RimeSettingsSnapshot {
     var snap = RimeSettingsSnapshot()
-    let useIce = input.useIce
+    snap.target = input.target
+    let useAlternate = input.target == .scheme(.ice) || input.target == .bundled
     let sqText = String(data: input.frontend, encoding: .utf8) ?? ""
     snap.asciiModeApps = asciiApps(in: sqText)
     let defaults = yamlValues(in: String(data: input.defaults, encoding: .utf8) ?? "")
     let wxText = String(data: input.wanxiang, encoding: .utf8) ?? ""
     let wx = yamlValues(in: wxText)
-    let schemeText = useIce ? String(data: input.ice, encoding: .utf8) ?? "" : wxText
-    let active = useIce ? yamlValues(in: schemeText) : wx
+    let schemeText = useAlternate ? String(data: input.alternate, encoding: .utf8) ?? "" : wxText
+    let active = useAlternate ? yamlValues(in: schemeText) : wx
 
     lazy var fallback = compiledDefaults(in: buildDefText)
     func action(_ key: String) -> AsciiSwitchAction {
@@ -241,7 +300,13 @@ final class RimeConfigManager: Sendable {
        let n = Int(v) { snap.pageSize = max(3, min(10, n)) }
 
     snap.pagingKeyPreset = detectPagingPreset(in: schemeText)
-    if let v = active["switches/@3/reset"] { snap.emojiEnabled = v == "1" }
+    let pairs = FuzzyPinyinPair.decode(active[FuzzyPinyinPair.patchKey])
+    snap.canEditFuzzyPinyin = pairs != nil
+    snap.fuzzyPinyin = pairs ?? []
+    snap.asciiPunctuation = active[input.target == .bundled ? "switches/@3/reset" : "switches/@1/reset"] == "1"
+    if input.target != .bundled {
+      snap.emojiEnabled = active["switches/@3/reset"].map { $0 == "1" } ?? (input.target == .scheme(.ice))
+    }
     if let v = wx["switches/@5/reset"] { snap.contextReorderEnabled = v == "1" }
     if let v = wx["translator/enable_correction"] { snap.enableCorrection = v == "true" }
     if let v = wx["translator/contextual_suggestions"] { snap.contextualSuggestions = v != "false" }
@@ -250,11 +315,28 @@ final class RimeConfigManager: Sendable {
     return snap
   }
 
+  // Read after acquiring the writer slot. Another settings save may have
+  // completed while the guide was waiting for packages or system approval.
+  func applyTyping(_ changes: TypingChanges, ready: @escaping @MainActor () async -> Bool) async -> Bool {
+    await RimeMutations.shared.run {
+      guard await ready() else { return false }
+      let current = self.loadSnapshot()
+      guard let updated = changes.applying(to: current) else { return false }
+      if updated == current { return true }
+      do {
+        let files = try self.patchedFiles(updated, resetting: nil)
+        try await self.commit(files)
+        return true
+      } catch { return false }
+    }
+  }
+
   func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil,
                      resetting reset: ResetScope? = nil) async -> Bool {
     await RimeMutations.shared.run {
       do {
         var files = try self.patchedFiles(snap, resetting: reset)
+        if files.isEmpty && settings == nil { return await self.deploy() }
         if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
         if reset == .all {
           try await self.commitWithSafetyBackup(files, appearance: CandidateAppearance())
@@ -289,7 +371,7 @@ final class RimeConfigManager: Sendable {
       default: continue
       }
       if values[key] == nil {
-        let value = stripYAMLInlineComment(String(trimmed[trimmed.index(after: colon)...]))
+        let value = YAMLScalar.withoutComment(String(trimmed[trimmed.index(after: colon)...]))
         if !value.isEmpty { values[key] = value }
         if values.count == 4 { break }
       }
@@ -301,48 +383,87 @@ final class RimeConfigManager: Sendable {
     let fm = FileManager.default
     let resetAllSchemes = reset == .all
 
+    let current = loadSnapshot()
+    guard resetAllSchemes || snap.target == current.target else { throw CocoaError(.fileWriteUnknown) }
+    func changed<T: Equatable>(_ key: KeyPath<RimeSettingsSnapshot, T>) -> Bool {
+      reset != nil || snap[keyPath: key] != current[keyPath: key]
+    }
+
     let frontend = try readText(frontendConfigURL, fallback: "patch:\n")
-    let defaults: [(String, String?)] = [
-      ("menu/page_size", String(snap.pageSize)),
-      ("ascii_composer/switch_key/Shift_L", snap.shiftLAction.rawValue),
-      ("ascii_composer/switch_key/Shift_R", snap.shiftRAction.rawValue),
-      ("ascii_composer/switch_key/Caps_Lock", snap.capsLockAction.rawValue)
-    ]
-    let defText = try applying(defaults, to: readText(defaultCustomURL, fallback: "patch:\n"))
-    var result: [URL: Data] = [defaultCustomURL: Data(defText.utf8)]
+    var defaults: [(String, String?)] = []
+    if changed(\.pageSize) { defaults.append(("menu/page_size", String(snap.pageSize))) }
+    if changed(\.shiftLAction) { defaults.append(("ascii_composer/switch_key/Shift_L", snap.shiftLAction.rawValue)) }
+    if changed(\.shiftRAction) { defaults.append(("ascii_composer/switch_key/Shift_R", snap.shiftRAction.rawValue)) }
+    if changed(\.capsLockAction) { defaults.append(("ascii_composer/switch_key/Caps_Lock", snap.capsLockAction.rawValue)) }
+    var result: [URL: Data] = [:]
+    if !defaults.isEmpty || fm.fileExists(atPath: defaultCustomURL.path) {
+      let source = try readText(defaultCustomURL, fallback: "patch:\n")
+      result[defaultCustomURL] = Data(try applying(defaults, to: source).utf8)
+    }
     if asciiApps(in: frontend) != snap.asciiModeApps.sorted() {
       result[frontendConfigURL] = Data(try applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
     }
-    let activeScheme = PinyinScheme.deployed(at: rimeDir)
+    let activeScheme: PinyinScheme?
+    if case .scheme(let scheme) = current.target { activeScheme = scheme } else { activeScheme = nil }
+    let usingBundled = current.target == .bundled
+
+    func pinyinEdits(_ values: [String: String], bundled: Bool = false) throws -> [(String, String?)] {
+      var edits: [(String, String?)] = []
+      let punctuation = bundled ? "switches/@3/reset" : "switches/@1/reset"
+      if changed(\.asciiPunctuation) && (snap.asciiPunctuation || values[punctuation] != nil) {
+        edits.append((punctuation, snap.asciiPunctuation ? "1" : "0"))
+      }
+      let key = FuzzyPinyinPair.patchKey
+      if let old = FuzzyPinyinPair.decode(values[key]) {
+        if old != snap.fuzzyPinyin { edits.append((key, FuzzyPinyinPair.encode(snap.fuzzyPinyin))) }
+      } else if !snap.fuzzyPinyin.isEmpty {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      return edits
+    }
+
+    if usingBundled || (resetAllSchemes && fm.fileExists(atPath: bundledCustomURL.path)) {
+      let source = try readText(bundledCustomURL, fallback: "patch:\n")
+      let edits = try pinyinEdits(yamlValues(in: source), bundled: true)
+      if !edits.isEmpty { result[bundledCustomURL] = Data(try applying(edits, to: source).utf8) }
+    }
 
     // Patch momonga_ice.custom.yaml when Rime Ice is active (or installed alone, or during full reset if present)
     let iceInstalled = IcePinyin.isInstalled(at: rimeDir)
     let wanxiangInstalled = isWanxiangInstalled()
     let shouldPatchIce = activeScheme == .ice
-      || (activeScheme == nil && iceInstalled && !wanxiangInstalled)
+      || (activeScheme == nil && !usingBundled && iceInstalled && !wanxiangInstalled)
       || (resetAllSchemes && (fm.fileExists(atPath: iceCustomURL.path) || iceInstalled))
     if shouldPatchIce {
       var iceText = try readText(iceCustomURL, fallback: "patch:\n")
-      iceText = try applying([("switches/@3/reset", snap.emojiEnabled ? "1" : "0")], to: iceText)
-      iceText = syncPagingBindings(in: iceText, preset: snap.pagingKeyPreset)
-      result[iceCustomURL] = Data(iceText.utf8)
+      var edits = try pinyinEdits(yamlValues(in: iceText))
+      if changed(\.emojiEnabled) {
+        edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0"))
+      }
+      iceText = try applying(edits, to: iceText)
+      if changed(\.pagingKeyPreset) { iceText = syncPagingBindings(in: iceText, preset: snap.pagingKeyPreset) }
+      if !edits.isEmpty || changed(\.pagingKeyPreset) || fm.fileExists(atPath: iceCustomURL.path) {
+        result[iceCustomURL] = Data(iceText.utf8)
+      }
     }
 
     // Patch wanxiang.custom.yaml only when Wanxiang is active/present (or during full reset if present)
     let hasWanxiangCustom = fm.fileExists(atPath: wanxiangCustomURL.path)
     let shouldPatchWanxiang = activeScheme == .wanxiang
-      || (activeScheme == nil && (wanxiangInstalled || hasWanxiangCustom))
+      || (activeScheme == nil && !usingBundled && (wanxiangInstalled || hasWanxiangCustom))
       || (resetAllSchemes && (wanxiangInstalled || hasWanxiangCustom))
     if shouldPatchWanxiang {
       var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
-      var edits: [(String, String?)] = [
-        ("switches/@3/reset", snap.emojiEnabled ? "1" : "0"),
-        ("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0"),
-        ("translator/enable_correction", String(snap.enableCorrection)),
-        ("translator/contextual_suggestions", String(snap.contextualSuggestions))
-      ]
-      if supportsWordGuard { edits.append(("user_dict_guard/min_commits", String(snap.userDictGuardMinCommits))) }
+      var edits: [(String, String?)] = []
+      if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", snap.emojiEnabled ? "1" : "0")) }
+      if changed(\.contextReorderEnabled) { edits.append(("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0")) }
+      if changed(\.enableCorrection) { edits.append(("translator/enable_correction", String(snap.enableCorrection))) }
+      if changed(\.contextualSuggestions) { edits.append(("translator/contextual_suggestions", String(snap.contextualSuggestions))) }
+      if changed(\.userDictGuardMinCommits) && supportsWordGuard {
+        edits.append(("user_dict_guard/min_commits", String(snap.userDictGuardMinCommits)))
+      }
       let wxValues = yamlValues(in: wxText)
+      edits += try pinyinEdits(wxValues)
       let oldDot = wxValues["'punctuator/half_shape/`'"]?.contains("·") ?? false
       if snap.backtickMiddleDot != oldDot {
         let source = try readText(rimeDir.appendingPathComponent("wanxiang.schema.yaml"), fallback: "")
@@ -350,7 +471,7 @@ final class RimeConfigManager: Sendable {
           ?? yamlValues(in: source)["alphabet"]
           ?? "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA1234567890`;/\\")
           .trimmingCharacters(in: .whitespaces)
-        let alphabet = unquoteYAMLScalar(rawAlphabet)
+        let alphabet = YAMLScalar.unquote(rawAlphabet)
         let value = alphabet.replacingOccurrences(of: "`", with: "") + (snap.backtickMiddleDot ? "" : "`")
         edits.append(("speller/alphabet", "'" + value.replacingOccurrences(of: "'", with: "''") + "'"))
       }
@@ -363,13 +484,16 @@ final class RimeConfigManager: Sendable {
         edits.append(("'punctuator/full_shape/`'", nil))
         edits.append(("recognizer/patterns/wanxiang_reverse", nil))
       }
-      wxText = try syncPagingBindings(in: applying(edits, to: wxText), preset: snap.pagingKeyPreset)
+      wxText = try applying(edits, to: wxText)
+      if changed(\.pagingKeyPreset) { wxText = syncPagingBindings(in: wxText, preset: snap.pagingKeyPreset) }
       if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {
         if let patched = try? PinyinScheme.configuringGrammar(in: wxText, installed: false) {
           wxText = patched
         }
       }
-      result[wanxiangCustomURL] = Data(wxText.utf8)
+      if !edits.isEmpty || changed(\.pagingKeyPreset) || hasWanxiangCustom {
+        result[wanxiangCustomURL] = Data(wxText.utf8)
+      }
     }
 
     return result
@@ -491,7 +615,7 @@ final class RimeConfigManager: Sendable {
       if let writeError { throw writeError }
       if files.keys.contains(where: { $0.pathExtension == "yaml" }) {
         sent = true
-        guard await deploy() else { throw UpdateArchive.error(L("输入法未确认部署", "Deployment was not confirmed")) }
+        guard await deploy() else { throw UpdateArchive.error(L("输入法尚未确认更改", "The input method hasn’t confirmed the changes.")) }
       }
       // Publish appearance last. A failed atomic write leaves the old preferences
       // intact and rolls back the YAML/settings transaction below.
@@ -526,8 +650,8 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  func triggerSync() -> Bool {
-    guard inputMethodPID() != nil else { return false }
+  private func triggerSync() -> Bool {
+    guard inputMethodPID() != nil, syncState().enabled else { return false }
     if let syncNotifier {
       syncNotifier()
       return true
@@ -631,27 +755,53 @@ final class RimeConfigManager: Sendable {
       }
   }
 
-  func syncTermsToPersonalDict(_ terms: [String]) async -> Int {
-    await RimeMutations.shared.run {
-      do { return try await self.writeTerms(terms) } catch { return -1 }
+  enum TermSync: Equatable, Sendable {
+    case saved(included: Int, skipped: Int, hasScheme: Bool)
+    case missingValidator, failure
+
+    var feedback: (ok: Bool, text: String) {
+      switch self {
+      case .missingValidator:
+        return (false, L("请先安装小飞鼠输入法，再同步词典", "Install Momonga Input Method before syncing."))
+      case .failure:
+        return (false, L("词典未更新，请检查设置后重试。", "Couldn’t update your dictionary. Check your settings and try again."))
+      case let .saved(count, skipped, hasScheme):
+        if skipped > 0 {
+          return (false, L("拼音词典已收录 \(count) 条，跳过 \(skipped) 条重复或无拼音的词",
+                           "Pinyin dictionary · \(count) included, \(skipped) skipped (duplicates or no spelling)"))
+        }
+        if !hasScheme {
+          return (false, L("已保存词条，安装拼音方案后生效", "Terms saved. Install a Pinyin scheme to use them."))
+        }
+        return (true, L("拼音词典已同步，共 \(count) 条", "Pinyin dictionary synced · \(count) \(count == 1 ? "term" : "terms")"))
+      }
     }
   }
 
-  private func writeTerms(_ terms: [String]) async throws -> Int {
+  func syncTermsToPersonalDict(_ terms: [String]) async -> TermSync {
+    await RimeMutations.shared.run {
+      do { return try await self.writeTerms(terms) }
+      catch { return FileManager.default.isExecutableFile(atPath: self.imeBinPath) ? .failure : .missingValidator }
+    }
+  }
+
+  private func writeTerms(_ terms: [String]) async throws -> TermSync {
     let existingOnDisk = FileManager.default.fileExists(atPath: personalDictURL.path)
       ? try String(contentsOf: personalDictURL, encoding: .utf8) : nil
     let output = try personalDictionary(terms, existing: existingOnDisk)
     var changes = [URL: Data]()
+    var hasScheme = false
     if output.text != existingOnDisk { changes[personalDictURL] = Data(output.text.utf8) }
     for scheme in PinyinScheme.allCases {
       let main = rimeDir.appendingPathComponent(scheme.id + ".dict.yaml")
       guard FileManager.default.fileExists(atPath: main.path) else { continue }
+      hasScheme = true
       let text = try String(contentsOf: main, encoding: .utf8)
       let integrated = try Self.integratedDictionary(text)
       if integrated != text { changes[main] = Data(integrated.utf8) }
     }
     if !changes.isEmpty { try await commit(changes) }
-    return output.count
+    return .saved(included: output.count, skipped: terms.count - output.count, hasScheme: hasScheme)
   }
 
   private func personalDictionary(_ terms: [String], existing existingOnDisk: String?) throws -> (text: String, count: Int) {
@@ -701,120 +851,149 @@ final class RimeConfigManager: Sendable {
     return ((prefixLines + block + suffixLines).joined(separator: "\n") + "\n", managedEntries.count)
   }
 
-  private func configuredSyncDirPath() -> String? {
-    guard let text = try? String(contentsOf: installationYAMLURL, encoding: .utf8) else { return nil }
-    for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-      if trimmed.hasPrefix("sync_dir:") {
-        let val = unquoteYAMLScalar(stripYAMLInlineComment(String(trimmed.dropFirst("sync_dir:".count))))
-        if !val.isEmpty {
-          return (val as NSString).expandingTildeInPath
-        }
-      }
-    }
-    return nil
+  private var autoSyncPauseFile: URL { rimeDir.appendingPathComponent(".momonga-auto-sync-paused") }
+  private var syncReceipt: URL { rimeDir.appendingPathComponent(".momonga-sync-confirmation.json") }
+  private var cloudRoot: URL {
+    home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
   }
 
-  func iCloudSyncDirectoryURL() -> URL {
-    let defaultURL = home
-      .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/RimeSync", isDirectory: true)
-    if let configured = configuredSyncDirPath() {
-      return URL(fileURLWithPath: configured, isDirectory: true)
-    }
-    return defaultURL
+  var suggestedSyncFolder: URL { cloudRoot.appendingPathComponent("Momonga", isDirectory: true) }
+
+  // This is the user's confirmation in Momonga, never a macOS permission grant.
+  private struct SyncConfirmation: Codable {
+    let path: String
+    let device: String
+    let date: Date
   }
 
-  func isICloudSyncEnabled() -> Bool {
-    guard let configured = configuredSyncDirPath() else { return false }
-    return FileManager.default.fileExists(atPath: configured)
-  }
+  struct SyncState: Equatable, Sendable {
+    let path: String?
+    let device: String?
+    let paused: Bool
+    let accessible: Bool
+    let confirmed: Date?
 
-  func iCloudSyncDisplayPath() -> String {
-    let path = iCloudSyncDirectoryURL().path
-    let marker = "Library/Mobile Documents/com~apple~CloudDocs/"
-    if let range = path.range(of: marker) {
-      return L("iCloud 云盘 / ", "iCloud Drive / ") + String(path[range.upperBound...])
-    }
-    return path
-  }
-
-
-  func openICloudSyncDirectory() {
-    let url = iCloudSyncDirectoryURL()
-    if FileManager.default.fileExists(atPath: url.path) {
-      NSWorkspace.shared.open(url)
-    } else {
-      let cloudRoot = home
-        .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
-      NSWorkspace.shared.open(cloudRoot)
+    var enabled: Bool { !paused && accessible && device != nil }
+    var syncsProfile: Bool { enabled && confirmed != nil }
+    var folder: URL? {
+      guard let path, path.hasPrefix("/"), path != "/" else { return nil }
+      return URL(fileURLWithPath: path, isDirectory: true)
     }
   }
+
+  func syncState() -> SyncState {
+    let config = RimeSyncConfiguration(at: installationYAMLURL)
+    let receipt = (try? Data(contentsOf: syncReceipt)).flatMap { try? JSONDecoder().decode(SyncConfirmation.self, from: $0) }
+    let confirmed = receipt?.path == config.path && receipt?.device == config.installationID ? receipt?.date : nil
+    let fm = FileManager.default
+    let accessible = config.directory.map { fm.isReadableFile(atPath: $0.path) && fm.isWritableFile(atPath: $0.path) } ?? false
+    return SyncState(path: config.path, device: config.installationID, paused: fm.fileExists(atPath: autoSyncPauseFile.path),
+                     accessible: accessible, confirmed: confirmed)
+  }
+
+  func withProfile<T>(at expected: SyncState, _ operation: (URL, URL) throws -> T) throws -> T {
+    guard expected.syncsProfile, let folder = expected.folder else { throw SyncFailure.inactive }
+    return try RimeDirectoryLock.withLock(at: rimeDir, wait: false) {
+      guard syncState() == expected else { throw SyncFailure.changed }
+      return try operation(rimeDir, folder)
+    }
+  }
+
+  func syncDisplayPath(_ folder: URL) -> String {
+    if folder.path == cloudRoot.appendingPathComponent("RimeSync").path {
+      return L("iCloud 云盘中的原同步文件夹", "Existing folder in iCloud Drive")
+    }
+    let root = cloudRoot.path + "/"
+    guard folder.path.hasPrefix(root) else { return folder.path }
+    return L("iCloud 云盘 / ", "iCloud Drive / ") + String(folder.path.dropFirst(root.count))
+  }
+
+  enum SyncAction: Sendable { case connect(URL), pause, disconnect, request }
+  enum SyncOutcome { case saved, requested, deferred }
+  enum SyncFailure: Error { case changed, noCloud, chooseFolder, inactive, access }
 
   @discardableResult
-  func enableICloudSync() -> Bool {
-    guard inputMethodPID() != nil else { return false }
+  func changeSync(_ action: SyncAction, from expected: SyncState) throws -> SyncOutcome {
+    return try RimeDirectoryLock.withLock(at: rimeDir, wait: false) {
+      let current = syncState()
+      guard current.path == expected.path, current.device == expected.device,
+            current.paused == expected.paused, current.confirmed == expected.confirmed else { throw SyncFailure.changed }
+      switch action {
+      case .request:
+        guard current.enabled, let folder = current.folder else { throw SyncFailure.access }
+        try RimeSyncSafety.validate(userDir: rimeDir, syncDir: folder)
+        guard triggerSync() else {
+          if current.syncsProfile { return .deferred }
+          throw SyncFailure.inactive
+        }
+        return .requested
+      case .pause:
+        try Data().write(to: autoSyncPauseFile, options: .atomic)
+        return .saved
+      case .disconnect:
+        let old = try String(contentsOf: installationYAMLURL, encoding: .utf8)
+        try RimeSyncConfiguration.disconnecting(old).write(to: installationYAMLURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.removeItem(at: syncReceipt)
+        return .saved
+      case .connect(let folder):
+        return try connectSyncFolder(folder, wasPaused: current.paused)
+      }
+    }
+  }
+
+  private func connectSyncFolder(_ target: URL, wasPaused: Bool) throws -> SyncOutcome {
     let fm = FileManager.default
-    let target = iCloudSyncDirectoryURL()
-    let cloudDocsRoot = home
-      .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
-    if target.standardizedFileURL.path.hasPrefix(cloudDocsRoot.standardizedFileURL.path) {
-      guard fm.ubiquityIdentityToken != nil, fm.fileExists(atPath: cloudDocsRoot.path) else {
-        return false
-      }
+    let pid = inputMethodPID()
+    let path = target.path
+    guard target.isFileURL, path.hasPrefix("/"), !target.pathComponents.contains(".."), !target.pathComponents.contains("."),
+          path != "/", path != home.path, path != cloudRoot.path,
+          !path.hasPrefix(rimeDir.path + "/") || path == rimeDir.appendingPathComponent("sync").path,
+          path != rimeDir.path, !rimeDir.path.hasPrefix(path + "/"),
+          !path.contains("\n"), !path.contains("\r") else { throw SyncFailure.chooseFolder }
+    if path.hasPrefix(cloudRoot.path + "/") {
+      guard fm.ubiquityIdentityToken != nil, fm.fileExists(atPath: cloudRoot.path) else { throw SyncFailure.noCloud }
     }
+    try RimeSyncSafety.validate(userDir: rimeDir, syncDir: target)
+    let old = fm.fileExists(atPath: installationYAMLURL.path)
+      ? try String(contentsOf: installationYAMLURL, encoding: .utf8) : nil
+    let text = RimeSyncConfiguration.updating(old ?? "", directory: path)
+    let priorReceipt = fm.fileExists(atPath: syncReceipt.path) ? try Data(contentsOf: syncReceipt) : nil
+    let existed = fm.fileExists(atPath: path)
+    // Never recreate a disconnected volume or missing cloud provider hierarchy.
+    if !existed { try fm.createDirectory(at: target, withIntermediateDirectories: false) }
+    var written = false, confirmed = false, resumed = false
     do {
-      try fm.createDirectory(at: rimeDir, withIntermediateDirectories: true)
-      try fm.createDirectory(at: target, withIntermediateDirectories: true)
-      try withRimeDirectoryLock {
-        var text = (try? String(contentsOf: installationYAMLURL, encoding: .utf8)) ?? ""
-        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        func isValidInstallIDLine(_ rawLine: String) -> Bool {
-          let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-          guard trimmed.hasPrefix("installation_id:") else { return false }
-          let id = unquoteYAMLScalar(stripYAMLInlineComment(String(trimmed.dropFirst("installation_id:".count))))
-          return !id.isEmpty && !id.hasPrefix(".") && !id.contains("/")
-        }
-        let installIDIndices = lines.indices.filter {
-          lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("installation_id:")
-        }
-        if let validIdx = installIDIndices.last(where: { isValidInstallIDLine(lines[$0]) }) {
-          for dup in installIDIndices.reversed() where dup != validIdx {
-            lines.remove(at: dup)
-          }
-        } else {
-          let newInstallIDLine = "installation_id: \(yamlDoubleQuoted(UUID().uuidString.lowercased()))"
-          if let firstIdx = installIDIndices.first {
-            lines[firstIdx] = newInstallIDLine
-            for dup in installIDIndices.dropFirst().reversed() {
-              lines.remove(at: dup)
-            }
-          } else {
-            lines.append(newInstallIDLine)
-          }
-        }
-        let newLine = "sync_dir: \(yamlDoubleQuoted(target.path))"
-        let syncDirIndices = lines.indices.filter {
-          lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("sync_dir:")
-        }
-        if let firstIdx = syncDirIndices.first {
-          lines[firstIdx] = newLine
-          for dup in syncDirIndices.dropFirst().reversed() {
-            lines.remove(at: dup)
-          }
-        } else {
-          lines.append(newLine)
-        }
-        text = lines.joined(separator: "\n") + "\n"
+      guard fm.isReadableFile(atPath: path), fm.isWritableFile(atPath: path) else { throw SyncFailure.access }
+      if text != old {
         try text.write(to: installationYAMLURL, atomically: true, encoding: .utf8)
-        guard configuredSyncDirPath() == target.path else {
-          throw CocoaError(.fileWriteUnknown)
-        }
+        written = true
       }
+      let config = RimeSyncConfiguration(at: installationYAMLURL)
+      guard config.path == path, let device = config.installationID else { throw SyncFailure.access }
+      let receipt = SyncConfirmation(path: path, device: device, date: Date())
+      try JSONEncoder().encode(receipt).write(to: syncReceipt, options: .atomic)
+      confirmed = true
+      if wasPaused {
+        try fm.removeItem(at: autoSyncPauseFile)
+        resumed = true
+      }
+      // An inactive input method picks up the saved folder on its next idle check.
+      guard let pid else { return .deferred }
+      guard inputMethodPID() == pid, triggerSync() else { throw SyncFailure.inactive }
+      return .requested
     } catch {
-      return false
+      if resumed { try Data().write(to: autoSyncPauseFile, options: .atomic) }
+      if written {
+        if let old { try old.write(to: installationYAMLURL, atomically: true, encoding: .utf8) }
+        else { try fm.removeItem(at: installationYAMLURL) }
+      }
+      if confirmed {
+        if let priorReceipt { try priorReceipt.write(to: syncReceipt, options: .atomic) }
+        else { try fm.removeItem(at: syncReceipt) }
+      }
+      if !existed { _ = rmdir(path) }
+      throw error
     }
-    return triggerSync()
   }
 
   private static let backupRimeFilenames: [String] = [
@@ -822,6 +1001,7 @@ final class RimeConfigManager: Sendable {
     "default.custom.yaml",
     "wanxiang.custom.yaml",
     "momonga_ice.custom.yaml",
+    "luna_pinyin_simp.custom.yaml",
     "personal.dict.yaml",
   ]
 
@@ -829,6 +1009,35 @@ final class RimeConfigManager: Sendable {
 
   func exportBackup(to destinationZipURL: URL) -> Result<Int, Error> {
     writeBackup(to: destinationZipURL, safety: false)
+  }
+
+  // Open the allowlisted path once. A link at any level must never expand the
+  // backup's scope, even if the directory changes while the export is running.
+  private func openBackupItem(_ url: URL, directory: Bool = false) throws -> Int32? {
+    let prefix = home.path + "/"
+    guard url.path.hasPrefix(prefix) else { throw CocoaError(.fileReadNoPermission) }
+    let root = open(home.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard root >= 0 else { throw CocoaError(.fileReadNoPermission) }
+    defer { close(root) }
+    let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | (directory ? O_DIRECTORY : 0)
+    let fd = openat(root, String(url.path.dropFirst(prefix.count)), flags)
+    if fd < 0, errno == ENOENT { return nil }
+    guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+    return fd
+  }
+
+  private func backupData(_ url: URL) throws -> Data? {
+    guard let fd = try openBackupItem(url) else { return nil }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? file.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          info.st_nlink == 1, info.st_size <= 64 * 1024 * 1024 else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    let bytes = try file.read(upToCount: Int(info.st_size) + 1) ?? Data()
+    guard bytes.count == info.st_size else { throw CocoaError(.fileReadCorruptFile) }
+    return bytes
   }
 
   private func writeBackup(to destinationZipURL: URL, safety: Bool) -> Result<Int, Error> {
@@ -844,11 +1053,7 @@ final class RimeConfigManager: Sendable {
       try fm.createDirectory(at: appStage, withIntermediateDirectories: true)
 
       func copyRegularFile(from src: URL, to dst: URL) throws -> Bool {
-        guard fm.fileExists(atPath: src.path) else { return false }
-        let resolved = src.resolvingSymlinksInPath()
-        let vals = try resolved.resourceValues(forKeys: [.isRegularFileKey])
-        guard vals.isRegularFile == true else { return false }
-        let bytes = try Data(contentsOf: resolved)
+        guard let bytes = try backupData(src) else { return false }
         try bytes.write(to: dst, options: .atomic)
         return true
       }
@@ -867,18 +1072,20 @@ final class RimeConfigManager: Sendable {
         let hasFiles = count > 0
         let appearance = try Self.restoring.withLock { busy in
           guard !busy || safety else { throw CocoaError(.fileWriteNoPermission) }
-          do { return try CandidateAppearance.read(from: appearanceFile) }
-          catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            guard hasFiles else { throw CocoaError(.fileNoSuchFile) }
-            return CandidateAppearance()
+          if let data = try backupData(appearanceFile) {
+            guard data.count <= 16_384 else { throw CocoaError(.fileReadCorruptFile) }
+            return try CandidateAppearance.decode(data)
           }
+          guard hasFiles else { throw CocoaError(.fileNoSuchFile) }
+          return CandidateAppearance()
         }
         // Always include defaults so a new archive never reactivates dormant YAML.
         let data = try JSONEncoder().encode(appearance)
         try data.write(to: stage.appendingPathComponent(Self.appearancePath), options: .atomic)
         count += 1
       }
-      if fm.fileExists(atPath: rimeDir.path) {
+      if let fd = try openBackupItem(rimeDir, directory: true) {
+        close(fd)
         try withRimeDirectoryLock { try collectFiles() }
       } else {
         try collectFiles()
@@ -913,6 +1120,8 @@ final class RimeConfigManager: Sendable {
     let dir = settingsFile.deletingLastPathComponent().appendingPathComponent("Backups")
     do {
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      guard let fd = try openBackupItem(dir, directory: true) else { return false }
+      close(fd)
       if !([settingsFile, appearanceFile] + Self.backupRimeFilenames.map { rimeDir.appendingPathComponent($0) }).contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return true }
       let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
       _ = try writeBackup(to: dir.appendingPathComponent("before-\(stamp)-\(UUID().uuidString).zip"), safety: true).get()
@@ -1002,6 +1211,10 @@ final class RimeConfigManager: Sendable {
     let src = unpack.appendingPathComponent("app/settings.json")
     let hasAppSettings = fm.fileExists(atPath: src.path)
     var details = [String]()
+    let dictionary = unpack.appendingPathComponent("rime/personal.dict.yaml")
+    if fm.fileExists(atPath: dictionary.path) {
+      details.append(L("将替换拼音个人词典文件", "Replaces the personal Pinyin dictionary file."))
+    }
     if let appearance = try backupAppearance(in: unpack), appearance != CandidateAppearance.load(in: home) {
       details.append(L("将恢复候选栏和状态提示的外观设置", "Restore candidate bar and input status preferences"))
     }
@@ -1016,6 +1229,15 @@ final class RimeConfigManager: Sendable {
     }
     if hasAppSettings {
       var next = try decodedBackupSettings(at: src)
+      if current.personalTerms != next.personalTerms {
+        let old = Set(current.personalTerms), new = Set(next.personalTerms)
+        let removed = old.subtracting(new).count, added = new.subtracting(old).count
+        details.insert(L("将替换个人词条，移除 \(removed) 条，新增 \(added) 条",
+                         "Replaces personal vocabulary · \(removed) removed, \(added) added"), at: 0)
+      }
+      if current.customSystemPrompt != next.customSystemPrompt {
+        details.append(L("将替换自定义提示词", "Replaces the custom prompt."))
+      }
       next.allowCloudVocabulary = false
       if next.usesLocalRecognition && next.polishMode != .raw && !next.isLocalPolish {
         next.polishMode = .raw
@@ -1090,6 +1312,8 @@ final class RimeConfigManager: Sendable {
           }
           let current = fm.fileExists(atPath: self.settingsFile.path)
             ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: self.settingsFile)) : AppSettings()
+          imported.hasCompletedOnboarding = current.hasCompletedOnboarding
+          imported.onboardingStep = current.onboardingStep
           imported.autoCopyOnFallback = current.autoCopyOnFallback
           imported.keepTranscriptAfterSwitch = current.keepTranscriptAfterSwitch
           imported.assistDictationFocus = current.assistDictationFocus
@@ -1098,6 +1322,7 @@ final class RimeConfigManager: Sendable {
           imported.qwenPythonPath = current.qwenPythonPath
           imported.momongaReleaseRepo = current.momongaReleaseRepo
           imported.persistHistoryToDisk = current.persistHistoryToDisk
+          imported.maxHistoryCount = current.maxHistoryCount
           imported.normalizeProviders()
           files[self.settingsFile] = try JSONEncoder().encode(imported)
         }
@@ -1118,8 +1343,8 @@ final class RimeConfigManager: Sendable {
     case ready
   }
 
-  private static let imkBundleID = "app.momonga.inputmethod.Momonga"
-  static let inputModeIDs = [imkBundleID + ".Hans", imkBundleID + ".Hant"]
+  private static let imkBundleID = InputMethodActivation.bundleID
+  static let inputModeIDs = InputMethodActivation.modeIDs
 
   static func runOnMainSync<T>(_ work: () -> T) -> T {
     if Thread.isMainThread { return work() }
@@ -1131,39 +1356,16 @@ final class RimeConfigManager: Sendable {
     try? FileManager.default.removeItem(at: launchLog)
   }
 
+  enum IMKPreparationError: Error { case registration, unverifiedComponent }
+
   func imkInstallState() -> IMKInstallState {
-    guard FileManager.default.fileExists(atPath: imeAppURL.path) else {
+    var directory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: imeBinPath, isDirectory: &directory),
+          !directory.boolValue, FileManager.default.isExecutableFile(atPath: imeBinPath) else {
       return .notInstalled
     }
     return Self.runOnMainSync {
-      func isEnabledSource(_ id: String) -> Bool {
-        let filter: [String: Any] = [kTISPropertyInputSourceID as String: id]
-        guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
-          return false
-        }
-        return list.contains { src in
-          guard let enPtr = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsEnabled) else {
-            return false
-          }
-          return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(enPtr).takeUnretainedValue())
-        }
-      }
-      return Self.installState(isEnabledSource)
-    }
-  }
-
-  static func installState(_ enabled: (String) -> Bool) -> IMKInstallState {
-    enabled(imkBundleID) && Self.inputModeIDs.contains(where: enabled) ? .ready : .installedDisabled
-  }
-
-  // HIToolbox may acknowledge registration before the parent appears in its catalog.
-  // A second successful registration during that interval can create a duplicate entry.
-  struct SourceRegistration {
-    private var requested = false
-
-    mutating func attempt(allowed: Bool, known: Bool, register: () -> Bool) {
-      guard allowed, !known, !requested else { return }
-      requested = register()
+      InputMethodActivation.isEnabled ? .ready : .installedDisabled
     }
   }
 
@@ -1224,133 +1426,50 @@ final class RimeConfigManager: Sendable {
     return nil
   }
 
-  /// Installs embedded `Momonga.app` (if missing or corrupt) into `~/Library/Input Methods/Momonga.app`
-  /// via atomic swap from outside `Input Methods/`, registers with LaunchServices & Carbon TIS only
-  /// when needed, clears the IME crash-loop guard, and enables & selects `Momonga.Hans` with async retry.
-  func installAndEnableEmbeddedIMK() -> Result<IMKInstallState, Error> {
+  /// Verify and stage the signed bundle, without requesting approval here.
+  /// The main actor requests approval only after the installed copy is verified.
+  func prepareEmbeddedIMK() throws -> URL {
     let fm = FileManager.default
     let inputMethodsDir = home.appendingPathComponent("Library/Input Methods", isDirectory: true)
     let appSupportDir = home.appendingPathComponent("Library/Application Support/Momonga", isDirectory: true)
 
-    do {
-      try fm.createDirectory(at: inputMethodsDir, withIntermediateDirectories: true)
-
-      let exists = fm.fileExists(atPath: imeAppURL.path)
-      let needsInstall: Bool
-      if !exists {
-        needsInstall = true
-      } else if !fm.isExecutableFile(atPath: imeBinPath) {
-        needsInstall = true
-      } else if (try? ReleaseVerifier.verify(imeAppURL, ime: true, allowDevelopment: true, assess: false)) == nil,
-                (try? ReleaseVerifier.verify(Bundle.main.bundleURL, ime: false, allowDevelopment: true, assess: false)) != nil {
-        needsInstall = true
-      } else {
-        needsInstall = false
-      }
-
-      var didInstallBundle = false
-      if needsInstall {
-        try fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let stage = appSupportDir.appendingPathComponent(".install-" + UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: stage) }
-        // A missing or damaged IME cannot supply a trusted icon choice.
-        let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage, zhong: InputIconChoice.savedZhong())
-        try Self.installBundle(extractedApp, at: imeAppURL) {
-          Self.stopForInstallation(at: imeAppURL)
-        }
-        didInstallBundle = true
-      } else if exists {
-        let bundleMode = ((try? fm.attributesOfItem(atPath: imeAppURL.path))?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0
-        let binMode = ((try? fm.attributesOfItem(atPath: imeBinPath))?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0
-        if (bundleMode & 0o055) != 0o055 || (binMode & 0o055) != 0o055 {
-          try ReleaseVerifier.normalizeBundlePermissions(imeAppURL)
-        }
-      }
-
-      func sourceForOnMain(_ id: String) -> TISInputSource? {
-        let q: [String: Any] = [kTISPropertyInputSourceID as String: id]
-        let matches = TISCreateInputSourceList(q as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource]
-        return matches?.first(where: isEnabledOnMain) ?? matches?.first
-      }
-
-      func isEnabledOnMain(_ src: TISInputSource) -> Bool {
-        guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsEnabled) else { return false }
-        return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
-      }
-
-      let hasRegisteredSource: Bool = Self.runOnMainSync {
-        sourceForOnMain(Self.imkBundleID) != nil
-          && Self.inputModeIDs.contains { sourceForOnMain($0) != nil }
-      }
-
-      // Register with LaunchServices only when freshly installed/updated or missing from TIS.
-      // Never invoke `lsregister -u` on the live Momonga input method bundle ID.
-      if didInstallBundle || !hasRegisteredSource {
-        let lsreg = Process()
-        lsreg.executableURL = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
-        lsreg.arguments = ["-f", imeAppURL.path]
-        lsreg.standardOutput = FileHandle.nullDevice
-        lsreg.standardError = FileHandle.nullDevice
-        try lsreg.run()
-        lsreg.waitUntilExit()
-        guard lsreg.terminationStatus == 0 else { throw CocoaError(.executableLoad) }
-      }
-
-      // Clear any stale IME crash-loop marker before enabling/selecting so MomongaIME starts cleanly.
-      Self.clearIMELaunchGuard()
-
-      let dirURL = URL(fileURLWithPath: imeAppURL.path, isDirectory: true)
-      var registration = SourceRegistration()
-      func attemptEnableAndSelect(allowRegister: Bool) -> Bool {
-        Self.runOnMainSync {
-          // Only call TISRegisterInputSource when parent bundle is not yet discovered in TIS;
-          // calling it when parent is already discovered creates duplicate menu icons on macOS 27.
-          registration.attempt(allowed: allowRegister, known: sourceForOnMain(Self.imkBundleID) != nil) {
-            TISRegisterInputSource(dirURL as CFURL) == noErr
-          }
-          guard let bundleSrc = sourceForOnMain(Self.imkBundleID) else {
-            return false
-          }
-          if !isEnabledOnMain(bundleSrc) {
-            guard TISEnableInputSource(bundleSrc) == noErr, isEnabledOnMain(bundleSrc) else { return false }
-          }
-          let modes = Self.inputModeIDs.compactMap(sourceForOnMain)
-          let active = modes.filter(isEnabledOnMain)
-          if let source = active.first(where: { src in
-            guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsSelected) else { return false }
-            return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
-          }) ?? active.first {
-            return TISSelectInputSource(source) == noErr
-          }
-          if let hans = sourceForOnMain(Self.imkBundleID + ".Hans"), TISEnableInputSource(hans) == noErr {
-            return TISSelectInputSource(hans) == noErr
-          }
-          return false
-        }
-      }
-
-      var readyAndSelected = attemptEnableAndSelect(allowRegister: didInstallBundle || !hasRegisteredSource)
-      // macOS HIToolbox populates TIS catalogs and enabled sources asynchronously after
-      // lsregister / TISRegisterInputSource; retry with a bounded poll (~2.4s) off main thread.
-      if !readyAndSelected && !Thread.isMainThread {
-        for attempt in 0..<16 {
-          Thread.sleep(forTimeInterval: 0.15)
-          readyAndSelected = attemptEnableAndSelect(allowRegister: attempt == 4)
-          if readyAndSelected { break }
-        }
-      }
-
-      return .success(imkInstallState())
-    } catch {
-      return .failure(error)
+    let studio = try ReleaseVerifier.verify(Bundle.main.bundleURL, ime: false, allowDevelopment: true, assess: false)
+    guard imeAppURL.resolvingSymlinksInPath().path == imeAppURL.standardizedFileURL.path else {
+      throw CocoaError(.fileReadInvalidFileName)
     }
-  }
+    try fm.createDirectory(at: inputMethodsDir, withIntermediateDirectories: true)
 
-  func openKeyboardInputSourcesSettings() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
-      NSWorkspace.shared.open(url)
+    let exists = fm.fileExists(atPath: imeAppURL.path)
+    func verifyInstalled() throws {
+      let installed = try ReleaseVerifier.verify(imeAppURL, ime: true, allowDevelopment: studio.development, assess: false)
+      guard installed.team == studio.team else {
+        throw ReleaseVerifier.rejected(L("输入法与应用的签名团队不一致。", "Input method and app publishers differ."))
+      }
     }
+    // Never modify or replace an unverified, pre-existing input method.
+    if exists {
+      do { try verifyInstalled() }
+      catch { throw IMKPreparationError.unverifiedComponent }
+    }
+    let didInstallBundle = !exists || !fm.isExecutableFile(atPath: imeBinPath)
+    if didInstallBundle {
+      try fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let stage = appSupportDir.appendingPathComponent(".install-" + UUID().uuidString, isDirectory: true)
+      try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? fm.removeItem(at: stage) }
+      // Use the signed payload when the executable is missing or unusable.
+      let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage, zhong: InputIconChoice.savedZhong())
+      try Self.installBundle(extractedApp, at: imeAppURL) {
+        exists && Self.stopForInstallation(at: imeAppURL)
+      }
+      try verifyInstalled()
+    }
+    guard fm.isExecutableFile(atPath: imeBinPath) else { throw CocoaError(.executableNotLoadable) }
+    if didInstallBundle || !Self.runOnMainSync({ InputMethodActivation.isRegistered }) {
+      guard LSRegisterURL(imeAppURL as CFURL, true) == noErr else { throw IMKPreparationError.registration }
+    }
+    Self.clearIMELaunchGuard()
+    return imeAppURL
   }
 
   func inputMethodPID() -> Int32? {
@@ -1364,78 +1483,6 @@ final class RimeConfigManager: Sendable {
 
   // MARK: - Line-preserving YAML patch helpers
 
-  private func yamlDoubleQuoted(_ value: String) -> String {
-    let escaped = value
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "\"", with: "\\\"")
-      .replacingOccurrences(of: "\n", with: "\\n")
-      .replacingOccurrences(of: "\r", with: "\\r")
-      .replacingOccurrences(of: "\t", with: "\\t")
-    return "\"\(escaped)\""
-  }
-
-  private func unquoteYAMLScalar(_ raw: String) -> String {
-    let trimmed = raw.trimmingCharacters(in: .whitespaces)
-    if trimmed.hasPrefix("'") && trimmed.hasSuffix("'") && trimmed.count >= 2 {
-      return String(trimmed.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
-    }
-    if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2 {
-      let inner = trimmed.dropFirst().dropLast()
-      var out = ""
-      out.reserveCapacity(inner.count)
-      var idx = inner.startIndex
-      while idx < inner.endIndex {
-        let ch = inner[idx]
-        if ch == "\\" {
-          let next = inner.index(after: idx)
-          if next < inner.endIndex {
-            let esc = inner[next]
-            switch esc {
-            case "\\": out.append("\\")
-            case "\"": out.append("\"")
-            case "n": out.append("\n")
-            case "r": out.append("\r")
-            case "t": out.append("\t")
-            case "/": out.append("/")
-            default:
-              out.append("\\")
-              out.append(esc)
-            }
-            idx = inner.index(after: next)
-            continue
-          }
-        }
-        out.append(ch)
-        idx = inner.index(after: idx)
-      }
-      return out
-    }
-    return trimmed
-  }
-
-  private func stripYAMLInlineComment(_ raw: String) -> String {
-    var inSingle = false
-    var inDouble = false
-    var escaped = false
-    var idx = raw.startIndex
-    while idx < raw.endIndex {
-      let ch = raw[idx]
-      if escaped {
-        escaped = false
-      } else if ch == "\\" && inDouble {
-        escaped = true
-      } else if ch == "'" && !inDouble {
-        inSingle.toggle()
-      } else if ch == "\"" && !inSingle {
-        inDouble.toggle()
-      } else if ch == "#" && !inSingle && !inDouble {
-        return String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
-      }
-      idx = raw.index(after: idx)
-    }
-    return raw.trimmingCharacters(in: .whitespaces)
-  }
-
   private func isPatchHeaderLine(_ line: String) -> Bool {
     guard line.hasPrefix("patch:") else { return false }
     let rest = line.dropFirst("patch:".count).trimmingCharacters(in: .whitespaces)
@@ -1444,7 +1491,7 @@ final class RimeConfigManager: Sendable {
 
   private func isEmptyPatchHeaderLine(_ line: String) -> Bool {
     guard line.hasPrefix("patch:") else { return false }
-    let rest = stripYAMLInlineComment(String(line.dropFirst("patch:".count)))
+    let rest = YAMLScalar.withoutComment(String(line.dropFirst("patch:".count)))
     return rest == "{}"
   }
 
@@ -1496,6 +1543,7 @@ final class RimeConfigManager: Sendable {
           if tail.isEmpty || tail.first == "#" { section = String(key.prefix { $0 != "/" }) }
           return key
         }
+        if key == FuzzyPinyinPair.patchKey || key.hasPrefix("switches/@") { return key }
         if key.hasPrefix("style/") || key == "menu/page_size" ||
             key == "status_icon/show" || key == "show_notifications_when" { return key }
       } else if let section {
@@ -1535,7 +1583,7 @@ final class RimeConfigManager: Sendable {
         : paths.resolve(key, value: line[line.index(after: colon)...])
       if name.isEmpty || name.first == " " || name.first == "#" { continue }
       if range == nil && values[name] != nil { continue }
-      values[name] = stripYAMLInlineComment(String(line[line.index(after: colon)...]))
+      values[name] = YAMLScalar.withoutComment(String(line[line.index(after: colon)...]))
     }
     return values
   }
@@ -1543,6 +1591,7 @@ final class RimeConfigManager: Sendable {
   // Apply a transaction in one pass, preserving the first occurrence of a key and
   // the insertion order produced by prepending each missing key to the map.
   private func applying(_ changes: [(String, String?)], to text: String, asciiApps: [String]? = nil) throws -> String {
+    if changes.isEmpty && asciiApps == nil { return text }
     let edits = Dictionary(uniqueKeysWithValues: changes)
     let editsMenu = edits.keys.contains("menu/page_size")
     let newline = (editsMenu || asciiApps != nil) && text.contains("\r\n") ? "\r\n" : "\n"
@@ -1568,7 +1617,7 @@ final class RimeConfigManager: Sendable {
       guard line.hasPrefix(indent), let colon = line.firstIndex(of: ":") else { return line }
       let key = paths.resolve(String(line[..<colon].dropFirst(indent.count)), value: line[line.index(after: colon)...])
       if editsMenu && (key == "menu" || key == "menu/+") {
-        let value = stripYAMLInlineComment(String(line[line.index(after: colon)...]))
+        let value = YAMLScalar.withoutComment(String(line[line.index(after: colon)...]))
         guard value.isEmpty || value == "{}" else { throw CocoaError(.fileReadCorruptFile) }
         groups.insert(line)
       }
@@ -1593,14 +1642,14 @@ final class RimeConfigManager: Sendable {
         insertion = insertionIndex(in: updated, after: header, indent: indent.count)
         if insertion == header + 1, let colon = updated[header].firstIndex(of: ":") {
           let end = updated[header].index(after: colon)
-          if stripYAMLInlineComment(String(updated[header][end...])).isEmpty {
+          if YAMLScalar.withoutComment(String(updated[header][end...])).isEmpty {
             updated[header].insert(contentsOf: " {}", at: end)
           }
         }
       }
     }
     updated.insert(contentsOf: added + rules, at: insertion)
-    if !updated.contains(where: { !stripYAMLInlineComment($0).isEmpty }) {
+    if !updated.contains(where: { !YAMLScalar.withoutComment($0).isEmpty }) {
       // Removing the last app rule must leave a valid Rime patch map.
       let header = range.lowerBound - 1
       let end = lines[header].index(lines[header].startIndex, offsetBy: "patch:".count)
@@ -1629,7 +1678,7 @@ final class RimeConfigManager: Sendable {
     guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return nil }
     let id = name.dropFirst(prefix.count).dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
     guard !id.isEmpty, !id.contains("/"),
-          let enabled = Bool(unquoteYAMLScalar(stripYAMLInlineComment(String(value))).lowercased()) else { return nil }
+          let enabled = Bool(YAMLScalar.value(String(value)).lowercased()) else { return nil }
     return (id, enabled)
   }
 
@@ -1705,7 +1754,7 @@ final class RimeConfigManager: Sendable {
 
     if let headerIdx = lines.firstIndex(where: {
       let t = $0.trimmingCharacters(in: .whitespaces)
-      return t == "key_binder/bindings/+:" || (t.hasPrefix("key_binder/bindings/+:") && stripYAMLInlineComment(String(t.dropFirst("key_binder/bindings/+:".count))).isEmpty)
+      return t == "key_binder/bindings/+:" || (t.hasPrefix("key_binder/bindings/+:") && YAMLScalar.withoutComment(String(t.dropFirst("key_binder/bindings/+:".count))).isEmpty)
     }) {
       let headerPrefix = String(lines[headerIdx].prefix { $0 == " " || $0 == "\t" })
       let headerIndent = headerPrefix.count

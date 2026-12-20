@@ -2,10 +2,10 @@
 "menu_voice_dictation" = "语音听写";
 "menu_dictation_history" = "听写记录…";
 "menu_personal_dictionary" = "个人词典…";
-"Deploy" = "重新部署";
+"Deploy" = "重新载入";
 "Sync user data" = "立即同步";
 "menu_open_config_folder" = "打开配置文件夹";
-"deploy_start" = "正在部署输入法…";
+"deploy_start" = "正在载入小飞鼠…";
 "deploy_update" = "正在更新输入法…";
-"deploy_success" = "部署完成。";
-"deploy_failure" = "部署失败，请查看日志。";
+"deploy_success" = "小飞鼠已就绪。";
+"deploy_failure" = "更改未生效。请在输入法菜单中选择“重新载入”再试一次。";

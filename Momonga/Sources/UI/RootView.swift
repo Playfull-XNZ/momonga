@@ -57,14 +57,14 @@ struct StudioRootView: View {
       }
     }
     .sheet(isPresented: $nav.showOnboarding) {
-      OnboardingView(coordinator: coordinator, nav: nav)
+      OnboardingView(coordinator: coordinator, nav: nav, onStart: { InputMethodSetup.shared.start(retry: true) })
     }
   }
 
   @ViewBuilder private var detail: some View {
     switch nav.selection ?? .appearance {
     case .appearance: AppearancePage(coordinator: coordinator)
-    case .inputMethod: InputMethodPage(coordinator: coordinator)
+    case .inputMethod: InputMethodPage(coordinator: coordinator, nav: nav)
     case .dictionary: DictionaryPage(coordinator: coordinator)
     case .home: HomePage(coordinator: coordinator, nav: nav)
     case .voice: VoicePage(coordinator: coordinator, nav: nav)
@@ -229,6 +229,7 @@ private struct SidebarItemRow: View {
 /// Show status here and route changes to the main dictation switch.
 private struct SidebarStatus: View {
   @ObservedObject var coordinator: DictationCoordinator
+  @ObservedObject private var models = QwenLocalModelManager.shared
   @ObservedObject private var l10n = L10n.shared
   @Environment(\.displayScale) private var displayScale
   @State private var hovering = false
@@ -247,6 +248,9 @@ private struct SidebarStatus: View {
     }
     if coordinator.micAuthStatus != .authorized {
       return (L("需要麦克风权限", "Microphone Required"), .warn, true)
+    }
+    if models.requiresSelection(coordinator.settings) {
+      return (L("需选择模型", "Choose a Model"), .warn, true)
     }
     return (L("听写已就绪", "Dictation Ready"), .ok, true)
   }

@@ -18,7 +18,6 @@ private extension NSRect {
 
 final class SquirrelInputController: IMKInputController {
   private static let keyRollOver = 50
-  private static var unknownAppCnt: UInt = 0
 
   private struct CachedCaretContext {
     weak var client: IMKTextInput?
@@ -65,13 +64,12 @@ final class SquirrelInputController: IMKInputController {
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
   private var inlinePreedit = false
-  private var chordKeyCodes: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
-  private var chordModifiers: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
-  private var chordKeyCount: Int = 0
+  private var chord: [(keycode: UInt32, modifiers: UInt32)] = []
   private var chordTimer: Timer?
-  private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
   private var appliedAppOptionKeys: Set<String> = []
+  private var appASCIIRule: Bool?
+  private var syncedASCII: Bool?
 
   // Dynamic Apple-style capsule & expandable grid state
   private struct CapsulePagingKey: Hashable {
@@ -137,7 +135,12 @@ final class SquirrelInputController: IMKInputController {
   private var gridActiveCol = 0
   private var gridScrollTopRow = 0
   private var gridExhausted = false
-  private var gridCompositionKey = ""
+  private struct Composition: Equatable {
+    let input: String
+    let cursor, selectionStart, selectionEnd: Int32
+    let preedit, schema: String
+  }
+  private var gridComposition: (key: Composition, first: String)?
   private var rimeFetchedCount = 0
   private var lastRimePageNo = 0
   private var cachedSchemaID = ""
@@ -593,7 +596,7 @@ final class SquirrelInputController: IMKInputController {
     studio.target = self
 
     let deploy = NSMenuItem(
-      title: app.menuLocalized("Deploy", en: "Redeploy", zhHans: "重新部署", appLanguage: lang),
+      title: app.menuLocalized("Deploy", en: "Reload", zhHans: "重新载入", appLanguage: lang),
       action: #selector(deploy),
       keyEquivalent: "`"
     )
@@ -659,9 +662,7 @@ final class SquirrelInputController: IMKInputController {
   /// Repack the current composition without asking an IMK client to mark or insert text.
   /// A narrower bar can move the selected item off the first row. Expand in that case.
   func reflowCandidates(in panel: SquirrelPanel) {
-    guard panel.inputController === self, gridRows.indices.contains(gridActiveRow),
-          gridRows[gridActiveRow].items.indices.contains(gridActiveCol) else { return }
-    let selected = gridRows[gridActiveRow].items[gridActiveCol].globalIndex
+    guard panel.inputController === self, let selected = highlightedIndex else { return }
     let theme = panel.activeTheme
     rebuildDynamicRows(theme: theme)
     if !gridExpanded && gridRows.first?.items.contains(where: { $0.globalIndex == selected }) != true {
@@ -697,60 +698,37 @@ final class SquirrelInputController: IMKInputController {
 private extension SquirrelInputController {
 
   func onChordTimer(_: Timer) {
-    var processedKeys = false
-    if chordKeyCount > 0 && session != 0 {
-      // Chord typing releases are synthesized after the configured timeout.
-      for i in 0..<chordKeyCount {
-        let handled = rimeAPI.process_key(session, Int32(chordKeyCodes[i]), Int32(chordModifiers[i] | kReleaseMask.rawValue))
-        if handled {
-          processedKeys = true
+    var processed = false
+    if session != 0 {
+      // Dispatch every release even when a previous one was handled.
+      for key in chord {
+        if rimeAPI.process_key(session, Int32(key.keycode), Int32(key.modifiers | kReleaseMask.rawValue)) {
+          processed = true
         }
       }
     }
     clearChord()
-    if processedKeys {
-      rimeUpdate()
-    }
+    if processed { rimeUpdate() }
   }
 
   func updateChord(keycode: UInt32, modifiers: UInt32) {
-    for i in 0..<chordKeyCount where chordKeyCodes[i] == keycode {
-      return
-    }
-    if chordKeyCount >= Self.keyRollOver {
-      return
-    }
-    chordKeyCodes[chordKeyCount] = keycode
-    chordModifiers[chordKeyCount] = modifiers
-    chordKeyCount += 1
-    if let timer = chordTimer, timer.isValid {
-      timer.invalidate()
-    }
-    chordDuration = 0.1
-    if let duration = NSApp.squirrelAppDelegate.config?.getDouble("chord_duration"), duration > 0 {
-      chordDuration = duration
-    }
-    chordTimer = Timer.scheduledTimer(withTimeInterval: chordDuration, repeats: false) { [weak self] timer in
+    guard chord.count < Self.keyRollOver, !chord.contains(where: { $0.keycode == keycode }) else { return }
+    chord.append((keycode, modifiers))
+    chordTimer?.invalidate()
+    let duration = NSApp.squirrelAppDelegate.config?.getDouble("chord_duration") ?? 0
+    chordTimer = Timer.scheduledTimer(withTimeInterval: duration > 0 ? duration : 0.1, repeats: false) { [weak self] timer in
       self?.onChordTimer(timer)
     }
   }
 
   func clearChord() {
-    chordKeyCount = 0
-    if let timer = chordTimer {
-      if timer.isValid {
-        timer.invalidate()
-      }
-      chordTimer = nil
-    }
+    guard !chord.isEmpty || chordTimer != nil else { return }
+    chord.removeAll(keepingCapacity: true)
+    chordTimer?.invalidate()
+    chordTimer = nil
   }
 
-  private func createSession(for resolvedApp: String) {
-    let app = !resolvedApp.isEmpty ? resolvedApp : {
-      SquirrelInputController.unknownAppCnt &+= 1
-      return "UnknownApp\(SquirrelInputController.unknownAppCnt)"
-    }()
-    print("createSession: \(app)")
+  private func createSession(for app: String) {
     currentApp = app
     appliedAppOptionKeys.removeAll()
     session = rimeAPI.create_session()
@@ -766,25 +744,49 @@ private extension SquirrelInputController {
   }
 
   func updateAppOptions() {
-    if currentApp == "" {
-      return
-    }
     guard session != 0, rimeAPI.find_session(session) else { return }
-    let appOptions = NSApp.squirrelAppDelegate.config?.getAppOptions(currentApp) ?? [:]
+    let config = NSApp.squirrelAppDelegate.config
+    var appOptions = currentApp.isEmpty ? [:] : config?.getAppOptions(currentApp) ?? [:]
+    appASCIIRule = appOptions.removeValue(forKey: "ascii_mode")
     for key in appliedAppOptionKeys where appOptions[key] == nil {
       rimeAPI.set_option(session, key, false)
     }
     appliedAppOptionKeys = Set(appOptions.keys)
     for (key, value) in appOptions {
-      print("set app option: \(key) = \(value)")
       rimeAPI.set_option(session, key, value)
     }
-    if let reportBundleID = NSApp.squirrelAppDelegate.config?.getBool("unsafe/report_bundleid"), reportBundleID {
+    if config?.getBool("unsafe/report_bundleid") == true {
       currentApp.withCString { name in
         rimeAPI.set_property(session, "client_app", name)
       }
     }
     syncInlineOptions()
+  }
+
+  private func syncInputLanguage() {
+    guard session != 0, !hasNonEmptyRimeInput else { return }
+    let app = NSApp.squirrelAppDelegate
+    let current = rimeAPI.get_option(session, "ascii_mode")
+    if let rule = appASCIIRule {
+      if app.preferredASCII == nil { app.preferredASCII = current }
+      if app.appASCII?.bundle != currentApp { app.appASCII = (currentApp, rule) }
+    } else {
+      app.appASCII = nil
+    }
+    let desired = app.appASCII?.value ?? app.preferredASCII ?? current
+    syncedASCII = desired
+    if current != desired { rimeAPI.set_option(session, "ascii_mode", desired) }
+  }
+
+  private func rememberInputLanguage(_ ascii: Bool) {
+    guard syncedASCII != ascii else { return }
+    syncedASCII = ascii
+    let app = NSApp.squirrelAppDelegate
+    if appASCIIRule == nil {
+      app.preferredASCII = ascii
+    } else if app.appASCII?.bundle == currentApp {
+      app.appASCII?.value = ascii
+    }
   }
 
   func syncInlineOptions() {
@@ -863,6 +865,8 @@ private extension SquirrelInputController {
 
     var status = RimeStatus_stdbool.rimeStructInit()
     if rimeAPI.get_status(session, &status) {
+      // Rime's inline_ascii is temporary while a composition is active.
+      if !status.is_composing { rememberInputLanguage(status.is_ascii_mode) }
       // swiftlint:disable:next identifier_name
       let nextSchemaId = status.schema_id.map { String(cString: $0) }
       _ = rimeAPI.free_status(&status)
@@ -885,27 +889,25 @@ private extension SquirrelInputController {
     let compSelEnd = ctx.composition.sel_end
     let compCursorPos = ctx.composition.cursor_pos
 
-    let numCandidates = max(0, Int(ctx.menu.num_candidates))
-    var candidates = [String]()
-    if let candidatesPtr = ctx.menu.candidates, numCandidates > 0 {
-      candidates.reserveCapacity(numCandidates)
-      for i in 0..<numCandidates {
-        let candidate = candidatesPtr[i]
-        candidates.append(candidate.text.map { String(cString: $0) } ?? "")
-      }
-    }
-    var labels = [String]()
-    // swiftlint:disable identifier_name
-    if !inlinePreedit, let select_keys = ctx.menu.select_keys {
-      labels = String(cString: select_keys).map { String($0) }
-    } else if !inlinePreedit, let select_labels = ctx.select_labels {
-      let pageSize = max(0, Int(ctx.menu.page_size))
-      for i in 0..<pageSize {
-        labels.append(select_labels[i].map { String(cString: $0) } ?? "")
-      }
-    }
-    // swiftlint:enable identifier_name
     let page = Int(ctx.menu.page_no)
+    let count = max(0, Int(ctx.menu.num_candidates))
+    // The grid reads candidates by global index. Materialize the current
+    // page only for the separate preedit panel, before releasing the context.
+    let useGrid = inlinePreedit && count > 0 && ctx.menu.candidates != nil
+    var first = ""
+    var candidates: [String] = [], labels: [String] = []
+    if let items = ctx.menu.candidates, count > 0 {
+      if useGrid {
+        if page == 0, let text = items[0].text { first = String(cString: text) }
+      } else {
+        candidates = (0..<count).map { items[$0].text.map { String(cString: $0) } ?? "" }
+        if let keys = ctx.menu.select_keys {
+          labels = String(cString: keys).map(String.init)
+        } else if let names = ctx.select_labels {
+          labels = (0..<max(0, Int(ctx.menu.page_size))).map { names[$0].map { String(cString: $0) } ?? "" }
+        }
+      }
+    }
     let lastPage = ctx.menu.is_last_page
     let highlighted = Int(ctx.menu.highlighted_candidate_index)
     let rawInput = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
@@ -941,14 +943,13 @@ private extension SquirrelInputController {
     // show() calls remote XPC setMarkedText; abort if a newer keystroke, commit, or deactivation re-entered.
     guard gen == updateGeneration, self.client === targetClient else { return }
 
-    if let panel = NSApp.squirrelAppDelegate.panel, inlinePreedit && !candidates.isEmpty {
-      let firstCand = (page == 0) ? (candidates.first ?? "") : ""
-      let compKey = "\(rawInput)\u{0}\(compCursorPos)\u{0}\(compSelStart)\u{0}\(compSelEnd)\u{0}\(rawPreedit)\u{0}\(schemaId)\u{0}\(firstCand)"
-      let sameComposition = (page != 0 && gridCompositionKey.hasPrefix("\(rawInput)\u{0}\(compCursorPos)\u{0}\(compSelStart)\u{0}\(compSelEnd)\u{0}\(rawPreedit)\u{0}\(schemaId)\u{0}"))
-        || (compKey == gridCompositionKey)
-      if !sameComposition {
+    if useGrid, let panel = NSApp.squirrelAppDelegate.panel {
+      let key = Composition(input: rawInput, cursor: compCursorPos, selectionStart: compSelStart,
+                            selectionEnd: compSelEnd, preedit: rawPreedit, schema: schemaId)
+      // Only the first page can tell us whether ranking changed.
+      if gridComposition?.key != key || (page == 0 && gridComposition?.first != first) {
         resetDynamicGrid()
-        gridCompositionKey = compKey
+        gridComposition = (key, first)
         lastRimePageNo = page
         fetchDynamicCandidates(upTo: 16)
         rebuildDynamicRows(theme: panel.activeTheme)
@@ -1080,7 +1081,7 @@ private extension SquirrelInputController {
     gridActiveCol = 0
     gridScrollTopRow = 0
     gridExhausted = false
-    gridCompositionKey = ""
+    gridComposition = nil
     rimeFetchedCount = 0
     lastRimePageNo = 0
     cachedCaretContext = nil
@@ -1390,17 +1391,15 @@ private extension SquirrelInputController {
     }
   }
 
+  private var highlightedIndex: Int? {
+    guard gridRows.indices.contains(gridActiveRow),
+          gridRows[gridActiveRow].items.indices.contains(gridActiveCol) else { return nil }
+    return gridRows[gridActiveRow].items[gridActiveCol].globalIndex
+  }
+
   private func syncHighlightedCandidateToRime() {
-    guard session != 0,
-          (gridActiveRow != 0 || gridActiveCol != 0),
-          gridRows.indices.contains(gridActiveRow),
-          gridRows[gridActiveRow].items.indices.contains(gridActiveCol) else {
-      return
-    }
-    let globalIndex = gridRows[gridActiveRow].items[gridActiveCol].globalIndex
-    if let highlight = rimeAPI.highlight_candidate {
-      _ = highlight(session, globalIndex)
-    }
+    guard session != 0, gridActiveRow != 0 || gridActiveCol != 0, let highlightedIndex else { return }
+    _ = rimeAPI.highlight_candidate?(session, highlightedIndex)
   }
 
   // swiftlint:disable:next cyclomatic_complexity
@@ -1414,15 +1413,10 @@ private extension SquirrelInputController {
     // Control+Shift+Delete/Backspace deletes the active capsule candidate from userdb.
     if modifiers.contains(.control) && modifiers.contains(.shift)
         && (rimeKeycode == UInt32(XK_BackSpace) || rimeKeycode == UInt32(XK_Delete)) {
-      if gridActiveRow < gridRows.count && gridActiveCol < gridRows[gridActiveRow].items.count {
-        let idx = gridRows[gridActiveRow].items[gridActiveCol].globalIndex
-        if rimeAPI.delete_candidate(session, idx) {
-          resetDynamicGrid()
-          rimeUpdate()
-          return true
-        }
-      }
-      return false
+      guard let highlightedIndex, rimeAPI.delete_candidate(session, highlightedIndex) else { return false }
+      resetDynamicGrid()
+      rimeUpdate()
+      return true
     }
     if !modifiers.isDisjoint(with: [.command, .control, .option]) {
       return false
@@ -1437,15 +1431,13 @@ private extension SquirrelInputController {
       return true
     }
 
-    if hasShift {
-      if handleBoundCapsulePagingKey(rimeKeycode: rimeKeycode, hasShift: true, theme: theme) {
-        return true
-      }
-      if isPunctuationKey(rimeKeycode) {
-        syncHighlightedCandidateToRime()
-      }
+    // Shifted keys bypass normal navigation but can still have paging bindings.
+    func handleBindingOrPunctuation() -> Bool {
+      if handleBoundCapsulePagingKey(rimeKeycode: rimeKeycode, hasShift: hasShift, theme: theme) { return true }
+      if isPunctuationKey(rimeKeycode) { syncHighlightedCandidateToRime() }
       return false
     }
+    if hasShift { return handleBindingOrPunctuation() }
 
     switch Int32(rimeKeycode) {
     case XK_Down:
@@ -1546,11 +1538,9 @@ private extension SquirrelInputController {
       return true
 
     case XK_space:
-      if gridActiveRow < gridRows.count && gridActiveCol < gridRows[gridActiveRow].items.count {
-        _ = selectGlobalCandidate(gridRows[gridActiveRow].items[gridActiveCol].globalIndex)
-        return true
-      }
-      return false
+      guard let highlightedIndex else { return false }
+      _ = selectGlobalCandidate(highlightedIndex)
+      return true
 
     case XK_Escape:
       if gridExpanded {
@@ -1559,14 +1549,7 @@ private extension SquirrelInputController {
       }
       return false
 
-    default:
-      if handleBoundCapsulePagingKey(rimeKeycode: rimeKeycode, hasShift: false, theme: theme) {
-        return true
-      }
-      if isPunctuationKey(rimeKeycode) {
-        syncHighlightedCandidateToRime()
-      }
-      return false
+    default: return handleBindingOrPunctuation()
     }
   }
 
@@ -1595,13 +1578,17 @@ private extension SquirrelInputController {
     if changed, let bridge = NSApp.squirrelAppDelegate.dictationBridge, bridge.activeController === self {
       bridge.recordTrace(.clientChange, bundle: bundleID)
     }
+    // A replacement proxy may not report its bundle yet. Detach the
+    // previous owner's rules immediately, then resolve on the next event.
+    let changedApp = currentApp != bundleID
     if needsSession {
       createSession(for: bundleID)
       if session == 0 && !activating { return false }
-    } else if !bundleID.isEmpty && currentApp != bundleID {
+    } else if changedApp {
       currentApp = bundleID
       updateAppOptions()
     }
+    if activating || needsSession || changed || changedApp { syncInputLanguage() }
     return true
   }
 

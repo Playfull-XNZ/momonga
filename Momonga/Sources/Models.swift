@@ -719,6 +719,7 @@ struct AppSettings: Codable, Equatable {
   static let defaultMomongaReleaseRepo = "Playfull-XNZ/momonga"
 
   var hasCompletedOnboarding: Bool = false
+  var onboardingStep: Int?
   var autoCheckUpdates: Bool = true
   var autoUpdateWanxiangDicts: Bool = false
   var momongaReleaseRepo: String = AppSettings.defaultMomongaReleaseRepo
@@ -791,6 +792,7 @@ struct AppSettings: Codable, Equatable {
 
     // Existing settings.json predating onboarding defaults to completed so existing users aren't interrupted.
     hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? true
+    onboardingStep = try c.decodeIfPresent(Int.self, forKey: .onboardingStep)
     autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     autoUpdateWanxiangDicts = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateWanxiangDicts) ?? false
     momongaReleaseRepo = try c.decodeIfPresent(String.self, forKey: .momongaReleaseRepo) ?? AppSettings.defaultMomongaReleaseRepo
@@ -1121,13 +1123,12 @@ final class SettingsStore {
     do {
       let data = try Data(contentsOf: historyURL)
       return try JSONDecoder().decode([DictationRecord].self, from: data)
-    } catch CocoaError.fileReadNoSuchFile {
-      return []
-    } catch {
+    } catch is DecodingError {
+      // Quarantine invalid JSON once. Never move files on transient read failures.
       let backup = appSupportDir.appendingPathComponent("history-unreadable-\(UUID().uuidString).json")
-      try? FileManager.default.copyItem(at: historyURL, to: backup)
+      try? FileManager.default.moveItem(at: historyURL, to: backup)
       return []
-    }
+    } catch { return [] }
   }
 
   @discardableResult
@@ -1138,13 +1139,23 @@ final class SettingsStore {
     } catch { return false }
   }
 
+  private func historyCopies() throws -> [URL] {
+    let prefix = "history-unreadable-"
+    return try FileManager.default.contentsOfDirectory(at: appSupportDir, includingPropertiesForKeys: nil).filter {
+      let name = $0.deletingPathExtension().lastPathComponent
+      return $0.pathExtension == "json" && name.hasPrefix(prefix)
+        && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+    }
+  }
+
+  var hasHistoryCopies: Bool { (try? historyCopies().isEmpty) == false }
+
   @discardableResult
   func deletePersistedHistory() -> Bool {
-    do {
-      try FileManager.default.removeItem(at: historyURL)
-      return true
-    } catch CocoaError.fileNoSuchFile {
-      return true
-    } catch { return false }
+    // unlink cannot recursively delete a directory or follow a link to another file.
+    var success = unlink(historyURL.path) == 0 || errno == ENOENT
+    guard let copies = try? historyCopies() else { return false }
+    for url in copies where unlink(url.path) != 0 && errno != ENOENT { success = false }
+    return success
   }
 }

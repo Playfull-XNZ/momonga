@@ -96,6 +96,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   var showStatusIcon: Bool = false
   var statusItem: NSStatusItem?
   private var statusTitle = "中"
+  // IMK may allocate a separate Rime session for every text field. Keep the
+  // user's choice for this process, with an override only while in a listed app.
+  var preferredASCII: Bool?
+  var appASCII: (bundle: String, value: Bool)?
   var iCloudSync: SquirrelICloudSync?
   var dictationBridge: SquirrelDictationBridge?
   private var workspaceObservers: [NSObjectProtocol] = []
@@ -488,11 +492,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
       baseConfigDeployed = true
       return true
     }
-    if rimeAPI.start_maintenance(fullCheck) {
-      baseConfigDeployed = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
-      return true
-    }
-    return false
+    let maintenance = rimeAPI.start_maintenance(fullCheck)
+    // A frontend-only update can leave the dictionaries up to date. Validate
+    // the small frontend cache even when Rime skips dictionary maintenance.
+    baseConfigDeployed = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
+    return maintenance
   }
 
   func loadSettings() {

@@ -6,6 +6,17 @@ import AVFoundation
 enum UIProperties {
   @MainActor static func run() async {
     NSApplication.shared.setActivationPolicy(.prohibited)
+    let row = RowFeedback()
+    for text in ["已保存", "Saved", "已保存 Momonga"] {
+      let stale = row.show(true, text, duration: .seconds(60))
+      let current = row.show(false, text, duration: .seconds(60))
+      await stale.value
+      precondition(row.result?.ok == false && row.result?.text == text)
+      let last = row.show(true, text, duration: .zero)
+      await current.value
+      await last.value
+      precondition(row.result == nil)
+    }
     await silentUpdates()
     await endpointEvents()
     await secretWrites()
@@ -15,6 +26,7 @@ enum UIProperties {
     renderedControls()
     glassSlider()
     updateList()
+    pinyinAvailability()
     updateGates()
     windowEvents()
     deferredCloseSequences()
@@ -24,7 +36,7 @@ enum UIProperties {
     secretEdits()
     endpoints()
     rates()
-    localModels()
+    await localModels()
     history()
     if ProcessInfo.processInfo.environment["MOMONGA_BENCHMARK_UI"] == "1" { benchmarkHistory() }
     print("UI properties passed: window lifecycle, layout, notifications, update gates, endpoint and secret timers, models and history")
@@ -283,6 +295,7 @@ enum UIProperties {
       candidatePreview()
       await logoBattle()
       await historyCopy()
+      await pendingEdits()
       await deliveredPill()
       precondition(!app.isActive)
       exit(0)
@@ -367,6 +380,31 @@ enum UIProperties {
     print("Candidate preview: layouts passed")
   }
 
+  private struct TileBounds: NSViewRepresentable {
+    let probe: NSView
+    func makeNSView(context: Context) -> NSView { probe }
+    func updateNSView(_ view: NSView, context: Context) {}
+  }
+
+  @MainActor private static func choiceLayout(_ scheme: ColorScheme) {
+    let left = NSView(), right = NSView()
+    let row = ChoiceTileRow {
+      ChoiceTile(symbol: "cloud", title: L("云端", "Cloud"),
+                 caption: L("豆包、百炼或 OpenAI 兼容服务", "Doubao, DashScope, or OpenAI-compatible"),
+                 selected: true) {}
+        .background(TileBounds(probe: left))
+      ChoiceTile(symbol: "cpu", title: L("本地", "On-Device"),
+                 caption: L("仅在本机处理", "On this Mac"), selected: false) {}
+        .background(TileBounds(probe: right))
+    }.frame(width: 400).environment(\.colorScheme, scheme)
+    let host = NSHostingView(rootView: row)
+    host.frame.size = host.fittingSize
+    host.layoutSubtreeIfNeeded()
+    let a = left.convert(left.bounds, to: host), b = right.convert(right.bounds, to: host)
+    precondition(a.height > 0 && a.minY == b.minY && a.maxY == b.maxY && a.maxX < b.minX,
+                 "Wrapped captions must keep choice cards aligned: \(a), \(b)")
+  }
+
   @MainActor private static func renderedControls() {
     // The Go menu assigns ⌘1–⌘9 from declaration order. Keep General on ⌘8.
     precondition(StudioPage.systemPages == [.general, .experiments])
@@ -382,6 +420,85 @@ enum UIProperties {
       L10n.shared.apply(preference: language)
       defer { L10n.shared.apply(preference: saved) }
       precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
+      let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
+      precondition(offline.contains(language == .en ? "offline" : "断开"))
+      // The practice page used to repeat the service name before its cloud destination.
+      for provider in ASRProviderKind.allCases {
+        var settings = AppSettings()
+        settings.asrProvider = provider
+        settings.polishMode = .raw
+        let summary = OnboardingView.practiceDictationSummary(settings)
+        precondition(summary.components(separatedBy: settings.activeASRDisplayName).count == 2)
+        if !settings.usesLocalRecognition { precondition(summary.contains(settings.audioDestinationDisplay)) }
+      }
+      // 720 pt minus page margins and card gutters, divided between the three
+      // speech engines. Leave room for both symbols and their spacing.
+      let headerWidth: CGFloat = (720 - 80 - 20) / 3 - 28 - 34 - 24 - 20
+      for engine in SpeechChoice.allCases {
+        let title = (engine.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .semibold)])
+        let subtitle = (engine.requirement as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)])
+        precondition(title.width * 0.8 <= headerWidth && subtitle.width * 0.85 <= headerWidth, engine.title)
+      }
+      let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: home) }
+      let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
+      owner.micAuthStatus = .authorized
+      owner.settings.preferredMicUID = "desk"
+      for scheme in [ColorScheme.light, .dark] {
+        choiceLayout(scheme)
+        func fitting(_ view: some View) -> NSSize {
+          NSHostingView(rootView: view.environment(\.locale, L10n.shared.locale)
+            .environment(\.colorScheme, scheme)).fittingSize
+        }
+        // The empty history card split “Recognition” mid-word and hid
+        // “Not Downloaded” behind an ellipsis in a narrow window.
+        let pipeline = PipelineRow(step: L("识别", "Recognition"), symbol: "waveform.and.mic",
+                                   value: L("Apple 本地听写 · 未下载", "Apple Dictation · Not Downloaded")) {}
+        let wide = fitting(pipeline.frame(width: 500))
+        let narrow = fitting(pipeline.frame(width: 195))
+        precondition(wide.height == 48 && narrow.width == 195 && narrow.height > wide.height && narrow.height <= 100,
+                     "The full engine status must fit in both layouts: \(wide), \(narrow)")
+        for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
+          owner.settings.audioInputPreference = preference
+          let row = MicrophonePickerRow(coordinator: owner, inputDevices: [])
+          if preference == .specific {
+            precondition(row.micDetail.contains(language == .en ? "Reconnect" : "重新连接"))
+          }
+          let size = fitting(row.frame(width: 540))
+          precondition(size.width == 540 && (42...110).contains(size.height))
+        }
+        for active in [false, true] {
+          let copy = LocalModelPolicy.removalMessage(active: active)
+          precondition(copy.contains(language == .en ? "another" : "其他模型") == active)
+          let message = fitting(Text(copy).fixedSize(horizontal: false, vertical: true).frame(width: 260))
+          precondition(message.width == 260 && (12...138).contains(message.height))
+        }
+        for selected in PinyinScheme.allCases {
+          let width = fitting(PinyinSchemeRow.picker(selection: .constant(selected))).width
+          let scale = ControlScale.compact
+          let label = (L("万象", "Wanxiang") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: scale.fontSize, weight: .medium)])
+          precondition(width >= 2 * (label.width + 2 * scale.horizontalPadding) && width <= 230, "Truncated scheme picker, width \(width)")
+        }
+        for target: RimeSettingsSnapshot.Target? in [nil, .bundled, .scheme(.wanxiang), .scheme(.ice)] {
+          var draft = RimeSettingsSnapshot()
+          draft.target = target
+          draft.shiftLAction = .inlineAscii
+          draft.shiftRAction = .commitText
+          func size() -> NSSize {
+            let guide = TypingGuide(settings: .constant(draft)).frame(width: 560)
+            return fitting(guide)
+          }
+          let normal = size()
+          precondition(normal.width == 560 && (96...385).contains(normal.height))
+          precondition((normal.height > 175) == draft.supportsPinyinOptions)
+          draft.fuzzyPinyin = FuzzyPinyinPair.recommended
+          precondition(size() == normal, "Choosing fuzzy pairs should not resize the guide")
+          draft.fuzzyPinyin = []
+          draft.canEditFuzzyPinyin = false
+          let hidden = normal.height - size().height
+          precondition(draft.supportsPinyinOptions ? hidden >= 48 : hidden == 0)
+        }
+      }
       for expanded in [true, false, true] {
         let list = UpdateListState(available: [], active: nil, managing: expanded, wanxiang: true, ice: false, scheme: .wanxiang)
         precondition(list.disclosureTitle == (expanded ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
@@ -711,19 +828,24 @@ enum UIProperties {
       precondition(stages == [.started, .started, .completed], "A superseded update must not report its outcome")
     }
 
-    // URLSession can finish cancellation with URLError instead of CancellationError.
-    do {
+    // A transport may complete after cancellation with any error. Neither
+    // the activity log nor the UI may report a failed manual download.
+    for code in [URLError.Code.cancelled, .timedOut, .networkConnectionLost] {
       let offline = WanxiangUpdateManager.OfflineUpdates()
       let updates = WanxiangUpdateManager(root: root, offline: offline)
       var stages: [WanxiangUpdateManager.UpdateStage] = []
       updates.onUpdateStage = { stages.append($0) }
       offline.download = { [weak updates] _ in
         updates?.cancelUpdate()
-        throw URLError(.cancelled)
+        throw URLError(code)
       }
       updates.startUpdate(.wanxiangDicts)
       await updates.testDownload!.value
       precondition(stages == [.started] && !updates.isBusy, "User cancellation must not be reported as a failure")
+      precondition(updates.lastActionFeedback == nil, "A stopped update cannot display a late transport error")
+      precondition(updates.activeUpdateKind == nil && updates.activePhase.isEmpty && updates.activeProgress == nil)
+      precondition(!updates.isUpdatingAll && updates.batchTotal == 0 && updates.batchIndex == 0)
+      precondition(!updates.isCommitting && !updates.isSilentBackgroundRun && updates.switchingTo == nil)
     }
 
     // Different assets share a run ID. The first must no longer report progress.
@@ -842,9 +964,9 @@ enum UIProperties {
   }
 
   @MainActor private static func logoBattle() async {
-    let wins = (0..<20).filter { roll in
+    let wins = (0..<10).filter { roll in
       MomongaBattle.drawGolden { range in
-        precondition(range == 0..<20)
+        precondition(range == 0..<10)
         return roll
       }
     }
@@ -919,10 +1041,21 @@ enum UIProperties {
   }
 
   @MainActor private static func settingsEvents() async {
+    let previous = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      let chinese = language == .zhHans
+      let confirmation = SyncFolderSheet.confirmationText(Date(timeIntervalSince1970: 1_797_840_000))
+      precondition(confirmation.contains("年") == chinese && confirmation.contains("macOS"))
+      precondition(VocabularySyncRow.message(RimeSyncSafety.Issue.symbolicLink).contains(chinese ? "符号链接" : "symbolic links"))
+      precondition(VocabularySyncRow.message(POSIXError(.EAGAIN)).contains(chinese ? "重试" : "Try again"))
+      precondition(VocabularySyncRow.message(RimeConfigManager.SyncFailure.noCloud).contains(chinese ? "云盘" : "iCloud Drive"))
+    }
+    L10n.shared.apply(preference: previous)
     for mask in 0..<4 {
-      let sync = await GeneralPage.enableSync {
+      let sync = await VocabularySyncRow.background {
         precondition(!Thread.isMainThread)
-        return (mask & 1 == 1, mask & 2 == 2, "offline")
+        return (ok: mask & 1 == 1, enabled: mask & 2 == 2, path: "offline")
       }
       precondition(sync.ok == (mask & 1 == 1) && sync.enabled == (mask & 2 == 2) && sync.path == "offline")
       for provider in ASRProviderKind.allCases {
@@ -1011,19 +1144,64 @@ enum UIProperties {
     precondition(fresh.rows == [.momongaApp])
   }
 
+  private final class WorkspaceFixture: NSObject {
+    @objc dynamic var runningApplications: [NSRunningApplication] = []
+  }
+
+  @MainActor private static func pinyinAvailability() {
+    typealias Block = InputMethodPage.SchemeBlock
+    // An agent can start after the settings window appears without an app-launch notification.
+    let workspace = WorkspaceFixture()
+    let center = NotificationCenter()
+    var pid: Int32?
+    var seen: [Int32?] = []
+    let subscription = InputMethodPage.processChanges(
+      workspace.publisher(for: \.runningApplications, options: [.new]), center: center
+    ).sink { _ in seen.append(pid) }
+    center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+    for next: Int32? in [42, nil, 87] {
+      pid = next
+      workspace.runningApplications = []
+    }
+    subscription.cancel()
+    workspace.runningApplications = []
+    precondition(seen == [nil, 42, nil, 87])
+
+    // macOS may stop an enabled input method between uses. Only activation
+    // governs "Download & Use", even if a disabled copy is still running.
+    for state: RimeConfigManager.IMKInstallState in [.notInstalled, .installedDisabled, .ready] {
+      for pid in seen {
+        let label = InputMethodPage.statusLabel(state, pid: pid)
+        switch state {
+        case .notInstalled: precondition(label == L("未安装", "Not Installed"))
+        case .installedDisabled: precondition(label == L("未启用", "Not Enabled"))
+        case .ready: precondition(label == (pid == nil ? L("已启用", "Enabled") : L("运行中", "Running")))
+        }
+      }
+      for mask in 0..<16 {
+        let dirty = mask & 1 != 0, recording = mask & 2 != 0
+        let processing = mask & 4 != 0, blocking = mask & 8 != 0
+        let block = Block.current(state: state, dirty: dirty, recording: recording, processing: processing, blocking: blocking)
+        precondition((block == nil) == (state == .ready && mask == 0))
+        precondition((block == .needsActivation) == (state != .ready && !recording && !processing && !blocking))
+        if let block { precondition(!block.reason.isEmpty) }
+      }
+    }
+  }
+
   @MainActor private static func updateGates() {
+    let nav = NavigationModel()
     for mask in 0..<64 {
       let busy = mask & 1 != 0, checking = mask & 2 != 0, silent = mask & 4 != 0
       let download = mask & 8 != 0, installing = mask & 16 != 0, installed = mask & 32 != 0
       let gate = UpdateControls(busy: busy, checking: checking, blocking: busy && !silent)
       precondition(gate.canEditConfiguration == (mask & 3 == 0))
       precondition(gate.canStartUpdate == (!checking && (!busy || silent)))
-      let canOpen = gate.canOpenGuide(downloadingModel: download)
-      precondition(canOpen == (!download && (!busy || silent)))
-      for step in GuideStep.allCases {
-        let route = GuideRoute(start: step.rawValue)
-        precondition(route.offersExit(locked: !canOpen) || (step == .practice && canOpen))
-      }
+      // Neither an active update nor a speech download owns the guide's navigation.
+      nav.showOnboarding = false
+      nav.onboardingStep = download ? GuideStep.models.rawValue : GuideStep.practice.rawValue
+      nav.openGuide()
+      precondition(nav.showOnboarding && GuideRoute(start: nav.onboardingStep).step == .welcome)
       let state = LocalModelPolicy.row(installed: installed, installing: installing, uninstalling: busy)
       precondition(state == (busy ? .uninstalling : installing ? .installing : installed ? .installed : .available))
       let icon = ControlFeedback(enabled: installed, hovering: installing)
@@ -1037,6 +1215,11 @@ enum UIProperties {
         precondition(status.showsWarning == !alive && status != .unknown)
       }
     }
+    let pending = OnboardingView.practiceSubtitle(installing: true, enabled: false)
+    let disabled = OnboardingView.practiceSubtitle(installing: false, enabled: false)
+    let enabled = OnboardingView.practiceSubtitle(installing: false, enabled: true)
+    precondition(Set([pending, disabled, enabled]).count == 3)
+    precondition(enabled.contains("nihao") && !pending.contains("nihao") && !disabled.contains("nihao"))
 
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1258,8 +1441,13 @@ enum UIProperties {
     precondition(!panel.canBecomeMain && !panel.canBecomeKey && panel.styleMask.contains(.nonactivatingPanel))
   }
 
-  // Check every reachable stack, including the two distinct skip paths to practice.
+  // A pending scheme or an unanswered system prompt must never add a step.
   private static func routes() {
+    var setup = GuideRoute(start: 0)
+    for expected in [GuideStep.pinyin, .typing, .dictation] {
+      setup.advance()
+      precondition(setup.step == expected)
+    }
     var queue = [GuideRoute(start: 0)]
     var index = 0
     while index < queue.count {
@@ -1276,7 +1464,7 @@ enum UIProperties {
           if source.step == .practice {
             precondition(next == source)
           } else {
-            let skips = action == 2 && [.dictation, .microphone].contains(source.step)
+            let skips = action == 2 && [.dictation, .microphone, .models].contains(source.step)
             precondition(next.step == (skips ? .practice : GuideStep(rawValue: source.step.rawValue + 1)))
             precondition(next.previous == source.previous + [source.step])
             var restored = next
@@ -1288,9 +1476,17 @@ enum UIProperties {
         if !queue.contains(next) { queue.append(next) }
       }
     }
-    precondition(queue.count == GuideStep.allCases.count + 2)
+    precondition(queue.count == GuideStep.allCases.count + 3)
     for start in GuideStep.allCases {
       let route = GuideRoute(start: start.rawValue)
+      precondition(route.offersExit == (start != .practice))
+      for busy in [false, true] {
+        for permission in [false, true] {
+          let blocked = (start == .models && busy) || (start == .microphone && permission)
+          precondition(route.canContinue(dictating: busy, requestingPermission: permission) == !blocked)
+          precondition(route.offersExit || !blocked)
+        }
+      }
       precondition(route.step == start && route.previous == Array(GuideStep.allCases.prefix(start.rawValue)))
       precondition(queue.contains(route))
     }
@@ -1386,35 +1582,68 @@ enum UIProperties {
     }
   }
 
-  private static func localModels() {
+  @MainActor private static func localModels() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = QwenLocalModelManager(testRoot: home)
     let ids = QwenModelOption.catalog.map(\.id)
     var settings = AppSettings()
     for provider in ASRProviderKind.allCases {
       settings.asrProvider = provider
-      for mask in 0..<8 {
-        settings.dictationEnabled = mask & 1 != 0
-        let active = LocalModelPolicy.canActivateDownload(settings, busy: mask & 2 != 0, hasActiveModel: mask & 4 != 0)
-        precondition(active == (mask == 1 && [.appleSpeech, .qwenMLX].contains(provider)))
-      }
-      for selected in ids + ["unavailable"] {
-        settings.qwenModelID = selected
-        for removed in ids {
-          for mask in 0..<(1 << ids.count) {
-            let installed = ids.enumerated().compactMap { mask & (1 << $0.offset) != 0 ? $0.element : nil }
-            for apple in [false, true] {
-              let fallback = LocalModelPolicy.afterRemoval(removed, from: settings, installed: installed, appleAvailable: apple)
-              if provider != .qwenMLX || settings.qwenModelID != removed {
-                precondition(fallback == nil)
-              } else if let model = installed.first(where: { $0 != removed }) {
-                precondition(fallback?.provider == .qwenMLX && fallback?.model == model)
-              } else {
-                precondition(fallback?.provider == (apple ? .appleSpeech : nil))
-              }
+      // A previously requested install may finish after confirming a different provider.
+      settings.dictationEnabled = true
+      var draft = SpeechGuideDraft(settings: settings)
+      draft.modelID = ids[0]
+      draft.localeID = "zh_CN"
+      for locale in [nil, "zh_CN", "zh-Hans-CN", "en_US"] {
+        for model in [nil, ids[0], ids[1]] {
+          for available in [true, false] {
+            let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
+              appleReady: { $0 == "zh_CN" && available }, modelReady: { $0 == ids[0] && available })
+            switch provider {
+            case .appleSpeech: precondition(ready == (available && (locale == nil || locale == "en_US")))
+            case .qwenMLX: precondition(ready == (available && model != ids[0]))
+            default: precondition(ready)
             }
           }
         }
       }
+      // File changes may change availability but never choose a different provider or model.
+      for selected in ids + ["unavailable"] {
+        settings.qwenModelID = selected
+        for mask in 0..<(1 << ids.count) {
+          let installed = ids.enumerated().compactMap { mask & (1 << $0.offset) != 0 ? $0.element : nil }
+          manager.testSetModels(Dictionary(uniqueKeysWithValues: installed.map { ($0, .ready) }))
+          for deleting in [nil] + ids.map(Optional.some) {
+            manager.testSetUninstalling(Set([deleting].compactMap { $0 }))
+            let usable = installed.contains(selected) && deleting != selected
+            precondition(manager.requiresSelection(settings) == (provider == .qwenMLX && !usable))
+          }
+        }
+      }
     }
+    manager.testSetUninstalling([])
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
+    owner.settings.asrProvider = .qwenMLX
+    owner.settings.qwenModelID = ids[0]
+    let model = manager.modelDir(for: ids[0])
+    try! FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+    let foreign = model.appendingPathComponent("unrelated")
+    try! Data([42]).write(to: foreign)
+    // A late alert action must not unload the worker while recording. A failed
+    // removal must not elect the next installed model, even while pending.
+    for recording in [true, false] {
+      owner.isRecording = recording
+      manager.testSetModels([ids[0]: .ready, ids[1]: .ready])
+      LocalModelPolicy.remove(ids[0], coordinator: owner, manager: manager)
+      precondition(manager.isUninstalling(ids[0]) == !recording)
+      precondition(owner.settings.asrProvider == .qwenMLX && owner.settings.qwenModelID == ids[0])
+      for _ in 0..<200 where manager.isUninstalling(ids[0]) { try? await Task.sleep(for: .milliseconds(5)) }
+      precondition(!manager.isUninstalling(ids[0]) && (manager.lastError?.modelID == ids[0]) == !recording)
+      precondition(owner.settings.asrProvider == .qwenMLX && owner.settings.qwenModelID == ids[0])
+      precondition((try? Data(contentsOf: foreign)) == Data([42]))
+    }
+    print("Local model deletion preserved selection while busy, pending and failed")
   }
 
   private static func samples(_ count: Int, at date: Date) -> [DictationRecord] {
@@ -1513,6 +1742,36 @@ enum UIProperties {
     print("Dictation result: one-line copy, stale clicks, five-second expiry and recording handoff passed")
   }
 
+  @MainActor private static func pendingEdits() async {
+    let initial = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    defer { L10n.shared.apply(preference: initial) }
+    for language in [AppLanguage.en, .zhHans] {
+      L10n.shared.apply(preference: language)
+      for checking in [true, false] {
+        var reverted = 0, deployed = 0
+        let controls = UpdateControls(busy: false, checking: checking, blocking: false)
+        let bar = DeployBar(revert: { reverted += 1 }, deploy: { deployed += 1 },
+                            canDeploy: controls.canEditConfiguration)
+        let host = NSHostingView(rootView: bar)
+        let box = NSRect(origin: .zero, size: host.fittingSize)
+        let panel = NSPanel(contentRect: box, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.contentView = host
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        try? await Task.sleep(for: .milliseconds(75))
+        host.layoutSubtreeIfNeeded()
+        for offset: CGFloat in [118, 40] {
+          clickPanel(panel, at: NSPoint(x: box.width - offset, y: box.height - 22))
+          try? await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(reverted == 1 && deployed == (checking ? 0 : 1), "Revert must remain available while checking for updates")
+      }
+    }
+    print("Pending edits: Revert enabled during checks, Redeploy guarded in both languages")
+  }
+
   @MainActor private static func historyCopy() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let coordinator = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
@@ -1524,7 +1783,7 @@ enum UIProperties {
     record.finalText += "\n第二行  "
     var copied: [String] = []
     var rejectWrite = false
-    let row = RecordRow(record: record, currency: .cny, canRepolish: true, onCopy: { text in
+    let row = RecordRow(record: record, currency: .cny, repolishChoices: [], onCopy: { text in
       copied.append(text)
       return !rejectWrite && coordinator.copyText(text)
     }, onDelete: { preconditionFailure() }, onRepolish: { _ in preconditionFailure() },

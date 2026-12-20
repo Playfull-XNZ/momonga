@@ -46,6 +46,8 @@ enum AudioLifecycleTests {
     AudioPauseTests.run()
     secureInput()
     secureDuringFlush()
+    await revokePendingPolish()
+    await recordingTimers()
     speechSettings()
     await coldBoot()
     try await commitOwnership()
@@ -58,6 +60,7 @@ enum AudioLifecycleTests {
     await interruptionDiagnostics()
     await unconfirmedInsertion()
     await manualRetry()
+    await fallbackOwnership()
     await retryTiming()
     try await previews()
     try configuration()
@@ -271,6 +274,86 @@ enum AudioLifecycleTests {
       return ASRResult(text: try await final())
     }
     func cancel() {}
+  }
+
+  @MainActor private static func revokePendingPolish() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    for reenable in [false, true] {
+      var commits = [String]()
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .commit { commits.append(request.text) }
+        return IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testStore: SettingsStore(base: home))
+      owner.settings.dictationEnabled = true
+      // An invalid endpoint would yield a polish error without reading a key or contacting any service.
+      owner.settings.llmBaseURL = "invalid"
+      let text = "保留原文 Keep Original"
+      let asr = Transcript {
+        owner.updateSettings { $0.switchPolishMode(to: .raw) }
+        if reenable { owner.updateSettings { $0.switchPolishMode(to: .smart) } }
+        return text
+      }
+      _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
+                                           secure: false, initialPolish: .smart)
+      precondition(commits == [text] && owner.history.first?.polishMode == .raw && owner.history.first?.polishError == nil)
+    }
+  }
+
+  @MainActor private static func recordingTimers() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    var failures: [String] = []
+    let early = DictationCoordinator(testRimeConfig: manager,
+      testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
+    let warning = early.testPendingCaptureRelease()
+    guard !early.isProcessing, !early.isRecording, case .fallback(_, _, _, _, true, false, false) = warning.state
+    else { preconditionFailure("Release blocked while waiting for microphone permission") }
+    _ = await early.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript(),
+      activations: [], secure: false)
+    precondition(early.history.first?.delivered == true)
+    for (quiet, stale, level) in [(nil, true, nil), (30, true, nil), (29, false, nil),
+                                   (30, false, 0.061)] as [(TimeInterval?, Bool, Float?)] {
+      let owner = DictationCoordinator(testRimeConfig: manager)
+      owner.settings.soundFeedbackEnabled = false
+      _ = owner.testBeginPreview(nil, inline: false)
+      owner.isRecording = true
+      owner.testFireSafetyTimer(quietFor: quiet, stale: stale, level: level)
+      await Task.yield()
+      if !owner.isRecording || !owner.history.isEmpty { failures.append("stale / early: \(String(describing: quiet))") }
+      owner.cancelActiveSession()
+    }
+
+    for amplitude: Int16 in [0, 40, 130, 300, 500] {
+      let signal = [Int16](repeating: amplitude, count: 320).withUnsafeBytes { Data($0) }
+      let level = AudioRecorder.computeInt16PCMRMS(data: signal)
+      for timer in DictationCoordinator.TimerLimit.allCases {
+        for draft in ["", "草稿 draft"] {
+          var activity = AudioRecorder.VoiceActivity()
+          activity.record(rms: level, pcm: signal)
+          let duration = timer == .silence ? 30 : 180
+          activity.record(rms: 0, pcmBytes: duration * 32000 - signal.count)
+          let expected = amplitude == 0 && draft.isEmpty ? [] : ["终稿 final"]
+          var commits: [String] = []
+          let owner = DictationCoordinator(testRimeConfig: manager, testBridge: IMKBridgeClient(testExchange: { request in
+            if request.operation == .commit { commits.append(request.text) }
+            return IMKReply()
+          }))
+          owner.testAudioResult = activity.result(remainingPCM: Data())
+          let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil),
+            asr: Transcript { "终稿 final" }, activations: [], secure: false, partial: draft, stopTimer: timer)
+          if commits != expected || owner.history.map(\.finalText) != expected || (expected.isEmpty && !vm.isPresented) {
+            failures.append("level=\(level), draft=\(!draft.isEmpty), commits=\(commits)")
+          }
+          owner.cancelActiveSession()
+        }
+      }
+    }
+    precondition(failures.isEmpty, "Recording timeout failures: \(failures)")
+    print("Recording timers: 30 s silence, 180 s limit, very quiet audio, recovery and stale callbacks passed")
   }
 
   @MainActor private static func interruptedDrafts() async {
@@ -784,6 +867,50 @@ enum AudioLifecycleTests {
     print("Voice: retry receipts, secure input and superseded retries passed")
   }
 
+  // A draft card owns its retry exactly until dismissal or cancellation. An
+  // error card may be visible too, but cannot own, copy or retry the old text.
+  @MainActor private static func fallbackOwnership() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    for text in ["下一条", "next draft", "混合 English"] {
+      for secure in [false, true] {
+        var commits: [String] = []
+        let bridge = IMKBridgeClient(testExchange: { request in
+          if request.operation == .commit {
+            commits.append(request.text)
+            return .failure("focus_changed", detail: "activation_timeout")
+          }
+          return IMKReply()
+        })
+        let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+        owner.testPrepareRetry = { preconditionFailure("Stale retry") }
+        owner.settings.autoCopyOnFallback = false
+        let board = owner.testPasteboard
+        defer { board.releaseGlobally() }
+        board.setString("untouched", forType: .string)
+        let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil),
+          asr: Transcript { text }, activations: [], secure: false)
+        guard case .fallback(let id, _, _, _, false, true, false) = vm.state else { preconditionFailure() }
+        precondition(owner.isBusyForRestart)
+        let records = owner.history
+        if secure {
+          _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil),
+            asr: Transcript { preconditionFailure() }, activations: [], secure: true)
+        } else {
+          owner.cancelActiveSession()
+          owner.cancelActiveSession()
+        }
+        precondition(vm.isPresented == secure && !owner.isBusyForRestart)
+        let state = vm.state
+        for action in HUDViewModel.FallbackAction.allCases { vm.onFallbackAction?(action, id) }
+        precondition(!vm.copyFallback(id: id) && vm.state == state && owner.history == records)
+        precondition(owner.testRetryTask == nil && commits == [text] && board.string(forType: .string) == "untouched")
+      }
+    }
+    print("Voice: cancelled and secure drafts reject stale copy, dismissal and retry actions")
+  }
+
   @MainActor private static func retryTiming() async {
     // Cancel at each polling boundary, including the last tick before reopen.
     for cut in 0...18 {
@@ -927,7 +1054,7 @@ enum AudioLifecycleTests {
     // Advance a virtual TIS clock. Losing focus or losing the socket while settling must abort.
     for original in [abc, hans] {
       for alternative in [abc, hant] {
-        for outcome in ["ready", "never", "lost", "switched", "no_source", "not_installed", "already_running"] {
+        for outcome in ["ready", "never", "lost", "switched", "no_source", "not_installed", "already_running", "unknown"] {
           var ms = 0, nudges = 0, selects = 0
           var restored: [String] = []
           var selected = original
@@ -936,7 +1063,7 @@ enum AudioLifecycleTests {
             installed: { outcome != "not_installed" },
             running: { outcome == "already_running" || (outcome != "never" && ms >= 300) },
             socketReady: { ms >= 300 && (outcome != "lost" || ms < 320) },
-            current: { original },
+            current: { outcome == "unknown" ? nil : selected },
             select: { value in
               selects += 1
               precondition(value == original)
@@ -955,17 +1082,56 @@ enum AudioLifecycleTests {
           precondition(nudges <= 1 && selects <= 2)
           switch outcome {
           case "ready":
-            precondition(source == (selected == original ? "" : original) && restored.isEmpty)
+            precondition(source == .ready(previous: original, selected: selected) && restored.isEmpty)
             precondition(nudges == (original == hans ? 1 : 0))
-          case "not_installed", "already_running", "no_source":
+          case "not_installed", "already_running", "no_source", "unknown":
             precondition(source == nil && restored.isEmpty && ms == 0)
             precondition(selects == (outcome == "no_source" ? 1 : 0))
           default:
-            precondition(source == nil && restored == [original] && selected == original)
+            let needsRestore = original != hans || alternative != abc
+            precondition(source == nil && restored == (needsRestore ? [original] : []) && selected == original)
             if outcome == "never" { precondition(ms >= 1500) }
           }
         }
       }
+    }
+    // A manual selection during startup belongs to the user, including the 60 ms
+    // interval on a borrowed keyboard and the final socket settle interval.
+    let us = "com.apple.keylayout.US"
+    for (original, alternative, changeAt) in [(abc, hant, 50), (hans, abc, 60), (hans, hant, 30)] {
+      for choice in [us, abc, hant] where choice != (changeAt == 50 ? hans : alternative) {
+        var ms = 0, current = original
+        var changed = false
+        let result = await DictationCoordinator.wakeInputMethod(
+          valid: { true }, installed: { true }, running: { ms >= 300 }, socketReady: { true },
+          current: { current }, select: { _ in current = hans; return current },
+          alternate: { _ in current = alternative; return current },
+          restore: { current = $0 }, now: { Double(ms) / 1000 },
+          wait: { interval in
+            ms += interval
+            if interval == changeAt && !changed { changed = true; current = choice }
+          })
+        precondition(changed && current == choice && result == .interrupted, "Cold wake overwrote a manual keyboard selection")
+      }
+    }
+    // Cancellation during a keyboard nudge must restore Hans, unless the user took over.
+    for manual in [false, true] {
+      await Task { @MainActor in
+        var ms = 0, current = hans
+        let result = await DictationCoordinator.wakeInputMethod(
+          valid: { true }, installed: { true }, running: { false }, socketReady: { false },
+          current: { current }, select: { current = $0; return current },
+          alternate: { _ in current = abc; return current },
+          restore: { current = $0 }, now: { Double(ms) / 1000 },
+          wait: { interval in
+            ms += interval
+            if interval == 60 {
+              if manual { current = us }
+              withUnsafeCurrentTask { $0?.cancel() }
+            }
+          })
+        precondition(result == (manual ? .interrupted : nil) && current == (manual ? us : hans))
+      }.value
     }
     typealias Phase = DictationCoordinator.RetryPhase
     let failures: [(String, String?, [Phase])] = [
@@ -980,7 +1146,7 @@ enum AudioLifecycleTests {
     ]
     for phase in [Phase.coldOnly, .beforeCommit, .afterCommit, .afterInlineCommit] {
       for (reason, detail, allowed) in failures {
-        for source in [abc, "", nil] {
+        for source in [abc, hans, nil] {
           for success in [true, false] {
             for stop in [0, 1, 2, 3] {
               var stage = 0, wakes = 0, waits = 0, attempts = 0, sessions = 0
@@ -988,7 +1154,7 @@ enum AudioLifecycleTests {
               let cold = allowed.contains(.coldOnly)
               let result = await DictationCoordinator.retryPrepare(phase, reason: reason, detail: detail,
                 valid: { stage != stop },
-                wake: { wakes += 1; stage = 1; return source },
+                wake: { wakes += 1; stage = 1; return source.map { .ready(previous: $0, selected: hans) } },
                 wait: { waits += 1; stage = 1 },
                 prepare: { previous in
                   precondition(previous == (cold && source == abc ? abc : nil))
@@ -996,8 +1162,9 @@ enum AudioLifecycleTests {
                   stage = 2
                   return .fixture(ok: success, previous: previous)
                 },
-                restoreSource: { restored.append($0) },
-                restoreSession: { precondition($0.ok); sessions += 1 })
+                current: { hans }, restoreSource: { restored.append($0) },
+                restoreSession: { precondition($0.ok); sessions += 1 },
+                sourceChanged: { preconditionFailure("Unexpected input source change") })
               let entered = allowed.contains(phase) && stop != 0
               let woke = entered && cold
               let delayed = entered && (phase == .afterCommit || phase == .afterInlineCommit) && (!cold || source == nil)
@@ -1009,6 +1176,27 @@ enum AudioLifecycleTests {
               precondition(sessions == (attempt && stop == 2 && success ? 1 : 0))
             }
           }
+        }
+      }
+      for stage in ["wake", "handoff", "prepare"] {
+        for success in [true, false] {
+          var current = hans, attempts = 0, sessions = 0, changes = 0
+          let result = await DictationCoordinator.retryPrepare(phase, reason: "bridge_timeout", detail: "connect_enoent",
+            valid: { true },
+            wake: {
+              if stage != "prepare" { current = hant }
+              return stage == "wake" ? .interrupted : .ready(previous: abc, selected: hans)
+            },
+            wait: { preconditionFailure() },
+            prepare: { previous in
+              attempts += 1
+              current = hant
+              return .fixture(ok: success, previous: previous)
+            },
+            current: { current }, restoreSource: { current = $0 },
+            restoreSession: { precondition($0.ok); sessions += 1 }, sourceChanged: { changes += 1 })
+          precondition(result == nil && current == hant && changes == 1)
+          precondition(attempts == (stage == "prepare" ? 1 : 0) && sessions == (success ? attempts : 0))
         }
       }
     }
@@ -1174,13 +1362,16 @@ enum AudioLifecycleTests {
   }
 
   private static func streaming() async throws {
+    let gate = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: gate, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: gate) }
     let server = Process()
     let out = Pipe()
     let control = Pipe()
     server.standardInput = control
     server.standardOutput = out
     server.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-    server.arguments = ["python3", "-I", "-u", "Tests/VoiceServer.py"]
+    server.arguments = ["python3", "-I", "-u", "Tests/VoiceServer.py", gate.path]
     try server.run()
     defer {
       control.fileHandleForWriting.closeFile()
@@ -1189,6 +1380,25 @@ enum AudioLifecycleTests {
     }
     let first = out.fileHandleForReading.availableData
     let port = UInt16(String(decoding: first, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))!
+    // The WebSocket is opening when the user revokes sharing. The first packet is still pending.
+    var consent = DictationConsent()
+    var settings = AppSettings()
+    settings.allowCloudVocabulary = true
+    settings.personalTerms = ["测试词Example"]
+    settings.doubaoEndpoint = "ws://127.0.0.1:\(port)/doubao/revoke"
+    let held = DoubaoASRSession(settings: settings, consent: consent, credential: { _ in "local" })
+    defer { held.cancel() }
+    let opening = Task { try await held.start() }
+    try await AsyncTimeout.run(seconds: 3) {
+      while !FileManager.default.fileExists(atPath: gate.appendingPathComponent("opening").path) {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+    }
+    consent.revoke(vocabulary: true, polish: false)
+    try Data().write(to: gate.appendingPathComponent("revoked"))
+    try await opening.value
+    let delivered = try await held.finish(finalChunk: Data())
+    precondition(delivered.text == "2D")
     for doubao in [true, false] {
       func makeSession(_ fixture: String) -> ASRSession {
         let endpoint = "ws://127.0.0.1:\(port)/\(doubao ? "doubao" : "dashscope")/\(fixture)"

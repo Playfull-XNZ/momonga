@@ -126,20 +126,17 @@ enum MicrophoneEvents {
 private struct MicrophoneSetting: View {
   @ObservedObject var coordinator: DictationCoordinator
   @State private var inputDevices: [AudioInputDevice] = []
-  private var settings: AppSettings { coordinator.settings }
 
   var body: some View {
-    SettingRow(title: L("麦克风", "Microphone"), detail: micDetail, icon: "mic") {
-      micControl
-    }
-    .onChange(of: settings.dictationEnabled, initial: true) { _, _ in refreshDevices() }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      refreshDevices()
-    }
-    .onReceive(MicrophoneEvents.changes(in: .default)) { _ in refreshDevices() }
-    .onChange(of: coordinator.micAuthStatus) { _, status in
-      if status == .authorized { refreshDevices() }
-    }
+    MicrophonePickerRow(coordinator: coordinator, inputDevices: inputDevices)
+      .onChange(of: coordinator.settings.dictationEnabled, initial: true) { _, _ in refreshDevices() }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        refreshDevices()
+      }
+      .onReceive(MicrophoneEvents.changes(in: .default)) { _ in refreshDevices() }
+      .onChange(of: coordinator.micAuthStatus) { _, status in
+        if status == .authorized { refreshDevices() }
+      }
   }
 
   private func refreshDevices() {
@@ -147,10 +144,21 @@ private struct MicrophoneSetting: View {
     if coordinator.micAuthStatus != status { coordinator.micAuthStatus = status }
     inputDevices = status == .authorized ? AudioRecorder.availableInputDevices() : []
   }
+}
+
+struct MicrophonePickerRow: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  let inputDevices: [AudioInputDevice]
+  private var settings: AppSettings { coordinator.settings }
+
+  var body: some View {
+    SettingRow(title: L("麦克风", "Microphone"), detail: micDetail, icon: "mic") {
+      micControl
+    }
+  }
 
   private var isSelectedMicDisconnected: Bool {
     settings.audioInputPreference == .specific
-      && !settings.preferredMicUID.isEmpty
       && !inputDevices.contains(where: { $0.id == settings.preferredMicUID })
   }
 
@@ -163,7 +171,7 @@ private struct MicrophoneSetting: View {
         case .systemDefault:
           return "system_default"
         case .specific:
-          return settings.preferredMicUID.isEmpty ? "prefer_builtin" : "uid:\(settings.preferredMicUID)"
+          return "uid:\(settings.preferredMicUID)"
         }
       },
       set: { newValue in
@@ -188,17 +196,17 @@ private struct MicrophoneSetting: View {
     )
   }
 
-  private var micDetail: String {
+  var micDetail: String {
     switch coordinator.micAuthStatus {
     case .authorized:
       switch settings.audioInputPreference {
       case .preferBuiltIn:
-        return L("避免蓝牙耳机切换至低音质通话模式", "Prevents Bluetooth headphones from switching to low-quality call mode")
+        return L("无内建麦克风时使用系统默认的实体麦克风", "Uses the default physical mic if no built-in mic is available")
       case .systemDefault:
         return L("跟随系统默认音频输入设备", "Follow macOS default audio input device")
       case .specific:
         return isSelectedMicDisconnected
-          ? L("所选设备未连接，听写时将改用内建麦克风", "Selected device disconnected. Using the built-in mic instead.")
+          ? L("请重新连接或选择其他麦克风", "Reconnect the selected mic or choose another.")
           : L("始终使用所选麦克风", "Always use the selected microphone")
       }
     case .notDetermined:

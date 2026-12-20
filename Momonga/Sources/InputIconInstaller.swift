@@ -237,6 +237,31 @@ enum InputIconInstaller {
     }
   }
 
+  static func isTranslocatedBundle(_ url: URL, temporary: URL = FileManager.default.temporaryDirectory) -> Bool {
+    let base = temporary.resolvingSymlinksInPath().appendingPathComponent("AppTranslocation")
+    let path = url.resolvingSymlinksInPath().standardizedFileURL
+    let root = path.deletingLastPathComponent().deletingLastPathComponent()
+    return path.lastPathComponent == "Momonga.app" && path.deletingLastPathComponent().lastPathComponent == "d"
+      && UUID(uuidString: root.lastPathComponent) != nil && root.deletingLastPathComponent().path == base.path
+  }
+
+  // Used only by onboarding. An unrelated copy with the same bundle ID must
+  // not satisfy the running check, even if it has the same display version.
+  @MainActor static func hasTranslocatedIME(at ime: URL) -> Bool {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseVerifier.imeID)
+      .filter { !$0.isTerminated }
+    guard apps.count == 1, let app = apps.first, let running = app.bundleURL,
+          isTranslocatedBundle(running),
+          app.executableURL?.standardizedFileURL.path == running.appendingPathComponent("Contents/MacOS/MomongaIME").standardizedFileURL.path,
+          let installed = try? Signature(ime, id: ReleaseVerifier.imeID),
+          let studio = try? Signature(Bundle.main.bundleURL, id: ReleaseVerifier.studioID),
+          installed.identity.team == studio.identity.team,
+          let actual = try? Signature(running, id: ReleaseVerifier.imeID),
+          actual.identity == installed.identity, actual.hash == installed.hash,
+          installed.matches(pid: app.processIdentifier), !app.isTerminated else { return false }
+    return true
+  }
+
   // NSRunningApplication can keep a terminated IME in its cache. Signal zero
   // only checks PID existence. Permission errors never count as an exit.
   static func hasExited(_ pid: pid_t) -> Bool {

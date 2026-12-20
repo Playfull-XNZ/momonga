@@ -1,10 +1,12 @@
 import AVFoundation
 import Foundation
+import os
 import zlib
 
 enum ProviderTests {
   @MainActor
   static func run() async throws {
+    try await verifyCloudConsent()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -18,6 +20,126 @@ enum ProviderTests {
     try await verifyStreamingCancellation()
     try await verifyTimeoutAndProviders()
     await verifyCredentials()
+  }
+
+  @MainActor static func verifyCloudConsent() async throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: root) }
+    let store = SettingsStore(base: root)
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }), testStore: store)
+    owner.settings.dictationEnabled = true
+    owner.settings.asrProvider = .appleSpeech
+    owner.settings.polishMode = .smart
+    owner.settings.llmProvider = .deepseek
+    owner.settings.llmBaseURL = "https://a.example.test/v1"
+    owner.settings.allowCloudVocabulary = true
+    owner.settings.personalTerms = ["测试词Example"]
+
+    // 03. A menu action names the saved profile, even with local ASR and polish off.
+    // Switching its destination while the menu is open invalidates the action.
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      var settings = owner.settings
+      settings.switchPolishMode(to: .raw)
+      settings.llmBaseURL = "https://b.example.test/v1"
+      let choice = PolishChoice(mode: .smart, settings: settings)
+      precondition(choice.title.contains(language == .en ? "Smart Polish" : "智能整理"))
+      precondition(choice.title.contains("a.example.test"))
+      precondition(choice.resolve(in: settings)?.allowCloudVocabulary == false)
+      settings.polishModeProfiles["smart"]?.llmBaseURL = settings.llmBaseURL
+      precondition(choice.resolve(in: settings) == nil)
+      settings.llmProvider = .appleIntelligence
+      settings.polishMode = .light
+      let local = PolishChoice(mode: .light, settings: settings)
+      precondition(local.title.contains(language == .en ? "This Mac only" : "仅本机"))
+      settings.dictationEnabled = false
+      precondition(local.resolve(in: settings) == nil)
+    }
+    L10n.shared.apply(preference: .system)
+
+    // 04. A grant to one cloud service cannot follow an endpoint edit.
+    owner.updateSettings { $0.llmBaseURL += "/" }
+    precondition(owner.settings.allowCloudVocabulary)
+    owner.updateSettings { $0.llmBaseURL = "https://b.example.test/v1" }
+    let grantLeaked = owner.settings.allowCloudVocabulary || store.loadSettings().allowCloudVocabulary
+    precondition(owner.settings.vocabularyDestination.contains("b.example.test"))
+    for preset in [OpenAIASRPreset.groq, .dashscope] {
+      owner.updateSettings {
+        $0.asrProvider = .openAICompatible
+        $0.openAIASRPreset = preset
+        $0.openAIASRBaseURL = "https://asr.example.test/v1"
+        $0.allowCloudVocabulary = true
+      }
+      let captured = owner.settings
+      let consent = owner.requestConsent
+      let asr = OpenAICompatibleASRSession(settings: captured, consent: consent, credential: { _ in "mock" })
+      try await asr.start()
+      func includesTerms(_ batch: OpenAICompatibleASRSession) throws -> Bool {
+        let data = preset == .dashscope
+          ? try batch.buildDashScopeChatAudioBody(wavData: Data([0]), model: "mock")
+          : batch.buildMultipartBody(wavData: Data([0]), model: "mock", boundary: "mock")
+        return data.range(of: Data("测试词Example".utf8)) != nil
+      }
+      let before = try includesTerms(asr)
+      owner.isRecording = true
+      owner.updateSettings { $0.allowCloudVocabulary = false }
+      let revoked = try includesTerms(asr)
+      precondition(!consent.applying(to: captured).effectiveSystemPrompt().contains("测试词Example"))
+      owner.updateSettings { $0.allowCloudVocabulary = true }
+      let regranted = try includesTerms(asr)
+      let fresh = try includesTerms(OpenAICompatibleASRSession(settings: owner.settings, consent: owner.requestConsent, credential: { _ in "mock" }))
+      precondition(before && !revoked && !regranted && fresh)
+      owner.isRecording = false
+      owner.isProcessing = true
+      owner.updateSettings { $0.switchPolishMode(to: .raw) }
+      owner.updateSettings { $0.switchPolishMode(to: .smart) }
+      precondition(consent.applying(to: captured).polishMode == .raw)
+      precondition(owner.requestConsent.applying(to: owner.settings).polishMode == .smart)
+      precondition(!owner.settings.allowCloudVocabulary)
+      owner.isProcessing = false
+    }
+    owner.updateSettings { $0.asrProvider = .doubao }
+    owner.updateSettings { $0.allowCloudVocabulary = true }
+    let stream = DoubaoASRSession(settings: owner.settings, consent: owner.requestConsent, credential: { _ in "mock" })
+    let word = Data("测试词Example".utf8)
+    let initial = try stream.buildFullClientRequestFrame()
+    owner.updateSettings { $0.doubaoEndpoint = "wss://asr.example.test/v1" }
+    let later = try stream.buildFullClientRequestFrame()
+    precondition(initial.range(of: word) != nil && later.range(of: word) == nil && !owner.settings.allowCloudVocabulary)
+
+    // 05. A corrupt history file was copied on every launch and survived Clear History.
+    let bytes = Data("invalid-private-history".utf8)
+    let untouched = store.appSupportDir.appendingPathComponent("history-unreadable-note.json")
+    try bytes.write(to: untouched)
+    try bytes.write(to: store.historyURL)
+    for _ in 0..<2 { precondition(store.loadHistory().isEmpty) }
+    precondition(store.hasHistoryCopies)
+    let oldCopy = store.appSupportDir.appendingPathComponent("history-unreadable-\(UUID().uuidString).json")
+    try bytes.write(to: oldCopy)
+    owner.clearHistory()
+    let leftovers = try files.contentsOfDirectory(atPath: store.appSupportDir.path).filter {
+      $0.hasPrefix("history-unreadable-") && $0 != untouched.lastPathComponent
+    }
+    print("Consent: shared after endpoint edit \(grantLeaked), retained corrupt files \(leftovers.count)")
+    precondition(!grantLeaked && leftovers.isEmpty && !files.fileExists(atPath: store.historyURL.path))
+    precondition((try? Data(contentsOf: untouched)) == bytes)
+    try bytes.write(to: oldCopy)
+    let record = DictationRecord(rawText: "原文 raw", finalText: "原文 raw", appName: "Test", appBundleID: "example.test",
+                                 delivered: true, providerName: "Demo", polishMode: .raw, durationMs: 1)
+    owner.history = [record]
+    precondition(store.saveHistory(owner.history))
+    owner.updateSettings { $0.persistHistoryToDisk = false }
+    precondition(!store.hasHistoryCopies && owner.history.count == 1 && !files.fileExists(atPath: store.historyURL.path))
+    owner.updateSettings { $0.persistHistoryToDisk = true }
+    owner.clearPolishError(for: record.id)
+    precondition(store.loadHistory().isEmpty)
+    try files.createDirectory(at: oldCopy, withIntermediateDirectories: false)
+    owner.clearHistory()
+    precondition(owner.hasHistoryCopies && owner.history.isEmpty && owner.storageError != nil)
+    try files.removeItem(at: oldCopy)
+    owner.clearHistory()
+    precondition(!owner.hasHistoryCopies)
   }
 
   private static func verifyDelivery() {
@@ -718,6 +840,32 @@ enum ProviderTests {
     // 2. Fast operation resolves normally before timeout.
     let fast = try await AsyncTimeout.run(seconds: 2.0) { "fast-ok" }
     precondition(fast == "fast-ok")
+
+    // Cancel before, during and after publication. The losing callback must
+    // never resume twice or run cleanup after a successful return.
+    for iteration in 0..<180 {
+      let cleanups = OSAllocatedUnfairLock(initialState: 0)
+      let raced = Task {
+        try await AsyncTimeout.run(seconds: iteration % 3 == 0 ? 0 : 1, onTimeout: {
+          cleanups.withLock { $0 += 1 }
+        }) {
+          if iteration % 2 == 0 { await Task.yield() }
+          return iteration
+        }
+      }
+      if iteration % 4 != 0 {
+        if iteration % 5 == 0 { await Task.yield() }
+        raced.cancel()
+      }
+      switch await raced.result {
+      case .success(let result):
+        precondition(result == iteration && cleanups.withLock { $0 } == 0)
+      case .failure(is CancellationError):
+        precondition(raced.isCancelled && cleanups.withLock { $0 } <= 1)
+      case .failure(let error):
+        precondition((error as? URLError)?.code == .timedOut && cleanups.withLock { $0 } == 1)
+      }
+    }
 
     // 3. Cooperative SHA-256 cancellation interrupts immediately via isCancelled callback.
     let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-hash-\(UUID().uuidString).bin")

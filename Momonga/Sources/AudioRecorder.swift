@@ -21,6 +21,7 @@ struct AudioStopResult {
   let totalPCMBytes: Int
   let audioDurationMs: Int
   let peakRMS: Float
+  let containsSignal: Bool
   let activeVoiceFrames: Int
   let pauseCount: Int
   let pauseDurationMs: Int
@@ -38,10 +39,18 @@ final class AudioRecorder {
     private static let bytesPerMs = 32 // 16 kHz, 16-bit mono
     private var totalPCMBytes = 0
     private var peakRMS: Float = 0
+    private var containsSignal = false
     private var activeVoiceFrames = 0
     private var pendingQuietBytes = 0
     private var pauseBytes = 0
     private var pauseCount = 0
+
+    mutating func record(rms: Float, pcm: Data) {
+      // The display meter clips very quiet input to zero. Check the samples
+      // until the first signal so meter styling cannot discard a recording.
+      if !containsSignal { containsSignal = pcm.contains(where: { $0 != 0 }) }
+      record(rms: rms, pcmBytes: pcm.count)
+    }
 
     mutating func record(rms: Float, pcmBytes: Int) {
       totalPCMBytes += pcmBytes
@@ -62,6 +71,7 @@ final class AudioRecorder {
     func result(remainingPCM: Data) -> AudioStopResult {
       AudioStopResult(remainingPCM: remainingPCM, totalPCMBytes: totalPCMBytes,
                       audioDurationMs: totalPCMBytes / Self.bytesPerMs, peakRMS: peakRMS,
+                      containsSignal: containsSignal || peakRMS > 0,
                       activeVoiceFrames: activeVoiceFrames, pauseCount: pauseCount,
                       pauseDurationMs: pauseBytes / Self.bytesPerMs)
     }
@@ -162,9 +172,10 @@ final class AudioRecorder {
   }
 
   private var engine: AVAudioEngine?
-  private var explicitBoundDeviceID: AudioDeviceID?
+  private var boundDevice: AudioInputDevice?
   private var activeDeviceID: AudioDeviceID?
-  private var configuredInputFormat: AVAudioFormat?
+  private var activeTap: (node: AVAudioInputNode, format: AVAudioFormat)?
+  private var configuredInputFormat: AVAudioFormat? { activeTap?.format }
   private var activePipeline: ConverterPipeline?
   private var configChangeObserver: NSObjectProtocol?
   private var isReconfiguring = false
@@ -300,47 +311,47 @@ final class AudioRecorder {
     return deviceID
   }
 
-  static func resolveTargetDevice(
-    preference: AudioInputPreference,
-    preferredUID: String
-  ) -> AudioInputDevice? {
+  private static var deviceUnavailable: NSError {
+    NSError(domain: "AudioRecorder", code: -4, userInfo: [NSLocalizedDescriptionKey:
+      L("所选麦克风不可用。请重新连接或在“语音识别”中选择其他麦克风。",
+        "Microphone unavailable. Reconnect it or choose another in Speech Recognition.")])
+  }
+
+  // Only “System Default” leaves device selection to the audio engine.
+  private static func resolveTargetDevice(
+    preference: AudioInputPreference, preferredUID: String
+  ) throws -> AudioInputDevice? {
     switch preference {
-    case .systemDefault:
-      return nil
-
+    case .systemDefault: return nil
     case .specific:
-      let devices = availableInputDevices()
-      if !preferredUID.isEmpty, let matched = devices.first(where: { $0.id == preferredUID }) {
-        return matched
-      }
-      // Preferred device disconnected or unset: fall back to built-in or system default.
-      if let builtIn = devices.first(where: { $0.isBuiltIn }) {
-        return builtIn
-      }
-      if let defaultID = defaultInputDeviceID(),
-         let defaultDev = devices.first(where: { $0.deviceID == defaultID }) {
-        return defaultDev
-      }
-      return nil
-
+      guard !preferredUID.isEmpty,
+            let device = availableInputDevices().first(where: { $0.id == preferredUID }) else { throw deviceUnavailable }
+      return device
     case .preferBuiltIn:
       let devices = availableInputDevices()
-      let defaultDev = defaultInputDeviceID().flatMap { defID in
-        devices.first(where: { $0.deviceID == defID })
-      }
-      if let defaultDev {
-        if defaultDev.isBluetooth {
-          // Keep AirPods / Bluetooth headphones in crisp A2DP mode by routing mic capture
-          // to the built-in mic (or a physical non-Bluetooth desk mic, skipping virtual loopback devices).
-          return devices.first(where: { $0.isBuiltIn })
-            ?? devices.first(where: { !$0.isBluetooth && !$0.isVirtual })
-            ?? devices.first(where: { !$0.isBluetooth })
-            ?? defaultDev
-        }
-        return defaultDev
-      }
-      return devices.first(where: { $0.isBuiltIn })
+      if let builtIn = devices.first(where: { $0.isBuiltIn }) { return builtIn }
+      guard let id = defaultInputDeviceID(),
+            let device = devices.first(where: { $0.deviceID == id && !$0.isVirtual }),
+            transportType(of: id) != kAudioDeviceTransportTypeUnknown else { throw deviceUnavailable }
+      return device
     }
+  }
+
+  private static func matches(_ device: AudioInputDevice, on input: AVAudioInputNode) -> Bool {
+    guard let unit = input.audioUnit, isDeviceAlive(device.deviceID),
+          copyStringProperty(device.deviceID, selector: kAudioDevicePropertyDeviceUID) == device.id else { return false }
+    var actual = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    return AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                                0, &actual, &size) == noErr && actual == device.deviceID
+  }
+
+  private static func bind(_ device: AudioInputDevice, to input: AVAudioInputNode) -> Bool {
+    guard let unit = input.audioUnit else { return false }
+    var id = device.deviceID
+    return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                                0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr &&
+      matches(device, on: input)
   }
 
   // MARK: - Recording Lifecycle
@@ -351,35 +362,18 @@ final class AudioRecorder {
     let engine: AVAudioEngine
     let node: AVAudioInputNode
     let format: AVAudioFormat
-    let boundDevice: AudioDeviceID?
+    let boundDevice: AudioInputDevice?
     let activeDevice: AudioDeviceID?
   }
 
-  private static func discoverInput(preference: AudioInputPreference, preferredUID: String) -> Input {
+  private static func discoverInput(preference: AudioInputPreference, preferredUID: String) throws -> Input {
+    let target = try resolveTargetDevice(preference: preference, preferredUID: preferredUID)
     let engine = AVAudioEngine()
     let input = engine.inputNode
-
-    // Bind target AudioDeviceID BEFORE querying outputFormat / prepare / start
-    // so Bluetooth headsets never drop from A2DP to HFP.
-    let targetDevice = Self.resolveTargetDevice(preference: preference, preferredUID: preferredUID)
-    var boundDeviceID: AudioDeviceID?
-    if let targetDevice, let audioUnit = input.audioUnit {
-      var devID = targetDevice.deviceID
-      let status = AudioUnitSetProperty(
-        audioUnit,
-        kAudioOutputUnitProperty_CurrentDevice,
-        kAudioUnitScope_Global,
-        0,
-        &devID,
-        UInt32(MemoryLayout<AudioDeviceID>.size)
-      )
-      if status == noErr {
-        boundDeviceID = targetDevice.deviceID
-      }
-    }
-
+    // Bind before requesting the format to avoid activating a Bluetooth headset.
+    if let target, !bind(target, to: input) { throw deviceUnavailable }
     return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0),
-                 boundDevice: boundDeviceID, activeDevice: boundDeviceID ?? Self.defaultInputDeviceID())
+                 boundDevice: target, activeDevice: target?.deviceID ?? defaultInputDeviceID())
   }
 
   // Completion, cancellation, stop and timeout all consume the same waiter
@@ -415,10 +409,10 @@ final class AudioRecorder {
       try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Input, Error>) in
         pending.waiter = waiter
         Self.discoveryQueue.async {
-          let input = Self.discoverInput(preference: preference, preferredUID: preferredUID)
+          let result = Result { try Self.discoverInput(preference: preference, preferredUID: preferredUID) }
           DispatchQueue.main.async {
             Self.discovering = false
-            pending.finish(.success(input))
+            pending.finish(result)
           }
         }
         DispatchQueue.main.asyncAfter(deadline: deadline) { pending.finish(.failure(unavailable)) }
@@ -466,9 +460,8 @@ final class AudioRecorder {
     }
 
     self.engine = engine
-    self.explicitBoundDeviceID = setup.boundDevice
+    self.boundDevice = setup.boundDevice
     self.activeDeviceID = setup.activeDevice
-    self.configuredInputFormat = inputFormat
     self.activePipeline = pipeline
 
     // Register configuration-change observer BEFORE engine.prepare()/start() so live
@@ -482,30 +475,19 @@ final class AudioRecorder {
       self.handleConfigurationChange(for: engine)
     }
 
-    installInputTap(on: input, pipeline: pipeline)
+    installInputTap(on: input, format: inputFormat, pipeline: pipeline)
 
     do {
       engine.prepare()
       try engine.start()
     } catch {
-      removeConfigChangeObserver()
-      engine.stop()
-      input.removeTap(onBus: 0)
-      self.engine = nil
-      self.explicitBoundDeviceID = nil
-      self.activeDeviceID = nil
-      self.configuredInputFormat = nil
-      self.activePipeline = nil
-      syncOnQueue {
-        isRecording = false
-        pcmBuffer.removeAll(keepingCapacity: false)
-        activity = VoiceActivity()
-      }
+      _ = releaseRecording()
       throw error
     }
   }
 
-  private func installInputTap(on input: AVAudioInputNode, pipeline: ConverterPipeline) {
+  private func installInputTap(on input: AVAudioInputNode, format: AVAudioFormat, pipeline: ConverterPipeline) {
+    activeTap = (input, format)
     let levelCallback = self.onLevel
     let chunkCallback = self.onPCMChunk
     // Pass format: nil so CoreAudio hardware format transitions or non-standard >2ch layouts
@@ -538,7 +520,7 @@ final class AudioRecorder {
 
       self.queue.async { [weak self] in
         guard let self = self, self.isRecording else { return }
-        self.activity.record(rms: rms, pcmBytes: data.count)
+        self.activity.record(rms: rms, pcm: data)
         self.pcmBuffer.append(data)
         while self.pcmBuffer.count >= self.chunkByteSize {
           let chunk = self.pcmBuffer.prefix(self.chunkByteSize)
@@ -552,29 +534,36 @@ final class AudioRecorder {
   func stopAndFlushRemaining() -> AudioStopResult {
     startup?.cancel()
     startup = nil
+    let result = releaseRecording()
+    let callback = onLevel
+    DispatchQueue.main.async { callback?(0) }
+    return result
+  }
+
+  // A route change can fail between removing the old tap and installing its
+  // replacement. Consume the installed tap once, before stopping the engine.
+  private func detachInputTap() {
+    guard let tap = activeTap else { return }
+    activeTap = nil
+    engine?.stop()
+    tap.node.removeTap(onBus: 0)
+  }
+
+  private func releaseRecording() -> AudioStopResult {
     removeConfigChangeObserver()
-    if let engine = engine {
-      // Stop the engine BEFORE removing the tap so IOProc halts cleanly without racing tap removal.
-      engine.stop()
-      engine.inputNode.removeTap(onBus: 0)
-      self.engine = nil
-    }
-    explicitBoundDeviceID = nil
+    detachInputTap()
+    engine = nil
+    boundDevice = nil
     activeDeviceID = nil
-    configuredInputFormat = nil
     activePipeline = nil
 
-    let result = syncOnQueue {
+    return syncOnQueue {
       isRecording = false
       let captured = activity.result(remainingPCM: pcmBuffer)
       pcmBuffer.removeAll(keepingCapacity: false)
       activity = VoiceActivity()
       return captured
     }
-    DispatchQueue.main.async { [weak self] in
-      self?.onLevel?(0)
-    }
-    return result
   }
 
   func stop() {
@@ -605,8 +594,8 @@ final class AudioRecorder {
 
     let currentFormat = engine.inputNode.outputFormat(forBus: 0)
     let deviceStillMatches: Bool
-    if let explicitID = explicitBoundDeviceID {
-      deviceStillMatches = Self.isDeviceAlive(explicitID)
+    if let boundDevice {
+      deviceStillMatches = Self.matches(boundDevice, on: engine.inputNode)
     } else if let currentDefault = Self.defaultInputDeviceID() {
       deviceStillMatches = (currentDefault == activeDeviceID && Self.isDeviceAlive(currentDefault))
     } else {
@@ -618,25 +607,11 @@ final class AudioRecorder {
     }
 
     // Stop engine and remove tap FIRST so CoreAudio resets the graph before re-binding or querying format.
-    engine.stop()
-    engine.inputNode.removeTap(onBus: 0)
+    detachInputTap()
 
     let deviceReady: Bool
-    if let explicitID = explicitBoundDeviceID {
-      if Self.isDeviceAlive(explicitID), let audioUnit = engine.inputNode.audioUnit {
-        var devID = explicitID
-        let status = AudioUnitSetProperty(
-          audioUnit,
-          kAudioOutputUnitProperty_CurrentDevice,
-          kAudioUnitScope_Global,
-          0,
-          &devID,
-          UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-        deviceReady = (status == noErr)
-      } else {
-        deviceReady = false
-      }
+    if let boundDevice {
+      deviceReady = Self.isDeviceAlive(boundDevice.deviceID) && Self.bind(boundDevice, to: engine.inputNode)
     } else {
       let newDefault = Self.defaultInputDeviceID()
       activeDeviceID = newDefault
@@ -651,8 +626,7 @@ final class AudioRecorder {
        freshFormat.channelCount > 0,
        let pipeline = activePipeline,
        pipeline.prepare(for: freshFormat) {
-      configuredInputFormat = freshFormat
-      installInputTap(on: engine.inputNode, pipeline: pipeline)
+      installInputTap(on: engine.inputNode, format: freshFormat, pipeline: pipeline)
       do {
         engine.prepare()
         try engine.start()

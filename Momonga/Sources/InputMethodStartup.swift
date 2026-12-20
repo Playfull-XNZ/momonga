@@ -1,0 +1,96 @@
+import AppKit
+
+/// Start an already enabled input method without borrowing the user's keyboard.
+/// The deployment request still needs its own acknowledgement from this process.
+@MainActor
+enum InputMethodStartup {
+  enum Failure: LocalizedError {
+    case notInstalled, disabled, unverified, unavailable
+
+    var errorDescription: String? {
+      switch self {
+      case .notInstalled:
+        return L("请在“拼音与按键”中安装输入法。", "Install Momonga in Pinyin & Keys.")
+      case .disabled:
+        return L("请在“拼音与按键”中启用输入法。", "Enable Momonga in Pinyin & Keys.")
+      case .unverified:
+        return L("无法验证输入法，请重新安装小飞鼠。", "Could not verify Momonga Input Method. Reinstall Momonga.")
+      case .unavailable:
+        return L("启动输入法失败，已保留设置，请重试。", "Could not start Momonga. Your choices are saved. Try again.")
+      }
+    }
+  }
+
+  static func ensureRunning() async throws -> Int32 {
+    let manager = RimeConfigManager()
+    let ime = manager.imeAppURL
+    return try await ensureRunning(state: manager.imkInstallState, running: {
+      let apps = NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseVerifier.imeID)
+        .filter { !$0.isTerminated && !InputIconInstaller.hasExited($0.processIdentifier) }
+      guard let app = apps.first else { return nil }
+      guard apps.count == 1, app.bundleURL?.standardizedFileURL.path == ime.path,
+            app.processIdentifier > 1 else { throw Failure.unverified }
+      return app.processIdentifier
+    }, verify: {
+      let studio = Bundle.main.bundleURL
+      let installed = try await Task.detached(priority: .userInitiated) {
+        guard ime.resolvingSymlinksInPath().path == ime.path,
+              let directory = try? InputIconInstaller.Directory(ime),
+              let owner = try? ReleaseVerifier.verify(studio, ime: false, allowDevelopment: true, assess: false),
+              (try? ReleaseVerifier.verify(ime, ime: true, allowDevelopment: owner.development, assess: false)) == owner
+        else { throw Failure.unverified }
+        return directory
+      }.value
+      return { ime.resolvingSymlinksInPath().path == ime.path && (try? InputIconInstaller.Directory(ime)) == installed }
+    }, launch: { configuration in
+      let app = try await NSWorkspace.shared.openApplication(at: ime, configuration: configuration)
+      return app.processIdentifier
+    }, wait: { try await Task.sleep(for: .milliseconds(100)) })
+  }
+
+  static func ensureRunning(
+    state: () -> RimeConfigManager.IMKInstallState, running: () throws -> Int32?,
+    verify: () async throws -> () -> Bool,
+    launch: (NSWorkspace.OpenConfiguration) async throws -> Int32, wait: () async throws -> Void
+  ) async throws -> Int32 {
+    func requireEnabled() throws {
+      switch state() {
+      case .notInstalled: throw Failure.notInstalled
+      case .installedDisabled: throw Failure.disabled
+      case .ready: break
+      }
+    }
+
+    try Task.checkCancellation()
+    if let pid = try running() { return pid }
+    try requireEnabled()
+    let unchanged = try await verify()
+    // The system may have launched the IME, or the user disabled or updated it during verification.
+    try Task.checkCancellation()
+    try requireEnabled()
+    guard unchanged() else { throw Failure.unverified }
+    if let pid = try running() { return pid }
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = false
+    configuration.addsToRecentItems = false
+    configuration.promptsUserIfNeeded = false
+    configuration.createsNewApplicationInstance = false
+    configuration.allowsRunningApplicationSubstitution = false
+    let expected: Int32
+    do { expected = try await launch(configuration) }
+    catch is CancellationError { throw CancellationError() }
+    catch { throw Failure.unavailable }
+    guard expected > 1 else { throw Failure.unavailable }
+    // Launch Services can return before NSRunningApplication publishes the new PID.
+    for attempt in 0...20 {
+      try Task.checkCancellation()
+      if let pid = try running() {
+        try requireEnabled()
+        guard pid == expected, unchanged() else { throw Failure.unverified }
+        return pid
+      }
+      if attempt < 20 { try await wait() }
+    }
+    throw Failure.unavailable
+  }
+}

@@ -6,6 +6,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
 
   private let settings: AppSettings
+  private let consent: DictationConsent
   private let apiKey: String
   private let lock = NSLock()
   private var collectedPCM = Data()
@@ -13,8 +14,9 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   private var activeTask: URLSessionDataTask?
   private var activeSession: URLSession?
 
-  init(settings: AppSettings, credential: (KeychainAccount) -> String = KeychainStore.get) {
+  init(settings: AppSettings, consent: DictationConsent = .init(), credential: (KeychainAccount) -> String = KeychainStore.get) {
     self.settings = settings
+    self.consent = consent
     self.apiKey = credential(settings.compatibleASRAccount)
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
@@ -208,9 +210,9 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     return endpoint
   }
 
-  private func buildDashScopeChatAudioBody(wavData: Data, model: String) throws -> Data {
+  func buildDashScopeChatAudioBody(wavData: Data, model: String) throws -> Data {
     var messages: [[String: Any]] = []
-    let terms = settings.cloudTerms
+    let terms = consent.applying(to: settings).cloudTerms
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .prefix(40)
@@ -312,7 +314,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     // 5. Optional prompt hotwords (capped at 40 terms)
     if settings.openAIASRPreset.supportsPromptHotwords {
-      let terms = settings.cloudTerms
+      let terms = consent.applying(to: settings).cloudTerms
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
         .prefix(40)

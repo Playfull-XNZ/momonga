@@ -43,7 +43,7 @@ enum IcePinyin {
     let paths = try UpdateArchive.extract(archive, to: dir, maxBytes: 64 << 20, maxEntries: 96) {
       manifest[$0] != nil
     }
-    let invalid = UpdateArchive.error(L("雾凇拼音安装包内容不匹配", "Unexpected Rime Ice package contents"))
+    let invalid = UpdateArchive.error(L("雾凇拼音安装包有误，请重新下载。", "Invalid Wusong Pinyin package. Download it again."))
     guard Set(paths) == Set(manifest.keys) else { throw invalid }
 
     var files: [String: URL] = [:]

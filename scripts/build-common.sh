@@ -1,7 +1,7 @@
 # Shared by both staging scripts. Keep release metadata in one place.
 umask 022
-MOMONGA_VERSION=1.4.0
-MOMONGA_BUILD=16
+MOMONGA_VERSION=1.4.1
+MOMONGA_BUILD=17
 MOMONGA_ARCH="${MOMONGA_ARCH:-$(uname -m)}"
 # Compile-only and explicitly single-icon builds have no switchable payload.
 INCLUDE_ICON_VARIANT=1

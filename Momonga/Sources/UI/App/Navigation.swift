@@ -52,6 +52,12 @@ final class NavigationModel: ObservableObject {
   @Published var onboardingStep: Int = 0
   @Published private(set) var dictationScrollTrigger = 0
 
+  func openGuide(resuming settings: AppSettings? = nil) {
+    let saved = settings?.hasCompletedOnboarding == false ? settings?.onboardingStep : nil
+    onboardingStep = saved.flatMap(GuideStep.init(rawValue:))?.rawValue ?? 0
+    showOnboarding = true
+  }
+
   func showDictationSettings() {
     if selection == .recognition { dictationScrollTrigger &+= 1 }
     selection = .recognition
@@ -60,8 +66,7 @@ final class NavigationModel: ObservableObject {
   let logoCinema = MomongaCinemaController()
 }
 
-/// Configuration writes share the update queue. An uncommitted background
-/// download can run while the user is reading or closing the setup guide.
+/// Only operations that write configuration or install updates share the update queue.
 struct UpdateControls {
   let busy: Bool
   let checking: Bool
@@ -69,7 +74,6 @@ struct UpdateControls {
 
   var canStartUpdate: Bool { !blocking && !checking }
   var canEditConfiguration: Bool { !busy && !checking }
-  func canOpenGuide(downloadingModel: Bool) -> Bool { !blocking && !downloadingModel }
 }
 
 extension WanxiangUpdateManager {
