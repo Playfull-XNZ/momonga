@@ -39,6 +39,7 @@ enum UIProperties {
     endpoints()
     await localModels()
     history()
+    dictationStatus()
     if ProcessInfo.processInfo.environment["MOMONGA_BENCHMARK_UI"] == "1" { benchmarkHistory() }
     print("UI properties passed: window lifecycle, layout, notifications, update gates, endpoint and secret timers, models and history")
   }
@@ -137,6 +138,7 @@ enum UIProperties {
         precondition(written == [account()])
       }
     }
+    // Changing the mode or the service keeps the address being typed for the one it leaves.
     do {
       let draft = EndpointDraft()
       for mode in [PolishMode.smart, .custom] {
@@ -149,15 +151,15 @@ enum UIProperties {
         let old = draft.binding(.polish(.custom, mode), s)
         old.wrappedValue = next
         let timer = draft.task!
-        draft.select(LLMProviderPreset.asrBuiltIn, in: s)
+        draft.choose(in: s) { $0.switchPolishMode(to: .light) }
         old.wrappedValue = base
         await timer.value
-        precondition(timer.isCancelled && s.settings.llmProvider == .asrBuiltIn && s.settings.polishMode == .light)
+        precondition(timer.isCancelled && s.settings.polishMode == .light)
         s.settings.switchPolishMode(to: mode)
         precondition(s.settings.llmBaseURL == next && s.settings.llmProvider == .custom)
       }
     }
-    for preset in OpenAIASRPreset.allCases where preset != .custom {
+    for id in ["groq", "openai", "siliconflow", "dashscope-qwen"] {
       let store = Settings()
       store.settings.dictationEnabled = true
       store.settings.asrProvider = .openAICompatible
@@ -167,10 +169,13 @@ enum UIProperties {
       let original = draft.binding(.speech(.custom), store)
       original.wrappedValue = next
       let timer = draft.task!
-      draft.select(preset, in: store)
+      draft.choose(in: store) { $0.chooseEngine(id) }
       original.wrappedValue = base + "/stale"
       await timer.value
-      precondition(timer.isCancelled && store.writes == 1 && store.settings.openAIASRBaseURL.isEmpty)
+      precondition(timer.isCancelled && store.writes == 2 && store.settings.engineChoice.id == id)
+      precondition(store.settings.openAIASRBaseURL.isEmpty && store.settings.openAIASRProviderBaseURLs["custom"] == next)
+      store.settings.chooseEngine("custom")
+      precondition(store.settings.openAIASRBaseURL == next)
     }
   }
 
@@ -471,14 +476,6 @@ enum UIProperties {
           NSHostingView(rootView: view.environment(\.locale, L10n.shared.locale)
             .environment(\.colorScheme, scheme)).fittingSize
         }
-        // The empty history card split “Recognition” mid-word and hid
-        // “Not Downloaded” behind an ellipsis in a narrow window.
-        let pipeline = PipelineRow(step: L("识别", "Recognition"), symbol: "waveform.and.mic",
-                                   value: L("Apple 本地听写 · 未下载", "Apple Dictation · Not Downloaded")) {}
-        let wide = fitting(pipeline.frame(width: 500))
-        let narrow = fitting(pipeline.frame(width: 195))
-        precondition(wide.height == 48 && narrow.width == 195 && narrow.height > wide.height && narrow.height <= 100,
-                     "The full engine status must fit in both layouts: \(wide), \(narrow)")
         for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
           owner.settings.audioInputPreference = preference
           let row = MicrophonePickerRow(coordinator: owner, inputDevices: [])
@@ -1931,29 +1928,31 @@ enum UIProperties {
 
   private static func history() {
     let index = HistoryIndex()
-    let now = Date(timeIntervalSince1970: 1_741_514_400)
-    var records = samples(100, at: now)
-    var calendar = Calendar(identifier: .gregorian)
-    for zone in ["UTC", "America/Los_Angeles", "Asia/Shanghai"] {
-      calendar.timeZone = TimeZone(identifier: zone)!
-      for hour in [-24, 0, 24] {
-        let date = now.addingTimeInterval(Double(hour * 3600))
-        for text in ["", "语音 3", " TeSt ", "café", "none"] {
-          for final in ["café", "none", "é", "é"] {
-            records[0].finalText = final
-            let result = index.read(records, query: text, now: date, calendar: calendar)
-            let needle = text.trimmingCharacters(in: .whitespaces)
-            let expected = records.filter { item in
-              needle.isEmpty || [item.finalText, item.rawText, item.appName].contains { $0.localizedCaseInsensitiveContains(needle) }
-            }
-            precondition(result.filtered == expected)
-            precondition(result.characters == records.map { $0.finalText.count }.reduce(0, +))
-            precondition(result.today == records.filter { calendar.isDate($0.timestamp, inSameDayAs: date) }.count)
-          }
+    var records = samples(100, at: Date(timeIntervalSince1970: 1_741_514_400))
+    for text in ["", "语音 3", " TeSt ", "café", "none"] {
+      for final in ["café", "none", "é", "é"] {
+        records[0].finalText = final
+        let needle = text.trimmingCharacters(in: .whitespaces)
+        let expected = records.filter { item in
+          needle.isEmpty || [item.finalText, item.rawText, item.appName].contains { $0.localizedCaseInsensitiveContains(needle) }
         }
+        precondition(index.read(records, query: text) == expected)
       }
     }
-    precondition(index.read([], query: "").filtered.isEmpty)
+    precondition(index.read([], query: "").isEmpty)
+    // English times once dropped AM/PM and showed 16:45 as "04:45".
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    let afternoon = calendar.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 16, minute: 45))!
+    let english = RecordRow.timeText(afternoon, locale: Locale(identifier: "en_US"))
+    precondition(english.contains("4:45") && english.contains("PM") && !english.contains("04"), english)
+    precondition(RecordRow.timeText(afternoon, locale: Locale(identifier: "zh_Hans_CN")) == "16:45")
+    // Pages of 20, each grouped by day without splitting a day's run.
+    let page = DictationHistory.groups(records, page: 2)
+    precondition(page.flatMap(\.records) == Array(records[20..<40]) && DictationHistory.groups(records, page: 6).isEmpty)
+    precondition(DictationHistory.menuPages(current: 1, total: 5) == [1, 2, 3, 4, 5])
+    let many = DictationHistory.menuPages(current: 40, total: 100)
+    precondition(many.first == 1 && many.last == 100 && many.contains(35) && many.contains(45) && many.count < 30)
   }
 
   private static func benchmarkHistory() {
@@ -1971,26 +1970,101 @@ enum UIProperties {
           return (value, runs.sorted()[3])
         }
         let reference = measure(5_000 / count) {
-          let today = records.filter { Calendar.current.isDateInToday($0.timestamp) }.count
-          let characters = records.reduce(0) { $0 + $1.finalText.count }
           let q = query.trimmingCharacters(in: .whitespaces)
-          let matches = records.filter {
+          return records.filter {
             q.isEmpty || $0.finalText.localizedCaseInsensitiveContains(q) || $0.rawText.localizedCaseInsensitiveContains(q) ||
               $0.appName.localizedCaseInsensitiveContains(q)
-          }
-          return today + characters + matches.count
+          }.count
         }
-        let cold = measure(5_000 / count) {
-          let result = HistoryIndex().read(records, query: query)
-          return result.today + result.characters + result.filtered.count
-        }
-        let cached = measure(5_000) {
-          let result = index.read(records, query: query)
-          return result.today + result.characters + result.filtered.count
-        }
+        let cold = measure(5_000 / count) { HistoryIndex().read(records, query: query).count }
+        let cached = measure(5_000) { index.read(records, query: query).count }
         precondition(reference.0 == cached.0 && cold.0 == cached.0)
         print("history \(count), search \(query != ""): baseline \(reference.1) ns, cold \(cold.1) ns, unchanged \(cached.1) ns")
       }
     }
+  }
+
+  /// The line under the dictation switch, the usage line and what a local model still downloads.
+  @MainActor private static func dictationStatus() {
+    let key = HotKeySpec.defaultSpec.displayString
+    func status(enabled: Bool = true, mic: AVAuthorizationStatus = .authorized, inUse: Bool = false,
+                readiness: DictationReadiness = .ready, residency: Bool = false,
+                login: LoginItem.Status? = .on) -> DictationStatus {
+      DictationStatus.evaluate(enabled: enabled, microphone: mic, keyInUse: inUse, readiness: readiness, key: key,
+                               trigger: .smart, download: "约 1.7 GB", residency: residency, loginItem: login)
+    }
+    // Off says how to start, whatever else is missing.
+    precondition(status(enabled: false, mic: .denied, readiness: .needsSignIn).step == nil)
+    // The microphone comes first, then a key another app holds, then what the engine needs.
+    precondition(status(mic: .notDetermined, inUse: true, readiness: .needsSignIn).step == .allowMicrophone)
+    precondition(status(mic: .denied, inUse: true).step == .microphoneSettings)
+    precondition(status(inUse: true, readiness: .needsSignIn).step == .show(.shortcuts))
+    precondition(status(readiness: .needsKey(.recognition)).step == .show(.recognition))
+    precondition(status(readiness: .needsKey(.polish)).step == .show(.polish))
+    precondition(status(readiness: .needsSignIn).step == .signIn)
+    let download = status(readiness: .needsDownload(size: "约 1.6 GB"))
+    precondition(download.step == .download && download.text.contains("1.7"), download.text)
+    precondition(status(readiness: .downloading(percent: 40)).tone == .working)
+    precondition(status(readiness: .unsupported).step == .show(.recognition))
+    // The note about login and the menu bar shows once, after what still needs doing.
+    precondition(status(readiness: .needsSignIn, residency: true).step == .signIn)
+    precondition(status(residency: true, login: .needsApproval).step == .loginItems)
+    precondition(!status(readiness: .needsSignIn, residency: true).residencyNote)
+    precondition(status(residency: true, login: .needsApproval).residencyNote)
+    for login: LoginItem.Status? in [.on, .off, nil] {
+      let note = status(residency: true, login: login)
+      precondition(note.tone == .info && note.step == nil && note.text.contains(L("菜单栏", "menu bar")) && note.residencyNote)
+    }
+    let ready = status()
+    precondition(ready.tone == .ok && ready.text.contains(key) && ready.step == nil && !ready.residencyNote)
+    for trigger in TriggerMode.allCases {
+      precondition(DictationStatus.hint(key: key, trigger: trigger).contains(key))
+    }
+
+    // Cloud usage names the cost, local usage only the minutes.
+    let doubao = ServiceChoice.engine("doubao")!
+    let used = DictationUsage.speech(doubao, ms: 42 * 60_000 + 18_000)
+    precondition(used.contains(L("42 分钟", "42 min")) && used.contains("¥0.70"), used)
+    precondition(DictationUsage.speech(doubao, ms: 0).contains(doubao.priceLabel))
+    let apple = DictationUsage.speech(ServiceChoice.engine("apple")!, ms: 120_000)
+    precondition(apple.contains(L("2.0 分钟", "2.0 min")) && !apple.contains("·"), apple)
+    precondition(DictationUsage.speech(ServiceChoice.engine("siliconflow")!, ms: 60_000).contains(L("免费", "Free")))
+    precondition(DictationUsage.polish(calls: 120).contains("120"))
+    // Chinese puts a space before a Latin name and none before a Chinese one.
+    precondition(DestinationLine.text("OpenAI (api.openai.com)")
+      == L("文字会发送到 OpenAI (api.openai.com)。", "Text is sent to OpenAI (api.openai.com)."))
+    precondition(DestinationLine.audio("豆包语音（x）") == L("音频会发送到豆包语音（x）。", "Audio is sent to 豆包语音（x）."))
+
+    // The download line names model plus runtime, and only what is still missing. The manifest
+    // isn't bundled with the test, so the sizes are the pinned ones.
+    let ids = QwenModelOption.catalog.map(\.id)
+    let large = ids[0], small = ids[1]
+    let whisper = ids.first { QwenModelOption.family(for: $0) == .mlxWhisper }!
+    let pinned: [String: Int64] = [large: 1_608_000_000, small: 713_000_000, whisper: 1_614_000_000]
+    let sizes: LocalModelDownload.Sizes = { pinned[$0] }
+    let runtime = LocalMLXFamily.qwen3ASR.runtimeDownloadBytes
+    func states(_ ready: Set<String>, _ partial: [String: LocalModelState] = [:]) -> (String) -> LocalModelState {
+      { id in partial[id] ?? (ready.contains(id) ? .ready : .missing) }
+    }
+    func bytes(_ id: String, _ state: @escaping (String) -> LocalModelState) -> Int64? {
+      LocalModelDownload.bytes(for: id, state: state, modelSize: sizes)
+    }
+    precondition(bytes(large, states([])) == pinned[large]! + runtime)
+    precondition(LocalModelDownload.text(pinned[large]! + runtime) == L("约 1.7 GB", "~1.7 GB"))
+    let consent = LocalModelDownload.consent(for: large, state: states([]), modelSize: sizes)!
+    precondition(consent.contains(L("约 1.7 GB", "~1.7 GB")) && consent.contains(L("运行组件", "runtime")), consent)
+    // Another ready model of the family already brought the runtime.
+    precondition(bytes(large, states([small])) == pinned[large]!)
+    precondition(!LocalModelDownload.consent(for: large, state: states([small]), modelSize: sizes)!.contains(L("运行组件", "runtime")))
+    // A Whisper model shares nothing with Qwen.
+    precondition(bytes(whisper, states([large])) == pinned[whisper]! + LocalMLXFamily.mlxWhisper.runtimeDownloadBytes)
+    precondition(bytes(large, states([], [large: .downloaded])) == runtime)
+    precondition(bytes(large, states([large])) == nil && bytes(large, { _ in .missing }) != nil)
+    // Without the manifest no byte count is guessed; the line falls back to the rough model size.
+    precondition(LocalModelDownload.bytes(for: large, state: states([]), modelSize: { _ in nil }) == nil)
+    precondition(LocalModelDownload.consent(for: large, state: states([]), modelSize: { _ in nil })
+      == QwenModelOption.option(for: large)!.estimatedSize)
+    precondition(LocalModelDownload.consent(for: large, state: states([large]), modelSize: { _ in nil }) == nil)
+    precondition(LocalModelDownload.text(90_000_000) == L("约 90 MB", "~90 MB"))
   }
 }

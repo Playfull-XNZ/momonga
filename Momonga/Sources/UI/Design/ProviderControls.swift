@@ -119,28 +119,10 @@ final class EndpointDraft {
     coordinator.updateSettings { $0[keyPath: edit.target.path] = edit.text }
   }
 
-  func select(_ newPreset: OpenAIASRPreset, in coordinator: EndpointSettings) {
-    let oldPreset = coordinator.settings.openAIASRPreset
-    guard newPreset != oldPreset else { return }
-    cancel()
-    coordinator.updateSettings { $0.selectCompatibleASRPreset(newPreset) }
-  }
-
-  func select(_ newPreset: LLMProviderPreset, in coordinator: EndpointSettings) {
-    let oldPreset = coordinator.settings.llmProvider
-    guard newPreset != oldPreset else { return }
-    if newPreset == .asrBuiltIn && coordinator.settings.polishMode != .light {
-      flush(coordinator)
-    }
-    cancel()
-    coordinator.updateSettings { s in
-      if newPreset == .asrBuiltIn && s.polishMode != .light {
-        // Preserve the current mode's external LLM profile intact before jumping to Light mode
-        s.saveCurrentPolishModeProfile()
-        s.polishMode = .light
-      }
-      s.selectPolishService(newPreset)
-    }
+  /// Keeps what was typed for the current service, then switches. Each service remembers its own address.
+  func choose(in store: EndpointSettings, _ change: (inout AppSettings) -> Void) {
+    flush(store)
+    store.updateSettings(change)
   }
 
   func binding(_ target: ProviderEndpoint, _ coordinator: EndpointSettings) -> Binding<String> {
@@ -176,37 +158,6 @@ struct EndpointRow: View {
     FieldRow(title: title, detail: detail) {
       InputField(placeholder: placeholder, text: draft.binding(target, coordinator),
                  monospaced: true, onSubmit: commit, onBlur: commit)
-    }
-  }
-}
-
-struct ProviderAdvancedRows<Content: View>: View {
-  @Binding var expanded: Bool
-  @ViewBuilder let content: () -> Content
-  @Environment(\.expandAllSections) private var expandAll
-
-  var body: some View {
-    let open = expanded || expandAll
-    RowDivider()
-    Button {
-      withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
-    } label: {
-      HStack(spacing: 10) {
-        Text(L("高级设置", "Advanced")).font(.rowTitle).foregroundStyle(.secondary)
-        Spacer()
-        Image(systemName: "chevron.down")
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(.tertiary)
-          .rotationEffect(.degrees(open ? 180 : 0))
-      }
-      .padding(.horizontal, Metrics.rowInset)
-      .frame(minHeight: 44)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    if open {
-      RowDivider()
-      content().transition(.opacity)
     }
   }
 }

@@ -14,6 +14,15 @@ enum LocalMLXFamily: String, Codable, CaseIterable, Sendable {
     case .mlxWhisper: return "import mlx_whisper, mlx.core as mx"
     }
   }
+
+  /// About what the family's runtime downloads the first time: uv, Python and the packages pinned
+  /// in Runtime/<family>.txt. Settings add it to the model size before asking to download.
+  var runtimeDownloadBytes: Int64 {
+    switch self {
+    case .qwen3ASR: return 90_000_000
+    case .mlxWhisper: return 230_000_000
+    }
+  }
 }
 
 struct QwenModelOption: Identifiable, Hashable, Sendable {

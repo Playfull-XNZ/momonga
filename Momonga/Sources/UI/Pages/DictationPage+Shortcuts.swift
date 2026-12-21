@@ -1,187 +1,27 @@
 import AppKit
+import AVFoundation
 import Carbon
+import Combine
 import SwiftUI
 
-struct VoicePage: View {
+/// 快捷键: the keys that start dictation and how they start it.
+struct ShortcutSection: View {
   @ObservedObject var coordinator: DictationCoordinator
-  let nav: NavigationModel
-  @ObservedObject private var l10n = L10n.shared
-  @State private var showUnsupportedStreamingTip = false
-  @State private var tipDismissTask: Task<Void, Never>?
-
-  private var settings: AppSettings { coordinator.settings }
-  private var supportsStreaming: Bool { settings.asrProvider.isStreaming }
-  private var effectiveInlineLive: Bool { supportsStreaming && settings.inlineLivePreview }
-
-  private var unsupportedEngineName: String {
-    if settings.asrProvider == .openAICompatible {
-      return L("OpenAI 兼容 · \(settings.openAIASRPreset.shortName)", "OpenAI-Compatible · \(settings.openAIASRPreset.shortName)")
-    }
-    return settings.activeASRDisplayName
-  }
-
-  private var streamingEnginesDescription: String {
-    AppleSpeechModelManager.shared.isOSSupported
-      ? L("豆包语音、阿里云百炼（实时流式）与 Apple 本地听写", "Doubao Speech, Alibaba DashScope (Realtime), and Apple Dictation")
-      : L("豆包语音与阿里云百炼（实时流式）", "Doubao Speech and Alibaba DashScope (Realtime)")
-  }
 
   var body: some View {
-    DictationSettingsPage(
-      coordinator: coordinator, nav: nav, page: .shortcuts,
-      subtitle: L("触发方式、输入行为与听写反馈", "Trigger mode, input behavior, and dictation feedback")
-    ) {
-      FormSection(L("开始听写", "Start Dictation")) {
-        HotKeyRecorderCard(coordinator: coordinator)
-      }
-
-      FormSection(L("触发方式", "Trigger Mode"), footer: settings.hotKeys.first(where: \.requiresHold)?.holdHint) {
-        ChoiceTileRow {
-          ForEach(TriggerMode.allCases) { mode in
-            ChoiceTile(
-              symbol: mode.symbol,
-              title: mode.shortTitle,
-              caption: mode.caption,
-              selected: (settings.onlyHoldShortcuts ? .hold : settings.triggerMode) == mode
-            ) {
-              coordinator.updateSettings { $0.triggerMode = mode }
-            }
-            .disabled(settings.onlyHoldShortcuts && mode != .hold)
-            .opacity(settings.onlyHoldShortcuts && mode != .hold ? 0.45 : 1)
-          }
-        }
-      }
-
-      FormSection(
-        L("输入方式", "Input Behavior"),
-        footer: effectiveInlineLive
-          ? L("启用后按下快捷键即切换至小飞鼠输入法；仅适用于支持实时流式识别的引擎。", "When enabled, Momonga switches immediately on press. Requires a streaming recognition engine.")
-          : nil
-      ) {
-        Card {
-          if supportsStreaming {
-            ToggleRow(
-              title: L("光标处实时显示", "Live Preview at Cursor"),
-              detail: L("边说边输出，结束后替换为整理文本", "Stream text as you speak, then replace with polished text"),
-              icon: "text.cursor",
-              isOn: coordinator.binding(\.inlineLivePreview)
-            )
-          } else {
-            SettingRow(
-              title: L("光标处实时显示", "Live Preview at Cursor"),
-              detail: L("当前引擎（\(unsupportedEngineName)）不支持实时流式显示", "\(unsupportedEngineName) does not support live streaming"),
-              icon: "text.cursor"
-            ) {
-              Toggle("", isOn: .constant(false))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-                .disabled(true)
-                .opacity(0.45)
-                .overlay {
-                  Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                      triggerUnsupportedStreamingTip()
-                    }
-                }
-                .popover(isPresented: $showUnsupportedStreamingTip, arrowEdge: .trailing) {
-                  VStack(alignment: .leading, spacing: 4) {
-                    Text(L("不支持实时流式显示", "Live Preview Unavailable"))
-                      .font(.system(size: 12, weight: .semibold))
-                      .foregroundStyle(.primary)
-                    Text(L(
-                      "“\(unsupportedEngineName)”在录音结束后一次性完成识别；仅\(streamingEnginesDescription)支持光标处实时显示。",
-                      "\(unsupportedEngineName) transcribes after recording ends. Use \(streamingEnginesDescription) for live preview at the cursor."
-                    ))
-                    .font(.rowDetail)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                  }
-                  .padding(12)
-                  .frame(width: 260, alignment: .leading)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-              triggerUnsupportedStreamingTip()
-            }
-          }
-          RowDivider(leading: 54)
-          Group {
-            RadioRow(
-              title: L("填入时切换输入法", "Switch Input Method on Insert"),
-              detail: L("录音时保持当前输入法，填入时自动切换至小飞鼠输入法并恢复原输入法", "Keep your current input source while speaking; switch to Momonga to insert, then switch back"),
-              badge: L("推荐", "Recommended"),
-              leadingColumnWidth: 26,
-              selected: !effectiveInlineLive && settings.switchTiming == .switchLate
-            ) {
-              coordinator.updateSettings { $0.switchTiming = .switchLate }
-            }
-            RowDivider(leading: 54)
-            RadioRow(
-              title: L("按下时切换输入法", "Switch Input Method on Press"),
-              detail: L("按下快捷键时立即切换至小飞鼠输入法，提前锁定输入焦点", "Switch to Momonga immediately on press to lock input focus"),
-              leadingColumnWidth: 26,
-              selected: effectiveInlineLive || settings.switchTiming == .switchFirst
-            ) {
-              coordinator.updateSettings { $0.switchTiming = .switchFirst }
-            }
-          }
-          .opacity(effectiveInlineLive ? 0.45 : 1)
-          .disabled(effectiveInlineLive)
-          RowDivider(leading: 54)
-          ToggleRow(
-            title: L("填入失败时自动拷贝", "Copy on Insert Failure"),
-            detail: L("无法定位输入焦点时，自动将结果拷贝至剪贴板", "Copy text to the clipboard if no text field is focused"),
-            icon: "doc.on.clipboard",
-            isOn: coordinator.binding(\.autoCopyOnFallback)
-          )
-        }
-      }
-
-      FormSection(L("浮窗与反馈", "Overlay & Feedback")) {
-        Card {
-          SettingRow(
-            title: L("浮窗位置", "Overlay Display"),
-            detail: L("多显示器环境下听写浮窗的显示位置", "Choose which display shows the dictation overlay"),
-            icon: "macwindow"
-          ) {
-            SegmentedControl(
-              selection: coordinator.binding(\.hudScreenPlacement),
-              options: [
-                SegmentOption(.mouseScreen, L("跟随指针", "Cursor Screen")),
-                SegmentOption(.mainScreen, L("主屏幕", "Main Screen")),
-              ],
-              size: .compact,
-              distribution: .equalFit
-            )
-            .fixedSize(horizontal: true, vertical: false)
-          }
-          RowDivider(leading: 54)
-          ToggleRow(
-            title: L("提示音与触感", "Sound & Haptics"),
-            detail: L("开始、结束或取消听写时给出反馈", "Play feedback when starting, finishing, or canceling dictation"),
-            icon: "speaker.wave.2",
-            isOn: coordinator.binding(\.soundFeedbackEnabled)
-          )
-        }
-      }
-    }
-    .onDisappear {
-      tipDismissTask?.cancel()
-      tipDismissTask = nil
+    FormSection(L("快捷键", "Shortcut")) {
+      HotKeyRecorderCard(coordinator: coordinator, showsTrigger: true)
     }
   }
+}
 
-  private func triggerUnsupportedStreamingTip() {
-    showUnsupportedStreamingTip = true
-    tipDismissTask?.cancel()
-    tipDismissTask = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(3.5))
-      if !Task.isCancelled {
-        showUnsupportedStreamingTip = false
-      }
+/// 麦克风: which input records, and access when macOS hasn't given it yet.
+struct MicrophoneSection: View {
+  @ObservedObject var coordinator: DictationCoordinator
+
+  var body: some View {
+    FormSection(L("麦克风", "Microphone")) {
+      Card { MicrophoneSetting(coordinator: coordinator) }
     }
   }
 }
@@ -220,6 +60,8 @@ struct HotKeyRecorderCard: View {
   }
 
   @ObservedObject var coordinator: DictationCoordinator
+  /// The settings page asks how the key starts dictation in the same card. The guide doesn't.
+  var showsTrigger = false
   @State private var target: Target?
   @State private var monitor: Any?
   @State private var recordingWindow: Int?
@@ -301,7 +143,7 @@ struct HotKeyRecorderCard: View {
           Button(L("取消", "Cancel")) { stop() }
         } else {
           Button { start(.add) } label: {
-            Label(L("添加快捷键", "Add Shortcut"), systemImage: "plus")
+            Label(L("添加…", "Add…"), systemImage: "plus")
               .foregroundStyle(Color.accentColor)
           }
           .buttonStyle(.plain)
@@ -332,44 +174,18 @@ struct HotKeyRecorderCard: View {
       .frame(minHeight: 44)
       .disabled(!canEdit)
 
+      if showsTrigger {
+        RowDivider(leading: 0)
+        triggerRow
+      }
+
       if let (conflictKey, conflictTarget) = systemShortcutConflict,
          !coordinator.hotKeyConflicts.contains(conflictKey) {
-        RowDivider(leading: 0)
-        HStack(spacing: 10) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.system(size: 12))
-            .foregroundStyle(Color.warn)
-          Text(L("\(conflictKey.displayString) 与\(conflictTarget)冲突，建议更改其中之一",
-                 "\(conflictKey.displayString) conflicts with \(conflictTarget). Change one to avoid interference."))
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-          Spacer(minLength: 8)
-          Button(L("键盘设置", "Keyboard Settings")) { SystemLinks.openKeyboardSettings() }
-            .controlSize(.small)
-        }
-        .padding(.horizontal, Metrics.rowInset)
-        .padding(.vertical, 8)
-        .frame(minHeight: 44)
+        warning(L("\(conflictKey.displayString) 与\(conflictTarget)冲突", "\(conflictKey.displayString) is also \(conflictTarget)"))
       }
 
       if shortcuts.contains(.fnSpec) && fnSystemUsage != 0 {
-        RowDivider(leading: 0)
-        HStack(spacing: 10) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.system(size: 12))
-            .foregroundStyle(Color.warn)
-          Text(L("将系统 🌐 键设为“不执行任何操作”可避免冲突", "Set the 🌐 key to “Do Nothing” in System Settings to avoid conflicts."))
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-          Spacer(minLength: 8)
-          Button(L("键盘设置", "Keyboard Settings")) { SystemLinks.openKeyboardSettings() }
-            .controlSize(.small)
-        }
-        .padding(.horizontal, Metrics.rowInset)
-        .padding(.vertical, 8)
-        .frame(minHeight: 44)
+        warning(L("把系统 🌐 键设为“不执行任何操作”可避免冲突", "Set the 🌐 key to Do Nothing to avoid conflicts"))
       }
     }
     .onAppear {
@@ -401,6 +217,39 @@ struct HotKeyRecorderCard: View {
       if busy { stop() }
     }
     .onDisappear { stop() }
+  }
+
+  private var triggerRow: some View {
+    let settings = coordinator.settings
+    let anyHold = shortcuts.contains(where: \.requiresHold)
+    return FieldRow(
+      title: L("触发方式", "Trigger"),
+      detail: anyHold ? L("右 ⌥、右 ⌘ 只能按住说话", "Right ⌥ and Right ⌘ are hold-only") : settings.triggerMode.caption,
+      controlWidth: 220
+    ) {
+      SegmentedControl(
+        selection: Binding(
+          get: { coordinator.settings.onlyHoldShortcuts ? .hold : coordinator.settings.triggerMode },
+          set: { mode in coordinator.updateSettings { $0.triggerMode = mode } }
+        ),
+        options: TriggerMode.allCases.map { SegmentOption($0, $0.shortTitle) },
+        size: .compact,
+        distribution: .fill
+      )
+      .disabled(settings.onlyHoldShortcuts)
+    }
+  }
+
+  private func warning(_ text: String) -> some View {
+    Group {
+      RowDivider(leading: 0)
+      StatusLine(tone: .attention, text: text, actionTitle: L("键盘设置", "Keyboard Settings")) {
+        SystemLinks.openKeyboardSettings()
+      }
+      .padding(.horizontal, Metrics.rowInset)
+      .padding(.vertical, 8)
+      .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+    }
   }
 
   private func editLabel(_ key: HotKeySpec) -> String {
@@ -697,6 +546,165 @@ struct ShortcutRows: Layout {
         x += width
       }
       y += height + lineSpacing
+    }
+  }
+}
+
+// MARK: - Microphone
+
+enum MicrophoneEvents {
+  static func changes(in center: NotificationCenter) -> some Publisher<Notification, Never> {
+    center.publisher(for: AVCaptureDevice.wasConnectedNotification)
+      .merge(with: center.publisher(for: AVCaptureDevice.wasDisconnectedNotification))
+      .receive(on: DispatchQueue.main)
+  }
+}
+
+private struct MicrophoneSetting: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  @State private var inputDevices: [AudioInputDevice] = []
+
+  var body: some View {
+    MicrophonePickerRow(coordinator: coordinator, inputDevices: inputDevices)
+      .onChange(of: coordinator.settings.dictationEnabled, initial: true) { _, _ in refreshDevices() }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        refreshDevices()
+      }
+      .onReceive(MicrophoneEvents.changes(in: .default)) { _ in refreshDevices() }
+      .onChange(of: coordinator.micAuthStatus) { _, status in
+        if status == .authorized { refreshDevices() }
+      }
+  }
+
+  private func refreshDevices() {
+    let status = AudioRecorder.authorizationStatus()
+    if coordinator.micAuthStatus != status { coordinator.micAuthStatus = status }
+    inputDevices = status == .authorized ? AudioRecorder.availableInputDevices() : []
+  }
+}
+
+struct MicrophonePickerRow: View {
+  @ObservedObject var coordinator: DictationCoordinator
+  let inputDevices: [AudioInputDevice]
+  private var settings: AppSettings { coordinator.settings }
+
+  var body: some View {
+    SettingRow(title: L("输入设备", "Input Device"), detail: micDetail) {
+      micControl
+    }
+  }
+
+  private var isSelectedMicDisconnected: Bool {
+    settings.audioInputPreference == .specific
+      && !inputDevices.contains(where: { $0.id == settings.preferredMicUID })
+  }
+
+  private var micSelectionBinding: Binding<String> {
+    Binding(
+      get: {
+        switch settings.audioInputPreference {
+        case .preferBuiltIn:
+          return "prefer_builtin"
+        case .systemDefault:
+          return "system_default"
+        case .specific:
+          return "uid:\(settings.preferredMicUID)"
+        }
+      },
+      set: { newValue in
+        if newValue == "prefer_builtin" {
+          coordinator.updateSettings {
+            $0.audioInputPreference = .preferBuiltIn
+            $0.preferredMicUID = ""
+          }
+        } else if newValue == "system_default" {
+          coordinator.updateSettings {
+            $0.audioInputPreference = .systemDefault
+            $0.preferredMicUID = ""
+          }
+        } else if newValue.hasPrefix("uid:") {
+          let uid = String(newValue.dropFirst(4))
+          coordinator.updateSettings {
+            $0.audioInputPreference = .specific
+            $0.preferredMicUID = uid
+          }
+        }
+      }
+    )
+  }
+
+  var micDetail: String {
+    switch coordinator.micAuthStatus {
+    case .authorized:
+      switch settings.audioInputPreference {
+      case .preferBuiltIn:
+        return L("没有内建麦克风时用系统默认", "Uses the system default when there's no built-in mic")
+      case .systemDefault:
+        return L("跟随 macOS 的声音输入设置", "Follows the input chosen in macOS")
+      case .specific:
+        return isSelectedMicDisconnected
+          ? L("未连接，暂用系统默认。重新连接或换一个", "Not connected, so the system default records. Reconnect it or choose another.")
+          : L("只用这个麦克风", "Records with this microphone only")
+      }
+    case .notDetermined:
+      return L("听写前需要允许小飞鼠使用麦克风", "Momonga needs microphone access to dictate")
+    default:
+      return L("麦克风权限已关闭，可在系统设置中打开", "Microphone access is off. Turn it on in System Settings.")
+    }
+  }
+
+  @ViewBuilder private var micControl: some View {
+    switch coordinator.micAuthStatus {
+    case .authorized:
+      Picker(L("麦克风", "Microphone"), selection: micSelectionBinding) {
+        Text(L("优先内建麦克风", "Prefer Built-in Mic")).tag("prefer_builtin")
+        Text(L("跟随系统默认", "System Default")).tag("system_default")
+        if !inputDevices.isEmpty || isSelectedMicDisconnected {
+          Divider()
+          ForEach(inputDevices) { dev in
+            Text(dev.name).tag("uid:\(dev.id)")
+          }
+          if isSelectedMicDisconnected {
+            Text(L("所选设备未连接", "Disconnected Device")).tag("uid:\(settings.preferredMicUID)")
+          }
+        }
+      }
+      .labelsHidden()
+      .pickerStyle(.menu)
+      .fixedSize()
+    case .notDetermined:
+      Button(L("允许", "Allow")) { Task { await coordinator.requestMicrophonePermission() } }
+        .controlSize(.small)
+    default:
+      Button(L("打开系统设置", "Open System Settings")) { SystemLinks.openMicrophonePrivacy() }
+        .controlSize(.small)
+    }
+  }
+}
+
+// MARK: - System Settings
+
+enum SystemLinks {
+  static func openMicrophonePrivacy() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+      NSWorkspace.shared.open(url)
+    }
+  }
+
+  @discardableResult static func openKeyboardSettings() -> Bool {
+    guard let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") else { return false }
+    return NSWorkspace.shared.open(url)
+  }
+
+  static func openAppleIntelligenceSettings() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension") {
+      NSWorkspace.shared.open(url)
+    }
+  }
+
+  static func openLoginItems() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+      NSWorkspace.shared.open(url)
     }
   }
 }
