@@ -3,7 +3,7 @@ umask 022
 MOMONGA_VERSION=2.0.0
 MOMONGA_BUILD=18
 MOMONGA_ARCH="${MOMONGA_ARCH:-$(uname -m)}"
-# Compile-only and explicitly single-icon builds have no switchable payload.
+# Ad-hoc test builds (MOMONGA_SIGN_ID=-) and explicitly single-icon builds have no switchable payload.
 INCLUDE_ICON_VARIANT=1
 if [[ "${MOMONGA_SIGN_ID:-}" == - || "${MOMONGA_ICON:-momonga}" != momonga ]]; then
   [[ "${MOMONGA_RELEASE:-0}" != 1 ]] || { echo "Release builds require both signed input method icons." >&2; exit 2; }
@@ -18,7 +18,7 @@ mkdir -p "$STAGE"
 STAGE="$(cd "$STAGE" && pwd -P)"
 SIGN_ID="${MOMONGA_SIGN_ID:-$(security find-identity -v -p codesigning | awk '/"Apple Development:/{if (!n++) print $2}')}"
 if [[ -z "$SIGN_ID" ]]; then
-  echo "Set MOMONGA_SIGN_ID to a signing identity or '-' for a compile-only build." >&2
+  echo "Set MOMONGA_SIGN_ID to a signing identity or '-' for an ad-hoc test build." >&2
   exit 1
 fi
 timestamp=--timestamp=none
@@ -48,7 +48,13 @@ sign_code() {
   elif [[ -f "$target" && ! -L "$target" ]]; then
     chmod u=rwX,go=rX "$target"
   fi
-  codesign --force --options runtime "$timestamp" --sign "$SIGN_ID" "$@"
+  # An ad-hoc signature has no Team ID, so the hardened runtime's library validation would
+  # refuse every bundled library, librime included. Only signed builds use the runtime.
+  if [[ "$SIGN_ID" == - ]]; then
+    codesign --force "$timestamp" --sign - "$@"
+  else
+    codesign --force --options runtime "$timestamp" --sign "$SIGN_ID" "$@"
+  fi
 }
 stage_app() {
   codesign --verify --deep --strict "$APP"

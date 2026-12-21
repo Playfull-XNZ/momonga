@@ -31,6 +31,38 @@ check_permissions() {
     exit 1
   fi
 }
+# Signed builds use the hardened runtime everywhere. An ad-hoc test build must not: without a
+# Team ID, library validation refuses the input method's own librime and it never starts.
+adhoc() { codesign -d -v "$1" 2>&1 | grep -x 'Signature=adhoc' >/dev/null; }
+adhoc_build=0
+if adhoc "$studio"; then adhoc_build=1; fi
+check_runtime() {
+  local runtime=0 kind=0
+  if codesign -d -v "$1" 2>&1 | grep 'flags=.*runtime' >/dev/null; then runtime=1; fi
+  if adhoc "$1"; then kind=1; fi
+  if [[ "$kind" != "$adhoc_build" || "$runtime" == "$kind" ]]; then
+    echo "Expected $([[ "$adhoc_build" == 1 ]] && echo 'an ad-hoc signature without' || echo 'a signature with') the hardened runtime: $1" >&2
+    exit 1
+  fi
+}
+
+# The real sign_code on a tiny program and library. Signed the way an ad-hoc build signs the
+# input method and librime, the program must load its library and run.
+probe="$work/probe"
+mkdir -p "$probe/Frameworks" "$probe/MacOS" "$probe/home" "$probe/tmp"
+printf 'int probe_value(void) { return 42; }\n' > "$probe/library.c"
+printf '#include <stdio.h>\nint probe_value(void);\nint main(void) { printf("loaded %%d\\n", probe_value()); return 0; }\n' > "$probe/main.c"
+xcrun clang -dynamiclib -install_name @rpath/libprobe.1.dylib "$probe/library.c" -o "$probe/Frameworks/libprobe.1.dylib"
+xcrun clang "$probe/main.c" -L"$probe/Frameworks" -lprobe.1 -Wl,-rpath,@executable_path/../Frameworks -o "$probe/MacOS/probe"
+(
+  ROOT="$PWD" MOMONGA_SIGN_ID=- MOMONGA_RELEASE=0 MOMONGA_STAGE="$probe/stage"
+  source scripts/build-common.sh
+  sign_code "$probe/Frameworks/libprobe.1.dylib" && sign_code "$probe/MacOS/probe"
+) > "$probe/sign.log" 2>&1 || { cat "$probe/sign.log" >&2; exit 1; }
+if [[ "$(HOME="$probe/home" CFFIXED_USER_HOME="$probe/home" TMPDIR="$probe/tmp/" "$probe/MacOS/probe")" != "loaded 42" ]]; then
+  echo "An ad-hoc build cannot load its own library" >&2
+  exit 1
+fi
 
 [[ "$(lipo -archs "$studio/Contents/MacOS/Momonga")" = "$arch" ]]
 [[ "$(lipo -archs "$ime/Contents/MacOS/MomongaIME")" = "$arch" ]]
@@ -62,7 +94,7 @@ else
 fi
 for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
   [[ "$(lipo -archs "$component")" == "$arch" ]]
-  codesign -d -v "$component" 2>&1 | grep 'flags=.*runtime' >/dev/null
+  check_runtime "$component"
 done
 check_permissions "$studio"
 check_permissions "$ime"
@@ -70,7 +102,7 @@ check_permissions "$panel"
 bash scripts/check-size.sh "$stage"
 for app in "$studio" "$ime" "$panel"; do
   codesign --verify --deep --strict "$app"
-  codesign -d -v "$app" 2>&1 | grep 'flags=.*runtime' >/dev/null
+  check_runtime "$app"
   codesign -d --entitlements - --xml "$app" > "$work/entitlements" 2>/dev/null
   if grep -Eq 'get-task-allow|disable-library-validation' "$work/entitlements"; then
     echo "Unexpected code signing entitlements" >&2
@@ -147,7 +179,7 @@ if [[ "$icon_mode" != none ]]; then
   fi
   env -u MOMONGA_ICON_SNAPSHOTS swift Tests/IMK/InputIcons.swift "$alternate/Contents" zhong
   codesign --verify --deep --strict "$alternate"
-  codesign -d -v "$alternate" 2>&1 | grep 'flags=.*runtime' >/dev/null
+  check_runtime "$alternate"
   codesign -d --entitlements - --xml "$alternate" > "$work/alternate-entitlements" 2>/dev/null
   [[ ! -s "$work/alternate-entitlements" || "$(plutil -convert json -o - "$work/alternate-entitlements")" == '{}' ]]
 fi
