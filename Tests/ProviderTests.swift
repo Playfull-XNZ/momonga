@@ -108,13 +108,6 @@ enum ProviderTests {
     lanPolish.polishMode = .light
     precondition(!lanPolish.isLocalPolish && lanPolish.transcriptDestination.contains("192.168.1.20"))
 
-    // Local Whisper is told the language set for local speech.
-    for (locale, language) in [("zh_CN", "zh"), ("zh_HK", "zh"), ("en_US", "en"), ("", "zh")] {
-      var s = AppSettings()
-      s.appleSpeechLocale = locale
-      precondition(s.localSpeechLanguage == language)
-    }
-
     // An empty final from Doubao keeps the text already recognized; a silent session stays empty.
     let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
     doubao.parseResponseJSON(Data(#"{"result":{"text":"二 D"}}"#.utf8), isLastPacket: false)

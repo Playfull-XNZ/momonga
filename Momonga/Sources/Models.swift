@@ -616,8 +616,6 @@ struct AppSettings: Codable, Equatable {
   var qwenModelID: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
   var qwenIdleUnloadMinutes: Int = 5
   var appleSpeechLocale: String = "zh_CN"
-  /// The language spoken to the local engines, taken from the Apple speech language.
-  var localSpeechLanguage: String { appleSpeechLocale.lowercased().hasPrefix("en") ? "en" : "zh" }
 
   // AI Polish Settings
   var polishMode: PolishMode = .raw
