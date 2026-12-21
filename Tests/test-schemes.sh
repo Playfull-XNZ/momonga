@@ -42,7 +42,7 @@ for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6
 done
 echo "New installs: as before 双拼"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
-for probe in schemes defaults spelling; do
+for probe in schemes defaults spelling shape; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
@@ -220,6 +220,28 @@ for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; 
     spell "$name, 繁体字" "$schema" "${traditional[@]}" xiaofeishu+小飛鼠
     apply layout=flypy traditional
     spell "$name, 繁体字 in 小鹤" "$schema" vsgo+中國 xnfwuu+小飛鼠
+  )
+done
+
+# V2-W18-7: 全角字符 and 中文时使用英文标点 in each real 词库, in Chinese and in English: first
+# as a new install has them, then with the keys Momonga writes for both.
+for root in new-base:wanxiang:wanxiang new-ice:momonga_ice:ice new-bundled:luna_pinyin_simp:bundled; do
+  IFS=: read -r dir schema target <<< "$root"
+  (
+    cd "$work/new/$dir-run"
+    patch="user/$schema.custom.yaml"
+    [[ -f "$patch" ]] || echo 'patch:' > "$patch"
+    [[ -f "$patch.new" ]] || cp "$patch" "$patch.new"
+    shape() {
+      echo "$1"
+      "$work/shape" "${@:2}" 2>"$work/log/shape" || { cat "$work/log/shape" >&2; exit 1; }
+    }
+    cp "$patch.new" "$patch"
+    touch -t 203001030000 "$patch"
+    shape "全角字符: $schema, new install" "$schema" 00 all
+    "$work/fuzzy" apply "$target" "$patch" punct fullshape
+    touch -t 203001030001 "$patch"
+    shape "全角字符: $schema, 英文标点 and 全角 on" "$schema" 11
   )
 done
 cd "$work"

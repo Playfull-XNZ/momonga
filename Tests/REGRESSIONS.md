@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 99 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 100 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -170,6 +170,7 @@
 | `V2-W18-4` | 性质 | 长句增强有两处移除、两个英文名：“输入 › 高级”的开关关掉时移除（Better Long Sentences），“通用 › 更新 › 管理组件”又列出它可卸载（Long Sentence Boost），错误和更新列表还叫它“万象语法模型”。现在只在打开它的“输入 › 高级”里关掉移除，和本机听写模型在自己那一行下载、删除一样；管理组件只列没在用的词库，卸载万象时提示长句增强一起移除。中文一律叫长句增强，英文一律叫 Long Sentence Boost | core · UIProperties.updateList（GeneralPage.unusedSchemes、uninstallMessage）、test-core.sh 源码检查 |
 | `V2-W18-5` | 性质 | “输入 › 高级 › 万象”的联想建议写的是 librime 的 `translator/contextual_suggestions`，按前面上屏的字用长句增强的数据给候选调序。没装长句增强时小飞鼠写 `grammar/language: null`，librime 对每个候选都只加同一个惩罚分，开关没有作用。现在没装长句增强时这一行关着、不能打开，下面写“需要先打开长句增强”，并排在长句增强下面；保存的选择不变，装好后照旧生效 | core · UIProperties.updateList（InputMethodPage.suggestionsReason） |
 | `V2-W18-6` | 性质 | “输入”页和同步设置里叫“模糊音”，别的输入法和英文界面（Fuzzy Pinyin）都叫模糊拼音。中文改叫模糊拼音：“输入”页那一行、同步里各项的名字（如“万象 · 模糊拼音 z”）、README 和文档都一样 | core · ProfilePreferencesTests.globals、test-core.sh 源码检查 |
+| `V2-W18-7` | 性质 | 2.0.1 新增“全角字符”开关，在“中文时使用英文标点”下面，默认关闭，恢复默认关闭。它写 librime 的 full_shape：万象 `switches/@2/reset`、雾凇 `@4`、内置拼音 `@1`，三个词库各记一份，向导保留它的改动，不跟着同步（1.x 不认识新键）。真实 librime 里中文时：全角开时数字和回车上屏的字母变成全角（１２３、ａ）；没开英文标点时 `,.` 仍是“，。”；两项都开时英文标点也是全角的“，．”；英文时也打成全角（１ ａ ， ．） | core · Properties.pinyinPreferences、SetupProperties.defaultsAndReset、CoreTests.verifyTypingGuide、ProfilePreferencesTests.schemes，schemes · shape.c |
 
 ## 后续改动的回归点
 

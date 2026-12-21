@@ -1215,6 +1215,14 @@ unrelated:
         guide.settings.asciiPunctuation.toggle()
         guide.settings.asciiPunctuation.toggle()
         precondition(!guide.hasChanges && guide.settings == initial)
+        // A 全角字符 change made in the guide is kept; another Mac's isn't undone (V2-W18-7).
+        guide.settings.fullShape = true
+        var elsewhere = initial
+        elsewhere.asciiPunctuation = true
+        precondition(guide.applying(to: elsewhere).fullShape && guide.applying(to: elsewhere).asciiPunctuation)
+        guide.settings.fullShape = false
+        elsewhere.fullShape = true
+        precondition(guide.applying(to: elsewhere).fullShape)
         guide.settings.shiftLAction = left == .noop ? .clear : .noop
         precondition(guide.hasChanges)
       }

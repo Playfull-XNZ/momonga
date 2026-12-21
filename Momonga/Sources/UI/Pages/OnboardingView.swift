@@ -92,6 +92,7 @@ struct TypingGuideDraft {
     keep(\.shiftLAction)
     keep(\.shiftRAction)
     keep(\.asciiPunctuation)
+    keep(\.fullShape)
     keep(\.fuzzyPinyin)
     keep(\.enableCorrection)
     keep(\.emojiEnabled)

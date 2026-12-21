@@ -239,6 +239,11 @@ struct InputMethodPage: View {
         RowDivider()
         ToggleRow(title: L("中文时使用英文标点", "English Punctuation in Chinese"),
                   isOn: $coordinator.rimeDraft.asciiPunctuation)
+        RowDivider()
+        // Next to 英文标点, the example says what else it changes.
+        ToggleRow(title: L("全角字符", "Full-Width Characters"),
+                  detail: L("打出 １２３、ＡＢＣ，而不是 123、ABC", "Types １２３ and ＡＢＣ instead of 123 and ABC"),
+                  isOn: $coordinator.rimeDraft.fullShape)
       }
     }
   }
