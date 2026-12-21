@@ -175,11 +175,14 @@ struct Card<Content: View>: View {
 
 struct RowDivider: View {
   var leading: CGFloat = Metrics.rowInset
+  @Environment(\.displayScale) private var displayScale
 
+  /// One device pixel: half a point on Retina, a whole point on a 1x display, where a
+  /// half-point line can round away.
   var body: some View {
     Rectangle()
       .fill(Color.hairline)
-      .frame(height: 0.5)
+      .frame(height: 1 / max(displayScale, 1))
       .padding(.leading, leading)
   }
 }
