@@ -661,8 +661,10 @@ private struct PolishTester: View {
   @State private var elapsedMs: Int?
   @State private var probe = EndpointProbe()
   @FocusState private var editorFocused: Bool
+  @Environment(\.expandAllSections) private var expandAll
 
   var body: some View {
+    let open = expanded || expandAll
     FormSection(L("效果测试", "Live Test")) {
       Card {
         Button {
@@ -678,7 +680,7 @@ private struct PolishTester: View {
             Image(systemName: "chevron.down")
               .font(.system(size: 11, weight: .semibold))
               .foregroundStyle(.tertiary)
-              .rotationEffect(.degrees(expanded ? 180 : 0))
+              .rotationEffect(.degrees(open ? 180 : 0))
           }
           .padding(.horizontal, Metrics.rowInset)
           .frame(minHeight: 54)
@@ -686,7 +688,7 @@ private struct PolishTester: View {
         }
         .buttonStyle(.plain)
 
-        if expanded {
+        if open {
           RowDivider(leading: 0)
           VStack(alignment: .leading, spacing: 12) {
             TextEditor(text: $input)

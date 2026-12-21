@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+private struct ExpandAllSectionsKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+  /// True only in the offscreen screenshots (Tests/render-pages.sh), so one image shows a whole
+  /// page. Every collapsible section (高级, disclosures, drawers) reads it and shows its content
+  /// when `expanded || expandAllSections`. The app never sets it.
+  var expandAllSections: Bool {
+    get { self[ExpandAllSectionsKey.self] }
+    set { self[ExpandAllSectionsKey.self] = newValue }
+  }
+}
+
 // MARK: - Page scaffold
 
 /// Every page: one centred, readable column with a large title block.

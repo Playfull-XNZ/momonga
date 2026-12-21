@@ -11,6 +11,7 @@ struct GeneralPage: View {
   @State private var appFeedback = RowFeedback()
   @State private var backupFeedback = RowFeedback()
   @State private var managingComponents = false
+  @Environment(\.expandAllSections) private var expandAll
   @State private var showReleaseRepoPopover = false
   @State private var repoDraft = ""
   @State private var confirmResetAll = false
@@ -230,7 +231,7 @@ struct GeneralPage: View {
   private var updateSection: some View {
     let list = UpdateListState(
       available: updater.availableUpdateKinds, active: updater.activeUpdateKind,
-      managing: managingComponents, wanxiang: updater.wanxiangInstalled,
+      managing: managingComponents || expandAll, wanxiang: updater.wanxiangInstalled,
       ice: updater.iceInstalled, scheme: updater.activeScheme
     )
     let failure = updater.lastActionFeedback.flatMap { $0.ok ? nil : $0.text } ?? updater.checkError
