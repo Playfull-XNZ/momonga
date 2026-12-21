@@ -8,8 +8,10 @@
 #   bash Tests/NovaEval/run.sh [SETUP...]           (default: wanxiang-gram wanxiang ice nova-a)
 #   bash Tests/NovaEval/run.sh --report [SETUP...]  only the summary (default: every setup with answers)
 #
-#   wanxiang-gram      小飞鼠 2.0 as it ships: 万象 with 长句增强, set up as a new install (full
-#                      pinyin, 拼音容错 and 模糊拼音 off), typed in full pinyin without separators
+#   wanxiang-gram      小飞鼠 as this checkout's code installs it: 万象 with 长句增强, set up as a new
+#                      install (full pinyin, 拼音容错 and 模糊拼音 off), typed in full pinyin without
+#                      separators. On 2.0 code, 2.0 as it ships; once the app installs the reranker
+#                      itself, the same as lm
 #   wanxiang           the same without 长句增强
 #   ice                雾凇 as 小飞鼠 ships it
 #   nova-a             nova-eval's 「开源输入法 A」: upstream 万象 pro 18.1.8 for 自然码, with the
@@ -97,13 +99,13 @@ with_build_lock() { if [[ -n "${NOVA_EVAL_BUILD_LOCK:-}" ]]; then lockf -k "$NOV
 describe() {
   sep=none context=""
   case "$1" in
-    wanxiang-gram) root=new-with-model schema=wanxiang keys=pinyin title="小飞鼠 2.0 as it ships: 万象 with 长句增强, full pinyin" ;;
+    wanxiang-gram) root=new-with-model schema=wanxiang keys=pinyin title="小飞鼠 as the app installs it: 万象 with 长句增强, full pinyin" ;;
     wanxiang) root=new-base schema=wanxiang keys=pinyin title="万象 without 长句增强, full pinyin" ;;
     ice) root=new-ice schema=momonga_ice keys=pinyin title="雾凇 as 小飞鼠 ships it, full pinyin" ;;
     nova-a) root=nova-a schema=wanxiang_pro keys=zrm title="万象 pro 18.1.8 自然码 with the grammar model, typed in 自然码" ;;
     wanxiang-gram-zrm) root=zrm schema=wanxiang keys=zrm title="小飞鼠 with 长句增强 and 拼音方式 自然码, typed in 自然码" ;;
     wanxiang-gram-sep) root=new-with-model schema=wanxiang keys=pinyin sep=auto
-                       title="小飞鼠 2.0 as it ships, typed with ' before syllables that start with a, o or e" ;;
+                       title="小飞鼠 as the app installs it, typed with ' before syllables that start with a, o or e" ;;
     lm) root=lm schema=wanxiang keys=pinyin title="小飞鼠 2.1: 长句增强 with GPT-2 reranking, without the text before the cursor" ;;
     lm-context) root=lm schema=wanxiang keys=pinyin context=lm_rerank_context
                 title="小飞鼠 2.1: 长句增强 with GPT-2 reranking, with the text before the cursor" ;;

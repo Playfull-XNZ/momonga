@@ -256,7 +256,7 @@ def answers(path):
 def report(a):
     score = load_scorer(a.nova)
     rows = score.load_data(a.data or os.path.join(a.nova, "data", "nova-eval.tsv"))
-    # What each setup changes against 小飞鼠 2.0, sentence by sentence, when it is in the same folder.
+    # What each setup changes against wanxiang-gram, sentence by sentence, when it is in the same folder.
     baseline_path = os.path.join(a.dist, "wanxiang-gram", "out.tsv")
     baseline = answers(baseline_path) if os.path.exists(baseline_path) else {}
     setups = []
@@ -371,8 +371,8 @@ def report(a):
                                                   for low, high in LENGTHS) + " |")
     if any("versus" in s for s in setups):
         out += ["", "## Compared with wanxiang-gram, normalized", "",
-                "Sentences whose answer differs from wanxiang-gram's (小飞鼠 2.0), and how many of those this setup "
-                "gets right that wanxiang-gram got wrong (fixed), or the other way round (broken).", "",
+                "Sentences whose answer differs from wanxiang-gram's, and how many of those this setup gets right "
+                "that wanxiang-gram got wrong (fixed), or the other way round (broken).", "",
                 "| Setup | Sentences compared | Answers changed | Fixed | Broken | Net |", "|---|---|---|---|---|---|"]
         for s in setups:
             v = s.get("versus")
