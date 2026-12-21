@@ -86,6 +86,9 @@ struct LocalASRTests {
       try LocalASRWorker(python: python, script: script, path: scenario, family: .qwen3ASR, request: request, timeout: timeout)
     }
     let start = ProcessInfo.processInfo.systemUptime
+    // The wait for a recording's text grows with it: two minutes were too few for ten of speech.
+    precondition(LocalASRWorker.patience(audioBytes: 0) == 120)
+    precondition(LocalASRWorker.patience(audioBytes: 10 * 60 * 32_000) == 120 + 600)
     rejected { _ = try worker("no-handshake", timeout: 0.6) }
     rejected { _ = try worker("invalid-handshake") }
     let stuck = try worker("no-response")

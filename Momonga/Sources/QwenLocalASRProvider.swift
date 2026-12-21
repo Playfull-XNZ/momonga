@@ -1186,9 +1186,15 @@ final class LocalASRWorker {
     }
   }
 
+  /// The longest to wait for a recording's text: two minutes plus its own length (16 kHz, 16-bit
+  /// mono). An M4 takes about two and a half minutes for ten minutes of speech, and slower Macs
+  /// take longer; giving up on them would lose the whole recording.
+  static func patience(audioBytes: Int) -> TimeInterval { 120 + Double(audioBytes) / 32_000 }
+
   func transcribe(_ file: URL, context: String, request: LocalASRRequest,
-                  timeout: TimeInterval = 120) throws -> String {
-    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+                  timeout: TimeInterval? = nil) throws -> String {
+    let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    let deadline = ProcessInfo.processInfo.systemUptime + (timeout ?? Self.patience(audioBytes: bytes))
     var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context])
     message.append(10)
     try message.withUnsafeBytes { raw in
