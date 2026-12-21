@@ -592,8 +592,18 @@ final class SquirrelDictationBridge {
   }
 
 
-  private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
+  private func handle(_ req: IMKRequest, socket: IMKSocket, reply respond: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
+    // The developer edition logs every request with its result and time, never its text.
+    let started = ProcessInfo.processInfo.systemUptime
+    let reply: Reply = { result in
+      #if IMK_BRIDGE_TESTS
+      dispatchPrecondition(condition: .onQueue(.main))
+      #endif
+      let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+      DeveloperLog.log("bridge", "\(req.operation) \(result.ok ? "ok" : "failed") \(result.reason) \(ms) ms")
+      respond(result)
+    }
     if req.operation == .canInterrupt {
       // No client calls, input text or session mutations in a maintenance probe.
       reply(maintenanceBlocked() || hasPendingInput ? .failure("input_busy") : IMKReply())

@@ -14,7 +14,7 @@ cleanup() {
 }
 trap cleanup EXIT
 swiftc -D IMK_BRIDGE_TESTS \
-  MomongaIME/sources/{IMKTransport,DictationDelivery,SquirrelDictationBridge}.swift \
+  MomongaIME/sources/{IMKTransport,DictationDelivery,DeveloperLog,SquirrelDictationBridge}.swift \
   Tests/IMK/{TestEnvironment,BridgeTests,BridgeProperties}.swift -o "$root/probe"
 mkdir "$root/properties"
 "$root/probe" "$root/properties" local properties

@@ -144,6 +144,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    DeveloperLog.log("app", "stop")
+    DeveloperFiles.shared?.flush(wait: true)
     deferredRetryWork?.cancel()
     deferredRetryWork = nil
     deferredDeployment = nil
@@ -641,6 +643,7 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
   let messageValue = messageValueC.map { String(cString: $0) }
 
   if messageType == "deploy", let messageValue {
+    DispatchQueue.main.async { DeveloperLog.log("rime", "deployment \(messageValue)") }
     let request = delegate.deploymentEvents.observe(messageValue)
     DispatchQueue.main.async {
       let suppressed = delegate.suppressDeployNotifications

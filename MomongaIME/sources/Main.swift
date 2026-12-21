@@ -196,6 +196,7 @@ struct SquirrelApp {
       let delegate = SquirrelApplicationDelegate()
       app.delegate = delegate
       app.setActivationPolicy(.accessory)
+      DeveloperFiles.start()
       let server = IMKServer(name: connectionName, bundleIdentifier: main.bundleIdentifier!)
 
       // Start the dictation bridge socket early before heavy Rime maintenance so v2.sock is
@@ -215,6 +216,9 @@ struct SquirrelApp {
       delegate.startRime(fullCheck: false, skipMaintenance: problematic)
       delegate.loadSettings()
       print(problematic ? "Momonga input method started (safe mode)." : "Momonga input method started.")
+      let version = main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+      let build = main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+      DeveloperLog.log("app", "start \(version) (\(build))\(problematic ? " in safe mode" : "")")
 
       withExtendedLifetime(server) {
         app.run()

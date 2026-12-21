@@ -1,0 +1,371 @@
+import AppKit
+import Carbon
+
+// The developer edition's typing record, driven through the real controller and Rime.
+extension SquirrelInputController {
+  private struct Recording {
+    let root: URL
+    var files: DeveloperFiles { DeveloperFiles.shared! }
+
+    init(_ name: String, typing: Bool = true) {
+      root = SquirrelApp.userDir.appending(components: "developer-\(name)", "Developer")
+      try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
+      try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      setSwitch(typing)
+      DeveloperFiles.shared = DeveloperFiles(root: root)
+      TypingRecorder.shared = TypingRecorder(files: DeveloperFiles.shared!)
+    }
+
+    func setSwitch(_ on: Bool) {
+      let url = root.appending(component: "recording.json")
+      try! Data("{\"typing\": \(on), \"logs\": \(on)}".utf8).write(to: url)
+      // A new modification date, even within the same second.
+      try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(Double.random(in: 1...1000))],
+                                             ofItemAtPath: url.path)
+    }
+
+    /// Every line written so far, parsed one by one.
+    func events() -> [[String: Any]] {
+      DeveloperFiles.shared?.flush(wait: true)
+      let folder = root.appending(component: "Typing")
+      guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [] }
+      return names.sorted().flatMap { name -> [[String: Any]] in
+        let text = try! String(contentsOf: folder.appending(component: name), encoding: .utf8)
+        return text.split(separator: "\n").map {
+          try! JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+        }
+      }.filter { !["start", "mode"].contains($0["k"] as? String) }
+    }
+
+    func logText() -> String {
+      DeveloperFiles.shared?.flush(wait: true)
+      let folder = root.appending(component: "Logs")
+      let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+      return names.map { try! String(contentsOf: folder.appending(component: $0), encoding: .utf8) }.joined()
+    }
+  }
+
+  static func checkTypingRecord(_ panel: SquirrelPanel) {
+    defer { DeveloperFiles.shared = nil; TypingRecorder.shared = nil; IMKTestEnvironment.secure = false }
+    let space = UInt16(kVK_Space), back = UInt16(kVK_Delete)
+    var previous: (IMKTextInput, SquirrelInputController)?
+    defer { previous.map { $0.1.deactivateServer($0.0) } }
+    func field() -> (IMKTextInput, SquirrelInputController) {
+      previous.map { $0.1.deactivateServer($0.0) }
+      let f = IMKTextInput()
+      f.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+      f.bundle = "com.example.editor"
+      let c = make(f)
+      c.activateServer(f)
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+      previous = (f, c)
+      return (f, c)
+    }
+    func type(_ c: SquirrelInputController, _ letters: String) {
+      for l in letters { precondition(c.key(String(l))) }
+    }
+    func picks(_ e: [String: Any]) -> [[String: Any]] { e["picks"] as! [[String: Any]] }
+
+    var rec = Recording("main")
+    var (f, c) = field()
+    // First candidate by Space, second by digit, third by a click.
+    type(c, "xu")
+    let items = c.gridItems.map(\.text)
+    precondition(items.count >= 3 && c.key(" ", code: space))
+    type(c, "xu"); precondition(c.key("2"))
+    type(c, "xu"); precondition(c.selectGlobalCandidate(c.gridItems[2].globalIndex))
+    var e = rec.events()
+    precondition(e.count == 3 && e.allSatisfy { $0["k"] as? String == "commit" && $0["app"] as? String == "com.example.editor" })
+    for (i, how) in ["space", "digit", "click"].enumerated() {
+      precondition(e[i]["how"] as? String == how && e[i]["text"] as? String == items[i] && e[i]["input"] as? String == "xu")
+      let p = picks(e[i])
+      precondition(p.count == 1 && p[0]["rank"] as? Int == i && p[0]["input"] as? String == "xu")
+      precondition((p[0]["seen"] as! [String]) == Array(items.prefix(10)) && p[0]["wait"] is Int)
+      precondition(e[i]["keys"] as? Int == 2 && e[i]["back"] as? Int == 0 && e[i]["ms"] is Int && e[i]["slowest"] is Int)
+    }
+    precondition(f.inserts == Array(items.prefix(3)))
+
+    // A sentence in two parts: the first word by a click, the rest by Space.
+    rec = Recording("parts")
+    (f, c) = field()
+    type(c, "mingtian")
+    let ming = c.gridItems.first { $0.text == "明" }!
+    precondition(c.selectGlobalCandidate(ming.globalIndex) && c.hasActiveComposition)
+    precondition(c.key(" ", code: space))
+    e = rec.events()
+    precondition(e.count == 1 && e[0]["text"] as? String == "明天" && e[0]["input"] as? String == "mingtian")
+    var p = picks(e[0])
+    precondition(p.count == 2 && p[0]["text"] as? String == "明" && p[0]["input"] as? String == "ming")
+    precondition(p[1]["text"] as? String == "天" && p[1]["input"] as? String == "tian" && p[1]["rank"] as? Int == 0)
+
+    // A pick from the expanded grid, past the first ten.
+    rec = Recording("grid")
+    (f, c) = field()
+    type(c, "xu")
+    c.toggleCapsuleExpand()
+    precondition(c.gridItems.count > 20)
+    let far = c.gridItems[20]
+    precondition(c.selectGlobalCandidate(far.globalIndex))
+    e = rec.events()
+    p = picks(e[0])
+    precondition(p[0]["rank"] as? Int == 20 && (p[0]["seen"] as! [String]).count == 11 && (p[0]["seen"] as! [String]).last == far.text)
+
+    // Punctuation commits the first word with the mark.
+    rec = Recording("punctuation")
+    (f, c) = field()
+    type(c, "xu"); precondition(c.key(";"))
+    e = rec.events()
+    precondition(e.count == 1 && e[0]["how"] as? String == "punctuation" && e[0]["text"] as? String == "一；")
+    precondition(picks(e[0]).map { $0["text"] as! String } == ["一"])
+
+    // Return puts letters in as letters. With a digit among them, only the length is kept.
+    rec = Recording("letters")
+    (f, c) = field()
+    type(c, "xu"); precondition(c.key("\r", code: UInt16(kVK_Return)))
+    type(c, "fan12"); precondition(c.key("\r", code: UInt16(kVK_Return)))
+    precondition(f.inserts == ["xu", "fan12"])
+    e = rec.events()
+    precondition(e[0]["how"] as? String == "letters" && e[0]["text"] as? String == "xu" && e[0]["picks"] == nil)
+    precondition(e[1]["how"] as? String == "letters" && e[1]["length"] as? Int == 5 && e[1]["text"] == nil && e[1]["input"] == nil)
+
+    // Escape, Backspace to nothing and leaving the field.
+    rec = Recording("cancel")
+    (f, c) = field()
+    type(c, "xu"); precondition(c.key("\u{1b}", code: UInt16(kVK_Escape)) && !c.hasActiveComposition)
+    type(c, "x"); precondition(c.key("\u{7f}", code: back) && !c.hasActiveComposition)
+    type(c, "xu"); c.deactivateServer(f)
+    e = rec.events()
+    precondition(e.count == 3)
+    precondition(e[0]["k"] as? String == "cancel" && e[0]["by"] as? String == "escape" && e[0]["input"] as? String == "xu")
+    precondition((e[0]["seen"] as! [String]).first == "一", "\(e[0])")
+    precondition(e[1]["k"] as? String == "cancel" && e[1]["by"] as? String == "backspace" && e[1]["input"] as? String == "x")
+    precondition(e[2]["k"] as? String == "commit" && e[2]["how"] as? String == "blur" && e[2]["text"] as? String == "xu")
+    let log = rec.logText()
+    precondition(log.contains(" focus activate com.example.editor\n") && log.contains(" focus deactivate com.example.editor\n"))
+    precondition(!log.contains("xu"))
+
+    // Delete and retype, part of a word deleted, ⌘Z.
+    rec = Recording("edits")
+    (f, c) = field()
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    precondition(!c.key("\u{7f}", code: back))
+    type(c, "xu"); precondition(c.key("2"))
+    type(c, "mingtian"); precondition(c.key(" ", code: space))
+    precondition(!c.key("\u{7f}", code: back))
+    precondition(!c.key("\r", code: UInt16(kVK_Return)))
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    precondition(!c.key("z", flags: .command))
+    e = rec.events().filter { $0["k"] as? String == "edit" }
+    precondition(e.count == 3, "\(e)")
+    precondition(e[0]["deleted"] as? String == "一" && e[0]["input"] as? String == "xu" && e[0]["then"] as? String == "丁")
+    precondition(e[0]["source"] as? String == "typing" && e[0]["after"] is Int)
+    precondition(e[1]["deleted"] as? String == "天" && e[1]["input"] as? String == "mingtian" && e[1]["then"] == nil)
+    precondition(e[2]["key"] as? String == "⌘Z" && e[2]["deleted"] == nil)
+
+    // Wanxiang's next-word suggestions are commits with an empty input.
+    rec = Recording("suggestion")
+    (f, c) = field()
+    let recorder = TypingRecorder.shared!
+    recorder.shown([CapsuleCandidateItem(globalIndex: 0, text: "的"), CapsuleCandidateItem(globalIndex: 1, text: "了")])
+    recorder.committed(c, text: "了")
+    e = rec.events()
+    precondition(e.count == 1 && e[0]["input"] as? String == "" && e[0]["how"] as? String == "click")
+    precondition(picks(e[0])[0]["rank"] as? Int == 1 && picks(e[0])[0]["input"] as? String == "")
+
+    // A dictation, corrected by Backspace, and later changed in place.
+    rec = Recording("dictation")
+    (f, c) = field()
+    f.documentLength = 3
+    guard case .sent = c.insertDictationText("你好", policy: .standard, beginWrite: { _ in true }, allowed: { true }) else {
+      preconditionFailure("dictation not sent")
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    precondition(!c.key("\u{7f}", code: back))
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    e = rec.events()
+    precondition(e[0]["k"] as? String == "dictation" && e[0]["text"] as? String == "你好")
+    let edit = e.first { $0["k"] as? String == "edit" }!
+    precondition(edit["deleted"] as? String == "好" && edit["then"] as? String == "一" && edit["source"] as? String == "dictation")
+    rec = Recording("dictation-later")
+    (f, c) = field()
+    f.documentLength = 3
+    guard case .sent = c.insertDictationText("你好", policy: .standard, beginWrite: { _ in true }, allowed: { true }) else {
+      preconditionFailure("dictation not sent")
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    f.documentLength = 4
+    f.readback = { range in range.location == 1 ? String("你们好".prefix(range.length)) : nil }
+    c.deactivateServer(f)
+    e = rec.events().filter { $0["k"] as? String == "dictation-edit" }
+    precondition(e.count == 1 && e[0]["before"] as? String == "你好" && e[0]["now"] as? String == "你们好", "\(e)")
+
+    // Secure input: nothing.
+    rec = Recording("secure")
+    (f, c) = field()
+    IMKTestEnvironment.secure = true
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    type(c, "xu"); precondition(c.key("\u{1b}", code: UInt16(kVK_Escape)))
+    IMKTestEnvironment.secure = false
+    type(c, "xu"); IMKTestEnvironment.secure = true; precondition(c.key(" ", code: space))
+    IMKTestEnvironment.secure = false
+    precondition(rec.events().isEmpty && f.inserts.count == 2)
+    precondition(rec.logText().contains(" secure secure input on\n") && rec.logText().contains(" secure secure input off\n"))
+
+    // The switch goes off, the folder goes away or turns read-only: typing goes on and nothing comes back.
+    rec = Recording("off")
+    (f, c) = field()
+    rec.setSwitch(false)
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    precondition(rec.events().isEmpty)
+    rec = Recording("gone")
+    (f, c) = field()
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    try! FileManager.default.removeItem(at: rec.root)
+    rec.files.flush(wait: true)
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    rec.files.flush(wait: true)
+    precondition(!FileManager.default.fileExists(atPath: rec.root.path) && f.inserts == ["一", "一"])
+    rec = Recording("read-only")
+    (f, c) = field()
+    precondition(chmod(rec.root.path, 0o500) == 0)
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    precondition(rec.events().isEmpty && f.inserts == ["一"])
+    precondition(chmod(rec.root.path, 0o700) == 0)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    let written = rec.events()
+    precondition(written.count == 1 && rec.logText().contains("could not be written"))
+    var info = stat()
+    precondition(stat(rec.root.appending(component: "Typing").path, &info) == 0 && info.st_mode & 0o777 == 0o700)
+    let day = try! FileManager.default.contentsOfDirectory(atPath: rec.root.appending(component: "Typing").path)[0]
+    precondition(stat(rec.root.appending(components: "Typing", day).path, &info) == 0 && info.st_mode & 0o777 == 0o600)
+
+    // The public build: a switch that says yes changes nothing.
+    rec = Recording("public")
+    DeveloperFiles.shared = nil
+    TypingRecorder.shared = nil
+    (f, c) = field()
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    c.deactivateServer(f)
+    precondition(try! FileManager.default.contentsOfDirectory(atPath: rec.root.path) == ["recording.json"])
+    print("Typing record: picks, cancels, edits, dictation, secure input, switch and public build passed")
+  }
+}
+
+extension SquirrelInputController {
+  /// With a real scheme: what recording costs per key, 英 mode, and records that match the typing.
+  @MainActor static func measureTypingRecord(_ panel: SquirrelPanel, scheme: String) {
+    defer { DeveloperFiles.shared = nil; TypingRecorder.shared = nil }
+    let on = Recording("cost-on"), off = Recording("cost-off", typing: false)
+    let onFiles = DeveloperFiles(root: on.root), offFiles = DeveloperFiles(root: off.root)
+    precondition(onFiles.typing && !offFiles.typing)
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    defer { c.deactivateServer(field) }
+    func use(_ files: DeveloperFiles) {
+      DeveloperFiles.shared = files
+      TypingRecorder.shared = TypingRecorder(files: files)
+      c.activateServer(field)
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    }
+    let words = ["nihao", "shijie", "women", "mingtian", "gongyuan"]
+    var samples: [Bool: [UInt64]] = [true: [], false: []]
+    var expected: [(String, String)] = []
+    for round in 0..<12 {
+      for recording in round % 2 == 0 ? [false, true] : [true, false] {
+        use(recording ? onFiles : offFiles)
+        for word in words {
+          for letter in word {
+            let start = DispatchTime.now().uptimeNanoseconds
+            precondition(c.key(String(letter)))
+            samples[recording]!.append(DispatchTime.now().uptimeNanoseconds - start)
+          }
+          let first = c.gridRows.first!.items.first!.text
+          let start = DispatchTime.now().uptimeNanoseconds
+          precondition(c.key(" ", code: UInt16(kVK_Space)))
+          samples[recording]!.append(DispatchTime.now().uptimeNanoseconds - start)
+          if recording { expected.append((word, first)) }
+        }
+        c.deactivateServer(field)
+      }
+    }
+    func median(_ v: [UInt64]) -> Double { Double(v.sorted()[v.count / 2]) / 1000 }
+    let cost = median(samples[true]!) - median(samples[false]!)
+    print("Typing record \(scheme): per key median on=\(median(samples[true]!)) off=\(median(samples[false]!)) cost=\(cost) us")
+    precondition(cost < 100, "Recording costs \(cost) us per key")
+
+    DeveloperFiles.shared = onFiles
+    onFiles.flush(wait: true)
+    let commits = on.events().filter { $0["k"] as? String == "commit" }
+    precondition(commits.count == expected.count)
+    for (event, (word, first)) in zip(commits, expected) {
+      let picks = event["picks"] as! [[String: Any]]
+      precondition(event["input"] as? String == word && event["text"] as? String == first && event["how"] as? String == "space")
+      precondition(picks.count == 1 && picks[0]["rank"] as? Int == 0 && picks[0]["input"] as? String == word)
+      precondition(event["schema"] as? String == c.schemaId && event["keys"] as? Int == word.count)
+    }
+    precondition(!FileManager.default.fileExists(atPath: off.root.appending(component: "Typing").path))
+
+    // 英 mode: letters are only counted.
+    let english = Recording("english-\(scheme)")
+    use(english.files)
+    sharedRimeAPI.set_option(c.session, "ascii_mode", true)
+    for letter in "hello" { precondition(!c.key(String(letter))) }
+    c.deactivateServer(field)
+    let events = english.events()
+    precondition(events.count == 1 && events[0]["k"] as? String == "english" && events[0]["keys"] as? Int == 5, "\(events)")
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    print("Typing record \(scheme): records match the typing, 英 mode only counted")
+  }
+}
+
+extension SquirrelInputController {
+  /// Random keys and clicks with recording on: never a trap, every line parses, and each
+  /// commit's picks joined together are its text or the start of it.
+  static func checkTypingRecordRandom(_ panel: SquirrelPanel) {
+    defer { DeveloperFiles.shared = nil; TypingRecorder.shared = nil }
+    let rec = Recording("random")
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    defer { c.deactivateServer(field) }
+    var seed = UInt64(ProcessInfo.processInfo.environment["TYPING_SEED"] ?? "") ?? UInt64.random(in: 1...UInt64.max)
+    print("Typing record random seed: \(seed)")
+    func next(_ n: Int) -> Int {
+      seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+      return Int(seed % UInt64(n))
+    }
+    let letters = Array("xumingtianzaoshangwoyiqufan'")
+    for _ in 0..<300 {
+      c.activateServer(field)
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+      for _ in 0..<(4 + next(20)) {
+        switch next(12) {
+        case 0...5: _ = c.key(String(letters[next(letters.count)]))
+        case 6: _ = c.key("\u{7f}", code: UInt16(kVK_Delete))
+        case 7: _ = next(2) == 0 ? c.key("\u{F702}", code: UInt16(kVK_LeftArrow)) : c.key("\u{F703}", code: UInt16(kVK_RightArrow))
+        case 8: _ = c.key(String(1 + next(9)))
+        case 9:
+          if !c.gridItems.isEmpty { _ = c.selectGlobalCandidate(c.gridItems[next(c.gridItems.count)].globalIndex) }
+        case 10: _ = c.key(" ", code: UInt16(kVK_Space))
+        default:
+          let keys: [(String, Int)] = [("\u{1b}", kVK_Escape), (";", 0), (",", 0), ("\r", kVK_Return), ("=", 0)]
+          let (value, code) = keys[next(keys.count)]
+          _ = c.key(value, code: UInt16(code))
+        }
+      }
+      c.deactivateServer(field)
+    }
+    let events = rec.events()
+    let commits = events.filter { $0["k"] as? String == "commit" }
+    precondition(commits.count > 100 && events.contains { $0["k"] as? String == "cancel" })
+    for e in commits {
+      guard let picks = e["picks"] as? [[String: Any]] else { continue }
+      let joined = picks.map { $0["text"] as! String }.joined()
+      let text = e["text"] as! String
+      precondition(!picks.isEmpty && (joined == text || text.hasPrefix(joined)), "\(e)")
+    }
+    print("Typing record random: \(commits.count) commits, \(events.count) lines, picks match the text")
+  }
+}
