@@ -50,8 +50,7 @@ for line in sys.stdin:
         heard = {'vocabulary-echo': (context, ''),
                  'vocabulary-homophone': ('请邝翊珩来会议室。', '请况一恒来会议室。'),
                  'vocabulary-short': ('Nuvolink.', 'Newvelink.'),
-                 'vocabulary-sentence': ('下午三点请邝翊珩来会议室，一起过一下预算。', 'read twice'),
-                 'vocabulary-long': ('got the words', 'long recording')}[scenario]
+                 'vocabulary-sentence': ('下午三点请邝翊珩来会议室，一起过一下预算。', 'read twice')}[scenario]
         print(json.dumps({"text": heard[0] if context else heard[1]}), flush=True)
         continue
     print(json.dumps({"text": scenario if scenario.startswith("replacement-") else "ready"}), flush=True)

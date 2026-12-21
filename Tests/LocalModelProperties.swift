@@ -456,14 +456,11 @@ extension QwenMLXWorkerManager {
     let prompt = QwenVocabulary.prompt(terms)
     precondition(prompt == "以下是可能出现的词：小飞鼠、Momonga、邝翊珩、Nuvolink。", prompt)
     let manager = QwenMLXWorkerManager()
-    let long = root.appendingPathComponent("long.wav")
-    try Data(count: 44 + (QwenVocabulary.maxSeconds + 1) * 32_000).write(to: long)
     let cases: [(scenario: String, text: String, sent: [String])] = [
       ("vocabulary-echo", "", [prompt, ""]),
       ("vocabulary-homophone", "请邝翊珩来会议室。", [prompt, ""]),
       ("vocabulary-short", "Nuvolink.", [prompt, ""]),
       ("vocabulary-sentence", "下午三点请邝翊珩来会议室，一起过一下预算。", [prompt]),
-      ("vocabulary-long", "long recording", [""]),
     ]
     for item in cases {
       let path = root.appendingPathComponent(item.scenario)
@@ -472,7 +469,7 @@ extension QwenMLXWorkerManager {
       let request = LocalASRRequest()
       manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
       let text = try await manager.transcribeInstalled(
-        wavURL: item.scenario == "vocabulary-long" ? long : root.appendingPathComponent("fixture.wav"), model: model,
+        wavURL: root.appendingPathComponent("fixture.wav"), model: model,
         path: path.path, python: python, family: .qwen3ASR, context: prompt, terms: terms, request: request,
         script: { script })
       precondition(text == item.text, "\(item.scenario) returned \(text)")
@@ -494,9 +491,6 @@ extension QwenVocabulary {
     // The defaults fit, the empty dictionary sends nothing.
     precondition(prompt(terms(AppSettings.defaultPersonalTerms)) == "以下是可能出现的词：小飞鼠、Momonga。")
     precondition(terms([]).isEmpty && prompt([]).isEmpty)
-    // Two minutes of 16 kHz 16-bit mono after the WAV header take the words, a second more doesn't.
-    precondition(takesWords(audioBytes: 0) && takesWords(audioBytes: 44 + maxSeconds * 32_000))
-    precondition(!takesWords(audioBytes: 44 + maxSeconds * 32_000 + 32_000))
     // A word longer than the room left is passed over, and older words still fit.
     let long = String(repeating: "长", count: maxCharacters)
     precondition(terms(["旧词", "Momonga", long]) == ["旧词", "Momonga"])

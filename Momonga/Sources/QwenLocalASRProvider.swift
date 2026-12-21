@@ -1264,14 +1264,6 @@ enum QwenVocabulary {
   /// The whole line, lead and final 。 included.
   static let maxCharacters = 150
   static let lead = "以下是可能出现的词："
-  /// The longest recording that gets the words. With them, a whole 5-minute and a 10-minute test
-  /// recording lost about three quarters and two fifths of their text (the first came back as its
-  /// first minute and an invented ending); 3-minute and shorter ones lost none.
-  static let maxSeconds = 120
-
-  /// Whether a recording of `audioBytes` (16 kHz, 16-bit mono) is short enough for the words.
-  static func takesWords(audioBytes: Int) -> Bool { audioBytes <= maxSeconds * 32_000 + 44 }
-
   /// The newest words that fit, in dictionary order. Words are appended as they are added, so the
   /// end of the list is what was taught most recently. A word too long for the space left is
   /// skipped, and older, shorter words can still fit.
@@ -1450,17 +1442,12 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
                                          context: context, terms: qwenTerms, request: request)
   }
 
-  /// One recording through `worker`. `terms` are the Qwen words that `context` names; a recording
-  /// too long for them goes without. When Qwen's text may be the words read back, the recording is
-  /// read once more without them, and the second reading wins unless both sound alike (then the
-  /// first keeps the dictionary's spelling).
+  /// One recording through `worker`. `terms` are the Qwen words that `context` names. When Qwen's
+  /// text may be the words read back, the recording is read once more without them, and the second
+  /// reading wins unless both sound alike (then the first keeps the dictionary's spelling).
   static func read(_ wavURL: URL, with worker: LocalASRWorker, context: String, terms: [String],
                    request: LocalASRRequest) throws -> String {
     guard !terms.isEmpty else { return try worker.transcribe(wavURL, context: context, request: request) }
-    let bytes = (try? wavURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-    guard QwenVocabulary.takesWords(audioBytes: bytes) else {
-      return try worker.transcribe(wavURL, context: "", request: request)
-    }
     let text = try worker.transcribe(wavURL, context: context, request: request)
     guard QwenVocabulary.mayEcho(text, terms: terms) else { return text }
     let plain = try worker.transcribe(wavURL, context: "", request: request)
