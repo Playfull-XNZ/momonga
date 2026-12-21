@@ -243,9 +243,6 @@ final class RimeConfigManager: Sendable {
 
   /// 鼠须管 keeps its settings and learned words in the same Rime folder as Momonga.
   static let squirrelBundleID = "im.rime.inputmethod.Squirrel"
-  static let squirrelWarning = L(
-    "这台 Mac 上还装着鼠须管，它和小飞鼠共用同一份输入设置和学习记录，同时使用会互相覆盖。请只保留一个：改用小飞鼠的话，在“系统设置 → 键盘 → 输入法”里移除鼠须管，再把它移到废纸篓。",
-    "Squirrel is also installed on this Mac. It shares input settings and learned words with Momonga, so using both makes them overwrite each other. Keep only one: to use Momonga, remove Squirrel in System Settings → Keyboard → Input Sources, then move it to the Trash.")
 
   /// The installed 鼠须管, found by its bundle identifier whatever the app is called,
   /// in the user's or the system's Input Methods folder.
