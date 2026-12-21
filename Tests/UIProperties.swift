@@ -2683,7 +2683,30 @@ enum UIProperties {
     precondition(download.step == .download && download.text.contains("1.7"), download.text)
     // Apple's engine misses its language pack, not the local model.
     let pack = status(readiness: .needsDownload(size: nil))
-    precondition(pack.step == .download && pack.text == L("下载语言包", "Install Language"), pack.text)
+    precondition(pack.step == .download && pack.text == L("需要语言包", "Language pack needed"), pack.text)
+    // The page says what is missing and the button names the step, without repeating its verb.
+    // The sidebar has no button, so it names the step itself and reads differently.
+    let wanting: [(mic: AVAuthorizationStatus, inUse: Bool, readiness: DictationReadiness)] = [
+      (.notDetermined, false, .ready), (.denied, false, .ready), (.authorized, true, .ready),
+      (.authorized, false, .needsKey(.recognition)), (.authorized, false, .needsKey(.polish)),
+      (.authorized, false, .needsSignIn), (.authorized, false, .needsDownload(size: "约 1.6 GB")),
+      (.authorized, false, .needsDownload(size: nil)), (.authorized, false, .unsupported),
+    ]
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      for (mic, inUse, readiness) in wanting {
+        let line = status(mic: mic, inUse: inUse, readiness: readiness)
+        let button = line.stepTitle!
+        let verb = language == .en ? String(button.split(separator: " ")[0]) : String(button.prefix(2))
+        precondition(!line.text.localizedCaseInsensitiveContains(verb), "“\(line.text)” repeats [\(button)]")
+        if readiness != .ready { precondition(line.text != readiness.message, line.text) }
+      }
+      for mic in [AVAuthorizationStatus.notDetermined, .denied] {
+        precondition(status(mic: mic).text != SidebarNotice.dictation(conflicts: 0, of: 1, microphone: mic, readiness: .ready)!.text)
+      }
+    }
+    L10n.shared.apply(preference: saved)
     precondition(status(readiness: .downloading(percent: 40)).tone == .working)
     precondition(status(readiness: .unsupported).step == .show(.recognition))
     // The note about opening at login shows once, after what still needs doing. It no longer

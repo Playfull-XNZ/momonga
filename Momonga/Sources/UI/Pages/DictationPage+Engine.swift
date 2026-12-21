@@ -198,10 +198,10 @@ struct RecognitionSection: View {
       }
     } else if !apple.isInstalled(locale) {
       if standIn {
-        statusRow(.info, L("下载语言包后，可先用 Apple 本机听写", "Download a language to use Apple On-Device meanwhile"),
+        statusRow(.info, L("模型下载完成前，可先用 Apple 本机听写", "Apple On-Device can dictate until the model is ready"),
                   action: L("下载语言包", "Download Language")) { apple.install(localeID: locale) }
       } else {
-        statusRow(.attention, DictationReadiness.needsDownload(size: nil).message, action: L("下载", "Download")) {
+        statusRow(.attention, DictationStatus.statement(.needsDownload(size: nil)), action: L("下载", "Download")) {
           apple.install(localeID: locale)
         }
       }
