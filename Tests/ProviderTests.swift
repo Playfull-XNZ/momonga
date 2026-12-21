@@ -181,6 +181,15 @@ enum ProviderTests {
     let mainLocal = ServiceChoice.engines.filter { $0.group == .local && !$0.isAdvanced }
     precondition(mainLocal.map(\.id) == ["apple", ServiceChoice.recommendedModelID] && mainLocal[1].isRecommended)
     precondition(ServiceChoice.engines.filter(\.isAdvanced).count == QwenModelOption.catalog.count - 1)
+    // History rows and the overlay call Apple's speech what the engine menu does.
+    var apple = AppSettings()
+    apple.chooseEngine("apple")
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      precondition(apple.activeASRDisplayName == apple.engineChoice.name, apple.activeASRDisplayName)
+    }
+    L10n.shared.apply(preference: saved)
     precondition(ServiceChoice.polishService("chatgpt")?.zh == "使用 ChatGPT 继续"
                  && ServiceChoice.polishService("chatgpt")?.en == "Continue with ChatGPT")
     precondition(ServiceChoice.engine("doubao")?.priceLabel == L("约 ¥0.017/分钟", "~¥0.017/min"))

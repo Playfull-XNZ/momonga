@@ -100,7 +100,7 @@ final class AppleSpeechModelManager: ObservableObject {
   func install(localeID: String) {
     guard activeInstallLocaleID == nil else { return }
     guard #available(macOS 26.0, *) else {
-      lastError = L("Apple 本地听写需要 macOS 26 或更高版本", "Apple Dictation requires macOS 26 or later")
+      lastError = L("Apple 本机听写需要 macOS 26 或更高版本", "Apple On-Device needs macOS 26 or later")
       return
     }
     lastError = nil
@@ -226,7 +226,7 @@ final class AppleLocalASRSession: ASRSession, @unchecked Sendable {
       throw NSError(
         domain: "MomongaAppleASR",
         code: -1,
-        userInfo: [NSLocalizedDescriptionKey: L("Apple 本地听写需要 macOS 26 或更高版本", "Apple Dictation requires macOS 26 or later")]
+        userInfo: [NSLocalizedDescriptionKey: L("Apple 本机听写需要 macOS 26 或更高版本", "Apple On-Device needs macOS 26 or later")]
       )
     }
     if Task.isCancelled || lock.withLock({ isCancelled }) {

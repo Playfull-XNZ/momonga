@@ -188,8 +188,8 @@ extension DictationCoordinator {
     if engineSettings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(engineSettings) {
       shortcutSession = .idle
       audioGate.reset()
-      showFailure(L("请在“设置 › 听写 › 识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Settings › Dictation › Recognition."),
-                  title: L("本地模型不可用", "Model Unavailable"), fix: .recognition)
+      showFailure(L("请在“设置 › 听写 › 识别”中安装或选择一个可用的本机模型。", "Install or choose a model in Settings › Dictation › Recognition."),
+                  title: L("本机模型不可用", "Model Unavailable"), fix: .recognition)
       return
     }
 
@@ -597,7 +597,7 @@ extension DictationCoordinator {
 
     // Transition HUD to processing state immediately on release (including raw mode and local MLX cold start).
     let thinkingLabel: String? = (currentSettings.asrProvider == .qwenMLX && !QwenLocalModelManager.shared.workerLoaded)
-      ? L("正在加载本地模型…", "Loading local model…")
+      ? L("正在加载本机模型…", "Loading on-device model…")
       : nil
     hud.showPolishing(label: thinkingLabel, placement: currentSettings.hudScreenPlacement)
 

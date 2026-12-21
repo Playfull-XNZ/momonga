@@ -922,7 +922,7 @@ struct AppSettings: Codable, Equatable {
       if qwenModelID.lowercased().contains("whisper") { return "Whisper" }
       return "Qwen3-ASR"
     case .appleSpeech:
-      return L("Apple 本地听写", "Apple Dictation")
+      return L("Apple 本机听写", "Apple On-Device")
     }
   }
 

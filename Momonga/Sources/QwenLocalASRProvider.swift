@@ -103,7 +103,7 @@ enum LocalASRRuntime {
   }
 
   static var invalid: NSError {
-    UpdateArchive.error(L("本地模型或运行环境校验失败，请重新安装", "Local model or runtime verification failed. Reinstall the model."))
+    UpdateArchive.error(L("本机模型或运行环境校验失败，请重新安装", "On-device model or runtime verification failed. Reinstall the model."))
   }
 
   static var unreachable: NSError {
@@ -648,13 +648,13 @@ final class QwenLocalModelManager: ObservableObject {
     env["UV_NO_CONFIG"] = "1"
     env["UV_NO_PROGRESS"] = "1"
     let python = staging.appendingPathComponent("bin/python")
-    installPhase = L("配置本地运行环境…", "Setting up local runtime…")
+    installPhase = L("配置本机运行环境…", "Setting up on-device runtime…")
     installProgress = nil
     try await runSubprocess(
       executable: uv,
       arguments: ["venv", "--no-config", "--managed-python", "--relocatable", "--python", LocalASRRuntime.python, staging.path],
       environment: env,
-      errorPrefix: L("配置本地运行环境失败", "Failed to set up local runtime"),
+      errorPrefix: L("配置本机运行环境失败", "Failed to set up on-device runtime"),
       runID: runID
     )
     try Task.checkCancellation()
@@ -1133,7 +1133,7 @@ final class LocalASRRequest: @unchecked Sendable {
       try check()
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       if remaining <= 0 {
-        throw UpdateArchive.error(L("本地模型响应超时，请重试", "The local model timed out. Please try again."))
+        throw UpdateArchive.error(L("本机模型响应超时，请重试", "The on-device model timed out. Please try again."))
       }
       let status = poll(&descriptor, 1, max(1, Int32(min(50, remaining * 1000))))
       if status == 0 || (status < 0 && errno == EINTR) { continue }
@@ -1158,7 +1158,7 @@ final class LocalASRWorker {
   var processHandle: Process { process }
 
   static var exited: NSError {
-    UpdateArchive.error(L("本地模型进程意外退出，请重试", "The local model stopped unexpectedly. Please try again."))
+    UpdateArchive.error(L("本机模型进程意外退出，请重试", "The on-device model stopped unexpectedly. Please try again."))
   }
 
   init(python: String, script: URL, path: String, family: LocalMLXFamily,
@@ -1481,7 +1481,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     // Fail fast before recording if user has not explicitly installed the local model.
     let modelID = settings.qwenModelID
-    let displayTitle = QwenModelOption.option(for: modelID)?.title ?? L("本地模型", "Local Model")
+    let displayTitle = QwenModelOption.option(for: modelID)?.title ?? L("本机模型", "On-Device Model")
     let installed = await MainActor.run {
       let mgr = QwenLocalModelManager.shared
       return mgr.isInstalled(modelID)
