@@ -687,19 +687,6 @@ struct ValueStepper: View {
 
 // MARK: - Status vocabulary
 
-struct StatusDot: View {
-  let color: Color
-  var size: CGFloat = 7
-  var glow: Bool = true
-
-  var body: some View {
-    Circle()
-      .fill(color)
-      .frame(width: size, height: size)
-      .shadow(color: glow ? color.opacity(0.45) : .clear, radius: 2.5)
-  }
-}
-
 /// Vector Momonga head mark with animatable facial parameters.
 /// Default parameter values render the resting icon silhouette.
 struct MomongaLogoShape: Shape {
@@ -885,31 +872,6 @@ struct MomongaMark: View {
   }
 }
 
-struct StatusPill: View {
-  let text: String
-  let color: Color
-  var symbol: String? = nil
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.displayScale) private var displayScale
-
-  var body: some View {
-    let px = 1 / max(displayScale, 1)
-    HStack(spacing: 5) {
-      if let symbol {
-        Image(systemName: symbol).font(.system(size: 9.5, weight: .bold))
-      } else {
-        Circle().fill(color).frame(width: 6, height: 6)
-      }
-      Text(text).font(.system(size: 11, weight: .semibold))
-    }
-    .foregroundStyle(color)
-    .padding(.horizontal, 8.5)
-    .frame(height: 22)
-    .background(Capsule(style: .circular).fill(color.opacity(scheme == .dark ? 0.13 : 0.11)))
-    .overlay(Capsule(style: .circular).strokeBorder(color.opacity(scheme == .dark ? 0.24 : 0.18), lineWidth: px))
-  }
-}
-
 /// A new result owns its full display interval, even when its text repeats.
 @MainActor @Observable
 final class RowFeedback {
@@ -976,139 +938,6 @@ struct SelectionMark: View {
     }
     .frame(width: 16, height: 16)
     .animation(.snappy(duration: 0.18), value: selected)
-  }
-}
-
-/// Let the longest caption determine the height of every choice in the row.
-struct ChoiceTileRow<Content: View>: View {
-  @ViewBuilder let content: Content
-
-  var body: some View {
-    HStack(spacing: 12) { content }
-      .fixedSize(horizontal: false, vertical: true)
-  }
-}
-
-struct ChoiceTile: View {
-  let symbol: String
-  let title: String
-  let caption: String
-  let selected: Bool
-  let action: () -> Void
-  @State private var hovering = false
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.displayScale) private var displayScale
-
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  static func selectionAnimation(reduceMotion: Bool) -> Animation? {
-    reduceMotion ? nil : .snappy(duration: 0.2)
-  }
-
-  var body: some View {
-    let shape = RoundedRectangle(cornerRadius: Metrics.tileRadius, style: .continuous)
-    let px = 1 / max(displayScale, 1)
-    Button(action: action) {
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .top) {
-          Image(systemName: symbol)
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-            .frame(width: 28, height: 28)
-            .background(
-              Circle()
-                .fill(selected ? Color.accentColor.opacity(scheme == .dark ? 0.15 : 0.11) : Color.fillMedium)
-            )
-          Spacer(minLength: 4)
-          SelectionMark(selected: selected)
-        }
-        VStack(alignment: .leading, spacing: 2.5) {
-          Text(title)
-            .font(.system(size: 13.5, weight: .semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-          Text(caption)
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 12)
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background {
-        ZStack {
-          shape
-            .fill(selected ? Color.cardSelectedFill : Color.card)
-            .shadow(color: .cardShadow, radius: 1, y: 0.5)
-            .shadow(color: .cardShadow, radius: hovering ? 12 : 8, y: hovering ? 4 : 2)
-          if selected {
-            shape.fill(Color.accentColor.opacity(scheme == .dark ? 0.05 : 0.03))
-          } else if hovering {
-            shape.fill(Color.fillSubtle)
-          }
-        }
-      }
-      .overlay {
-        if selected {
-          shape.strokeBorder(
-            Color.accentColor.opacity(scheme == .dark ? 0.52 : 0.62),
-            lineWidth: 1.0
-          )
-        } else {
-          shape.strokeBorder(
-            hovering ? Color.cardBorderHover : Color.cardBorder,
-            lineWidth: px
-          )
-        }
-      }
-      .contentShape(shape)
-    }
-    .buttonStyle(.plain)
-    .accessibilityAddTraits(selected ? .isSelected : [])
-    .onHover { hovering = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
-    .animation(Self.selectionAnimation(reduceMotion: reduceMotion), value: selected)
-  }
-}
-
-/// Radio-style row inside a card.
-struct RadioRow: View {
-  let title: String
-  let detail: String
-  var badge: String? = nil
-  var leadingColumnWidth: CGFloat = 16
-  let selected: Bool
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 12) {
-        SelectionMark(selected: selected)
-          .frame(width: leadingColumnWidth, alignment: .center)
-        VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 6) {
-            Text(title).font(.rowTitle).foregroundStyle(.primary)
-            if let badge {
-              Text(badge)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .frame(height: 16)
-                .background(Capsule(style: .circular).fill(Color.fillMedium))
-            }
-          }
-          Text(detail).font(.rowDetail).foregroundStyle(.secondary)
-        }
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, Metrics.rowInset)
-      .padding(.vertical, 10)
-      .frame(minHeight: 50)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
   }
 }
 
@@ -1434,20 +1263,6 @@ struct ToolbarIconButton: View {
     .help(help)
     .accessibilityLabel(help)
     .onHover { hovering = $0 }
-  }
-}
-
-struct ToolbarMenuIcon: View {
-  let symbol: String
-  var size: ControlScale = .regular
-  @State private var hovering = false
-
-  var body: some View {
-    Image(systemName: symbol)
-      .font(.system(size: size == .mini ? 10.5 : 12.5, weight: .medium))
-      .foregroundStyle(hovering ? Color.primary : Color.secondary)
-      .modifier(ToolbarChrome(size: size, hovering: hovering))
-      .onHover { hovering = $0 }
   }
 }
 

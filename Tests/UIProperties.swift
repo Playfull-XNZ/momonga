@@ -406,31 +406,6 @@ enum UIProperties {
     print("Candidate preview: layouts passed")
   }
 
-  private struct TileBounds: NSViewRepresentable {
-    let probe: NSView
-    func makeNSView(context: Context) -> NSView { probe }
-    func updateNSView(_ view: NSView, context: Context) {}
-  }
-
-  @MainActor private static func choiceLayout(_ scheme: ColorScheme) {
-    let left = NSView(), right = NSView()
-    let row = ChoiceTileRow {
-      ChoiceTile(symbol: "cloud", title: L("云端", "Cloud"),
-                 caption: L("豆包、百炼或 OpenAI 兼容服务", "Doubao, DashScope, or OpenAI-compatible"),
-                 selected: true) {}
-        .background(TileBounds(probe: left))
-      ChoiceTile(symbol: "cpu", title: L("本地", "On-Device"),
-                 caption: L("仅在本机处理", "On this Mac"), selected: false) {}
-        .background(TileBounds(probe: right))
-    }.frame(width: 400).environment(\.colorScheme, scheme)
-    let host = NSHostingView(rootView: row)
-    host.frame.size = host.fittingSize
-    host.layoutSubtreeIfNeeded()
-    let a = left.convert(left.bounds, to: host), b = right.convert(right.bounds, to: host)
-    precondition(a.height > 0 && a.minY == b.minY && a.maxY == b.maxY && a.maxX < b.minX,
-                 "Wrapped captions must keep choice cards aligned: \(a), \(b)")
-  }
-
   @MainActor private static func renderedControls() {
     // The Go menu assigns ⌘1–⌘5 from declaration order: the sidebar's five pages, General last.
     precondition(StudioPage.allCases == [.input, .appearance, .dictionary, .dictation, .general])
@@ -463,7 +438,6 @@ enum UIProperties {
       owner.micAuthStatus = .authorized
       owner.settings.preferredMicUID = "desk"
       for scheme in [ColorScheme.light, .dark] {
-        choiceLayout(scheme)
         func fitting(_ view: some View) -> NSSize {
           NSHostingView(rootView: view.environment(\.locale, L10n.shared.locale)
             .environment(\.colorScheme, scheme)).fittingSize
@@ -483,9 +457,6 @@ enum UIProperties {
           let message = fitting(Text(copy).fixedSize(horizontal: false, vertical: true).frame(width: 260))
           precondition(message.width == 260 && (12...138).contains(message.height))
         }
-      }
-      for reduced in [false, true] {
-        precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
       }
       for state in LocalModelState.allCases {
         for option in QwenModelOption.catalog {

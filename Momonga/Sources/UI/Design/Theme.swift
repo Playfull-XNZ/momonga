@@ -17,7 +17,6 @@ enum Metrics {
   static let cardRadius: CGFloat = 16
   static let innerWellInset: CGFloat = 6
   static let innerWellRadius: CGFloat = 10
-  static let tileRadius: CGFloat = 14
   static let controlHeight: CGFloat = 30
   static let controlHeightCompact: CGFloat = 28
   static let controlHeightMini: CGFloat = 24
@@ -43,7 +42,6 @@ extension Color {
   static let card = Color(light: .white, dark: rgb(255, 255, 255, 0.048))
   static let cardBorder = Color(light: rgb(0, 0, 0, 0.085), dark: rgb(255, 255, 255, 0.10))
   static let cardBorderHover = Color(light: rgb(0, 0, 0, 0.13), dark: rgb(255, 255, 255, 0.15))
-  static let cardSelectedFill = Color(light: .white, dark: rgb(255, 255, 255, 0.072))
   static let cardShadow = Color(light: rgb(0, 0, 0, 0.045), dark: .clear)
   static let hairline = Color(light: rgb(0, 0, 0, 0.07), dark: rgb(255, 255, 255, 0.08))
   static let fillSubtle = Color(light: rgb(0, 0, 0, 0.032), dark: rgb(255, 255, 255, 0.045))
