@@ -184,6 +184,111 @@ struct RowDivider: View {
   }
 }
 
+// MARK: - Page parts shared by every settings page
+
+/// The page's one 高级 section, collapsed, at the bottom of the page. Its content is ordinary
+/// cards and sections. Offscreen renders open it through `expandAllSections`.
+struct AdvancedSection<Content: View>: View {
+  @ViewBuilder var content: () -> Content
+  @State private var expanded = false
+  @Environment(\.expandAllSections) private var expandAll
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    let open = expanded || expandAll
+    VStack(alignment: .leading, spacing: Metrics.sectionHeaderGap) {
+      Button {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { expanded.toggle() }
+      } label: {
+        HStack(spacing: 5) {
+          Text(L("高级", "Advanced"))
+            .font(.sectionTitle)
+          Image(systemName: "chevron.right")
+            .font(.system(size: 9.5, weight: .bold))
+            .rotationEffect(.degrees(open ? 90 : 0))
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 4)
+        .frame(minHeight: 22)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityValue(open ? L("已展开", "Expanded") : L("已收起", "Collapsed"))
+      if open {
+        VStack(alignment: .leading, spacing: Metrics.sectionGap) { content() }
+          .transition(.opacity)
+      }
+    }
+  }
+}
+
+/// A row that opens a sheet or a detail view: 「默认英文的应用 · 3 个 ›」.
+struct LinkRow: View {
+  let title: String
+  var value: String? = nil
+  var icon: String? = nil
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      SettingRow(title: title, icon: icon) {
+        HStack(spacing: 6) {
+          if let value {
+            Text(value)
+              .font(.rowTitle)
+              .foregroundStyle(.secondary)
+              .monospacedDigit()
+          }
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.tertiary)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+/// What is true now, plus at most one next step: 「使用中」, 「正在下载 42%」, 「下载失败」 [重试].
+/// Every page shows state with this, so the same state looks the same everywhere.
+struct StatusLine: View {
+  enum Tone { case ok, working, attention, info }
+
+  let tone: Tone
+  let text: String
+  var actionTitle: String? = nil
+  var action: (() -> Void)? = nil
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 6) {
+      mark.frame(width: 14)
+      Text(text)
+        .font(.rowDetail)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+      if let actionTitle, let action {
+        Spacer(minLength: 8)
+        Button(actionTitle, action: action)
+          .controlSize(.small)
+      }
+    }
+  }
+
+  @ViewBuilder private var mark: some View {
+    switch tone {
+    case .ok:
+      Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(Color.ok)
+    case .working:
+      ProgressView().controlSize(.mini)
+    case .attention:
+      Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Color.warn)
+    case .info:
+      Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(.secondary)
+    }
+  }
+}
+
 // MARK: - Rows
 
 struct RowIcon: View {
