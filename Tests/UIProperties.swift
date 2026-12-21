@@ -403,15 +403,6 @@ enum UIProperties {
       precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
-      // The practice page used to repeat the service name before its cloud destination.
-      for provider in ASRProviderKind.allCases {
-        var settings = AppSettings()
-        settings.asrProvider = provider
-        settings.polishMode = .raw
-        let summary = OnboardingView.practiceDictationSummary(settings)
-        precondition(summary.components(separatedBy: settings.activeASRDisplayName).count == 2)
-        if !settings.usesLocalRecognition { precondition(summary.contains(settings.audioDestinationDisplay)) }
-      }
       // 720 pt minus page margins and card gutters, divided between the three
       // speech engines. Leave room for both symbols and their spacing.
       let headerWidth: CGFloat = (720 - 80 - 20) / 3 - 28 - 34 - 24 - 20
@@ -1055,7 +1046,6 @@ enum UIProperties {
     var state: AVAuthorizationStatus = .notDetermined
     let sub = StudioRootView.microphoneRefresh(in: center, status: { state }).sink { observations.append($0) }
     for i in 0..<16 {
-  // 更新 lists only what needs attention: an update to install or one under way.
       center.post(name: NSApplication.didResignActiveNotification, object: nil)
       precondition(observations.count == i)
       state = [.authorized, .denied, .restricted, .notDetermined][i % 4]
@@ -1065,6 +1055,7 @@ enum UIProperties {
     sub.cancel()
   }
 
+  // 更新 lists only what needs attention: an update to install or one under way.
   private static func updateList() {
     let kinds: [CloudUpdateKind] = [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar, .momongaApp]
     for mask in 0..<(1 << kinds.count) {
@@ -1193,9 +1184,9 @@ enum UIProperties {
       let gate = UpdateControls(busy: busy, checking: checking, blocking: busy && !silent)
       precondition(gate.canEditConfiguration == (mask & 3 == 0))
       precondition(gate.canStartUpdate == (!checking && (!busy || silent)))
-      // Neither an active update nor a speech download owns the guide's navigation.
+      // Neither an active update nor a download owns the guide's navigation.
       nav.showOnboarding = false
-      nav.onboardingStep = download ? GuideStep.models.rawValue : GuideStep.practice.rawValue
+      nav.onboardingStep = download ? GuideStep.scheme.rawValue : GuideStep.practice.rawValue
       nav.openGuide()
       precondition(nav.showOnboarding && GuideRoute(start: nav.onboardingStep).step == .welcome)
       let state = LocalModelPolicy.row(installed: installed, installing: installing, uninstalling: busy)
@@ -1211,11 +1202,7 @@ enum UIProperties {
         precondition(status.showsWarning == !alive && status != .unknown)
       }
     }
-    let pending = OnboardingView.practiceSubtitle(installing: true, enabled: false)
-    let disabled = OnboardingView.practiceSubtitle(installing: false, enabled: false)
-    let enabled = OnboardingView.practiceSubtitle(installing: false, enabled: true)
-    precondition(Set([pending, disabled, enabled]).count == 3)
-    precondition(enabled.contains("nihao") && !pending.contains("nihao") && !disabled.contains("nihao"))
+    practiceLines()
 
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1437,57 +1424,128 @@ enum UIProperties {
     precondition(!panel.canBecomeMain && !panel.canBecomeKey && panel.styleMask.contains(.nonactivatingPanel))
   }
 
-  // A pending scheme or an unanswered system prompt must never add a step.
-  private static func routes() {
-    var setup = GuideRoute(start: 0)
-    for expected in [GuideStep.pinyin, .typing, .dictation] {
-      setup.advance()
-      precondition(setup.step == expected)
+  // A download or an unanswered system prompt never adds a step or holds one back.
+  @MainActor private static func routes() {
+    var route = GuideRoute(start: 0)
+    precondition(route.step == .welcome && route.offersExit)
+    for expected in [GuideStep.scheme, .practice, .practice] {
+      route.advance()
+      precondition(route.step == expected && route.offersExit == (expected != .practice))
     }
-    var queue = [GuideRoute(start: 0)]
-    var index = 0
-    while index < queue.count {
-      let source = queue[index]
-      index += 1
-      for action in 0...2 {
-        var next = source
-        if action == 0 {
-          next.back()
-          precondition(next.step == (source.previous.last ?? .welcome))
-          precondition(next.previous == Array(source.previous.dropLast()))
-        } else {
-          next.advance(skipDictation: action == 2)
-          if source.step == .practice {
-            precondition(next == source)
-          } else {
-            let skips = action == 2 && [.dictation, .microphone, .models].contains(source.step)
-            precondition(next.step == (skips ? .practice : GuideStep(rawValue: source.step.rawValue + 1)))
-            precondition(next.previous == source.previous + [source.step])
-            var restored = next
-            restored.back()
-            precondition(restored == source)
-          }
-        }
-        precondition(next.previous.count < GuideStep.allCases.count)
-        if !queue.contains(next) { queue.append(next) }
+    for expected in [GuideStep.scheme, .welcome, .welcome] {
+      route.back()
+      precondition(route.step == expected)
+    }
+    for step in GuideStep.allCases {
+      precondition(GuideRoute(start: step.rawValue).step == step)
+    }
+    // A step saved by an older guide that has no counterpart starts over.
+    for start in [Int.min, -1, GuideStep.allCases.count, 7, Int.max] {
+      precondition(GuideRoute(start: start).step == .welcome)
+    }
+    for step in GuideStep.allCases {
+      for completed in [false, true] {
+        var settings = AppSettings()
+        settings.hasCompletedOnboarding = false
+        GuideRoute(start: step.rawValue).recordExit(in: &settings, completed: completed)
+        precondition(settings.hasCompletedOnboarding == completed)
+        precondition(settings.onboardingStep == (completed ? nil : step.rawValue))
+        // Reopening a finished guide and closing it early leaves it finished.
+        var done = AppSettings()
+        done.hasCompletedOnboarding = true
+        GuideRoute(start: step.rawValue).recordExit(in: &done, completed: completed)
+        precondition(done.hasCompletedOnboarding && done.onboardingStep == nil)
       }
     }
-    precondition(queue.count == GuideStep.allCases.count + 3)
-    for start in GuideStep.allCases {
-      let route = GuideRoute(start: start.rawValue)
-      precondition(route.offersExit == (start != .practice))
-      for busy in [false, true] {
-        for permission in [false, true] {
-          let blocked = (start == .models && busy) || (start == .microphone && permission)
-          precondition(route.canContinue(dictating: busy, requestingPermission: permission) == !blocked)
-          precondition(route.offersExit || !blocked)
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .pending,
+                                            .notRegistered, .rejected, .failed(.storage), .failed(.package),
+                                            .failed(.installed), .ready]
+    for phase in phases {
+      let working = phase == .preparing || phase == .registering
+      for enabled in [false, true] {
+        let state = GuideEnableState.current(phase, enabled: enabled)
+        // Only an untouched setup offers the button; every other state continues.
+        precondition((state == .notStarted) == (phase == .idle && !enabled))
+        precondition((state == .working) == working)
+        precondition((state == .ready) == (!working && (enabled || phase == .ready)))
+        if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
+      }
+    }
+    for left in AsciiSwitchAction.allCases {
+      for right in AsciiSwitchAction.allCases {
+        var settings = RimeSettingsSnapshot()
+        settings.shiftLAction = left
+        settings.shiftRAction = right
+        settings.fuzzyPinyin = FuzzyPinyinPair.recommended
+        precondition(GuideShift.isOn(settings) == (left != .noop || right != .noop))
+        for on in [false, true] {
+          var changed = GuideShift.applying(on, to: settings)
+          precondition(GuideShift.isOn(changed) == on)
+          precondition(changed.shiftLAction == (on ? .commitCode : .noop) && changed.shiftRAction == changed.shiftLAction)
+          changed.shiftLAction = left
+          changed.shiftRAction = right
+          precondition(changed == settings, "Only the Shift keys change")
         }
       }
-      precondition(route.step == start && route.previous == Array(GuideStep.allCases.prefix(start.rawValue)))
-      precondition(queue.contains(route))
     }
-    for start in [Int.min, -1, GuideStep.allCases.count, Int.max] {
-      precondition(GuideRoute(start: start) == queue[0])
+    sidebarNotices()
+  }
+
+  // The practice step says why typing may not use Momonga or the chosen dictionary yet.
+  @MainActor private static func practiceLines() {
+    typealias Progress = WanxiangUpdateManager.SchemeProgress
+    for language in [AppLanguage.zhHans, .en] {
+      let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+      L10n.shared.apply(preference: language)
+      defer { L10n.shared.apply(preference: saved) }
+      let off = OnboardingView.practiceStatus(enabled: false, pending: (.wanxiang, Progress(download: .running(0.5))), active: nil)
+      precondition(off?.tone == .info && off?.retry == false)
+      precondition(OnboardingView.practiceStatus(enabled: true, pending: nil, active: .ice) == nil)
+      let steps: [(Progress, StatusLine.Tone, Bool)] = [
+        (Progress(download: .running(0.42)), .working, false),
+        (Progress(download: .running(nil)), .working, false),
+        (Progress(download: .failed("offline")), .attention, true),
+        (Progress(download: .done, install: .failed("disk")), .attention, true),
+        (Progress(download: .done, install: .waiting), .working, false),
+      ]
+      for (progress, tone, retry) in steps {
+        for active: PinyinScheme? in [nil, .ice] {
+          let line = OnboardingView.practiceStatus(enabled: true, pending: (.wanxiang, progress), active: active)!
+          precondition(line.tone == tone && line.retry == retry)
+          precondition(line.text.contains(PinyinScheme.wanxiang.title))
+          precondition(line.text.contains(active?.title ?? L("内置拼音", "built-in Pinyin")), line.text)
+          precondition(!line.text.contains("offline") && !line.text.contains("disk"), "Say what happened, not the error")
+        }
+      }
+      precondition(OnboardingView.downloading(0.42).contains("42"))
+    }
+  }
+
+  // The sidebar names one problem at a time, most urgent first, and nothing when all is well.
+  @MainActor private static func sidebarNotices() {
+    let dictation = SidebarNotice(text: "mic", tone: .attention, page: .dictation)
+    let outcomes: [AppUpdate.Outcome?] = [nil, .updated(version: "2.0.1"), .restored(version: "2.0.0", reason: "disk")]
+    for state in [RimeConfigManager.IMKInstallState.notInstalled, .installedDisabled, .ready] {
+      for mask in 0..<8 {
+        let repair = mask & 1 != 0, dictating = mask & 2 != 0, sync = mask & 4 != 0
+        for outcome in outcomes {
+          let notice = SidebarNotice.current(inputMethod: state, needsRepair: repair, dictation: dictating ? dictation : nil,
+                                             syncFailing: sync, update: outcome)
+          if repair || state != .ready { precondition(notice?.page == .input && notice?.tone == .attention) }
+          else if dictating { precondition(notice == dictation) }
+          else if sync { precondition(notice?.page == .general && notice?.tone == .attention) }
+          else if let outcome { precondition(notice?.page == .general && (notice?.tone == .ok) == outcome.succeeded) }
+          else { precondition(notice == nil) }
+          if let notice { precondition(!notice.text.isEmpty) }
+        }
+      }
+    }
+    precondition(SidebarNotice.needsRepair(.failed(.storage), repair: nil))
+    precondition(SidebarNotice.needsRepair(.ready, repair: .failed("copy")))
+    for repair: InputMethodInstaller.Repair? in [nil, .notInstalled, .current, .skipped, .busy, .replaced(previous: nil)] {
+      for phase in [InputMethodSetup.Phase.idle, .awaiting, .ready] {
+        precondition(!SidebarNotice.needsRepair(phase, repair: repair))
+      }
     }
   }
 

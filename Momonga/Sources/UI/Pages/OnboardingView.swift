@@ -1,59 +1,69 @@
-import AVFoundation
 import AppKit
 import SwiftUI
 
 enum GuideStep: Int, CaseIterable {
-  case welcome, pinyin, typing, dictation, microphone, models, shortcuts, practice
+  case welcome, scheme, practice
 
   var title: String {
     switch self {
     case .welcome: L("欢迎", "Welcome")
-    case .pinyin: L("拼音方案", "Pinyin Scheme")
-    case .typing: L("输入习惯", "Typing Preferences")
-    case .dictation: L("语音听写", "Voice Dictation")
-    case .microphone: L("麦克风权限", "Microphone")
-    case .models: L("语音识别", "Speech Recognition")
-    case .shortcuts: L("快捷键", "Shortcuts")
-    case .practice: L("输入测试", "Test Input")
+    case .scheme: L("选择词库", "Choose a Dictionary")
+    case .practice: L("试一试", "Try It")
     }
   }
 }
 
+/// Three steps in order. The guide never waits for a download or a system prompt.
 struct GuideRoute: Equatable {
   private(set) var step: GuideStep
-  private(set) var previous: [GuideStep]
 
   init(start: Int) {
     step = GuideStep(rawValue: start) ?? .welcome
-    previous = Array(GuideStep.allCases.prefix(step.rawValue))
   }
 
-  mutating func advance(skipDictation: Bool = false) {
-    guard let next = GuideStep(rawValue: step.rawValue + 1) else { return }
-    previous.append(step)
-    if skipDictation && [.dictation, .microphone, .models].contains(step) {
-      step = .practice
-    } else {
-      step = next
-    }
-  }
+  mutating func advance() { step = GuideStep(rawValue: step.rawValue + 1) ?? step }
+  mutating func back() { step = GuideStep(rawValue: step.rawValue - 1) ?? step }
 
+  /// The last step ends with 完成 instead.
   var offersExit: Bool { step != .practice }
-
-  func canContinue(dictating: Bool, requestingPermission: Bool) -> Bool {
-    if step == .models { return !dictating }
-    if step == .microphone { return !requestingPermission }
-    return true
-  }
 
   func recordExit(in settings: inout AppSettings, completed: Bool) {
     guard !settings.hasCompletedOnboarding else { return }
     settings.hasCompletedOnboarding = completed
     settings.onboardingStep = completed ? nil : step.rawValue
   }
+}
 
-  mutating func back() {
-    if let last = previous.popLast() { step = last }
+/// What the welcome step says about enabling 小飞鼠. Every state but `.notStarted` lets the
+/// user continue: a declined or failed system prompt never blocks the guide.
+enum GuideEnableState: Equatable {
+  case notStarted, working, awaiting, noPrompt, later, ready
+
+  static func current(_ phase: InputMethodSetup.Phase, enabled: Bool) -> GuideEnableState {
+    switch phase {
+    case .preparing, .registering: return .working
+    case _ where enabled: return .ready
+    case .idle: return .notStarted
+    case .awaiting: return .awaiting
+    case .delayed: return .noPrompt
+    case .ready: return .ready
+    case .deferred, .pending, .notRegistered, .rejected, .failed: return .later
+    }
+  }
+}
+
+/// The guide's one typing choice: Shift switches between Chinese and English (both keys type
+/// the letters and switch) or does nothing.
+enum GuideShift {
+  static func isOn(_ settings: RimeSettingsSnapshot) -> Bool {
+    settings.shiftLAction != .noop || settings.shiftRAction != .noop
+  }
+
+  static func applying(_ on: Bool, to settings: RimeSettingsSnapshot) -> RimeSettingsSnapshot {
+    var result = settings
+    result.shiftLAction = on ? .commitCode : .noop
+    result.shiftRAction = on ? .commitCode : .noop
+    return result
   }
 }
 
@@ -62,21 +72,19 @@ struct OnboardingView: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @ObservedObject private var qwenModels = QwenLocalModelManager.shared
-  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
   @ObservedObject private var inputSetup = InputMethodSetup.shared
+  @ObservedObject private var lifecycle = AppLifecycle.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   @State private var route: GuideRoute
-  @State private var draft: SpeechGuideDraft
-  @State private var typing = TypingGuideDraft()
-  @State private var showInstallNotice = false
   private let onStart: @MainActor () -> Void
-  @State private var schemePlan = PinyinPlan()
-  @State private var pendingAction: Task<Void, Never>?
+  @State private var enabled = false
+  @State private var shiftOn = true
+  /// Set once the user flips Shift here, so a later 词库 choice gets the same setting.
+  @State private var shiftChoice: Bool?
+  @State private var savingShift = false
   @State private var error: String?
   @State private var tryItText = ""
-  @State private var practiceEnabled = false
   @FocusState private var tryItFocused: Bool
 
   init(coordinator: DictationCoordinator, nav: NavigationModel, onStart: @escaping @MainActor () -> Void) {
@@ -84,36 +92,32 @@ struct OnboardingView: View {
     self.coordinator = coordinator
     self.nav = nav
     _route = State(initialValue: GuideRoute(start: nav.onboardingStep))
-    _draft = State(initialValue: SpeechGuideDraft(settings: coordinator.settings))
   }
+
+  static let size = CGSize(width: 640, height: 520)
 
   private var settings: AppSettings { coordinator.settings }
   private var step: GuideStep { route.step }
-  private var inSession: Bool { coordinator.isRecording || coordinator.isProcessing }
-  @State private var started = false
-  private var activeKey: HotKeySpec? {
-    settings.hotKeys.first { !coordinator.hotKeyConflicts.contains($0) }
-  }
+  private var enableState: GuideEnableState { .current(inputSetup.phase, enabled: enabled) }
 
   var body: some View {
     VStack(spacing: 0) {
-      navigation
-      GeometryReader { proxy in
-        ScrollView {
-          page(availableHeight: proxy.size.height)
-            .padding(.horizontal, 40).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: proxy.size.height)
-            .modifier(GuideEntrance())
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .id(step)
+      topBar
+      ScrollView {
+        page
+          .padding(.horizontal, 48)
+          .padding(.vertical, 8)
+          .frame(maxWidth: .infinity)
+          .modifier(GuideEntrance())
       }
+      .scrollBounceBehavior(.basedOnSize)
+      .id(step)
       footer
     }
-    .frame(width: 720, height: min(622, (NSScreen.main?.visibleFrame.height ?? 710) - 70))
+    .frame(width: Self.size.width, height: Self.size.height)
     .background {
-      RadialGradient(colors: [.accentColor.opacity(step == .welcome ? 0.14 : 0.07), .clear],
-                     center: .init(x: 0.5, y: 0.24), startRadius: 0, endRadius: 335)
+      RadialGradient(colors: [.accentColor.opacity(step == .welcome ? 0.13 : 0.06), .clear],
+                     center: .init(x: 0.5, y: 0.22), startRadius: 0, endRadius: 320)
         .background(Color.canvas)
     }
     .buttonBorderShape(.capsule)
@@ -121,126 +125,228 @@ struct OnboardingView: View {
     .interactiveDismissDisabled(true)
     .onAppear {
       if step != .welcome { inputSetup.resumeGuide() }
-      schemePlan = updater.setupPlan
-      if !settings.dictationEnabled && settings.asrProvider == .doubao {
-        if ASRProviderKind.supportsMLX {
-          draft.provider = .qwenMLX
-        } else if appleSpeech.isSupported(draft.localeID) {
-          draft.provider = .appleSpeech
-        }
-      } else if (draft.provider == .appleSpeech && !appleSpeech.isOSSupported)
-                  || (draft.provider == .qwenMLX && !ASRProviderKind.supportsMLX) {
-        draft.provider = .doubao
-      }
+      // The download runs while the user reads the guide. Continue never waits for it.
+      updater.startDefaultScheme()
+      refresh()
     }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      refreshStatuses()
-    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     .onChange(of: nav.onboardingStep) { _, index in route = GuideRoute(start: index) }
-    .onChange(of: updater.isBusy) { _, busy in if !busy { refreshStatuses() } }
-    .onChange(of: draft) { _, _ in error = nil }
-    .onChange(of: typing.settings) { _, _ in if step == .typing { error = nil } }
-    .onChange(of: step, initial: true) { _, _ in
-      cancelPendingAction()
+    .onChange(of: inputSetup.phase) { _, _ in refresh() }
+    .onChange(of: updater.isBusy) { _, busy in if !busy { updater.refreshLocalInfo() } }
+    .onChange(of: step) { _, next in
       error = nil
-      if step != .practice { tryItFocused = false }
-      refreshStatuses()
-      if step == .typing {
-        typing = TypingGuideDraft(coordinator.rimeDraft, target: updater.pendingScheme)
-      }
+      if next == .scheme { loadShift() }
+      if next != .practice { tryItFocused = false }
     }
-    .onDisappear(perform: cancelPendingAction)
   }
 
-  private func cancelPendingAction() {
-    pendingAction?.cancel()
-    pendingAction = nil
-  }
+  // MARK: - Steps
 
-  @ViewBuilder private func page(availableHeight: CGFloat) -> some View {
+  @ViewBuilder private var page: some View {
     switch step {
-    case .welcome:
-      VStack(spacing: 26) {
-        GuideWelcomeArt()
-        heading(L("小飞鼠，一个有点洁癖的Mac原生输入法", "Welcome to Momonga"),
-                L("选择拼音方案，设置输入习惯，还可以试试语音听写。",
-                  "Choose a Pinyin scheme, set your typing preferences, and try voice dictation."))
-        CandidatePreview(appearance: .init(capsulePlacement: "inline_right")).frame(height: 112)
-        if showInstallNotice {
-          hint("keyboard", L("继续将安装小飞鼠输入法。macOS 可能会请你确认启用，当前键盘保持不变。",
-                             "Continuing installs Momonga. macOS may ask you to enable it. Your current keyboard stays selected."))
-        }
-      }
-    case .pinyin: pinyin
-    case .typing:
-      VStack(spacing: 20) {
-        heading(L("设置输入习惯", "Typing Preferences"),
-                L("输入 nihao 后轻按 Shift，你希望发生什么？",
-                  "What should happen when you tap Shift after typing nihao?"))
-        TypingGuide(settings: $typing.settings)
-          .disabled(coordinator.applyingConfiguration)
-      }
-    case .dictation:
-      VStack(spacing: 34) {
-        heading(L("语音听写", "Voice Dictation"),
-                L("点进输入框，按下快捷键，开始说话。",
-                  "Click a text field, press your shortcut, and speak."))
-        GuideSpeechDemo()
-        hint("slider.horizontal.3", settings.dictationEnabled
-             ? L("语音听写已启用。跳过此步骤将保留当前设置。", "Dictation is enabled. Skip this step to keep your current settings.")
-             : L("您也可以仅使用拼音输入，稍后可随时在“语音识别”中启用听写。", "You can use Pinyin only and enable dictation later in Speech Recognition."))
-      }
-    case .microphone: microphone
-    case .models:
-      VStack(spacing: 16) {
-        heading(L("选择语音识别引擎", "Choose a Dictation Engine"),
-                L("可以在本机离线听写，也可以使用自己的云服务账号。",
-                  "Use on-device speech recognition or your own cloud account."))
-        SpeechModelGuide(settings: settings, draft: $draft) { error = nil }
-      }
-    case .shortcuts: shortcuts
-    case .practice: practice(compact: availableHeight < 440)
+    case .welcome: welcomeStep
+    case .scheme: schemeStep
+    case .practice: practiceStep
     }
   }
 
-  private func heading(_ title: String, _ detail: String) -> some View {
-    VStack(spacing: 10) {
-      Text(title)
-        .font(.system(size: step == .welcome ? 30 : 28, weight: .bold, design: .rounded))
+  private var welcomeStep: some View {
+    VStack(spacing: 22) {
+      GuideWelcomeArt()
+      Text(L("小飞鼠，一个有点洁癖的 Mac 原生输入法", "Momonga, a tidy native input method for Mac"))
+        .font(.system(size: 26, weight: .bold, design: .rounded))
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)
-      Text(detail)
-        .font(.system(size: 14))
-        .foregroundStyle(.secondary)
-        .lineSpacing(3)
-        .frame(maxWidth: 550)
+      enableStatus
+        .frame(maxWidth: 440)
     }
-    .fixedSize(horizontal: false, vertical: true)
-    .multilineTextAlignment(.center)
-    .frame(maxWidth: .infinity)
   }
 
-  private func hint(_ symbol: String, _ text: String) -> some View {
-    Label(text, systemImage: symbol)
-      .font(.system(size: 12.5))
-      .foregroundStyle(.secondary)
-      .fixedSize(horizontal: false, vertical: true)
+  @ViewBuilder private var enableStatus: some View {
+    switch enableState {
+    case .notStarted:
+      EmptyView()
+    case .working:
+      StatusLine(tone: .working, text: L("正在启用…", "Enabling…"))
+    case .awaiting:
+      StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
+    case .noPrompt:
+      StatusLine(tone: .info, text: L("没看到系统提示？可以稍后在设置里启用。", "No system prompt? You can enable it later in Settings."),
+                 actionTitle: L("重试", "Retry")) { onStart() }
+    case .later:
+      // A resumed guide never asked; any other way here means macOS didn't turn it on.
+      StatusLine(tone: .info, text: L("小飞鼠还没启用，可以稍后在设置里启用。", "Momonga isn’t on yet. You can enable it later in Settings."),
+                 actionTitle: inputSetup.phase == .deferred ? L("启用", "Enable") : L("重试", "Retry")) { onStart() }
+    case .ready:
+      StatusLine(tone: .ok, text: L("小飞鼠已启用。", "Momonga is on. ") + lifecycle.switchShortcutDescription)
+    }
   }
 
-  private var navigation: some View {
-    ZStack {
-      if step != .welcome {
-        HStack(spacing: 6) {
-          ForEach(GuideStep.allCases.dropFirst(), id: \.self) { item in
-            Capsule()
-              .fill(item == step ? Color.accentColor : route.previous.contains(item) ? Color.accentColor.opacity(0.36) : Color.hairline)
-              .frame(width: step == item ? 30 : 9, height: 6)
-          }
-        }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: step)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(step.title)
-        .accessibilityValue("\(step.rawValue) / \(GuideStep.practice.rawValue)")
+  private var schemeStep: some View {
+    VStack(spacing: 18) {
+      heading(GuideStep.scheme.title)
+      Card {
+        schemeRow(.wanxiang, detail: L("会学习上下文，词库每日更新", "Learns from context, updated daily"), recommended: true)
+        RowDivider()
+        schemeRow(.ice, detail: L("轻量，版本固定", "Lightweight, fixed version"), recommended: false)
       }
+      .disabled(updater.isCommitting)
+      Card {
+        ToggleRow(title: L("Shift 切换中英文", "Shift Switches Chinese and English"), isOn: Binding(
+          get: { shiftOn },
+          set: { saveShift($0) }
+        ))
+        .disabled(savingShift || coordinator.applyingConfiguration)
+      }
+      if let error { ResultLine(ok: false, text: error) }
+    }
+    .frame(maxWidth: 480)
+  }
+
+  private func schemeRow(_ scheme: PinyinScheme, detail: String, recommended: Bool) -> some View {
+    let selected = (updater.pendingScheme ?? updater.activeScheme) == scheme
+    return HStack(spacing: 12) {
+      Button { choose(scheme) } label: {
+        HStack(spacing: 12) {
+          SelectionMark(selected: selected).frame(width: 16)
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+              Text(scheme.title).font(.rowTitle).foregroundStyle(.primary)
+              if recommended {
+                Text(L("推荐", "Recommended")).font(.rowDetail).foregroundStyle(.secondary)
+              }
+            }
+            Text(detail).font(.rowDetail).foregroundStyle(.secondary)
+          }
+          Spacer(minLength: 8)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityAddTraits(selected ? [.isSelected] : [])
+      if let status = schemeStatus(scheme) {
+        StatusLine(tone: status.tone, text: status.text,
+                   actionTitle: status.retry ? L("重试", "Retry") : nil,
+                   action: status.retry ? { updater.retrySetup() } : nil)
+          .fixedSize()
+      }
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .padding(.vertical, 10)
+    .frame(minHeight: 52)
+  }
+
+  /// Download, installation and use are reported separately and only when they are true.
+  private func schemeStatus(_ scheme: PinyinScheme) -> (tone: StatusLine.Tone, text: String, retry: Bool)? {
+    let progress = updater.progress(of: scheme)
+    if progress.inUse { return (.ok, L("使用中", "In Use"), false) }
+    guard updater.pendingScheme == scheme else { return nil }
+    switch progress.download {
+    case .running(let fraction): return (.working, Self.downloading(fraction), false)
+    case .failed: return (.attention, L("下载失败", "Download Failed"), true)
+    case .notStarted, .waiting: return (.working, L("准备下载", "Preparing"), false)
+    case .done: break
+    }
+    switch progress.install {
+    case .running: return (.working, L("正在安装", "Installing"), false)
+    case .failed: return (.attention, L("安装失败", "Couldn’t Install"), true)
+    default: return (.working, L("等待安装", "Waiting to Install"), false)
+    }
+  }
+
+  static func downloading(_ fraction: Double?) -> String {
+    guard let fraction else { return L("正在下载", "Downloading") }
+    let percent = Int((min(max(fraction, 0), 1) * 100).rounded(.down))
+    return L("正在下载 \(percent)%", "Downloading \(percent)%")
+  }
+
+  private var practiceStep: some View {
+    VStack(spacing: 16) {
+      heading(GuideStep.practice.title)
+      TextField(L("在这里打字试试", "Type something here"), text: $tryItText, axis: .vertical)
+        .font(.system(size: 18))
+        .textFieldStyle(.plain)
+        .focused($tryItFocused)
+        .lineLimit(3...4)
+        .padding(18)
+        .cardSurface()
+        .overlay {
+          RoundedRectangle(cornerRadius: Metrics.cardRadius)
+            .strokeBorder(tryItFocused ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1.5)
+            .allowsHitTesting(false)
+        }
+        .onAppear { tryItFocused = true }
+      if let line = Self.practiceStatus(enabled: enabled, pending: pendingDownload, active: updater.activeScheme) {
+        StatusLine(tone: line.tone, text: line.text,
+                   actionTitle: line.retry ? L("重试", "Retry") : nil,
+                   action: line.retry ? { updater.retrySetup() } : nil)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      VocabularySyncRow(coordinator: coordinator, onboarding: true)
+        .frame(maxWidth: .infinity)
+      if !settings.dictationEnabled {
+        Text(L("想用语音输入？在设置 › 听写里打开。", "Want to type by voice? Turn it on in Settings › Dictation."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .frame(maxWidth: 480)
+  }
+
+  /// The scheme still on its way, if any, with how far it got.
+  private var pendingDownload: (scheme: PinyinScheme, progress: WanxiangUpdateManager.SchemeProgress)? {
+    guard let scheme = updater.pendingScheme, updater.activeScheme != scheme || !updater.installed(scheme) else { return nil }
+    return (scheme, updater.progress(of: scheme))
+  }
+
+  /// One line under the text field: why typing may not use 小飞鼠 or the chosen 词库 yet.
+  static func practiceStatus(enabled: Bool, pending: (scheme: PinyinScheme, progress: WanxiangUpdateManager.SchemeProgress)?,
+                             active: PinyinScheme?) -> (tone: StatusLine.Tone, text: String, retry: Bool)? {
+    guard enabled else {
+      return (.info, L("小飞鼠还没启用，可以稍后在设置里启用。", "Momonga isn’t on yet. You can enable it later in Settings."), false)
+    }
+    guard let pending else { return nil }
+    let meanwhile = active?.title ?? L("内置拼音", "built-in Pinyin")
+    switch pending.progress.download {
+    case .failed:
+      return (.attention, L("\(pending.scheme.title)下载失败，先用\(meanwhile)。", "\(pending.scheme.title) didn’t download. Using \(meanwhile) for now."), true)
+    case .running(let fraction):
+      return (.working, L("\(pending.scheme.title)\(downloading(fraction))，下载完成前先用\(meanwhile)。",
+                          "\(pending.scheme.title): \(downloading(fraction)). Using \(meanwhile) until it’s ready."), false)
+    default:
+      if case .failed = pending.progress.install {
+        return (.attention, L("\(pending.scheme.title)没有装好，先用\(meanwhile)。", "\(pending.scheme.title) didn’t install. Using \(meanwhile) for now."), true)
+      }
+      return (.working, L("\(pending.scheme.title)即将可用，先用\(meanwhile)。", "\(pending.scheme.title) is almost ready. Using \(meanwhile) for now."), false)
+    }
+  }
+
+  private func heading(_ title: String) -> some View {
+    Text(title)
+      .font(.system(size: 24, weight: .bold, design: .rounded))
+      .multilineTextAlignment(.center)
+      .frame(maxWidth: .infinity)
+      .padding(.top, 6)
+      .accessibilityAddTraits(.isHeader)
+  }
+
+  // MARK: - Chrome
+
+  private var topBar: some View {
+    ZStack {
+      HStack(spacing: 6) {
+        ForEach(GuideStep.allCases, id: \.self) { item in
+          Capsule()
+            .fill(item == step ? Color.accentColor : item.rawValue < step.rawValue ? Color.accentColor.opacity(0.36) : Color.hairline)
+            .frame(width: item == step ? 26 : 8, height: 6)
+        }
+      }
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: step)
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(step.title)
+      .accessibilityValue("\(step.rawValue + 1) / \(GuideStep.allCases.count)")
       HStack {
         if step != .welcome {
           Button { route.back() } label: {
@@ -252,385 +358,95 @@ struct OnboardingView: View {
           Button(settings.hasCompletedOnboarding ? L("关闭", "Close") : L("稍后设置", "Set Up Later")) {
             closeGuide(completed: false)
           }
-          .help(L("稍后可在“通用”中重新打开设置向导。", "You can reopen the setup guide later in General."))
         }
       }
-      .buttonStyle(.plain).foregroundStyle(.secondary)
+      .buttonStyle(.plain)
+      .foregroundStyle(.secondary)
     }
-    .padding(.horizontal, 26)
-    .frame(height: 60)
+    .padding(.horizontal, 24)
+    .frame(height: 52)
   }
 
   private var footer: some View {
-    VStack(spacing: 12) {
-      if step != .welcome && inputSetup.phase != .idle && (inputSetup.phase != .ready || step == .pinyin) {
-        InputMethodNotice(setup: inputSetup, canRetry: !updater.isCommitting)
+    Button(action: proceed) {
+      HStack(spacing: 8) {
+        Text(actionTitle)
+        if step == .practice { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
       }
-      if let error {
-        ResultLine(ok: false, text: error)
-      }
-      Button(action: proceed) {
-        HStack(spacing: 10) {
-          Text(actionTitle)
-          Image(systemName: step == .practice ? "checkmark" : "arrow.right")
-            .font(.system(size: 13, weight: .semibold))
-        }
-        .font(.system(size: 15, weight: .semibold))
-        .frame(minWidth: 154, minHeight: 30)
-        .padding(.horizontal, 6)
-      }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.large)
-      .disabled(!canProceed)
-      if step == .pinyin {
-        if updater.activeScheme == nil {
-          Button(coordinator.rimeDraft.target == .bundled
-                 ? L("暂用内置简体拼音", "Keep Built-in Pinyin")
-                 : L("跳过此步", "Skip This Step")) {
-            keepCurrentScheme()
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(.secondary)
-        } else if schemePlan.action(updater) != .proceed {
-          Button(L("保持当前方案并继续", "Keep Current Scheme")) {
-            keepCurrentScheme()
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(.secondary)
-        }
-      } else if step == .dictation {
-        Button(settings.dictationEnabled ? L("保留当前设置并跳过", "Keep Current Settings") : L("暂不启用，仅使用拼音", "Not Now, Use Pinyin Only")) {
-          route.advance(skipDictation: true)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-      } else if step == .microphone || step == .models {
-        Button(settings.dictationEnabled ? L("保留当前设置并跳过", "Keep Current Settings") : L("暂不启用听写", "Skip Dictation")) {
-          route.advance(skipDictation: true)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-      } else if (step == .typing && typing.hasChanges) || (step == .shortcuts && activeKey == nil) {
-        Button(L("跳过此步", "Skip This Step")) { route.advance() }
-          .buttonStyle(.plain)
-          .foregroundStyle(.secondary)
-      }
+      .font(.system(size: 14, weight: .semibold))
+      .frame(minWidth: 140, minHeight: 28)
+      .padding(.horizontal, 6)
     }
-    .padding(.horizontal, 36)
-    .padding(.top, 10).padding(.bottom, 32)
+    .buttonStyle(.borderedProminent)
+    .controlSize(.large)
+    .padding(.top, 8)
+    .padding(.bottom, 28)
   }
 
   private var actionTitle: String {
     switch step {
-    case .welcome: return L("开始设置", "Get Started")
-    case .pinyin:
-      switch schemePlan.action(updater) {
-      case .download:
-        let selected = schemePlan.selected(active: updater.activeScheme)
-        switch updater.packageStates[selected] {
-        case .failed: return L("重试并继续", "Retry and Continue")
-        case .ready, .fetching: return L("使用并继续", "Use and Continue")
-        default: return L("下载并继续", "Download and Continue")
-        }
-      case .activate: return L("切换并继续", "Switch and Continue")
-      case .proceed: return L("继续", "Continue")
-      }
-    case .typing:
-      return typing.hasChanges ? L("应用并继续", "Apply and Continue") : L("继续", "Continue")
-    case .dictation:
-      return settings.dictationEnabled ? L("重新配置听写", "Reconfigure Dictation") : L("配置语音听写", "Set Up Voice Dictation")
-    case .microphone:
-      switch coordinator.micAuthStatus {
-      case .authorized: return L("继续", "Continue")
-      case .notDetermined: return L("授权麦克风权限", "Allow Microphone Access")
-      case .restricted: return L("权限受系统限制", "Restricted by System")
-      default: return L("打开系统设置", "Open System Settings")
-      }
-    case .models:
-      return settings.dictationEnabled ? L("应用并继续", "Apply and Continue") : L("确认并启用听写", "Confirm and Enable Dictation")
-    case .shortcuts: return L("继续", "Continue")
+    case .welcome: return enableState == .notStarted ? L("启用小飞鼠", "Enable Momonga") : L("继续", "Continue")
+    case .scheme: return L("继续", "Continue")
     case .practice: return L("完成", "Done")
     }
   }
 
-  private var canProceed: Bool {
-    guard route.canContinue(dictating: inSession, requestingPermission: pendingAction != nil) else { return false }
-    switch step {
-    case .microphone: return coordinator.micAuthStatus != .restricted
-    case .models:
-      return draft.canConfirm(installingLocale: appleSpeech.activeInstallLocaleID,
-                              installingModel: qwenModels.activeInstallModelID,
-                              appleReady: { appleSpeech.isOSSupported && appleSpeech.isInstalled($0) },
-                              modelReady: { ASRProviderKind.supportsMLX && qwenModels.isInstalled($0) })
-    case .shortcuts: return activeKey != nil
-    default: return true
-    }
-  }
-
-  private var pinyin: some View {
-    VStack(spacing: 26) {
-      heading(L("选择拼音方案", "Choose a Pinyin Scheme"),
-              L("未安装的方案会在后台下载，你可以继续设置。",
-                "Missing files download in the background while you continue setup."))
-      PinyinSchemeRow(guided: true, plan: $schemePlan)
-    }
-  }
-
-  private var microphone: some View {
-    VStack(spacing: 15) {
-      GuideMicArt(status: coordinator.micAuthStatus)
-      heading(L("麦克风权限与隐私", "Microphone Access & Privacy"),
-              L("仅在听写时使用麦克风，结束听写就停止录音。",
-                "Momonga uses the microphone only while you dictate."))
-      Card {
-        SettingRow(
-          title: L("麦克风访问权限", "Microphone Access"),
-          detail: micStatusDetail,
-          icon: "mic"
-        ) {
-          if coordinator.micAuthStatus == .authorized {
-            StatusPill(text: L("已授权", "Allowed"), color: .ok, symbol: "checkmark")
-          }
-        }
-        RowDivider(leading: 16)
-        VStack(spacing: 10) {
-          privacyRow(L("录音存储", "Recordings"), L("不保留录音，临时文件用后即删", "Temporary audio files are deleted after use"))
-          privacyRow(L("辅助功能权限", "Accessibility"), L("无需授权", "Not Required"))
-          privacyRow(L("输入监控与录屏", "Input Monitoring & Screen Recording"), L("无需授权", "Not Required"))
-        }
-        .padding(.horizontal, Metrics.rowInset)
-        .padding(.vertical, 14)
-      }
-      .frame(maxWidth: 520)
-      if coordinator.micAuthStatus == .restricted {
-        hint("mic.slash", L("当前设备的屏幕使用时间或管理策略限制了麦克风访问。",
-                            "Microphone access is restricted by Screen Time or device management."))
-      } else if coordinator.micAuthStatus == .denied {
-        hint("mic.slash", L("请在“系统设置” → “隐私与安全性” → “麦克风”中允许小飞鼠访问（开启后如提示，请重新打开小飞鼠）。",
-                            "Allow Momonga in System Settings → Privacy & Security → Microphone (reopen Momonga if prompted)."))
-      } else {
-        hint("checkmark.shield", L("下一步可以选择本地听写或云端服务。",
-                                   "Next, choose on-device or cloud dictation."))
-      }
-    }
-  }
-
-  private var micStatusDetail: String {
-    switch coordinator.micAuthStatus {
-    case .authorized:
-      return L("已获得麦克风权限，可继续选择语音识别引擎。", "Microphone access is granted. Proceed to choose a speech recognition engine.")
-    case .notDetermined:
-      return L("点按下方按钮请求系统麦克风授权。", "Click below to request macOS microphone permission.")
-    case .restricted:
-      return L("麦克风访问受系统策略限制，无法在应用内开启。", "Microphone access is restricted by system policy.")
-    default:
-      return L("麦克风权限已被拒绝，请在系统设置中重新允许。", "Microphone access is currently denied. Re-enable it in System Settings.")
-    }
-  }
-
-  private func privacyRow(_ label: String, _ value: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 16) {
-      Text(label)
-        .font(.rowDetail)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: true, vertical: false)
-      Spacer(minLength: 12)
-      Text(value)
-        .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(.primary)
-        .multilineTextAlignment(.trailing)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-  }
-
-  private var shortcuts: some View {
-    VStack(spacing: 18) {
-      heading(L("配置听写快捷键", "Dictation Shortcuts"),
-              L("修改或添加快捷键，再选择触发方式。",
-                "Edit or add a shortcut, then choose how to start dictation."))
-      HotKeyRecorderCard(coordinator: coordinator).disabled(inSession)
-      ChoiceTileRow {
-        ForEach(TriggerMode.allCases) { mode in
-          ChoiceTile(symbol: mode.symbol, title: mode.shortTitle, caption: mode.caption,
-                     selected: (settings.onlyHoldShortcuts ? .hold : settings.triggerMode) == mode) {
-            coordinator.updateSettings { $0.triggerMode = mode }
-          }
-          .disabled(inSession || (settings.onlyHoldShortcuts && mode != .hold))
-          .opacity(settings.onlyHoldShortcuts && mode != .hold ? 0.45 : 1)
-        }
-      }
-      if let holdHint = settings.hotKeys.first(where: \.requiresHold)?.holdHint { hint("keyboard", holdHint) }
-      // Launch at login follows dictation; explain it instead of offering a second switch.
-      hint("power", Residency.reason(dictation: true, loginItem: nil))
-    }
-  }
-
-  private func practice(compact: Bool) -> some View {
-    VStack(spacing: compact ? 12 : 16) {
-      if !compact { MomongaMark(size: 60).accessibilityHidden(true) }
-      heading(L("输入测试", "Test Input"),
-              !practiceEnabled && inputSetup.phase != .idle
-              ? L("可以先完成设置，启用输入法后再试打。", "You can finish setup now and try typing after activation.")
-              : Self.practiceSubtitle(installing: inputSetup.busy, enabled: practiceEnabled))
-      VStack(alignment: .leading, spacing: 12) {
-        if settings.dictationEnabled {
-          hint("waveform", shortcutHint)
-        }
-        TextField(L("在此输入测试内容…", "Enter test text here…"), text: $tryItText, axis: .vertical)
-          .font(.system(size: 19))
-          .textFieldStyle(.plain)
-          .focused($tryItFocused)
-          .lineLimit((compact ? 2 : 3)...5)
-          .padding(20)
-          .cardSurface()
-          .overlay {
-            RoundedRectangle(cornerRadius: Metrics.cardRadius)
-              .strokeBorder(tryItFocused ? Color.accentColor.opacity(0.65) : .clear, lineWidth: 1.5)
-              .allowsHitTesting(false)
-          }
-          .onAppear { tryItFocused = true }
-        if settings.dictationEnabled {
-          Text(Self.practiceDictationSummary(settings))
-            .font(.rowDetail).foregroundStyle(.secondary)
-            .lineLimit(2)
-        }
-      }
-      .frame(maxWidth: 556)
-      Card {
-        VocabularySyncRow(coordinator: coordinator, onboarding: true)
-      }
-      .frame(maxWidth: 556)
-      hint("arrow.counterclockwise", L("如需重新配置，可随时在“通用”中打开设置向导。", "You can reopen the setup guide at any time in General."))
-    }
-    .onChange(of: inputSetup.phase) { _, _ in
-      practiceEnabled = RimeConfigManager.shared.imkInstallState() == .ready
-    }
-  }
-
-  static func practiceDictationSummary(_ settings: AppSettings) -> String {
-    let recognition = settings.usesLocalRecognition
-      ? settings.activeASRDisplayName + " · " + L("本机离线识别", "On-device recognition")
-      : L("音频将发送至 \(settings.audioDestinationDisplay)", "Audio is sent to \(settings.audioDestinationDisplay)")
-    var parts = [recognition]
-    if settings.polishMode != .raw {
-      parts.append(L("整理：\(settings.transcriptDestinationDisplay)", "Polish: \(settings.transcriptDestinationDisplay)"))
-    }
-    return parts.joined(separator: " · ")
-  }
-
-  // Pasting text or typing via another input source cannot prove that Momonga works.
-  static func practiceSubtitle(installing: Bool, enabled: Bool) -> String {
-    if installing {
-      return L("正在启用小飞鼠。可以先完成设置，稍后再试。", "Momonga is being enabled. You can finish setup and try it later.")
-    }
-    if !enabled {
-      return L("小飞鼠尚未启用。完成后可在“拼音与按键”中启用。", "After setup, enable Momonga in Pinyin & Keys.")
-    }
-    return L("可以试着输入 nihao，也可以直接完成设置。", "Try typing nihao or finish setup now.")
-  }
-
-  private var shortcutHint: String {
-    guard coordinator.micAuthStatus == .authorized else { return L("听写功能需要麦克风权限。", "Dictation requires microphone access.") }
-    guard let key = activeKey else { return L("当前快捷键存在冲突，请更换后再试。", "Your shortcut is in use. Choose another shortcut to try dictation.") }
-    let name = key.displayString
-    switch settings.effectiveTrigger(for: key) {
-    case .hold:
-      return L("您也可以按住 \(name) 开始口述，松开结束。", "You can also hold \(name) to dictate and release to finish.")
-    case .toggle:
-      return L("您也可以按下 \(name) 开始口述，再次按下结束。", "You can also press \(name) to start dictating and press again to finish.")
-    case .smart:
-      return L("您也可以按住 \(name) 口述，或轻按一次开始、再次按下结束。", "You can also hold \(name) to dictate, or tap once to start and again to stop.")
-    }
-  }
-
-  private func keepCurrentScheme() {
-    if let pending = updater.pendingScheme { updater.cancelSetup(pending) }
-    if let selected = schemePlan.choice { updater.cancelSetup(selected) }
-    schemePlan = PinyinPlan()
-    route.advance()
-  }
+  // MARK: - Actions
 
   private func proceed() {
-    SecretFieldFlusher.flushAll()
-    guard canProceed else { return }
-    error = nil
     switch step {
     case .welcome:
-      if !started { started = true; onStart() }
-      route.advance()
-    case .pinyin:
-      if schemePlan.action(updater) != .proceed {
-        let target = schemePlan.selected(active: updater.activeScheme)
-        if updater.useScheme(target, includeGrammar: schemePlan.includeGrammar) == nil { return }
-      } else if let pending = updater.pendingScheme {
-        updater.cancelSetup(pending)
-      }
-      route.advance()
-    case .typing where typing.hasChanges:
-      let choices = typing
-      pendingAction = Task {
-        let saved = await coordinator.saveTyping(choices)
-        guard !Task.isCancelled, nav.showOnboarding, step == .typing else { return }
-        pendingAction = nil
-        if saved { route.advance() }
-        else { error = L("未能保存输入习惯，请再试一次。", "Couldn’t save your typing preferences. Try again.") }
-      }
-    case .microphone:
-      switch coordinator.micAuthStatus {
-      case .authorized:
-        route.advance()
-      case .notDetermined:
-        pendingAction = Task {
-          guard !Task.isCancelled, nav.showOnboarding, step == .microphone else { return }
-          await coordinator.requestMicrophonePermission()
-          guard !Task.isCancelled, nav.showOnboarding, step == .microphone else { return }
-          pendingAction = nil
-          if coordinator.micAuthStatus == .authorized { route.advance() }
-        }
-      default:
-        SystemLinks.openMicrophonePrivacy()
-      }
-    case .models:
-      let proposal = draft.applying(to: settings)
-      let accounts = proposal.requiredSpeechAccounts
-      if proposal.asrProvider == .openAICompatible && proposal.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        error = L("尚未填写模型名称，请先在“语音识别”中填写。", "No model name configured. Enter a model under Speech Recognition first.")
-      } else if accounts.contains(.invalid) {
-        error = L("服务地址无效，请先在“语音识别”中修改。", "The service URL is invalid. Update it in Speech Recognition first.")
-      } else if accounts.contains(where: { KeychainStore.get($0).isEmpty }) {
-        error = L("未读取到服务密钥，请填写密钥或检查钥匙串访问权限。", "No service key found. Enter your key or check Keychain access.")
-      } else {
-        enableDictation(with: proposal)
-      }
+      // Enabling asks macOS once; the result shows here and the user continues when ready.
+      if enableState == .notStarted { onStart() } else { route.advance() }
+    case .scheme: route.advance()
     case .practice: closeGuide(completed: true)
-    default: route.advance()
     }
   }
 
-  private func enableDictation(with baseProposal: AppSettings) {
-    guard nav.showOnboarding, step == .models, canProceed else { return }
-    if settings.asrProvider == .qwenMLX && (baseProposal.asrProvider != .qwenMLX || baseProposal.qwenModelID != settings.qwenModelID) {
-      QwenMLXWorkerManager.shared.unloadNow()
+  private func choose(_ scheme: PinyinScheme) {
+    error = nil
+    if scheme == updater.activeScheme && updater.installed(scheme) {
+      if let pending = updater.pendingScheme, pending != scheme { updater.cancelSetup(pending) }
+    } else if updater.pendingScheme != scheme {
+      if updater.useScheme(scheme, includeGrammar: false) == nil, let feedback = updater.lastSchemeFeedback, !feedback.ok {
+        error = feedback.text
+      }
     }
-    var proposal = baseProposal
-    proposal.dictationEnabled = true
-    coordinator.updateSettings { $0 = proposal }
-    guard settings.dictationEnabled, SpeechGuideDraft(settings: settings) == SpeechGuideDraft(settings: proposal) else {
-      error = coordinator.storageError
-      return
-    }
-    route.advance()
+    if let shiftChoice { saveShift(shiftChoice) } else { loadShift() }
   }
 
-  private func refreshStatuses() {
-    if step == .practice { practiceEnabled = RimeConfigManager.shared.imkInstallState() == .ready }
-    if step == .welcome { showInstallNotice = RimeConfigManager.shared.imkInstallState() != .ready }
+  /// The draft for the 词库 being set up, which may still be downloading.
+  private var typingDraft: TypingGuideDraft {
+    TypingGuideDraft(coordinator.rimeDraft, target: updater.pendingScheme)
+  }
+
+  private func loadShift() {
+    shiftOn = shiftChoice ?? GuideShift.isOn(typingDraft.settings)
+  }
+
+  private func saveShift(_ on: Bool) {
+    shiftChoice = on
+    shiftOn = on
+    var draft = typingDraft
+    draft.settings = GuideShift.applying(on, to: draft.settings)
+    guard draft.hasChanges else { return }
+    savingShift = true
+    error = nil
+    Task {
+      let saved = await coordinator.saveTyping(draft)
+      savingShift = false
+      guard !saved, nav.showOnboarding else { return }
+      shiftChoice = nil
+      loadShift()
+      error = L("未能保存，请再试一次。", "Couldn’t save. Try again.")
+    }
+  }
+
+  private func refresh() {
+    enabled = RimeConfigManager.shared.imkInstallState() == .ready
     updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()
-    if step == .models || step == .microphone {
-      qwenModels.refresh()
-      appleSpeech.refresh()
-    }
+    if step == .scheme { loadShift() }
   }
 
   private func closeGuide(completed: Bool) {
