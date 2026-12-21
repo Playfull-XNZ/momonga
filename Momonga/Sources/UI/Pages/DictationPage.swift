@@ -126,13 +126,16 @@ extension DictationCoordinator {
 struct DictationStatus: Equatable {
   enum Step: Equatable { case allowMicrophone, microphoneSettings, show(DictationAnchor), download, signIn, loginItems }
 
-  /// Set once the first switch-on has said that 小飞鼠 now opens at login with a menu bar icon.
+  /// Set once the line has said that 小飞鼠 opens at login and shows a menu bar icon while
+  /// dictation is on. It waits until nothing more urgent needs the line.
   static let residencyKey = "dictationResidencyNoted"
 
   var tone: StatusLine.Tone
   var text: String
   var step: Step? = nil
   var stepTitle: String? = nil
+  /// This is the one-time note about login and the menu bar.
+  var residencyNote = false
 
   /// `download` is the total a local model still needs, shown when that is what is missing.
   /// `residency` asks for the one-time note about login and the menu bar, with the login item state.
@@ -178,12 +181,14 @@ struct DictationStatus: Equatable {
       case .needsApproval:
         return DictationStatus(tone: .info, text: L("菜单栏已显示小飞鼠。要随登录启动，请在“登录项”中允许",
                                                     "Momonga is in the menu bar. Allow it in Login Items to open at login."),
-                               step: .loginItems, stepTitle: L("打开登录项", "Open Login Items"))
+                               step: .loginItems, stepTitle: L("打开登录项", "Open Login Items"), residencyNote: true)
       case .off:
-        return DictationStatus(tone: .info, text: L("菜单栏会显示小飞鼠图标", "Momonga now shows an icon in the menu bar."))
+        return DictationStatus(tone: .info, text: L("菜单栏会显示小飞鼠图标", "Momonga now shows an icon in the menu bar."),
+                               residencyNote: true)
       case .on, nil:
         return DictationStatus(tone: .info, text: L("小飞鼠会随登录启动，并在菜单栏显示图标",
-                                                    "Momonga now opens at login and shows an icon in the menu bar."))
+                                                    "Momonga now opens at login and shows an icon in the menu bar."),
+                               residencyNote: true)
       }
     }
     return DictationStatus(tone: .ok, text: hint(key: key, trigger: trigger))
@@ -219,7 +224,7 @@ private struct DictationSwitchCard: View {
       keyInUse: coordinator.hotKeyConflicts.contains(key), readiness: coordinator.readiness,
       key: key.displayString, trigger: settings.effectiveTrigger(for: key),
       download: LocalModelDownload.bytes(for: settings.qwenModelID, state: models.state(of:)).map(LocalModelDownload.text),
-      residency: noteVisible, loginItem: lifecycle.loginItem)
+      residency: noteVisible || (settings.dictationEnabled && !residencyNoted), loginItem: lifecycle.loginItem)
     Card {
       HStack(spacing: 14) {
         Image(systemName: settings.dictationEnabled ? "waveform" : "mic.slash.fill")
@@ -254,13 +259,17 @@ private struct DictationSwitchCard: View {
     .onReceive(NotificationCenter.default.publisher(for: KeychainStore.didChange).receive(on: RunLoop.main)) { _ in
       keyChanges &+= 1
     }
+    // Once the note has been on screen it stays for this visit and doesn't come back.
+    .onChange(of: status.residencyNote, initial: true) { _, shown in
+      guard shown, !residencyNoted else { return }
+      noteVisible = true
+      residencyNoted = true
+    }
   }
 
   private func turn(on: Bool) {
     coordinator.updateSettings { $0.dictationEnabled = on }
-    guard on, coordinator.settings.dictationEnabled, !residencyNoted else { return }
-    residencyNoted = true
-    noteVisible = true
+    if !on { noteVisible = false }
   }
 
   private func perform(_ step: DictationStatus.Step) {

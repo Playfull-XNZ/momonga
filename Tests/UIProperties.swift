@@ -1875,12 +1875,14 @@ enum UIProperties {
     // The note about login and the menu bar shows once, after what still needs doing.
     precondition(status(readiness: .needsSignIn, residency: true).step == .signIn)
     precondition(status(residency: true, login: .needsApproval).step == .loginItems)
+    precondition(!status(readiness: .needsSignIn, residency: true).residencyNote)
+    precondition(status(residency: true, login: .needsApproval).residencyNote)
     for login: LoginItem.Status? in [.on, .off, nil] {
       let note = status(residency: true, login: login)
-      precondition(note.tone == .info && note.step == nil && note.text.contains(L("菜单栏", "menu bar")))
+      precondition(note.tone == .info && note.step == nil && note.text.contains(L("菜单栏", "menu bar")) && note.residencyNote)
     }
     let ready = status()
-    precondition(ready.tone == .ok && ready.text.contains(key) && ready.step == nil)
+    precondition(ready.tone == .ok && ready.text.contains(key) && ready.step == nil && !ready.residencyNote)
     for trigger in TriggerMode.allCases {
       precondition(DictationStatus.hint(key: key, trigger: trigger).contains(key))
     }
