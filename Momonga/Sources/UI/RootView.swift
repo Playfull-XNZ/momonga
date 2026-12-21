@@ -153,7 +153,7 @@ private struct Sidebar: View {
           page: page,
           label: page.label,
           selected: activePage == page,
-          showBadgeDot: page == .general && updater.hasAnyAvailableUpdate,
+          showBadgeDot: page == .general && UpdateListState.showsSidebarDot(updater.availableUpdateKinds),
           namespace: selectionNamespace
         ) {
           withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) { nav.selection = page }

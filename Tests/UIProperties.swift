@@ -1106,6 +1106,8 @@ enum UIProperties {
     let kinds: [CloudUpdateKind] = [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar, .momongaApp]
     for mask in 0..<(1 << kinds.count) {
       let pending = kinds.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element }
+      // Only a new app shows the sidebar dot; 万象's nightly word lists don't.
+      precondition(UpdateListState.showsSidebarDot(pending) == pending.contains(.momongaApp))
       for active in [nil] + CloudUpdateKind.allCases.map(Optional.some) {
         let list = UpdateListState(available: pending, active: active)
         let rows = list.rows

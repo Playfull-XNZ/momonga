@@ -479,6 +479,10 @@ struct UpdateListState {
     return order.filter { $0 == active || available.contains($0) }
   }
 
+  /// The dot on 通用 in the sidebar is only for a new version of 小飞鼠. 万象 publishes its word
+  /// lists nightly, so its updates are listed here without a dot.
+  static func showsSidebarDot(_ available: [CloudUpdateKind]) -> Bool { available.contains(.momongaApp) }
+
   /// The words after 「小飞鼠 2.0.0 ·」. Nil before the first check or when the check failed,
   /// which the card explains in its own line.
   static func appStatus(checking: Bool, updating: (index: Int, total: Int)?, available: Int,
