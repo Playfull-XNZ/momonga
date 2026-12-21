@@ -38,7 +38,8 @@ final class InputMethodSetup: ObservableObject {
       case .preparing: L("正在安装小飞鼠输入法…", "Installing Momonga Input Method…")
       case .registering: L("正在向 macOS 注册输入法…", "Registering Momonga with macOS…")
       case .awaiting: L("请在输入法提示中点“允许”或“添加”。可继续设置。", "Choose Allow or Add in the input method prompt. You can continue setup.")
-      case .delayed: L("没看到输入法确认框？可重试或稍后启用。", "No input method prompt? Retry or enable later.")
+      // The prompt may still be on screen, so this repeats what to do in it.
+      case .delayed: L("请在系统提示中点“允许”或“添加”。没看到提示，就点“重试”。", "Choose Allow or Add in the system prompt. No prompt? Click Retry.")
       case .pending: L("可重试，或稍后在“设置 › 输入”中启用。", "Retry now, or enable it later in Settings › Input.")
       case .notRegistered: L("macOS 尚未识别小飞鼠。请重试，仍未识别时可注销后重新登录。", "macOS hasn’t registered Momonga. Retry, or log out and back in if needed.")
       case .rejected: L("macOS 未接受启用请求，请重试。", "macOS didn’t accept the request. Try again.")
@@ -113,7 +114,7 @@ final class InputMethodSetup: ObservableObject {
   func start(retry: Bool = false, state: @escaping @MainActor () -> State = { RimeConfigManager.shared.imkInstallState() },
              prepare: @escaping Prepare = { try InputMethodInstaller().prepare() },
              enable: @escaping Enable = { await InputMethodSession.enable(at: $0, onRequest: $1) },
-             hintDelay: Duration = .seconds(6),
+             hintDelay: Duration = .seconds(15),
              resume: @escaping @MainActor () -> Void = { WanxiangUpdateManager.shared.resumeSetup() }) -> Task<Void, Never>? {
     guard phase == .idle || phase == .ready || (retry && phase.canRetry) else { return nil }
     let previous = attempt

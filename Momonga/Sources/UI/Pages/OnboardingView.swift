@@ -205,7 +205,7 @@ struct OnboardingView: View {
     case .awaiting:
       StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
     case .noPrompt:
-      StatusLine(tone: .info, text: L("没看到系统提示？可以稍后在设置里启用。", "No system prompt? You can enable it later in Settings."),
+      StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。没看到提示？", "Choose Allow or Add in the system prompt. No prompt?"),
                  actionTitle: L("重试", "Retry")) { onStart() }
     case .later:
       // A resumed guide never asked; any other way here means macOS didn't turn it on.
