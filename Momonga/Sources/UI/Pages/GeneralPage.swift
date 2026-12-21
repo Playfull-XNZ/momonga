@@ -236,7 +236,7 @@ struct GeneralPage: View {
     return HStack(spacing: 12) {
       RowIcon(symbol: Self.symbol(kind))
       VStack(alignment: .leading, spacing: 3) {
-        Text(Self.title(kind)).font(.rowTitle)
+        Text(kind.title).font(.rowTitle)
         if active {
           Text(updater.activePhase).font(.rowDetail).foregroundStyle(.secondary).monospacedDigit()
           ProgressView(value: updater.activeProgress)
@@ -317,18 +317,6 @@ struct GeneralPage: View {
           "Removes \(scheme.title), its dictionaries and Long Sentence Boost. The dictionary you use, your personal dictionary and word rankings stay.")
       : L("将移除\(scheme.title)和它的词库。正在使用的词库、个人词典和选词习惯会保留。",
           "Removes \(scheme.title) and its dictionaries. The dictionary you use, your personal dictionary and word rankings stay.")
-  }
-
-  /// Names on this page avoid the words for how the input method works inside.
-  static func title(_ kind: CloudUpdateKind) -> String {
-    switch kind {
-    case .momongaApp: return L("小飞鼠", "Momonga")
-    case .wanxiangSchema: return PinyinScheme.wanxiang.title
-    case .wanxiangDicts: return L("万象词库", "Wanxiang Dictionaries")
-    case .wanxiangGrammar: return L("长句增强", "Long Sentence Boost")
-    case .icePinyin: return PinyinScheme.ice.title
-    case .switchScheme: return L("切换词库", "Switching Dictionaries")
-    }
   }
 
   private static func symbol(_ kind: CloudUpdateKind) -> String {

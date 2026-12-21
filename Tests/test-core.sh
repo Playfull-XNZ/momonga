@@ -57,6 +57,11 @@ if grep -rnE '重启 Mac 后会出现|Restart your Mac to see it|LoginSession|ge
   echo "The guide and the 输入 page must not ask for a restart before switching to Momonga" >&2
   exit 1
 fi
+# V2-W18-2: messages use the words the settings use, 词库 and 长句增强, not how Rime calls them.
+if grep -rnE '"[^"]*(拼音方案|方案列表|该方案|现有方案|原有配置|语法模型|[Pp]inyin [Ss]cheme|[Ss]cheme list|[Ss]cheme verification|manifest mismatch|SHA-256 verification|SHA-256 校验)' Momonga/Sources; then
+  echo "Say 词库 / dictionary and 长句增强 / Long Sentence Boost in what users read" >&2
+  exit 1
+fi
 # V2-W18-3: the guide's last step is only for trying to type. Sync is set up on 通用.
 if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/OnboardingView.swift; then
   echo "The guide's 试一试 step must not offer sync; it stays on 通用" >&2

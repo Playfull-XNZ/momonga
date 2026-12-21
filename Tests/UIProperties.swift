@@ -668,6 +668,26 @@ enum UIProperties {
       defer { L10n.shared.apply(preference: saved) }
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
+      // V2-W18-2: messages use the names the settings show, and a failed download says the
+      // network may be the cause and to try again later.
+      for kind in CloudUpdateKind.allCases {
+        precondition(!kind.title.contains("方案") && !kind.title.contains("模型") && !kind.title.localizedCaseInsensitiveContains("scheme"))
+      }
+      let cut = WanxiangUpdateManager.failureMessage(DownloadFailure(underlying: URLError(.networkConnectionLost)), kind: .wanxiangGrammar)
+      precondition(cut.contains(L("长句增强", "Long Sentence Boost")) && cut.contains(language == .en ? "offline" : "断开"))
+      let causes: [Error] = [
+        URLError(.timedOut), DownloadFailure(underlying: URLError(.cannotFindHost)),
+        DownloadFailure(underlying: NSError(domain: "MomongaUpdater", code: 403, userInfo: [NSLocalizedDescriptionKey: "403"])),
+        DownloadFailure(underlying: UpdateArchive.error("incomplete")),
+      ]
+      for cause in causes {
+        let text = WanxiangUpdateManager.failureMessage(cause, kind: .wanxiangSchema)
+        precondition(text.contains(PinyinScheme.wanxiang.title) && !text.contains("403") && !text.contains("incomplete"))
+        precondition(text.contains(language == .en ? "network" : "网络") && text.contains(language == .en ? "later" : "稍后"))
+      }
+      precondition(WanxiangUpdateManager.failureMessage(UpdateArchive.error("whole sentence"), kind: .wanxiangSchema) == "whole sentence")
+      precondition(WanxiangUpdateManager.failureMessage(POSIXError(.ENOSPC), kind: nil).hasPrefix(L("操作失败", "Operation failed")))
+      precondition(PinyinPackageDownloads.failureMessage(UpdateArchive.error("x")).contains(language == .en ? "network" : "网络"))
       let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       defer { try? FileManager.default.removeItem(at: home) }
       let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
