@@ -266,10 +266,6 @@ extension RimeConfigManager {
           details.append("\(mode.title)  \(beforeP ?? "—") → \(afterP)")
         }
       }
-      if next.momongaReleaseRepo != current.momongaReleaseRepo {
-        let kept = current.momongaReleaseRepo.isEmpty ? L("空", "(none)") : current.momongaReleaseRepo
-        details.append(L("将忽略备份中的更新源，保留 ", "Keep existing release source ") + kept)
-      }
     }
     return BackupPreview(url: url, digest: digest, details: details.joined(separator: "\n"), hasAppSettings: hasAppSettings)
   }
@@ -323,7 +319,6 @@ extension RimeConfigManager {
           imported.keepTranscriptAfterSwitch = current.keepTranscriptAfterSwitch
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
-          imported.momongaReleaseRepo = current.momongaReleaseRepo
           imported.persistHistoryToDisk = current.persistHistoryToDisk
           imported.maxHistoryCount = current.maxHistoryCount
           imported.normalizeProviders()

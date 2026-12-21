@@ -73,7 +73,6 @@ extension DictationCoordinator {
     fresh.hasCompletedOnboarding = settings.hasCompletedOnboarding
     fresh.onboardingStep = settings.onboardingStep
     fresh.personalTerms = settings.personalTerms
-    fresh.momongaReleaseRepo = settings.momongaReleaseRepo
     fresh.persistHistoryToDisk = settings.persistHistoryToDisk
     let defaults = rimeConfig.inputDefaults(for: rimeSnapshot.target)
     guard await rimeConfig.saveAndReload(defaults, replacing: fresh, resetting: .all) else { return false }

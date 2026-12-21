@@ -585,7 +585,6 @@ struct AppSettings: Codable, Equatable {
   var autoCopyOnFallback: Bool = false
   var keepTranscriptAfterSwitch: Bool = true
   var hudScreenPlacement: HUDScreenPlacement = .mouseScreen
-  var showMenuBarIcon: Bool = false
 
   // ASR Settings
   /// The engine the user chose. A missing local model runs on Apple's speech meanwhile; see `effectiveEngine`.
@@ -634,13 +633,10 @@ struct AppSettings: Codable, Equatable {
   var polishModeProfiles: [String: PolishModeProfile] = [:]
 
   // Onboarding & Updates
-  static let defaultMomongaReleaseRepo = "Playfull-XNZ/momonga"
-
   var hasCompletedOnboarding: Bool = false
   var onboardingStep: Int?
   var autoCheckUpdates: Bool = true
   var autoUpdateWanxiangDicts: Bool = false
-  var momongaReleaseRepo: String = AppSettings.defaultMomongaReleaseRepo
 
   // Personal Code-switching Dictionary
   var personalTerms: [String] = AppSettings.defaultPersonalTerms
@@ -674,7 +670,6 @@ struct AppSettings: Codable, Equatable {
     autoCopyOnFallback = read(.autoCopyOnFallback, autoCopyOnFallback)
     keepTranscriptAfterSwitch = read(.keepTranscriptAfterSwitch, keepTranscriptAfterSwitch)
     hudScreenPlacement = read(.hudScreenPlacement, hudScreenPlacement)
-    showMenuBarIcon = read(.showMenuBarIcon, showMenuBarIcon)
 
     asrProvider = read(.asrProvider, Self.defaultEngine)
     lastCloudASRProvider = read(.lastCloudASRProvider, lastCloudASRProvider, valid: { !$0.isLocal })
@@ -717,7 +712,6 @@ struct AppSettings: Codable, Equatable {
     onboardingStep = read(.onboardingStep, onboardingStep)
     autoCheckUpdates = read(.autoCheckUpdates, autoCheckUpdates)
     autoUpdateWanxiangDicts = read(.autoUpdateWanxiangDicts, autoUpdateWanxiangDicts)
-    momongaReleaseRepo = read(.momongaReleaseRepo, momongaReleaseRepo)
 
     personalTerms = read(.personalTerms, personalTerms)
     allowCloudVocabulary = read(.allowCloudVocabulary, allowCloudVocabulary)

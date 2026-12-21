@@ -965,7 +965,7 @@ unrelated:
     fresh.onboardingStep = restored.onboardingStep
     fresh.maxHistoryCount = restored.maxHistoryCount
     var original = restored
-    original.showMenuBarIcon = true
+    original.soundFeedbackEnabled = false
     let originalSettings = try JSONEncoder().encode(original)
     try originalSettings.write(to: settings)
     try fm.createSymbolicLink(at: dict, withDestinationURL: external)
@@ -983,7 +983,7 @@ unrelated:
     try Data(PersonalDictionary.empty.utf8).write(to: dict)
     _ = try await manager.restoreBackup(safety).get()
     let recovered = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settings))
-    precondition(recovered.showMenuBarIcon && recovered.hasCompletedOnboarding && recovered.onboardingStep == 3)
+    precondition(!recovered.soundFeedbackEnabled && recovered.hasCompletedOnboarding && recovered.onboardingStep == 3)
     precondition(manager.loadSnapshot().appearance == look && (try? Data(contentsOf: custom)) == patch)
     precondition((try? Data(contentsOf: dict)) == contents && (try? Data(contentsOf: install)) == config)
     print("Sync, dictionary coverage, backup boundaries and reset recovery passed")
@@ -1003,7 +1003,6 @@ unrelated:
     imported.polishMode = .light
     imported.llmProvider = .openai
     imported.doubaoEndpoint = "wss://example.test/service"
-    imported.momongaReleaseRepo = "example/test"
     imported.polishModeProfiles[PolishMode.smart.rawValue] = PolishModeProfile(
       llmProvider: .custom,
       openAIAuthMode: .apiKey,
@@ -1029,7 +1028,7 @@ unrelated:
     precondition(store.saveSettings(current))
     let preview = try manager.previewBackup(from: archive, current: current)
     precondition(preview.hasAppSettings)
-    precondition(preview.details.contains("example.test") && preview.details.contains("hidden-profile.example.test") && preview.details.contains(current.momongaReleaseRepo))
+    precondition(preview.details.contains("example.test") && preview.details.contains("hidden-profile.example.test"))
     let blocked = store.appSupportDir.appendingPathComponent("Backups")
     try Data().write(to: blocked)
     if case .success = await manager.restoreBackup(preview) { preconditionFailure("Missing safety backup") }
@@ -1044,13 +1043,10 @@ unrelated:
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
-    precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
+    precondition(!restored.persistHistoryToDisk)
     precondition(!restored.keepTranscriptAfterSwitch)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-    precondition(migrated.momongaReleaseRepo == AppSettings.defaultMomongaReleaseRepo)
     precondition(migrated.keepTranscriptAfterSwitch && AppSettings().keepTranscriptAfterSwitch)
-    let cleared = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":""}"#.utf8))
-    precondition(cleared.momongaReleaseRepo.isEmpty)
     precondition(restored.doubaoEndpoint == imported.doubaoEndpoint && (try? Data(contentsOf: identity)) == device)
     let legacy = home.appendingPathComponent("legacy.zip")
     let oldIdentity = check.appendingPathComponent("rime/installation.yaml")
