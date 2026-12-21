@@ -92,8 +92,9 @@ struct ServiceChoice: Identifiable, Equatable {
                     billing: "https://platform.openai.com/usage"),
       ServiceChoice("siliconflow", zh: "硅基流动", en: "SiliconFlow", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
                     price: Price(perMinute: 0, currency: cny), billing: "https://cloud.siliconflow.cn/"),
+      // qwen3-asr-flash, mainland list price 0.00022 CNY/s. Paraformer above is 0.00024 CNY/s.
       ServiceChoice("dashscope-qwen", zh: "百炼 Qwen3-ASR", en: "DashScope Qwen3-ASR", group: .cloud, requirements: [.apiKey],
-                    fields: [.apiKey, .model], price: Price(perMinute: 0.864 / 60, currency: cny),
+                    fields: [.apiKey, .model], price: Price(perMinute: 0.792 / 60, currency: cny),
                     billing: "https://billing-cost.console.aliyun.com/"),
       ServiceChoice("custom", zh: "自定义服务…", en: "Custom Service…", group: .custom, fields: [.baseURL, .model, .apiKey]),
     ]

@@ -202,6 +202,15 @@ enum ProviderTests {
     // The other services keep one price whatever the model.
     precondition(price("doubao", "any") == ServiceChoice.engine("doubao")!.price && price("doubao", "any") != nil)
     precondition(price("siliconflow", "TeleAI/TeleSpeechASR")?.perMinute == 0 && price("dashscope-qwen", "x") != nil)
+    // 百炼 Qwen3-ASR calls qwen3-asr-flash at 0.00022 CNY/s. It was priced like Paraformer
+    // realtime v2, which stays at 0.00024 CNY/s.
+    let cny = ServiceChoice.Price.Currency.cny
+    var qwen = AppSettings()
+    qwen.chooseEngine("dashscope-qwen")
+    precondition(qwen.openAIASRModel == "qwen3-asr-flash"
+                 && qwen.speechPrice == ServiceChoice.Price(perMinute: 0.792 / 60, currency: cny))
+    precondition(ServiceChoice.engine("dashscope-qwen")?.priceLabel == L("约 ¥0.013/分钟", "~¥0.013/min"))
+    precondition(ServiceChoice.engine("dashscope")?.price == ServiceChoice.Price(perMinute: 0.864 / 60, currency: cny))
     precondition(price("apple", "") == nil && price("custom", "whisper-1") == nil)
     var switching = AppSettings()
     switching.chooseEngine("groq")

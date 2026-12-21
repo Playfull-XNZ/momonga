@@ -147,6 +147,7 @@
 | `V2-T5-7` | 性质 | 个人词典给多音词逐字取读音，银行写成 yin xing、音乐写成 yin le。应先在词库里查整个词，查不到再按最长的词组拆开，剩下的字才逐字取读音。词库晚到时已存的词重新查，撤销安装也还原个人词典。用户改过的拼音在同步后保留，留空恢复自动，格式不对时不保存并说明原因 | core · verifyPersonalReadings，updates，schemes（真实万象和雾凇词库） |
 | `V2-T5-8` | 性质 | 首次装万象时除了固定版本的方案，还要向 GitHub 查询并下载每日词库，多一个会失败的环节，也装了未经核对的版本。首次安装只用固定地址、大小和校验值的基础包，它自带词库；每日词库仍是用户手动选择的更新，自动更新默认关闭 | updates，core · PinyinPackageDownloadsProperties、SchemeArchiveCacheProperties |
 | `V2-W4-1` | 复现（cc700e3 失败） | 雾凇的自动纠错规则把「sih 似乎」「zuh 组合」这类全拼后跟简拼读成 shi、zhu，首选变成“是”“主”。自动纠错改为“按键与选项”里的开关，两个词库都默认关闭。早期版本装的雾凇方案在首次启动时重建为新装的样子并部署一次；打开时这些规则按原顺序回到模糊音之前，模糊音照常可用，重装或更新雾凇后保留选择 | schemes · spelling（真实雾凇和万象），core · verifyCorrection、Properties.pinyinPreferences |
+| `V2-W6-3` | 复现（0819fe8 失败） | 百炼 Qwen3-ASR 调用 qwen3-asr-flash，却按 Paraformer 实时版的 0.864 元/小时标价。改为 qwen3-asr-flash 的中国内地价 0.00022 元/秒（0.792 元/小时，约 ¥0.013/分钟），百炼 Paraformer 仍为 0.00024 元/秒 | core · ProviderTests.verifyCatalog |
 
 ## 后续改动的回归点
 
