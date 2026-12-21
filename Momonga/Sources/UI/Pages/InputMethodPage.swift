@@ -56,7 +56,7 @@ struct InputMethodPage: View {
       Text(L("按键、拼音选项和默认英文的应用会恢复默认，词库和词典不变。",
              "Keys, Pinyin options and apps that start in English go back to their defaults. Your dictionaries stay."))
     }
-    .alert(L("移除长句增强？", "Remove Better Long Sentences?"), isPresented: $confirmRemoveGrammar) {
+    .alert(L("移除长句增强？", "Remove Long Sentence Boost?"), isPresented: $confirmRemoveGrammar) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("移除", "Remove"), role: .destructive) {
         removingGrammar = true
@@ -353,8 +353,9 @@ struct InputMethodPage: View {
     }
   }
 
-  /// The grammar model: on while it is installed, waiting or downloading. Off cancels a
-  /// download, or removes the installed files after asking.
+  /// 长句增强, 万象's grammar model: on while it is installed, waiting or downloading. Off cancels
+  /// a download, or removes the installed files after asking. This is the only place it is removed,
+  /// like the local dictation model in its own row; 管理组件 on 通用 lists only the unused 词库.
   private var grammarRow: some View {
     let downloading = updater.activeUpdateKind == .wanxiangGrammar
     let on = updater.localGrammarDate != nil || updater.pendingGrammar || downloading
@@ -368,12 +369,12 @@ struct InputMethodPage: View {
       if updater.pendingGrammar { return L("等待下载…", "Waiting to download…") }
       return updater.localGrammarDate == nil ? nil : grammarError
     }()
-    return SettingRow(title: L("长句增强（下载约 384 MB）", "Better Long Sentences (~384 MB download)"), detail: detail) {
+    return SettingRow(title: L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)"), detail: detail) {
       if failed {
         Button(L("重试", "Retry")) { updater.retrySetup() }
           .controlSize(.small)
       }
-      Toggle(L("长句增强", "Better Long Sentences"), isOn: Binding(get: { on }, set: setGrammar))
+      Toggle(L("长句增强", "Long Sentence Boost"), isOn: Binding(get: { on }, set: setGrammar))
         .toggleStyle(.switch)
         .controlSize(.small)
         .labelsHidden()

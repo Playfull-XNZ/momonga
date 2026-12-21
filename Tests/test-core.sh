@@ -62,6 +62,12 @@ if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Page
   echo "The guide's 试一试 step must not offer sync; it stays on 通用" >&2
   exit 1
 fi
+# V2-W18-4: 长句增强 has one name in each language, and only 输入 › 高级 removes it.
+if grep -rnE '"[^"]*(语法模型|Better Long Sentences|Grammar Model|Grammar model)' Momonga/Sources \
+  || grep -n 'uninstallGrammar' Momonga/Sources/UI/Pages/GeneralPage.swift; then
+  echo "Call it 长句增强 / Long Sentence Boost, and remove it only in 输入 › 高级" >&2
+  exit 1
+fi
 # The preview uses the AppKit event loop in its own non-activating process.
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview

@@ -19,7 +19,7 @@ enum CloudUpdateKind: String, CaseIterable, Identifiable {
     switch self {
     case .wanxiangDicts: return L("万象词库", "Wanxiang Dictionaries")
     case .wanxiangSchema: return L("万象拼音方案", "Wanxiang Pinyin Scheme")
-    case .wanxiangGrammar: return L("万象语法模型", "Wanxiang Grammar Model")
+    case .wanxiangGrammar: return L("长句增强", "Long Sentence Boost")
     case .icePinyin: return PinyinScheme.ice.title
     case .switchScheme: return L("切换拼音方案", "Switch Pinyin Scheme")
     case .momongaApp: return L("小飞鼠", "Momonga")
@@ -45,7 +45,6 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var localSchemaVersion: String = ""
   @Published private(set) var localDictsDate: Date?
   @Published private(set) var localGrammarDate: Date?
-  @Published private(set) var localGrammarSizeBytes: Int64 = 0
   @Published private(set) var localAppVersion: String = ""
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
@@ -246,12 +245,10 @@ final class WanxiangUpdateManager: ObservableObject {
 
     // 3. Local wanxiang-lts-zh-hans.gram
     let gramURL = rimeDir.appendingPathComponent("wanxiang-lts-zh-hans.gram")
-    if let vals = try? gramURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) {
+    if let vals = try? gramURL.resourceValues(forKeys: [.contentModificationDateKey]) {
       localGrammarDate = meta.grammarAssetUpdatedAt ?? vals.contentModificationDate
-      localGrammarSizeBytes = Int64(vals.fileSize ?? 0)
     } else {
       localGrammarDate = nil
-      localGrammarSizeBytes = 0
     }
 
     localAppVersion = AppUpdate.localVersion
@@ -818,8 +815,8 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.grammarAssetUpdatedAt = nil
       saveMeta()
       return deployed
-        ? L("已卸载万象语法模型", "Wanxiang Grammar Model uninstalled")
-        : L("长句增强已移除。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Better Long Sentences removed. Choose Reload Input Method in Settings › Input › Advanced to apply it.")
+        ? L("长句增强已移除。", "Long Sentence Boost removed.")
+        : L("长句增强已移除。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Long Sentence Boost removed. Choose Reload Input Method in Settings › Input › Advanced to apply it.")
     }
   }
 
@@ -927,7 +924,7 @@ final class WanxiangUpdateManager: ObservableObject {
         asset = try await grammarAsset()
         try checkRun(runID)
         guard asset.digest == WanxiangInstall.grammarDigest else {
-          throw Self.makeError(L("语法模型未通过校验", "Grammar model failed verification"))
+          throw Self.makeError(L("长句增强未通过校验", "Long Sentence Boost failed verification"))
         }
         remoteGrammar = asset
       case .icePinyin:

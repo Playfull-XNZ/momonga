@@ -14,7 +14,6 @@ struct GeneralPage: View {
   @State private var resetFeedback = RowFeedback()
   @State private var managing = false
   @State private var confirmReset = false
-  @State private var confirmUninstallGrammar = false
   @State private var confirmUninstallScheme: PinyinScheme?
   @State private var pendingImport: RimeConfigManager.BackupPreview?
   @State private var showUninstall = false
@@ -120,13 +119,6 @@ struct GeneralPage: View {
         ) + (pendingImport.map { $0.details.isEmpty ? "" : "\n\n" + $0.details } ?? "")
       )
     }
-    .alert(L("卸载长句增强？", "Uninstall Long Sentence Boost?"), isPresented: $confirmUninstallGrammar) {
-      Button(L("卸载", "Uninstall"), role: .destructive) { Task { await updater.uninstallGrammar() } }
-      Button(L("取消", "Cancel"), role: .cancel) {}
-    } message: {
-      Text(L("将释放约 384 MB 空间。万象拼音、个人词典和选词习惯会保留，可以随时重新下载。",
-             "Frees about 384 MB. You keep Wanxiang Pinyin, your personal dictionary and word rankings, and can download it again anytime."))
-    }
     .alert(
       L("卸载\(confirmUninstallScheme?.title ?? "")？", "Uninstall \(confirmUninstallScheme?.title ?? "")?"),
       isPresented: Binding(
@@ -142,8 +134,7 @@ struct GeneralPage: View {
       Button(L("取消", "Cancel"), role: .cancel) { confirmUninstallScheme = nil }
     } message: {
       if let scheme = confirmUninstallScheme {
-        Text(L("将移除\(scheme.title)和它的词库。正在使用的词库、个人词典和选词习惯会保留。",
-               "Removes \(scheme.title) and its dictionaries. The dictionary you use, your personal dictionary and word rankings stay."))
+        Text(Self.uninstallMessage(scheme, grammar: updater.localGrammarDate != nil))
       }
     }
     .alert(L("恢复默认设置？", "Reset All Settings?"), isPresented: $confirmReset) {
@@ -164,8 +155,8 @@ struct GeneralPage: View {
 
   private var updateSection: some View {
     let list = UpdateListState(available: updater.availableUpdateKinds, active: updater.activeUpdateKind)
-    let manage = ManagedComponent.list(active: updater.activeScheme, wanxiang: updater.wanxiangInstalled,
-                                       ice: updater.iceInstalled, grammar: updater.localGrammarDate != nil)
+    let manage = Self.unusedSchemes(active: updater.activeScheme, wanxiang: updater.wanxiangInstalled,
+                                    ice: updater.iceInstalled)
     let failure = updater.lastActionFeedback.flatMap { $0.ok ? nil : $0.text } ?? updater.checkError
     // A failed check or action first, otherwise how the last app update went, once.
     let result: (tone: StatusLine.Tone, text: String)? = failure.map { (.attention, $0) }
@@ -274,7 +265,7 @@ struct GeneralPage: View {
     .frame(minHeight: 52)
   }
 
-  private func manageComponents(_ items: [ManagedComponent]) -> some View {
+  private func manageComponents(_ items: [PinyinScheme]) -> some View {
     let open = managing || expandAll
     return VStack(alignment: .leading, spacing: Metrics.sectionHeaderGap) {
       Button { managing.toggle() } label: {
@@ -302,30 +293,30 @@ struct GeneralPage: View {
     }
   }
 
-  private func manageRow(_ item: ManagedComponent) -> some View {
-    let title: String
-    let detail: String
-    let symbol: String
-    switch item {
-    case .scheme(let scheme):
-      title = scheme.title
-      detail = L("未使用", "Not in use")
-      symbol = scheme == .ice ? "snowflake" : "doc.text"
-    case .grammar:
-      title = Self.title(.wanxiangGrammar)
-      detail = updater.localGrammarSizeBytes > 0 ? WanxiangUpdateManager.formatBytes(updater.localGrammarSizeBytes) : L("约 384 MB", "About 384 MB")
-      symbol = Self.symbol(.wanxiangGrammar)
+  private func manageRow(_ scheme: PinyinScheme) -> some View {
+    SettingRow(title: scheme.title, detail: L("未使用", "Not in use"), icon: scheme == .ice ? "snowflake" : "doc.text") {
+      Button(L("卸载", "Uninstall"), role: .destructive) { confirmUninstallScheme = scheme }
+        .controlSize(.small)
+        .disabled(!updater.controls.canStartUpdate)
     }
-    return SettingRow(title: title, detail: detail, icon: symbol) {
-      Button(L("卸载", "Uninstall"), role: .destructive) {
-        switch item {
-        case .scheme(let scheme): confirmUninstallScheme = scheme
-        case .grammar: confirmUninstallGrammar = true
-        }
-      }
-      .controlSize(.small)
-      .disabled(!updater.controls.canStartUpdate)
-    }
+  }
+
+  /// What 管理组件 can remove: the 词库 not in use. 长句增强 is turned off where it is turned on,
+  /// in 输入 › 高级, like the local dictation model in its own row.
+  static func unusedSchemes(active: PinyinScheme?, wanxiang: Bool, ice: Bool) -> [PinyinScheme] {
+    var result: [PinyinScheme] = []
+    if active == .ice && wanxiang { result.append(.wanxiang) }
+    if active == .wanxiang && ice { result.append(.ice) }
+    return result
+  }
+
+  /// Removing 万象 also removes 长句增强, which only works with it.
+  static func uninstallMessage(_ scheme: PinyinScheme, grammar: Bool) -> String {
+    scheme == .wanxiang && grammar
+      ? L("将移除\(scheme.title)、它的词库和长句增强。正在使用的词库、个人词典和选词习惯会保留。",
+          "Removes \(scheme.title), its dictionaries and Long Sentence Boost. The dictionary you use, your personal dictionary and word rankings stay.")
+      : L("将移除\(scheme.title)和它的词库。正在使用的词库、个人词典和选词习惯会保留。",
+          "Removes \(scheme.title) and its dictionaries. The dictionary you use, your personal dictionary and word rankings stay.")
   }
 
   /// Names on this page avoid the words for how the input method works inside.
@@ -492,20 +483,6 @@ struct UpdateListState {
     if available > 0 { return L("\(available) 个更新", available == 1 ? "1 update" : "\(available) updates") }
     if failed || !checked { return nil }
     return L("已是最新", "Up to date")
-  }
-}
-
-/// Something 管理组件 can remove: the 词库 not in use, or the large optional model.
-enum ManagedComponent: Hashable {
-  case scheme(PinyinScheme)
-  case grammar
-
-  static func list(active: PinyinScheme?, wanxiang: Bool, ice: Bool, grammar: Bool) -> [ManagedComponent] {
-    var result: [ManagedComponent] = []
-    if active == .ice && wanxiang { result.append(.scheme(.wanxiang)) }
-    if active == .wanxiang && ice { result.append(.scheme(.ice)) }
-    if grammar { result.append(.grammar) }
-    return result
   }
 }
 

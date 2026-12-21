@@ -1559,16 +1559,23 @@ enum UIProperties {
         else { precondition(status == (checked && !failed ? L("已是最新", "Up to date") : nil)) }
       }
     }
-    // Only what isn't in use can go, and nothing at all when there is nothing extra.
+    // Only the 词库 not in use can go, and nothing at all when there is nothing extra. 长句增强
+    // is removed only in 输入 › 高级, where it is turned on (V2-W18-4).
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
-      for mask in 0..<8 {
-        let wanxiang = mask & 1 != 0, ice = mask & 2 != 0, grammar = mask & 4 != 0
-        let list = ManagedComponent.list(active: active, wanxiang: wanxiang, ice: ice, grammar: grammar)
-        precondition(list.contains(.grammar) == grammar)
-        if let active { precondition(!list.contains(.scheme(active))) }
-        precondition(list.contains(.scheme(.wanxiang)) == (wanxiang && active == .ice))
-        precondition(list.contains(.scheme(.ice)) == (ice && active == .wanxiang))
+      for mask in 0..<4 {
+        let wanxiang = mask & 1 != 0, ice = mask & 2 != 0
+        let list = GeneralPage.unusedSchemes(active: active, wanxiang: wanxiang, ice: ice)
+        if let active { precondition(!list.contains(active)) }
+        precondition(list.contains(.wanxiang) == (wanxiang && active == .ice))
+        precondition(list.contains(.ice) == (ice && active == .wanxiang))
         precondition(Set(list).count == list.count)
+      }
+    }
+    for scheme in PinyinScheme.allCases {
+      for grammar in [false, true] {
+        let message = GeneralPage.uninstallMessage(scheme, grammar: grammar)
+        precondition(message.contains(scheme.title))
+        precondition(message.contains(L("长句增强", "Long Sentence Boost")) == (scheme == .wanxiang && grammar))
       }
     }
   }
