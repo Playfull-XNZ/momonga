@@ -161,6 +161,8 @@ final class DictationCoordinator: ObservableObject {
   var inFlightPrep: IMKPrepareResult?
   var maxDurationTimer: Timer?
   var silenceWatchTimer: Timer?
+  /// The session that stopped because nobody was speaking.
+  var quietSession: UUID?
   var lastVoiceActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
   var workspaceObservers: [NSObjectProtocol] = []
   let distributedCenter: NotificationCenter

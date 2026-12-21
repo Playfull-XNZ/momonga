@@ -689,8 +689,14 @@ extension DictationCoordinator {
       let rawText = asrResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !rawText.isEmpty else {
         self.imkBridge.restore(prep)
-        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         let draft = self.recoverableDraft
+        // Nobody spoke, and the bubble already says that is why it stopped: nothing failed.
+        if draft.isEmpty, self.quietSession == gen {
+          self.diagnostics?.record(.noSpeech)
+          self.hud.hide(keepingNotice: true)
+          return
+        }
+        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         if draft.isEmpty {
           self.showFailure(L("未识别到文字，请重试。", "No speech recognized. Please try again."))
         } else {
@@ -841,6 +847,7 @@ extension DictationCoordinator {
       MainActor.assumeIsolated {
         guard let self, self.sessionToken == id, self.shortcutSession.handsFree,
               ProcessInfo.processInfo.systemUptime - self.lastVoiceActivityUptime >= RecordingLimit.silence else { return }
+        self.quietSession = id
         self.stopByItself(RecordingLimit.silenced)
       }
     }

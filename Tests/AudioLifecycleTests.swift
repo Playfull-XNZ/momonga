@@ -372,6 +372,21 @@ enum AudioLifecycleTests {
         }
       }
     }
+    // Room noise and nobody speaking: the bubble only says why it stopped. A recording that ran to
+    // its limit and has no text did fail.
+    for timer in DictationCoordinator.TimerLimit.allCases {
+      let hum = [Int16](repeating: 130, count: 320).withUnsafeBytes { Data($0) }
+      var activity = AudioRecorder.VoiceActivity()
+      activity.record(rms: AudioRecorder.computeInt16PCMRMS(data: hum), pcm: hum)
+      activity.record(rms: 0, pcmBytes: 30 * 32000)
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
+      owner.testAudioResult = activity.result(remainingPCM: Data())
+      let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript { "" },
+        activations: [], secure: false, stopTimer: timer)
+      let onlyReason = vm.state == .notice && vm.notice == RecordingLimit.silenced && vm.isPresented
+      if onlyReason != (timer == .silence) || !owner.history.isEmpty { failures.append("no speech: \(timer), \(vm.state)") }
+      owner.cancelActiveSession()
+    }
     precondition(failures.isEmpty, "Recording timeout failures: \(failures)")
     print("Recording timers: 30 s silence, each engine's limit, why it stopped, very quiet audio, recovery and stale callbacks passed")
   }
