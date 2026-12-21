@@ -71,6 +71,50 @@ struct LocalASRTests {
     print("Local ASR long recordings: cuts in pauses, nothing lost, joined in order and kept after a failure passed")
   }
 
+  /// Up to three words from a piece where no tenth of a second reached `AudioLevel.voice` are
+  /// dropped. Speech, and anything longer, stays.
+  static func checkQuietPieces() {
+    let second = SpeechPieces.second
+    // A second of alternating ±quiet samples, with ±loud for `loudTenths` tenths of a second from 0.3 s on.
+    func piece(quiet: Int16, loud: Int16 = 0, loudTenths: Int = 0, start: Int = 3 * second / 10) -> Data {
+      var pcm = Data(count: second)
+      pcm.withUnsafeMutableBytes { raw in
+        let samples = raw.bindMemory(to: Int16.self)
+        for i in samples.indices {
+          let inLoud = i * 2 >= start && i * 2 < start + loudTenths * second / 10
+          let level = inLoud ? loud : quiet
+          samples[i] = (i % 2 == 0 ? level : -level).littleEndian
+        }
+      }
+      return pcm
+    }
+    // A level is (RMS - 0.003) * 10, so `AudioLevel.voice`, 0.08, is an RMS of 0.011: about ±360.
+    precondition(!SpeechPieces.heardVoice(piece(quiet: 0)) && !SpeechPieces.heardVoice(piece(quiet: 30)))
+    precondition(!SpeechPieces.heardVoice(piece(quiet: 355)), "Below the voice level counted as voice")
+    precondition(SpeechPieces.heardVoice(piece(quiet: 366)), "Above the voice level wasn't voice")
+    precondition(SpeechPieces.heardVoice(piece(quiet: 30, loud: 4_000, loudTenths: 1)), "A loud tenth of a second wasn't voice")
+    precondition(!SpeechPieces.heardVoice(Data(count: second / 10 - 2)) && !SpeechPieces.heardVoice(Data()))
+    // A slice of a longer recording is read from its own start.
+    let two = piece(quiet: 0) + piece(quiet: 30, loud: 4_000, loudTenths: 1)
+    precondition(SpeechPieces.heardVoice(two[second...]) && !SpeechPieces.heardVoice(two[..<second]))
+
+    for (text, words) in [("I.", 1), ("The.", 1), ("Oh.", 1), ("嗯。", 1), ("好的。", 2), ("Thank you.", 2),
+                          ("OK 好的", 3), ("2026年", 2), ("I'm sorry, but I don't", 7), ("", 0), ("，。", 0),
+                          ("Nuvolink 接到小飞鼠", 6)] {
+      precondition(SpeechPieces.words(in: text) == words, "\(text): \(SpeechPieces.words(in: text))")
+    }
+    let silent = piece(quiet: 0), hiss = piece(quiet: 30), spoken = piece(quiet: 30, loud: 4_000, loudTenths: 3)
+    for text in ["I.", "The.", "Oh.", "porque.", "Momonga.", "And.", "嗯。", "好的。", "Thank you."] {
+      precondition(!SpeechPieces.keeps(text, heardIn: silent) && !SpeechPieces.keeps(text, heardIn: hiss), text)
+      precondition(SpeechPieces.keeps(text, heardIn: spoken), "Speech lost: \(text)")
+    }
+    // Four words or more stay even from a quiet piece: speech too soft for the meter is kept.
+    for text in ["下午开会。", "I'm sorry, but I don't", "Please send the report"] {
+      precondition(SpeechPieces.keeps(text, heardIn: silent), text)
+    }
+    print("Local ASR quiet pieces: up to three words dropped only where nobody reached the voice level passed")
+  }
+
   static func main() async throws {
     if CommandLine.arguments.last == "--upgrade" {
       try await QwenLocalModelManager.checkUpgrade(root: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -196,5 +240,6 @@ struct LocalASRTests {
     precondition(ProcessInfo.processInfo.systemUptime - start < 15)
     print("Local ASR worker timeouts, cancellation, synchronous stop, restart and reuse passed")
     try await checkPieces()
+    checkQuietPieces()
   }
 }

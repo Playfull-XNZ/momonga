@@ -1596,6 +1596,40 @@ enum SpeechPieces {
     return start + (quiet + 5) * frame
   }
 
+  /// Whether to keep the text heard in a piece. In a quiet room (silence, hiss, a fan, breathing)
+  /// Qwen3-ASR now and then writes a word such as "I." or "The.". In the test no tenth of a second
+  /// of those pieces reached `AudioLevel.voice`, while the softest speech, a short 「嗯」, rose above
+  /// it for three tenths of a second. So up to three words from such a piece are dropped.
+  static func keeps(_ text: String, heardIn pcm: Data) -> Bool {
+    words(in: text) > 3 || heardVoice(pcm)
+  }
+
+  /// Whether some tenth of a second of `pcm` is louder than `AudioLevel.voice`.
+  static func heardVoice(_ pcm: Data) -> Bool {
+    let tenth = second / 10
+    return stride(from: pcm.startIndex, to: pcm.endIndex - tenth + 1, by: tenth).contains { offset in
+      AudioLevel.of(int16PCM: pcm[offset..<offset + tenth]) > AudioLevel.voice
+    }
+  }
+
+  /// Latin words and numbers count one each, and so does every Chinese character.
+  static func words(in text: String) -> Int {
+    var count = 0
+    var inWord = false
+    for c in text {
+      if c.unicodeScalars.contains(where: { $0.properties.isIdeographic }) {
+        count += 1
+        inWord = false
+      } else if c.isLetter || c.isNumber {
+        if !inWord { count += 1 }
+        inWord = true
+      } else {
+        inWord = false
+      }
+    }
+    return count
+  }
+
   /// Recognizes the pieces in order and joins their text. After each piece but the last, `report`
   /// gets the text so far.
   static func recognize(_ pcm: Data, report: (String) -> Void,
@@ -1687,7 +1721,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     if lock.withLock({ cancelled }) || Task.isCancelled {
       throw CancellationError()
     }
-    return text
+    return SpeechPieces.keeps(text, heardIn: pcm) ? text : ""
   }
 
   func cancel() {

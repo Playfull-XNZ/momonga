@@ -343,7 +343,7 @@ enum AudioLifecycleTests {
 
     for amplitude: Int16 in [0, 40, 130, 300, 500] {
       let signal = [Int16](repeating: amplitude, count: 320).withUnsafeBytes { Data($0) }
-      let level = AudioRecorder.computeInt16PCMRMS(data: signal)
+      let level = AudioLevel.of(int16PCM: signal)
       for timer in DictationCoordinator.TimerLimit.allCases {
         for draft in ["", "草稿 draft"] {
           var activity = AudioRecorder.VoiceActivity()
@@ -377,7 +377,7 @@ enum AudioLifecycleTests {
     for timer in DictationCoordinator.TimerLimit.allCases {
       let hum = [Int16](repeating: 130, count: 320).withUnsafeBytes { Data($0) }
       var activity = AudioRecorder.VoiceActivity()
-      activity.record(rms: AudioRecorder.computeInt16PCMRMS(data: hum), pcm: hum)
+      activity.record(rms: AudioLevel.of(int16PCM: hum), pcm: hum)
       activity.record(rms: 0, pcmBytes: 30 * 32000)
       let owner = DictationCoordinator(testRimeConfig: manager, testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
       owner.testAudioResult = activity.result(remainingPCM: Data())

@@ -57,7 +57,7 @@ final class AudioRecorder {
     mutating func record(rms: Float, pcmBytes: Int) {
       totalPCMBytes += pcmBytes
       if rms > peakRMS { peakRMS = rms }
-      if rms > 0.08 {
+      if rms > AudioLevel.voice {
         activeVoiceFrames += 1
         // Only speech resuming can turn a quiet interval into a completed pause.
         if pendingQuietBytes >= 500 * Self.bytesPerMs {
@@ -630,7 +630,7 @@ final class AudioRecorder {
       if let rawRMS {
         rms = rawRMS
       } else {
-        rms = Self.computeInt16PCMRMS(data: data)
+        rms = AudioLevel.of(int16PCM: data)
         DispatchQueue.main.async { [weak self] in
           guard self != nil else { return }
           levelCallback?(rms)
@@ -827,11 +827,6 @@ final class AudioRecorder {
     return cfString as String
   }
 
-  private static func mapNormalizedRMS(_ bestRMS: Float) -> Float {
-    // Map natural speech RMS (~0.005..0.15) smoothly to 0..1
-    min(1.0, max(0.0, (bestRMS - 0.003) * 10.0))
-  }
-
   @inline(__always)
   private static func decodeSigned24Bit(_ bytes: UnsafePointer<UInt8>, offset: Int, isBigEndian: Bool) -> Int32 {
     let b0 = bytes[offset]
@@ -841,24 +836,6 @@ final class AudioRecorder {
       return (Int32(Int8(bitPattern: b0)) << 16) | (Int32(b1) << 8) | Int32(b2)
     }
     return (Int32(Int8(bitPattern: b2)) << 16) | (Int32(b1) << 8) | Int32(b0)
-  }
-
-  static func computeInt16PCMRMS(data: Data) -> Float {
-    let sampleCount = data.count / MemoryLayout<Int16>.size
-    guard sampleCount > 0 else { return 0 }
-    let scale: Float = 1.0 / 32768.0
-    var sum: Float = 0
-    data.withUnsafeBytes { raw in
-      guard raw.count >= sampleCount * MemoryLayout<Int16>.size else { return }
-      var i = 0
-      while i < sampleCount {
-        let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
-        let s = Float(sample) * scale
-        sum += s * s
-        i += 1
-      }
-    }
-    return mapNormalizedRMS(sqrt(sum / Float(sampleCount)))
   }
 
   static func computeRMS(buffer: AVAudioPCMBuffer) -> Float? {
@@ -872,9 +849,9 @@ final class AudioRecorder {
         vDSP_rmsqv(data[channel], stride, &rms, vDSP_Length(frames))
         best = max(best, rms)
       }
-      return mapNormalizedRMS(best)
+      return AudioLevel.of(rms: best)
     }
-    return readIntegerPCM(buffer, mono: nil).map { mapNormalizedRMS($0.peak) }
+    return readIntegerPCM(buffer, mono: nil).map { AudioLevel.of(rms: $0.peak) }
   }
 
   static func downmixToMonoFloat(_ buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
