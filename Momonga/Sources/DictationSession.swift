@@ -169,8 +169,6 @@ extension DictationCoordinator {
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
     retryCommitTask = nil
-    quickInsertTestTask?.cancel()
-    quickInsertTestTask = nil
 
     // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
     imkBridge.secureInput.begin()
@@ -766,8 +764,6 @@ extension DictationCoordinator {
     activeProcessingTask = nil
     retryCommitTask?.cancel()
     retryCommitTask = nil
-    quickInsertTestTask?.cancel()
-    quickInsertTestTask = nil
     audioGate.reset()
     inlineMarkedActive = false
     lastInlineMarkedText = ""

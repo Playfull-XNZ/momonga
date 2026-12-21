@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 高级 on the dictation page: how text is inserted, the result overlay, engine options,
-/// local models, polish options and ways to try the setup.
+/// local models, polish options and a field to try dictation in.
 struct DictationAdvanced: View {
   @ObservedObject var coordinator: DictationCoordinator
   let speech: EndpointDraft
@@ -219,7 +219,7 @@ private struct RecognitionOptions: View {
 
   private func runTest() {
     result = nil
-    probe.run(.speech, draft: endpoint, store: coordinator) { snap -> Result<String, Error> in
+    probe.run(draft: endpoint, store: coordinator) { snap -> Result<String, Error> in
       switch snap.asrProvider {
       case .doubao: return await DoubaoASRSession.testConnection(settings: snap)
       case .dashscopeRealtime: return await DashScopeRealtimeASRSession.testConnection(settings: snap)
@@ -300,12 +300,10 @@ private struct LocalModelOptions: View {
 
 // MARK: - Try it
 
-/// 试用听写: a field to dictate into, and a test that inserts a sample sentence through the
-/// input method.
+/// 试用听写: a field to dictate into.
 private struct TryDictation: View {
   @ObservedObject var coordinator: DictationCoordinator
   @State private var practice = ""
-  @FocusState private var focused: Bool
 
   var body: some View {
     FormSection(L("试用听写", "Try Dictation")) {
@@ -317,21 +315,11 @@ private struct TryDictation: View {
             .textFieldStyle(.plain)
             .font(.system(size: 13.5))
             .lineLimit(1...4)
-            .focused($focused)
           if !practice.isEmpty {
             IconButton(symbol: "xmark.circle.fill", help: L("清空", "Clear"), tint: Color.secondary.opacity(0.6)) {
               practice = ""
             }
           }
-          Button(L("测试填入", "Test Inserting")) {
-            focused = true
-            Task {
-              try? await Task.sleep(for: .milliseconds(150))
-              coordinator.triggerQuickInsertTest()
-            }
-          }
-          .controlSize(.small)
-          .help(L("用小飞鼠输入法在这里填入一句测试文字", "Inserts a test sentence here with the Momonga input method"))
         }
         .padding(.horizontal, Metrics.rowInset)
         .padding(.vertical, 10)

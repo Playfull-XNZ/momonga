@@ -72,11 +72,12 @@ enum UIProperties {
       store.settings.asrProvider = target == .doubao ? .doubao : (target == .dashscope ? .dashscopeRealtime : .openAICompatible)
       store.settings.llmProvider = .custom
       store.settings.polishMode = .smart
-      let kind: EndpointProbe.Kind = target.path == \AppSettings.llmBaseURL ? .polish : .speech
+      let polish = target.path == \AppSettings.llmBaseURL
       let draft = EndpointDraft()
       let probe = EndpointProbe()
 
-      for changed in [true, false] {
+      // Only the speech service has a test.
+      for changed in [true, false] where !polish {
         store.settings[keyPath: target.path] = base
         let field = draft.binding(target, store)
         field.wrappedValue = next
@@ -87,7 +88,7 @@ enum UIProperties {
         // Start before the draft timer fires. The post-flush onChange must not
         // cancel this probe. The service deliberately ignores cancellation.
         await withCheckedContinuation { started in
-          probe.run(kind, draft: draft, store: store) { snapshot in
+          probe.run(draft: draft, store: store) { snapshot in
             await withCheckedContinuation { parked in
               resumed = parked
               started.resume()
@@ -129,8 +130,8 @@ enum UIProperties {
         await last.value
         precondition(store.settings[keyPath: target.path] == [base, base + "ab", next, base + "ab"][event])
       }
-      if target == .speech(.custom) || kind == .polish {
-        func account() -> KeychainAccount { kind == .speech ? store.settings.compatibleASRAccount : store.settings.polishAccount }
+      if target == .speech(.custom) || polish {
+        func account() -> KeychainAccount { polish ? store.settings.polishAccount : store.settings.compatibleASRAccount }
         store.settings[keyPath: target.path] = "invalid url"
         precondition(account() == .invalid)
         draft.binding(target, store).wrappedValue = next
