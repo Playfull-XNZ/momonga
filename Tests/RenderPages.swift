@@ -82,6 +82,19 @@ enum Fixture {
     AppLifecycle.shared.loginItemChanged(.on)
     // Usage is read from the temporary HOME, so write it before anything shows it.
     UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)
+    // The guide enabled 小飞鼠 at nine this morning, on macOS 27. Registered defaults stay in
+    // memory; whatever this binary writes to defaults would land in the real home folder.
+    let store = UserDefaults(suiteName: "app.momonga.render." + UUID().uuidString)!
+    store.register(defaults: [AppLifecycle.enabledKey: today.addingTimeInterval(9 * 3600)])
+    AppLifecycle.shared.defaults = store
+    pinLogin(restart: false)
+  }
+
+  /// "-restart" renders are still in the login session that enabled 小飞鼠, so they say a restart
+  /// adds it to the input menu. Every other render logged in again since and teaches the shortcut.
+  static func pinLogin(restart: Bool) {
+    AppLifecycle.shared.loginSession = LoginSession(start: today.addingTimeInterval((restart ? 8 : 10) * 3600),
+                                                    system: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1))
   }
 
   /// The files that make the 万象 scheme count as installed and deployed.
@@ -243,35 +256,45 @@ final class Renderer {
 
   private func renderPages(_ language: Language, _ scheme: Scheme) async throws {
     AudioRecorder.testAuthorization = .authorized
+    defer { Fixture.pinLogin(restart: false) }
     for page in StudioPage.allCases {
-      for variant in ["", "full", "narrow"] {
+      // The 输入 status card also as macOS 27 has it before the restart that follows enabling.
+      for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
+        Fixture.pinLogin(restart: variant.hasPrefix("restart"))
         let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
         let nav = NavigationModel()
         nav.selection = page
-        let width = variant == "narrow" ? Self.narrowWidth : Self.window.width
+        let width = variant.hasSuffix("narrow") ? Self.narrowWidth : Self.window.width
+        let open = !variant.isEmpty && variant != "restart"
         let root = StudioRootView(coordinator: coordinator, nav: nav)
           .safeAreaPadding(.top, titlebar)
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
                         size: NSSize(width: width, height: Self.window.height),
-                        fit: variant.isEmpty ? .report : .grow, expand: !variant.isEmpty, sidebar: true, root: root)
+                        fit: open ? .grow : .report, expand: open, sidebar: true, root: root)
       }
     }
   }
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
     // Each step as a first launch reaches it: Momonga is not on yet when the guide opens, and on
-    // after the first step. "-on" shows the welcome step once it is.
+    // after the first step. "-on" shows the welcome step once it is, and "-restart" the same on
+    // macOS 27, where Momonga joins the input menu only after a restart.
     let states: [(GuideStep, String, RimeConfigManager.IMKInstallState)] = [
-      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.scheme, "", .ready), (.practice, "", .ready),
+      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.welcome, "restart", .ready),
+      (.scheme, "", .ready), (.practice, "", .ready),
     ]
-    defer { RimeConfigManager.testInstallState = .ready }
+    defer {
+      RimeConfigManager.testInstallState = .ready
+      Fixture.pinLogin(restart: false)
+    }
     AudioRecorder.testAuthorization = .notDetermined
     for (step, variant, install) in states {
       let file = name("guide", "\(step.rawValue)-\(step)", language, scheme, variant)
       guard wanted(file) else { continue }
       RimeConfigManager.testInstallState = install
+      Fixture.pinLogin(restart: variant == "restart")
       let coordinator = Fixture.coordinator(Fixture.firstRunSettings(), history: [])
       let nav = NavigationModel()
       nav.onboardingStep = step.rawValue
