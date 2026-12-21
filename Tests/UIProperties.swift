@@ -2760,5 +2760,18 @@ enum UIProperties {
       == QwenModelOption.option(for: large)!.estimatedSize)
     precondition(LocalModelDownload.consent(for: large, state: states([large]), modelSize: { _ in nil }) == nil)
     precondition(LocalModelDownload.text(90_000_000) == L("约 90 MB", "~90 MB"))
+    // The models keep their real names, whose size tells how strong each is, and the main page
+    // names the one in use with its size.
+    precondition(QwenModelOption.catalog.map(\.title)
+      == ["Qwen3-ASR 1.7B (4-bit)", "Qwen3-ASR 0.6B (4-bit)", "Qwen3-ASR 1.7B (8-bit)", "Whisper Large v3 Turbo"])
+    precondition(large == ServiceChoice.recommendedModelID)
+    let missing = LocalModelDownload.summary(for: large, state: states([]), modelSize: sizes)
+    precondition(missing == "Qwen3-ASR 1.7B (4-bit) · " + consent, missing)
+    let here = LocalModelDownload.summary(for: large, state: states([large]), modelSize: sizes)
+    precondition(here == "Qwen3-ASR 1.7B (4-bit) · " + QwenLocalModelManager.formatBytes(pinned[large]!), here)
+    precondition(LocalModelDownload.summary(for: small, state: states([], [small: .incomplete]), modelSize: sizes)
+      == "Qwen3-ASR 0.6B (4-bit) · " + L("文件不完整", "Some files are missing"))
+    precondition(LocalModelDownload.summary(for: large, state: states([large]), modelSize: { _ in nil })
+      == "Qwen3-ASR 1.7B (4-bit) · " + QwenModelOption.option(for: large)!.estimatedSize)
   }
 }
