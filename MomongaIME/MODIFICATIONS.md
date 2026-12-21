@@ -5,6 +5,7 @@ Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squ
 ## Changes for 2.1
 
 - Make librime's penalty for a syllable read from a neighbouring key 100 times stricter. The build changes `kCorrectionCredibility` (`src/rime/algo/syllabifier.cc`) in the pinned librime 1.17.0 from log(0.01) to log(0.0001), in both the arm64 and the x86_64 code, and checks every byte before and after (`scripts/patch-librime.sh`). With 拼音容错 on, a word picked once or 长句增强 no longer turns a correct reading into a guessed one as easily.
+- Ship a Lua filter in the shared data (`lua/momonga_filter.lua`) that puts two or more capital letters first as typed, ahead of the English completions 万象 and 雾凇 offer for them.
 
 ## Changes on 2026-12-21
 

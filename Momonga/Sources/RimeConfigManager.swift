@@ -68,7 +68,7 @@ final class RimeConfigManager: Sendable {
     #if !MOMONGA_TESTS
     manager.seedNewInstall()
     Task.detached(priority: .utility) {
-      await manager.freeShiftSpace()
+      await manager.repairWanxiangPatch()
       await manager.regenerateIceSchema()
       await manager.recomposeWanxiangSpelling()
     }
@@ -287,14 +287,15 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  /// Applies `RimeDefaults.freeingShiftSpace` to a 万象 installed before Momonga had it.
-  /// nil: nothing to change.
+  /// Applies `RimeDefaults.freeingShiftSpace` and `listingFilter` to a 万象 installed
+  /// before Momonga had them. nil: nothing to change.
   @discardableResult
-  func freeShiftSpace() async -> SaveOutcome? {
+  func repairWanxiangPatch() async -> SaveOutcome? {
     await RimeMutations.shared.run {
       guard let schema = try? String(contentsOf: self.wanxiangSchemaURL, encoding: .utf8),
             let before = try? self.readText(self.wanxiangCustomURL, fallback: ""),
-            let after = try? RimeDefaults.freeingShiftSpace(in: before, schema: schema), after != before
+            let after = try? RimeDefaults.listingFilter(in: RimeDefaults.freeingShiftSpace(in: before, schema: schema)),
+            after != before
       else { return nil }
       do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
       catch { return .failed }

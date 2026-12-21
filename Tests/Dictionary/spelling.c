@@ -10,7 +10,9 @@
 // first page, "hoa+好" needs 好 there for the whole input, "sih-是" fails if it is there,
 // "sih^似乎" needs 似乎 first, and "nihc=ni hao" needs that preedit, which is then printed.
 // "kandian>看点" then picks 看点 as a person would, so the user dictionary learns it, and
-// "yiguizhengtu!异轨征途" deletes it from there as Control-Shift-Delete does.
+// "yiguizhengtu!异轨征途" deletes it from there as Control-Shift-Delete does. "AI#AI" needs
+// AI on the page exactly once, and "jiaogeiEA~交给EA" presses Space until nothing is left
+// and needs that to commit 交给EA.
 // A candidate that covers only part of the input is printed with "…" and never counts.
 // Highlighting shows what a candidate would commit without committing it, so the other
 // checks teach the user dictionary nothing and the order stays the same from one input to
@@ -18,10 +20,18 @@
 static RimeApi *api;
 static RimeSessionId session;
 
+// 万象 puts a space before some English words, as in " AI". Checks ignore spaces at either end.
+static int same(const char *text, const char *word) {
+  while (*text == ' ') ++text;
+  size_t length = strlen(text);
+  while (length && text[length - 1] == ' ') --length;
+  return length == strlen(word) && !strncmp(text, word, length);
+}
+
 static int check(const char *argument) {
   char input[32], text[16][64], preedit[128] = "";
   int full[16];
-  size_t length = strcspn(argument, "+-^=>!");
+  size_t length = strcspn(argument, "+-^=>!#~");
   if (!length || length >= sizeof input) return 0;
   snprintf(input, sizeof input, "%.*s", (int)length, argument);
   for (const char *p = input; *p; ++p)
@@ -48,19 +58,45 @@ static int check(const char *argument) {
   printf("\n");
   for (const char *p = argument + length; *p; ) {
     char sign = *p++, word[64];
-    size_t size = strcspn(p, "+-^=>!");
+    size_t size = strcspn(p, "+-^=>!#~");
     snprintf(word, sizeof word, "%.*s", (int)size, p);
     p += size;
     if (sign == '=' || sign == '^') {
-      int ok = sign == '=' ? !strcmp(preedit, word) : count > 0 && full[0] && !strcmp(text[0], word);
+      int ok = sign == '=' ? !strcmp(preedit, word) : count > 0 && full[0] && same(text[0], word);
       if (!ok) {
         fprintf(stderr, "%s %s %s\n", input, sign == '=' ? "does not show" : "does not put first", word);
         return 0;
       }
       continue;
     }
-    int found = -1;
-    for (int i = 0; i < count; ++i) if (full[i] && !strcmp(text[i], word)) found = i;
+    if (sign == '~') {
+      char committed[128] = "";
+      api->highlight_candidate_on_current_page(session, 0);
+      for (int presses = 0; presses < 8 && api->get_context(session, &context); ++presses) {
+        int composing = context.composition.length > 0;
+        api->free_context(&context);
+        if (!composing) break;
+        RIME_STRUCT(RimeCommit, commit);
+        if (api->process_key(session, ' ', 0) && api->get_commit(session, &commit)) {
+          strncat(committed, commit.text, sizeof committed - strlen(committed) - 1);
+          api->free_commit(&commit);
+        }
+      }
+      if (!same(committed, word)) {
+        fprintf(stderr, "%s commits %s with Space, not %s\n", input, committed, word);
+        return 0;
+      }
+      continue;
+    }
+    int found = -1, times = 0;
+    for (int i = 0; i < count; ++i) if (full[i] && same(text[i], word)) found = i, ++times;
+    if (sign == '#') {
+      if (times != 1) {
+        fprintf(stderr, "%s offers %s %d times\n", input, word, times);
+        return 0;
+      }
+      continue;
+    }
     if (sign == '>' || sign == '!') {
       if (found < 0) {
         fprintf(stderr, "%s does not offer %s to %s\n", input, word, sign == '>' ? "pick" : "delete");
@@ -69,7 +105,7 @@ static int check(const char *argument) {
       if (sign == '>') {
         RIME_STRUCT(RimeCommit, commit);
         if (!api->select_candidate_on_current_page(session, (size_t)found) || !api->get_commit(session, &commit)) return 0;
-        int ok = commit.text && !strcmp(commit.text, word);
+        int ok = commit.text && same(commit.text, word);
         api->free_commit(&commit);
         if (!ok) return 0;
       } else if (!api->delete_candidate_on_current_page(session, (size_t)found)) {

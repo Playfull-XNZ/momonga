@@ -242,7 +242,7 @@ struct WanxiangInstall: Sendable {
       try edit("wanxiang.custom.yaml") { text in
         var text = try PinyinScheme.configuringGrammar(in: text, installed: installed)
         if firstInstall { text = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: schema), into: text) }
-        text = try RimeDefaults.freeingShiftSpace(in: text, schema: schema)
+        text = try RimeDefaults.listingFilter(in: RimeDefaults.freeingShiftSpace(in: text, schema: schema))
         // Spelling rules follow the release's own, which can move them, and keep the choices made.
         return try PinyinSpelling.recomposingWanxiang(text, algebra: algebra)
       }

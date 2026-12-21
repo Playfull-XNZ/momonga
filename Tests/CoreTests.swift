@@ -1408,18 +1408,34 @@ unrelated:
       precondition(kept == own)
     }
 
-    // A 万象 installed before this fix gets the patch once, at launch, and deploys it.
+    // V2-E1-2: 万象's line for the filter that puts capitals first goes in once. Taking the
+    // line out again gives back the file as it was. A filter list or engine of the user's own
+    // stays as it is.
+    let line = "  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga\n"
+    let plain = "patch:\n  switches/@3/reset: 0\n"
+    let capitals = try RimeDefaults.listingFilter(in: plain)
+    precondition(capitals == "patch:\n" + line + "  switches/@3/reset: 0\n")
+    let twice = try RimeDefaults.listingFilter(in: capitals)
+    let empty = try RimeDefaults.listingFilter(in: "")
+    precondition(twice == capitals && capitals.replacingOccurrences(of: line, with: "") == plain && empty == "patch:\n" + line)
+    for own in ["patch:\n  engine/filters: [uniquifier]\n", "patch:\n  'engine/filters/@before 0': simplifier\n",
+                "patch:\n  engine:\n    filters: []\n", "patch:\n  \"engine/filters/@next\": uniquifier\n"] {
+      let kept = try RimeDefaults.listingFilter(in: own)
+      precondition(kept == own)
+    }
+
+    // A 万象 installed before these fixes gets the patch once, at launch, and deploys it.
     let earlier = try folder("shift-space")
     let custom = earlier.rime.appendingPathComponent("wanxiang.custom.yaml")
     try Data(schema().utf8).write(to: earlier.rime.appendingPathComponent("wanxiang.schema.yaml"))
     try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: custom)
     let asked = OSAllocatedUnfairLock(initialState: 0)
     let repair = RimeConfigManager(home: earlier.home, request: { asked.withLock { $0 += 1 }; return true })
-    let first = await repair.freeShiftSpace()
-    let second = await repair.freeShiftSpace()
+    let first = await repair.repairWanxiangPatch()
+    let second = await repair.repairWanxiangPatch()
     precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
-    precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
-    print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
+    precondition(text(custom) == "patch:\n" + line + "  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
+    print("New installs: same settings in every scheme, kept choices, reset, Shift+space, capitals and launch repair passed")
   }
 
   // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 拼音容错, off by
