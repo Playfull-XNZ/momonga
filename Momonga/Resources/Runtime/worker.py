@@ -1,4 +1,4 @@
-import sys, json, os, contextlib, inspect
+import sys, json, os, contextlib, inspect, zlib
 
 # Reserve a dedicated protocol stream on a duplicated stdout FD and redirect
 # POSIX FD 1 -> FD 2 so native C++/Metal/Rust library output cannot corrupt JSON framing.
@@ -42,6 +42,23 @@ def _clear_mlx_cache():
                 pass
         except Exception:
             pass
+
+def _loops(text):
+    """True for the same few words over and over. Speech compresses to no less than half its size,
+    even with words really repeated."""
+    data = text.encode()
+    return len(data) > 3 * len(zlib.compress(data))
+
+def _hear(audio, **options):
+    """Qwen's text for a recording. By default the package holds back every word of the last 100
+    tokens. That drops the punctuation and swaps a repeated word for a homophone, more so in longer
+    recordings. Without it the model now and then loops, and only then is the default used."""
+    for penalty in ({"repetition_penalty": 1.0}, {}):
+        res = model.transcribe(audio, **penalty, **options)
+        text = getattr(res, "text", str(res))
+        if not _loops(text):
+            break
+    return text
 
 if family == "qwen3ASR":
     try:
@@ -136,8 +153,7 @@ for raw in sys.stdin:
         if family == "qwen3ASR":
             kwargs = {"context": req["context"]} if qwen_context and req.get("context") else {}
             with contextlib.redirect_stdout(sys.stderr):
-                res = model.transcribe(req["audio"], **kwargs)
-            txt = getattr(res, "text", str(res))
+                txt = _hear(req["audio"], **kwargs)
         else:
             audio_input = req["audio"]
             try:

@@ -23,10 +23,14 @@ def run_worker(root, family, legacy, variant):
             raise ValueError("test transcription error")
         return {"text": f'{options["initial_prompt"]} | {options.get("language", "detected")}'}
 
-    def heard(audio, context=""):
+    def heard(audio, repetition_penalty, context=""):
         if audio == "error":
             raise ValueError("test transcription error")
-        return types.SimpleNamespace(text=context or "transcribed")
+        if repetition_penalty != 1:
+            text = "penalized"
+        else:
+            text = "一遍又一遍" * 99 if audio == "loop" else context or "transcribed"
+        return types.SimpleNamespace(text=text)
 
     class Sizes(types.SimpleNamespace):
         """A config of qwen3-asr-mlx 0.1.0: sizes it doesn't find are 1.7B's."""
@@ -63,19 +67,19 @@ def run_worker(root, family, legacy, variant):
             return cls()
 
         if variant == "quantized":  # answers with the sizes it was built with
-            def transcribe(self, audio):
-                return heard(audio, " ".join(part.size for part in self.parts))
+            def transcribe(self, audio, repetition_penalty=1.2):
+                return heard(audio, repetition_penalty, " ".join(part.size for part in self.parts))
         elif variant == "pinned":  # qwen3-asr-mlx 0.1.0 has no `context`
-            def transcribe(self, audio):
-                return heard(audio)
+            def transcribe(self, audio, repetition_penalty=1.2):
+                return heard(audio, repetition_penalty)
         elif variant == "named":
-            def transcribe(self, audio, context=""):
-                return heard(audio, context)
+            def transcribe(self, audio, repetition_penalty=1.2, context=""):
+                return heard(audio, repetition_penalty, context)
         else:  # **options alone is no promise: here it reaches code that rejects `context`
-            def transcribe(self, audio, **options):
+            def transcribe(self, audio, repetition_penalty=1.2, **options):
                 if options:
                     raise TypeError(f"generate() got an unexpected keyword argument {next(iter(options))!r}")
-                return heard(audio)
+                return heard(audio, repetition_penalty)
 
     options = {"metal": types.SimpleNamespace(clear_cache=clear)} if legacy else {"clear_cache": clear}
     options.update(eval=lambda *_: None)
@@ -107,7 +111,7 @@ def check(root):
     for family, variant, expected in cases:
         for legacy in ("yes", "no"):
             requests = [json.dumps({"audio": "fixture", "context": "中文 2D", "language": "zh"}),
-                        "{", json.dumps({"audio": "error"})] * 8
+                        "{", json.dumps({"audio": "error"}), json.dumps({"audio": "loop"})] * 6
             result = subprocess.run([sys.executable, "-I", "-S", __file__, str(root), family, legacy, variant],
                                     input="\n".join(requests), capture_output=True, timeout=8, check=True, text=True)
             outputs = [json.loads(line) for line in result.stdout.splitlines()]
@@ -115,14 +119,16 @@ def check(root):
             # Neither model is told the language, even by a request that names one: Whisper
             # detects it from the audio, so English stays English, and Qwen3-ASR per word.
             for n, response in enumerate(outputs[1:]):
-                if n % 3 == 0:
+                if n % 4 == 0:
                     assert response == {"text": expected}, (family, variant, response)
+                elif n % 4 == 3:  # Qwen looped without its penalty, so it gets another try with it
+                    assert family != "qwen3ASR" or response == {"text": "penalized"}, (variant, response)
                 else:
                     assert "error" in response, (family, variant, response)
             assert result.stderr.splitlines() == ["release"] * (1 + len(requests))
-    print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, gave Qwen "
-          "personal words only through a context parameter it names, and cleared cache after load, transcription, "
-          "parse errors and inference errors")
+    print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, used Qwen's "
+          "repetition penalty only after a loop, gave it personal words only through a context parameter it names, "
+          "and cleared cache after load, transcription, parse errors and inference errors")
 
 
 if len(sys.argv) == 2:

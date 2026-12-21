@@ -1443,7 +1443,8 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
 
 /// Cuts a long recording at pauses into pieces of about half a minute (16 kHz, 16-bit mono). Given
 /// minutes of speech at once, every on-device model left sentences out, and Qwen3-ASR sometimes
-/// repeated itself without end. Of 30, 45 and 60 seconds, 30 lost the least.
+/// repeated itself without end. In 36 minutes of speech, pieces of 45, 60 and 120 seconds got hardly
+/// more words right than 30, and 1.7B left out more punctuation.
 enum SpeechPieces {
   /// Bytes in a second of audio.
   static let second = 32_000
