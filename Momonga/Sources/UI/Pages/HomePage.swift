@@ -47,7 +47,18 @@ final class HistoryIndex {
 enum InputMethodStatus {
   case unknown, running, stopped
 
-  mutating func refresh(pid: pid_t?) { self = pid == nil ? .stopped : .running }
+  #if MOMONGA_TESTS
+  /// Offscreen renders show the input method running. Only this display reads it; code that
+  /// signals the input method still finds no process.
+  nonisolated(unsafe) static var testRunning = false
+  #endif
+
+  mutating func refresh(pid: pid_t?) {
+    #if MOMONGA_TESTS
+    if Self.testRunning { self = .running; return }
+    #endif
+    self = pid == nil ? .stopped : .running
+  }
   var showsWarning: Bool { self == .stopped }
 }
 

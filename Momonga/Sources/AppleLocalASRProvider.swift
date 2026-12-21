@@ -70,6 +70,11 @@ final class AppleSpeechModelManager: ObservableObject {
     return AppleSpeechLocaleOption.matchesLocale(localeID, in: supportedLocaleKeys)
   }
 
+  #if MOMONGA_TESTS
+  /// Offscreen renders show these languages instead of asking macOS. Set before first use.
+  nonisolated(unsafe) static var testLocales: (installed: Set<String>, supported: Set<String>)?
+  #endif
+
   func refresh() {
     guard #available(macOS 26.0, *) else {
       isOSSupported = false
@@ -78,6 +83,12 @@ final class AppleSpeechModelManager: ObservableObject {
       return
     }
     isOSSupported = true
+    #if MOMONGA_TESTS
+    if let fixed = Self.testLocales {
+      (installedLocaleKeys, supportedLocaleKeys) = fixed
+      return
+    }
+    #endif
     Task {
       let supported = await DictationTranscriber.supportedLocales
       let installed = await DictationTranscriber.installedLocales

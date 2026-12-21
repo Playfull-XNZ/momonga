@@ -1037,7 +1037,15 @@ final class RimeConfigManager: Sendable {
     return DispatchQueue.main.sync(execute: work)
   }
 
+  #if MOMONGA_TESTS
+  /// Offscreen renders show this state instead of reading the installed input method.
+  nonisolated(unsafe) static var testInstallState: IMKInstallState?
+  #endif
+
   func imkInstallState() -> IMKInstallState {
+    #if MOMONGA_TESTS
+    if let state = Self.testInstallState { return state }
+    #endif
     var directory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: imeBinPath, isDirectory: &directory),
           !directory.boolValue, FileManager.default.isExecutableFile(atPath: imeBinPath) else {

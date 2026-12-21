@@ -38,6 +38,7 @@ struct PinyinSchemeRow: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @State private var compare = false
+  @Environment(\.expandAllSections) private var expandAll
   @State private var feedback: (ok: Bool, text: String)?
   @State private var initiatedGrammar = false
 
@@ -186,6 +187,7 @@ struct PinyinSchemeRow: View {
     .padding(.vertical, guided ? 0 : 10)
     .onAppear {
       if !guided && updater.pendingScheme != nil { plan = updater.setupPlan }
+      if expandAll { compare = true }
     }
     .onChange(of: updater.activeScheme) { _, active in
       if plan.choice == active { plan.choice = nil }

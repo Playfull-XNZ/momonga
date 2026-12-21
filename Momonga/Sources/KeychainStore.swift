@@ -44,6 +44,12 @@ enum KeychainStore {
   private static let lock = NSLock()
   private static var cache: [KeychainAccount: String] = [:]
 
+  #if MOMONGA_TESTS
+  /// Offscreen renders read every secret from here. While it is set, any write or deletion stops
+  /// the process before it reaches the login Keychain.
+  nonisolated(unsafe) static var testRead: ((KeychainAccount) -> KeychainReadResult)?
+  #endif
+
   static func get(_ account: KeychainAccount) -> String {
     switch readStatus(account) {
     case .value(let val): return val
@@ -53,6 +59,9 @@ enum KeychainStore {
 
   static func readStatus(_ account: KeychainAccount) -> KeychainReadResult {
     guard account != .invalid else { return .notFound }
+    #if MOMONGA_TESTS
+    if let testRead { return testRead(account) }
+    #endif
     return lock.withLock {
       if let cached = cache[account] {
         return .value(cached)
@@ -109,7 +118,10 @@ enum KeychainStore {
   }
 
   private static func query(_ account: KeychainAccount) -> [String: Any] {
-    [
+    #if MOMONGA_TESTS
+    precondition(testRead == nil, "A test with a stand-in Keychain reached the login Keychain")
+    #endif
+    return [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: account.rawValue

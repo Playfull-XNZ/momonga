@@ -10,6 +10,7 @@ struct GeneralPage: View {
   @ObservedObject private var lifecycle = AppLifecycle.shared
   @State private var backupFeedback = RowFeedback()
   @State private var managingComponents = false
+  @Environment(\.expandAllSections) private var expandAll
   @State private var confirmResetAll = false
   @State private var confirmUninstallGrammar = false
   @State private var confirmUninstallScheme: PinyinScheme?
@@ -203,7 +204,7 @@ struct GeneralPage: View {
   private var updateSection: some View {
     let list = UpdateListState(
       available: updater.availableUpdateKinds, active: updater.activeUpdateKind,
-      managing: managingComponents, wanxiang: updater.wanxiangInstalled,
+      managing: managingComponents || expandAll, wanxiang: updater.wanxiangInstalled,
       ice: updater.iceInstalled, scheme: updater.activeScheme
     )
     let failure = updater.lastActionFeedback.flatMap { $0.ok ? nil : $0.text } ?? updater.checkError

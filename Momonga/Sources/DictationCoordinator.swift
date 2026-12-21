@@ -194,6 +194,8 @@ final class DictationCoordinator: ObservableObject {
   var testPrepared = 0
   var testWantsEscape: Bool { hotKeyManager.wantsEscape }
   var testKeepsDisplayAwake: Bool { displayActivity != nil }
+  /// Tests never read the installed input method, so they name the icon it would show.
+  func testShowInputIcon(_ choice: InputIconChoice?) { inputIcon = choice }
   func testHUDOffscreen() -> HUDViewModel {
     hud.testOffscreen = true
     return hud.viewModel
