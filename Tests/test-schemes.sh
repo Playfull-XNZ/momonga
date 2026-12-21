@@ -8,7 +8,7 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
-MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
+MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled with-model
 assets="$(cd "$assets" && pwd -P)"
 
 # With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
@@ -154,6 +154,26 @@ spell() {
   cmp "$patch" "$patch.new"
   touch -t 203001010005 "$patch" "$algebra"
   spell "万象, 拼音容错 off again" wanxiang hoa-好 nihap-你好 'sih^似乎-是'
+)
+
+# V2-E1-1: with 拼音容错 on, a reading guessed from a neighbouring key counted for too much.
+# One pick of 看点 was enough for kanduan to give 看点 instead of 砍断, zgr gave zgrep, and
+# with 长句增强 jitituchenghongse gave 具体日程红色. The bundled librime's penalty for a
+# guessed key is 100 times stricter. Picking a word teaches the user dictionary, so these run
+# in copies.
+(
+  cd "$work/new"
+  cp -Rp new-base-run correction-run
+  mkdir with-model-run with-model-run/log
+  ln -s "$frameworks/../SharedSupport" with-model-run/shared
+  mv with-model with-model-run/user
+  for run in correction-run with-model-run; do
+    "$work/fuzzy" apply wanxiang "$run/user/wanxiang.custom.yaml" correction algebra="$run/user/wanxiang_algebra.yaml"
+    touch -t 203001010100 "$run/user/wanxiang.custom.yaml"
+  done
+  (cd correction-run && spell "万象, 拼音容错 on, 看点 picked three times" wanxiang 'kanduan^砍断+看点' \
+    'kandian>看点' 'kandian>看点' 'kandian>看点' 'kanduan^砍断+看点' nihap+你好 'zgr^中国人')
+  (cd with-model-run && spell "万象 with 长句增强, 拼音容错 on" wanxiang 'jitituchenghongse^集体涂成红色' 'zgr^中国人')
 )
 
 # 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.

@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <rime/key_table.h>
 #include <rime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,20 +9,23 @@
 // Each argument after the schema is an input, optionally with checks: "sih" prints the
 // first page, "hoa+好" needs 好 there for the whole input, "sih-是" fails if it is there,
 // "sih^似乎" needs 似乎 first, and "nihc=ni hao" needs that preedit, which is then printed.
+// "kandian>看点" then picks 看点 as a person would, so the user dictionary learns it, and
+// "yiguizhengtu!异轨征途" deletes it from there as Control-Shift-Delete does.
 // A candidate that covers only part of the input is printed with "…" and never counts.
-// Highlighting shows what a candidate would commit without committing it, so the user
-// dictionary learns nothing and the order stays the same from one input to the next.
+// Highlighting shows what a candidate would commit without committing it, so the other
+// checks teach the user dictionary nothing and the order stays the same from one input to
+// the next. Capital letters are typed with Shift.
 static RimeApi *api;
 static RimeSessionId session;
 
 static int check(const char *argument) {
   char input[32], text[16][64], preedit[128] = "";
   int full[16];
-  size_t length = strcspn(argument, "+-^=");
+  size_t length = strcspn(argument, "+-^=>!");
   if (!length || length >= sizeof input) return 0;
   snprintf(input, sizeof input, "%.*s", (int)length, argument);
   for (const char *p = input; *p; ++p)
-    if (!api->process_key(session, *p, 0)) return 0;
+    if (!api->process_key(session, *p, *p >= 'A' && *p <= 'Z' ? kShiftMask : 0)) return 0;
   RIME_STRUCT(RimeContext, context);
   if (!api->get_context(session, &context)) return 0;
   if (context.composition.preedit) snprintf(preedit, sizeof preedit, "%s", context.composition.preedit);
@@ -42,10 +46,9 @@ static int check(const char *argument) {
   }
   if (strchr(argument, '=')) printf("  [%s]", preedit);
   printf("\n");
-  api->clear_composition(session);
   for (const char *p = argument + length; *p; ) {
     char sign = *p++, word[64];
-    size_t size = strcspn(p, "+-^=");
+    size_t size = strcspn(p, "+-^=>!");
     snprintf(word, sizeof word, "%.*s", (int)size, p);
     p += size;
     if (sign == '=' || sign == '^') {
@@ -56,13 +59,30 @@ static int check(const char *argument) {
       }
       continue;
     }
-    int found = 0;
-    for (int i = 0; i < count; ++i) found |= full[i] && !strcmp(text[i], word);
-    if (found != (sign == '+')) {
+    int found = -1;
+    for (int i = 0; i < count; ++i) if (full[i] && !strcmp(text[i], word)) found = i;
+    if (sign == '>' || sign == '!') {
+      if (found < 0) {
+        fprintf(stderr, "%s does not offer %s to %s\n", input, word, sign == '>' ? "pick" : "delete");
+        return 0;
+      }
+      if (sign == '>') {
+        RIME_STRUCT(RimeCommit, commit);
+        if (!api->select_candidate_on_current_page(session, (size_t)found) || !api->get_commit(session, &commit)) return 0;
+        int ok = commit.text && !strcmp(commit.text, word);
+        api->free_commit(&commit);
+        if (!ok) return 0;
+      } else if (!api->delete_candidate_on_current_page(session, (size_t)found)) {
+        return 0;
+      }
+      continue;
+    }
+    if ((found >= 0) != (sign == '+')) {
       fprintf(stderr, "%s %s %s\n", input, sign == '+' ? "does not offer" : "offers", word);
       return 0;
     }
   }
+  api->clear_composition(session);
   return 1;
 }
 

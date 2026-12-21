@@ -2,6 +2,10 @@
 
 Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squirrel) in this directory. Upstream Squirrel is licensed under the [GNU General Public License, version 3](LICENSE.txt). The original copyright notices and [upstream README](UPSTREAM.md) are retained. Momonga is maintained independently.
 
+## Changes for 2.1
+
+- Make librime's penalty for a syllable read from a neighbouring key 100 times stricter. The build changes `kCorrectionCredibility` (`src/rime/algo/syllabifier.cc`) in the pinned librime 1.17.0 from log(0.01) to log(0.0001), in both the arm64 and the x86_64 code, and checks every byte before and after (`scripts/patch-librime.sh`). With 拼音容错 on, a word picked once or 长句增强 no longer turns a correct reading into a guessed one as easily.
+
 ## Changes on 2026-12-21
 
 - Keep Settings, Voice Dictation, Dictation History and Personal Dictionary in the input menu. Show Sync Now only while sync is set up, including while automatic sync is paused. Reload and Open Config Folder move to the companion's Input page. Open companion pages by their new names.

@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 118 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 119 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -260,6 +260,7 @@
 | `V2-W21-7` 开发者版：带已知假密钥的整理请求，所有写下的文件里都没有这个密钥，也没有 Authorization 头；网络日志只记主机、路径、状态和大小 | `core` 的 `DeveloperArchiveTests.fakeKeyNeverWritten` | 无 |
 | `V2-W21-8` 开发者版：删除一条听写记录同时删除它的录音和 dictation.json；清空记录删除全部；「删除全部」也删日志和打字记录 | `core` 的 `DeveloperArchiveTests.deleting` | 无 |
 | `V2-W21-9` 开发者版：文件夹只读（或磁盘已满）时听写照常填入，失败只报告一次 | `core` 的 `DeveloperArchiveTests.brokenDiskChangesNothing` | 无 |
+| `V2-E1-1` 复现（82e20d5 失败）：拼音容错打开时，把按键当作相邻键误按的猜测太容易排到前面。用 `kandian` 选过一次「看点」，`kanduan` 就给「看点」而不是「砍断」；`zgr` 给 zgrep；有长句增强时 `jitituchenghongse` 给「具体日程红色」。猜测的扣分是 librime 写死的 log(0.01)（`syllabifier.cc` 的 `kCorrectionCredibility`）。现在构建时把固定版本 librime 两种芯片代码里的这个值改成 log(0.0001)，改前改后逐字节核对，不符就停止构建 | `schemes` 用真实万象：选三次「看点」后 `kanduan` 仍以「砍断」为首并给出「看点」，`nihap` 仍给出「你好」，`zgr` 以「中国人」为首；带长句增强时 `jitituchenghongse` 以「集体涂成红色」为首；原有的 `sih` 以「是」为首、小鹤双拼容错等检查不变。Intel 代码无法在本机运行，修改点由反汇编核对（`scripts/patch-librime.sh` 注释） | Intel Mac 上打开拼音容错，选过「看点」后 `kanduan` 仍以「砍断」为首 |
 
 ## 输入源恢复的反例与局部证明
 
