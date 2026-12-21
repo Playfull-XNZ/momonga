@@ -38,7 +38,9 @@ final class DictationCoordinator: ObservableObject {
   let setupUpdates: WanxiangUpdateManager?
   private var appearanceSave: Task<Void, Never>?
   @Published private(set) var rimeSupportsWordGuard: Bool = false
-  @Published var isRecording: Bool = false
+  @Published var isRecording: Bool = false {
+    didSet { keepDisplayAwake(isRecording) }
+  }
   @Published var isProcessing: Bool = false
   @Published private(set) var hotKeyConflicts: Set<HotKeySpec> = []
   var preferredHotKey: HotKeySpec {
@@ -46,27 +48,38 @@ final class DictationCoordinator: ObservableObject {
   }
   @Published var micAuthStatus: AVAuthorizationStatus
 
-  var onRequestOpenHistory: (() -> Void)?
+  var onRequestOpenPage: ((StudioPage) -> Void)?
 
-  private let hotKeyManager: HotKeyManager
-  private let imkBridge: IMKBridgeClient
-  private let audioRecorder = AudioRecorder()
-  private let volumeDucker = VolumeDucker()
-  private let hud = DictationHUDPanel()
+  let hotKeyManager: HotKeyManager
+  let imkBridge: IMKBridgeClient
+  let audioRecorder = AudioRecorder()
+  let hud = DictationHUDPanel()
 
-  private struct StartSessionOutcome {
+  struct StartSessionOutcome {
     let prep: IMKPrepareResult?
     let asr: ASRSession?
     let asrStartError: Error?
   }
 
   let store: SettingsStore
-  private var volatileHistory = Set<UUID>()
-  private var settingsAtStart: AppSettings?
+  @Published private var volatileHistory = Set<UUID>()
+  var settingsAtStart: AppSettings?
   private(set) var requestConsent = DictationConsent()
-  private var consentAtStart = DictationConsent()
-  private var oauthGenerationAtStart: UUID?
-  private var recordingID = UUID()
+  var consentAtStart = DictationConsent()
+  var oauthGenerationAtStart: UUID?
+  // One token per utterance, from the shortcut press to the end of processing, and per manual
+  // retry. Starting, retrying or cancelling replaces it, so a late callback holding an older
+  // token can never touch the current work.
+  var sessionToken = UUID()
+  // The utterance that sleep, a lock or a user switch interrupted. It ends as a draft.
+  var interruptedToken: UUID?
+  // The stand-in microphone the HUD last named.
+  var announcedStandIn: String?
+  // The failure card on screen that opens its fix when clicked.
+  var failureFix: (card: UUID, fix: FailureFix)?
+  // Idle display sleep would lock the screen mid-sentence. Held while recording, and only then.
+  var displayActivity: NSObjectProtocol?
+
   @Published var storageError: String?
   @Published var applyingConfiguration = false
   @Published private(set) var inputIcon: InputIconChoice?
@@ -76,8 +89,8 @@ final class DictationCoordinator: ObservableObject {
   var termWriter: Task<Void, Never>?
   @Published private(set) var termSync: RimeConfigManager.TermSync?
 
+  // Memory-only entries are volatile and never reach the file.
   private func persistHistory() {
-    guard settings.persistHistoryToDisk else { return }
     let records = history.filter { !volatileHistory.contains($0.id) }
     if !store.saveHistory(records) {
       storageError = L("无法保存听写记录", "Could not save history")
@@ -110,55 +123,55 @@ final class DictationCoordinator: ObservableObject {
     await termWriter?.value
   }
 
-  private let diagnostics: ProductDiagnostics?
-  private let audioGate: AudioStreamGate
-  private var activeASR: ASRSession?
-  private var activeStartTask: Task<StartSessionOutcome, Never>?
-  private var activeProcessingTask: Task<Void, Never>?
-  private var retryCommitTask: Task<Void, Never>?
-  private var quickInsertTestTask: Task<Void, Never>?
-  private var retryCommitGeneration: UInt64 = 0
-  private var inFlightProcessingASR: ASRSession?
-  private var inFlightPrep: IMKPrepareResult?
-  private var processingGeneration: UInt64 = 0
-  private var sessionAborted = false
-  private var maxDurationTimer: Timer?
-  private var silenceWatchTimer: Timer?
-  private var lastVoiceActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-  private var workspaceObservers: [NSObjectProtocol] = []
-  private let distributedCenter: NotificationCenter
-  private var distributedObservers: [NSObjectProtocol] = []
+  let diagnostics: ProductDiagnostics?
+  // One Secure Input probe for the stream gate and the HUD copy guard. Tests own the switch,
+  // because a locked screen holds Secure Input for the whole login session.
+  let secureInput: @Sendable () -> Bool
+  let audioGate: AudioStreamGate
+  var activeASR: ASRSession?
+  var activeStartTask: Task<StartSessionOutcome, Never>?
+  var activeProcessingTask: Task<Void, Never>?
+  var retryCommitTask: Task<Void, Never>?
+  var quickInsertTestTask: Task<Void, Never>?
+  var inFlightProcessingASR: ASRSession?
+  var inFlightPrep: IMKPrepareResult?
+  var maxDurationTimer: Timer?
+  var silenceWatchTimer: Timer?
+  var lastVoiceActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  var workspaceObservers: [NSObjectProtocol] = []
+  let distributedCenter: NotificationCenter
+  var distributedObservers: [NSObjectProtocol] = []
 
-  private var sessionStartTime: Date = Date()
-  private var sessionStartUptime: TimeInterval = 0
-  private var sessionTargetPID: pid_t = 0
-  private var sessionTargetBundle: String = ""
-  private var sessionTargetName = ""
-  private var sessionWorkspaceSwitched = false
-  private var sessionTriggeredByFn = false
-  private var preparedContext: IMKPrepareResult?
-  private var latestPartialText: String = ""
-  private var latestPartialSeq: UInt64 = 0
-  private var reportedPartial = false
-  private var reportedPreview = false
-  private var fragments: OSAllocatedUnfairLock<(sequence: UInt64, draft: String)>?
-  private var lastInlineMarkedText: String = ""
-  private var inlineMarkedActive = false
-  private enum InlinePreview { case atCursor, deferred, unavailable }
-  private var inlinePreview: InlinePreview = .atCursor
+  var sessionStartTime: Date = Date()
+  var sessionStartUptime: TimeInterval = 0
+  var sessionTargetPID: pid_t = 0
+  var sessionTargetBundle: String = ""
+  var sessionTargetName = ""
+  var sessionWorkspaceSwitched = false
+  var sessionTriggeredByFn = false
+  var preparedContext: IMKPrepareResult?
+  var latestPartialText: String = ""
+  var latestPartialSeq: UInt64 = 0
+  var reportedPartial = false
+  var reportedPreview = false
+  var fragments: OSAllocatedUnfairLock<(sequence: UInt64, draft: String)>?
+  var lastInlineMarkedText: String = ""
+  var inlineMarkedActive = false
+  enum InlinePreview { case atCursor, deferred, unavailable }
+  var inlinePreview: InlinePreview = .atCursor
 
-  private struct Draft {
+  struct Draft {
     let text: String
     let prep: IMKPrepareResult
     let recordID: UUID
     let alreadyCopied: Bool
   }
   // Only the current draft card can own a retry. Error cards never can.
-  private var fallback: (id: UUID, retry: Draft?)?
+  var fallback: (id: UUID, retry: Draft?)?
 
-  private var shortcutSession = DictationShortcutSession.idle
-  private var isRecordingSessionActive: Bool { shortcutSession != .idle }
-  private var capturingShortcut = false
+  var shortcutSession = DictationShortcutSession.idle
+  var isRecordingSessionActive: Bool { shortcutSession != .idle }
+  var capturingShortcut = false
 
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
@@ -173,7 +186,29 @@ final class DictationCoordinator: ObservableObject {
   var testRejectCopy = false
   var testPrepareRetry: (() -> IMKPrepareResult)?
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
+  let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
+  /// Stands in for microphone startup and returns the stand-in input, if any. `testPrepared`
+  /// counts startups that reached the recognizer and input method, which tests never touch.
+  var testStartCapture: (() async -> AudioInputDevice?)?
+  var testPrepared = 0
+  var testWantsEscape: Bool { hotKeyManager.wantsEscape }
+  var testKeepsDisplayAwake: Bool { displayActivity != nil }
+  func testHUDOffscreen() -> HUDViewModel {
+    hud.testOffscreen = true
+    return hud.viewModel
+  }
+  func testSetupCallbacks() { setupCallbacks() }
+  func testShortcut(_ events: [HotKeyRouter.Event]) {
+    for event in events {
+      switch event {
+      case .press(let key, let time): handleHotKeyPressed(key, eventTime: time)
+      case .release(let key, let time): handleHotKeyReleased(key, eventTime: time, cancelled: false)
+      case .cancel(let key, let time): handleHotKeyReleased(key, eventTime: time, cancelled: true)
+      case .escape: handleEscapePressed()
+      }
+    }
+  }
 
   enum TimerLimit: CaseIterable { case silence, duration }
 
@@ -191,10 +226,10 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func testFireSafetyTimer(quietFor: TimeInterval?, stale: Bool, level: Float? = nil) {
-    let current = recordingID
-    if stale { recordingID = UUID() }
+    let current = sessionToken
+    if stale { sessionToken = UUID() }
     startSafetyTimers()
-    recordingID = current
+    sessionToken = current
     lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime - (quietFor ?? 0)
     if let level { audioRecorder.onLevel?(level) }
     (quietFor == nil ? maxDurationTimer : silenceWatchTimer)?.fire()
@@ -203,7 +238,8 @@ final class DictationCoordinator: ObservableObject {
   func testFinishRecording(_ prep: IMKPrepareResult, asr: ASRSession, activations: [pid_t], secure: Bool,
                            partial: String = "", deviceFailure: Bool = false, changedTarget: Bool = false,
                            stopTimer: TimerLimit? = nil, initialPolish: PolishMode = .raw,
-                           retention: [Bool] = [false], previewBeforeActivation: String? = nil) async -> HUDViewModel {
+                           retention: [Bool] = [false], previewBeforeActivation: String? = nil,
+                           interruption: NSNotification.Name? = nil) async -> HUDViewModel {
     settings.persistHistoryToDisk = retention.first ?? false
     settings.soundFeedbackEnabled = false
     settings.asrProvider = .appleSpeech
@@ -213,7 +249,7 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     let (vm, preview) = testBeginPreview(nil, inline: !prep.deferred)
     for persist in retention.dropFirst() { updateSettings { $0.persistHistoryToDisk = persist } }
-    observePartials(asr, recording: recordingID, inline: !prep.deferred)
+    observePartials(asr, recording: sessionToken, inline: !prep.deferred)
     if !partial.isEmpty { asr.onPartialText?(partial) }
     sessionTargetPID = changedTarget ? prep.pid + 1 : prep.pid
     sessionTargetBundle = changedTarget ? "original" : prep.frontApp
@@ -233,6 +269,11 @@ final class DictationCoordinator: ObservableObject {
     }
     if let stopTimer {
       testFireSafetyTimer(quietFor: stopTimer == .silence ? 30 : nil, stale: false)
+    } else if let interruption {
+      distributedCenter.post(name: interruption, object: nil)
+      for _ in 0..<50 where activeProcessingTask == nil && isRecordingSessionActive {
+        try? await Task.sleep(for: .milliseconds(2))
+      }
     } else {
       stopAndCommitSession()
     }
@@ -248,7 +289,9 @@ final class DictationCoordinator: ObservableObject {
     store = testStore
     self.diagnostics = diagnostics
     distributedCenter = testCenter
-    audioGate = AudioStreamGate()
+    let secure = testSecureInput
+    secureInput = { secure.withLock { $0 } }
+    audioGate = AudioStreamGate(isSecureInput: secureInput)
     micAuthStatus = .notDetermined
     hotKeyManager = HotKeyManager(testCenter: NotificationCenter())
     imkBridge = testBridge ?? IMKBridgeClient(testExchange: { _ in preconditionFailure("Unexpected IMK request") })
@@ -259,13 +302,14 @@ final class DictationCoordinator: ObservableObject {
     self.rimeSnapshot = snap
     self.rimeDraft = snap
     hud.applyAppearance(snap.appearance)
+    observeSleep(testCenter)
     observePreviewLoss()
     diagnostics?.context = { [weak self] in self?.diagnosticContext(scheme: nil) ?? .init() }
   }
 
   func testBeginPreview(_ prep: IMKPrepareResult?, inline: Bool) -> (HUDViewModel, (String, UInt64) -> Void) {
-    recordingID = UUID()
-    let id = recordingID
+    sessionToken = UUID()
+    let id = sessionToken
     beginRecordingCallbacks(id)
     shortcutSession = .locked
     preparedContext = prep
@@ -283,18 +327,25 @@ final class DictationCoordinator: ObservableObject {
     store = .shared
     diagnostics = .shared
     distributedCenter = DistributedNotificationCenter.default()
-    let secureInput = SecureInputCheck(momongaIsCurrent: {
+    let check = SecureInputCheck(momongaIsCurrent: {
       Self.currentTISInputSourceID()?.hasPrefix(Self.momongaInputSourcePrefix) == true
     })
-    audioGate = AudioStreamGate(isSecureInput: { secureInput.isActive })
+    secureInput = { check.isActive }
+    audioGate = AudioStreamGate(isSecureInput: secureInput)
     micAuthStatus = AudioRecorder.authorizationStatus()
     hotKeyManager = HotKeyManager()
-    imkBridge = IMKBridgeClient(secureInput: secureInput)
+    imkBridge = IMKBridgeClient(secureInput: check)
+    hotKeyManager.secureInput = {
+      IsSecureEventInputEnabled() && MainActor.assumeIsolated {
+        Self.currentTISInputSourceID()?.hasPrefix(Self.momongaInputSourcePrefix) != true
+      }
+    }
     self.rimeConfig = .shared
     let loadedSettings = store.loadSettings()
     L10n.shared.apply(preference: loadedSettings.appLanguage)
     self.settings = loadedSettings
-    self.history = loadedSettings.persistHistoryToDisk ? store.loadHistory() : []
+    // Memory-only mode keeps saved entries until the user deletes them, so they always load.
+    self.history = store.loadHistory()
     self.hasHistoryCopies = store.hasHistoryCopies
     let snap = rimeConfig.loadSnapshot()
     self.rimeSnapshot = snap
@@ -303,9 +354,8 @@ final class DictationCoordinator: ObservableObject {
     self.rimeSupportsWordGuard = rimeConfig.supportsWordGuard
 
     storageError = store.settingsLoadError
-    if !loadedSettings.persistHistoryToDisk && storageError == nil { clearHistoryFile() }
     setupCallbacks()
-    observeSleep()
+    observeSleep(NSWorkspace.shared.notificationCenter)
     observePreviewLoss()
     registerConfiguredHotKey()
     profileSync.start()
@@ -329,14 +379,13 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  /// Called from `applicationWillTerminate` to ensure system audio volume and input source are restored synchronously.
+  /// Called from `applicationWillTerminate` to ensure the input source is restored synchronously.
   func prepareForTermination() {
     flushAppearance()
     let prepToRestore = preparedContext ?? inFlightPrep
     cancelActiveSession()
     hotKeyManager.unregisterMain()
     hotKeyManager.unregisterEscape()
-    volumeDucker.restoreImmediately()
     if let prep = prepToRestore {
       imkBridge.restoreSyncBestEffort(prep)
     }
@@ -517,19 +566,12 @@ final class DictationCoordinator: ObservableObject {
       return
     }
     L10n.shared.apply(preference: loaded.appLanguage)
-    let previousHistory = settings.persistHistoryToDisk
     cancelActiveSession()
     requestConsent.revoke(vocabulary: true, polish: true)
     termSync = nil
     settings = loaded
     if !loaded.dictationEnabled {
       QwenMLXWorkerManager.shared.unloadNow()
-    }
-    if !loaded.persistHistoryToDisk {
-      volatileHistory.formUnion(history.map(\.id))
-      clearHistoryFile()
-    } else if !previousHistory {
-      volatileHistory.formUnion(history.map(\.id))
     }
     let fresh = rimeConfig.loadSnapshot()
     rimeSnapshot = fresh
@@ -598,12 +640,9 @@ final class DictationCoordinator: ObservableObject {
     } else if settings.hotKeys != oldHotKeys {
       registerConfiguredHotKey()
     }
-    if settings.persistHistoryToDisk != oldPersist {
-      volatileHistory.formUnion(history.map(\.id))
-      if !settings.persistHistoryToDisk {
-        settingsAtStart?.persistHistoryToDisk = false
-        clearHistoryFile()
-      }
+    if oldPersist && !settings.persistHistoryToDisk {
+      // A recording that saw memory-only mode stays out of the file.
+      settingsAtStart?.persistHistoryToDisk = false
     }
   }
 
@@ -614,6 +653,10 @@ final class DictationCoordinator: ObservableObject {
     updateSettings { $0.hotKeys = keys }
     return settings.hotKeys == keys
   }
+
+  /// A preset replaces every start key. Adding another key stays a separate capture step.
+  @discardableResult
+  func applyHotKeyPreset(_ spec: HotKeySpec) -> Bool { setHotKeys([spec]) }
 
   func suspendHotKeyForRecording() {
     capturingShortcut = true
@@ -643,8 +686,9 @@ final class DictationCoordinator: ObservableObject {
   }
 
   func deleteRecord(_ record: DictationRecord) {
+    let saved = !volatileHistory.contains(record.id)
     history.removeAll { $0.id == record.id }
-    if settings.persistHistoryToDisk {
+    if settings.persistHistoryToDisk || saved {
       persistHistory()
     }
   }
@@ -652,6 +696,15 @@ final class DictationCoordinator: ObservableObject {
   func clearHistory() {
     history.removeAll()
     volatileHistory.removeAll()
+    clearHistoryFile()
+  }
+
+  /// Entries saved on this Mac. Memory-only mode keeps them until the user deletes them.
+  var savedHistoryCount: Int { history.count { !volatileHistory.contains($0.id) } }
+
+  /// Deletes the saved file and its recovery copies. The entries stay listed until quit.
+  func deleteSavedHistory() {
+    volatileHistory.formUnion(history.map(\.id))
     clearHistoryFile()
   }
 
@@ -800,7 +853,7 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func retryCommitFallback() {
+  func retryCommitFallback() {
     guard let ctx = fallback?.retry else { return }
     let bundleID = ctx.prep.frontApp
     let expectedPID = ctx.prep.pid
@@ -811,18 +864,18 @@ final class DictationCoordinator: ObservableObject {
     hotKeyManager.unregisterEscape()
     hud.showPolishing(label: L("重新填入…", "Retrying…"), placement: settings.hudScreenPlacement)
     retryCommitTask?.cancel()
-    retryCommitGeneration &+= 1
-    let gen = retryCommitGeneration
+    sessionToken = UUID()
+    let gen = sessionToken
     retryCommitTask = Task { [weak self] in
       defer {
-        if let self, self.retryCommitGeneration == gen {
+        if let self, self.sessionToken == gen {
           self.retryCommitTask = nil
           self.inFlightPrep = nil
         }
       }
       guard let self else { return }
       @MainActor func current() -> Bool {
-        !Task.isCancelled && self.retryCommitGeneration == gen && !self.isRecordingSessionActive
+        !Task.isCancelled && self.sessionToken == gen && !self.isRecordingSessionActive
       }
       guard current(), !self.abortIfSecure() else { return }
       self.diagnostics?.record(.voiceRetried)
@@ -906,828 +959,6 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  // MARK: - HotKey Trigger State Machine
-
-  private func setupCallbacks() {
-    hotKeyManager.onMainPressed = { [weak self] key, eventTime in
-      self?.handleHotKeyPressed(key, eventTime: eventTime)
-    }
-    hotKeyManager.onMainReleased = { [weak self] key, eventTime in
-      self?.handleHotKeyReleased(key, eventTime: eventTime, cancelled: false)
-    }
-    hotKeyManager.onMainCancelled = { [weak self] key, eventTime in
-      self?.handleHotKeyReleased(key, eventTime: eventTime, cancelled: true)
-    }
-    hotKeyManager.onEscapePressed = { [weak self] in
-      self?.handleEscapePressed()
-    }
-
-    hud.viewModel.onCopyDelivered = { [weak self] text in
-      guard let self, self.settings.keepTranscriptAfterSwitch, !IsSecureEventInputEnabled() else { return false }
-      return self.copyText(text)
-    }
-    hud.viewModel.onCopyFallback = { [weak self] copiedText, fallbackID in
-      guard let self, self.fallback?.id == fallbackID, self.copyText(copiedText) else { return false }
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-        self?.dismissFallbackAndHideHUD(matching: fallbackID)
-      }
-      return true
-    }
-    hud.viewModel.onFallbackAction = { [weak self] action, fallbackID in
-      // A button release can arrive after its card has been replaced.
-      guard let self, self.fallback?.id == fallbackID else { return }
-      switch action {
-      case .retry: self.retryCommitFallback()
-      case .history:
-        self.dismissFallbackAndHideHUD(matching: fallbackID)
-        self.onRequestOpenHistory?()
-      case .dismiss: self.dismissFallbackAndHideHUD(matching: fallbackID)
-      }
-    }
-
-    let gate = audioGate
-    audioRecorder.onPCMChunk = { chunk in
-      gate.ingestChunk(chunk)
-    }
-  }
-
-  private func observeSleep() {
-    let center = NSWorkspace.shared.notificationCenter
-    let cancelNames: [NSNotification.Name] = [
-      NSWorkspace.willSleepNotification,
-      NSWorkspace.sessionDidResignActiveNotification,
-      NSWorkspace.screensDidSleepNotification,
-    ]
-    for name in cancelNames {
-      let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated {
-          self?.cancelActiveSession()
-          self?.hotKeyManager.resetTransientState()
-        }
-      }
-      workspaceObservers.append(obs)
-    }
-    let wakeObs = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.hotKeyManager.resetTransientState()
-      }
-    }
-    workspaceObservers.append(wakeObs)
-    let activateObs = center.addObserver(
-      forName: NSWorkspace.didActivateApplicationNotification,
-      object: nil,
-      queue: .main
-    ) { [weak self] note in
-      MainActor.assumeIsolated {
-        guard let self, self.isRecordingSessionActive || self.isProcessing, self.sessionTargetPID > 0,
-              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        self.applicationActivated(app.processIdentifier, active: app.isActive)
-      }
-    }
-    workspaceObservers.append(activateObs)
-    let lockObs = distributedCenter.addObserver(
-      forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.cancelActiveSession()
-        self?.hotKeyManager.resetTransientState()
-      }
-    }
-    distributedObservers.append(lockObs)
-  }
-
-  private func applicationActivated(_ pid: pid_t, active: @autoclosure () -> Bool) {
-    guard pid != sessionTargetPID else { return }
-    // Ignore a queued activation from before the shortcut was pressed.
-    if !active(), NSWorkspace.shared.frontmostApplication?.processIdentifier == sessionTargetPID,
-       Date().timeIntervalSince(sessionStartTime) < 0.12 { return }
-    if !sessionWorkspaceSwitched { diagnostics?.record(.appChanged) }
-    sessionWorkspaceSwitched = true
-    if isRecordingSessionActive, inlineMarkedActive, !abortIfSecure() {
-      showOverlayPreview(.unavailable)
-    }
-  }
-
-  private func handleEscapePressed() {
-    if isRecordingSessionActive || isProcessing || retryCommitTask != nil {
-      if settings.soundFeedbackEnabled { AudioFeedback.playCancel() }
-      cancelActiveSession()
-    }
-  }
-
-  private func handleHotKeyPressed(_ key: HotKeySpec, eventTime: TimeInterval) {
-    guard !applyingConfiguration, !capturingShortcut, settings.dictationEnabled,
-          !isProcessing, retryCommitTask == nil else { return }
-    if fallback != nil { dismissFallbackAndHideHUD() }
-    let action = shortcutSession.press(key, mode: settings.effectiveTrigger(for: key),
-                                       now: eventTime)
-    performShortcutAction(action, key: key)
-  }
-
-  private func handleHotKeyReleased(_ key: HotKeySpec, eventTime: TimeInterval, cancelled: Bool) {
-    let action = shortcutSession.release(key, now: eventTime,
-                                         hasText: !latestPartialText.isEmpty, cancelled: cancelled)
-    performShortcutAction(action, key: key)
-  }
-
-  private func performShortcutAction(_ action: DictationShortcutSession.Action, key: HotKeySpec) {
-    switch action {
-    case .ignore: break
-    case .start:
-      diagnostics?.record(.voiceShortcut)
-      startRecordingSession(handsFreeLocked: shortcutSession.handsFree, triggeredByFn: key.isStandaloneFn)
-    case .lock: hud.updateRecording(isHandsFreeLocked: true)
-    case .finish: stopAndCommitSession()
-    case .cancel: cancelActiveSession()
-    }
-  }
-
-  private func startRecordingSession(handsFreeLocked: Bool, triggeredByFn: Bool) {
-    sessionStartUptime = ProcessInfo.processInfo.systemUptime
-    SecretFieldFlusher.flushAll()
-    retryCommitTask?.cancel()
-    retryCommitTask = nil
-    retryCommitGeneration &+= 1
-    quickInsertTestTask?.cancel()
-    quickInsertTestTask = nil
-
-    // Reject Secure Event Input synchronously before sound, volume ducking, mic capture, or ASR.
-    imkBridge.secureInput.begin()
-    guard audioGate.beginSession() else {
-      shortcutSession = .idle
-      hud.showFallback(
-        text: L("当前位于密码框等受保护区域，无法自动填入。", "Cannot insert into a password or secure input field."),
-        title: L("安全输入保护", "Secure Input Active"),
-        isError: true,
-        placement: settings.hudScreenPlacement,
-        autoDismissSeconds: 3.5
-      )
-      return
-    }
-
-    var engineSettings = settings
-    engineSettings.asrProvider = effectiveEngine
-    if engineSettings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(engineSettings) {
-      shortcutSession = .idle
-      audioGate.reset()
-      hud.showFallback(
-        text: L("请在“语音识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Speech Recognition."),
-        title: L("本地模型不可用", "Model Unavailable"),
-        isError: true, placement: settings.hudScreenPlacement, autoDismissSeconds: 4.5)
-      return
-    }
-
-    let frontAppAtStart = NSWorkspace.shared.frontmostApplication
-    let originalPID = frontAppAtStart?.processIdentifier ?? 0
-    let originalBundle = frontAppAtStart?.bundleIdentifier ?? ""
-    sessionTargetPID = originalPID
-    sessionTargetBundle = originalBundle
-    sessionTargetName = frontAppAtStart?.localizedName ?? originalBundle
-    diagnostics?.record(.voiceStart, target: originalBundle)
-    diagnostics?.record(settings.usesLocalRecognition ? .localSpeech : .cloudSpeech)
-    sessionWorkspaceSwitched = false
-    sessionTriggeredByFn = triggeredByFn
-    recordingID = UUID()
-    let id = recordingID
-    settingsAtStart = engineSettings
-    consentAtStart = requestConsent
-    oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
-    sessionAborted = false
-    isRecording = true
-    beginRecordingCallbacks(id)
-    sessionStartTime = Date()
-    hotKeyManager.registerTemporaryEscape()
-
-    if settings.soundFeedbackEnabled { AudioFeedback.playStart() }
-    if settings.duckVolumeWhileRecording { volumeDucker.duck() }
-
-    hud.showRecording(
-      partialText: "",
-      isHandsFreeLocked: handsFreeLocked,
-      startedAt: sessionStartTime,
-      placement: settings.hudScreenPlacement
-    )
-
-    let currentSettings = engineSettings
-    activeStartTask?.cancel()
-    activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
-      guard let self, self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled,
-            !self.sessionAborted, !self.abortIfSecure() else {
-        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
-      }
-
-      // 1. Ensure microphone permission if not yet determined
-      if AudioRecorder.authorizationStatus() != .authorized {
-        let granted = await AudioRecorder.requestPermission()
-        self.micAuthStatus = AudioRecorder.authorizationStatus()
-        guard self.isRecordingSessionActive, self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
-              !self.abortIfSecure() else {
-          return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
-        }
-        guard granted else {
-          self.diagnostics?.capture(.audioFailed, target: originalBundle)
-          self.abortWithError(
-            L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。", "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
-            title: L("需要麦克风权限", "Microphone Access Required")
-          )
-          return StartSessionOutcome(prep: nil, asr: nil, asrStartError: nil)
-        }
-      }
-      // Capture immediately after discovery, before starting ASR or waiting for IMK.
-      do {
-        try await self.audioRecorder.start(preference: currentSettings.audioInputPreference,
-                                           preferredUID: currentSettings.preferredMicUID) {
-          self.isRecordingSessionActive && self.recordingID == id && !self.sessionAborted && !self.abortIfSecure()
-        }
-        guard self.recordingID == id, !self.sessionAborted, !Task.isCancelled, !self.abortIfSecure() else {
-          return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
-        }
-        // Permission prompts and device discovery do not consume the recording budget.
-        if self.isRecordingSessionActive { self.startSafetyTimers() }
-      } catch {
-        if self.recordingID == id, self.isRecordingSessionActive, !Task.isCancelled, !self.sessionAborted {
-          self.diagnostics?.capture(.audioFailed, target: originalBundle)
-          self.abortWithError(error.localizedDescription)
-        }
-        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: error)
-      }
-
-      // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
-      let wantsInlineLive = currentSettings.inlineLivePreview && currentSettings.asrProvider.isStreaming
-      let switchNow = wantsInlineLive || (currentSettings.switchTiming == .switchFirst)
-      let asr = self.makeASRSession(for: currentSettings)
-      self.observePartials(asr, recording: id, inline: wantsInlineLive)
-      asr.onError = { [weak weakSelf = self] error in
-        Task { @MainActor in
-          guard let owner = weakSelf, owner.recordingID == id, owner.isRecordingSessionActive else { return }
-          if owner.recoverableDraft.isEmpty {
-            owner.diagnostics?.capture(.recognitionFailed, target: owner.sessionTargetBundle)
-            owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"))
-          } else {
-            owner.stopAndCommitSession()
-          }
-        }
-      }
-      if self.isRecordingSessionActive {
-        self.activeASR = asr
-      }
-      self.audioGate.setASR(asr)
-
-      // Connect while IMK prepares. Keep the first syllables local until the secure-input
-      // check returns, including when the user has already released the shortcut.
-      async let connectionError: Error? = {
-        do {
-          try await asr.start()
-          return nil
-        } catch {
-          return error
-        }
-      }()
-      let prep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
-        self.recordingID == id && !self.sessionAborted && !self.sessionWorkspaceSwitched
-      }
-      guard self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
-            !self.abortIfSecure(reason: prep.reason) else {
-        asr.cancel()
-        if prep.ok { self.imkBridge.restore(prep) }
-        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
-      }
-      if self.isRecordingSessionActive {
-        self.preparedContext = prep
-      } else {
-        self.inFlightPrep = prep
-      }
-      let error = await connectionError
-      guard self.recordingID == id, !Task.isCancelled, !self.sessionAborted,
-            !self.abortIfSecure() else {
-        asr.cancel()
-        return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
-      }
-      if self.isRecordingSessionActive {
-        if let error {
-          self.diagnostics?.capture(.recognitionFailed, target: originalBundle)
-          self.abortWithError(error.localizedDescription)
-        } else if self.audioGate.markReadyAndFlush() {
-          self.diagnostics?.record(.voiceReady)
-        } else if !self.abortIfSecure() {
-          self.diagnostics?.capture(.audioFailed, target: originalBundle)
-          self.abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
-        }
-      }
-      return StartSessionOutcome(prep: prep, asr: asr, asrStartError: error)
-    }
-  }
-
-  // Streaming providers can emit the first words inside finish(). Capture them
-  // before the main-actor hop. Late fragments never update a submitted edit.
-  private func observePartials(_ asr: ASRSession, recording id: UUID, inline: Bool) {
-    let fragments = OSAllocatedUnfairLock(initialState: (sequence: UInt64(0), draft: ""))
-    self.fragments = fragments
-    asr.onPartialText = { [weak self] partial in
-      let seq = fragments.withLock { state in
-        state.sequence &+= 1
-        if partial.contains(where: { !$0.isWhitespace }) { state.draft = partial }
-        return state.sequence
-      }
-      Task { @MainActor in
-        self?.receivePartial(partial, sequence: seq, recording: id, inline: inline)
-      }
-    }
-  }
-
-  private var recoverableDraft: String {
-    fragments?.withLock { $0.draft } ?? latestPartialText
-  }
-
-  private func beginRecordingCallbacks(_ id: UUID) {
-    fragments = nil
-    latestPartialText = ""
-    latestPartialSeq = 0
-    reportedPartial = false
-    reportedPreview = false
-    lastInlineMarkedText = ""
-    inlineMarkedActive = false
-    inlinePreview = .atCursor
-    audioRecorder.onLevel = { [weak self] level in
-      guard let self, self.recordingID == id, self.isRecording, !self.abortIfSecure() else { return }
-      self.hud.updateAudioLevel(level)
-      if level > 0.02 { self.lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
-    }
-    // AudioRecorder reports route failures on the main queue after stopping.
-    audioRecorder.onDeviceError = { [weak self] message, duration in
-      guard let self, self.recordingID == id, self.isRecordingSessionActive, !self.abortIfSecure() else { return }
-      self.diagnostics?.capture(.audioFailed, target: self.sessionTargetBundle)
-      let draft = self.recoverableDraft
-      guard let prep = self.preparedContext, !draft.isEmpty else {
-        self.abortWithError(message)
-        return
-      }
-      self.cancelActiveSession()
-      self.saveInterruptedDraft(draft, prep: prep, detail: "device_disconnected", audioDurationMs: duration)
-    }
-  }
-
-  private func saveInterruptedDraft(_ text: String, prep: IMKPrepareResult, detail: String, audioDurationMs: Int) {
-    saveTranscript(raw: text, final: text, prep: prep, failure: ("incomplete", detail),
-      polishError: nil, provider: (settingsAtStart ?? settings).activeASRDisplayName,
-      polishMode: .raw, durationMs: Int(Date().timeIntervalSince(sessionStartTime) * 1000),
-      audioDurationMs: audioDurationMs)
-  }
-
-  private func observePreviewLoss() {
-    let observer = distributedCenter.addObserver(forName: IMKRequest.previewLost, object: nil, queue: .main) { [weak self] note in
-      guard let token = note.object as? String else { return }
-      MainActor.assumeIsolated {
-        guard let self, self.isRecordingSessionActive || self.isProcessing,
-              self.imkBridge.consumePreviewLoss(token),
-              !self.abortIfSecure(), self.inlinePreview != .unavailable else { return }
-        self.diagnostics?.record(.focusLost)
-        self.showOverlayPreview(.deferred)
-      }
-    }
-    distributedObservers.append(observer)
-  }
-
-  private func showOverlayPreview(_ status: InlinePreview) {
-    if inlinePreview != status {
-      diagnostics?.record(.overlayShown)
-      if status == .unavailable, !sessionWorkspaceSwitched {
-        diagnostics?.capture(.previewFailed, target: sessionTargetBundle)
-      }
-    }
-    inlinePreview = status
-    lastInlineMarkedText = ""
-    hud.updateRecording(partialText: latestPartialText)
-  }
-
-  private func receivePartial(_ text: String, sequence: UInt64, recording id: UUID, inline: Bool) {
-    guard recordingID == id, isRecordingSessionActive, sequence > latestPartialSeq, !abortIfSecure() else { return }
-    if !text.isEmpty && text != latestPartialText { lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
-    if !reportedPartial && !text.isEmpty {
-      reportedPartial = true
-      diagnostics?.record(.voicePartial)
-    }
-    latestPartialSeq = sequence
-    latestPartialText = text
-    guard inline, !sessionWorkspaceSwitched, inlinePreview != .unavailable,
-          let prep = preparedContext, prep.ok, !prep.deferred else {
-      hud.updateRecording(partialText: text)
-      return
-    }
-    // Keep the overlay current until the editor confirms a replacement mark.
-    if inlinePreview == .deferred { hud.updateRecording(partialText: text) }
-    guard !text.isEmpty, text != lastInlineMarkedText else { return }
-    lastInlineMarkedText = text
-    let queued = imkBridge.updateMarkedText(text, prep: prep) { [weak self] reply in
-      guard let self, self.recordingID == id, self.isRecordingSessionActive || self.isProcessing else { return }
-      if reply.ok && reply.reason.isEmpty {
-        if !self.reportedPreview && self.inlinePreview == .atCursor {
-          self.reportedPreview = true
-          self.diagnostics?.record(.previewStarted)
-        }
-        guard self.inlinePreview == .deferred, self.latestPartialText == text else { return }
-        self.reportedPreview = true
-        self.diagnostics?.record(.inlineRestored)
-        self.inlinePreview = .atCursor
-        self.hud.updateRecording(partialText: "")
-      } else if !self.abortIfSecure(reason: reply.reason), self.inlinePreview != .unavailable {
-        self.showOverlayPreview(reply.ok ? .deferred : .unavailable)
-      }
-    }
-    if queued { inlineMarkedActive = true }
-    else { showOverlayPreview(.unavailable) }
-  }
-
-  private func abortIfSecure(reason: String? = nil) -> Bool {
-    imkBridge.secureInput.refresh()
-    guard audioGate.blockIfSecure(reason: reason) else { return false }
-    latestPartialText = ""
-    abortWithError(
-      L("当前位于密码框等受保护区域，已停止听写。", "Dictation stopped because secure input is active."),
-      title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
-    return true
-  }
-
-  /// Escape belongs only to the recording, never to processing or a detached startup task.
-  static func beginProcessing(_ session: inout DictationShortcutSession, hotKeys: HotKeyManager) -> Bool {
-    guard session != .idle else { return false }
-    session = .idle
-    hotKeys.unregisterEscape()
-    return true
-  }
-
-  private static var microphoneNotReady: String {
-    L("麦克风还没准备好，请重新开始听写。", "The microphone wasn't ready. Start dictation again.")
-  }
-
-  private func stopAndCommitSession() {
-    guard Self.beginProcessing(&shortcutSession, hotKeys: hotKeyManager) else { return }
-    diagnostics?.record(.voiceStop)
-    diagnostics?.record(.processing)
-    isRecording = false
-    isProcessing = true
-    stopSafetyTimers()
-
-    // Detach activeStartTask WITHOUT cancelling it so fast key releases let `prepare()` and `asr.start()`
-    // finish cleanly before `asr.finish(...)` runs.
-    let pendingStartTask = activeStartTask
-    activeStartTask = nil
-    volumeDucker.restore()
-    if settings.soundFeedbackEnabled { AudioFeedback.playStop() }
-
-    // Synchronously flush recorder first (ensures all onPCMChunk calls have entered audioGate before draining).
-    #if MOMONGA_TESTS
-    let stopRes = testAudioResult ?? audioRecorder.stopAndFlushRemaining()
-    #else
-    let stopRes = audioRecorder.stopAndFlushRemaining()
-    #endif
-    let drained = audioGate.stopAndDrainPreBuffer()
-    if abortIfSecure() {
-      pendingStartTask?.cancel()
-      return
-    }
-    diagnostics?.finishVoice(duration: stopRes.audioDurationMs, pauses: stopRes.pauseCount,
-                             pauseMs: stopRes.pauseDurationMs)
-    if drained.overflow {
-      diagnostics?.capture(.audioFailed, target: sessionTargetBundle)
-      pendingStartTask?.cancel()
-      abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
-      return
-    }
-    // A macOS permission dialog can stay open indefinitely. Only wait for
-    // startup when there is already audio, a connection or a draft to finish.
-    if let pendingStartTask, activeASR == nil, preparedContext == nil, stopRes.totalPCMBytes == 0,
-       drained.queued.isEmpty, recoverableDraft.isEmpty {
-      pendingStartTask.cancel()
-      diagnostics?.capture(.audioFailed, target: sessionTargetBundle)
-      abortWithError(Self.microphoneNotReady, autoDismissSeconds: 3.5)
-      return
-    }
-
-    let initialASR = activeASR
-    activeASR = nil
-    let prepSnapshot = preparedContext
-    preparedContext = nil
-    let hadInlineMarked = inlineMarkedActive
-    let previousInlineText = lastInlineMarkedText
-    inlineMarkedActive = false
-    lastInlineMarkedText = ""
-
-    let currentSettings = settingsAtStart ?? settings
-    let consent = consentAtStart
-    let oauthGeneration = oauthGenerationAtStart
-    let providerDisplay = currentSettings.activeASRDisplayName
-    let startedAt = sessionStartTime
-    let initialPartial = recoverableDraft
-    let targetPID = sessionTargetPID
-    let targetBundle = sessionTargetBundle
-    let triggeredByFn = sessionTriggeredByFn
-
-    // No-audio safeguard: if > 1.2s of pure silence with no text, notify user instead of silent vanish
-    if stopRes.audioDurationMs > 1200 && !stopRes.containsSignal && initialPartial.isEmpty {
-      diagnostics?.record(.noSpeech)
-      sessionAborted = true
-      fragments = nil
-      pendingStartTask?.cancel()
-      initialASR?.cancel()
-      isProcessing = false
-      hotKeyManager.unregisterEscape()
-      if let p = prepSnapshot {
-        imkBridge.restore(p)
-      }
-      hud.showFallback(
-        text: L("请检查麦克风是否已静音，或确认已选择正确的输入设备。", "Check that your microphone is not muted and the right input device is selected."),
-        title: L("未检测到声音", "No Audio Detected"),
-        isError: true,
-        placement: currentSettings.hudScreenPlacement,
-        autoDismissSeconds: 3.0
-      )
-      return
-    }
-
-    // Transition HUD to processing state immediately on release (including raw mode and local MLX cold start).
-    let thinkingLabel: String? = (currentSettings.asrProvider == .qwenMLX && !QwenLocalModelManager.shared.workerLoaded)
-      ? L("正在加载本地模型…", "Loading local model…")
-      : nil
-    hud.showPolishing(label: thinkingLabel, placement: currentSettings.hudScreenPlacement)
-
-    processingGeneration &+= 1
-    let gen = processingGeneration
-    inFlightProcessingASR = initialASR
-    inFlightPrep = prepSnapshot
-
-    activeProcessingTask?.cancel()
-    activeProcessingTask = Task { [weak self] in
-      guard let self = self else { return }
-      defer {
-        if self.processingGeneration == gen {
-          self.fragments = nil
-          self.isProcessing = false
-          self.activeProcessingTask = nil
-          self.inFlightProcessingASR = nil
-          self.inFlightPrep = nil
-          if !self.isRecordingSessionActive {
-            self.hotKeyManager.unregisterEscape()
-          }
-        }
-      }
-
-      var effectiveASR = initialASR
-      var effectivePrep = prepSnapshot
-      var startError: Error? = nil
-
-      if let startTask = pendingStartTask {
-        let outcome = await withTaskCancellationHandler {
-          await startTask.value
-        } onCancel: { startTask.cancel() }
-        if effectiveASR == nil { effectiveASR = outcome.asr }
-        if effectivePrep == nil { effectivePrep = outcome.prep }
-        startError = outcome.asrStartError
-        if self.processingGeneration == gen {
-          self.inFlightProcessingASR = effectiveASR
-          self.inFlightPrep = effectivePrep
-        }
-      }
-
-      guard !Task.isCancelled, self.processingGeneration == gen else {
-        effectiveASR?.cancel()
-        if let p = effectivePrep {
-          self.imkBridge.restore(p)
-        }
-        return
-      }
-
-      guard let prep = effectivePrep else {
-        effectiveASR?.cancel()
-        self.diagnostics?.capture(.audioFailed, target: targetBundle)
-        self.hud.showFallback(
-          text: Self.microphoneNotReady,
-          title: L("听写未完成", "Dictation Failed"), isError: true,
-          placement: currentSettings.hudScreenPlacement, autoDismissSeconds: 3.5)
-        return
-      }
-
-      guard !self.abortIfSecure(reason: prep.reason) else { return }
-
-      let asrResult: ASRResult
-      do {
-        if let startError { throw startError }
-        guard let asr = effectiveASR else { throw CancellationError() }
-        var finalAudio = Data()
-        if !drained.wasReady {
-          for chunk in drained.queued { finalAudio.append(chunk) }
-        }
-        finalAudio.append(stopRes.remainingPCM)
-        asrResult = try await asr.finish(finalChunk: finalAudio)
-      } catch {
-        let draft = self.recoverableDraft
-        effectiveASR?.cancel()
-        self.imkBridge.restore(prep)
-        // A provider can cancel its own stream while the user still wants the draft.
-        guard !Task.isCancelled, self.processingGeneration == gen else { return }
-        guard !self.abortIfSecure() else { return }
-        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
-        if !draft.isEmpty {
-          self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs)
-        } else {
-          let message = error is CancellationError ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription
-          self.hud.showFallback(text: message, title: L("语音识别失败", "Recognition Failed"),
-                                isError: true, placement: currentSettings.hudScreenPlacement)
-        }
-        return
-      }
-
-      guard !Task.isCancelled, self.processingGeneration == gen else {
-        self.imkBridge.restore(prep)
-        return
-      }
-
-      guard !self.abortIfSecure() else { return }
-      let rawText = asrResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !rawText.isEmpty else {
-        self.imkBridge.restore(prep)
-        self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
-        let draft = self.recoverableDraft
-        if draft.isEmpty {
-          self.hud.showFallback(text: L("未识别到文字，请重试。", "No speech recognized. Please try again."),
-            title: L("听写未完成", "Dictation Failed"), isError: true, placement: currentSettings.hudScreenPlacement)
-        } else {
-          self.saveInterruptedDraft(draft, prep: prep, detail: "empty_result", audioDurationMs: stopRes.audioDurationMs)
-        }
-        return
-      }
-
-      self.diagnostics?.record(.voiceFinal)
-      let polishSettings = consent.applying(to: currentSettings)
-      let willCallExternalPolish = polishSettings.polishMode != .raw && polishSettings.llmProvider != .asrBuiltIn
-      if hadInlineMarked, self.inlinePreview == .atCursor, !self.sessionWorkspaceSwitched,
-         willCallExternalPolish, rawText != previousInlineText {
-        self.imkBridge.updateMarkedText(rawText, prep: prep, onlyIfVisible: true) { [weak self] reply in
-          guard let self, !reply.ok, self.processingGeneration == gen, self.isProcessing else { return }
-          _ = self.abortIfSecure(reason: reply.reason)
-        }
-      }
-
-      // AI Polish (passes frontAppBundleID for context-aware style; graceful fallback on failure)
-      var polished = await AIPolishService.polish(
-        rawText: rawText,
-        settings: polishSettings,
-        frontAppBundleID: targetBundle,
-        fromDictationASR: true,
-        oauthGeneration: oauthGeneration,
-        consent: consent
-      )
-      let finalMode: PolishMode = consent.allowsPolish ? polishSettings.polishMode : .raw
-      if finalMode == .raw {
-        polished = PolishResult(text: rawText, usedLLM: false, error: nil)
-      }
-      guard !Task.isCancelled, self.processingGeneration == gen else {
-        self.imkBridge.restore(prep)
-        return
-      }
-
-      guard !self.abortIfSecure() else { return }
-      if polished.error != nil { self.diagnostics?.capture(.processingFailed, target: targetBundle) }
-      let finalText = polished.text
-      let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
-      UsageStats.shared.recordSpeech(engine: currentSettings.engineChoice.id, ms: stopRes.audioDurationMs)
-      if polished.usedLLM { UsageStats.shared.recordPolish(service: polishSettings.polishServiceChoice.id) }
-
-      @MainActor func canRetry() -> Bool {
-        guard self.processingGeneration == gen, !self.sessionWorkspaceSwitched,
-              targetPID > 0, !targetBundle.isEmpty, !self.audioGate.blockIfSecure(),
-              let front = NSWorkspace.shared.frontmostApplication else { return false }
-        return front.processIdentifier == targetPID && front.bundleIdentifier == targetBundle
-      }
-
-      var effectiveCommitPrep = prep
-      @MainActor func finish(_ failure: DeliveryFailure?) {
-        self.saveTranscript(
-          raw: rawText, final: finalText, prep: effectiveCommitPrep, failure: failure,
-          polishError: polished.error, provider: providerDisplay,
-          polishMode: finalMode, durationMs: elapsedMs,
-          audioDurationMs: stopRes.audioDurationMs, triggeredByFn: triggeredByFn)
-      }
-
-      if !prep.ok {
-        let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
-                                           expectedPID: targetPID, valid: canRetry)
-        guard !Task.isCancelled, self.processingGeneration == gen else {
-          if let retry { self.imkBridge.restore(retry) }
-          return
-        }
-        if let retry {
-          effectiveCommitPrep = retry
-          if retry.ok { self.inFlightPrep = retry }
-        }
-      }
-
-      guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
-      // After the user left and came back, the input method writes only into
-      // the field where the dictation started. An editor can keep part of a
-      // visible preview when the user leaves, so that field may not be empty.
-      let switched = effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
-        || (self.sessionWorkspaceSwitched && (hadInlineMarked || !effectiveCommitPrep.ok))
-      guard effectiveCommitPrep.ok, !switched else {
-        if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
-        // An editor can commit a prefix on resign. A best-effort restore
-        // does not establish that the original field is now empty.
-        let lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
-        finish(switched ? (lostTarget, "workspace_switched")
-                        : (effectiveCommitPrep.reason, effectiveCommitPrep.reasonDetail))
-        return
-      }
-
-      var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
-      guard !Task.isCancelled, self.processingGeneration == gen else { return }
-
-      guard !self.abortIfSecure(reason: commitRes.reason) else { return }
-
-      // Only retry a guaranteed non-insertion once, with an uninterrupted target.
-      if !commitRes.ok {
-        let retry = await self.retryPrepare(hadInlineMarked ? .afterInlineCommit : .afterCommit,
-                                           reason: commitRes.reason, detail: commitRes.reasonDetail,
-                                           expectedPID: targetPID, valid: canRetry)
-        guard !Task.isCancelled, self.processingGeneration == gen else {
-          if let retry { self.imkBridge.restore(retry) }
-          return
-        }
-        if let retry, retry.ok {
-          self.inFlightPrep = retry
-        }
-        guard !self.abortIfSecure(reason: retry?.reason) else { return }
-        if let retry, retry.ok {
-          self.diagnostics?.record(.voiceRetried)
-          effectiveCommitPrep = retry
-          commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
-          guard !Task.isCancelled, self.processingGeneration == gen else { return }
-        }
-      }
-
-      guard !self.abortIfSecure(reason: commitRes.reason) else { return }
-      finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-      if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep, receipt: commitRes.reason) }
-    }
-  }
-
-  func cancelActiveSession() {
-    if isRecordingSessionActive || isProcessing { diagnostics?.record(.voiceCancel) }
-    invalidateSession()
-    hud.hide()
-  }
-
-  // Invalidate ownership before stopping providers. Cancellation and errors
-  // must make exactly the same late callbacks inert, regardless of HUD state.
-  private func invalidateSession() {
-    fragments = nil
-    sessionAborted = true
-    processingGeneration &+= 1
-    retryCommitGeneration &+= 1
-    shortcutSession = .idle
-    isRecording = false
-    isProcessing = false
-    stopSafetyTimers()
-    activeStartTask?.cancel()
-    activeStartTask = nil
-    activeProcessingTask?.cancel()
-    activeProcessingTask = nil
-    retryCommitTask?.cancel()
-    retryCommitTask = nil
-    quickInsertTestTask?.cancel()
-    quickInsertTestTask = nil
-    audioGate.reset()
-    inlineMarkedActive = false
-    lastInlineMarkedText = ""
-    volumeDucker.restore()
-    hotKeyManager.unregisterEscape()
-    audioRecorder.stop()
-    activeASR?.cancel()
-    activeASR = nil
-    inFlightProcessingASR?.cancel()
-    inFlightProcessingASR = nil
-    if let prep = preparedContext ?? inFlightPrep {
-      imkBridge.restore(prep)
-    }
-    preparedContext = nil
-    inFlightPrep = nil
-    fallback = nil
-  }
-
-  private func abortWithError(
-    _ message: String,
-    title: String = L("听写未完成", "Dictation Failed"),
-    autoDismissSeconds: TimeInterval = 4.5
-  ) {
-    invalidateSession()
-    hud.showFallback(
-      text: message,
-      title: title,
-      isError: true,
-      placement: settings.hudScreenPlacement,
-      autoDismissSeconds: autoDismissSeconds
-    )
-  }
-
   private func canRetryInsert(reason: String, bundleID: String, pid: pid_t) -> Bool {
     guard !bundleID.isEmpty else { return false }
     switch reason {
@@ -1755,9 +986,9 @@ final class DictationCoordinator: ObservableObject {
     diagnostics.record(.voiceFallback)
   }
 
-  private typealias DeliveryFailure = (reason: String, detail: String?)
+  typealias DeliveryFailure = (reason: String, detail: String?)
 
-  private func saveTranscript(
+  func saveTranscript(
     raw: String,
     final: String,
     prep: IMKPrepareResult,
@@ -1769,7 +1000,10 @@ final class DictationCoordinator: ObservableObject {
     audioDurationMs: Int,
     triggeredByFn: Bool = false
   ) {
-    if let failure { recordFallback(failure.reason) }
+    if let failure {
+      // An interruption is not an insertion fault.
+      if failure.reason == "interrupted" { diagnostics?.record(.voiceFallback) } else { recordFallback(failure.reason) }
+    }
     let name = failure == nil ? prep.frontAppName : sessionTargetName
     let bundle = failure == nil ? prep.frontApp : sessionTargetBundle
     let record = DictationRecord(
@@ -1782,7 +1016,8 @@ final class DictationCoordinator: ObservableObject {
     guard let reason = failure?.reason else { return }
 
     // The editor may have accepted the text. Leave both the field and clipboard alone.
-    let copied = settings.autoCopyOnFallback && reason != "incomplete" && reason != "insert_unconfirmed" && copyText(final)
+    let copied = settings.autoCopyOnFallback && !["incomplete", "insert_unconfirmed", "interrupted"].contains(reason)
+      && copyText(final)
     let fnHint: String? = (triggeredByFn && (reason == "focus_changed" || reason == "no_client") && Self.fnUsage() != 0)
       ? L(
         "提示：检测到 Fn / 🌐 键仍绑定了系统功能，请在“系统设置 › 键盘”中将“按下 🌐 键时”设为“不执行任何操作”。",
@@ -1909,7 +1144,7 @@ final class DictationCoordinator: ObservableObject {
     case interrupted
   }
 
-  private func prepareWithColdBoot(
+  func prepareWithColdBoot(
     switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
   ) async -> IMKPrepareResult {
     let first = await imkBridge.prepare(switchNow: switchNow,
@@ -2046,6 +1281,111 @@ final class DictationCoordinator: ObservableObject {
     return nil
   }
 
+  /// What a finished utterance hands to delivery: the final text, the field the session prepared
+  /// and what its history record needs.
+  struct FinalText {
+    let raw: String
+    let final: String
+    let prep: IMKPrepareResult
+    let polishError: String?
+    let provider: String
+    let polishMode: PolishMode
+    let durationMs: Int
+    let audioDurationMs: Int
+    let triggeredByFn: Bool
+    let targetPID: pid_t
+    let targetBundle: String
+    /// The live preview was marked text in the field, so a failed commit may have left part of it.
+    let hadInlineMarked: Bool
+  }
+
+  /// Delivery takes the session's final text. It inserts it into the prepared field, retries once
+  /// when nothing was inserted, and records the outcome; a draft card covers every failure.
+  func deliver(_ text: FinalText, session gen: UUID) async {
+    let prep = text.prep, finalText = text.final, hadInlineMarked = text.hadInlineMarked
+    let targetPID = text.targetPID, targetBundle = text.targetBundle
+    @MainActor func canRetry() -> Bool {
+      guard self.sessionToken == gen, !self.sessionWorkspaceSwitched,
+            targetPID > 0, !targetBundle.isEmpty, !self.audioGate.blockIfSecure(),
+            let front = NSWorkspace.shared.frontmostApplication else { return false }
+      return front.processIdentifier == targetPID && front.bundleIdentifier == targetBundle
+    }
+
+    var effectiveCommitPrep = prep
+    @MainActor func finish(_ failure: DeliveryFailure?) {
+      self.saveTranscript(
+        raw: text.raw, final: finalText, prep: effectiveCommitPrep, failure: failure,
+        polishError: text.polishError, provider: text.provider,
+        polishMode: text.polishMode, durationMs: text.durationMs,
+        audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn)
+    }
+
+    if self.interruptedToken == gen {
+      self.imkBridge.restore(prep)
+      finish(("interrupted", nil))
+      return
+    }
+
+    if !prep.ok {
+      let retry = await self.retryPrepare(.beforeCommit, reason: prep.reason, detail: prep.reasonDetail,
+                                         expectedPID: targetPID, valid: canRetry)
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        if let retry { self.imkBridge.restore(retry) }
+        return
+      }
+      if let retry {
+        effectiveCommitPrep = retry
+        if retry.ok { self.inFlightPrep = retry }
+      }
+    }
+
+    guard !self.abortIfSecure(reason: effectiveCommitPrep.reason) else { return }
+    // After the user left and came back, the input method writes only into
+    // the field where the dictation started. An editor can keep part of a
+    // visible preview when the user leaves, so that field may not be empty.
+    let switched = effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+      || (self.sessionWorkspaceSwitched && (hadInlineMarked || !effectiveCommitPrep.ok))
+    guard effectiveCommitPrep.ok, !switched else {
+      if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
+      // An editor can commit a prefix on resign. A best-effort restore
+      // does not establish that the original field is now empty.
+      let lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
+      finish(switched ? (lostTarget, "workspace_switched")
+                      : (effectiveCommitPrep.reason, effectiveCommitPrep.reasonDetail))
+      return
+    }
+
+    var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
+    guard !Task.isCancelled, self.sessionToken == gen else { return }
+
+    guard !self.abortIfSecure(reason: commitRes.reason) else { return }
+
+    // Only retry a guaranteed non-insertion once, with an uninterrupted target.
+    if !commitRes.ok {
+      let retry = await self.retryPrepare(hadInlineMarked ? .afterInlineCommit : .afterCommit,
+                                         reason: commitRes.reason, detail: commitRes.reasonDetail,
+                                         expectedPID: targetPID, valid: canRetry)
+      guard !Task.isCancelled, self.sessionToken == gen else {
+        if let retry { self.imkBridge.restore(retry) }
+        return
+      }
+      if let retry, retry.ok {
+        self.inFlightPrep = retry
+      }
+      guard !self.abortIfSecure(reason: retry?.reason) else { return }
+      if let retry, retry.ok {
+        self.diagnostics?.record(.voiceRetried)
+        effectiveCommitPrep = retry
+        commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
+        guard !Task.isCancelled, self.sessionToken == gen else { return }
+      }
+    }
+
+    guard !self.abortIfSecure(reason: commitRes.reason) else { return }
+    finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
+    if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep, receipt: commitRes.reason) }
+  }
+
   private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult, receipt: String) {
     diagnostics?.record(.voiceInserted)
     // The editor did not say whether the text arrived. Nothing shows it is
@@ -2069,7 +1409,7 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func dismissFallbackAndHideHUD(matching fallbackID: UUID? = nil) {
+  func dismissFallbackAndHideHUD(matching fallbackID: UUID? = nil) {
     if let fallbackID, fallback?.id != fallbackID { return }
     clearFallbackContext()
     if let fallbackID {
@@ -2077,34 +1417,6 @@ final class DictationCoordinator: ObservableObject {
     } else {
       hud.hide()
     }
-  }
-
-  private func startSafetyTimers() {
-    stopSafetyTimers()
-    let id = recordingID
-    lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime
-    // 3-minute hard limit prevents runaway cloud billing or unbounded RAM growth
-    maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
-      MainActor.assumeIsolated {
-        guard let self, self.recordingID == id, self.isRecordingSessionActive else { return }
-        self.stopAndCommitSession()
-      }
-    }
-    // Non-streaming providers only return text after finish, including quiet speech.
-    silenceWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated {
-        guard let self, self.recordingID == id, self.shortcutSession.handsFree,
-              ProcessInfo.processInfo.systemUptime - self.lastVoiceActivityUptime >= 30 else { return }
-        self.stopAndCommitSession()
-      }
-    }
-  }
-
-  private func stopSafetyTimers() {
-    maxDurationTimer?.invalidate()
-    maxDurationTimer = nil
-    silenceWatchTimer?.invalidate()
-    silenceWatchTimer = nil
   }
 
   private func appendHistory(_ record: DictationRecord) {
@@ -2124,7 +1436,7 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func makeASRSession(for settings: AppSettings) -> ASRSession {
+  func makeASRSession(for settings: AppSettings) -> ASRSession {
     switch settings.asrProvider {
     case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart)
     case .dashscopeRealtime: return DashScopeRealtimeASRSession(settings: settings)
@@ -2138,6 +1450,7 @@ final class DictationCoordinator: ObservableObject {
     switch reason {
     case "insert_unconfirmed": return L("请先检查输入框，未填入再复制", "Check the field before copying")
     case "incomplete": return L("识别中断，可复制草稿", "Recognition stopped · Copy draft")
+    case "interrupted": return L("听写被打断，可复制下方文字", "Dictation interrupted · Copy the text below")
     default: return copied ? L("未能填入，已复制", "Couldn't insert · Copied")
                            : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
     }

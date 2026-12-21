@@ -407,6 +407,8 @@ enum ProviderTests {
     owner.history = [record]
     precondition(store.saveHistory(owner.history))
     owner.updateSettings { $0.persistHistoryToDisk = false }
+    precondition(store.hasHistoryCopies && owner.savedHistoryCount == 1 && files.fileExists(atPath: store.historyURL.path))
+    owner.deleteSavedHistory()
     precondition(!store.hasHistoryCopies && owner.history.count == 1 && !files.fileExists(atPath: store.historyURL.path))
     owner.updateSettings { $0.persistHistoryToDisk = true }
     owner.clearPolishError(for: record.id)

@@ -60,6 +60,33 @@ enum HotKeyManagerTests {
     verifyDelayedReleaseAndSleep()
     verifyFirstGlobalEvent()
     verifyEscapeRelease()
+    verifySecureInputHold()
+  }
+
+  // A held Fn reaches its press while the probe reports no Secure Input, even when the system
+  // flag is on, as on a locked Mac. Secure Input reported during a hold still drops it.
+  @MainActor private static func verifySecureInputHold() {
+    typealias Event = HotKeyManager.NSEvent
+    for initiallySecure in [false, true] {
+      var secure = initiallySecure
+      var events: [String] = []
+      let manager = HotKeyManager(testCenter: NotificationCenter())
+      manager.secureInput = { secure }
+      precondition(manager.registerMain([.fnSpec]).isEmpty)
+      manager.onMainPressed = { _, _ in events.append("press") }
+      manager.onMainReleased = { _, _ in events.append("release") }
+      manager.onMainCancelled = { _, _ in events.append("cancel") }
+      guard let global = Event.global else { preconditionFailure("No modifier monitor") }
+      global(Event(type: .flagsChanged, modifierFlags: .function))
+      usleep(60_000)
+      manager.testPoll(flags: .maskSecondaryFn)
+      precondition(events == (initiallySecure ? [] : ["press"]), "Secure Input probe ignored: \(events)")
+      secure = true
+      manager.testPoll(flags: .maskSecondaryFn)
+      precondition(events == (initiallySecure ? [] : ["press", "cancel"]), "Fn hold kept under Secure Input: \(events)")
+      manager.unregisterMain()
+      precondition(Event.global == nil && Event.local == nil)
+    }
   }
 
   @MainActor private static func verifyFirstGlobalEvent() {

@@ -109,8 +109,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         || QwenLocalModelManager.shared.activeInstallModelID != nil
         || AppleSpeechModelManager.shared.activeInstallLocaleID != nil
     }
-    coordinator.onRequestOpenHistory = { [weak self] in
-      self?.openMainWindow(page: .home)
+    coordinator.onRequestOpenPage = { [weak self] page in
+      self?.openMainWindow(page: page)
     }
 
     setupMainMenu()

@@ -336,6 +336,9 @@ final class HotKeyManager {
   var onMainReleased: ((HotKeySpec, TimeInterval) -> Void)?
   var onMainCancelled: ((HotKeySpec, TimeInterval) -> Void)?
   var onEscapePressed: (() -> Void)?
+  /// Secure Input can withhold a held modifier's release, so while this reports it a poll drops the hold.
+  /// Defaults to the system flag, which another app may hold while the focused field is an ordinary one.
+  var secureInput: () -> Bool = { IsSecureEventInputEnabled() }
 
   private var handlerRef: EventHandlerRef?
   private var mainRefs = [EventHotKeyRef]()
@@ -375,6 +378,8 @@ final class HotKeyManager {
   }
 
   var testPollInterval: Int { activePollIntervalMs }
+
+  func testPoll(flags: CGEventFlags) { sampleModifiers(flags: flags, source: .poll) }
 
   func testEscapeProbe() -> (TimeInterval) -> Bool {
     let id = router.registerEscape()
@@ -474,7 +479,11 @@ final class HotKeyManager {
     deliver(router.unregister())
   }
 
+  /// Whether a caller holds Escape. Tests read it, since only the app's handler can register it.
+  private(set) var wantsEscape = false
+
   func registerTemporaryEscape() {
+    wantsEscape = true
     guard escapeRef == nil, handlerRef != nil else { return }
     let id = EventHotKeyID(signature: Self.signature, id: router.registerEscape())
     var ref: EventHotKeyRef?
@@ -488,6 +497,7 @@ final class HotKeyManager {
   }
 
   func unregisterEscape() {
+    wantsEscape = false
     router.unregisterEscape()
     let ref = escapeRef
     escapeRef = nil
@@ -675,7 +685,7 @@ final class HotKeyManager {
                                eventTime: TimeInterval? = nil,
                                source: HotKeyRouter.Source, suppress: Bool = false) {
     // If macOS enters Secure Event Input (e.g. password field), drop held modifier ownership so Fn cannot stick.
-    let effectiveSource: HotKeyRouter.Source = (source == .poll && router.holdingModifier && IsSecureEventInputEnabled()) ? .resign : source
+    let effectiveSource: HotKeyRouter.Source = (source == .poll && router.holdingModifier && secureInput()) ? .resign : source
     let effectiveSuppress = suppress || (effectiveSource == .resign && source == .poll)
 
     let uptime = ProcessInfo.processInfo.systemUptime
