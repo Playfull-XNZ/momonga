@@ -163,8 +163,8 @@ final class ProfileSyncService: ObservableObject {
       choice = nil
       if state.confirmed != nil && !state.paused {
         report(L("同步文件夹暂时不可用", "The sync folder is unavailable"),
-               L("文件夹可能被移动或所在的磁盘未连接。恢复后会自动继续，也可以在「管理…」中重新选择。",
-                 "It may have moved, or its disk is not connected. Syncing resumes when it is back. You can also choose it again in Manage…."),
+               L("文件夹可能被移动或所在的磁盘未连接。恢复后会自动继续，也可以点「更改…」重新选择。",
+                 "It may have moved, or its disk is not connected. Syncing resumes when it is back. You can also click Change… to choose it again."),
                retry: nil)
       } else {
         issue = nil
@@ -314,16 +314,16 @@ final class ProfileSyncService: ObservableObject {
               L("下载完成后会自动继续。", "Syncing continues when it finishes."))
     case ProfileFiles.Issue.missing:
       return (L("找不到同步文件夹", "Can’t find the sync folder"),
-              L("它可能被移动、改名，或所在的磁盘未连接。恢复后会自动继续，也可以在「管理…」中重新选择。",
-                "It may have been moved or renamed, or its disk is not connected. Syncing resumes when it is back, or choose it again in Manage…."))
+              L("它可能被移动、改名，或所在的磁盘未连接。恢复后会自动继续，也可以点「更改…」重新选择。",
+                "It may have been moved or renamed, or its disk is not connected. Syncing resumes when it is back, or click Change… to choose it again."))
     case ProfileFiles.Issue.denied:
       return (L("没有权限读取同步文件夹", "No permission to read the sync folder"),
-              L("请在「管理…」中重新选择这个文件夹，或在“系统设置 > 隐私与安全性 > 文件与文件夹”中允许小飞鼠访问。",
-                "Choose the folder again in Manage…, or allow Momonga in System Settings > Privacy & Security > Files and Folders."))
+              L("请点「更改…」重新选择这个文件夹，或在“系统设置 > 隐私与安全性 > 文件与文件夹”中允许小飞鼠访问。",
+                "Click Change… to choose the folder again, or allow Momonga in System Settings > Privacy & Security > Files and Folders."))
     case ProfileFiles.Issue.invalid:
       return (L("同步文件夹的路径不受支持", "The sync folder’s path is not supported"),
-              L("路径中含有替身或符号链接。请在「管理…」中选择实际的文件夹。",
-                "The path contains an alias or symbolic link. Choose the actual folder in Manage…."))
+              L("路径中含有替身或符号链接。请点「更改…」选择实际的文件夹。",
+                "The path contains an alias or symbolic link. Click Change… and choose the actual folder."))
     case ProfileFiles.Issue.limit:
       return (L("同步文件夹里的文件过多或过大", "Too many or too large files in the sync folder"),
               L("最多支持 64 台设备、共 32 MB。请删除不再使用的 Mac 留下的 Momonga- 文件。",
@@ -341,7 +341,7 @@ final class ProfileSyncService: ObservableObject {
               L("请检查磁盘和云盘的可用空间，以及文件夹是否可写。", "Check free space on your disk and cloud drive, and that the folder is writable.") + later)
     default:
       return (L("暂时无法同步", "Can’t sync right now"),
-              later + L("如果一直出现，请在「实验」中发送问题报告。", " If this keeps happening, send a problem report from Experiments."))
+              later + L("如果一直出现，请在「通用」中报告问题。", " If this keeps happening, report it from General."))
     }
   }
 }

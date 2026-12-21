@@ -23,13 +23,15 @@ cp MomongaIME/resources/{rime-momonga,rime-zhong}.pdf Momonga/Resources/{Momonga
 # The macOS 27 Command Line Tools lack SwiftUI's macro plugin; build against the 26 SDK like CI.
 sdk26=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
 [[ -n "${SDKROOT:-}" || ! -d "$sdk26" ]] || export SDKROOT="$sdk26"
-# Embed the release version so pages that show it read the real number instead of 0.0.0.
+# Embed the release version so pages that show it read the real number instead of 0.0.0, and a
+# stand-in report address so 通用 shows the report row a release build has. Renders never send.
 cat > "$work/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleShortVersionString</key><string>$(sed -n 's/^MOMONGA_VERSION=//p' scripts/build-common.sh)</string>
   <key>CFBundleVersion</key><string>$(sed -n 's/^MOMONGA_BUILD=//p' scripts/build-common.sh)</string>
+  <key>MomongaDiagnosticsURL</key><string>https://reports.example.com/v1/reports</string>
 </dict></plist>
 PLIST
 sources=()

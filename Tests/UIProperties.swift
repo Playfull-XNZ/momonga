@@ -53,32 +53,6 @@ enum UIProperties {
     }
   }
 
-  // A system segmented picker once rendered both PDFs in black on dark gray.
-  // Sample the ink against its own segment, including the unselected icon.
-  @MainActor private static func checkIconContrast() {
-    for scheme in [ColorScheme.light, .dark] {
-      for choice in [InputIconChoice.momonga, .zhong] {
-        let control = InputIconControls(choice: choice, changing: false, needsRestart: true) { _ in
-          preconditionFailure()
-        }
-        let row = control.picker.background(Color.card).environment(\.colorScheme, scheme)
-        let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
-        for center in [bitmap.pixelsWide / 4, bitmap.pixelsWide * 3 / 4] {
-          let mid = bitmap.pixelsHigh / 2
-          let base = bitmap.colorAt(x: center - 12, y: mid)!.usingColorSpace(.sRGB)!.redComponent
-          var ink = 0
-          for x in center-9...center+9 {
-            for y in mid-8..<mid+8 {
-              let level = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!.redComponent
-              if (scheme == .dark ? level - base : base - level) > 0.2 { ink += 1 }
-            }
-          }
-          precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
-        }
-      }
-    }
-  }
-
   @MainActor private static func endpointEvents() async {
     let base = "https://example.test/v1"
     let next = "https://example.test/v2"
@@ -422,7 +396,6 @@ enum UIProperties {
     precondition(nav.selection == .dictation && nav.historyRequested)
     diagnosticControls()
 
-    checkIconContrast()
     for language in [AppLanguage.zhHans, .en] {
       let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
       L10n.shared.apply(preference: language)
@@ -507,12 +480,6 @@ enum UIProperties {
           precondition(draft.supportsPinyinOptions ? hidden >= 48 : hidden == 0)
         }
       }
-      for expanded in [true, false, true] {
-        let list = UpdateListState(available: [], active: nil, managing: expanded, wanxiang: true, ice: false, scheme: .wanxiang)
-        precondition(list.disclosureTitle == (expanded ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
-        precondition(list.disclosureSymbol == (expanded ? "chevron.up" : "chevron.down"))
-        precondition(NSImage(systemSymbolName: list.disclosureSymbol, accessibilityDescription: nil) != nil)
-      }
       for reduced in [false, true] {
         precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
         for contrast in [false, true] {
@@ -541,22 +508,6 @@ enum UIProperties {
               let size = host.fittingSize
               precondition(size.width == width && (58...132).contains(size.height))
             }
-          }
-        }
-      }
-    }
-    for width in [415, 680] {
-      for scheme in [ColorScheme.light, .dark] {
-        for choice in InputIconChoice.allCases {
-          for pending in [false, true] {
-            let control = InputIconControls(choice: choice, changing: false, needsRestart: pending) { _ in
-              preconditionFailure()
-            }
-            let hint = control.restartHint
-            precondition(hint.contains("Mac") && (hint.contains("重启") || hint.lowercased().contains("restart")))
-            let row = control.frame(width: CGFloat(width)).background(Color.canvas).environment(\.colorScheme, scheme)
-            let size = NSHostingView(rootView: row).fittingSize
-            precondition(size.width == CGFloat(width) && (48...82).contains(size.height), "Show only one icon row")
           }
         }
       }
@@ -1045,8 +996,7 @@ enum UIProperties {
     for language in [AppLanguage.zhHans, .en] {
       L10n.shared.apply(preference: language)
       let chinese = language == .zhHans
-      let confirmation = SyncFolderSheet.confirmationText(Date(timeIntervalSince1970: 1_797_840_000))
-      precondition(confirmation.contains("年") == chinese && confirmation.contains("macOS"))
+      syncSummaries(chinese: chinese)
       precondition(VocabularySyncRow.message(RimeSyncSafety.Issue.symbolicLink).contains(chinese ? "符号链接" : "symbolic links"))
       precondition(VocabularySyncRow.message(POSIXError(.EAGAIN)).contains(chinese ? "重试" : "Try again"))
       precondition(VocabularySyncRow.message(RimeConfigManager.SyncFailure.noCloud).contains(chinese ? "云盘" : "iCloud Drive"))
@@ -1105,6 +1055,7 @@ enum UIProperties {
     var state: AVAuthorizationStatus = .notDetermined
     let sub = StudioRootView.microphoneRefresh(in: center, status: { state }).sink { observations.append($0) }
     for i in 0..<16 {
+  // 更新 lists only what needs attention: an update to install or one under way.
       center.post(name: NSApplication.didResignActiveNotification, object: nil)
       precondition(observations.count == i)
       state = [.authorized, .denied, .restricted, .notDetermined][i % 4]
@@ -1119,29 +1070,75 @@ enum UIProperties {
     for mask in 0..<(1 << kinds.count) {
       let pending = kinds.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element }
       for active in [nil] + CloudUpdateKind.allCases.map(Optional.some) {
-        for managing in [false, true] {
-          let list = UpdateListState(available: pending, active: active, managing: managing,
-                                     wanxiang: true, ice: true, scheme: .wanxiang)
-          let rows = list.rows
-          precondition(list.disclosureTitle == (managing ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
-          precondition(list.disclosureSymbol == (managing ? "chevron.up" : "chevron.down"), "Arrow must point in the direction of the next action")
-          precondition(rows.first == .momongaApp && Set(rows).count == rows.count)
-          precondition(list.showUpdateAll == (pending.count > 1))
-          for kind in CloudUpdateKind.allCases {
-            let essential = kind == .momongaApp || kind == active || pending.contains(kind)
-            precondition(rows.contains(kind) == (essential || (managing && kind != .switchScheme)))
-          }
-        }
+        let list = UpdateListState(available: pending, active: active)
+        let rows = list.rows
+        precondition(Set(rows).count == rows.count && rows.allSatisfy { $0 == active || pending.contains($0) })
+        precondition(Set(rows) == Set(pending + [active].compactMap { $0 }))
+        precondition(!rows.contains(.momongaApp) || rows.first == .momongaApp)
+        precondition(list.showUpdateAll == (pending.count > 1))
       }
     }
-    let inactive = UpdateListState(available: [], active: nil, managing: true,
-                                   wanxiang: true, ice: true, scheme: .ice)
-    precondition(inactive.rows == [.momongaApp, .wanxiangSchema, .icePinyin])
-    precondition(inactive.inactiveScheme(for: .wanxiangSchema) == .wanxiang)
-    precondition(inactive.inactiveScheme(for: .icePinyin) == nil)
-    let fresh = UpdateListState(available: [], active: nil, managing: true,
-                                wanxiang: false, ice: false, scheme: nil)
-    precondition(fresh.rows == [.momongaApp])
+    precondition(UpdateListState(available: [], active: nil).rows.isEmpty)
+    for language in [AppLanguage.zhHans, .en] {
+      let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+      L10n.shared.apply(preference: language)
+      defer { L10n.shared.apply(preference: saved) }
+      for mask in 0..<32 {
+        let checking = mask & 1 != 0, updating = mask & 2 != 0, failed = mask & 4 != 0, checked = mask & 8 != 0
+        let available = mask & 16 != 0 ? 2 : 0
+        let status = UpdateListState.appStatus(checking: checking, updating: updating ? (1, 3) : nil,
+                                               available: available, failed: failed, checked: checked)
+        if checking { precondition(status == L("正在检查…", "Checking…")) }
+        else if updating { precondition(status?.contains("1") == true && status?.contains("3") == true) }
+        else if available > 0 { precondition(status?.contains("2") == true) }
+        // “Up to date” only after a check that reached every server.
+        else { precondition(status == (checked && !failed ? L("已是最新", "Up to date") : nil)) }
+      }
+    }
+    // Only what isn't in use can go, and nothing at all when there is nothing extra.
+    for active: PinyinScheme? in [nil, .wanxiang, .ice] {
+      for mask in 0..<8 {
+        let wanxiang = mask & 1 != 0, ice = mask & 2 != 0, grammar = mask & 4 != 0
+        let list = ManagedComponent.list(active: active, wanxiang: wanxiang, ice: ice, grammar: grammar)
+        precondition(list.contains(.grammar) == grammar)
+        if let active { precondition(!list.contains(.scheme(active))) }
+        precondition(list.contains(.scheme(.wanxiang)) == (wanxiang && active == .ice))
+        precondition(list.contains(.scheme(.ice)) == (ice && active == .wanxiang))
+        precondition(Set(list).count == list.count)
+      }
+    }
+  }
+
+  // The 同步 row and sheet say how sync is doing in words.
+  @MainActor private static func syncSummaries(chinese: Bool) {
+    func state(path: String? = "/Users/test/Sync", device: String? = "mac", paused: Bool = false,
+               accessible: Bool = true, confirmed: Date? = Date(timeIntervalSince1970: 1)) -> RimeConfigManager.SyncState {
+      RimeConfigManager.SyncState(path: path, device: device, paused: paused, accessible: accessible, confirmed: confirmed)
+    }
+    var status = ProfileSyncStatus()
+    precondition(VocabularySyncRow.summary(nil, status: status, conflicts: 0) == nil, "Say nothing while loading")
+    precondition(VocabularySyncRow.summary(state(path: nil, device: nil), status: status, conflicts: 3) == L("未开启", "Off"))
+    precondition(VocabularySyncRow.summary(state(paused: true), status: status, conflicts: 3) == L("已暂停", "Paused"))
+    precondition(VocabularySyncRow.summary(state(accessible: false), status: status, conflicts: 0) == L("需要处理", "Needs Attention"))
+    precondition(VocabularySyncRow.summary(state(), status: status, conflicts: 2) == (chinese ? "2 项待选择" : "2 to Review"))
+    precondition(VocabularySyncRow.summary(state(confirmed: nil), status: status, conflicts: 0) == L("仅常用词顺序", "Word Order Only"))
+    precondition(VocabularySyncRow.summary(state(), status: status, conflicts: 0) == L("已开启", "On"))
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    precondition(SyncSheet.health(state(), status, running: true) == .syncing)
+    precondition(SyncSheet.health(state(), status, running: false) == .waiting)
+    status.lastSuccess = now
+    precondition(SyncSheet.health(state(), status, running: false) == .synced(now))
+    precondition(SyncSheet.health(state(accessible: false), status, running: true) == .unreachable)
+    precondition(SyncSheet.health(state(paused: true), status, running: true) == .paused)
+    status.problem = .init(message: "folder", nextStep: "next", retry: nil)
+    precondition(VocabularySyncRow.summary(state(), status: status, conflicts: 2) == L("需要处理", "Needs Attention"))
+    precondition(SyncSheet.health(state(), status, running: true) == .problem("folder"))
+    precondition(SyncSheet.when(now.addingTimeInterval(-20), now: now) == L("刚刚", "just now"))
+    precondition(SyncSheet.contents([]) == L("无", "Nothing"))
+    precondition(SyncSheet.contents(ProfileSyncStatus.Content.allCases) == (chinese ? "个人词典、常用词顺序和词频、输入和外观设置"
+      : "Personal dictionary, word order and frequency, typing and appearance settings"))
+    let earlier = SyncSheet.when(now.addingTimeInterval(-180), now: now)
+    precondition(earlier.contains("3") && earlier.contains(chinese ? "分钟" : "minute"), earlier)
   }
 
   private final class WorkspaceFixture: NSObject {

@@ -1,6 +1,8 @@
 import AppKit
 import SwiftUI
 
+/// The 同步 row on 通用 and the optional row at the end of the guide. Both open `SyncSheet`,
+/// which says what syncs, whether it works and what to do next.
 struct VocabularySyncRow: View {
   @ObservedObject private var service: ProfileSyncService
   private var manager: RimeConfigManager { service.manager }
@@ -10,72 +12,61 @@ struct VocabularySyncRow: View {
     service = coordinator.profileSync
     self.onboarding = onboarding
   }
+
   @State private var state: RimeConfigManager.SyncState?
-  @State private var showDetails = false
+  @State private var showSheet = false
   @State private var busy = false
-  @State private var error: String?
-  @State private var feedback = RowFeedback()
+  @State private var message: SyncMessage?
   @State private var revision = 0
 
   var body: some View {
-    SettingRow(title: onboarding && state?.path == nil
-               ? L("在其他 Mac 上同步吗？", "Sync across Macs?") : L("云同步", "Cloud Sync"),
-               detail: summary, icon: "icloud") {
-      HStack(spacing: 8) {
-        if busy || state == nil {
-          ProgressView().controlSize(.mini)
-        } else if let state {
-          if state.enabled && !onboarding && service.conflicts.isEmpty {
-            Button(L("立即同步", "Sync Now")) { perform(.request) }
-          }
-          Button(state.path == nil ? L("设置同步…", "Set Up…") :
-                  state.syncsProfile && !service.conflicts.isEmpty ? L("查看差异…", "Review…") : L("管理…", "Manage…")) {
-            error = nil
-            showDetails = true
-          }
+    content
+      .task(id: revision) {
+        guard !busy else { return }
+        let next = await Self.background { [manager] in manager.syncState() }
+        if !Task.isCancelled, !busy { state = next }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        if !showSheet { revision += 1 }
+      }
+      .sheet(isPresented: $showSheet, onDismiss: { message = nil; revision += 1 }) {
+        if let state {
+          SyncSheet(state: state, status: service.status, conflicts: service.conflicts,
+                    running: service.running, busy: busy, message: message,
+                    perform: perform, resolve: service.resolve)
+            .interactiveDismissDisabled(busy)
         }
       }
-      .controlSize(.small)
-      .fixedSize()
-    }
-    .task(id: revision) {
-      guard !busy, !showDetails else { return }
-      let next = await Self.background { manager.syncState() }
-      if !Task.isCancelled, !busy, !showDetails { state = next }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      if !showDetails { revision += 1 }
-    }
-    .sheet(isPresented: $showDetails, onDismiss: { revision += 1 }) {
-      if let state {
-        SyncFolderSheet(state: state, busy: busy || service.running, error: $error, perform: perform,
-                        conflicts: service.conflicts, resolve: service.resolve, issue: service.issue)
-          .interactiveDismissDisabled(busy)
-      }
-    }
-    feedback.row()
   }
 
-  private var summary: String {
-    guard let state else { return L("正在读取设置…", "Reading settings…") }
-    guard let path = state.path else {
-      return onboarding ? L("可选。同步个人词典、常用词和输入设置。", "Optional. Sync your dictionary, frequent words and typing settings.")
-                        : L("未开启 · 个人词典、常用词和输入设置", "Off · Dictionary, word rankings and typing settings")
-    }
-    if state.syncsProfile {
-      if let issue = service.issue { return issue }
-      if !service.conflicts.isEmpty {
-        return L("有 \(service.conflicts.count) 项设置需要选择", "Review conflicting settings (\(service.conflicts.count))")
+  @ViewBuilder private var content: some View {
+    let summary = Self.summary(state, status: service.status, conflicts: service.conflicts.count)
+    if onboarding {
+      Card {
+        if state?.path == nil {
+          SettingRow(title: L("在多台 Mac 上同步？", "Sync Across Your Macs?"), icon: "icloud") {
+            Button(L("设置同步…", "Set Up Sync…")) { showSheet = true }
+              .controlSize(.small)
+              .disabled(state == nil)
+          }
+        } else {
+          LinkRow(title: L("同步", "Sync"), value: summary, icon: "icloud") { showSheet = true }
+        }
       }
+    } else {
+      LinkRow(title: L("同步", "Sync"), value: summary, icon: "icloud") { showSheet = true }
+        .disabled(state == nil)
     }
-    let status = state.paused ? L("已暂停", "Paused")
-      : !state.enabled ? L("请检查文件夹", "Check folder")
-      : state.confirmed == nil ? L("仅常用词自动合并", "Word rankings only") : L("自动同步", "Automatic")
-    let folder = state.folder.map { folder in
-      let display = manager.syncDisplayPath(folder)
-      return display == folder.path ? folder.lastPathComponent : display
-    } ?? (path as NSString).lastPathComponent
-    return status + " · " + folder
+  }
+
+  /// The value on the row: one word for the state, details live in the sheet.
+  static func summary(_ state: RimeConfigManager.SyncState?, status: ProfileSyncStatus, conflicts: Int) -> String? {
+    guard let state else { return nil }
+    guard state.path != nil else { return L("未开启", "Off") }
+    if state.paused { return L("已暂停", "Paused") }
+    if !state.enabled || status.problem != nil { return L("需要处理", "Needs Attention") }
+    if conflicts > 0 { return L("\(conflicts) 项待选择", "\(conflicts) to Review") }
+    return state.confirmed == nil ? L("仅常用词顺序", "Word Order Only") : L("已开启", "On")
   }
 
   static func background<T: Sendable>(_ operation: @escaping @Sendable () -> T) async -> T {
@@ -85,7 +76,7 @@ struct VocabularySyncRow: View {
   private func perform(_ action: RimeConfigManager.SyncAction) {
     guard let expected = state, !busy else { return }
     busy = true
-    error = nil
+    message = nil
     Task { @MainActor in
       let (result, next) = await Self.background { [manager] in
         let result = Result { try manager.changeSync(action, from: expected) }
@@ -96,18 +87,17 @@ struct VocabularySyncRow: View {
       switch result {
       case .success(let outcome):
         service.configured(next)
-        showDetails = false
         switch outcome {
         case .saved:
-          feedback.show(true, next.path == nil
-            ? L("已断开，文件已保留", "Disconnected. Your files were kept.")
-            : L("自动同步已暂停，文件已保留", "Auto-sync paused. Your files were kept."))
-        case .requested: feedback.show(true, L("已发送同步请求。传输进度请在访达中查看。", "Sync requested. Check transfer progress in Finder."))
-        case .deferred: feedback.show(true, L("已请求同步。常用词将在输入法运行并空闲后合并。", "Sync requested. Word rankings merge when the keyboard is running and idle."))
+          if next.path == nil { message = SyncMessage(ok: true, text: L("已关闭同步，文件已保留。", "Sync is off. Your files were kept.")) }
+          else if next.paused { message = SyncMessage(ok: true, text: L("已暂停，文件已保留。", "Paused. Your files were kept.")) }
+        case .requested:
+          message = SyncMessage(ok: true, text: L("已开始同步。", "Syncing started."))
+        case .deferred:
+          message = SyncMessage(ok: true, text: L("常用词顺序会在输入法空闲时合并。", "Word order merges when typing is idle."))
         }
       case .failure(let problem):
-        let message = Self.message(problem)
-        if showDetails { error = message } else { feedback.show(false, message, duration: .seconds(9)) }
+        message = SyncMessage(ok: false, text: Self.message(problem))
       }
     }
   }
@@ -132,183 +122,258 @@ struct VocabularySyncRow: View {
   }
 }
 
-struct SyncFolderSheet: View {
-  let state: RimeConfigManager.SyncState
-  let busy: Bool
-  @Binding var error: String?
-  let perform: (RimeConfigManager.SyncAction) -> Void
+struct SyncMessage: Equatable {
+  let ok: Bool
+  let text: String
+}
 
+/// Answers three questions from the sync status: what syncs and with which Macs, whether it
+/// works, and what to do now. Turning sync on starts here too.
+struct SyncSheet: View {
+  let state: RimeConfigManager.SyncState
+  let status: ProfileSyncStatus
   var conflicts: [ProfileSync.Conflict] = []
+  var running = false
+  var busy = false
+  var message: SyncMessage?
+  let perform: (RimeConfigManager.SyncAction) -> Void
   var resolve: (ProfileSync.Choice) -> Void = { _ in }
-  var issue: String?
 
   @Environment(\.dismiss) private var dismiss
   @State private var selection: URL?
   @State private var confirmDisconnect = false
   @State private var folderError: String?
   private let manager = RimeConfigManager.shared
-  private var target: URL { selection ?? state.folder ?? manager.suggestedSyncFolder }
+
   private var configured: Bool { state.path != nil }
-  private var changed: Bool { target.path != state.path }
-  private var needsSetup: Bool { changed || !state.enabled }
+  private var target: URL { selection ?? state.folder ?? manager.suggestedSyncFolder }
+  private var choosing: Bool { !configured || (selection != nil && selection?.path != state.path) }
+
+  /// Whether sync works, in one line, and the one action that fixes it if any.
+  enum Health: Equatable {
+    case problem(String), paused, unreachable, waiting, syncing, synced(Date)
+  }
+
+  static func health(_ state: RimeConfigManager.SyncState, _ status: ProfileSyncStatus, running: Bool) -> Health {
+    if let problem = status.problem { return .problem(problem.message) }
+    if state.paused { return .paused }
+    if !state.enabled { return .unreachable }
+    if running { return .syncing }
+    if let date = status.lastSuccess { return .synced(date) }
+    return .waiting
+  }
+
+  /// 「个人词典、常用词顺序和词频」, or in English one sentence: "Personal dictionary, word order and frequency".
+  static func contents(_ items: [ProfileSyncStatus.Content]) -> String {
+    guard !items.isEmpty else { return L("无", "Nothing") }
+    let english = L10n.shared.isEnglish
+    return items.enumerated().map { index, item in
+      index == 0 || !english ? item.title : item.title.prefix(1).lowercased() + item.title.dropFirst()
+    }.joined(separator: L("、", ", "))
+  }
+
+  /// 「3 分钟前」: when a Mac last synced, in the window's language.
+  static func when(_ date: Date, now: Date = Date()) -> String {
+    if abs(now.timeIntervalSince(date)) < 60 { return L("刚刚", "just now") }
+    let formatter = RelativeDateTimeFormatter()
+    formatter.locale = L10n.shared.locale
+    formatter.unitsStyle = .full
+    return formatter.localizedString(for: date, relativeTo: now)
+  }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      HStack(spacing: 10) {
-        Image(systemName: "icloud").font(.title).foregroundStyle(.tint)
-        Text(L("云同步", "Cloud Sync")).font(.title2.bold())
-        Spacer()
-        if configured {
-          Text(state.paused ? L("已暂停", "Paused") : state.enabled
-            ? (state.confirmed == nil ? L("仅常用词自动合并", "Word rankings only") : L("自动同步已开启", "Auto-sync on"))
-            : L("需要检查", "Needs attention"))
-            .foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 14) {
+      Label(L("同步", "Sync"), systemImage: "icloud")
+        .font(.headline)
+      if choosing { chooser } else { overview }
+      if let text = folderError ?? message?.text {
+        ResultLine(ok: folderError == nil && message?.ok == true, text: text)
+      }
+      footer
+        .padding(.top, 4)
+    }
+    .padding(22)
+    .frame(width: 480)
+    .fixedSize(horizontal: false, vertical: true)
+    .disabled(busy)
+    .alert(L("关闭同步？", "Turn Off Sync?"), isPresented: $confirmDisconnect) {
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("关闭同步", "Turn Off"), role: .destructive) { perform(.disconnect) }
+    } message: {
+      Text(L("这台 Mac 不再使用这个文件夹。已同步的词和文件会保留。",
+             "This Mac stops using the folder. Words and files already synced are kept."))
+    }
+  }
+
+  // MARK: Turning it on
+
+  private var chooser: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(L("让你的 Mac 使用同一份个人词典、常用词顺序和输入设置。",
+             "Use the same personal dictionary, word order and typing settings on your Macs."))
+        .font(.rowTitle)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+      Card {
+        SettingRow(title: L("文件夹", "Folder"), detail: manager.syncDisplayPath(target), icon: "folder") {
+          HStack(spacing: 8) {
+            if target.path != manager.suggestedSyncFolder.path {
+              Button(L("用默认文件夹", "Use Default")) { select(manager.suggestedSyncFolder) }
+            }
+            Button(L("选择…", "Choose…")) { choose() }
+          }
+          .controlSize(.small)
+          .fixedSize()
         }
       }
-      VStack(alignment: .leading, spacing: 7) {
-        HStack(spacing: 8) {
-          Text(changed ? L("将使用的文件夹", "Proposed folder") : L("同步文件夹", "Sync folder"))
-            .font(.headline)
-          Spacer()
-          if target.path != manager.suggestedSyncFolder.path {
-            Button(L("用默认文件夹", "Use Default Folder")) { select(manager.suggestedSyncFolder) }
-          }
-          Button(L("选择文件夹…", "Choose Folder…")) { choose() }
+      Text(L("每台 Mac 选同一个文件夹。能打开这个文件夹的人可以看到你的词条和设置。",
+             "Choose the same folder on each Mac. Anyone who can open it can read your words and settings."))
+        .font(.rowDetail)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  // MARK: Overview
+
+  private var overview: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      healthLine
+      Card {
+        detailRow(L("同步的内容", "What Syncs"), Self.contents(status.carriesOver))
+        ForEach(status.macs, id: \.device) { mac in
+          RowDivider()
+          detailRow(mac.isThisMac ? L("\(mac.name)（这台 Mac）", "\(mac.name) (This Mac)") : mac.name,
+                    (mac.seen ?? mac.agreed).map { L("最近同步 ", "Synced ") + Self.when($0) } ?? L("尚未同步", "Not synced yet"))
         }
-        .controlSize(.small)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Image(systemName: "folder.fill").foregroundStyle(.secondary)
-          Text(manager.syncDisplayPath(target))
-            .lineLimit(3).truncationMode(.middle).help(manager.syncDisplayPath(target)).textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          if !changed && state.accessible {
-            Button(L("在访达中打开", "Show in Finder")) {
+        if status.otherDevices > 0 {
+          RowDivider()
+          detailRow(L("其他设备", "Other Devices"),
+                    L("\(status.otherDevices) 台，旧版本或已不再使用", "\(status.otherDevices), on an older version or no longer used"))
+        }
+        RowDivider()
+        SettingRow(title: L("文件夹", "Folder"), detail: status.folder ?? manager.syncDisplayPath(target)) {
+          HStack(spacing: 8) {
+            Button(L("在访达中显示", "Show in Finder")) {
               if !NSWorkspace.shared.open(target) { folderError = L("无法打开，请重新选择文件夹。", "Can’t open this folder. Choose it again.") }
-            }.buttonStyle(.link)
+            }
+            .disabled(!state.accessible)
+            Button(L("更改…", "Change…")) { choose() }
           }
+          .controlSize(.small)
+          .fixedSize()
         }
-        if changed {
-          Text(L("请在每台 Mac 上选择同一个云盘文件夹。", "Choose the same cloud folder on each Mac."))
-        }
-        Text(folderNote).font(.callout).foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
       }
-      .padding(14)
-      .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
-      if !changed && state.syncsProfile && !conflicts.isEmpty {
-        VStack(alignment: .leading, spacing: 8) {
-          Text(L("要保留哪个值？", "Which value should you keep?")).font(.headline)
-          Text(L("其他更改已自动合并。选择后，已开启同步的 Mac 会采用这个值。",
-                 "Other changes merge automatically. Your choice applies to all synced Macs."))
-            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-          ScrollView {
-            VStack(spacing: 12) {
-              ForEach(conflicts, id: \.key) { conflict in
-                HStack {
-                  Text(ProfilePreferences.label(conflict.key))
-                  Spacer()
-                  ViewThatFits(in: .horizontal) {
-                    HStack { options(for: conflict) }.fixedSize()
-                    Menu(L("选择…", "Choose…")) { options(for: conflict) }.frame(width: 116)
+      if state.enabled && state.confirmed == nil {
+        StatusLine(tone: .info, text: L("目前只同步常用词顺序。", "Only word order syncs now."),
+                   actionTitle: L("全部同步", "Sync Everything")) { perform(.connect(target)) }
+      }
+      if state.syncsProfile && !conflicts.isEmpty { conflictList }
+      ForEach(status.notes, id: \.self) { note in
+        StatusLine(tone: .info, text: note)
+      }
+    }
+  }
+
+  @ViewBuilder private var healthLine: some View {
+    switch Self.health(state, status, running: running) {
+    case .problem(let text):
+      VStack(alignment: .leading, spacing: 4) {
+        StatusLine(tone: .attention, text: text)
+        if let next = status.problem?.nextStep {
+          Text(next).font(.rowDetail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 20)
+        }
+      }
+    case .paused:
+      StatusLine(tone: .info, text: L("已暂停", "Paused"), actionTitle: L("继续同步", "Resume")) { perform(.connect(target)) }
+    case .unreachable:
+      StatusLine(tone: .attention, text: L("无法使用同步文件夹", "Can’t use the sync folder"),
+                 actionTitle: L("重新连接", "Reconnect")) { perform(.connect(target)) }
+    case .syncing:
+      StatusLine(tone: .working, text: L("正在同步…", "Syncing…"))
+    case .synced(let date):
+      VStack(alignment: .leading, spacing: 4) {
+        StatusLine(tone: .ok, text: L("上次同步 ", "Last synced ") + Self.when(date))
+        if let delivery = status.delivery.title {
+          Text(delivery).font(.rowDetail).foregroundStyle(.secondary).padding(.leading, 20)
+        }
+      }
+    case .waiting:
+      StatusLine(tone: .working, text: L("等待第一次同步", "Waiting for the first sync"))
+    }
+  }
+
+  private func detailRow(_ title: String, _ value: String) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 12) {
+      Text(title).font(.rowTitle)
+      Spacer(minLength: 12)
+      Text(value)
+        .font(.rowDetail)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.trailing)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .padding(.vertical, 10)
+    .frame(minHeight: 40)
+  }
+
+  private var conflictList: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(L("这些设置在各台 Mac 上不同，要保留哪个？", "These settings differ between Macs. Which should stay?"))
+        .font(.rowTitle)
+        .fixedSize(horizontal: false, vertical: true)
+      ScrollView {
+        VStack(spacing: 10) {
+          ForEach(conflicts, id: \.key) { conflict in
+            HStack {
+              Text(ProfilePreferences.label(conflict.key)).font(.rowDetail)
+              Spacer()
+              Menu(L("选择…", "Choose…")) {
+                ForEach(conflict.values, id: \.self) { value in
+                  Button(ProfilePreferences.display(value, for: conflict.key)) {
+                    resolve(.init(conflict: conflict, value: value))
                   }
                 }
               }
-            }.padding(.trailing, 8)
-          }.frame(height: min(154, CGFloat(conflicts.count * 38)))
+              .fixedSize()
+            }
+          }
         }
+        .padding(.trailing, 8)
+      }
+      .frame(height: min(140, CGFloat(conflicts.count) * 34))
+    }
+  }
+
+  // MARK: Footer
+
+  private var footer: some View {
+    HStack {
+      if configured && !choosing {
+        Button(L("关闭同步…", "Turn Off…")) { confirmDisconnect = true }
+        if state.enabled {
+          Button(L("暂停", "Pause")) { perform(.pause) }
+        }
+      }
+      Spacer()
+      if busy { ProgressView().controlSize(.small) }
+      if choosing {
+        Button(L("取消", "Cancel")) {
+          if configured { selection = nil } else { dismiss() }
+        }
+        .keyboardShortcut(.cancelAction)
+        Button(configured ? L("使用这个文件夹", "Use This Folder") : L("开启同步", "Turn On Sync")) {
+          perform(.connect(target))
+        }
+        .buttonStyle(.borderedProminent)
       } else {
-        rule("text.book.closed", L("个人词典和常用词", "Dictionary and word rankings"),
-             L("新增和删除的词条会同步。在同一拼音方案中，你常选的词也会排得更靠前。",
-               "Additions and deletions sync across Macs. Frequent words rank higher in the same Pinyin scheme."))
-        rule("slider.horizontal.3", L("输入设置", "Typing settings"),
-             L("自动合并外观、按键和拼音设置。同一项有不同改动时，由你选择保留哪个值。",
-               "Appearance, keys and Pinyin settings merge automatically. You choose between conflicting changes."))
-        rule("clock", L("同步时间", "When it syncs"),
-             L("小飞鼠运行时自动检查，离线修改会在云盘恢复后合并。常用词在输入法空闲时更新。",
-               "Momonga checks while running. Offline changes merge when files are available. Word rankings update when idle."))
-        Text(L("能打开此文件夹的人可以看到你的词条、设置和各台 Mac 的文本备份。",
-               "Anyone with access can read your words, settings and per-Mac text backups."))
-          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      }
-      if configured && !changed && state.confirmed == nil {
-        Text(L("确认后，个人词典和输入设置也会在各台 Mac 间自动合并。", "Confirm to start merging your dictionary and typing settings too."))
-          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      }
-      if let text = folderError ?? error ?? (changed ? nil : issue) {
-        ResultLine(ok: false, text: text)
-      }
-      Divider()
-      HStack {
-        if configured {
-          Button(L("断开…", "Disconnect…")) { confirmDisconnect = true }
+        if state.enabled && conflicts.isEmpty {
+          Button(L("立即同步", "Sync Now")) { perform(.request) }
         }
-        Spacer()
-        if busy { ProgressView().controlSize(.small) }
-        if needsSetup {
-          Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
-          Button(changed || state.confirmed == nil ? L("确认并开启同步", "Confirm & Enable") : state.paused
-                ? L("恢复自动同步", "Resume Auto-Sync") : L("重新连接", "Reconnect")) {
-            perform(.connect(target))
-          }
-          .buttonStyle(.borderedProminent)
-        } else {
-          Button(L("暂停自动同步", "Pause Auto-Sync")) { perform(.pause) }
-          if state.confirmed == nil {
-            Button(L("确认并同步", "Confirm & Sync")) { perform(.connect(target)) }.buttonStyle(.borderedProminent)
-          } else {
-            Button(conflicts.isEmpty ? L("完成", "Done") : L("稍后决定", "Decide Later")) { dismiss() }.keyboardShortcut(.defaultAction)
-          }
-        }
-      }
-    }
-    .padding(22)
-    .frame(width: 490)
-    .fixedSize(horizontal: false, vertical: true)
-    .disabled(busy)
-    .alert(L("断开云同步？", "Disconnect Cloud Sync?"), isPresented: $confirmDisconnect) {
-      Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("断开", "Disconnect"), role: .destructive) { perform(.disconnect) }
-    } message: {
-      Text(L("这台 Mac 将停止使用原文件夹。已合并的词和文件会保留。此操作不会更改 macOS 权限。",
-             "This Mac will stop using the folder. Merged words and files are kept. macOS permissions won’t change."))
-    }
-  }
-
-  private func options(for conflict: ProfileSync.Conflict) -> some View {
-    ForEach(conflict.values, id: \.self) { value in
-      Button(ProfilePreferences.display(value, for: conflict.key)) {
-        resolve(.init(conflict: conflict, value: value))
-      }
-    }
-  }
-
-  private var folderNote: String {
-    if changed {
-      let action = configured ? L("确认后切换同步文件夹。", "The sync folder changes only after confirmation. ")
-                              : L("确认后才会开始同步。", "Sync starts after confirmation. ")
-      return action + L("文件夹权限由 macOS 管理，已有权限时可能不会弹窗。",
-                        "macOS manages folder access and may not ask again.")
-    }
-    if !state.accessible { return L("无法访问此文件夹。请检查权限或重新选择。", "Folder unavailable. Check access or choose another folder.") }
-    if let date = state.confirmed {
-      return Self.confirmationText(date)
-    }
-    return L("沿用之前的文件夹。没有早期授权记录。",
-             "Using your previous folder. The original access date is unknown.")
-  }
-
-  static func confirmationText(_ date: Date) -> String {
-    let time = date.formatted(.dateTime.locale(L10n.shared.locale).year().month().day().hour().minute())
-    return L("上次在小飞鼠中确认于 ", "Last confirmed in Momonga on ") + time +
-      L("。文件夹权限由 macOS 管理。", ". macOS manages folder access.")
-  }
-
-  private func rule(_ icon: String, _ title: String, _ text: String) -> some View {
-    HStack(alignment: .top, spacing: 12) {
-      Image(systemName: icon).frame(width: 18).foregroundStyle(.secondary)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(title).font(.headline)
-        Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Button(L("完成", "Done")) { dismiss() }
+          .keyboardShortcut(.defaultAction)
       }
     }
   }
@@ -316,7 +381,6 @@ struct SyncFolderSheet: View {
   private func select(_ url: URL) {
     selection = url
     folderError = nil
-    error = nil
   }
 
   private func choose() {
