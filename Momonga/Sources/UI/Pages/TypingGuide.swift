@@ -70,3 +70,32 @@ struct TypingGuide: View {
     }
   }
 }
+
+/// The guide's Pinyin options, with a line on each since the guide is where people first meet them.
+struct PinyinOptionsCard: View {
+  @Binding var settings: RimeSettingsSnapshot
+
+  var body: some View {
+    Card {
+      if settings.canEditFuzzyPinyin {
+        FuzzyPinyinRow(pairs: $settings.fuzzyPinyin,
+                       detail: L("允许相近的声母或韵母互相匹配", "Match similar initials and finals"))
+          .id(settings.target)
+        RowDivider()
+      }
+      ToggleRow(title: L("英文标点", "English Punctuation"),
+                detail: L("输入中文时使用英文逗号、句号等标点", "Use English punctuation when typing Chinese"),
+                isOn: $settings.asciiPunctuation)
+      if settings.target == .scheme(.wanxiang) {
+        RowDivider()
+        ToggleRow(title: L("自动纠错", "Auto-Correction"),
+                  detail: L("自动修正常见拼音输入错误", "Correct common Pinyin typos"),
+                  isOn: $settings.enableCorrection)
+      }
+      if settings.target != .bundled {
+        RowDivider()
+        ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $settings.emojiEnabled)
+      }
+    }
+  }
+}
