@@ -27,6 +27,7 @@ enum UIProperties {
     await diagnosticFeedback()
     await languageSwitch()
     renderedControls()
+    sidebarLabels()
     glassSlider()
     appearanceIcon()
     modeItem()
@@ -378,6 +379,28 @@ enum UIProperties {
     for sync in quiet { precondition(DictionaryPage.failure(sync) == nil) }
     for sync: RimeConfigManager.TermSync in [.failure, .missingValidator] {
       precondition(DictionaryPage.failure(sync)?.isEmpty == false)
+    }
+  }
+
+  // The sidebar is as narrow as its longest label allows. Each page's row, selected (the heavier
+  // weight) and with the update dot, must fit in either language, measured at the row's own font.
+  @MainActor private static func sidebarLabels() {
+    struct Row: View {
+      let page: StudioPage
+      @Namespace private var namespace
+      var body: some View {
+        SidebarItemRow(page: page, label: page.label, selected: true, showBadgeDot: true, namespace: namespace) {}
+      }
+    }
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    defer { L10n.shared.apply(preference: saved) }
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      for page in StudioPage.allCases {
+        let row = NSHostingView(rootView: Row(page: page).fixedSize()).fittingSize.width
+        let needed = row + 2 * SidebarItemRow.inset
+        precondition(row > 0 && needed <= Metrics.sidebarWidth, "“\(page.label)” needs a \(needed) pt sidebar")
+      }
     }
   }
 
@@ -1096,6 +1119,30 @@ enum UIProperties {
     precondition(wins.count == 1)
 
     let battle = MomongaBattle()!
+    // The battle keeps two points a pixel and the sidebar shows part of it. It must cover the
+    // sidebar and show every character whole once the opponent has arrived, until the close-up.
+    // Characters are outlined in near black; the field has no such pixels.
+    let scene = MomongaBrandFrame.scene
+    precondition(scene.minX <= 0 && scene.maxX >= Metrics.sidebarWidth && scene.width == 2 * 102)
+    let shown = Int(-scene.minX / 2)..<Int((Metrics.sidebarWidth - scene.minX) / 2)
+    var pixels = [UInt8](repeating: 0, count: 102 * 93 * 4)
+    for golden in [false, true] {
+      for i in 48...171 {
+        let image = battle.image(at: i, golden: golden)!
+        pixels.withUnsafeMutableBytes { raw in
+          let context = CGContext(data: raw.baseAddress, width: 102, height: 93, bitsPerComponent: 8, bytesPerRow: 102 * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+          context.clear(CGRect(x: 0, y: 0, width: 102, height: 93))
+          context.draw(image, in: CGRect(x: 0, y: 0, width: 102, height: 93))
+        }
+        for p in stride(from: 0, to: pixels.count, by: 4)
+        where pixels[p + 3] == 255 && Int(pixels[p]) + Int(pixels[p + 1]) + Int(pixels[p + 2]) < 150 {
+          let x = p / 4 % 102
+          precondition(shown.contains(x), "Frame \(i) draws a character at sprite pixel \(x), outside the sidebar")
+        }
+      }
+    }
     for golden in [false, true] {
       for i in 0...206 {
         let image = battle.image(at: i, golden: golden)
@@ -1113,15 +1160,15 @@ enum UIProperties {
       let renderer = ImageRenderer(content: MomongaBrandHeader(frame: frame) {})
       renderer.scale = 1
       let bitmap = NSBitmapImageRep(cgImage: renderer.cgImage!)
-      precondition(bitmap.pixelsWide == 204 && bitmap.pixelsHigh == 186)
+      precondition(bitmap.pixelsWide == Int(Metrics.sidebarWidth) && bitmap.pixelsHigh == 186)
       // Read the renderer's bytes directly. colorAt returns calibrated RGB even for an sRGB bitmap.
       var ear = [Int](repeating: 0, count: bitmap.samplesPerPixel)
-      bitmap.getPixel(&ear, atX: 140, y: 34)
+      bitmap.getPixel(&ear, atX: 140 + Int(scene.minX), y: 34)
       precondition(ear.prefix(3) == (golden ? [255, 219, 64] : [170, 170, 170]))
     }
 
     let cinema = MomongaCinemaController()
-    let window = NSPanel(contentRect: NSRect(x: 50, y: 50, width: 204, height: 540),
+    let window = NSPanel(contentRect: NSRect(x: 50, y: 50, width: Metrics.sidebarWidth, height: 540),
                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     window.alphaValue = 0
     window.ignoresMouseEvents = true

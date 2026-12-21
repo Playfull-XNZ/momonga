@@ -38,6 +38,10 @@ struct MomongaBattle {
 struct MomongaBrandFrame {
   /// The mark at rest: 24 pt wide, centred on the title's line.
   static let restingLogo = logoRect(centerX: 28, centerY: 23, width: 24)
+  /// The battle keeps its crisp two points a pixel, so it is wider than the sidebar. The sidebar
+  /// shows it from 4 pt in, where every character fits (sprite pixels 2–87); only sky and grass
+  /// are cut.
+  static let scene = CGRect(x: -4, y: 0, width: 204, height: 186)
   var image: CGImage?
   var height: CGFloat = 50
   var logo = Self.restingLogo
@@ -66,7 +70,7 @@ struct MomongaBrandFrame {
     let bounce = sin(.pi * progress(200, 206))
     // From the middle of the battle to the resting mark beside the title.
     let width = 100 - 76 * close + 50 * pow(1 - progress(175, 184), 3) - 2 * bounce
-    let x = 102 - 74 * close
+    let x = Self.scene.midX - (Self.scene.midX - 28) * close
     let y = 93 - 70 * close - 10 * sin(.pi * close) + 1.5 * bounce - 4 * pow(1 - progress(175, 182), 3)
     logo = Self.logoRect(centerX: x, centerY: y, width: width)
   }
@@ -121,6 +125,11 @@ final class MomongaCinemaController: ObservableObject {
       if !Task.isCancelled { self?.finish() }
     }
   }
+
+  #if MOMONGA_TESTS
+  /// Offscreen renders hold one frame of the battle.
+  func testShow(_ frame: MomongaBrandFrame) { self.frame = frame }
+  #endif
 
   func finish() {
     guard let playback else { return }
@@ -182,10 +191,11 @@ struct MomongaBrandHeader: View {
           .resizable()
           .interpolation(.none)
           .antialiased(false)
-          .frame(width: 204, height: 186)
+          .frame(width: MomongaBrandFrame.scene.width, height: MomongaBrandFrame.scene.height)
+          .offset(x: MomongaBrandFrame.scene.minX)
       }
     }
-    .frame(width: 204, height: frame.height, alignment: .topLeading)
+    .frame(width: Metrics.sidebarWidth, height: frame.height, alignment: .topLeading)
     .clipped()
     .transaction { $0.animation = nil }
   }

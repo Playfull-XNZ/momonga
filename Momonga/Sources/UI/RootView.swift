@@ -19,7 +19,7 @@ struct StudioRootView: View {
     let px = 1 / max(displayScale, 1)
     HStack(spacing: 0) {
       Sidebar(coordinator: coordinator, nav: nav)
-        .frame(width: 204)
+        .frame(width: Metrics.sidebarWidth)
         .frame(maxHeight: .infinity)
         .background(SidebarVibrancy().ignoresSafeArea(.all, edges: .top))
 
@@ -112,6 +112,9 @@ private struct Sidebar: View {
 
   private var notice: SidebarNotice? {
     _ = keyChanges
+    #if MOMONGA_TESTS
+    if let pinned = SidebarNotice.testPinned { return pinned }
+    #endif
     return SidebarNotice.current(inputMethod: inputMethod, needsRepair: needsRepair,
                                  dictation: .dictation(coordinator), syncFailing: sync.status.problem != nil,
                                  update: lifecycle.updateOutcome)
@@ -123,7 +126,7 @@ private struct Sidebar: View {
 
       ScrollView(.vertical, showsIndicators: false) {
         sidebarItems
-        .padding(.horizontal, 10)
+        .padding(.horizontal, SidebarItemRow.inset)
         .padding(.bottom, 12)
       }
 
@@ -185,7 +188,10 @@ private struct Sidebar: View {
   }
 }
 
-private struct SidebarItemRow: View {
+struct SidebarItemRow: View {
+  /// The rows' inset from the sidebar's edges.
+  static let inset: CGFloat = 10
+
   let page: StudioPage
   let label: String
   let selected: Bool
@@ -255,6 +261,12 @@ struct SidebarNotice: Equatable {
   let text: String
   let tone: StatusLine.Tone
   let page: StudioPage
+
+  #if MOMONGA_TESTS
+  /// Offscreen renders pin the line, including states this Mac can't reach, such as an engine
+  /// that needs a newer macOS.
+  nonisolated(unsafe) static var testPinned: SidebarNotice?
+  #endif
 
   static func current(inputMethod: RimeConfigManager.IMKInstallState, needsRepair: Bool,
                       dictation: SidebarNotice?, syncFailing: Bool,

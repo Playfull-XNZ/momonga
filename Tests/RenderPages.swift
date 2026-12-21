@@ -235,7 +235,7 @@ final class Renderer {
 
   static let window = NSSize(width: 980, height: 680)
   static let narrowWidth: CGFloat = 780
-  static let sidebarWidth: CGFloat = 204
+  static let sidebarWidth = Metrics.sidebarWidth
 
   init(output: URL, filter: String?) {
     self.output = output
@@ -267,29 +267,52 @@ final class Renderer {
 
   private func renderPages(_ language: Language, _ scheme: Scheme) async throws {
     AudioRecorder.testAuthorization = .authorized
-    defer { Fixture.pinLogin(restart: false) }
+    defer {
+      Fixture.pinLogin(restart: false)
+      SidebarNotice.testPinned = nil
+    }
     for page in StudioPage.allCases {
       // The 输入 status card also as macOS 27 has it before the restart that follows enabling, and
       // 外观 with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says why.
+      // 外观 also shows the sidebar's longest bottom lines (the language download is the longest
+      // in English, the engine that needs a newer macOS the longest in Chinese) and the logo's
+      // battle at a frame where the characters reach furthest left.
       for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : [])
-                     + (page == .appearance ? ["keys-off"] : []) {
+                     + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         Fixture.pinLogin(restart: variant.hasPrefix("restart"))
         try Fixture.switchKeys(off: variant == "keys-off")
+        SidebarNotice.testPinned = Self.notice(variant)
         let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
         let nav = NavigationModel()
         nav.selection = page
+        if variant == "battle", let battle = MomongaBattle() {
+          nav.logoCinema.testShow(MomongaBrandFrame(at: 99, image: battle.image(at: 99, golden: false)))
+        }
         let width = variant.hasSuffix("narrow") ? Self.narrowWidth : Self.window.width
-        let open = !variant.isEmpty && variant != "restart"
+        // Sections open and the window grown to the whole page, except where the variant is a state
+        // of the window as first seen.
+        let open = !["", "restart", "battle"].contains(variant) && !variant.hasPrefix("notice-")
         let root = StudioRootView(coordinator: coordinator, nav: nav)
           .safeAreaPadding(.top, titlebar)
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
                         size: NSSize(width: width, height: Self.window.height),
                         fit: open ? .grow : .report, expand: open, sidebar: true, root: root)
         try Fixture.switchKeys(off: false)
+        SidebarNotice.testPinned = nil
       }
     }
+  }
+
+  /// The sidebar's bottom line for the "notice-" variants, which stand on any page.
+  private static func notice(_ variant: String) -> SidebarNotice? {
+    let state: DictationReadiness? = switch variant {
+    case "notice-download": .needsDownload(size: nil)
+    case "notice-unsupported": .unsupported
+    default: nil
+    }
+    return state.map { SidebarNotice(text: $0.message, tone: .attention, page: .dictation) }
   }
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
@@ -592,7 +615,9 @@ final class Renderer {
     </style></head><body><h1>Momonga renders</h1>
     <p>\(shots.count) images. Click an image for full size. Plain = default window 980×680 as first seen;
     -full = whole page at 980 pt with every collapsed section open; -narrow = whole page at the 780 pt minimum width,
-    sections open; -keys-off = 外观 in full with Shift and Caps Lock set not to switch 中/英.</p>
+    sections open; -keys-off = 外观 in full with Shift and Caps Lock set not to switch 中/英;
+    -notice-download / -notice-unsupported = 外观 as first seen, with the sidebar's longest bottom line in English / Chinese;
+    -battle = 外观 as first seen, during the logo's battle.</p>
 
     """
     for (area, heading) in areas {
