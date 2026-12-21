@@ -187,7 +187,7 @@ struct OnboardingView: View {
     VStack(spacing: 18) {
       heading(GuideStep.scheme.title)
       Card {
-        schemeRow(.wanxiang, detail: L("会学习上下文，词库每日更新", "Learns from context, updated daily"), recommended: true)
+        schemeRow(.wanxiang, detail: L("词库更全，更新更勤", "Larger dictionary, updated more often"), recommended: true)
         RowDivider()
         schemeRow(.ice, detail: L("轻量，版本固定", "Lightweight, fixed version"), recommended: false)
       }
