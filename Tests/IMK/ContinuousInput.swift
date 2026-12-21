@@ -367,5 +367,6 @@ extension SquirrelInputController {
       func us(_ percentile: Int) -> UInt64 { values[(values.count * percentile - 1) / 100] / 1000 }
       print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us")
     }
+    measureTypingRecord(panel, scheme: scheme)
   }
 }

@@ -201,7 +201,7 @@ final class TypingRecorder {
       var pickInput: String?
       if all.hasSuffix(rest) {
         let upTo = all.count - rest.count
-        pickInput = Self.slice(next, letters: consumedLetters..<max(consumedLetters, upTo))
+        pickInput = Self.slice(next, from: consumedLetters, to: upTo)
         consumedLetters = upTo
       }
       addPick(String(done.dropFirst(converted.count)), input: pickInput)
@@ -257,12 +257,18 @@ final class TypingRecorder {
       }
     } else {
       var rest = Substring(text)
-      if rest.hasPrefix(converted) { rest = rest.dropFirst(converted.count) }
+      if rest.hasPrefix(converted) {
+        rest = rest.dropFirst(converted.count)
+      } else {
+        // Rime put in something other than what was selected so far: keep only what went in.
+        picks = []
+        consumedLetters = 0
+      }
       if !rest.isEmpty {
         let candidates = shownTexts
         let pick = candidates.contains(String(rest)) ? String(rest)
           : candidates.filter { !$0.isEmpty && rest.hasPrefix($0) }.max { $0.count < $1.count } ?? String(rest)
-        addPick(pick, input: Self.slice(input, letters: consumedLetters..<Self.letters(input).count))
+        addPick(pick, input: Self.slice(input, from: consumedLetters, to: Self.letters(input).count))
       }
       event.input = input
       event.text = text
@@ -474,8 +480,11 @@ final class TypingRecorder {
     String(text.unicodeScalars.filter { $0.isASCII && CharacterSet.letters.contains($0) }.map(Character.init))
   }
 
-  /// The part of `input` that holds letters `range`, with the separators between them.
-  private static func slice(_ input: String, letters range: Range<Int>) -> String {
+  /// The part of `input` that holds letters `from..<to`, with the separators between them.
+  /// Any two counts are accepted: the input may have changed since they were taken.
+  private static func slice(_ input: String, from: Int, to: Int) -> String {
+    guard from >= 0, to > from else { return "" }
+    let range = from..<to
     var result = "", count = 0
     for char in input {
       let isLetter = char.isASCII && char.isLetter

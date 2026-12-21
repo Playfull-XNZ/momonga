@@ -597,6 +597,9 @@ final class SquirrelDictationBridge {
     // The developer edition logs every request with its result and time, never its text.
     let started = ProcessInfo.processInfo.systemUptime
     let reply: Reply = { result in
+      #if IMK_BRIDGE_TESTS
+      dispatchPrecondition(condition: .onQueue(.main))
+      #endif
       let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
       DeveloperLog.log("bridge", "\(req.operation) \(result.ok ? "ok" : "failed") \(result.reason) \(ms) ms")
       respond(result)

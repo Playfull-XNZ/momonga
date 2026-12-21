@@ -49,12 +49,18 @@ final class DeveloperFiles {
   }
 
   func record(_ event: TypingEvent) {
+    #if IMK_BRIDGE_TESTS
+    dispatchPrecondition(condition: .onQueue(.main))
+    #endif
     guard typing else { return }
     typingBatch.append(event)
     scheduleFlush()
   }
 
   func log(_ area: String, _ message: String) {
+    #if IMK_BRIDGE_TESTS
+    dispatchPrecondition(condition: .onQueue(.main))
+    #endif
     guard logs else { return }
     logBatch.append((Date(), area, message))
     scheduleFlush()

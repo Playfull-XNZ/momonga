@@ -250,3 +250,121 @@ extension SquirrelInputController {
     print("Typing record: picks, cancels, edits, dictation, secure input, switch and public build passed")
   }
 }
+
+extension SquirrelInputController {
+  /// With a real scheme: what recording costs per key, 英 mode, and records that match the typing.
+  @MainActor static func measureTypingRecord(_ panel: SquirrelPanel, scheme: String) {
+    defer { DeveloperFiles.shared = nil; TypingRecorder.shared = nil }
+    let on = Recording("cost-on"), off = Recording("cost-off", typing: false)
+    let onFiles = DeveloperFiles(root: on.root), offFiles = DeveloperFiles(root: off.root)
+    precondition(onFiles.typing && !offFiles.typing)
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    defer { c.deactivateServer(field) }
+    func use(_ files: DeveloperFiles) {
+      DeveloperFiles.shared = files
+      TypingRecorder.shared = TypingRecorder(files: files)
+      c.activateServer(field)
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    }
+    let words = ["nihao", "shijie", "women", "mingtian", "gongyuan"]
+    var samples: [Bool: [UInt64]] = [true: [], false: []]
+    var expected: [(String, String)] = []
+    for round in 0..<12 {
+      for recording in round % 2 == 0 ? [false, true] : [true, false] {
+        use(recording ? onFiles : offFiles)
+        for word in words {
+          for letter in word {
+            let start = DispatchTime.now().uptimeNanoseconds
+            precondition(c.key(String(letter)))
+            samples[recording]!.append(DispatchTime.now().uptimeNanoseconds - start)
+          }
+          let first = c.gridRows.first!.items.first!.text
+          let start = DispatchTime.now().uptimeNanoseconds
+          precondition(c.key(" ", code: UInt16(kVK_Space)))
+          samples[recording]!.append(DispatchTime.now().uptimeNanoseconds - start)
+          if recording { expected.append((word, first)) }
+        }
+        c.deactivateServer(field)
+      }
+    }
+    func median(_ v: [UInt64]) -> Double { Double(v.sorted()[v.count / 2]) / 1000 }
+    let cost = median(samples[true]!) - median(samples[false]!)
+    print("Typing record \(scheme): per key median on=\(median(samples[true]!)) off=\(median(samples[false]!)) cost=\(cost) us")
+    precondition(cost < 100, "Recording costs \(cost) us per key")
+
+    DeveloperFiles.shared = onFiles
+    onFiles.flush(wait: true)
+    let commits = on.events().filter { $0["k"] as? String == "commit" }
+    precondition(commits.count == expected.count)
+    for (event, (word, first)) in zip(commits, expected) {
+      let picks = event["picks"] as! [[String: Any]]
+      precondition(event["input"] as? String == word && event["text"] as? String == first && event["how"] as? String == "space")
+      precondition(picks.count == 1 && picks[0]["rank"] as? Int == 0 && picks[0]["input"] as? String == word)
+      precondition(event["schema"] as? String == c.schemaId && event["keys"] as? Int == word.count)
+    }
+    precondition(!FileManager.default.fileExists(atPath: off.root.appending(component: "Typing").path))
+
+    // 英 mode: letters are only counted.
+    let english = Recording("english-\(scheme)")
+    use(english.files)
+    sharedRimeAPI.set_option(c.session, "ascii_mode", true)
+    for letter in "hello" { precondition(!c.key(String(letter))) }
+    c.deactivateServer(field)
+    let events = english.events()
+    precondition(events.count == 1 && events[0]["k"] as? String == "english" && events[0]["keys"] as? Int == 5, "\(events)")
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    print("Typing record \(scheme): records match the typing, 英 mode only counted")
+  }
+}
+
+extension SquirrelInputController {
+  /// Random keys and clicks with recording on: never a trap, every line parses, and each
+  /// commit's picks joined together are its text or the start of it.
+  static func checkTypingRecordRandom(_ panel: SquirrelPanel) {
+    defer { DeveloperFiles.shared = nil; TypingRecorder.shared = nil }
+    let rec = Recording("random")
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    defer { c.deactivateServer(field) }
+    var seed = UInt64(ProcessInfo.processInfo.environment["TYPING_SEED"] ?? "") ?? UInt64.random(in: 1...UInt64.max)
+    print("Typing record random seed: \(seed)")
+    func next(_ n: Int) -> Int {
+      seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+      return Int(seed % UInt64(n))
+    }
+    let letters = Array("xumingtianzaoshangwoyiqufan'")
+    for _ in 0..<300 {
+      c.activateServer(field)
+      sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+      for _ in 0..<(4 + next(20)) {
+        switch next(12) {
+        case 0...5: _ = c.key(String(letters[next(letters.count)]))
+        case 6: _ = c.key("\u{7f}", code: UInt16(kVK_Delete))
+        case 7: _ = next(2) == 0 ? c.key("\u{F702}", code: UInt16(kVK_LeftArrow)) : c.key("\u{F703}", code: UInt16(kVK_RightArrow))
+        case 8: _ = c.key(String(1 + next(9)))
+        case 9:
+          if !c.gridItems.isEmpty { _ = c.selectGlobalCandidate(c.gridItems[next(c.gridItems.count)].globalIndex) }
+        case 10: _ = c.key(" ", code: UInt16(kVK_Space))
+        default:
+          let keys: [(String, Int)] = [("\u{1b}", kVK_Escape), (";", 0), (",", 0), ("\r", kVK_Return), ("=", 0)]
+          let (value, code) = keys[next(keys.count)]
+          _ = c.key(value, code: UInt16(code))
+        }
+      }
+      c.deactivateServer(field)
+    }
+    let events = rec.events()
+    let commits = events.filter { $0["k"] as? String == "commit" }
+    precondition(commits.count > 100 && events.contains { $0["k"] as? String == "cancel" })
+    for e in commits {
+      guard let picks = e["picks"] as? [[String: Any]] else { continue }
+      let joined = picks.map { $0["text"] as! String }.joined()
+      let text = e["text"] as! String
+      precondition(!picks.isEmpty && (joined == text || text.hasPrefix(joined)), "\(e)")
+    }
+    print("Typing record random: \(commits.count) commits, \(events.count) lines, picks match the text")
+  }
+}
