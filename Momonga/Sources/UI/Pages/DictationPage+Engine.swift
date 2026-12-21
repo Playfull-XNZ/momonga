@@ -392,7 +392,6 @@ struct QwenModelRow: View {
   let isInstallingThis: Bool
   let isUninstallingThis: Bool
   let isBusyElsewhere: Bool
-  let installPhase: String
   let installProgress: Double?
   let onSelect: () -> Void
   let onInstall: () -> Void

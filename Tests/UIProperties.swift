@@ -465,7 +465,6 @@ enum UIProperties {
                                    installedSize: state == .downloaded ? "1.61 GB" : nil,
                                    isInstallingThis: inProgress, isUninstallingThis: operation == 3,
                                    isBusyElsewhere: operation == 4,
-                                   installPhase: operation == 1 ? String(repeating: option.title, count: 4) : "",
                                    installProgress: operation == 1 ? 0.5 : nil,
                                    onSelect: {}, onInstall: {}, onCancel: {}, onUninstall: {})
             for width: CGFloat in [415, 680] {

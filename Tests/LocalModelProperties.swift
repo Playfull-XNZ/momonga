@@ -150,7 +150,7 @@ extension QwenLocalModelManager {
       precondition(oldStage != freshStage)
       for invalidation in 0..<3 {
         manager.activeInstallRunID = old
-        manager.installPhase = "old"
+        manager.installProgress = nil
         let operation = Task { @MainActor in
           try await manager.downloadModel(model, modelID: id, runID: old) { _, destination, size, progress in
             precondition(destination.deletingLastPathComponent().path == oldStage.path && size == 3)
@@ -158,14 +158,14 @@ extension QwenLocalModelManager {
             try LocalASRRuntime.privateDirectory(freshStage)
             if invalidation != 1 { manager.activeInstallRunID = fresh }
             if invalidation != 0 { withUnsafeCurrentTask { $0?.cancel() } }
-            manager.installPhase = "replacement"
+            manager.installProgress = 0.25
             if invalidation != 1 { progress(2, 3) }
           }
         }
         do { try await operation.value; preconditionFailure("Obsolete download committed") }
         catch is CancellationError {}
         await Task.yield()
-        precondition(manager.installPhase == "replacement" && !fm.fileExists(atPath: target.path))
+        precondition(manager.installProgress == 0.25 && !fm.fileExists(atPath: target.path))
         precondition(!fm.fileExists(atPath: oldStage.path) && fm.fileExists(atPath: freshStage.path))
         try fm.removeItem(at: freshStage)
       }

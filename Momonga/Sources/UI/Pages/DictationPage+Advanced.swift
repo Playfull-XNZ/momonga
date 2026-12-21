@@ -279,7 +279,6 @@ private struct LocalModelOptions: View {
             isInstallingThis: models.activeInstallModelID == option.id,
             isUninstallingThis: models.isUninstalling(option.id),
             isBusyElsewhere: models.activeInstallModelID != nil && models.activeInstallModelID != option.id,
-            installPhase: models.installPhase,
             installProgress: models.installProgress,
             onSelect: {
               guard !busy, models.isInstalled(option.id) else { return }

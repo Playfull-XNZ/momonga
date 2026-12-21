@@ -255,7 +255,6 @@ final class QwenLocalModelManager: ObservableObject {
   @Published private(set) var totalDiskBytes: Int64 = 0
   @Published private(set) var workerLoaded: Bool = false
   @Published private(set) var activeInstallModelID: String? = nil
-  @Published private(set) var installPhase: String = ""
   @Published private(set) var installProgress: Double? = nil
   @Published private(set) var uninstallingModelIDs: Set<String> = []
   @Published var lastError: (modelID: String, message: String)? = nil
@@ -426,7 +425,6 @@ final class QwenLocalModelManager: ObservableObject {
     let runID = UUID()
     activeInstallRunID = runID
     activeInstallModelID = modelID
-    installPhase = L("准备安装…", "Preparing install…")
     installProgress = nil
 
     installTask = Task { [weak self] in
@@ -454,7 +452,6 @@ final class QwenLocalModelManager: ObservableObject {
   private func finishInstall() {
     activeInstallRunID = nil
     activeInstallModelID = nil
-    installPhase = ""
     installProgress = nil
     installTask = nil
     refresh()
@@ -547,7 +544,6 @@ final class QwenLocalModelManager: ObservableObject {
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
 
-    installPhase = L("校验模型…", "Verifying model…")
     installProgress = nil
     if LocalASRRuntime.directory(final) {
       do {
@@ -583,7 +579,6 @@ final class QwenLocalModelManager: ObservableObject {
       else { throw LocalASRRuntime.invalid }
       let base = completed
       while true {
-        let source = fromMirror ? "ModelScope" : "Hugging Face"
         do {
           try await download(fromMirror ? mirror : primary, staging.appendingPathComponent(file.path), file.size) {
             [weak self] written, _ in
@@ -591,10 +586,6 @@ final class QwenLocalModelManager: ObservableObject {
               guard let self, self.activeInstallRunID == runID else { return }
               let current = base + written
               self.installProgress = min(0.99, Double(current) / Double(totalBytes))
-              self.installPhase = L(
-                "从 \(source) 下载模型 · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))",
-                "Downloading model from \(source) · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))"
-              )
             }
           }
           break
@@ -610,7 +601,6 @@ final class QwenLocalModelManager: ObservableObject {
     }
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
-    installPhase = L("校验模型…", "Verifying model…")
     try await model.verifyAndMark(staging)
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
@@ -639,7 +629,6 @@ final class QwenLocalModelManager: ObservableObject {
     env["UV_NO_CONFIG"] = "1"
     env["UV_NO_PROGRESS"] = "1"
     let python = staging.appendingPathComponent("bin/python")
-    installPhase = L("配置本机运行环境…", "Setting up on-device runtime…")
     installProgress = nil
     try await runSubprocess(
       executable: uv,
@@ -650,7 +639,6 @@ final class QwenLocalModelManager: ObservableObject {
     )
     try Task.checkCancellation()
     guard managedPython(python) else { throw LocalASRRuntime.invalid }
-    installPhase = L("安装推理组件…", "Installing inference packages…")
     try await runSubprocess(
       executable: uv,
       arguments: ["pip", "install", "--no-config", "--python", python.path, "--require-hashes",
@@ -659,7 +647,6 @@ final class QwenLocalModelManager: ObservableObject {
       runID: runID
     )
     try Task.checkCancellation()
-    installPhase = L("验证运行环境…", "Verifying runtime…")
     try await runSubprocess(
       executable: python.path, arguments: ["-I", "-c", "\(family.importCheck); print(mx.default_device())"],
       environment: env, errorPrefix: L("运行环境验证失败", "Runtime verification failed"),
@@ -676,7 +663,6 @@ final class QwenLocalModelManager: ObservableObject {
     if fm.isExecutableFile(atPath: uvBinaryURL.path), (try? LocalASRRuntime.verifyUV(uvBinaryURL)) != nil {
       return uvBinaryURL.path
     }
-    installPhase = L("下载独立环境管理工具…", "Downloading runtime manager…")
     installProgress = 0
     let base = "https://github.com/astral-sh/uv/releases/download/\(LocalASRRuntime.uvVersion)"
     let package = "uv-aarch64-apple-darwin"
