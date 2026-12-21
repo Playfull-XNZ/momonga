@@ -54,7 +54,7 @@ enum ProfilePreferencesTests {
     precondition(Profile.values(source)["appearance.fontFace"] == nil)
     precondition(Profile.label("appearance.accent") == L("强调色", "Accent Color"))
     // V2-W18-6: the same name as the row on 输入.
-    precondition(Profile.label("wanxiang.fuzzy.z") == L("万象 · 模糊拼音 z", "Wanxiang · Fuzzy z"))
+    precondition(Profile.label("wanxiang.fuzzy.z") == L("万象 · 模糊拼音 z ↔ zh", "Wanxiang · Fuzzy z ↔ zh"))
     precondition(Profile.display("purple", for: "appearance.accent") == L("紫色", "Purple"))
     precondition(Profile.display("true", for: "appearance.hideStatusPopup") == L("关闭", "Off"))
     precondition(Profile.display("false", for: "appearance.hideMenuStatusIcon") == L("开启", "On"))
