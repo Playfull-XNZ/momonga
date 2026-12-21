@@ -40,9 +40,9 @@ final class InputMethodSetup: ObservableObject {
       case .registering: L("正在向 macOS 注册输入法…", "Registering Momonga with macOS…")
       case .awaiting: L("请在输入法提示中点“允许”或“添加”。可继续设置。", "Choose Allow or Add in the input method prompt. You can continue setup.")
       case .delayed: L("没看到输入法确认框？可重试或稍后启用。", "No input method prompt? Retry or enable later.")
-      case .pending: L("可重试，或稍后在“拼音与按键”中启用。", "Retry now or enable later in Pinyin & Keys.")
+      case .pending: L("可重试，或稍后在“设置 › 输入”中启用。", "Retry now, or enable it later in Settings › Input.")
       case .notRegistered: L("macOS 尚未识别小飞鼠。请重试，仍未识别时可注销后重新登录。", "macOS hasn’t registered Momonga. Retry, or log out and back in if needed.")
-      case .rejected: L("macOS 未接受启用请求。可重试或查看其他添加方式。", "macOS couldn’t start activation. Retry or see other options.")
+      case .rejected: L("macOS 未接受启用请求，请重试。", "macOS didn’t accept the request. Try again.")
       case .failed(.installed): L("无法验证已安装的输入法，已保留原件。请联系开发者核对签名。",
                                   "The installed input method couldn’t be verified. Contact support to check its signature.")
       case .failed(.package): L("无法验证输入法组件。请重新下载官方安装包后重试。",

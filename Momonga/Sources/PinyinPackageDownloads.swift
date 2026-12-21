@@ -35,7 +35,7 @@ final class PinyinPackageDownloads {
     case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable:
       return L("暂时无法连接下载服务器，请稍后重试。", "Can’t reach the download server. Try again later.")
     default:
-      return L("未能下载或验证拼音方案，请重试。", "Couldn’t download or verify the Pinyin scheme. Try again.")
+      return L("未能下载或验证词库，请重试。", "Couldn’t download or verify the Pinyin dictionary. Try again.")
     }
   }
 

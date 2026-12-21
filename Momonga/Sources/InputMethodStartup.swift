@@ -10,9 +10,9 @@ enum InputMethodStartup {
     var errorDescription: String? {
       switch self {
       case .notInstalled:
-        return L("请在“拼音与按键”中安装输入法。", "Install Momonga in Pinyin & Keys.")
+        return L("请在“设置 › 输入”中修复小飞鼠。", "Repair Momonga in Settings › Input.")
       case .disabled:
-        return L("请在“拼音与按键”中启用输入法。", "Enable Momonga in Pinyin & Keys.")
+        return L("请在“设置 › 输入”中启用小飞鼠。", "Enable Momonga in Settings › Input.")
       case .unverified:
         return L("无法验证输入法，请重新安装小飞鼠。", "Could not verify Momonga Input Method. Reinstall Momonga.")
       case .unavailable:

@@ -823,7 +823,7 @@ final class WanxiangUpdateManager: ObservableObject {
       saveMeta()
       return deployed
         ? L("已卸载万象语法模型", "Wanxiang Grammar Model uninstalled")
-        : L("语法模型已移除。请在输入法菜单中选择“重新载入”以使更改生效。", "Grammar model removed. Choose Reload in the input menu to apply the change.")
+        : L("长句增强已移除。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Better Long Sentences removed. Choose Reload Input Method in Settings › Input › Advanced to apply it.")
     }
   }
 
@@ -843,7 +843,7 @@ final class WanxiangUpdateManager: ObservableObject {
       }
       return deployed
         ? L("已卸载\(scheme.title)", "Uninstalled \(scheme.title)")
-        : L("已移除\(scheme.title)。请在输入法菜单中选择“重新载入”以使更改生效。", "Removed \(scheme.title). Choose Reload in the input menu to apply the change.")
+        : L("已移除\(scheme.title)。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Removed \(scheme.title). Choose Reload Input Method in Settings › Input › Advanced to apply it.")
     }
   }
 
@@ -987,7 +987,7 @@ final class WanxiangUpdateManager: ObservableObject {
           throw Self.makeError("\(error.localizedDescription) (\(stage.path))")
         }
         if !rollback.backups.isEmpty, !(await RimeConfigManager.shared.deploy()) {
-          throw Self.makeError(L("已恢复旧版文件。请在输入法菜单中选择“重新载入”。", "Previous files restored. Choose Reload in the input menu."))
+          throw Self.makeError(L("已恢复旧版文件。请在“设置 › 输入 › 高级”中选择“重新载入输入法”。", "Previous files restored. Choose Reload Input Method in Settings › Input › Advanced."))
         }
         throw error
       }
