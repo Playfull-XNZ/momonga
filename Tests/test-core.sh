@@ -45,6 +45,12 @@ if grep -rnE "$forbidden" Momonga/Sources MomongaIME/sources; then
   echo "Shortcuts must not need Accessibility or Input Monitoring" >&2
   exit 1
 fi
+# V2-W13-1: dictation has no menu bar icon. The app puts nothing in the menu bar; only the input
+# method may, for 中/英.
+if grep -rnE 'NSStatusBar|NSStatusItem|statusItem' Momonga/Sources; then
+  echo "The app must not put an item in the menu bar" >&2
+  exit 1
+fi
 # The preview uses the AppKit event loop in its own non-activating process.
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview

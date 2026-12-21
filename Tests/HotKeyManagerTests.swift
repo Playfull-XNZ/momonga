@@ -918,7 +918,7 @@ enum HotKeyManagerTests {
     precondition(key(kVK_ANSI_D, controlKey | optionKey | shiftKey).refusalLine == "Use 3 keys or fewer.")
   }
 
-  // Readable names for every key a keyboard has, and the joins the settings, menu bar and input menu use.
+  // Readable names for every key a keyboard has, and the joins the settings and the input menu use.
   private static func verifyNames() {
     let english = L10n.shared.isEnglish
     defer { L10n.shared.apply(preference: english ? .en : .zhHans) }

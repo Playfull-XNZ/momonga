@@ -79,10 +79,10 @@ import Foundation
 }
 
 /// When 小飞鼠 keeps running without a window. Typing never needs the app, because the
-/// input method runs by itself. Dictation keeps it in the background, with a menu bar icon
-/// so that this is visible. With dictation off it quits once its windows are closed and
-/// work that would be lost has finished: a download, an update that has not committed yet
-/// or an input method repair.
+/// input method runs by itself. Dictation keeps it in the background, waiting for the
+/// shortcut. With dictation off it quits once its windows are closed and work that would be
+/// lost has finished: a download, an update that has not committed yet or an input method
+/// repair.
 struct Residency: Equatable {
   enum Next: Equatable { case stay, wait, quit }
 
@@ -95,8 +95,6 @@ struct Residency: Equatable {
     return unfinishedWork ? .wait : .quit
   }
 
-  static func showsMenuBarIcon(dictation: Bool) -> Bool { dictation }
-
   static func reason(dictation: Bool, loginItem: LoginItem.Status?) -> String {
     guard dictation else {
       return L("听写关闭时，关闭窗口即退出小飞鼠，进行中的下载会先完成。打字不受影响。",
@@ -104,15 +102,15 @@ struct Residency: Equatable {
     }
     switch loginItem {
     case .needsApproval:
-      return L("听写开启时，小飞鼠在后台等待快捷键，菜单栏显示图标。登录时启动还需在系统“登录项”中允许。",
-               "While dictation is on, Momonga waits in the background for the shortcut, with an icon in the menu bar. Allow it in Login Items to open it at login.")
+      return L("听写开启时，小飞鼠在后台等待快捷键。登录时启动还需在系统“登录项”中允许。",
+               "While dictation is on, Momonga waits in the background for the shortcut. Allow it in Login Items to open it at login.")
     case .off:
       // Removed in System Settings, or a copy that cannot be a login item.
-      return L("听写开启时，小飞鼠在后台等待快捷键，菜单栏显示图标。",
-               "While dictation is on, Momonga waits in the background for the shortcut, with an icon in the menu bar.")
+      return L("听写开启时，小飞鼠在后台等待快捷键。",
+               "While dictation is on, Momonga waits in the background for the shortcut.")
     case .on, nil: break
     }
-    return L("听写开启时，小飞鼠随登录启动，在后台等待快捷键，菜单栏显示图标。",
-             "While dictation is on, Momonga opens at login and waits in the background for the shortcut, with an icon in the menu bar.")
+    return L("听写开启时，小飞鼠随登录启动，在后台等待快捷键。",
+             "While dictation is on, Momonga opens at login and waits in the background for the shortcut.")
   }
 }

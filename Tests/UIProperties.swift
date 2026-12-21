@@ -2166,15 +2166,21 @@ enum UIProperties {
     precondition(pack.step == .download && pack.text == L("需下载语言包", "Language Download Needed"), pack.text)
     precondition(status(readiness: .downloading(percent: 40)).tone == .working)
     precondition(status(readiness: .unsupported).step == .show(.recognition))
-    // The note about login and the menu bar shows once, after what still needs doing.
+    // The note about opening at login shows once, after what still needs doing. It no longer
+    // mentions the menu bar, which has no dictation icon, and says nothing if 小飞鼠 can't open at login.
     precondition(status(readiness: .needsSignIn, residency: true).step == .signIn)
     precondition(status(residency: true, login: .needsApproval).step == .loginItems)
     precondition(!status(readiness: .needsSignIn, residency: true).residencyNote)
     precondition(status(residency: true, login: .needsApproval).residencyNote)
-    for login: LoginItem.Status? in [.on, .off, nil] {
+    for login: LoginItem.Status? in [.on, nil] {
       let note = status(residency: true, login: login)
-      precondition(note.tone == .info && note.step == nil && note.text.contains(L("菜单栏", "menu bar")) && note.residencyNote)
+      precondition(note.tone == .info && note.step == nil && note.text.contains(L("登录", "login")) && note.residencyNote)
     }
+    for login: LoginItem.Status? in [.on, .off, .needsApproval, nil] {
+      let text = status(residency: true, login: login).text
+      precondition(!text.contains(L("菜单栏", "menu bar")), text)
+    }
+    precondition(status(residency: true, login: .off) == status(), "Nothing to note without a login item")
     let ready = status()
     precondition(ready.tone == .ok && ready.text.contains(key) && ready.step == nil && !ready.residencyNote)
     for trigger in TriggerMode.allCases {

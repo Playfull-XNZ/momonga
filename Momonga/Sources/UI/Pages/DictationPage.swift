@@ -125,19 +125,19 @@ extension DictationCoordinator {
 struct DictationStatus: Equatable {
   enum Step: Equatable { case allowMicrophone, microphoneSettings, show(DictationAnchor), download, signIn, loginItems }
 
-  /// Set once the line has said that 小飞鼠 opens at login and shows a menu bar icon while
-  /// dictation is on. It waits until nothing more urgent needs the line.
+  /// Set once the line has said that 小飞鼠 opens at login while dictation is on. It waits
+  /// until nothing more urgent needs the line.
   static let residencyKey = "dictationResidencyNoted"
 
   var tone: StatusLine.Tone
   var text: String
   var step: Step? = nil
   var stepTitle: String? = nil
-  /// This is the one-time note about login and the menu bar.
+  /// This is the one-time note about opening at login.
   var residencyNote = false
 
   /// `download` is the total a local model still needs, shown when that is what is missing.
-  /// `residency` asks for the one-time note about login and the menu bar, with the login item state.
+  /// `residency` asks for the one-time note about opening at login, with the login item state.
   static func evaluate(enabled: Bool, microphone: AVAuthorizationStatus, keyInUse: Bool,
                        readiness: DictationReadiness, key: String, trigger: TriggerMode,
                        download: String?, residency: Bool, loginItem: LoginItem.Status?) -> DictationStatus {
@@ -180,16 +180,14 @@ struct DictationStatus: Equatable {
     if residency {
       switch loginItem {
       case .needsApproval:
-        return DictationStatus(tone: .info, text: L("菜单栏已显示小飞鼠。要随登录启动，请在“登录项”中允许",
-                                                    "Momonga is in the menu bar. Allow it in Login Items to open at login."),
+        return DictationStatus(tone: .info, text: L("要随登录启动，请在“登录项”中允许小飞鼠",
+                                                    "Allow Momonga in Login Items to open it at login."),
                                step: .loginItems, stepTitle: L("打开登录项", "Open Login Items"), residencyNote: true)
-      case .off:
-        return DictationStatus(tone: .info, text: L("菜单栏会显示小飞鼠图标", "Momonga now shows an icon in the menu bar."),
-                               residencyNote: true)
       case .on, nil:
-        return DictationStatus(tone: .info, text: L("小飞鼠会随登录启动，并在菜单栏显示图标",
-                                                    "Momonga now opens at login and shows an icon in the menu bar."),
-                               residencyNote: true)
+        return DictationStatus(tone: .info, text: L("小飞鼠会随登录启动", "Momonga now opens at login."), residencyNote: true)
+      case .off:
+        // Not a login item: there is nothing to note.
+        break
       }
     }
     return DictationStatus(tone: .ok, text: hint(key: key, trigger: trigger))

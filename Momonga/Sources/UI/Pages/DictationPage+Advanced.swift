@@ -81,8 +81,8 @@ private struct InsertOptions: View {
         RowDivider()
         ToggleRow(title: L("提示音", "Sounds"), isOn: coordinator.binding(\.soundFeedbackEnabled))
         RowDivider()
-        // Both follow the dictation switch; System Settings can still turn off the login item.
-        SettingRow(title: L("登录时启动、菜单栏图标", "Open at Login and Menu Bar Icon")) {
+        // Follows the dictation switch; System Settings can still turn off the login item.
+        SettingRow(title: L("登录时启动", "Open at Login")) {
           if s.dictationEnabled && lifecycle.loginItem == .needsApproval {
             Button(L("打开登录项", "Open Login Items")) { SystemLinks.openLoginItems() }
               .controlSize(.small)

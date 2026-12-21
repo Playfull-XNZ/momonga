@@ -14,7 +14,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   private var coordinator: DictationCoordinator!
   private let nav = NavigationModel()
   private var window: NSWindow?
-  private var menuBarController: OptionalMenuBarController?
   private var cancellables: Set<AnyCancellable> = []
   private var previousFrontmostApp: NSRunningApplication?
   private var pendingAccessoryWork: DispatchWorkItem?
@@ -152,9 +151,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
       .store(in: &cancellables)
 
-    menuBarController = OptionalMenuBarController(coordinator: coordinator) { [weak self] page in
-      self?.openMainWindow(page: page)
-    }
     coordinator.$settings
       .map(\.dictationEnabled)
       .removeDuplicates()
@@ -236,10 +232,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     quitWhenIdle()
   }
 
-  /// Dictation is the only reason to keep running in the background. It brings the menu bar
-  /// icon and the login item with it. Turning it off with no window open quits the app.
+  /// Dictation is the only reason to keep running in the background. It brings the login item
+  /// with it. Turning it off with no window open quits the app.
   private func dictationChanged(_ enabled: Bool) {
-    menuBarController?.setVisible(Residency.showsMenuBarIcon(dictation: enabled))
     AppLifecycle.shared.dictationChanged(enabled)
     Self.loginQueue.async {
       let status = LoginItem().follow(dictation: enabled)
@@ -300,7 +295,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     coordinator.prepareForTermination()
     QwenLocalModelManager.shared.cancelInstall()
     QwenMLXWorkerManager.shared.unloadSynchronously()
-    menuBarController?.setVisible(false)
     return nil
   }
 
@@ -620,101 +614,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     let pages = StudioPage.allCases
     guard pages.indices.contains(sender.tag) else { return }
     openMainWindow(page: pages[sender.tag])
-  }
-}
-
-// MARK: - Menu Bar Controller (shown while dictation is on)
-
-@MainActor
-private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
-  private let coordinator: DictationCoordinator
-  private let onOpenWindow: (StudioPage?) -> Void
-  private var statusItem: NSStatusItem?
-
-  init(coordinator: DictationCoordinator, onOpenWindow: @escaping (StudioPage?) -> Void) {
-    self.coordinator = coordinator
-    self.onOpenWindow = onOpenWindow
-    super.init()
-  }
-
-  func setVisible(_ visible: Bool) {
-    if visible {
-      guard statusItem == nil else { return }
-      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-      if let button = item.button {
-        let img = NSImage(systemSymbolName: "waveform", accessibilityDescription: L("小飞鼠听写", "Momonga Dictation"))
-        img?.isTemplate = true
-        button.image = img
-      }
-      let menu = NSMenu()
-      menu.delegate = self
-      item.menu = menu
-      statusItem = item
-    } else {
-      if let item = statusItem {
-        NSStatusBar.system.removeStatusItem(item)
-        statusItem = nil
-      }
-    }
-  }
-
-  /// Kept short: the latest result, dictation on or off, and the window. Everything else
-  /// lives in 听写.
-  func menuNeedsUpdate(_ menu: NSMenu) {
-    menu.autoenablesItems = false
-    menu.removeAllItems()
-
-    if let last = coordinator.history.first {
-      let singleLine = last.finalText
-        .components(separatedBy: .whitespacesAndNewlines)
-        .filter { !$0.isEmpty }
-        .joined(separator: " ")
-      let preview = String(singleLine.prefix(18)) + (singleLine.count > 18 ? "…" : "")
-      let copyItem = NSMenuItem(title: L("拷贝上一条：\(preview)", "Copy Last: \(preview)"), action: #selector(copyLatest), keyEquivalent: "")
-      copyItem.target = self
-      menu.addItem(copyItem)
-    } else {
-      let empty = NSMenuItem(title: L("暂无听写记录", "No Dictation History"), action: nil, keyEquivalent: "")
-      empty.isEnabled = false
-      menu.addItem(empty)
-    }
-
-    let shortcuts = coordinator.settings.hotKeys.filter { !coordinator.hotKeyConflicts.contains($0) }
-    let names = shortcuts.prefix(2).map(\.displayString).joined(separator: " / ") + (shortcuts.count > 2 ? "…" : "")
-    let toggleTitle = names.isEmpty ? L("听写", "Dictation") : L("听写（\(names)）", "Dictation (\(names))")
-    let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
-    toggleItem.target = self
-    toggleItem.isEnabled = !coordinator.applyingConfiguration
-    toggleItem.state = coordinator.settings.dictationEnabled ? .on : .off
-    menu.addItem(toggleItem)
-
-    menu.addItem(.separator())
-
-    let openItem = NSMenuItem(title: L("打开小飞鼠", "Open Momonga"), action: #selector(openApp), keyEquivalent: "")
-    openItem.target = self
-    menu.addItem(openItem)
-
-    let quitItem = NSMenuItem(title: L("退出小飞鼠", "Quit Momonga"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    menu.addItem(quitItem)
-  }
-
-  @objc private func copyLatest() {
-    if let text = coordinator.history.first?.finalText {
-      coordinator.copyText(text)
-    }
-  }
-
-  @objc private func toggleDictation() {
-    guard !coordinator.applyingConfiguration else { return }
-    if !coordinator.settings.dictationEnabled && AudioRecorder.authorizationStatus() != .authorized {
-      onOpenWindow(.dictation)
-      return
-    }
-    coordinator.updateSettings { $0.dictationEnabled.toggle() }
-  }
-
-  @objc private func openApp() {
-    onOpenWindow(nil)
   }
 }
 
