@@ -318,13 +318,16 @@ def report(a):
     out += ["", "## Runs", ""]
     for s in setups:
         m = s["meta"]
-        load = m.get("load") or [0]
+        # Runs from before 0289984 recorded neither the load nor the note.
+        load = m.get("load")
+        load = f"load {min(load):.1f}–{max(load):.1f}" if load else "load not recorded"
         parts = f" in {len(m['parts'])} parts" if len(m.get("parts", [])) > 1 else ""
+        note = f"; {m['note']}" if m.get("note") else ""
         out.append(f"- {s['name']}: {' '.join(m['options'])}; {m['sentences']} sentences{parts}, {m['jobs']} processes, "
-                   f"{m['wall_seconds']:.0f} s from {m['started']}, load {min(load):.1f}–{max(load):.1f}; "
-                   f"librime errors: {m['librime_errors']}; {m.get('note', '')}")
+                   f"{m['wall_seconds']:.0f} s from {m['started']}, {load}; "
+                   f"librime errors: {m['librime_errors']}{note}")
         if "typing" in s:
-            out.append(f"  - timing: {s['typing']['n']} sentences, load {s['typing'].get('load', '?')}")
+            out.append(f"  - timing: {s['typing']['n']} sentences, load {s['typing'].get('load') or 'not recorded'}")
     with open(os.path.join(a.dist, "summary.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
     print("\n".join(out[:out.index("## Exact match by sentence length, normalized") - 1]))
