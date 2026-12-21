@@ -77,8 +77,10 @@ enum Fixture {
     InputMethodStatus.testRunning = true
     try installWanxiang()
     try writeUpdateState()
-    // Launch at login comes on with dictation. This writes only the temporary HOME's LaunchAgents.
-    guard LaunchAgentHelper.setEnabled(true, in: home) else { throw CocoaError(.fileWriteUnknown) }
+    // Dictation is on, so the app opens at login. Only the display state is set; the system's
+    // login items are never touched.
+    AppLifecycle.shared.dictationChanged(true)
+    AppLifecycle.shared.loginItemChanged(.on)
     // Usage is read from the temporary HOME, so write it before anything shows it.
     UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)
   }
@@ -96,6 +98,8 @@ enum Fixture {
       "build/wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang\n",
     ]
     for table in WanxiangInstall.tables { files["dicts/" + table] = "---\nname: \(table)\n...\n" }
+    // A first install writes 万象's new-install settings (emoji on, the backtick types 「·」).
+    files["wanxiang.custom.yaml"] = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: files["wanxiang.schema.yaml"]!), into: "")
     for (path, text) in files {
       let url = rime.appendingPathComponent(path)
       try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -121,7 +125,6 @@ enum Fixture {
     s.hasCompletedOnboarding = true
     s.dictationEnabled = true
     s.asrProvider = .doubao
-    s.showMenuBarIcon = true
     s.personalTerms = ["小飞鼠", "Momonga", "读书会", "SwiftUI", "Kubernetes", "王小波"]
     s.normalizeProviders()
     return s
@@ -224,6 +227,8 @@ final class Renderer {
     for language in Language.allCases {
       L10n.shared.apply(preference: language.preference)
       AudioRecorder.testInputDevices = Fixture.microphones()
+      // The macOS default, named in the current language, instead of this Mac's shortcut.
+      AppLifecycle.shared.refreshSwitchShortcut { SwitchShortcut(keys: [L("⌃空格", "⌃Space")], globe: true) }
       for scheme in Scheme.allCases {
         try await renderPages(language, scheme)
         try await renderGuide(language, scheme)
