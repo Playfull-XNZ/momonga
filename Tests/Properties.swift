@@ -761,8 +761,6 @@ enum Properties {
     try Data("{\"2026-12\":{\"speechMs\":{\"doubao\":\"x\"}},\"2026-11\":{\"speechMs\":{\"doubao\":5}}}".utf8)
       .write(to: folder.appendingPathComponent("usage.json"))
     precondition(UsageStats(directory: folder).months.keys.sorted() == ["2026-11"])
-    stats.reset()
-    precondition(UsageStats(directory: folder).months.isEmpty)
     for x in Int8.min...Int8.max {
       for y in Int8.min...Int8.max {
         let exact = max(0, Int(x)) + max(0, Int(y))

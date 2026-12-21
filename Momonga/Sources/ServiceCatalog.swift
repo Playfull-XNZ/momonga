@@ -128,9 +128,6 @@ struct ServiceChoice: Identifiable, Equatable {
     let amount = String(format: "%.2g", price.perMinute)
     return L("约 \(price.currency.rawValue)\(amount)/分钟", "~\(price.currency.rawValue)\(amount)/min")
   }
-
-  /// The model download this choice needs, in bytes, from the pinned manifest.
-  var downloadBytes: Int64? { requirements.contains(.modelDownload) ? LocalASRModel.catalog[id]?.size : nil }
 }
 
 extension AppSettings {
