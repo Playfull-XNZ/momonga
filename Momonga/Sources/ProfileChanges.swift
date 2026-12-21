@@ -12,8 +12,7 @@ extension DictationCoordinator {
   /// A value this Mac cannot hold is reported back instead of being retried forever.
   func applyProfile(_ plan: ProfileSync.Plan, original: RimeSettingsSnapshot, terms: [String],
                     state: RimeConfigManager.SyncState) async -> (snapshot: RimeSettingsSnapshot, terms: [String])? {
-    var next = plan.snapshot
-    next.canEditWordGuard = original.canEditWordGuard
+    let next = plan.snapshot
     var typing = next
     typing.appearance = original.appearance
     if typing != original || terms != plan.terms {
@@ -42,9 +41,7 @@ extension DictationCoordinator {
       updateSettings { $0.personalTerms = plan.terms }
       guard settings.personalTerms != terms else { return nil }
     }
-    var applied = rimeSnapshot
-    applied.canEditWordGuard = plan.snapshot.canEditWordGuard
-    return (applied, settings.personalTerms)
+    return (rimeSnapshot, settings.personalTerms)
   }
 
   enum ResetOutcome { case complete, failed, iconUnchanged }
@@ -78,11 +75,8 @@ extension DictationCoordinator {
     fresh.personalTerms = settings.personalTerms
     fresh.momongaReleaseRepo = settings.momongaReleaseRepo
     fresh.persistHistoryToDisk = settings.persistHistoryToDisk
-    var defaults = rimeConfig.inputDefaults(for: rimeSnapshot.target)
-    // The all-schemes writer restores Ice emoji independently of Wanxiang.
-    defaults.emojiEnabled = false
+    let defaults = rimeConfig.inputDefaults(for: rimeSnapshot.target)
     guard await rimeConfig.saveAndReload(defaults, replacing: fresh, resetting: .all) else { return false }
-    supersedePendingTyping()
     updateSettings { $0 = fresh }
     rimeSnapshot = rimeConfig.loadSnapshot()
     rimeDraft = rimeSnapshot
@@ -104,7 +98,6 @@ extension DictationCoordinator {
     switch await rimeConfig.restoreBackup(preview) {
     case .failure(let error): return .failure(error)
     case .success(let result):
-      supersedePendingTyping()
       if result.restoredAppSettings { reloadSettingsFromDisk() }
       else {
         rimeSnapshot = rimeConfig.loadSnapshot()

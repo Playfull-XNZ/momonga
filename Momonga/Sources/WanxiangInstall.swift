@@ -3,7 +3,10 @@ import Foundation
 /// Only reviewed releases may supply executable Lua or a new grammar model.
 /// Nightly releases are restricted to known data tables.
 struct WanxiangInstall: Sendable {
-  static let schemaAPI = "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/tags/v18.4.1"
+  /// The pinned base. It brings its own dictionaries, so a first install needs nothing else.
+  static let version = "v18.4.1"
+  static let baseURL = URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/\(version)/rime-wanxiang-base.zip")!
+  static let baseSize: Int64 = 26_093_027
   static let schemaDigest = "sha256:505f97a4cf66fc53a309c94107e76cec276492d0539b81f5ae189421d842b6de"
   static let grammarDigest = "sha256:8faf066988a00fdd31e0d80f231e0b8db8ea78f3412b3214c700fd3ebb53af0e"
   static let grammarName = "wanxiang-lts-zh-hans.gram"
@@ -230,7 +233,15 @@ struct WanxiangInstall: Sendable {
     }
     if hasSchema || grammarDate != nil || selection == .wanxiang {
       let installed = exists(Self.grammarName)
-      try edit("wanxiang.custom.yaml") { try PinyinScheme.configuringGrammar(in: $0, installed: installed) }
+      let schemaURL = root.appendingPathComponent("wanxiang.schema.yaml")
+      let schema = (try? String(contentsOf: entries["wanxiang.schema.yaml"] ?? schemaURL, encoding: .utf8)) ?? ""
+      // A first install starts with the new-install settings. Updates leave the file to the user.
+      let firstInstall = hasSchema && !fm.fileExists(atPath: schemaURL.path)
+      try edit("wanxiang.custom.yaml") { text in
+        var text = try PinyinScheme.configuringGrammar(in: text, installed: installed)
+        if firstInstall { text = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: schema), into: text) }
+        return try RimeDefaults.freeingShiftSpace(in: text, schema: schema)
+      }
     }
   }
 
@@ -275,8 +286,15 @@ struct WanxiangInstall: Sendable {
         rollback.backups.append((dst, old))
       }
       if hasSchema || installingIce {
+        // Integrating can also rewrite the personal words with readings from the new dictionaries.
         let personal = root.appendingPathComponent("personal.dict.yaml")
-        if !fm.fileExists(atPath: personal.path) { rollback.backups.append((personal, nil)) }
+        if !fm.fileExists(atPath: personal.path) {
+          rollback.backups.append((personal, nil))
+        } else if entries["personal.dict.yaml"] == nil {
+          let saved = backup.appendingPathComponent("personal.dict.yaml")
+          try fm.copyItem(at: personal, to: saved)
+          rollback.backups.append((personal, saved))
+        }
         if hasSchema { try manager.integratePinyin(at: root, scheme: .wanxiang) }
         if installingIce { try manager.integratePinyin(at: root, scheme: .ice) }
       }

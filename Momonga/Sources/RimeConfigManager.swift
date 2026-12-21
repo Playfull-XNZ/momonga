@@ -23,25 +23,6 @@ enum AsciiSwitchAction: String, CaseIterable, Identifiable, Sendable, Codable {
   }
 }
 
-enum RimePagingKeyPreset: String, CaseIterable, Identifiable, Sendable {
-  case arrows = "arrows"
-  case commaPeriod = "comma_period"
-  case brackets = "brackets"
-  case tab = "tab"
-  case minusEqualOnly = "minus_equal"
-
-  var id: String { rawValue }
-  var displayName: String {
-    switch self {
-    case .arrows: return L("方向键 ↑ / ↓", "Arrow Keys ↑ / ↓")
-    case .commaPeriod: return L("逗号句号 , / .", "Comma / Period , / .")
-    case .brackets: return L("方括号 [ / ]", "Brackets [ / ]")
-    case .tab: return "Tab / ⇧Tab"
-    case .minusEqualOnly: return L("仅 - / =", "- / = Only")
-    }
-  }
-}
-
 struct RimeSettingsSnapshot: Equatable, Sendable {
   var appearance = CandidateAppearance()
   var isAppearanceAtDefault: Bool { appearance == CandidateAppearance() }
@@ -50,7 +31,6 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   var asciiModeApps: [String] = []          // app_options/<bundleID>/ascii_mode: true
 
   // default.custom.yaml
-  var pageSize: Int = 7                     // menu/page_size: 7
   var shiftLAction: AsciiSwitchAction = .commitCode
   var shiftRAction: AsciiSwitchAction = .commitCode
   var capsLockAction: AsciiSwitchAction = .commitCode
@@ -60,16 +40,13 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   var supportsPinyinOptions: Bool { target != nil }
   var fuzzyPinyin: Set<FuzzyPinyinPair> = []
   var canEditFuzzyPinyin = true
-  var canEditWordGuard = true
   var asciiPunctuation = false
 
   // wanxiang.custom.yaml
-  var pagingKeyPreset: RimePagingKeyPreset = .arrows
   var emojiEnabled: Bool = false            // Rime Ice defaults to on
   var contextReorderEnabled: Bool = false   // switches/@5/reset: 0
   var enableCorrection: Bool = false        // translator/enable_correction: false
   var contextualSuggestions: Bool = false   // translator/contextual_suggestions: false
-  var userDictGuardMinCommits: Int = 3      // user_dict_guard/min_commits: 3
   var backtickMiddleDot: Bool = false       // punctuator/half_shape/`: '·'
 }
 
@@ -77,6 +54,10 @@ final class RimeConfigManager: Sendable {
   static let shared: RimeConfigManager = {
     let manager = RimeConfigManager()
     manager.migrateAppearanceIfNeeded()
+    #if !MOMONGA_TESTS
+    manager.seedNewInstall()
+    Task.detached(priority: .utility) { await manager.freeShiftSpace() }
+    #endif
     return manager
   }()
   enum ResetScope: Sendable { case inputMethod, all }
@@ -86,14 +67,12 @@ final class RimeConfigManager: Sendable {
   static let restoring = OSAllocatedUnfairLock(initialState: false)
   let appearanceFile: URL
 
-  private static let managedBlockBegin = "# BEGIN SQUIRREL_APP_TERMS"
-  private static let managedBlockEnd = "# END SQUIRREL_APP_TERMS"
-
   let rimeDir: URL
   private let compiledDefaultURL: URL
   private let frontendConfigURL: URL
   private let defaultCustomURL: URL
   private let wanxiangCustomURL: URL
+  private let wanxiangSchemaURL: URL
   private let iceCustomURL: URL
   private let bundledCustomURL: URL
   private let installationYAMLURL: URL
@@ -102,13 +81,14 @@ final class RimeConfigManager: Sendable {
   private let imeBinPath: String
 
   let home: URL
-  private let request: @Sendable () async -> Bool
+  // nil: the input method isn't running. It deploys saved files when it next starts.
+  private let request: @Sendable () async -> Bool?
   private let imePIDProvider: (@Sendable () -> Int32?)?
   private let syncNotifier: (@Sendable () -> Void)?
   var settingsFile: URL { home.appendingPathComponent("Library/Application Support/Momonga/settings.json") }
 
   init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
-       request: @escaping @Sendable () async -> Bool = { await RimeConfigManager.requestDeployment() },
+       request: @escaping @Sendable () async -> Bool? = { await RimeConfigManager.requestDeployment() },
        imePIDProvider: (@Sendable () -> Int32?)? = nil,
        syncNotifier: (@Sendable () -> Void)? = nil) {
     self.home = home
@@ -121,6 +101,7 @@ final class RimeConfigManager: Sendable {
     frontendConfigURL = rimeDir.appendingPathComponent("squirrel.custom.yaml")
     defaultCustomURL = rimeDir.appendingPathComponent("default.custom.yaml")
     wanxiangCustomURL = rimeDir.appendingPathComponent("wanxiang.custom.yaml")
+    wanxiangSchemaURL = rimeDir.appendingPathComponent("wanxiang.schema.yaml")
     iceCustomURL = rimeDir.appendingPathComponent("momonga_ice.custom.yaml")
     bundledCustomURL = rimeDir.appendingPathComponent("luna_pinyin_simp.custom.yaml")
     installationYAMLURL = rimeDir.appendingPathComponent("installation.yaml")
@@ -132,7 +113,7 @@ final class RimeConfigManager: Sendable {
   // Import only the controls previously exposed in the companion. Leave
   // themes, layout switches, colors and schema-specific styles untouched.
   func importedAppearance(from text: String) -> CandidateAppearance? {
-    let values = yamlValues(in: text)
+    let values = RimePatchText.values(in: text)
     func value(_ key: String) -> String? { values[key].map(YAMLScalar.unquote) }
     let defaults = CandidateAppearance()
     let placement = value("style/capsule_placement")
@@ -216,13 +197,25 @@ final class RimeConfigManager: Sendable {
     return text.hasPrefix(start) || text.contains("\n" + start)
   }
 
-  // Read the destination's own preferences while its dictionaries are still downloading.
-  func setupSnapshot(for scheme: PinyinScheme) -> RimeSettingsSnapshot {
+  /// Settings as they apply to `target`, which need not be active. A scheme that is
+  /// still downloading reads its own file, and the keys librime will use after switching.
+  func snapshot(for target: RimeSettingsSnapshot.Target?) -> RimeSettingsSnapshot {
+    let current = loadSnapshot()
+    guard target != current.target else { return current }
     func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
-    let input = SnapshotSource(frontend: Data(), defaults: read(defaultCustomURL), compiled: Data(),
-                               wanxiang: read(wanxiangCustomURL), alternate: read(iceCustomURL),
-                               selection: scheme, bundledDefault: false, target: .scheme(scheme))
-    return parseSnapshot(input, compiled: keyboardSeed(for: input.target))
+    let alternate = target == .bundled ? read(bundledCustomURL) : target == .scheme(.ice) ? read(iceCustomURL) : Data()
+    var wanxiang = read(wanxiangCustomURL)
+    // Installing 万象 adds the new-install settings, so show them before it arrives.
+    if target == .scheme(.wanxiang), !FileManager.default.fileExists(atPath: wanxiangSchemaURL.path),
+       let seeded = try? RimeDefaults.seeding(RimeDefaults.wanxiang(schema: ""), into: String(decoding: wanxiang, as: UTF8.self)) {
+      wanxiang = Data(seeded.utf8)
+    }
+    let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL), compiled: Data(),
+                               wanxiang: wanxiang, alternate: alternate,
+                               selection: nil, bundledDefault: false, target: target)
+    var snap = parseSnapshot(input, compiled: keyboardSeed(for: target))
+    snap.appearance = current.appearance
+    return snap
   }
 
   // Use the unpatched base file, never build/default.yaml (which contains the
@@ -233,16 +226,73 @@ final class RimeConfigManager: Sendable {
     }
     guard let target else { return "" }
     if target == .scheme(.wanxiang) {
-      return "menu:\n  page_size: 6\nascii_composer:\n  switch_key:\n    Caps_Lock: clear"
+      return "ascii_composer:\n  switch_key:\n    Caps_Lock: clear"
     }
     return (try? String(contentsOf: imeAppURL.appendingPathComponent("Contents/SharedSupport/default.yaml"), encoding: .utf8))
-      ?? "menu:\n  page_size: 5\nascii_composer:\n  switch_key:\n    Shift_L: inline_ascii\n    Shift_R: commit_text\n    Caps_Lock: clear"
+      ?? "ascii_composer:\n  switch_key:\n    Shift_L: inline_ascii\n    Shift_R: commit_text\n    Caps_Lock: clear"
   }
 
+  /// What 恢复默认 restores: the settings a new install starts with.
   func inputDefaults(for target: RimeSettingsSnapshot.Target?) -> RimeSettingsSnapshot {
-    let input = SnapshotSource(frontend: Data(), defaults: Data(), compiled: Data(), wanxiang: Data(),
-                               alternate: Data(), selection: nil, bundledDefault: false, target: target)
-    return parseSnapshot(input, compiled: keyboardSeed(for: target))
+    var defaults = RimeSettingsSnapshot()
+    defaults.target = target
+    defaults.emojiEnabled = target != .bundled
+    defaults.backtickMiddleDot = true
+    return defaults
+  }
+
+  /// 鼠须管 keeps its settings and learned words in the same Rime folder as Momonga.
+  static let squirrelBundleID = "im.rime.inputmethod.Squirrel"
+  static let squirrelWarning = L(
+    "这台 Mac 上还装着鼠须管，它和小飞鼠共用同一份输入设置和学习记录，同时使用会互相覆盖。请只保留一个：改用小飞鼠的话，在“系统设置 → 键盘 → 输入法”里移除鼠须管，再把它移到废纸篓。",
+    "Squirrel is also installed on this Mac. It shares input settings and learned words with Momonga, so using both makes them overwrite each other. Keep only one: to use Momonga, remove Squirrel in System Settings → Keyboard → Input Sources, then move it to the Trash.")
+
+  /// The installed 鼠须管, found by its bundle identifier whatever the app is called,
+  /// in the user's or the system's Input Methods folder.
+  func installedSquirrel() -> URL? {
+    #if MOMONGA_TESTS
+    let system = home.appendingPathComponent("System/Library", isDirectory: true)
+    #else
+    let system = URL(fileURLWithPath: "/Library", isDirectory: true)
+    #endif
+    for library in [home.appendingPathComponent("Library", isDirectory: true), system] {
+      let folder = library.appendingPathComponent("Input Methods", isDirectory: true)
+      let apps = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+      if let app = apps.first(where: {
+        NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String == Self.squirrelBundleID
+      }) { return app }
+    }
+    return nil
+  }
+
+  /// A folder no input method has used yet gets the new-install settings in every 词库.
+  /// Squirrel or an earlier Momonga leaves `user.yaml` behind, and that folder keeps what it has.
+  func seedNewInstall() {
+    let fm = FileManager.default
+    guard !fm.fileExists(atPath: rimeDir.appendingPathComponent("user.yaml").path),
+          !fm.fileExists(atPath: installationYAMLURL.path) else { return }
+    try? withRimeDirectoryLock {
+      for (url, groups) in [(defaultCustomURL, RimeDefaults.keys.map { [$0] }), (bundledCustomURL, [RimeDefaults.bundledMiddleDot])] {
+        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
+        let before = try readText(url, fallback: "")
+        let after = try RimeDefaults.seeding(groups, into: before)
+        if after != before { try after.write(to: url, atomically: true, encoding: .utf8) }
+      }
+    }
+  }
+
+  /// Applies `RimeDefaults.freeingShiftSpace` to a 万象 installed before Momonga had it.
+  /// nil: nothing to change.
+  @discardableResult
+  func freeShiftSpace() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      guard let schema = try? String(contentsOf: self.wanxiangSchemaURL, encoding: .utf8),
+            let before = try? self.readText(self.wanxiangCustomURL, fallback: ""),
+            let after = try? RimeDefaults.freeingShiftSpace(in: before, schema: schema), after != before
+      else { return nil }
+      do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
+      catch { return .failed }
+    }
   }
 
   func loadSnapshot() -> RimeSettingsSnapshot {
@@ -281,12 +331,12 @@ final class RimeConfigManager: Sendable {
     snap.target = input.target
     let useAlternate = input.target == .scheme(.ice) || input.target == .bundled
     let sqText = String(data: input.frontend, encoding: .utf8) ?? ""
-    snap.asciiModeApps = asciiApps(in: sqText)
-    let defaults = yamlValues(in: String(data: input.defaults, encoding: .utf8) ?? "")
+    snap.asciiModeApps = RimePatchText.asciiApps(in: sqText)
+    let defaults = RimePatchText.values(in: String(data: input.defaults, encoding: .utf8) ?? "")
     let wxText = String(data: input.wanxiang, encoding: .utf8) ?? ""
-    let wx = yamlValues(in: wxText)
+    let wx = RimePatchText.values(in: wxText)
     let schemeText = useAlternate ? String(data: input.alternate, encoding: .utf8) ?? "" : wxText
-    let active = useAlternate ? yamlValues(in: schemeText) : wx
+    let active = useAlternate ? RimePatchText.values(in: schemeText) : wx
 
     lazy var fallback = compiledDefaults(in: buildDefText)
     func action(_ key: String) -> AsciiSwitchAction {
@@ -296,10 +346,7 @@ final class RimeConfigManager: Sendable {
     snap.shiftLAction = action("Shift_L")
     snap.shiftRAction = action("Shift_R")
     snap.capsLockAction = action("Caps_Lock")
-    if let v = defaults["menu/page_size"] ?? fallback["page_size"],
-       let n = Int(v) { snap.pageSize = max(3, min(10, n)) }
 
-    snap.pagingKeyPreset = detectPagingPreset(in: schemeText)
     let pairs = FuzzyPinyinPair.decode(active[FuzzyPinyinPair.patchKey])
     snap.canEditFuzzyPinyin = pairs != nil
     snap.fuzzyPinyin = pairs ?? []
@@ -310,42 +357,32 @@ final class RimeConfigManager: Sendable {
     if let v = wx["switches/@5/reset"] { snap.contextReorderEnabled = v == "1" }
     if let v = wx["translator/enable_correction"] { snap.enableCorrection = v == "true" }
     if let v = wx["translator/contextual_suggestions"] { snap.contextualSuggestions = v != "false" }
-    if let n = wx["user_dict_guard/min_commits"].flatMap(Int.init) { snap.userDictGuardMinCommits = n }
     snap.backtickMiddleDot = wx["'punctuator/half_shape/`'"]?.contains("·") == true
     return snap
   }
 
-  // Read after acquiring the writer slot. Another settings save may have
-  // completed while the guide was waiting for packages or system approval.
-  func applyTyping(_ changes: TypingChanges, ready: @escaping @MainActor () async -> Bool) async -> Bool {
+  /// `deferred`: the files are saved, and the input method applies them when it next starts.
+  enum SaveOutcome: Equatable, Sendable { case applied, deferred, failed }
+
+  func save(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil,
+            resetting reset: ResetScope? = nil) async -> SaveOutcome {
     await RimeMutations.shared.run {
-      guard await ready() else { return false }
-      let current = self.loadSnapshot()
-      guard let updated = changes.applying(to: current) else { return false }
-      if updated == current { return true }
       do {
-        let files = try self.patchedFiles(updated, resetting: nil)
-        try await self.commit(files)
-        return true
-      } catch { return false }
+        var files = try self.patchedFiles(snap, resetting: reset)
+        if files.isEmpty && settings == nil { return await self.deploy() ? .applied : .failed }
+        if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
+        if reset == .all {
+          try await self.commitWithSafetyBackup(files, appearance: CandidateAppearance())
+          return .applied
+        }
+        return try await self.commit(files) ? .applied : .deferred
+      } catch { return .failed }
     }
   }
 
   func saveAndReload(_ snap: RimeSettingsSnapshot, replacing settings: AppSettings? = nil,
                      resetting reset: ResetScope? = nil) async -> Bool {
-    await RimeMutations.shared.run {
-      do {
-        var files = try self.patchedFiles(snap, resetting: reset)
-        if files.isEmpty && settings == nil { return await self.deploy() }
-        if let settings { files[self.settingsFile] = try JSONEncoder().encode(settings) }
-        if reset == .all {
-          try await self.commitWithSafetyBackup(files, appearance: CandidateAppearance())
-        } else {
-          try await self.commit(files)
-        }
-        return true
-      } catch { return false }
-    }
+    await save(snap, replacing: settings, resetting: reset) != .failed
   }
 
   private func readText(_ url: URL, fallback: String) throws -> String {
@@ -353,59 +390,50 @@ final class RimeConfigManager: Sendable {
     return try String(contentsOf: url, encoding: .utf8)
   }
 
-  // Resolve all four fallbacks in one pass. A key's first nonempty value wins in its section.
+  // Resolve all three fallbacks in one pass. A key's first nonempty value wins.
   private func compiledDefaults(in text: String) -> [String: String] {
     var values = [String: String]()
-    var menu = Int.max, switches = Int.max
+    var switches = Int.max
     for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
       if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
       let indent = line.prefix { $0 == " " }.count
-      if indent <= menu { menu = trimmed == "menu:" ? indent : .max }
       if indent <= switches { switches = trimmed == "switch_key:" ? indent : .max }
-      guard indent > menu || indent > switches, let colon = trimmed.firstIndex(of: ":") else { continue }
+      guard indent > switches, let colon = trimmed.firstIndex(of: ":") else { continue }
       let key = String(trimmed[..<colon])
-      switch key {
-      case "Shift_L", "Shift_R", "Caps_Lock": guard indent > switches else { continue }
-      case "page_size": guard indent > menu else { continue }
-      default: continue
-      }
-      if values[key] == nil {
-        let value = YAMLScalar.withoutComment(String(trimmed[trimmed.index(after: colon)...]))
-        if !value.isEmpty { values[key] = value }
-        if values.count == 4 { break }
-      }
+      guard ["Shift_L", "Shift_R", "Caps_Lock"].contains(key), values[key] == nil else { continue }
+      let value = YAMLScalar.withoutComment(String(trimmed[trimmed.index(after: colon)...]))
+      if !value.isEmpty { values[key] = value }
+      if values.count == 3 { break }
     }
     return values
   }
 
+  /// Writes `snap.target`'s own file, which need not be the active scheme, so a
+  /// scheme that is still downloading starts with the choices made in the guide.
   private func patchedFiles(_ snap: RimeSettingsSnapshot, resetting reset: ResetScope?) throws -> [URL:Data] {
     let fm = FileManager.default
     let resetAllSchemes = reset == .all
 
-    let current = loadSnapshot()
-    guard resetAllSchemes || snap.target == current.target else { throw CocoaError(.fileWriteUnknown) }
+    let current = snapshot(for: snap.target)
     func changed<T: Equatable>(_ key: KeyPath<RimeSettingsSnapshot, T>) -> Bool {
       reset != nil || snap[keyPath: key] != current[keyPath: key]
     }
 
     let frontend = try readText(frontendConfigURL, fallback: "patch:\n")
     var defaults: [(String, String?)] = []
-    if changed(\.pageSize) { defaults.append(("menu/page_size", String(snap.pageSize))) }
     if changed(\.shiftLAction) { defaults.append(("ascii_composer/switch_key/Shift_L", snap.shiftLAction.rawValue)) }
     if changed(\.shiftRAction) { defaults.append(("ascii_composer/switch_key/Shift_R", snap.shiftRAction.rawValue)) }
     if changed(\.capsLockAction) { defaults.append(("ascii_composer/switch_key/Caps_Lock", snap.capsLockAction.rawValue)) }
+    if reset != nil { defaults.append(RimeDefaults.pageSize) }
     var result: [URL: Data] = [:]
     if !defaults.isEmpty || fm.fileExists(atPath: defaultCustomURL.path) {
       let source = try readText(defaultCustomURL, fallback: "patch:\n")
-      result[defaultCustomURL] = Data(try applying(defaults, to: source).utf8)
+      result[defaultCustomURL] = Data(try RimePatchText.applying(defaults, to: source).utf8)
     }
-    if asciiApps(in: frontend) != snap.asciiModeApps.sorted() {
-      result[frontendConfigURL] = Data(try applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
+    if RimePatchText.asciiApps(in: frontend) != snap.asciiModeApps.sorted() {
+      result[frontendConfigURL] = Data(try RimePatchText.applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
     }
-    let activeScheme: PinyinScheme?
-    if case .scheme(let scheme) = current.target { activeScheme = scheme } else { activeScheme = nil }
-    let usingBundled = current.target == .bundled
 
     func pinyinEdits(_ values: [String: String], bundled: Bool = false) throws -> [(String, String?)] {
       var edits: [(String, String?)] = []
@@ -422,76 +450,47 @@ final class RimeConfigManager: Sendable {
       return edits
     }
 
-    if usingBundled || (resetAllSchemes && fm.fileExists(atPath: bundledCustomURL.path)) {
+    if snap.target == .bundled || (resetAllSchemes && fm.fileExists(atPath: bundledCustomURL.path)) {
       let source = try readText(bundledCustomURL, fallback: "patch:\n")
-      let edits = try pinyinEdits(yamlValues(in: source), bundled: true)
-      if !edits.isEmpty { result[bundledCustomURL] = Data(try applying(edits, to: source).utf8) }
+      let edits = try pinyinEdits(RimePatchText.values(in: source), bundled: true)
+        + (reset != nil ? RimeDefaults.bundledMiddleDot : [])
+      if !edits.isEmpty { result[bundledCustomURL] = Data(try RimePatchText.applying(edits, to: source).utf8) }
     }
 
-    // Patch momonga_ice.custom.yaml when Rime Ice is active (or installed alone, or during full reset if present)
-    let iceInstalled = IcePinyin.isInstalled(at: rimeDir)
-    let wanxiangInstalled = isWanxiangInstalled()
-    let shouldPatchIce = activeScheme == .ice
-      || (activeScheme == nil && !usingBundled && iceInstalled && !wanxiangInstalled)
-      || (resetAllSchemes && (fm.fileExists(atPath: iceCustomURL.path) || iceInstalled))
-    if shouldPatchIce {
-      var iceText = try readText(iceCustomURL, fallback: "patch:\n")
-      var edits = try pinyinEdits(yamlValues(in: iceText))
+    let hasIceCustom = fm.fileExists(atPath: iceCustomURL.path)
+    if snap.target == .scheme(.ice) || (resetAllSchemes && (hasIceCustom || IcePinyin.isInstalled(at: rimeDir))) {
+      let iceText = try readText(iceCustomURL, fallback: "patch:\n")
+      var edits = try pinyinEdits(RimePatchText.values(in: iceText))
       if changed(\.emojiEnabled) {
         edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0"))
       }
-      iceText = try applying(edits, to: iceText)
-      if changed(\.pagingKeyPreset) { iceText = syncPagingBindings(in: iceText, preset: snap.pagingKeyPreset) }
-      if !edits.isEmpty || changed(\.pagingKeyPreset) || fm.fileExists(atPath: iceCustomURL.path) {
-        result[iceCustomURL] = Data(iceText.utf8)
+      if !edits.isEmpty || hasIceCustom {
+        result[iceCustomURL] = Data(try RimePatchText.applying(edits, to: iceText).utf8)
       }
     }
 
-    // Patch wanxiang.custom.yaml only when Wanxiang is active/present (or during full reset if present)
     let hasWanxiangCustom = fm.fileExists(atPath: wanxiangCustomURL.path)
-    let shouldPatchWanxiang = activeScheme == .wanxiang
-      || (activeScheme == nil && !usingBundled && (wanxiangInstalled || hasWanxiangCustom))
-      || (resetAllSchemes && (wanxiangInstalled || hasWanxiangCustom))
-    if shouldPatchWanxiang {
+    if snap.target == .scheme(.wanxiang) || (resetAllSchemes && (isWanxiangInstalled() || hasWanxiangCustom)) {
       var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
       var edits: [(String, String?)] = []
-      if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", snap.emojiEnabled ? "1" : "0")) }
+      if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0")) }
       if changed(\.contextReorderEnabled) { edits.append(("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0")) }
       if changed(\.enableCorrection) { edits.append(("translator/enable_correction", String(snap.enableCorrection))) }
       if changed(\.contextualSuggestions) { edits.append(("translator/contextual_suggestions", String(snap.contextualSuggestions))) }
-      if changed(\.userDictGuardMinCommits) && supportsWordGuard {
-        edits.append(("user_dict_guard/min_commits", String(snap.userDictGuardMinCommits)))
-      }
-      let wxValues = yamlValues(in: wxText)
+      let wxValues = RimePatchText.values(in: wxText)
       edits += try pinyinEdits(wxValues)
-      let oldDot = wxValues["'punctuator/half_shape/`'"]?.contains("·") ?? false
-      if snap.backtickMiddleDot != oldDot {
-        let source = try readText(rimeDir.appendingPathComponent("wanxiang.schema.yaml"), fallback: "")
-        let rawAlphabet = (wxValues["speller/alphabet"]
-          ?? yamlValues(in: source)["alphabet"]
-          ?? "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA1234567890`;/\\")
-          .trimmingCharacters(in: .whitespaces)
-        let alphabet = YAMLScalar.unquote(rawAlphabet)
-        let value = alphabet.replacingOccurrences(of: "`", with: "") + (snap.backtickMiddleDot ? "" : "`")
-        edits.append(("speller/alphabet", "'" + value.replacingOccurrences(of: "'", with: "''") + "'"))
+      if changed(\.backtickMiddleDot) {
+        let schema = try readText(wanxiangSchemaURL, fallback: "")
+        edits += RimeDefaults.wanxiangMiddleDot(snap.backtickMiddleDot,
+                                                alphabet: RimeDefaults.wanxiangAlphabet(custom: wxValues, schema: schema))
       }
-      if snap.backtickMiddleDot {
-        edits.append(("'punctuator/half_shape/`'", "'·'"))
-        edits.append(("'punctuator/full_shape/`'", "'·'"))
-        edits.append(("recognizer/patterns/wanxiang_reverse", "\"\""))
-      } else if oldDot {
-        edits.append(("'punctuator/half_shape/`'", nil))
-        edits.append(("'punctuator/full_shape/`'", nil))
-        edits.append(("recognizer/patterns/wanxiang_reverse", nil))
-      }
-      wxText = try applying(edits, to: wxText)
-      if changed(\.pagingKeyPreset) { wxText = syncPagingBindings(in: wxText, preset: snap.pagingKeyPreset) }
+      wxText = try RimePatchText.applying(edits, to: wxText)
       if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {
         if let patched = try? PinyinScheme.configuringGrammar(in: wxText, installed: false) {
           wxText = patched
         }
       }
-      if !edits.isEmpty || changed(\.pagingKeyPreset) || hasWanxiangCustom {
+      if !edits.isEmpty || hasWanxiangCustom {
         result[wanxiangCustomURL] = Data(wxText.utf8)
       }
     }
@@ -509,7 +508,7 @@ final class RimeConfigManager: Sendable {
     try RimeDirectoryLock.withLock(at: directory, body)
   }
 
-  func deploy() async -> Bool { await request() }
+  func deploy() async -> Bool { await request() == true }
 
   private func validateYAML(_ data: Data, for url: URL) async throws {
     guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else { throw CocoaError(.fileReadCorruptFile) }
@@ -573,8 +572,12 @@ final class RimeConfigManager: Sendable {
     try await commit(files, appearance: appearance)
   }
 
-  private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws {
-    for (url, data) in files where url.pathExtension == "yaml" {
+  /// Returns false when the input method isn't running. Saved files stay in place,
+  /// and the input method deploys them when it starts.
+  @discardableResult
+  private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws -> Bool {
+    // An untouched file is not part of this change. Never let it block the save.
+    for (url, data) in files where url.pathExtension == "yaml" && (try? Data(contentsOf: url)) != data {
       try await validateYAML(data, for: url)
     }
 
@@ -611,11 +614,20 @@ final class RimeConfigManager: Sendable {
     }
 
     var sent = false
+    var deployed = true
     do {
       if let writeError { throw writeError }
       if files.keys.contains(where: { $0.pathExtension == "yaml" }) {
         sent = true
-        guard await deploy() else { throw UpdateArchive.error(L("输入法尚未确认更改", "The input method hasn’t confirmed the changes.")) }
+        switch await request() {
+        case true?: break
+        case nil:
+          // librime compares file times at startup and deploys these changes then.
+          sent = false
+          deployed = false
+        case false?:
+          throw UpdateArchive.error(L("输入法尚未确认更改", "The input method hasn’t confirmed the changes."))
+        }
       }
       // Publish appearance last. A failed atomic write leaves the old preferences
       // intact and rolls back the YAML/settings transaction below.
@@ -648,6 +660,7 @@ final class RimeConfigManager: Sendable {
       if failed { throw UpdateArchive.error(L("恢复原文件失败，请检查备份", "Could not restore original files. Check your backup.")) }
       throw error
     }
+    return deployed
   }
 
   private func triggerSync() -> Bool {
@@ -669,59 +682,6 @@ final class RimeConfigManager: Sendable {
     NSWorkspace.shared.open(rimeDir)
   }
 
-  static let emptyPersonal = "---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n"
-
-  static func integratedDictionary(_ source: String) throws -> String {
-    // Only the YAML header can contain imports. Never tokenize the dictionary body.
-    var rest = source[...]
-    var header: Substring?
-    var inList = false
-    var ended = false
-    var imported = false
-    var listIndent: Substring?
-    while !rest.isEmpty {
-      let line = rest.prefix { !$0.isNewline }
-      if line.trimmingCharacters(in: .whitespaces) == "..." {
-        ended = true
-        break
-      }
-      guard line.endIndex < source.endIndex else { break }
-      rest = source[source.index(after: line.endIndex)...]
-      if line.hasPrefix("import_tables:") {
-        guard header == nil else { throw CocoaError(.fileReadCorruptFile) }
-        header = line
-        inList = true
-      } else if inList {
-        let item = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
-        if item.isEmpty { continue }
-        guard item.hasPrefix("- ") else { inList = false; continue }
-        listIndent = line.prefix { $0 == " " }
-        let name = item.dropFirst().trimmingCharacters(in: .whitespaces)
-        if ["personal", "'personal'", "\"personal\""].contains(name) { imported = true }
-      }
-    }
-    guard ended, let header else { throw CocoaError(.fileReadCorruptFile) }
-    let field = header.dropFirst("import_tables:".count).prefix { $0 != "#" }
-    let value = field.trimmingCharacters(in: .whitespaces)
-    var result = source
-    if value.isEmpty {
-      if imported { return source }
-      let newline = String(source[header.endIndex])
-      result.insert(contentsOf: newline + (listIndent ?? "  ") + "- personal", at: header.endIndex)
-    } else {
-      guard value.first == "[", value.last == "]", let end = field.lastIndex(of: "]") else {
-        throw CocoaError(.fileReadCorruptFile)
-      }
-      let items = value.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
-      if items.split(separator: ",").contains(where: {
-        ["personal", "'personal'", "\"personal\""].contains($0.trimmingCharacters(in: .whitespaces))
-      }) { return source }
-      let separator = items.isEmpty || items.hasSuffix(",") ? "" : ", "
-      result.insert(contentsOf: separator + "personal", at: end)
-    }
-    return result
-  }
-
   func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
     guard root.standardizedFileURL.path == rimeDir.standardizedFileURL.path else { throw CocoaError(.fileWriteNoPermission) }
     try RimeDirectoryLock.withLock(at: root) {
@@ -730,12 +690,17 @@ final class RimeConfigManager: Sendable {
       if !fm.fileExists(atPath: personal.path) {
         // Honour edits made before installing Wanxiang, including an intentionally empty list.
         let settings = (try? JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsFile))) ?? AppSettings()
-        let initial = try personalDictionary(settings.dictationTerms(), existing: nil)
+        let initial = try PersonalDictionary.text(for: settings.dictationTerms(), existing: nil, lookup: phraseReadings)
         try Data(initial.text.utf8).write(to: personal, options: .withoutOverwriting)
+      } else {
+        // Words saved before this scheme arrived now take their readings from its dictionaries.
+        let saved = try String(contentsOf: personal, encoding: .utf8)
+        let refreshed = try PersonalDictionary.refreshed(saved, lookup: phraseReadings)
+        if refreshed != saved { try refreshed.write(to: personal, atomically: true, encoding: .utf8) }
       }
       let file = root.appendingPathComponent(scheme.id + ".dict.yaml")
       let text = try String(contentsOf: file, encoding: .utf8)
-      let result = try Self.integratedDictionary(text)
+      let result = try PersonalDictionary.integrated(text)
       if text != result {
         let previousMtime = (try? fm.attributesOfItem(atPath: file.path)[.modificationDate]) as? Date
         try result.write(to: file, atomically: true, encoding: .utf8)
@@ -747,20 +712,21 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  var supportsWordGuard: Bool {
-    FileManager.default.fileExists(atPath: rimeDir.appendingPathComponent("lua/user_dict_guard.lua").path)
-      && ["wanxiang.custom.yaml", "wanxiang.schema.yaml"].contains { name in
-        let text = try? String(contentsOf: rimeDir.appendingPathComponent(name), encoding: .utf8)
-        return text?.split(separator: "\n").contains { $0.contains("lua_") && $0.contains("user_dict_guard") && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") } == true
-      }
-  }
-
   enum TermSync: Equatable, Sendable {
     case saved(included: Int, skipped: Int, hasScheme: Bool)
+    /// Saved while the input method wasn't running. It loads the words when it starts.
+    case deferred(included: Int)
     case missingValidator, failure
+    /// The pinyin the user typed for a word can't be its reading.
+    case invalidReading
 
     var feedback: (ok: Bool, text: String) {
       switch self {
+      case .invalidReading:
+        return (false, L("拼音没有保存：每个字写一个拼音，用空格隔开，例如 yin hang",
+                         "Pinyin not saved. Write one syllable per character, separated by spaces, e.g. yin hang."))
+      case let .deferred(count):
+        return (true, L("已保存 \(count) 条，将在下次使用小飞鼠时生效", "Saved \(count) \(count == 1 ? "term" : "terms"). They’ll be ready next time you use Momonga."))
       case .missingValidator:
         return (false, L("请先安装小飞鼠输入法，再同步词典", "Install Momonga Input Method before syncing."))
       case .failure:
@@ -778,17 +744,34 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  func syncTermsToPersonalDict(_ terms: [String]) async -> TermSync {
+  /// Writes `terms` into the personal dictionary. `readings` holds pinyin the user typed, by
+  /// word; a nil reading returns the word to the one from the dictionaries.
+  func syncTermsToPersonalDict(_ terms: [String], readings: [String: String?] = [:]) async -> TermSync {
     await RimeMutations.shared.run {
-      do { return try await self.writeTerms(terms) }
+      do { return try await self.writeTerms(terms, readings: readings) }
       catch { return FileManager.default.isExecutableFile(atPath: self.imeBinPath) ? .failure : .missingValidator }
     }
   }
 
-  private func writeTerms(_ terms: [String]) async throws -> TermSync {
+  /// The pinyin a word has in the personal dictionary.
+  func personalReading(for term: String) -> PersonalDictionary.Reading? {
+    guard let word = PersonalDictionary.clean(term),
+          let text = try? String(contentsOf: personalDictURL, encoding: .utf8) else { return nil }
+    return PersonalDictionary.readings(in: text)[word]
+  }
+
+  /// Phrase lists that give a word its reading: 万象's, then 雾凇's. Not the tables of
+  /// single characters or of common mistakes: a lone character keeps its most common reading.
+  func phraseReadings(_ phrases: Set<String>) -> [String: String] {
+    let files = ["dicts/jichu", "dicts/diming", "dicts/mingren", "dicts/yiren", "momonga_ice/cn_dicts/base",
+                 "momonga_ice/cn_dicts/ext", "momonga_ice/cn_dicts/tencent", "momonga_ice/cn_dicts/others"]
+    return PersonalDictionary.readings(of: phrases, in: files.map { rimeDir.appendingPathComponent($0 + ".dict.yaml") })
+  }
+
+  private func writeTerms(_ terms: [String], readings: [String: String?]) async throws -> TermSync {
     let existingOnDisk = FileManager.default.fileExists(atPath: personalDictURL.path)
       ? try String(contentsOf: personalDictURL, encoding: .utf8) : nil
-    let output = try personalDictionary(terms, existing: existingOnDisk)
+    let output = try PersonalDictionary.text(for: terms, existing: existingOnDisk, changes: readings, lookup: phraseReadings)
     var changes = [URL: Data]()
     var hasScheme = false
     if output.text != existingOnDisk { changes[personalDictURL] = Data(output.text.utf8) }
@@ -797,58 +780,13 @@ final class RimeConfigManager: Sendable {
       guard FileManager.default.fileExists(atPath: main.path) else { continue }
       hasScheme = true
       let text = try String(contentsOf: main, encoding: .utf8)
-      let integrated = try Self.integratedDictionary(text)
+      let integrated = try PersonalDictionary.integrated(text)
       if integrated != text { changes[main] = Data(integrated.utf8) }
     }
-    if !changes.isEmpty { try await commit(changes) }
-    return .saved(included: output.count, skipped: terms.count - output.count, hasScheme: hasScheme)
-  }
-
-  private func personalDictionary(_ terms: [String], existing existingOnDisk: String?) throws -> (text: String, count: Int) {
-    let baseText = existingOnDisk ?? Self.emptyPersonal
-
-    var rawLines = baseText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-    if rawLines.last == "" {
-      rawLines.removeLast()
-    }
-
-    let beginIdx = rawLines.firstIndex { $0.trimmingCharacters(in: .whitespaces) == Self.managedBlockBegin }
-    let endIdx: Int? = beginIdx.flatMap { start in
-      guard start + 1 < rawLines.count else { return nil }
-      return rawLines[(start + 1)...].firstIndex { $0.trimmingCharacters(in: .whitespaces) == Self.managedBlockEnd }
-    }
-
-    let prefixLines: [String]
-    let suffixLines: [String]
-    let hasManagedBlock: Bool
-    if let begin = beginIdx, let end = endIdx {
-      prefixLines = Array(rawLines[..<begin])
-      suffixLines = Array(rawLines[(end + 1)...])
-      hasManagedBlock = true
-    } else {
-      prefixLines = rawLines
-      suffixLines = []
-      hasManagedBlock = false
-    }
-
-    let outsideWords = extractDictWords(from: prefixLines + suffixLines)
-    var seenManaged = Set<String>()
-    var managedEntries: [String] = []
-
-    for term in terms {
-      let clean = term
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .replacingOccurrences(of: "\t", with: " ")
-      guard !clean.contains(where: \.isNewline), !clean.isEmpty, !outsideWords.contains(clean), !seenManaged.contains(clean) else { continue }
-      guard let code = rimeCode(for: clean) else { continue }
-      seenManaged.insert(clean)
-      managedEntries.append("\(clean)\t\(code)\t1000")
-    }
-
-    guard beginIdx == nil || endIdx != nil else { throw CocoaError(.fileReadCorruptFile) }
-    if !hasManagedBlock && managedEntries.isEmpty { return (baseText, 0) }
-    let block = managedEntries.isEmpty ? [] : [Self.managedBlockBegin] + managedEntries + [Self.managedBlockEnd]
-    return ((prefixLines + block + suffixLines).joined(separator: "\n") + "\n", managedEntries.count)
+    let deployed = changes.isEmpty ? true : try await commit(changes)
+    let skipped = terms.count - output.count
+    if !deployed && skipped == 0 { return .deferred(included: output.count) }
+    return .saved(included: output.count, skipped: skipped, hasScheme: hasScheme)
   }
 
   private var autoSyncPauseFile: URL { rimeDir.appendingPathComponent(".momonga-auto-sync-paused") }
@@ -1068,7 +1006,7 @@ final class RimeConfigManager: Sendable {
     guard let text = try? String(contentsOf: main, encoding: .utf8), !text.isEmpty,
           fm.fileExists(atPath: rimeDir.appendingPathComponent("custom_phrase.dict.yaml").path),
           fm.fileExists(atPath: personalDictURL.path),
-          (try? Self.integratedDictionary(text)) == text else { return false }
+          (try? PersonalDictionary.integrated(text)) == text else { return false }
     return items.contains { $0.hasSuffix(".dict.yaml") }
   }
 
@@ -1079,467 +1017,5 @@ final class RimeConfigManager: Sendable {
       .runningApplications(withBundleIdentifier: Self.imkBundleID)
       .first(where: { !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == expectedPath })?
       .processIdentifier
-  }
-
-  // MARK: - Line-preserving YAML patch helpers
-
-  private func isPatchHeaderLine(_ line: String) -> Bool {
-    guard line.hasPrefix("patch:") else { return false }
-    let rest = line.dropFirst("patch:".count).trimmingCharacters(in: .whitespaces)
-    return rest.isEmpty || rest.hasPrefix("#")
-  }
-
-  private func isEmptyPatchHeaderLine(_ line: String) -> Bool {
-    guard line.hasPrefix("patch:") else { return false }
-    let rest = YAMLScalar.withoutComment(String(line.dropFirst("patch:".count)))
-    return rest == "{}"
-  }
-
-  /// Detects existing child indentation under `patch:` (e.g. 2 or 4 spaces), defaulting to 2 spaces.
-  private func patchChildIndent(in lines: [String]) -> String {
-    guard let patchIdx = lines.firstIndex(where: { isPatchHeaderLine($0) }) else { return "  " }
-    for idx in lines.indices.dropFirst(patchIdx + 1) {
-      let line = lines[idx]
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-      let spaces = line.prefix { $0 == " " }.count
-      if spaces == 0 { break }
-      return String(repeating: " ", count: spaces)
-    }
-    return "  "
-  }
-
-  private func patchBlockRange(in lines: [String]) -> Range<Int>? {
-    guard let patchIdx = lines.firstIndex(where: { isPatchHeaderLine($0) }) else { return nil }
-    let start = patchIdx + 1
-    for i in start..<lines.count {
-      let line = lines[i]
-      if line.hasPrefix(" ") || line.hasPrefix("\t") { continue }
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      if !trimmed.isEmpty && !trimmed.hasPrefix("#") { return start..<i }
-    }
-    return start..<lines.count
-  }
-
-  // Rime accepts slash paths and nested patch maps, including additive maps.
-  // Never interpret a field inside a preset or an unrelated map as active.
-  private struct PatchKeys {
-    static let maps: Set<String> = ["style", "style/+", "menu", "menu/+", "status_icon", "status_icon/+"]
-    private var section: String?
-    private var childIndent: Int?
-
-    mutating func resolve(_ raw: String, value: Substring) -> String {
-      if raw.hasPrefix("app_options/") { section = nil; return raw }
-      let indent = raw.prefix(while: { $0 == " " }).count
-      let name = raw.dropFirst(indent)
-      if name.isEmpty || name.first == "#" { return raw }
-      if indent > 0 && section == nil { return raw }
-      let key = name.trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
-      if indent == 0 {
-        section = nil
-        childIndent = nil
-        if Self.maps.contains(key) {
-          let tail = value.drop(while: { $0.isWhitespace })
-          if tail.isEmpty || tail.first == "#" { section = String(key.prefix { $0 != "/" }) }
-          return key
-        }
-        if key == FuzzyPinyinPair.patchKey || key.hasPrefix("switches/@") { return key }
-        if key.hasPrefix("style/") || key == "menu/page_size" ||
-            key == "status_icon/show" || key == "show_notifications_when" { return key }
-      } else if let section {
-        if childIndent == nil { childIndent = indent }
-        if indent == childIndent { return section + "/" + key }
-      }
-      return raw
-    }
-  }
-
-  private func asciiApps(in text: String) -> [String] {
-    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-    guard let range = patchBlockRange(in: lines) else { return [] }
-    let indent = patchChildIndent(in: lines)
-    var apps = Set<String>()
-    for line in lines[range] where line.hasPrefix(indent) {
-      let raw = line.dropFirst(indent.count)
-      guard raw.first != " ", let colon = raw.firstIndex(of: ":"),
-            let (id, enabled) = asciiMode(String(raw[..<colon]), raw[raw.index(after: colon)...]) else { continue }
-      if enabled { apps.insert(id) } else { apps.remove(id) }
-    }
-    return apps.sorted()
-  }
-
-  private func yamlValues(in text: String) -> [String: String] {
-    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-    let range = patchBlockRange(in: lines)
-    let indent = range == nil ? " " : patchChildIndent(in: lines)
-    var values = [String: String]()
-    var paths = PatchKeys()
-    for index in range ?? lines.indices {
-      let line = lines[index]
-      guard line.hasPrefix(indent), let colon = line.firstIndex(of: ":") else { continue }
-      let key = String(line[..<colon].dropFirst(indent.count))
-      // Patch assignments use last-write wins. A plain schema uses the first nested match.
-      let name = range == nil ? String(key.drop(while: { $0.isWhitespace }))
-        : paths.resolve(key, value: line[line.index(after: colon)...])
-      if name.isEmpty || name.first == " " || name.first == "#" { continue }
-      if range == nil && values[name] != nil { continue }
-      values[name] = YAMLScalar.withoutComment(String(line[line.index(after: colon)...]))
-    }
-    return values
-  }
-
-  // Apply a transaction in one pass, preserving the first occurrence of a key and
-  // the insertion order produced by prepending each missing key to the map.
-  private func applying(_ changes: [(String, String?)], to text: String, asciiApps: [String]? = nil) throws -> String {
-    if changes.isEmpty && asciiApps == nil { return text }
-    let edits = Dictionary(uniqueKeysWithValues: changes)
-    let editsMenu = edits.keys.contains("menu/page_size")
-    let newline = (editsMenu || asciiApps != nil) && text.contains("\r\n") ? "\r\n" : "\n"
-    var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-    // Appending a second patch key can silently shadow the user's entire map.
-    let headers = lines.filter { $0.hasPrefix("patch:") || $0.hasPrefix("\"patch\":") || $0.hasPrefix("'patch':") }
-    guard headers.count <= 1, headers.allSatisfy({ isPatchHeaderLine($0) || isEmptyPatchHeaderLine($0) }) else {
-      throw CocoaError(.fileReadCorruptFile)
-    }
-    if let empty = lines.firstIndex(where: isEmptyPatchHeaderLine) {
-      let suffix = lines[empty].drop(while: { $0 != "#" })
-      lines[empty] = suffix.isEmpty ? "patch:" : "patch: " + suffix
-    }
-    if !lines.contains(where: isPatchHeaderLine) { lines.insert("patch:", at: 0) }
-    guard let range = patchBlockRange(in: lines) else { return text }
-    let indent = patchChildIndent(in: lines)
-    let apps = Set((asciiApps ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-    var missing = apps
-    var seen = Set<String>()
-    var paths = PatchKeys()
-    var groups = Set<String>()
-    var updated = try lines[range].compactMap { line -> String? in
-      guard line.hasPrefix(indent), let colon = line.firstIndex(of: ":") else { return line }
-      let key = paths.resolve(String(line[..<colon].dropFirst(indent.count)), value: line[line.index(after: colon)...])
-      if editsMenu && (key == "menu" || key == "menu/+") {
-        let value = YAMLScalar.withoutComment(String(line[line.index(after: colon)...]))
-        guard value.isEmpty || value == "{}" else { throw CocoaError(.fileReadCorruptFile) }
-        groups.insert(line)
-      }
-      if asciiApps != nil, key.first != " ", let (app, enabled) = asciiMode(key, line[line.index(after: colon)...]) {
-        if missing.remove(app) != nil { return "\(indent)app_options/\(app)/ascii_mode: true" }
-        return enabled || apps.contains(app) ? nil : line
-      }
-      guard let value = edits[key] else { return line }
-      guard seen.insert(key).inserted, let value else { return nil }
-      return "\(line[..<colon]): \(value)"
-    }
-    let added = changes.reversed().compactMap { key, value -> String? in
-      guard !seen.contains(key), let value else { return nil }
-      return "\(indent)\(key): \(value)"
-    }
-    let rules = missing.sorted().map { "\(indent)app_options/\($0)/ascii_mode: true" }
-    // A "menu:" map replaces earlier "menu/..." patches. Add missing paths
-    // after the last parent map and keep an emptied map from becoming null.
-    var insertion = 0
-    if !groups.isEmpty {
-      for header in updated.indices where groups.contains(updated[header]) {
-        insertion = insertionIndex(in: updated, after: header, indent: indent.count)
-        if insertion == header + 1, let colon = updated[header].firstIndex(of: ":") {
-          let end = updated[header].index(after: colon)
-          if YAMLScalar.withoutComment(String(updated[header][end...])).isEmpty {
-            updated[header].insert(contentsOf: " {}", at: end)
-          }
-        }
-      }
-    }
-    updated.insert(contentsOf: added + rules, at: insertion)
-    if !updated.contains(where: { !YAMLScalar.withoutComment($0).isEmpty }) {
-      // Removing the last app rule must leave a valid Rime patch map.
-      let header = range.lowerBound - 1
-      let end = lines[header].index(lines[header].startIndex, offsetBy: "patch:".count)
-      lines[header].insert(contentsOf: " {}", at: end)
-    }
-    lines.replaceSubrange(range, with: updated)
-    return lines.joined(separator: newline)
-  }
-
-  /// Keep trailing blank lines, comments and the next top-level map in place.
-  private func insertionIndex(in lines: [String], after header: Int, indent: Int = 0) -> Int {
-    var position = header + 1
-    for i in lines.indices.dropFirst(position) {
-      let line = lines[i]
-      let text = line.trimmingCharacters(in: .whitespaces)
-      if text.isEmpty || text.hasPrefix("#") { continue }
-      if line.prefix(while: { $0.isWhitespace }).count <= indent { break }
-      position = i + 1
-    }
-    return position
-  }
-
-  private func asciiMode(_ key: String, _ value: Substring) -> (String, Bool)? {
-    let name = key.trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
-    let prefix = "app_options/", suffix = "/ascii_mode"
-    guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return nil }
-    let id = name.dropFirst(prefix.count).dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
-    guard !id.isEmpty, !id.contains("/"),
-          let enabled = Bool(YAMLScalar.value(String(value)).lowercased()) else { return nil }
-    return (id, enabled)
-  }
-
-  // MARK: - Paging key bindings helpers (wanxiang.custom.yaml)
-
-  private func detectPagingPreset(in text: String) -> RimePagingKeyPreset {
-    let lines = text.components(separatedBy: "\n")
-    var hasArrows = false
-    var hasCommaPeriod = false
-    var hasBrackets = false
-    var hasTab = false
-
-    for line in lines {
-      let t = line.trimmingCharacters(in: .whitespaces)
-      guard !t.hasPrefix("#"), t.contains("Page_Down") else { continue }
-      if t.contains("accept: Down") { hasArrows = true }
-      if t.contains("accept: period") { hasCommaPeriod = true }
-      if t.contains("accept: bracketright") { hasBrackets = true }
-      if t.contains("accept: Tab") { hasTab = true }
-    }
-    if hasArrows { return .arrows }
-    if hasCommaPeriod { return .commaPeriod }
-    if hasBrackets { return .brackets }
-    if hasTab { return .tab }
-    return .minusEqualOnly
-  }
-
-  private func isManagedPagingLine(_ line: String) -> Bool {
-    let t = line.trimmingCharacters(in: .whitespaces)
-    guard t.hasPrefix("- "), t.contains("when: has_menu") else { return false }
-    let downMatch = t.contains("send: Page_Down") && (
-      t.contains("accept: Down") || t.contains("accept: period") ||
-      t.contains("accept: bracketright") || t.contains("accept: Tab")
-    )
-    let upMatch = t.contains("send: Page_Up") && (
-      t.contains("accept: Up") || t.contains("accept: comma") ||
-      t.contains("accept: bracketleft") || t.contains("accept: Shift+Tab")
-    )
-    return downMatch || upMatch
-  }
-
-  private func pagingLines(for preset: RimePagingKeyPreset, itemIndent: String) -> [String] {
-    switch preset {
-    case .arrows:
-      return [
-        "\(itemIndent)- {when: has_menu, accept: Down, send: Page_Down}",
-        "\(itemIndent)- {when: has_menu, accept: Up, send: Page_Up}",
-      ]
-    case .commaPeriod:
-      return [
-        "\(itemIndent)- {when: has_menu, accept: period, send: Page_Down}",
-        "\(itemIndent)- {when: has_menu, accept: comma, send: Page_Up}",
-      ]
-    case .brackets:
-      return [
-        "\(itemIndent)- {when: has_menu, accept: bracketright, send: Page_Down}",
-        "\(itemIndent)- {when: has_menu, accept: bracketleft, send: Page_Up}",
-      ]
-    case .tab:
-      return [
-        "\(itemIndent)- {when: has_menu, accept: Tab, send: Page_Down}",
-        "\(itemIndent)- {when: has_menu, accept: Shift+Tab, send: Page_Up}",
-      ]
-    case .minusEqualOnly:
-      return []
-    }
-  }
-
-  private func syncPagingBindings(in text: String, preset: RimePagingKeyPreset) -> String {
-    let hadTrailingNewline = text.hasSuffix("\n")
-    var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-    if hadTrailingNewline, lines.last == "" { lines.removeLast() }
-
-    if let headerIdx = lines.firstIndex(where: {
-      let t = $0.trimmingCharacters(in: .whitespaces)
-      return t == "key_binder/bindings/+:" || (t.hasPrefix("key_binder/bindings/+:") && YAMLScalar.withoutComment(String(t.dropFirst("key_binder/bindings/+:".count))).isEmpty)
-    }) {
-      let headerPrefix = String(lines[headerIdx].prefix { $0 == " " || $0 == "\t" })
-      let headerIndent = headerPrefix.count
-      var endIdx = headerIdx + 1
-      var preserved: [String] = []
-      var detectedItemIndent: String?
-      while endIdx < lines.count {
-        let l = lines[endIdx]
-        let t = l.trimmingCharacters(in: .whitespaces)
-        if t.isEmpty {
-          // Consume blank line only if a list item follows at >= headerIndent; otherwise stop before section break.
-          var lookahead = endIdx + 1
-          while lookahead < lines.count && lines[lookahead].trimmingCharacters(in: .whitespaces).isEmpty {
-            lookahead += 1
-          }
-          if lookahead < lines.count {
-            let nextLine = lines[lookahead]
-            let nextTrim = nextLine.trimmingCharacters(in: .whitespaces)
-            let nextIndent = nextLine.prefix { $0 == " " || $0 == "\t" }.count
-            if (nextIndent > headerIndent || (nextIndent == headerIndent && nextTrim.hasPrefix("-"))) && nextTrim.hasPrefix("-") {
-              preserved.append(l)
-              endIdx += 1
-              continue
-            }
-          }
-          break
-        }
-        let indent = l.prefix { $0 == " " || $0 == "\t" }.count
-        // Only consume lines belonging to this list: deeper-indented items/comments,
-        // or same-indent `- ` sequence items. Never swallow outer 0/2-space comments!
-        let belongsToList = indent > headerIndent || (indent == headerIndent && t.hasPrefix("-"))
-        if belongsToList {
-          if detectedItemIndent == nil && t.hasPrefix("-") {
-            detectedItemIndent = String(l.prefix { $0 == " " || $0 == "\t" })
-          }
-          if !isManagedPagingLine(l) {
-            preserved.append(l)
-          }
-          endIdx += 1
-        } else {
-          break
-        }
-      }
-      let itemIndent = detectedItemIndent ?? (headerPrefix + "  ")
-      let newItems = pagingLines(for: preset, itemIndent: itemIndent)
-      let hasNonCommentPreserved = preserved.contains {
-        let t = $0.trimmingCharacters(in: .whitespaces)
-        return !t.isEmpty && !t.hasPrefix("#")
-      }
-      if !hasNonCommentPreserved && newItems.isEmpty {
-        lines.removeSubrange(headerIdx..<endIdx)
-      } else {
-        let combined = preserved + newItems
-        lines.replaceSubrange((headerIdx + 1)..<endIdx, with: combined)
-      }
-    } else if preset != .minusEqualOnly {
-      if let empty = lines.firstIndex(where: { isEmptyPatchHeaderLine($0) }) {
-        lines[empty] = "patch:"
-      }
-      if lines.firstIndex(where: { isPatchHeaderLine($0) }) == nil {
-        lines.insert("patch:", at: 0)
-      }
-      let indent = patchChildIndent(in: lines)
-      let newItems = pagingLines(for: preset, itemIndent: indent + "  ")
-      if let patchIdx = lines.firstIndex(where: { isPatchHeaderLine($0) }) {
-        lines.insert(contentsOf: ["\(indent)key_binder/bindings/+:"] + newItems, at: insertionIndex(in: lines, after: patchIdx))
-      }
-    }
-
-    let result = lines.joined(separator: "\n")
-    return hadTrailingNewline ? result + "\n" : result
-  }
-
-  // MARK: - Personal dictionary helpers
-
-  private func extractDictWords(from lines: [String]) -> Set<String> {
-    var words = Set<String>()
-    let startIdx: Int
-    if let endMarker = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "..." }) {
-      startIdx = endMarker + 1
-    } else {
-      startIdx = 0
-    }
-    var inFrontMatter = false
-    for line in lines[startIdx...] {
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      if trimmed == "---" {
-        inFrontMatter = true
-        continue
-      }
-      if trimmed == "..." {
-        inFrontMatter = false
-        continue
-      }
-      if inFrontMatter || trimmed.isEmpty || trimmed.hasPrefix("#") {
-        continue
-      }
-      if let first = trimmed.split(separator: "\t", maxSplits: 1).first {
-        let word = String(first).trimmingCharacters(in: .whitespaces)
-        if !word.isEmpty {
-          words.insert(word)
-        }
-      }
-    }
-    return words
-  }
-
-  private func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
-    let v = scalar.value
-    return (0x4E00...0x9FFF).contains(v)
-      || (0x3400...0x4DBF).contains(v)
-      || (0x20000...0x2A6DF).contains(v)
-      || (0x2A700...0x2B73F).contains(v)
-      || (0x2B740...0x2B81F).contains(v)
-      || (0x2B820...0x2CEAF).contains(v)
-      || (0xF900...0xFAFF).contains(v)
-      || (0x2F800...0x2FA1F).contains(v)
-  }
-
-  private func rimeCode(for term: String) -> String? {
-    let hasCJK = term.unicodeScalars.contains(where: isCJKScalar)
-    if !hasCJK {
-      // Pure ASCII / Latin terms: strip diacritics and keep lowercase ASCII letters (e.g. ChatGPT -> chatgpt, Café -> cafe).
-      let base = term.applyingTransform(.stripDiacritics, reverse: false) ?? term
-      let code = base.lowercased().filter { $0.isASCII && $0.isLetter }
-      return code.isEmpty ? nil : code
-    }
-
-    // Chinese or mixed Chinese+English terms: segment contiguous CJK vs non-CJK runs so
-    // CJK syllables and ASCII tokens are cleanly space-separated with only lowercase [a-z].
-    var tokens: [String] = []
-    var segment = ""
-    var segmentIsCJK: Bool? = nil
-
-    func flushSegment() {
-      guard !segment.isEmpty, let isCJK = segmentIsCJK else { return }
-      let converted: String
-      if isCJK {
-        let latin = segment.applyingTransform(.toLatin, reverse: false) ?? segment
-        // Normalize Mandarin ü (NFD `u` + U+0308 + optional tone mark) to Rime's `v` at the scalar level before stripping tones.
-        let scalars = Array(latin.decomposedStringWithCanonicalMapping.unicodeScalars)
-        var vScalars = String.UnicodeScalarView()
-        var i = 0
-        while i < scalars.count {
-          if (scalars[i] == "u" || scalars[i] == "U"),
-             i + 1 < scalars.count, scalars[i + 1].value == 0x0308 {
-            vScalars.append("v")
-            i += 2
-          } else {
-            vScalars.append(scalars[i])
-            i += 1
-          }
-        }
-        let vNormalized = String(vScalars)
-        converted = vNormalized.applyingTransform(.stripDiacritics, reverse: false) ?? vNormalized
-      } else {
-        converted = segment.applyingTransform(.stripDiacritics, reverse: false) ?? segment
-      }
-
-      var current = ""
-      for scalar in converted.lowercased().unicodeScalars {
-        if scalar.value >= 97 && scalar.value <= 122 {
-          current.unicodeScalars.append(scalar)
-        } else if !current.isEmpty {
-          tokens.append(current)
-          current = ""
-        }
-      }
-      if !current.isEmpty {
-        tokens.append(current)
-      }
-      segment = ""
-    }
-
-    for scalar in term.unicodeScalars {
-      let cjk = isCJKScalar(scalar)
-      if let prev = segmentIsCJK, prev != cjk {
-        flushSegment()
-      }
-      segmentIsCJK = cjk
-      segment.unicodeScalars.append(scalar)
-    }
-    flushSegment()
-
-    let code = tokens.joined(separator: " ")
-    return code.isEmpty ? nil : code
   }
 }

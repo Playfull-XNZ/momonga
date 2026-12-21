@@ -30,8 +30,8 @@ enum Properties {
             for body in ["", "小飞鼠\txiao fei shu\t1", "import_tables: []\n...\n- personal"] {
               let tail = ["other:", "  - personal", "...", body].joined(separator: nl)
               let source = "---" + nl + "import_tables:" + list + " # 🐿" + nl + tail
-              let once = try RimeConfigManager.integratedDictionary(source)
-              let twice = try RimeConfigManager.integratedDictionary(once)
+              let once = try PersonalDictionary.integrated(source)
+              let twice = try PersonalDictionary.integrated(once)
               precondition(once == twice && once.hasSuffix(tail), "Non-idempotent import: \(source)")
               precondition((once == source) == already, "Wrong import scope: \(source)")
               if !already {
@@ -176,7 +176,7 @@ enum Properties {
         let patch = overrides.indices.filter { mask & (1 << $0) != 0 }.map { "  " + overrides[$0] }
         try Data((["patch:"] + patch).joined(separator: nl).utf8).write(to: custom)
         let s = reader.loadSnapshot()
-        precondition(s.pageSize == (mask & 1 != 0 ? 5 : 9) && s.appearance == first)
+        precondition(s.appearance == first)
         precondition(s.shiftLAction == (mask & 2 != 0 ? .clear : .inlineAscii))
         precondition(s.shiftRAction == (mask & 4 != 0 ? .noop : .clear))
         precondition(s.capsLockAction == (mask & 8 != 0 ? .commitText : .noop))
@@ -270,18 +270,20 @@ enum Properties {
       precondition(fresh == draft && manager.loadSnapshot() == fresh)
       precondition((try? untouched.map(contents)) == before, "Pinyin edits changed unrelated settings or pinned Shift defaults")
 
-      // A setup window can outlive a scheme change. Its draft must not be applied to either scheme.
-      var stale = draft
-      stale.fuzzyPinyin = [.inIng]
-      stale.shiftRAction = .noop
+      // Settings for a scheme that isn't active, such as one still downloading, go
+      // to its own file only. The active scheme and the shared files stay as they were.
       for next in samples where next.target != sample.target {
         try activate(next.id)
-        let accepted = await manager.saveAndReload(stale)
-        precondition(!accepted && (try? contents(id)) == written && (try? untouched.map(contents)) == before,
-                     "A stale pinyin draft survived the switch from \(id) to \(next.id)")
+        var other = manager.snapshot(for: sample.target)
+        precondition(other.target == sample.target && other.asciiPunctuation && other.canEditFuzzyPinyin)
+        other.fuzzyPinyin = [.inIng]
+        let accepted = await manager.saveAndReload(other)
+        precondition(accepted && manager.snapshot(for: sample.target).fuzzyPinyin == [.inIng])
+        precondition((try? untouched.map(contents)) == before, "Settings for \(id) changed \(next.id)")
       }
       try activate(id)
-      precondition(manager.loadSnapshot() == fresh)
+      let back = await manager.saveAndReload(draft)
+      precondition(back && manager.loadSnapshot() == fresh)
       let disabled = await manager.saveAndReload(initial)
       let restored = try contents(id)
       precondition(disabled && !restored.contains("speller/algebra/+") && restored.contains(unrelated))
@@ -480,15 +482,15 @@ enum Properties {
     for suffix in ["", "/+"] {
       try Data("patch:\n  menu\(suffix):\n    alternative_select_keys: abc\n  other: 1\n".utf8).write(to: defaults)
       var draft = manager.loadSnapshot()
-      draft.pageSize = 4
+      draft.capsLockAction = .noop
       precondition(draft.isAppearanceAtDefault && independent.saveAppearance(chosen))
       let saved = await manager.saveAndReload(draft)
       let menu = try String(contentsOf: defaults, encoding: .utf8)
       precondition(saved && menu.contains("  menu\(suffix):\n    alternative_select_keys: abc\n"))
-      precondition(menu.contains("  menu/page_size: 4\n  other: 1\n"))
+      precondition(menu.contains("  ascii_composer/switch_key/Caps_Lock: noop\n") && menu.contains("  other: 1\n"))
       precondition(manager.loadSnapshot().appearance == chosen)
       precondition(independent.saveAppearance(CandidateAppearance()))
-      precondition(manager.loadSnapshot().pageSize == 4)
+      precondition(manager.loadSnapshot().capsLockAction == .noop)
       precondition((try? Data(contentsOf: theme)) == Data(legacy.utf8))
     }
 
@@ -499,10 +501,10 @@ enum Properties {
     })
     let failed = await failing.saveAndReload(stock, resetting: .all)
     let previous = manager.loadSnapshot()
-    precondition(!failed && previous.appearance == chosen && previous.pageSize == 4)
+    precondition(!failed && previous.appearance == chosen && previous.capsLockAction == .noop)
     let full = await manager.saveAndReload(stock, resetting: .all)
     let fresh = manager.loadSnapshot()
-    precondition(full && fresh.isAppearanceAtDefault && fresh.pageSize == 7 && fresh.asciiModeApps.isEmpty)
+    precondition(full && fresh.isAppearanceAtDefault && fresh.capsLockAction != .noop && fresh.asciiModeApps.isEmpty)
     let source = try String(contentsOf: theme, encoding: .utf8)
     precondition(source.contains("capsule: false") && source.contains("'style/capsule_width': 550"))
 

@@ -21,37 +21,15 @@ enum SetupProperties {
         precondition(plan.action(active: active, installed: true) == (active == target ? .proceed : .activate))
       }
     }
-    for scheme in PinyinScheme.allCases {
-      var original = RimeSettingsSnapshot()
-      original.target = .scheme(scheme)
-      var edit = original
-      edit.shiftLAction = .noop
-      edit.fuzzyPinyin = [.an, .en]
-      let patch = TypingChanges(original, edit)
-      var current = original
-      current.pageSize = 9
-      current.shiftRAction = .clear
-      let result = patch.applying(to: current)!
-      precondition(result.pageSize == 9 && result.shiftLAction == .noop && result.shiftRAction == .clear)
-      precondition(result.fuzzyPinyin == [.an, .en] && patch.applying(to: result) == result)
-      current.target = .bundled
-      precondition(patch.applying(to: current) == nil)
-    }
     let root = home.appendingPathComponent("setup-offline")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let config = RimeConfigManager(home: root, request: { true })
-    let ice = config.setupSnapshot(for: .ice)
-    let base = config.setupSnapshot(for: .wanxiang)
+    let ice = config.snapshot(for: .scheme(.ice))
+    let base = config.snapshot(for: .scheme(.wanxiang))
+    precondition(ice.target == .scheme(.ice) && base.target == .scheme(.wanxiang))
     precondition(ice.emojiEnabled && ice.shiftLAction == .inlineAscii && ice.shiftRAction == .commitText)
-    precondition(!base.emojiEnabled && base.shiftLAction == .commitCode && base.shiftRAction == .commitCode)
-    // Editing the right key after navigating back must preserve an earlier
-    // pending left-key change and leave the scheme's other defaults alone.
-    var edit = ice
-    edit.shiftLAction = .noop
-    var draft = TypingGuideDraft(ice, pending: TypingChanges(ice, edit))
-    precondition(!draft.hasChanges && draft.settings.shiftLAction == .noop)
-    draft.settings.shiftRAction = .clear
-    precondition(draft.changes.left == .noop && draft.changes.right == .clear && draft.changes.emoji == nil)
+    // A 万象 still downloading shows the settings its first install adds.
+    precondition(base.emojiEnabled && base.backtickMiddleDot && base.shiftLAction == .commitCode && base.shiftRAction == .commitCode)
     let events = WanxiangUpdateManager.OfflineUpdates()
     events.running = false
     events.enabled = false
@@ -80,6 +58,49 @@ enum SetupProperties {
     manager.cancelSetup(.ice)
     await late?.value
     precondition(manager.pendingScheme == nil && deployments == 1)
+    try await defaultScheme(home)
+  }
+
+  // The guide starts 万象 on a Mac without a scheme and without 鼠须管. Choosing it isn't
+  // installing it: the download, the installation and switching to it report separately, and
+  // nothing is deployed before the input method is ready, so the built-in pinyin keeps working.
+  private static func defaultScheme(_ home: URL) async throws {
+    typealias Progress = WanxiangUpdateManager.SchemeProgress
+    let root = home.appendingPathComponent("setup-default")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let events = WanxiangUpdateManager.OfflineUpdates()
+    events.startsWithWanxiang = false
+    events.enabled = false
+    var deployments = 0
+    events.packages = { _ in [] }
+    // 鼠须管 would pick up a scheme installed into the folder it shares.
+    events.squirrelApp = root.appendingPathComponent("Squirrel.app")
+    let shared = WanxiangUpdateManager(root: root, offline: events)
+    precondition(shared.squirrelApp != nil && shared.startDefaultScheme() == nil && shared.pendingScheme == nil)
+    events.squirrelApp = nil
+    let manager = WanxiangUpdateManager(root: root, offline: events)
+    precondition(manager.progress(of: .wanxiang) == Progress())
+    await manager.startDefaultScheme()?.value
+    precondition(manager.pendingScheme == .wanxiang && manager.activeScheme == nil && deployments == 0)
+    precondition(manager.progress(of: .wanxiang) == Progress(download: .done, install: .waiting))
+    precondition(manager.progress(of: .ice) == Progress() && manager.startDefaultScheme() == nil)
+
+    var during: Progress?
+    events.deploy = { during = manager.progress(of: .wanxiang); throw CocoaError(.fileWriteUnknown) }
+    events.enabled = true
+    await manager.resumeSetup()?.value
+    guard case .running = during?.install, case .failed = manager.progress(of: .wanxiang).install else {
+      preconditionFailure("A failed installation must say so")
+    }
+    precondition(manager.pendingScheme == .wanxiang && !manager.progress(of: .wanxiang).inUse)
+
+    events.deploy = { deployments += 1 }
+    await manager.resumeSetup()?.value
+    precondition(deployments == 1 && manager.pendingScheme == nil && manager.activeScheme == .wanxiang)
+    precondition(manager.progress(of: .wanxiang) == Progress(download: .done, install: .done, inUse: true))
+    precondition(manager.startDefaultScheme() == nil)
+    let chosen = WanxiangUpdateManager(root: root, offline: WanxiangUpdateManager.OfflineUpdates())
+    precondition(chosen.startDefaultScheme() == nil && chosen.pendingScheme == nil)
   }
 
   private static func systemApproval(_ home: URL) async throws {
@@ -229,6 +250,8 @@ enum SetupProperties {
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
   }
 
+  // Settings an earlier version left implicit come from the scheme's own file. 恢复默认
+  // gives what a new install starts with, in every scheme, and keeps keys it doesn't manage.
   private static func defaultsAndReset(_ home: URL) async throws {
     let fm = FileManager.default
     for scheme in PinyinScheme.allCases {
@@ -238,7 +261,6 @@ enum SetupProperties {
       try fm.createDirectory(at: build, withIntermediateDirectories: true)
       try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
                                 withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
-      let page = scheme == .ice ? 5 : 6
       let left = scheme == .ice ? "inline_ascii" : "commit_code"
       let right = scheme == .ice ? "commit_text" : "commit_code"
       let yaml = """
@@ -250,50 +272,31 @@ enum SetupProperties {
           Shift_R: \(right)
           Caps_Lock: clear
       menu:
-        page_size: \(page)
+        page_size: 6
       """
       try Data(yaml.utf8).write(to: build.appendingPathComponent("default.yaml"))
       try Data().write(to: build.appendingPathComponent(scheme.id + ".schema.yaml"))
       let config = RimeConfigManager(home: local, request: { true })
       let offline = WanxiangUpdateManager.OfflineUpdates()
       offline.enabled = false
-      offline.typingConfig = config
       let manager = WanxiangUpdateManager(root: local, offline: offline)
       let c = DictationCoordinator(testRimeConfig: config, testUpdates: manager)
-      let clean = c.rimeDraft
-      precondition(clean.pageSize == page && clean.capsLockAction == .clear && c.isInputMethodAtDefault)
-      precondition(config.setupSnapshot(for: scheme) == clean)
+      let before = c.rimeDraft
+      precondition(before.capsLockAction == .clear && !c.isInputMethodAtDefault)
+      precondition(config.snapshot(for: .scheme(scheme)) == before)
       let custom = rime.appendingPathComponent("default.custom.yaml")
-      try Data("patch:\n  menu/page_size: 9\n  ascii_composer/switch_key/Shift_L: noop\n  ascii_composer/switch_key/Caps_Lock: commit_code\n  unrelated: keep\n".utf8).write(to: custom)
+      try Data("patch:\n  menu/page_size: 6\n  ascii_composer/switch_key/Shift_L: noop\n  ascii_composer/switch_key/Caps_Lock: commit_code\n  unrelated: keep\n".utf8).write(to: custom)
       c.refreshSystemStatus()
-      precondition(!c.isInputMethodAtDefault)
-      var queued = clean
-      queued.shiftLAction = .clear
-      queued.asciiPunctuation.toggle()
-      await manager.saveTyping(TypingChanges(clean, queued))?.value
+      precondition(c.rimeDraft.shiftLAction == .noop && !c.isInputMethodAtDefault)
+      // An edit still waiting to be saved gives way to the reset.
+      c.rimeDraft.asciiPunctuation.toggle()
       let ok = await c.resetInputMethodToDefaults()
-      precondition(ok && c.rimeDraft == clean && c.isInputMethodAtDefault)
-      precondition(manager.pendingTyping == nil && WanxiangUpdateManager(root: local, offline: offline).pendingTyping == nil)
-      let after = try String(contentsOf: custom, encoding: .utf8)
-      precondition(after.contains("unrelated: keep"))
-
-      // A later manual Shift choice wins. Still apply the unrelated held punctuation edit.
-      await manager.saveTyping(TypingChanges(clean, queued))?.value
-      c.rimeDraft.shiftLAction = .noop
-      let deployed = await c.deployRimeDraft()
-      precondition(deployed && manager.pendingTyping?.left == nil && manager.pendingTyping?.punctuation == true)
-      offline.enabled = true
-      let reopened = WanxiangUpdateManager(root: local, offline: offline)
-      var readyChecks = 0
-      // The IME becomes busy between the initial check and acquiring the writer.
-      reopened.inputMethodReady = {
-        readyChecks += 1
-        return readyChecks != 3
-      }
-      await reopened.resumeSetup()?.value
-      for _ in 0..<300 where reopened.pendingTyping != nil { try await Task.sleep(for: .milliseconds(10)) }
-      let applied = config.loadSnapshot()
-      precondition(readyChecks > 3 && applied.shiftLAction == .noop && applied.asciiPunctuation && reopened.pendingTyping == nil)
+      let reset = c.rimeDraft
+      precondition(ok && c.isInputMethodAtDefault && !c.isBusyForRestart && config.loadSnapshot() == reset)
+      precondition([reset.shiftLAction, reset.shiftRAction, reset.capsLockAction] == [.commitCode, .commitCode, .commitCode])
+      precondition(reset.emojiEnabled && !reset.asciiPunctuation && (scheme == .ice || reset.backtickMiddleDot))
+      let after = RimePatchText.values(in: try String(contentsOf: custom, encoding: .utf8))
+      precondition(after["unrelated"] == "keep" && after["menu/page_size"] == "9")
     }
   }
 
@@ -307,10 +310,6 @@ enum SetupProperties {
     let manager = WanxiangUpdateManager(root: root, offline: offline)
     await manager.useScheme(.ice, includeGrammar: false)?.value
     precondition(manager.pendingScheme == nil && manager.lastSchemeFeedback?.ok == false)
-    var edit = RimeSettingsSnapshot()
-    edit.shiftLAction = .noop
-    await manager.saveTyping(TypingChanges(RimeSettingsSnapshot(), edit))?.value
-    precondition(manager.pendingTyping == nil && manager.lastSchemeFeedback?.ok == false)
     try FileManager.default.removeItem(at: blocked)
     await manager.useScheme(.ice, includeGrammar: false)?.value
     precondition(manager.pendingScheme == .ice && manager.lastSchemeFeedback == nil)
@@ -337,16 +336,11 @@ enum SetupProperties {
       offline.enabled = false
       let manager = WanxiangUpdateManager(root: root, offline: offline)
       await manager.useScheme(.wanxiang, includeGrammar: true)?.value
-      let base = RimeSettingsSnapshot()
-      var edit = base
-      edit.shiftLAction = .noop
-      offline.typingConfig = RimeConfigManager(home: root, request: { false })
-      await manager.saveTyping(TypingChanges(base, edit))?.value
       var downloads = 0
       offline.download = { _ in downloads += 1; throw URLError(.notConnectedToInternet) }
       offline.enabled = true
       await manager.resumeSetup()?.value
-      precondition(manager.pendingScheme == nil && manager.pendingGrammar && manager.pendingTyping != nil && downloads == 1)
+      precondition(manager.pendingScheme == nil && manager.pendingGrammar && downloads == 1)
       let failure = manager.lastSchemeFeedback?.text ?? ""
       precondition(failure.contains(cancel ? "offline" : "网络已断开") && failure.contains(CloudUpdateKind.wanxiangGrammar.title))
       precondition(!failure.contains("NSURLErrorDomain"))
@@ -355,10 +349,10 @@ enum SetupProperties {
       precondition(restored.pendingGrammar == !cancel)
       offline.download = { _ in downloads += 1 }
       await restored.resumeSetup()?.value
-      precondition(downloads == (cancel ? 1 : 2) && !restored.pendingGrammar && restored.pendingTyping != nil)
+      precondition(downloads == (cancel ? 1 : 2) && !restored.pendingGrammar)
       precondition(!WanxiangUpdateManager(root: root, offline: offline).pendingGrammar)
     }
-    print("Setup: newer keys win, cancellation failures visible, grammar retry independent of typing")
+    print("Setup: cancellation failures visible, grammar retry independent of the scheme")
   }
   private static func resumeGuide() throws {
     for step in GuideStep.allCases {

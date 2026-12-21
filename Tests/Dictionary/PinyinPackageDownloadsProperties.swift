@@ -37,8 +37,8 @@ enum PinyinPackageDownloadsProperties {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let source = root.appendingPathComponent("fixture")
-    for kind in [CloudUpdateKind.wanxiangSchema, .wanxiangDicts, .icePinyin] {
-      let count = kind == .wanxiangDicts ? 24 : 8
+    for kind in [CloudUpdateKind.wanxiangSchema, .icePinyin] {
+      let count = 8
       try Data(repeating: 7, count: count).write(to: source)
       fixture.assets[kind] = RemoteAssetInfo(versionLabel: kind.rawValue, updatedAt: nil,
         downloadURL: URL(string: "https://example.invalid/" + kind.rawValue)!,
@@ -50,21 +50,22 @@ enum PinyinPackageDownloadsProperties {
     var states: [PinyinScheme: [Downloads.State]] = [:]
     downloads.onChange = { states[$0, default: []].append($1) }
 
-    // A metadata timeout is retried. A permanent second-file failure preserves the schema.
-    fixture.failure = (.wanxiangDicts, .badServerResponse)
+    // A metadata timeout is retried. A permanent failure is reported once and a retry downloads again.
+    // V2-T5-8: 万象 is the pinned base alone.
+    fixture.failure = (.wanxiangSchema, .badServerResponse)
     let first = downloads.start(.wanxiang)
     precondition(downloads.start(.wanxiang) == first)
     do { _ = try await first.value; preconditionFailure() }
     catch let error as URLError { precondition(error.code == .badServerResponse) }
-    precondition(fixture.lookups == 2 && fixture.transfers == [.wanxiangSchema: 1, .wanxiangDicts: 1])
+    precondition(fixture.lookups == 2 && fixture.transfers == [.wanxiangSchema: 1])
     guard case .failed = states[.wanxiang]?.last else { preconditionFailure() }
     fixture.failure = nil
     states.removeAll()
     let completed = try await downloads.start(.wanxiang).value
-    precondition(completed.count == 2 && fixture.transfers == [.wanxiangSchema: 1, .wanxiangDicts: 2])
-    precondition(states[.wanxiang] == [.fetching(nil), .fetching(0.25), .fetching(0.625), .fetching(0.99), .ready])
+    precondition(completed.map(\.0) == [.wanxiangSchema] && fixture.transfers == [.wanxiangSchema: 2])
+    precondition(states[.wanxiang] == [.fetching(nil), .fetching(0.5), .fetching(0.99), .ready])
     _ = try await downloads.start(.wanxiang).value
-    precondition(fixture.lookups == 4 && fixture.transfers == [.wanxiangSchema: 1, .wanxiangDicts: 2])
+    precondition(fixture.lookups == 4 && fixture.transfers == [.wanxiangSchema: 2])
 
     // A broken network has a finite retry budget and produces one terminal notification.
     fixture.failure = (.icePinyin, .networkConnectionLost)

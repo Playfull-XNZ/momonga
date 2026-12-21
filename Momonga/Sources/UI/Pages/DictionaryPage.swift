@@ -6,6 +6,10 @@ struct DictionaryPage: View {
   @State private var query = ""
   @State private var syncing = false
   @State private var confirmReset = false
+  @State private var addingMany = false
+  @State private var manyTerms = ""
+  @State private var readingTerm: String?
+  @State private var reading = ""
   @FocusState private var fieldFocused: Bool
 
   enum VocabularyUsage { case disabled, cloudControl, local, pinyinOnly }
@@ -37,11 +41,16 @@ struct DictionaryPage: View {
       title: L("个人词典", "Personal Dictionary"),
       subtitle: pageSubtitle
     ) {
-      Button(L("恢复默认…", "Reset…")) {
-        confirmReset = true
+      HStack(spacing: 8) {
+        Button(L("批量添加…", "Add Several…")) {
+          addingMany = true
+        }
+        Button(L("恢复默认…", "Reset…")) {
+          confirmReset = true
+        }
+        .disabled(terms == AppSettings.defaultPersonalTerms)
       }
       .controlSize(.small)
-      .disabled(terms == AppSettings.defaultPersonalTerms)
     } content: {
       Card {
         HStack(spacing: 10) {
@@ -95,7 +104,7 @@ struct DictionaryPage: View {
           } else {
             FlowLayout(spacing: 6, lineSpacing: 7) {
               ForEach(filtered, id: \.self) { term in
-                TermChip(term: term) { remove(term) }
+                TermChip(term: term, onEditReading: { editReading(term) }) { remove(term) }
               }
             }
             .padding(.horizontal, Metrics.rowInset)
@@ -175,6 +184,47 @@ struct DictionaryPage: View {
         "Replaces the current dictionary with the default terms and removes any terms you have added."
       ))
     }
+    .alert(L("修改拼音", "Edit Pinyin"), isPresented: Binding(
+      get: { readingTerm != nil },
+      set: { if !$0 { readingTerm = nil } }
+    ), presenting: readingTerm) { term in
+      TextField(L("例如 yin hang", "e.g. yin hang"), text: $reading)
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("保存", "Save")) { coordinator.setTermReading(reading, for: term) }
+    } message: { term in
+      Text(L("“\(term)”的拼音，每个字的拼音用空格隔开。留空则自动生成。",
+             "Pinyin for “\(term)”, one syllable per character, separated by spaces. Leave it empty to use the automatic one."))
+    }
+    .sheet(isPresented: $addingMany) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text(L("批量添加", "Add Several Terms")).font(.headline)
+        Text(L("每行一个词。已有的词会跳过。", "One term per line. Terms already in the list are skipped."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+        TextEditor(text: $manyTerms)
+          .font(.system(size: 13))
+          .frame(width: 360, height: 200)
+          .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.cardBorder))
+        HStack {
+          Spacer()
+          Button(L("取消", "Cancel"), role: .cancel) { addingMany = false }
+            .keyboardShortcut(.cancelAction)
+          Button(L("添加", "Add")) {
+            withAnimation(.snappy) { _ = coordinator.addPersonalTerms(manyTerms) }
+            manyTerms = ""
+            addingMany = false
+          }
+          .keyboardShortcut(.defaultAction)
+          .disabled(manyTerms.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+      .padding(20)
+    }
+  }
+
+  private func editReading(_ term: String) {
+    reading = coordinator.termReading(term)?.code ?? ""
+    readingTerm = term
   }
 
   private func matches(_ saved: String, _ term: String) -> Bool {
@@ -205,6 +255,7 @@ struct DictionaryPage: View {
 
 private struct TermChip: View {
   let term: String
+  let onEditReading: () -> Void
   let onRemove: () -> Void
   @State private var hovering = false
   @State private var hoveringRemove = false
@@ -248,6 +299,7 @@ private struct TermChip: View {
     .animation(.easeOut(duration: 0.12), value: hovering)
     .animation(.easeOut(duration: 0.12), value: hoveringRemove)
     .contextMenu {
+      Button(L("修改拼音…", "Edit Pinyin…"), action: onEditReading)
       Button(L("移除“\(term)”", "Remove “\(term)”"), role: .destructive, action: onRemove)
     }
   }

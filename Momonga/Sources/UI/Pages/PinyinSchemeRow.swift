@@ -75,7 +75,7 @@ struct PinyinSchemeRow: View {
       return L("下载未完成", "Incomplete")
     case nil: break
     }
-    return scheme == .ice ? L("未安装 · 约 16 MB", "Not installed · ~16 MB") : L("未安装 · 约 48 MB", "Not installed · ~48 MB")
+    return scheme == .ice ? L("未安装 · 约 16 MB", "Not installed · ~16 MB") : L("未安装 · 约 26 MB", "Not installed · ~26 MB")
   }
 
   private var isSchemeBusy: Bool {
@@ -151,17 +151,9 @@ struct PinyinSchemeRow: View {
           grammarToggle.padding(.leading, 38)
         }
       }
-      if updater.pendingScheme == nil, !isSchemeBusy {
-        HStack {
-          if updater.lastSchemeFeedback?.ok == false && (updater.pendingTyping != nil || updater.pendingGrammar) {
-            Button(L("重试", "Retry")) { updater.retrySetup() }
-          }
-          if updater.pendingTyping != nil && (updater.waitingForIdle || updater.lastSchemeFeedback?.ok == false || !canApply) {
-            Button(L("取消待应用的按键设置", "Cancel Pending Typing Changes")) {
-              updater.replacePendingTyping(with: nil)
-            }
-          }
-        }.controlSize(.small)
+      if updater.pendingScheme == nil, !isSchemeBusy, updater.pendingGrammar,
+         updater.lastSchemeFeedback?.ok == false {
+        Button(L("重试", "Retry")) { updater.retrySetup() }.controlSize(.small)
       }
       if let issue = updater.setupStorageError {
         ResultLine(ok: false, text: issue)
@@ -217,11 +209,11 @@ struct PinyinSchemeRow: View {
         ? L("适合日常高频输入", "Recommended for daily typing")
         : L("适合轻量输入", "For a smaller download"),
       benefit: wanxiang
-        ? L("支持上下文学习、拼音纠错及每日词库更新。", "Includes contextual learning, typo correction, and daily dictionary updates.")
+        ? L("词库更全，支持上下文联想，词库可以更新。", "A larger dictionary with contextual suggestions. You can update it.")
         : L("支持全拼、中英混输和 Emoji。", "Supports full Pinyin, English words, and emoji."),
       tradeoff: wanxiang
         ? L("无需额外模型即可使用，也可增强长句预测。", "Works on its own. Add a grammar model for longer sentences.")
-        : L("词库版本固定，无每日更新和上下文联想。", "No daily dictionary updates or contextual suggestions."),
+        : L("词库版本固定，不能更新，也没有上下文联想。", "The dictionary is fixed, with no updates or contextual suggestions."),
       selected: selection == scheme
     ) { select(scheme) }
   }
@@ -391,8 +383,8 @@ struct PinyinSchemeRow: View {
 
   private var applyDisabledHelp: String {
     if !canApply {
-      return L("请先启用输入法并完成未保存的更改。",
-               "Enable the input method and apply any pending changes first.")
+      return L("请先启用输入法，并等听写结束。",
+               "Enable the input method and wait for dictation to finish first.")
     }
     if updater.isChecking && canInstallGrammar {
       return L("正在检查更新，请稍候。", "Checking for updates. Please wait.")

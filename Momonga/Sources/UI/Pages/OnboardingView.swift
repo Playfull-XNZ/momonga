@@ -146,7 +146,7 @@ struct OnboardingView: View {
       if step != .practice { tryItFocused = false }
       refreshStatuses()
       if step == .typing {
-        typing = TypingGuideDraft(coordinator.rimeDraft, target: updater.pendingScheme, pending: updater.pendingTyping)
+        typing = TypingGuideDraft(coordinator.rimeDraft, target: updater.pendingScheme)
       }
     }
     .onDisappear(perform: cancelPendingAction)
@@ -178,11 +178,7 @@ struct OnboardingView: View {
                 L("输入 nihao 后轻按 Shift，你希望发生什么？",
                   "What should happen when you tap Shift after typing nihao?"))
         TypingGuide(settings: $typing.settings)
-          .disabled(coordinator.applyingConfiguration || coordinator.isRimeDraftDirty)
-        if coordinator.isRimeDraftDirty && !coordinator.applyingConfiguration {
-          hint("info.circle", L("“拼音与按键”里有待应用的更改。继续将保留这些更改。",
-                                "Pinyin & Keys has pending edits. Continue to keep them for later."))
-        }
+          .disabled(coordinator.applyingConfiguration)
       }
     case .dictation:
       VStack(spacing: 34) {
@@ -571,11 +567,14 @@ struct OnboardingView: View {
       }
       route.advance()
     case .typing where typing.hasChanges:
-      guard updater.saveTyping(typing.changes) != nil else {
-        error = updater.setupStorageError
-        return
+      let choices = typing
+      pendingAction = Task {
+        let saved = await coordinator.saveTyping(choices)
+        guard !Task.isCancelled, nav.showOnboarding, step == .typing else { return }
+        pendingAction = nil
+        if saved { route.advance() }
+        else { error = L("未能保存输入习惯，请再试一次。", "Couldn’t save your typing preferences. Try again.") }
       }
-      route.advance()
     case .microphone:
       switch coordinator.micAuthStatus {
       case .authorized:

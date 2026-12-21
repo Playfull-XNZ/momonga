@@ -68,19 +68,6 @@ extension AppSettings {
   func effectiveEngine(modelReady: (String) -> Bool, appleReady: (String) -> Bool) -> ASRProviderKind {
     asrProvider == .qwenMLX && !modelReady(qwenModelID) && appleReady(appleSpeechLocale) ? .appleSpeech : asrProvider
   }
-
-  var requiredSpeechAccounts: [KeychainAccount] {
-    switch asrProvider {
-    case .doubao:
-      return doubaoAuthMode == .apiKey
-        ? [doubaoAccount(.doubaoApiKey)]
-        : [doubaoAccount(.doubaoAppKey), doubaoAccount(.doubaoAccessKey)]
-    case .dashscopeRealtime: return [dashscopeAccount]
-    case .openAICompatible:
-      return openAIASRPreset.requiresAPIKey || compatibleASRAccount == .invalid ? [compatibleASRAccount] : []
-    case .appleSpeech, .qwenMLX: return []
-    }
-  }
 }
 
 extension DictationCoordinator {

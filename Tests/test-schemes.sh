@@ -5,9 +5,25 @@ frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" 
 work="$(mktemp -d /private/tmp/momonga-schemes.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{shared,user,log,home,tmp}
+# New installs with the real pinned schemes, set up by Momonga's own code from the
+# cached assets the continuous-input suite uses.
+MOMONGA_TEST_ASSETS="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}" \
+  bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
-clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/schemes.c \
-  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/schemes"
+for probe in schemes defaults; do
+  clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
+    "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
+done
+(
+  cd "$work/new"
+  for root in new-base:wanxiang new-ice:momonga_ice new-bundled:luna_pinyin_simp; do
+    mkdir "${root%%:*}-run" "${root%%:*}-run/log"
+    ln -s "$frameworks/../SharedSupport" "${root%%:*}-run/shared"
+    mv "${root%%:*}" "${root%%:*}-run/user"
+    echo "New install: ${root#*:}"
+    (cd "${root%%:*}-run" && "$work/defaults" "${root#*:}") 2>"$work/log/defaults" || { cat "$work/log/defaults" >&2; exit 1; }
+  done
+)
 swiftc -parse-as-library Momonga/Sources/FuzzyPinyin.swift Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
 cd "$work"
 printf 'config_version: "1"\nschema_list: [{schema: wanxiang}]\n' > shared/default.yaml
@@ -64,6 +80,15 @@ switch_scheme() {
 check deploy wanxiang 万象
 switch_scheme momonga_ice 万向 202501010001
 switch_scheme wanxiang 万象 202501010002
+
+# V2-T5-2: Momonga saves while the input method is not running. Its startup
+# check must deploy the newer file without an explicit deployment request.
+# librime only looks for files newer than its last build, so use a later time.
+printf 'patch:\n  schema_list: [{schema: momonga_ice}]  # Momonga\n' > user/default.custom.yaml
+touch -t "$(date -v+2M +%Y%m%d%H%M)" user/default.custom.yaml
+check launch momonga_ice 万向
+check restart momonga_ice 万向
+switch_scheme wanxiang 万象 202501010004
 
 # Exercise the compiled prism, not only the YAML or a regex simulation.
 for scheme in wanxiang momonga_ice; do

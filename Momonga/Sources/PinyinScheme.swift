@@ -16,8 +16,8 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
     if installed { return [.switchScheme] }
     switch self {
     case .ice: return [.icePinyin]
-    case .wanxiang:
-      return [.wanxiangSchema, .wanxiangDicts] + (downloadGrammar ? [.wanxiangGrammar] : [])
+    // The pinned base brings its own dictionaries. Newer daily ones are an update the user asks for.
+    case .wanxiang: return [.wanxiangSchema] + (downloadGrammar ? [.wanxiangGrammar] : [])
     }
   }
 

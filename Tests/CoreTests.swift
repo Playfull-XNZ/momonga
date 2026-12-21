@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 final class Sink: ASRSession {
   var onPartialText: ((String) -> Void)?
@@ -228,38 +229,35 @@ enum CoreTests {
     precondition(!FileManager.default.fileExists(atPath: file.path))
     for _ in 0..<100 where settings.isBusyForRestart { try await Task.sleep(for: .milliseconds(10)) }
     precondition(!settings.isBusyForRestart && manager.loadSnapshot().appearance.capsuleWidth == 600)
-    settings.rimeDraft.pageSize = 9
     settings.rimeDraft.appearance.fontPoint = 18
     settings.rimeDraft.appearance.mode = .dark
     settings.rimeDraft.appearance.accent = .yellow
     settings.rimeDraft.appearance.glass = .dense
     settings.rimeDraft.appearance.shape = .rounded
     settings.refreshSystemStatus()
-    precondition(settings.isRimeDraftDirty && settings.rimeDraft.pageSize == 9)
-    precondition(manager.loadSnapshot().appearance.fontPoint == 18 && manager.loadSnapshot().pageSize == initial.pageSize)
+    precondition(!settings.isRimeDraftDirty && manager.loadSnapshot().appearance.fontPoint == 18)
     precondition(settings.testHUDStyle == manager.loadSnapshot().appearance)
     let restarted = DictationCoordinator(testRimeConfig: manager)
     precondition(restarted.testHUDStyle == settings.rimeDraft.appearance)
     settings.rimeDraft.appearance.capsuleWidth = 312
     let reset = await settings.resetAppearanceToDefaults()
-    precondition(reset && settings.isAppearanceAtDefault && settings.isRimeDraftDirty && settings.rimeDraft.pageSize == 9)
+    precondition(reset && settings.isAppearanceAtDefault && !settings.isRimeDraftDirty)
     precondition(settings.testHUDStyle == CandidateAppearance())
     settings.rimeDraft.appearance.capsuleWidth = 353
-    settings.revertRimeDraft()
-    precondition(!settings.isRimeDraftDirty && settings.rimeDraft.appearance.capsuleWidth == 353)
-    precondition(manager.loadSnapshot() == settings.rimeDraft && !settings.isBusyForRestart)
+    precondition(settings.flushAppearance() && settings.rimeDraft.appearance.capsuleWidth == 353)
+    precondition(manager.loadSnapshot() == settings.rimeDraft && manager.loadSnapshot().target == initial.target)
+    precondition(!settings.isBusyForRestart)
     precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Library/Rime").path))
 
-    // A failed atomic write must restore the previously displayed value, without losing a keyboard edit.
+    // A failed atomic write must restore the previously displayed value.
     try FileManager.default.removeItem(at: file)
     try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
-    settings.rimeDraft.pageSize = 5
     settings.rimeDraft.appearance.capsuleWidth = 411
     precondition(!settings.flushAppearance() && settings.storageError != nil)
-    precondition(settings.rimeDraft.appearance.capsuleWidth == 353 && settings.rimeDraft.pageSize == 5)
+    precondition(settings.rimeDraft.appearance.capsuleWidth == 353)
     precondition(settings.testHUDStyle == settings.rimeSnapshot.appearance)
     precondition(!settings.isBusyForRestart)
-    print("Live appearance edits, draft isolation, reset and failed save recovery passed")
+    print("Live appearance edits, reset and failed save recovery passed")
   }
 
   private static func verifyShortcutSettings() throws {
@@ -381,6 +379,28 @@ enum CoreTests {
     let invalid = await manager.saveAndReload(settings)
     precondition(!invalid)
     try good.write(to: theme)
+    // V2-T5-2: installed but not running. Keep the change instead of rolling it
+    // back. The input method deploys newer files when it starts.
+    let idle = RimeConfigManager(home: home)
+    settings.asciiModeApps = ["org.test.idle"]
+    let deferred = await idle.save(settings)
+    precondition(deferred == .deferred && idle.loadSnapshot().asciiModeApps == ["org.test.idle"])
+    // V2-T5-1: an older version could leave a bare "patch:", which is null rather
+    // than a map and fails validation. It must not block saving another file, and
+    // an edited file keeps a valid map. A replaced key takes its nested value along.
+    try Data("patch:\n".utf8).write(to: schema)
+    settings.asciiModeApps = ["org.test.bare"]
+    let besideBare = await manager.saveAndReload(settings)
+    precondition(besideBare && manager.loadSnapshot().asciiModeApps == ["org.test.bare"])
+    let emptied = try RimePatchText.applying([("a", nil)], to: "patch:\n  a: 1\n")
+    let untouched = try RimePatchText.applying([], to: "patch:\n")
+    precondition(emptied == "patch: {}\n" && untouched == "patch: {}\n")
+    let nested = try RimePatchText.applying([("'punctuator/half_shape/`'", "'·'")],
+                                            to: "patch:\n  'punctuator/half_shape/`':\n    commit: '`'\n\n  other: 1\n")
+    precondition(nested == "patch:\n  'punctuator/half_shape/`': '·'\n\n  other: 1\n")
+    try Data(updated.utf8).write(to: schema)
+    try good.write(to: theme)
+    settings.asciiModeApps = ["org.test.first"]
     let base = "---\nname: wanxiang\nimport_tables:\n  - dicts/zi\n..."
     try Data(base.utf8).write(to: main)
     try manager.integratePinyin(at: root, scheme: .wanxiang)
@@ -391,11 +411,11 @@ enum CoreTests {
     let defaults = try String(contentsOf: dict, encoding: .utf8)
     precondition(defaults.components(separatedBy: "小飞鼠\txiao fei shu\t1000\n").count == 2)
     precondition(defaults.components(separatedBy: "Momonga\tmomonga\t1000\n").count == 2)
-    let windows = try RimeConfigManager.integratedDictionary(base.replacingOccurrences(of: "\n", with: "\r\n"))
+    let windows = try PersonalDictionary.integrated(base.replacingOccurrences(of: "\n", with: "\r\n"))
     precondition(windows == integrated.replacingOccurrences(of: "\n", with: "\r\n"))
-    let flow = try RimeConfigManager.integratedDictionary("---\nname: wanxiang\nimport_tables: [dicts/zi]\n...")
+    let flow = try PersonalDictionary.integrated("---\nname: wanxiang\nimport_tables: [dicts/zi]\n...")
     precondition(flow == "---\nname: wanxiang\nimport_tables: [dicts/zi, personal]\n...")
-    let flowAgain = try RimeConfigManager.integratedDictionary(flow)
+    let flowAgain = try PersonalDictionary.integrated(flow)
     precondition(flowAgain == flow)
     // Verify Mandarin ü -> v normalization in personal dictionary codes and CRLF asciiModeApps loading.
     let umlautCount = await manager.syncTermsToPersonalDict(["旅游", "绿联", "女士"])
@@ -409,7 +429,7 @@ enum CoreTests {
     precondition(manager.loadSnapshot().asciiModeApps == ["com.apple.Terminal"])
     try savedThemeBeforeCRLF.write(to: theme)
     let existing = base + "\nMomonga\tmomonga\t400\n"
-    let customized = try RimeConfigManager.integratedDictionary(existing)
+    let customized = try PersonalDictionary.integrated(existing)
     precondition(customized.contains("Momonga\tmomonga\t400\n") && !customized.contains("Momonga\tmomonga\t1000"))
     let withoutName = AppSettings.defaultPersonalTerms.filter { $0 != "Momonga" }
     let count = await manager.syncTermsToPersonalDict(withoutName)
@@ -424,7 +444,7 @@ enum CoreTests {
     let rollback = await failing.syncTermsToPersonalDict([])
     precondition(rollback == .failure && (try? Data(contentsOf: dict)) == added)
     let removed = await manager.syncTermsToPersonalDict([])
-    let empty = Data(RimeConfigManager.emptyPersonal.utf8)
+    let empty = Data(PersonalDictionary.empty.utf8)
     precondition(removed == .saved(included: 0, skipped: 0, hasScheme: true) && (try? Data(contentsOf: dict)) == empty)
     let none = await manager.syncTermsToPersonalDict(["🙂", "123"])
     let mixed = await manager.syncTermsToPersonalDict(["中文Mac", "test", "🙂", "123", "test", "bad\nrecord"])
@@ -445,7 +465,6 @@ enum CoreTests {
     try Data(contentsOf: dict).write(to: home.appendingPathComponent("removed.dict.yaml"))
     precondition((try? Data(contentsOf: main)) == Data(integrated.utf8))
     try Data(contentsOf: main).write(to: home.appendingPathComponent("integrated.dict.yaml"))
-    precondition(!manager.supportsWordGuard)
 
     // An Ice-only installation can add and delete shared terms without seeding Wanxiang.
     let ice = root.appendingPathComponent("momonga_ice.dict.yaml")
@@ -465,16 +484,19 @@ enum CoreTests {
       .write(to: buildDir.appendingPathComponent("momonga_ice.schema.yaml"))
     // Verify Ice-only loadSnapshot reads compiled defaults and writes momonga_ice.custom.yaml without creating wanxiang.custom.yaml.
     var iceSnap = manager.loadSnapshot()
-    precondition(iceSnap.pageSize == 8 && iceSnap.shiftLAction == .commitCode)
+    precondition(iceSnap.shiftLAction == .commitCode)
     iceSnap.emojiEnabled = false
-    iceSnap.pagingKeyPreset = .commaPeriod
     let savedIce = await manager.saveAndReload(iceSnap)
     precondition(savedIce)
     precondition(FileManager.default.fileExists(atPath: iceCustom.path))
     precondition(!FileManager.default.fileExists(atPath: schema.path))
     let reloadedIce = manager.loadSnapshot()
-    precondition(!reloadedIce.emojiEnabled && reloadedIce.pagingKeyPreset == .commaPeriod)
+    precondition(!reloadedIce.emojiEnabled)
     await verifyTypingGuide(home)
+    try await verifyInputAutoSave(home)
+    try await verifyNewInstall(home)
+    try await verifyPersonalReadings(home)
+    try verifySquirrel(home)
 
     // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
@@ -496,7 +518,7 @@ enum CoreTests {
     let savedDefaultBefore4Space = try? Data(contentsOf: root.appendingPathComponent("default.custom.yaml"))
     let savedWanxiangBefore4Space = try? Data(contentsOf: schema)
     let fourSpaceTheme = "patch:\n    style/font_point: 15\n    style/font_point: 17\n    app_options/com.apple.Terminal/ascii_mode: true\n"
-    let fourSpaceDefault = "patch:\n    menu/page_size: 6\n"
+    let fourSpaceDefault = "patch:\n    menu/page_size: 6\n    ascii_composer/switch_key/Caps_Lock: noop\n"
     let doubleQuotedWx = "patch:\n    speller/alphabet: \"abc123`;/\\\\\"\n"
     try Data(fourSpaceTheme.utf8).write(to: theme)
     try Data(fourSpaceDefault.utf8).write(to: root.appendingPathComponent("default.custom.yaml"))
@@ -504,7 +526,7 @@ enum CoreTests {
     try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
     try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
     var fourSpaceSnap = manager.loadSnapshot()
-    precondition(fourSpaceSnap.appearance.fontPoint == 19 && fourSpaceSnap.pageSize == 6 && fourSpaceSnap.asciiModeApps == ["com.apple.Terminal"])
+    precondition(fourSpaceSnap.appearance.fontPoint == 19 && fourSpaceSnap.capsLockAction == .noop && fourSpaceSnap.asciiModeApps == ["com.apple.Terminal"])
     fourSpaceSnap.appearance.fontPoint = 20
     fourSpaceSnap.asciiModeApps = ["com.apple.Terminal", "com.apple.Safari"]
     fourSpaceSnap.backtickMiddleDot = true
@@ -731,10 +753,14 @@ unrelated:
     await a.profileSync.run()
     precondition(a.profileSync.issue == nil)
     try second.changeSync(.connect(folder), from: second.syncState())
-    b.rimeDraft.pageSize = 8
+    // An input edit still being saved holds the profile back.
+    let shift = b.rimeDraft.shiftLAction
+    b.rimeDraft.shiftLAction = shift == .noop ? .clear : .noop
     await b.profileSync.run()
-    precondition(b.rimeDraft.pageSize == 8 && !b.settings.personalTerms.contains("蓝莓奶茶"))
-    b.revertRimeDraft()
+    precondition(b.rimeDraft.shiftLAction != shift && !b.settings.personalTerms.contains("蓝莓奶茶"))
+    b.rimeDraft.shiftLAction = shift
+    let flushed = await b.flushInputSave()
+    precondition(flushed)
     await b.profileSync.run()
     await b.syncTermsNow()
     precondition(b.profileSync.issue == nil && b.profileSync.conflicts.isEmpty)
@@ -947,18 +973,18 @@ unrelated:
     precondition(!unsafe && (try? archives()) == previous && (try? Data(contentsOf: custom)) == patch)
     precondition((try? Data(contentsOf: settings)) == originalSettings && manager.loadSnapshot().appearance == look)
     try fm.removeItem(at: dict)
-    let contents = Data((RimeConfigManager.emptyPersonal + "测试\tce shi\t1000\n").utf8)
+    let contents = Data((PersonalDictionary.empty + "测试\tce shi\t1000\n").utf8)
     try contents.write(to: dict)
     let reset = await manager.saveAndReload(RimeSettingsSnapshot(), replacing: fresh, resetting: .all)
     let newArchives = try archives().subtracting(previous)
     precondition(reset && newArchives.count == 1 && manager.loadSnapshot().isAppearanceAtDefault)
     let safety = try manager.previewBackup(from: backups.appendingPathComponent(newArchives.first!), current: fresh)
     precondition(safety.details.contains("personal Pinyin dictionary"))
-    try Data(RimeConfigManager.emptyPersonal.utf8).write(to: dict)
+    try Data(PersonalDictionary.empty.utf8).write(to: dict)
     _ = try await manager.restoreBackup(safety).get()
     let recovered = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settings))
     precondition(recovered.showMenuBarIcon && recovered.hasCompletedOnboarding && recovered.onboardingStep == 3)
-    precondition(manager.loadSnapshot().appearance == look && manager.loadSnapshot().pageSize == 4)
+    precondition(manager.loadSnapshot().appearance == look && (try? Data(contentsOf: custom)) == patch)
     precondition((try? Data(contentsOf: dict)) == contents && (try? Data(contentsOf: install)) == config)
     print("Sync, dictionary coverage, backup boundaries and reset recovery passed")
   }
@@ -1153,46 +1179,302 @@ unrelated:
   @MainActor private static func verifyTypingGuide(_ home: URL) async {
     for target: RimeSettingsSnapshot.Target? in [nil, .bundled, .scheme(.wanxiang), .scheme(.ice)] {
       for left in AsciiSwitchAction.allCases {
-        for right in AsciiSwitchAction.allCases {
-          var initial = RimeSettingsSnapshot()
-          initial.target = target
-          initial.shiftLAction = left
-          initial.shiftRAction = right
-          var guide = TypingGuideDraft(initial)
-          guide.settings.asciiPunctuation.toggle()
-          guide.settings.asciiPunctuation.toggle()
-          precondition(!guide.hasChanges && guide.changes.applying(to: initial) == initial)
-          guide.settings.shiftLAction = left == .noop ? .clear : .noop
-          var reopened = TypingGuideDraft(initial, pending: guide.changes)
-          precondition(!reopened.hasChanges && reopened.settings == guide.settings)
-          reopened.settings.shiftRAction = right == .noop ? .clear : .noop
-          precondition(reopened.changes.applying(to: initial) == reopened.settings)
-        }
+        var initial = RimeSettingsSnapshot()
+        initial.target = target
+        initial.shiftLAction = left
+        var guide = TypingGuideDraft(initial)
+        guide.settings.asciiPunctuation.toggle()
+        guide.settings.asciiPunctuation.toggle()
+        precondition(!guide.hasChanges && guide.settings == initial)
+        guide.settings.shiftLAction = left == .noop ? .clear : .noop
+        precondition(guide.hasChanges)
       }
     }
 
+    // The guide saves its choices in one step. A refused deployment keeps the files as they were.
     let config = RimeConfigManager(home: home, request: { true })
+    var start = config.loadSnapshot()
+    start.asciiModeApps = ["org.test.guide"]
+    let prepared = await config.save(start)
+    precondition(prepared == .applied)
     let initial = config.loadSnapshot()
-    let offline = WanxiangUpdateManager.OfflineUpdates()
-    let root = home.appendingPathComponent("typing-test")
-    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    let updater = WanxiangUpdateManager(root: root, offline: offline)
     var guide = TypingGuideDraft(initial)
     guide.settings.shiftLAction = .noop
     guide.settings.fuzzyPinyin = [.n, .an]
     guide.settings.asciiPunctuation.toggle()
-    offline.enabled = false
-    await updater.saveTyping(guide.changes)?.value
-    precondition(config.loadSnapshot() == initial && updater.pendingTyping == guide.changes)
-    offline.enabled = true
-    offline.typingConfig = RimeConfigManager(home: home, request: { false })
-    await updater.resumeSetup()?.value
-    precondition(config.loadSnapshot() == initial && updater.pendingTyping == guide.changes)
-    offline.typingConfig = config
-    await updater.resumeSetup()?.value
-    precondition(config.loadSnapshot() == guide.settings && updater.pendingTyping == nil)
+    let refused = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { false }))
+    let failed = await refused.saveTyping(guide)
+    precondition(!failed && config.loadSnapshot() == initial && refused.rimeDraft == initial)
+    let coordinator = DictationCoordinator(testRimeConfig: config)
+    let saved = await coordinator.saveTyping(guide)
+    precondition(saved && config.loadSnapshot() == guide.settings && coordinator.rimeDraft == guide.settings)
+
+    // A scheme that is still downloading gets the choices in its own file. Settings
+    // the guide doesn't show stay, even one another Mac changed while it was open.
+    let other: PinyinScheme = initial.target == .scheme(.wanxiang) ? .ice : .wanxiang
+    var pending = TypingGuideDraft(coordinator.rimeDraft, target: other)
+    precondition(pending.settings.target == .scheme(other) && !pending.hasChanges)
+    pending.settings.emojiEnabled.toggle()
+    pending.settings.shiftRAction = .clear
+    var synced = config.loadSnapshot()
+    synced.capsLockAction = .noop
+    let elsewhere = await config.save(synced)
+    let early = await coordinator.saveTyping(pending)
+    let target = config.snapshot(for: .scheme(other))
+    precondition(elsewhere == .applied && early && target.emojiEnabled == pending.settings.emojiEnabled)
+    let active = config.loadSnapshot()
+    precondition(active.target == initial.target && active.asciiModeApps == ["org.test.guide"])
+    precondition(active.shiftRAction == .clear && active.capsLockAction == .noop && coordinator.rimeDraft == active)
     let restored = await config.saveAndReload(initial)
     precondition(restored)
+  }
+
+  // Input settings apply as soon as they change. Quick edits share one deployment,
+  // edits made during a save follow it, and a refused change puts the setting in
+  // effect back on screen.
+  @MainActor private static func verifyInputAutoSave(_ home: URL) async throws {
+    let replies = OSAllocatedUnfairLock(initialState: [Bool?]())
+    let asked = OSAllocatedUnfairLock(initialState: 0)
+    let config = RimeConfigManager(home: home, request: {
+      asked.withLock { $0 += 1 }
+      try? await Task.sleep(for: .milliseconds(50))
+      return replies.withLock { $0.isEmpty ? true : $0.removeFirst() }
+    })
+    let coordinator = DictationCoordinator(testRimeConfig: config)
+    let initial = coordinator.rimeSnapshot
+    var expected = initial
+    coordinator.rimeDraft.shiftLAction = .noop
+    coordinator.rimeDraft.capsLockAction = .noop
+    coordinator.rimeDraft.asciiPunctuation.toggle()
+    expected.shiftLAction = .noop
+    expected.capsLockAction = .noop
+    expected.asciiPunctuation.toggle()
+    precondition(coordinator.isRimeDraftDirty && coordinator.isBusyForRestart && asked.withLock { $0 } == 0)
+    for _ in 0..<300 where coordinator.isBusyForRestart { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(asked.withLock { $0 } == 1 && config.loadSnapshot() == expected && coordinator.rimeDraft == expected)
+    precondition(!coordinator.isRimeDraftDirty && coordinator.inputSaveStatus == .applied)
+
+    coordinator.rimeDraft.shiftRAction = .noop
+    let flush = Task { await coordinator.flushInputSave() }
+    for _ in 0..<300 where asked.withLock({ $0 }) < 2 { try await Task.sleep(for: .milliseconds(1)) }
+    coordinator.rimeDraft.capsLockAction = .clear
+    expected.shiftRAction = .noop
+    expected.capsLockAction = .clear
+    let flushed = await flush.value
+    precondition(flushed && asked.withLock { $0 } == 3 && config.loadSnapshot() == expected)
+
+    replies.withLock { $0 = [false] }
+    coordinator.rimeDraft.shiftRAction = .clear
+    let refused = await coordinator.flushInputSave()
+    precondition(!refused && coordinator.inputSaveStatus == .failed && !coordinator.isRimeDraftDirty)
+    precondition(config.loadSnapshot() == expected && coordinator.rimeDraft == expected)
+
+    replies.withLock { $0 = [nil] }
+    coordinator.rimeDraft.shiftRAction = .clear
+    expected.shiftRAction = .clear
+    let deferred = await coordinator.flushInputSave()
+    precondition(deferred && coordinator.inputSaveStatus == .deferred && config.loadSnapshot() == expected)
+    let restored = await config.saveAndReload(initial)
+    precondition(restored && !coordinator.isBusyForRestart)
+    print("Input settings: immediate saving, merged edits, refused and deferred deployments passed")
+  }
+
+  // V2-T5-4, V2-T5-5, V2-T5-6: a new install starts with the same settings in every 词库.
+  // A choice already in a file stays, a folder another input method used keeps what it
+  // has, and 万象 lets Shift+space reach the app.
+  private static func verifyNewInstall(_ home: URL) async throws {
+    let fm = FileManager.default
+    func folder(_ name: String) throws -> (home: URL, rime: URL) {
+      let local = home.appendingPathComponent(name)
+      let rime = local.appendingPathComponent("Library/Rime")
+      try fm.createDirectory(at: rime, withIntermediateDirectories: true)
+      try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                                withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+      return (local, rime)
+    }
+    func text(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+    func values(_ url: URL) -> [String: String] { RimePatchText.values(in: text(url)) }
+
+    let fresh = try folder("new-install")
+    let keys = fresh.rime.appendingPathComponent("default.custom.yaml")
+    let bundled = fresh.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml")
+    let wanxiang = fresh.rime.appendingPathComponent("wanxiang.custom.yaml")
+    try Data("patch:\n  ascii_composer/switch_key/Shift_L: inline_ascii  # mine\n".utf8).write(to: keys)
+    let manager = RimeConfigManager(home: fresh.home, request: { true })
+    manager.seedNewInstall()
+    var seeded = values(keys)
+    precondition(seeded["ascii_composer/switch_key/Shift_L"] == "inline_ascii" && text(keys).contains("# mine"))
+    precondition(seeded["ascii_composer/switch_key/Shift_R"] == "commit_code" && seeded["menu/page_size"] == "9")
+    precondition(seeded["ascii_composer/switch_key/Caps_Lock"] == "commit_code")
+    seeded = values(bundled)
+    precondition(seeded["'punctuator/half_shape/`'"] == "'·'" && seeded["recognizer/patterns/reverse_lookup"] == "\"\"")
+    let once = text(keys) + text(bundled)
+    manager.seedNewInstall()
+    let snapshot = manager.loadSnapshot()
+    precondition(text(keys) + text(bundled) == once && snapshot.shiftLAction == .inlineAscii)
+    precondition(snapshot.shiftRAction == .commitCode && snapshot.capsLockAction == .commitCode)
+
+    // Before 万象 arrives, its settings show what the first install adds. Saving them
+    // unchanged writes nothing, and a choice made now survives the install.
+    var pending = manager.snapshot(for: .scheme(.wanxiang))
+    precondition(pending.emojiEnabled && pending.backtickMiddleDot)
+    let unchanged = await manager.save(pending)
+    precondition(unchanged == .applied && !fm.fileExists(atPath: wanxiang.path))
+    pending.emojiEnabled = false
+    let chosen = await manager.save(pending)
+    let installed = RimePatchText.values(in: try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: ""), into: text(wanxiang)))
+    precondition(chosen == .applied && installed["switches/@3/reset"] == "0" && installed["'punctuator/half_shape/`'"] == "'·'")
+    precondition(!manager.snapshot(for: .scheme(.wanxiang)).emojiEnabled)
+
+    // Squirrel or an earlier version leaves user.yaml. That folder keeps what it has,
+    // and 恢复默认 in the built-in pinyin gives 「·」 and nine candidates.
+    let used = try folder("used-install")
+    try Data("var: {}\n".utf8).write(to: used.rime.appendingPathComponent("user.yaml"))
+    let usedManager = RimeConfigManager(home: used.home, request: { true })
+    usedManager.seedNewInstall()
+    let left = try fm.contentsOfDirectory(atPath: used.rime.path).filter { $0 != RimeDirectoryLock.lockFilename }
+    precondition(left == ["user.yaml"])
+    let build = used.rime.appendingPathComponent("build")
+    try fm.createDirectory(at: build, withIntermediateDirectories: true)
+    try Data("schema_list:\n  - schema: luna_pinyin_simp\n".utf8).write(to: build.appendingPathComponent("default.yaml"))
+    try Data().write(to: build.appendingPathComponent("luna_pinyin_simp.schema.yaml"))
+    precondition(usedManager.loadSnapshot().target == .bundled)
+    let reset = await usedManager.save(usedManager.inputDefaults(for: .bundled), resetting: .inputMethod)
+    let dot = values(used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
+    let page = values(used.rime.appendingPathComponent("default.custom.yaml"))
+    precondition(reset == .applied && dot["'punctuator/full_shape/`'"] == "'·'" && page["menu/page_size"] == "9")
+
+    // The binding is found in the schema's own list, whatever its style. The patch
+    // follows the schema when an update moves it and leaves the user's own keys alone.
+    func schema(_ extra: String = "") -> String {
+      "switches: []\nkey_binder:\n  import_preset: default\n  bindings:\n" + extra
+        + "    - {when: has_menu, accept: minus, send: Page_Up}\n"
+        + "    #- {when: always, accept: Shift+space, select: other}\n"
+        + "    - when: composing\n      accept: Tab\n      send: Control+Right\n"
+        + "    - {when: always, accept: \"Shift+space\", select: .next}  # next\n"
+        + "editor:\n  bindings:\n    - {when: always, accept: Shift+space, select: .next}\n"
+    }
+    let moved = schema("    - {when: always, accept: Control+Shift+space, select: .next}\n")
+    precondition(RimeDefaults.shiftSpaceBindings(in: schema()) == [2] && RimeDefaults.shiftSpaceBindings(in: moved) == [3])
+    let freed = try RimeDefaults.freeingShiftSpace(in: "", schema: schema())
+    precondition(freed == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n")
+    let again = try RimeDefaults.freeingShiftSpace(in: freed, schema: schema())
+    precondition(again == freed)
+    let followed = try RimeDefaults.freeingShiftSpace(in: freed, schema: moved)
+    precondition(followed == "patch:\n  key_binder/bindings/@3/when: never  # Momonga\n")
+    let dropped = try RimeDefaults.freeingShiftSpace(in: followed, schema: "key_binder:\n  bindings: []\n")
+    precondition(dropped == "patch: {}\n")
+    for own in ["patch:\n  key_binder/bindings/@2/when: always\n", "patch:\n  \"key_binder/bindings\": []\n",
+                "patch:\n  key_binder:\n    bindings: []\n"] {
+      let kept = try RimeDefaults.freeingShiftSpace(in: own, schema: schema())
+      precondition(kept == own)
+    }
+
+    // A 万象 installed before this fix gets the patch once, at launch, and deploys it.
+    let earlier = try folder("shift-space")
+    let custom = earlier.rime.appendingPathComponent("wanxiang.custom.yaml")
+    try Data(schema().utf8).write(to: earlier.rime.appendingPathComponent("wanxiang.schema.yaml"))
+    try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: custom)
+    let asked = OSAllocatedUnfairLock(initialState: 0)
+    let repair = RimeConfigManager(home: earlier.home, request: { asked.withLock { $0 += 1 }; return true })
+    let first = await repair.freeShiftSpace()
+    let second = await repair.freeShiftSpace()
+    precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
+    precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
+    print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
+  }
+
+  // V2-T5-7: a personal word takes its reading from the scheme's dictionaries, the whole
+  // phrase first, so 银行 is yin hang rather than the yin xing of its characters one by one.
+  // Words saved before the dictionaries arrive are looked up again, and the user can set a
+  // reading. Only the two examples are preset, and several words can be added at once.
+  @MainActor private static func verifyPersonalReadings(_ home: URL) async throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("personal-readings")
+    let rime = local.appendingPathComponent("Library/Rime")
+    try fm.createDirectory(at: rime.appendingPathComponent("dicts"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    let dict = rime.appendingPathComponent("personal.dict.yaml")
+    func text() -> String { (try? String(contentsOf: dict, encoding: .utf8)) ?? "" }
+    func reading(_ code: String, user: Bool = false) -> PersonalDictionary.Reading {
+      PersonalDictionary.Reading(code: code, setByUser: user)
+    }
+    let config = RimeConfigManager(home: local, request: { true })
+    try Data("---\nname: wanxiang\nimport_tables:\n  - dicts/jichu\n...\n".utf8)
+      .write(to: rime.appendingPathComponent("wanxiang.dict.yaml"))
+    let early = await config.syncTermsToPersonalDict(["银行", "音乐", "银行行长"])
+    precondition(early == .saved(included: 3, skipped: 0, hasScheme: true) && !text().contains("yin hang"))
+    try Data("""
+      ---
+      name: jichu
+      ...
+      银行\tyín xíng\t1
+      银行\tyín háng\t9
+      音乐\tyīn yuè\t5
+      重庆\tchóng qìng\t5
+      银行行长\tyín háng háng zhǎng\t2
+
+      """.utf8).write(to: rime.appendingPathComponent("dicts/jichu.dict.yaml"))
+    try config.integratePinyin(at: rime, scheme: .wanxiang)
+    precondition(config.personalReading(for: "银行") == reading("yin hang"))
+    precondition(config.personalReading(for: "音乐") == reading("yin yue"))
+    precondition(config.personalReading(for: "银行行长") == reading("yin hang hang zhang"))
+
+    precondition(AppSettings.defaultPersonalTerms == ["小飞鼠", "Momonga"])
+    let older = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"personalTerms":["ChatGPT","SwiftUI"]}"#.utf8))
+    precondition(older.personalTerms == ["ChatGPT", "SwiftUI"])
+    let coordinator = DictationCoordinator(
+      testRimeConfig: config, testStore: SettingsStore(base: local.appendingPathComponent("Library/Application Support")))
+    let added = coordinator.addPersonalTerms("银行\n音乐\r\n\n 重庆火锅 \nmomonga\n银行")
+    await coordinator.syncTermsNow()
+    precondition(added == 3 && coordinator.settings.personalTerms == ["小飞鼠", "Momonga", "银行", "音乐", "重庆火锅"])
+    precondition(coordinator.termReading("重庆火锅") == reading("chong qing huo guo") && coordinator.termSync?.feedback.ok == true)
+
+    let refused = coordinator.setTermReading("yinhang", for: "银行")
+    precondition(!refused && coordinator.termSync == .invalidReading && coordinator.termSync?.feedback.ok == false)
+    precondition(coordinator.setTermReading("Yín Xíng", for: "银行"))
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == reading("yin xing", user: true))
+    coordinator.addPersonalTerm("长大")
+    await coordinator.syncTermsNow()
+    precondition(text().contains("# READINGS SET BY THE USER\n银行\tyin xing\t1000\n# END"))
+    precondition(coordinator.termReading("长大")?.setByUser == false)
+    precondition(coordinator.setTermReading(" ", for: "银行"))
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == reading("yin hang") && !text().contains("SET BY THE USER"))
+    precondition(coordinator.setTermReading("yin xing", for: "银行"))
+    coordinator.updateSettings { $0.personalTerms.removeAll { $0 == "银行" } }
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == nil && !text().contains("银行\t"))
+    coordinator.addPersonalTerm("银行")
+    await coordinator.syncTermsNow()
+    precondition(coordinator.termReading("银行") == reading("yin hang"))
+    print("Personal dictionary: readings from the dictionaries, readings set by the user, presets and adding several passed")
+  }
+
+  // 鼠须管 shares the Rime folder. It is found by its bundle identifier in the user's or the
+  // system's Input Methods folder, whatever the app is called. Other input methods don't count.
+  private static func verifySquirrel(_ home: URL) throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("squirrel")
+    let manager = RimeConfigManager(home: local, request: { true })
+    func app(_ path: String, _ id: String) throws -> URL {
+      let contents = local.appendingPathComponent(path).appendingPathComponent("Contents")
+      try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+      try (["CFBundleIdentifier": id] as NSDictionary).write(to: contents.appendingPathComponent("Info.plist"))
+      return local.appendingPathComponent(path)
+    }
+    precondition(manager.installedSquirrel() == nil)
+    _ = try app("Library/Input Methods/Momonga.app", InputMethodActivation.bundleID)
+    _ = try app("System/Library/Input Methods/Squirrel.app", "org.example.other")
+    precondition(manager.installedSquirrel() == nil)
+    let user = try app("Library/Input Methods/鼠鬚管.app", RimeConfigManager.squirrelBundleID)
+    precondition(manager.installedSquirrel()?.lastPathComponent == user.lastPathComponent)
+    try fm.removeItem(at: user)
+    let system = try app("System/Library/Input Methods/Squirrel 1.0.app", RimeConfigManager.squirrelBundleID)
+    precondition(manager.installedSquirrel()?.lastPathComponent == system.lastPathComponent)
+    print("Squirrel detection passed")
   }
 
   private static func verifyOnboardingGuide() {

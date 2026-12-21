@@ -8,9 +8,9 @@ struct SchemeArchiveCache: Sendable {
 
   private func entry(_ kind: CloudUpdateKind) -> URL? {
     switch kind {
-    case .wanxiangSchema, .wanxiangDicts, .icePinyin:
+    case .wanxiangSchema, .icePinyin:
       return directory.appendingPathComponent(kind.rawValue + ".zip", isDirectory: false)
-    case .wanxiangGrammar, .momongaApp, .switchScheme: return nil
+    case .wanxiangDicts, .wanxiangGrammar, .momongaApp, .switchScheme: return nil
     }
   }
 

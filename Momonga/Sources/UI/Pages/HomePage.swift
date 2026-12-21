@@ -215,7 +215,7 @@ struct HomePage: View {
                       onRepolish: { choice in _ = await coordinator.repolishRecord(record.id, choice: choice) },
                       onRestoreOriginal: { coordinator.restoreOriginalText(for: record.id) },
                       onDismissPolishError: { coordinator.clearPolishError(for: record.id) },
-                      onAddTerm: { term in coordinator.addPersonalTerm(term, syncToRime: true) }
+                      onAddTerm: { term in coordinator.addPersonalTerm(term) }
                     )
                   }
                 }

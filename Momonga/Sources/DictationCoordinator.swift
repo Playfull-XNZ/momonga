@@ -23,6 +23,7 @@ final class DictationCoordinator: ObservableObject {
   }
   @Published var rimeDraft: RimeSettingsSnapshot {
     didSet {
+      scheduleInputSave()
       guard oldValue.appearance != rimeDraft.appearance,
             rimeDraft.appearance != rimeSnapshot.appearance, appearanceSave == nil else { return }
       // Coalesce slider events, but keep applying changes during a long drag.
@@ -37,7 +38,6 @@ final class DictationCoordinator: ObservableObject {
   let rimeConfig: RimeConfigManager
   let setupUpdates: WanxiangUpdateManager?
   private var appearanceSave: Task<Void, Never>?
-  @Published private(set) var rimeSupportsWordGuard: Bool = false
   @Published var isRecording: Bool = false {
     didSet { keepDisplayAwake(isRecording) }
   }
@@ -86,6 +86,7 @@ final class DictationCoordinator: ObservableObject {
   @Published private(set) var changingIcon = false
   @Published private(set) var iconNeedsRestart = false
   private var pendingTerms: [String]?
+  private var pendingReadings = [String: String?]()
   var termWriter: Task<Void, Never>?
   @Published private(set) var termSync: RimeConfigManager.TermSync?
 
@@ -112,7 +113,9 @@ final class DictationCoordinator: ObservableObject {
       defer { termWriter = nil }
       while let next = pendingTerms {
         pendingTerms = nil
-        let result = await rimeConfig.syncTermsToPersonalDict(next)
+        let readings = pendingReadings
+        pendingReadings = [:]
+        let result = await rimeConfig.syncTermsToPersonalDict(next, readings: readings)
         if pendingTerms == nil && settings.personalTerms == next { termSync = result }
       }
     }
@@ -121,6 +124,26 @@ final class DictationCoordinator: ObservableObject {
   func syncTermsNow() async {
     if termWriter == nil { enqueueTerms(settings.personalTerms) }
     await termWriter?.value
+  }
+
+  /// The pinyin a word has in the personal dictionary, and whether the user typed it.
+  func termReading(_ term: String) -> PersonalDictionary.Reading? {
+    rimeConfig.personalReading(for: term)
+  }
+
+  /// Saves the pinyin the user typed for a word. Empty text returns the word to the reading
+  /// from the dictionaries. Returns false, and says why in `termSync`, when the text can't be a reading.
+  @discardableResult
+  func setTermReading(_ input: String, for term: String) -> Bool {
+    let typed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    let code = typed.isEmpty ? nil : PersonalDictionary.reading(typed, for: term)
+    guard typed.isEmpty || code != nil else {
+      termSync = .invalidReading
+      return false
+    }
+    pendingReadings.updateValue(code, forKey: term)
+    enqueueTerms(settings.personalTerms)
+    return true
   }
 
   let diagnostics: ProductDiagnostics?
@@ -176,7 +199,7 @@ final class DictationCoordinator: ObservableObject {
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
       quickInsertTestTask != nil || fallback != nil || applyingConfiguration ||
-      termWriter != nil || appearanceSave != nil || capturingShortcut
+      termWriter != nil || appearanceSave != nil || inputSaver != nil || capturingShortcut
   }
 
   #if MOMONGA_TESTS
@@ -356,7 +379,6 @@ final class DictationCoordinator: ObservableObject {
     self.rimeSnapshot = snap
     self.rimeDraft = snap
     hud.applyAppearance(snap.appearance)
-    self.rimeSupportsWordGuard = rimeConfig.supportsWordGuard
 
     storageError = store.settingsLoadError
     setupCallbacks()
@@ -426,8 +448,7 @@ final class DictationCoordinator: ObservableObject {
     if cachedInputDefaults == nil { cachedInputDefaults = rimeConfig.inputDefaults(for: rimeSnapshot.target) }
     guard let def = cachedInputDefaults else { return false }
     let cur = rimeDraft
-    guard cur.pageSize == def.pageSize,
-          cur.shiftLAction == def.shiftLAction,
+    guard cur.shiftLAction == def.shiftLAction,
           cur.shiftRAction == def.shiftRAction,
           cur.capsLockAction == def.capsLockAction,
           cur.fuzzyPinyin == def.fuzzyPinyin,
@@ -437,15 +458,13 @@ final class DictationCoordinator: ObservableObject {
     }
     switch cur.target {
     case .scheme(.wanxiang):
-      return cur.pagingKeyPreset == def.pagingKeyPreset
-        && cur.emojiEnabled == def.emojiEnabled
+      return cur.emojiEnabled == def.emojiEnabled
         && cur.backtickMiddleDot == def.backtickMiddleDot
         && cur.contextualSuggestions == def.contextualSuggestions
         && cur.enableCorrection == def.enableCorrection
         && cur.contextReorderEnabled == def.contextReorderEnabled
-        && (!rimeSupportsWordGuard || cur.userDictGuardMinCommits == def.userDictGuardMinCommits)
     case .scheme(.ice):
-      return cur.pagingKeyPreset == def.pagingKeyPreset && cur.emojiEnabled == def.emojiEnabled
+      return cur.emojiEnabled == def.emojiEnabled
     case .bundled, nil:
       return true
     }
@@ -511,34 +530,85 @@ final class DictationCoordinator: ObservableObject {
     rimeSnapshot = fresh
     if wasClean { rimeDraft = fresh }
     else { rimeDraft.appearance = fresh.appearance }
-    rimeSupportsWordGuard = rimeConfig.supportsWordGuard
   }
 
-  func revertRimeDraft() {
-    flushAppearance()
-    rimeDraft = rimeSnapshot
+  /// The latest input settings change: being saved, in effect, saved for the next
+  /// time the input method starts, or not saved (the settings show what is in effect).
+  enum InputSaveStatus: Equatable { case saving, applied, deferred, failed }
+  @Published private(set) var inputSaveStatus: InputSaveStatus?
+  private var inputSaver: Task<Void, Never>?
+  private var inputSaveDelay: Task<Void, Never>?
+
+  // Input settings apply as soon as they change. A short pause merges quick edits
+  // into one deployment. Edits made during a save are saved right after it.
+  private func scheduleInputSave() {
+    guard inputSaver == nil, !applyingConfiguration, isRimeDraftDirty else { return }
+    let delay = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(300)) }
+    inputSaveDelay = delay
+    inputSaver = Task { [weak self] in
+      await delay.value
+      guard let self else { return }
+      await saveInputDraft()
+    }
   }
 
-  func supersedePendingTyping(with newer: TypingChanges? = nil) {
-    guard let setupUpdates, let pending = setupUpdates.pendingTyping else { return }
-    let remaining = newer.flatMap { pending.remaining(after: $0) }
-    if remaining != pending { setupUpdates.replacePendingTyping(with: remaining) }
+  private func saveInputDraft() async {
+    defer { inputSaver = nil }
+    while isRimeDraftDirty, !applyingConfiguration {
+      let submitted = rimeDraft
+      inputSaveStatus = .saving
+      let outcome = await rimeConfig.save(submitted)
+      let fresh = rimeConfig.loadSnapshot()
+      rimeSnapshot = fresh
+      // Appearance has its own save. Keep it while showing the settings in effect.
+      var shown = fresh
+      shown.appearance = rimeDraft.appearance
+      guard outcome != .failed else {
+        diagnostics?.capture(.deploymentFailed)
+        rimeDraft = shown
+        inputSaveStatus = .failed
+        return
+      }
+      if rimeDraft == submitted { rimeDraft = shown }
+      inputSaveStatus = outcome == .deferred ? .deferred : .applied
+    }
   }
 
-  func deployRimeDraft() async -> Bool {
+  /// Saves pending input edits now instead of after the pause. False if they were not saved.
+  @discardableResult
+  func flushInputSave() async -> Bool {
+    scheduleInputSave()
+    guard let saver = inputSaver else { return !isRimeDraftDirty }
+    inputSaveDelay?.cancel()
+    await saver.value
+    return inputSaveStatus != .failed && !isRimeDraftDirty
+  }
+
+  /// Saves the guide's choices. Its scheme may still be downloading.
+  func saveTyping(_ guide: TypingGuideDraft) async -> Bool {
+    await flushInputSave()
+    guard !applyingConfiguration else { return false }
+    let outcome = await rimeConfig.save(guide.applying(to: rimeConfig.snapshot(for: guide.settings.target)))
+    let wasClean = !isRimeDraftDirty
+    var fresh = rimeConfig.loadSnapshot()
+    rimeSnapshot = fresh
+    if wasClean {
+      fresh.appearance = rimeDraft.appearance
+      rimeDraft = fresh
+    }
+    return outcome != .failed
+  }
+
+  /// Asks the running input method to load its files again.
+  func reloadInputMethod() async -> Bool {
+    await flushInputSave()
     guard !applyingConfiguration, flushAppearance() else { return false }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
-    let submitted = rimeDraft
-    let changes = TypingChanges(rimeSnapshot, submitted)
-    guard await rimeConfig.saveAndReload(submitted) else {
+    guard await rimeConfig.save(rimeDraft) == .applied else {
       diagnostics?.capture(.deploymentFailed)
       return false
     }
-    supersedePendingTyping(with: changes)
-    let fresh = rimeConfig.loadSnapshot()
-    rimeSnapshot = fresh
-    if rimeDraft == submitted { rimeDraft = fresh }
     return true
   }
 
@@ -554,9 +624,9 @@ final class DictationCoordinator: ObservableObject {
     guard !applyingConfiguration, flushAppearance() else { return false }
     applyingConfiguration = true
     defer { applyingConfiguration = false }
+    await inputSaver?.value
     let defaults = rimeConfig.inputDefaults(for: rimeDraft.target)
     guard await rimeConfig.saveAndReload(defaults, resetting: .inputMethod) else { return false }
-    supersedePendingTyping()
     rimeSnapshot = rimeConfig.loadSnapshot()
     var fresh = rimeSnapshot
     fresh.appearance = rimeDraft.appearance
@@ -727,16 +797,21 @@ final class DictationCoordinator: ObservableObject {
     return copied
   }
 
+  /// Adds each line of `text` as a word, skipping words already listed. Returns how many were added.
   @discardableResult
-  func addPersonalTerm(_ rawTerm: String, syncToRime: Bool = true) -> Bool {
-    let clean = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !clean.isEmpty else { return false }
-    if settings.dictationTerms().contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
-      return false
-    }
-    // `updateSettings` automatically syncs personalTerms to Rime's personal.dict.yaml
-    updateSettings { $0.personalTerms.append(clean) }
-    return true
+  func addPersonalTerms(_ text: String) -> Int {
+    var known = Set(settings.dictationTerms().map { $0.lowercased() })
+    let added = text.components(separatedBy: .newlines)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty && known.insert($0.lowercased()).inserted }
+    // `updateSettings` syncs the words to the Pinyin personal dictionary.
+    if !added.isEmpty { updateSettings { $0.personalTerms += added } }
+    return added.count
+  }
+
+  @discardableResult
+  func addPersonalTerm(_ rawTerm: String) -> Bool {
+    addPersonalTerms(rawTerm) > 0
   }
 
   func clearPolishError(for recordID: UUID) {

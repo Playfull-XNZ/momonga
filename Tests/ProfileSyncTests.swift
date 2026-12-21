@@ -77,7 +77,7 @@ enum ProfileSyncTests {
     first.snapshot.appearance.accent = .green
     first.snapshot.enableCorrection = true
     first.snapshot.asciiModeApps = ["private.application"]
-    first.terms.removeAll { $0 == "ChatGPT" }
+    first.terms.removeAll { $0 == "Momonga" }
     first.terms.append("上海站")
     first.terms.append("本机多行\n备注")
     try first.sync()
@@ -91,7 +91,7 @@ enum ProfileSyncTests {
     let result = try second.sync()
     precondition(result.isEmpty && second.snapshot.appearance.accent == .green)
     precondition(second.snapshot.appearance.fontPoint == 18 && !second.snapshot.enableCorrection)
-    precondition(second.snapshot.asciiModeApps.isEmpty && !second.terms.contains("ChatGPT"))
+    precondition(second.snapshot.asciiModeApps.isEmpty && !second.terms.contains("Momonga"))
     precondition(second.terms.contains("上海站") && second.terms.contains("Platform"))
     second.snapshot.target = .scheme(.wanxiang)
     try second.sync()
@@ -118,7 +118,7 @@ enum ProfileSyncTests {
     precondition(Set(converged.documents.values).count == 1 && converged.problems.isEmpty)
     for data in converged.documents.values {
       let text = String(decoding: data, as: UTF8.self)
-      for forbidden in ["private.application", "ChatGPT", "default.yaml", folder.path] {
+      for forbidden in ["private.application", "Momonga", "default.yaml", folder.path] {
         precondition(!text.contains(forbidden))
       }
       // A Mac on 1.x accepts only these two top-level keys.
@@ -163,11 +163,26 @@ enum ProfileSyncTests {
     precondition(!second.terms.contains("Platform"))
     try restoreCloud(delayed)
     try second.sync()
-    precondition(!second.terms.contains("Platform") && !second.terms.contains("ChatGPT"))
+    precondition(!second.terms.contains("Platform") && !second.terms.contains("Momonga"))
     second.terms.append("Platform")
     try second.sync()
     try first.sync()
     precondition(first.terms.contains("Platform"))
+
+    // V2-T5-3: a Mac with an older version still shares settings this version no longer
+    // offers. They stay in the folder for that Mac, aren't reported, and the rest syncs.
+    var older = ProfileMerge()
+    let olderMac = UUID().uuidString
+    for (key, value) in [("keys.pageSize", "9"), ("wanxiang.userDictGuardMinCommits", "3"), ("ice.pagingKeyPreset", "brackets")] {
+      try older.edit(key, value: value, device: olderMac)
+    }
+    try files.write(JSONEncoder().encode(older), device: olderMac)
+    first.terms.append("旧版同步")
+    try first.sync()
+    let fromOlder = try second.exchange()
+    precondition(fromOlder.report.unsupported == 0 && fromOlder.report.damaged == 0 && fromOlder.conflicts.isEmpty)
+    precondition(second.terms.contains("旧版同步"))
+    try fm.removeItem(at: folder.appendingPathComponent("Momonga-\(olderMac).json"))
 
     // A new Mac may have been used offline before it first connects. Its own
     // changes are compared with the cloud, never overwritten, and items it did

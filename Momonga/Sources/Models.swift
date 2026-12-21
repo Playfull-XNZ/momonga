@@ -741,6 +741,19 @@ struct AppSettings: Codable, Equatable {
   /// Apple silicon (Apple speech runs until it is downloaded), otherwise Apple speech.
   static var defaultEngine: ASRProviderKind { ASRProviderKind.supportsMLX ? .qwenMLX : .appleSpeech }
 
+  var requiredSpeechAccounts: [KeychainAccount] {
+    switch asrProvider {
+    case .doubao:
+      return doubaoAuthMode == .apiKey
+        ? [doubaoAccount(.doubaoApiKey)]
+        : [doubaoAccount(.doubaoAppKey), doubaoAccount(.doubaoAccessKey)]
+    case .dashscopeRealtime: return [dashscopeAccount]
+    case .openAICompatible:
+      return openAIASRPreset.requiresAPIKey || compatibleASRAccount == .invalid ? [compatibleASRAccount] : []
+    case .appleSpeech, .qwenMLX: return []
+    }
+  }
+
   /// 1.x started every install on Doubao. Someone who never turned dictation on or saved a Doubao key
   /// moves to the engine 2.0 starts with. It runs once, so a later choice of Doubao stays.
   mutating func upgradeFrom1x(hasKey: (KeychainAccount) -> Bool) {

@@ -50,6 +50,9 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
   @Published private(set) var iceInstalled = false
+  /// The installed 鼠须管, if any. It shares the Rime folder, so the UI shows
+  /// `RimeConfigManager.squirrelWarning` and the guide doesn't install a scheme into that folder.
+  @Published private(set) var squirrelApp: URL?
 
   // Remote cloud metadata
   @Published private(set) var remoteDicts: RemoteAssetInfo?
@@ -115,7 +118,6 @@ final class WanxiangUpdateManager: ObservableObject {
   private struct PendingSetup: Codable, Equatable {
     var scheme: PinyinScheme?
     var grammar = false
-    var typing: TypingChanges?
   }
 
   private struct PersistedMeta: Codable {
@@ -139,7 +141,6 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var packageStates = [PinyinScheme: PinyinPackageDownloads.State]()
   @Published private var setup = PendingSetup()
   var pendingScheme: PinyinScheme? { setup.scheme }
-  var pendingTyping: TypingChanges? { setup.typing }
   var pendingGrammar: Bool { setup.grammar }
   @Published private(set) var waitingForIdle = false
   @Published private(set) var setupStorageError: String?
@@ -164,12 +165,13 @@ final class WanxiangUpdateManager: ObservableObject {
                                 downloadURL: URL(string: "https://github.com/fixture/test/releases/download/v1/dict.zip")!,
                                 sizeBytes: 100, releasePageURL: nil, digest: "sha256:" + String(repeating: "0", count: 64))
     var failedChecks = Set<CloudUpdateKind>()
-    var typingConfig: RimeConfigManager?
     var running = true
     var enabled = true
     var startup: () async throws -> Void = {}
     var packages: ((PinyinScheme) async throws -> PinyinPackageDownloads.Packages)?
     var settings = AppSettings()
+    var startsWithWanxiang = true
+    var squirrelApp: URL?
     var download: (@escaping @MainActor (Int64, Int64) -> Void) async throws -> Void = { _ in }
     var prepare: () async -> Void = {}
     var deploy: () async throws -> Void = {}
@@ -186,8 +188,9 @@ final class WanxiangUpdateManager: ObservableObject {
     self.offline = offline
     rimeDir = root
     metaURL = root.appendingPathComponent("meta.json")
-    wanxiangInstalled = true
-    activeScheme = .wanxiang
+    wanxiangInstalled = offline.startsWithWanxiang
+    activeScheme = offline.startsWithWanxiang ? .wanxiang : nil
+    squirrelApp = offline.squirrelApp
     remoteDicts = offline.asset
     settingsProvider = { offline.settings }
     isUserIdle = { true }
@@ -220,6 +223,7 @@ final class WanxiangUpdateManager: ObservableObject {
     wanxiangInstalled = RimeConfigManager.shared.isWanxiangInstalled()
     iceInstalled = IcePinyin.isInstalled(at: rimeDir)
     activeScheme = PinyinScheme.deployed(at: rimeDir)
+    squirrelApp = RimeConfigManager.shared.installedSquirrel()
 
     localSchemaVersion = WanxiangInstall.installedVersion(at: rimeDir)
 
@@ -400,7 +404,7 @@ final class WanxiangUpdateManager: ObservableObject {
       case .wanxiangDicts:
         return .asset(try await Self.nightlyAsset())
       case .wanxiangSchema:
-        return .asset(try await Self.schemaAsset())
+        return .asset(Self.wanxiangBase)
       case .wanxiangGrammar:
         return .asset(try await grammarAsset())
       case .icePinyin, .switchScheme: return .failed
@@ -488,18 +492,14 @@ final class WanxiangUpdateManager: ObservableObject {
                     sizeBytes: IcePinyin.size, releasePageURL: nil, digest: IcePinyin.digest)
   }
 
-  private nonisolated static func schemaAsset() async throws -> RemoteAssetInfo {
-    try await fetchGitHubAsset(apiURL: WanxiangInstall.schemaAPI, assetName: "rime-wanxiang-base.zip")
+  /// Its address, size and digest are fixed, so installing asks GitHub for nothing else.
+  private nonisolated static var wanxiangBase: RemoteAssetInfo {
+    RemoteAssetInfo(versionLabel: WanxiangInstall.version, updatedAt: nil, downloadURL: WanxiangInstall.baseURL,
+                    sizeBytes: WanxiangInstall.baseSize, releasePageURL: nil, digest: WanxiangInstall.schemaDigest)
   }
 
   private nonisolated static func schemeAssets(_ scheme: PinyinScheme) async throws -> PinyinPackageDownloads.Packages {
-    if scheme == .ice { return [(.icePinyin, iceAsset)] }
-    async let dict = nightlyAsset()
-    let schema = try await schemaAsset()
-    guard schema.digest == WanxiangInstall.schemaDigest else {
-      throw makeError(L("拼音方案校验失败", "Scheme verification failed"))
-    }
-    return [(.wanxiangSchema, schema), (.wanxiangDicts, try await dict)]
+    scheme == .ice ? [(.icePinyin, iceAsset)] : [(.wanxiangSchema, wanxiangBase)]
   }
 
   private var enabledForSetup: Bool {
@@ -517,6 +517,43 @@ final class WanxiangUpdateManager: ObservableObject {
   }
 
   var setupPlan: PinyinPlan { PinyinPlan(choice: pendingScheme, includeGrammar: pendingGrammar) }
+
+  /// For the guide on a Mac that has no scheme yet: choose 万象, download it in the background
+  /// and install it once the input method is ready. The built-in pinyin keeps working until then.
+  /// Does nothing while 鼠须管 is installed: it would pick up the new scheme from the shared folder.
+  @discardableResult
+  func startDefaultScheme() -> Task<Void, Never>? {
+    guard pendingScheme == nil, activeScheme == nil, !wanxiangInstalled, !iceInstalled, squirrelApp == nil else { return nil }
+    return useScheme(.wanxiang, includeGrammar: false)
+  }
+
+  /// Where a scheme stands. Choosing one doesn't install it: the download, the installation into
+  /// the input method and switching to it each report their own state.
+  struct SchemeProgress: Equatable {
+    enum Step: Equatable { case notStarted, waiting, running(Double?), done, failed(String) }
+    var download = Step.notStarted
+    var install = Step.notStarted
+    var inUse = false
+  }
+
+  func progress(of scheme: PinyinScheme) -> SchemeProgress {
+    let installed = installed(scheme)
+    var result = SchemeProgress(inUse: installed && activeScheme == scheme)
+    switch packageStates[scheme] {
+    case .fetching(let fraction): result.download = .running(fraction)
+    case .failed(let message): result.download = .failed(message)
+    case .ready: result.download = .done
+    case nil: if installed || cachedAssets[scheme] != nil { result.download = .done }
+    }
+    if switchingTo == scheme {
+      result.install = .running(activeProgress)
+    } else if installed {
+      result.install = .done
+    } else if pendingScheme == scheme && result.download == .done {
+      result.install = lastSchemeFeedback.map { $0.ok ? .waiting : .failed($0.text) } ?? .waiting
+    }
+    return result
+  }
 
   func preload(_ scheme: PinyinScheme) {
     guard !installed(scheme), packageStates[scheme] != .ready else { return }
@@ -576,23 +613,8 @@ final class WanxiangUpdateManager: ObservableObject {
   @discardableResult
   func useScheme(_ scheme: PinyinScheme, includeGrammar: Bool) -> Task<Void, Never>? {
     if let previous = pendingScheme, previous != scheme, !cancelSetup(previous) { return nil }
-    let changes = pendingTyping?.scheme == scheme ? pendingTyping : nil
-    guard storeSetup(PendingSetup(scheme: scheme, grammar: scheme == .wanxiang && includeGrammar,
-                                  typing: changes)) else { return nil }
+    guard storeSetup(PendingSetup(scheme: scheme, grammar: scheme == .wanxiang && includeGrammar)) else { return nil }
     return resumeSetup()
-  }
-
-  @discardableResult
-  func saveTyping(_ changes: TypingChanges) -> Task<Void, Never>? {
-    guard replacePendingTyping(with: changes) else { return nil }
-    return resumeSetup()
-  }
-
-  @discardableResult
-  func replacePendingTyping(with changes: TypingChanges?) -> Bool {
-    var next = setup
-    next.typing = changes
-    return storeSetup(next)
   }
 
   func retrySetup() {
@@ -603,33 +625,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func cancelPendingGrammar() {
     guard pendingScheme == nil, pendingGrammar, !isCommitting else { return }
     if activeUpdateKind == .wanxiangGrammar { active?.task.cancel() }
-    if storeSetup(PendingSetup(typing: pendingTyping)), pendingTyping == nil { lastSchemeFeedback = nil }
-  }
-
-  private func applyTyping(_ changes: TypingChanges) async throws {
-    let config: RimeConfigManager
-    #if MOMONGA_TESTS
-    if let offline {
-      guard let fixture = offline.typingConfig else { preconditionFailure("Missing isolated typing configuration") }
-      config = fixture
-    } else { config = RimeConfigManager.shared }
-    #else
-    config = RimeConfigManager.shared
-    #endif
-    let pid = inputMethodPID
-    let applied = await config.applyTyping(changes) {
-      guard self.pendingTyping == changes, !Task.isCancelled, self.enabledForSetup else { return false }
-      let ready = await self.inputMethodReady()
-      guard self.pendingTyping == changes, !Task.isCancelled, self.enabledForSetup else { return false }
-      guard ready, pid != nil, self.inputMethodPID == pid, !self.isBusy, !self.changesBlocked() else {
-        self.needsAnotherPass = true
-        return false
-      }
-      return true
-    }
-    if !applied {
-      throw Self.makeError(L("按键设置尚未生效，请在“拼音与按键”中重试。", "Retry your typing changes in Pinyin & Keys."))
-    }
+    if storeSetup(PendingSetup()) { lastSchemeFeedback = nil }
   }
 
   /// Only resume choices the user confirmed. The guide and Settings can both close mid-download.
@@ -679,23 +675,7 @@ final class WanxiangUpdateManager: ObservableObject {
           packageStates[scheme] = nil
           let cache = archiveCache
           Task { for (kind, asset) in files { await cache.remove(kind, asset: asset) } }
-          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && localGrammarDate == nil,
-                                        typing: pendingTyping)) else { return }
-          didApplySetup()
-        }
-        while pendingScheme == nil, let changes = pendingTyping {
-          try await waitUntilReady()
-          guard pendingScheme == nil, changes == pendingTyping else { continue }
-          do { try await applyTyping(changes) }
-          catch {
-            try Task.checkCancellation()
-            if needsAnotherPass { return }
-            guard changes == pendingTyping else { continue }
-            lastSchemeFeedback = (false, error.localizedDescription)
-            break // Grammar can still install even if a keyboard patch failed.
-          }
-          try Task.checkCancellation()
-          if changes == pendingTyping, !replacePendingTyping(with: nil) { return }
+          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && localGrammarDate == nil)) else { return }
           didApplySetup()
         }
         if pendingGrammar, pendingScheme == nil {
@@ -713,7 +693,7 @@ final class WanxiangUpdateManager: ObservableObject {
               }
             }
           }
-          storeSetup(PendingSetup(typing: pendingTyping))
+          storeSetup(PendingSetup())
         }
       } catch is CancellationError {
       } catch {
@@ -940,7 +920,7 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         remoteDicts = asset
       case .wanxiangSchema:
-        if let cached { asset = cached } else { asset = try await Self.schemaAsset() }
+        asset = cached ?? Self.wanxiangBase
         try checkRun(runID)
         guard asset.digest == WanxiangInstall.schemaDigest,
               Self.compareSemver(Self.normalizeVersion(asset.versionLabel), Self.normalizeVersion(localSchemaVersion)) >= 0 else {

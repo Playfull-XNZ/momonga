@@ -8,7 +8,7 @@ mkdir -p "$TMP/backup/app" "$TMP/schema/dicts" "$TMP/nightly"
 printf '{}' > "$TMP/backup/app/settings.json"
 printf '18.4.1\n' > "$TMP/schema/version.txt"
 printf 'import_tables:\n' > "$TMP/schema/wanxiang.dict.yaml"
-printf 'schema:\n' > "$TMP/schema/wanxiang.schema.yaml"
+printf 'schema:\nkey_binder:\n  bindings:\n    - {when: always, accept: Shift+space, select: .next}\n' > "$TMP/schema/wanxiang.schema.yaml"
 printf 'template' > "$TMP/schema/custom_phrase.dict.yaml"
 printf 'ignored' > "$TMP/schema/README.md"
 for name in abbrev cuoyin diming duoyin en jichu mingren mixed t9_abbrev yiren zi; do
@@ -78,9 +78,6 @@ struct PinyinPlan {
   let choice: PinyinScheme?
   let includeGrammar: Bool
 }
-struct TypingChanges: Codable, Equatable {
-  let scheme: PinyinScheme?
-}
 enum InputMethodStartup {
   enum Failure: Error { case unavailable }
   @MainActor static func ensureRunning() async throws -> Int32 {
@@ -93,15 +90,13 @@ struct RimeConfigManager {
   func imkInstallState() -> IMKInstallState {
     preconditionFailure("Archive tests must not inspect the system keyboard")
   }
-  func applyTyping(_ changes: TypingChanges, ready: @escaping @MainActor () async -> Bool) async -> Bool {
-    preconditionFailure("Archive tests must not apply typing preferences")
-  }
   func isWanxiangInstalled() -> Bool { false }
+  func installedSquirrel() -> URL? { nil }
   func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
+    // Like the real one, it also rewrites saved words with readings from the new dictionaries.
     let personal = root.appendingPathComponent("personal.dict.yaml")
-    if !FileManager.default.fileExists(atPath: personal.path) {
-      try Data("personal".utf8).write(to: personal, options: .withoutOverwriting)
-    }
+    let saved = (try? String(contentsOf: personal, encoding: .utf8)) ?? ""
+    try Data((saved.isEmpty ? "personal" : saved + "+").utf8).write(to: personal)
   }
   func deploy() async -> Bool { false }
   func inputMethodPID() -> Int32? { nil }
@@ -140,12 +135,26 @@ func install(_ asset: RemoteAssetInfo, _ kind: CloudUpdateKind) throws -> Wanxia
 _ = try install(base, .wanxiangSchema)
 precondition(read("rime/README.md") == nil)
 precondition(read("rime/custom_phrase.dict.yaml") == "template")
+// V2-T5-4..6: a first install starts with emoji, 「·」 and Shift+space left to the app.
+// An update keeps what the user chose since.
+let firstPatch = read("rime/wanxiang.custom.yaml") ?? ""
+for line in ["switches/@3/reset: 1", "'punctuator/half_shape/`': '·'", "key_binder/bindings/@0/when: never  # Momonga"] {
+  precondition(firstPatch.contains("  " + line + "\n"))
+}
+try Data(firstPatch.replacingOccurrences(of: "reset: 1", with: "reset: 0").utf8).write(to: file("rime/wanxiang.custom.yaml"))
 try Data("modified".utf8).write(to: file("rime/custom_phrase.dict.yaml"))
 let undo = try install(nightly, .wanxiangDicts)
 _ = try install(base, .wanxiangSchema)
 precondition(read("rime/custom_phrase.dict.yaml") == "modified")
+precondition(read("rime/wanxiang.custom.yaml") == firstPatch.replacingOccurrences(of: "reset: 1", with: "reset: 0"))
 let table = "rime/dicts/jichu.dict.yaml"
 precondition(read(table) == read("nightly/jichu.dict.yaml"))
+// V2-T5-7: undoing an install also puts back the personal words it rewrote.
+let personalBefore = read("rime/personal.dict.yaml")
+let schemaUndo = try install(base, .wanxiangSchema)
+precondition(personalBefore != nil && read("rime/personal.dict.yaml") == personalBefore! + "+")
+try schemaUndo.restore()
+precondition(read("rime/personal.dict.yaml") == personalBefore)
 // Simulate compiled build/ artifact strictly newer than original backup mtime;
 // WanxiangInstall.Rollback.restore() must bump restored YAML mtime above build/.
 let buildDir = file("rime/build")
@@ -163,8 +172,9 @@ try FileManager.default.removeItem(at: buildDir)
 let ice = PinyinScheme.ice
 let wanxiang = PinyinScheme.wanxiang
 precondition(ice.steps(installed: false, downloadGrammar: true) == [.icePinyin])
-precondition(wanxiang.steps(installed: false, downloadGrammar: false) == [.wanxiangSchema, .wanxiangDicts])
-precondition(wanxiang.steps(installed: false, downloadGrammar: true) == [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar])
+// V2-T5-8: a first install is the pinned base alone. Daily dictionaries are an update the user asks for.
+precondition(wanxiang.steps(installed: false, downloadGrammar: false) == [.wanxiangSchema])
+precondition(wanxiang.steps(installed: false, downloadGrammar: true) == [.wanxiangSchema, .wanxiangGrammar])
 for scheme in PinyinScheme.allCases {
   precondition(scheme.steps(installed: true, downloadGrammar: true) == [.switchScheme])
 }
@@ -429,7 +439,8 @@ print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode nor
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
   Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
-  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment}.swift "$TMP/main.swift" -o "$TMP/check"
+  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,RimePatchText,FuzzyPinyin,RimeSyncConfiguration}.swift \
+  "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 
 # Replace LaunchServices (`open` and `lsregister`) with local stubs.

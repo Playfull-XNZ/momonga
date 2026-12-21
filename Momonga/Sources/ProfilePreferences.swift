@@ -9,9 +9,7 @@ struct ProfilePreferences {
   private typealias Title = (String, String)
 
   static func values(_ snapshot: RimeSettingsSnapshot) -> [String: String] {
-    var fields = fields
-    if !snapshot.canEditWordGuard { fields.removeValue(forKey: "wanxiang.userDictGuardMinCommits") }
-    return fields.compactMapValues { field in
+    fields.compactMapValues { field in
       guard field.applies(to: snapshot) else { return nil }
       let value = field.read(snapshot)
       return field.format(value) == nil ? nil : value
@@ -27,14 +25,14 @@ struct ProfilePreferences {
 
   /// Settings that 1.x shared and this version no longer has. They stay in the
   /// folder for Macs still on 1.x and are not reported as unsupported here.
-  static let retired = Set(["keys.pageSize"] + ["wanxiang", "ice", "bundled"].map { $0 + ".pagingKeyPreset" })
+  static let retired = Set(["keys.pageSize", "wanxiang.userDictGuardMinCommits"]
+    + ["wanxiang", "ice", "bundled"].map { $0 + ".pagingKeyPreset" })
 
   /// Applies what this Mac supports and skips the rest.
   static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) -> RimeSettingsSnapshot {
     var result = original
     for (key, value) in values {
       guard let field = fields[key], field.format(value) != nil, field.applies(to: original) else { continue }
-      if key == "wanxiang.userDictGuardMinCommits" && !original.canEditWordGuard { continue }
       field.write(value, &result)
     }
     return result
@@ -169,7 +167,6 @@ struct ProfilePreferences {
       "wanxiang.enableCorrection": .toggle(\.enableCorrection, ("自动纠错", "Auto-Correction"), target: wanxiang),
       "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
-      "wanxiang.userDictGuardMinCommits": .number(\.userDictGuardMinCommits, ("记住新词所需次数", "Uses to Remember a Word"), 1...10, target: wanxiang),
     ]
     let pairs: [(String, FuzzyPinyinPair)] = [
       ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),

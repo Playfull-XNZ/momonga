@@ -70,7 +70,6 @@ enum ProfilePreferencesTests {
       source.enableCorrection = true
       source.contextReorderEnabled = true
       source.contextualSuggestions = true
-      source.userDictGuardMinCommits = 10
       source.backtickMiddleDot = true
       let scheme = Profile.values(source).filter { $0.key.hasPrefix(prefix + ".") }
       checkDisplay(scheme)
@@ -97,9 +96,15 @@ enum ProfilePreferencesTests {
       let preserved = Profile.applying([prefix + ".fuzzy.z": "false"], to: source)
       precondition(preserved == source)
     }
+    // V2-T5-3: another Mac or an older profile may still list settings that are no
+    // longer offered. They change nothing and don't stop the rest from applying.
     let mixed = Profile.applying(["ice.asciiPunctuation": "true", "wanxiang.asciiPunctuation": "false",
-                                  "keys.capsLockAction": "noop"], to: Snapshot(target: .scheme(.ice)))
-    precondition(mixed.asciiPunctuation && mixed.capsLockAction == .noop)
+                                  "keys.capsLockAction": "noop", "keys.pageSize": "3", "ice.pagingKeyPreset": "brackets",
+                                  "wanxiang.userDictGuardMinCommits": "3"], to: Snapshot(target: .scheme(.ice)))
+    var applied = Snapshot(target: .scheme(.ice))
+    applied.asciiPunctuation = true
+    applied.capsLockAction = .noop
+    precondition(mixed == applied)
   }
 
   private static func checkDisplay(_ values: [String: String]) {

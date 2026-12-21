@@ -5,6 +5,10 @@ enum PreparePinyin {
   static let cache = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
   static let work = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
   static let output = URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
+  /// Roots to make. "new-…" roots start as a new install: the app seeds the folder at
+  /// its first launch, before any scheme arrives. Default: the roots the controller suite loads.
+  static let roots = CommandLine.arguments.count > 4
+    ? Array(CommandLine.arguments.dropFirst(4)) : ["base", "with-model", "momonga_ice"]
   static let fm = FileManager.default
 
   // Only cache verified downloads. Verify a private snapshot on cache hits too.
@@ -46,19 +50,29 @@ enum PreparePinyin {
                            sizeBytes: size, releasePageURL: nil, digest: digest)
   }
 
-  static func install(_ name: String, scheme: PinyinScheme, files: [(CloudUpdateKind, RemoteAssetInfo)]) throws {
+  static func install(_ name: String, scheme: PinyinScheme?, files: [(CloudUpdateKind, RemoteAssetInfo)]) throws {
     let home = work.appendingPathComponent(name)
     let root = home.appendingPathComponent("Library/Rime")
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
-    try RimeConfigManager.emptyPersonal.write(to: root.appendingPathComponent("personal.dict.yaml"),
-                                              atomically: true, encoding: .utf8)
-    var batch = WanxiangInstall(root: root, stage: home.appendingPathComponent("stage"))
-    batch.selection = scheme
-    for (kind, source) in files {
-      try batch.prepare(kind, download: source.downloadURL, asset: source)
+    try PersonalDictionary.empty.write(to: root.appendingPathComponent("personal.dict.yaml"),
+                                       atomically: true, encoding: .utf8)
+    if name.hasPrefix("new-") { RimeConfigManager(home: home).seedNewInstall() }
+    if let scheme {
+      var batch = WanxiangInstall(root: root, stage: home.appendingPathComponent("stage"))
+      batch.selection = scheme
+      for (kind, source) in files {
+        try batch.prepare(kind, download: source.downloadURL, asset: source)
+      }
+      var rollback = WanxiangInstall.Rollback()
+      _ = try batch.commit(&rollback, manager: RimeConfigManager(home: home))
+      if name.hasPrefix("new-") {
+        // V2-T5-7: personal words take their readings from this scheme's own dictionaries.
+        let expected = ["银行": "yin hang", "重庆": "chong qing", "音乐": "yin yue"]
+        let found = RimeConfigManager(home: home).phraseReadings(Set(expected.keys))
+        guard found == expected else { throw UpdateArchive.error("Readings from \(scheme.id): \(found)") }
+        print("Readings from \(scheme.id): 银行 yin hang, 重庆 chong qing, 音乐 yin yue")
+      }
     }
-    var rollback = WanxiangInstall.Rollback()
-    _ = try batch.commit(&rollback, manager: RimeConfigManager(home: home))
     try fm.moveItem(at: root, to: output.appendingPathComponent(name))
   }
 
@@ -71,14 +85,23 @@ enum PreparePinyin {
   }
 
   static func prepare() throws {
-    let tag = URL(string: WanxiangInstall.schemaAPI)!.lastPathComponent
-    let base = try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/\(tag)/rime-wanxiang-base.zip")!,
-                         version: tag, size: 26_093_027, digest: WanxiangInstall.schemaDigest)
-    let model = try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
-                          version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)
-    let ice = try asset(IcePinyin.url, version: IcePinyin.version, size: IcePinyin.size, digest: IcePinyin.digest)
-    try install("base", scheme: .wanxiang, files: [(.wanxiangSchema, base)])
-    try install("with-model", scheme: .wanxiang, files: [(.wanxiangSchema, base), (.wanxiangGrammar, model)])
-    try install("momonga_ice", scheme: .ice, files: [(.icePinyin, ice)])
+    let wanted = Set(roots)
+    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base"]) ? nil
+      : try asset(WanxiangInstall.baseURL, version: WanxiangInstall.version, size: WanxiangInstall.baseSize,
+                  digest: WanxiangInstall.schemaDigest)
+    let model = !wanted.contains("with-model") ? nil
+      : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
+                  version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)
+    let ice = wanted.isDisjoint(with: ["momonga_ice", "new-ice"]) ? nil
+      : try asset(IcePinyin.url, version: IcePinyin.version, size: IcePinyin.size, digest: IcePinyin.digest)
+    for name in roots {
+      switch name {
+      case "base", "new-base": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!)])
+      case "with-model": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
+      case "momonga_ice", "new-ice": try install(name, scheme: .ice, files: [(.icePinyin, ice!)])
+      case "new-bundled": try install(name, scheme: nil, files: [])
+      default: throw UpdateArchive.error("Unknown test root \(name)")
+      }
+    }
   }
 }
