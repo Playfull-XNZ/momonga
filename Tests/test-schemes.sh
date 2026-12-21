@@ -47,7 +47,7 @@ spell() {
   spell "雾凇, 自动纠错 on" momonga_ice sih+是 zuh+主 hoa+好
   { cat "$patch.new"; "$work/fuzzy" patch z,r correction; } > "$patch"
   touch -t 203001010002 "$patch"
-  spell "雾凇, 自动纠错 on with z ↔ zh and r ↔ l" momonga_ice hoa+好 zongguo+中国
+  spell "雾凇, 自动纠错 on with z ↔ zh and r ↔ l" momonga_ice hoa+好 zongguo+中国 len+人
   { cat "$patch.new"; "$work/fuzzy" patch z,r; } > "$patch"
   touch -t 203001010003 "$patch"
   spell "雾凇, 自动纠错 off with z ↔ zh and r ↔ l" momonga_ice sih-是+似乎 hoa-好 zongguo+中国 len+人
