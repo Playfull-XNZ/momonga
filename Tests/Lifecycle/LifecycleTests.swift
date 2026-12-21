@@ -108,6 +108,8 @@ enum Fixture {
 enum InstallerChecks {
   final class Log: @unchecked Sendable {
     var stops = 0, registrations = 0, extracts = 0, launches = 0, idleChecks = 0
+    /// For each quiet-moment check: whether the running copy had to answer the bridge.
+    var bridges: [Bool] = []
     var running = false
     /// Where macOS reports the running copy, when not at the installed path.
     var runningFrom: URL?
@@ -219,7 +221,7 @@ enum InstallerChecks {
         if damaged { try Data().write(to: installer.imeURL.appendingPathComponent("Contents/damaged")) }
       }
       log.running = running
-      let result = await installer.repair(mayRestart: {
+      let result = await installer.repair(mayRestart: { _ in
         log.idleChecks += 1
         return log.idleChecks > idleAfter
       }, poll: .zero, attempts: 5)
@@ -244,7 +246,7 @@ enum InstallerChecks {
     let signed = InputMethodInstaller(home: adhocHome, app: app, system: system(adhocLog))
     try Fixture.bundle(signed.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME", team: "")
     func team(_ bundle: URL) -> String? { Fixture.info(bundle)?["TestTeam"] as? String }
-    let foreign = await signed.repair(mayRestart: { true })
+    let foreign = await signed.repair(mayRestart: { _ in true })
     precondition(foreign == .replaced(previous: "2.0.0") && team(signed.imeURL) == Fixture.team)
     try Fixture.bundle(signed.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME", team: "")
     _ = try signed.prepare()
@@ -255,7 +257,7 @@ enum InstallerChecks {
     let local = InputMethodInstaller(home: root.appendingPathComponent("launch-adhoc-own"), app: adhocApp,
                                      system: system(Log(), team: ""))
     _ = try local.prepare()
-    let own = await local.repair(mayRestart: { true })
+    let own = await local.repair(mayRestart: { _ in true })
     precondition(own == .skipped && team(local.imeURL) == "")
     // A running copy is only quit at a quiet moment, then started again.
     let quiet = try await launchCheck("typing", installed: ("1.4.1", 17), running: true, idleAfter: 2,
@@ -266,13 +268,47 @@ enum InstallerChecks {
     precondition(busy.stops == 0 && busy.launches == 0 && Fixture.version(root.appendingPathComponent(
       "launch-busy/Library/Input Methods/Momonga.app")) == "1.4.1")
 
+    // V2-W12-1: 2.0.0 moved the bridge out of /tmp. A 1.x copy running from Input Methods
+    // listens at the old path and never says it is idle, so after the app was replaced by hand
+    // it was never replaced. Only a 2.x copy is asked; the others go once the keyboard is quiet.
+    func bridgeCheck(_ name: String, version: String?, build: Int, attempts: Int) async throws -> (InputMethodInstaller.Repair, Log, URL) {
+      let home = root.appendingPathComponent("launch-" + name)
+      let log = Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: system(log))
+      try Fixture.bundle(installer.imeURL, version: version ?? "", build: build, binary: "MomongaIME")
+      if version == nil { try Data("unreadable".utf8).write(to: installer.imeURL.appendingPathComponent("Contents/Info.plist")) }
+      log.running = true
+      // A copy that never answers the bridge: the check passes only when it isn't asked.
+      let result = await installer.repair(mayRestart: { bridge in
+        log.bridges.append(bridge)
+        return !bridge
+      }, poll: .zero, attempts: attempts)
+      precondition(stages(home).isEmpty, name)
+      return (result, log, installer.imeURL)
+    }
+    for (name, version) in [("bridge-1.4.0", "1.4.0"), ("bridge-unreadable", nil)] as [(String, String?)] {
+      let (result, log, ime) = try await bridgeCheck(name, version: version, build: 16, attempts: 1)
+      precondition(result == .replaced(previous: version) && log.bridges == [false], "\(name): \(result)")
+      precondition(log.stops == 1 && log.launches == 1 && log.running && Fixture.version(ime) == "2.0.0", name)
+    }
+    let (rebuilt, rebuiltLog, rebuiltIME) = try await bridgeCheck("bridge-2.0.0", version: "2.0.0", build: 17, attempts: 3)
+    precondition(rebuilt == .busy && rebuiltLog.bridges == [true, true, true], "\(rebuilt)")
+    precondition(rebuiltLog.stops == 0 && Fixture.info(rebuiltIME)?["CFBundleVersion"] as? String == "17")
+    // Versions compare by number: 1.10 is older than 2.0, and 2.0 is 2.0.0.
+    let versions: [(String?, Bool)] = [("1.3.8", false), ("1.4.1", false), ("1.10.0", false), ("1.99", false),
+                                       ("2.0", true), ("2.0.0", true), ("2.0.1", true), ("2.1.0", true), ("10.0", true),
+                                       ("", false), ("unknown", false), (nil, false)]
+    for (version, answers) in versions {
+      precondition(InputMethodInstaller.answersBridge(version) == answers, version ?? "nil")
+    }
+
     // A quarantined copy that already matches only loses its quarantine.
     let home = root.appendingPathComponent("launch-quarantined")
     let log = Log()
     let installer = InputMethodInstaller(home: home, app: app, system: system(log))
     try Fixture.bundle(installer.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME")
     Fixture.quarantine(installer.imeURL)
-    let cleared = await installer.repair(mayRestart: { true })
+    let cleared = await installer.repair(mayRestart: { _ in true })
     precondition(cleared == .current && !Fixture.isQuarantined(installer.imeURL))
     precondition(log.extracts == 0 && log.stops == 0)
 
@@ -291,19 +327,19 @@ enum InstallerChecks {
     }
     for (name, version, build) in [("translocated-old", "1.4.0", 16), ("translocated-current", "2.0.0", 18)] {
       let (installer, log) = try translocatedCopy("launch-" + name, version: version, build: build)
-      let result = await installer.repair(mayRestart: {
+      let result = await installer.repair(mayRestart: { _ in
         log.idleChecks += 1
         return log.idleChecks > 2
       }, poll: .zero, attempts: 5)
       precondition(result == .replaced(previous: version), "\(name): \(result)")
       precondition(log.idleChecks == 3 && log.stops == 1 && log.launches == 1 && log.running && log.runningFrom == nil, name)
       precondition(Fixture.version(installer.imeURL) == "2.0.0" && !Fixture.isQuarantined(installer.imeURL), name)
-      let again = await installer.repair(mayRestart: { true })
+      let again = await installer.repair(mayRestart: { _ in true })
       precondition(again == .current && log.extracts == 1 && log.stops == 1, name)
     }
     // While typing goes on, the translocated copy keeps running untouched until a later try.
     let (typing, typingLog) = try translocatedCopy("launch-translocated-busy", version: "2.0.0", build: 18)
-    let waiting = await typing.repair(mayRestart: { false }, poll: .zero, attempts: 3)
+    let waiting = await typing.repair(mayRestart: { _ in false }, poll: .zero, attempts: 3)
     precondition(waiting == .busy && typingLog.stops == 0 && typingLog.runningFrom == translocated)
     // The guide and the input page restart it too.
     let (guide, guideLog) = try translocatedCopy("prepare-translocated", version: "2.0.0", build: 18)
@@ -339,7 +375,7 @@ enum InstallerChecks {
     let target = InputMethodInstaller(home: linked, app: app, system: system(Log()))
     try fm.createDirectory(at: target.imeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try fm.createSymbolicLink(at: target.imeURL, withDestinationURL: root.appendingPathComponent("launch-old"))
-    if case .failed = await target.repair(mayRestart: { true }) {} else { preconditionFailure("Followed a symlink") }
+    if case .failed = await target.repair(mayRestart: { _ in true }) {} else { preconditionFailure("Followed a symlink") }
     precondition((try? target.prepare()) == nil)
     print("Installer: outdated, damaged, rebuilt and translocated input methods are replaced at a quiet moment, quarantine removed")
 
@@ -353,7 +389,7 @@ enum InstallerChecks {
       let installer = InputMethodInstaller(home: home, app: app, system: system(log))
       try Fixture.bundle(installer.imeURL, version: "1.4.1", build: 17, binary: "MomongaIME")
       if let installed { try Fixture.icons(installer.imeURL, zhong: installed) }
-      let result = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+      let result = await installer.repair(mayRestart: { _ in true }, poll: .zero, attempts: 1)
       precondition(result == .replaced(previous: "1.4.1") && log.zhong == (installed ?? saved), name)
     }
     print("Installer: a repair keeps the installed 中 or flying-squirrel icon")
@@ -387,7 +423,7 @@ enum PaletteChecks {
       try Fixture.palette(installer.paletteURL)
       log.paletteEnabled = true
       log.paletteRunning = true
-      let result = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+      let result = await installer.repair(mayRestart: { _ in true }, poll: .zero, attempts: 1)
       precondition(result == expected, "\(name): \(result)")
       precondition(!exists(installer.paletteURL), "\(name): kept the old palette")
       precondition(log.paletteCalls == ["disable", "stop MomongaDictation.app"], "\(name): \(log.paletteCalls)")
@@ -402,11 +438,11 @@ enum PaletteChecks {
     let installer = InputMethodInstaller(home: fresh, app: app, system: InstallerChecks.system(InstallerChecks.Log()))
     _ = try installer.prepare()
     try Fixture.bundle(installer.imeURL, version: "1.4.1", build: 17, binary: "MomongaIME")
-    let repaired = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+    let repaired = await installer.repair(mayRestart: { _ in true }, poll: .zero, attempts: 1)
     precondition(repaired == .replaced(previous: "1.4.1"))
     let development = InputMethodInstaller(home: fresh, app: app,
                                            system: InstallerChecks.system(InstallerChecks.Log(), development: true))
-    let skipped = await development.repair(mayRestart: { true })
+    let skipped = await development.repair(mayRestart: { _ in true })
     precondition(skipped == .skipped)
     precondition(!exists(installer.paletteURL) && exists(stub))
     let inputMethods = try fm.contentsOfDirectory(atPath: installer.imeURL.deletingLastPathComponent().path)
@@ -417,7 +453,7 @@ enum PaletteChecks {
     let devLog = InstallerChecks.Log()
     let devInstaller = InputMethodInstaller(home: dev, app: app, system: InstallerChecks.system(devLog, development: true))
     try Fixture.palette(devInstaller.paletteURL)
-    let devResult = await devInstaller.repair(mayRestart: { true })
+    let devResult = await devInstaller.repair(mayRestart: { _ in true })
     precondition(devResult == .skipped && !exists(devInstaller.paletteURL))
 
     // A source still enabled after its bundle went away is disabled again.

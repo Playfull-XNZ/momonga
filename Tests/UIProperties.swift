@@ -1019,6 +1019,31 @@ enum UIProperties {
       precondition(ready == (change == 0 || change == 6))
       updates.inputMethodReady = { false }
     }
+
+    // V2-W12-1: a copy older than 2.0.0 never answers the bridge, so the launch repair doesn't
+    // ask it. Restart blockers, writers and the keyboard still decide, and the keyboard is read again.
+    for change in 0...4 {
+      let updates = WanxiangUpdateManager(root: root, offline: .init())
+      updates.inputMethodReady = { preconditionFailure("Asked a copy older than 2.0.0 over the bridge") }
+      var reads = 0
+      updates.keyboardQuiet = {
+        reads += 1
+        return change != 1 && (change != 2 || reads == 1)
+      }
+      if change == 3 { updates.restartBlocked = { true } }
+      let lock = Suspension()
+      var writer: Task<Void, Never>?
+      if change == 4 {
+        writer = Task { await RimeMutations.shared.run { await lock.suspend() } }
+        await lock.waitUntilEntered()
+      }
+      let ready = await updates.mayRestartNow(bridge: false)
+      precondition(ready == (change == 0), "\(change)")
+      if let writer {
+        lock.resume()
+        await writer.value
+      }
+    }
   }
 
   @MainActor private static func logoBattle() async {

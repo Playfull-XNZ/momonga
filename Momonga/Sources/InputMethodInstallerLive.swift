@@ -35,7 +35,7 @@ extension InputMethodInstaller {
   @MainActor private(set) static var lastRepair: Repair?
 
   @MainActor @discardableResult
-  static func repairInBackground(mayRestart: @escaping @MainActor @Sendable () async -> Bool) -> Task<Repair, Never> {
+  static func repairInBackground(mayRestart: @escaping @MainActor @Sendable (_ bridge: Bool) async -> Bool) -> Task<Repair, Never> {
     if let repairing { return repairing }
     let installer = InputMethodInstaller()
     let task = Task { () -> Repair in

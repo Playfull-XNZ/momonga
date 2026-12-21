@@ -1062,16 +1062,19 @@ final class WanxiangUpdateManager: ObservableObject {
     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) >= 1
   }
 
-  private func inputMethodIdle() async -> Bool {
+  /// Without `bridge` the input method isn't asked, and only the keyboard says it is idle.
+  private func inputMethodIdle(bridge: Bool = true) async -> Bool {
     guard keyboardQuiet() else { return false }
     let pid = inputMethodPID
-    if pid != nil, !(await inputMethodReady()) { return false }
+    if bridge, pid != nil, !(await inputMethodReady()) { return false }
     return pid == inputMethodPID && keyboardQuiet()
   }
 
-  func mayRestartNow() async -> Bool {
+  /// `bridge: false` is only for the launch repair of a copy older than 2.0.0, which never
+  /// answers the bridge (`InputMethodInstaller.answersBridge`).
+  func mayRestartNow(bridge: Bool = true) async -> Bool {
     func available() -> Bool { !restartBlocked() && !RimeMutations.hasActiveMutation }
-    guard available(), await inputMethodIdle() else { return false }
+    guard available(), await inputMethodIdle(bridge: bridge) else { return false }
     return available()
   }
 

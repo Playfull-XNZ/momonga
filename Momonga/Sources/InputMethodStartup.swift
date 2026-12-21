@@ -40,7 +40,7 @@ enum InputMethodStartup {
       guard InputMethodInstaller.isTranslocated(app.bundleURL, of: ime) else { throw Failure.unverified }
       return .translocated
     }, restart: {
-      _ = await InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }.value
+      _ = await InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow(bridge: $0) }.value
     }, verify: {
       let studio = Bundle.main.bundleURL
       func check() async throws -> InputIconInstaller.Directory {
@@ -56,7 +56,7 @@ enum InputMethodStartup {
       let installed: InputIconInstaller.Directory
       do { installed = try await check() } catch {
         // A copy left by an older or damaged install is first replaced from this app.
-        let repair = InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }
+        let repair = InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow(bridge: $0) }
         guard case .replaced = await repair.value else { throw error }
         installed = try await check()
       }

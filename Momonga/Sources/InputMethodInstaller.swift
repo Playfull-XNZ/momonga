@@ -97,11 +97,12 @@ struct InputMethodInstaller: Sendable {
   /// At every launch: an installed copy that is older or newer than this app, damaged, or
   /// built for another processor is replaced from the app. This also covers installs that
   /// started from 1.3.8, 1.3.9 or 1.4.1 and were updated by dragging the new app over the
-  /// old one. A running copy is only quit once `mayRestart` reports a quiet moment.
+  /// old one. A running copy is only quit once `mayRestart` reports a quiet moment. Its
+  /// `bridge` argument says whether that copy can be asked over the bridge (`answersBridge`).
   /// A palette left by 1.3.9 to 1.4.1 is retired first, whatever state the input method is in.
   /// A copy that macOS still runs from App Translocation is restarted the same way, from a
   /// fresh bundle without quarantine, even when the installed one already matches.
-  func repair(mayRestart: @Sendable () async -> Bool, poll: Duration = .seconds(2), attempts: Int = 300) async -> Repair {
+  func repair(mayRestart: @Sendable (_ bridge: Bool) async -> Bool, poll: Duration = .seconds(2), attempts: Int = 300) async -> Repair {
     retirePalette()
     guard let studio = try? system.verify(app, false, true), !studio.development else { return .skipped }
     let exists: Bool
@@ -113,11 +114,12 @@ struct InputMethodInstaller: Sendable {
     }
     let previous = (try? system.verify(imeURL, true, studio.development))?.version
       ?? (NSDictionary(contentsOf: imeURL.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String)
+    let bridge = Self.answersBridge(previous)
     do {
       return try await withStage { stage in
         let extracted = try system.extract(stage, iconChoice())
         var tries = 0
-        while system.isRunning(imeURL), !(await mayRestart()) {
+        while system.isRunning(imeURL), !(await mayRestart(bridge)) {
           tries += 1
           if tries >= attempts { return .busy }
           try await Task.sleep(for: poll)
@@ -172,6 +174,14 @@ struct InputMethodInstaller: Sendable {
 
   static func isInstalledCopy(_ running: URL?, of target: URL) -> Bool {
     running?.standardizedFileURL.path == target.standardizedFileURL.path || isTranslocated(running, of: target)
+  }
+
+  /// 2.0.0 moved the bridge from /tmp/app.momonga.imk-<uid> to the per-user temporary folder,
+  /// where this app asks whether the input method is busy. An older copy listens at the old
+  /// path, and a copy whose version can't be read may not listen at all: neither ever answers.
+  static func answersBridge(_ version: String?) -> Bool {
+    guard let version else { return false }
+    return AppUpdate.compare(version, "2.0.0") >= 0
   }
 
   private func matches(_ studio: ReleaseVerifier.Identity) -> Bool {

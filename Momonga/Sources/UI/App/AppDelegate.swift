@@ -347,7 +347,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   /// Replace an installed input method that does not match this app, for example after
   /// the new app was dragged over an older one. A running copy is quit at a quiet moment.
   private static func repairInputMethod() {
-    InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }
+    InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow(bridge: $0) }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

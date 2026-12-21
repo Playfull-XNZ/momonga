@@ -479,6 +479,7 @@ macOS 27 的安装向导直接请求系统设置展示确认框。`LSLaunchURLSp
 - **临时签名的测试版本**　用 `MOMONGA_SIGN_ID=-` 构建，把小飞鼠拷到另一台 Mac 的测试账户并放进“应用程序”（被拦下时右键打开）。`codesign -dv` 显示 `flags=0x2(adhoc)`，没有 runtime。在向导里启用，输入法启动后可以打字，控制台里没有 MomongaIME 因 librime 退出的记录；在“输入”页点修复、改一项设置，都不出现“无法验证输入法”。
 - **从 AppTranslocation 运行的旧输入法**　在测试账户用 ditto 解压 1.4.0 的输入法（保留隔离属性）装进 `~/Library/Input Methods` 并启用，`ps -o command= -p "$(pgrep -x MomongaIME)"` 显示 AppTranslocation 路径。不注销，装上签名的新版小飞鼠并打开（开发版和临时签名版跳过启动检查，改在“输入”页点修复），停止打字约一秒后，同一命令显示 `~/Library/Input Methods/Momonga.app`，`xattr -r ~/Library/Input\ Methods/Momonga.app` 里没有 `com.apple.quarantine`。随后在“输入”页改一项设置（例如模糊音）能保存，打字马上按新设置出字，词库设置不提示无法验证输入法。
 - **macOS 27 新装后重启**　在 macOS 27 上新建测试账户并登录，装上小飞鼠，从向导启用并在系统提示中允许。向导写“小飞鼠已启用。重启 Mac 后会出现在菜单栏和 ⌃空格 切换里。”，“输入”页状态卡片写同一句，此时可以直接打字；退出并重开小飞鼠，这句仍在。重启 Mac 后，菜单栏的输入法菜单里有小飞鼠，⌃空格 能切到它，“输入”页改回“按 ⌃空格 切换输入法。”。从 1.4.x 升级的账户和 macOS 26 上的账户始终只显示切换快捷键。若重启前菜单栏里已经出现小飞鼠，记下 macOS 版本：系统可能已修复这一限制，这句可以去掉。
+- **手动替换时运行中的 1.x 输入法**　在测试账户装好 1.4.x 并启用，打几个字，`ps -o pid=,command= -p "$(pgrep -x MomongaIME)"` 显示 `~/Library/Input Methods/Momonga.app`（不是 AppTranslocation 路径），记下 PID。不注销，用签名的 2.0 替换“应用程序”里的小飞鼠并打开，马上在“输入”页选一个还没装的词库。停止打字后约十秒内，同一命令显示新的 PID，`defaults read ~/Library/Input\ Methods/Momonga.app/Contents/Info CFBundleShortVersionString` 为 2.0.0，`ls "$(getconf DARWIN_USER_TEMP_DIR)app.momonga.imk/v2.sock"` 能找到这个文件。选的词库随后自行装好并可以打字，不必重开小飞鼠。
 
 ## 本机听写的麦克风与 Qwen 个人词
 

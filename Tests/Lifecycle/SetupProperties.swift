@@ -8,6 +8,7 @@ enum SetupProperties {
     try await failedSave(home)
     try await independentDownloads(home)
     try await automaticResume(home)
+    try await waitsForNewInputMethod(home)
     try resumeGuide()
     try await componentChecks(home)
     await resetSequence()
@@ -440,6 +441,30 @@ enum SetupProperties {
       precondition(manager.pendingScheme == nil && manager.resumeSetup() == nil)
       precondition(WanxiangUpdateManager(root: root, offline: events).pendingScheme == nil)
     }
+  }
+
+  // V2-W12-1: a 词库 chosen while a 1.x input method runs waits, because that copy never
+  // answers the bridge. The launch repair quits it at a quiet moment and starts 2.0. The same
+  // setup run then installs the 词库, without reopening the app, also when it checks in between.
+  private static func waitsForNewInputMethod(_ home: URL) async throws {
+    let root = home.appendingPathComponent("new-input-method")
+    let events = WanxiangUpdateManager.OfflineUpdates()
+    let manager = WanxiangUpdateManager(root: root, offline: events)
+    var ticks = 0, starts = 0, installs = 0
+    events.packages = { _ in [] }
+    events.startup = { starts += 1 }
+    events.deploy = { installs += 1 }
+    // The old copy runs for ticks 0 to 4, nothing runs at tick 5, and 2.0 answers from tick 6.
+    manager.inputMethodReady = { ticks >= 6 }
+    manager.setupDelay = { [unowned manager] _ in
+      precondition(manager.waitingForIdle && !manager.isBusy && installs == 0)
+      ticks += 1
+      events.running = ticks != 5
+      precondition(ticks <= 6)
+    }
+    await manager.useScheme(.ice, includeGrammar: false)?.value
+    precondition(ticks == 6 && starts == 1 && installs == 1 && manager.activeScheme == .ice)
+    precondition(manager.pendingScheme == nil && !manager.waitingForIdle && manager.lastSchemeFeedback?.ok == true)
   }
 
   private static func resetSequence() async {
