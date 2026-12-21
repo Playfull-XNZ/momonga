@@ -233,6 +233,10 @@ enum ProviderTests {
         precondition(engine == (!model && apple ? .appleSpeech : .qwenMLX))
       }
     }
+    // While Apple stands in, words show as they're heard, though the chosen engine doesn't stream:
+    // the live text row follows the engine that runs, as the session does.
+    precondition(!qwen.asrProvider.isStreaming
+      && qwen.effectiveEngine(modelReady: { _ in false }, appleReady: { _ in true }).isStreaming)
     for kind in ASRProviderKind.allCases where kind != .qwenMLX {
       var other = qwen
       other.asrProvider = kind
