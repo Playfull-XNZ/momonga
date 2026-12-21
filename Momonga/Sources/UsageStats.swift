@@ -58,11 +58,6 @@ final class UsageStats: ObservableObject {
     update(date) { $0.polishCalls[service] = ($0.polishCalls[service] ?? 0).addingUsage(1) }
   }
 
-  func reset() {
-    months = [:]
-    save()
-  }
-
   /// The list-price estimate for a month: one total per currency, never converted.
   static func estimate(_ month: Month) -> [ServiceChoice.Price.Currency: Double] {
     var totals: [ServiceChoice.Price.Currency: Double] = [:]

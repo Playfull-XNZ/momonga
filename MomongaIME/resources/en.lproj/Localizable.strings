@@ -2,9 +2,7 @@
 "menu_voice_dictation" = "Voice Dictation";
 "menu_dictation_history" = "Dictation History…";
 "menu_personal_dictionary" = "Personal Dictionary…";
-"Deploy" = "Reload";
 "Sync user data" = "Sync Now";
-"menu_open_config_folder" = "Open Config Folder";
 "deploy_start" = "Reloading Momonga…";
 "deploy_update" = "Updating the input method…";
 "deploy_success" = "Momonga is ready.";

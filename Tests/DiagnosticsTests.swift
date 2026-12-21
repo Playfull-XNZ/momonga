@@ -10,7 +10,10 @@ enum DiagnosticsTests {
     defer { defaults.removePersistentDomain(forName: suite) }
     for value in ["http://example.test/v1/reports", destination + "?id=1", destination + "#x",
                   "https://user:secret@example.test/v1/reports", "https://example.test:65536/v1/reports",
-                  "https://example.test", "https://example.test/v1/reports/"] {
+                  "https://example.test", "https://example.test/v1/reports/", "", "https://example.test/v1",
+                  "https://example.test:0/v1/reports", "https://user@example.test/v1/reports",
+                  "https://example..test/v1/reports", "https://-example.test/v1/reports",
+                  destination + "?", destination + "#", destination + "\n"] {
       precondition(DiagnosticUpload.endpoint(value) == nil)
     }
     try await withdrawnConsent(defaults: defaults, domain: suite)
@@ -230,7 +233,7 @@ enum DiagnosticsTests {
       } catch DiagnosticUpload.Rejection.invalid {
         precondition([400, 409, 413, 415].contains(status))
       } catch let error as URLError {
-        precondition(DiagnosticUpload.retryable(error.code) == [502, 503, 504].contains(status))
+        precondition((error.code == .resourceUnavailable) == [502, 503, 504].contains(status))
         precondition(![201, 400, 409, 413, 415, 429].contains(status))
       } catch {
         preconditionFailure("Unexpected response error \(error)")

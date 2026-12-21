@@ -10,22 +10,11 @@ enum InputIconInstallerTests {
     let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
-    checkTranslocation(in: root)
     checkChoices()
     try checkExit()
     try checkRegistration(in: root)
     for scenario in Scenario.allCases { try await checkExchange(scenario, in: root) }
     print("Input icons: registration, idle gate, atomic exchange, restart and rollback passed")
-  }
-
-  private static func checkTranslocation(in root: URL) {
-    let uuid = UUID().uuidString
-    let suffix = "AppTranslocation/\(uuid)/d/Momonga.app"
-    precondition(Installer.isTranslocatedBundle(root.appendingPathComponent(suffix), temporary: root))
-    for path in ["extra/" + suffix, suffix + "/extra", "AppTranslocation/fake/d/Momonga.app",
-                 "AppTranslocation/\(uuid)/d/Other.app", "AppTranslocation/\(uuid)/x/Momonga.app"] {
-      precondition(!Installer.isTranslocatedBundle(root.appendingPathComponent(path), temporary: root))
-    }
   }
 
   private static func checkChoices() {

@@ -74,7 +74,6 @@ enum Fixture {
     KeychainStore.testRead = { _ in .notFound }
     AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
     RimeConfigManager.testInstallState = .ready
-    InputMethodStatus.testRunning = true
     try installWanxiang()
     try writeUpdateState()
     // Dictation is on, so the app opens at login. Only the display state is set; the system's

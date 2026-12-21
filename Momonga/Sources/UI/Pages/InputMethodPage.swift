@@ -588,13 +588,12 @@ private struct SchemeComparison: View {
 
 struct FuzzyPinyinRow: View {
   @Binding var pairs: Set<FuzzyPinyinPair>
-  var detail: String? = nil
   @State private var showingPairs = false
   @State private var previous = FuzzyPinyinPair.recommended
 
   var body: some View {
     let title = L("模糊音", "Fuzzy Pinyin")
-    SettingRow(title: title, detail: detail) {
+    SettingRow(title: title) {
       if !pairs.isEmpty {
         Button(L("选择…", "Choose…")) { showingPairs = true }
           .controlSize(.small)

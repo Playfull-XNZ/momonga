@@ -38,12 +38,9 @@ enum ProviderTests {
     owner.settings.polishMode = .smart
     owner.settings.llmProvider = .deepseek
 
-    // Choosing local recognition keeps the chosen polish service, in settings and in the guide.
+    // Choosing local recognition keeps the chosen polish service.
     owner.updateSettings { $0.asrProvider = .appleSpeech }
     precondition(owner.settings.polishMode == .smart && owner.settings.llmProvider == .deepseek)
-    var guide = SpeechGuideDraft(settings: owner.settings)
-    guide.provider = .appleSpeech
-    precondition(guide.applying(to: owner.settings).polishMode == .smart)
 
     // Doubao's built-in cleanup stays chosen when the engine changes and says why it is not applied.
     owner.updateSettings { $0.asrProvider = .doubao; $0.polishMode = .light; $0.llmProvider = .asrBuiltIn }
@@ -294,7 +291,6 @@ enum ProviderTests {
     let states: [R] = [.ready, .needsKey(.recognition), .needsKey(.polish), .needsSignIn,
                        .needsDownload(size: size), .needsDownload(size: nil), .downloading(percent: 7), .unsupported]
     precondition(Set(states.map(\.message)).count == states.count)
-    precondition(states.map(\.action) == [nil, .openRecognition, .openPolish, .signIn, .download, .download, nil, .openRecognition])
 
     // The sidebar once said 「听写已就绪」 for a service without a key. An address that cannot be
     // parsed has no key to look up, so this never reads the Keychain.
@@ -1250,17 +1246,6 @@ enum ProviderTests {
 
   @MainActor
   private static func verifyCredentials() async {
-    let official = KeychainAccount.llmApiKey("openai")
-    let custom = KeychainAccount.scoped(official.rawValue, "https://example.test")
-    let fallback: (KeychainAccount) -> String? = { $0 == .legacyLLMApiKey ? "sample" : nil }
-    precondition(KeychainStore.credential(for: official, read: fallback) == "sample")
-    precondition(KeychainStore.credential(for: custom, read: fallback).isEmpty)
-    precondition(KeychainStore.credential(for: .llmApiKey("custom"), read: fallback).isEmpty)
-    let denied = KeychainStore.credential(for: official) { account in
-      if account == official { throw CocoaError(.fileReadNoPermission) }
-      return fallback(account)
-    }
-    precondition(denied.isEmpty)
     let session = OpenAIOAuthSession(accessToken: "test", refreshToken: "test", expiresAt: .distantPast, clientID: "test")
     var saved = false
     var mayDelete = false

@@ -86,7 +86,6 @@ final class SquirrelInputController {
 
 @main
 struct BridgeTests {
-  private static let consent = UUID(uuidString: "00000000-0000-4000-a000-000000000001")!
   private static let hans = "app.momonga.inputmethod.Momonga.Hans"
   private static let hant = "app.momonga.inputmethod.Momonga.Hant"
   private static let abc = "com.apple.keylayout.ABC"
@@ -151,9 +150,6 @@ struct BridgeTests {
     var settleSecurePartStarted = false
     IMKTestEnvironment.onSelectSource = { selectedSources.append($0) }
 
-    if scenario == "normal" || scenario == "untrusted" {
-      IMKTestEnvironment.allowTrace(consent)
-    }
     server.start()
     if let toggle = server.issueMenuToggle() {
       try! toggle.uuidString.write(toFile: IMKTestEnvironment.root + "/toggle", atomically: true, encoding: .utf8)
@@ -864,8 +860,7 @@ struct BridgeTests {
                             bundle: "example.first", switchNow: switchNow)
       if scenario == "untrusted" {
         let response = try? IMKSocket().exchange(prep)
-        let trace = try? IMKSocket().exchange(IMKRequest(operation: .diagnostics, session: consent))
-        precondition(response == nil && trace == nil)
+        precondition(response == nil)
         return
       }
       let result = try IMKSocket().exchange(prep)
@@ -903,11 +898,6 @@ struct BridgeTests {
         precondition(!obsolete.ok && obsolete.reasonDetail == "session_mismatch")
         let preview = try IMKSocket().exchange(IMKRequest(operation: .preview, session: id, text: "draft"))
         precondition(preview.ok)
-        let denied = try IMKSocket().exchange(IMKRequest(operation: .diagnostics, session: id))
-        let trace = try IMKSocket().exchange(IMKRequest(operation: .diagnostics, session: consent))
-        precondition(!denied.ok && denied.diagnostics == nil)
-        precondition(trace.ok && trace.diagnostics?.first?.kind == .imeEnter)
-        precondition(trace.diagnostics?.first?.app == "example.first")
       }
       if scenario == "same-app-recycle" {
         IMKTestEnvironment.signal("recycle")

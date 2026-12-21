@@ -6,14 +6,6 @@ enum AppLanguage: String, Codable, CaseIterable, Identifiable {
   case en = "en"
 
   var id: String { rawValue }
-
-  var displayName: String {
-    switch self {
-    case .system: return L("跟随系统", "System")
-    case .zhHans: return "中文"
-    case .en: return "English"
-    }
-  }
 }
 
 /// Lightweight, thread-safe, live-reactive bilingual localization engine (Chinese + English).

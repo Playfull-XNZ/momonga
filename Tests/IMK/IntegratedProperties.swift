@@ -94,42 +94,11 @@ extension SquirrelDictationBridge {
     let replacement = SquirrelInputController(server: nil, delegate: nil, client: b)!
     defer { original.deactivateServer(a); replacement.deactivateServer(b) }
     reset()
-    let consent = UUID()
-    IMKTestEnvironment.allowTrace(consent)
-    bridge.reloadDiagnostics()
-    func snapshot() -> [IMETraceEvent] {
-      send(IMKRequest(operation: .diagnostics, session: consent)).diagnostics!
-    }
-    do {
-      let first = IMKTextInput(), second = IMKTextInput()
-      let controller = SquirrelInputController(server: nil, delegate: nil, client: first)!
-      controller.activateServer(first)
-      for text in ["h", "hello", "", "secret"] {
-        controller.show(preedit: text, selRange: .init(location: 0, length: 0), caretPos: text.count)
-      }
-      precondition(controller.commit(string: "private"))
-      controller.activateServer(second)
-      controller.deactivateServer(first)
-      controller.deactivateServer(second)
-      let records = snapshot()
-      precondition(records.map(\.kind) == [.imeEnter, .compositionStart, .compositionCancel, .compositionStart,
-                                        .compositionCommit, .clientChange, .imeEnter, .imeLeave])
-      precondition(records.allSatisfy { $0.host == "other" && $0.app == "test.app" })
-      precondition(bridge.diagnostics!.snapshot(at: records.last!.time + 121).isEmpty)
-      let json = String(decoding: try JSONEncoder().encode(records), as: UTF8.self)
-      precondition(!json.contains("hello") && !json.contains("secret") && !json.contains("private"))
-    }
     original.activateServer(a)
     let traceID = UUID()
     precondition(prepare(traceID).ok)
-    let beforePreview = snapshot()
-    let visible = preview(traceID)
-    precondition(snapshot() == beforePreview && bridge.session?.visiblePreviewID == visible)
+    preview(traceID)
     reset()
-    precondition(snapshot() == beforePreview)
-    IMKTestEnvironment.tracePreferences = [:]
-    bridge.reloadDiagnostics()
-    precondition(bridge.diagnostics == nil)
     func ready() -> Bool { send(IMKRequest(operation: .canInterrupt, session: UUID())).ok }
     precondition(ready())
     original.testPendingPinyin { precondition(!ready()) }

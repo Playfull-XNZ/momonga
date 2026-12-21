@@ -9,7 +9,6 @@ enum AppUpdate {
   /// The only release source. A custom source could be cleared, which turned update checks off.
   static let repo = "Playfull-XNZ/momonga"
   static let apiURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
-  static let releasesPage = URL(string: "https://github.com/\(repo)/releases/latest")!
 
   static var localVersion: String {
     "v" + ((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0")

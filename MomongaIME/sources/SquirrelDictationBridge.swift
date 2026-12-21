@@ -141,8 +141,6 @@ final class SquirrelDictationBridge {
   private var listener: DispatchSourceRead?
   private var listenerRetryWork: DispatchWorkItem?
   private var activationObserver: NSObjectProtocol?
-  private var diagnosticsObserver: NSObjectProtocol?
-  private var diagnostics: TraceBuffer?
   private var latestPrepare: TimeInterval = 0
   private var session: Session?
   // A lost editor must remain distinguishable from a cold helper restart:
@@ -231,73 +229,6 @@ final class SquirrelDictationBridge {
     return false
   }
 
-  // Main queue only. No client queries, preference reads or I/O while typing.
-  private final class TraceBuffer {
-    let authorization: DiagnosticAuthorization
-    private var slots = [IMETraceEvent?](repeating: nil, count: 64)
-    private var next = 0
-    private var expiryScheduled = false
-    private static let lifetime: TimeInterval = 120
-
-    init(_ authorization: DiagnosticAuthorization) {
-      self.authorization = authorization
-    }
-
-    func append(_ kind: IMETraceEvent.Kind, bundle: String?) {
-      let now = IMETraceEvent.now
-      slots[next] = IMETraceEvent(time: now, kind: kind, host: IMETraceEvent.hostCategory(bundle ?? ""), app: bundle)
-      next = (next + 1) % slots.count
-      if !expiryScheduled { scheduleExpiry(after: Self.lifetime) }
-    }
-
-    // Drop idle events even if the companion never requests a snapshot.
-    private func scheduleExpiry(after delay: TimeInterval) {
-      expiryScheduled = true
-      DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay) { [weak self] in
-        guard let self else { return }
-        let now = IMETraceEvent.now
-        var remaining: TimeInterval?
-        for i in slots.indices {
-          guard let event = slots[i] else { continue }
-          let delay = event.time + Self.lifetime - now
-          if delay <= 0 { slots[i] = nil }
-          else { remaining = min(remaining ?? delay, delay) }
-        }
-        expiryScheduled = false
-        if let remaining { scheduleExpiry(after: remaining) }
-      }
-    }
-
-    func snapshot(at now: TimeInterval) -> [IMETraceEvent] {
-      (0..<slots.count).compactMap { offset in
-        guard let event = slots[(next + offset) % slots.count], now - event.time < Self.lifetime else { return nil }
-        return event
-      }
-    }
-  }
-
-  private func reloadDiagnostics() {
-    guard started else { return }
-    #if IMK_BRIDGE_TESTS
-    let settings = IMKTestEnvironment.tracePreferences
-    #else
-    let suite = DiagnosticAuthorization.domain
-    let settings = UserDefaults(suiteName: suite)?.persistentDomain(forName: suite)
-    #endif
-    guard let permission = DiagnosticAuthorization.read(from: settings) else {
-      diagnostics = nil
-      return
-    }
-    if diagnostics?.authorization != permission {
-      diagnostics = TraceBuffer(permission)
-    }
-  }
-
-  func recordTrace(_ kind: IMETraceEvent.Kind, bundle: String?) {
-    guard let diagnostics, !isSecureInput() else { return }
-    diagnostics.append(kind, bundle: bundle)
-  }
-
   private func accepts(_ controller: SquirrelInputController, for s: Session, freshActivation: Bool) -> Bool {
     (s.leftDetail == nil || s.isOrigin(controller))
       && matchesClient(controller.activeClientBundleID, for: s, freshActivation: freshActivation)
@@ -355,9 +286,6 @@ final class SquirrelDictationBridge {
     }
     started = true
     #if !IMK_BRIDGE_TESTS
-    diagnosticsObserver = DistributedNotificationCenter.default().addObserver(
-      forName: IMKRequest.diagnosticsChanged, object: nil, queue: .main
-    ) { [weak self] _ in self?.reloadDiagnostics() }
     if activationObserver == nil {
       activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
         forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -368,7 +296,6 @@ final class SquirrelDictationBridge {
       }
     }
     #endif
-    reloadDiagnostics()
     startListener(attempt: 0)
   }
 
@@ -405,9 +332,6 @@ final class SquirrelDictationBridge {
 
   func stop() {
     started = false
-    if let diagnosticsObserver { DistributedNotificationCenter.default().removeObserver(diagnosticsObserver) }
-    diagnosticsObserver = nil
-    diagnostics = nil
     listenerRetryWork?.cancel()
     listenerRetryWork = nil
     menuToggle = nil
@@ -424,9 +348,6 @@ final class SquirrelDictationBridge {
 
   func syncActiveController(_ controller: SquirrelInputController, modifierEvent: Bool = false) -> Bool {
     guard controller.hasActiveClient else { return false }
-    if diagnostics != nil && activeController !== controller {
-      recordTrace(.clientChange, bundle: controller.cachedClientBundleID)
-    }
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
     if let s = session, !s.inserting, focusFailure(s) == nil,
@@ -448,7 +369,6 @@ final class SquirrelDictationBridge {
 
   func controllerDidActivate(_ controller: SquirrelInputController, client: IMKTextInput?) {
     guard controller.hasActiveClient else { return }
-    recordTrace(.imeEnter, bundle: controller.cachedClientBundleID)
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
 
@@ -489,9 +409,6 @@ final class SquirrelDictationBridge {
   }
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
-    if controller.hasActiveClient && (activeController === controller || session?.controller === controller) {
-      recordTrace(.imeLeave, bundle: controller.cachedClientBundleID)
-    }
     if pendingSettledController === controller {
       pendingSettledController = nil
       activationSettleWork?.cancel()
@@ -677,15 +594,6 @@ final class SquirrelDictationBridge {
 
   private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
-    if req.operation == .diagnostics {
-      reloadDiagnostics()
-      guard let diagnostics, diagnostics.authorization.id == req.session, !isSecureInput() else {
-        reply(.failure("diagnostics_disabled"))
-        return
-      }
-      reply(IMKReply(diagnostics: diagnostics.snapshot(at: IMETraceEvent.now)))
-      return
-    }
     if req.operation == .canInterrupt {
       // No client calls, input text or session mutations in a maintenance probe.
       reply(maintenanceBlocked() || hasPendingInput ? .failure("input_busy") : IMKReply())

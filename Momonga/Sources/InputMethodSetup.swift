@@ -30,7 +30,6 @@ final class InputMethodSetup: ObservableObject {
       return false
     }
     var canRetry: Bool { waitingForApproval || needsVerification || self == .delayed }
-    var offersHelp: Bool { self == .delayed || self == .pending || self == .rejected }
 
     var message: String? {
       switch self {
@@ -72,7 +71,6 @@ final class InputMethodSetup: ObservableObject {
     if requested { select() }
   }
   var busy: Bool { phase == .preparing || phase == .registering || phase == .awaiting || phase == .delayed }
-  var message: String? { phase.message }
 
   // A restored guide may start past Welcome without a live installation.
   func resumeGuide(state: () -> State = { RimeConfigManager.shared.imkInstallState() }) {

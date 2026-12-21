@@ -998,7 +998,7 @@ private extension SquirrelInputController {
       guard gen == updateGeneration, self.client === client else { return false }
     }
 
-    resetPreedit(ending: .compositionCommit)
+    resetPreedit()
     client.insertText(string, replacementRange: .empty)
     guard gen == updateGeneration, self.client === client else { return false }
     hidePalettes()
@@ -1018,10 +1018,6 @@ private extension SquirrelInputController {
 
     if self.preedit != preedit {
       cachedCaretContext = nil
-      if self.preedit.isEmpty != preedit.isEmpty && !dictationMarkedTextActive {
-        NSApp.squirrelAppDelegate.dictationBridge?.recordTrace(
-          preedit.isEmpty ? .compositionCancel : .compositionStart, bundle: cachedClientBundleID)
-      }
     }
     self.preedit = preedit
     self.caretPos = caretPos
@@ -1053,10 +1049,7 @@ private extension SquirrelInputController {
     return !gridExhausted || gridItems.count > firstRow.items.count
   }
 
-  private func resetPreedit(ending: IMETraceEvent.Kind? = .compositionCancel) {
-    if !preedit.isEmpty, !dictationMarkedTextActive, let ending {
-      NSApp.squirrelAppDelegate.dictationBridge?.recordTrace(ending, bundle: cachedClientBundleID)
-    }
+  private func resetPreedit() {
     preedit = ""
     selRange = NSRange(location: 0, length: 0)
     caretPos = 0
@@ -1639,9 +1632,6 @@ private extension SquirrelInputController {
     let gen = updateGeneration
     let bundleID = activating || needsSession ? activeClientBundleID : keyboardBundleID
     guard gen == updateGeneration, client === incoming else { return false }
-    if changed, let bridge = NSApp.squirrelAppDelegate.dictationBridge, bridge.activeController === self {
-      bridge.recordTrace(.clientChange, bundle: bundleID)
-    }
     // A replacement proxy may not report its bundle yet. Detach the
     // previous owner's rules immediately, then resolve on the next event.
     let changedApp = currentApp != bundleID
@@ -1883,7 +1873,7 @@ extension SquirrelInputController {
     if dictationMarkedTextActive {
       updateGeneration &+= 1
       dictationMarkedTextActive = false
-      resetPreedit(ending: nil)
+      resetPreedit()
     }
   }
 
@@ -1980,12 +1970,12 @@ extension SquirrelInputController {
       guard gen == updateGeneration, self.client === targetClient else { return false }
       if webDraft.location == NSNotFound || mark != webDraft {
         dictationMarkedTextActive = false
-        resetPreedit(ending: nil)
+        resetPreedit()
         return true
       }
     }
     dictationMarkedTextActive = false
-    resetPreedit(ending: nil)
+    resetPreedit()
     targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
     return gen == updateGeneration && client === targetClient
   }
@@ -2057,7 +2047,7 @@ extension SquirrelInputController {
       return .interrupted
     }
     dictationMarkedTextActive = false
-    resetPreedit(ending: nil)
+    resetPreedit()
     updateGeneration &+= 1
     let gen = updateGeneration
     client.insertText(text, replacementRange: .empty)

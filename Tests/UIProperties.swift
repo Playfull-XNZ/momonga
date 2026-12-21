@@ -406,31 +406,6 @@ enum UIProperties {
     print("Candidate preview: layouts passed")
   }
 
-  private struct TileBounds: NSViewRepresentable {
-    let probe: NSView
-    func makeNSView(context: Context) -> NSView { probe }
-    func updateNSView(_ view: NSView, context: Context) {}
-  }
-
-  @MainActor private static func choiceLayout(_ scheme: ColorScheme) {
-    let left = NSView(), right = NSView()
-    let row = ChoiceTileRow {
-      ChoiceTile(symbol: "cloud", title: L("云端", "Cloud"),
-                 caption: L("豆包、百炼或 OpenAI 兼容服务", "Doubao, DashScope, or OpenAI-compatible"),
-                 selected: true) {}
-        .background(TileBounds(probe: left))
-      ChoiceTile(symbol: "cpu", title: L("本地", "On-Device"),
-                 caption: L("仅在本机处理", "On this Mac"), selected: false) {}
-        .background(TileBounds(probe: right))
-    }.frame(width: 400).environment(\.colorScheme, scheme)
-    let host = NSHostingView(rootView: row)
-    host.frame.size = host.fittingSize
-    host.layoutSubtreeIfNeeded()
-    let a = left.convert(left.bounds, to: host), b = right.convert(right.bounds, to: host)
-    precondition(a.height > 0 && a.minY == b.minY && a.maxY == b.maxY && a.maxX < b.minX,
-                 "Wrapped captions must keep choice cards aligned: \(a), \(b)")
-  }
-
   @MainActor private static func renderedControls() {
     // The Go menu assigns ⌘1–⌘5 from declaration order: the sidebar's five pages, General last.
     precondition(StudioPage.allCases == [.input, .appearance, .dictionary, .dictation, .general])
@@ -454,24 +429,14 @@ enum UIProperties {
       let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
       L10n.shared.apply(preference: language)
       defer { L10n.shared.apply(preference: saved) }
-      precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
-      // 720 pt minus page margins and card gutters, divided between the three
-      // speech engines. Leave room for both symbols and their spacing.
-      let headerWidth: CGFloat = (720 - 80 - 20) / 3 - 28 - 34 - 24 - 20
-      for engine in SpeechChoice.allCases {
-        let title = (engine.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .semibold)])
-        let subtitle = (engine.requirement as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)])
-        precondition(title.width * 0.8 <= headerWidth && subtitle.width * 0.85 <= headerWidth, engine.title)
-      }
       let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       defer { try? FileManager.default.removeItem(at: home) }
       let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
       owner.micAuthStatus = .authorized
       owner.settings.preferredMicUID = "desk"
       for scheme in [ColorScheme.light, .dark] {
-        choiceLayout(scheme)
         func fitting(_ view: some View) -> NSSize {
           NSHostingView(rootView: view.environment(\.locale, L10n.shared.locale)
             .environment(\.colorScheme, scheme)).fittingSize
@@ -490,43 +455,6 @@ enum UIProperties {
           precondition(copy.contains(language == .en ? "another" : "其他模型") == active)
           let message = fitting(Text(copy).fixedSize(horizontal: false, vertical: true).frame(width: 260))
           precondition(message.width == 260 && (12...138).contains(message.height))
-        }
-        for selected in PinyinScheme.allCases {
-          let width = fitting(PinyinSchemeRow.picker(selection: .constant(selected))).width
-          let scale = ControlScale.compact
-          let label = (L("万象", "Wanxiang") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: scale.fontSize, weight: .medium)])
-          precondition(width >= 2 * (label.width + 2 * scale.horizontalPadding) && width <= 230, "Truncated scheme picker, width \(width)")
-        }
-        for target: RimeSettingsSnapshot.Target? in [nil, .bundled, .scheme(.wanxiang), .scheme(.ice)] {
-          var draft = RimeSettingsSnapshot()
-          draft.target = target
-          draft.shiftLAction = .inlineAscii
-          draft.shiftRAction = .commitText
-          func size() -> NSSize {
-            let guide = TypingGuide(settings: .constant(draft)).frame(width: 560)
-            return fitting(guide)
-          }
-          let normal = size()
-          precondition(normal.width == 560 && (96...385).contains(normal.height))
-          precondition((normal.height > 175) == draft.supportsPinyinOptions)
-          draft.fuzzyPinyin = FuzzyPinyinPair.recommended
-          precondition(size() == normal, "Choosing fuzzy pairs should not resize the guide")
-          draft.fuzzyPinyin = []
-          draft.canEditFuzzyPinyin = false
-          let hidden = normal.height - size().height
-          precondition(draft.supportsPinyinOptions ? hidden >= 48 : hidden == 0)
-        }
-      }
-      for reduced in [false, true] {
-        precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
-        for contrast in [false, true] {
-          for width: CGFloat in [415, 680] {
-            let comparison = SpeechModelComparison().frame(width: width)
-              .environment(\.colorScheme, reduced ? .dark : .light)
-              .dynamicTypeSize(contrast ? .accessibility2 : .large)
-            let size = NSHostingView(rootView: comparison).fittingSize
-            precondition(size.width == width && size.height > 100 && size.height.isFinite)
-          }
         }
       }
       for state in LocalModelState.allCases {
@@ -1270,13 +1198,6 @@ enum UIProperties {
       let icon = ControlFeedback(enabled: installed, hovering: installing)
       precondition(icon.highlighted == (mask & 48 == 48) && icon.opacity(disabled: 0.4) == (installed ? 1 : 0.4))
       precondition(icon.opacity(disabled: 0.45) == (installed ? 1 : 0.45))
-      var status = InputMethodStatus.unknown
-      precondition(!status.showsWarning)
-      for i in 0..<6 {
-        let alive = (mask >> i) & 1 == 1
-        status.refresh(pid: alive ? 42 : nil)
-        precondition(status.showsWarning == !alive && status != .unknown)
-      }
     }
     practiceLines()
 
@@ -1699,27 +1620,6 @@ enum UIProperties {
     var settings = AppSettings()
     for provider in ASRProviderKind.allCases {
       settings.asrProvider = provider
-      // A previously requested install may finish after confirming a different provider.
-      settings.dictationEnabled = true
-      var draft = SpeechGuideDraft(settings: settings)
-      draft.modelID = ids[0]
-      draft.localeID = "zh_CN"
-      for locale in [nil, "zh_CN", "zh-Hans-CN", "en_US"] {
-        for model in [nil, ids[0], ids[1]] {
-          for available in [true, false] {
-            for apple in [true, false] {
-              let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
-                appleReady: { $0 == "zh_CN" && apple }, modelReady: { $0 == ids[0] && available })
-              switch provider {
-              case .appleSpeech: precondition(ready == (apple && (locale == nil || locale == "en_US")))
-              // Apple's speech covers the model while it downloads.
-              case .qwenMLX: precondition(ready == (available && model != ids[0] || apple))
-              default: precondition(ready)
-              }
-            }
-          }
-        }
-      }
       // File changes may change availability but never choose a different provider or model.
       for selected in ids + ["unavailable"] {
         settings.qwenModelID = selected

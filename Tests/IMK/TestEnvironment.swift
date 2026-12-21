@@ -8,11 +8,6 @@ enum IMKTestEnvironment {
     "app.momonga.inputmethod.Momonga.Hans", "app.momonga.inputmethod.Momonga.Hant",
   ]
   static var secure = false
-  static var tracePreferences: [String: Any] = [:]
-  static func allowTrace(_ id: UUID, destination: String = "https://reports.example.test/v1/reports") {
-    let authorization = DiagnosticAuthorization(id: id, destination: destination)
-    tracePreferences = [DiagnosticAuthorization.key: try! JSONEncoder().encode(authorization)]
-  }
 
   static var momongaOnly = false
   static var activate: (() -> Void)?

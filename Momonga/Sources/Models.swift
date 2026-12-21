@@ -42,11 +42,6 @@ struct HotKeySpec: Codable, Hashable {
 
   var requiresHold: Bool { standaloneModifierKind.requiresHold }
 
-  var holdHint: String {
-    L("右 ⌥ 或右 ⌘ 仅支持按住模式：单独按住 0.3 秒后开始录音，松开结束，按下其他键取消。",
-      "Right ⌥ and Right ⌘ support Hold mode only: hold alone for 0.3 seconds to record, release to finish, or press another key to cancel.")
-  }
-
   var isStandaloneFn: Bool { standaloneModifierKind == .fn }
   var isStandaloneModifier: Bool { standaloneModifierKind != .none }
 
@@ -158,13 +153,6 @@ enum TriggerMode: String, Codable, CaseIterable, Identifiable {
   case toggle = "toggle"
 
   var id: String { rawValue }
-  var title: String {
-    switch self {
-    case .smart: return L("智能（按住说话，轻按连续听写）", "Smart (Hold or Hands-Free)")
-    case .hold: return L("按住说话，松开结束", "Hold to Talk")
-    case .toggle: return L("轻按开始，再按结束", "Tap to Toggle")
-    }
-  }
 }
 
 enum SwitchTiming: String, Codable, CaseIterable, Identifiable {
@@ -193,12 +181,6 @@ enum HUDScreenPlacement: String, Codable, CaseIterable, Identifiable {
   case mainScreen = "main_screen"
 
   var id: String { rawValue }
-  var title: String {
-    switch self {
-    case .mouseScreen: return L("指针所在屏幕", "Display with Pointer")
-    case .mainScreen: return L("主屏幕", "Main Display")
-    }
-  }
 }
 
 // MARK: - ASR Provider Models
@@ -221,22 +203,6 @@ enum ASRProviderKind: String, Codable, CaseIterable, Identifiable {
     false
     #endif
   }
-
-  static var onDeviceUnavailableReason: String? {
-    if supportsMLX { return nil }
-    if #available(macOS 26.0, *) { return nil }
-    return L("本地听写需 macOS 26 或更高版本", "On-device dictation requires macOS 26 or later")
-  }
-
-  var title: String {
-    switch self {
-    case .doubao: return L("豆包语音", "Doubao Speech")
-    case .dashscopeRealtime: return L("阿里云百炼", "Alibaba DashScope")
-    case .openAICompatible: return L("OpenAI 兼容", "OpenAI-Compatible")
-    case .qwenMLX: return L("本地离线", "On-Device")
-    case .appleSpeech: return L("Apple 本地听写", "Apple Dictation")
-    }
-  }
 }
 
 enum DoubaoAuthMode: String, Codable, CaseIterable, Identifiable {
@@ -244,12 +210,6 @@ enum DoubaoAuthMode: String, Codable, CaseIterable, Identifiable {
   case appAndAccessKey = "app_access_key"
 
   var id: String { rawValue }
-  var title: String {
-    switch self {
-    case .apiKey: return "API Key"
-    case .appAndAccessKey: return "App + Access Key"
-    }
-  }
 }
 
 enum OpenAIASRPreset: String, Codable, CaseIterable, Identifiable {
@@ -260,16 +220,6 @@ enum OpenAIASRPreset: String, Codable, CaseIterable, Identifiable {
   case custom = "custom"
 
   var id: String { rawValue }
-
-  var displayName: String {
-    switch self {
-    case .groq: return "Groq"
-    case .openai: return "OpenAI"
-    case .siliconflow: return L("硅基流动", "SiliconFlow")
-    case .dashscope: return L("阿里云百炼", "Alibaba DashScope")
-    case .custom: return L("自定义服务", "Custom Service")
-    }
-  }
 
   var shortName: String {
     switch self {
@@ -327,12 +277,6 @@ enum OpenAIAuthMode: String, Codable, CaseIterable, Identifiable {
   case chatGPTOAuth = "chatgpt_oauth"
 
   var id: String { rawValue }
-  var title: String {
-    switch self {
-    case .apiKey: return "API Key"
-    case .chatGPTOAuth: return L("ChatGPT 账号", "ChatGPT Account")
-    }
-  }
 }
 
 enum LLMProviderPreset: String, Codable, CaseIterable, Identifiable {
@@ -417,15 +361,6 @@ enum PolishMode: String, Codable, CaseIterable, Identifiable {
     case .light: return L("轻度整理", "Light Polish")
     case .smart: return L("智能整理", "Smart Polish")
     case .custom: return L("自定义整理", "Custom Polish")
-    }
-  }
-
-  var subtitle: String {
-    switch self {
-    case .raw: return L("直接填入原文，不经 AI 处理", "Insert raw transcript without AI editing")
-    case .light: return L("去除语气词与错字，保留原语气", "Remove fillers and typos while keeping your tone")
-    case .smart: return L("梳理语序、标点与分段", "Refine phrasing, punctuation, and paragraphs")
-    case .custom: return L("按自定义提示词处理", "Process using your custom prompt")
     }
   }
 }
@@ -925,16 +860,6 @@ struct AppSettings: Codable, Equatable {
       return "Qwen3-ASR"
     case .appleSpeech:
       return L("Apple 本地听写", "Apple Dictation")
-    }
-  }
-
-  var activeASRModelKey: String {
-    switch asrProvider {
-    case .doubao: return doubaoResourceID
-    case .dashscopeRealtime: return dashscopeASRModel
-    case .openAICompatible: return openAIASRModel
-    case .qwenMLX: return qwenModelID
-    case .appleSpeech: return "apple_dictation:\(appleSpeechLocale)"
     }
   }
 

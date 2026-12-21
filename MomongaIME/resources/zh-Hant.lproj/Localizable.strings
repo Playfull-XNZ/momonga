@@ -2,9 +2,7 @@
 "menu_voice_dictation" = "語音聽寫";
 "menu_dictation_history" = "聽寫記錄…";
 "menu_personal_dictionary" = "個人詞典…";
-"Deploy" = "重新載入";
 "Sync user data" = "立即同步";
-"menu_open_config_folder" = "打開設定檔案夾";
 "deploy_start" = "正在載入小飛鼠…";
 "deploy_update" = "正在更新輸入法…";
 "deploy_success" = "小飛鼠已就緒。";

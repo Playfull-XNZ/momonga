@@ -3,8 +3,8 @@ import Darwin
 import Foundation
 import Security
 
-// A new scope requires a new consent key. The two processes must agree on the
-// exact destination before a trace may leave the input method.
+// The consent that automatic sharing stored in 1.x, which the app withdraws at
+// launch. `endpoint` also checks the address that problem reports go to.
 struct DiagnosticAuthorization: Codable, Equatable {
   static let domain = "app.momonga.studio"
   static let key = "diagnostics.consent.v3"
@@ -24,17 +24,9 @@ struct DiagnosticAuthorization: Codable, Equatable {
           let url = parts.url, url.absoluteString == raw else { return nil }
     return url
   }
-
-  static func read(from domain: [String: Any]?) -> Self? {
-    guard let data = domain?[key] as? Data, data.count <= 2048,
-          let fields = try? JSONDecoder().decode([String: String].self, from: data), fields.count == 2,
-          let token = fields["id"], let id = UUID(uuidString: token),
-          let destination = fields["destination"], endpoint(destination) != nil else { return nil }
-    return Self(id: id, destination: destination)
-  }
 }
 
-struct IMETraceEvent: Codable, Sendable, Equatable {
+struct IMETraceEvent {
   // Continuous time includes sleep and has a common origin in both processes.
   private static let secondsPerTick: Double = {
     var info = mach_timebase_info_data_t()
@@ -43,65 +35,6 @@ struct IMETraceEvent: Codable, Sendable, Equatable {
   }()
 
   static var now: TimeInterval { Double(mach_continuous_time()) * secondsPerTick }
-
-  enum Kind: String, Codable, Sendable {
-    case imeEnter, imeLeave, compositionStart, compositionCommit, compositionCancel, clientChange
-  }
-  let time: TimeInterval
-  let kind: Kind
-  let host: String?
-  let app: String?
-
-  init(time: TimeInterval, kind: Kind, host: String?, app: String? = nil) {
-    self.time = time
-    self.kind = kind
-    self.host = host
-    self.app = Self.appID(app)
-  }
-
-  // Validate only the cached input client identifier. Never query a running
-  // application or a text input proxy to populate a diagnostic event.
-  static func appID(_ bundle: String?) -> String? {
-    guard let bundle, (3...128).contains(bundle.utf8.count) else { return nil }
-    var length = 0
-    var hasDot = false
-    for byte in bundle.utf8 {
-      switch byte {
-      case 48...57, 65...90, 97...122: break
-      case 45 where length > 0: break
-      case 46 where length > 0:
-        length = 0
-        hasDot = true
-        continue
-      default: return nil
-      }
-      length += 1
-      if length > 63 { return nil }
-    }
-    return hasDot && length > 0 ? bundle : nil
-  }
-
-  static func hostCategory(_ bundle: String) -> String {
-    switch bundle.lowercased() {
-    case "com.apple.safari": return "safari"
-    case "com.google.chrome": return "chrome"
-    case "org.mozilla.firefox": return "firefox"
-    case "company.thebrowser.browser": return "arc"
-    case "com.microsoft.edgemac": return "edge"
-    case "com.tencent.xinwechat": return "wechat"
-    case "com.t3tools.t3code": return "t3"
-    case "com.microsoft.vscode": return "vscode"
-    case "com.apple.dt.xcode": return "xcode"
-    case "com.apple.notes": return "notes"
-    case "com.apple.textedit": return "textedit"
-    case "com.apple.iwork.pages": return "pages"
-    case "com.microsoft.word": return "word"
-    case "com.apple.terminal": return "terminal"
-    case "com.tinyspeck.slackmacgap": return "slack"
-    case "com.apple.mail": return "mail"
-    default: return "other"
-    }
-  }
 }
 
 /// One request per mutually authenticated local connection. All deadlines use
@@ -109,7 +42,7 @@ struct IMETraceEvent: Codable, Sendable, Equatable {
 struct IMKRequest: Codable {
   static let previewLost = Notification.Name("app.momonga.inlinePreviewLost")
   static let diagnosticsChanged = Notification.Name("app.momonga.diagnosticsChanged")
-  enum Operation: String, Codable { case prepare, preview, refreshPreview, commit, restore, claimMenuToggle, canInterrupt, diagnostics }
+  enum Operation: String, Codable { case prepare, preview, refreshPreview, commit, restore, claimMenuToggle, canInterrupt }
   let operation: Operation
   let session: UUID
   var issued = ProcessInfo.processInfo.systemUptime
@@ -136,7 +69,7 @@ struct IMKRequest: Codable {
 
   var deadline: TimeInterval {
     switch operation {
-    case .preview, .refreshPreview, .canInterrupt, .diagnostics: return issued + 0.8
+    case .preview, .refreshPreview, .canInterrupt: return issued + 0.8
     case .commit: return issued + 4.5
     default: return issued + 3.5
     }
@@ -152,7 +85,6 @@ struct IMKReply: Codable {
   var reason = ""
   var reasonDetail: String? = nil
   var previousInputSource = ""
-  var diagnostics: [IMETraceEvent]? = nil
 
   static func failure(_ reason: String, detail: String? = nil) -> Self {
     Self(ok: false, reason: reason, reasonDetail: detail)
