@@ -59,11 +59,6 @@ final class UsageStats: ObservableObject {
     update(date) { $0.polishCalls[service] = ($0.polishCalls[service] ?? 0).addingUsage(1) }
   }
 
-  func reset() {
-    months = [:]
-    save()
-  }
-
   /// The list-price estimate for a month: one total per currency, never converted.
   /// `models` gives the model each engine uses, for services priced by model; without a known
   /// model their minutes aren't estimated.

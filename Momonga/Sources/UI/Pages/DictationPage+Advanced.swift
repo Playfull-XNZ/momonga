@@ -63,8 +63,8 @@ private struct InsertOptions: View {
                   isOn: coordinator.binding(\.autoCopyOnFallback))
         RowDivider()
         ToggleRow(title: L("填入后保留听写结果", "Keep Results After Inserting"),
-                  detail: L("从其他输入法开始听写，或应用没有回报写入结果时，填入后保留浮窗 5 秒。点按可复制全文。",
-                            "When you dictate from another input method, or the app doesn't confirm the text, keep it for 5 seconds after inserting. Click to copy the full text."),
+                  detail: L("无法确认已填入时，浮窗保留 5 秒，点按可复制",
+                            "Keeps text for 5 seconds when it may not have gone in. Click to copy."),
                   isOn: coordinator.binding(\.keepTranscriptAfterSwitch))
         RowDivider()
         FieldRow(title: L("浮窗位置", "Overlay"), controlWidth: 230) {

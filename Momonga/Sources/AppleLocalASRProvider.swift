@@ -64,12 +64,6 @@ final class AppleSpeechModelManager: ObservableObject {
     AppleSpeechLocaleOption.matchesLocale(localeID, in: installedLocaleKeys)
   }
 
-  func isSupported(_ localeID: String) -> Bool {
-    guard isOSSupported else { return false }
-    if supportedLocaleKeys.isEmpty { return true }
-    return AppleSpeechLocaleOption.matchesLocale(localeID, in: supportedLocaleKeys)
-  }
-
   #if MOMONGA_TESTS
   /// Offscreen renders show these languages instead of asking macOS. Set before first use.
   nonisolated(unsafe) static var testLocales: (installed: Set<String>, supported: Set<String>)?

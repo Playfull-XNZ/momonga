@@ -243,9 +243,6 @@ final class RimeConfigManager: Sendable {
 
   /// 鼠须管 keeps its settings and learned words in the same Rime folder as Momonga.
   static let squirrelBundleID = "im.rime.inputmethod.Squirrel"
-  static let squirrelWarning = L(
-    "这台 Mac 上还装着鼠须管，它和小飞鼠共用同一份输入设置和学习记录，同时使用会互相覆盖。请只保留一个：改用小飞鼠的话，在“系统设置 → 键盘 → 输入法”里移除鼠须管，再把它移到废纸篓。",
-    "Squirrel is also installed on this Mac. It shares input settings and learned words with Momonga, so using both makes them overwrite each other. Keep only one: to use Momonga, remove Squirrel in System Settings → Keyboard → Input Sources, then move it to the Trash.")
 
   /// The installed 鼠须管, found by its bundle identifier whatever the app is called,
   /// in the user's or the system's Input Methods folder.
@@ -496,11 +493,6 @@ final class RimeConfigManager: Sendable {
     try RimeDirectoryLock.withLock(at: rimeDir, body)
   }
 
-  @discardableResult
-  static func withRimeDirectoryLock<T>(at directory: URL, _ body: () throws -> T) throws -> T {
-    try RimeDirectoryLock.withLock(at: directory, body)
-  }
-
   func deploy() async -> Bool { await request() == true }
 
   private func validateYAML(_ data: Data, for url: URL) async throws {
@@ -712,29 +704,6 @@ final class RimeConfigManager: Sendable {
     case missingValidator, failure
     /// The pinyin the user typed for a word can't be its reading.
     case invalidReading
-
-    var feedback: (ok: Bool, text: String) {
-      switch self {
-      case .invalidReading:
-        return (false, L("拼音没有保存：每个字写一个拼音，用空格隔开，例如 yin hang",
-                         "Pinyin not saved. Write one syllable per character, separated by spaces, e.g. yin hang."))
-      case let .deferred(count):
-        return (true, L("已保存 \(count) 条，将在下次使用小飞鼠时生效", "Saved \(count) \(count == 1 ? "term" : "terms"). They’ll be ready next time you use Momonga."))
-      case .missingValidator:
-        return (false, L("请先安装小飞鼠输入法，再同步词典", "Install Momonga Input Method before syncing."))
-      case .failure:
-        return (false, L("词典未更新，请检查设置后重试。", "Couldn’t update your dictionary. Check your settings and try again."))
-      case let .saved(count, skipped, hasScheme):
-        if skipped > 0 {
-          return (false, L("拼音词典已收录 \(count) 条，跳过 \(skipped) 条重复或无拼音的词",
-                           "Pinyin dictionary · \(count) included, \(skipped) skipped (duplicates or no spelling)"))
-        }
-        if !hasScheme {
-          return (false, L("已保存词条，安装拼音方案后生效", "Terms saved. Install a Pinyin scheme to use them."))
-        }
-        return (true, L("拼音词典已同步，共 \(count) 条", "Pinyin dictionary synced · \(count) \(count == 1 ? "term" : "terms")"))
-      }
-    }
   }
 
   /// Writes `terms` into the personal dictionary. `readings` holds pinyin the user typed, by

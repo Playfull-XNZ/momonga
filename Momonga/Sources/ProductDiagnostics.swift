@@ -305,14 +305,6 @@ enum DiagnosticUpload {
     DiagnosticAuthorization.endpoint(raw)
   }
 
-  static func retryable(_ code: URLError.Code) -> Bool {
-    switch code {
-    case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
-         .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable: return true
-    default: return false
-    }
-  }
-
   static func send(_ data: Data, to url: URL, requestID: UUID) async throws -> UUID {
     guard endpoint(url.absoluteString) == url, (1...16384).contains(data.count) else { throw URLError(.badURL) }
     let configuration = URLSessionConfiguration.ephemeral

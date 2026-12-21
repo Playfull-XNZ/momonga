@@ -107,8 +107,6 @@ enum CoreTests {
     }
     let demo = DictationDemo()
     precondition(demo.step == 0 && demo.elapsed == 0 && demo.partial.isEmpty)
-    await demo.play(reduceMotion: true)
-    precondition(!demo.playing && demo.elapsed == DictationDemo.seconds && demo.partial == DictationDemo.text)
     let readme = try! String(contentsOfFile: "README.md", encoding: .utf8)
     precondition(readme.contains(DictationDemo.text))
     for (index, part) in DictationDemo.partials.enumerated() {
@@ -448,10 +446,10 @@ enum CoreTests {
     precondition(removed == .saved(included: 0, skipped: 0, hasScheme: true) && (try? Data(contentsOf: dict)) == empty)
     let none = await manager.syncTermsToPersonalDict(["🙂", "123"])
     let mixed = await manager.syncTermsToPersonalDict(["中文Mac", "test", "🙂", "123", "test", "bad\nrecord"])
-    precondition(none == .saved(included: 0, skipped: 2, hasScheme: true) && !none.feedback.ok)
-    precondition(mixed == .saved(included: 2, skipped: 4, hasScheme: true) && !mixed.feedback.ok)
+    precondition(none == .saved(included: 0, skipped: 2, hasScheme: true))
+    precondition(mixed == .saved(included: 2, skipped: 4, hasScheme: true))
     let cleanup = await manager.syncTermsToPersonalDict([])
-    precondition(cleanup == removed && cleanup.feedback.ok)
+    precondition(cleanup == removed)
     try manager.integratePinyin(at: root, scheme: .wanxiang)
     precondition((try? Data(contentsOf: dict)) == empty)
     let store = SettingsStore(base: home.appendingPathComponent("Library/Application Support"))
@@ -936,10 +934,6 @@ unrelated:
       let preview = try manager.previewBackup(from: archive, current: current)
       precondition(preview.details.contains(language == .en ? "personal" : "个人词"))
       precondition(!preview.details.contains("incoming") && !preview.details.contains("existing"))
-      let partial = RimeConfigManager.TermSync.saved(included: 1, skipped: 2, hasScheme: true)
-      precondition(partial.feedback.text.contains(language == .en ? "2 skipped" : "跳过 2"))
-      precondition(unavailable.feedback.text.contains(language == .en ? "Install" : "安装"))
-      precondition(!RimeConfigManager.TermSync.saved(included: 1, skipped: 0, hasScheme: false).feedback.ok)
     }
     let preview = try manager.previewBackup(from: archive, current: current)
     _ = try await manager.restoreBackup(preview).get()
@@ -1426,10 +1420,11 @@ unrelated:
     let added = coordinator.addPersonalTerms("银行\n音乐\r\n\n 重庆火锅 \nmomonga\n银行")
     await coordinator.syncTermsNow()
     precondition(added == 3 && coordinator.settings.personalTerms == ["小飞鼠", "Momonga", "银行", "音乐", "重庆火锅"])
-    precondition(coordinator.termReading("重庆火锅") == reading("chong qing huo guo") && coordinator.termSync?.feedback.ok == true)
+    precondition(coordinator.termReading("重庆火锅") == reading("chong qing huo guo"))
+    guard case .saved(included: _, skipped: 0, hasScheme: true)? = coordinator.termSync else { preconditionFailure("Terms did not sync") }
 
     let refused = coordinator.setTermReading("yinhang", for: "银行")
-    precondition(!refused && coordinator.termSync == .invalidReading && coordinator.termSync?.feedback.ok == false)
+    precondition(!refused && coordinator.termSync == .invalidReading)
     precondition(coordinator.setTermReading("Yín Xíng", for: "银行"))
     await coordinator.syncTermsNow()
     precondition(coordinator.termReading("银行") == reading("yin xing", user: true))
@@ -1518,34 +1513,8 @@ unrelated:
     full.back()
     precondition(full.step == .scheme)
 
-    var fresh = AppSettings()
-    fresh.hasCompletedOnboarding = false
-    fresh.dictationEnabled = false
-    fresh.asrProvider = .doubao
-    fresh.polishMode = .light
-    fresh.llmProvider = .openai
-    var draft = SpeechGuideDraft(settings: fresh)
-    draft.provider = .appleSpeech
-    draft.localeID = "zh_CN"
-    let applied = draft.applying(to: fresh)
-    precondition(applied.asrProvider == .appleSpeech)
-    precondition(applied.polishMode == .raw)
-    precondition(fresh.asrProvider == .doubao && fresh.polishMode == .light)
-
-    // Re-entering models during first-run onboarding after enabling dictation still resets cloud polish cleanly.
-    var freshEnabled = fresh
-    freshEnabled.dictationEnabled = true
-    let appliedAgain = draft.applying(to: freshEnabled)
-    precondition(appliedAgain.polishMode == .raw)
-
     // Default settings start with polish off (.raw) so skipped onboarding never arms unconfigured cloud LLM.
     precondition(AppSettings().polishMode == .raw)
-
-    // Re-enabling dictation from off after onboarding still resets unconfigured cloud polish to .raw.
-    var completedOff = fresh
-    completedOff.hasCompletedOnboarding = true
-    completedOff.dictationEnabled = false
-    precondition(draft.applying(to: completedOff).polishMode == .raw)
 
     // First-time enabling a polish mode while on Local ASR defaults to a local provider.
     var localFirst = AppSettings()

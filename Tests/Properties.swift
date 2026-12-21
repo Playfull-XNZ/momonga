@@ -715,18 +715,15 @@ enum Properties {
             s.personalTerms = ["Example", "example", "  ", "小飞鼠"]
             s.doubaoBoostingTableID = "fixture"
             s.polishMode = mode
-            var draft = SpeechGuideDraft(settings: s)
-            draft.provider = provider
-            let selected = draft.applying(to: s)
+            // Choosing an engine the way updateSettings does.
+            var selected = s
+            selected.asrProvider = provider
+            selected.normalizeProviders()
             var fixed = selected
             fixed.normalizeProviders()
             precondition(fixed == selected && fixed.dictationEnabled == s.dictationEnabled)
             precondition(fixed.shouldEnableDoubaoDDC == (fixed.asrProvider == .doubao && llm == .asrBuiltIn && mode == .light))
-            if !s.dictationEnabled || !s.hasCompletedOnboarding {
-              precondition(!selected.cloudPolishUsesVocabulary)
-            } else {
-              precondition(selected.polishMode == s.polishMode && selected.llmProvider == s.llmProvider)
-            }
+            precondition(selected.polishMode == s.polishMode && selected.llmProvider == s.llmProvider)
             let probe = selected.connectionProbe
             precondition(probe.personalTerms.isEmpty && probe.cloudTerms.isEmpty && probe.doubaoBoostingTableID.isEmpty)
             precondition(selected.cloudTerms == ["Example", "小飞鼠"])
@@ -767,8 +764,6 @@ enum Properties {
     try Data("{\"2026-12\":{\"speechMs\":{\"doubao\":\"x\"}},\"2026-11\":{\"speechMs\":{\"doubao\":5}}}".utf8)
       .write(to: folder.appendingPathComponent("usage.json"))
     precondition(UsageStats(directory: folder).months.keys.sorted() == ["2026-11"])
-    stats.reset()
-    precondition(UsageStats(directory: folder).months.isEmpty)
     for x in Int8.min...Int8.max {
       for y in Int8.min...Int8.max {
         let exact = max(0, Int(x)) + max(0, Int(y))

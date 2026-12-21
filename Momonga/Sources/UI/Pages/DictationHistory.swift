@@ -261,26 +261,6 @@ final class HistoryIndex {
   }
 }
 
-/// Whether the input method process is running. No page shows it at the moment; the renderer
-/// still pins it and the UI properties check it.
-enum InputMethodStatus {
-  case unknown, running, stopped
-
-  #if MOMONGA_TESTS
-  /// Offscreen renders pin the input method as running. Only this status reads it; code that
-  /// signals the input method still finds no process.
-  nonisolated(unsafe) static var testRunning = false
-  #endif
-
-  mutating func refresh(pid: pid_t?) {
-    #if MOMONGA_TESTS
-    if Self.testRunning { self = .running; return }
-    #endif
-    self = pid == nil ? .stopped : .running
-  }
-  var showsWarning: Bool { self == .stopped }
-}
-
 // MARK: - Record row
 
 struct RecordRow: View {

@@ -51,7 +51,7 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var wanxiangInstalled = false
   @Published private(set) var iceInstalled = false
   /// The installed 鼠须管, if any. It shares the Rime folder, so the UI shows
-  /// `RimeConfigManager.squirrelWarning` and the guide doesn't install a scheme into that folder.
+  /// a warning and the guide doesn't install a scheme into that folder.
   @Published private(set) var squirrelApp: URL?
 
   // Remote cloud metadata

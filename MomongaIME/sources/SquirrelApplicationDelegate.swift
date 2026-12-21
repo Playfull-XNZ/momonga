@@ -175,10 +175,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  func deploy() {
-    beginDeployment(id: nil)
-  }
-
   private func beginDeployment(id: String?) {
     if isStartingDeployment || deploymentID != nil || rimeAPI.is_maintenance_mode() || iCloudSync?.isLibrimeSyncActive == true {
       if let existing = deferredDeployment, let existingID = existing.id, existingID != id {
@@ -215,10 +211,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func syncUserData(quiet: Bool = false) {
     iCloudSync?.requestManualSync(quiet: quiet)
-  }
-
-  func openRimeFolder() {
-    NSWorkspace.shared.open(SquirrelApp.userDir)
   }
 
   struct CompanionState {

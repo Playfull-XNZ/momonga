@@ -84,19 +84,6 @@ enum KeychainStore {
     }
   }
 
-  static func credential(for account: KeychainAccount, read: (KeychainAccount) throws -> String?) -> String {
-    guard account != .invalid else { return "" }
-    do {
-      if let hit = try read(account) { return hit }
-      // The unscoped token belongs only to the default OpenAI endpoint.
-      if account == .llmApiKey("openai") { return try read(.legacyLLMApiKey) ?? "" }
-    } catch {
-      // A locked or denied entry must not trigger fallback.
-      return ""
-    }
-    return ""
-  }
-
   /// Posted after a write or deletion, so status shown elsewhere can read the credential again.
   static let didChange = Notification.Name("app.momonga.keychain.didChange")
 

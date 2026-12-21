@@ -80,8 +80,6 @@ enum TrustedUpdate {
     return nil
   }
 
-  static func canSelfUpdate() async -> Bool { selfUpdateBlocker() == nil }
-
   static func extractEmbeddedIME(to directory: URL, zhong: Bool) throws -> URL {
     let app = Bundle.main.bundleURL
     let identity = try ReleaseVerifier.verify(app, ime: false, allowDevelopment: true, assess: false)

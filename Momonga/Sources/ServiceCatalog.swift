@@ -148,9 +148,6 @@ struct ServiceChoice: Identifiable, Equatable {
     guard let price else { return group == .local ? L("免费", "Free") : "" }
     return price.label
   }
-
-  /// The model download this choice needs, in bytes, from the pinned manifest.
-  var downloadBytes: Int64? { requirements.contains(.modelDownload) ? LocalASRModel.catalog[id]?.size : nil }
 }
 
 extension AppSettings {

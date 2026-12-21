@@ -2,6 +2,17 @@
 
 Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squirrel) in this directory. Upstream Squirrel is licensed under the [GNU General Public License, version 3](LICENSE.txt). The original copyright notices and [upstream README](UPSTREAM.md) are retained. Momonga is maintained independently.
 
+## Changes on 2026-12-21
+
+- Keep Settings, Voice Dictation, Dictation History and Personal Dictionary in the input menu. Show Sync Now only while sync is set up, including while automatic sync is paused. Reload and Open Config Folder move to the companion's Input page. Open companion pages by their new names.
+- Pass digits, `-`, `=` and `+` to Rime when they continue input that the schema's recognizer patterns match. Leave Backspace and its modifier combinations to the application when nothing is composed.
+- Show the Chinese/English hint only for switches the user makes, and turn it on by default. Follow the system accent color by default. Keep the candidate grid still when Reduce Motion is on.
+- Remove the dictation palette relay and the Accessibility focus check. Keep the dictation socket in the account's private temporary folder.
+- Deliver dictation to a panel field that the input method already serves. After an application round trip, insert only into the field where dictation started. Do not let Secure Input held by another application block a field that the input method serves.
+- Report an insertion as missing only when the editor shows that the text did not arrive.
+- Compare other Macs' word-frequency exports by content, and let librime's success finish a sync without waiting for the iCloud upload.
+- Remove cleanup of the retired JSON bridge, unread reply fields and unused helpers.
+
 ## Changes on 2026-12-20
 
 - Build two signed icon variants with the same input source IDs. Keep the default icon and the 中 icon in sync across input modes.

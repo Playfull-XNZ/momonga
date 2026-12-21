@@ -103,7 +103,7 @@ enum PinyinPackageDownloadsProperties {
     oldProgress(Int64.max, 8)
     precondition(states[.ice]?.last == .ready)
     let pending = PinyinScheme.allCases.map { downloads.start($0) }
-    downloads.cancelAll()
+    for scheme in PinyinScheme.allCases { downloads.cancel(scheme) }
     for task in pending {
       do { _ = try await task.value; preconditionFailure() } catch is CancellationError {}
     }

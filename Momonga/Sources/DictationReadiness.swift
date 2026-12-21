@@ -3,7 +3,6 @@ import Foundation
 /// Whether a new dictation can start now, and the one step that fixes it when it cannot.
 enum DictationReadiness: Equatable {
   enum Area { case recognition, polish }
-  enum Action { case openRecognition, openPolish, download, signIn }
 
   /// What is known about the files of the local engine that would run.
   struct Local {
@@ -31,16 +30,6 @@ enum DictationReadiness: Equatable {
     case .needsDownload(nil): return L("需下载语言包", "Language Download Needed")
     case .downloading(let percent): return L("正在下载 \(percent)%", "Downloading \(percent)%")
     case .unsupported: return L("本机无法使用所选引擎", "Engine Not Available")
-    }
-  }
-
-  var action: Action? {
-    switch self {
-    case .ready, .downloading: return nil
-    case .needsKey(.recognition), .unsupported: return .openRecognition
-    case .needsKey(.polish): return .openPolish
-    case .needsSignIn: return .signIn
-    case .needsDownload: return .download
     }
   }
 

@@ -244,15 +244,6 @@ struct LocalASRModel: Decodable, Sendable {
 
 enum LocalModelState: CaseIterable {
   case missing, incomplete, downloaded, ready
-
-  var actionTitle: String {
-    switch self {
-    case .missing: L("安装", "Install")
-    case .incomplete: L("修复", "Repair")
-    case .downloaded: L("完成安装", "Finish Setup")
-    case .ready: L("已安装", "Installed")
-    }
-  }
 }
 
 @MainActor
