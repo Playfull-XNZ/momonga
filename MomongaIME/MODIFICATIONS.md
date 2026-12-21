@@ -11,7 +11,7 @@ Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squ
 - Deliver dictation to a panel field that the input method already serves. After an application round trip, insert only into the field where dictation started. Do not let Secure Input held by another application block a field that the input method serves.
 - Report an insertion as missing only when the editor shows that the text did not arrive.
 - Compare other Macs' word-frequency exports by content, and let librime's success finish a sync without waiting for the iCloud upload.
-- Remove cleanup of the retired JSON bridge, unread reply fields and unused helpers.
+- Remove the diagnostic trace and its request, cleanup of the retired JSON bridge, unread reply fields and unused helpers.
 
 ## Changes on 2026-12-20
 
