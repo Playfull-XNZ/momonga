@@ -233,7 +233,7 @@ enum DiagnosticsTests {
       } catch DiagnosticUpload.Rejection.invalid {
         precondition([400, 409, 413, 415].contains(status))
       } catch let error as URLError {
-        precondition(DiagnosticUpload.retryable(error.code) == [502, 503, 504].contains(status))
+        precondition((error.code == .resourceUnavailable) == [502, 503, 504].contains(status))
         precondition(![201, 400, 409, 413, 415, 429].contains(status))
       } catch {
         preconditionFailure("Unexpected response error \(error)")

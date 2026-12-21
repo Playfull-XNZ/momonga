@@ -500,11 +500,6 @@ final class RimeConfigManager: Sendable {
     try RimeDirectoryLock.withLock(at: rimeDir, body)
   }
 
-  @discardableResult
-  static func withRimeDirectoryLock<T>(at directory: URL, _ body: () throws -> T) throws -> T {
-    try RimeDirectoryLock.withLock(at: directory, body)
-  }
-
   func deploy() async -> Bool { await request() == true }
 
   private func validateYAML(_ data: Data, for url: URL) async throws {

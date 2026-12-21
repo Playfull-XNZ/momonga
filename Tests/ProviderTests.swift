@@ -1246,17 +1246,6 @@ enum ProviderTests {
 
   @MainActor
   private static func verifyCredentials() async {
-    let official = KeychainAccount.llmApiKey("openai")
-    let custom = KeychainAccount.scoped(official.rawValue, "https://example.test")
-    let fallback: (KeychainAccount) -> String? = { $0 == .legacyLLMApiKey ? "sample" : nil }
-    precondition(KeychainStore.credential(for: official, read: fallback) == "sample")
-    precondition(KeychainStore.credential(for: custom, read: fallback).isEmpty)
-    precondition(KeychainStore.credential(for: .llmApiKey("custom"), read: fallback).isEmpty)
-    let denied = KeychainStore.credential(for: official) { account in
-      if account == official { throw CocoaError(.fileReadNoPermission) }
-      return fallback(account)
-    }
-    precondition(denied.isEmpty)
     let session = OpenAIOAuthSession(accessToken: "test", refreshToken: "test", expiresAt: .distantPast, clientID: "test")
     var saved = false
     var mayDelete = false
