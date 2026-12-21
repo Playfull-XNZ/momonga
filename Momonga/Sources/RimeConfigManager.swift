@@ -1021,7 +1021,7 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  // MARK: - Setup Guide / Embedded IMK Installer
+  // MARK: - Input Method State
 
   enum IMKInstallState: Equatable {
     case notInstalled
@@ -1037,13 +1037,6 @@ final class RimeConfigManager: Sendable {
     return DispatchQueue.main.sync(execute: work)
   }
 
-  static func clearIMELaunchGuard() {
-    let launchLog = FileManager.default.temporaryDirectory.appendingPathComponent("momonga_ime_launch.json")
-    try? FileManager.default.removeItem(at: launchLog)
-  }
-
-  enum IMKPreparationError: Error { case registration, unverifiedComponent }
-
   func imkInstallState() -> IMKInstallState {
     var directory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: imeBinPath, isDirectory: &directory),
@@ -1053,35 +1046,6 @@ final class RimeConfigManager: Sendable {
     return Self.runOnMainSync {
       InputMethodActivation.isEnabled ? .ready : .installedDisabled
     }
-  }
-
-  static func installBundle(_ extracted: URL, at target: URL, stopRunning: () -> Bool) throws {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: target.path) else {
-      try fm.moveItem(at: extracted, to: target)
-      return
-    }
-    guard stopRunning() else { throw POSIXError(.EBUSY) }
-    _ = try fm.replaceItemAt(target, withItemAt: extracted)
-  }
-
-  private static func stopForInstallation(at target: URL) -> Bool {
-    let expected = target.standardizedFileURL.path
-    func matching() -> [NSRunningApplication] {
-      runOnMainSync {
-        NSRunningApplication.runningApplications(withBundleIdentifier: imkBundleID)
-          .filter { !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == expected }
-      }
-    }
-    let running = matching()
-    if running.isEmpty { return true }
-    runOnMainSync { for app in running { _ = app.terminate() } }
-    let deadline = ProcessInfo.processInfo.systemUptime + 3
-    while ProcessInfo.processInfo.systemUptime < deadline {
-      if matching().isEmpty { return true }
-      Thread.sleep(forTimeInterval: 0.1)
-    }
-    return matching().isEmpty
   }
 
   func isWanxiangInstalled() -> Bool {
@@ -1098,64 +1062,6 @@ final class RimeConfigManager: Sendable {
           fm.fileExists(atPath: personalDictURL.path),
           (try? Self.integratedDictionary(text)) == text else { return false }
     return items.contains { $0.hasSuffix(".dict.yaml") }
-  }
-
-  func hasEmbeddedIMKArchive() -> Bool {
-    embeddedIMKArchiveURL() != nil
-  }
-
-  private func embeddedIMKArchiveURL() -> URL? {
-    if let url = Bundle.main.resourceURL?.appendingPathComponent("MomongaIME.zip"),
-       FileManager.default.fileExists(atPath: url.path) {
-      return url
-    }
-    return nil
-  }
-
-  /// Verify and stage the signed bundle, without requesting approval here.
-  /// The main actor requests approval only after the installed copy is verified.
-  func prepareEmbeddedIMK() throws -> URL {
-    let fm = FileManager.default
-    let inputMethodsDir = home.appendingPathComponent("Library/Input Methods", isDirectory: true)
-    let appSupportDir = home.appendingPathComponent("Library/Application Support/Momonga", isDirectory: true)
-
-    let studio = try ReleaseVerifier.verify(Bundle.main.bundleURL, ime: false, allowDevelopment: true, assess: false)
-    guard imeAppURL.resolvingSymlinksInPath().path == imeAppURL.standardizedFileURL.path else {
-      throw CocoaError(.fileReadInvalidFileName)
-    }
-    try fm.createDirectory(at: inputMethodsDir, withIntermediateDirectories: true)
-
-    let exists = fm.fileExists(atPath: imeAppURL.path)
-    func verifyInstalled() throws {
-      let installed = try ReleaseVerifier.verify(imeAppURL, ime: true, allowDevelopment: studio.development, assess: false)
-      guard installed.team == studio.team else {
-        throw ReleaseVerifier.rejected(L("输入法与应用的签名团队不一致。", "Input method and app publishers differ."))
-      }
-    }
-    // Never modify or replace an unverified, pre-existing input method.
-    if exists {
-      do { try verifyInstalled() }
-      catch { throw IMKPreparationError.unverifiedComponent }
-    }
-    let didInstallBundle = !exists || !fm.isExecutableFile(atPath: imeBinPath)
-    if didInstallBundle {
-      try fm.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      let stage = appSupportDir.appendingPathComponent(".install-" + UUID().uuidString, isDirectory: true)
-      try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      defer { try? fm.removeItem(at: stage) }
-      // Use the signed payload when the executable is missing or unusable.
-      let extractedApp = try TrustedUpdate.extractEmbeddedIME(to: stage, zhong: InputIconChoice.savedZhong())
-      try Self.installBundle(extractedApp, at: imeAppURL) {
-        exists && Self.stopForInstallation(at: imeAppURL)
-      }
-      try verifyInstalled()
-    }
-    guard fm.isExecutableFile(atPath: imeBinPath) else { throw CocoaError(.executableNotLoadable) }
-    if didInstallBundle || !Self.runOnMainSync({ InputMethodActivation.isRegistered }) {
-      guard LSRegisterURL(imeAppURL as CFURL, true) == noErr else { throw IMKPreparationError.registration }
-    }
-    Self.clearIMELaunchGuard()
-    return imeAppURL
   }
 
   func inputMethodPID() -> Int32? {

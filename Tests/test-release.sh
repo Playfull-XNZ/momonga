@@ -17,6 +17,21 @@ swiftc -parse-as-library Tests/Lifecycle/ReleaseProperties.swift scripts/Release
   Momonga/Sources/ReleaseVerifier.swift scripts/IconExecutableCheck.swift -o "$work/check"
 "$work/check" "$work"
 diff -qr "$stage/Momonga.app" "$work/inner/Momonga.app"
+# People on 1.4.1 update in-app with the frozen 1.4.1 rules. Check the package with them.
+name="$(bash scripts/release-name.sh "$stage")"
+ln "$work/release.tar.gz" "$work/$name"
+mkdir "$work/legacy"
+swiftc -parse-as-library scripts/legacy/check-1.4.1-update.swift \
+  scripts/legacy/v1.4.1/ReleaseVerifier.swift scripts/legacy/v1.4.1/ReleaseFeed.swift -o "$work/legacy-check"
+"$work/legacy-check" "$work/$name" "$work/legacy" --structure
+mkdir "$work/no-panel" "$work/legacy-no-panel"
+ditto "$work/expanded/小飞鼠.app" "$work/no-panel/小飞鼠.app"
+rm -rf "$work/no-panel/小飞鼠.app/Contents/Resources/MomongaDictation.app"
+bash scripts/pack-apps.sh "$work/no-panel" "$work/no-panel/$name"
+if "$work/legacy-check" "$work/no-panel/$name" "$work/legacy-no-panel" --structure 2>/dev/null; then
+  echo "The 1.4.1 check accepted a package without the dictation panel" >&2
+  exit 1
+fi
 palette="$work/expanded/小飞鼠.app/Contents/Resources/MomongaDictation.app"
 codesign --verify --deep --strict "$palette"
 ditto "$palette" "$work/inner/dictation/MomongaDictation.app"

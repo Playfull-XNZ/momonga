@@ -24,11 +24,8 @@ for bundle in 小飞鼠.app Momonga.app; do
   fi
 done
 
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INPUT/小飞鼠.app/Contents/Info.plist")"
-[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || { echo "Invalid version" >&2; exit 1; }
+NAME="$(bash "$ROOT/scripts/release-name.sh" "$INPUT")"
 ARCH="$(lipo -archs "$INPUT/小飞鼠.app/Contents/MacOS/Momonga")"
-[[ "$ARCH" = arm64 || "$ARCH" = x86_64 ]] || { echo "Unexpected architecture: $ARCH" >&2; exit 1; }
-NAME="Momonga-v${VERSION}-macOS-${ARCH}.tar.gz"
 if [[ -e "$DIST/$NAME" || -e "$DIST/$NAME.sig" ]]; then
   echo "Release already exists in dist. Use a new version or move the prior artifacts first." >&2
   exit 1
@@ -162,6 +159,11 @@ SWIFT
   "$ROOT/Momonga/Sources/ReleaseVerifier.swift" \
   "$ROOT/Momonga/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
 "$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH" "$INPUT/Momonga.app"
+# Installed 1.4.1 copies update in-app with their own, older rules. Refuse a release they reject.
+/usr/bin/xcrun swiftc -parse-as-library "$ROOT/scripts/legacy/check-1.4.1-update.swift" \
+  "$ROOT/scripts/legacy/v1.4.1/ReleaseVerifier.swift" "$ROOT/scripts/legacy/v1.4.1/ReleaseFeed.swift" -o "$WORK/legacy-check"
+mkdir "$WORK/legacy"
+"$WORK/legacy-check" "$WORK/$NAME" "$WORK/legacy" --release "$WORK/$NAME.sig"
 chmod 644 "$WORK/$NAME" "$WORK/$NAME.sig"
 mv "$WORK/$NAME.sig" "$DIST/$NAME.sig"
 mv "$WORK/$NAME" "$DIST/$NAME"

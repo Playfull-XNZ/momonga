@@ -4,7 +4,6 @@ import os
 @MainActor
 enum SetupProperties {
   static func run(home: URL) async throws {
-    try invalidLoginItems(home)
     try await defaultsAndReset(home)
     try await failedSave(home)
     try await independentDownloads(home)
@@ -12,7 +11,7 @@ enum SetupProperties {
     try resumeGuide()
     try await componentChecks(home)
     await resetSequence()
-    print("Setup: defer/resume, login item integrity, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
+    print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
       for selection: PinyinScheme? in [nil, .wanxiang, .ice] {
@@ -92,7 +91,10 @@ enum SetupProperties {
     try Data().write(to: binary)
     precondition(incomplete.imkInstallState() == .notInstalled)
 
-    let restored = InputMethodSetup()
+    // V2-T6-8: after the user enabled 小飞鼠, another keyboard stayed current, so typing
+    // went elsewhere. Each request that makes it ready now selects it once.
+    var selections = 0
+    let restored = InputMethodSetup(select: { selections += 1 })
     restored.resumeGuide(state: { .ready })
     precondition(restored.phase == .idle)
     restored.resumeGuide(state: { .notInstalled })
@@ -106,9 +108,11 @@ enum SetupProperties {
     let followup = restored.reconcile(state: late, interval: .zero, resume: { recovered += 1 })
     precondition(followup != nil && restored.reconcile(state: late) == followup)
     await followup?.value
-    precondition(restored.phase == .ready && recovered == 1 && reads == 4)
+    precondition(restored.phase == .ready && recovered == 1 && reads == 4 && selections == 1)
+    restored.refresh(state: { .ready })
+    precondition(selections == 1, "Staying ready selects nothing")
 
-    let setup = InputMethodSetup()
+    let setup = InputMethodSetup(select: { selections += 1 })
     let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
     let files = OSAllocatedUnfairLock(initialState: 0)
     var requests = 0, resumed = 0
@@ -128,7 +132,7 @@ enum SetupProperties {
     precondition(setup.busy && setup.phase == .preparing && setup.message != nil && resumed == 0)
     precondition(setup.start(retry: true, state: state, prepare: { fatalError() }) == nil)
     await first?.value
-    precondition(!setup.busy && setup.phase == .pending && requests == 1 && resumed == 0)
+    precondition(!setup.busy && setup.phase == .pending && requests == 1 && resumed == 0 && selections == 1)
     for _ in 0..<10 {
       setup.refresh(state: state)
       precondition(setup.start(state: state, prepare: { fatalError() }) == nil)
@@ -137,9 +141,10 @@ enum SetupProperties {
     // A system notification delivered after the guide closed is read-only.
     enabled = true
     setup.refresh(state: state)
-    precondition(setup.phase == .ready && requests == 1)
+    precondition(setup.phase == .ready && requests == 1 && selections == 2)
     let ready = setup.start(state: state, prepare: { fatalError() }, resume: resume)
     precondition(ready == nil && resumed == 1 && files.withLock { $0 } == 1)
+    precondition(selections == 2, "A source that was already on is left as it is")
     enabled = false
     setup.refresh(state: state)
     precondition(setup.phase == .idle)
@@ -154,7 +159,7 @@ enum SetupProperties {
       return .enabled
     }, resume: resume)
     await retry?.value
-    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready)
+    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready && selections == 3)
     enabled = false
     for outcome in [InputMethodActivation.Outcome.notRegistered, .cancelled, .rejected, .enabled, .pending] {
       let failed = setup.start(retry: true, state: state, prepare: prepare, enable: { _, _ in outcome }, resume: resume)
@@ -167,7 +172,7 @@ enum SetupProperties {
                         enable: { _, _ in fatalError() }, resume: resume)?.value
       precondition(setup.phase == .failed(reason) && setup.phase.canRetry && !setup.phase.offersHelp && resumed == 2)
     }
-    await setup.start(retry: true, state: { .ready }, prepare: { throw RimeConfigManager.IMKPreparationError.unverifiedComponent },
+    await setup.start(retry: true, state: { .ready }, prepare: { throw InputMethodInstaller.PreparationError.unverifiedComponent },
                       enable: { _, _ in fatalError() }, resume: resume)?.value
     precondition(setup.reconcile(state: { .ready }) == nil && setup.phase == .failed(.installed) && resumed == 2)
     let priorLanguage: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
@@ -176,7 +181,7 @@ enum SetupProperties {
     L10n.shared.apply(preference: .en)
     precondition(chineseFailure?.contains("验证") == true && setup.message?.contains("signature") == true)
     L10n.shared.apply(preference: priorLanguage)
-    await setup.start(retry: true, state: state, prepare: { throw RimeConfigManager.IMKPreparationError.registration },
+    await setup.start(retry: true, state: state, prepare: { throw InputMethodInstaller.PreparationError.registration },
                       enable: { _, _ in fatalError() }, resume: resume)?.value
     precondition(setup.phase == .notRegistered && !setup.busy && setup.phase.canRetry)
     var missed = 0
@@ -208,7 +213,7 @@ enum SetupProperties {
     }, resume: resume)
     await next?.value
     await waiting?.value
-    precondition(setup.phase == .ready && resumed == 3)
+    precondition(setup.phase == .ready && resumed == 3 && selections == 4)
     let saved: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
     defer { L10n.shared.apply(preference: saved) }
     for language: AppLanguage in [.zhHans, .en] {
@@ -222,29 +227,6 @@ enum SetupProperties {
       }
     }
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
-  }
-
-  private static func invalidLoginItems(_ home: URL) throws {
-    let local = home.appendingPathComponent("login")
-    let url = LaunchAgentHelper.plistURL(in: local)
-    precondition(LaunchAgentHelper.setEnabled(true, in: local))
-    let valid = try String(contentsOf: url, encoding: .utf8)
-    for bad in ["broken", "<plist/>", valid.replacingOccurrences(of: LaunchAgentHelper.label, with: "other"),
-                valid.replacingOccurrences(of: "--background", with: "--other"),
-                valid.replacingOccurrences(of: "<true/>", with: "<false/>"),
-                valid.replacingOccurrences(of: "<key>Label", with: "<key>Disabled</key><true/><key>Label")] {
-      try Data(bad.utf8).write(to: url)
-      precondition(!LaunchAgentHelper.isEnabled(in: local))
-      LaunchAgentHelper.refreshExecutablePathIfNeeded(in: local)
-      precondition((try? Data(contentsOf: url)) == Data(bad.utf8))
-    }
-    try FileManager.default.removeItem(at: url)
-    let outside = local.appendingPathComponent("outside")
-    try Data(valid.utf8).write(to: outside)
-    try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
-    LaunchAgentHelper.refreshExecutablePathIfNeeded(in: local)
-    precondition(!LaunchAgentHelper.isEnabled(in: local))
-    precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil)
   }
 
   private static func defaultsAndReset(_ home: URL) async throws {
@@ -436,17 +418,17 @@ enum SetupProperties {
 
   private static func componentChecks(_ home: URL) async throws {
     let root = home.appendingPathComponent("partial-checks")
-    let repo = "fixture/test"
+    // V2-T6-2: the app release is always checked. A cleared custom source used to skip it.
     let sources: [CloudUpdateKind] = [.momongaApp, .wanxiangSchema, .wanxiangDicts, .wanxiangGrammar]
     let events = WanxiangUpdateManager.OfflineUpdates()
     let manager = WanxiangUpdateManager(root: root, offline: events)
-    await manager.checkAll(momongaRepo: repo)
-    precondition(manager.lastCheckedAt != nil && manager.checkError == nil)
+    await manager.checkAll()
+    precondition(manager.lastCheckedAt != nil && manager.checkError == nil && manager.remoteMomongaRelease != nil)
     for mask in 1..<16 {
       let previous = manager.lastCheckedAt
       let dates = sources.map(manager.lastSuccess)
       events.failedChecks = Set(sources.enumerated().compactMap { (mask & (1 << $0.offset)) != 0 ? $0.element : nil })
-      await manager.checkAll(momongaRepo: repo, silent: mask.isMultiple(of: 2))
+      await manager.checkAll(silent: mask.isMultiple(of: 2))
       let fresh = WanxiangUpdateManager(root: root, offline: events)
       for state in [manager, fresh] {
         precondition(state.checkError != nil && state.lastCheckedAt == previous && !state.isChecking)
@@ -458,7 +440,7 @@ enum SetupProperties {
       }
     }
     events.failedChecks.removeAll()
-    await manager.checkAll(momongaRepo: repo, silent: true)
+    await manager.checkAll(silent: true)
     precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
     precondition(sources.allSatisfy { manager.lastSuccess(for: $0) == manager.lastCheckedAt })
   }

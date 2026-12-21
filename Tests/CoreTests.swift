@@ -67,13 +67,12 @@ enum CoreTests {
     await verifyDictationPreview(home)
     print("Core: live appearance settings")
     try await verifyAppearanceEdits(home)
-    try verifyLaunchAgent(home)
     try await verifyRime(home)
     try await verifyDataSafety(home)
     try await verifyBackup(home)
     try await verifyTrustedUpdateSwap(home)
     verifyOnboardingGuide()
-    print("LaunchAgent, Rime configuration, rollback, backup, swap and onboarding tests passed")
+    print("Rime configuration, rollback, backup, swap and onboarding tests passed")
   }
 
   @MainActor private static func verifyDictationPreview(_ home: URL) async {
@@ -346,48 +345,6 @@ enum CoreTests {
     gate.ingestChunk(chunks[2])
     let early = gate.stopAndDrainPreBuffer()
     precondition(!early.wasReady && !early.overflow && early.queued == [chunks[2]])
-  }
-
-  private static func verifyLaunchAgent(_ home: URL) throws {
-    precondition(!LaunchAgentHelper.isEnabled(in: home))
-    precondition(LaunchAgentHelper.setEnabled(true, in: home))
-    precondition(LaunchAgentHelper.isEnabled(in: home))
-    let plistURL = LaunchAgentHelper.plistURL(in: home)
-    let generated = try String(contentsOf: plistURL, encoding: .utf8)
-    precondition(generated.contains("<key>AbandonProcessGroup</key>"))
-    let parsed = try PropertyListSerialization.propertyList(from: Data(generated.utf8), format: nil) as? [String: Any]
-    precondition(parsed?["AbandonProcessGroup"] as? Bool == true)
-
-    // Verify refreshExecutablePathIfNeeded self-heals legacy plists missing AbandonProcessGroup.
-    let legacy = """
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>\(LaunchAgentHelper.label)</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>\(LaunchAgentHelper.executablePath)</string>
-    <string>--background</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <false/>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-</dict>
-</plist>
-"""
-    try legacy.write(to: plistURL, atomically: true, encoding: .utf8)
-    LaunchAgentHelper.refreshExecutablePathIfNeeded(in: home)
-    let healed = try String(contentsOf: plistURL, encoding: .utf8)
-    precondition(healed.contains("<key>AbandonProcessGroup</key>"))
-    let healedDict = try PropertyListSerialization.propertyList(from: Data(healed.utf8), format: nil) as? [String: Any]
-    precondition(healedDict?["AbandonProcessGroup"] as? Bool == true)
-    precondition(LaunchAgentHelper.setEnabled(false, in: home))
-    precondition(!LaunchAgentHelper.isEnabled(in: home))
   }
 
   private static func verifyRime(_ home: URL) async throws {

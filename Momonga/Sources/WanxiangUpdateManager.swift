@@ -36,18 +36,6 @@ struct RemoteAssetInfo: Equatable, Codable {
   var digest: String?
 }
 
-struct CoreReleaseInfo: Equatable, Codable {
-  let latestTag: String
-  let publishedAt: Date?
-  let releaseURL: URL?
-  var downloadURL: URL? = nil
-  var assetSizeBytes: Int64? = nil
-  var digest: String?
-  var signatureURL: URL?
-  var signatureSize: Int64?
-  var signatureDigest: String?
-}
-
 /// Serializes app updates, language downloads and explicit scheme changes.
 @MainActor
 final class WanxiangUpdateManager: ObservableObject {
@@ -59,7 +47,6 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var localGrammarDate: Date?
   @Published private(set) var localGrammarSizeBytes: Int64 = 0
   @Published private(set) var localAppVersion: String = ""
-  @Published private(set) var localIMEVersion: String = ""
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
   @Published private(set) var iceInstalled = false
@@ -141,7 +128,6 @@ final class WanxiangUpdateManager: ObservableObject {
     var remoteDicts: RemoteAssetInfo?
     var remoteSchema: RemoteAssetInfo?
     var remoteGrammar: RemoteAssetInfo?
-    var releaseRepo: String?
     var remoteMomongaRelease: CoreReleaseInfo?
   }
 
@@ -194,7 +180,7 @@ final class WanxiangUpdateManager: ObservableObject {
   var testDownload: Task<Void, Never>? { active?.task }
   var testScheduled: Task<Void, Never>? { deferredSilentDictTask }
   func testSchedule() { scheduleSilentDictUpdateIfReady(fallbackSettings: offline!.settings) }
-  func testBatch() { run([.wanxiangDicts, .icePinyin], repo: "", silent: false) }
+  func testBatch() { run([.wanxiangDicts, .icePinyin], silent: false) }
 
   init(root: URL, offline: OfflineUpdates) {
     self.offline = offline
@@ -264,18 +250,7 @@ final class WanxiangUpdateManager: ObservableObject {
       localGrammarSizeBytes = 0
     }
 
-    // 4. Local Momonga App & IME versions
-    let appShort = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
-    localAppVersion = "v\(appShort)"
-
-    let imePlist = fm.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Input Methods/Momonga.app/Contents/Info.plist")
-    if let dict = NSDictionary(contentsOf: imePlist) as? [String: Any],
-       let ver = (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) {
-      localIMEVersion = "v\(ver)"
-    } else {
-      localIMEVersion = ""
-    }
+    localAppVersion = AppUpdate.localVersion
   }
 
   // MARK: - Update Availability Checks
@@ -301,13 +276,7 @@ final class WanxiangUpdateManager: ObservableObject {
     return remoteDate.timeIntervalSince(localDate) > 3600
   }
 
-  var hasMomongaAppUpdate: Bool {
-    guard let remote = remoteMomongaRelease else { return false }
-    let localClean = Self.normalizeVersion(localAppVersion)
-    let remoteClean = Self.normalizeVersion(remote.latestTag)
-    guard !remoteClean.isEmpty, !localClean.isEmpty else { return false }
-    return Self.compareSemver(remoteClean, localClean) > 0
-  }
+  var hasMomongaAppUpdate: Bool { AppUpdate.isNewer(remoteMomongaRelease, than: localAppVersion) }
 
   var availableUpdateKinds: [CloudUpdateKind] {
     var list: [CloudUpdateKind] = []
@@ -348,9 +317,7 @@ final class WanxiangUpdateManager: ObservableObject {
 
   func runAutoCheckIfNeeded(settings: AppSettings) {
     guard settings.autoCheckUpdates else { return }
-    let source = Self.cleanRepoSlug(settings.momongaReleaseRepo)
-    if meta.releaseRepo != source { clearMomongaRelease() }
-    let needsMomongaCheck = !source.isEmpty && remoteMomongaRelease == nil
+    let needsMomongaCheck = remoteMomongaRelease == nil
     let hasCachedRemote = (!wanxiangInstalled || (remoteDicts != nil && remoteSchema != nil && remoteGrammar != nil)) && !needsMomongaCheck
     if hasCachedRemote, failedChecks.isEmpty, let last = lastCheckedAt, Date().timeIntervalSince(last) < 24 * 3600 {
       if settings.autoUpdateWanxiangDicts, wanxiangInstalled, activeScheme == .wanxiang, hasDictsUpdate {
@@ -359,7 +326,7 @@ final class WanxiangUpdateManager: ObservableObject {
       return
     }
     Task {
-      await checkAll(momongaRepo: settings.momongaReleaseRepo, silent: true)
+      await checkAll(silent: true)
       let latest = self.settingsProvider?() ?? settings
       if latest.autoCheckUpdates, latest.autoUpdateWanxiangDicts,
          self.wanxiangInstalled, self.activeScheme == .wanxiang, self.hasDictsUpdate {
@@ -411,23 +378,13 @@ final class WanxiangUpdateManager: ObservableObject {
 
   // MARK: - Check GitHub Releases
 
-  func clearMomongaRelease() {
-    remoteMomongaRelease = nil
-    meta.remoteMomongaRelease = nil
-    failedChecks.removeAll { $0 == .momongaApp }
-    meta.failedChecks = failedChecks.map(\.rawValue)
-    meta.lastSuccess?[CloudUpdateKind.momongaApp.rawValue] = nil
-    saveMeta()
-  }
-
   private enum CheckResult: Sendable {
     case asset(RemoteAssetInfo)
     case release(CoreReleaseInfo)
     case failed
   }
 
-  private func check(_ kind: CloudUpdateKind, repo: String) async -> CheckResult {
-    if kind == .momongaApp && repo.isEmpty { return .failed }
+  private func check(_ kind: CloudUpdateKind) async -> CheckResult {
     #if MOMONGA_TESTS
     if let offline {
       if offline.failedChecks.contains(kind) { return .failed }
@@ -439,7 +396,7 @@ final class WanxiangUpdateManager: ObservableObject {
     do {
       switch kind {
       case .momongaApp:
-        return .release(try await Self.fetchGitHubReleaseTag(apiURL: "https://api.github.com/repos/\(repo)/releases/latest"))
+        return .release(try await AppUpdate.fetchLatest())
       case .wanxiangDicts:
         return .asset(try await Self.nightlyAsset())
       case .wanxiangSchema:
@@ -451,7 +408,7 @@ final class WanxiangUpdateManager: ObservableObject {
     } catch { return .failed }
   }
 
-  func checkAll(momongaRepo: String = "", silent: Bool = false) async {
+  func checkAll(silent: Bool = false) async {
     if !silent { cancelSilentBackgroundRunIfPossible() }
     guard !isChecking, !isBusy else { return }
     isChecking = true
@@ -462,16 +419,14 @@ final class WanxiangUpdateManager: ObservableObject {
     #else
     refreshLocalInfo()
     #endif
-    let rawRepo = momongaRepo.trimmingCharacters(in: .whitespacesAndNewlines)
-    let repo = Self.cleanRepoSlug(rawRepo)
     let hashes = meta.tableDigests
     let checkWanxiang = wanxiangInstalled
     async let intact = Self.matchesTables(at: rimeDir, expected: hashes)
-    var targets: [CloudUpdateKind] = rawRepo.isEmpty ? [] : [.momongaApp]
+    var targets: [CloudUpdateKind] = [.momongaApp]
     if checkWanxiang { targets += [.wanxiangDicts, .wanxiangSchema, .wanxiangGrammar] }
     let results = await withTaskGroup(of: (CloudUpdateKind, CheckResult).self) { group in
       for kind in targets {
-        group.addTask { (kind, await self.check(kind, repo: repo)) }
+        group.addTask { (kind, await self.check(kind)) }
       }
       var results: [CloudUpdateKind: CheckResult] = [:]
       for await (kind, result) in group { results[kind] = result }
@@ -481,7 +436,6 @@ final class WanxiangUpdateManager: ObservableObject {
       localDictsDate = nil
       meta.tableDigests = nil
     }
-    if meta.releaseRepo != repo { meta.lastSuccess?[CloudUpdateKind.momongaApp.rawValue] = nil }
     // Never advertise a stale download or renew the global 24-hour cache
     // after a partial check. Only successful components advance their dates.
     var dates = meta.lastSuccess ?? [:]
@@ -509,7 +463,6 @@ final class WanxiangUpdateManager: ObservableObject {
     meta.remoteDicts = remoteDicts
     meta.remoteSchema = remoteSchema
     meta.remoteGrammar = remoteGrammar
-    meta.releaseRepo = repo
     meta.remoteMomongaRelease = remoteMomongaRelease
     saveMeta()
   }
@@ -518,12 +471,12 @@ final class WanxiangUpdateManager: ObservableObject {
 
   @Published private(set) var isCommitting = false
 
-  func startUpdate(_ kind: CloudUpdateKind, momongaRepo: String = "", silent: Bool = false) {
-    run([kind], repo: momongaRepo, silent: silent)
+  func startUpdate(_ kind: CloudUpdateKind, silent: Bool = false) {
+    run([kind], silent: silent)
   }
 
-  func startUpdateAll(momongaRepo: String = "") {
-    run(availableUpdateKinds, repo: momongaRepo, silent: false)
+  func startUpdateAll() {
+    run(availableUpdateKinds, silent: false)
   }
 
   func installed(_ scheme: PinyinScheme) -> Bool {
@@ -714,7 +667,7 @@ final class WanxiangUpdateManager: ObservableObject {
           // Commit the base and daily dictionary first. A large optional model
           // must never roll back a working keyboard.
           let queue = scheme.steps(installed: installed(scheme), downloadGrammar: false)
-          run(queue, repo: "", silent: false, selection: scheme)
+          run(queue, silent: false, selection: scheme)
           guard switchingTo == scheme, let commit = active?.task else { return }
           await commit.value
           try Task.checkCancellation()
@@ -750,7 +703,7 @@ final class WanxiangUpdateManager: ObservableObject {
             try await waitUntilReady(waitForCheck: true)
             guard pendingGrammar, pendingScheme == nil, activeScheme == .wanxiang else { return }
             if localGrammarDate == nil {
-              run([.wanxiangGrammar], repo: "", silent: false)
+              run([.wanxiangGrammar], silent: false)
               await active?.task.value
               try Task.checkCancellation()
               guard pendingGrammar, pendingScheme == nil else { return }
@@ -799,7 +752,7 @@ final class WanxiangUpdateManager: ObservableObject {
     }
   }
 
-  private func run(_ queue: [CloudUpdateKind], repo: String, silent: Bool, selection: PinyinScheme? = nil) {
+  private func run(_ queue: [CloudUpdateKind], silent: Bool, selection: PinyinScheme? = nil) {
     if !silent { cancelSilentBackgroundRunIfPossible() }
     guard !isBusy, let first = queue.first else { return }
     let localOrPinned = queue.allSatisfy { $0 == .switchScheme || $0 == .icePinyin }
@@ -848,7 +801,7 @@ final class WanxiangUpdateManager: ObservableObject {
           try checkRun(id)
           active?.index = queue.count
           active?.kind = .momongaApp
-          try await self.updateApp(repo: repo)
+          try await AppUpdate.install(checked: remoteMomongaRelease, run: appUpdateRun)
         } else {
           // The external app swapper can still roll back after this process exits.
           self.onUpdateStage(.completed)
@@ -1158,83 +1111,23 @@ final class WanxiangUpdateManager: ObservableObject {
     return reloadingInputMethod && !Task.isCancelled
   }
 
-  private func updateApp(repo: String) async throws {
-    let slug = Self.cleanRepoSlug(repo)
-    guard !slug.isEmpty else { throw Self.makeError(L("更新源无效", "Invalid update source")) }
-    let release = try await Self.fetchGitHubReleaseTag(apiURL: "https://api.github.com/repos/\(slug)/releases/latest")
-    guard let previous = remoteMomongaRelease, previous == release else {
-      throw Self.makeError(L("发布源或版本已变化，请重新检查更新", "Release changed. Check for updates again."))
-    }
-    try Task.checkCancellation()
-    guard let url = release.downloadURL, let sigURL = release.signatureURL,
-          let size = release.assetSizeBytes, let sigSize = release.signatureSize,
-          sigSize == 64 else {
-      throw Self.makeError(L("缺少完整的签名更新包，请稍后重新检查", "Signed update unavailable. Check again later."))
-    }
-    guard await TrustedUpdate.canSelfUpdate() else {
-      throw Self.makeError(L("当前安装不支持更新，请先安装签名正式版", "Install a signed release to enable in-app updates."))
-    }
-    let stage = try Self.temporaryStage()
-    defer { try? FileManager.default.removeItem(at: stage) }
-    let archive = stage.appendingPathComponent(url.lastPathComponent)
-    let signature = archive.appendingPathExtension("sig")
-    try await downloadFile(from: sigURL, to: signature, expectedSize: sigSize, digest: release.signatureDigest)
-    try await downloadFile(from: url, to: archive, expectedSize: size, digest: release.digest)
-    try Task.checkCancellation()
-    active?.phase = L("正在校验发布者和安装包…", "Verifying publisher and packages…")
-    active?.progress = nil
-    let plan = try await TrustedUpdate.prepare(archive: archive, signature: signature, release: release, stage: stage)
-    var startedSwap = false
-    do {
-      let deadline = ContinuousClock.now.advanced(by: .seconds(120))
-      while !(await mayRestartNow()) {
-        try Task.checkCancellation()
-        if ContinuousClock.now >= deadline {
-          throw Self.makeError(L("输入法仍在使用或未响应，请结束输入后重试", "Input method busy or unavailable. Finish typing and try again."))
-        }
-        active?.phase = L("等待当前操作结束后重启…", "Waiting for current work to finish…")
-        try await Task.sleep(for: .milliseconds(300))
-      }
-      try Task.checkCancellation()
-      active?.silent = false
-      isCommitting = true
-      active?.phase = L("正在后台重启…", "Restarting in the background…")
-      let swapPID = try plan.start()
-      startedSwap = true
-      awaitingRelaunch = true
-      try? FileManager.default.removeItem(at: stage)
-      NSApp.terminate(nil)
-      // NSApp.terminate(nil) exits synchronously unless AppKit refused termination
-      // (for example, a modal panel appeared concurrently). Wait briefly, then stop
-      // the detached swapper and discard its stage before releasing busy state.
-      try? await Task.sleep(for: .seconds(2))
-      if swapPID > 1 {
-        _ = kill(swapPID, SIGTERM)
-        for _ in 0..<30 {
-          var status: Int32 = 0
-          let reaped = waitpid(swapPID, &status, WNOHANG)
-          if reaped == swapPID || kill(swapPID, 0) != 0 { break }
-          try? await Task.sleep(for: .milliseconds(50))
-        }
-        if kill(swapPID, 0) == 0 {
-          _ = kill(swapPID, SIGKILL)
-          for _ in 0..<10 {
-            var status: Int32 = 0
-            let reaped = waitpid(swapPID, &status, WNOHANG)
-            if reaped == swapPID || kill(swapPID, 0) != 0 { break }
-            try? await Task.sleep(for: .milliseconds(50))
-          }
-        }
-      }
-      plan.discard()
-      awaitingRelaunch = false
-      throw Self.makeError(L("无法自动重启应用，请关闭弹窗后重试。", "Unable to restart automatically. Close open dialogs and try again."))
-    } catch {
-      if !startedSwap {
-        plan.discard()
-      }
-      throw error
-    }
+  private var appUpdateRun: AppUpdate.Run {
+    AppUpdate.Run(
+      phase: { [weak self] text, progress in
+        self?.active?.phase = text
+        self?.active?.progress = progress
+      },
+      download: { [weak self] from, to, size, digest in
+        guard let self else { throw CancellationError() }
+        try await self.downloadFile(from: from, to: to, expectedSize: size, digest: digest)
+      },
+      mayRestartNow: { [weak self] in await self?.mayRestartNow() ?? false },
+      commit: { [weak self] in
+        self?.active?.silent = false
+        self?.isCommitting = true
+      },
+      awaitingRelaunch: { [weak self] in self?.awaitingRelaunch = $0 }
+    )
   }
 
   private static func temporaryStage() throws -> URL {
@@ -1364,65 +1257,12 @@ final class WanxiangUpdateManager: ObservableObject {
     )
   }
 
-  private nonisolated static func fetchGitHubReleaseTag(apiURL: String) async throws -> CoreReleaseInfo {
-    guard let url = URL(string: apiURL) else {
-      throw makeError(L("无效的更新地址", "Invalid update URL"))
-    }
-    var req = URLRequest(url: url, timeoutInterval: 10)
-    req.setValue("Momonga/1.2", forHTTPHeaderField: "User-Agent")
-    req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-    let (data, resp) = try await URLSession.shared.data(for: req)
-    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-      throw makeError(L("检查版本失败", "Failed to check version"))
-    }
-    return try parseGitHubRelease(data, apiURL: url)
-  }
-
-  nonisolated static func parseGitHubRelease(_ data: Data, apiURL url: URL) throws -> CoreReleaseInfo {
-    guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let tag = obj["tag_name"] as? String, !tag.isEmpty else {
-      throw makeError(L("检查版本失败", "Failed to check version"))
-    }
-    let publishedAt = (obj["published_at"] as? String).flatMap { parseISO8601($0) }
-    let htmlURL = (obj["html_url"] as? String).flatMap { URL(string: $0) }
-    guard tag.range(of: #"^v[0-9]+(\.[0-9]+){2,3}$"#, options: .regularExpression) != nil else {
-      throw makeError(L("版本格式无效", "Invalid release version"))
-    }
-    let assets = obj["assets"] as? [[String: Any]] ?? []
-    let name = ReleaseVerifier.archiveName(version: String(tag.dropFirst()))
-    let archive = assets.first { ($0["name"] as? String) == name }
-    let sig = assets.first { ($0["name"] as? String) == name + ".sig" }
-    let prefix = String(url.path.dropFirst("/repos".count).dropLast("latest".count)) + "download/" + tag + "/"
-    func download(_ entry: [String: Any]?) -> URL? {
-      guard let text = entry?["browser_download_url"] as? String,
-            let url = URL(string: text), url.host == "github.com", url.scheme == "https",
-            let filename = entry?["name"] as? String,
-            url.path == prefix + filename else { return nil }
-      return url
-    }
-    return CoreReleaseInfo(latestTag: tag, publishedAt: publishedAt, releaseURL: htmlURL,
-      downloadURL: download(archive), assetSizeBytes: (archive?["size"] as? NSNumber)?.int64Value,
-      digest: archive?["digest"] as? String, signatureURL: download(sig),
-      signatureSize: (sig?["size"] as? NSNumber)?.int64Value, signatureDigest: sig?["digest"] as? String)
-  }
-
   private nonisolated static func parseISO8601(_ str: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     if let d = f.date(from: str) { return d }
     f.formatOptions = [.withInternetDateTime]
     return f.date(from: str)
-  }
-
-  private static func cleanRepoSlug(_ raw: String) -> String {
-    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if s.hasPrefix("https://github.com/") { s = String(s.dropFirst("https://github.com/".count)) }
-    if s.hasPrefix("http://github.com/") { s = String(s.dropFirst("http://github.com/".count)) }
-    s = s.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let parts = s.split(separator: "/")
-    guard parts.count == 2, parts.allSatisfy({ !$0.hasPrefix(".") && $0.utf8.count <= 100
-      && $0.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }) }) else { return "" }
-    return "\(parts[0])/\(parts[1])"
   }
 
   static func normalizeVersion(_ raw: String) -> String {

@@ -29,6 +29,9 @@ func L(_ zh: String, _ en: String) -> String { en }
     try checkBundle(ime)
     try checkBundleRecovery(studio: studio, ime: ime, root: root)
     try checkIconPayload()
+    // Installed copies since 1.3.9 verify the detached signature over exactly these bytes.
+    precondition(ReleaseVerifier.manifest(version: "2.0.0", digest: "sha256:00", architecture: .x86_64)
+      == Data("Momonga-v2.0.0-macOS-x86_64.tar.gz\nsha256:00\n".utf8))
     try checkIconExecutables(in: root)
 
     // Exercise the actual pre-signing gate, independent of signature validation.
