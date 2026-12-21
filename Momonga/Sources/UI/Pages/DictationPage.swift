@@ -10,7 +10,6 @@ enum DictationAnchor: Hashable { case recognition, shortcuts, polish }
 struct DictationPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
-  @ObservedObject private var l10n = L10n.shared
   @State private var showingHistory: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

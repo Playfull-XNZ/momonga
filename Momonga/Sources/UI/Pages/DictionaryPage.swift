@@ -4,7 +4,6 @@ import SwiftUI
 /// method by themselves; the page only speaks up when that fails.
 struct DictionaryPage: View {
   @ObservedObject var coordinator: DictationCoordinator
-  @ObservedObject private var l10n = L10n.shared
   @State private var query = ""
   @State private var confirmReset = false
   @State private var addingMany = false

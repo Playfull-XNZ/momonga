@@ -5,7 +5,6 @@ import SwiftUI
 /// shows in the preview at once and is saved by itself.
 struct AppearancePage: View {
   @ObservedObject var coordinator: DictationCoordinator
-  @ObservedObject private var l10n = L10n.shared
   @State private var confirmReset = false
 
   var body: some View {

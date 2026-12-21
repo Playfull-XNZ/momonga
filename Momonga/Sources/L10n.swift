@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum AppLanguage: String, Codable, CaseIterable, Identifiable {
   case system = "system"
@@ -11,17 +12,22 @@ enum AppLanguage: String, Codable, CaseIterable, Identifiable {
 /// Lightweight, thread-safe, live-reactive bilingual localization engine (Chinese + English).
 /// Follows macOS system language by default (`Bundle.main.preferredLocalizations`),
 /// with optional CLI `--lang en|zh-Hans` override and in-app language switcher.
-final class L10n: ObservableObject, @unchecked Sendable {
+///
+/// Every `L()` in a SwiftUI body is an observed read of `isEnglish`, so a switch redraws each view
+/// that shows text, not only the ones that observe this object. AppKit menus follow `revision`.
+final class L10n: ObservableObject, Observable, @unchecked Sendable {
   static let shared = L10n()
 
   private let lock = NSLock()
+  private let registrar = ObservationRegistrar()
   private var _preference: AppLanguage = .system
   private var _isEnglish: Bool = false
 
   @Published private(set) var revision: Int = 0
 
   var isEnglish: Bool {
-    lock.withLock { _isEnglish }
+    registrar.access(self, keyPath: \.isEnglish)
+    return lock.withLock { _isEnglish }
   }
 
   var locale: Locale {
@@ -41,13 +47,8 @@ final class L10n: ObservableObject, @unchecked Sendable {
       return didChange
     }
     if changed {
-      if Thread.isMainThread {
-        self.revision &+= 1
-      } else {
-        DispatchQueue.main.async {
-          self.revision &+= 1
-        }
-      }
+      let notify = { self.registrar.withMutation(of: self, keyPath: \.isEnglish) { self.revision &+= 1 } }
+      if Thread.isMainThread { notify() } else { DispatchQueue.main.async(execute: notify) }
     }
   }
 

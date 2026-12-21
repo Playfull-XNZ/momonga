@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Combine
 import AVFoundation
+import Observation
 
 enum UIProperties {
   @MainActor static func run() async {
@@ -23,6 +24,7 @@ enum UIProperties {
     await settingsEvents()
     await microphoneNotifications()
     await diagnosticFeedback()
+    await languageSwitch()
     renderedControls()
     glassSlider()
     appearanceIcon()
@@ -404,6 +406,108 @@ enum UIProperties {
       }
     }
     print("Candidate preview: layouts passed")
+  }
+
+  /// V2-W6-2: switching the language rebuilt only the views that observed it, so rows drawn by
+  /// other views, such as 同步 and 导出诊断日志 on 通用, kept the old language. Each page switches
+  /// while it is shown and must then show no string that only the other language has.
+  @MainActor private static func languageSwitch() async {
+    print("UI: live language switch")
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    // Every L() is a tracked read, like a property of an @Observable model.
+    final class Count: @unchecked Sendable { var value = 0 }
+    let redraws = Count()
+    L10n.shared.apply(preference: .zhHans)
+    withObservationTracking { _ = L("中文", "English") } onChange: { redraws.value += 1 }
+    L10n.shared.apply(preference: .en)
+    precondition(redraws.value == 1, "L() is not observed")
+    let keychain = KeychainStore.testRead, install = RimeConfigManager.testInstallState
+    let microphone = AudioRecorder.testAuthorization, microphones = AudioRecorder.testInputDevices
+    let locales = AppleSpeechModelManager.testLocales
+    // The pages read stand-ins instead of this Mac's secrets, input method and microphones.
+    KeychainStore.testRead = { _ in .notFound }
+    RimeConfigManager.testInstallState = .ready
+    AudioRecorder.testAuthorization = .authorized
+    AudioRecorder.testInputDevices = []
+    AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us"])
+    // SwiftUI builds the accessibility tree, which carries every string on screen, only for a
+    // client such as VoiceOver. This asks for it inside this process.
+    let enhanced = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+    _ = NSApp.perform(enhanced, with: NSNumber(value: true), with: "AXEnhancedUserInterface" as NSString)
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+      _ = NSApp.perform(enhanced, with: NSNumber(value: false), with: "AXEnhancedUserInterface" as NSString)
+      KeychainStore.testRead = keychain
+      RimeConfigManager.testInstallState = install
+      AudioRecorder.testAuthorization = microphone
+      AudioRecorder.testInputDevices = microphones
+      AppleSpeechModelManager.testLocales = locales
+      L10n.shared.apply(preference: saved)
+      try? FileManager.default.removeItem(at: home)
+    }
+    let coordinator = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: {
+      preconditionFailure("A language switch never deploys")
+    }))
+    coordinator.settings.hasCompletedOnboarding = true
+    coordinator.settings.dictationEnabled = true
+    coordinator.settings.asrProvider = .doubao
+    coordinator.settings.normalizeProviders()
+    coordinator.micAuthStatus = .authorized
+
+    func strings(_ element: Any, depth: Int = 0) -> Set<String> {
+      guard depth < 80, let node = element as? NSObject else { return [] }
+      func call(_ name: String) -> Any? {
+        let selector = NSSelectorFromString(name)
+        return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+      }
+      var found = Set(["accessibilityLabel", "accessibilityTitle", "accessibilityValue"]
+        .compactMap { call($0) as? String }.filter { !$0.isEmpty })
+      for child in call("accessibilityChildren") as? [Any] ?? [] { found.formUnion(strings(child, depth: depth + 1)) }
+      return found
+    }
+    func settle(_ host: NSView) async {
+      host.layoutSubtreeIfNeeded()
+      try? await Task.sleep(for: .milliseconds(250))
+      host.layoutSubtreeIfNeeded()
+    }
+    // Tall enough that every section, opened, is laid out without scrolling.
+    func show(_ page: StudioPage) async -> (NSWindow, NSView) {
+      let nav = NavigationModel()
+      nav.selection = page
+      let root = StudioRootView(coordinator: coordinator, nav: nav)
+        .environment(\.expandAllSections, true)
+        .environment(\._accessibilityReduceMotion, true)
+      let size = NSSize(width: 980, height: 4000)
+      let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                            backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      let host = NSHostingView(rootView: root)
+      host.sizingOptions = []
+      host.frame = NSRect(origin: .zero, size: size)
+      window.contentView = host
+      await settle(host)
+      return (window, host)
+    }
+
+    for page in StudioPage.allCases {
+      var shown: [AppLanguage: Set<String>] = [:], switched: [AppLanguage: Set<String>] = [:]
+      for (first, second) in [(AppLanguage.zhHans, AppLanguage.en), (.en, .zhHans)] {
+        L10n.shared.apply(preference: first)
+        let (window, host) = await show(page)
+        shown[first] = strings(host)
+        L10n.shared.apply(preference: second)
+        await settle(host)
+        switched[second] = strings(host)
+        window.contentView = nil
+        window.close()
+      }
+      for (language, other) in [(AppLanguage.en, AppLanguage.zhHans), (.zhHans, .en)] {
+        let old = shown[other]!.subtracting(shown[language]!)
+        precondition(old.count > 5, "\(page): too little text to compare")
+        let stale = switched[language]!.intersection(old)
+        precondition(stale.isEmpty, "\(page) kept \(stale.sorted()) after switching to \(language.rawValue)")
+      }
+    }
   }
 
   @MainActor private static func renderedControls() {

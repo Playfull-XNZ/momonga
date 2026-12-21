@@ -6,7 +6,6 @@ import SwiftUI
 struct DictationHistory: View {
   @ObservedObject var coordinator: DictationCoordinator
   let back: () -> Void
-  @ObservedObject private var l10n = L10n.shared
   @State private var query = ""
   @State private var index = HistoryIndex()
   @State private var page = 1

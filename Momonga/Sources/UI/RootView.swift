@@ -88,7 +88,6 @@ private struct SidebarVibrancy: NSViewRepresentable {
 private struct Sidebar: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
-  @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @ObservedObject private var setup = InputMethodSetup.shared
   @ObservedObject private var lifecycle = AppLifecycle.shared

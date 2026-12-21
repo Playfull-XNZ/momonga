@@ -133,7 +133,6 @@ final class MomongaCinemaController: ObservableObject {
 
 struct SidebarBrandLockup: View {
   @ObservedObject var cinema: MomongaCinemaController
-  @ObservedObject private var l10n = L10n.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
