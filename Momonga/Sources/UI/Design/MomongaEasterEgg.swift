@@ -286,10 +286,13 @@ struct MomongaBrandHeader: View {
 
   var body: some View {
     ZStack(alignment: .topLeading) {
-      Text(L("小飞鼠", "Momonga"))
-        .font(.system(size: 15, weight: .semibold))
-        .foregroundStyle(.primary)
-        .lineLimit(1)
+      HStack(spacing: 6) {
+        Text(L("小飞鼠", "Momonga"))
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+        if DeveloperArchive.shared.edition == .developer { DeveloperTag().fixedSize() }
+      }
         .frame(height: 18)
         // Takes clicks without looking or reading as if it does: VoiceOver keeps plain text.
         .overlay {
@@ -407,5 +410,18 @@ struct MomongaShine: Shape {
       path.closeSubpath()
     }
     return path
+  }
+}
+
+/// A small, quiet mark beside the sidebar title in the developer edition.
+struct DeveloperTag: View {
+  var body: some View {
+    Text(L("开发者版", "Dev"))
+      .font(.system(size: 10, weight: .medium))
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1.5)
+      .background(Color.fillMedium, in: Capsule())
   }
 }

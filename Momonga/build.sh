@@ -5,6 +5,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/Momonga"
 SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
+MIC_ZH="用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。"
+MIC_EN="Used for voice dictation. Local recognition may use a temporary audio file."
+if [[ "$EDITION" == developer ]]; then
+  # The developer build keeps each recording on this Mac once its notice was accepted.
+  MIC_ZH="用于语音听写：启用听写时录音。开发者版还会把录音存在这台 Mac 上。"
+  MIC_EN="Used for voice dictation. The Developer edition also keeps recordings on this Mac."
+fi
 if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
   # Validate with the same parser as the signed client before compiling the app.
   cat "$ROOT/MomongaIME/sources/IMKTransport.swift" - <<'SWIFT' | swift -
@@ -128,7 +135,7 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
   <key>NSHumanReadableCopyright</key>
   <string>小飞鼠 Momonga</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。</string>
+  <string>$MIC_ZH</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSSupportsAutomaticTermination</key>
@@ -137,17 +144,17 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
 </plist>
 PLIST_EOF
 
-cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" << 'STR_ZH'
+cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" << STR_ZH
 "CFBundleDisplayName" = "小飞鼠";
 "CFBundleName" = "小飞鼠";
 "NSHumanReadableCopyright" = "小飞鼠 Momonga";
-"NSMicrophoneUsageDescription" = "用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。";
+"NSMicrophoneUsageDescription" = "$MIC_ZH";
 STR_ZH
-cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << 'STR_EN'
+cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << STR_EN
 "CFBundleDisplayName" = "Momonga";
 "CFBundleName" = "Momonga";
 "NSHumanReadableCopyright" = "Momonga";
-"NSMicrophoneUsageDescription" = "Used for voice dictation. Local recognition may use a temporary audio file.";
+"NSMicrophoneUsageDescription" = "$MIC_EN";
 STR_EN
 
 cp "$APP_DIR/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
