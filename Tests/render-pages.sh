@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Offscreen screenshots for UI review: every settings page, every first-run guide step, the
-# dictation history and the dictation HUD, in Chinese and English, light and dark, at 2x.
+# dictation history, the dictation HUD and the shortcut card's states, in Chinese and English,
+# light and dark, at 2x.
 #
 #   bash Tests/render-pages.sh [output-dir]       default: dist/renders (ignored by git)
 #   bash Tests/render-pages.sh dist/renders page-polish   only files whose name contains page-polish

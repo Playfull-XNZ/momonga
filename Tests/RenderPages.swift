@@ -1,10 +1,12 @@
 import AppKit
+import Carbon
 import SwiftUI
 
 /// Offscreen screenshots for reviewing the UI without running the app. `bash Tests/render-pages.sh`
 /// compiles this with the app sources and runs it in a temporary HOME. It renders every settings
-/// page, every step of the first-run guide, the dictation history and the dictation HUD, in Chinese
-/// and English, light and dark, at 2x, and writes an index.html that shows them all.
+/// page, every step of the first-run guide, the dictation history, the dictation HUD and the
+/// shortcut card's states, in Chinese and English, light and dark, at 2x, and writes an index.html
+/// that shows them all.
 ///
 /// Windows are borderless and never ordered in. Secrets come from an empty stand-in for the
 /// Keychain, and system states that differ between Macs are pinned in `Fixture.pinSystemState`.
@@ -245,6 +247,7 @@ final class Renderer {
         try await renderGuide(language, scheme)
         try await renderHistory(language, scheme)
         try await renderHUD(language, scheme)
+        try await renderShortcuts(language, scheme)
       }
     }
     try writeIndex()
@@ -321,6 +324,67 @@ final class Renderer {
       try await shoot(file, area: "history", title: state, scheme: scheme,
                           size: NSSize(width: width, height: Self.window.height),
                           fit: state == "list" ? .grow : .report, expand: true, sidebar: false, root: root)
+    }
+  }
+
+  /// The shortcut card at the settings column's width: capturing, refusing, modifier keys alone,
+  /// several shortcuts, each line it can show, and without the trigger row as the guide would show it.
+  private func renderShortcuts(_ language: Language, _ scheme: Scheme) async throws {
+    struct State {
+      var name: String
+      var keys: [HotKeySpec]
+      var capture: (held: Set<ModifierKey>, hint: String?)? = nil
+      var inUse: Set<HotKeySpec> = []
+      var system: [HotKeySpec: String] = [:]
+      var fnUsage = 0
+      var showsTrigger = true
+    }
+    func key(_ code: Int, _ modifiers: Int = 0, fn: Bool = false) -> HotKeySpec {
+      HotKeySpec(.key(UInt32(code)), carbonModifiers: UInt32(modifiers), fn: fn)
+    }
+    let space = key(kVK_Space, controlKey)
+    let states = [
+      State(name: "default", keys: [.defaultSpec]),
+      State(name: "recording", keys: [.defaultSpec], capture: ([], nil)),
+      State(name: "recording-modifiers", keys: [.defaultSpec], capture: ([.leftCommand, .leftOption], nil)),
+      State(name: "recording-refused", keys: [.defaultSpec], capture: ([], key(kVK_Delete).refusalLine)),
+      State(name: "recording-letter", keys: [.defaultSpec], capture: ([], key(kVK_ANSI_J).refusalLine)),
+      State(name: "recording-too-many", keys: [.defaultSpec], capture: ([.fn, .leftControl, .leftOption, .leftCommand], nil)),
+      State(name: "modifier-only", keys: [HotKeySpec(.modifiers([.leftCommand, .leftOption]))]),
+      State(name: "right-option", keys: [.rightOptionSpec]),
+      State(name: "several", keys: [.defaultSpec, .fnSpec, key(kVK_ANSI_J, fn: true), HotKeySpec(.mouse(3))], fnUsage: 0),
+      State(name: "in-use", keys: [.defaultSpec, .fnSpec], inUse: [.defaultSpec], fnUsage: 2),
+      State(name: "system", keys: [space], system: [space: L("系统切换输入法", "macOS Input Source Switching")]),
+      State(name: "replaces", keys: [key(kVK_Home)]),
+      State(name: "shift", keys: [HotKeySpec(.modifiers([.leftShift]))]),
+      State(name: "globe", keys: [.fnSpec], fnUsage: 2),
+      State(name: "mouse", keys: [HotKeySpec(.mouse(3))]),
+      State(name: "guide", keys: [.defaultSpec], showsTrigger: false),
+    ]
+    AudioRecorder.testAuthorization = .authorized
+    defer {
+      HotKeyRecorderCard.testCapture = nil
+      HotKeyRecorderCard.testSystemName = nil
+      HotKeyRecorderCard.testFnUsage = nil
+    }
+    for state in states {
+      let file = name("shortcut", state.name, language, scheme)
+      guard wanted(file) else { continue }
+      var settings = Fixture.settings()
+      settings.hotKeys = state.keys
+      let coordinator = Fixture.coordinator(settings, history: [])
+      coordinator.testHotKeyConflicts(state.inUse)
+      HotKeyRecorderCard.testCapture = state.capture
+      HotKeyRecorderCard.testSystemName = { state.system[$0] }
+      HotKeyRecorderCard.testFnUsage = state.fnUsage
+      let root = HotKeyRecorderCard(coordinator: coordinator, showsTrigger: state.showsTrigger)
+        .frame(width: Metrics.column)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color.canvas)
+        .environment(\.locale, L10n.shared.locale)
+      try await shoot(file, area: "shortcut", title: state.name, scheme: scheme,
+                      size: NSSize(width: Metrics.column + 48, height: 340), fit: .none, expand: false, sidebar: false, root: root)
     }
   }
 
@@ -490,7 +554,7 @@ final class Renderer {
     try fm.createDirectory(at: output, withIntermediateDirectories: true)
     guard filter == nil else { return }
     for item in try fm.contentsOfDirectory(atPath: output.path)
-    where item == "index.html" || (item.hasSuffix(".png") && ["page-", "guide-", "history-", "hud-"].contains { item.hasPrefix($0) }) {
+    where item == "index.html" || (item.hasSuffix(".png") && ["page-", "guide-", "history-", "hud-", "shortcut-"].contains { item.hasPrefix($0) }) {
       try fm.removeItem(at: output.appendingPathComponent(item))
     }
   }
@@ -500,7 +564,8 @@ final class Renderer {
     func escape(_ text: String) -> String {
       text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
     }
-    let areas = [("page", "Settings pages"), ("guide", "First-run guide"), ("history", "Dictation history"), ("hud", "Dictation HUD")]
+    let areas = [("page", "Settings pages"), ("guide", "First-run guide"), ("history", "Dictation history"), ("hud", "Dictation HUD"),
+                 ("shortcut", "Shortcut card")]
     var html = """
     <!doctype html><html><head><meta charset="utf-8"><title>Momonga renders</title>
     <style>
