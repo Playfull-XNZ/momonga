@@ -281,7 +281,8 @@ final class Renderer {
     }
   }
 
-  /// The history list on its own, at full length, and its empty state, in the detail column.
+  /// The history list on its own, at full length, and its empty state, in the detail column,
+  /// opened the way a link to the history opens it.
   private func renderHistory(_ language: Language, _ scheme: Scheme) async throws {
     let width = Self.window.width - Self.sidebarWidth - 1
     AudioRecorder.testAuthorization = .authorized
@@ -290,8 +291,8 @@ final class Renderer {
       guard wanted(file) else { continue }
       let coordinator = Fixture.coordinator(Fixture.settings(), history: history)
       let nav = NavigationModel()
-      nav.selection = .dictation
-      let root = HomePage(coordinator: coordinator, nav: nav)
+      nav.open(.history)
+      let root = DictationPage(coordinator: coordinator, nav: nav)
         .environment(\.locale, L10n.shared.locale)
         .safeAreaPadding(.top, titlebar)
       try await shoot(file, area: "history", title: state, scheme: scheme,
