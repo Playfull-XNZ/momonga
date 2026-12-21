@@ -228,11 +228,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     var syncEnabled = false
   }
 
-  // Sync is on while installation.yaml names this Mac and an existing folder
-  // and automatic sync is not paused, the test SquirrelICloudSync uses.
+  // Sync is on while installation.yaml names this Mac and an existing folder.
+  // Pausing stops only automatic sync, so the menu still offers a manual one.
   static func isSyncEnabled(in userDir: URL) -> Bool {
-    let paused = userDir.appendingPathComponent(".momonga-auto-sync-paused").path
-    guard !FileManager.default.fileExists(atPath: paused) else { return false }
     let config = RimeSyncConfiguration(at: userDir.appendingPathComponent("installation.yaml"))
     return config.installationID != nil && config.directory != nil
   }

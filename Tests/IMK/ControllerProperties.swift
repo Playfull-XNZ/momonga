@@ -495,7 +495,7 @@ extension SquirrelInputController {
     precondition(support.resolvingSymlinksInPath().path.hasPrefix(SquirrelApp.userDir.resolvingSymlinksInPath().path + "/"))
     let dir = support.appendingPathComponent("Momonga")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    // 设置 stays alone in the first group; 立即同步 appears only while sync is on.
+    // 设置 stays alone in the first group; 立即同步 appears only while sync is on, paused or not.
     let userDir = SquirrelApp.userDir
     let installation = userDir.appendingPathComponent("installation.yaml")
     let paused = userDir.appendingPathComponent(".momonga-auto-sync-paused")
@@ -511,7 +511,7 @@ extension SquirrelInputController {
 
       """
     for (yaml, pause, expected) in [(nil, false, base), (syncing, false, base + ["|", "syncUserData"]),
-                                    (syncing, true, base), ("installation_id: \"x\"\n", false, base)] {
+                                    (syncing, true, base + ["|", "syncUserData"]), ("installation_id: \"x\"\n", false, base)] {
       if let yaml { try Data(yaml.utf8).write(to: installation) } else { try? FileManager.default.removeItem(at: installation) }
       if pause { try Data().write(to: paused) } else { try? FileManager.default.removeItem(at: paused) }
       for lang in ["en", "zh-Hans", "system"] {
