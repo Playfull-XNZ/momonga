@@ -160,8 +160,11 @@ SWIFT
   "$ROOT/Momonga/Sources/UpdateArchive.swift" -larchive -o "$WORK/verify"
 "$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH" "$INPUT/Momonga.app"
 # Installed 1.4.1 copies update in-app with their own, older rules. Refuse a release they reject.
+# Each copy looks only for its own chip's archive, so check as a Mac with this archive's chip.
+sed "s/static let current = Self\\..*/static let current = Self.$ARCH/" \
+  "$ROOT/scripts/legacy/v1.4.1/ReleaseVerifier.swift" > "$WORK/ReleaseVerifier.swift"
 /usr/bin/xcrun swiftc -parse-as-library "$ROOT/scripts/legacy/check-1.4.1-update.swift" \
-  "$ROOT/scripts/legacy/v1.4.1/ReleaseVerifier.swift" "$ROOT/scripts/legacy/v1.4.1/ReleaseFeed.swift" -o "$WORK/legacy-check"
+  "$WORK/ReleaseVerifier.swift" "$ROOT/scripts/legacy/v1.4.1/ReleaseFeed.swift" -o "$WORK/legacy-check"
 mkdir "$WORK/legacy"
 "$WORK/legacy-check" "$WORK/$NAME" "$WORK/legacy" --release "$WORK/$NAME.sig"
 chmod 644 "$WORK/$NAME" "$WORK/$NAME.sig"
