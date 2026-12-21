@@ -222,6 +222,10 @@ struct InputMethodPage: View {
           FuzzyPinyinRow(pairs: $coordinator.rimeDraft.fuzzyPinyin)
             .id(draft.target)
         }
+        if let detail = Self.correctionDetail(draft) {
+          RowDivider()
+          ToggleRow(title: L("自动纠错", "Auto-Correction"), detail: detail, isOn: $coordinator.rimeDraft.enableCorrection)
+        }
         if draft.target != .bundled {
           RowDivider()
           ToggleRow(title: L("Emoji 候选", "Emoji Suggestions"), isOn: $coordinator.rimeDraft.emojiEnabled)
@@ -230,6 +234,19 @@ struct InputMethodPage: View {
         ToggleRow(title: L("中文时使用英文标点", "English Punctuation in Chinese"),
                   isOn: $coordinator.rimeDraft.asciiPunctuation)
       }
+    }
+  }
+
+  /// What 自动纠错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules share
+  /// one list with 模糊音, so the switch is there only while 模糊音 can be changed.
+  static func correctionDetail(_ draft: RimeSettingsSnapshot) -> String? {
+    switch draft.target {
+    case .scheme(.wanxiang):
+      return L("按到相邻键也能认，如 nihap → 你好", "Accepts nearby-key typos, like nihap for nihao")
+    case .scheme(.ice):
+      return draft.canEditFuzzyPinyin ? L("字母顺序打反也能认，如 hoa → 好", "Accepts swapped letters, like hoa for hao") : nil
+    case .bundled, nil:
+      return nil
     }
   }
 

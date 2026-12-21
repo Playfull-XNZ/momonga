@@ -1179,6 +1179,22 @@ enum UIProperties {
     precondition(keys.capsLockAction == .clear)
     keys.capsLockSwitches = false
     precondition(keys.capsLockAction == .noop && !keys.capsLockSwitches && keys.shiftSwitches)
+
+    // 自动纠错 says what it accepts in the 词库 in use. 雾凇's rules share the list with
+    // 模糊音, so a list the user wrote by hand hides the switch with 模糊音.
+    var spelling = RimeSettingsSnapshot(target: .scheme(.wanxiang))
+    let wanxiang = InputMethodPage.correctionDetail(spelling)
+    spelling.canEditFuzzyPinyin = false
+    precondition(wanxiang?.contains("nihap") == true && InputMethodPage.correctionDetail(spelling) == wanxiang)
+    spelling.target = .scheme(.ice)
+    precondition(InputMethodPage.correctionDetail(spelling) == nil)
+    spelling.canEditFuzzyPinyin = true
+    let ice = InputMethodPage.correctionDetail(spelling)
+    precondition(ice?.contains("hoa") == true && ice != wanxiang)
+    for target in [RimeSettingsSnapshot.Target.bundled, nil] {
+      spelling.target = target
+      precondition(InputMethodPage.correctionDetail(spelling) == nil)
+    }
   }
 
   @MainActor private static func updateGates() {
