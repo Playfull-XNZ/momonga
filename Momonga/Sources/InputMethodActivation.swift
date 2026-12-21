@@ -56,6 +56,21 @@ enum InputMethodActivation {
     return catalog.parentEnabled == true && catalog.hasEnabledMode
   }
 
+  /// Right after the user enabled 小飞鼠, make it the current input source so they can type
+  /// at once. A mode that is already selected stays, so the user's own choice of script is
+  /// kept. Nothing is selected while the parent is off. Returns whether a mode is current.
+  @discardableResult
+  static func selectAfterEnabling() -> Bool {
+    let catalog = Catalog(includeDisabled: false)
+    guard catalog.parentEnabled == true else { return false }
+    let modes = catalog.modes.filter { flag($0, kTISPropertyInputSourceIsEnabled) == true }
+    if modes.contains(where: { flag($0, kTISPropertyInputSourceIsSelected) == true }) { return true }
+    for mode in modes where flag(mode, kTISPropertyInputSourceIsSelectCapable) == true {
+      if TISSelectInputSource(mode) == noErr { return true }
+    }
+    return false
+  }
+
   /// One instance per click. Retain no TIS references between observations.
   /// A return value of nil means wait for a notification or the next poll.
   struct Attempt {

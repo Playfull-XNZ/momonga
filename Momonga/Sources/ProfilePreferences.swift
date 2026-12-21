@@ -2,6 +2,8 @@ import Foundation
 
 /// Only explicitly listed preferences can cross devices. A scheme's settings
 /// remain in the shared profile when that scheme is not active on this Mac.
+/// Keys and values from other versions of 小飞鼠 are never an error: this Mac
+/// leaves them in the shared profile and keeps its own value.
 struct ProfilePreferences {
   private typealias Snapshot = RimeSettingsSnapshot
   private typealias Title = (String, String)
@@ -14,20 +16,27 @@ struct ProfilePreferences {
     }
   }
 
-  static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) throws -> RimeSettingsSnapshot {
+  /// True when this version understands both the key and the value.
+  static func supports(_ key: String, _ value: String) -> Bool {
+    fields[key]?.format(value) != nil
+  }
+
+  static var keys: [String] { Array(fields.keys) }
+
+  /// Settings that 1.x shared and this version no longer has. They stay in the
+  /// folder for Macs still on 1.x and are not reported as unsupported here.
+  static let retired = Set(["keys.pageSize", "wanxiang.userDictGuardMinCommits"]
+    + ["wanxiang", "ice", "bundled"].map { $0 + ".pagingKeyPreset" })
+
+  /// Applies what this Mac supports and skips the rest.
+  static func applying(_ values: [String: String], to original: RimeSettingsSnapshot) -> RimeSettingsSnapshot {
     var result = original
-    for (key, value) in values where !retired.contains(key) {
-      guard let field = fields[key], field.format(value) != nil else { throw InvalidPreference() }
-      if field.applies(to: original) { try field.write(value, &result) }
+    for (key, value) in values {
+      guard let field = fields[key], field.format(value) != nil, field.applies(to: original) else { continue }
+      field.write(value, &result)
     }
     return result
   }
-
-  // Settings that are no longer offered. Other Macs and older profiles may still
-  // list them. Ignore them so they cannot stop the rest of the profile from syncing.
-  private static let retired: Set<String> = [
-    "keys.pageSize", "wanxiang.userDictGuardMinCommits", "wanxiang.pagingKeyPreset", "ice.pagingKeyPreset",
-  ]
 
   static func label(_ key: String) -> String {
     guard let field = fields[key] else { return L("未知设置", "Unknown Setting") }
@@ -44,18 +53,12 @@ struct ProfilePreferences {
     fields[key]?.format(value) ?? L("不可用", "Unavailable")
   }
 
-  private struct InvalidPreference: LocalizedError {
-    var errorDescription: String? {
-      L("同步的设置有误，已保留本机设置。", "Some synced settings are invalid. Settings on this Mac are unchanged.")
-    }
-  }
-
   private struct Field: Sendable {
     let title: Title
     let target: Snapshot.Target?
     let fuzzy: Bool
     let read: @Sendable (Snapshot) -> String
-    let write: @Sendable (String, inout Snapshot) throws -> Void
+    let write: @Sendable (String, inout Snapshot) -> Void
     let format: @Sendable (String) -> String?
 
     func applies(to snapshot: Snapshot) -> Bool {
@@ -71,8 +74,7 @@ struct ProfilePreferences {
       self.fuzzy = fuzzy
       read = { encode($0[keyPath: path]) }
       write = { raw, snapshot in
-        guard let value = decode(raw) else { throw InvalidPreference() }
-        snapshot[keyPath: path] = value
+        if let value = decode(raw) { snapshot[keyPath: path] = value }
       }
       format = { raw in
         guard let value = decode(raw), encode(value) == raw else { return nil }

@@ -1,0 +1,898 @@
+import Darwin
+import Foundation
+
+func L(_ zh: String, _ en: String) -> String { en }
+
+// Install, repair, update, login item, residency and uninstall rules, run against a
+// temporary home folder. Every system call is replaced: nothing here registers, enables
+// or selects an input source, or touches login items, the Keychain or a real app.
+@main enum LifecycleTests {
+  static func main() async throws {
+    let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    precondition(home.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path),
+                 "Run with HOME inside the test folder")
+    try await InstallerChecks.run(root.appendingPathComponent("installer"))
+    try await PaletteChecks.run(root.appendingPathComponent("palette"))
+    try await UpdateChecks.run(root.appendingPathComponent("updates"))
+    try LoginItemChecks.run(root.appendingPathComponent("login"))
+    ResidencyChecks.run()
+    try await UninstallChecks.run(root.appendingPathComponent("uninstall"))
+    try SwitchShortcutChecks.run()
+    print("Lifecycle checks passed")
+  }
+}
+
+/// Bundles with just enough structure for the installer. The fake verifier reads their identity.
+enum Fixture {
+  static let team = "TESTTEAM"
+
+  static func bundle(_ url: URL, version: String, build: Int, binary: String, team: String = team) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    let info: [String: Any] = ["CFBundleShortVersionString": version, "CFBundleVersion": String(build),
+                               "CFBundleExecutable": binary, "TestTeam": team]
+    try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+      .write(to: url.appendingPathComponent("Contents/Info.plist"))
+    let executable = url.appendingPathComponent("Contents/MacOS/" + binary)
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+  }
+
+  static func info(_ bundle: URL) -> [String: Any]? {
+    guard let data = try? Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")) else { return nil }
+    return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+  }
+
+  static func version(_ bundle: URL) -> String? { info(bundle)?["CFBundleShortVersionString"] as? String }
+
+  /// The dictation palette as 1.3.9 to 1.4.1 installed it, or the inert stub a release carries.
+  static func palette(_ url: URL, id: String = ReleaseVerifier.paletteID, version: String = "1.4.1", build: Int = 17) throws {
+    try bundle(url, version: version, build: build, binary: "MomongaDictation")
+    var plist = info(url) ?? [:]
+    plist["CFBundleIdentifier"] = id
+    plist["InputMethodType"] = "palette"
+    plist["InputMethodServerControllerClass"] = "MomongaPaletteController"
+    plist["ComponentInvisibleInSystemUI"] = true
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+      .write(to: url.appendingPathComponent("Contents/Info.plist"))
+  }
+
+  /// Give a fake input method the icon layout of a release: the 中 or the flying-squirrel icon.
+  static func icons(_ ime: URL, zhong: Bool) throws {
+    let id = ReleaseVerifier.imeID, icon = zhong ? "rime-zhong.pdf" : "rime-momonga.pdf"
+    let ids = ["Hans", "Hant"].map { id + "." + $0 }
+    var modes: [String: Any] = [:]
+    for mode in ids {
+      let simplified = mode == ids[0]
+      modes[mode] = ["TISInputSourceID": mode, "TISIntendedLanguage": simplified ? "zh-Hans" : "zh-Hant",
+                     "tsInputModeCharacterRepertoireKey": simplified ? ["Hans", "Hant"] : ["Hant", "Hans"],
+                     "tsInputModePrimaryInScriptKey": true, "tsInputModeDefaultStateKey": simplified,
+                     "tsInputModeIsVisibleKey": true, "tsInputModeMenuIconFileKey": icon,
+                     "tsInputModeAlternateMenuIconFileKey": icon, "tsInputModePaletteIconFileKey": icon]
+    }
+    var plist = info(ime) ?? [:]
+    plist["CFBundleIdentifier"] = id
+    plist["TISInputSourceID"] = id
+    plist["ComponentInputModeDict"] = ["tsVisibleInputModeOrderedArrayKey": ids, "tsInputModeListKey": modes]
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+      .write(to: ime.appendingPathComponent("Contents/Info.plist"))
+    let resources = ime.appendingPathComponent("Contents/Resources")
+    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    for name in [icon, "rime.pdf"] { try Data(icon.utf8).write(to: resources.appendingPathComponent(name)) }
+  }
+
+  /// A damaged signature is simulated with a marker file.
+  static func identity(_ bundle: URL) throws -> ReleaseVerifier.Identity {
+    guard !FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Contents/damaged").path),
+          let info = info(bundle), let team = info["TestTeam"] as? String,
+          let version = info["CFBundleShortVersionString"] as? String,
+          let build = (info["CFBundleVersion"] as? String).flatMap(Int.init) else {
+      throw ReleaseVerifier.rejected("invalid signature")
+    }
+    return .init(team: team, version: version, build: build, development: false, architecture: .current)
+  }
+
+  static func quarantine(_ url: URL) {
+    let value = "0083;00000000;Safari;"
+    precondition(setxattr(url.path, "com.apple.quarantine", value, value.utf8.count, 0, XATTR_NOFOLLOW) == 0)
+  }
+
+  static func isQuarantined(_ url: URL) -> Bool {
+    getxattr(url.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0
+  }
+}
+
+enum InstallerChecks {
+  final class Log: @unchecked Sendable {
+    var stops = 0, registrations = 0, extracts = 0, launches = 0, idleChecks = 0
+    var running = false
+    var savedZhong = false
+    var zhong: Bool?
+    var restartsAfterStop = false
+    /// The old palette: whether its input source is enabled and what the fakes may do.
+    var paletteEnabled = false, paletteRunning = false
+    var disableWorks = true, stopWorks = true
+    var paletteCalls: [String] = []
+  }
+
+  static func system(_ log: Log, newVersion: String = "2.0.0", build: Int = 18,
+                     development: Bool = false) -> InputMethodInstaller.System {
+    InputMethodInstaller.System(
+      verify: { bundle, _, _ in
+        let id = try Fixture.identity(bundle)
+        return development && bundle.pathExtension == "app" && bundle.lastPathComponent == "小飞鼠.app"
+          ? .init(team: id.team, version: id.version, build: id.build, development: true, architecture: id.architecture) : id
+      },
+      extract: { stage, zhong in
+        log.extracts += 1
+        log.zhong = zhong
+        let ime = stage.appendingPathComponent("Momonga.app")
+        try Fixture.bundle(ime, version: newVersion, build: build, binary: "MomongaIME")
+        // Archives downloaded with a browser pass their quarantine on to extracted files.
+        for path in ["", "Contents", "Contents/MacOS/MomongaIME", "Contents/Info.plist"] {
+          Fixture.quarantine(ime.appendingPathComponent(path))
+        }
+        return ime
+      },
+      savedZhong: { log.savedZhong },
+      isRunning: { _ in log.running },
+      stop: { _ in
+        log.stops += 1
+        log.running = log.restartsAfterStop && log.stops == 1
+        return true
+      },
+      launch: { _ in log.launches += 1; log.running = true },
+      isRegistered: { true },
+      register: { _ in log.registrations += 1; return true },
+      disablePalette: {
+        log.paletteCalls.append("disable")
+        if log.disableWorks { log.paletteEnabled = false }
+        return !log.paletteEnabled
+      },
+      stopPalette: { palette in
+        // The bundle is still there while its process is asked to quit.
+        precondition(FileManager.default.fileExists(atPath: palette.appendingPathComponent("Contents/Info.plist").path))
+        log.paletteCalls.append("stop " + palette.lastPathComponent)
+        if log.stopWorks { log.paletteRunning = false }
+        return !log.paletteRunning
+      }
+    )
+  }
+
+  static func stages(_ home: URL) -> [String] {
+    let support = home.appendingPathComponent("Library/Application Support/Momonga")
+    return ((try? FileManager.default.contentsOfDirectory(atPath: support.path)) ?? []).filter { $0.hasPrefix(".install-") }
+  }
+
+  static func run(_ root: URL) async throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    let app = root.appendingPathComponent("小飞鼠.app")
+    try Fixture.bundle(app, version: "2.0.0", build: 18, binary: "Momonga")
+
+    // V2-T6-1: an install that started from 1.3.8, 1.3.9 or 1.4.1 keeps its old input method
+    // when the new app is dragged over the old one. It must be replaced from the app.
+    for old in [("1.3.8", 14), ("1.3.9", 15), ("1.4.1", 17)] {
+      let home = root.appendingPathComponent("home-" + old.0)
+      let log = Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: system(log))
+      try Fixture.bundle(installer.imeURL, version: old.0, build: old.1, binary: "MomongaIME")
+      log.running = true
+      _ = try installer.prepare()
+      precondition(Fixture.version(installer.imeURL) == "2.0.0", "Kept the \(old.0) input method")
+      precondition(log.stops == 1 && log.extracts == 1 && log.launches == 1 && log.registrations == 1)
+      precondition(!Fixture.isQuarantined(installer.imeURL)
+                   && !Fixture.isQuarantined(installer.imeURL.appendingPathComponent("Contents/MacOS/MomongaIME")))
+      precondition(stages(home).isEmpty)
+      // A matching copy is left alone.
+      _ = try installer.prepare()
+      precondition(log.extracts == 1 && log.stops == 1)
+    }
+
+    // At launch: outdated, damaged and rebuilt copies are replaced; nothing else is touched.
+    func launchCheck(_ name: String, installed: (version: String, build: Int)?, damaged: Bool = false,
+                     running: Bool = false, idleAfter: Int = 0, development: Bool = false,
+                     expected: InputMethodInstaller.Repair, replaced: Bool) async throws -> Log {
+      let home = root.appendingPathComponent("launch-" + name)
+      let log = Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: system(log, development: development))
+      if let installed {
+        try Fixture.bundle(installer.imeURL, version: installed.version, build: installed.build, binary: "MomongaIME")
+        if damaged { try Data().write(to: installer.imeURL.appendingPathComponent("Contents/damaged")) }
+      }
+      log.running = running
+      let result = await installer.repair(mayRestart: {
+        log.idleChecks += 1
+        return log.idleChecks > idleAfter
+      }, poll: .zero, attempts: 5)
+      precondition(result == expected, "\(name): \(result)")
+      precondition((Fixture.version(installer.imeURL) == "2.0.0" && log.extracts == 1) == replaced, name)
+      precondition(stages(home).isEmpty, name)
+      return log
+    }
+    _ = try await launchCheck("missing", installed: nil, expected: .notInstalled, replaced: false)
+    _ = try await launchCheck("current", installed: ("2.0.0", 18), expected: .current, replaced: false)
+    _ = try await launchCheck("old", installed: ("1.4.1", 17), expected: .replaced(previous: "1.4.1"), replaced: true)
+    _ = try await launchCheck("1.3.9", installed: ("1.3.9", 15), expected: .replaced(previous: "1.3.9"), replaced: true)
+    _ = try await launchCheck("newer", installed: ("2.1.0", 19), expected: .replaced(previous: "2.1.0"), replaced: true)
+    _ = try await launchCheck("rebuilt", installed: ("2.0.0", 17), expected: .replaced(previous: "2.0.0"), replaced: true)
+    _ = try await launchCheck("damaged", installed: ("2.0.0", 18), damaged: true,
+                              expected: .replaced(previous: "2.0.0"), replaced: true)
+    _ = try await launchCheck("development", installed: ("1.4.1", 17), development: true, expected: .skipped, replaced: false)
+    // A running copy is only quit at a quiet moment, then started again.
+    let quiet = try await launchCheck("typing", installed: ("1.4.1", 17), running: true, idleAfter: 2,
+                                      expected: .replaced(previous: "1.4.1"), replaced: true)
+    precondition(quiet.idleChecks == 3 && quiet.stops == 1 && quiet.launches == 1 && quiet.running)
+    let busy = try await launchCheck("busy", installed: ("1.4.1", 17), running: true, idleAfter: 99,
+                                     expected: .busy, replaced: false)
+    precondition(busy.stops == 0 && busy.launches == 0 && Fixture.version(root.appendingPathComponent(
+      "launch-busy/Library/Input Methods/Momonga.app")) == "1.4.1")
+
+    // A quarantined copy that already matches only loses its quarantine.
+    let home = root.appendingPathComponent("launch-quarantined")
+    let log = Log()
+    let installer = InputMethodInstaller(home: home, app: app, system: system(log))
+    try Fixture.bundle(installer.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME")
+    Fixture.quarantine(installer.imeURL)
+    let cleared = await installer.repair(mayRestart: { true })
+    precondition(cleared == .current && !Fixture.isQuarantined(installer.imeURL))
+    precondition(log.extracts == 0 && log.stops == 0)
+
+    // Never replace something at that path that is not this user's folder.
+    let linked = root.appendingPathComponent("launch-linked")
+    let target = InputMethodInstaller(home: linked, app: app, system: system(Log()))
+    try fm.createDirectory(at: target.imeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: target.imeURL, withDestinationURL: root.appendingPathComponent("launch-old"))
+    if case .failed = await target.repair(mayRestart: { true }) {} else { preconditionFailure("Followed a symlink") }
+    precondition((try? target.prepare()) == nil)
+    print("Installer: outdated, damaged and rebuilt input methods are replaced at a quiet moment, quarantine removed")
+
+    // Both icons are one input source. A repair keeps the icon the installed copy shows;
+    // only when it cannot be read does the saved choice decide.
+    for (name, installed, saved) in [("zhong", Bool?.some(true), false), ("squirrel", .some(false), true),
+                                     ("unreadable-zhong", nil, true), ("unreadable-squirrel", nil, false)] {
+      let home = root.appendingPathComponent("icon-" + name)
+      let log = Log()
+      log.savedZhong = saved
+      let installer = InputMethodInstaller(home: home, app: app, system: system(log))
+      try Fixture.bundle(installer.imeURL, version: "1.4.1", build: 17, binary: "MomongaIME")
+      if let installed { try Fixture.icons(installer.imeURL, zhong: installed) }
+      let result = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+      precondition(result == .replaced(previous: "1.4.1") && log.zhong == (installed ?? saved), name)
+    }
+    print("Installer: a repair keeps the installed 中 or flying-squirrel icon")
+  }
+}
+
+enum PaletteChecks {
+  static func exists(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0
+  }
+
+  static func run(_ root: URL) async throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    // A release carries the inert stub for the 1.3.9 to 1.4.1 updaters.
+    let app = root.appendingPathComponent("小飞鼠.app")
+    try Fixture.bundle(app, version: "2.0.0", build: 18, binary: "Momonga")
+    let stub = app.appendingPathComponent("Contents/Resources/MomongaDictation.app")
+    try Fixture.palette(stub, version: "2.0.0", build: 18)
+
+    // V2-T6-10: people who turned the palette on in 1.4.x kept it installed and enabled after
+    // updating, although this version never uses it. The launch repair retires it, whatever
+    // state the input method is in, and the stub is never installed in its place.
+    for (name, installed, expected) in [("1.4.1", ("1.4.1", 17), InputMethodInstaller.Repair.replaced(previous: "1.4.1")),
+                                        ("current", ("2.0.0", 18), .current)] {
+      let home = root.appendingPathComponent("launch-" + name)
+      let log = InstallerChecks.Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: InstallerChecks.system(log))
+      try Fixture.bundle(installer.imeURL, version: installed.0, build: installed.1, binary: "MomongaIME")
+      try Fixture.palette(installer.paletteURL)
+      log.paletteEnabled = true
+      log.paletteRunning = true
+      let result = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+      precondition(result == expected, "\(name): \(result)")
+      precondition(!exists(installer.paletteURL), "\(name): kept the old palette")
+      precondition(log.paletteCalls == ["disable", "stop MomongaDictation.app"], "\(name): \(log.paletteCalls)")
+      precondition(!log.paletteEnabled && !log.paletteRunning)
+      precondition(exists(stub) && exists(installer.imeURL) && InstallerChecks.stages(home).isEmpty, name)
+      // Nothing is left for the next launch.
+      precondition(installer.retirePalette() == .nothing)
+    }
+
+    // A fresh install, a repair and a development build never put the stub in Input Methods.
+    let fresh = root.appendingPathComponent("fresh")
+    let installer = InputMethodInstaller(home: fresh, app: app, system: InstallerChecks.system(InstallerChecks.Log()))
+    _ = try installer.prepare()
+    try Fixture.bundle(installer.imeURL, version: "1.4.1", build: 17, binary: "MomongaIME")
+    let repaired = await installer.repair(mayRestart: { true }, poll: .zero, attempts: 1)
+    precondition(repaired == .replaced(previous: "1.4.1"))
+    let development = InputMethodInstaller(home: fresh, app: app,
+                                           system: InstallerChecks.system(InstallerChecks.Log(), development: true))
+    let skipped = await development.repair(mayRestart: { true })
+    precondition(skipped == .skipped)
+    precondition(!exists(installer.paletteURL) && exists(stub))
+    let inputMethods = try fm.contentsOfDirectory(atPath: installer.imeURL.deletingLastPathComponent().path)
+    precondition(inputMethods == ["Momonga.app"], "\(inputMethods)")
+
+    // Development builds retire the palette too: nothing in this version uses it.
+    let dev = root.appendingPathComponent("development")
+    let devLog = InstallerChecks.Log()
+    let devInstaller = InputMethodInstaller(home: dev, app: app, system: InstallerChecks.system(devLog, development: true))
+    try Fixture.palette(devInstaller.paletteURL)
+    let devResult = await devInstaller.repair(mayRestart: { true })
+    precondition(devResult == .skipped && !exists(devInstaller.paletteURL))
+
+    // A source still enabled after its bundle went away is disabled again.
+    let orphan = InstallerChecks.Log()
+    orphan.paletteEnabled = true
+    let bare = InputMethodInstaller(home: root.appendingPathComponent("orphan"), app: app, system: InstallerChecks.system(orphan))
+    precondition(bare.retirePalette() == .nothing && orphan.paletteCalls == ["disable"] && !orphan.paletteEnabled)
+
+    // Only this user's folder with the palette's identifier is deleted.
+    let foreignHome = root.appendingPathComponent("foreign")
+    let foreign = InputMethodInstaller(home: foreignHome, app: app, system: InstallerChecks.system(InstallerChecks.Log()))
+    try Fixture.palette(foreign.paletteURL, id: "com.example.palette")
+    precondition(foreign.retirePalette() == .foreign && exists(foreign.paletteURL))
+    let linkedHome = root.appendingPathComponent("linked")
+    let linkLog = InstallerChecks.Log()
+    let linked = InputMethodInstaller(home: linkedHome, app: app, system: InstallerChecks.system(linkLog))
+    let elsewhere = root.appendingPathComponent("elsewhere/MomongaDictation.app")
+    try Fixture.palette(elsewhere)
+    try fm.createDirectory(at: linked.paletteURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: linked.paletteURL, withDestinationURL: elsewhere)
+    precondition(linked.retirePalette() == .foreign && exists(linked.paletteURL) && exists(elsewhere))
+    precondition(linkLog.paletteCalls == ["disable"], "Stopped a palette behind a link")
+    print("Palette: the 1.4.x palette is disabled, quit and deleted at launch; the stub is never installed")
+
+    // Each step still runs when another fails, and the next launch finishes the job.
+    for failing in ["disable", "stop", "delete"] {
+      let home = root.appendingPathComponent("fail-" + failing)
+      let log = InstallerChecks.Log()
+      let installer = InputMethodInstaller(home: home, app: app, system: InstallerChecks.system(log))
+      try Fixture.palette(installer.paletteURL)
+      log.paletteEnabled = true
+      log.paletteRunning = true
+      log.disableWorks = failing != "disable"
+      log.stopWorks = failing != "stop"
+      let folder = installer.paletteURL.deletingLastPathComponent()
+      let readOnly = failing == "delete" && getuid() != 0
+      if readOnly { try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path) }
+      let first = installer.retirePalette()
+      if readOnly { try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+      if failing == "delete" && !readOnly { continue }
+      precondition(first == .failed, "\(failing): \(first)")
+      precondition(log.paletteCalls == ["disable", "stop MomongaDictation.app"], "\(failing): \(log.paletteCalls)")
+      precondition(exists(installer.paletteURL) == (failing == "delete"), failing)
+      log.disableWorks = true
+      log.stopWorks = true
+      let second = installer.retirePalette()
+      precondition(second == (failing == "delete" ? .removed : .nothing), "\(failing) retry: \(second)")
+      precondition(!exists(installer.paletteURL) && !log.paletteEnabled, failing)
+      precondition(InstallerChecks.stages(home).isEmpty, failing)
+    }
+    print("Palette: a failed step is retried at the next launch")
+  }
+}
+
+enum UpdateChecks {
+  static func run(_ root: URL) async throws {
+    let fm = FileManager.default
+    let app = root.appendingPathComponent("Applications/小飞鼠.app")
+    let home = root.appendingPathComponent("home")
+    let temporary = root.appendingPathComponent("tmp")
+    for folder in [app, home.appendingPathComponent("Library/Application Support/Momonga"), temporary] {
+      try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    func backdate(_ url: URL, _ age: TimeInterval) throws {
+      try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: url.path)
+    }
+    func stage(_ state: String?, failedAt: String? = nil, from: String? = "2.0.0", age: TimeInterval = 0) throws -> UUID {
+      let id = UUID()
+      let appStage = TrustedUpdate.Swap.directory(for: app, id: id)
+      let imeStage = TrustedUpdate.Swap.imeStageDirectory(in: home, id: id)
+      for folder in [appStage, imeStage] {
+        try fm.createDirectory(at: folder.appendingPathComponent("failed.app/Contents"), withIntermediateDirectories: true)
+      }
+      if let state { try Data((state + "\n").utf8).write(to: appStage.appendingPathComponent("state")) }
+      if let failedAt { try Data((failedAt + "\n").utf8).write(to: appStage.appendingPathComponent("failed-at")) }
+      var record = ["application": app.path]
+      if let from { record["fromVersion"] = from }
+      try PropertyListEncoder().encode(record).write(to: appStage.appendingPathComponent("transaction.plist"))
+      for folder in [appStage, imeStage] { try backdate(folder, age) }
+      return id
+    }
+    func exists(_ id: UUID) -> (app: Bool, ime: Bool) {
+      (fm.fileExists(atPath: TrustedUpdate.Swap.directory(for: app, id: id).path),
+       fm.fileExists(atPath: TrustedUpdate.Swap.imeStageDirectory(in: home, id: id).path))
+    }
+
+    // V2-T6-3: after a rollback both stage folders, each holding a full copy, stayed behind
+    // and the restored app said nothing about the failed update.
+    let rolledBack = try stage("rolled-back", failedAt: "launching")
+    let running = try stage("launching")
+    let interrupted = try stage("switching", age: 3600)
+    let older = try stage("rolled-back", failedAt: "switching", from: "1.4.1")
+    let own = try stage("launching", age: 3600)
+    let outcome = AppUpdate.sweep(app: app, home: home, temporary: temporary, except: own, version: "2.0.0")
+    precondition(outcome == .restored(version: "2.0.0", reason: AppUpdate.reason(failedAt: "launching", restored: true)))
+    precondition(outcome?.message.contains("2.0.0") == true && outcome?.succeeded == false)
+    for id in [rolledBack, interrupted, older] { precondition(exists(id) == (false, false)) }
+    for id in [running, own] { precondition(exists(id) == (true, true)) }
+
+    let unrecovered = try stage("recovery-required", failedAt: "switching")
+    let partial = AppUpdate.sweep(app: app, home: home, temporary: temporary, except: own, version: "2.0.0")
+    precondition(partial == .restored(version: "2.0.0", reason: AppUpdate.reason(failedAt: "switching", restored: false)))
+    precondition(exists(unrecovered) == (false, false))
+    precondition(AppUpdate.sweep(app: app, home: home, temporary: temporary, except: own, version: "2.0.0") == nil)
+
+    // Leftovers of interrupted downloads, installs and swaps go once they are clearly abandoned.
+    let support = home.appendingPathComponent("Library/Application Support/Momonga")
+    let orphan = TrustedUpdate.Swap.imeStageDirectory(in: home, id: UUID())
+    let leftovers = [orphan, support.appendingPathComponent(".install-" + UUID().uuidString),
+                     temporary.appendingPathComponent("momonga-update-" + UUID().uuidString)]
+    let recent = [support.appendingPathComponent(".install-" + UUID().uuidString),
+                  temporary.appendingPathComponent("momonga-update-" + UUID().uuidString)]
+    for folder in leftovers + recent { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    for folder in leftovers { try backdate(folder, 3600) }
+    let unrelated = support.appendingPathComponent("settings.json")
+    try Data("{}".utf8).write(to: unrelated)
+    try backdate(unrelated, 3600)
+    _ = AppUpdate.sweep(app: app, home: home, temporary: temporary, except: own, version: "2.0.0")
+    precondition(leftovers.allSatisfy { !fm.fileExists(atPath: $0.path) })
+    precondition((recent + [unrelated]).allSatisfy { fm.fileExists(atPath: $0.path) } && exists(running) == (true, true))
+
+    // The version the swapper launched reports success once the transaction commits.
+    let committing = TrustedUpdate.Swap.directory(for: app, id: own)
+    async let updated = AppUpdate.awaitTransaction(own, app: app, version: "2.0.1", poll: .milliseconds(10))
+    try await Task.sleep(for: .milliseconds(50))
+    try fm.removeItem(at: committing)
+    let committed = await updated
+    precondition(committed == .updated(version: "2.0.1"))
+    precondition(AppUpdate.Outcome.updated(version: "2.0.1").message == "Updated to 2.0.1")
+    try Data("recovering\n".utf8).write(to: TrustedUpdate.Swap.directory(for: app, id: running).appendingPathComponent("state"))
+    let rolling = await AppUpdate.awaitTransaction(running, app: app, poll: .milliseconds(10))
+    precondition(rolling == nil)
+    print("Updates: rollbacks reported once, stage folders swept, unfinished swaps kept, commits reported")
+    try blockers(root.appendingPathComponent("blockers"))
+  }
+
+  // V2-T6-4: a standard account, a copy run from a disk image and a development build all got
+  // "Install a signed release". Each now gets a reason and what to do instead.
+  static func blockers(_ root: URL) throws {
+    let fm = FileManager.default
+    let applications = root.appendingPathComponent("Applications")
+    let app = applications.appendingPathComponent("小飞鼠.app")
+    let home = root.appendingPathComponent("home")
+    let inputMethods = home.appendingPathComponent("Library/Input Methods")
+    for folder in [app, inputMethods] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    func blocker(_ app: URL = app, signed: Bool = true, ime: Bool = true) -> TrustedUpdate.Blocker? {
+      TrustedUpdate.selfUpdateBlocker(app: app, home: home, signed: { _ in signed }, verifiedIME: { _ in ime })
+    }
+    precondition(blocker() == nil)
+    precondition(blocker(signed: false) == .unsigned && blocker(ime: false) == .inputMethod)
+    let translocated = root.appendingPathComponent("AppTranslocation/\(UUID().uuidString)/d/小飞鼠.app")
+    try fm.createDirectory(at: translocated, withIntermediateDirectories: true)
+    precondition(blocker(translocated) == .notInApplications)
+    if getuid() != 0 {
+      for (folder, expected) in [(applications, TrustedUpdate.Blocker.noPermission), (app, .noPermission),
+                                 (inputMethods, .inputMethodFolder)] {
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        precondition(blocker() == expected, "\(folder.lastPathComponent)")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+      }
+    }
+    precondition(blocker() == nil)
+    let cases: [TrustedUpdate.Blocker] = [.notInApplications, .noPermission, .inputMethodFolder, .unsigned, .inputMethod]
+    precondition(Set(cases.map(\.message)).count == cases.count)
+    precondition(TrustedUpdate.Blocker.noPermission.message.contains("administrator"))
+    precondition(TrustedUpdate.Blocker.notInApplications.message.contains("Applications"))
+    print("Updates: blocked installs say why and what to do instead")
+  }
+}
+
+enum LoginItemChecks {
+  /// The LaunchAgent that 1.3.9 to 1.4.1 wrote when launch at login was on.
+  static func legacyAgent(abandon: Bool = true, label: String = LoginItem.legacyLabel) -> String {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>\(label)</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/Applications/小飞鼠.app/Contents/MacOS/Momonga</string>
+        <string>--background</string>
+      </array>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>KeepAlive</key>
+      <false/>
+    \(abandon ? "  <key>AbandonProcessGroup</key>\n  <true/>\n" : "")  <key>ProcessType</key>
+      <string>Interactive</string>
+    </dict>
+    </plist>
+    """
+  }
+
+  /// A login item service whose state the test controls. Records every system call.
+  final class FakeService: @unchecked Sendable {
+    var status = LoginItem.Status.off
+    var applied: Bool?
+    var calls: [String] = []
+    var failRegister = false
+
+    var system: LoginItem.System {
+      LoginItem.System(
+        status: { self.status },
+        register: {
+          self.calls.append("register")
+          if self.failRegister { throw CocoaError(.featureUnsupported) }
+          self.status = .on
+        },
+        unregister: {
+          self.calls.append("unregister")
+          self.status = .off
+        },
+        applied: { self.applied },
+        remember: { self.applied = $0 }
+      )
+    }
+  }
+
+  static func run(_ root: URL) throws {
+    try migration(root.appendingPathComponent("migration"))
+    try following(root.appendingPathComponent("following"))
+  }
+
+  // V2-T6-5: the LaunchAgent from 1.x stayed behind and kept starting the app at login,
+  // whether or not dictation was on. 2.0 removes only the file 1.x wrote.
+  static func migration(_ root: URL) throws {
+    let fm = FileManager.default
+    let service = FakeService()
+    for (name, plist) in [("1.4.1", legacyAgent()), ("1.3.9", legacyAgent(abandon: false))] {
+      let home = root.appendingPathComponent(name)
+      let item = LoginItem(home: home, app: root.appendingPathComponent("小飞鼠.app"), system: service.system)
+      try fm.createDirectory(at: item.legacyAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(plist.utf8).write(to: item.legacyAgent)
+      precondition(item.removeLegacyAgent(), name)
+      precondition(!fm.fileExists(atPath: item.legacyAgent.path), name)
+      precondition(!item.removeLegacyAgent(), "Nothing left to remove")
+    }
+    // Files we did not write stay: another label, an unreadable plist or a link.
+    let home = root.appendingPathComponent("foreign")
+    let item = LoginItem(home: home, app: root.appendingPathComponent("小飞鼠.app"), system: service.system)
+    try fm.createDirectory(at: item.legacyAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
+    for foreign in [legacyAgent(label: "com.example.other"), "broken", "<plist/>"] {
+      try Data(foreign.utf8).write(to: item.legacyAgent)
+      precondition(!item.removeLegacyAgent())
+      precondition((try? Data(contentsOf: item.legacyAgent)) == Data(foreign.utf8))
+    }
+    try fm.removeItem(at: item.legacyAgent)
+    let outside = home.appendingPathComponent("outside.plist")
+    try Data(legacyAgent().utf8).write(to: outside)
+    try fm.createSymbolicLink(at: item.legacyAgent, withDestinationURL: outside)
+    precondition(!item.removeLegacyAgent())
+    precondition(fm.fileExists(atPath: outside.path))
+    precondition((try? fm.destinationOfSymbolicLink(atPath: item.legacyAgent.path)) != nil)
+    precondition(service.calls.isEmpty, "Removing the old agent never touches the login item")
+    print("Login item: the 1.3.9 and 1.4.1 LaunchAgents are removed, other files are left alone")
+  }
+
+  static func following(_ root: URL) throws {
+    let app = root.appendingPathComponent("Applications/小飞鼠.app")
+    try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+    let service = FakeService()
+    let item = LoginItem(home: root, app: app, system: service.system)
+
+    // Dictation on: registered once, then left alone at every later launch.
+    precondition(item.follow(dictation: true) == .on && service.calls == ["register"] && service.applied == true)
+    precondition(item.follow(dictation: true) == .on && service.calls == ["register"])
+    // Removed in System Settings while dictation stays on: the choice stands.
+    service.status = .off
+    precondition(item.follow(dictation: true) == .off && service.calls == ["register"])
+    // Turning dictation off and on again applies the switch again.
+    precondition(item.follow(dictation: false) == .off && service.calls == ["register"] && service.applied == false)
+    precondition(item.follow(dictation: true) == .on && service.calls == ["register", "register"])
+    precondition(item.follow(dictation: false) == .off && service.calls.last == "unregister")
+    // Added by hand while dictation is off: also left alone.
+    service.status = .on
+    precondition(item.follow(dictation: false) == .on && service.calls == ["register", "register", "unregister"])
+
+    // A failed registration is retried at the next launch.
+    let failing = FakeService()
+    failing.failRegister = true
+    let retried = LoginItem(home: root, app: app, system: failing.system)
+    precondition(retried.follow(dictation: true) == .off && failing.applied == nil)
+    failing.failRegister = false
+    precondition(retried.follow(dictation: true) == .on && failing.calls == ["register", "register"])
+
+    // Waiting for approval counts as registered.
+    let approval = FakeService()
+    approval.status = .needsApproval
+    precondition(LoginItem(home: root, app: app, system: approval.system).follow(dictation: true) == .needsApproval)
+    precondition(approval.calls.isEmpty && approval.applied == true)
+
+    // A copy that will move or vanish is never registered, and is tried again later.
+    let translocated = root.appendingPathComponent("AppTranslocation/\(UUID().uuidString)/d/小飞鼠.app")
+    try FileManager.default.createDirectory(at: translocated, withIntermediateDirectories: true)
+    let moving = FakeService()
+    precondition(LoginItem(home: root, app: translocated, system: moving.system).follow(dictation: true) == .off)
+    precondition(moving.calls.isEmpty && moving.applied == nil)
+    precondition(!LoginItem.isLasting(translocated) && LoginItem.isLasting(app))
+
+    // Uninstalling removes it for good.
+    let removed = FakeService()
+    removed.status = .on
+    removed.applied = true
+    try LoginItem(home: root, app: app, system: removed.system).remove()
+    precondition(removed.calls == ["unregister"] && removed.applied == nil && removed.status == .off)
+    print("Login item: follows dictation, keeps a choice made in System Settings, retries failures")
+  }
+}
+
+enum ResidencyChecks {
+  // V2-T6-6: with dictation off, closing the window left 小飞鼠 running with no window and
+  // no menu bar icon. Now only dictation keeps it in the background, with the icon showing.
+  @MainActor static func run() {
+    for dictation in [false, true] {
+      for window in [false, true] {
+        for work in [false, true] {
+          let next = Residency(dictation: dictation, windowOpen: window, unfinishedWork: work).next
+          let expected: Residency.Next = dictation || window ? .stay : work ? .wait : .quit
+          precondition(next == expected, "\(dictation) \(window) \(work)")
+        }
+      }
+      precondition(Residency.showsMenuBarIcon(dictation: dictation) == dictation)
+    }
+    let reasons = [Residency.reason(dictation: false, loginItem: nil),
+                   Residency.reason(dictation: true, loginItem: .on),
+                   Residency.reason(dictation: true, loginItem: .needsApproval),
+                   Residency.reason(dictation: true, loginItem: .off)]
+    precondition(Set(reasons).count == reasons.count)
+    precondition(!reasons[3].contains("at login") && reasons[3].contains("menu bar"), "Never promise a login item that is off")
+    precondition(reasons[0].contains("Typing still works") && reasons[0].contains("quits"))
+    precondition(reasons[1].contains("menu bar") && reasons[1].contains("at login"))
+    precondition(reasons[2].contains("Login Items"))
+    precondition(Residency.reason(dictation: true, loginItem: nil) == reasons[1])
+
+    let lifecycle = AppLifecycle.shared
+    precondition(lifecycle.residencyReason == reasons[0])
+    lifecycle.dictationChanged(true)
+    lifecycle.loginItemChanged(.needsApproval)
+    precondition(lifecycle.residencyReason == reasons[2])
+    lifecycle.loginItemChanged(.on)
+    precondition(lifecycle.residencyReason == reasons[1])
+    lifecycle.dictationChanged(false)
+    print("Residency: only dictation keeps 小飞鼠 in the background, with a menu bar icon")
+  }
+}
+
+enum UninstallChecks {
+  final class Recorder: @unchecked Sendable {
+    var calls: [String] = []
+    var fail = false
+    let login = LoginItemChecks.FakeService()
+
+    func system(trashTo trash: URL) -> Uninstaller.System {
+      login.status = .on
+      login.applied = true
+      return Uninstaller.System(
+        leaveInputSources: { self.calls.append("sources"); return !self.fail },
+        stopProcesses: { self.calls.append("stop"); return !self.fail },
+        loginItem: LoginItem.System(
+          status: { self.login.status },
+          register: { preconditionFailure("Uninstalling never registers") },
+          unregister: {
+            self.calls.append("login")
+            if self.fail { throw CocoaError(.featureUnsupported) }
+            self.login.status = .off
+          },
+          applied: { self.login.applied },
+          remember: { self.login.applied = $0 }
+        ),
+        deleteKeychainItems: { self.calls.append("keychain"); return !self.fail },
+        removeDefaults: { self.calls.append("defaults " + $0.joined(separator: ",")) },
+        trash: { app in
+          self.calls.append("trash")
+          if self.fail { throw CocoaError(.fileWriteNoPermission) }
+          try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+          try FileManager.default.moveItem(at: app, to: trash.appendingPathComponent(app.lastPathComponent))
+        }
+      )
+    }
+  }
+
+  struct Install {
+    let root: URL
+    var home: URL { root.appendingPathComponent("home") }
+    var app: URL { root.appendingPathComponent("Applications/小飞鼠.app") }
+    var temporary: URL { root.appendingPathComponent("tmp") }
+    var trash: URL { home.appendingPathComponent(".Trash") }
+
+    /// What 1.3.9 and 1.4.1 leave on a Mac, plus files of other apps that must stay.
+    static func make(_ root: URL, palette: Bool, legacyAgent: String) throws -> (Install, owned: [String], kept: [String]) {
+      let install = Install(root: root)
+      var owned = ["home/Library/Input Methods/Momonga.app/Contents/Info.plist",
+                   "home/Library/Application Support/Momonga/settings.json",
+                   "home/Library/Application Support/Momonga/Models/model.safetensors",
+                   "home/Library/Application Support/.momonga-icon-\(UUID().uuidString)/Momonga.app/x",
+                   "home/Library/Caches/app.momonga.studio/lock",
+                   "home/Library/Caches/app.momonga.inputmethod.Momonga/x",
+                   "home/Library/HTTPStorages/app.momonga.studio/x",
+                   "home/Library/Saved Application State/app.momonga.studio.savedState/x",
+                   "home/Library/LaunchAgents/app.momonga.studio.plist",
+                   "home/Library/Rime/momonga_ice.schema.yaml",
+                   "home/Library/Rime/momonga_ice/cn_dicts/base.dict.yaml",
+                   "home/Library/Rime/momonga_ice.userdb/CURRENT",
+                   "home/Library/Rime/.momonga-rime.lock",
+                   "home/Library/Rime/.momonga-wanxiang-files.json",
+                   "home/Library/Rime/build/momonga_ice.prism.bin",
+                   "Applications/.momonga-update-\(UUID().uuidString)/state",
+                   "tmp/momonga-update-\(UUID().uuidString)/x",
+                   "tmp/momonga_ime_launch.json"]
+      if palette { owned.append("home/Library/Input Methods/MomongaDictation.app/Contents/Info.plist") }
+      let kept = ["home/Library/Application Support/Other/keep",
+                  "home/Library/Caches/com.example.other/keep",
+                  "home/Library/LaunchAgents/com.example.other.plist",
+                  "home/Library/Input Methods/Other.app/keep",
+                  "home/Library/Mobile Documents/com~apple~CloudDocs/Momonga/sync.yaml",
+                  "home/Library/Rime/squirrel.custom.yaml",
+                  "home/Library/Rime/default.custom.yaml",
+                  "home/Library/Rime/wanxiang.dict.yaml",
+                  "home/Library/Rime/build/wanxiang.prism.bin",
+                  "Applications/Other.app/keep",
+                  "tmp/other"]
+      for path in owned + kept + ["Applications/小飞鼠.app/Contents/Info.plist"] {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(path.hasSuffix("app.momonga.studio.plist") ? legacyAgent.utf8 : path.utf8).write(to: url)
+      }
+      return (install, owned, kept)
+    }
+
+    func uninstaller(_ recorder: Recorder) -> Uninstaller {
+      Uninstaller(home: home, app: app, temporary: temporary, system: recorder.system(trashTo: trash))
+    }
+  }
+
+  static func exists(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0
+  }
+
+  static func run(_ root: URL) async throws {
+    try everything(root)
+    try failures(root.appendingPathComponent("failures"))
+    try await lifecycle(root.appendingPathComponent("lifecycle"))
+  }
+
+  // V2-T6-7: there was no way to remove 小飞鼠. Uninstalling removes what 1.3.9 and 1.4.1
+  // installed and leaves Squirrel's files, the iCloud folder and other apps alone.
+  static func everything(_ root: URL) throws {
+    let fm = FileManager.default
+    for (name, palette, agent, rime) in [("1.4.1", true, LoginItemChecks.legacyAgent(), Uninstaller.Rime.ownFiles),
+                                         ("1.3.9", false, LoginItemChecks.legacyAgent(abandon: false), .everything),
+                                         ("keep", true, LoginItemChecks.legacyAgent(), .keep)] {
+      let (install, owned, kept) = try Install.make(root.appendingPathComponent(name), palette: palette, legacyAgent: agent)
+      let recorder = Recorder()
+      let report = install.uninstaller(recorder).run(rime: rime)
+      precondition(report.failures.isEmpty && report.trashedApp, "\(name): \(report.failures)")
+      precondition(recorder.calls == ["sources", "stop", "login", "keychain",
+                                      "defaults app.momonga.studio,app.momonga.inputmethod.Momonga,app.momonga.inputmethod.DictationPalette",
+                                      "trash"], "\(name): \(recorder.calls)")
+      precondition(recorder.login.status == .off && recorder.login.applied == nil)
+      precondition(exists(install.trash.appendingPathComponent("小飞鼠.app")) && !exists(install.app))
+      for path in owned where !(rime == .keep && path.hasPrefix("home/Library/Rime/")) {
+        precondition(!exists(install.root.appendingPathComponent(path)), "\(name) left \(path)")
+      }
+      for path in kept where !(rime == .everything && path.hasPrefix("home/Library/Rime/")) {
+        precondition(exists(install.root.appendingPathComponent(path)), "\(name) removed \(path)")
+      }
+      switch rime {
+      case .everything: precondition(!exists(install.home.appendingPathComponent("Library/Rime")))
+      case .keep: precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
+      case .ownFiles:
+        let left = try fm.contentsOfDirectory(atPath: install.home.appendingPathComponent("Library/Rime").path)
+        precondition(left.allSatisfy { !$0.lowercased().contains("momonga") }, "\(left)")
+      }
+    }
+    let home = root.appendingPathComponent("squirrel")
+    precondition(!Uninstaller.squirrelInstalled(home: home) || fm.fileExists(atPath: "/Library/Input Methods/Squirrel.app"))
+    try fm.createDirectory(at: home.appendingPathComponent("Library/Input Methods/Squirrel.app"), withIntermediateDirectories: true)
+    precondition(Uninstaller.squirrelInstalled(home: home))
+    print("Uninstall: 1.3.9 and 1.4.1 installs removed; Squirrel, iCloud and other apps left alone")
+  }
+
+  /// Every step still runs when the others fail, and each failure says what to do.
+  static func failures(_ root: URL) throws {
+    let (install, owned, _) = try Install.make(root, palette: true, legacyAgent: LoginItemChecks.legacyAgent())
+    let recorder = Recorder()
+    recorder.fail = true
+    let caches = install.home.appendingPathComponent("Library/Caches")
+    let locked = getuid() != 0
+    if locked { try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: caches.path) }
+    let report = install.uninstaller(recorder).run(rime: .ownFiles)
+    if locked { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: caches.path) }
+    precondition(recorder.calls.count == 6 && !report.trashedApp)
+    precondition(report.failures.count == (locked ? 6 : 5), "\(report.failures)")
+    precondition(Set(report.failures).count == report.failures.count)
+    precondition(report.failures.last!.contains("Trash") && report.failures.contains { $0.contains("log out") })
+    if locked {
+      precondition(report.failures.contains { $0.contains("~/Library/Caches/app.momonga.studio") })
+    }
+    for path in owned where !path.contains("Library/Caches/") {
+      precondition(!exists(install.root.appendingPathComponent(path)), "Left \(path)")
+    }
+    print("Uninstall: each failed step is reported with what to do, the rest still runs")
+  }
+
+  @MainActor static func lifecycle(_ root: URL) async throws {
+    let (install, _, _) = try Install.make(root, palette: false, legacyAgent: LoginItemChecks.legacyAgent())
+    let recorder = Recorder()
+    let lifecycle = AppLifecycle.shared
+    lifecycle.uninstaller = install.uninstaller(recorder)
+    lifecycle.prepareUninstall = { "Busy" }
+    precondition(lifecycle.uninstall() == "Busy" && !lifecycle.uninstalling && recorder.calls.isEmpty)
+    var finished: Uninstaller.Report?
+    lifecycle.prepareUninstall = { nil }
+    lifecycle.finishUninstall = { finished = $0 }
+    precondition(lifecycle.uninstall(rime: .keep) == nil && lifecycle.uninstalling)
+    precondition(lifecycle.uninstall() == nil, "A second request is ignored")
+    for _ in 0..<500 where finished == nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(finished?.trashedApp == true && recorder.calls.filter { $0 == "trash" }.count == 1)
+    precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
+    print("Uninstall: the model refuses while busy, runs once and hands the report back")
+  }
+}
+
+enum SwitchShortcutChecks {
+  /// AppleSymbolicHotKeys entries the way com.apple.symbolichotkeys stores them.
+  static func table(_ entries: [String: String]) throws -> [String: Any] {
+    let body = entries.map { "<key>\($0.key)</key>\($0.value)" }.joined()
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\(body)</dict></plist>"
+    return try PropertyListSerialization.propertyList(from: Data(xml.utf8), format: nil) as! [String: Any]
+  }
+
+  static func entry(enabled: Bool, _ character: Int, _ code: Int, _ flags: Int) -> String {
+    "<dict><key>enabled</key><\(enabled)/><key>value</key><dict><key>parameters</key><array>"
+      + "<integer>\(character)</integer><integer>\(code)</integer><integer>\(flags)</integer></array>"
+      + "<key>type</key><string>standard</string></dict></dict>"
+  }
+
+  // The guide must teach the shortcut this Mac really uses, never send people to System Settings.
+  @MainActor static func run() throws {
+    // Nothing stored yet: the macOS defaults.
+    let defaults = SwitchShortcut(hotKeys: nil, fnUsage: nil)
+    precondition(defaults.keys == ["⌃Space", "⌃⌥Space"] && !defaults.globe)
+    precondition(defaults.description == "Press ⌃Space to switch input methods.")
+    // 🌐 only when it is set to change the input source; 2 is Emoji & Symbols.
+    precondition(SwitchShortcut(hotKeys: nil, fnUsage: 1).description == "Press ⌃Space or 🌐 to switch input methods.")
+    precondition(!SwitchShortcut(hotKeys: nil, fnUsage: 2).globe && !SwitchShortcut(hotKeys: nil, fnUsage: 0).globe)
+    // The previous-source shortcut turned off: teach the next-source one.
+    let next = SwitchShortcut(hotKeys: try table(["60": entry(enabled: false, 32, 49, 262_144),
+                                                  "61": entry(enabled: true, 32, 49, 786_432)]), fnUsage: nil)
+    precondition(next.keys == ["⌃⌥Space"] && next.description == "Press ⌃⌥Space to switch input methods.")
+    // A changed shortcut is shown as set: ⌘⇧ and a letter, an F key with fn.
+    let custom = SwitchShortcut(hotKeys: try table(["60": entry(enabled: true, 107, 40, 1_179_648),
+                                                    "61": entry(enabled: true, 65_535, 122, 8_388_608)]), fnUsage: 1)
+    precondition(custom.keys == ["⇧⌘K", "fnF1"] && custom.description == "Press ⇧⌘K or 🌐 to switch input methods.")
+    // Both off and no 🌐: the input menu, which always works.
+    let none = SwitchShortcut(hotKeys: try table(["60": entry(enabled: false, 32, 49, 262_144),
+                                                  "61": entry(enabled: false, 32, 49, 786_432)]), fnUsage: 2)
+    precondition(none.keys.isEmpty && none.description.contains("input menu") && !none.description.contains("Settings"))
+    // A key that cannot be named is left out rather than shown wrong.
+    let unnamed = SwitchShortcut(hotKeys: try table(["60": entry(enabled: true, 65_535, 200, 262_144)]), fnUsage: nil)
+    precondition(unnamed.keys == ["⌃⌥Space"])
+
+    let lifecycle = AppLifecycle.shared
+    lifecycle.refreshSwitchShortcut { custom }
+    precondition(lifecycle.switchShortcut == custom && lifecycle.switchShortcutDescription == custom.description)
+    lifecycle.refreshSwitchShortcut { defaults }
+    print("Switch shortcut: follows this Mac's shortcuts and 🌐 key, falls back to the input menu")
+  }
+}

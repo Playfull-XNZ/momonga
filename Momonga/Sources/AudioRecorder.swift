@@ -4,6 +4,7 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+import IOKit
 
 // MARK: - Audio Models
 
@@ -317,24 +318,28 @@ final class AudioRecorder {
         "Microphone unavailable. Reconnect it or choose another in Speech Recognition.")])
   }
 
-  // Only “System Default” leaves device selection to the audio engine.
+  // Only “System Default” leaves device selection to the audio engine. When the chosen input is
+  // missing, or there is no usable built-in mic, the system default stands in and is bound, so
+  // the caller can name it and a later default change cannot switch it silently.
   private static func resolveTargetDevice(
     preference: AudioInputPreference, preferredUID: String
-  ) throws -> AudioInputDevice? {
-    switch preference {
-    case .systemDefault: return nil
-    case .specific:
-      guard !preferredUID.isEmpty,
-            let device = availableInputDevices().first(where: { $0.id == preferredUID }) else { throw deviceUnavailable }
-      return device
-    case .preferBuiltIn:
-      let devices = availableInputDevices()
-      if let builtIn = devices.first(where: { $0.isBuiltIn }) { return builtIn }
-      guard let id = defaultInputDeviceID(),
-            let device = devices.first(where: { $0.deviceID == id && !$0.isVirtual }),
-            transportType(of: id) != kAudioDeviceTransportTypeUnknown else { throw deviceUnavailable }
-      return device
-    }
+  ) throws -> (device: AudioInputDevice, standIn: Bool)? {
+    if preference == .systemDefault { return nil }
+    let lidClosed = isLidClosed()
+    let devices = availableInputDevices().filter { !($0.isBuiltIn && lidClosed) }
+    let chosen = preference == .specific ? devices.first { $0.id == preferredUID } : devices.first { $0.isBuiltIn }
+    if let chosen { return (chosen, false) }
+    let defaultID = defaultInputDeviceID()
+    guard let standIn = devices.first(where: { $0.deviceID == defaultID }) ?? devices.first else { throw deviceUnavailable }
+    return (standIn, true)
+  }
+
+  // A closed lid disconnects the built-in mic, which can stay listed and even stay the default.
+  private static func isLidClosed() -> Bool {
+    let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    defer { IOObjectRelease(root) }
+    let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+    return state?.takeRetainedValue() as? Bool ?? false
   }
 
   private static func matches(_ device: AudioInputDevice, on input: AVAudioInputNode) -> Bool {
@@ -364,6 +369,7 @@ final class AudioRecorder {
     let format: AVAudioFormat
     let boundDevice: AudioInputDevice?
     let activeDevice: AudioDeviceID?
+    let standIn: Bool
   }
 
   private static func discoverInput(preference: AudioInputPreference, preferredUID: String) throws -> Input {
@@ -371,9 +377,9 @@ final class AudioRecorder {
     let engine = AVAudioEngine()
     let input = engine.inputNode
     // Bind before requesting the format to avoid activating a Bluetooth headset.
-    if let target, !bind(target, to: input) { throw deviceUnavailable }
-    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0),
-                 boundDevice: target, activeDevice: target?.deviceID ?? defaultInputDeviceID())
+    if let target, !bind(target.device, to: input) { throw deviceUnavailable }
+    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0), boundDevice: target?.device,
+                 activeDevice: target?.device.deviceID ?? defaultInputDeviceID(), standIn: target?.standIn == true)
   }
 
   // Completion, cancellation, stop and timeout all consume the same waiter
@@ -393,8 +399,10 @@ final class AudioRecorder {
   @MainActor private static var discovering = false
   private var startup: Startup?
 
+  /// Returns the input that stands in for an unavailable choice, so the caller can name it.
+  @discardableResult
   @MainActor func start(preference: AudioInputPreference = .preferBuiltIn, preferredUID: String = "",
-                        timeout: TimeInterval = 3, isCurrent: () -> Bool = { true }) async throws {
+                        timeout: TimeInterval = 3, isCurrent: () -> Bool = { true }) async throws -> AudioInputDevice? {
     try Task.checkCancellation()
     let unavailable = NSError(domain: "AudioRecorder", code: -3, userInfo: [NSLocalizedDescriptionKey:
       L("麦克风暂未响应，请稍后重试。", "The microphone isn't responding. Try again shortly.")])
@@ -421,6 +429,7 @@ final class AudioRecorder {
     guard !Task.isCancelled, startup === pending, isCurrent() else { throw CancellationError() }
     guard DispatchTime.now() < deadline else { throw unavailable }
     try beginRecording(setup)
+    return setup.standIn ? setup.boundDevice : nil
   }
 
   private func beginRecording(_ setup: Input) throws {
@@ -429,7 +438,7 @@ final class AudioRecorder {
       throw NSError(
         domain: "AudioRecorder",
         code: -1,
-        userInfo: [NSLocalizedDescriptionKey: L("未检测到可用麦克风输入设备", "No microphone input device available")]
+        userInfo: [NSLocalizedDescriptionKey: L("没有可用的麦克风。请连接麦克风后再试。", "No microphone available. Connect one and try again.")]
       )
     }
     guard let targetFormat = AVAudioFormat(
@@ -441,7 +450,7 @@ final class AudioRecorder {
       throw NSError(
         domain: "AudioRecorder",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("无法初始化 16kHz PCM 转换器", "Unable to initialize audio converter")]
+        userInfo: [NSLocalizedDescriptionKey: L("无法处理这个麦克风的声音。请换一个麦克风再试。", "Can't process sound from this microphone. Choose another and try again.")]
       )
     }
     let pipeline = ConverterPipeline(targetFormat: targetFormat)
@@ -449,7 +458,7 @@ final class AudioRecorder {
       throw NSError(
         domain: "AudioRecorder",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("无法初始化 16kHz PCM 转换器", "Unable to initialize audio converter")]
+        userInfo: [NSLocalizedDescriptionKey: L("无法处理这个麦克风的声音。请换一个麦克风再试。", "Can't process sound from this microphone. Choose another and try again.")]
       )
     }
 
@@ -637,7 +646,7 @@ final class AudioRecorder {
     }
     let errorCallback = onDeviceError
     let stopped = stopAndFlushRemaining()
-    errorCallback?(L("音频输入设备已断开或配置变更，录音已停止", "Audio input device disconnected. Recording stopped."),
+    errorCallback?(L("麦克风已断开，录音已停止。请重新连接或换一个麦克风再试。", "Microphone disconnected. Recording stopped. Reconnect it or choose another, then try again."),
                    stopped.audioDurationMs)
   }
 
@@ -962,350 +971,5 @@ enum AudioFeedback {
     }
 
     return WAVEncoder.encode(pcm16Mono: pcm, sampleRate: UInt32(sampleRate))
-  }
-}
-
-// MARK: - Output Volume Ducker (Safe No-Op on Non-Settable Hardware like HDMI/DP)
-
-final class VolumeDucker {
-  private let queue = DispatchQueue(label: "app.momonga.studio.volumeDucker", qos: .userInitiated)
-  private let queueKey = DispatchSpecificKey<UInt8>()
-  private var isDucked = false
-  private var duckedDeviceID: AudioDeviceID = kAudioObjectUnknown
-  private var originalVolume: Float32 = 0
-  private var duckedTargetVolume: Float32 = 0
-  private var lastWrittenVolume: Float32?
-  private var pendingRestore: (deviceID: AudioDeviceID, volume: Float32)?
-  private var rampTimer: DispatchSourceTimer?
-  private var retryWorkItem: DispatchWorkItem?
-  private static let manualChangeEpsilon: Float32 = 0.04
-
-  init() {
-    queue.setSpecific(key: queueKey, value: 1)
-  }
-
-  deinit {
-    syncOnQueue {
-      restoreImmediatelyLocked()
-    }
-  }
-
-  private func syncOnQueue<T>(_ body: () -> T) -> T {
-    if DispatchQueue.getSpecific(key: queueKey) != nil {
-      return body()
-    }
-    return queue.sync(execute: body)
-  }
-
-  func duck() {
-    queue.async { [weak self] in
-      self?.duckLocked()
-    }
-  }
-
-  func restore() {
-    queue.async { [weak self] in
-      self?.restoreLocked()
-    }
-  }
-
-  /// Synchronously snaps any ducked or mid-ramp volume back to its pre-duck level (used on app termination).
-  func restoreImmediately() {
-    syncOnQueue {
-      restoreImmediatelyLocked()
-    }
-  }
-
-  private func restoreImmediatelyLocked() {
-    cancelRampLocked()
-    cancelRetryLocked()
-    if isDucked && duckedDeviceID != kAudioObjectUnknown {
-      let deviceID = duckedDeviceID
-      let target = originalVolume
-      let expected = lastWrittenVolume ?? duckedTargetVolume
-      isDucked = false
-      duckedDeviceID = kAudioObjectUnknown
-      lastWrittenVolume = nil
-      if !Self.isOutputMuted(on: deviceID) {
-        if let current = Self.outputVolume(on: deviceID), abs(current - expected) > Self.manualChangeEpsilon {
-          // User manually adjusted volume while ducked; do not overwrite it.
-        } else {
-          _ = Self.setOutputVolume(target, on: deviceID)
-        }
-      }
-    }
-    if let pending = pendingRestore {
-      pendingRestore = nil
-      if !Self.isOutputMuted(on: pending.deviceID) {
-        _ = Self.setOutputVolume(pending.volume, on: pending.deviceID)
-      }
-    }
-  }
-
-  private func duckLocked() {
-    guard !isDucked else { return }
-    let defaultID = Self.defaultOutputDeviceID()
-    guard let deviceID = defaultID,
-          !Self.isOutputMuted(on: deviceID),
-          let current = Self.outputVolume(on: deviceID) else {
-      // Switching to a muted or non-writable device (e.g. HDMI/DP): restore any different prior device
-      // immediately if reachable, without prematurely cancelling retries for an unreachable device.
-      if let pending = pendingRestore, pending.deviceID != defaultID {
-        if Self.isOutputMuted(on: pending.deviceID) || Self.setOutputVolume(pending.volume, on: pending.deviceID) {
-          cancelRampLocked()
-          cancelRetryLocked()
-          pendingRestore = nil
-        }
-      }
-      return
-    }
-
-    // Determine baseline before cancelling any in-flight restore retry/ramp.
-    let baseline: Float32
-    if let pending = pendingRestore, pending.deviceID == deviceID {
-      baseline = pending.volume
-    } else {
-      baseline = current
-    }
-
-    let target = max(Float32(0.05), baseline * Float32(0.22))
-    guard baseline > target + 0.005 else {
-      if let pending = pendingRestore, pending.deviceID != deviceID {
-        if Self.isOutputMuted(on: pending.deviceID) || Self.setOutputVolume(pending.volume, on: pending.deviceID) {
-          cancelRampLocked()
-          cancelRetryLocked()
-          pendingRestore = nil
-        }
-      }
-      return
-    }
-
-    cancelRetryLocked()
-    // If a previous restore ramp or deferred route-switch restore is still pending:
-    // - same device: preserve the true pre-duck volume instead of capturing a mid-ramp value.
-    // - different device: finish restoring the previous output device immediately (unless muted).
-    if let pending = pendingRestore {
-      if pending.deviceID != deviceID {
-        cancelRampLocked()
-        if !Self.isOutputMuted(on: pending.deviceID) {
-          _ = Self.setOutputVolume(pending.volume, on: pending.deviceID)
-        }
-      }
-      pendingRestore = nil
-    }
-
-    originalVolume = baseline
-    duckedTargetVolume = target
-    lastWrittenVolume = current
-    duckedDeviceID = deviceID
-    isDucked = true
-    startRampLocked(deviceID: deviceID, from: current, to: target, clearingPendingRestore: false)
-  }
-
-  private func restoreLocked() {
-    guard isDucked else { return }
-    let deviceID = duckedDeviceID
-    let target = originalVolume
-    let expected = lastWrittenVolume ?? duckedTargetVolume
-
-    cancelRampLocked()
-    cancelRetryLocked()
-    isDucked = false
-    duckedDeviceID = kAudioObjectUnknown
-    lastWrittenVolume = nil
-
-    guard deviceID != kAudioObjectUnknown else {
-      pendingRestore = nil
-      return
-    }
-    // Never unmute a device that the user muted during dictation.
-    if Self.isOutputMuted(on: deviceID) {
-      pendingRestore = nil
-      return
-    }
-
-    if let current = Self.outputVolume(on: deviceID) {
-      // Respect manual volume adjustments made by the user while recording.
-      if abs(current - expected) > Self.manualChangeEpsilon {
-        pendingRestore = nil
-        return
-      }
-      pendingRestore = (deviceID: deviceID, volume: target)
-      startRampLocked(deviceID: deviceID, from: current, to: target, clearingPendingRestore: true)
-    } else {
-      // Device transiently unavailable (e.g. AirPods HFP/A2DP route switch or waking from sleep):
-      // keep pendingRestore and attempt direct restore + bounded retries rather than stranding volume ducked.
-      pendingRestore = (deviceID: deviceID, volume: target)
-      if Self.setOutputVolume(target, on: deviceID) {
-        pendingRestore = nil
-      } else {
-        scheduleRestoreRetryLocked(deviceID: deviceID, target: target, attempt: 0)
-      }
-    }
-  }
-
-  private func scheduleRestoreRetryLocked(deviceID: AudioDeviceID, target: Float32, attempt: Int) {
-    let delays: [TimeInterval] = [0.25, 0.6, 1.2]
-    guard attempt < delays.count else {
-      pendingRestore = nil
-      return
-    }
-    cancelRetryLocked()
-    let work = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      self.retryWorkItem = nil
-      guard !self.isDucked, let pending = self.pendingRestore, pending.deviceID == deviceID else { return }
-      if Self.isOutputMuted(on: deviceID) {
-        self.pendingRestore = nil
-        return
-      }
-      if Self.setOutputVolume(target, on: deviceID) {
-        self.pendingRestore = nil
-      } else {
-        self.scheduleRestoreRetryLocked(deviceID: deviceID, target: target, attempt: attempt + 1)
-      }
-    }
-    retryWorkItem = work
-    queue.asyncAfter(deadline: .now() + delays[attempt], execute: work)
-  }
-
-  private func startRampLocked(
-    deviceID: AudioDeviceID,
-    from startVol: Float32,
-    to endVol: Float32,
-    clearingPendingRestore: Bool
-  ) {
-    cancelRampLocked()
-    let totalSteps = 6
-    var step = 0
-    let timer = DispatchSource.makeTimerSource(queue: queue)
-    timer.schedule(deadline: .now(), repeating: .milliseconds(12), leeway: .milliseconds(4))
-    timer.setEventHandler { [weak self] in
-      guard let self = self else { return }
-      if Self.isOutputMuted(on: deviceID) {
-        if clearingPendingRestore { self.pendingRestore = nil }
-        self.cancelRampLocked()
-        return
-      }
-      step += 1
-      let progress = Float32(step) / Float32(totalSteps)
-      let nextVol = startVol + (endVol - startVol) * progress
-      let ok = Self.setOutputVolume(nextVol, on: deviceID)
-      if !clearingPendingRestore && ok {
-        // Record the actual quantized hardware volume after every duck ramp step so cancelling
-        // mid-ramp on coarse-step Bluetooth/USB DACs does not trigger a false manual-change skip.
-        self.lastWrittenVolume = Self.outputVolume(on: deviceID) ?? nextVol
-      }
-      if step >= totalSteps {
-        self.cancelRampLocked()
-        if clearingPendingRestore {
-          if ok {
-            self.pendingRestore = nil
-          } else {
-            self.scheduleRestoreRetryLocked(deviceID: deviceID, target: endVol, attempt: 0)
-          }
-        }
-      }
-    }
-    rampTimer = timer
-    timer.resume()
-  }
-
-  private func cancelRampLocked() {
-    rampTimer?.cancel()
-    rampTimer = nil
-  }
-
-  private func cancelRetryLocked() {
-    retryWorkItem?.cancel()
-    retryWorkItem = nil
-  }
-
-  private static func isOutputMuted(on deviceID: AudioDeviceID) -> Bool {
-    var mainAddr = AudioObjectPropertyAddress(
-      mSelector: kAudioDevicePropertyMute,
-      mScope: kAudioDevicePropertyScopeOutput,
-      mElement: kAudioObjectPropertyElementMain
-    )
-    if AudioObjectHasProperty(deviceID, &mainAddr) {
-      var muted: UInt32 = 0
-      var size = UInt32(MemoryLayout<UInt32>.size)
-      if AudioObjectGetPropertyData(deviceID, &mainAddr, 0, nil, &size, &muted) == noErr {
-        return muted != 0
-      }
-    }
-    var checkedAny = false
-    var allMuted = true
-    for ch: UInt32 in [1, 2] {
-      var chAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyMute,
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: ch
-      )
-      guard AudioObjectHasProperty(deviceID, &chAddr) else { continue }
-      var muted: UInt32 = 0
-      var size = UInt32(MemoryLayout<UInt32>.size)
-      if AudioObjectGetPropertyData(deviceID, &chAddr, 0, nil, &size, &muted) == noErr {
-        checkedAny = true
-        if muted == 0 { allMuted = false }
-      }
-    }
-    return checkedAny && allMuted
-  }
-
-  private static func defaultOutputDeviceID() -> AudioDeviceID? {
-    var address = AudioObjectPropertyAddress(
-      mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-      mScope: kAudioObjectPropertyScopeGlobal,
-      mElement: kAudioObjectPropertyElementMain
-    )
-    var deviceID: AudioDeviceID = kAudioObjectUnknown
-    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-    let status = AudioObjectGetPropertyData(
-      AudioObjectID(kAudioObjectSystemObject),
-      &address,
-      0,
-      nil,
-      &size,
-      &deviceID
-    )
-    guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
-    return deviceID
-  }
-
-  private static func virtualVolumeAddress() -> AudioObjectPropertyAddress {
-    AudioObjectPropertyAddress(
-      mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-      mScope: kAudioDevicePropertyScopeOutput,
-      mElement: kAudioObjectPropertyElementMain
-    )
-  }
-
-  private static func supportsWritableVolume(on deviceID: AudioDeviceID) -> Bool {
-    var address = virtualVolumeAddress()
-    guard AudioObjectHasProperty(deviceID, &address) else { return false }
-    var isSettable: DarwinBoolean = false
-    let status = AudioObjectIsPropertySettable(deviceID, &address, &isSettable)
-    return status == noErr && isSettable.boolValue
-  }
-
-  private static func outputVolume(on deviceID: AudioDeviceID) -> Float32? {
-    guard supportsWritableVolume(on: deviceID) else { return nil }
-    var address = virtualVolumeAddress()
-    var volume: Float32 = 0
-    var size = UInt32(MemoryLayout<Float32>.size)
-    let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &volume)
-    guard status == noErr else { return nil }
-    return volume
-  }
-
-  @discardableResult
-  private static func setOutputVolume(_ volume: Float32, on deviceID: AudioDeviceID) -> Bool {
-    guard supportsWritableVolume(on: deviceID) else { return false }
-    var address = virtualVolumeAddress()
-    var clamped = min(Float32(1.0), max(Float32(0.0), volume))
-    let size = UInt32(MemoryLayout<Float32>.size)
-    let status = AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &clamped)
-    return status == noErr
   }
 }

@@ -203,6 +203,93 @@ extension QwenLocalModelManager {
     print("Install generation, cancellation, staging cleanup and uninstall isolation passed")
   }
 
+  static func checkDownloads(root: URL, python: String) async throws {
+    let fm = FileManager.default
+    let server = Process(), output = Pipe(), input = Pipe()
+    server.executableURL = URL(fileURLWithPath: python)
+    server.arguments = ["-I", "-u", "Tests/RangeServer.py"]
+    server.standardOutput = output
+    server.standardInput = input
+    try server.run()
+    defer { server.terminate() }
+    guard let port = String(data: output.fileHandleForReading.availableData, encoding: .utf8)
+      .flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { fatalError("Range server did not start") }
+    let body = Data((0..<(1 << 20)).map { UInt8($0 % 256) })
+    func fetch(_ scenario: String, size: Int = 1 << 20, giveUpWhenSlow: Bool = false) async -> Result<Data, Error> {
+      let destination = root.appendingPathComponent("download-\(scenario)")
+      try? fm.removeItem(at: destination)
+      let downloader = StreamingFileDownloader(expectedSize: Int64(size), giveUpWhenSlow: giveUpWhenSlow, slowWindow: 0.5)
+      defer { precondition(!fm.fileExists(atPath: destination.path + ".part"), "Partial file left behind") }
+      do {
+        try await downloader.download(from: URL(string: "http://127.0.0.1:\(port)/\(scenario)")!, to: destination) { _, _ in }
+        return .success(try Data(contentsOf: destination))
+      } catch {
+        return .failure(error)
+      }
+    }
+    // A lost connection continues from the bytes on disk; the server rejects a restart from zero.
+    // A server that ignores the range sends the whole file again, which replaces the partial one.
+    for scenario in ["drop", "ignore-range"] {
+      guard case .success(let data) = await fetch(scenario), data == body else { fatalError("\(scenario) did not resume") }
+    }
+    let started = Date()
+    guard case .failure(let dead) = await fetch("dead"), dead is URLError,
+          Date().timeIntervalSince(started) < 10 else { fatalError("Unreachable source kept retrying") }
+    guard case .failure(let missing) = await fetch("missing"), (missing as NSError).code == 404 else { fatalError("404 accepted") }
+    guard case .failure(let big) = await fetch("oversize"),
+          big.localizedDescription == LocalASRRuntime.invalid.localizedDescription else { fatalError("Oversized file accepted") }
+    // Only a source with a mirror gives up on a slow connection.
+    guard case .failure(let slow) = await fetch("slow", giveUpWhenSlow: true),
+          slow.localizedDescription == StreamingFileDownloader.tooSlow.localizedDescription else { fatalError("Slow source kept") }
+    guard case .success(let small) = await fetch("slow-small", size: 4000), small == body.prefix(4000) else {
+      fatalError("Slow source without a mirror was dropped")
+    }
+
+    // Hugging Face fails: this file and the rest come from ModelScope. If the mirror fails too, the
+    // message names both and nothing is left behind.
+    try LocalASRRuntime.privateDirectory(root.appendingPathComponent("mirror"))
+    let manager = QwenLocalModelManager(testRoot: root.appendingPathComponent("mirror"))
+    try LocalASRRuntime.privateDirectory(manager.rootDir)
+    try LocalASRRuntime.privateDirectory(manager.modelsDir)
+    let sample = root.appendingPathComponent("sample")
+    try Data("new".utf8).write(to: sample)
+    let digest = String(try UpdateArchive.sha256(sample).dropFirst(7))
+    let model = LocalASRModel(revision: String(repeating: "b", count: 40),
+                              files: ["config.json", "model.safetensors"].map { .init(path: $0, size: 3, sha256: digest) })
+    let id = QwenModelOption.catalog[0].id
+    for mirrorWorks in [false, true] {
+      var requested: [URL] = []
+      let run = UUID()
+      manager.activeInstallRunID = run
+      do {
+        try await manager.downloadModel(model, modelID: id, runID: run) { url, destination, _, _ in
+          requested.append(url)
+          if url.host == "huggingface.co" { throw URLError(.cannotConnectToHost) }
+          if !mirrorWorks { throw URLError(.timedOut) }
+          try Data("new".utf8).write(to: destination)
+        }
+        precondition(mirrorWorks)
+      } catch {
+        precondition(!mirrorWorks && error.localizedDescription == LocalASRRuntime.unreachable.localizedDescription)
+      }
+      let hosts = requested.map { $0.host ?? "" }
+      precondition(hosts == (mirrorWorks ? ["huggingface.co", "www.modelscope.cn", "www.modelscope.cn"]
+                                         : ["huggingface.co", "www.modelscope.cn"]))
+      precondition(requested[1].path == "/models/\(id)/resolve/master/config.json")
+      precondition(model.state(in: manager.modelDir(for: id), runtimeReady: true) == (mirrorWorks ? .ready : .missing))
+      precondition(!fm.fileExists(atPath: manager.stagingDir(for: id, runID: run).path))
+    }
+
+    // Staging folders from an install that quitting interrupted are removed at the next launch.
+    let leftovers = [manager.stagingDir(for: id, runID: UUID()),
+                     manager.rootDir.appendingPathComponent(".venv-qwen3ASR-\(UUID().uuidString).installing")]
+    let foreign = manager.modelsDir.appendingPathComponent("notes.downloading")
+    for dir in leftovers + [foreign] { try LocalASRRuntime.privateDirectory(dir) }
+    _ = QwenLocalModelManager(testRoot: root.appendingPathComponent("mirror"))
+    precondition(leftovers.allSatisfy { !fm.fileExists(atPath: $0.path) } && fm.fileExists(atPath: foreign.path))
+    print("Model downloads resume, give up on a dead or slow source, fall back to the mirror and leave no partial files")
+  }
+
   static func checkSubprocessCancellation(root: URL) async throws {
     let manager = QwenLocalModelManager(testRoot: root)
     // Exercise simultaneous attach/detach/cancel as well as live Process handles.

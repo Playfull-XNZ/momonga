@@ -88,11 +88,15 @@ enum KeychainStore {
     return ""
   }
 
+  /// Posted after a write or deletion, so status shown elsewhere can read the credential again.
+  static let didChange = Notification.Name("app.momonga.keychain.didChange")
+
   @discardableResult
   static func set(_ value: String, for account: KeychainAccount) -> Bool {
     guard account != .invalid else { return false }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return delete(account) }
+    defer { NotificationCenter.default.post(name: didChange, object: nil) }
     return lock.withLock {
       let ok = writeRaw(trimmed, for: account) && (try? readRaw(account)) == trimmed
       if ok {
@@ -128,6 +132,7 @@ enum KeychainStore {
   @discardableResult
   static func delete(_ account: KeychainAccount) -> Bool {
     guard account != .invalid else { return false }
+    defer { NotificationCenter.default.post(name: didChange, object: nil) }
     return lock.withLock {
       cache.removeValue(forKey: account)
       // Remove the fallback first so a failed deletion cannot revive an old credential.

@@ -27,21 +27,43 @@ struct IMKCommitResult {
   let ok: Bool
   let reason: String
   let reasonDetail: String?
-  let clientBundleID: String
-  let activationMs: Int
+}
 
-  init(
-    ok: Bool,
-    reason: String,
-    reasonDetail: String? = nil,
-    clientBundleID: String,
-    activationMs: Int
-  ) {
-    self.ok = ok
-    self.reason = reason
-    self.reasonDetail = reasonDetail
-    self.clientBundleID = clientBundleID
-    self.activationMs = activationMs
+/// Secure Input is one switch for the whole Mac, and another app can leave it
+/// on for minutes. macOS never lets an input method serve a password field, so
+/// while 小飞鼠 stays the current input source, a switch that was already on
+/// when the dictation started belongs to another app. The input method still
+/// checks the field before it writes. In every other case the switch counts.
+final class SecureInputCheck: @unchecked Sendable {
+  private let lock = NSLock()
+  private var heldElsewhere = false
+  private let isOn: @Sendable () -> Bool
+  private let momongaIsCurrent: @MainActor () -> Bool
+
+  init(isOn: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() },
+       momongaIsCurrent: @escaping @MainActor () -> Bool) {
+    self.isOn = isOn
+    self.momongaIsCurrent = momongaIsCurrent
+  }
+
+  /// Call before the microphone starts.
+  @MainActor func begin() {
+    let held = isOn() && momongaIsCurrent()
+    lock.withLock { heldElsewhere = held }
+  }
+
+  /// Notices macOS switching to ABC for a password field.
+  @MainActor func refresh() {
+    if !momongaIsCurrent() { lock.withLock { heldElsewhere = false } }
+  }
+
+  /// Safe on any thread.
+  var isActive: Bool {
+    let on = isOn()
+    return lock.withLock {
+      if !on { heldElsewhere = false }
+      return on && !heldElsewhere
+    }
   }
 }
 
@@ -64,10 +86,13 @@ final class IMKBridgeClient {
   private var currentSession: UUID?
 
   private let send: @MainActor (IMKRequest) async -> IMKReply
+  let secureInput: SecureInputCheck
 
   #if MOMONGA_TESTS
-  init(testExchange: @escaping @MainActor (IMKRequest) async -> IMKReply) {
+  init(testExchange: @escaping @MainActor (IMKRequest) async -> IMKReply,
+       secureInput: SecureInputCheck = SecureInputCheck(isOn: { false }, momongaIsCurrent: { false })) {
     send = testExchange
+    self.secureInput = secureInput
   }
 
   func setTestSession(_ prep: IMKPrepareResult) {
@@ -78,9 +103,9 @@ final class IMKBridgeClient {
   var testPreviewTask: Task<Void, Never>? { previewTask }
   #endif
 
-  init() {
+  init(secureInput: SecureInputCheck) {
     send = Self.exchange
-    IMKEndpoint.removeLegacyFiles()
+    self.secureInput = secureInput
   }
 
   static func canInterrupt() async -> Bool {
@@ -100,7 +125,6 @@ final class IMKBridgeClient {
 
   func prepare(
     switchNow: Bool,
-    useDictationPanel: Bool = false,
     expectedPID: pid_t? = nil,
     fallbackPreviousSource: String? = nil,
     recordingStarted: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -120,7 +144,7 @@ final class IMKBridgeClient {
     guard !Task.isCancelled else { return result(.failure("no_client", detail: "client_cancelled")) }
     guard pid > 0, !bundle.isEmpty else { return result(.failure("no_client", detail: "no_frontmost_app")) }
     if let expectedPID, pid != expectedPID { return result(.failure("focus_changed", detail: "expected_pid_mismatch")) }
-    guard !IsSecureEventInputEnabled() else { return result(.failure("secure_input", detail: "secure_input_os")) }
+    guard !secureInput.isActive else { return result(.failure("secure_input", detail: "secure_input_os")) }
     cancelPendingPreview()
     currentSession = id
     let request = IMKRequest(
@@ -130,8 +154,7 @@ final class IMKBridgeClient {
       bundle: bundle,
       switchNow: switchNow,
       fallbackPreviousSource: fallbackPreviousSource,
-      recordingStarted: recordingStarted,
-      useDictationPanel: useDictationPanel ? true : nil
+      recordingStarted: recordingStarted
     )
     let reply = await send(request)
     guard !Task.isCancelled, currentSession == id, reply.ok else {
@@ -153,9 +176,7 @@ final class IMKBridgeClient {
       return IMKCommitResult(
         ok: false,
         reason: "focus_changed",
-        reasonDetail: prep.ok ? "session_mismatch_client" : (prep.reasonDetail ?? "prep_not_ok"),
-        clientBundleID: "",
-        activationMs: 0
+        reasonDetail: prep.ok ? "session_mismatch_client" : (prep.reasonDetail ?? "prep_not_ok")
       )
     }
     // Consume ownership before yielding. A reentrant callback cannot submit a
@@ -168,13 +189,7 @@ final class IMKBridgeClient {
       restore(prep)
       if reply.reason == "commit_reply_lost" { reply.reason = "insert_unconfirmed" }
     }
-    return IMKCommitResult(
-      ok: reply.ok,
-      reason: reply.reason,
-      reasonDetail: reply.reasonDetail,
-      clientBundleID: reply.ok ? prep.frontApp : "",
-      activationMs: reply.activationMs
-    )
+    return IMKCommitResult(ok: reply.ok, reason: reply.reason, reasonDetail: reply.reasonDetail)
   }
 
   /// Coalesces and serializes live preview updates so at most one preview IPC is in flight at a

@@ -44,6 +44,12 @@ enum AudioPauseTests {
 enum AudioLifecycleTests {
   @MainActor static func run() async throws {
     AudioPauseTests.run()
+    historyRetention()
+    await fnChords()
+    await microphoneStandIn()
+    failureCards()
+    await escapeWhileProcessing()
+    await systemInterruptions()
     secureInput()
     secureDuringFlush()
     await revokePendingPolish()
@@ -52,6 +58,8 @@ enum AudioLifecycleTests {
     await coldBoot()
     try await commitOwnership()
     try await workspaceRoundTrip()
+    secureInputElsewhere()
+    await unverifiedDelivery()
     try await workspaceWithDraft()
     await uninterruptedDelivery()
     await switchedTranscript()
@@ -434,13 +442,11 @@ enum AudioLifecycleTests {
     for input in Input.allCases {
       var uploads: [String] = []
       let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: "https://example.test/v1/reports",
-        trace: { _ in [] }, upload: { data, _, _ in
+        upload: { data, _, _ in
           let report = try JSONSerialization.jsonObject(with: data) as! [String: Any]
           uploads.append(report["reason"] as! String)
           return UUID()
-        }, notify: {}, secure: { false }, delay: { _ in })
-      diagnostics.setEnabled(true)
-      defer { diagnostics.setEnabled(false) }
+        }, notify: {}, secure: { false })
       let bridge = IMKBridgeClient(testExchange: { request in
         precondition(request.operation == .restore)
         return IMKReply()
@@ -460,11 +466,11 @@ enum AudioLifecycleTests {
       }
       let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
         secure: false, partial: draft ? "保留这句" : "", deviceFailure: device)
-      while let task = diagnostics.testTask { await task.value }
       let expected: DiagnosticKind = device ? .audioFailed : (input == .silence ? .noSpeech : .recognitionFailed)
       let report = await diagnostics.export()!
       let events = report.events.map(\.kind).filter { [.audioFailed, .recognitionFailed, .noSpeech, .voiceFallback].contains($0) }
-      if uploads != (input == .silence ? [] : [expected.rawValue]) || events != [expected] + (draft ? [.voiceFallback] : [])
+      // Failures stay on this Mac until the user sends a report.
+      if !uploads.isEmpty || events != [expected] + (draft ? [.voiceFallback] : [])
           || !vm.isPresented || owner.history.count != (draft ? 1 : 0) {
         failures.append("\(input) events=\(events) uploads=\(uploads)")
       }
@@ -476,41 +482,105 @@ enum AudioLifecycleTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
-    // Switching away and back before prepare completes is invisible to the IME.
-    // A same-process activation is allowed. Secure input must discard any draft.
+    // After a round trip to another app, the input method decides whether the
+    // user is back in the field where the dictation started. Another field
+    // gets the copyable card and no automatic retry. Secure input must discard
+    // any draft.
     for deferred in [false, true] {
       let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: deferred)
-      for switched in [true, false] {
+      for (switched, sameField) in [(true, true), (true, false), (false, true)] {
         for secure in [false, true] {
           var sent: [IMKRequest.Operation] = []
           let bridge = IMKBridgeClient(testExchange: { request in
             sent.append(request.operation)
-            return IMKReply()
+            return request.operation == .commit && !sameField
+              ? .failure("focus_changed", detail: "focus_lost_workspace(test.other)") : IMKReply()
           })
           let coordinator = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
           let apps = [prep.pid, switched ? prep.pid + 1 : prep.pid, prep.pid]
           let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: apps, secure: secure,
                                                          partial: secure ? "受保护的预览" : "")
           for _ in 0..<500 where sent.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
-          precondition(sent == [switched || secure ? .restore : .commit],
+          precondition(sent == [secure ? .restore : .commit],
                        "Unexpected submission after activation sequence \(apps), secure=\(secure): \(sent)")
           if secure {
             precondition(coordinator.history.isEmpty)
             guard case .fallback(_, _, _, _, true, false, false) = vm.state else { preconditionFailure() }
-          } else if switched {
+          } else if sameField {
+            precondition(coordinator.history.first?.delivered == true && !vm.isPresented)
+          } else {
             let record = coordinator.history.first
             precondition(record?.delivered == false && record?.failReason == "focus_changed")
             guard case .fallback(let id, "测试草稿", _, _, false, _, false) = vm.state else { preconditionFailure() }
             let board = coordinator.testPasteboard
             defer { board.releaseGlobally() }
             vm.copyFallback(id: id)
-            precondition(board.string(forType: .string) == "测试草稿" && sent == [.restore])
-          } else {
-            precondition(coordinator.history.first?.delivered == true)
+            precondition(board.string(forType: .string) == "测试草稿" && sent == [.commit])
           }
         }
       }
     }
+    print("Voice: a round trip to another app delivers only to the original field")
+  }
+
+  // Another app can hold Secure Input for minutes. While 小飞鼠 is the current
+  // input source, only a change during the dictation counts.
+  @MainActor private static func secureInputElsewhere() {
+    let state = OSAllocatedUnfairLock(initialState: (on: true, momonga: true))
+    let check = SecureInputCheck(isOn: { state.withLock { $0.on } },
+                                 momongaIsCurrent: { state.withLock { $0.momonga } })
+    let gate = AudioStreamGate(isSecureInput: { check.isActive })
+    check.begin()
+    precondition(gate.beginSession() && !gate.blockIfSecure(), "Secure Input held by another app blocked dictation")
+    // macOS switches a password field to ABC.
+    state.withLock { $0.momonga = false }
+    check.refresh()
+    precondition(gate.blockIfSecure())
+    // Another keyboard was current, so no field of this input method decides.
+    check.begin()
+    precondition(!gate.beginSession())
+    // Secure Input that starts during the dictation counts.
+    state.withLock { $0 = (on: false, momonga: true) }
+    check.begin()
+    precondition(gate.beginSession() && !gate.blockIfSecure())
+    state.withLock { $0.on = true }
+    precondition(gate.blockIfSecure())
+    // So does Secure Input that stops and starts again.
+    check.begin()
+    precondition(gate.beginSession())
+    state.withLock { $0.on = false }
+    precondition(!gate.blockIfSecure())
+    state.withLock { $0.on = true }
+    precondition(gate.blockIfSecure())
+    print("Voice: Secure Input held by another app does not block dictation")
+  }
+
+  // An editor that cannot confirm the text gets no warning. The text stays one
+  // tap away for five seconds instead.
+  @MainActor private static func unverifiedDelivery() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    for reason in ["inserted", "inserted_unverified"] {
+      let bridge = IMKBridgeClient(testExchange: { request in
+        request.operation == .commit ? IMKReply(reason: reason) : IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      let board = owner.testPasteboard
+      defer { board.releaseGlobally() }
+      board.setString("original", forType: .string)
+      let prep = IMKPrepareResult.fixture(ok: true, previous: "app.momonga.inputmethod.Momonga.Hans")
+      let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false)
+      precondition(owner.history.first?.delivered == true && board.string(forType: .string) == "original")
+      if reason == "inserted" {
+        precondition(!vm.isPresented && vm.state == .hidden)
+      } else {
+        guard case .delivered(_, "测试草稿") = vm.state, vm.isPresented else {
+          preconditionFailure("An unconfirmed insert left nothing to copy: \(vm.state)")
+        }
+      }
+    }
+    print("Voice: an editor without read-back gets no warning and keeps the text one tap away")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {
@@ -589,6 +659,249 @@ enum AudioLifecycleTests {
     print("Voice: uninterrupted target receives one final even after a missing preview reply")
   }
 
+  // Fn also works as a modifier. A chord must end without a sound, a HUD or an input method
+  // change, while a plain hold or tap still shows the HUD within 150 ms of Fn going down.
+  @MainActor private static func fnChords() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: home))
+    owner.settings.dictationEnabled = true
+    owner.settings.soundFeedbackEnabled = false
+    owner.settings.asrProvider = .appleSpeech
+    owner.testStartCapture = { nil }
+    let vm = owner.testHUDOffscreen()
+    let fn = CGEventFlags.maskSecondaryFn
+    func router() -> HotKeyRouter {
+      var router = HotKeyRouter()
+      precondition(router.register([.fnSpec]) { _, _ in noErr }.isEmpty)
+      return router
+    }
+    func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+    func wait(until time: TimeInterval) async {
+      let delay = time - now()
+      if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+    }
+    // Fn+arrows, Fn+Delete and Fn+F-keys: the other key goes down after the 45 ms press.
+    for keyAt in [0.05, 0.08, 0.12] {
+      var keys = router()
+      let start = now()
+      owner.testShortcut(keys.update(flags: fn, now: start, keyIdle: 60, source: .event))
+      let press = keys.update(flags: fn, now: start + 0.05, keyIdle: 60, source: .poll)
+      precondition(press == [.press(.fnSpec, start)])
+      owner.testShortcut(press)
+      precondition(owner.isRecording && !vm.isPresented, "Fn showed the HUD before a chord could cancel it")
+      precondition(owner.testKeepsDisplayAwake)
+      await wait(until: start + keyAt)
+      let at = max(now(), start + keyAt)
+      let cancel = keys.update(flags: fn, now: at, keyIdle: at - start - keyAt, source: .poll)
+      precondition(cancel == [.cancel(.fnSpec, at)])
+      owner.testShortcut(cancel)
+      owner.testShortcut(keys.update(flags: [], now: at + 0.05, keyIdle: 0.05, source: .event))
+      await wait(until: start + 0.3)
+      precondition(!vm.isPresented && vm.state == .hidden && !owner.isRecording && owner.history.isEmpty)
+      precondition(owner.testPrepared == 0, "An Fn chord reached the input method")
+      precondition(!owner.testKeepsDisplayAwake)
+    }
+    // A hold and a quick tap still show the HUD, 150 ms after Fn went down.
+    for tap in [false, true] {
+      var keys = router()
+      let start = now()
+      owner.testShortcut(keys.update(flags: fn, now: start, keyIdle: 60, source: .event))
+      owner.testShortcut(keys.update(flags: tap ? [] : fn, now: start + (tap ? 0.03 : 0.05), keyIdle: 60,
+                                     source: tap ? .event : .poll))
+      precondition(owner.isRecording && !vm.isPresented)
+      await wait(until: start + 0.25)
+      guard case .recording(_, let locked, _) = vm.state, vm.isPresented, locked == tap else {
+        preconditionFailure("Fn hold or tap did not show the HUD")
+      }
+      precondition(owner.testPrepared == (tap ? 2 : 1) && owner.testKeepsDisplayAwake)
+      owner.cancelActiveSession()
+      precondition(!owner.testKeepsDisplayAwake)
+    }
+    print("Fn: chords stay silent and invisible, holds and taps show the HUD within 150 ms")
+  }
+
+  // A stand-in microphone is named above the pill, again whenever it changes, never silently.
+  @MainActor private static func microphoneStandIn() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: home))
+    owner.settings.dictationEnabled = true
+    owner.settings.soundFeedbackEnabled = false
+    owner.settings.asrProvider = .appleSpeech
+    let vm = owner.testHUDOffscreen()
+    func mic(_ name: String) -> AudioInputDevice {
+      AudioInputDevice(id: name, deviceID: 4, name: name, isBuiltIn: false, isBluetooth: false, isVirtual: false)
+    }
+    let runs: [(AudioInputPreference, AudioInputDevice?)] = [
+      (.specific, mic("USB")), (.specific, mic("USB")), (.specific, nil), (.preferBuiltIn, mic("USB")),
+      (.preferBuiltIn, mic("Desk")),
+    ]
+    var notices: [String?] = []
+    for (preference, standIn) in runs {
+      owner.settings.audioInputPreference = preference
+      owner.testStartCapture = { standIn }
+      let prepared = owner.testPrepared
+      owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)])
+      for _ in 0..<100 where owner.testPrepared == prepared { try? await Task.sleep(for: .milliseconds(2)) }
+      precondition(owner.testPrepared == prepared + 1 && owner.isRecording && vm.isPresented)
+      notices.append(vm.notice)
+      owner.cancelActiveSession()
+      precondition(vm.notice == nil)
+    }
+    let expected = [L("所选麦克风不可用，改用“USB”", "Chosen mic unavailable. Using USB."), nil, nil,
+                    L("没有可用的内建麦克风，改用“USB”", "No built-in mic available. Using USB."),
+                    L("没有可用的内建麦克风，改用“Desk”", "No built-in mic available. Using Desk.")]
+    precondition(notices == expected, "A stand-in microphone was not named: \(notices)")
+    print("Microphone: a stand-in input is named above the pill, again whenever it changes")
+  }
+
+  // A failure card says what to do next. One that a setting fixes opens it when clicked, once,
+  // and only from the card on screen. Other failure cards let clicks through.
+  @MainActor private static func failureCards() {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: home))
+    owner.settings.dictationEnabled = true
+    owner.settings.soundFeedbackEnabled = false
+    owner.testSetupCallbacks()
+    let vm = owner.testHUDOffscreen()
+    var opened: [StudioPage] = []
+    owner.onRequestOpenPage = { opened.append($0) }
+    func press() { owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)]) }
+    owner.testSecureInput.withLock { $0 = true }
+    press()
+    guard case .fallback(let secure, let text, _, nil, true, _, _) = vm.state, vm.clickableError == nil else {
+      preconditionFailure("Secure input card")
+    }
+    precondition(text.hasSuffix(L("切换到小飞鼠后再试。", "switch to Momonga and try again.")))
+    owner.testSecureInput.withLock { $0 = false }
+    owner.settings.asrProvider = .qwenMLX
+    precondition(QwenLocalModelManager.shared.requiresSelection(owner.settings))
+    press()
+    guard case .fallback(let model, _, _, let hint?, true, _, _) = vm.state, vm.clickableError == model else {
+      preconditionFailure("A missing model card does not open its setting")
+    }
+    precondition(hint == L("点按打开“\(StudioPage.recognition.label)”", "Click to open \(StudioPage.recognition.label)"))
+    vm.onErrorClick?(secure)
+    precondition(opened.isEmpty && vm.isPresented)
+    vm.onErrorClick?(model)
+    vm.onErrorClick?(model)
+    precondition(opened == [.recognition] && !vm.isPresented)
+    print("Failure cards: next steps; a click opens the setting that fixes the failure")
+  }
+
+  // Escape while recognizing or polishing cancels the work and any later insert.
+  @MainActor private static func escapeWhileProcessing() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    var commits = 0
+    let bridge = IMKBridgeClient(testExchange: { request in
+      if request.operation == .commit { commits += 1 }
+      return IMKReply()
+    })
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testBridge: bridge, testStore: SettingsStore(base: home))
+    // An invalid endpoint would fail without contacting a service if polishing ever started.
+    owner.settings.llmBaseURL = "invalid"
+    var held = false
+    let asr = Transcript {
+      held = owner.testWantsEscape
+      owner.testShortcut([.escape])
+      return "不要填入"
+    }
+    let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
+                                             secure: false, initialPolish: .smart)
+    precondition(held, "Escape was not available while recognizing")
+    precondition(commits == 0 && owner.history.isEmpty && !owner.isProcessing && !vm.isPresented && !owner.testWantsEscape)
+    // A finished result gives Escape back to the frontmost app.
+    _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript(), activations: [], secure: false)
+    precondition(commits == 1 && owner.history.count == 1 && !owner.testWantsEscape)
+    print("Escape: cancels recognition and polishing without a later insert, then returns to the app")
+  }
+
+  // Sleep, lock, display sleep or a user switch keeps the words as a draft, instead of
+  // discarding them or typing into a Mac nobody is watching.
+  @MainActor private static func systemInterruptions() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let names = [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                 NSWorkspace.sessionDidResignActiveNotification, Notification.Name("com.apple.screenIsLocked")]
+    for name in names {
+      for processing in [false, true] {
+        var commits = 0
+        let bridge = IMKBridgeClient(testExchange: { request in
+          if request.operation == .commit { commits += 1 }
+          return IMKReply()
+        })
+        let center = NotificationCenter()
+        let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testCenter: center,
+                                         testStore: SettingsStore(base: home))
+        owner.settings.autoCopyOnFallback = true
+        let board = owner.testPasteboard
+        defer { board.releaseGlobally() }
+        board.setString("original", forType: .string)
+        let text = "锁屏前说完的话"
+        let asr = Transcript {
+          if processing { center.post(name: name, object: nil) }
+          return text
+        }
+        let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
+                                                 secure: false, interruption: processing ? nil : name)
+        precondition(commits == 0, "Typed into an unattended Mac after \(name.rawValue)")
+        guard case .fallback(_, text, _, _, false, false, false) = vm.state, vm.isPresented,
+              let record = owner.history.first, record.finalText == text, !record.delivered,
+              board.string(forType: .string) == "original", !owner.isProcessing else {
+          preconditionFailure("Lost the draft after \(name.rawValue)")
+        }
+      }
+    }
+    print("Interruptions: sleep, lock, display sleep and user switch keep a copyable draft and type nothing")
+  }
+
+  @MainActor private static func historyRetention() {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = SettingsStore(base: home)
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testStore: store)
+    let entry = { (text: String) in
+      DictationRecord(rawText: text, finalText: text, appName: "Test", appBundleID: "example.test",
+                      delivered: true, providerName: "Demo", polishMode: .raw, durationMs: 1)
+    }
+    let kept = entry("保留这条"), dropped = entry("删掉这条")
+    owner.history = [kept, dropped]
+    precondition(store.saveHistory(owner.history) && owner.savedHistoryCount == 2)
+    // Memory-only mode keeps what was saved until the user confirms a delete.
+    owner.updateSettings { $0.persistHistoryToDisk = false }
+    precondition(store.loadHistory().map(\.id) == [kept.id, dropped.id] && owner.savedHistoryCount == 2)
+    // Deleting a saved entry reaches the file, so it cannot come back on the next launch.
+    owner.deleteRecord(dropped)
+    precondition(store.loadHistory().map(\.id) == [kept.id] && owner.savedHistoryCount == 1)
+    precondition(store.saveSettings(owner.settings))
+    owner.reloadSettingsFromDisk()
+    precondition(store.loadHistory().map(\.id) == [kept.id] && owner.savedHistoryCount == 1)
+    // Saving again keeps the saved entry saved.
+    owner.updateSettings { $0.persistHistoryToDisk = true }
+    owner.clearPolishError(for: kept.id)
+    precondition(store.loadHistory().map(\.id) == [kept.id])
+    // The confirmed delete removes the file and recovery copies; entries stay listed until quit.
+    owner.updateSettings { $0.persistHistoryToDisk = false }
+    let copy = store.appSupportDir.appendingPathComponent("history-unreadable-\(UUID().uuidString).json")
+    precondition(FileManager.default.createFile(atPath: copy.path, contents: Data("[]".utf8)))
+    owner.deleteSavedHistory()
+    precondition(!FileManager.default.fileExists(atPath: store.historyURL.path) && !store.hasHistoryCopies)
+    precondition(owner.history.map(\.id) == [kept.id] && owner.savedHistoryCount == 0)
+    owner.updateSettings { $0.persistHistoryToDisk = true }
+    owner.clearPolishError(for: kept.id)
+    precondition(store.loadHistory().isEmpty)
+    print("History: memory-only keeps saved entries, deletions reach the file, confirmed delete removes copies")
+  }
+
   @MainActor private static func switchedTranscript() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
@@ -625,6 +938,10 @@ enum AudioLifecycleTests {
               owner.testRejectCopy = true
               precondition(!vm.copyDelivered(id: id) && board.string(forType: .string) == "original")
               owner.testRejectCopy = false
+              // Secure Input refuses the copy through the same probe the stream gate uses.
+              owner.testSecureInput.withLock { $0 = true }
+              precondition(!vm.copyDelivered(id: id) && board.string(forType: .string) == "original")
+              owner.testSecureInput.withLock { $0 = false }
               precondition(vm.copyDelivered(id: id) && board.string(forType: .string) == text && commits == 1)
               staleID = id
             } else {
@@ -675,7 +992,10 @@ enum AudioLifecycleTests {
       coordinator.testRejectCopy = false
       precondition(vm.copyFallback(id: id) && board.string(forType: .string) == "测试草稿")
       var openings = 0
-      coordinator.onRequestOpenHistory = { openings += 1 }
+      coordinator.onRequestOpenPage = { page in
+        precondition(page == .home)
+        openings += 1
+      }
       let oldAction = vm.onFallbackAction
       let next = await coordinator.testFinishRecording(prep, asr: Transcript { "下一条" }, activations: [], secure: false)
       try? await Task.sleep(for: .milliseconds(350))
@@ -793,14 +1113,13 @@ enum AudioLifecycleTests {
         }
       })
       let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: "https://example.test/v1/reports",
-        trace: { _ in preconditionFailure() }, upload: { _, _, _ in preconditionFailure() }, notify: {}, secure: { false })
+        upload: { _, _, _ in preconditionFailure() }, notify: {}, secure: { false })
       func expectTimeline(_ result: [DiagnosticKind]) async {
         let report = await diagnostics.export()!
         let sequence: [DiagnosticKind] = [.voiceStop, .processing, .voiceFinal, .focusLost, .voiceFallback, .voiceRetried]
         precondition(report.events.map(\.kind) == sequence + result + [.manual])
-        precondition(diagnostics.testTask == nil && report.app == nil && report.events.allSatisfy { $0.app == nil })
         let json = String(decoding: report.json, as: UTF8.self)
-        precondition(!["测试草稿", "previous", "read_timeout", "activation_timeout"].contains(where: json.contains))
+        precondition(!["测试草稿", "previous", "read_timeout", "activation_timeout", "\"app\"", "\"host\""].contains(where: json.contains))
       }
       let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, diagnostics: diagnostics)
       owner.testPrepareRetry = { [weak owner] in
@@ -1269,7 +1588,7 @@ enum AudioLifecycleTests {
           precondition(request.url == service.url && request.httpMethod == "POST" && body["model"] as? String == model)
           precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
           let ark = provider == .volcArk && model == models[3]
-          let openAI = provider == .openai && [models[5], models[6]].contains(model)
+          let openAI = [models[5], models[6]].contains(model)
           let long = (model == models[3] && !ark) || [models[4], models[5]].contains(model) || openAI
           precondition((body["temperature"] == nil) == openAI)
           precondition((body["thinking"] as? [String: String]) == (ark ? ["type": "disabled"] : nil))

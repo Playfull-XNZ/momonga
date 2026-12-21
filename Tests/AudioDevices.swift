@@ -6,13 +6,7 @@ func L(_ chinese: String, _ english: String) -> String { english }
 enum Device {
   static var rate = 48000.0
   static var nextRate: Double?
-  static var output: AudioDeviceID = 5
-  static var volume: Float = 1
-  static var muted = false
-  static var writable = true
-  static var steps: Float = 8
   static var events: [String] = []
-  static var writes = 0
   static var bound: [AudioDeviceID] = []
   static var inputs: [AudioDeviceID] = [9]
   static var defaultInput: AudioDeviceID = 4
@@ -20,19 +14,14 @@ enum Device {
   static var wrongBinding = false
   static var reusedDeviceID = false
   static var failStart = false
+  static var lidClosed = false
   static var onPrepare: (() -> Void)?
   static var onInputNode: (() -> Void)?
 }
 
 func AudioObjectHasProperty(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>) -> Bool {
   if address.pointee.mSelector == kAudioDevicePropertyDeviceIsAlive { return id != 9 }
-  return address.pointee.mSelector != kAudioHardwareServiceDeviceProperty_VirtualMainVolume || Device.writable
-}
-
-func AudioObjectIsPropertySettable(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
-                                   _ writable: UnsafeMutablePointer<DarwinBoolean>) -> OSStatus {
-  writable.pointee = DarwinBoolean(Device.writable)
-  return noErr
+  return true
 }
 
 func AudioObjectGetPropertyDataSize(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
@@ -45,7 +34,6 @@ func AudioObjectGetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObje
                                 _ n: UInt32, _ query: UnsafeRawPointer?, _ size: UnsafeMutablePointer<UInt32>,
                                 _ data: UnsafeMutableRawPointer) -> OSStatus {
   switch address.pointee.mSelector {
-  case kAudioHardwarePropertyDefaultOutputDevice: data.storeBytes(of: Device.output, as: UInt32.self)
   case kAudioHardwarePropertyDefaultInputDevice: data.storeBytes(of: Device.defaultInput, as: UInt32.self)
   case kAudioHardwarePropertyDevices:
     for (i, device) in Device.inputs.enumerated() { data.storeBytes(of: device, toByteOffset: i * 4, as: UInt32.self) }
@@ -57,20 +45,15 @@ func AudioObjectGetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObje
   case kAudioDevicePropertyDeviceUID, kAudioDevicePropertyDeviceNameCFString:
     let uid = id == 9 && !Device.reusedDeviceID ? "fixture" : "input-\(id)"
     data.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee = .passRetained(uid as CFString)
-  case kAudioDevicePropertyMute: data.storeBytes(of: Device.muted ? 1 : 0, as: UInt32.self)
-  case kAudioHardwareServiceDeviceProperty_VirtualMainVolume: data.storeBytes(of: Device.volume, as: Float.self)
   default: preconditionFailure("Unexpected selector")
   }
   return noErr
 }
 
-func AudioObjectSetPropertyData(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>,
-                                _ n: UInt32, _ query: UnsafeRawPointer?, _ size: UInt32,
-                                _ data: UnsafeRawPointer) -> OSStatus {
-  precondition(id == 5 && !Device.muted && Device.writable)
-  Device.volume = (data.load(as: Float.self) * Device.steps).rounded() / Device.steps
-  Device.writes += 1
-  return noErr
+func IORegistryEntryCreateCFProperty(_ entry: io_registry_entry_t, _ key: CFString, _ allocator: CFAllocator?,
+                                     _ options: IOOptionBits) -> Unmanaged<CFTypeRef>? {
+  precondition(key as String == "AppleClamshellState")
+  return .passRetained((Device.lidClosed ? kCFBooleanTrue : kCFBooleanFalse) as CFTypeRef)
 }
 
 func AudioUnitSetProperty(_ unit: String, _ key: UInt32, _ scope: UInt32, _ bus: UInt32,
@@ -144,37 +127,49 @@ extension AudioRecorder {
   @MainActor static func checkSelectionOwnership() async throws {
     let probe = AudioRecorder()
     var failures: [String] = []
-    for inputs: [AudioDeviceID] in [[9], [4], [4, 7], [9, 7], [7, 4, 9]] {
+    let rank: [AudioDeviceID: Int] = [7: 0, 4: 1, 9: 3] // built-in, USB, virtual
+    for inputs: [AudioDeviceID] in [[9], [4], [7], [4, 7], [9, 7], [7, 4, 9]] {
       Device.inputs = inputs
       Device.defaultInput = inputs[0]
-      for failure in 0...2 {
-        Device.rejectBind = failure == 1
-        Device.wrongBinding = failure == 2
-        for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
-          for uid in ["", "input-4", "missing", "fixture"] {
-            let requested: AudioDeviceID?
-            switch preference {
-            case .preferBuiltIn: requested = inputs.contains(7) ? 7 : (inputs[0] == 4 ? 4 : nil)
-            case .specific: requested = inputs.first { ($0 == 9 ? "fixture" : "input-\($0)") == uid }
-            case .systemDefault: requested = nil
-            }
-            Device.events = []
-            Device.bound = []
-            let mayStart = preference == .systemDefault || (requested != nil && failure == 0)
-            do {
-              try await probe.start(preference: preference, preferredUID: uid)
-              if !mayStart || probe.boundDevice?.deviceID != requested || probe.activeDeviceID != (requested ?? inputs[0]) {
-                failures.append("\(preference) \(uid) \(inputs) failure=\(failure)")
+      for lidClosed in [false, true] {
+        Device.lidClosed = lidClosed
+        // A closed lid disconnects the built-in mic (7), even while it is listed or is the default.
+        let usable = inputs.filter { !(lidClosed && $0 == 7) }
+        let fallback = usable.contains(inputs[0]) ? inputs[0] : usable.min { rank[$0]! < rank[$1]! }
+        for failure in 0...2 {
+          Device.rejectBind = failure == 1
+          Device.wrongBinding = failure == 2
+          for preference in [AudioInputPreference.specific, .preferBuiltIn, .systemDefault] {
+            for uid in ["", "input-4", "input-7", "missing", "fixture"] {
+              let chosen: AudioDeviceID?
+              switch preference {
+              case .preferBuiltIn: chosen = usable.first { $0 == 7 }
+              case .specific: chosen = usable.first { ($0 == 9 ? "fixture" : "input-\($0)") == uid }
+              case .systemDefault: chosen = nil
               }
-              probe.stop()
-            } catch {
-              precondition(!mayStart && !Device.events.contains("tap") && !Device.events.contains("start"))
-              precondition(probe.engine == nil && !error.localizedDescription.isEmpty)
+              // Without the chosen input, the system default stands in, bound and reported.
+              let standIn = preference == .systemDefault || chosen != nil ? nil : fallback
+              let requested = chosen ?? standIn
+              Device.events = []
+              Device.bound = []
+              let mayStart = preference == .systemDefault || (requested != nil && failure == 0)
+              do {
+                let reported = try await probe.start(preference: preference, preferredUID: uid)
+                if !mayStart || probe.boundDevice?.deviceID != requested ||
+                    probe.activeDeviceID != (requested ?? inputs[0]) || reported?.deviceID != standIn {
+                  failures.append("\(preference) \(uid) \(inputs) lid=\(lidClosed) failure=\(failure)")
+                }
+                probe.stop()
+              } catch {
+                precondition(!mayStart && !Device.events.contains("tap") && !Device.events.contains("start"))
+                precondition(probe.engine == nil && !error.localizedDescription.isEmpty)
+              }
             }
           }
         }
       }
     }
+    Device.lidClosed = false
     Device.inputs = [9]
     Device.defaultInput = 4
     Device.rejectBind = false
@@ -196,7 +191,7 @@ extension AudioRecorder {
       Device.wrongBinding = false
       Device.reusedDeviceID = false
     }
-    print("Microphone selection: missing UID, virtual default, built-in priority, failed bind, readback and recovery passed")
+    print("Microphone selection: stand-in for a missing choice or closed lid, built-in priority, failed bind, readback and recovery passed")
   }
 
   @MainActor static func checkStartup() async throws {
@@ -323,60 +318,12 @@ extension AudioRecorder {
   }
 }
 
-extension VolumeDucker {
-  static func checkLevels() {
-    for steps: Float in [4, 8, 16, 100] {
-      for ticks in 0...6 {
-        for mode in 0...4 {
-          let duck = VolumeDucker()
-          duck.queue.sync {
-            Device.steps = steps
-            Device.volume = 1
-            Device.muted = mode == 0
-            Device.output = 5
-            Device.writable = true
-            Device.writes = 0
-            duck.duckLocked()
-            for _ in 0..<ticks { duck.rampTimer?.fire() }
-            precondition(Device.writes == (mode == 0 ? 0 : ticks))
-            let ducked = Device.volume
-            switch mode {
-            case 1: Device.volume = 0
-            case 2: Device.muted = true
-            case 3:
-              Device.output = 0
-              Device.writable = false
-              duck.restoreLocked()
-              precondition(duck.pendingRestore?.deviceID == 5)
-              Device.writable = true
-              duck.retryWorkItem?.perform()
-            default: break
-            }
-            duck.restoreImmediately()
-            precondition(Device.volume == (mode == 1 ? 0 : mode == 2 ? ducked : 1))
-          }
-        }
-      }
-    }
-    var object: VolumeDucker? = VolumeDucker()
-    let released = { [weak object] in object == nil }
-    let queue = object!.queue
-    queue.sync {
-      object!.duckLocked()
-      object!.rampTimer?.fire()
-      object = nil
-    }
-    precondition(released() && Device.volume == 1)
-  }
-}
-
 @main enum AudioDevices {
   static func main() async throws {
     try await AudioRecorder.checkSelectionOwnership()
     try await AudioRecorder.checkStartup()
     try await AudioRecorder.checkDevices()
-    VolumeDucker.checkLevels()
-    print("Audio engine restart, device binding, volume quantization, mute, route retry and queue teardown passed")
+    print("Audio engine restart, device binding, route retry and queue teardown passed")
   }
 }
 enum WAVEncoder { static func encode(pcm16Mono: Data, sampleRate: UInt32) -> Data { preconditionFailure("Unexpected audio feedback") } }

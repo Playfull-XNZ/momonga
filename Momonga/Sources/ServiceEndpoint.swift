@@ -7,6 +7,8 @@ struct ServiceEndpoint {
   let origin: String
   let displayHost: String
   let isLoopback: Bool
+  /// This Mac or a device on the local network: plain http and ws are allowed and no proxy is used.
+  let isLocalNetwork: Bool
 
   init?(_ address: String, webSocket: Bool = false) {
     let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -18,8 +20,9 @@ struct ServiceEndpoint {
           !rawHost.contains("%"), !rawHost.contains("\\"), !rawHost.contains("/"), !rawHost.contains("@"),
           rawHost.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else { return nil }
     let loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)
+    let localNetwork = loopback || Self.isPrivateHost(host)
     let secure = scheme == (webSocket ? "wss" : "https")
-    guard secure || (loopback && scheme == (webSocket ? "ws" : "http")) else { return nil }
+    guard secure || (localNetwork && scheme == (webSocket ? "ws" : "http")) else { return nil }
     let port = url.port ?? (secure ? 443 : 80)
     guard (1...65535).contains(port) else { return nil }
     let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
@@ -27,6 +30,21 @@ struct ServiceEndpoint {
     self.origin = "\(scheme)://\(formattedHost):\(port)"
     self.displayHost = port == (secure ? 443 : 80) ? formattedHost : "\(formattedHost):\(port)"
     self.isLoopback = loopback
+    self.isLocalNetwork = localNetwork
+  }
+
+  /// A .local name or a private IPv4 or IPv6 address, which only the local network can reach.
+  private static func isPrivateHost(_ host: String) -> Bool {
+    if host.hasSuffix(".local") { return true }
+    let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    var v4 = in_addr()
+    if inet_pton(AF_INET, bare, &v4) == 1 {
+      let b = withUnsafeBytes(of: v4) { Array($0) }
+      return b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1])) || (b[0] == 192 && b[1] == 168)
+        || (b[0] == 169 && b[1] == 254)
+    }
+    var v6 = in6_addr()
+    return inet_pton(AF_INET6, bare, &v6) == 1 && withUnsafeBytes(of: v6) { ($0[0] & 0xFE) == 0xFC }
   }
 
   func account(_ base: KeychainAccount, official: String, webSocket: Bool = false) -> KeychainAccount {
@@ -101,7 +119,7 @@ class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   private static let loopbackSession = makeSession(loopback: true)
 
   static func session(for endpoint: ServiceEndpoint) -> URLSession {
-    endpoint.isLoopback ? loopbackSession : session
+    endpoint.isLocalNetwork ? loopbackSession : session
   }
 
   private static func makeSession(loopback: Bool) -> URLSession {
@@ -114,7 +132,7 @@ class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     requestTimeout: TimeInterval = 30,
     resourceTimeout: TimeInterval = 60
   ) -> URLSessionConfiguration {
-    configuration(loopback: endpoint.isLoopback, request: requestTimeout, resource: resourceTimeout)
+    configuration(loopback: endpoint.isLocalNetwork, request: requestTimeout, resource: resourceTimeout)
   }
 
   private static func configuration(loopback: Bool, request: TimeInterval, resource: TimeInterval) -> URLSessionConfiguration {
@@ -122,7 +140,7 @@ class ServiceTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     cfg.waitsForConnectivity = false
     cfg.timeoutIntervalForRequest = request
     cfg.timeoutIntervalForResource = resource
-    // Local engines must not send requests through a configured HTTP or SOCKS proxy.
+    // Engines on this Mac or the local network must not send requests through a configured HTTP or SOCKS proxy.
     if loopback { cfg.connectionProxyDictionary = [:] }
     return cfg
   }
@@ -255,7 +273,8 @@ extension AppSettings {
   var dictionaryRecipients: Set<String> {
     var recipients = Set<String>()
     if cloudASRSupportsVocabulary {
-      recipients.insert("\(activeASRProviderPricingID):\(audioDestination)")
+      let service = asrProvider == .openAICompatible ? "openai_compat:\(openAIASRPreset.rawValue)" : asrProvider.rawValue
+      recipients.insert("\(service):\(audioDestination)")
     }
     if cloudPolishUsesVocabulary {
       recipients.insert("polish:\(llmProvider.rawValue):\(transcriptDestination)")

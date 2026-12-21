@@ -64,6 +64,11 @@ dd {margin:0; font-weight:550}
 article div,li div {min-width:0}
 li p {font-size:13px; margin-bottom:0}
 .empty {padding:42px 20px; text-align:center}
+.details {white-space:pre-wrap; color:var(--ink); font-size:15px; padding:16px 20px; margin:0}
+form.delete {display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center}
+form.delete label {font-size:14px}
+form.delete input {width:auto; height:auto; margin:0 8px 0 0}
+form.delete button {width:auto; padding:0 18px; background:var(--red)}
 @media(max-width:700px) {
  .groups, form {grid-template-columns:repeat(2,minmax(0,1fr))}
  .group {padding:10px 14px}
@@ -100,6 +105,8 @@ def render_entry(row, detail=False):
     app = target(data)
     if app:
         title += " · " + app
+    if feedback and feedback.get("details"):
+        title += " · 附说明"
     date = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     url = "/reports/" + escape(key)
     system = f'小飞鼠 {escape(data["version"])}'
@@ -181,7 +188,7 @@ def render_context(context, audio):
         ("听写状态", STAGES[context["stage"]]),
         ("流式输入", "开启" if context["stream"] else "关闭"),
         ("文字整理", "开启" if context["polish"] else "关闭"),
-        ("近两分钟输入法事件", "有" if context["ime"] else "无"),
+        ("附带输入法组件事件", "有" if context["ime"] else "无"),
     )
     if audio:
         fields += (
@@ -202,10 +209,31 @@ def render_event(event, reason):
             f'<code>{escape(kind)}</code>{detail}</div></li>')
 
 
-def report_detail(row):
+def render_details(feedback):
+    text = (feedback or {}).get("details")
+    if not text:
+        return ""
+    return f'<h2>用户的描述</h2><section><p class="details" dir="auto">{escape(text)}</p></section>'
+
+
+def delete_form(key, token):
+    return f"""<form class="delete" method="post" action="/reports/{escape(key)}/delete">
+<input type="hidden" name="token" value="{escape(token)}">
+<label><input type="checkbox" name="confirm" value="1" required>永久删除这份报告，无法恢复</label>
+<button type="submit">删除报告</button></form>"""
+
+
+def report_detail(row, token):
     data = json.loads(row[2])
     timeline = "".join(render_event(event, data["reason"]) for event in data["events"])
     return page(f"""<h1>报告详情</h1><section>{render_entry(row, True)}</section>
+{render_details(data.get("feedback"))}
 {render_context(data.get("context"), data.get("audio"))}
 <header><h2>事件时间线</h2><p>高亮标记触发原因 · 0 ms 为生成报告的时刻</p></header>
-<section class="timeline"><ol>{timeline}</ol></section>""")
+<section class="timeline"><ol>{timeline}</ol></section>
+{delete_form(row[0], token)}""")
+
+
+def deleted(key):
+    return page(f"""<h1>报告已删除</h1><section><p class="empty">已永久删除 <code>{escape(key)}</code>。</p></section>
+<footer><a href="/">返回诊断收件箱</a></footer>""")

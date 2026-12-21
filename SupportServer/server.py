@@ -1,8 +1,11 @@
 """Loopback-only diagnostics inbox. Proxy only POST /v1/reports over HTTPS."""
 import argparse
 import base64
+from collections import deque
 from hashlib import sha256
+import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,7 +22,14 @@ import report
 
 RETENTION = 14 * 86400
 QUOTAS = {"usage": 4096, "fault": 1024, "manual": 256}
+# New reports accepted per rolling hour, for each client the proxy names and for
+# the whole inbox. Automatic reports only come from 1.x clients that opted in.
+RATES = {"client": {"manual": 10, "automatic": 120}, "inbox": {"manual": 120, "automatic": 3600}}
+TRACKED_CLIENTS = 10000
+FORM_LIMIT = 256
 RECORD_PATH = re.compile(r"/reports/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(\.json)?")
+DELETE_PATH = re.compile(r"/reports/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})/delete")
+LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.I)
 REQUEST_KEY = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}")
 FILTERS = {"bucket": QUOTAS, "issue": report.ISSUES, "frequency": report.FREQUENCIES,
            "reason": report.REASONS, "host": report.HOSTS}
@@ -27,6 +37,44 @@ FILTERS = {"bucket": QUOTAS, "issue": report.ISSUES, "frequency": report.FREQUEN
 
 class RetryConflict(Exception):
     pass
+
+
+class Limits:
+    """Rolling one-hour limits. A client is a digest of its address (an IPv6 /64)
+    under a per-process key, held in memory only while its window lasts."""
+    WINDOW = 3600
+
+    def __init__(self):
+        self.key = secrets.token_bytes(32)
+        self.recent = {}
+
+    def client(self, address):
+        ip = ipaddress.ip_address(address)
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        network = ipaddress.ip_network(f"{ip}/{64 if ip.version == 6 else 32}", strict=False)
+        return hmac.new(self.key, str(network).encode(), sha256).digest()
+
+    def allow(self, group, client, now):
+        scopes = [("inbox", group, b"")]
+        if client is not None:
+            scope = ("client", group, client)
+            # Past the table size only the inbox-wide limit applies to new clients.
+            if scope in self.recent or len(self.recent) < TRACKED_CLIENTS:
+                scopes.append(scope)
+        for scope in scopes:
+            times = self.recent.get(scope)
+            while times and times[0] <= now - self.WINDOW:
+                times.popleft()
+            if times and len(times) >= RATES[scope[0]][group]:
+                return False
+        for scope in scopes:
+            self.recent.setdefault(scope, deque()).append(now)
+        return True
+
+    def sweep(self, now):
+        for scope in [key for key, times in self.recent.items() if not times or times[-1] <= now - self.WINDOW]:
+            del self.recent[scope]
 
 
 def metadata(data):
@@ -73,6 +121,8 @@ class Inbox(HTTPServer):
         if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token or ""):
             raise ValueError("Set MOMONGA_ADMIN_TOKEN to a random URL-safe secret")
         self.auth = b"Basic " + base64.b64encode(("admin:" + token).encode())
+        self.limits = Limits()
+        self.form_key = secrets.token_bytes(32)
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
@@ -127,9 +177,14 @@ class Inbox(HTTPServer):
         if time.monotonic() >= self.next_cleanup:
             with self.db:
                 self.db.execute("DELETE FROM reports WHERE created <= ?", (int(time.time()) - RETENTION,))
+            self.limits.sweep(time.monotonic())
             self.next_cleanup = time.monotonic() + 60
 
-    def add(self, data, retry_hash=None):
+    def delete_token(self, key):
+        # Browsers attach cached Basic credentials to cross-site form posts.
+        return hmac.new(self.form_key, key.encode(), sha256).hexdigest()
+
+    def add(self, data, retry_hash=None, client=None):
         now = int(time.time())
         info = metadata(data)
         group = info[0]
@@ -142,6 +197,8 @@ class Inbox(HTTPServer):
                     if prior[1] != body:
                         raise RetryConflict
                     return prior[0]
+            if not self.limits.allow("manual" if group == "manual" else "automatic", client, time.monotonic()):
+                return None
             if group != "usage":
                 count = self.db.execute("SELECT COUNT(*) FROM reports WHERE bucket=?", (group,)).fetchone()[0]
                 if count >= QUOTAS[group]:
@@ -217,8 +274,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_POST(self):
+        record = DELETE_PATH.fullmatch(self.path)
+        if record:
+            return self.private(lambda: self.delete(record[1]))
         if self.path != "/v1/reports":
             return self.reply(404)
+        client = None
+        addresses = self.headers.get_all("X-Real-IP", [])
+        if len(addresses) > 1:
+            return self.reply(400)
+        if addresses:
+            try:
+                client = self.server.limits.client(addresses[0])
+            except ValueError:
+                return self.reply(400)
         keys = self.headers.get_all("Idempotency-Key", [])
         if len(keys) > 1 or (keys and not REQUEST_KEY.fullmatch(keys[0])):
             return self.reply(400)
@@ -244,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return self.reply(400)
         try:
-            key = self.server.add(data, retry_hash)
+            key = self.server.add(data, retry_hash, client)
         except RetryConflict:
             return self.reply(409)
         except sqlite3.Error:
@@ -254,17 +323,56 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(201, json.dumps({"id": key}).encode())
 
     def do_GET(self):
+        self.private(self.admin)
+
+    def private(self, action):
+        # Only the maintainer's tunnel reaches these pages, never the public proxy.
         hosts = self.headers.get_all("Host", [])
-        if (len(hosts) != 1 or not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", hosts[0], re.I)
-                or any(key.lower() == "forwarded" or key.lower().startswith("x-forwarded-") for key in self.headers)):
+        if (len(hosts) != 1 or not LOCAL_HOST.fullmatch(hosts[0])
+                or any(key.lower() in ("forwarded", "x-real-ip") or key.lower().startswith("x-forwarded-")
+                       for key in self.headers)):
             return self.reply(403)
         credentials = self.headers.get_all("Authorization", [])
         if len(credentials) != 1 or not secrets.compare_digest(credentials[0].encode("latin1"), self.server.auth):
             return self.reply(401)
         try:
-            self.admin()
+            action()
         except sqlite3.Error:
             self.reply(503)
+
+    def delete(self, key):
+        origins = self.headers.get_all("Origin", [])
+        # A page sent with no-referrer posts its own forms with Origin: null.
+        if len(origins) > 1 or (origins and origins[0].lower() not in ("null", "http://" + self.headers["Host"].lower())):
+            return self.reply(403)
+        if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+            return self.reply(403)
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or types[0].split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
+            return self.reply(415)
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch("[0-9]{1,9}", lengths[0]):
+            return self.reply(411 if not lengths else 400)
+        if int(lengths[0]) > FORM_LIMIT:
+            return self.reply(413)
+        raw = self.rfile.read(int(lengths[0]))
+        try:
+            pairs = parse_qsl(raw.decode("ascii"), strict_parsing=True, max_num_fields=2)
+        except (UnicodeDecodeError, ValueError):
+            return self.reply(400)
+        fields = dict(pairs)
+        if (len(fields) != len(pairs) or fields.keys() != {"token", "confirm"} or fields["confirm"] != "1"
+                or not re.fullmatch("[0-9a-f]{64}", fields["token"])):
+            return self.reply(400)
+        if not secrets.compare_digest(fields["token"], self.server.delete_token(key)):
+            return self.reply(403)
+        db = self.server.db
+        with db:
+            row = db.execute("SELECT created FROM reports WHERE id=?", (key,)).fetchone()
+            db.execute("DELETE FROM reports WHERE id=?", (key,))
+        if not row or row[0] <= int(time.time()) - RETENTION:
+            return self.reply(404)
+        self.reply(200, dashboard.deleted(key), "text/html; charset=utf-8")
 
     def admin(self):
         db = self.server.db
@@ -282,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404)
         if record[2]:
             return self.reply(200, row[2].encode(), filename=record[1] + ".json")
-        self.reply(200, dashboard.report_detail(row), "text/html; charset=utf-8")
+        self.reply(200, dashboard.report_detail(row, self.server.delete_token(row[0])), "text/html; charset=utf-8")
 
 
 if __name__ == "__main__":

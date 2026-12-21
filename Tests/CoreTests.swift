@@ -43,6 +43,7 @@ enum CoreTests {
     HotKeyManagerTests.run()
     try verifyShortcutSettings()
     verifyShortcutSessions()
+    verifyHotKeyPresets()
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
     print("Provider, credential, final result and shortcut tests passed")
@@ -67,13 +68,12 @@ enum CoreTests {
     await verifyDictationPreview(home)
     print("Core: live appearance settings")
     try await verifyAppearanceEdits(home)
-    try verifyLaunchAgent(home)
     try await verifyRime(home)
     try await verifyDataSafety(home)
     try await verifyBackup(home)
     try await verifyTrustedUpdateSwap(home)
     verifyOnboardingGuide()
-    print("LaunchAgent, Rime configuration, rollback, backup, swap and onboarding tests passed")
+    print("Rime configuration, rollback, backup, swap and onboarding tests passed")
   }
 
   @MainActor private static func verifyDictationPreview(_ home: URL) async {
@@ -186,53 +186,22 @@ enum CoreTests {
       guard case .recording("", true, _) = vm.state else { preconditionFailure("Replayed a stale transcript") }
     }
 
-    // AX is advisory for display. It can never turn a dropped IMK mark into a successful one.
-    typealias Focus = DictationFocusAccess.Focus
-    precondition(DictationFocusAccess.classify(role: "AXTextArea", subrole: nil, focused: true) == .editor)
-    precondition(DictationFocusAccess.classify(role: "AXWebArea", subrole: nil, focused: true) == .outside)
-    precondition(DictationFocusAccess.classify(role: "AXTextField", subrole: nil, focused: false) == .outside)
-    precondition(DictationFocusAccess.classify(role: nil, subrole: "AXSecureTextField", focused: nil) == .secure)
-    precondition(DictationFocusAccess.classify(role: "custom", subrole: nil, focused: true) == .unknown)
-    for focus in [Focus.editor, .outside, .unknown, .secure] {
-      for deferred in [false, true] {
-        var writes = [String]()
-        let input = IMKBridgeClient(testExchange: { request in
-          if request.operation == .restore { return IMKReply() }
-          precondition(request.operation == .preview)
-          writes.append(request.text)
-          return IMKReply(reason: deferred ? "preview_deferred" : "")
-        })
-        let owner = DictationCoordinator(testRimeConfig: manager, testBridge: input)
-        var probes = 0
-        owner.settings.assistDictationFocus = true
-        owner.testFocusProbe = { pid, bundle in
-          precondition(pid == ready.pid && bundle == ready.frontApp)
-          probes += 1
-          return focus
-        }
-        let (hud, update) = owner.testBeginPreview(ready, inline: true)
-        update("草稿", 1)
-        update("草稿", 2)
-        await input.testPreviewTask?.value
-        await owner.testFocusTask?.value
-        precondition(probes == 1 && writes.count <= 1)
-        if focus == .secure {
-          guard case .fallback(_, let warning, _, _, true, false, false) = hud.state else { preconditionFailure() }
-          precondition(!warning.contains("草稿"))
-          continue
-        }
-        guard case .recording(let shown, _, _) = hud.state else { preconditionFailure() }
-        precondition(shown == (deferred || focus == .outside ? "草稿" : "") && writes == ["草稿"])
-        owner.testFocusProbe = { _, _ in
-          _ = owner.testBeginPreview(nil, inline: false)
-          return .outside
-        }
-        let (_, old) = owner.testBeginPreview(ready, inline: true)
-        old("前一轮", 1)
-        await owner.testFocusTask?.value
-        guard case .recording("", _, _) = hud.state else { preconditionFailure("Replayed a late focus response") }
-        owner.testFocusProbe = nil
-      }
+    // The overlay keeps the draft until the editor confirms the mark.
+    for deferred in [false, true] {
+      var writes = [String]()
+      let input = IMKBridgeClient(testExchange: { request in
+        if request.operation == .restore { return IMKReply() }
+        precondition(request.operation == .preview)
+        writes.append(request.text)
+        return IMKReply(reason: deferred ? "preview_deferred" : "")
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: input)
+      let (hud, update) = owner.testBeginPreview(ready, inline: true)
+      update("草稿", 1)
+      update("草稿", 2)
+      await input.testPreviewTask?.value
+      guard case .recording(let shown, _, _) = hud.state else { preconditionFailure() }
+      precondition(shown == (deferred ? "草稿" : "") && writes == ["草稿"])
     }
 
     // A loss notification can beat the success reply for the very same mark.
@@ -339,6 +308,19 @@ enum CoreTests {
     precondition(session.release(.defaultSpec, now: 0.4, hasText: false, cancelled: false) == .finish)
   }
 
+  @MainActor private static func verifyHotKeyPresets() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, request: { preconditionFailure() }),
+                                     testStore: SettingsStore(base: root))
+    precondition(owner.setHotKeys([.defaultSpec, .fnSpec]))
+    // Picking a preset replaces every key; adding one stays an explicit step.
+    precondition(owner.applyHotKeyPreset(.rightOptionSpec) && owner.settings.hotKeys == [.rightOptionSpec])
+    precondition(owner.setHotKeys(owner.settings.hotKeys + [.fnSpec]))
+    precondition(owner.applyHotKeyPreset(.fnSpec) && owner.settings.hotKeys == [.fnSpec])
+    precondition(owner.applyHotKeyPreset(.defaultSpec) && owner.settings.hotKeys == [.defaultSpec])
+  }
+
   private static func verifyAudio() {
     let chunks = (0...100).map { Data(repeating: UInt8($0), count: 6400) }
     for cut in [0, 1, 50, 70, chunks.count] {
@@ -361,48 +343,6 @@ enum CoreTests {
     gate.ingestChunk(chunks[2])
     let early = gate.stopAndDrainPreBuffer()
     precondition(!early.wasReady && !early.overflow && early.queued == [chunks[2]])
-  }
-
-  private static func verifyLaunchAgent(_ home: URL) throws {
-    precondition(!LaunchAgentHelper.isEnabled(in: home))
-    precondition(LaunchAgentHelper.setEnabled(true, in: home))
-    precondition(LaunchAgentHelper.isEnabled(in: home))
-    let plistURL = LaunchAgentHelper.plistURL(in: home)
-    let generated = try String(contentsOf: plistURL, encoding: .utf8)
-    precondition(generated.contains("<key>AbandonProcessGroup</key>"))
-    let parsed = try PropertyListSerialization.propertyList(from: Data(generated.utf8), format: nil) as? [String: Any]
-    precondition(parsed?["AbandonProcessGroup"] as? Bool == true)
-
-    // Verify refreshExecutablePathIfNeeded self-heals legacy plists missing AbandonProcessGroup.
-    let legacy = """
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>\(LaunchAgentHelper.label)</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>\(LaunchAgentHelper.executablePath)</string>
-    <string>--background</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <false/>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-</dict>
-</plist>
-"""
-    try legacy.write(to: plistURL, atomically: true, encoding: .utf8)
-    LaunchAgentHelper.refreshExecutablePathIfNeeded(in: home)
-    let healed = try String(contentsOf: plistURL, encoding: .utf8)
-    precondition(healed.contains("<key>AbandonProcessGroup</key>"))
-    let healedDict = try PropertyListSerialization.propertyList(from: Data(healed.utf8), format: nil) as? [String: Any]
-    precondition(healedDict?["AbandonProcessGroup"] as? Bool == true)
-    precondition(LaunchAgentHelper.setEnabled(false, in: home))
-    precondition(!LaunchAgentHelper.isEnabled(in: home))
   }
 
   private static func verifyRime(_ home: URL) async throws {
@@ -1072,7 +1012,6 @@ unrelated:
       llmTemperature: 0.2,
       contextAwarePolish: true
     )
-    imported.assistDictationFocus = true
     precondition(store.saveSettings(imported))
     let savedLook = CandidateAppearance(capsulePlacement: "below", capsuleWidth: 340, fontPoint: 17)
     let currentLook = CandidateAppearance(capsuleWidth: 462, fontPoint: 23)
@@ -1104,13 +1043,12 @@ unrelated:
     precondition(manager.loadSnapshot().appearance == savedLook)
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
-    precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .raw)
+    precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
     precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
-    precondition(!restored.keepTranscriptAfterSwitch && !restored.assistDictationFocus)
+    precondition(!restored.keepTranscriptAfterSwitch)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
     precondition(migrated.momongaReleaseRepo == AppSettings.defaultMomongaReleaseRepo)
     precondition(migrated.keepTranscriptAfterSwitch && AppSettings().keepTranscriptAfterSwitch)
-    precondition(!migrated.assistDictationFocus && !AppSettings().assistDictationFocus)
     let cleared = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":""}"#.utf8))
     precondition(cleared.momongaReleaseRepo.isEmpty)
     precondition(restored.doubaoEndpoint == imported.doubaoEndpoint && (try? Data(contentsOf: identity)) == device)

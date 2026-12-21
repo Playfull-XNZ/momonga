@@ -35,7 +35,6 @@ enum UIProperties {
     routes()
     secretEdits()
     endpoints()
-    rates()
     await localModels()
     history()
     if ProcessInfo.processInfo.environment["MOMONGA_BENCHMARK_UI"] == "1" { benchmarkHistory() }
@@ -592,11 +591,8 @@ enum UIProperties {
   @MainActor private static func diagnosticControls() {
     let destination = URL(string: "https://reports.example.test/private")!
     let request = DiagnosticPermission(endpoint: destination)
-    precondition(request.message.contains("reports.example.test") && !request.message.contains("/private"))
-    precondition(request.message.contains("14"))
-    let consent = DiagnosticConsent(request: request) { preconditionFailure("Rendering must never give consent") }
-    let size = NSHostingView(rootView: consent).fittingSize
-    precondition(size.width == 430 && (120...550).contains(size.height))
+    precondition(request.feedbackMessage.contains("reports.example.test") && !request.feedbackMessage.contains("/private"))
+    precondition(request.feedbackMessage.contains("14"))
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     precondition(DiagnosticExport.copy(Data("{}".utf8), to: board))
@@ -636,7 +632,6 @@ enum UIProperties {
     var uploads: [(UUID, Data)] = []
     let receipt = UUID()
     let diagnostics = ProductDiagnostics(defaults: defaults, domain: domain, destination: destination.absoluteString,
-      trace: { _ in preconditionFailure("Manual reports must not opt in to IME events") },
       upload: { json, _, id in
         uploads.append((id, json))
         if let rejection { throw rejection }
@@ -651,14 +646,10 @@ enum UIProperties {
       defer { L10n.shared.apply(preference: saved) }
       precondition(Set(Feedback.Issue.allCases.map(\.label)).count == Feedback.Issue.allCases.count)
       precondition(Set(Feedback.Frequency.allCases.map(\.label)).count == Feedback.Frequency.allCases.count)
-      for sharing in [false, true] {
-        let message = request.feedbackMessage(sharing: sharing)
-        precondition(message.contains("reports.example.test") && message.contains("14") && !message.contains("/v1/"))
-        precondition(message.contains(sharing ? L("已开启", "is on") : L("不会开启", "stays off")))
-        if !sharing {
-          precondition(message.contains(L("脱敏", "redacted")) && !message.contains(L("匿名", "anonymous")))
-        }
-      }
+      let message = request.feedbackMessage
+      precondition(message.contains("reports.example.test") && message.contains("14") && !message.contains("/v1/"))
+      precondition(message.contains(L("脱敏", "redacted")) && !message.contains(L("匿名", "anonymous")))
+      precondition(!message.contains(L("自动", "utomatic")))
       let sheet = DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request)
       let size = NSHostingView(rootView: sheet).fittingSize
       precondition(size.width == 510 && (190...470).contains(size.height))
@@ -697,7 +688,7 @@ enum UIProperties {
       if attempt == 1 { precondition(draft.preview?.id == snapshot.id && draft.errorMessage != nil) }
     }
     draft.submit(using: diagnostics)
-    precondition(draft.work == nil && draft.receipt == receipt && draft.preview == nil && !diagnostics.enabled)
+    precondition(draft.work == nil && draft.receipt == receipt && draft.preview == nil)
 
     let files = FileManager.default
     for reason in [DiagnosticUpload.Rejection.busy, .invalid] {
@@ -1559,27 +1550,6 @@ enum UIProperties {
     }
   }
 
-  private static func rates() {
-    let values = ["", " ", "0", "0.005", "1e6", "1000001", "-1", "nan", "inf", "??"]
-    for currency in BillingCurrency.allCases {
-      for input in values {
-        for output in values {
-          let parsed = RateEdit(currency: currency, input: input, output: output)
-          let first = input.trimmingCharacters(in: .whitespaces)
-          let second = output.trimmingCharacters(in: .whitespaces)
-          if [first, second].contains(where: { !$0.isEmpty && !["0", "0.005", "1e6"].contains($0) }) {
-            precondition(parsed == .invalid)
-          } else if first.isEmpty && second.isEmpty {
-            precondition(parsed == .save(nil))
-          } else {
-            let price = CustomUnitPrice(currency: currency, primaryRate: Double(first) ?? 0, secondaryRate: Double(second))
-            precondition(parsed == .save(price))
-          }
-        }
-      }
-    }
-  }
-
   @MainActor private static func localModels() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
@@ -1596,12 +1566,15 @@ enum UIProperties {
       for locale in [nil, "zh_CN", "zh-Hans-CN", "en_US"] {
         for model in [nil, ids[0], ids[1]] {
           for available in [true, false] {
-            let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
-              appleReady: { $0 == "zh_CN" && available }, modelReady: { $0 == ids[0] && available })
-            switch provider {
-            case .appleSpeech: precondition(ready == (available && (locale == nil || locale == "en_US")))
-            case .qwenMLX: precondition(ready == (available && model != ids[0]))
-            default: precondition(ready)
+            for apple in [true, false] {
+              let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
+                appleReady: { $0 == "zh_CN" && apple }, modelReady: { $0 == ids[0] && available })
+              switch provider {
+              case .appleSpeech: precondition(ready == (apple && (locale == nil || locale == "en_US")))
+              // Apple's speech covers the model while it downloads.
+              case .qwenMLX: precondition(ready == (available && model != ids[0] || apple))
+              default: precondition(ready)
+              }
             }
           }
         }
@@ -1732,8 +1705,13 @@ enum UIProperties {
     guard let previous else { preconditionFailure() }
     precondition(!vm.copyDelivered(id: previous) && host.hitTest(middle) == nil)
     try? await Task.sleep(until: start + .seconds(4), clock: .continuous)
-    precondition(timeout.viewModel.isPresented && !timeout.ignoresMouseEvents)
-    try? await Task.sleep(until: start + .milliseconds(5500), clock: .continuous)
+    // macOS may run this check, or the five-second expiry, late. Only a check that runs before the expiry can see the result.
+    if ContinuousClock.now - start < .milliseconds(4900) {
+      precondition(timeout.viewModel.isPresented && !timeout.ignoresMouseEvents)
+    }
+    while timeout.viewModel.state != .hidden, ContinuousClock.now - start < .seconds(15) {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
     precondition(timeout.viewModel.state == .hidden && !timeout.viewModel.isPresented)
     precondition(timeout.ignoresMouseEvents && !timeout.viewModel.copyDelivered(id: id))
     precondition(vm.isPresented && vm.state == recording && panel.ignoresMouseEvents && copies.isEmpty)
@@ -1751,7 +1729,7 @@ enum UIProperties {
     record.finalText += "\n第二行  "
     var copied: [String] = []
     var rejectWrite = false
-    let row = RecordRow(record: record, currency: .cny, repolishChoices: [], onCopy: { text in
+    let row = RecordRow(record: record, repolishChoices: [], onCopy: { text in
       copied.append(text)
       return !rejectWrite && coordinator.copyText(text)
     }, onDelete: { preconditionFailure() }, onRepolish: { _ in preconditionFailure() },

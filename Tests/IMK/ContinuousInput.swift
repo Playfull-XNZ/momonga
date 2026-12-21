@@ -277,12 +277,108 @@ extension SquirrelInputController {
         verifyComposition(.compositionCommit)
       }
     }
+    // V2-T1-1: with the bar showing, a digit, '-', '=' or '+' that continues
+    // a mode the scheme recognizes is part of what is being typed. So is '+'
+    // after English with capitals. V2-T1-2: numpad digits pick from the
+    // highlighted row exactly like the top row, also after the row moved.
+    func press(_ value: String, _ code: Int = 0, _ flags: NSEvent.ModifierFlags = []) {
+      precondition(c.key(value, flags: flags, code: UInt16(code)))
+    }
+    func begin(_ typed: String) {
+      field.inserts.removeAll()
+      field.marks.removeAll()
+      for (index, letter) in typed.enumerated() {
+        press(String(letter), 0, letter.isUppercase || letter == "+" ? .shift : [])
+        if index == 0 { precondition(panel.isVisible && !c.gridRows.isEmpty, "no candidates for \(letter)") }
+      }
+    }
+    func keypad(_ digit: Int) {
+      let codes = [kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+                   kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9]
+      press(String(digit), codes[digit], .numericPad)
+    }
+    func cancel(_ typed: String) {
+      print("Rime keys: \(scheme) \(typed) → \(raw()) \(c.gridRows.first?.items.prefix(3).map(\.text) ?? [])")
+      precondition(raw() == typed && field.inserts.isEmpty && !c.gridExpanded)
+      press("\u{1b}", kVK_Escape)
+      precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
+      checkEditor("")
+      verifyComposition(.compositionCancel)
+    }
+    func committed(_ expected: String) {
+      precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible, "\(field.inserts)")
+      checkEditor(expected)
+      verifyComposition(.compositionCommit)
+    }
+    func space(_ typed: String, _ expected: String) {
+      let first = c.gridRows.first?.items.first?.text
+      print("Rime keys: \(scheme) \(typed) → \(raw()) \(first ?? "")")
+      precondition(raw() == typed && first == expected)
+      press(" ", kVK_Space)
+      committed(expected)
+    }
+    var keyCases = 0
+    if scheme == "momonga_ice" {
+      begin("v1")
+      let third = c.gridRows.first?.items.dropFirst(2).first?.text
+      print("Rime keys: \(scheme) v1 → \(raw()) \(c.gridRows.first?.items.prefix(3).map(\.text) ?? [])")
+      precondition(raw() == "v1" && third == "壹")
+      press("3", kVK_ANSI_3)
+      committed("壹")
+      begin("v")
+      keypad(1)
+      cancel("v1")
+      keyCases += 2
+    } else {
+      begin("V1+2=")
+      cancel("V1+2=")
+      begin("R123")
+      space("R123", "一百二十三")
+      begin("U4e00")
+      space("U4e00", "一")
+      begin("/1")
+      cancel("/1")
+      keyCases += 4
+    }
+    begin("C+")
+    committed("C+")
+    field.inserts.removeAll()
+    field.marks.removeAll()
+    press("+", 0, .shift)
+    precondition(field.inserts == ["+"] && !c.hasActiveComposition && !panel.isVisible)
+    checkEditor("+")
+    clientResults.append([field.marks, field.inserts])
+    begin("nihao")
+    let row = c.gridRows[0].items.count
+    if row < 9 {
+      for digit in (row + 1)...9 {
+        keypad(digit)
+        precondition(raw() == "nihao" && field.inserts.isEmpty && !c.gridExpanded)
+      }
+    }
+    press("=")
+    precondition(c.gridExpanded && c.gridActiveRow == 1 && raw() == "nihao")
+    press("-")
+    precondition(c.gridExpanded && c.gridActiveRow == 0 && raw() == "nihao")
+    press("-")
+    precondition(!c.gridExpanded && c.gridActiveRow == 0 && raw() == "nihao")
+    cancel("nihao")
+    // Every candidate of a single syllable covers the whole input.
+    begin("shi")
+    press("=")
+    precondition(c.gridExpanded && c.gridActiveRow == 1 && raw() == "shi")
+    let highlighted = c.gridRows[1].items[1].text
+    keypad(2)
+    print("Rime keys: \(scheme) shi = numpad 2 → \(field.inserts)")
+    committed(highlighted)
+    keyCases += 4
+
     print("AppKit client: \(scheme) \(editor.string)")
     c.deactivateServer(field)
     trace.append(.imeLeave)
     bridge.checkContinuousTrace(profile == "on" ? trace : nil)
     let extraIceCases = scheme == "momonga_ice" ? 11 : 0
-    precondition(clientResults.count == 14 + 9 * CandidateAppearance.Glass.allCases.count + extraIceCases)
+    precondition(clientResults.count == 14 + 9 * CandidateAppearance.Glass.allCases.count + extraIceCases + keyCases)
     let data = try! JSONEncoder().encode(clientResults)
     try! data.write(to: SquirrelApp.userDir.appendingPathComponent("synthetic-client.json"))
     for suffix in [".x", ".u", ".commit", ".commit.insert"] {

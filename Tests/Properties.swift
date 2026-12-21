@@ -322,7 +322,7 @@ enum Properties {
   private static func appearanceFormats(_ home: URL, original: CandidateAppearance) async throws {
     let manager = RimeConfigManager(home: home, request: { preconditionFailure("Unexpected deployment") })
     let defaults = CandidateAppearance()
-    precondition(defaults.mode == .system && defaults.accent == .blue)
+    precondition(defaults.mode == .system && defaults.accent == .system)
     precondition(defaults.shape == .capsule && defaults.glass == .regular)
 
     // The first native preferences file predates color, shape and glass controls.
@@ -336,7 +336,10 @@ enum Properties {
     try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
     try legacy.write(to: file)
     manager.migrateAppearanceIfNeeded()
-    precondition(manager.loadSnapshot().appearance == original)
+    // The file names no accent, so it keeps the blue it was shown in.
+    var shown = original
+    shown.accent = .blue
+    precondition(manager.loadSnapshot().appearance == shown)
 
     let fixture = home.appendingPathComponent("legacy")
     let backup = home.appendingPathComponent("legacy.zip")
@@ -373,7 +376,7 @@ enum Properties {
     let preview = try manager.previewBackup(from: backup, current: AppSettings())
     precondition(!preview.hasAppSettings && !preview.details.isEmpty)
     _ = try await manager.restoreBackup(preview).get()
-    precondition(manager.loadSnapshot().appearance == original)
+    precondition(manager.loadSnapshot().appearance == shown)
     precondition(!fm.fileExists(atPath: home.appendingPathComponent("Library/Rime").path))
   }
 
@@ -719,8 +722,10 @@ enum Properties {
             fixed.normalizeProviders()
             precondition(fixed == selected && fixed.dictationEnabled == s.dictationEnabled)
             precondition(fixed.shouldEnableDoubaoDDC == (fixed.asrProvider == .doubao && llm == .asrBuiltIn && mode == .light))
-            if !s.dictationEnabled || !s.hasCompletedOnboarding || selected.usesLocalRecognition {
+            if !s.dictationEnabled || !s.hasCompletedOnboarding {
               precondition(!selected.cloudPolishUsesVocabulary)
+            } else {
+              precondition(selected.polishMode == s.polishMode && selected.llmProvider == s.llmProvider)
             }
             let probe = selected.connectionProbe
             precondition(probe.personalTerms.isEmpty && probe.cloudTerms.isEmpty && probe.doubaoBoostingTableID.isEmpty)
@@ -732,27 +737,35 @@ enum Properties {
   }
 
   @MainActor private static func usage(_ root: URL) throws {
-    let store = UsageLedgerStore(url: root.appendingPathComponent("ledger.json"))
-    let s = AppSettings()
-    let costs: [(Double, Int64?)] = [(-1, nil), (0, 0), (0.3, 300_000), (4.5, 4_500_000),
-                                   (.greatestFiniteMagnitude, nil), (.infinity, nil), (.nan, nil)]
-    for (value, expected) in costs {
-      let asr = PricingCatalog.computeASRUsage(settings: s, recordedAudioMs: 20,
-        result: ASRResult(text: "", providerReportedCostUSD: value))
-      let llm = PricingCatalog.computeLLMUsage(settings: s, promptTokens: 12, cachedPromptTokens: 21,
-        completionTokens: 9, isEstimatedTokens: false, reportedCostUSD: value)
-      let valid = expected != nil
-      precondition(asr.costMicros == expected && llm.costMicros == expected)
-      precondition(asr.accuracy == (valid ? .exact : .unknown) && asr.accuracy == llm.accuracy)
-      precondition(llm.cachedPromptTokens == 12)
-      let before = store.allTimeSummary(in: .usd)
-      store.record(UsageMetrics(asr: asr, llm: llm, fxRateUSDToCNY: 7))
-      let after = store.allTimeSummary(in: .usd)
-      precondition(after.sessions == before.sessions + 1 && after.totalTokens == before.totalTokens + 21)
-      precondition(after.unpricedCount - before.unpricedCount == (valid ? 0 : 1))
-      store.recordLLMOnly(llm, fxRate: 7)
-      precondition(store.allTimeSummary(in: .usd).sessions == after.sessions)
+    // Usage keeps minutes per month and engine, polish counts per service, and survives a reload.
+    let folder = root.appendingPathComponent("usage-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let legacy = ["usage_ledger.json", "usage_ledger-unreadable-\(UUID().uuidString).json"]
+    for name in legacy + ["history.json"] { try Data("{}".utf8).write(to: folder.appendingPathComponent(name)) }
+    let stats = UsageStats(directory: folder)
+    for name in legacy { precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path)) }
+    precondition(FileManager.default.fileExists(atPath: folder.appendingPathComponent("history.json").path))
+    let december = DateComponents(calendar: Calendar(identifier: .gregorian), year: 2026, month: 12, day: 21).date!
+    let november = DateComponents(calendar: Calendar(identifier: .gregorian), year: 2026, month: 11, day: 30).date!
+    for (engine, ms, date) in [("doubao", 600_000, december), ("groq", 1_200_000, december), ("apple", 60_000, december),
+                               ("doubao", -5, december), ("doubao", 60_000, november)] {
+      stats.recordSpeech(engine: engine, ms: ms, on: date)
     }
+    stats.recordPolish(service: "deepseek", on: december)
+    stats.recordPolish(service: "deepseek", on: december)
+    let month = stats.month(of: december)
+    precondition(month.speechMs == ["doubao": 600_000, "groq": 1_200_000, "apple": 60_000] && month.polishCalls == ["deepseek": 2])
+    let estimate = UsageStats.estimate(month)
+    precondition(abs(estimate[.cny]! - 10.0 / 60) < 1e-9 && abs(estimate[.usd]! - 0.8 / 60) < 1e-9 && estimate.count == 2)
+    precondition(UsageStats.estimate(UsageStats.Month(speechMs: ["apple": 600_000, "custom": 600_000])).isEmpty)
+    precondition(UsageStats(directory: folder).months == stats.months && stats.months.count == 2)
+    for day in 0..<30 { stats.recordPolish(service: "openai", on: december.addingTimeInterval(Double(day) * -40 * 86_400)) }
+    precondition(stats.months.count == 13 && stats.month(of: december).polishCalls["openai"] == 1)
+    try Data("{\"2026-12\":{\"speechMs\":{\"doubao\":\"x\"}},\"2026-11\":{\"speechMs\":{\"doubao\":5}}}".utf8)
+      .write(to: folder.appendingPathComponent("usage.json"))
+    precondition(UsageStats(directory: folder).months.keys.sorted() == ["2026-11"])
+    stats.reset()
+    precondition(UsageStats(directory: folder).months.isEmpty)
     for x in Int8.min...Int8.max {
       for y in Int8.min...Int8.max {
         let exact = max(0, Int(x)) + max(0, Int(y))

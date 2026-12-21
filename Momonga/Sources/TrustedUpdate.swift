@@ -2,28 +2,85 @@ import AppKit
 import CryptoKit
 import Darwin
 
+/// The latest app release as GitHub lists it. Persisted in update_state.json.
+struct CoreReleaseInfo: Equatable, Codable {
+  let latestTag: String
+  let publishedAt: Date?
+  let releaseURL: URL?
+  var downloadURL: URL? = nil
+  var assetSizeBytes: Int64? = nil
+  var digest: String?
+  var signatureURL: URL?
+  var signatureSize: Int64?
+  var signatureDigest: String?
+}
+
 enum TrustedUpdate {
   static func launchesInBackground(_ arguments: [String]) -> Bool {
     arguments.contains("--background")
   }
 
-  private static func transactionID(_ arguments: [String]) -> UUID? {
+  /// The update transaction that launched this process, if any.
+  static func transactionID(_ arguments: [String]) -> UUID? {
     guard let i = arguments.firstIndex(of: "--momonga-update"), i + 1 < arguments.count else { return nil }
     return UUID(uuidString: arguments[i + 1])
   }
 
-  static func canSelfUpdate() async -> Bool {
-    let fm = FileManager.default
-    let app = Bundle.main.bundleURL
-    let ime = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/Momonga.app")
-    guard fm.isWritableFile(atPath: app.deletingLastPathComponent().path),
-          fm.isWritableFile(atPath: ime.deletingLastPathComponent().path) else {
-      return false
+  /// Why this copy cannot replace itself. Each case says what to do instead.
+  enum Blocker: Equatable {
+    /// Opened from a disk image, or from Downloads without being moved (translocated).
+    case notInApplications
+    /// A standard account, or a copy that another user installed.
+    case noPermission
+    case inputMethodFolder
+    /// A development or unsigned build.
+    case unsigned
+    /// The installed input method does not verify. Launch-time repair replaces it.
+    case inputMethod
+
+    var message: String {
+      switch self {
+      case .notInApplications:
+        return L("请先把小飞鼠拖到“应用程序”文件夹，从那里打开后再更新。",
+                 "Move Momonga to the Applications folder, open it from there, then update.")
+      case .noPermission:
+        return L("当前账户不能替换“应用程序”里的小飞鼠。请用管理员账户更新，或下载新版安装包替换。",
+                 "This account can’t replace Momonga in Applications. Update from an administrator account, or download the new version and replace it.")
+      case .inputMethodFolder:
+        return L("无法写入“输入法”文件夹，请检查它的权限后再试。",
+                 "Momonga can’t write to the Input Methods folder. Check its permissions and try again.")
+      case .unsigned:
+        return L("这个版本不能自动更新，请下载正式版。", "This build can’t update itself. Download the release version.")
+      case .inputMethod:
+        return L("输入法组件需要修复，请重新打开小飞鼠后再试。", "The input method needs repair. Reopen Momonga and try again.")
+      }
     }
-    return (try? ReleaseVerifier.publicKey(in: app)) != nil
-      && (try? ReleaseVerifier.verify(app, ime: false, assess: false)) != nil
-      && (try? ReleaseVerifier.verify(ime, ime: true, assess: false)) != nil
   }
+
+  /// Nil when an in-app update can replace both bundles. The swap renames the app out of its
+  /// folder, so both the folder and the bundle must be writable by this user.
+  static func selfUpdateBlocker(app: URL = Bundle.main.bundleURL,
+                                home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                signed: (URL) -> Bool = {
+                                  (try? ReleaseVerifier.publicKey(in: $0)) != nil
+                                    && (try? ReleaseVerifier.verify($0, ime: false, assess: false)) != nil
+                                },
+                                verifiedIME: (URL) -> Bool = { (try? ReleaseVerifier.verify($0, ime: true, assess: false)) != nil })
+    -> Blocker? {
+    let fm = FileManager.default
+    let ime = home.appendingPathComponent("Library/Input Methods/Momonga.app")
+    let readOnly = (try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
+    if readOnly || app.resolvingSymlinksInPath().path.contains("/AppTranslocation/") { return .notInApplications }
+    guard fm.isWritableFile(atPath: app.deletingLastPathComponent().path), fm.isWritableFile(atPath: app.path) else {
+      return .noPermission
+    }
+    guard fm.isWritableFile(atPath: ime.deletingLastPathComponent().path) else { return .inputMethodFolder }
+    guard signed(app) else { return .unsigned }
+    guard verifiedIME(ime) else { return .inputMethod }
+    return nil
+  }
+
+  static func canSelfUpdate() async -> Bool { selfUpdateBlocker() == nil }
 
   static func extractEmbeddedIME(to directory: URL, zhong: Bool) throws -> URL {
     let app = Bundle.main.bundleURL
@@ -217,7 +274,10 @@ enum TrustedUpdate {
       let pid = NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseVerifier.imeID)
         .first(where: { !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == expectedIMEPath })?.processIdentifier ?? 0
       let journal = appStage.appendingPathComponent("transaction.plist")
-      let record = ["application": app.path, "inputMethod": ime.path, "inputMethodStage": imeStage.path]
+      // The version lets a restored app recognise its own rollback at the next launch.
+      let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+      let record = ["application": app.path, "inputMethod": ime.path, "inputMethodStage": imeStage.path,
+                    "fromVersion": version]
       try PropertyListEncoder().encode(record).write(to: journal, options: .atomic)
       // Clear any pre-update IME crash-loop marker so the updated bundle starts cleanly.
       try? FileManager.default.removeItem(
@@ -326,6 +386,7 @@ enum TrustedUpdate {
     rollback() {
       trap - EXIT INT TERM HUP
       set +e
+      cp -f "$a/state" "$a/failed-at" 2>/dev/null
       state recovering
       if [ -f "$a/ready" ]; then
         newpid=$(cat "$a/ready")

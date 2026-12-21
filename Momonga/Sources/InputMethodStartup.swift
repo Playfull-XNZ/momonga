@@ -33,14 +33,23 @@ enum InputMethodStartup {
       return app.processIdentifier
     }, verify: {
       let studio = Bundle.main.bundleURL
-      let installed = try await Task.detached(priority: .userInitiated) {
-        guard ime.resolvingSymlinksInPath().path == ime.path,
-              let directory = try? InputIconInstaller.Directory(ime),
-              let owner = try? ReleaseVerifier.verify(studio, ime: false, allowDevelopment: true, assess: false),
-              (try? ReleaseVerifier.verify(ime, ime: true, allowDevelopment: owner.development, assess: false)) == owner
-        else { throw Failure.unverified }
-        return directory
-      }.value
+      func check() async throws -> InputIconInstaller.Directory {
+        try await Task.detached(priority: .userInitiated) {
+          guard ime.resolvingSymlinksInPath().path == ime.path,
+                let directory = try? InputIconInstaller.Directory(ime),
+                let owner = try? ReleaseVerifier.verify(studio, ime: false, allowDevelopment: true, assess: false),
+                (try? ReleaseVerifier.verify(ime, ime: true, allowDevelopment: owner.development, assess: false)) == owner
+          else { throw Failure.unverified }
+          return directory
+        }.value
+      }
+      let installed: InputIconInstaller.Directory
+      do { installed = try await check() } catch {
+        // A copy left by an older or damaged install is first replaced from this app.
+        let repair = InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }
+        guard case .replaced = await repair.value else { throw error }
+        installed = try await check()
+      }
       return { ime.resolvingSymlinksInPath().path == ime.path && (try? InputIconInstaller.Directory(ime)) == installed }
     }, launch: { configuration in
       let app = try await NSWorkspace.shared.openApplication(at: ime, configuration: configuration)

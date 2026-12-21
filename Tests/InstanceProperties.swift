@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
 
-// Dependencies of the release preparation path, which this executable never runs.
-struct CoreReleaseInfo { let latestTag: String; let digest: String? }
+// A dependency of the release preparation path, which this executable never runs.
 func L(_ zh: String, _ en: String) -> String { en }
 
 @main

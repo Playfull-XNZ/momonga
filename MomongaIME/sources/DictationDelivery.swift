@@ -23,30 +23,57 @@ enum DictationWrite: Equatable {
 
   enum Phase { case mark, insert }
 
+  /// What the editor shows after a write.
+  enum Receipt: Equatable {
+    case arrived
+    /// The editor answers, and its answer shows the text is not there.
+    case missing(String)
+    /// The editor gives no usable answer, so nothing shows the text is missing.
+    case unverified
+    /// The field changed while reading, so nothing can be said.
+    case interrupted
+
+    var detail: String? {
+      switch self {
+      case .missing(let detail): detail
+      case .interrupted: "target_changed"
+      case .arrived, .unverified: nil
+      }
+    }
+  }
+
   enum Anchor: Equatable {
     case selection(start: Int)
     case document(length: Int)
 
-    func confirmed(
+    func receipt(
       by controller: SquirrelInputController, text: String, policy: DictationHostPolicy, current: () -> Bool
-    ) -> Bool {
+    ) -> Receipt {
       let size = text.utf16.count
-      guard size > 0, current() else { return false }
+      guard size > 0, current() else { return .interrupted }
       let mark = controller.dictationMarkedRange
-      guard current(), mark.location == NSNotFound || mark.length == 0 else { return false }
+      guard current() else { return .interrupted }
+      if mark.location != NSNotFound && mark.length > 0 { return .missing("mark_remains") }
       switch self {
       case .selection(let start):
-        guard start >= 0, start < NSNotFound - size else { return false }
-        guard controller.dictationSelectedRange == NSRange(location: start + size, length: 0),
-              current() else { return false }
+        guard start >= 0, start < NSNotFound - size else { return .unverified }
+        let caret = controller.dictationSelectedRange
+        guard current() else { return .interrupted }
+        if caret == NSRange(location: start, length: 0) { return .missing("caret_unchanged") }
+        // Code editors and terminals may move the caret elsewhere or not report it.
+        guard caret == NSRange(location: start + size, length: 0) else { return .unverified }
         // A discarded preedit can leave the caret at exactly the expected end.
         // Only verify the submitted span, once, after the editor settled.
-        guard policy == .webKit else { return true }
-        let span = NSRange(location: start, length: size)
-        return controller.matchesDictation(text, in: span) && current()
+        guard policy == .webKit else { return .arrived }
+        let shown = controller.dictationText(in: NSRange(location: start, length: size))
+        guard current() else { return .interrupted }
+        guard let shown else { return .unverified }
+        return shown == text ? .arrived : .missing("span_mismatch")
       case .document(let before):
-        guard policy == .standard, before >= 0, before < NSNotFound - size else { return false }
-        return controller.dictationDocumentLength == before + size && current()
+        guard before >= 0, before < NSNotFound - size else { return .unverified }
+        let length = controller.dictationDocumentLength
+        guard current() else { return .interrupted }
+        return length == before + size ? .arrived : .unverified
       }
     }
   }

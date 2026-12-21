@@ -7,8 +7,9 @@ enum ProfilePreferencesTests {
   static func run() throws {
     try globals()
     try schemes()
-    try invalidProfiles()
-    print("Profile preference round trips, scheme isolation and allowlist passed")
+    invalidProfiles()
+    compatibility()
+    print("Profile preference round trips, scheme isolation, allowlist and 1.x compatibility passed")
   }
 
   private static func globals() throws {
@@ -44,7 +45,7 @@ enum ProfilePreferencesTests {
       let values = Profile.values(source)
       precondition(Set(values.keys) == expected && !values.values.contains("private.application"))
       checkDisplay(values)
-      let applied = try Profile.applying(values, to: local)
+      let applied = Profile.applying(values, to: local)
       precondition(applied.appearance == source.appearance && applied.asciiModeApps == local.asciiModeApps)
       precondition(!applied.enableCorrection && applied.fuzzyPinyin.isEmpty && applied.target == nil)
       precondition(Profile.values(applied) == values)
@@ -72,37 +73,38 @@ enum ProfilePreferencesTests {
       source.backtickMiddleDot = true
       let scheme = Profile.values(source).filter { $0.key.hasPrefix(prefix + ".") }
       checkDisplay(scheme)
-      let applied = try Profile.applying(scheme, to: local)
+      let applied = Profile.applying(scheme, to: local)
       precondition(applied.asciiPunctuation && applied.emojiEnabled == (target != .bundled))
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
       if target == .scheme(.wanxiang) { precondition(applied == source) }
       for other in [nil] + targets.filter({ $0.1 != target }).map({ Optional($0.1) }) {
         let original = Snapshot(target: other)
-        let untouched = try Profile.applying(scheme, to: original)
+        let untouched = Profile.applying(scheme, to: original)
         precondition(untouched == original)
       }
       let pairs = FuzzyPinyinPair.allCases
       for mask in 0..<(1 << pairs.count) {
         source.fuzzyPinyin = Set(pairs.indices.filter { mask & (1 << $0) != 0 }.map { pairs[$0] })
         let values = Profile.values(source)
-        let restored = try Profile.applying(values, to: local)
+        let restored = Profile.applying(values, to: local)
         precondition(restored.fuzzyPinyin == source.fuzzyPinyin)
-        let repeated = try Profile.applying(values, to: restored)
+        let repeated = Profile.applying(values, to: restored)
         precondition(repeated == restored)
       }
       source.canEditFuzzyPinyin = false
       precondition(!Profile.values(source).keys.contains { $0.contains(".fuzzy.") })
-      let preserved = try Profile.applying([prefix + ".fuzzy.z": "false"], to: source)
+      let preserved = Profile.applying([prefix + ".fuzzy.z": "false"], to: source)
       precondition(preserved == source)
     }
     // V2-T5-3: another Mac or an older profile may still list settings that are no
-    // longer offered. They change nothing and must not stop the rest from applying.
-    let mixed = try Profile.applying(["ice.asciiPunctuation": "true", "wanxiang.asciiPunctuation": "false",
-                                      "keys.pageSize": "3", "ice.pagingKeyPreset": "brackets",
-                                      "wanxiang.userDictGuardMinCommits": "11"], to: Snapshot(target: .scheme(.ice)))
-    var punctuated = Snapshot(target: .scheme(.ice))
-    punctuated.asciiPunctuation = true
-    precondition(mixed == punctuated)
+    // longer offered. They change nothing and don't stop the rest from applying.
+    let mixed = Profile.applying(["ice.asciiPunctuation": "true", "wanxiang.asciiPunctuation": "false",
+                                  "keys.capsLockAction": "noop", "keys.pageSize": "3", "ice.pagingKeyPreset": "brackets",
+                                  "wanxiang.userDictGuardMinCommits": "3"], to: Snapshot(target: .scheme(.ice)))
+    var applied = Snapshot(target: .scheme(.ice))
+    applied.asciiPunctuation = true
+    applied.capsLockAction = .noop
+    precondition(mixed == applied)
   }
 
   private static func checkDisplay(_ values: [String: String]) {
@@ -112,23 +114,44 @@ enum ProfilePreferencesTests {
     }
   }
 
-  private static func invalidProfiles() throws {
+  // Values from other versions are skipped one by one. The rest still applies.
+  private static func invalidProfiles() {
     let invalid = [
       "asciiModeApps": "private.application", "keys.hotKey": "fn", "target": "ice",
       "appearance.fontFace": "private-font", "appearance.fontPoint": "29", "appearance.mode": "unknown",
       "appearance.capsuleHeight": "21", "appearance.capsuleWidth": "601",
-      "keys.capsLockAction": "invalid", "keys.shiftLAction": "clear\n",
+      "keys.pageSize": "9", "keys.capsLockAction": "invalid", "keys.shiftLAction": "clear\n",
       "ice.enableCorrection": "true", "bundled.emojiEnabled": "false", "ice.fuzzy.z": "yes",
-      "wanxiang.emojiEnabled": "1",
+      "wanxiang.userDictGuardMinCommits": "11", "wanxiang.emojiEnabled": "1", "ice.pagingKeyPreset": "brackets",
+      "appearance.future": "on",
     ]
+    var expected = Snapshot()
+    expected.appearance.accent = .purple
     for (key, value) in invalid {
       precondition(Profile.display(value, for: key) == L("不可用", "Unavailable"))
-      do {
-        _ = try Profile.applying(["appearance.accent": "purple", key: value], to: Snapshot())
-        preconditionFailure("Invalid setting accepted: " + key)
-      } catch {
-        precondition(!error.localizedDescription.contains(key))
-      }
+      precondition(!Profile.supports(key, value))
+      precondition(Profile.applying(["appearance.accent": "purple", key: value], to: Snapshot()) == expected)
     }
+    precondition(Profile.applying(invalid, to: Snapshot()) == Snapshot())
+  }
+
+  // A Mac still on 1.x stops syncing on any key it does not know, so 2.0 only
+  // ever shares keys that 1.x understands.
+  private static func compatibility() {
+    var older: Set<String> = [
+      "appearance.accent", "appearance.capsuleHeight", "appearance.capsulePlacement", "appearance.capsuleShowChevron",
+      "appearance.capsuleWidth", "appearance.fontFace", "appearance.fontPoint", "appearance.glass",
+      "appearance.hideMenuStatusIcon", "appearance.hideStatusPopup", "appearance.mode", "appearance.shape",
+      "keys.capsLockAction", "keys.pageSize", "keys.shiftLAction", "keys.shiftRAction", "wanxiang.backtickMiddleDot",
+      "wanxiang.contextReorderEnabled", "wanxiang.contextualSuggestions", "wanxiang.enableCorrection",
+      "wanxiang.userDictGuardMinCommits",
+    ]
+    for prefix in ["wanxiang", "ice", "bundled"] {
+      older.formUnion([prefix + ".asciiPunctuation", prefix + ".pagingKeyPreset"])
+      older.formUnion(["z", "c", "s", "n", "f", "an", "en", "inIng"].map { prefix + ".fuzzy." + $0 })
+      if prefix != "bundled" { older.insert(prefix + ".emojiEnabled") }
+    }
+    precondition(Set(Profile.keys).isSubset(of: older), "A new shared setting would stop 1.x Macs from syncing")
+    precondition(Profile.retired.isSubset(of: older) && Profile.retired.isDisjoint(with: Profile.keys))
   }
 }

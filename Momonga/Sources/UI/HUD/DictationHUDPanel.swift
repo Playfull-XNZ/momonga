@@ -48,6 +48,8 @@ final class HUDViewModel: ObservableObject {
   @Published fileprivate(set) var appearance = CandidateAppearance()
   @Published var state: HUDVisualState = .hidden
   @Published var isPresented = false
+  /// A short line above the pill, such as which microphone stands in for the chosen one.
+  @Published var notice: String?
   var fallbackCardSize: CGSize = .zero
   let wave = WaveformModel()
 
@@ -66,6 +68,10 @@ final class HUDViewModel: ObservableObject {
   var onCopyFallback: ((String, UUID) -> Bool)?
   enum FallbackAction: CaseIterable { case retry, history, dismiss }
   var onFallbackAction: ((FallbackAction, UUID) -> Void)?
+
+  /// The failure card that opens the setting that fixes it when clicked. Other failure cards let clicks through.
+  var clickableError: UUID?
+  var onErrorClick: ((UUID) -> Void)?
 }
 
 // MARK: - Waveform model (display-synced, frame-rate independent smoothing)
@@ -114,6 +120,7 @@ final class WaveformModel {
 final class DictationHUDPanel: NSPanel {
   let viewModel = HUDViewModel()
   private var generation = 0
+  private var noticeID = UUID()
 
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
@@ -173,6 +180,17 @@ final class DictationHUDPanel: NSPanel {
     if next != viewModel.state { viewModel.state = next }
   }
 
+  /// Shows `text` above the recording or thinking pill for a few seconds.
+  func showNotice(_ text: String, seconds: TimeInterval = 4) {
+    let id = UUID()
+    noticeID = id
+    viewModel.notice = text
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+      guard let self, self.noticeID == id else { return }
+      self.viewModel.notice = nil
+    }
+  }
+
   func updateAudioLevel(_ level: Float) {
     viewModel.wave.inputLevel = level
   }
@@ -195,14 +213,16 @@ final class DictationHUDPanel: NSPanel {
     title: String? = nil,
     hint: String? = nil,
     isError: Bool = false,
+    clickable: Bool = false,
     canRetryInsert: Bool = false,
     alreadyCopied: Bool = false,
     placement: HUDScreenPlacement = .mouseScreen,
     autoDismissSeconds: TimeInterval? = nil
   ) -> UUID {
-    ignoresMouseEvents = isError
+    ignoresMouseEvents = isError && !clickable
     viewModel.fallbackCardSize = .zero
     let fallbackID = UUID()
+    viewModel.clickableError = isError && clickable ? fallbackID : nil
     let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Unable to Insert"))
     present(
       .fallback(
@@ -239,6 +259,7 @@ final class DictationHUDPanel: NSPanel {
     let token = generation
     ignoresMouseEvents = true
     viewModel.fallbackCardSize = .zero
+    viewModel.notice = nil
     guard isVisible else {
       viewModel.state = .hidden
       viewModel.isPresented = false
@@ -359,7 +380,7 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
       cardW = min(measured.width, HUDMetrics.maxPillWidth)
       cardH = HUDMetrics.pillHeight
       radius = vm.appearance.cornerRadius(for: cardH)
-    case .fallback(_, _, _, _, false, _, _):
+    case .fallback(let id, _, _, _, let isError, _, _) where !isError || id == vm.clickableError:
       cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
       let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
       cardH = measured.height > 0 ? min(measured.height, maxH) : 120

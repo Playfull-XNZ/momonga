@@ -26,26 +26,10 @@ struct ExperimentsPage: View {
 
 struct DiagnosticSection: View {
   @ObservedObject var diagnostics: ProductDiagnostics
-  @State private var permission: DiagnosticPermission?
   @State private var feedback: DiagnosticPermission?
   @State private var preview: ReportPreview?
   @State private var exporting = false
   @State private var exportFailed = false
-
-  private var sharingDetail: String {
-    guard diagnostics.enabled, let status = diagnostics.lastDelivery else {
-      return L("自动分享脱敏的使用日志和故障报告。", "Automatically share redacted usage and error reports.")
-    }
-    let format = Date.FormatStyle().locale(L10n.shared.locale).month().day().hour().minute()
-    switch status {
-    case .sent(let date):
-      let time = date.formatted(format)
-      return L("上次自动发送于 \(time)", "Last shared automatically on \(time)")
-    case .failed(let date):
-      let time = date.formatted(format)
-      return L("\(time) 自动发送失败", "Automatic sharing failed on \(time)")
-    }
-  }
 
   var body: some View {
     FormSection(title: diagnostics.endpoint == nil ? nil : L("诊断与反馈", "Diagnostics & Feedback")) {
@@ -58,18 +42,6 @@ struct DiagnosticSection: View {
       }
     } content: {
       Card {
-        if let endpoint = diagnostics.endpoint {
-          ToggleRow(
-            title: L("帮助改进小飞鼠", "Help Improve Momonga"),
-            detail: sharingDetail,
-            icon: "waveform.path.ecg",
-            isOn: Binding(get: { diagnostics.enabled }, set: { on in
-              if on { permission = DiagnosticPermission(endpoint: endpoint) }
-              else { diagnostics.setEnabled(false) }
-            })
-          )
-          RowDivider(leading: 54)
-        }
         SettingRow(title: L("诊断日志", "Diagnostic Log"),
                    detail: L("预览、复制或保存最近两分钟的记录。", "Review, copy or save the last two minutes."),
                    icon: "doc.text") {
@@ -90,11 +62,6 @@ struct DiagnosticSection: View {
     .sheet(item: $feedback) { request in
       DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request)
     }
-    .sheet(item: $permission) { request in
-      DiagnosticConsent(request: request) {
-        if request.endpoint == diagnostics.endpoint { diagnostics.setEnabled(true) }
-      }
-    }
     .sheet(item: $preview) { snapshot in
       DiagnosticPreview(snapshot: snapshot)
     }
@@ -106,44 +73,6 @@ struct DiagnosticSection: View {
 
 private struct DictationExperiments: View {
   @ObservedObject var coordinator: DictationCoordinator
-  @State private var requestingFocus = false
-  @State private var returningFromSettings = false
-  @State private var scope = DictationFocusAccess.Scope.none
-
-  private var panelDetail: String {
-    switch coordinator.dictationPanel {
-    case .off: return L("使用英文等键盘布局听写时，减少输入法切换。首次启用需系统确认。", "Reduce input method switching with keyboard layouts such as English. Requires system approval.")
-    case .ready: return L("使用英文等键盘布局时，优先通过听写面板填入文字。", "Prefer the panel for dictation with keyboard layouts such as English.")
-    case .updateRequired: return L("更新面板后生效。当前仍使用原有方式听写。", "Update the panel to use it. Regular dictation is still available.")
-    case .incompatible: return L("面板版本不兼容。当前仍使用原有方式听写。", "Incompatible panel version. Regular dictation is still available.")
-    }
-  }
-
-  private var focusDetail: String {
-    guard coordinator.settings.assistDictationFocus else {
-      return L("实时听写时辅助判断输入焦点，失焦后在浮窗显示文字。", "Check focus during live dictation and show text in the overlay when focus is lost.")
-    }
-    switch scope {
-    case .none: return L("尚未授权。请在系统设置中选择允许访问的 App。", "Choose which apps to allow in System Settings.")
-    case .selected: return L("仅在获准的 App 中检查输入焦点，失焦时显示听写文字。", "Check focus in permitted apps and show text when focus is lost.")
-    case .all: return L("已获所有 App 的权限。仅在听写时检查当前输入焦点。", "Access to all apps. Focus is checked only during dictation.")
-    }
-  }
-
-  private func refresh() {
-    coordinator.refreshDictationPanel()
-    guard DictationFocusAccess.supported, returningFromSettings || coordinator.settings.assistDictationFocus else { return }
-    scope = DictationFocusAccess.scope()
-    if returningFromSettings && scope != .none {
-      coordinator.updateSettings { $0.assistDictationFocus = true }
-    }
-    returningFromSettings = false
-  }
-
-  private func authorize(all: Bool) {
-    returningFromSettings = true
-    DictationFocusAccess.openSettings(requestAll: all)
-  }
 
   var body: some View {
     Card {
@@ -153,60 +82,7 @@ private struct DictationExperiments: View {
         icon: "text.bubble",
         isOn: coordinator.binding(\.keepTranscriptAfterSwitch)
       )
-      if DictationPanelAccess.isBundled {
-        RowDivider(leading: 54)
-        let title = L("听写面板", "Dictation Input Panel")
-        SettingRow(title: title, detail: panelDetail, icon: "keyboard") {
-          if coordinator.dictationPanel == .updateRequired {
-            Button(L("更新", "Update")) { Task { await coordinator.setDictationPanel(true) } }
-              .controlSize(.small)
-          }
-          Toggle(title, isOn: Binding(get: { coordinator.dictationPanel.enabled }, set: { enabled in
-            Task { await coordinator.setDictationPanel(enabled) }
-          }))
-          .toggleStyle(.switch).controlSize(.small).labelsHidden()
-        }
-        .disabled(coordinator.isRecording || coordinator.isProcessing || coordinator.changingIcon)
-      }
-      if DictationFocusAccess.supported {
-        RowDivider(leading: 54)
-        SettingRow(title: DictationFocusAccess.permissionName, detail: focusDetail, icon: "scope") {
-          if coordinator.settings.assistDictationFocus {
-            Button(L("管理…", "Manage…")) { DictationFocusAccess.openSettings() }
-              .controlSize(.small)
-          }
-          Toggle(DictationFocusAccess.permissionName, isOn: Binding(get: { coordinator.settings.assistDictationFocus }, set: { enable in
-            if enable {
-              scope = DictationFocusAccess.scope()
-              if scope == .none { requestingFocus = true; return }
-            }
-            returningFromSettings = false
-            coordinator.updateSettings { $0.assistDictationFocus = enable }
-          }))
-          .toggleStyle(.switch).controlSize(.small).labelsHidden()
-        }
-      }
     }
-    .onAppear(perform: refresh)
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
-    .alert(L("允许小飞鼠检查输入焦点？", "Allow Momonga to check input focus?"), isPresented: $requestingFocus) {
-      if #available(macOS 27.3, *) {
-        Button(L("选择 App…", "Choose Apps…")) { authorize(all: false) }
-        Button(L("所有 App…", "All Apps…")) { authorize(all: true) }
-      } else {
-        Button(L("打开系统设置…", "Open System Settings…")) { authorize(all: true) }
-      }
-      Button(L("取消", "Cancel"), role: .cancel) {}
-    } message: {
-      let name = DictationFocusAccess.permissionName
-      Text(L("在「隐私与安全性」的「\(name)」中添加小飞鼠。此权限允许读取和控制获准的 App。小飞鼠仅用这项权限检查焦点，不通过它读取正文。关闭此功能后，可在系统设置中撤销授权。",
-             "Add Momonga under Privacy & Security → \(name). This allows reading and controlling approved apps. Momonga uses this permission only to check focus. Revoke access in System Settings."))
-    }
-    .alert(L("听写面板", "Dictation Input Panel"), isPresented: Binding(
-      get: { coordinator.dictationPanelError != nil }, set: { if !$0 { coordinator.dictationPanelError = nil } }
-    )) {
-      Button(L("好", "OK")) {}
-    } message: { Text(coordinator.dictationPanelError ?? "") }
   }
 }
 
@@ -241,32 +117,10 @@ struct DiagnosticPermission: Identifiable {
   let id = UUID()
   let endpoint: URL
 
-  func feedbackMessage(sharing: Bool) -> String {
+  var feedbackMessage: String {
     let host = endpoint.host ?? ""
-    let scope = sharing
-      ? L("自动分享已开启，记录可包含目标 App 标识和输入法事件。",
-          "Automatic sharing is on. Events may include target app IDs and input method activity.")
-      : L("仅附主程序的脱敏记录，不含目标 App 标识和输入法事件。本次发送不会开启自动分享。",
-          "Only redacted activity from the main app is included. No target app IDs or input method events. Automatic sharing stays off.")
-    return L("报告包含系统与应用信息、最近两分钟的操作记录，以及语音时长和停顿统计，不含输入内容或录音。\(scope)\n\n发送至 \(host)，最多保留 14 天。",
-             "Includes system and app details, two minutes of activity, speech duration and pause counts. No text, transcripts or recordings. \(scope)\n\nSent to \(host) and kept for up to 14 days.")
-  }
-
-  var message: String {
-    let host = endpoint.host ?? ""
-    return L("""
-      小飞鼠会把最近两分钟的操作和故障发送给开发者（\(host)），用于排查问题和改进体验。使用时约每两分钟发送一次，遇到故障会提前发送。
-
-      包含系统与小飞鼠版本、芯片类型、输入目标应用标识、拼音方案、听写服务和状态、操作顺序、耗时和错误类型。语音只统计录音时长、停顿次数和总时长。
-
-      不含按键、拼音、候选词、输入文字、听写原文、录音或密钥。可随时关闭，已发送的日志最多保留 14 天。
-      """, """
-      Momonga sends the last two minutes of activity and errors to the developers (\(host)) to diagnose problems and improve the app. Reports are sent about every two minutes during use and sooner on failure.
-
-      Reports include macOS and app versions, CPU architecture, target app IDs, pinyin scheme, dictation service and state, event order, timing and error types. Audio statistics cover duration, pause count and total pause time only.
-
-      No keystrokes, pinyin, candidates, typed text, transcripts, audio or credentials. Turn off anytime. Reports are retained for up to 14 days.
-      """)
+    return L("报告包含系统与应用信息、最近两分钟的脱敏操作记录，以及语音时长和停顿统计，不含输入内容、录音或其他 App 的标识。只在你点按「发送报告」时发送这一份。\n\n发送至 \(host)，最多保留 14 天。",
+             "Includes system and app details, two minutes of redacted activity, speech duration and pause counts. No text, recordings or other apps’ IDs. Only this report is sent, when you click Send Report.\n\nSent to \(host) and kept for up to 14 days.")
   }
 }
 
@@ -305,6 +159,8 @@ final class DiagnosticFeedbackDraft {
   typealias Feedback = DiagnosticReport.Feedback
   var issue: Feedback.Issue?
   var frequency: Feedback.Frequency = .once
+  /// The user's own words, sent as the preview shows them. No field on the page fills it yet.
+  var details = ""
   private(set) var preview: ProductDiagnostics.FeedbackPreview?
   private(set) var receipt: UUID?
   private(set) var work: Task<Void, Never>?
@@ -345,7 +201,7 @@ final class DiagnosticFeedbackDraft {
   func prepare(using diagnostics: ProductDiagnostics) {
     guard let issue, work == nil, receipt == nil, preview == nil else { return }
     errorMessage = nil
-    let feedback = Feedback(issue: issue, frequency: frequency)
+    let feedback = Feedback(issue: issue, frequency: frequency, details: details)
     work = Task {
       let result = await diagnostics.previewFeedback(feedback)
       guard !Task.isCancelled else { return }
@@ -428,7 +284,7 @@ struct DiagnosticFeedbackSheet: View {
           }
           .disabled(draft.work != nil)
         }
-        Text(verbatim: request.feedbackMessage(sharing: diagnostics.enabled))
+        Text(verbatim: request.feedbackMessage)
           .font(.rowDetail).foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -472,31 +328,6 @@ struct DiagnosticFeedbackSheet: View {
     .presentationSizing(.fitted)
     .interactiveDismissDisabled(draft.work != nil)
     .onDisappear { draft.clearPreview() }
-    .onChange(of: diagnostics.enabled) { _, _ in
-      if draft.receipt == nil { draft.clearPreview() }
-    }
-  }
-}
-
-struct DiagnosticConsent: View {
-  let request: DiagnosticPermission
-  let enable: () -> Void
-  @Environment(\.dismiss) private var dismiss
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Label(L("分享使用日志和故障报告？", "Share usage and error reports?"), systemImage: "hand.raised")
-        .font(.headline)
-      Text(verbatim: request.message).fixedSize(horizontal: false, vertical: true)
-      HStack {
-        Spacer()
-        Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
-        Button(L("同意并开启", "Agree and Enable")) { enable(); dismiss() }
-          .buttonStyle(.borderedProminent)
-      }
-    }
-    .padding(22)
-    .frame(width: 430)
   }
 }
 

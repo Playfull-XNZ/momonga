@@ -20,6 +20,13 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   private var pendingAccessoryWork: DispatchWorkItem?
   private var transition = AccessoryTransition()
   private var windowCloseObserver: NSObjectProtocol?
+  private var quitCheck: Task<Void, Never>?
+  /// Launch tasks that must finish before a background launch may quit.
+  private var startupWork = 0
+  private var pendingTransaction: UUID?
+  private var launchedAtLogin = false
+  private var uninstalling = false
+  private static let loginQueue = DispatchQueue(label: "app.momonga.studio.login-item")
 
   private static var instanceLock: IMKEndpoint.InstanceLock = .unavailable
 
@@ -68,11 +75,17 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     app.run()
   }
 
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    launchedAtLogin = Self.isLoginItemLaunch()
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     let args = CommandLine.arguments
+    startupWork += 1
+    launchedAtLogin = launchedAtLogin || Self.isLoginItemLaunch()
 
     LocalASRAudio.cleanAbandonedFiles()
-    LaunchAgentHelper.refreshExecutablePathIfNeeded()
+    LoginItem().removeLegacyAgent()
 
     coordinator = DictationCoordinator()
     ProductDiagnostics.shared.record(.appStarted)
@@ -100,18 +113,33 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       .sink { _ in
         InputMethodSetup.shared.reconcile()
         updater.resumeSetup()
+        if InputMethodInstaller.lastRepair == .busy { Self.repairInputMethod() }
+        AppLifecycle.shared.refreshSwitchShortcut()
+        // The login item may have been changed in System Settings meanwhile.
+        Self.loginQueue.async {
+          let status = LoginItem.System.live.status()
+          Task { @MainActor in AppLifecycle.shared.loginItemChanged(status) }
+        }
       }
       .store(in: &cancellables)
     updater.resumeSetup()
+    // The update swapper installs both bundles itself and may still roll back.
+    let transaction = TrustedUpdate.transactionID(args)
+    if transaction == nil { Self.repairInputMethod() }
+    reviewUpdates(launchedBy: transaction)
     WanxiangUpdateManager.shared.restartBlocked = { [weak coordinator] in
       coordinator?.isBusyForRestart == true
         || NSApp.modalWindow != nil
         || QwenLocalModelManager.shared.activeInstallModelID != nil
         || AppleSpeechModelManager.shared.activeInstallLocaleID != nil
     }
-    coordinator.onRequestOpenHistory = { [weak self] in
-      self?.openMainWindow(page: .home)
+    coordinator.onRequestOpenPage = { [weak self] page in
+      self?.openMainWindow(page: page)
     }
+    let lifecycle = AppLifecycle.shared
+    lifecycle.uninstaller = Uninstaller()
+    lifecycle.prepareUninstall = { [weak self] in self?.prepareUninstall() }
+    lifecycle.finishUninstall = { [weak self] report in self?.finishUninstall(report) }
 
     setupMainMenu()
     L10n.shared.$revision
@@ -120,6 +148,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       .sink { [weak self] _ in
         self?.setupMainMenu()
         self?.window?.title = L("小飞鼠", "Momonga")
+        AppLifecycle.shared.refreshSwitchShortcut()
       }
       .store(in: &cancellables)
 
@@ -127,13 +156,12 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       self?.openMainWindow(page: page)
     }
     coordinator.$settings
-      .map(\.showMenuBarIcon)
+      .map(\.dictationEnabled)
       .removeDuplicates()
-      .sink { [weak self] show in
-        self?.menuBarController?.setVisible(show)
+      .sink { [weak self] enabled in
+        self?.dictationChanged(enabled)
       }
       .store(in: &cancellables)
-    menuBarController?.setVisible(coordinator.settings.showMenuBarIcon)
 
     DistributedNotificationCenter.default().addObserver(
       self,
@@ -187,8 +215,11 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
       .store(in: &cancellables)
 
-    if !TrustedUpdate.launchesInBackground(args) {
-      var page: StudioPage = .appearance
+    if transaction != nil {
+      // Continue where the update was started. The result appears once it commits.
+      openMainWindow(page: .general)
+    } else if !TrustedUpdate.launchesInBackground(args) && !launchedAtLogin {
+      var page = Self.firstPage
       if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let p = StudioPage(rawValue: args[i + 1]) {
         page = p
       }
@@ -200,6 +231,123 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       claimMenuToggle(args[index + 1])
     }
     TrustedUpdate.acknowledgeLaunch()
+    startupWork -= 1
+    // A background launch with dictation off has nothing left to do once its work is done.
+    quitWhenIdle()
+  }
+
+  /// Dictation is the only reason to keep running in the background. It brings the menu bar
+  /// icon and the login item with it. Turning it off with no window open quits the app.
+  private func dictationChanged(_ enabled: Bool) {
+    menuBarController?.setVisible(Residency.showsMenuBarIcon(dictation: enabled))
+    AppLifecycle.shared.dictationChanged(enabled)
+    Self.loginQueue.async {
+      let status = LoginItem().follow(dictation: enabled)
+      Task { @MainActor in AppLifecycle.shared.loginItemChanged(status) }
+    }
+    if !enabled { quitWhenIdle() }
+  }
+
+  private var residency: Residency {
+    Residency(dictation: coordinator?.settings.dictationEnabled == true,
+              windowOpen: hasOpenWindow, unfinishedWork: hasUnfinishedWork)
+  }
+
+  private var hasOpenWindow: Bool {
+    NSApp.modalWindow != nil || window?.isVisible == true || window?.isMiniaturized == true
+      || NSApp.windows.contains { $0 !== window && $0.isVisible && !$0.isMiniaturized && !$0.isSheet && $0.level == .normal }
+  }
+
+  /// Work that quitting would lose or leave half done.
+  private var hasUnfinishedWork: Bool {
+    let updater = WanxiangUpdateManager.shared
+    let downloading = updater.packageStates.values.contains { if case .fetching = $0 { true } else { false } }
+    return uninstalling || startupWork > 0 || pendingTransaction != nil || InputMethodInstaller.repairing != nil
+      || updater.isBusy || updater.waitingForIdle || downloading
+      || QwenLocalModelManager.shared.activeInstallModelID != nil
+      || AppleSpeechModelManager.shared.activeInstallLocaleID != nil
+      || coordinator?.isBusyForRestart == true
+  }
+
+  /// With dictation off, quit once no window is open and nothing is left to finish.
+  private func quitWhenIdle() {
+    guard quitCheck == nil else { return }
+    quitCheck = Task { @MainActor [weak self] in
+      while let self, !Task.isCancelled {
+        switch self.residency.next {
+        case .stay:
+          self.quitCheck = nil
+          return
+        case .wait:
+          try? await Task.sleep(for: .seconds(1))
+        case .quit:
+          self.quitCheck = nil
+          NSApp.terminate(nil)
+          return
+        }
+      }
+    }
+  }
+
+  /// Stop everything that could write files while they are being removed.
+  private func prepareUninstall() -> String? {
+    if WanxiangUpdateManager.shared.isBusy {
+      return L("正在更新，更新完成后再卸载。", "An update is in progress. Uninstall once it finishes.")
+    }
+    uninstalling = true
+    quitCheck?.cancel()
+    quitCheck = nil
+    coordinator.prepareForTermination()
+    QwenLocalModelManager.shared.cancelInstall()
+    QwenMLXWorkerManager.shared.unloadSynchronously()
+    menuBarController?.setVisible(false)
+    return nil
+  }
+
+  private func finishUninstall(_ report: Uninstaller.Report) {
+    if !report.failures.isEmpty {
+      let alert = NSAlert()
+      alert.messageText = L("小飞鼠已卸载，还有几项没能删除", "Momonga is uninstalled, but a few items are left")
+      alert.informativeText = report.failures.joined(separator: "\n")
+      alert.addButton(withTitle: L("退出", "Quit"))
+      alert.runModal()
+    }
+    NSApp.terminate(nil)
+  }
+
+  /// macOS marks the launch event of an app it opens as a login item.
+  private static func isLoginItemLaunch() -> Bool {
+    let event = NSAppleEventManager.shared().currentAppleEvent
+    return event?.eventID == kAEOpenApplication
+      && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+  }
+
+  /// Clear what earlier updates left behind and show how the last one went, once.
+  /// After the swapper launched this version, wait until it commits before saying so.
+  private func reviewUpdates(launchedBy transaction: UUID?) {
+    startupWork += 1
+    pendingTransaction = transaction
+    Task { @MainActor [weak self] in
+      let restored = await Task.detached(priority: .utility) { AppUpdate.sweep(except: transaction) }.value
+      if let restored { self?.showUpdateOutcome(restored) }
+      self?.startupWork -= 1
+      guard let transaction else { return }
+      // Quitting before the swapper commits would roll the update back.
+      if let updated = await AppUpdate.awaitTransaction(transaction) { self?.showUpdateOutcome(updated) }
+      Self.repairInputMethod()
+      self?.pendingTransaction = nil
+    }
+  }
+
+  private func showUpdateOutcome(_ outcome: AppUpdate.Outcome) {
+    AppLifecycle.shared.show(outcome)
+    openMainWindow(page: .general)
+  }
+
+  /// Replace an installed input method that does not match this app, for example after
+  /// the new app was dragged over an older one. A running copy is quit at a quiet moment.
+  private static func repairInputMethod() {
+    InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -241,7 +389,12 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
   private func claimMenuToggle(_ raw: String) {
     guard let id = UUID(uuidString: raw) else { return }
+    startupWork += 1
     Task { @MainActor [weak self] in
+      defer {
+        self?.startupWork -= 1
+        self?.quitWhenIdle()
+      }
       guard let self, let coordinator = self.coordinator, !coordinator.applyingConfiguration,
             await IMKBridgeClient.claimMenuToggle(id), !coordinator.applyingConfiguration else { return }
       if !coordinator.settings.dictationEnabled && AudioRecorder.authorizationStatus() != .authorized {
@@ -257,7 +410,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   func openMainWindow(page: StudioPage?) {
     guard coordinator != nil else { return }
     ProductDiagnostics.shared.record(.settingsOpen)
-    if let page { nav.selection = page }
+    quitCheck?.cancel()
+    quitCheck = nil
+    if let page { nav.selection = page } else if window == nil { nav.selection = Self.firstPage }
     transition = AccessoryTransition()
     pendingAccessoryWork?.cancel()
     pendingAccessoryWork = nil
@@ -283,6 +438,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
   }
 
+  /// The window opens on the input page, which leads with the input method's status.
+  private static let firstPage = StudioPage.inputMethod
   private static let defaultWindowSize = NSSize(width: 980, height: 680)
   private static let minWindowSize = NSSize(width: 780, height: 540)
 
@@ -355,6 +512,15 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       let ready = self.windowsAllowAccessory
+      if ready {
+        switch self.residency.next {
+        case .quit:
+          NSApp.terminate(nil)
+          return
+        case .wait: self.quitWhenIdle()
+        case .stay: break
+        }
+      }
       let target = self.previousFrontmostApp
       let action = self.transition.close(ready: ready, active: NSApp.isActive, canReturn: target?.isTerminated == false)
       switch action {
@@ -382,6 +548,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   func windowWillClose(_ notification: Notification) {
     guard (notification.object as? NSWindow) === window else { return }
     nav.logoCinema.finish()
+    AppLifecycle.shared.dismissUpdateOutcome()
     scheduleAccessoryTransitionIfNoVisibleWindows()
   }
 
@@ -453,7 +620,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 }
 
-// MARK: - Optional Minimalist Menu Bar Controller (OFF by default)
+// MARK: - Menu Bar Controller (shown while dictation is on)
 
 @MainActor
 private final class OptionalMenuBarController: NSObject, NSMenuDelegate {

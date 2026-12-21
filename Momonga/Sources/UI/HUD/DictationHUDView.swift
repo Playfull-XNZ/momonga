@@ -18,6 +18,12 @@ struct DictationHUDView: View {
   var body: some View {
     VStack(spacing: 0) {
       Spacer(minLength: 0)
+      if let notice = vm.notice, pillMode != nil {
+        HUDNotice(text: notice, appearance: vm.appearance)
+          .padding(.bottom, 8)
+          .opacity(vm.isPresented ? 1 : 0)
+          .transition(.opacity)
+      }
       Group {
         if let mode = pillMode {
           VoicePill(mode: mode, appearance: vm.appearance, isPresented: vm.isPresented)
@@ -43,7 +49,8 @@ struct DictationHUDView: View {
             onCopy: { vm.copyFallback(id: id) },
             onRetry: { vm.onFallbackAction?(.retry, id) },
             onHistory: { vm.onFallbackAction?(.history, id) },
-            onDismiss: { vm.onFallbackAction?(.dismiss, id) }
+            onDismiss: { vm.onFallbackAction?(.dismiss, id) },
+            onErrorClick: { vm.onErrorClick?(id) }
           )
           .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
             if case .fallback(let current, _, _, _, _, _, _) = vm.state, current == id,
@@ -206,6 +213,25 @@ private struct VoicePill: View {
   }
 }
 
+/// A short line above the pill, such as which microphone stands in for the chosen one.
+private struct HUDNotice: View {
+  let text: String
+  let appearance: CandidateAppearance
+
+  var body: some View {
+    Text(text)
+      .font(.system(size: 12, weight: .medium))
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      .truncationMode(.middle)
+      .padding(.horizontal, 12)
+      .frame(height: 26)
+      .frame(maxWidth: HUDMetrics.maxPillWidth)
+      .hudGlass(RoundedRectangle(cornerRadius: appearance.cornerRadius(for: 26), style: .circular),
+                appearance: appearance, shadowRadius: 10, shadowY: 4)
+  }
+}
+
 private struct HandsFreeBadge: View {
   let seconds: Int
 
@@ -362,6 +388,7 @@ private struct FallbackCard: View {
   let onRetry: () -> Void
   let onHistory: () -> Void
   let onDismiss: () -> Void
+  let onErrorClick: () -> Void
   @State private var copy: FallbackCopyAction
   @State private var hoverRetry = false
   @Environment(\.colorScheme) private var scheme
@@ -378,7 +405,8 @@ private struct FallbackCard: View {
     onCopy: @escaping () -> Bool,
     onRetry: @escaping () -> Void,
     onHistory: @escaping () -> Void,
-    onDismiss: @escaping () -> Void
+    onDismiss: @escaping () -> Void,
+    onErrorClick: @escaping () -> Void
   ) {
     self.appearance = appearance
     self.id = id
@@ -391,6 +419,7 @@ private struct FallbackCard: View {
     self.onRetry = onRetry
     self.onHistory = onHistory
     self.onDismiss = onDismiss
+    self.onErrorClick = onErrorClick
     self._copy = State(initialValue: FallbackCopyAction(alreadyCopied: alreadyCopied))
   }
 
@@ -482,6 +511,8 @@ private struct FallbackCard: View {
     .frame(width: HUDMetrics.cardWidth)
     .hudGlass(cardShape, appearance: appearance, shadowRadius: 10, shadowY: 4)
     .contentShape(cardShape)
+    // Only a failure card that names its fix receives clicks; the panel passes the rest through.
+    .gesture(isError ? TapGesture().onEnded(onErrorClick) : nil)
   }
 }
 

@@ -21,6 +21,14 @@ final class SquirrelDictationBridge {
     enum EditorHistory { case none, transient, established }
     var history = EditorHistory.none
     var initialPanelBundle: String?
+    // Set when the user leaves the app. Afterwards only the field where the
+    // dictation started may receive the text.
+    var leftDetail: String?
+    private weak var origin: SquirrelInputController?
+    private var originClientID: ObjectIdentifier?
+    // Another app may hold Secure Input for minutes. Cleared once the flag is
+    // seen off, so a later change counts as the target's own.
+    var secureBeforeStart = false
     func isTargetEditor(_ bundle: String) -> Bool {
       bundle == expectedClientBundle || bundle == "com.apple.WebKit.WebContent"
     }
@@ -32,9 +40,6 @@ final class SquirrelDictationBridge {
     var boundFromFreshActivation = false
     var checkedEditability = false
     var preInsertRebinds = 0
-    #if MOMONGA_PALETTE_PILOT
-    var palette: PaletteRelay?
-    #endif
     var prepared = false
     var controllerPrepared = false
     var previewing = false
@@ -62,12 +67,27 @@ final class SquirrelDictationBridge {
       controller === candidate && clientID == candidate.dictationClientIdentity
     }
 
+    func remember(_ controller: SquirrelInputController) {
+      origin = controller
+      originClientID = controller.dictationClientIdentity
+    }
+
+    func isOrigin(_ candidate: SquirrelInputController) -> Bool {
+      originClientID != nil && origin === candidate && originClientID == candidate.dictationClientIdentity
+    }
+
+    func leave(_ detail: String) -> String {
+      if leftDetail == nil { leftDetail = detail }
+      return leftDetail ?? detail
+    }
+
     func bind(_ controller: SquirrelInputController, freshActivation: Bool = false) {
       history = .established
       self.controller = controller
       clientID = controller.dictationClientIdentity
       boundFromFreshActivation = freshActivation
       controllerPrepared = false
+      remember(controller)
     }
 
     // A disappearing mark may be the last event before the user stops speaking.
@@ -123,9 +143,6 @@ final class SquirrelDictationBridge {
   private var activationObserver: NSObjectProtocol?
   private var diagnosticsObserver: NSObjectProtocol?
   private var diagnostics: TraceBuffer?
-  #if MOMONGA_PALETTE_PILOT
-  private var paletteSessions: [UUID: (expires: TimeInterval, receipt: PaletteRelay.Receipt)] = [:]
-  #endif
   private var latestPrepare: TimeInterval = 0
   private var session: Session?
   // A lost editor must remain distinguishable from a cold helper restart:
@@ -135,6 +152,7 @@ final class SquirrelDictationBridge {
     didSet { activatedClientID = activeController?.dictationClientIdentity }
   }
   private var activatedClientID: ObjectIdentifier?
+  private var lastAppActivationUptime: TimeInterval = 0
   private var transitionGraceUntil: TimeInterval = 0
   private var lastActivationUptime: TimeInterval = 0
   private var activationCallback: ((SquirrelInputController?) -> Void)?
@@ -197,6 +215,20 @@ final class SquirrelDictationBridge {
     #else
     return IsSecureEventInputEnabled()
     #endif
+  }
+
+  // macOS never lets an input method serve a secure field. A flag that was
+  // already on while this input method serves the target belongs to another
+  // app. Without a served client, or after any change, the flag decides.
+  private func isSecureInput(for s: Session) -> Bool {
+    guard isSecureInput() else {
+      s.secureBeforeStart = false
+      return false
+    }
+    guard s.secureBeforeStart, let live = activeController, live.hasActiveClient,
+          s.controller == nil || s.isBound(to: live),
+          currentInputSourceID()?.hasPrefix(Self.momongaPrefix) == true else { return true }
+    return false
   }
 
   // Main queue only. No client queries, preference reads or I/O while typing.
@@ -266,23 +298,22 @@ final class SquirrelDictationBridge {
     diagnostics.append(kind, bundle: bundle)
   }
 
+  private func accepts(_ controller: SquirrelInputController, for s: Session, freshActivation: Bool) -> Bool {
+    (s.leftDetail == nil || s.isOrigin(controller))
+      && matchesClient(controller.activeClientBundleID, for: s, freshActivation: freshActivation)
+  }
+
   private func matchesClient(_ bundle: String, for s: Session, freshActivation: Bool) -> Bool {
     if let panel = s.initialPanelBundle {
       return bundle == panel && s.controller === activeController && s.clientID != nil
         && s.clientID == activeController?.dictationClientIdentity
     }
-    if Self.isPanel(bundle) { return false }
     if s.hostPolicy == .webKit { return s.isTargetEditor(bundle) }
-    return clientBundleMatchesRequest(bundle, expected: s.expectedClientBundle,
-                                      expectedPID: s.request.pid, freshActivation: freshActivation)
+    return clientBundleMatchesRequest(bundle, for: s, freshActivation: freshActivation)
   }
 
-  private func clientBundleMatchesRequest(
-    _ clientBundle: String,
-    expected: String,
-    expectedPID: pid_t,
-    freshActivation: Bool
-  ) -> Bool {
+  private func clientBundleMatchesRequest(_ clientBundle: String, for s: Session, freshActivation: Bool) -> Bool {
+    let expected = s.expectedClientBundle
     guard !expected.isEmpty else { return false }
 
     if clientBundle == "com.apple.UserNotificationCenter" || clientBundle == "com.apple.controlcenter" {
@@ -293,7 +324,7 @@ final class SquirrelDictationBridge {
     }
 
     if clientBundle.isEmpty {
-      guard freshActivation, !isSecureInput(), let front = frontmostTarget(), front.pid == expectedPID else {
+      guard freshActivation, !isSecureInput(for: s), let front = frontmostTarget(), front.pid == s.request.pid else {
         return false
       }
       return true
@@ -315,11 +346,6 @@ final class SquirrelDictationBridge {
     return false
   }
 
-  private static func isPanel(_ bundle: String) -> Bool {
-    bundle == "com.apple.appkit.xpc.openAndSavePanelService" || bundle == "com.apple.ViewBridgeAuxiliary"
-      || bundle == "com.apple.Spotlight"
-  }
-
   func start() {
     guard !started else {
       if listener == nil && listenerRetryWork == nil {
@@ -328,7 +354,6 @@ final class SquirrelDictationBridge {
       return
     }
     started = true
-    IMKEndpoint.removeLegacyFiles()
     #if !IMK_BRIDGE_TESTS
     diagnosticsObserver = DistributedNotificationCenter.default().addObserver(
       forName: IMKRequest.diagnosticsChanged, object: nil, queue: .main
@@ -339,7 +364,7 @@ final class SquirrelDictationBridge {
       ) { [weak self] note in
         guard let self,
               let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        self.recordActivation(pid: app.processIdentifier, bundle: app.bundleIdentifier, active: app.isActive)
+        self.appDidActivate(pid: app.processIdentifier, bundle: app.bundleIdentifier, active: app.isActive)
       }
     }
     #endif
@@ -350,11 +375,13 @@ final class SquirrelDictationBridge {
   private static let sessionLifetime: TimeInterval = 600
 
   // A notification queued before prepare can arrive after the session starts.
-  private func recordActivation(pid: pid_t, bundle: String?, active: Bool,
-                                now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+  // The user may come back to the same field before the text is ready.
+  private func appDidActivate(pid: pid_t, bundle: String?, active: Bool,
+                              now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    lastAppActivationUptime = now
     guard let s = session, pid != s.request.pid else { return }
     if now - s.request.issued < 0.12, !active, frontmostTarget()?.pid == s.request.pid { return }
-    s.focusLostDetail = "focus_lost_workspace(\(bundle ?? "pid_\(pid)"))"
+    _ = s.leave("focus_lost_workspace(\(bundle ?? "pid_\(pid)"))")
     s.losePreview()
   }
 
@@ -402,12 +429,9 @@ final class SquirrelDictationBridge {
     }
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
-    #if MOMONGA_PALETTE_PILOT
-    if session?.palette != nil { return activeController === controller }
-    #endif
     if let s = session, !s.inserting, focusFailure(s) == nil,
        let id = controller.dictationClientIdentity,
-       matchesClient(controller.activeClientBundleID, for: s, freshActivation: true),
+       accepts(controller, for: s, freshActivation: true),
        session === s, activeController === controller, controller.dictationClientIdentity == id {
       if !s.isBound(to: controller) {
         s.handOff(to: controller)
@@ -428,15 +452,12 @@ final class SquirrelDictationBridge {
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
 
-    #if MOMONGA_PALETTE_PILOT
-    if session?.palette != nil { return }
-    #endif
     if let s = session {
       let replaced = s.clientID != nil && !s.isBound(to: controller)
       if s.inserting {
         if replaced { s.focusLostDetail = "focus_lost_inserting" }
       } else if replaced {
-        if focusFailure(s) == nil, matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
+        if focusFailure(s) == nil, accepts(controller, for: s, freshActivation: true) {
           s.handOff(to: controller)
         } else {
           s.handOff(to: nil)
@@ -444,7 +465,7 @@ final class SquirrelDictationBridge {
           recordBindingLoss(s)
         }
       } else if s.clientID == nil, (s.request.switchNow || s.committing), activationCallback == nil,
-                focusFailure(s) == nil, matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
+                focusFailure(s) == nil, accepts(controller, for: s, freshActivation: true) {
         s.bind(controller, freshActivation: true)
       }
 
@@ -452,17 +473,19 @@ final class SquirrelDictationBridge {
       if activationCallback != nil {
         if focusFailure(s) != nil {
           completeActivation(nil)
-        } else if matchesClient(controller.activeClientBundleID, for: s, freshActivation: true) {
+        } else if accepts(controller, for: s, freshActivation: true) {
           scheduleSettledActivation(controller, for: s)
         }
       }
     }
   }
 
-  // Losing the editor proxy alone is recoverable. Only a lost session,
-  // secure input or a changed foreground target prevents a new binding.
+  // Losing the editor proxy alone is recoverable. A lost session or Secure
+  // Input prevents a new binding. After leaving the app, only the original
+  // field may be bound again.
   private func recordBindingLoss(_ s: Session) {
-    if s.focusLostDetail == nil { s.focusLostDetail = localFocusFailure(s)?.detail }
+    guard s.focusLostDetail == nil, let failure = localFocusFailure(s), failure.detail != s.leftDetail else { return }
+    s.focusLostDetail = failure.detail
   }
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
@@ -554,9 +577,6 @@ final class SquirrelDictationBridge {
     guard session === s else { return }
     if s.focusLost { lastLostSession = s.request.session }
     session = nil
-    #if MOMONGA_PALETTE_PILOT
-    s.palette?.cancel(s.request.session)
-    #endif
     // A reply or setMarkedText can synchronously prepare another session.
     // Publish the return source before either callback can take ownership.
     if s.ownedSource != nil, !s.previousSource.isEmpty { pendingRestore = s }
@@ -567,7 +587,7 @@ final class SquirrelDictationBridge {
     s.deferredCommit = nil
     if let pending = s.pendingReply {
       s.pendingReply = nil
-      if isSecureInput() {
+      if isSecureInput(for: s) {
         pending(.failure("secure_input", detail: "secure_input_os"))
       } else if s.inserting {
         pending(.failure("insert_unconfirmed", detail: "session_ended_after_write"))
@@ -604,13 +624,13 @@ final class SquirrelDictationBridge {
 
   private func localFocusFailure(_ s: Session) -> (reason: String, detail: String)? {
     guard session === s else { return ("focus_changed", "session_replaced") }
-    if isSecureInput() { return ("secure_input", "secure_input_os") }
+    if isSecureInput(for: s) { return ("secure_input", "secure_input_os") }
     if let detail = s.focusLostDetail { return ("focus_changed", detail) }
     guard let target = frontmostTarget(), target.pid > 0, target.pid == s.request.pid else {
-      return ("focus_changed", "front_pid_mismatch")
+      return ("focus_changed", s.leave("front_pid_mismatch"))
     }
     guard !target.bundle.isEmpty, target.bundle == s.request.bundle else {
-      return ("focus_changed", "front_bundle_mismatch")
+      return ("focus_changed", s.leave("front_bundle_mismatch"))
     }
     return nil
   }
@@ -623,8 +643,7 @@ final class SquirrelDictationBridge {
     if let failure = localFocusFailure(s) { return failure }
     if let controller {
       guard controller === activeController else { return ("focus_changed", "controller_not_active") }
-      guard controller.hasActiveClient else { return ("focus_changed", "controller_no_client") }
-      guard let id = controller.dictationClientIdentity else { return ("focus_changed", "controller_no_identity") }
+      guard let id = controller.dictationClientIdentity else { return ("focus_changed", "controller_no_client") }
       let clientBundle: String
       if let cached = controller.cachedClientBundleID, !cached.isEmpty {
         clientBundle = cached
@@ -642,6 +661,7 @@ final class SquirrelDictationBridge {
       if let bound = s.clientID, bound != id || controller !== s.controller {
         return ("focus_changed", "bound_client_mismatch")
       }
+      if let left = s.leftDetail, !s.isOrigin(controller) { return ("focus_changed", left) }
     }
     return nil
   }
@@ -654,83 +674,6 @@ final class SquirrelDictationBridge {
     focusFailureWithDetail(s, controller, freshActivation: freshActivation)?.reason
   }
 
-  #if MOMONGA_PALETTE_PILOT
-  // A stale commit can arrive after an earlier focus failure retired the
-  // session. Preserve uncertainty across that boundary without retaining text.
-  private func paletteReply(_ request: IMKRequest, _ reply: @escaping Reply) -> Reply {
-    guard request.operation == .commit, let record = paletteSessions[request.session] else { return reply }
-    return { [weak self] result in
-      if !result.ok && (result.reason == "secure_input" || self?.isSecureInput() == true) {
-        reply(.failure("secure_input"))
-      } else if !result.ok && result.reason != "insert_unconfirmed" && record.receipt.needsConfirmation {
-        reply(.failure("insert_unconfirmed", detail: "palette_draft_interrupted"))
-      } else {
-        reply(result)
-      }
-    }
-  }
-
-  // Select the writer once. A connection loss after a possible write
-  // cannot be recovered by switching keyboards and trying again.
-  private func relay(_ req: IMKRequest, for s: Session, socket: IMKSocket, reply: @escaping Reply) {
-    if req.operation == .restore && s.inserting {
-      // The matching session still owns the in-flight hop. Shut it down
-      // before acknowledging cancellation, even while the palette is busy.
-      end(s)
-      reply(IMKReply())
-      return
-    }
-    guard let palette = s.palette, session === s, !s.committing,
-          s.prepared || req.operation == .prepare || req.operation == .restore else {
-      reply(.failure("focus_changed", detail: "palette_session"))
-      return
-    }
-    guard focusFailure(s) == nil, currentInputSourceID() == s.initialSource else {
-      let reason = isSecureInput() ? "secure_input" : "focus_changed"
-      end(s)
-      reply(.failure(reason, detail: "palette_target_changed"))
-      return
-    }
-    var forwarded = req
-    forwarded.paletteSource = s.initialSource
-    if req.operation == .commit || req.operation == .restore {
-      s.committing = true
-      s.inserting = req.operation == .commit
-    }
-    palette.forward(forwarded, caller: socket) { [weak self] response in
-      guard let self else { return }
-      let commit = req.operation == .commit
-      guard self.session === s, self.focusFailure(s) == nil, self.currentInputSourceID() == s.initialSource,
-            req.valid, socket.connected else {
-        // The companion cancels outstanding preview reads when it submits
-        // the final. That cancellation must not terminate the new commit.
-        if req.operation != .preview && req.operation != .refreshPreview { self.end(s) }
-        let reason = self.isSecureInput() ? "secure_input" : (commit ? "insert_unconfirmed" : "focus_changed")
-        reply(.failure(reason, detail: "palette_target_changed"))
-        return
-      }
-      if req.operation == .prepare {
-        guard response.ok, response.previousInputSource == s.initialSource else {
-          self.end(s)
-          reply(response.ok ? .failure("focus_changed", detail: "palette_source") : response)
-          return
-        }
-        s.prepared = true
-      } else if commit || req.operation == .restore {
-        if response.ok || response.reason == "insert_unconfirmed" {
-          s.palette = nil
-          palette.close()
-        }
-        self.end(s)
-        if commit && response.ok && response.reason != "inserted" {
-          reply(.failure("insert_unconfirmed", detail: "palette_receipt"))
-          return
-        }
-      }
-      reply(response)
-    }
-  }
-  #endif
 
   private func handle(_ req: IMKRequest, socket: IMKSocket, reply: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
@@ -759,13 +702,6 @@ final class SquirrelDictationBridge {
       return
     }
     if req.operation == .prepare {
-      #if MOMONGA_PALETTE_PILOT
-      paletteSessions = paletteSessions.filter { $0.value.expires > ProcessInfo.processInfo.systemUptime }
-      guard paletteSessions[req.session] == nil else {
-        reply(.failure("focus_changed", detail: "palette_session_used"))
-        return
-      }
-      #endif
       guard req.issued > latestPrepare else {
         reply(.failure("focus_changed", detail: "prepare_stale"))
         return
@@ -802,6 +738,7 @@ final class SquirrelDictationBridge {
 
       let s = Session(req, previousSource: inheritedSource ?? currentSource, initialSource: currentSource)
       if inheritedSource != nil { s.ownedSource = currentSource }
+      s.secureBeforeStart = isSecureInput()
       session = s
       let expiry = DispatchWorkItem { [weak self, weak s] in
         if let s { self?.end(s) }
@@ -813,27 +750,15 @@ final class SquirrelDictationBridge {
         reply(.failure(failure.reason, detail: failure.detail))
         return
       }
-      #if MOMONGA_PALETTE_PILOT
-      if req.useDictationPanel == true, s.ownedSource == nil, !currentSource.hasPrefix(Self.momongaPrefix),
-         let palette = PaletteRelay.open(for: currentSource) {
-        guard session === s, palette.ready else {
-          palette.close()
-          end(s)
-          reply(.failure("focus_changed", detail: "palette_inactive"))
-          return
-        }
-        paletteSessions[req.session] = (req.issued + Self.sessionLifetime + 5, palette.receipt)
-        s.palette = palette
-        relay(req, for: s, socket: socket, reply: reply)
-        return
-      }
-      #endif
-      // Sheets and Spotlight can leave the original app frontmost. Bind only
-      // the exact panel that was active before the microphone started.
+      // Spotlight, Raycast, sheets and other panels leave another app frontmost.
+      // Bind only the exact client that this input method served before the
+      // microphone started, and after the frontmost app became active.
       if currentSource.hasPrefix(Self.momongaPrefix), s.ownedSource == nil,
          let ctrl = activeController, ctrl.hasActiveClient,
-         let bundle = ctrl.cachedClientBundleID, Self.isPanel(bundle) {
+         case let bundle = ctrl.activeClientBundleID, !bundle.isEmpty,
+         !matchesClient(bundle, for: s, freshActivation: false) {
         guard let start = req.recordingStarted, start <= req.issued, lastActivationUptime <= start,
+              lastActivationUptime >= lastAppActivationUptime,
               let activatedClientID, ctrl.dictationClientIdentity == activatedClientID else {
           end(s)
           reply(.failure("focus_changed", detail: "panel_changed"))
@@ -846,7 +771,7 @@ final class SquirrelDictationBridge {
         if s.previousSource.hasPrefix(Self.momongaPrefix),
            recentRestore == nil,
            let ctrl = activeController, ctrl.hasActiveClient,
-           matchesClient(ctrl.activeClientBundleID, for: s, freshActivation: false) {
+           accepts(ctrl, for: s, freshActivation: false) {
           if let failure = focusFailureWithDetail(s, ctrl, freshActivation: false) {
             end(s)
             reply(.failure(failure.reason, detail: failure.detail))
@@ -854,7 +779,9 @@ final class SquirrelDictationBridge {
           }
           // Clear any active Rime preedit, but keep client binding deferred until commit so
           // transient IMK client re-activations in Safari WebKit or Electron do not drop focus.
+          // Remember the field in case the user leaves and comes back.
           s.history = .established
+          s.remember(ctrl)
           ctrl.prepareForDictation()
           guard self.session === s else {
             if req.valid && socket.connected {
@@ -880,16 +807,7 @@ final class SquirrelDictationBridge {
       return
     }
 
-    #if MOMONGA_PALETTE_PILOT
-    let reply = paletteReply(req, reply)
-    #endif
     guard let s = session else {
-      #if MOMONGA_PALETTE_PILOT
-      if paletteSessions[req.session] != nil {
-        reply(.failure("focus_changed", detail: "palette_session_used"))
-        return
-      }
-      #endif
       reply(.failure("focus_changed", detail: lastLostSession == req.session ? "target_retired" : "session_unknown"))
       return
     }
@@ -897,12 +815,6 @@ final class SquirrelDictationBridge {
       reply(.failure("focus_changed", detail: "session_mismatch"))
       return
     }
-    #if MOMONGA_PALETTE_PILOT
-    if s.palette != nil {
-      relay(req, for: s, socket: socket, reply: reply)
-      return
-    }
-    #endif
     if req.operation == .restore {
       end(s)
       reply(IMKReply())
@@ -916,12 +828,18 @@ final class SquirrelDictationBridge {
       reply(.failure("focus_changed", detail: "commit_already_in_flight"))
       return
     }
+    let previewing = req.operation == .preview || req.operation == .refreshPreview
     if let failure = focusFailureWithDetail(s) {
+      // Only the final commit decides whether the original field gets the text.
+      if previewing, failure.detail == s.leftDetail {
+        reply(IMKReply(reason: "preview_deferred"))
+        return
+      }
       end(s)
       reply(.failure(failure.reason, detail: failure.detail))
       return
     }
-    if req.operation == .preview || req.operation == .refreshPreview {
+    if previewing {
       preview(req, for: s, socket: socket, reply: reply)
       return
     }
@@ -944,7 +862,7 @@ final class SquirrelDictationBridge {
     // An IMK call can replace the editor without changing the app. Keep the
     // session for a final commit unless focus itself was lost.
     func deferPreview() {
-      if let failure = localFocusFailure(s) {
+      if let failure = localFocusFailure(s), failure.detail != s.leftDetail {
         end(s)
         reply(.failure(failure.reason, detail: failure.detail))
       } else {
@@ -982,7 +900,7 @@ final class SquirrelDictationBridge {
     if s.controller == nil,
        let ctrl = activeController,
        ctrl.hasActiveClient,
-       matchesClient(ctrl.activeClientBundleID, for: s, freshActivation: false),
+       accepts(ctrl, for: s, freshActivation: false),
        focusFailure(s, ctrl, freshActivation: false) == nil {
       s.bind(ctrl, freshActivation: false)
     }
@@ -1045,6 +963,12 @@ final class SquirrelDictationBridge {
       failAcquire(s, reason: "focus_changed", detail: "input_source_changed", reply: reply)
       return
     }
+    // After the user left the app, write only into the field where the
+    // dictation started. Never wait for, or switch to, another field.
+    if let left = s.leftDetail, !(activeController.map(s.isOrigin) ?? false) {
+      failAcquire(s, reason: "focus_changed", detail: left, reply: reply)
+      return
+    }
 
     if source.hasPrefix(Self.momongaPrefix) {
       if returnTarget(from: source) == nil, let live = matchingClient(s) {
@@ -1070,7 +994,7 @@ final class SquirrelDictationBridge {
 
   private func matchingClient(_ s: Session) -> SquirrelInputController? {
     guard let live = activeController, live.hasActiveClient,
-          matchesClient(live.activeClientBundleID, for: s, freshActivation: lastActivationUptime >= s.request.issued),
+          accepts(live, for: s, freshActivation: lastActivationUptime >= s.request.issued),
           live === activeController, session === s else { return nil }
     return live
   }
@@ -1149,7 +1073,8 @@ final class SquirrelDictationBridge {
           self.sendPendingReply(s, IMKReply(previousInputSource: s.previousSource), reply: reply)
           return
         }
-        let lost = s.history == .established || Self.isPanel(self.activeController?.cachedClientBundleID ?? "")
+        // Another client holding this input method is a change of target, not a missing editor.
+        let lost = s.history == .established || self.activeController?.hasActiveClient == true
         let failure = reason == .editable ? "non_editable" : lost ? "focus_changed" : "no_client"
         self.failAcquire(s, reason: failure, detail: "activation_timeout", reply: reply)
         return
@@ -1177,17 +1102,10 @@ final class SquirrelDictationBridge {
     reply(.failure(reason, detail: detail))
   }
 
-  private func completeCommitReply(
-    _ s: Session,
-    ok: Bool,
-    reason: String,
-    reasonDetail: String? = nil,
-    activationMs: Int,
-    reply: @escaping Reply
-  ) {
+  private func completeCommitReply(_ s: Session, ok: Bool, reason: String, reasonDetail: String?, reply: @escaping Reply) {
     s.pendingReply = nil
     end(s, deferRestore: true)
-    reply(IMKReply(ok: ok, reason: reason, reasonDetail: ok ? nil : reasonDetail, activationMs: activationMs))
+    reply(IMKReply(ok: ok, reason: reason, reasonDetail: ok ? nil : reasonDetail))
     guard pendingRestore === s else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak s] in
       guard let self, let s, self.pendingRestore === s else { return }
@@ -1245,10 +1163,9 @@ final class SquirrelDictationBridge {
       }
       s.controllerPrepared = true
     }
-    let activationMs = Int((ProcessInfo.processInfo.systemUptime - request.issued) * 1000)
     if request.operation == .prepare {
       s.prepared = true
-      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource, activationMs: activationMs), reply: reply)
+      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource), reply: reply)
       return
     }
 
@@ -1279,8 +1196,7 @@ final class SquirrelDictationBridge {
     case .sent(let anchor):
       // No transition from here can invoke insertText again.
       let acknowledge: () -> Void = { [weak self] in
-        self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
-                          allowNextTurn: policy == .standard)
+        self?.acknowledge(s, request, socket, reply, controller, anchor, allowNextTurn: policy == .standard)
       }
       if policy.acknowledgementDelay > 0 {
         DispatchQueue.main.asyncAfter(deadline: .now() + policy.acknowledgementDelay, execute: acknowledge)
@@ -1292,24 +1208,24 @@ final class SquirrelDictationBridge {
 
   private func acknowledge(
     _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply,
-    _ controller: SquirrelInputController, _ anchor: DictationWrite.Anchor, activationMs: Int, allowNextTurn: Bool
+    _ controller: SquirrelInputController, _ anchor: DictationWrite.Anchor, allowNextTurn: Bool
   ) {
     guard session === s else { return }
     let policy = s.hostPolicy
     let source = s.expectedSource
-    let confirmed = anchor.confirmed(by: controller, text: request.text, policy: policy) {
+    let receipt = anchor.receipt(by: controller, text: request.text, policy: policy) {
       // A manual source switch can precede its notification, even during
       // the synchronous calls to the editor. Never query a retired client.
       request.valid && socket.connected && self.focusFailure(s, controller) == nil
         && (policy != .webKit || self.currentInputSourceID() == source)
     }
     guard session === s else { return }
-    if allowNextTurn && !confirmed && request.valid && socket.connected && focusFailure(s, controller) == nil {
-      // Some clients publish the new selection after returning from insertText.
-      // Re-read only the evidence, once, without blocking or repeating the write.
-      DispatchQueue.main.async { [weak self] in
-        self?.acknowledge(s, request, socket, reply, controller, anchor, activationMs: activationMs,
-                          allowNextTurn: false)
+    if allowNextTurn && receipt != .arrived && request.valid && socket.connected && focusFailure(s, controller) == nil {
+      // Chromium and Electron publish the new selection only after their page
+      // handled the write. Re-read only the evidence, once, without blocking
+      // or repeating the write.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        self?.acknowledge(s, request, socket, reply, controller, anchor, allowNextTurn: false)
       }
       return
     }
@@ -1319,11 +1235,12 @@ final class SquirrelDictationBridge {
       end(s)
       return
     }
-    let secure = isSecureInput()
-    completeCommitReply(s, ok: confirmed && !secure,
-      reason: secure ? "secure_input" : confirmed ? "inserted" : "insert_unconfirmed",
-      reasonDetail: secure ? "secure_input_os" : "no_commit_evidence",
-      activationMs: activationMs, reply: reply)
+    // Only an answer that shows the text is missing warns the user.
+    let secure = isSecureInput(for: s)
+    let ok = !secure && (receipt == .arrived || receipt == .unverified)
+    completeCommitReply(s, ok: ok,
+      reason: secure ? "secure_input" : receipt == .arrived ? "inserted" : ok ? "inserted_unverified" : "insert_unconfirmed",
+      reasonDetail: secure ? "secure_input_os" : receipt.detail, reply: reply)
   }
 
   private func selectBestMomongaInputSource(preferred: String, borrowingFor s: Session? = nil) -> OSStatus {
@@ -1344,6 +1261,9 @@ final class SquirrelDictationBridge {
   #if IMK_BRIDGE_TESTS
   func testInjectRequest(_ request: IMKRequest, socket: IMKSocket, reply: @escaping (IMKReply) -> Void) {
     handle(request, socket: socket, reply: reply)
+  }
+  func testAppDidActivate(pid: pid_t, bundle: String) {
+    appDidActivate(pid: pid, bundle: bundle, active: true)
   }
   private func currentInputSourceID() -> String? { IMKTestEnvironment.currentSource }
   private func selectEnabledSource(_ ids: [String], borrowingFor s: Session? = nil) -> OSStatus {

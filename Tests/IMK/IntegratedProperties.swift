@@ -137,9 +137,17 @@ extension SquirrelDictationBridge {
     precondition(Self.sessionLifetime == 600)
     // A live client and a caret can outlast the edit. Never report a silent
     // rejection as delivered, reissue the write, or switch sources to recover.
-    for outcome in ["ignored", "detached", "cancelled", "secure", "replaced", "accepted", "delayed"] {
+    // An editor without usable read-back is not a rejection: Chromium updates
+    // the caret late, code editors move it, terminals do not report it.
+    for outcome in ["ignored", "detached", "cancelled", "secure", "replaced", "accepted", "delayed",
+                    "late", "elsewhere", "unsupported"] {
       reset()
       let field = IMKTextInput()
+      if outcome == "unsupported" {
+        field.selection = .empty
+        field.rect = NSRect(x: 20, y: 5, width: 1, height: 16)
+        field.documentLength = NSNotFound
+      }
       let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
       ctrl.activateServer(field)
       defer { field.hook = nil; ctrl.deactivateServer(field) }
@@ -159,6 +167,9 @@ extension SquirrelDictationBridge {
         case "replaced": replacement.activateServer(b)
         case "accepted": field.selection.location += text.utf16.count
         case "delayed": DispatchQueue.main.async { field.selection.location += text.utf16.count }
+        case "late":
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { field.selection.location += text.utf16.count }
+        case "elsewhere": field.selection = NSRange(location: 0, length: 0)
         default: break
         }
       }
@@ -169,10 +180,13 @@ extension SquirrelDictationBridge {
       let until = Date().addingTimeInterval(1)
       while responses.isEmpty && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
       precondition(responses.count == 1 && field.inserts == [text] && switches.isEmpty && !commit(id).ok)
-      let delivered = outcome == "accepted" || outcome == "delayed"
-      let expected = delivered ? "inserted" : outcome == "secure" ? "secure_input" : "insert_unconfirmed"
+      let unverified = outcome == "elsewhere" || outcome == "unsupported"
+      let delivered = unverified || ["accepted", "delayed", "late"].contains(outcome)
+      let expected = unverified ? "inserted_unverified" : delivered ? "inserted"
+        : outcome == "secure" ? "secure_input" : "insert_unconfirmed"
       precondition(responses[0].reason == expected && responses[0].ok == delivered,
                    "post-dispatch \(outcome): \(responses[0])")
+      precondition(outcome != "ignored" || responses[0].reasonDetail == "caret_unchanged")
     }
     reset()
     // A local IMK query runs a nested event loop. A repeat activation of the
@@ -918,7 +932,8 @@ extension SquirrelDictationBridge {
           let deadline = Date().addingTimeInterval(1)
           while replies.isEmpty && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
           precondition(replies.count == 1 && dispatches == 1 && bridge.session == nil)
-          let delivered = outcome == .accepted || outcome == .delayed
+          // Safari keeps the caret at the end but does not return the text.
+          let delivered = outcome == .accepted || outcome == .delayed || outcome == .unreadable
           let manualSwitch = outcome == .switchedBeforeRead || outcome == .switchedDuringRead
           if manualSwitch { precondition(IMKTestEnvironment.currentSource == Self.abcID) }
           let retained = manualSwitch || [.accepted, .delayed, .unreadable, .secureDuringRead].contains(outcome)
@@ -926,8 +941,9 @@ extension SquirrelDictationBridge {
           precondition(replies[0].ok == delivered,
                        "Safari dispatch did not prove delivery: \(outcome), \(mode)")
           let protected = outcome == .secure || outcome == .secureDuringRead
-          let expected = delivered ? "inserted" : protected ? "secure_input" : "insert_unconfirmed"
-          precondition(replies[0].reason == expected)
+          let expected = outcome == .unreadable ? "inserted_unverified" : delivered ? "inserted"
+            : protected ? "secure_input" : "insert_unconfirmed"
+          precondition(replies[0].reason == expected, "Safari \(outcome), \(mode): \(replies[0])")
           precondition(reads <= 1)
           for (index, result) in previews.enumerated() {
             let visible = showsPreview || (mode == .recovers && index > 0)
@@ -1015,9 +1031,11 @@ extension SquirrelDictationBridge {
         let token = preview(id)
         let same = flags & 1 != 0, active = flags & 2 != 0, front = flags & 4 != 0
         if !front { IMKTestEnvironment.target = (222, "test.other") }
-        bridge.recordActivation(pid: same ? 101 : 222, bundle: nil, active: active, now: current.request.issued + age)
-        precondition(current.focusLost == (!same && (age > 0.12 || active || !front)))
-        precondition(current.lostPreviewIDs == (current.focusLost ? [token] : []))
+        bridge.appDidActivate(pid: same ? 101 : 222, bundle: nil, active: active, now: current.request.issued + age)
+        // Leaving keeps the session in case the user returns to the original field.
+        let left = !same && (age > 0.12 || active || !front)
+        precondition((current.leftDetail != nil) == left && !current.focusLost)
+        precondition(current.lostPreviewIDs == (left ? [token] : []))
         current.expiry!.perform()
         precondition(bridge.session == nil && current.expiry == nil)
       }
@@ -1233,9 +1251,12 @@ extension SquirrelDictationBridge {
         if flags & 2 != 0 { IMKTestEnvironment.target = (target.0 + 1, target.1) }
       }
       let reply = send(IMKRequest(operation: .preview, session: id, text: "新稿"))
-      precondition(fresh.hook == nil && reply.ok == (flags == 0))
-      precondition(fresh.marks == ["原稿", flags == 0 ? "新稿" : ""] && fresh.inserts.isEmpty)
-      if flags != 0 { precondition(reply.reason == (flags & 1 != 0 ? "secure_input" : "focus_changed")) }
+      // Another process in front counts as leaving. The preview waits and
+      // only the final commit decides whether this field gets the text.
+      let away = flags == 2
+      precondition(fresh.hook == nil && reply.ok == (flags == 0 || away))
+      precondition(fresh.marks == (away ? ["原稿"] : ["原稿", flags == 0 ? "新稿" : ""]) && fresh.inserts.isEmpty)
+      if flags != 0 { precondition(reply.reason == (flags & 1 != 0 ? "secure_input" : "preview_deferred")) }
       controller.deactivateServer(fresh)
     }
     try bridge.checkFollowUp(original, replacement, a, b, reset: reset, prepare: prepare)
