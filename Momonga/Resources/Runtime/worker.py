@@ -67,7 +67,7 @@ if family == "qwen3ASR":
             import mlx.core as mx
             import mlx.nn as nn
             from qwen3_asr_mlx import Qwen3ASR
-            from qwen3_asr_mlx.config import ModelConfig, AudioEncoderConfig, TextDecoderConfig
+            from qwen3_asr_mlx.config import ModelConfig
             from qwen3_asr_mlx.encoder import AudioEncoder
             from qwen3_asr_mlx.decoder import TextDecoder
             from qwen3_asr_mlx.tokenizer import Tokenizer
@@ -90,13 +90,9 @@ if family == "qwen3ASR":
                             return self.embed_tokens.as_linear(h)
                         return h @ self.embed_tokens.weight.T
 
-                # The pinned 0.1.0 looks for the sizes at the top of config.json, but these models
-                # keep them in thinker_config. Its defaults are 1.7B's sizes, so 0.6B never loaded.
-                sizes = cfg_json.get("thinker_config", {})
-                config = ModelConfig(
-                    audio_encoder=AudioEncoderConfig.from_dict(sizes.get("audio_config", cfg_json)),
-                    text_decoder=TextDecoderConfig.from_dict(sizes.get("text_config", cfg_json)),
-                )
+                # These models keep their sizes in thinker_config. 0.1.0 read only the top of
+                # config.json and built 0.6B at 1.7B's sizes; 0.1.1 and later read thinker_config.
+                config = ModelConfig.from_pretrained(p)
                 raw = {}
                 for sf in sorted(p.glob("*.safetensors")):
                     raw.update(mx.load(str(sf)))
@@ -122,8 +118,8 @@ if family == "qwen3ASR":
                 model = Qwen3ASR(config, encoder, decoder, tokenizer)
             else:
                 model = Qwen3ASR.from_pretrained(model_path)
-            # The pinned qwen3-asr-mlx 0.1.0 has no `context`, and sending it failed every request.
-            # Decide once, so the personal words reach Qwen only through a parameter it names.
+            # qwen3-asr-mlx 0.1.0 had no `context`, and sending it failed every request (0.2.0 added
+            # it). Decide once, so the personal words reach Qwen only through a parameter it names.
             qwen_context = _names_keyword(model.transcribe, "context")
     except Exception as e:
         emit({"error": f"Failed to load local model: {e}"})

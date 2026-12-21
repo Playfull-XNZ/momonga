@@ -17,9 +17,10 @@ enum LocalMLXFamily: String, Codable, CaseIterable, Sendable {
 
   /// About what the family's runtime downloads the first time: uv, Python and the packages pinned
   /// in Runtime/<family>.txt. Settings add it to the model size before asking to download.
+  /// Qwen's figure is for macOS 26 and later, whose MLX Metal package is larger than macOS 15's.
   var runtimeDownloadBytes: Int64 {
     switch self {
-    case .qwen3ASR: return 90_000_000
+    case .qwen3ASR: return 140_000_000
     case .mlxWhisper: return 230_000_000
     }
   }

@@ -62,6 +62,10 @@ extension QwenLocalModelManager {
       try fm.createSymbolicLink(at: link, withDestinationURL: python)
       let verified = manager.venvDir(for: family).appendingPathComponent(".verified")
       let oldDigest = try UpdateArchive.sha256(LocalASRRuntime.resource(family.rawValue + ".txt"))
+      // A runtime built from another lock (2.0 pinned qwen3-asr-mlx 0.1.0) is not this one, so its
+      // models offer 「完成安装」 until the runtime is rebuilt.
+      try Data((LocalASRRuntime.python + ":sha256:" + String(repeating: "0", count: 64)).utf8).write(to: verified)
+      precondition(!manager.hasRuntimeMarker(for: family))
       try Data((LocalASRRuntime.python + ":" + oldDigest).utf8).write(to: verified)
       precondition(manager.hasRuntimeMarker(for: family))
     }

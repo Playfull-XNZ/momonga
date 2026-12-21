@@ -33,7 +33,9 @@ def run_worker(root, family, legacy, variant):
         return types.SimpleNamespace(text=text)
 
     class Sizes(types.SimpleNamespace):
-        """A config of qwen3-asr-mlx 0.1.0: sizes it doesn't find are 1.7B's."""
+        """A config of the pinned qwen3-asr-mlx 0.3.0: the sizes come from thinker_config when it is
+        there, else from the top of config.json, and sizes it doesn't find are 1.7B's. (0.1.0 read
+        only the top, so 0.6B was built at 1.7B's sizes and never loaded.)"""
         @classmethod
         def audio(cls, d):
             return cls(size=f'{d.get("encoder_layers", 24)}x{d.get("d_model", 1024)}')
@@ -43,9 +45,11 @@ def run_worker(root, family, legacy, variant):
             return cls(size=str(d.get("hidden_size", 2048)))
 
         @classmethod
-        def from_pretrained(cls, path):  # looks only at the top of config.json
+        def from_pretrained(cls, path):
             top = json.loads((pathlib.Path(path) / "config.json").read_text())
-            return cls(audio_encoder=cls.audio(top), text_decoder=cls.text(top))
+            thinker = top.get("thinker_config", {})
+            return cls(audio_encoder=cls.audio(thinker.get("audio_config") or top),
+                       text_decoder=cls.text(thinker.get("text_config") or top))
 
     class Layers:
         def __init__(self, config):
@@ -58,7 +62,7 @@ def run_worker(root, family, legacy, variant):
             return {}
 
     class Qwen3ASR:
-        """One transcribe() signature per run, the way a pinned or later package may declare it."""
+        """One transcribe() signature per run, the way an older or the pinned package may declare it."""
         def __init__(self, config=None, encoder=None, decoder=None, tokenizer=None):
             self.parts = encoder, decoder
 
@@ -69,10 +73,10 @@ def run_worker(root, family, legacy, variant):
         if variant == "quantized":  # answers with the sizes it was built with
             def transcribe(self, audio, repetition_penalty=1.2):
                 return heard(audio, repetition_penalty, " ".join(part.size for part in self.parts))
-        elif variant == "pinned":  # qwen3-asr-mlx 0.1.0 has no `context`
+        elif variant == "older":  # qwen3-asr-mlx 0.1.0, pinned until 2.1, has no `context`
             def transcribe(self, audio, repetition_penalty=1.2):
                 return heard(audio, repetition_penalty)
-        elif variant == "named":
+        elif variant == "named":  # 0.2.0 and later; 2.1 pins 0.3.0
             def transcribe(self, audio, repetition_penalty=1.2, context=""):
                 return heard(audio, repetition_penalty, context)
         else:  # **options alone is no promise: here it reaches code that rejects `context`
@@ -87,8 +91,7 @@ def run_worker(root, family, legacy, variant):
            nn=module("mlx.nn", quantize=lambda *_, **__: None, QuantizedEmbedding=object))
     module("mlx_whisper", transcribe=transcribe)
     module("qwen3_asr_mlx", Qwen3ASR=Qwen3ASR)
-    module("qwen3_asr_mlx.config", ModelConfig=Sizes, AudioEncoderConfig=types.SimpleNamespace(from_dict=Sizes.audio),
-           TextDecoderConfig=types.SimpleNamespace(from_dict=Sizes.text))
+    module("qwen3_asr_mlx.config", ModelConfig=Sizes)
     module("qwen3_asr_mlx.encoder", AudioEncoder=Layers)
     module("qwen3_asr_mlx.decoder", TextDecoder=Layers)
     module("qwen3_asr_mlx.tokenizer", Tokenizer=lambda _: None)
@@ -105,7 +108,7 @@ def check(root):
         "thinker_config": {"audio_config": {"encoder_layers": 18, "d_model": 896}, "text_config": {"hidden_size": 1024}}}))
     # Every request carries personal words. Qwen gets them only through a `context` parameter
     # its transcribe() names, and transcribes all the same when it has none.
-    cases = [("mlxWhisper", "-", "中文 2D | detected"), ("qwen3ASR", "pinned", "transcribed"),
+    cases = [("mlxWhisper", "-", "中文 2D | detected"), ("qwen3ASR", "older", "transcribed"),
              ("qwen3ASR", "named", "中文 2D"), ("qwen3ASR", "kwargs", "transcribed"),
              ("qwen3ASR", "quantized", "18x896 1024")]
     for family, variant, expected in cases:
