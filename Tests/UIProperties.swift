@@ -1707,8 +1707,13 @@ enum UIProperties {
     guard let previous else { preconditionFailure() }
     precondition(!vm.copyDelivered(id: previous) && host.hitTest(middle) == nil)
     try? await Task.sleep(until: start + .seconds(4), clock: .continuous)
-    precondition(timeout.viewModel.isPresented && !timeout.ignoresMouseEvents)
-    try? await Task.sleep(until: start + .milliseconds(5500), clock: .continuous)
+    // macOS may run this check, or the five-second expiry, late. Only a check that runs before the expiry can see the result.
+    if ContinuousClock.now - start < .milliseconds(4900) {
+      precondition(timeout.viewModel.isPresented && !timeout.ignoresMouseEvents)
+    }
+    while timeout.viewModel.state != .hidden, ContinuousClock.now - start < .seconds(15) {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
     precondition(timeout.viewModel.state == .hidden && !timeout.viewModel.isPresented)
     precondition(timeout.ignoresMouseEvents && !timeout.viewModel.copyDelivered(id: id))
     precondition(vm.isPresented && vm.state == recording && panel.ignoresMouseEvents && copies.isEmpty)
