@@ -21,7 +21,7 @@ struct RecognitionSection: View {
         }
         engineRows
         RowDivider()
-        usageRow(choice)
+        usageRow(running)
       }
     }
     .onAppear {
@@ -273,9 +273,18 @@ struct RecognitionSection: View {
     }
   }
 
-  private func usageRow(_ choice: ServiceChoice) -> some View {
-    HStack(spacing: 4) {
-      Text(DictationUsage.speech(choice, ms: usage.month().speechMs[choice.id] ?? 0))
+  /// The settings dictation runs with now. While Apple's speech stands in for a local model that
+  /// isn't downloaded yet, minutes are recorded under Apple, so the usage line shows Apple's.
+  private var running: AppSettings {
+    var running = settings
+    running.asrProvider = coordinator.effectiveEngine
+    return running
+  }
+
+  private func usageRow(_ running: AppSettings) -> some View {
+    let choice = running.engineChoice
+    return HStack(spacing: 4) {
+      Text(DictationUsage.speech(choice, model: running.openAIASRModel, ms: usage.month().speechMs[choice.id] ?? 0))
         .monospacedDigit()
         .foregroundStyle(.secondary)
       if choice.group == .cloud, let url = choice.billingURL {
@@ -476,14 +485,16 @@ struct QwenModelRow: View {
 /// polish only counts requests.
 @MainActor
 enum DictationUsage {
-  static func speech(_ choice: ServiceChoice, ms: Int) -> String {
+  /// `model` matters for services priced by model. One without a known price shows minutes only.
+  static func speech(_ choice: ServiceChoice, model: String, ms: Int) -> String {
     let minutes = ms > 0 ? UsageStats.minutesText(ms) : L("0 分钟", "0 min")
     var parts = [L("本月 \(minutes)", "\(minutes) this month")]
-    if let price = choice.price {
+    if let price = choice.price(model: model) {
       // Before any use, the list price says what a minute will cost.
       parts.append(ms > 0 && price.perMinute > 0
-        ? UsageStats.estimateText(UsageStats.estimate(UsageStats.Month(speechMs: [choice.id: ms])))
-        : choice.priceLabel)
+        ? UsageStats.estimateText(UsageStats.estimate(UsageStats.Month(speechMs: [choice.id: ms]),
+                                                      models: [choice.id: model]))
+        : price.label)
     }
     return parts.joined(separator: " · ")
   }

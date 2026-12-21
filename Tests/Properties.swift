@@ -755,8 +755,11 @@ enum Properties {
     stats.recordPolish(service: "deepseek", on: december)
     let month = stats.month(of: december)
     precondition(month.speechMs == ["doubao": 600_000, "groq": 1_200_000, "apple": 60_000] && month.polishCalls == ["deepseek": 2])
-    let estimate = UsageStats.estimate(month)
+    let estimate = UsageStats.estimate(month, models: ["groq": "whisper-large-v3-turbo"])
     precondition(abs(estimate[.cny]! - 10.0 / 60) < 1e-9 && abs(estimate[.usd]! - 0.8 / 60) < 1e-9 && estimate.count == 2)
+    // Groq is priced by model: another model costs more, and one without a known price isn't estimated.
+    precondition(abs(UsageStats.estimate(month, models: ["groq": "whisper-large-v3"])[.usd]! - 2.22 / 60) < 1e-9)
+    precondition(UsageStats.estimate(month, models: ["groq": "distil-whisper"])[.usd] == nil)
     precondition(UsageStats.estimate(UsageStats.Month(speechMs: ["apple": 600_000, "custom": 600_000])).isEmpty)
     precondition(UsageStats(directory: folder).months == stats.months && stats.months.count == 2)
     for day in 0..<30 { stats.recordPolish(service: "openai", on: december.addingTimeInterval(Double(day) * -40 * 86_400)) }

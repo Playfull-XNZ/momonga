@@ -213,6 +213,7 @@
 | `V2-W3F-5` 引擎菜单和听写页写「Apple 本机听写」「本机模型」，听写记录、浮窗和本机模型的提示却写「Apple 本地听写」「本地模型」 | `core` 的 `ProviderTests.verifyCatalog` 检查中英文下听写记录和浮窗里的 Apple 引擎名与引擎菜单一致 | 真机本机模型加载、超时和出错时的提示用词 |
 | `V2-W3F-6` 卸载只认两个固定位置的 Squirrel.app：改了名的鼠须管不算共用输入文件夹，「全部移到废纸篓」会连它的设置和学习记录一起移走；而名叫 Squirrel.app 的其他应用反倒算 | `lifecycle` 的 `UninstallChecks` 用测试文件夹代替 /Library，检查按套件标识找到改名的鼠须管（用户和系统的输入法文件夹都找），同名的其他应用不算 | 真机装有改名的鼠须管时，卸载界面询问如何处理输入文件夹 |
 | `V2-W3F-7` 导入带设置的备份后，个人词条换成了备份里的，打字用的个人词典却还是旧词条，要等下次改词条才更新 | `core` 的 `CoreTests.verifyImportedWords` 导入只含设置的备份，检查个人词典换成备份里的词、旧词不再出现 | — |
+| `V2-W3F-8` 用量估算每个服务只用一个价：Groq 的 whisper-large-v3 按 turbo 的价算，OpenAI 的 gpt-4o-transcribe 和价目表上已没有的 whisper-1 都按 mini 的价算 | `core` 的 `ProviderTests.verifyCatalog` 检查 Groq、OpenAI 按模型取价，价目表上没有的模型没有价，其他服务不变；`UIProperties.dictationStatus` 检查用量行按模型估算、没有价的模型只显示分钟；`Properties` 检查月度估算按模型 | 各服务价目表是否变动（2026-12-21 核对） |
 
 ## 输入源恢复的反例与局部证明
 

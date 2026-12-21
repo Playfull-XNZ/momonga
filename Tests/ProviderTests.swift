@@ -153,7 +153,7 @@ enum ProviderTests {
       var s = AppSettings()
       s.chooseEngine(choice.id)
       precondition(s.engineChoice == choice, choice.id)
-      precondition((choice.group == .cloud) == (choice.price != nil && choice.billingURL != nil), choice.id)
+      precondition((choice.group == .cloud) == (s.speechPrice != nil && choice.billingURL != nil), choice.id)
       precondition(choice.group != .local || (choice.priceLabel == L("免费", "Free") && s.usesLocalRecognition))
     }
     for choice in ServiceChoice.polishServices {
@@ -194,6 +194,18 @@ enum ProviderTests {
                  && ServiceChoice.polishService("chatgpt")?.en == "Continue with ChatGPT")
     precondition(ServiceChoice.engine("doubao")?.priceLabel == L("约 ¥0.017/分钟", "~¥0.017/min"))
     precondition(ServiceChoice.engine("custom")?.priceLabel == "" && ServiceChoice.engine("siliconflow")?.priceLabel == L("免费", "Free"))
+    // Groq and OpenAI are priced by model, and a model without a known price has none.
+    func price(_ id: String, _ model: String) -> ServiceChoice.Price? { ServiceChoice.engine(id)!.price(model: model) }
+    let usd = ServiceChoice.Price.Currency.usd
+    precondition(price("groq", "whisper-large-v3") == ServiceChoice.Price(perMinute: 0.111 / 60, currency: usd))
+    precondition(price("groq", " whisper-large-v3-turbo ") == ServiceChoice.Price(perMinute: 0.04 / 60, currency: usd))
+    precondition(price("openai", "gpt-4o-transcribe") == ServiceChoice.Price(perMinute: 0.006, currency: usd))
+    precondition(price("openai", "gpt-4o-mini-transcribe") == ServiceChoice.Price(perMinute: 0.003, currency: usd))
+    precondition(price("openai", "whisper-1") == nil && price("groq", "") == nil && price("groq", "distil-whisper") == nil)
+    // The other services keep one price whatever the model.
+    precondition(price("doubao", "any") == ServiceChoice.engine("doubao")!.price && price("doubao", "any") != nil)
+    precondition(price("siliconflow", "TeleAI/TeleSpeechASR")?.perMinute == 0 && price("dashscope-qwen", "x") != nil)
+    precondition(price("apple", "") == nil && price("custom", "whisper-1") == nil)
     var switching = AppSettings()
     switching.chooseEngine("groq")
     switching.openAIASRBaseURL = "https://proxy.example.test/v1"

@@ -22,6 +22,13 @@ struct ServiceChoice: Identifiable, Equatable {
     enum Currency: String { case cny = "¥", usd = "$" }
     let perMinute: Double
     let currency: Currency
+
+    /// A short list-price label, e.g. "约 ¥0.017/分钟", or "免费".
+    var label: String {
+      guard perMinute > 0 else { return L("免费", "Free") }
+      let amount = String(format: "%.2g", perMinute)
+      return L("约 \(currency.rawValue)\(amount)/分钟", "~\(currency.rawValue)\(amount)/min")
+    }
   }
 
   let id: String
@@ -30,8 +37,11 @@ struct ServiceChoice: Identifiable, Equatable {
   let group: Group
   let requirements: [Requirement]
   let fields: [Field]
-  /// The list price per minute of speech for recognition. Nil for local engines and custom services.
+  /// The list price per minute of speech for recognition. Nil for local engines, custom services
+  /// and services priced by model.
   let price: Price?
+  /// List prices by model, for services whose models cost different amounts.
+  let modelPrices: [String: Price]
   let billingURL: URL?
   /// Listed under 高级 instead of the main menu.
   let isAdvanced: Bool
@@ -40,7 +50,8 @@ struct ServiceChoice: Identifiable, Equatable {
   var name: String { L(zh, en) }
 
   init(_ id: String, zh: String, en: String, group: Group, requirements: [Requirement] = [], fields: [Field] = [],
-       price: Price? = nil, billing: String? = nil, isAdvanced: Bool = false, isRecommended: Bool = false) {
+       price: Price? = nil, modelPrices: [String: Price] = [:], billing: String? = nil, isAdvanced: Bool = false,
+       isRecommended: Bool = false) {
     self.id = id
     self.zh = zh
     self.en = en
@@ -48,6 +59,7 @@ struct ServiceChoice: Identifiable, Equatable {
     self.requirements = requirements
     self.fields = fields
     self.price = price
+    self.modelPrices = modelPrices
     self.billingURL = billing.flatMap(URL.init(string:))
     self.isAdvanced = isAdvanced
     self.isRecommended = isRecommended
@@ -71,9 +83,13 @@ struct ServiceChoice: Identifiable, Equatable {
       ServiceChoice("dashscope", zh: "阿里云百炼", en: "Alibaba DashScope", group: .cloud, requirements: [.apiKey], fields: [.apiKey],
                     price: Price(perMinute: 0.864 / 60, currency: cny), billing: "https://billing-cost.console.aliyun.com/"),
       ServiceChoice("groq", zh: "Groq", en: "Groq", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    price: Price(perMinute: 0.04 / 60, currency: usd), billing: "https://console.groq.com/settings/billing"),
+                    modelPrices: ["whisper-large-v3": Price(perMinute: 0.111 / 60, currency: usd),
+                                  "whisper-large-v3-turbo": Price(perMinute: 0.04 / 60, currency: usd)],
+                    billing: "https://console.groq.com/settings/billing"),
       ServiceChoice("openai", zh: "OpenAI", en: "OpenAI", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    price: Price(perMinute: 0.003, currency: usd), billing: "https://platform.openai.com/usage"),
+                    modelPrices: ["gpt-4o-transcribe": Price(perMinute: 0.006, currency: usd),
+                                  "gpt-4o-mini-transcribe": Price(perMinute: 0.003, currency: usd)],
+                    billing: "https://platform.openai.com/usage"),
       ServiceChoice("siliconflow", zh: "硅基流动", en: "SiliconFlow", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
                     price: Price(perMinute: 0, currency: cny), billing: "https://cloud.siliconflow.cn/"),
       ServiceChoice("dashscope-qwen", zh: "百炼 Qwen3-ASR", en: "DashScope Qwen3-ASR", group: .cloud, requirements: [.apiKey],
@@ -121,12 +137,16 @@ struct ServiceChoice: Identifiable, Equatable {
     }
   }
 
+  /// The list price per minute with `model`. A service priced by model has none for a model it
+  /// doesn't list, so its use is shown in minutes only.
+  func price(model: String) -> Price? {
+    modelPrices.isEmpty ? price : modelPrices[model.trimmingCharacters(in: .whitespacesAndNewlines)]
+  }
+
   /// A short list-price label for recognition, e.g. "约 ¥0.017/分钟". Empty when the price is unknown.
   var priceLabel: String {
     guard let price else { return group == .local ? L("免费", "Free") : "" }
-    guard price.perMinute > 0 else { return L("免费", "Free") }
-    let amount = String(format: "%.2g", price.perMinute)
-    return L("约 \(price.currency.rawValue)\(amount)/分钟", "~\(price.currency.rawValue)\(amount)/min")
+    return price.label
   }
 
   /// The model download this choice needs, in bytes, from the pinned manifest.
@@ -153,6 +173,9 @@ extension AppSettings {
     }
     return ServiceChoice.engine(id) ?? ServiceChoice(id, zh: activeASRDisplayName, en: activeASRDisplayName, group: .local)
   }
+
+  /// The list price per minute of the chosen engine with its model. Nil when it isn't known.
+  var speechPrice: ServiceChoice.Price? { engineChoice.price(model: openAIASRModel) }
 
   /// Chooses a recognition engine from the catalog. Other settings are left as they are.
   mutating func chooseEngine(_ id: String) {

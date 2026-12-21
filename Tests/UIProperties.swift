@@ -2028,12 +2028,20 @@ enum UIProperties {
 
     // Cloud usage names the cost, local usage only the minutes.
     let doubao = ServiceChoice.engine("doubao")!
-    let used = DictationUsage.speech(doubao, ms: 42 * 60_000 + 18_000)
+    let used = DictationUsage.speech(doubao, model: "", ms: 42 * 60_000 + 18_000)
     precondition(used.contains(L("42 分钟", "42 min")) && used.contains("¥0.70"), used)
-    precondition(DictationUsage.speech(doubao, ms: 0).contains(doubao.priceLabel))
-    let apple = DictationUsage.speech(ServiceChoice.engine("apple")!, ms: 120_000)
+    precondition(DictationUsage.speech(doubao, model: "", ms: 0).contains(doubao.priceLabel))
+    let apple = DictationUsage.speech(ServiceChoice.engine("apple")!, model: "", ms: 120_000)
     precondition(apple.contains(L("2.0 分钟", "2.0 min")) && !apple.contains("·"), apple)
-    precondition(DictationUsage.speech(ServiceChoice.engine("siliconflow")!, ms: 60_000).contains(L("免费", "Free")))
+    precondition(DictationUsage.speech(ServiceChoice.engine("siliconflow")!, model: "x", ms: 60_000).contains(L("免费", "Free")))
+    // Groq and OpenAI cost what the model costs. A model without a known price shows minutes only.
+    let groq = ServiceChoice.engine("groq")!
+    let hour = DictationUsage.speech(groq, model: "whisper-large-v3", ms: 60 * 60_000)
+    precondition(hour.contains("$0.11") && DictationUsage.speech(groq, model: "whisper-large-v3-turbo", ms: 60 * 60_000)
+      .contains("$0.04"), hour)
+    precondition(DictationUsage.speech(groq, model: "whisper-large-v3", ms: 0).contains(L("/分钟", "/min")))
+    let unknown = DictationUsage.speech(ServiceChoice.engine("openai")!, model: "whisper-1", ms: 60_000)
+    precondition(!unknown.contains("·") && !unknown.contains(L("免费", "Free")), unknown)
     precondition(DictationUsage.polish(calls: 120).contains("120"))
     // Chinese puts a space before a Latin name and none before a Chinese one.
     precondition(DestinationLine.text("OpenAI (api.openai.com)")

@@ -1,7 +1,8 @@
 import Foundation
 
 /// Minutes of speech per month and engine, and polish requests per month and service.
-/// The estimate multiplies minutes by one list price per service, in that service's currency.
+/// The estimate multiplies minutes by the service's list price, or by its model's where models
+/// cost different amounts, in that service's currency.
 /// Nothing here records what was said.
 @MainActor
 final class UsageStats: ObservableObject {
@@ -64,10 +65,12 @@ final class UsageStats: ObservableObject {
   }
 
   /// The list-price estimate for a month: one total per currency, never converted.
-  static func estimate(_ month: Month) -> [ServiceChoice.Price.Currency: Double] {
+  /// `models` gives the model each engine uses, for services priced by model; without a known
+  /// model their minutes aren't estimated.
+  static func estimate(_ month: Month, models: [String: String] = [:]) -> [ServiceChoice.Price.Currency: Double] {
     var totals: [ServiceChoice.Price.Currency: Double] = [:]
     for (engine, ms) in month.speechMs {
-      guard let price = ServiceChoice.engine(engine)?.price else { continue }
+      guard let price = ServiceChoice.engine(engine)?.price(model: models[engine] ?? "") else { continue }
       totals[price.currency, default: 0] += Double(ms) / 60_000 * price.perMinute
     }
     return totals
