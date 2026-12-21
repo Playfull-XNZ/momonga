@@ -1029,7 +1029,6 @@ unrelated:
       llmTemperature: 0.2,
       contextAwarePolish: true
     )
-    imported.assistDictationFocus = true
     precondition(store.saveSettings(imported))
     let savedLook = CandidateAppearance(capsulePlacement: "below", capsuleWidth: 340, fontPoint: 17)
     let currentLook = CandidateAppearance(capsuleWidth: 462, fontPoint: 23)
@@ -1063,11 +1062,10 @@ unrelated:
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
     precondition(restored.momongaReleaseRepo == current.momongaReleaseRepo && !restored.persistHistoryToDisk)
-    precondition(!restored.keepTranscriptAfterSwitch && !restored.assistDictationFocus)
+    precondition(!restored.keepTranscriptAfterSwitch)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
     precondition(migrated.momongaReleaseRepo == AppSettings.defaultMomongaReleaseRepo)
     precondition(migrated.keepTranscriptAfterSwitch && AppSettings().keepTranscriptAfterSwitch)
-    precondition(!migrated.assistDictationFocus && !AppSettings().assistDictationFocus)
     let cleared = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"momongaReleaseRepo":""}"#.utf8))
     precondition(cleared.momongaReleaseRepo.isEmpty)
     precondition(restored.doubaoEndpoint == imported.doubaoEndpoint && (try? Data(contentsOf: identity)) == device)

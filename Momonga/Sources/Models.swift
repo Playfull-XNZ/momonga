@@ -582,10 +582,8 @@ struct AppSettings: Codable, Equatable {
   var soundFeedbackEnabled: Bool = true
   var autoCopyOnFallback: Bool = false
   var keepTranscriptAfterSwitch: Bool = true
-  var assistDictationFocus: Bool = false
   var hudScreenPlacement: HUDScreenPlacement = .mouseScreen
   var showMenuBarIcon: Bool = false
-  var duckVolumeWhileRecording: Bool = false
 
   // ASR Settings
   /// The engine the user chose. A missing local model runs on Apple's speech meanwhile; see `effectiveEngine`.
@@ -671,11 +669,9 @@ struct AppSettings: Codable, Equatable {
     preferredMicUID = read(.preferredMicUID, preferredMicUID)
     soundFeedbackEnabled = read(.soundFeedbackEnabled, soundFeedbackEnabled)
     autoCopyOnFallback = read(.autoCopyOnFallback, autoCopyOnFallback)
-    assistDictationFocus = read(.assistDictationFocus, assistDictationFocus)
     keepTranscriptAfterSwitch = read(.keepTranscriptAfterSwitch, keepTranscriptAfterSwitch)
     hudScreenPlacement = read(.hudScreenPlacement, hudScreenPlacement)
     showMenuBarIcon = read(.showMenuBarIcon, showMenuBarIcon)
-    duckVolumeWhileRecording = read(.duckVolumeWhileRecording, duckVolumeWhileRecording)
 
     asrProvider = read(.asrProvider, Self.defaultEngine)
     lastCloudASRProvider = read(.lastCloudASRProvider, lastCloudASRProvider, valid: { !$0.isLocal })

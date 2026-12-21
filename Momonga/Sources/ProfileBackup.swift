@@ -319,7 +319,6 @@ extension RimeConfigManager {
           imported.onboardingStep = current.onboardingStep
           imported.autoCopyOnFallback = current.autoCopyOnFallback
           imported.keepTranscriptAfterSwitch = current.keepTranscriptAfterSwitch
-          imported.assistDictationFocus = current.assistDictationFocus
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
           imported.momongaReleaseRepo = current.momongaReleaseRepo
