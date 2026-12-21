@@ -225,13 +225,10 @@ struct PolishSection: View {
   }
 
   private func keyRow(placeholder: String) -> some View {
-    let account = settings.polishAccount
-    return Group {
+    Group {
       RowDivider()
-      FieldRow(title: L("密钥", "API Key")) {
-        SecretField(placeholder: placeholder, account: account)
-          .id(account)
-      }
+      KeyRow(title: L("密钥", "API Key"), account: settings.polishAccount, placeholder: placeholder,
+             keyPage: settings.polishKeyPage)
     }
   }
 

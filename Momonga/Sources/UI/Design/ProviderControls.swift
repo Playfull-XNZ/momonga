@@ -162,6 +162,24 @@ struct EndpointRow: View {
   }
 }
 
+/// A service key, kept in the Keychain, with a link to the page where the service hands out keys.
+struct KeyRow: View {
+  let title: String
+  let account: KeychainAccount
+  var placeholder = L("粘贴密钥", "Paste your key")
+  /// Nil when the key doesn't come from one known page, as for a custom service.
+  var keyPage: URL? = nil
+
+  var link: RowLink? { keyPage.map { RowLink(title: L("获取密钥", "Get API Key"), url: $0) } }
+
+  var body: some View {
+    FieldRow(title: title, link: link) {
+      SecretField(placeholder: placeholder, account: account)
+        .id(account)
+    }
+  }
+}
+
 struct ModelRows<Trailing: View>: View {
   @Binding var model: String
   let options: [String]

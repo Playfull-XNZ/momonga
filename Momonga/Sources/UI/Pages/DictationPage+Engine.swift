@@ -125,10 +125,7 @@ struct RecognitionSection: View {
                       placeholder: String = L("粘贴密钥", "Paste your key")) -> some View {
     Group {
       RowDivider()
-      FieldRow(title: title) {
-        SecretField(placeholder: placeholder, account: account)
-          .id(account)
-      }
+      KeyRow(title: title, account: account, placeholder: placeholder, keyPage: settings.engineKeyPage)
     }
   }
 

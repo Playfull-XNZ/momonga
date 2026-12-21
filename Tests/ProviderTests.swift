@@ -159,6 +159,20 @@ enum ProviderTests {
       s.choosePolishService(choice.id)
       precondition(s.polishServiceChoice == choice, choice.id)
     }
+    // 获取密钥: every cloud service that takes a key names the https page that hands out its keys,
+    // and a provider names the same page wherever it asks for its key. Local engines, custom
+    // services and services that need no key name none.
+    for choice in ServiceChoice.engines + ServiceChoice.polishServices {
+      if choice.group == .cloud && choice.fields.contains(.apiKey) {
+        precondition(choice.keyPageURL?.scheme == "https" && choice.keyPageURL?.host != nil, choice.id)
+      } else {
+        precondition(choice.keyPageURL == nil, choice.id)
+      }
+    }
+    let bailian = ServiceChoice.engine("dashscope")?.keyPageURL
+    precondition(ServiceChoice.engine("dashscope-qwen")?.keyPageURL == bailian
+                 && ServiceChoice.polishService("dashscope")?.keyPageURL == bailian)
+    precondition(ServiceChoice.engine("openai")?.keyPageURL == ServiceChoice.polishService("openai")?.keyPageURL)
     for kind in ASRProviderKind.allCases {
       for preset in OpenAIASRPreset.allCases {
         var s = AppSettings()

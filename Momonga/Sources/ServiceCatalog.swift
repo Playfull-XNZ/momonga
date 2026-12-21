@@ -43,6 +43,9 @@ struct ServiceChoice: Identifiable, Equatable {
   /// List prices by model, for services whose models cost different amounts.
   let modelPrices: [String: Price]
   let billingURL: URL?
+  /// The provider's page that hands out API keys, linked from the key row as 获取密钥. Only cloud
+  /// services that take a key have one.
+  let keyPageURL: URL?
   /// Listed under 高级 instead of the main menu.
   let isAdvanced: Bool
   let isRecommended: Bool
@@ -50,8 +53,8 @@ struct ServiceChoice: Identifiable, Equatable {
   var name: String { L(zh, en) }
 
   init(_ id: String, zh: String, en: String, group: Group, requirements: [Requirement] = [], fields: [Field] = [],
-       price: Price? = nil, modelPrices: [String: Price] = [:], billing: String? = nil, isAdvanced: Bool = false,
-       isRecommended: Bool = false) {
+       price: Price? = nil, modelPrices: [String: Price] = [:], billing: String? = nil, keyPage: String? = nil,
+       isAdvanced: Bool = false, isRecommended: Bool = false) {
     self.id = id
     self.zh = zh
     self.en = en
@@ -61,6 +64,7 @@ struct ServiceChoice: Identifiable, Equatable {
     self.price = price
     self.modelPrices = modelPrices
     self.billingURL = billing.flatMap(URL.init(string:))
+    self.keyPageURL = keyPage.flatMap(URL.init(string:))
     self.isAdvanced = isAdvanced
     self.isRecommended = isRecommended
   }
@@ -76,26 +80,31 @@ struct ServiceChoice: Identifiable, Equatable {
                     isAdvanced: option.id != recommendedModelID, isRecommended: option.id == recommendedModelID)
     }
     let cny = Price.Currency.cny, usd = Price.Currency.usd
+    // Key pages were checked against each provider's own documentation on 2026-12-22.
     return [ServiceChoice("apple", zh: "Apple 本机听写", en: "Apple On-Device", group: .local, requirements: [.macOS26])]
       + models + [
       ServiceChoice("doubao", zh: "豆包语音", en: "Doubao Speech", group: .cloud, requirements: [.apiKey], fields: [.apiKey],
-                    price: Price(perMinute: 1.0 / 60, currency: cny), billing: "https://console.volcengine.com/finance/"),
+                    price: Price(perMinute: 1.0 / 60, currency: cny), billing: "https://console.volcengine.com/finance/",
+                    keyPage: "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default"),
       ServiceChoice("dashscope", zh: "阿里云百炼", en: "Alibaba DashScope", group: .cloud, requirements: [.apiKey], fields: [.apiKey],
-                    price: Price(perMinute: 0.864 / 60, currency: cny), billing: "https://billing-cost.console.aliyun.com/"),
+                    price: Price(perMinute: 0.864 / 60, currency: cny), billing: "https://billing-cost.console.aliyun.com/",
+                    keyPage: "https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key"),
       ServiceChoice("groq", zh: "Groq", en: "Groq", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
                     modelPrices: ["whisper-large-v3": Price(perMinute: 0.111 / 60, currency: usd),
                                   "whisper-large-v3-turbo": Price(perMinute: 0.04 / 60, currency: usd)],
-                    billing: "https://console.groq.com/settings/billing"),
+                    billing: "https://console.groq.com/settings/billing", keyPage: "https://console.groq.com/keys"),
       ServiceChoice("openai", zh: "OpenAI", en: "OpenAI", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
                     modelPrices: ["gpt-4o-transcribe": Price(perMinute: 0.006, currency: usd),
                                   "gpt-4o-mini-transcribe": Price(perMinute: 0.003, currency: usd)],
-                    billing: "https://platform.openai.com/usage"),
+                    billing: "https://platform.openai.com/usage", keyPage: "https://platform.openai.com/api-keys"),
       ServiceChoice("siliconflow", zh: "硅基流动", en: "SiliconFlow", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    price: Price(perMinute: 0, currency: cny), billing: "https://cloud.siliconflow.cn/"),
+                    price: Price(perMinute: 0, currency: cny), billing: "https://cloud.siliconflow.cn/",
+                    keyPage: "https://cloud.siliconflow.cn/account/ak"),
       // qwen3-asr-flash, mainland list price 0.00022 CNY/s. Paraformer above is 0.00024 CNY/s.
       ServiceChoice("dashscope-qwen", zh: "百炼 Qwen3-ASR", en: "DashScope Qwen3-ASR", group: .cloud, requirements: [.apiKey],
                     fields: [.apiKey, .model], price: Price(perMinute: 0.792 / 60, currency: cny),
-                    billing: "https://billing-cost.console.aliyun.com/"),
+                    billing: "https://billing-cost.console.aliyun.com/",
+                    keyPage: "https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key"),
       ServiceChoice("custom", zh: "自定义服务…", en: "Custom Service…", group: .custom, fields: [.baseURL, .model, .apiKey]),
     ]
   }
@@ -109,17 +118,21 @@ struct ServiceChoice: Identifiable, Equatable {
       ServiceChoice("chatgpt", zh: "使用 ChatGPT 继续", en: "Continue with ChatGPT", group: .cloud, requirements: [.signIn],
                     fields: [.model]),
       ServiceChoice("openai", zh: "OpenAI", en: "OpenAI", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    billing: "https://platform.openai.com/usage"),
+                    billing: "https://platform.openai.com/usage", keyPage: "https://platform.openai.com/api-keys"),
       ServiceChoice("deepseek", zh: "DeepSeek", en: "DeepSeek", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    billing: "https://platform.deepseek.com/usage"),
+                    billing: "https://platform.deepseek.com/usage", keyPage: "https://platform.deepseek.com/api_keys"),
       ServiceChoice("dashscope", zh: "通义千问", en: "Qwen", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    billing: "https://billing-cost.console.aliyun.com/"),
+                    billing: "https://billing-cost.console.aliyun.com/",
+                    keyPage: "https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key"),
       ServiceChoice("gemini", zh: "Google Gemini", en: "Google Gemini", group: .cloud, requirements: [.apiKey],
-                    fields: [.apiKey, .model], billing: "https://console.cloud.google.com/billing"),
+                    fields: [.apiKey, .model], billing: "https://console.cloud.google.com/billing",
+                    keyPage: "https://aistudio.google.com/apikey"),
       ServiceChoice("volc-ark", zh: "火山方舟", en: "Volcengine Ark", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
-                    billing: "https://console.volcengine.com/finance/"),
+                    billing: "https://console.volcengine.com/finance/",
+                    keyPage: "https://ark.volcengine.com/region:cn-beijing/apiKey"),
       ServiceChoice("openrouter", zh: "OpenRouter", en: "OpenRouter", group: .cloud, requirements: [.apiKey],
-                    fields: [.apiKey, .model], billing: "https://openrouter.ai/activity"),
+                    fields: [.apiKey, .model], billing: "https://openrouter.ai/activity",
+                    keyPage: "https://openrouter.ai/settings/keys"),
       ServiceChoice("custom", zh: "自定义服务…", en: "Custom Service…", group: .custom, fields: [.baseURL, .model, .apiKey]),
     ]
   }
@@ -174,6 +187,15 @@ extension AppSettings {
 
   /// The list price per minute of the chosen engine with its model. Nil when it isn't known.
   var speechPrice: ServiceChoice.Price? { engineChoice.price(model: openAIASRModel) }
+
+  /// Where the chosen engine hands out the key its key row asks for. Doubao's App Key and Access
+  /// Key (高级 › 认证方式) come from another page, so their rows have no link.
+  var engineKeyPage: URL? {
+    asrProvider == .doubao && doubaoAuthMode != .apiKey ? nil : engineChoice.keyPageURL
+  }
+
+  /// Where the chosen polish service hands out its key.
+  var polishKeyPage: URL? { polishServiceChoice.keyPageURL }
 
   /// Chooses a recognition engine from the catalog. Other settings are left as they are.
   mutating func chooseEngine(_ id: String) {

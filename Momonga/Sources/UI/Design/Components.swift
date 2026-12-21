@@ -356,10 +356,18 @@ struct ToggleRow: View {
   }
 }
 
+/// A web page a row points to, shown under its title in the accent colour and opened in the
+/// default browser.
+struct RowLink: Equatable {
+  let title: String
+  let url: URL
+}
+
 /// Label on the left, control column of a fixed width on the right.
 struct FieldRow<Control: View>: View {
   let title: String
   var detail: String? = nil
+  var link: RowLink? = nil
   var controlWidth: CGFloat = Metrics.fieldWidth
   @ViewBuilder var control: () -> Control
 
@@ -374,6 +382,12 @@ struct FieldRow<Control: View>: View {
             .font(.rowDetail)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+        }
+        if let link {
+          // Short enough for one line beside the field at the window's minimum width.
+          Link(link.title, destination: link.url)
+            .font(.rowDetail)
+            .fixedSize()
         }
       }
       .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
