@@ -133,8 +133,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         || QwenLocalModelManager.shared.activeInstallModelID != nil
         || AppleSpeechModelManager.shared.activeInstallLocaleID != nil
     }
-    coordinator.onRequestOpenPage = { [weak self] page in
-      self?.openMainWindow(page: page)
+    coordinator.onRequestOpen = { [weak self] link in
+      self?.openMainWindow(link: link)
     }
     let lifecycle = AppLifecycle.shared
     lifecycle.uninstaller = Uninstaller()
@@ -219,11 +219,11 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       // Continue where the update was started. The result appears once it commits.
       openMainWindow(page: .general)
     } else if !TrustedUpdate.launchesInBackground(args) && !launchedAtLogin {
-      var page = Self.firstPage
-      if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let p = StudioPage(rawValue: args[i + 1]) {
-        page = p
+      var link = StudioLink.page(Self.firstPage)
+      if let i = args.firstIndex(of: "--tab"), i + 1 < args.count, let requested = StudioLink(args[i + 1]) {
+        link = requested
       }
-      openMainWindow(page: page)
+      openMainWindow(link: link)
 
       if !coordinator.settings.hasCompletedOnboarding { nav.openGuide(resuming: coordinator.settings) }
     }
@@ -376,10 +376,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   @objc private func handleOpenWindowNotification(_ note: Notification) {
-    let pageRaw = note.userInfo?["page"] as? String
-    let page = pageRaw.flatMap { StudioPage(rawValue: $0) }
+    let link = (note.userInfo?["page"] as? String).flatMap(StudioLink.init)
     DispatchQueue.main.async { [weak self] in
-      self?.openMainWindow(page: page)
+      self?.openMainWindow(link: link)
     }
   }
 
@@ -398,7 +397,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       guard let self, let coordinator = self.coordinator, !coordinator.applyingConfiguration,
             await IMKBridgeClient.claimMenuToggle(id), !coordinator.applyingConfiguration else { return }
       if !coordinator.settings.dictationEnabled && AudioRecorder.authorizationStatus() != .authorized {
-        self.openMainWindow(page: .recognition)
+        self.openMainWindow(page: .dictation)
         return
       }
       coordinator.updateSettings { $0.dictationEnabled.toggle() }
@@ -408,11 +407,15 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   // MARK: - Window
 
   func openMainWindow(page: StudioPage?) {
+    openMainWindow(link: page.map(StudioLink.page))
+  }
+
+  func openMainWindow(link: StudioLink?) {
     guard coordinator != nil else { return }
     ProductDiagnostics.shared.record(.settingsOpen)
     quitCheck?.cancel()
     quitCheck = nil
-    if let page { nav.selection = page } else if window == nil { nav.selection = Self.firstPage }
+    if let link { nav.open(link) } else if window == nil { nav.selection = Self.firstPage }
     transition = AccessoryTransition()
     pendingAccessoryWork?.cancel()
     pendingAccessoryWork = nil
@@ -439,7 +442,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   /// The window opens on the input page, which leads with the input method's status.
-  private static let firstPage = StudioPage.inputMethod
+  private static let firstPage = StudioPage.input
   private static let defaultWindowSize = NSSize(width: 980, height: 680)
   private static let minWindowSize = NSSize(width: 780, height: 540)
 
@@ -761,7 +764,7 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
   @objc private func toggleDictation() {
     guard !coordinator.applyingConfiguration else { return }
     if !coordinator.settings.dictationEnabled && AudioRecorder.authorizationStatus() != .authorized {
-      onOpenWindow(.recognition)
+      onOpenWindow(.dictation)
       return
     }
     coordinator.updateSettings { $0.dictationEnabled.toggle() }

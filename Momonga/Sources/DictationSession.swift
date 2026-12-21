@@ -49,7 +49,7 @@ extension DictationCoordinator {
       case .retry: self.retryCommitFallback()
       case .history:
         self.dismissFallbackAndHideHUD(matching: fallbackID)
-        self.onRequestOpenPage?(.home)
+        self.onRequestOpen?(.history)
       case .dismiss: self.dismissFallbackAndHideHUD(matching: fallbackID)
       }
     }
@@ -803,7 +803,7 @@ extension DictationCoordinator {
   private static func page(for fix: FailureFix) -> StudioPage? {
     switch fix {
     case .microphoneAccess: nil
-    case .microphone, .recognition: .recognition
+    case .microphone, .recognition: .dictation
     }
   }
 
@@ -825,7 +825,7 @@ extension DictationCoordinator {
     guard let shown = failureFix, shown.card == card else { return }
     failureFix = nil
     hud.hideIfFallback(id: card)
-    if let page = Self.page(for: shown.fix) { onRequestOpenPage?(page) } else { SystemLinks.openMicrophonePrivacy() }
+    if let page = Self.page(for: shown.fix) { onRequestOpen?(.page(page)) } else { SystemLinks.openMicrophonePrivacy() }
   }
 
   func startSafetyTimers() {

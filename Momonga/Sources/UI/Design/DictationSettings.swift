@@ -12,10 +12,23 @@ extension View {
   }
 }
 
+/// The former dictation pages, shown inside 听写 until it is rebuilt as one page.
+enum DictationSection {
+  case recognition, shortcuts, polish
+
+  var label: String {
+    switch self {
+    case .recognition: return L("语音识别", "Speech Recognition")
+    case .shortcuts: return L("快捷键与输入", "Shortcuts & Input")
+    case .polish: return L("AI 整理", "AI Polish")
+    }
+  }
+}
+
 struct DictationSettingsPage<Content: View>: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
-  let page: StudioPage
+  let page: DictationSection
   var subtitle: String? = nil
   @ViewBuilder var content: () -> Content
 
@@ -23,7 +36,7 @@ struct DictationSettingsPage<Content: View>: View {
 
   var body: some View {
     Page(
-      title: page == .recognition ? L("语音识别", "Speech Recognition") : page.label,
+      title: page.label,
       subtitle: subtitle,
       scrollToTopTrigger: nav.dictationScrollTrigger
     ) {

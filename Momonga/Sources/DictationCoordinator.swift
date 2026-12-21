@@ -48,7 +48,7 @@ final class DictationCoordinator: ObservableObject {
   }
   @Published var micAuthStatus: AVAuthorizationStatus
 
-  var onRequestOpenPage: ((StudioPage) -> Void)?
+  var onRequestOpen: ((StudioLink) -> Void)?
 
   let hotKeyManager: HotKeyManager
   let imkBridge: IMKBridgeClient

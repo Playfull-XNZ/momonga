@@ -769,8 +769,8 @@ enum AudioLifecycleTests {
     owner.settings.soundFeedbackEnabled = false
     owner.testSetupCallbacks()
     let vm = owner.testHUDOffscreen()
-    var opened: [StudioPage] = []
-    owner.onRequestOpenPage = { opened.append($0) }
+    var opened: [StudioLink] = []
+    owner.onRequestOpen = { opened.append($0) }
     func press() { owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)]) }
     owner.testSecureInput.withLock { $0 = true }
     press()
@@ -785,12 +785,12 @@ enum AudioLifecycleTests {
     guard case .fallback(let model, _, _, let hint?, true, _, _) = vm.state, vm.clickableError == model else {
       preconditionFailure("A missing model card does not open its setting")
     }
-    precondition(hint == L("点按打开“\(StudioPage.recognition.label)”", "Click to open \(StudioPage.recognition.label)"))
+    precondition(hint == L("点按打开“\(StudioPage.dictation.label)”", "Click to open \(StudioPage.dictation.label)"))
     vm.onErrorClick?(secure)
     precondition(opened.isEmpty && vm.isPresented)
     vm.onErrorClick?(model)
     vm.onErrorClick?(model)
-    precondition(opened == [.recognition] && !vm.isPresented)
+    precondition(opened == [.page(.dictation)] && !vm.isPresented)
     print("Failure cards: next steps; a click opens the setting that fixes the failure")
   }
 
@@ -992,8 +992,8 @@ enum AudioLifecycleTests {
       coordinator.testRejectCopy = false
       precondition(vm.copyFallback(id: id) && board.string(forType: .string) == "测试草稿")
       var openings = 0
-      coordinator.onRequestOpenPage = { page in
-        precondition(page == .home)
+      coordinator.onRequestOpen = { link in
+        precondition(link == .history)
         openings += 1
       }
       let oldAction = vm.onFallbackAction

@@ -62,16 +62,12 @@ struct StudioRootView: View {
   }
 
   @ViewBuilder private var detail: some View {
-    switch nav.selection ?? .appearance {
+    switch nav.selection ?? .input {
+    case .input: InputMethodPage(coordinator: coordinator, nav: nav)
     case .appearance: AppearancePage(coordinator: coordinator)
-    case .inputMethod: InputMethodPage(coordinator: coordinator, nav: nav)
     case .dictionary: DictionaryPage(coordinator: coordinator)
-    case .home: HomePage(coordinator: coordinator, nav: nav)
-    case .voice: VoicePage(coordinator: coordinator, nav: nav)
-    case .recognition: RecognitionPage(coordinator: coordinator, nav: nav)
-    case .polish: PolishPage(coordinator: coordinator, nav: nav)
+    case .dictation: DictationPage(coordinator: coordinator, nav: nav)
     case .general: GeneralPage(coordinator: coordinator, nav: nav)
-    case .experiments: ExperimentsPage(coordinator: coordinator)
     }
   }
 }
@@ -96,7 +92,7 @@ private struct Sidebar: View {
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @Namespace private var selectionNamespace
 
-  private var activePage: StudioPage { nav.selection ?? .appearance }
+  private var activePage: StudioPage { nav.selection ?? .input }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -104,11 +100,7 @@ private struct Sidebar: View {
       SidebarBrandLockup(cinema: nav.logoCinema)
 
       ScrollView(.vertical, showsIndicators: false) {
-        VStack(alignment: .leading, spacing: 18) {
-          sidebarGroup(L("输入法", "Input Method"), pages: [.appearance, .inputMethod, .dictionary])
-          sidebarGroup(L("听写", "Dictation"), pages: [.recognition, .voice, .polish, .home])
-          sidebarGroup(L("系统", "System"), pages: StudioPage.systemPages)
-        }
+        sidebarItems
         .padding(.horizontal, 10)
         .padding(.bottom, 12)
       }
@@ -120,30 +112,20 @@ private struct Sidebar: View {
         && !coordinator.isProcessing
         && !coordinator.hotKeyConflicts.isEmpty
       Button {
-        if isShortcutConflict {
-          nav.selection = .voice
-        } else {
-          nav.showDictationSettings()
-        }
+        nav.showDictationSettings()
       } label: {
         SidebarStatus(coordinator: coordinator)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .help(isShortcutConflict ? L("前往快捷键", "Open Shortcuts") : L("前往语音识别", "Open Speech Recognition"))
+      .help(isShortcutConflict ? L("前往快捷键", "Open Shortcuts") : L("前往听写", "Open Dictation"))
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
-  private func sidebarGroup(_ title: String, pages: [StudioPage]) -> some View {
+  private var sidebarItems: some View {
     VStack(alignment: .leading, spacing: 3) {
-      Text(title)
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.tertiary)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 3)
-
-      ForEach(pages) { page in
+      ForEach(StudioPage.allCases) { page in
         SidebarItemRow(
           page: page,
           label: page.label,
@@ -151,12 +133,8 @@ private struct Sidebar: View {
           showBadgeDot: page == .general && updater.hasAnyAvailableUpdate,
           namespace: selectionNamespace
         ) {
-          withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
-            if page == .recognition { nav.showDictationSettings() }
-            else { nav.selection = page }
-          }
+          withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) { nav.selection = page }
         }
-        .opacity(!coordinator.settings.dictationEnabled && (page == .voice || page == .polish) ? 0.55 : 1)
       }
     }
   }

@@ -405,12 +405,22 @@ enum UIProperties {
   }
 
   @MainActor private static func renderedControls() {
-    // The Go menu assigns ⌘1–⌘9 from declaration order. Keep General on ⌘8.
-    precondition(StudioPage.systemPages == [.general, .experiments])
-    precondition(StudioPage.allCases.dropFirst(7).prefix(2).elementsEqual(StudioPage.systemPages))
-    precondition(StudioPage(rawValue: "experiments") == .experiments)
-    precondition(StudioPage.experiments.label == L("实验性功能", "Experiments"))
-    precondition(NSImage(systemSymbolName: StudioPage.experiments.symbol, accessibilityDescription: nil) != nil)
+    // The Go menu assigns ⌘1–⌘5 from declaration order: the sidebar's five pages, General last.
+    precondition(StudioPage.allCases == [.input, .appearance, .dictionary, .dictation, .general])
+    for page in StudioPage.allCases {
+      precondition(StudioLink(page.rawValue) == .page(page))
+      precondition(NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil) != nil)
+    }
+    // A 1.x input method can still ask for its page names while an update is under way.
+    for (raw, link) in [("home", StudioLink.history), ("inputMethod", .page(.input)), ("recognition", .page(.dictation)),
+                        ("voice", .page(.dictation)), ("polish", .page(.dictation)), ("experiments", .page(.general))] {
+      precondition(StudioLink(raw) == link)
+    }
+    precondition(StudioLink("unknown") == nil)
+    let nav = NavigationModel()
+    precondition(nav.selection == .input && !nav.historyRequested)
+    nav.open(.history)
+    precondition(nav.selection == .dictation && nav.historyRequested)
     diagnosticControls()
 
     checkIconContrast()

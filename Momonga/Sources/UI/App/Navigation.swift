@@ -1,56 +1,76 @@
 import SwiftUI
 
 enum StudioPage: String, CaseIterable, Identifiable, Hashable {
+  case input
   case appearance
-  case inputMethod
   case dictionary
-  case recognition
-  case voice
-  case polish
-  case home
+  case dictation
   case general
-  case experiments
-
-  static let systemPages: [Self] = [.general, .experiments]
 
   var id: String { rawValue }
 
   /// Short label used in the sidebar and the Go menu.
   var label: String {
     switch self {
+    case .input: return L("输入", "Input")
     case .appearance: return L("外观", "Appearance")
-    case .inputMethod: return L("拼音与按键", "Pinyin & Keys")
-    case .dictionary: return L("个人词典", "Personal Dictionary")
-    case .home: return L("听写记录", "History")
-    case .voice: return L("快捷键与输入", "Shortcuts & Input")
-    case .recognition: return L("语音识别", "Speech Recognition")
-    case .polish: return L("AI 整理", "AI Polish")
+    case .dictionary: return L("词典", "Dictionary")
+    case .dictation: return L("听写", "Dictation")
     case .general: return L("通用", "General")
-    case .experiments: return L("实验性功能", "Experiments")
     }
   }
 
   var symbol: String {
     switch self {
+    case .input: return "keyboard"
     case .appearance: return "paintbrush"
-    case .inputMethod: return "keyboard"
     case .dictionary: return "character.book.closed"
-    case .home: return "clock"
-    case .voice: return "command"
-    case .recognition: return "waveform.and.mic"
-    case .polish: return "sparkles"
+    case .dictation: return "waveform"
     case .general: return "gearshape"
-    case .experiments: return "flask"
+    }
+  }
+}
+
+/// Where the window opens for a request from the input menu, the command line, a dictation card or an older version.
+enum StudioLink: Equatable {
+  case page(StudioPage)
+  case history
+
+  init?(_ raw: String) {
+    if let page = StudioPage(rawValue: raw) {
+      self = .page(page)
+      return
+    }
+    // Names used by 1.x, whose input method can still be running during an update.
+    switch raw {
+    case "history", "home": self = .history
+    case "inputMethod": self = .page(.input)
+    case "recognition", "voice", "polish": self = .page(.dictation)
+    case "experiments": self = .page(.general)
+    default: return nil
     }
   }
 }
 
 @MainActor
 final class NavigationModel: ObservableObject {
-  @Published var selection: StudioPage? = .appearance
+  @Published var selection: StudioPage? = .input
+  /// Set when something asks for the dictation history. The 听写 page shows it and clears the flag.
+  @Published var historyRequested = false
   @Published var showOnboarding: Bool = false
   @Published var onboardingStep: Int = 0
   @Published private(set) var dictationScrollTrigger = 0
+
+  func open(_ link: StudioLink) {
+    switch link {
+    case .page(let page): selection = page
+    case .history:
+      selection = .dictation
+      historyRequested = true
+    }
+  }
+
+  func showHistory() { open(.history) }
 
   func openGuide(resuming settings: AppSettings? = nil) {
     let saved = settings?.hasCompletedOnboarding == false ? settings?.onboardingStep : nil
@@ -59,8 +79,8 @@ final class NavigationModel: ObservableObject {
   }
 
   func showDictationSettings() {
-    if selection == .recognition { dictationScrollTrigger &+= 1 }
-    selection = .recognition
+    if selection == .dictation { dictationScrollTrigger &+= 1 }
+    selection = .dictation
   }
 
   let logoCinema = MomongaCinemaController()

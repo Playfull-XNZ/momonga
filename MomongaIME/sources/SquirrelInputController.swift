@@ -645,7 +645,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   @objc func openDictationHistory() {
-    NSApp.squirrelAppDelegate.openCompanion(page: "home")
+    NSApp.squirrelAppDelegate.openCompanion(page: "history")
   }
 
   @objc func openPersonalDictionary() {

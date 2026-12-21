@@ -7,7 +7,7 @@ struct ExperimentsPage: View {
   @ObservedObject private var l10n = L10n.shared
 
   var body: some View {
-    Page(title: StudioPage.experiments.label) {
+    Page(title: L("实验性功能", "Experiments")) {
       if let choice = coordinator.inputIcon {
         Card {
           InputIconControls(choice: choice, changing: coordinator.changingIcon,

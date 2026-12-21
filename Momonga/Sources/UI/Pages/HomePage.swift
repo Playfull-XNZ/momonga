@@ -343,7 +343,7 @@ struct HomePage: View {
           ? L("仍可使用 \(coordinator.preferredHotKey.displayString) 开始听写", "Use \(coordinator.preferredHotKey.displayString) to dictate")
           : L("请更换其他快捷键", "Choose another shortcut"),
         actionTitle: L("更改", "Change"),
-        action: { nav.selection = .voice }
+        action: { nav.selection = .dictation }
       )
     }
     if inputMethodStatus.showsWarning {
@@ -353,7 +353,7 @@ struct HomePage: View {
         title: L("小飞鼠输入法未运行", "Momonga Input Method Not Running"),
         detail: L("听写需通过小飞鼠输入法填入，请启用或重启", "Enable or restart Momonga Input Method to insert dictated text"),
         actionTitle: L("查看", "View"),
-        action: { nav.selection = .inputMethod }
+        action: { nav.selection = .input }
       )
     }
     return nil
@@ -1041,7 +1041,7 @@ private struct ReadyPage: View {
                 title: L("小飞鼠输入法", "Momonga Input Method"),
                 value: imValue,
                 color: imColor
-              ) { nav.selection = .inputMethod }
+              ) { nav.selection = .input }
             }
           }
         }
@@ -1095,7 +1095,7 @@ private struct ReadyPage: View {
 
         VStack(spacing: 0) {
           PipelineRow(step: L("识别", "Recognition"), symbol: "waveform.and.mic", value: recognitionStatusText) {
-            nav.selection = .recognition
+            nav.showDictationSettings()
           }
           RowDivider(leading: 54)
           PipelineRow(
@@ -1105,7 +1105,7 @@ private struct ReadyPage: View {
               ? L("轻度 · 豆包内置", "Light · Doubao Built-in")
               : settings.polishMode.shortTitle
           ) {
-            nav.selection = .polish
+            nav.selection = .dictation
           }
           RowDivider(leading: 54)
           PipelineRow(
@@ -1115,7 +1115,7 @@ private struct ReadyPage: View {
               ? L("光标处实时显示", "Live at Cursor")
               : (settings.switchTiming == .switchLate ? L("填入时切换输入法", "Switch on Insert") : L("按下时切换输入法", "Switch on Press"))
           ) {
-            nav.selection = .voice
+            nav.selection = .dictation
           }
         }
         .padding(.horizontal, 6)

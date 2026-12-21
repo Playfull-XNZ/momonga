@@ -418,7 +418,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func toggleCompanionDictation() {
     guard let id = dictationBridge?.issueMenuToggle() else {
-      openCompanion(page: "recognition")
+      openCompanion(page: "dictation")
       return
     }
     if NSRunningApplication.runningApplications(withBundleIdentifier: "app.momonga.studio").isEmpty {

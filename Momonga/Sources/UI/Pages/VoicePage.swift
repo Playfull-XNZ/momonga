@@ -28,7 +28,7 @@ struct VoicePage: View {
 
   var body: some View {
     DictationSettingsPage(
-      coordinator: coordinator, nav: nav, page: .voice,
+      coordinator: coordinator, nav: nav, page: .shortcuts,
       subtitle: L("触发方式、输入行为与听写反馈", "Trigger mode, input behavior, and dictation feedback")
     ) {
       FormSection(L("开始听写", "Start Dictation")) {
