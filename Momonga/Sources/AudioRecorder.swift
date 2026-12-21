@@ -5,6 +5,7 @@ import AVFoundation
 import CoreAudio
 import Foundation
 import IOKit
+import os
 
 // MARK: - Audio Models
 
@@ -330,23 +331,39 @@ final class AudioRecorder {
         "Microphone unavailable. Reconnect it or choose another in Settings › Dictation › Microphone.")])
   }
 
+  private static var notResponding: NSError {
+    NSError(domain: "AudioRecorder", code: -3, userInfo: [NSLocalizedDescriptionKey:
+      L("麦克风暂未响应，请稍后重试。", "The microphone isn't responding. Try again shortly.")])
+  }
+
+  /// Device names, UIDs and formats of failed starts, for `log show --predicate 'subsystem == "app.momonga.studio"'`.
+  /// Never audio or text.
+  private static let log = Logger(subsystem: "app.momonga.studio", category: "audio")
+
+  /// The inputs that can record now, and the system default among them.
+  /// A closed lid disconnects the built-in mic, which can stay listed and even stay the default.
+  private static func usableInputs() -> (devices: [AudioInputDevice], systemDefault: AudioInputDevice?) {
+    let lidClosed = isLidClosed()
+    let devices = availableInputDevices().filter { !($0.isBuiltIn && lidClosed) }
+    let defaultID = defaultInputDeviceID()
+    return (devices, devices.first { $0.deviceID == defaultID })
+  }
+
   // Only “System Default” leaves device selection to the audio engine. When the chosen input is
-  // missing, or there is no usable built-in mic, the system default stands in and is bound, so
-  // the caller can name it and a later default change cannot switch it silently.
+  // missing, or there is no usable built-in mic, the system default stands in, so the caller can
+  // name it. A built-in default is the built-in mic to prefer.
   private static func resolveTargetDevice(
     preference: AudioInputPreference, preferredUID: String
   ) throws -> (device: AudioInputDevice, standIn: Bool)? {
     if preference == .systemDefault { return nil }
-    let lidClosed = isLidClosed()
-    let devices = availableInputDevices().filter { !($0.isBuiltIn && lidClosed) }
-    let chosen = preference == .specific ? devices.first { $0.id == preferredUID } : devices.first { $0.isBuiltIn }
+    let (devices, systemDefault) = usableInputs()
+    let chosen = preference == .specific ? devices.first { $0.id == preferredUID }
+      : systemDefault?.isBuiltIn == true ? systemDefault : devices.first { $0.isBuiltIn }
     if let chosen { return (chosen, false) }
-    let defaultID = defaultInputDeviceID()
-    guard let standIn = devices.first(where: { $0.deviceID == defaultID }) ?? devices.first else { throw deviceUnavailable }
+    guard let standIn = systemDefault ?? devices.first else { throw deviceUnavailable }
     return (standIn, true)
   }
 
-  // A closed lid disconnects the built-in mic, which can stay listed and even stay the default.
   private static func isLidClosed() -> Bool {
     let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
     defer { IOObjectRelease(root) }
@@ -379,19 +396,42 @@ final class AudioRecorder {
     let engine: AVAudioEngine
     let node: AVAudioInputNode
     let format: AVAudioFormat
-    let boundDevice: AudioInputDevice?
+    /// The chosen or stand-in input; nil for “System Default”.
+    let device: AudioInputDevice?
+    /// The device is not the system default, so it was bound to the engine.
+    let bound: Bool
     let activeDevice: AudioDeviceID?
     let standIn: Bool
+    var boundDevice: AudioInputDevice? { bound ? device : nil }
+  }
+
+  /// An input node does not convert. A bound device records in its own format, which the node's
+  /// output side may not have taken yet; otherwise the node's output format is the recording format.
+  private static func recordingFormat(of input: AVAudioInputNode, bound: Bool) -> AVAudioFormat {
+    bound ? input.inputFormat(forBus: 0) : input.outputFormat(forBus: 0)
   }
 
   private static func discoverInput(preference: AudioInputPreference, preferredUID: String) throws -> Input {
     let target = try resolveTargetDevice(preference: preference, preferredUID: preferredUID)
     let engine = AVAudioEngine()
     let input = engine.inputNode
-    // Bind before requesting the format to avoid activating a Bluetooth headset.
-    if let target, !bind(target.device, to: input) { throw deviceUnavailable }
-    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0), boundDevice: target?.device,
+    // The engine already records from the system default input; binding it changes nothing and
+    // can leave the engine unable to start. Bind any other device before requesting the format
+    // to avoid activating a Bluetooth headset.
+    let bound = target.map { $0.device.deviceID != defaultInputDeviceID() } ?? false
+    if bound, let target, !bind(target.device, to: input) { throw deviceUnavailable }
+    return Input(engine: engine, node: input, format: recordingFormat(of: input, bound: bound),
+                 device: target?.device, bound: bound,
                  activeDevice: target?.device.deviceID ?? defaultInputDeviceID(), standIn: target?.standIn == true)
+  }
+
+  /// The system default input, for a bound device that failed to start. Never bound.
+  private static func discoverDefault() throws -> Input {
+    guard let device = usableInputs().systemDefault else { throw deviceUnavailable }
+    let engine = AVAudioEngine()
+    let input = engine.inputNode
+    return Input(engine: engine, node: input, format: input.outputFormat(forBus: 0), device: device, bound: false,
+                 activeDevice: device.deviceID, standIn: true)
   }
 
   // Completion, cancellation, stop and timeout all consume the same waiter
@@ -416,10 +456,35 @@ final class AudioRecorder {
   @MainActor func start(preference: AudioInputPreference = .preferBuiltIn, preferredUID: String = "",
                         timeout: TimeInterval = 3, isCurrent: () -> Bool = { true }) async throws -> AudioInputDevice? {
     try Task.checkCancellation()
-    let unavailable = NSError(domain: "AudioRecorder", code: -3, userInfo: [NSLocalizedDescriptionKey:
-      L("麦克风暂未响应，请稍后重试。", "The microphone isn't responding. Try again shortly.")])
-    guard !Self.discovering, startup == nil else { throw unavailable }
+    guard !Self.discovering, startup == nil else { throw Self.notResponding }
     stop()
+    let setup = try await discover(timeout: timeout, isCurrent: isCurrent) {
+      try Self.discoverInput(preference: preference, preferredUID: preferredUID)
+    }
+    do {
+      try beginRecording(setup)
+      return setup.standIn ? setup.device : nil
+    } catch where setup.bound {
+      // A bound device that cannot record falls back once to the system default, which the
+      // notice names. The fallback is never bound, so it cannot fall back again.
+      Self.log.notice("Trying the system default input: \(error.localizedDescription, privacy: .public)")
+      do {
+        let fallback = try await discover(timeout: timeout, isCurrent: isCurrent) { try Self.discoverDefault() }
+        try beginRecording(fallback)
+        Self.log.notice("Recording from the system default \(Self.identify(fallback.device, fallback.activeDevice).label, privacy: .public) instead")
+        return fallback.device
+      } catch let fallbackError {
+        if fallbackError is CancellationError { throw fallbackError }
+        Self.log.error("The system default input did not start either: \(fallbackError.localizedDescription, privacy: .public)")
+        throw error
+      }
+    }
+  }
+
+  // No second probe starts while a HAL call is still stuck.
+  @MainActor private func discover(timeout: TimeInterval, isCurrent: () -> Bool,
+                                   _ body: @escaping @Sendable () throws -> Input) async throws -> Input {
+    guard !Self.discovering, startup == nil else { throw Self.notResponding }
     Self.discovering = true
     let pending = Startup()
     startup = pending
@@ -429,19 +494,46 @@ final class AudioRecorder {
       try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Input, Error>) in
         pending.waiter = waiter
         Self.discoveryQueue.async {
-          let result = Result { try Self.discoverInput(preference: preference, preferredUID: preferredUID) }
+          let result = Result { try body() }
           DispatchQueue.main.async {
             Self.discovering = false
             pending.finish(result)
           }
         }
-        DispatchQueue.main.asyncAfter(deadline: deadline) { pending.finish(.failure(unavailable)) }
+        DispatchQueue.main.asyncAfter(deadline: deadline) { pending.finish(.failure(Self.notResponding)) }
       }
     } onCancel: { pending.cancel() }
     guard !Task.isCancelled, startup === pending, isCurrent() else { throw CancellationError() }
-    guard DispatchTime.now() < deadline else { throw unavailable }
-    try beginRecording(setup)
-    return setup.standIn ? setup.boundDevice : nil
+    guard DispatchTime.now() < deadline else { throw Self.notResponding }
+    return setup
+  }
+
+  /// The device's name, and its name and UID for the log.
+  private static func identify(_ device: AudioInputDevice?, _ id: AudioDeviceID?) -> (name: String?, label: String) {
+    let name = device?.name ?? id.flatMap { copyStringProperty($0, selector: kAudioDevicePropertyDeviceNameCFString) }
+    let uid = device?.id ?? id.flatMap { copyStringProperty($0, selector: kAudioDevicePropertyDeviceUID) }
+    return (name, "“\(name ?? "?")” [\(uid ?? "?")]")
+  }
+
+  private static func describe(_ format: AVAudioFormat) -> String {
+    "\(Int(format.sampleRate)) Hz \(format.channelCount) ch"
+  }
+
+  /// Names the device on the card, and the device, its UID and the formats on both sides of the
+  /// input node in the error and the system log, so a failure on another Mac can be explained.
+  private static func startFailure(_ error: Error, _ setup: Input) -> NSError {
+    let underlying = error as NSError
+    let (name, label) = identify(setup.device, setup.activeDevice)
+    let detail = "\(label) \(setup.bound ? "bound" : "system default"): "
+      + "hardware \(describe(setup.node.inputFormat(forBus: 0))), node \(describe(setup.node.outputFormat(forBus: 0))), "
+      + "\(underlying.domain) \(underlying.code)"
+    log.error("Microphone did not start: \(detail, privacy: .public)")
+    let next = L("请重试，或在“设置 › 听写 › 麦克风”中选择其他麦克风。",
+                 "Try again, or choose another in Settings › Dictation › Microphone.")
+    let message = name.map { L("“\($0)”无法开始录音（错误 \(underlying.code)）。", "\($0) couldn't start recording (error \(underlying.code)). ") }
+      ?? L("麦克风无法开始录音（错误 \(underlying.code)）。", "The microphone couldn't start recording (error \(underlying.code)). ")
+    return NSError(domain: "AudioRecorder", code: -5, userInfo: [
+      NSLocalizedDescriptionKey: message + next, NSDebugDescriptionErrorKey: detail, NSUnderlyingErrorKey: underlying])
   }
 
   private func beginRecording(_ setup: Input) throws {
@@ -502,18 +594,24 @@ final class AudioRecorder {
       engine.prepare()
       try engine.start()
     } catch {
+      let failure = Self.startFailure(error, setup)
       _ = releaseRecording()
-      throw error
+      throw failure
     }
   }
 
   private func installInputTap(on input: AVAudioInputNode, format: AVAudioFormat, pipeline: ConverterPipeline) {
-    activeTap = (input, format)
+    // Unbound, pass format: nil so CoreAudio hardware format transitions or non-standard >2ch layouts
+    // never throw an uncatchable Obj-C NSException; ConverterPipeline adapts dynamically. A bound
+    // device's format may not have reached the node's output side, and the engine refuses to start
+    // on a mismatch (-10868), so the tap names it. Read it right here: a tap rate that differs from
+    // the hardware's raises too.
+    let hardware = boundDevice == nil ? nil : input.inputFormat(forBus: 0)
+    let requested = hardware.flatMap { $0.sampleRate > 0 && $0.channelCount > 0 ? $0 : nil }
+    activeTap = (input, requested ?? format)
     let levelCallback = self.onLevel
     let chunkCallback = self.onPCMChunk
-    // Pass format: nil so CoreAudio hardware format transitions or non-standard >2ch layouts
-    // never throw an uncatchable Obj-C NSException; ConverterPipeline adapts dynamically.
-    input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
+    input.installTap(onBus: 0, bufferSize: 2048, format: requested) { [weak self] buffer, _ in
       guard let self = self,
             buffer.frameLength > 0,
             buffer.format.sampleRate > 0,
@@ -613,7 +711,7 @@ final class AudioRecorder {
     isReconfiguring = true
     defer { isReconfiguring = false }
 
-    let currentFormat = engine.inputNode.outputFormat(forBus: 0)
+    let currentFormat = Self.recordingFormat(of: engine.inputNode, bound: boundDevice != nil)
     let deviceStillMatches: Bool
     if let boundDevice {
       deviceStillMatches = Self.matches(boundDevice, on: engine.inputNode)
@@ -639,9 +737,9 @@ final class AudioRecorder {
       deviceReady = newDefault.map { Self.isDeviceAlive($0) } ?? false
     }
 
-    // Re-query outputFormat AFTER stopping (and re-binding any explicit device) so the converter
+    // Re-query the format AFTER stopping (and re-binding any explicit device) so the converter
     // adapts cleanly to the actual post-transition hardware format.
-    let freshFormat = engine.inputNode.outputFormat(forBus: 0)
+    let freshFormat = Self.recordingFormat(of: engine.inputNode, bound: boundDevice != nil)
     if deviceReady,
        freshFormat.sampleRate > 0,
        freshFormat.channelCount > 0,
@@ -656,6 +754,11 @@ final class AudioRecorder {
         // Fall through to report device error cleanly.
       }
     }
+    Self.log.error("""
+      Microphone stopped after a route change: \(Self.identify(self.boundDevice, self.activeDeviceID).label, privacy: .public) \
+      hardware \(Self.describe(engine.inputNode.inputFormat(forBus: 0)), privacy: .public), \
+      node \(Self.describe(freshFormat), privacy: .public)
+      """)
     let errorCallback = onDeviceError
     let stopped = stopAndFlushRemaining()
     errorCallback?(L("麦克风已断开，录音已停止。请重新连接或换一个麦克风再试。", "Microphone disconnected. Recording stopped. Reconnect it or choose another, then try again."),

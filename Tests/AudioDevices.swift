@@ -17,6 +17,10 @@ enum Device {
   static var lidClosed = false
   static var onPrepare: (() -> Void)?
   static var onInputNode: (() -> Void)?
+  /// The bound device's own rate, when it differs from the default input's.
+  static var boundRate: Double?
+  static var failBoundStart = false
+  static var boundUnits: Set<String> = []
 }
 
 func AudioObjectHasProperty(_ id: UInt32, _ address: UnsafePointer<AudioObjectPropertyAddress>) -> Bool {
@@ -60,6 +64,7 @@ func AudioUnitSetProperty(_ unit: String, _ key: UInt32, _ scope: UInt32, _ bus:
                           _ device: UnsafePointer<UInt32>, _ size: UInt32) -> OSStatus {
   Device.bound.append(device.pointee)
   Device.events.append("bind")
+  if !Device.rejectBind { Device.boundUnits.insert(unit) }
   return Device.rejectBind ? -1 : noErr
 }
 
@@ -71,21 +76,31 @@ func AudioUnitGetProperty(_ unit: String, _ key: UInt32, _ scope: UInt32, _ bus:
 }
 
 final class AVAudioInputNode {
-  let audioUnit: String? = "fixture"
+  let audioUnit: String? = UUID().uuidString
   private(set) var tapped = false
+  private(set) var tapFormat: AVAudioFormat?
+  var isBound: Bool { Device.boundUnits.contains(audioUnit!) }
+  // A bind gives the hardware side the bound device's rate. The output side keeps the default
+  // input's rate unless a tap names another; the engine will not start on a mismatch.
+  func inputFormat(forBus: Int) -> AVAudioFormat {
+    AVAudioFormat(standardFormatWithSampleRate: isBound ? Device.boundRate ?? Device.rate : Device.rate, channels: 1)!
+  }
   func outputFormat(forBus: Int) -> AVAudioFormat {
     AVAudioFormat(standardFormatWithSampleRate: Device.rate, channels: 1)!
   }
   func installTap(onBus: Int, bufferSize: Int, format: AVAudioFormat?, block: (AVAudioPCMBuffer, AVAudioTime) -> Void) {
-    precondition(format == nil && Device.rate > 0)
+    let hardware = inputFormat(forBus: 0).sampleRate
+    precondition(hardware > 0 && (format == nil || format!.sampleRate == hardware), "AVAudioEngine raises on this tap format")
     precondition(!tapped, "Installed a second tap without removing the first")
     tapped = true
+    tapFormat = format
     Device.events.append("tap")
   }
   func removeTap(onBus: Int) {
     precondition(Device.events.last == "stop")
     precondition(tapped, "Removed a tap twice after a failed configuration change")
     tapped = false
+    tapFormat = nil
     Device.events.append("remove")
   }
 }
@@ -99,7 +114,11 @@ final class AVAudioEngine: NSObject {
   var isRunning = false
   func prepare() { Device.events.append("prepare"); Device.onPrepare?() }
   func start() throws {
-    if Device.failStart { throw CancellationError() }
+    let tapRate = (input.tapFormat ?? input.outputFormat(forBus: 0)).sampleRate
+    if Device.failStart || (Device.failBoundStart && input.isBound) || tapRate != input.inputFormat(forBus: 0).sampleRate {
+      Device.events.append("start failed")
+      throw NSError(domain: "com.apple.coreaudio.avaudio", code: -10868) // kAudioUnitErr_FormatNotSupported
+    }
     Device.events.append("start")
     isRunning = true
   }
@@ -147,15 +166,17 @@ extension AudioRecorder {
               case .specific: chosen = usable.first { ($0 == 9 ? "fixture" : "input-\($0)") == uid }
               case .systemDefault: chosen = nil
               }
-              // Without the chosen input, the system default stands in, bound and reported.
+              // Without the chosen input, the system default stands in and is reported.
               let standIn = preference == .systemDefault || chosen != nil ? nil : fallback
               let requested = chosen ?? standIn
+              // The engine already records from the system default, so only another input is bound.
+              let bound = requested == inputs[0] ? nil : requested
               Device.events = []
               Device.bound = []
-              let mayStart = preference == .systemDefault || (requested != nil && failure == 0)
+              let mayStart = preference == .systemDefault || (requested != nil && (bound == nil || failure == 0))
               do {
                 let reported = try await probe.start(preference: preference, preferredUID: uid)
-                if !mayStart || probe.boundDevice?.deviceID != requested ||
+                if !mayStart || probe.boundDevice?.deviceID != bound || Device.bound != (bound.map { [$0] } ?? []) ||
                     probe.activeDeviceID != (requested ?? inputs[0]) || reported?.deviceID != standIn {
                   failures.append("\(preference) \(uid) \(inputs) lid=\(lidClosed) failure=\(failure)")
                 }
@@ -191,7 +212,62 @@ extension AudioRecorder {
       Device.wrongBinding = false
       Device.reusedDeviceID = false
     }
-    print("Microphone selection: stand-in for a missing choice or closed lid, built-in priority, failed bind, readback and recovery passed")
+    print("Microphone selection: stand-in for a missing choice or closed lid, built-in priority, the default left unbound, failed bind, readback and recovery passed")
+  }
+
+  // A chosen input that is already the system default is not bound: the engine records from it
+  // anyway. A bound input records in its own format, and one that cannot start falls back once to
+  // the system default, which the stand-in notice names. The fallback is never bound, so it ends there.
+  @MainActor static func checkFallback() async throws {
+    let probe = AudioRecorder()
+    Device.inputs = [7, 4] // built-in, USB
+    Device.rate = 44100
+    func attempt(default id: AudioDeviceID, _ preference: AudioInputPreference = .preferBuiltIn) async throws -> AudioInputDevice? {
+      Device.defaultInput = id
+      Device.events = []
+      Device.bound = []
+      return try await probe.start(preference: preference, preferredUID: "input-7")
+    }
+    for preference in [AudioInputPreference.preferBuiltIn, .specific] {
+      let reported = try await attempt(default: 7, preference)
+      precondition(reported == nil && Device.bound.isEmpty && probe.boundDevice == nil && probe.activeDeviceID == 7)
+      precondition(Device.events == ["tap", "prepare", "start"], "\(Device.events)")
+      probe.stop()
+    }
+    // The USB mic is the default and runs at another rate than the bound built-in mic.
+    Device.boundRate = 48000
+    var reported = try await attempt(default: 4)
+    precondition(reported == nil && Device.bound == [7] && probe.boundDevice?.deviceID == 7)
+    precondition(probe.configuredInputFormat?.sampleRate == 48000 && Device.events == ["bind", "tap", "prepare", "start"])
+    probe.stop()
+    Device.failBoundStart = true
+    reported = try await attempt(default: 4)
+    precondition(reported?.deviceID == 4 && probe.boundDevice == nil && probe.activeDeviceID == 4 && Device.bound == [7])
+    precondition(Device.events == ["bind", "tap", "prepare", "start failed", "stop", "remove", "tap", "prepare", "start"])
+    probe.stop()
+    // Neither starts: after one fallback, the error names the bound mic, its UID and both formats.
+    Device.failStart = true
+    do { _ = try await attempt(default: 4); preconditionFailure("Started without a working microphone") }
+    catch {
+      let detail = (error as NSError).userInfo[NSDebugDescriptionErrorKey] as? String
+      precondition(error.localizedDescription ==
+        "input-7 couldn't start recording (error -10868). Try again, or choose another in Settings › Dictation › Microphone.")
+      precondition(detail == "“input-7” [input-7] bound: hardware 48000 Hz 1 ch, node 44100 Hz 1 ch, com.apple.coreaudio.avaudio -10868")
+    }
+    precondition(Device.bound == [7] && Device.events.filter { $0 == "start failed" }.count == 2 && probe.engine == nil)
+    // A closed lid's built-in mic cannot stand in for the stand-in.
+    Device.failStart = false
+    Device.lidClosed = true
+    do { _ = try await attempt(default: 7); preconditionFailure("Fell back to the mic of a closed lid") }
+    catch { precondition(error.localizedDescription.hasPrefix("input-4 couldn't start recording")) }
+    precondition(Device.bound == [4] && Device.events.filter { $0 == "start failed" }.count == 1 && probe.engine == nil)
+    Device.lidClosed = false
+    Device.failBoundStart = false
+    Device.boundRate = nil
+    Device.inputs = [9]
+    Device.defaultInput = 4
+    Device.rate = 48000
+    print("Microphone fallback: the default left unbound, a bound mic in its own format, one named fallback to the default passed")
   }
 
   @MainActor static func checkStartup() async throws {
@@ -321,6 +397,7 @@ extension AudioRecorder {
 @main enum AudioDevices {
   static func main() async throws {
     try await AudioRecorder.checkSelectionOwnership()
+    try await AudioRecorder.checkFallback()
     try await AudioRecorder.checkStartup()
     try await AudioRecorder.checkDevices()
     print("Audio engine restart, device binding, route retry and queue teardown passed")
