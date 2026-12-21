@@ -15,8 +15,11 @@ for probe in schemes defaults spelling; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
-swiftc -parse-as-library -lz -larchive Momonga/Sources/{FuzzyPinyin,IcePinyin,L10n,RimeSyncConfiguration,UpdateArchive}.swift \
+swiftc -parse-as-library -lz -larchive \
+  Momonga/Sources/{FuzzyPinyin,IcePinyin,IcePinyinLayouts,PinyinLayout,L10n,RimePatchText,RimeSyncConfiguration,UpdateArchive}.swift \
   Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
+# Each 双拼 layout's rules are upstream's own.
+"$work/fuzzy" layouts "$assets/full.zip"
 (
   cd "$work/new"
   for root in new-base:wanxiang new-ice:momonga_ice new-bundled:luna_pinyin_simp; do
