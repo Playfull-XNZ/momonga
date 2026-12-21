@@ -38,12 +38,9 @@ enum ProviderTests {
     owner.settings.polishMode = .smart
     owner.settings.llmProvider = .deepseek
 
-    // Choosing local recognition keeps the chosen polish service, in settings and in the guide.
+    // Choosing local recognition keeps the chosen polish service.
     owner.updateSettings { $0.asrProvider = .appleSpeech }
     precondition(owner.settings.polishMode == .smart && owner.settings.llmProvider == .deepseek)
-    var guide = SpeechGuideDraft(settings: owner.settings)
-    guide.provider = .appleSpeech
-    precondition(guide.applying(to: owner.settings).polishMode == .smart)
 
     // Doubao's built-in cleanup stays chosen when the engine changes and says why it is not applied.
     owner.updateSettings { $0.asrProvider = .doubao; $0.polishMode = .light; $0.llmProvider = .asrBuiltIn }

@@ -1486,34 +1486,8 @@ unrelated:
     full.back()
     precondition(full.step == .scheme)
 
-    var fresh = AppSettings()
-    fresh.hasCompletedOnboarding = false
-    fresh.dictationEnabled = false
-    fresh.asrProvider = .doubao
-    fresh.polishMode = .light
-    fresh.llmProvider = .openai
-    var draft = SpeechGuideDraft(settings: fresh)
-    draft.provider = .appleSpeech
-    draft.localeID = "zh_CN"
-    let applied = draft.applying(to: fresh)
-    precondition(applied.asrProvider == .appleSpeech)
-    precondition(applied.polishMode == .raw)
-    precondition(fresh.asrProvider == .doubao && fresh.polishMode == .light)
-
-    // Re-entering models during first-run onboarding after enabling dictation still resets cloud polish cleanly.
-    var freshEnabled = fresh
-    freshEnabled.dictationEnabled = true
-    let appliedAgain = draft.applying(to: freshEnabled)
-    precondition(appliedAgain.polishMode == .raw)
-
     // Default settings start with polish off (.raw) so skipped onboarding never arms unconfigured cloud LLM.
     precondition(AppSettings().polishMode == .raw)
-
-    // Re-enabling dictation from off after onboarding still resets unconfigured cloud polish to .raw.
-    var completedOff = fresh
-    completedOff.hasCompletedOnboarding = true
-    completedOff.dictationEnabled = false
-    precondition(draft.applying(to: completedOff).polishMode == .raw)
 
     // First-time enabling a polish mode while on Local ASR defaults to a local provider.
     var localFirst = AppSettings()

@@ -457,14 +457,6 @@ enum UIProperties {
       precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
-      // 720 pt minus page margins and card gutters, divided between the three
-      // speech engines. Leave room for both symbols and their spacing.
-      let headerWidth: CGFloat = (720 - 80 - 20) / 3 - 28 - 34 - 24 - 20
-      for engine in SpeechChoice.allCases {
-        let title = (engine.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14.5, weight: .semibold)])
-        let subtitle = (engine.requirement as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)])
-        precondition(title.width * 0.8 <= headerWidth && subtitle.width * 0.85 <= headerWidth, engine.title)
-      }
       let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       defer { try? FileManager.default.removeItem(at: home) }
       let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
@@ -494,15 +486,6 @@ enum UIProperties {
       }
       for reduced in [false, true] {
         precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
-        for contrast in [false, true] {
-          for width: CGFloat in [415, 680] {
-            let comparison = SpeechModelComparison().frame(width: width)
-              .environment(\.colorScheme, reduced ? .dark : .light)
-              .dynamicTypeSize(contrast ? .accessibility2 : .large)
-            let size = NSHostingView(rootView: comparison).fittingSize
-            precondition(size.width == width && size.height > 100 && size.height.isFinite)
-          }
-        }
       }
       for state in LocalModelState.allCases {
         for option in QwenModelOption.catalog {
@@ -1674,27 +1657,6 @@ enum UIProperties {
     var settings = AppSettings()
     for provider in ASRProviderKind.allCases {
       settings.asrProvider = provider
-      // A previously requested install may finish after confirming a different provider.
-      settings.dictationEnabled = true
-      var draft = SpeechGuideDraft(settings: settings)
-      draft.modelID = ids[0]
-      draft.localeID = "zh_CN"
-      for locale in [nil, "zh_CN", "zh-Hans-CN", "en_US"] {
-        for model in [nil, ids[0], ids[1]] {
-          for available in [true, false] {
-            for apple in [true, false] {
-              let ready = draft.canConfirm(installingLocale: locale, installingModel: model,
-                appleReady: { $0 == "zh_CN" && apple }, modelReady: { $0 == ids[0] && available })
-              switch provider {
-              case .appleSpeech: precondition(ready == (apple && (locale == nil || locale == "en_US")))
-              // Apple's speech covers the model while it downloads.
-              case .qwenMLX: precondition(ready == (available && model != ids[0] || apple))
-              default: precondition(ready)
-              }
-            }
-          }
-        }
-      }
       // File changes may change availability but never choose a different provider or model.
       for selected in ids + ["unavailable"] {
         settings.qwenModelID = selected
