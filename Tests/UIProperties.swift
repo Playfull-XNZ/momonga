@@ -405,6 +405,7 @@ enum UIProperties {
       await logoBattle()
       await historyCopy()
       await deliveredPill()
+      await hudWindows()
       precondition(!app.isActive)
       exit(0)
     }
@@ -1465,14 +1466,16 @@ enum UIProperties {
   @MainActor private static func hudEvents() {
     let panel = DictationHUDPanel()
     panel.testOffscreen = true
-    let host = panel.contentView!
     let vm = panel.viewModel
+    precondition(panel.window == nil)
+    // Each bubble gets a new window, closed once the bubble is hidden.
+    var host: NSView { panel.window!.contentView! }
     let points = stride(from: 0, through: 520, by: 26).flatMap { x in
       stride(from: 0, through: 270, by: 15).map { y in NSPoint(x: x, y: y) }
     }
     func checkTransparent() {
       precondition(panel.ignoresMouseEvents && !panel.isVisible)
-      precondition(points.allSatisfy { host.hitTest($0) == nil })
+      precondition(panel.window == nil || points.allSatisfy { host.hitTest($0) == nil })
     }
     func checkAppearanceChanges() {
       let state = vm.state, level = vm.wave.inputLevel
@@ -1485,10 +1488,14 @@ enum UIProperties {
         CandidateAppearance()
       ] {
         panel.applyAppearance(style)
-        precondition(vm.appearance == style && panel.appearance?.name == style.nsAppearance?.name)
+        precondition(vm.appearance == style)
+        if let window = panel.window {
+          precondition(window.appearance?.name == style.nsAppearance?.name && !window.isKeyWindow)
+          precondition(window.ignoresMouseEvents == ignoresMouse)
+        }
         precondition(vm.state == state && vm.isPresented == (state != .hidden))
         precondition(vm.wave.inputLevel == level && vm.fallbackCardSize == cardSize)
-        precondition(panel.ignoresMouseEvents == ignoresMouse && !panel.isVisible && !panel.isKeyWindow)
+        precondition(panel.ignoresMouseEvents == ignoresMouse && !panel.isVisible)
       }
     }
     checkTransparent()
@@ -1540,7 +1547,7 @@ enum UIProperties {
       checkTransparent()
     }
     panel.hide()
-    precondition(vm.state == .hidden && !vm.isPresented)
+    precondition(vm.state == .hidden && !vm.isPresented && panel.window == nil)
   }
 
   // Exercise the actual AppKit close notifications without ordering any windows
@@ -1658,9 +1665,15 @@ enum UIProperties {
         }
       }
     }
-    let panel = DictationHUDPanel()
+    let hud = DictationHUDPanel()
+    precondition(hud.window == nil && !hud.isVisible)
+    hud.testOffscreen = true
+    hud.showRecording()
+    guard let panel = hud.window else { preconditionFailure("The bubble has no window") }
     precondition(!panel.isVisible && !panel.canHide && !panel.hidesOnDeactivate)
     precondition(!panel.canBecomeMain && !panel.canBecomeKey && panel.styleMask.contains(.nonactivatingPanel))
+    hud.hide()
+    precondition(hud.window == nil)
   }
 
   // A download or an unanswered system prompt never adds a step or holds one back.
@@ -1926,11 +1939,15 @@ enum UIProperties {
     precondition(!HUDVisualState.recording(partialText: "", isHandsFreeLocked: false, startedAt: Date()).reusesScreen)
     let panel = DictationHUDPanel()
     panel.testOffscreen = true
-    panel.alphaValue = 0
-    panel.orderBack(nil)
-    defer { panel.orderOut(nil) }
-    let host = panel.contentView!, vm = panel.viewModel
-    precondition(!panel.canBecomeKey && !panel.canBecomeMain && host.acceptsFirstMouse(for: nil))
+    let vm = panel.viewModel
+    // The bubble's window comes with its first state. Ordered in, it serves every later state.
+    panel.showFallback(text: "未填入的草稿")
+    guard let window = panel.window else { preconditionFailure("The bubble has no window") }
+    window.alphaValue = 0
+    window.orderBack(nil)
+    defer { window.orderOut(nil) }
+    let host = window.contentView!
+    precondition(!window.canBecomeKey && !window.canBecomeMain && host.acceptsFirstMouse(for: nil))
     var copies: [String] = []
     var reject = false
     vm.onCopyDelivered = { copies.append($0); return !reject }
@@ -1964,10 +1981,10 @@ enum UIProperties {
         // In the middle, reject the first write, retry it, then copy again.
         for fail in offset == 0 ? [true, false, false] : [false] {
           reject = fail
-          clickPanel(panel, at: target)
+          clickPanel(window, at: target)
           try? await Task.sleep(for: .milliseconds(60))
-          precondition(copies == [text] && !panel.isKeyWindow && !NSApp.isActive)
-          precondition(vm.fallbackCardSize == expected && vm.isPresented)
+          precondition(copies == [text] && !window.isKeyWindow && !NSApp.isActive)
+          precondition(vm.fallbackCardSize == expected && vm.isPresented && panel.window === window)
           copies.removeAll()
         }
       }
@@ -1976,12 +1993,13 @@ enum UIProperties {
     // A timer from any of the earlier results must leave the next recording alone.
     let timeout = DictationHUDPanel()
     timeout.testOffscreen = true
-    timeout.alphaValue = 0
-    timeout.orderBack(nil)
-    defer { timeout.orderOut(nil) }
     timeout.viewModel.onCopyDelivered = { _ in preconditionFailure("Expired transcript copied") }
     let start = ContinuousClock.now
     timeout.showDelivered("untouched", placement: .mainScreen)
+    guard let expiring = timeout.window else { preconditionFailure("The result has no window") }
+    expiring.alphaValue = 0
+    expiring.orderBack(nil)
+    defer { expiring.orderOut(nil) }
     guard case .delivered(let id, _) = timeout.viewModel.state else { preconditionFailure() }
     panel.showRecording(partialText: "next")
     let recording = vm.state
@@ -1997,8 +2015,172 @@ enum UIProperties {
     }
     precondition(timeout.viewModel.state == .hidden && !timeout.viewModel.isPresented)
     precondition(timeout.ignoresMouseEvents && !timeout.viewModel.copyDelivered(id: id))
+    // The expired result's window has closed; the recording kept its window.
+    precondition(timeout.window == nil && !expiring.isVisible && panel.window === window && window.isVisible)
     precondition(vm.isPresented && vm.state == recording && panel.ignoresMouseEvents && copies.isEmpty)
     print("Dictation result: one-line copy, stale clicks, five-second expiry and recording handoff passed")
+  }
+
+  // Each bubble gets a window of its own, kept through every state while the bubble shows and
+  // closed once it has gone. A window kept between bubbles can lose its place over a full-screen
+  // app after the displays change. Real WindowServer ordering, with transparent windows.
+  @MainActor private static func hudWindows() async {
+    precondition(!NSScreen.screens.isEmpty, "The bubble window checks need a display")
+    let standard = DictationHUDPanel.makeWindow()
+    precondition(standard.styleMask == [.borderless, .nonactivatingPanel] && standard.level == .statusBar)
+    precondition(standard.collectionBehavior == [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary])
+    precondition(standard.isFloatingPanel && standard.becomesKeyOnlyIfNeeded && !standard.canHide)
+    precondition(!standard.hidesOnDeactivate && !standard.isOpaque && standard.backgroundColor == .clear)
+    precondition(!standard.hasShadow && standard.ignoresMouseEvents && !standard.isReleasedWhenClosed)
+    precondition(standard.animationBehavior == .none && !standard.canBecomeKey && !standard.canBecomeMain)
+    precondition(standard.frame.size == HUDMetrics.canvas && !standard.isVisible)
+    standard.close()
+
+    var made: [NSPanel] = []
+    let hud = DictationHUDPanel(newWindow: {
+      let window = DictationHUDPanel.makeWindow()
+      window.alphaValue = 0  // Real WindowServer ordering without drawing over the desktop.
+      made.append(window)
+      return window
+    })
+    var closed: [NSWindow] = []
+    let observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                          object: nil, queue: nil) { note in
+      MainActor.assumeIsolated {
+        guard let window = note.object as? NSWindow, made.contains(where: { $0 === window }) else { return }
+        closed.append(window)
+      }
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    let vm = hud.viewModel
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    func wait(_ milliseconds: Int) async { try? await Task.sleep(for: .milliseconds(milliseconds)) }
+    func waitClosed(_ owner: DictationHUDPanel) async {
+      let start = ContinuousClock.now
+      while owner.window != nil, ContinuousClock.now - start < .seconds(3) { await wait(20) }
+      precondition(owner.window == nil && !owner.isVisible && owner.viewModel.state == .hidden)
+      precondition(!owner.viewModel.isPresented && owner.ignoresMouseEvents)
+    }
+    precondition(hud.window == nil && !hud.isVisible)
+
+    // One bubble keeps its window through recording, thinking, a result and a failure card.
+    hud.showRecording(placement: .mainScreen)
+    guard made.count == 1, let first = hud.window, first === made[0] else { preconditionFailure() }
+    precondition(first.isVisible && first.ignoresMouseEvents && first.appearance == nil)
+    await wait(60)
+    precondition(vm.isPresented)
+    hud.updateRecording(partialText: "sample")
+    hud.showPolishing(placement: .mainScreen)
+    hud.showDelivered("sample", placement: .mainScreen)
+    precondition(!first.ignoresMouseEvents)
+    hud.showFallback(text: "sample", isError: true, placement: .mainScreen)
+    precondition(first.ignoresMouseEvents && made.count == 1 && hud.window === first)
+    // A recording that starts while a result shows takes over its window.
+    hud.showDelivered("sample", placement: .mainScreen)
+    await wait(60)
+    hud.showRecording(placement: .mainScreen)
+    precondition(made.count == 1 && hud.window === first && first.isVisible && first.ignoresMouseEvents)
+    // The timer of a failure card that the recording replaced leaves the recording alone.
+    hud.showFallback(text: "sample", isError: true, placement: .mainScreen, autoDismissSeconds: 0.2)
+    await wait(60)
+    hud.showRecording(placement: .mainScreen)
+    await wait(400)
+    guard case .recording = vm.state, vm.isPresented else { preconditionFailure("A card's timer hid the next recording") }
+    precondition(made.count == 1 && hud.window === first && first.isVisible && closed.isEmpty)
+
+    // Hiding closes the window once the bubble has faded.
+    hud.hide()
+    if !reduceMotion { precondition(hud.window === first && first.isVisible && closed.isEmpty) }
+    await waitClosed(hud)
+    precondition(closed.count == 1 && closed[0] === first && !first.isVisible)
+
+    // The next bubble gets a new window with the current look and mouse handling.
+    hud.applyAppearance(CandidateAppearance(mode: .dark, accent: .yellow, shape: .rounded, glass: .clear))
+    hud.showDelivered("sample", placement: .mainScreen)
+    guard made.count == 2, let second = hud.window, second === made[1], second !== first else { preconditionFailure() }
+    precondition(second.isVisible && !second.ignoresMouseEvents && second.appearance?.name == .darkAqua)
+    precondition(second.frame.size == HUDMetrics.canvas && second.contentView != nil)
+    hud.applyAppearance(CandidateAppearance(mode: .light, accent: .system))
+    precondition(second.appearance?.name == .aqua)
+
+    // Shown again while it fades, the bubble keeps its window and the fade's timer leaves it open.
+    await wait(60)
+    hud.hide()
+    hud.showRecording(placement: .mainScreen)
+    await wait(400)
+    if reduceMotion {
+      precondition(made.count == 3 && closed.last === second && hud.window === made[2])
+    } else {
+      precondition(made.count == 2 && hud.window === second && second.isVisible && closed.count == 1)
+    }
+    guard case .recording = vm.state, vm.isPresented else { preconditionFailure("The fade hid the new recording") }
+
+    // A failure card's own timer hides the bubble and closes its window.
+    hud.showFallback(text: "sample", isError: true, placement: .mainScreen, autoDismissSeconds: 0.2)
+    guard let current = hud.window else { preconditionFailure() }
+    await wait(300)
+    await waitClosed(hud)
+    precondition(closed.last === current && !current.isVisible)
+    hud.showRecording(placement: .mainScreen)
+    guard let next = hud.window, next !== current else { preconditionFailure("The bubble reused a closed window") }
+    precondition(next.isVisible && next.ignoresMouseEvents && next.appearance?.name == .aqua)
+    hud.hide()
+    await waitClosed(hud)
+    // Every window the bubble made was closed once, in order.
+    precondition(closed.count == made.count && zip(closed, made).allSatisfy { $0 === $1 })
+
+    // A closed window is released, so nothing stays behind between bubbles.
+    func transparent() -> NSPanel {
+      let window = DictationHUDPanel.makeWindow()
+      window.alphaValue = 0
+      return window
+    }
+    weak var released: NSWindow?
+    do {
+      let solo = DictationHUDPanel(newWindow: transparent)
+      solo.showRecording(placement: .mainScreen)
+      released = solo.window
+      precondition(released?.isVisible == true)
+      solo.hide()
+      await waitClosed(solo)
+    }
+    let start = ContinuousClock.now
+    while released != nil, ContinuousClock.now - start < .seconds(3) { await wait(20) }
+    precondition(released == nil, "A closed bubble window stayed in memory")
+
+    // What a new window adds to a show, against a show into the window of a bubble already on
+    // screen. Both include the first layout and drawing. Printed for comparison, never gated.
+    let timing = DictationHUDPanel(newWindow: transparent)
+    func milliseconds(_ body: () -> Void) -> Double {
+      let start = DispatchTime.now().uptimeNanoseconds
+      body()
+      return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    }
+    func show() {
+      timing.showRecording(placement: .mainScreen)
+      timing.window?.contentView?.layoutSubtreeIfNeeded()
+      timing.window?.displayIfNeeded()
+    }
+    var alone: [Double] = [], fresh: [Double] = [], reused: [Double] = []
+    for round in 0..<12 {
+      var panel: NSPanel?
+      let built = milliseconds { panel = DictationHUDPanel.makeWindow() }
+      panel?.close()
+      let opened = milliseconds(show)
+      await wait(60)
+      let kept = milliseconds(show)
+      timing.hide()
+      await waitClosed(timing)
+      guard round >= 2 else { continue }
+      alone.append(built)
+      fresh.append(opened)
+      reused.append(kept)
+    }
+    func median(_ samples: [Double]) -> Double { samples.sorted()[samples.count / 2] }
+    print(String(format: "Dictation bubble: a show with a new window %.2f ms (the panel alone %.2f ms), "
+                 + "into a window already showing %.2f ms; median of %d, not gated",
+                 median(fresh), median(alone), median(reused), fresh.count))
+    print("Dictation bubble: a new window per bubble, kept through its states, closed and released after it hides")
   }
 
   @MainActor private static func historyCopy() async {

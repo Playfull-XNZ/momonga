@@ -116,45 +116,36 @@ final class WaveformModel {
 
 // MARK: - Panel
 
+/// Shows the dictation bubble. Each time the bubble appears it gets a new window, kept through
+/// every state while the bubble shows and closed once it has gone. A window kept between bubbles
+/// can lose its place over a full-screen app after the displays change, and then never shows.
 @MainActor
-final class DictationHUDPanel: NSPanel {
+final class DictationHUDPanel {
   let viewModel = HUDViewModel()
+  /// The window of the bubble now showing, or nil between bubbles.
+  private(set) var window: NSPanel?
+  /// Whether clicks go through the bubble to the app underneath. A new window starts with it.
+  private(set) var ignoresMouseEvents = true {
+    didSet { window?.ignoresMouseEvents = ignoresMouseEvents }
+  }
+  var isVisible: Bool { shownWindow != nil }
+
+  private let newWindow: @MainActor () -> NSPanel
   private var generation = 0
   private var noticeID = UUID()
 
-  override var canBecomeKey: Bool { false }
-  override var canBecomeMain: Bool { false }
-
-  init() {
-    super.init(
-      contentRect: NSRect(origin: .zero, size: HUDMetrics.canvas),
-      styleMask: [.borderless, .nonactivatingPanel],
-      backing: .buffered,
-      defer: false
-    )
-    isFloatingPanel = true
-    becomesKeyOnlyIfNeeded = true
-    canHide = false
-    level = .statusBar
-    isOpaque = false
-    backgroundColor = .clear
-    hasShadow = false
-    ignoresMouseEvents = true
-    hidesOnDeactivate = false
-    isReleasedWhenClosed = false
-    animationBehavior = .none
-    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
-
-    let host = HUDHostingView(rootView: DictationHUDView(vm: viewModel), viewModel: viewModel)
-    host.sizingOptions = []
-    host.frame = NSRect(origin: .zero, size: HUDMetrics.canvas)
-    contentView = host
+  /// `newWindow` makes an empty bubble window. Tests pass one that keeps it transparent.
+  init(newWindow: @escaping @MainActor () -> NSPanel = DictationHUDPanel.makeWindow) {
+    self.newWindow = newWindow
   }
+
+  /// An empty bubble window: borderless, over every Space and full-screen app, never key or main.
+  static func makeWindow() -> NSPanel { HUDWindow() }
 
   func applyAppearance(_ appearance: CandidateAppearance) {
     guard viewModel.appearance != appearance else { return }
     if viewModel.appearance.mode != appearance.mode {
-      self.appearance = appearance.nsAppearance
+      window?.appearance = appearance.nsAppearance
     }
     viewModel.appearance = appearance
   }
@@ -253,7 +244,7 @@ final class DictationHUDPanel: NSPanel {
     hide()
   }
 
-  /// Success path: a near-instant, silent exit.
+  /// Success path: a near-instant, silent exit. The window closes once the bubble has faded.
   func hide() {
     generation += 1
     let token = generation
@@ -261,14 +252,15 @@ final class DictationHUDPanel: NSPanel {
     viewModel.fallbackCardSize = .zero
     viewModel.notice = nil
     guard isVisible else {
+      closeWindow()
       viewModel.state = .hidden
       viewModel.isPresented = false
       return
     }
     if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       viewModel.isPresented = false
-      self.orderOut(nil)
-      self.viewModel.state = .hidden
+      closeWindow()
+      viewModel.state = .hidden
       return
     }
     withAnimation(.easeOut(duration: 0.14)) {
@@ -276,12 +268,13 @@ final class DictationHUDPanel: NSPanel {
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
       guard let self, self.generation == token else { return }
-      self.orderOut(nil)
+      self.closeWindow()
       self.viewModel.state = .hidden
     }
   }
 
   #if MOMONGA_TESTS
+  /// Sets the bubble's state at once and never orders its window in.
   var testOffscreen = false
   #endif
 
@@ -291,6 +284,7 @@ final class DictationHUDPanel: NSPanel {
     if testOffscreen {
       viewModel.state = state
       viewModel.isPresented = true
+      if shownWindow == nil { openWindow() }
       return
     }
     #endif
@@ -312,11 +306,14 @@ final class DictationHUDPanel: NSPanel {
       viewModel.state = state
       viewModel.isPresented = reduceMotion
     }
-    guard positionOnScreen(placement: placement) else {
+    // A bubble on screen, even one fading out, keeps its window. Otherwise the bubble gets a new one.
+    let window = shownWindow ?? openWindow()
+    guard positionOnScreen(window, placement: placement) else {
       viewModel.state = .hidden
+      closeWindow()
       return
     }
-    orderFrontRegardless()
+    window.orderFrontRegardless()
     guard !reduceMotion else { return }
     let token = generation
     DispatchQueue.main.async { [weak self] in
@@ -327,7 +324,40 @@ final class DictationHUDPanel: NSPanel {
     }
   }
 
-  private func positionOnScreen(placement: HUDScreenPlacement) -> Bool {
+  /// The window while it is ordered in, including during the fade after `hide`.
+  private var shownWindow: NSPanel? {
+    guard let window, window.isVisible else { return nil }
+    return window
+  }
+
+  /// Gives the bubble a new window with its content, appearance and mouse handling.
+  @discardableResult
+  private func openWindow() -> NSPanel {
+    closeWindow()
+    let window = newWindow()
+    let host = HUDHostingView(rootView: DictationHUDView(vm: viewModel), viewModel: viewModel)
+    host.sizingOptions = []
+    host.frame = NSRect(origin: .zero, size: HUDMetrics.canvas)
+    window.contentView = host
+    window.appearance = viewModel.appearance.nsAppearance
+    window.ignoresMouseEvents = ignoresMouseEvents
+    // Lay out the current state now, so the entrance animation starts from it.
+    host.layoutSubtreeIfNeeded()
+    self.window = window
+    return window
+  }
+
+  /// Orders the bubble's window out and closes it. The next bubble gets a new one.
+  private func closeWindow() {
+    guard let window else { return }
+    self.window = nil
+    window.orderOut(nil)
+    window.close()
+    // A click in the bubble can be what hid it. Keep the window until that event has finished.
+    DispatchQueue.main.async { withExtendedLifetime(window) {} }
+  }
+
+  private func positionOnScreen(_ window: NSWindow, placement: HUDScreenPlacement) -> Bool {
     let screen: NSScreen?
     switch placement {
     case .mainScreen:
@@ -342,8 +372,35 @@ final class DictationHUDPanel: NSPanel {
       x: round(vf.midX - HUDMetrics.canvas.width / 2),
       y: round(vf.minY + HUDMetrics.screenGap - HUDMetrics.bottomInset)
     )
-    setFrame(NSRect(origin: origin, size: HUDMetrics.canvas), display: false)
+    window.setFrame(NSRect(origin: origin, size: HUDMetrics.canvas), display: false)
     return true
+  }
+}
+
+/// The bubble's borderless panel. It never takes focus from the app being typed in.
+private final class HUDWindow: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  init() {
+    super.init(
+      contentRect: NSRect(origin: .zero, size: HUDMetrics.canvas),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    isFloatingPanel = true
+    becomesKeyOnlyIfNeeded = true
+    canHide = false
+    level = .statusBar
+    isOpaque = false
+    backgroundColor = .clear
+    hasShadow = false
+    ignoresMouseEvents = true
+    hidesOnDeactivate = false
+    isReleasedWhenClosed = false
+    animationBehavior = .none
+    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
   }
 }
 
