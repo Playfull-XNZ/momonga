@@ -46,7 +46,7 @@
 
 ## 强大
 
-基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，词库持续更新。长句语法模型按需选装、随时可卸，既强又不臃肿。[了解方案差异](docs/guide.md#拼音方案)
+基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，词库持续更新。长句语法模型按需选装、随时可卸，既强又不臃肿。[了解方案差异](docs/guide.md#输入)
 
 <p align="center">
   <picture>
@@ -102,15 +102,15 @@
 
 ## 隐私
 
-拼音在本机处理。听写通过 macOS 原生输入法框架填入文字，选用本地识别和本地整理即可离线使用。日常打字与听写**无需辅助功能、输入监控或屏幕录制权限**。[查看数据去向](docs/guide.md#模型与隐私)
+拼音在本机处理。听写通过 macOS 原生输入法框架填入文字，选用本地识别和本地整理即可离线使用。日常打字与听写**无需辅助功能、输入监控或屏幕录制权限**。[查看数据去向](docs/guide.md#隐私与数据)
 
-遇到问题，在「实验性功能 → 报告问题」里先预览，再决定是否发送。小飞鼠不会自动发送诊断。诊断报告不含按键、拼音、候选词、听写原文或录音。[了解诊断与反馈](docs/guide.md#诊断日志)
+遇到问题，在「实验性功能 → 报告问题」里先预览，再决定是否发送。小飞鼠不会自动发送诊断。诊断报告不含按键、拼音、候选词、听写原文或录音。[了解诊断与反馈](docs/guide.md#问题排查)
 
 ## 易用
 
 按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)。将解压后的小飞鼠拖到“应用程序”并打开，点“开始设置”。安装期间可以继续配置，准备打字时再从菜单栏选择“小飞鼠”。应用与词库都可以在设置里更新。
 
-[安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#用快捷键听写) · [实验性功能](docs/guide.md#实验性功能) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
+[安装与回退](docs/guide.md#安装与更新) · [快捷键与听写](docs/guide.md#听写) · [实验性功能](docs/guide.md#问题排查) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
 ---
 
