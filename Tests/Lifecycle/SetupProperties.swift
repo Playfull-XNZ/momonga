@@ -14,7 +14,7 @@ enum SetupProperties {
     await resetSequence()
     print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
-    await restartNotice()
+    await switchLine()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
       for selection: PinyinScheme? in [nil, .wanxiang, .ice] {
         let plan = PinyinPlan(choice: selection)
@@ -252,22 +252,19 @@ enum SetupProperties {
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
   }
 
-  // V2-W9-1: on macOS 27 the hint says 小飞鼠 appears in the input menu after a restart only
-  // when the app's own request enabled it during this login. The shared setup records exactly
-  // that moment; a source that was already on, as after an update, records nothing.
-  private static func restartNotice() async {
+  // V2-W9-1: once a request from the guide or the 输入 page makes 小飞鼠 ready, both teach this
+  // Mac's switching shortcut right away. 2.0.0 said instead that a restart adds 小飞鼠 to the input
+  // menu and ⌃Space on macOS 27, which was never shown to be true on a new install.
+  private static func switchLine() async {
     let lifecycle = AppLifecycle.shared
     let setup = InputMethodSetup.shared
-    let saved = (lifecycle.defaults, lifecycle.loginSession)
-    defer { (lifecycle.defaults, lifecycle.loginSession) = saved }
-    // Start from an empty store.
-    lifecycle.defaults = TestDefaults.make().defaults
-    let login = Date()
-    lifecycle.loginSession = LoginSession(start: login, system: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1))
-    precondition(setup.phase == .idle && lifecycle.inputMethodEnabledAt == nil)
-    precondition(setup.start(state: { .ready }, prepare: { fatalError() }, resume: {}) == nil)
-    precondition(setup.phase == .ready && lifecycle.inputMethodEnabledAt == nil, "Already on")
-    precondition(lifecycle.switchShortcutDescription == lifecycle.switchShortcut.description)
+    let savedShortcut = lifecycle.switchShortcut
+    let savedLanguage: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
+    defer {
+      lifecycle.refreshSwitchShortcut { savedShortcut }
+      L10n.shared.apply(preference: savedLanguage)
+    }
+    precondition(setup.phase == .idle)
     var on = false
     await setup.start(state: { on ? .ready : .installedDisabled }, prepare: { URL(fileURLWithPath: "/nonexistent/Momonga.app") },
                       enable: { _, sent in
@@ -275,21 +272,27 @@ enum SetupProperties {
                         on = true
                         return .enabled
                       }, resume: {})?.value
-    let enabled = lifecycle.inputMethodEnabledAt
-    precondition(setup.phase == .ready && enabled.map { $0 >= login } == true)
-    precondition(lifecycle.switchShortcutDescription == lifecycle.switchShortcut.restartDescription)
-    setup.refresh(state: { .ready })
-    precondition(lifecycle.inputMethodEnabledAt == enabled, "Staying on records nothing")
-    let language: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
+    precondition(setup.phase == .ready && GuideEnableState.current(setup.phase, enabled: true) == .ready)
+    // The 输入 page's status card shows the line in place of a detail, with nothing to do.
+    let status = InputMethodPage.Status(install: .ready, phase: setup.phase)
+    precondition(status.showsShortcut && status.detail == nil && status.actionTitle == nil)
     L10n.shared.apply(preference: .zhHans)
-    precondition(SwitchShortcut(keys: ["⌃空格"], globe: false).restartDescription == "重启 Mac 后会出现在菜单栏和 ⌃空格 切换里。")
-    precondition(SwitchShortcut(keys: [], globe: false).restartDescription == "重启 Mac 后会出现在菜单栏的输入法菜单里。")
-    L10n.shared.apply(preference: language)
-    // Back to idle for the checks that follow. The next login drops the line by itself.
+    lifecycle.refreshSwitchShortcut { SwitchShortcut(keys: ["⌃空格"], globe: true) }
+    precondition(lifecycle.switchShortcut.description == "按 ⌃空格 或 🌐 切换输入法。")
+    precondition(SwitchShortcut(keys: ["⌃空格"], globe: false).description == "按 ⌃空格 切换输入法。")
+    precondition(SwitchShortcut(keys: [], globe: false).description == "点菜单栏里的输入法图标即可切换输入法。")
+    for language: AppLanguage in [.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      for shortcut in [SwitchShortcut(keys: [L("⌃空格", "⌃Space")], globe: false), SwitchShortcut(keys: [L("⌃空格", "⌃Space")], globe: true),
+                       SwitchShortcut(keys: [], globe: true), SwitchShortcut(keys: [], globe: false)] {
+        let line = shortcut.description
+        precondition(!line.contains("重启") && !line.localizedCaseInsensitiveContains("restart") && !line.contains("\n"))
+      }
+    }
+    // Back to idle for the checks that follow.
     setup.refresh(state: { .installedDisabled })
-    lifecycle.loginSession.start = Date()
-    precondition(setup.phase == .idle && lifecycle.switchShortcutDescription == lifecycle.switchShortcut.description)
-    print("Restart notice: recorded only when a request makes 小飞鼠 ready, gone after the next login")
+    precondition(setup.phase == .idle)
+    print("Switch line: this Mac's shortcut as soon as 小飞鼠 is enabled, never a restart")
   }
 
   // Settings an earlier version left implicit come from the scheme's own file. 恢复默认

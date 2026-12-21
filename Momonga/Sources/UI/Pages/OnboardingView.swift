@@ -211,7 +211,7 @@ struct OnboardingView: View {
       StatusLine(tone: .info, text: L("小飞鼠还没启用，可以稍后在设置里启用。", "Momonga isn’t on yet. You can enable it later in Settings."),
                  actionTitle: inputSetup.phase == .deferred ? L("启用", "Enable") : L("重试", "Retry")) { onStart() }
     case .ready:
-      StatusLine(tone: .ok, text: L("小飞鼠已启用。", "Momonga is on. ") + lifecycle.switchShortcutDescription)
+      StatusLine(tone: .ok, text: L("小飞鼠已启用。", "Momonga is on. ") + lifecycle.switchShortcut.description)
     }
   }
 

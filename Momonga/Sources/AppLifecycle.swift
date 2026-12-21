@@ -23,31 +23,13 @@ import Foundation
 
   // MARK: Switching input methods
 
-  /// Read again whenever the app becomes active, since the user may have changed it.
+  /// Read again whenever the app becomes active, since the user may have changed it. The guide
+  /// and the 输入 page show its `description` once 小飞鼠 is enabled.
   @Published private(set) var switchShortcut = SwitchShortcut.current()
-  /// Keeps when the app's own request last enabled 小飞鼠: this Mac's own defaults. Tests and
-  /// renders replace both, since a test binary's defaults land in the real home folder.
-  var defaults = UserDefaults.standard
-  var loginSession = LoginSession.current
-  /// nil if the app never enabled 小飞鼠, for example on a Mac updated from an earlier version.
-  var inputMethodEnabledAt: Date? { defaults.object(forKey: Self.enabledKey) as? Date }
-  /// One line that teaches the shortcut this Mac really uses, or the input menu. Until the next
-  /// login after the app enabled 小飞鼠 on macOS 27, it says that a restart adds 小飞鼠 there.
-  var switchShortcutDescription: String {
-    loginSession.needsRestart(enabledAt: inputMethodEnabledAt) ? switchShortcut.restartDescription : switchShortcut.description
-  }
-
-  static let enabledKey = "inputMethodEnabledAt"
 
   func refreshSwitchShortcut(_ read: () -> SwitchShortcut = SwitchShortcut.current) {
     let value = read()
     if value != switchShortcut { switchShortcut = value }
-  }
-
-  /// Called when a request from the guide or the 输入 page has just made 小飞鼠 enabled.
-  func inputMethodEnabled(at time: Date = Date()) {
-    objectWillChange.send()
-    defaults.set(time, forKey: Self.enabledKey)
   }
 
   // MARK: Uninstall

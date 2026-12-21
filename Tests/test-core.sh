@@ -51,6 +51,12 @@ if grep -rnE 'NSStatusBar|NSStatusItem|statusItem' Momonga/Sources; then
   echo "The app must not put an item in the menu bar" >&2
   exit 1
 fi
+# V2-W9-1: once 小飞鼠 is enabled, the guide and the 输入 page teach this Mac's switching shortcut.
+# 2.0.0 said instead that a restart adds it to the input menu on macOS 27, which was never shown.
+if grep -rnE '重启 Mac 后会出现|Restart your Mac to see it|LoginSession|getutxent' Momonga/Sources; then
+  echo "The guide and the 输入 page must not ask for a restart before switching to Momonga" >&2
+  exit 1
+fi
 # The preview uses the AppKit event loop in its own non-activating process.
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview

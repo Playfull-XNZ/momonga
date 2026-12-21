@@ -20,8 +20,6 @@ enum CoreTests {
       return
     }
     setbuf(stdout, nil)
-    // The app's own store. This binary's standard defaults would be in the real home folder.
-    AppLifecycle.shared.defaults = TestDefaults.standard
     if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
       DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
         let trace = FileManager.default.temporaryDirectory.appendingPathComponent("timeout.sample")

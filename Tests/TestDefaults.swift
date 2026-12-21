@@ -16,6 +16,6 @@ enum TestDefaults {
     return (UserDefaults(suiteName: domain)!, domain)
   }
 
-  /// Stands in for this binary's `UserDefaults.standard`, for AppLifecycle and `@AppStorage`.
+  /// Stands in for this binary's `UserDefaults.standard`, for `@AppStorage`.
   static let standard = make().defaults
 }

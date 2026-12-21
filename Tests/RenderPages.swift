@@ -86,18 +86,6 @@ enum Fixture {
     AppLifecycle.shared.loginItemChanged(.on)
     // Usage is read from the temporary HOME, so write it before anything shows it.
     UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)
-    // The guide enabled 小飞鼠 at nine this morning, on macOS 27. The app's own store is in the
-    // temporary folder: this binary's standard defaults would be in the real home folder.
-    TestDefaults.standard.register(defaults: [AppLifecycle.enabledKey: today.addingTimeInterval(9 * 3600)])
-    AppLifecycle.shared.defaults = TestDefaults.standard
-    pinLogin(restart: false)
-  }
-
-  /// "-restart" renders are still in the login session that enabled 小飞鼠, so they say a restart
-  /// adds it to the input menu. Every other render logged in again since and teaches the shortcut.
-  static func pinLogin(restart: Bool) {
-    AppLifecycle.shared.loginSession = LoginSession(start: today.addingTimeInterval((restart ? 8 : 10) * 3600),
-                                                    system: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1))
   }
 
   /// With `off`, Shift and Caps Lock are set not to switch 中/英, as the 输入 page saves it;
@@ -271,21 +259,16 @@ final class Renderer {
 
   private func renderPages(_ language: Language, _ scheme: Scheme) async throws {
     AudioRecorder.testAuthorization = .authorized
-    defer {
-      Fixture.pinLogin(restart: false)
-      SidebarNotice.testPinned = nil
-    }
+    defer { SidebarNotice.testPinned = nil }
     for page in StudioPage.allCases {
-      // The 输入 status card also as macOS 27 has it before the restart that follows enabling, and
-      // 外观 with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says why.
-      // 外观 also shows the sidebar's longest bottom lines (a download at 100% is the longest in
-      // English, the engine this Mac can't run the longest in Chinese), the logo's battle at a
-      // frame where the characters reach furthest left, and the gold logo.
-      for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : [])
+      // 外观 also with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says
+      // why, with the sidebar's longest bottom lines (a download at 100% is the longest in English,
+      // the engine this Mac can't run the longest in Chinese), the logo's battle at a frame where
+      // the characters reach furthest left, and the gold logo.
+      for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
-        Fixture.pinLogin(restart: variant.hasPrefix("restart"))
         try Fixture.switchKeys(off: variant == "keys-off")
         SidebarNotice.testPinned = Self.notice(variant)
         let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
@@ -298,7 +281,7 @@ final class Renderer {
         let width = variant.hasSuffix("narrow") ? Self.narrowWidth : Self.window.width
         // Sections open and the window grown to the whole page, except where the variant is a state
         // of the window as first seen.
-        let open = !["", "restart", "battle", "gold"].contains(variant) && !variant.hasPrefix("notice-")
+        let open = !["", "battle", "gold"].contains(variant) && !variant.hasPrefix("notice-")
         let root = StudioRootView(coordinator: coordinator, nav: nav)
           .safeAreaPadding(.top, titlebar)
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
@@ -322,22 +305,16 @@ final class Renderer {
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
     // Each step as a first launch reaches it: Momonga is not on yet when the guide opens, and on
-    // after the first step. "-on" shows the welcome step once it is, and "-restart" the same on
-    // macOS 27, where Momonga joins the input menu only after a restart.
+    // after the first step. "-on" shows the welcome step once it is, with the switching shortcut.
     let states: [(GuideStep, String, RimeConfigManager.IMKInstallState)] = [
-      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.welcome, "restart", .ready),
-      (.scheme, "", .ready), (.practice, "", .ready),
+      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.scheme, "", .ready), (.practice, "", .ready),
     ]
-    defer {
-      RimeConfigManager.testInstallState = .ready
-      Fixture.pinLogin(restart: false)
-    }
+    defer { RimeConfigManager.testInstallState = .ready }
     AudioRecorder.testAuthorization = .notDetermined
     for (step, variant, install) in states {
       let file = name("guide", "\(step.rawValue)-\(step)", language, scheme, variant)
       guard wanted(file) else { continue }
       RimeConfigManager.testInstallState = install
-      Fixture.pinLogin(restart: variant == "restart")
       let coordinator = Fixture.coordinator(Fixture.firstRunSettings(), history: [])
       let nav = NavigationModel()
       nav.onboardingStep = step.rawValue

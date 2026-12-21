@@ -89,7 +89,7 @@ struct InputMethodPage: View {
               .font(.system(size: 14, weight: .semibold))
               .fixedSize(horizontal: false, vertical: true)
           }
-          if let detail = status.showsShortcut ? lifecycle.switchShortcutDescription : status.detail {
+          if let detail = status.showsShortcut ? lifecycle.switchShortcut.description : status.detail {
             Text(detail)
               .font(.rowDetail)
               .foregroundStyle(.secondary)
