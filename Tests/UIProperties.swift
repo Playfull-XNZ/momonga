@@ -25,6 +25,7 @@ enum UIProperties {
     await diagnosticFeedback()
     renderedControls()
     glassSlider()
+    appearanceIcon()
     updateList()
     pinyinAvailability()
     updateGates()
@@ -269,6 +270,37 @@ enum UIProperties {
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
     resumed.cancel()
     precondition(delivered == names + names.reversed())
+  }
+
+  // The 外观 page's input source icon: one row at both page widths, and both template
+  // icons visible against their own segment in light and dark mode.
+  @MainActor private static func appearanceIcon() {
+    for scheme in [ColorScheme.light, .dark] {
+      for choice in InputIconChoice.allCases {
+        for width in [415, 680] {
+          for pending in [false, true] {
+            let row = AppearancePage.iconRow(choice, needsRestart: pending)
+              .frame(width: CGFloat(width)).background(Color.canvas).environment(\.colorScheme, scheme)
+            let size = NSHostingView(rootView: row).fittingSize
+            precondition(size.width == CGFloat(width) && (48...82).contains(size.height), "Show only one icon row")
+          }
+        }
+        let picker = AppearancePage.iconPicker(choice).background(Color.card).environment(\.colorScheme, scheme)
+        let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: picker).cgImage!)
+        for center in [bitmap.pixelsWide / 4, bitmap.pixelsWide * 3 / 4] {
+          let mid = bitmap.pixelsHigh / 2
+          let base = bitmap.colorAt(x: center - 12, y: mid)!.usingColorSpace(.sRGB)!.redComponent
+          var ink = 0
+          for x in center-9...center+9 {
+            for y in mid-8..<mid+8 {
+              let level = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!.redComponent
+              if (scheme == .dark ? level - base : base - level) > 0.2 { ink += 1 }
+            }
+          }
+          precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
+        }
+      }
+    }
   }
 
   @MainActor private static func glassSlider() {
