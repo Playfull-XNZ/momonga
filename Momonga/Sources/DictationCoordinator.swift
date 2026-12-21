@@ -1442,7 +1442,8 @@ final class DictationCoordinator: ObservableObject {
     if settings.keepTranscriptAfterSwitch, switched || unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
-      hud.hide()
+      // Why a recording stopped by itself stays for a moment after the text has gone in.
+      hud.hide(keepingNotice: true)
     }
   }
 

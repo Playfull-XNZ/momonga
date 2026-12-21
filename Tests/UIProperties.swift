@@ -2447,6 +2447,35 @@ enum UIProperties {
     while released != nil, ContinuousClock.now - start < .seconds(3) { await wait(20) }
     precondition(released == nil, "A closed bubble window stayed in memory")
 
+    // Why a recording stopped stays for its seconds once the text has gone in, then the bubble
+    // hides. Any other notice goes with the pill, and a new recording drops the reason.
+    do {
+      let notes = DictationHUDPanel(newWindow: transparent)
+      notes.showRecording(placement: .mainScreen)
+      notes.showNotice("mic", seconds: 5)
+      notes.showPolishing(placement: .mainScreen)
+      await wait(60)
+      notes.hide(keepingNotice: true)
+      await waitClosed(notes)
+      precondition(notes.viewModel.notice == nil)
+      notes.showRecording(placement: .mainScreen)
+      notes.showRecordingWindow(DateInterval(start: Date(), duration: 600))
+      notes.showPolishing(placement: .mainScreen)
+      notes.showNotice("limit", seconds: 0.4, outlasting: true)
+      await wait(60)
+      notes.hide(keepingNotice: true)
+      precondition(notes.viewModel.state == .notice && notes.viewModel.notice == "limit" && notes.isVisible)
+      precondition(notes.viewModel.isPresented && notes.ignoresMouseEvents)
+      await waitClosed(notes)
+      precondition(notes.viewModel.notice == nil && notes.viewModel.recordingWindow == nil)
+      notes.showPolishing(placement: .mainScreen)
+      notes.showNotice("limit", seconds: 5, outlasting: true)
+      notes.showRecording(placement: .mainScreen)
+      precondition(notes.viewModel.notice == nil, "The last recording's reason stayed on the next one")
+      notes.hide()
+      await waitClosed(notes)
+    }
+
     // What a new window adds to a show, against a show into the window of a bubble already on
     // screen. Both include the first layout and drawing. Printed for comparison, never gated.
     let timing = DictationHUDPanel(newWindow: transparent)

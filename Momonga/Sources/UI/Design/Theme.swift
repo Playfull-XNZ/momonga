@@ -5,6 +5,8 @@ import SwiftUI
 // MARK: - Layout metrics
 
 enum Metrics {
+  /// The smallest the settings window gets. Every page has to work at this size.
+  static let minWindowSize = NSSize(width: 780, height: 540)
   /// The settings window's sidebar, sized to its longest label so the pages get the room.
   static let sidebarWidth: CGFloat = 176
   /// Readable measure for every page's content column.

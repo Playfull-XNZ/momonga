@@ -12,6 +12,7 @@ enum ProviderTests {
     try await verifyAuditFixes()
     verifyCatalog()
     verifyReadiness()
+    verifyRecordingLimits()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -343,6 +344,62 @@ enum ProviderTests {
     precondition(notice?.text != R.ready.message)
     owner.settings.dictationEnabled = false
     precondition(SidebarNotice.dictation(owner) == nil, "Dictation that is off is not a problem")
+  }
+
+  /// Each engine gets the longest recording it can take. What decides is what runs: the engine,
+  /// and for a service that receives the whole recording, how it is sent and the model, never
+  /// which entry of the menu it came from.
+  private static func verifyRecordingLimits() {
+    func limit(_ kind: ASRProviderKind, preset: OpenAIASRPreset = .groq, model: String? = nil) -> TimeInterval {
+      var s = AppSettings()
+      s.asrProvider = kind
+      s.openAIASRPreset = preset
+      s.openAIASRModel = model ?? preset.defaultModel
+      return RecordingLimit.duration(for: s)
+    }
+    for kind in [ASRProviderKind.appleSpeech, .doubao, .dashscopeRealtime] { precondition(limit(kind) == 30 * 60) }
+    precondition(limit(.qwenMLX) == 10 * 60)
+    for preset in [OpenAIASRPreset.groq, .siliconflow, .custom] {
+      precondition(limit(.openAICompatible, preset: preset) == 10 * 60, preset.rawValue)
+    }
+    precondition(limit(.openAICompatible, preset: .openai, model: "whisper-1") == 10 * 60)
+    for model in ["gpt-4o-transcribe", "gpt-4o-mini-transcribe", " GPT-4o-Mini-Transcribe "] {
+      precondition(limit(.openAICompatible, preset: .openai, model: model) == 5 * 60, model)
+      precondition(limit(.openAICompatible, preset: .custom, model: model) == 5 * 60, "custom " + model)
+    }
+    precondition(limit(.openAICompatible, preset: .openai) == 5 * 60, "OpenAI's default model")
+    // 百炼 sends the audio inside the request, whatever the model; Qwen3-ASR is as short elsewhere.
+    precondition(limit(.openAICompatible, preset: .dashscope) == 3 * 60)
+    precondition(limit(.openAICompatible, preset: .dashscope, model: "other") == 3 * 60)
+    precondition(limit(.openAICompatible, preset: .custom, model: "qwen3-asr-flash") == 3 * 60)
+    precondition(limit(.openAICompatible, preset: .custom, model: "whisper-large-v3") == 10 * 60)
+    for kind in ASRProviderKind.allCases {
+      for preset in OpenAIASRPreset.allCases {
+        let value = limit(kind, preset: preset)
+        precondition(value >= 3 * 60 && value.truncatingRemainder(dividingBy: 60) == 0, "\(kind) \(preset)")
+      }
+    }
+    // The bubble says the real limit, the silence, and counts down the last minute.
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    let end = Date()
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      precondition(RecordingLimit.reached(30 * 60) == L("已录满 30 分钟", "Reached the 30-minute limit"))
+      precondition(RecordingLimit.reached(5 * 60) == L("已录满 5 分钟", "Reached the 5-minute limit"))
+      precondition(RecordingLimit.reached(3 * 60) == L("已录满 3 分钟", "Reached the 3-minute limit"))
+      precondition(RecordingLimit.silenced == L("30 秒没有声音，已停止", "Stopped after 30 seconds of silence"))
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-61)) == nil)
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-60)) == L("还能说 60 秒", "60 s left"))
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-9.6)) == L("还能说 10 秒", "10 s left"))
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-1)) == L("还能说 1 秒", "1 s left"))
+      precondition(RecordingLimit.remaining(until: end, at: end) == nil)
+    }
+    L10n.shared.apply(preference: saved)
+    // A long recording waits longer for its reply and for the whole upload: ten minutes, six.
+    let short = OpenAICompatibleASRSession.timeouts(pcmBytes: 0)
+    precondition(short.reply == 30 && short.total == 60)
+    let tenMinutes = OpenAICompatibleASRSession.timeouts(pcmBytes: 600 * 32_000)
+    precondition(tenMinutes.reply == 90 && tenMinutes.total == 360)
   }
 
   @MainActor static func verifyCloudConsent() async throws {

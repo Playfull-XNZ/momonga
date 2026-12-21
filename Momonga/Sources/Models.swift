@@ -532,6 +532,9 @@ struct AppSettings: Codable, Equatable {
     return custom.isEmpty ? openAIASRPreset.defaultBaseURL : custom
   }
 
+  /// 百炼 receives the recording inside a chat request, as base64 audio, instead of as a file.
+  var compatibleASRUsesChatAudio: Bool { openAIASRPreset == .dashscope }
+
   /// True verbatim in `.raw` mode (`enable_ddc = false`); enables Doubao's built-in
   /// semantic disfluency removal only when the user selects `.light` + `.asrBuiltIn`.
   var shouldEnableDoubaoDDC: Bool {

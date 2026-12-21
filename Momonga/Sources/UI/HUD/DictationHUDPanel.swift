@@ -9,6 +9,8 @@ enum HUDVisualState: Equatable {
   case polishing(label: String?)
   case delivered(id: UUID, text: String)
   case fallback(id: UUID, text: String, title: String, hint: String?, isError: Bool, canRetryInsert: Bool, alreadyCopied: Bool)
+  /// Only the line above the pill, after the pill has gone: why a recording stopped by itself.
+  case notice
 
   var reusesScreen: Bool {
     if case .recording = self { return false }
@@ -50,6 +52,9 @@ final class HUDViewModel: ObservableObject {
   @Published var isPresented = false
   /// A short line above the pill, such as which microphone stands in for the chosen one.
   @Published var notice: String?
+  /// When the recording began counting against its limit, and when it reaches it. The line above
+  /// the pill counts down the last minute.
+  @Published var recordingWindow: DateInterval?
   var fallbackCardSize: CGSize = .zero
   let wave = WaveformModel()
 
@@ -133,6 +138,8 @@ final class DictationHUDPanel {
   private let newWindow: @MainActor () -> NSPanel
   private var generation = 0
   private var noticeID = UUID()
+  /// The notice says why a recording stopped by itself, so it stays after the text goes in.
+  private var noticeOutlasts = false
 
   /// `newWindow` makes an empty bubble window. Tests pass one that keeps it transparent.
   init(newWindow: @escaping @MainActor () -> NSPanel = DictationHUDPanel.makeWindow) {
@@ -158,7 +165,13 @@ final class DictationHUDPanel {
   ) {
     ignoresMouseEvents = true
     viewModel.wave.reset()
+    // Why the last recording stopped no longer applies to this one.
+    if noticeOutlasts { clearNotice() }
     present(.recording(partialText: partialText, isHandsFreeLocked: isHandsFreeLocked, startedAt: startedAt), placement: placement)
+  }
+
+  func showRecordingWindow(_ window: DateInterval?) {
+    if viewModel.recordingWindow != window { viewModel.recordingWindow = window }
   }
 
   func updateRecording(partialText: String? = nil, isHandsFreeLocked: Bool? = nil) {
@@ -171,15 +184,23 @@ final class DictationHUDPanel {
     if next != viewModel.state { viewModel.state = next }
   }
 
-  /// Shows `text` above the recording or thinking pill for a few seconds.
-  func showNotice(_ text: String, seconds: TimeInterval = 4) {
+  /// Shows `text` above the pill for a few seconds. A notice that `outlasts` the pill stays for
+  /// its seconds on its own once the text has gone in (see `hide(keepingNotice:)`).
+  func showNotice(_ text: String, seconds: TimeInterval = 4, outlasting: Bool = false) {
     let id = UUID()
     noticeID = id
+    noticeOutlasts = outlasting
     viewModel.notice = text
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
       guard let self, self.noticeID == id else { return }
-      self.viewModel.notice = nil
+      if case .notice = self.viewModel.state { self.hide() } else { self.clearNotice() }
     }
+  }
+
+  private func clearNotice() {
+    noticeID = UUID()
+    noticeOutlasts = false
+    viewModel.notice = nil
   }
 
   func updateAudioLevel(_ level: Float) {
@@ -245,12 +266,25 @@ final class DictationHUDPanel {
   }
 
   /// Success path: a near-instant, silent exit. The window closes once the bubble has faded.
-  func hide() {
+  /// With `keepingNotice`, a notice that outlasts the pill stays on its own until its time is up.
+  func hide(keepingNotice: Bool = false) {
+    if keepingNotice, noticeOutlasts, viewModel.notice != nil, viewModel.isPresented, viewModel.state != .hidden {
+      generation += 1
+      ignoresMouseEvents = true
+      viewModel.fallbackCardSize = .zero
+      if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        viewModel.state = .notice
+      } else {
+        withAnimation(.easeOut(duration: 0.14)) { viewModel.state = .notice }
+      }
+      return
+    }
     generation += 1
     let token = generation
     ignoresMouseEvents = true
     viewModel.fallbackCardSize = .zero
-    viewModel.notice = nil
+    viewModel.recordingWindow = nil
+    clearNotice()
     guard isVisible else {
       closeWindow()
       viewModel.state = .hidden

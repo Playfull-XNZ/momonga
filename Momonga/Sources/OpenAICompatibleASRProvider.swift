@@ -93,10 +93,11 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     }
 
     let wavData = WAVEncoder.encode(pcm16Mono: pcm)
+    let timeouts = Self.timeouts(pcmBytes: pcm.count)
 
     var req = URLRequest(url: endpoint.url)
     req.httpMethod = "POST"
-    req.timeoutInterval = 30.0
+    req.timeoutInterval = timeouts.reply
     req.setValue("application/json", forHTTPHeaderField: "Accept")
     if !apiKey.isEmpty {
       req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -113,7 +114,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     let data: Data
     let response: URLResponse
     do {
-      (data, response) = try await sendWithRetry(req, endpoint: endpoint)
+      (data, response) = try await sendWithRetry(req, endpoint: endpoint, total: timeouts.total)
     } catch {
       let cancelled = lock.withLock { isCancelled }
       if cancelled {
@@ -180,7 +181,14 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   // MARK: - Request Building & Transport
 
   private var usesDashScopeChatAudio: Bool {
-    settings.openAIASRPreset == .dashscope
+    settings.compatibleASRUsesChatAudio
+  }
+
+  /// A long recording takes longer to send and to transcribe: the wait for a reply, and for the
+  /// whole request, grow with the audio (16 kHz, 16-bit mono).
+  static func timeouts(pcmBytes: Int) -> (reply: TimeInterval, total: TimeInterval) {
+    let seconds = Double(pcmBytes) / 32_000
+    return (30 + seconds / 10, 60 + seconds / 2)
   }
 
   private func resolveEndpoint() throws -> ServiceEndpoint {
@@ -329,17 +337,20 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
   /// A dropped connection or a busy gateway gets one more try. Timeouts and other errors are
   /// reported at once, so a stalled service never doubles the wait.
-  private func sendWithRetry(_ request: URLRequest, endpoint: ServiceEndpoint) async throws -> (Data, URLResponse) {
+  private func sendWithRetry(_ request: URLRequest, endpoint: ServiceEndpoint,
+                             total: TimeInterval) async throws -> (Data, URLResponse) {
     do {
-      let reply = try await performRequest(request, endpoint: endpoint)
+      let reply = try await performRequest(request, endpoint: endpoint, total: total)
       guard let http = reply.1 as? HTTPURLResponse, [502, 503, 504].contains(http.statusCode) else { return reply }
     } catch let error as URLError where [.networkConnectionLost, .cannotConnectToHost].contains(error.code) {}
     try await Task.sleep(for: .milliseconds(300))
-    return try await performRequest(request, endpoint: endpoint)
+    return try await performRequest(request, endpoint: endpoint, total: total)
   }
 
-  private func performRequest(_ request: URLRequest, endpoint: ServiceEndpoint) async throws -> (Data, URLResponse) {
-    let cfg = ServiceTransport.ephemeralConfiguration(for: endpoint)
+  private func performRequest(_ request: URLRequest, endpoint: ServiceEndpoint,
+                              total: TimeInterval) async throws -> (Data, URLResponse) {
+    let cfg = ServiceTransport.ephemeralConfiguration(for: endpoint, requestTimeout: request.timeoutInterval,
+                                                      resourceTimeout: total)
     let session = URLSession(configuration: cfg, delegate: ServiceTransport(), delegateQueue: nil)
     defer {
       session.finishTasksAndInvalidate()
