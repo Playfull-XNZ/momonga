@@ -344,7 +344,9 @@ private struct HistoryLinkSection: View {
       }
     } message: {
       Text(L("已保存的 \(saved) 条记录会从这台 Mac 删除，列表保留到退出小飞鼠。",
-             "The \(saved) saved entries will be deleted from this Mac. The list stays until you quit Momonga."))
+             "The \(saved) saved entries will be deleted from this Mac. The list stays until you quit Momonga.")
+        + (DeveloperArchive.shared.edition == .developer
+          ? L("开发者版保存的录音和识别结果也一并删除。", " The recordings and text kept by the Developer edition are deleted too.") : ""))
     }
   }
 }

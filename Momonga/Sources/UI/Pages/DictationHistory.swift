@@ -82,9 +82,15 @@ struct DictationHistory: View {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("清空", "Clear"), role: .destructive) { coordinator.clearHistory() }
     } message: {
-      Text(L("这台 Mac 上的记录和恢复副本都会删除，用量统计不变。",
-             "Entries and recovery copies on this Mac are deleted. Usage totals stay."))
+      Text(Self.clearMessage)
     }
+  }
+
+  /// The developer edition also deletes what it kept, and says so.
+  static var clearMessage: String {
+    L("这台 Mac 上的记录和恢复副本都会删除，用量统计不变。", "Entries and recovery copies on this Mac are deleted. Usage totals stay.")
+      + (DeveloperArchive.shared.edition == .developer
+        ? L("开发者版保存的录音和识别结果也一并删除。", " The recordings and text kept by the Developer edition are deleted too.") : "")
   }
 
   private func row(_ record: DictationRecord) -> some View {

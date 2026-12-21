@@ -37,6 +37,7 @@ extension DictationCoordinator {
     }
     hud.viewModel.onCopyFallback = { [weak self] copiedText, fallbackID in
       guard let self, self.fallback?.id == fallbackID, self.copyText(copiedText) else { return false }
+      if let id = self.fallback?.retry?.recordID { DeveloperArchive.shared.amend(id: id, action: "copied") }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
         self?.dismissFallbackAndHideHUD(matching: fallbackID)
       }
@@ -58,6 +59,7 @@ extension DictationCoordinator {
     let gate = audioGate
     audioRecorder.onPCMChunk = { chunk in
       gate.ingestChunk(chunk)
+      DeveloperArchive.shared.current?.appendPCM(chunk)
     }
   }
 
@@ -69,6 +71,7 @@ extension DictationCoordinator {
     ]
     for name in interruptions {
       let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        devLog("system", name.rawValue)
         MainActor.assumeIsolated {
           self?.interruptSession()
           self?.hotKeyManager.resetTransientState()
@@ -77,6 +80,7 @@ extension DictationCoordinator {
       workspaceObservers.append(obs)
     }
     let wakeObs = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      devLog("system", "wake")
       MainActor.assumeIsolated {
         self?.hotKeyManager.resetTransientState()
       }
@@ -97,12 +101,20 @@ extension DictationCoordinator {
     let lockObs = distributedCenter.addObserver(
       forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
     ) { [weak self] _ in
+      devLog("system", "screen locked")
       MainActor.assumeIsolated {
         self?.interruptSession()
         self?.hotKeyManager.resetTransientState()
       }
     }
     distributedObservers.append(lockObs)
+    distributedObservers.append(distributedCenter.addObserver(
+      forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in devLog("system", "screen unlocked") })
+    // Only logged; the observer lives as long as the app.
+    _ = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+                                               queue: .main) { _ in
+      devLog("system", "displays changed")
+    }
   }
 
   /// Sleep, a lock, a closed lid, display sleep or a user switch: nobody is watching the cursor.
@@ -110,6 +122,8 @@ extension DictationCoordinator {
   /// copyable card stays up for the user's return. Nothing is typed and no audio is kept.
   private func interruptSession() {
     guard isRecordingSessionActive || isProcessing else { return }
+    devLog("system", "sleep, lock or user switch during a dictation")
+    devStopReason("sleep_or_lock")
     interruptedToken = sessionToken
     if isRecordingSessionActive { stopAndCommitSession() }
   }
@@ -119,7 +133,10 @@ extension DictationCoordinator {
     // Ignore a queued activation from before the shortcut was pressed.
     if !active(), NSWorkspace.shared.frontmostApplication?.processIdentifier == sessionTargetPID,
        Date().timeIntervalSince(sessionStartTime) < 0.12 { return }
-    if !sessionWorkspaceSwitched { diagnostics?.record(.appChanged) }
+    if !sessionWorkspaceSwitched {
+      diagnostics?.record(.appChanged)
+      devRecord?.event("app_switched")
+    }
     sessionWorkspaceSwitched = true
     if isRecordingSessionActive, inlineMarkedActive, !abortIfSecure() {
       showOverlayPreview(.unavailable)
@@ -128,6 +145,8 @@ extension DictationCoordinator {
 
   func handleEscapePressed() {
     if isRecordingSessionActive || isProcessing || retryCommitTask != nil {
+      devLog("shortcut", "Esc cancels")
+      devStopReason("esc")
       if settings.soundFeedbackEnabled { AudioFeedback.playCancel() }
       cancelActiveSession()
     }
@@ -138,12 +157,15 @@ extension DictationCoordinator {
           !isProcessing, retryCommitTask == nil else { return }
     if fallback != nil { dismissFallbackAndHideHUD() }
     let action = shortcutSession.press(key, mode: settings.triggerMode, now: eventTime)
+    devLog("shortcut", "press \(key.displayString) → \(action)")
     performShortcutAction(action, key: key, at: eventTime)
   }
 
   func handleHotKeyReleased(_ key: HotKeySpec, eventTime: TimeInterval, cancelled: Bool) {
     let action = shortcutSession.release(key, now: eventTime,
                                          hasText: !latestPartialText.isEmpty, cancelled: cancelled)
+    devLog("shortcut", "\(cancelled ? "cancel" : "release") \(key.displayString) → \(action)")
+    if action == .finish { devStopReason(shortcutSession.handsFree ? "tapped" : "released") }
     performShortcutAction(action, key: key, at: eventTime)
   }
 
@@ -152,7 +174,7 @@ extension DictationCoordinator {
     case .ignore: break
     case .start:
       diagnostics?.record(.voiceShortcut)
-      startRecordingSession(triggeredByFn: key == .fnSpec, pressedAt: time)
+      startRecordingSession(key, pressedAt: time)
     case .lock: hud.updateRecording(isHandsFreeLocked: true)
     case .finish: stopAndCommitSession()
     case .cancel: cancelActiveSession()
@@ -164,7 +186,8 @@ extension DictationCoordinator {
   /// input method wait until this long after Fn went down, so a chord cancels without a trace.
   static let fnChordWindow: TimeInterval = 0.15
 
-  private func startRecordingSession(triggeredByFn: Bool, pressedAt: TimeInterval) {
+  private func startRecordingSession(_ key: HotKeySpec, pressedAt: TimeInterval) {
+    let triggeredByFn = key == .fnSpec
     sessionStartUptime = ProcessInfo.processInfo.systemUptime
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
@@ -173,6 +196,7 @@ extension DictationCoordinator {
     // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
     imkBridge.secureInput.begin()
     guard audioGate.beginSession() else {
+      devLog("dictation", "refused: secure input")
       shortcutSession = .idle
       showFailure(L("密码框等受保护的位置无法听写。如果这里不是密码框，切换到小飞鼠后再试。",
                     "Dictation can't start in a password or other protected field. If this isn't one, switch to Momonga and try again."),
@@ -207,6 +231,7 @@ extension DictationCoordinator {
     oauthGenerationAtStart = OpenAIOAuthManager.generation(for: settings)
     isRecording = true
     beginRecordingCallbacks(id)
+    devBegin(id, key: key)
     sessionStartTime = Date()
     hotKeyManager.registerTemporaryEscape()
 
@@ -265,8 +290,11 @@ extension DictationCoordinator {
         }
         // Permission prompts and device discovery do not consume the recording budget.
         if self.isRecordingSessionActive { self.startSafetyTimers() }
+        self.devRecord?.merge("microphone", self.audioRecorder.devDescription.merging(["stand_in": standIn != nil]) { a, _ in a })
+        self.devRecord?.event("microphone_open")
       } catch {
         if self.sessionToken == id, self.isRecordingSessionActive, !Task.isCancelled {
+          self.devRecord?.error(error, step: "microphone")
           self.diagnostics?.capture(.audioFailed, target: originalBundle)
           self.abortWithError(error.localizedDescription, fix: .microphone)
         }
@@ -285,6 +313,8 @@ extension DictationCoordinator {
       asr.onError = { [weak weakSelf = self] error in
         Task { @MainActor in
           guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
+          owner.devRecord?.error(error, step: "recognition")
+          owner.devStopReason("error")
           if owner.recoverableDraft.isEmpty {
             owner.diagnostics?.capture(.recognitionFailed, target: owner.sessionTargetBundle)
             owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"), fix: .recognition)
@@ -329,6 +359,7 @@ extension DictationCoordinator {
         asr.cancel()
         return StartSessionOutcome(prep: nil, asr: nil, asrStartError: CancellationError())
       }
+      if let error { self.devRecord?.error(error, step: "connect") } else { self.devRecord?.event("engine_connected") }
       if self.isRecordingSessionActive {
         if let error {
           self.diagnostics?.capture(.recognitionFailed, target: originalBundle)
@@ -408,12 +439,15 @@ extension DictationCoordinator {
     audioRecorder.onDeviceError = { [weak self] message, duration in
       guard let self, self.sessionToken == id, self.isRecordingSessionActive, !self.abortIfSecure() else { return }
       self.diagnostics?.capture(.audioFailed, target: self.sessionTargetBundle)
+      devLog("audio", "device lost during a dictation: \(message)")
+      self.devStopReason("device_lost")
+      self.devRecord?.merge("audio", ["duration_ms": duration])
       let draft = self.recoverableDraft
       guard let prep = self.preparedContext, !draft.isEmpty else {
         self.abortWithError(message, fix: .microphone)
         return
       }
-      self.cancelActiveSession()
+      self.cancelActiveSession(keepingRecord: true)
       self.saveInterruptedDraft(draft, prep: prep, detail: "device_disconnected", audioDurationMs: duration)
     }
   }
@@ -460,6 +494,7 @@ extension DictationCoordinator {
     }
     latestPartialSeq = sequence
     latestPartialText = text
+    devRecord?.event("partial", ["text": text])
     guard inline, !sessionWorkspaceSwitched, inlinePreview != .unavailable,
           let prep = preparedContext, prep.ok, !prep.deferred else {
       hud.updateRecording(partialText: text)
@@ -492,6 +527,7 @@ extension DictationCoordinator {
   func abortIfSecure(reason: String? = nil) -> Bool {
     imkBridge.secureInput.refresh()
     guard audioGate.blockIfSecure(reason: reason) else { return false }
+    devDiscard()
     latestPartialText = ""
     abortWithError(
       L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again."),
@@ -538,6 +574,7 @@ extension DictationCoordinator {
       pendingStartTask?.cancel()
       return
     }
+    devStopped(stopRes)
     diagnostics?.finishVoice(duration: stopRes.audioDurationMs, pauses: stopRes.pauseCount,
                              pauseMs: stopRes.pauseDurationMs)
     if drained.overflow {
@@ -578,6 +615,7 @@ extension DictationCoordinator {
     // No-audio safeguard: if > 1.2s of pure silence with no text, notify user instead of silent vanish
     if stopRes.audioDurationMs > 1200 && !stopRes.containsSignal && initialPartial.isEmpty {
       diagnostics?.record(.noSpeech)
+      devFinish("no_audio")
       sessionToken = UUID()
       fragments = nil
       pendingStartTask?.cancel()
@@ -662,7 +700,10 @@ extension DictationCoordinator {
         }
         finalAudio.append(stopRes.remainingPCM)
         asrResult = try await asr.finish(finalChunk: finalAudio)
+        self.devRecord?.event("final", ["text": asrResult.text])
+        self.devRecord?.merge("recognition", ["raw_text": asrResult.text])
       } catch {
+        self.devRecord?.error(error, step: "recognition")
         let draft = self.recoverableDraft
         effectiveASR?.cancel()
         self.imkBridge.restore(prep)
@@ -693,6 +734,7 @@ extension DictationCoordinator {
         // Nobody spoke, and the bubble already says that is why it stopped: nothing failed.
         if draft.isEmpty, self.quietSession == gen {
           self.diagnostics?.record(.noSpeech)
+          self.devFinish("no_speech")
           self.hud.hide(keepingNotice: true)
           return
         }
@@ -717,6 +759,7 @@ extension DictationCoordinator {
       }
 
       // AI Polish (passes frontAppBundleID for context-aware style; graceful fallback on failure)
+      self.devRecord?.event("polish_start", ["mode": polishSettings.polishMode.rawValue])
       var polished = await AIPolishService.polish(
         rawText: rawText,
         settings: polishSettings,
@@ -725,6 +768,7 @@ extension DictationCoordinator {
         oauthGeneration: oauthGeneration,
         consent: consent
       )
+      self.devRecord?.event("polish_end", polished.error.map { ["error": $0] } ?? [:])
       let finalMode: PolishMode = consent.allowsPolish ? polishSettings.polishMode : .raw
       if finalMode == .raw {
         polished = PolishResult(text: rawText, usedLLM: false, error: nil)
@@ -749,9 +793,11 @@ extension DictationCoordinator {
     }
   }
 
-  func cancelActiveSession() {
+  /// Esc, quitting or turning dictation off. A lost device keeps its record for the draft it saves.
+  func cancelActiveSession(keepingRecord: Bool = false) {
     if isRecordingSessionActive || isProcessing { diagnostics?.record(.voiceCancel) }
     invalidateSession()
+    if !keepingRecord { devFinish("cancelled") }
     hud.hide()
   }
 
@@ -812,6 +858,7 @@ extension DictationCoordinator {
   /// When a setting fixes it, the card names the setting and opens it when clicked.
   private func showFailure(_ message: String, title: String = L("听写未完成", "Dictation Failed"),
                            fix: FailureFix? = nil, autoDismissSeconds: TimeInterval = 4.5) {
+    devFailed(message, title: title)
     let hint = fix.map { fix in
       Self.page(for: fix).map { L("点按打开“\($0.label)”", "Click to open \($0.label)") }
         ?? L("点按打开系统设置", "Click to open System Settings")
@@ -856,6 +903,7 @@ extension DictationCoordinator {
   /// Ends a recording that reached its limit or went quiet, keeps what was said like a stop by
   /// hand, and says why in the bubble, also for a moment after the text has gone in.
   private func stopByItself(_ reason: String) {
+    devStopReason(quietSession == sessionToken ? "silence" : "limit")
     stopAndCommitSession()
     guard isProcessing else { return }
     hud.showNotice(reason, seconds: 5, outlasting: true)
@@ -867,5 +915,88 @@ extension DictationCoordinator {
     silenceWatchTimer?.invalidate()
     silenceWatchTimer = nil
     hud.showRecordingWindow(nil)
+  }
+}
+
+// The developer edition's record of each dictation. Every call is a no-op without one.
+extension DictationCoordinator {
+  /// Starts the record once secure input was checked.
+  func devBegin(_ id: UUID, key: HotKeySpec?) {
+    devRecord?.finish(outcome: "replaced")
+    let s = settingsAtStart ?? settings
+    devRecord = DeveloperArchive.shared.begin(id: id, pressUptime: sessionStartUptime, started: Date())
+    guard let record = devRecord else { return }
+    record.merge("trigger", ["key": key?.displayString ?? "", "fn": sessionTriggeredByFn, "mode": s.triggerMode.rawValue])
+    record.merge("engine", Self.devEngine(s))
+    if let data = try? JSONEncoder().encode(s), let json = try? JSONSerialization.jsonObject(with: data) {
+      record.set("settings", json)
+    }
+    record.event("pressed")
+    devLog("dictation", "start \(id.uuidString.prefix(8)) engine=\(s.asrProvider.rawValue) mode=\(s.triggerMode.rawValue)")
+  }
+
+  static func devEngine(_ s: AppSettings) -> [String: Any] {
+    let model: String = switch s.asrProvider {
+    case .doubao: s.doubaoResourceID
+    case .dashscopeRealtime: s.dashscopeASRModel
+    case .openAICompatible: s.openAIASRModel
+    case .qwenMLX: s.qwenModelID
+    case .appleSpeech: s.appleSpeechLocale
+    }
+    let offered = s.usesLocalRecognition || (s.allowCloudVocabulary && s.cloudASRSupportsVocabulary)
+    var fields: [String: Any] = ["provider": s.asrProvider.rawValue, "name": s.activeASRDisplayName, "model": model,
+                                 "host": s.audioDestination, "streaming": s.asrProvider.isStreaming]
+    if offered { fields["hints"] = s.personalTerms }
+    return fields
+  }
+
+  /// Why recording stopped; the first reason wins.
+  func devStopReason(_ reason: String) {
+    guard let record = devRecord, devStopReasonSet != record.id else { return }
+    devStopReasonSet = record.id
+    record.merge("trigger", ["stop_reason": reason, "hands_free": shortcutSession.handsFree])
+  }
+
+  /// Recording stopped: the audio's facts, and a first dictation.json in case 小飞鼠 stops before the end.
+  func devStopped(_ stop: AudioStopResult) {
+    guard let record = devRecord else { return }
+    record.appendPCM(stop.remainingPCM)
+    record.merge("target", ["name": sessionTargetName, "bundle_id": sessionTargetBundle,
+                            "switched_apps": sessionWorkspaceSwitched])
+    record.merge("audio", ["duration_ms": stop.audioDurationMs, "peak_rms": Double(stop.peakRMS),
+                           "pauses": stop.pauseCount, "pause_ms": stop.pauseDurationMs,
+                           "pcm_bytes": stop.totalPCMBytes, "has_signal": stop.containsSignal])
+    record.event("stopped")
+    record.save()
+    devLog("dictation", "stopped audio=\(stop.audioDurationMs)ms pauses=\(stop.pauseCount) bytes=\(stop.totalPCMBytes)")
+  }
+
+  /// The last write of the record.
+  func devFinish(_ outcome: String, _ fields: [String: Any] = [:]) {
+    guard let record = devRecord else { return }
+    devRecord = nil
+    // An Fn chord or a tap that recorded nothing leaves only a log line.
+    if outcome == "cancelled", !record.hasAudio {
+      record.discard()
+      devLog("dictation", "cancelled before any audio")
+      return
+    }
+    record.merge("target", ["switched_apps": sessionWorkspaceSwitched])
+    record.finish(outcome: outcome, fields)
+    devLog("dictation", "end \(record.id.uuidString.prefix(8)) \(outcome) \(fields["reason"] as? String ?? "")")
+  }
+
+  /// A failure the person sees ends the record, word for word.
+  func devFailed(_ message: String, title: String) {
+    devLog("failure", "\(title): \(message)")
+    devFinish("failed", ["message": message, "title": title])
+  }
+
+  /// Secure input: nothing of this dictation stays, and the log says only why it stopped.
+  func devDiscard() {
+    guard let record = devRecord else { return }
+    devRecord = nil
+    record.discard()
+    devLog("dictation", "secure input stopped a dictation")
   }
 }

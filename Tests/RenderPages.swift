@@ -272,6 +272,7 @@ final class Renderer {
         try await renderHistory(language, scheme)
         try await renderHUD(language, scheme)
         try await renderShortcuts(language, scheme)
+        try await renderDeveloper(language, scheme)
       }
     }
     try writeIndex()
@@ -636,6 +637,59 @@ final class Renderer {
                  respectFlipped: false, hints: nil)
     NSGraphicsContext.restoreGraphicsState()
     return image.representation(using: .png, properties: [:])!
+  }
+
+  // MARK: Developer edition
+
+  /// The developer edition: 通用 with its section, the sidebar tag and the version label, the notice
+  /// before anything is kept, and the question before clearing the history.
+  private func renderDeveloper(_ language: Language, _ scheme: Scheme) async throws {
+    let saved = DeveloperArchive.shared
+    defer {
+      DeveloperArchive.shared = saved
+      DeveloperModel.shared.observe()
+    }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("developer-render", isDirectory: true)
+    DeveloperArchive.shared = DeveloperArchive(edition: .developer, root: root, defaults: TestDefaults.make().defaults)
+    DeveloperArchive.shared.set(.init(dictations: true, typing: true))
+    DeveloperArchive.shared.queue.sync {}
+    DeveloperModel.shared.observe()
+    AudioRecorder.testAuthorization = .authorized
+
+    for variant in ["", "narrow"] {
+      let file = name("developer", "general", language, scheme, variant)
+      guard wanted(file) else { continue }
+      let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
+      let nav = NavigationModel()
+      nav.selection = .general
+      let width = variant == "narrow" ? Self.narrowWidth : Self.window.width
+      try await shoot(file, area: "developer", title: L("通用", "General"), scheme: scheme,
+                      size: NSSize(width: width, height: Self.window.height), fit: .grow, expand: true, sidebar: true,
+                      root: StudioRootView(coordinator: coordinator, nav: nav).safeAreaPadding(.top, titlebar))
+    }
+    let notice = name("developer", "notice", language, scheme)
+    if wanted(notice) {
+      try await shoot(notice, area: "developer", title: L("说明", "Notice"), scheme: scheme,
+                      size: NSSize(width: 440, height: 400), fit: .report, expand: false, sidebar: false,
+                      root: DeveloperNoticeView { _ in }.background(Color(nsColor: .windowBackgroundColor)))
+    }
+    let confirm = name("developer", "history-confirm", language, scheme)
+    if wanted(confirm) {
+      // The history's question, as macOS draws it.
+      let alert = NSAlert()
+      alert.icon = NSImage(named: "Momonga")
+      alert.messageText = L("清空全部听写记录？", "Clear All Dictation History?")
+      alert.informativeText = DictationHistory.clearMessage
+      alert.addButton(withTitle: L("清空", "Clear")).hasDestructiveAction = true
+      alert.addButton(withTitle: L("取消", "Cancel"))
+      alert.window.appearance = scheme.appearance
+      alert.layout()
+      let view = alert.window.contentView!
+      let png = capture(view, background: scheme == .dark ? NSColor(white: 0.19, alpha: 1) : NSColor(white: 0.95, alpha: 1))
+      try png.write(to: output.appendingPathComponent(confirm))
+      shots.append(("developer", L("清空记录", "Clear history"), confirm, nil))
+      print(confirm)
+    }
   }
 
   // MARK: Gold logo

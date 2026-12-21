@@ -209,7 +209,22 @@ enum AIPolishService {
       }
       let transport = session(for: serviceEndpoint, seconds: req.timeoutInterval, waitingUpTo: req.timeoutInterval)
       defer { if transport.own { transport.session.finishTasksAndInvalidate() } }
-      let (data, resp) = try await transport.session.data(for: req)
+      let started = Date()
+      let record = fromDictationASR ? DeveloperArchive.shared.current : nil
+      record?.merge("polish", ["mode": activeMode.rawValue, "service": settings.llmProvider.rawValue, "model": model,
+                               "host": req.url?.host ?? "", "prompt": systemPrompt, "input": trimmed])
+      let data: Data, resp: URLResponse
+      do {
+        (data, resp) = try await transport.session.data(for: req)
+      } catch {
+        DeveloperArchive.logRequest(req, started: started, status: nil, body: nil, error: error)
+        record?.merge("polish", ["ms": Int(Date().timeIntervalSince(started) * 1000), "error": "\(error)"])
+        throw error
+      }
+      let status = (resp as? HTTPURLResponse)?.statusCode
+      DeveloperArchive.logRequest(req, started: started, status: status, body: data)
+      record?.merge("polish", ["ms": Int(Date().timeIntervalSince(started) * 1000), "http_status": status ?? 0,
+                               "reply": String(decoding: data.prefix(DeveloperArchive.maxReplyBytes), as: UTF8.self)])
       guard let http = resp as? HTTPURLResponse else {
         return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"))
       }
@@ -341,6 +356,7 @@ enum AIPolishService {
         "store": false,
         "stream": true
       ])
+      DeveloperArchive.shared.noteSecrets(of: req)
       return req
     }
 
@@ -348,6 +364,10 @@ enum AIPolishService {
     let seconds = timeout(base: 45, for: trimmed)
     let transport = session(for: service, seconds: seconds, waitingUpTo: 30)
     defer { if transport.own { transport.session.finishTasksAndInvalidate() } }
+    let started = Date()
+    let record = DeveloperArchive.shared.current
+    record?.merge("polish", ["mode": activeMode.rawValue, "service": "openai-oauth", "model": effectiveModel,
+                             "host": endpoint.host ?? "", "prompt": prompt(), "input": trimmed])
     do {
       let outcome = try await AsyncTimeout.run(seconds: seconds) { () async throws -> OAuthStreamOutcome in
         let (bytes, resp) = try await OpenAIOAuthManager.shared.sendAuthorized(generation: generation) { token in
@@ -384,6 +404,8 @@ enum AIPolishService {
         return .completed(text: rawOut)
       }
 
+      devLog("network", "POST \(endpoint.host ?? "")\(endpoint.path) ChatGPT \(Int(Date().timeIntervalSince(started) * 1000))ms \(outcome)")
+      record?.merge("polish", ["ms": Int(Date().timeIntervalSince(started) * 1000), "reply": "\(outcome)"])
       guard await OpenAIOAuthManager.shared.sessionGeneration == generation else { throw CancellationError() }
       switch outcome {
       case .failed(let message):

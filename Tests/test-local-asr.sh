@@ -45,7 +45,7 @@ for line in sys.stdin:
 PY
 "$python" -I -S Tests/WorkerProperties.py "$root"
 cat Momonga/Sources/QwenLocalASRProvider.swift Tests/LocalModelProperties.swift > "$root/Local.swift"
-swiftc -D MOMONGA_TESTS -larchive -lz "$root/Local.swift" Tests/AppleSpeechFixture.swift Momonga/Sources/AppleLocalASRProvider.swift Momonga/Sources/{UpdateArchive,ASRProvider,L10n,Models,HotKeySpec,KeychainStore,ServiceEndpoint}.swift Tests/test-local-asr.swift -o "$root/test"
+swiftc -D MOMONGA_TESTS -larchive -lz "$root/Local.swift" Tests/AppleSpeechFixture.swift Momonga/Sources/AppleLocalASRProvider.swift Momonga/Sources/{UpdateArchive,ASRProvider,L10n,Models,HotKeySpec,KeychainStore,ServiceEndpoint,DeveloperArchive,ReleaseVerifier}.swift Tests/test-local-asr.swift -o "$root/test"
 "$root/test" "$root" "$python"
 # Keep production manifest validation above. A fresh process reads the small
 # fixture manifest from this disposable bundle, with the real IDs and revisions.

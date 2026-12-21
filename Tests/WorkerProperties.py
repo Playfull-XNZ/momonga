@@ -125,7 +125,11 @@ def check(root):
                     assert family != "qwen3ASR" or response == {"text": "penalized"}, (variant, response)
                 else:
                     assert "error" in response, (family, variant, response)
-            assert result.stderr.splitlines() == ["release"] * (1 + len(requests))
+            # Each loop says so on stderr, for the developer edition's log.
+            loops = sum(1 for n in range(len(requests)) if n % 4 == 3) if family == "qwen3ASR" else 0
+            lines = result.stderr.splitlines()
+            assert [l for l in lines if l != "release"] == ["looped, trying again with the default penalty"] * loops, lines
+            assert lines.count("release") == 1 + len(requests)
     print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, used Qwen's "
           "repetition penalty only after a loop, gave it personal words only through a context parameter it names, "
           "and cleared cache after load, transcription, parse errors and inference errors")

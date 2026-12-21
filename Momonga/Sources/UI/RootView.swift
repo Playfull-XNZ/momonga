@@ -8,6 +8,7 @@ struct StudioRootView: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
+  @ObservedObject private var developer = DeveloperModel.shared
   @Environment(\.displayScale) private var displayScale
 
   static func microphoneRefresh(in center: NotificationCenter, status: @escaping () -> AVAuthorizationStatus)
@@ -59,6 +60,18 @@ struct StudioRootView: View {
     .sheet(isPresented: $nav.showOnboarding) {
       OnboardingView(coordinator: coordinator, nav: nav, onStart: { InputMethodSetup.shared.start(retry: true) })
     }
+    .background {
+      // The developer edition's notice comes before the guide; the guide follows the answer.
+      Color.clear.sheet(isPresented: $developer.showNotice) {
+        DeveloperNoticeView { save in
+          developer.answer(save)
+          if !coordinator.settings.hasCompletedOnboarding {
+            DispatchQueue.main.async { nav.openGuide(resuming: coordinator.settings) }
+          }
+        }
+      }
+    }
+    .onAppear { developer.noticeIfNeeded() }
   }
 
   @ViewBuilder private var detail: some View {

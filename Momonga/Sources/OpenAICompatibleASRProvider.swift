@@ -113,9 +113,16 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
     let data: Data
     let response: URLResponse
+    let started = Date()
+    let record = DeveloperArchive.shared.current
     do {
       (data, response) = try await sendWithRetry(req, endpoint: endpoint, total: timeouts.total)
+      let status = (response as? HTTPURLResponse)?.statusCode
+      DeveloperArchive.logRequest(req, started: started, status: status, body: data)
+      record?.merge("recognition", ["http_status": status ?? 0, "ms": Int(Date().timeIntervalSince(started) * 1000)])
+      record?.reply(String(decoding: data, as: UTF8.self))
     } catch {
+      DeveloperArchive.logRequest(req, started: started, status: nil, body: nil, error: error)
       let cancelled = lock.withLock { isCancelled }
       if cancelled {
         throw CancellationError()

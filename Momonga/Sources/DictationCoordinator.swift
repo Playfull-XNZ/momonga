@@ -81,6 +81,9 @@ final class DictationCoordinator: ObservableObject {
   var failureFix: (card: UUID, fix: FailureFix)?
   // Idle display sleep would lock the screen mid-sentence. Held while recording, and only then.
   var displayActivity: NSObjectProtocol?
+  /// The developer edition's record of the current dictation, while saving is on.
+  var devRecord: DictationArchive?
+  var devStopReasonSet: UUID?
 
   @Published var storageError: String?
   @Published var applyingConfiguration = false
@@ -340,7 +343,9 @@ final class DictationCoordinator: ObservableObject {
   func testBeginPreview(_ prep: IMKPrepareResult?, inline: Bool) -> (HUDViewModel, (String, UInt64) -> Void) {
     sessionToken = UUID()
     let id = sessionToken
+    sessionStartUptime = ProcessInfo.processInfo.systemUptime
     beginRecordingCallbacks(id)
+    devBegin(id, key: nil)
     shortcutSession = .locked
     preparedContext = prep
     if let prep { imkBridge.setTestSession(prep) }
@@ -701,7 +706,11 @@ final class DictationCoordinator: ObservableObject {
     next.saveCurrentPolishModeProfile()
     guard store.saveSettings(next) else {
       storageError = L("无法保存设置，请检查文件权限", "Could not save settings. Check file permissions.")
+      devLog("failure", storageError ?? "")
       return
+    }
+    if DeveloperArchive.shared.isOn, let changes = DeveloperEnvironment.changes(from: settings, to: next) {
+      devLog("settings", changes)
     }
     settings = next
     if !settings.keepTranscriptAfterSwitch, case .delivered = hud.viewModel.state { hud.hide() }
@@ -760,6 +769,7 @@ final class DictationCoordinator: ObservableObject {
     }
     guard !capturingShortcut else { return }
     hotKeyConflicts = Set(hotKeyManager.registerMain(settings.hotKeys).keys)
+    devLog("shortcut", "registered \(settings.hotKeys.map(\.displayString)) conflicts \(hotKeyConflicts.map(\.displayString))")
   }
 
   func requestMicrophonePermission() async {
@@ -770,12 +780,14 @@ final class DictationCoordinator: ObservableObject {
   func deleteRecord(_ record: DictationRecord) {
     let saved = !volatileHistory.contains(record.id)
     history.removeAll { $0.id == record.id }
+    DeveloperArchive.shared.delete(ids: [record.id])
     if settings.persistHistoryToDisk || saved {
       persistHistory()
     }
   }
 
   func clearHistory() {
+    DeveloperArchive.shared.deleteDictations()
     history.removeAll()
     volatileHistory.removeAll()
     clearHistoryFile()
@@ -786,6 +798,7 @@ final class DictationCoordinator: ObservableObject {
 
   /// Deletes the saved file and its recovery copies. The entries stay listed until quit.
   func deleteSavedHistory() {
+    DeveloperArchive.shared.deleteDictations()
     volatileHistory.formUnion(history.map(\.id))
     clearHistoryFile()
   }
@@ -831,6 +844,7 @@ final class DictationCoordinator: ObservableObject {
 
   func restoreOriginalText(for recordID: UUID) {
     guard let idx = history.firstIndex(where: { $0.id == recordID }) else { return }
+    DeveloperArchive.shared.amend(id: recordID, action: "restored_original")
     history[idx].finalText = history[idx].rawText
     history[idx].polishMode = .raw
     history[idx].polishError = nil
@@ -859,6 +873,8 @@ final class DictationCoordinator: ObservableObject {
       consent: consent
     )
     guard !Task.isCancelled, consent.allowsPolish else { return nil }
+    DeveloperArchive.shared.amend(id: recordID, action: "polished_again",
+                                  ["mode": mode.rawValue, "text": res.text, "error": res.error ?? ""])
     if let freshIdx = history.firstIndex(where: { $0.id == recordID }) {
       if let err = res.error {
         history[freshIdx].polishError = err
@@ -976,6 +992,7 @@ final class DictationCoordinator: ObservableObject {
         return
       }
       guard !self.abortIfSecure(reason: res.reason) else { return }
+      DeveloperArchive.shared.amend(id: recordID, action: "inserted_again", ["ok": res.ok, "reason": res.reason])
       // A lost retry acknowledgement supersedes the earlier known non-insertion.
       if let idx = self.history.firstIndex(where: { $0.id == recordID }) {
         let old = self.history[idx]
@@ -1054,12 +1071,20 @@ final class DictationCoordinator: ObservableObject {
     let name = failure == nil ? prep.frontAppName : sessionTargetName
     let bundle = failure == nil ? prep.frontApp : sessionTargetBundle
     let record = DictationRecord(
-      rawText: raw, finalText: final, appName: name.isEmpty ? bundle : name, appBundleID: bundle,
+      id: devRecord?.id ?? UUID(), rawText: raw, finalText: final, appName: name.isEmpty ? bundle : name, appBundleID: bundle,
       delivered: failure == nil, failReason: failure?.reason, failDetail: failure?.detail,
       polishError: polishError, providerName: provider, polishMode: polishMode,
       durationMs: durationMs, audioDurationMs: audioDurationMs
     )
     appendHistory(record)
+    devRecord?.merge("polish", ["mode": polishMode.rawValue])
+    if let polishError { devRecord?.merge("polish", ["error": polishError]) }
+    var outcome: [String: Any] = ["final_text": final, "inserted": failure == nil, "app": name, "bundle_id": bundle]
+    if let failure {
+      outcome["reason"] = failure.reason
+      outcome["detail"] = failure.detail
+    }
+    devFinish(failure == nil ? "delivered" : "not_delivered", outcome)
     guard let reason = failure?.reason else { return }
 
     // The editor may have accepted the text. Leave both the field and clipboard alone.
@@ -1402,7 +1427,9 @@ final class DictationCoordinator: ObservableObject {
       return
     }
 
+    self.devRecord?.event("insert_start")
     var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
+    self.devRecord?.event("insert_end", ["ok": commitRes.ok, "reason": commitRes.reason, "detail": commitRes.reasonDetail ?? ""])
     guard !Task.isCancelled, self.sessionToken == gen else { return }
 
     guard !self.abortIfSecure(reason: commitRes.reason) else { return }
@@ -1423,7 +1450,9 @@ final class DictationCoordinator: ObservableObject {
       if let retry, retry.ok {
         self.diagnostics?.record(.voiceRetried)
         effectiveCommitPrep = retry
+        self.devRecord?.event("insert_retry")
         commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
+        self.devRecord?.event("insert_end", ["ok": commitRes.ok, "reason": commitRes.reason, "detail": commitRes.reasonDetail ?? ""])
         guard !Task.isCancelled, self.sessionToken == gen else { return }
       }
     }

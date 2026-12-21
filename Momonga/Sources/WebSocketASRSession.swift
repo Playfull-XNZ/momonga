@@ -23,6 +23,9 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
   private var openContinuation: CheckedContinuation<Void, Error>?
   private var terminal: Result<ASRResult, Error>?
   private var waiters: [CheckedContinuation<ASRResult, Error>] = []
+  /// The developer edition's record of the dictation this stream belongs to.
+  private let devRecord = DeveloperArchive.shared.current
+  private var devOpened = Date()
 
   init(provider: Provider) {
     self.provider = provider
@@ -43,6 +46,9 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
     let config = ServiceTransport.ephemeralConfiguration(for: service, requestTimeout: 15, resourceTimeout: 240)
     let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     let socket = session.webSocketTask(with: request)
+    devOpened = Date()
+    DeveloperArchive.shared.noteSecrets(of: request)
+    devLog("network", "WebSocket \(provider.rawValue) open \(request.url?.host ?? "?")\(request.url?.path ?? "")")
     do {
       try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -91,6 +97,13 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
         self.startupFailed(error)
         self.fail(error)
       case .success(let message):
+        if let record = self.devRecord {
+          switch message {
+          case .string(let text): record.reply(text)
+          case .data(let data): record.reply("<binary \(data.count) bytes> " + String(decoding: (GzipCodec.decompress(data.dropFirst(min(12, data.count))) ?? Data()).prefix(64 * 1024), as: UTF8.self))
+          @unknown default: break
+          }
+        }
         receive(message)
         self.startReceiveLoop(receive)
       }
@@ -247,6 +260,9 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
   }
 
   func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+    let ms = Int(Date().timeIntervalSince(devOpened) * 1000)
+    devLog("network", "WebSocket \(provider.rawValue) connected \(ms)ms")
+    devRecord?.merge("recognition", ["connect_ms": ms])
     resolveOpen(.success(()))
   }
 
@@ -281,6 +297,7 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
   }
 
   private func closed(_ error: Error, finalError: Error? = nil) {
+    devLog("network", "WebSocket \(provider.rawValue) closed after \(Int(Date().timeIntervalSince(devOpened) * 1000))ms: \(error.localizedDescription)")
     resolveOpen(.failure(error))
     startupFailed(error)
     // A final frame may still be buffered when the server closes the connection.
