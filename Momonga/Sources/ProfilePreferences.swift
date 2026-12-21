@@ -164,11 +164,11 @@ struct ProfilePreferences {
       "keys.shiftRAction": .choice(\.shiftRAction, ("右 Shift", "Right Shift")) { $0.displayName },
       "keys.capsLockAction": .choice(\.capsLockAction, ("Caps Lock", "Caps Lock")) { $0.displayName },
       "wanxiang.backtickMiddleDot": .toggle(\.backtickMiddleDot, ("反引号输入间隔号", "Backtick Inserts Middle Dot"), target: wanxiang),
-      "wanxiang.enableCorrection": .toggle(\.enableCorrection, ("自动纠错", "Auto-Correction"), target: wanxiang),
+      "wanxiang.enableCorrection": .toggle(\.enableCorrection, ("拼音容错", "Typo Tolerance"), target: wanxiang),
       "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
     ]
-    // 雾凇's 自动纠错 and 模糊音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
+    // 雾凇's 拼音容错 and 模糊音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
     // when it finds a key it doesn't know. Backups carry both.
     let pairs: [(String, FuzzyPinyinPair)] = [
       ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),

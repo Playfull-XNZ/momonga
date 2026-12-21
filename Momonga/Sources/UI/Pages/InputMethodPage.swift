@@ -224,7 +224,7 @@ struct InputMethodPage: View {
         }
         if let detail = Self.correctionDetail(draft) {
           RowDivider()
-          ToggleRow(title: L("自动纠错", "Auto-Correction"), detail: detail, isOn: $coordinator.rimeDraft.enableCorrection)
+          ToggleRow(title: L("拼音容错", "Typo Tolerance"), detail: detail, isOn: $coordinator.rimeDraft.enableCorrection)
         }
         if draft.target != .bundled {
           RowDivider()
@@ -237,7 +237,7 @@ struct InputMethodPage: View {
     }
   }
 
-  /// What 自动纠错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules share
+  /// What 拼音容错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules share
   /// one list with 模糊音, so the switch is there only while 模糊音 can be changed.
   static func correctionDetail(_ draft: RimeSettingsSnapshot) -> String? {
     switch draft.target {

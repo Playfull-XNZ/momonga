@@ -75,7 +75,7 @@ enum ProfilePreferencesTests {
       checkDisplay(scheme)
       let applied = Profile.applying(scheme, to: local)
       precondition(applied.asciiPunctuation && applied.emojiEnabled == (target != .bundled))
-      // 雾凇's 自动纠错 stays on each Mac: 1.x doesn't know its key.
+      // 雾凇's 拼音容错 stays on each Mac: 1.x doesn't know its key.
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
       if target == .scheme(.wanxiang) { precondition(applied == source) }
       for other in [nil] + targets.filter({ $0.1 != target }).map({ Optional($0.1) }) {

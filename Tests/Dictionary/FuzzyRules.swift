@@ -4,7 +4,7 @@ import Foundation
 //   fuzzy                          the list with every pair, after checking every combination
 //   fuzzy patch PAIRS [correction] the list Momonga writes; PAIRS is "z,r" or "-"
 //   fuzzy legacy ZIP SCHEMA        SCHEMA's header with upstream's whole speller section, as
-//                                  installs before 自动纠错 became a setting wrote it
+//                                  installs before 拼音容错 became a setting wrote it
 //   fuzzy regenerate SCHEMA        what Momonga makes of SCHEMA when it starts
 @main
 enum FuzzyRules {

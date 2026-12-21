@@ -45,7 +45,7 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   // wanxiang.custom.yaml
   var emojiEnabled: Bool = false            // Rime Ice defaults to on
   var contextReorderEnabled: Bool = false   // switches/@5/reset: 0
-  /// 自动纠错 in the target 词库: 万象's translator/enable_correction, or 雾凇's typo rules
+  /// 拼音容错 in the target 词库: 万象's translator/enable_correction, or 雾凇's typo rules
   /// at the front of the speller/algebra/+ list. Off in both by default.
   var enableCorrection: Bool = false
   var contextualSuggestions: Bool = false   // translator/contextual_suggestions: false
@@ -290,7 +290,7 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  /// Rebuilds a 雾凇 schema installed before 自动纠错 became a setting, which still has the
+  /// Rebuilds a 雾凇 schema installed before 拼音容错 became a setting, which still has the
   /// rules, and deploys it. The setting starts off there too. nil: nothing to change.
   @discardableResult
   func regenerateIceSchema() async -> SaveOutcome? {

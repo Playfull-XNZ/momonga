@@ -1180,7 +1180,7 @@ enum UIProperties {
     keys.capsLockSwitches = false
     precondition(keys.capsLockAction == .noop && !keys.capsLockSwitches && keys.shiftSwitches)
 
-    // 自动纠错 says what it accepts in the 词库 in use. 雾凇's rules share the list with
+    // 拼音容错 says what it accepts in the 词库 in use. 雾凇's rules share the list with
     // 模糊音, so a list the user wrote by hand hides the switch with 模糊音.
     var spelling = RimeSettingsSnapshot(target: .scheme(.wanxiang))
     let wanxiang = InputMethodPage.correctionDetail(spelling)

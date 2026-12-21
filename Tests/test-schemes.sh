@@ -28,7 +28,7 @@ swiftc -parse-as-library -lz -larchive Momonga/Sources/{FuzzyPinyin,IcePinyin,L1
   done
 )
 
-# 自动纠错 and 模糊音 in the real 词库, with the rules Momonga writes. Each change gets its
+# 拼音容错 and 模糊音 in the real 词库, with the rules Momonga writes. Each change gets its
 # own time because librime records configuration timestamps in whole seconds.
 spell() {
   echo "$1"
@@ -40,22 +40,22 @@ spell() {
   [[ -f "$patch" ]] || echo 'patch:' > "$patch"
   cp "$patch" "$patch.new"
   # V2-W4-1: 雾凇's typo rules made 「sih 似乎」 and 「zuh 组合」 spellings of shi and zhu, so
-  # typing a full syllable and then an initial gave 是 and 主. 自动纠错 is off by default.
-  spell "雾凇, 自动纠错 off (new install)" momonga_ice sih-是-时-事+似乎 zuh-主+组合 hoa-好
+  # typing a full syllable and then an initial gave 是 and 主. 拼音容错 is off by default.
+  spell "雾凇, 拼音容错 off (new install)" momonga_ice sih-是-时-事+似乎 zuh-主+组合 hoa-好
   { cat "$patch.new"; "$work/fuzzy" patch - correction; } > "$patch"
   touch -t 203001010001 "$patch"
-  spell "雾凇, 自动纠错 on" momonga_ice sih+是 zuh+主 hoa+好
+  spell "雾凇, 拼音容错 on" momonga_ice sih+是 zuh+主 hoa+好
   { cat "$patch.new"; "$work/fuzzy" patch z,r correction; } > "$patch"
   touch -t 203001010002 "$patch"
-  spell "雾凇, 自动纠错 on with z ↔ zh and r ↔ l" momonga_ice hoa+好 zongguo+中国 len+人
+  spell "雾凇, 拼音容错 on with z ↔ zh and r ↔ l" momonga_ice hoa+好 zongguo+中国 len+人
   { cat "$patch.new"; "$work/fuzzy" patch z,r; } > "$patch"
   touch -t 203001010003 "$patch"
-  spell "雾凇, 自动纠错 off with z ↔ zh and r ↔ l" momonga_ice sih-是+似乎 hoa-好 zongguo+中国 len+人
+  spell "雾凇, 拼音容错 off with z ↔ zh and r ↔ l" momonga_ice sih-是+似乎 hoa-好 zongguo+中国 len+人
   { cat "$patch.new"; "$work/fuzzy" patch z; } > "$patch"
   touch -t 203001010004 "$patch"
-  spell "雾凇, 自动纠错 off with z ↔ zh" momonga_ice len-人 zongguo+中国
+  spell "雾凇, 拼音容错 off with z ↔ zh" momonga_ice len-人 zongguo+中国
   # Earlier versions installed the schema with the rules in it. Momonga rebuilds it at
-  # its first start, exactly as a new install has it, so 自动纠错 starts off there too.
+  # its first start, exactly as a new install has it, so 拼音容错 starts off there too.
   cp "$patch.new" "$patch"
   cp "$schema" "$schema.new"
   "$work/fuzzy" legacy "$assets/full.zip" "$schema.new" > "$schema"
@@ -70,14 +70,14 @@ spell() {
   cd "$work/new/new-base-run"
   patch=user/wanxiang.custom.yaml
   cp "$patch" "$patch.new"
-  # 万象's own spelling takes some swapped letters, such as hoa, with or without 自动纠错.
-  spell "万象, 自动纠错 off (new install)" wanxiang nihap-你好 hoa+好 sih zuh
+  # 万象's own spelling takes some swapped letters, such as hoa, with or without 拼音容错.
+  spell "万象, 拼音容错 off (new install)" wanxiang nihap-你好 hoa+好 sih zuh
   { cat "$patch.new"; echo '  translator/enable_correction: true'; } > "$patch"
   touch -t 203001010001 "$patch"
-  spell "万象, 自动纠错 on" wanxiang nihap+你好 hoa+好 sih zuh
+  spell "万象, 拼音容错 on" wanxiang nihap+你好 hoa+好 sih zuh
   cp "$patch.new" "$patch"
   touch -t 203001010002 "$patch"
-  spell "万象, 自动纠错 off again" wanxiang nihap-你好
+  spell "万象, 拼音容错 off again" wanxiang nihap-你好
 )
 cd "$work"
 printf 'config_version: "1"\nschema_list: [{schema: wanxiang}]\n' > shared/default.yaml

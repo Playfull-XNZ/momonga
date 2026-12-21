@@ -1376,7 +1376,7 @@ unrelated:
     print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
   }
 
-  // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 自动纠错, off by
+  // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 拼音容错, off by
   // default in both 词库. A schema installed earlier still has them in it: the first start
   // rebuilds it as a new install has it and deploys once. While the switch is on, the rules
   // go first in the one list Momonga writes, with 模糊音 after them.
@@ -1447,7 +1447,7 @@ unrelated:
     let reset = await manager.save(manager.inputDefaults(for: .scheme(.ice)), resetting: .inputMethod)
     let restored = manager.loadSnapshot()
     precondition(reset == .applied && list() == nil && !restored.enableCorrection && restored.fuzzyPinyin.isEmpty)
-    print("自动纠错: off by default, rules first in the one list, earlier schemas rebuilt once passed")
+    print("拼音容错: off by default, rules first in the one list, earlier schemas rebuilt once passed")
   }
 
   // V2-T5-7: a personal word takes its reading from the scheme's dictionaries, the whole
