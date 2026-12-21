@@ -304,7 +304,8 @@ final class DeveloperArchive: @unchecked Sendable {
     for item in request.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })?.queryItems ?? [] {
       if let value = item.value, value.count >= 16 { found.insert(value) }
     }
-    secrets.withLock { $0.formUnion(found) }
+    let noted = found
+    secrets.withLock { $0.formUnion(noted) }
   }
 
   /// Replaces every remembered secret with •••, longest first.
