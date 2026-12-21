@@ -650,6 +650,8 @@ final class DictationCoordinator: ObservableObject {
     requestConsent.revoke(vocabulary: true, polish: true)
     termSync = nil
     settings = loaded
+    // Typing gets the loaded words too. A file that already has them is left as it is.
+    enqueueTerms(settings.personalTerms)
     if !loaded.dictationEnabled {
       QwenMLXWorkerManager.shared.unloadNow()
     }

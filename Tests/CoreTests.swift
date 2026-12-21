@@ -496,6 +496,7 @@ enum CoreTests {
     try await verifyInputAutoSave(home)
     try await verifyNewInstall(home)
     try await verifyPersonalReadings(home)
+    try await verifyImportedWords(home)
     try verifySquirrel(home)
 
     // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
@@ -1447,6 +1448,37 @@ unrelated:
     await coordinator.syncTermsNow()
     precondition(coordinator.termReading("银行") == reading("yin hang"))
     print("Personal dictionary: readings from the dictionaries, readings set by the user, presets and adding several passed")
+  }
+
+  /// A backup's settings bring their personal words, and typing gets those words too, not the old ones.
+  @MainActor private static func verifyImportedWords(_ home: URL) async throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("imported-words")
+    try fm.createDirectory(at: local.appendingPathComponent("Library/Rime"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    let dict = local.appendingPathComponent("Library/Rime/personal.dict.yaml")
+    func text() -> String { (try? String(contentsOf: dict, encoding: .utf8)) ?? "" }
+    let config = RimeConfigManager(home: local, request: { true })
+    let coordinator = DictationCoordinator(
+      testRimeConfig: config, testStore: SettingsStore(base: local.appendingPathComponent("Library/Application Support")))
+    coordinator.addPersonalTerm("Quokka")
+    await coordinator.syncTermsNow()
+    precondition(text().contains("Quokka\tquokka"), text())
+
+    var saved = AppSettings()
+    saved.personalTerms = ["Okapi"]
+    let stage = local.appendingPathComponent("backup")
+    try fm.createDirectory(at: stage.appendingPathComponent("app"), withIntermediateDirectories: true)
+    try JSONEncoder().encode(saved).write(to: stage.appendingPathComponent("app/settings.json"))
+    let archive = local.appendingPathComponent("backup.zip")
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", stage.path, archive.path])
+    let preview = try config.previewBackup(from: archive, current: coordinator.settings)
+    guard case .success = await coordinator.importConfiguration(preview) else { preconditionFailure("Import failed") }
+    await coordinator.termWriter?.value
+    precondition(coordinator.settings.personalTerms == ["Okapi"])
+    precondition(text().contains("Okapi\tokapi") && !text().contains("Quokka"), "Typing kept the old words: \(text())")
+    print("Importing a backup writes its personal words for typing")
   }
 
   // 鼠须管 shares the Rime folder. It is found by its bundle identifier in the user's or the
