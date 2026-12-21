@@ -25,6 +25,8 @@ enum UIProperties {
     await diagnosticFeedback()
     renderedControls()
     glassSlider()
+    appearanceIcon()
+    dictionaryLines()
     updateList()
     pinyinAvailability()
     updateGates()
@@ -269,6 +271,53 @@ enum UIProperties {
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
     resumed.cancel()
     precondition(delivered == names + names.reversed())
+  }
+
+  // The 外观 page's input source icon: one row at both page widths, and both template
+  // icons visible against their own segment in light and dark mode.
+  @MainActor private static func appearanceIcon() {
+    for scheme in [ColorScheme.light, .dark] {
+      for choice in InputIconChoice.allCases {
+        for width in [415, 680] {
+          for pending in [false, true] {
+            let row = AppearancePage.iconRow(choice, needsRestart: pending)
+              .frame(width: CGFloat(width)).background(Color.canvas).environment(\.colorScheme, scheme)
+            let size = NSHostingView(rootView: row).fittingSize
+            precondition(size.width == CGFloat(width) && (48...82).contains(size.height), "Show only one icon row")
+          }
+        }
+        let picker = AppearancePage.iconPicker(choice).background(Color.card).environment(\.colorScheme, scheme)
+        let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: picker).cgImage!)
+        for center in [bitmap.pixelsWide / 4, bitmap.pixelsWide * 3 / 4] {
+          let mid = bitmap.pixelsHigh / 2
+          let base = bitmap.colorAt(x: center - 12, y: mid)!.usingColorSpace(.sRGB)!.redComponent
+          var ink = 0
+          for x in center-9...center+9 {
+            for y in mid-8..<mid+8 {
+              let level = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!.redComponent
+              if (scheme == .dark ? level - base : base - level) > 0.2 { ink += 1 }
+            }
+          }
+          precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
+        }
+      }
+    }
+  }
+
+  // 词典: the header counts words, or the matches while searching, and the page says
+  // nothing about syncing unless the words didn't reach the input method.
+  @MainActor private static func dictionaryLines() {
+    precondition(DictionaryPage.count(shown: nil, of: 6) == L("6 个词", "6 words"))
+    precondition(DictionaryPage.count(shown: nil, of: 1) == L("1 个词", "1 word"))
+    precondition(DictionaryPage.count(shown: 2, of: 6) == L("2 / 6 个词", "2 of 6 words"))
+    let quiet: [RimeConfigManager.TermSync?] = [nil, .saved(included: 3, skipped: 0, hasScheme: true),
+                                                .saved(included: 3, skipped: 2, hasScheme: true),
+                                                .saved(included: 3, skipped: 0, hasScheme: false),
+                                                .deferred(included: 3), .invalidReading]
+    for sync in quiet { precondition(DictionaryPage.failure(sync) == nil) }
+    for sync: RimeConfigManager.TermSync in [.failure, .missingValidator] {
+      precondition(DictionaryPage.failure(sync)?.isEmpty == false)
+    }
   }
 
   @MainActor private static func glassSlider() {
@@ -1144,48 +1193,78 @@ enum UIProperties {
     precondition(fresh.rows == [.momongaApp])
   }
 
-  private final class WorkspaceFixture: NSObject {
-    @objc dynamic var runningApplications: [NSRunningApplication] = []
-  }
-
   @MainActor private static func pinyinAvailability() {
-    typealias Block = InputMethodPage.SchemeBlock
-    // An agent can start after the settings window appears without an app-launch notification.
-    let workspace = WorkspaceFixture()
-    let center = NotificationCenter()
-    var pid: Int32?
-    var seen: [Int32?] = []
-    let subscription = InputMethodPage.processChanges(
-      workspace.publisher(for: \.runningApplications, options: [.new]), center: center
-    ).sink { _ in seen.append(pid) }
-    center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
-    for next: Int32? in [42, nil, 87] {
-      pid = next
-      workspace.runningApplications = []
-    }
-    subscription.cancel()
-    workspace.runningApplications = []
-    precondition(seen == [nil, 42, nil, 87])
-
-    // macOS may stop an enabled input method between uses. Only activation
-    // governs "Download & Use", even if a disabled copy is still running.
-    for state: RimeConfigManager.IMKInstallState in [.notInstalled, .installedDisabled, .ready] {
-      for pid in seen {
-        let label = InputMethodPage.statusLabel(state, pid: pid)
-        switch state {
-        case .notInstalled: precondition(label == L("未安装", "Not Installed"))
-        case .installedDisabled: precondition(label == L("未启用", "Not Enabled"))
-        case .ready: precondition(label == (pid == nil ? L("已启用", "Enabled") : L("运行中", "Running")))
+    // Enabled is enabled in every setup phase, whether or not 小飞鼠 is running. Otherwise the
+    // card offers exactly one way forward, and nothing while macOS is still working on it.
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .pending,
+                                            .notRegistered, .rejected, .failed(.storage), .failed(.package),
+                                            .failed(.installed), .ready]
+    for phase in phases {
+      let ready = InputMethodPage.Status(install: .ready, phase: phase)
+      precondition(ready.tone == .ok && ready.showsShortcut && ready.actionTitle == nil)
+      for install: RimeConfigManager.IMKInstallState in [.notInstalled, .installedDisabled] {
+        let status = InputMethodPage.Status(install: install, phase: phase)
+        precondition(!status.showsShortcut && !status.title.isEmpty)
+        switch phase {
+        case .preparing, .registering, .awaiting:
+          precondition(status.tone == .working && status.actionTitle == nil && status.detail?.isEmpty == false)
+        case .delayed:
+          precondition(status.tone == .attention && status.actionTitle == L("重试", "Retry"))
+        case .notRegistered, .rejected, .failed:
+          precondition(status.tone == .attention && status.actionTitle == L("修复", "Repair")
+                       && status.detail?.isEmpty == false)
+        case .idle, .deferred, .pending, .ready:
+          precondition(status.tone == .attention && status.actionTitle == L("启用", "Enable") && status.detail == nil)
         }
       }
-      for mask in 0..<8 {
-        let recording = mask & 1 != 0, processing = mask & 2 != 0, blocking = mask & 4 != 0
-        let block = Block.current(state: state, recording: recording, processing: processing, blocking: blocking)
-        precondition((block == nil) == (state == .ready && mask == 0))
-        precondition((block == .needsActivation) == (state != .ready && !recording && !processing && !blocking))
-        if let block { precondition(!block.reason.isEmpty) }
-      }
     }
+
+    // The line under the 词库 choice says where the choice stands, with at most one next step.
+    typealias Progress = WanxiangUpdateManager.SchemeProgress
+    func line(_ progress: Progress, pending: Bool = false, failed: Bool = false, storage: String? = nil,
+              builtIn: Bool = false, enabled: Bool = true) -> InputMethodPage.SchemeLine {
+      InputMethodPage.SchemeLine(progress, pending: pending, failed: failed, storageError: storage, builtIn: builtIn, enabled: enabled)
+    }
+    let done = Progress(download: .done, install: .done, inUse: true)
+    precondition(line(done, storage: "x") == InputMethodPage.SchemeLine(tone: .ok, text: L("使用中", "In use")))
+    precondition(line(Progress(), pending: true, storage: "disk") == InputMethodPage.SchemeLine(tone: .attention, text: "disk", next: .retry))
+    precondition(line(Progress(download: .failed("offline")), pending: true).next == .retry)
+    let downloading = line(Progress(download: .running(0.42)), pending: true, builtIn: true)
+    precondition(downloading.tone == .working && downloading.next == .none && downloading.text.contains("42%"))
+    precondition(downloading.text.count > line(Progress(download: .running(0.42)), pending: true).text.count)
+    precondition(line(Progress(download: .running(nil)), pending: true).text.hasSuffix("…"))
+    precondition(line(Progress(download: .done, install: .running(nil)), pending: true).tone == .working)
+    precondition(line(Progress(download: .done, install: .failed("x")), pending: true).next == .retry)
+    precondition(line(Progress(download: .done, install: .waiting), pending: true, failed: true).next == .retry)
+    precondition(line(Progress(), pending: true) == InputMethodPage.SchemeLine(tone: .working, text: L("正在下载…", "Downloading…")))
+    precondition(line(Progress(download: .done, install: .waiting), pending: true).tone == .working)
+    let later = line(Progress(download: .done, install: .waiting), pending: true, enabled: false)
+    precondition(later.tone == .info && later.next == .none)
+    precondition(line(Progress(download: .done, install: .done)).next == .use)
+    precondition(line(Progress(download: .done)).next == .use)
+    precondition(line(Progress()).next == .download && line(Progress(), builtIn: true).next == .download)
+    for next in [InputMethodPage.SchemeLine.Next.retry, .download, .use] {
+      precondition(InputMethodPage.SchemeLine(tone: .info, text: "", next: next).actionTitle?.isEmpty == false)
+    }
+    precondition(InputMethodPage.SchemeLine(tone: .info, text: "").actionTitle == nil)
+
+    // One switch over both Shift keys keeps how each key switches, and Caps Lock has its own.
+    var keys = RimeSettingsSnapshot()
+    keys.shiftLAction = .inlineAscii
+    keys.shiftRAction = .noop
+    precondition(keys.shiftSwitches)
+    keys.shiftSwitches = true
+    precondition(keys.shiftLAction == .inlineAscii && keys.shiftRAction == .commitCode)
+    keys.shiftSwitches = false
+    precondition(keys.shiftLAction == .noop && keys.shiftRAction == .noop && !keys.shiftSwitches)
+    keys.shiftSwitches = true
+    precondition(keys.shiftLAction == .commitCode && keys.shiftRAction == .commitCode)
+    precondition(keys.capsLockSwitches && keys.capsLockAction == .commitCode)
+    keys.capsLockAction = .clear
+    keys.capsLockSwitches = true
+    precondition(keys.capsLockAction == .clear)
+    keys.capsLockSwitches = false
+    precondition(keys.capsLockAction == .noop && !keys.capsLockSwitches && keys.shiftSwitches)
   }
 
   @MainActor private static func updateGates() {

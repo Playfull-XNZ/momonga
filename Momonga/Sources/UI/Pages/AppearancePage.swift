@@ -1,36 +1,44 @@
 import AppKit
 import SwiftUI
 
+/// 外观: how the candidate bar, the dictation pill and the input source icon look. Each change
+/// shows in the preview at once and is saved by itself.
 struct AppearancePage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
   @State private var confirmReset = false
 
   var body: some View {
-    Page(
-      title: L("外观", "Appearance"),
-      subtitle: L("更改即时生效", "Changes apply immediately")
-    ) {
-      Button(L("恢复默认…", "Reset…")) {
-        confirmReset = true
-      }
-      .controlSize(.small)
-      .disabled(coordinator.isAppearanceAtDefault)
-    } content: {
+    Page(title: L("外观", "Appearance")) {
       AppearanceControls(appearance: $coordinator.rimeDraft.appearance)
+      if let choice = coordinator.inputIcon {
+        Card {
+          InputIconRow(choice: choice, changing: coordinator.changingIcon, needsRestart: coordinator.iconNeedsRestart) { next in
+            Task { await coordinator.setInputIcon(next) }
+          }
+          .disabled(coordinator.applyingConfiguration || coordinator.isRecording || coordinator.isProcessing)
+        }
+      }
+      AdvancedSection {
+        Card { CandidateBarSize(appearance: $coordinator.rimeDraft.appearance) }
+        Button(L("恢复默认…", "Restore Defaults…")) { confirmReset = true }
+          .disabled(coordinator.isAppearanceAtDefault)
+      }
     }
+    .onAppear { coordinator.refreshInputIcon() }
     .onDisappear { coordinator.flushAppearance() }
-    .alert(L("恢复默认外观？", "Reset Appearance to Defaults?"), isPresented: $confirmReset) {
+    .alert(L("恢复默认外观？", "Restore the Default Appearance?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("恢复默认", "Reset"), role: .destructive) {
+      Button(L("恢复默认", "Restore Defaults"), role: .destructive) {
         Task { await coordinator.resetAppearanceToDefaults() }
       }
     } message: {
-      Text(L("将候选栏、听写浮窗和状态提示恢复为默认外观，保留其他页面的更改。", "Reset the candidate bar, dictation overlay and status indicators. Changes on other pages will be kept."))
+      Text(L("候选栏、听写浮窗和提示会恢复默认。", "The candidate bar, dictation pill and hints go back to their defaults."))
     }
   }
 }
 
+/// The preview and everything that changes what it shows, except the bar's size under 高级.
 struct AppearanceControls: View {
   @Binding var appearance: CandidateAppearance
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -52,21 +60,19 @@ struct AppearanceControls: View {
   }()
 
   var body: some View {
-    FormSection(
-      L("候选栏与听写浮窗", "Candidate Bar & Dictation Overlay"),
-      footer: reduceTransparency
-        ? L("系统已开启“降低透明度”，玻璃效果会减弱。", "Reduce Transparency is on in System Settings. Glass effects will be less pronounced.")
-        : nil
+    FormSection(footer: reduceTransparency
+      ? L("系统已开启“降低透明度”，玻璃效果会减弱。", "Reduce Transparency is on in System Settings, so glass looks less see-through.")
+      : nil
     ) {
       VStack(spacing: 12) {
         CandidatePreview(appearance: appearance, showsVoice: true)
-        sharedStyle
+        style
       }
     }
 
     FormSection(L("候选栏", "Candidate Bar")) {
       Card {
-        FieldRow(title: L("位置", "Placement"), controlWidth: 250) {
+        FieldRow(title: L("位置", "Position"), controlWidth: 250) {
           SegmentedControl(
             selection: $appearance.capsulePlacement,
             options: [
@@ -77,26 +83,6 @@ struct AppearanceControls: View {
             size: .compact,
             distribution: .fill
           )
-        }
-        RowDivider()
-        FieldRow(title: L("宽度", "Width"), controlWidth: 250) {
-          HStack(spacing: 12) {
-            Slider(value: Binding(
-              get: { Double(appearance.capsuleWidth) },
-              set: { appearance.capsuleWidth = Int($0.rounded()) }
-            ), in: 240...600)
-            .controlSize(.small)
-            .accessibilityLabel(L("候选栏宽度", "Candidate Bar Width"))
-            Text("\(appearance.capsuleWidth) pt")
-              .font(.system(size: 13, weight: .medium))
-              .monospacedDigit()
-              .foregroundStyle(.primary)
-              .frame(minWidth: 46, alignment: .trailing)
-          }
-        }
-        RowDivider()
-        SettingRow(title: L("高度", "Height")) {
-          ValueStepper(value: $appearance.capsuleHeight, range: 22...48, unit: "pt")
         }
         RowDivider()
         FieldRow(title: L("字体", "Font"), controlWidth: 250) {
@@ -114,35 +100,22 @@ struct AppearanceControls: View {
         SettingRow(title: L("字号", "Font Size")) {
           ValueStepper(value: $appearance.fontPoint, range: 12...28, unit: "pt")
         }
-        RowDivider()
-        ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $appearance.capsuleShowChevron)
       }
     }
 
-    FormSection(L("状态提示", "Status Indicators")) {
+    FormSection(L("提示", "Hints")) {
       Card {
-        ToggleRow(
-          title: L("菜单栏中英文图标", "Menu Bar Mode Indicator"),
-          detail: L("在系统菜单栏显示当前中英文输入状态", "Show the current Chinese or English input mode in the menu bar"),
-          isOn: Binding(
-            get: { !appearance.hideMenuStatusIcon },
-            set: { appearance.hideMenuStatusIcon = !$0 }
-          )
-        )
+        ToggleRow(title: L("切换中英文时显示提示", "Show a Hint When Switching Chinese/English"),
+                  isOn: Binding(get: { !appearance.hideStatusPopup }, set: { appearance.hideStatusPopup = !$0 }))
         RowDivider()
-        ToggleRow(
-          title: L("切换提示", "Switch Indicator"),
-          detail: L("切换中英文或拼音方案时显示浮动提示", "Show a floating indicator when switching input mode or Pinyin scheme"),
-          isOn: Binding(
-            get: { !appearance.hideStatusPopup },
-            set: { appearance.hideStatusPopup = !$0 }
-          )
-        )
+        // The input method's own menu bar item, beside the system's input menu. Off unless chosen.
+        ToggleRow(title: L("菜单栏显示中/英", "Show Chinese/English in the Menu Bar"),
+                  isOn: Binding(get: { !appearance.hideMenuStatusIcon }, set: { appearance.hideMenuStatusIcon = !$0 }))
       }
     }
   }
 
-  private var sharedStyle: some View {
+  private var style: some View {
     Card {
       FieldRow(title: L("显示模式", "Appearance"), controlWidth: 250) {
         SegmentedControl(selection: $appearance.mode, options: [
@@ -157,16 +130,80 @@ struct AppearanceControls: View {
       FieldRow(title: L("形状", "Shape"), controlWidth: 250) {
         SegmentedControl(selection: $appearance.shape, options: [
           SegmentOption(.capsule, L("胶囊", "Capsule"), symbol: "capsule"),
-          SegmentOption(.rounded, L("圆角矩形", "Rounded"), symbol: "rectangle"),
+          SegmentOption(.rounded, L("圆角", "Rounded"), symbol: "rectangle"),
         ])
       }
       RowDivider()
-      FieldRow(title: L("玻璃效果", "Glass"), controlWidth: 250) {
+      FieldRow(title: L("玻璃", "Glass"), controlWidth: 250) {
         GlassSlider(selection: $appearance.glass)
       }
     }
   }
 }
+
+/// 高级: the candidate bar's width, height and expand arrow.
+private struct CandidateBarSize: View {
+  @Binding var appearance: CandidateAppearance
+
+  var body: some View {
+    FieldRow(title: L("宽度", "Width"), controlWidth: 250) {
+      HStack(spacing: 12) {
+        Slider(value: Binding(
+          get: { Double(appearance.capsuleWidth) },
+          set: { appearance.capsuleWidth = Int($0.rounded()) }
+        ), in: 240...600)
+        .controlSize(.small)
+        .accessibilityLabel(L("候选栏宽度", "Candidate Bar Width"))
+        Text("\(appearance.capsuleWidth) pt")
+          .font(.system(size: 13, weight: .medium))
+          .monospacedDigit()
+          .frame(minWidth: 46, alignment: .trailing)
+      }
+    }
+    RowDivider()
+    SettingRow(title: L("高度", "Height")) {
+      ValueStepper(value: $appearance.capsuleHeight, range: 22...48, unit: "pt")
+    }
+    RowDivider()
+    ToggleRow(title: L("展开箭头", "Expand Arrow"), isOn: $appearance.capsuleShowChevron)
+  }
+}
+
+/// The input source icon in the menu bar. macOS only loads a new one when the Mac starts up.
+private struct InputIconRow: View {
+  let choice: InputIconChoice
+  let changing: Bool
+  let needsRestart: Bool
+  let select: (InputIconChoice) -> Void
+
+  var body: some View {
+    SettingRow(title: L("输入法图标", "Input Source Icon"),
+               detail: needsRestart ? L("重启 Mac 后生效", "Takes effect after you restart your Mac") : nil) {
+      picker.disabled(changing)
+    }
+  }
+
+  var picker: some View {
+    SegmentedControl(selection: Binding(get: { choice }, set: select), options: [
+      SegmentOption(.momonga, L("飞鼠头", "Momonga"), templateImage: "rime-momonga"),
+      SegmentOption(.zhong, L("中", "Zhong"), templateImage: "rime-zhong"),
+    ])
+    .frame(width: 108)
+  }
+}
+
+#if MOMONGA_TESTS
+extension AppearancePage {
+  /// The icon row as the page draws it, for tests that check both icons stay visible.
+  static func iconRow(_ choice: InputIconChoice, needsRestart: Bool) -> some View {
+    InputIconRow(choice: choice, changing: false, needsRestart: needsRestart) { _ in }
+  }
+
+  static func iconPicker(_ choice: InputIconChoice) -> some View {
+    InputIconRow(choice: choice, changing: false, needsRestart: false) { _ in }.picker
+  }
+}
+#endif
 
 private extension CandidateAppearance.Accent {
   var title: String {
@@ -200,9 +237,9 @@ struct AccentPicker: View {
   var body: some View {
     FieldRow(title: L("强调色", "Accent Color"), controlWidth: 250) {
       SegmentedControl(selection: segment, options: [
-        SegmentOption(.blue, Accent.blue.title, dotColor: Color(nsColor: Accent.blue.color)),
         SegmentOption(.system, Accent.system.title),
-        SegmentOption(nil, L("自定义", "Custom")) {
+        SegmentOption(.blue, Accent.blue.title, dotColor: Color(nsColor: Accent.blue.color)),
+        SegmentOption(nil, L("自选", "Other")) {
           Picker(L("强调色", "Accent Color"), selection: $selection) {
             ForEach(Self.colors, id: \.self) { accent in
               Label(accent.title, systemImage: "circle.fill")
@@ -262,7 +299,7 @@ struct GlassSlider: View {
       endpoint(.clear)
       Slider(value: position, in: 0...2, step: 1)
         .controlSize(.regular)
-        .accessibilityLabel(L("玻璃效果", "Glass"))
+        .accessibilityLabel(L("玻璃", "Glass"))
         .accessibilityValue(label(selection))
       endpoint(.dense)
     }

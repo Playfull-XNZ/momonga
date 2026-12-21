@@ -1,539 +1,602 @@
 import AppKit
+import Carbon
 import Combine
 import SwiftUI
 
+/// 输入: the window's first page. Whether 小飞鼠 can be used now, which 词库 it types with, and
+/// the keys and options most people change. Every change is saved as it is made.
 struct InputMethodPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
-  @State private var feedback = RowFeedback()
   @ObservedObject private var setup = InputMethodSetup.shared
-  @State private var imkState: RimeConfigManager.IMKInstallState = .notInstalled
-  @State private var imePID: Int32?
-  @State private var translocated = false
-  @State private var schemePlan = PinyinPlan()
-  @State private var runningApps: [AsciiAppOption] = []
+  @ObservedObject private var lifecycle = AppLifecycle.shared
+  @State private var installState: RimeConfigManager.IMKInstallState = .notInstalled
+  @State private var showingComparison = false
+  @State private var showingApps = false
   @State private var confirmReset = false
+  @State private var confirmRemoveGrammar = false
+  @State private var removingGrammar = false
+  @State private var grammarError: String?
+  @State private var working = false
+  @State private var feedback = RowFeedback()
+  @Environment(\.expandAllSections) private var expandAll
 
-  private var existingAsciiSet: Set<String> { Set(coordinator.rimeDraft.asciiModeApps) }
   // Each change is saved right away, so wait while an update writes the same files.
   private var settingsLocked: Bool { !updater.controls.canEditConfiguration }
 
-  static func statusLabel(_ state: RimeConfigManager.IMKInstallState, pid: Int32?) -> String {
-    switch state {
-    case .notInstalled: L("未安装", "Not Installed")
-    case .installedDisabled: L("未启用", "Not Enabled")
-    case .ready: pid == nil ? L("已启用", "Enabled") : L("运行中", "Running")
-    }
-  }
-
-  enum SchemeBlock {
-    case needsActivation, recording, processing, updating
-
-    static func current(state: RimeConfigManager.IMKInstallState,
-                        recording: Bool, processing: Bool, blocking: Bool) -> Self? {
-      if blocking { return .updating }
-      if recording { return .recording }
-      if processing { return .processing }
-      return state != .ready ? .needsActivation : nil
-    }
-
-    var reason: String {
-      switch self {
-      case .needsActivation: L("可先下载拼音方案，启用小飞鼠后再使用。", "You can download a scheme now and use it after enabling Momonga.")
-      case .recording: L("请在听写结束后切换拼音方案。", "Finish dictation before switching schemes.")
-      case .processing: L("正在处理听写结果，请稍候。", "Wait for dictation to finish processing.")
-      case .updating: L("更新完成后即可切换拼音方案。", "Wait for the update to finish before switching schemes.")
-      }
-    }
-  }
-
-  // LSUIElement processes do not post workspace launch/termination notifications.
-  static func processChanges(_ apps: some Publisher<[NSRunningApplication], Never>, center: NotificationCenter = .default)
-    -> some Publisher<Void, Never> {
-    apps.map { _ in () }.merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification).map { _ in () })
-  }
-
-  private var availableRunningApps: [AsciiAppOption] {
-    let added = existingAsciiSet
-    return runningApps.filter { !added.contains($0.bundleID) }
-  }
-
-  private var availablePresetApps: [AsciiAppOption] {
-    let added = existingAsciiSet
-    return Self.presetApps.filter { !added.contains($0.bundleID) }
-  }
-
   var body: some View {
-    Page(
-      title: L("拼音与按键", "Pinyin & Keys"),
-      subtitle: L("拼音方案、按键切换与应用规则", "Pinyin schemes, key switching, and app rules"),
-      bottomPadding: Metrics.pageBottom
-    ) {
-      Button(L("恢复默认…", "Reset…")) {
-        confirmReset = true
-      }
-      .controlSize(.small)
-      .disabled(coordinator.isInputMethodAtDefault || !updater.controls.canEditConfiguration)
-    } content: {
+    Page(title: L("输入", "Input")) {
       statusCard
-
-      if coordinator.rimeDraft.supportsPinyinOptions {
-        FormSection(L("拼音输入", "Pinyin Input")) {
-          PinyinOptionsCard(settings: $coordinator.rimeDraft)
-        }
-        .disabled(settingsLocked)
+      schemeCard
+      FormSection(L("按键与选项", "Keys & Options")) {
+        keysCard.disabled(settingsLocked)
       }
-
-      FormSection(L("按键与切换", "Keys & Switching")) {
-        Card {
-          FieldRow(title: L("左 Shift", "Left Shift"), controlWidth: 240) {
-            Picker("", selection: $coordinator.rimeDraft.shiftLAction) {
-              ForEach(AsciiSwitchAction.allCases) { act in
-                Text(act.displayName).tag(act)
-              }
-            }
-            .labelsHidden()
-          }
-          RowDivider()
-          FieldRow(title: L("右 Shift", "Right Shift"), controlWidth: 240) {
-            Picker("", selection: $coordinator.rimeDraft.shiftRAction) {
-              ForEach(AsciiSwitchAction.allCases) { act in
-                Text(act.displayName).tag(act)
-              }
-            }
-            .labelsHidden()
-          }
-          RowDivider()
-          FieldRow(title: "Caps Lock", controlWidth: 240) {
-            Picker("", selection: $coordinator.rimeDraft.capsLockAction) {
-              ForEach(AsciiSwitchAction.allCases) { act in
-                Text(act.displayName).tag(act)
-              }
-            }
-            .labelsHidden()
-          }
-        }
+      Card {
+        LinkRow(title: L("默认英文的应用", "Apps That Start in English"), value: appsValue) { showingApps = true }
       }
       .disabled(settingsLocked)
-
-      if updater.activeScheme == .wanxiang {
-        FormSection(L("万象拼音", "Wanxiang Pinyin")) {
-          Card {
-            ToggleRow(
-              title: L("按 ` 输入间隔号", "Backtick (`) Inserts Middle Dot"),
-              detail: L("按下反引号键直接输出 ·", "Press ` to insert · directly"),
-              isOn: $coordinator.rimeDraft.backtickMiddleDot
-            )
-            RowDivider()
-            ToggleRow(
-              title: L("联想建议", "Predictive Suggestions"),
-              detail: L("根据上文预测后续候选词", "Predict next words based on context"),
-              isOn: $coordinator.rimeDraft.contextualSuggestions
-            )
-            RowDivider()
-            ToggleRow(
-              title: L("上下文调序", "Contextual Ranking"),
-              detail: L("按语境调整候选顺序", "Reorder candidates based on surrounding context"),
-              isOn: $coordinator.rimeDraft.contextReorderEnabled
-            )
-          }
-        }
-        .disabled(settingsLocked)
-      }
-
-      FormSection(title: L("默认使用英文的应用", "Default to English in Apps")) {
-        asciiAppAddMenu
-      } content: {
-        Card {
-          if coordinator.rimeDraft.asciiModeApps.isEmpty {
-            Text(L("切换应用时保持当前输入模式。可在这里添加默认使用英文的应用。", "Switching apps keeps your current input mode. Add an app to start in English."))
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-              .multilineTextAlignment(.center)
-              .fixedSize(horizontal: false, vertical: true)
-              .padding(.horizontal, Metrics.rowInset)
-              .padding(.vertical, 16)
-              .frame(maxWidth: .infinity, minHeight: 52)
-          } else {
-            ForEach(Array(coordinator.rimeDraft.asciiModeApps.enumerated()), id: \.element) { index, bundleID in
-              if index > 0 {
-                RowDivider(leading: 50)
-              }
-              AsciiAppRow(
-                bundleID: bundleID,
-                displayName: AppNameCache.displayName(for: bundleID, fallbackMap: Self.presetNameMap)
-              ) {
-                removeAsciiApp(bundleID)
-              }
-            }
-          }
-        }
-      }
-      .disabled(settingsLocked)
+      AdvancedSection { advanced }
     }
     .onAppear(perform: refresh)
-    .onChange(of: coordinator.inputSaveStatus) { _, status in
-      switch status {
-      case .failed: feedback.show(false, L("更改未能保存，已恢复为原来的设置。请确认小飞鼠已启用，再试一次。", "Couldn’t save the change, so the previous setting is back. Make sure Momonga is enabled and try again."))
-      case .deferred: feedback.show(true, L("已保存，下次使用小飞鼠时生效", "Saved. It takes effect next time you use Momonga."))
-      default: break
-      }
-    }
-    .onChange(of: setup.phase) { _, _ in refreshInputMethod() }
-    .onChange(of: updater.activeScheme) { _, _ in
-      coordinator.refreshSystemStatus()
-    }
+    .onChange(of: setup.phase) { _, _ in refreshInstallState() }
+    .onChange(of: updater.activeScheme) { _, _ in coordinator.refreshSystemStatus() }
     .onChange(of: nav.showOnboarding) { _, shown in
       if !shown { refresh() }
     }
-    .onReceive(Self.processChanges(NSWorkspace.shared.publisher(for: \.runningApplications, options: [.new]))
-      .receive(on: DispatchQueue.main)) { _ in
-      runningApps = Self.loadRunningApps()
-      refreshInputMethod()
+    // Enabling or removing 小飞鼠 in System Settings, and coming back from there.
+    .onReceive(Self.systemChanges) { _ in refreshInstallState() }
+    .sheet(isPresented: $showingApps) {
+      AsciiAppsSheet(apps: $coordinator.rimeDraft.asciiModeApps)
     }
-    .alert(L("恢复默认拼音与按键设置？", "Reset Pinyin & Keys to Defaults?"), isPresented: $confirmReset) {
+    .alert(L("恢复输入设置的默认值？", "Restore Input Defaults?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("恢复默认", "Reset"), role: .destructive) {
-        guard updater.controls.canEditConfiguration else {
-          feedback.show(false, L("正在更新或检查更新，请稍后再试。", "An update or update check is in progress. Try again shortly."))
-          return
-        }
+      Button(L("恢复默认", "Restore Defaults"), role: .destructive, action: reset)
+    } message: {
+      Text(L("按键、拼音选项和默认英文的应用会恢复默认，词库和词典不变。",
+             "Keys, Pinyin options and apps that start in English go back to their defaults. Your dictionaries stay."))
+    }
+    .alert(L("移除长句增强？", "Remove Better Long Sentences?"), isPresented: $confirmRemoveGrammar) {
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("移除", "Remove"), role: .destructive) {
+        removingGrammar = true
         Task {
-          let ok = await coordinator.resetInputMethodToDefaults()
-          feedback.show(ok, ok ? L("已恢复默认设置", "Defaults restored") : L("未能恢复默认设置。请确认小飞鼠已启用，再试一次。", "Couldn’t reset these settings. Make sure Momonga is enabled and try again."))
+          await updater.uninstallGrammar()
+          if let result = updater.lastActionFeedback, !result.ok { grammarError = result.text }
+          removingGrammar = false
         }
       }
     } message: {
-      Text(L("将重置按键、拼音选项和默认使用英文的应用列表。词库和个人词典会保留。",
-             "Resets key actions, Pinyin options and the list of apps that start in English. Keeps your dictionaries."))
+      Text(L("下载的 384 MB 文件会被删除，需要时可以再次下载。", "The 384 MB download is deleted. You can download it again anytime."))
     }
   }
 
   // MARK: Status
 
   private var statusCard: some View {
-    let block = SchemeBlock.current(state: imkState, recording: coordinator.isRecording,
-                                    processing: coordinator.isProcessing, blocking: updater.isBlockingBusy)
+    let status = Status(install: installState, phase: setup.phase)
     return Card {
       HStack(spacing: 12) {
         Image(nsImage: NSApp.applicationIconImage)
           .resizable()
           .interpolation(.high)
-          .frame(width: 44, height: 44)
-
-        VStack(alignment: .leading, spacing: 4) {
-          Text(L("小飞鼠输入法", "Momonga Input Method"))
-            .font(.system(size: 14, weight: .semibold))
-          HStack(spacing: 10) {
-            HStack(spacing: 6) {
-              StatusDot(color: imkState == .ready ? .ok : .warn, size: 6)
-              Text(translocated ? L("运行中", "Running") : Self.statusLabel(imkState, pid: imePID))
-            }
-            if let active = updater.activeScheme {
-              Text("·")
-                .foregroundStyle(.tertiary)
-              if active == .wanxiang && !updater.localSchemaVersion.isEmpty {
-                Text("\(active.title) v\(WanxiangUpdateManager.normalizeVersion(updater.localSchemaVersion))")
-              } else if active == .ice {
-                Text("\(active.title) \(IcePinyin.version)")
-              } else {
-                Text(active.title)
-              }
-            } else if coordinator.rimeSnapshot.target == .bundled {
-              Text(L("· 内置简体拼音", "· Built-in Simplified Pinyin"))
-            }
+          .frame(width: 38, height: 38)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 3) {
+          HStack(spacing: 6) {
+            StatusMark(tone: status.tone)
+            Text(status.title)
+              .font(.system(size: 14, weight: .semibold))
+              .fixedSize(horizontal: false, vertical: true)
           }
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
+          if let detail = status.showsShortcut ? lifecycle.switchShortcutDescription : status.detail {
+            Text(detail)
+              .font(.rowDetail)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
-
         Spacer(minLength: 12)
-
-        HStack(spacing: 8) {
-          ToolbarIconButton(
-            symbol: "folder",
-            help: L("打开本地配置文件夹", "Open Local Configuration Folder"),
-            size: .compact
-          ) {
-            RimeConfigManager.shared.openRimeDirectory()
-          }
-
-          if imkState != .ready && (setup.phase == .idle || setup.phase == .ready) {
-            Button(imkState == .notInstalled ? L("安装输入法", "Install Input Method") : L("启用输入法", "Enable Input Method")) {
-              setup.start(retry: true)
-            }
-            .controlSize(.small)
+        if let action = status.actionTitle {
+          Button(action) { setup.start(retry: true) }
             .disabled(updater.isCommitting)
-          } else if imkState == .ready && imePID != nil {
-            Button(L("重新载入", "Reload")) { reload() }
-              .controlSize(.small)
-              .disabled(!updater.controls.canEditConfiguration)
-          }
         }
       }
-      .padding(16)
+      .padding(.horizontal, Metrics.rowInset)
+      .padding(.vertical, 14)
 
-      if imkState != .ready && setup.phase != .idle && setup.phase != .ready {
-        InputMethodNotice(setup: setup, canRetry: !updater.isCommitting)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, Metrics.rowInset).padding(.bottom, 12)
+      if let squirrel = updater.squirrelApp {
+        RowDivider(leading: 0)
+        StatusLine(tone: .attention,
+                   text: L("鼠须管和小飞鼠共用输入设置，同时使用会互相覆盖，请只保留一个。",
+                         "Squirrel shares input settings with Momonga, so using both makes them overwrite each other. Keep only one."),
+                   actionTitle: L("在访达中显示", "Show in Finder")) {
+          NSWorkspace.shared.activateFileViewerSelecting([squirrel])
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 10)
       }
-      RowDivider(leading: 54)
-      PinyinSchemeRow(canApply: block == nil, plan: $schemePlan)
-
-      if feedback.result != nil {
-        feedback.row(minHeight: 40)
-      } else if let block, block != .updating || updater.activeUpdateKind == .momongaApp {
-        Text(block.reason)
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
+      switch coordinator.inputSaveStatus {
+      case .deferred:
+        RowDivider(leading: 0)
+        StatusLine(tone: .info, text: L("已保存，下次使用小飞鼠时生效", "Saved. It takes effect the next time you use Momonga."))
           .padding(.horizontal, Metrics.rowInset)
-          .padding(.bottom, 12)
-          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.vertical, 10)
+      case .failed:
+        RowDivider(leading: 0)
+        StatusLine(tone: .attention, text: L("更改没有保存，已恢复原来的设置", "The change wasn’t saved, so the previous setting is back."))
+          .padding(.horizontal, Metrics.rowInset)
+          .padding(.vertical, 10)
+      default:
+        EmptyView()
       }
     }
   }
 
-  private var asciiAppAddMenu: some View {
-    Menu {
-      if !availableRunningApps.isEmpty {
-        Section(L("正在运行", "Running")) {
-          ForEach(availableRunningApps) { app in
-            Button(app.name) {
-              addAsciiApp(app.bundleID)
+  // MARK: 词库
+
+  private var selection: PinyinScheme { updater.pendingScheme ?? updater.activeScheme ?? .wanxiang }
+
+  private var schemeCard: some View {
+    let chosen = selection
+    let pending = updater.pendingScheme == chosen
+    let line = SchemeLine(updater.progress(of: chosen), pending: pending,
+                            failed: pending && updater.lastSchemeFeedback?.ok == false,
+                            storageError: updater.setupStorageError, builtIn: updater.activeScheme == nil,
+                            enabled: installState == .ready)
+    return Card {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 12) {
+          HStack(spacing: 5) {
+            Text(L("词库", "Pinyin Dictionary")).font(.rowTitle)
+            Button { showingComparison.toggle() } label: {
+              Image(systemName: "info.circle")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(L("两种词库的区别", "How they differ"))
+            .accessibilityLabel(L("两种词库的区别", "How they differ"))
+            .popover(isPresented: $showingComparison, arrowEdge: .bottom) {
+              SchemeComparison().padding(14)
+            }
+          }
+          Spacer(minLength: 12)
+          SegmentedControl(
+            selection: Binding(get: { chosen }, set: choose),
+            options: [
+              SegmentOption(PinyinScheme.wanxiang, L("万象", "Wanxiang")),
+              SegmentOption(PinyinScheme.ice, L("雾凇", "Wusong")),
+            ],
+            size: .compact,
+            distribution: .equalFit
+          )
+          .fixedSize()
+          .disabled(updater.isCommitting)
+        }
+        StatusLine(tone: line.tone, text: line.text, actionTitle: line.actionTitle) {
+          switch line.next {
+          case .retry where updater.pendingScheme == chosen: updater.retrySetup()
+          case .retry, .download, .use: updater.useScheme(chosen, includeGrammar: false)
+          case .none: break
           }
         }
       }
-      if !availablePresetApps.isEmpty {
-        Section(L("常用工具", "Popular Tools")) {
-          ForEach(availablePresetApps) { app in
-            Button(app.name) {
-              addAsciiApp(app.bundleID)
-            }
+      .padding(.horizontal, Metrics.rowInset)
+      .padding(.vertical, 12)
+      // The screenshots show the popover's text in place, since a popover is its own window.
+      if expandAll {
+        RowDivider()
+        SchemeComparison()
+          .padding(.horizontal, Metrics.rowInset)
+          .padding(.vertical, 12)
+      }
+    }
+  }
+
+  /// Choosing a 词库 uses it as soon as it is ready. Choosing the one in use again cancels the other.
+  private func choose(_ scheme: PinyinScheme) {
+    guard scheme != selection else { return }
+    if scheme == updater.activeScheme && updater.installed(scheme) {
+      if let pending = updater.pendingScheme { updater.cancelSetup(pending) }
+    } else {
+      updater.useScheme(scheme, includeGrammar: false)
+    }
+  }
+
+  // MARK: Keys and options
+
+  private var keysCard: some View {
+    let draft = coordinator.rimeDraft
+    return Card {
+      ToggleRow(title: L("Shift 切换中英文", "Switch Chinese/English with Shift"),
+                isOn: $coordinator.rimeDraft.shiftSwitches)
+      RowDivider()
+      ToggleRow(title: L("Caps Lock 切换中英文", "Switch Chinese/English with Caps Lock"),
+                isOn: $coordinator.rimeDraft.capsLockSwitches)
+      if draft.supportsPinyinOptions {
+        if draft.canEditFuzzyPinyin {
+          RowDivider()
+          FuzzyPinyinRow(pairs: $coordinator.rimeDraft.fuzzyPinyin)
+            .id(draft.target)
+        }
+        if draft.target != .bundled {
+          RowDivider()
+          ToggleRow(title: L("Emoji 候选", "Emoji Suggestions"), isOn: $coordinator.rimeDraft.emojiEnabled)
+        }
+        RowDivider()
+        ToggleRow(title: L("中文时使用英文标点", "English Punctuation in Chinese"),
+                  isOn: $coordinator.rimeDraft.asciiPunctuation)
+      }
+    }
+  }
+
+  private var appsValue: String {
+    let count = coordinator.rimeDraft.asciiModeApps.count
+    if count == 0 { return L("无", "None") }
+    return L("\(count) 个", count == 1 ? "1 app" : "\(count) apps")
+  }
+
+  // MARK: 高级
+
+  @ViewBuilder private var advanced: some View {
+    Card {
+      keyRow(L("左 Shift", "Left Shift"), $coordinator.rimeDraft.shiftLAction)
+      RowDivider()
+      keyRow(L("右 Shift", "Right Shift"), $coordinator.rimeDraft.shiftRAction)
+      RowDivider()
+      keyRow(L("Caps Lock", "Caps Lock"), $coordinator.rimeDraft.capsLockAction)
+    }
+    .disabled(settingsLocked)
+
+    if updater.activeScheme == .wanxiang {
+      FormSection(L("万象", "Wanxiang")) {
+        Card {
+          ToggleRow(title: L("` 输入间隔号", "` Types a Middle Dot (·)"), isOn: $coordinator.rimeDraft.backtickMiddleDot)
+          RowDivider()
+          ToggleRow(title: L("联想建议", "Predictive Suggestions"), isOn: $coordinator.rimeDraft.contextualSuggestions)
+          RowDivider()
+          ToggleRow(title: L("上下文调序", "Context-Aware Order"), isOn: $coordinator.rimeDraft.contextReorderEnabled)
+          RowDivider()
+          grammarRow
+        }
+        .disabled(settingsLocked)
+      }
+    }
+
+    VStack(alignment: .leading, spacing: 10) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 10) {
+          reloadButton
+          folderButton
+          Spacer(minLength: 12)
+          resetButton
+        }
+        VStack(alignment: .leading, spacing: 10) {
+          HStack(spacing: 10) {
+            reloadButton
+            folderButton
           }
+          resetButton
         }
       }
-      if availableRunningApps.isEmpty && availablePresetApps.isEmpty {
-        Text(L("暂无可添加的应用", "No more apps to add"))
+      if let result = feedback.result {
+        StatusLine(tone: result.ok ? .ok : .attention, text: result.text)
+          .padding(.horizontal, 4)
       }
-    } label: {
-      Label(L("添加", "Add"), systemImage: "plus")
-        .font(.rowDetail)
-        .foregroundStyle(Color.accentColor)
-    }
-    .menuStyle(.borderlessButton)
-    .fixedSize()
-  }
-
-  private func addAsciiApp(_ bundleID: String) {
-    guard !coordinator.rimeDraft.asciiModeApps.contains(bundleID) else { return }
-    withAnimation(.snappy(duration: 0.2)) {
-      coordinator.rimeDraft.asciiModeApps = (coordinator.rimeDraft.asciiModeApps + [bundleID]).sorted()
     }
   }
 
-  private func removeAsciiApp(_ bundleID: String) {
-    withAnimation(.snappy(duration: 0.2)) {
-      coordinator.rimeDraft.asciiModeApps.removeAll { $0 == bundleID }
+  private func keyRow(_ title: String, _ action: Binding<AsciiSwitchAction>) -> some View {
+    FieldRow(title: title, controlWidth: 220) {
+      Picker(title, selection: action) {
+        ForEach(AsciiSwitchAction.allCases) { option in
+          Text(option.displayName).tag(option)
+        }
+      }
+      .labelsHidden()
     }
   }
 
-  private func refreshInputMethod() {
-    imkState = RimeConfigManager.shared.imkInstallState()
-    imePID = RimeConfigManager.shared.inputMethodPID()
-    translocated = imkState == .ready && imePID == nil
-      && InputIconInstaller.hasTranslocatedIME(at: RimeConfigManager.shared.imeAppURL)
+  /// The grammar model: on while it is installed, waiting or downloading. Off cancels a
+  /// download, or removes the installed files after asking.
+  private var grammarRow: some View {
+    let downloading = updater.activeUpdateKind == .wanxiangGrammar
+    let on = updater.localGrammarDate != nil || updater.pendingGrammar || downloading
+    let failed = !downloading && updater.pendingGrammar && updater.lastSchemeFeedback?.ok == false
+    let detail: String? = {
+      if downloading {
+        return updater.activeProgress.map { L("正在下载 \(Int($0 * 100))%", "Downloading \(Int($0 * 100))%") }
+          ?? L("正在下载…", "Downloading…")
+      }
+      if failed { return L("下载失败", "Download failed") }
+      if updater.pendingGrammar { return L("等待下载…", "Waiting to download…") }
+      return updater.localGrammarDate == nil ? nil : grammarError
+    }()
+    return SettingRow(title: L("长句增强（下载约 384 MB）", "Better Long Sentences (~384 MB download)"), detail: detail) {
+      if failed {
+        Button(L("重试", "Retry")) { updater.retrySetup() }
+          .controlSize(.small)
+      }
+      Toggle(L("长句增强", "Better Long Sentences"), isOn: Binding(get: { on }, set: setGrammar))
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .labelsHidden()
+        .disabled(updater.isCommitting || removingGrammar)
+    }
+  }
+
+  private func setGrammar(_ on: Bool) {
+    grammarError = nil
+    if on {
+      updater.useScheme(.wanxiang, includeGrammar: true)
+    } else if updater.pendingScheme == .wanxiang {
+      updater.cancelSetup(.wanxiang)
+    } else if updater.pendingGrammar {
+      updater.cancelPendingGrammar()
+    } else if updater.localGrammarDate != nil {
+      confirmRemoveGrammar = true
+    }
+  }
+
+  private var reloadButton: some View {
+    Button(L("重新载入输入法", "Reload Input Method"), action: reload)
+      .disabled(working || settingsLocked || installState != .ready)
+  }
+
+  private var folderButton: some View {
+    Button(L("打开配置文件夹", "Open Configuration Folder")) {
+      RimeConfigManager.shared.openRimeDirectory()
+    }
+  }
+
+  private var resetButton: some View {
+    Button(L("恢复默认…", "Restore Defaults…")) { confirmReset = true }
+      .disabled(working || settingsLocked || coordinator.isInputMethodAtDefault)
+  }
+
+  private func reload() {
+    working = true
+    Task {
+      let ok = await coordinator.reloadInputMethod()
+      feedback.show(ok, ok ? L("已重新载入", "Reloaded")
+                           : L("没能重新载入。请确认小飞鼠已启用，再试一次。", "Couldn’t reload. Make sure Momonga is enabled, then try again."))
+      working = false
+    }
+  }
+
+  private func reset() {
+    working = true
+    Task {
+      let ok = await coordinator.resetInputMethodToDefaults()
+      feedback.show(ok, ok ? L("已恢复默认设置", "Defaults restored")
+                           : L("没能恢复默认设置。请确认小飞鼠已启用，再试一次。", "Couldn’t restore the defaults. Make sure Momonga is enabled, then try again."))
+      working = false
+    }
+  }
+
+  // MARK: Refresh
+
+  /// The input source list changed, or the user came back from System Settings.
+  private static let systemChanges: AnyPublisher<Void, Never> = DistributedNotificationCenter.default()
+    .publisher(for: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String))
+    .map { _ in () }
+    .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).map { _ in () })
+    .receive(on: DispatchQueue.main)
+    .eraseToAnyPublisher()
+
+  private func refreshInstallState() {
+    installState = RimeConfigManager.shared.imkInstallState()
   }
 
   private func refresh() {
     coordinator.refreshSystemStatus()
-    refreshInputMethod()
+    refreshInstallState()
     updater.refreshLocalInfo()
-    runningApps = Self.loadRunningApps()
-  }
-
-  private func reload() {
-    guard updater.controls.canEditConfiguration else { return }
-    Task {
-      let ok = await coordinator.reloadInputMethod()
-      feedback.show(ok, ok ? L("已重新载入", "Reloaded") : L("未能重新载入。请确认小飞鼠已启用，再试一次。", "Couldn’t reload. Make sure Momonga is enabled and try again."))
-      refreshInputMethod()
-    }
-  }
-
-  private static var presetApps: [AsciiAppOption] {
-    [
-      AsciiAppOption(bundleID: "com.apple.Spotlight", name: L("聚焦", "Spotlight")),
-      AsciiAppOption(bundleID: "com.apple.Terminal", name: L("终端", "Terminal")),
-      AsciiAppOption(bundleID: "com.googlecode.iterm2", name: "iTerm2"),
-      AsciiAppOption(bundleID: "com.mitchellh.ghostty", name: "Ghostty"),
-      AsciiAppOption(bundleID: "dev.warp.Warp-Stable", name: "Warp"),
-      AsciiAppOption(bundleID: "com.microsoft.VSCode", name: "VS Code"),
-      AsciiAppOption(bundleID: "com.todesktop.230313mzl4w4u92", name: "Cursor"),
-      AsciiAppOption(bundleID: "com.apple.dt.Xcode", name: "Xcode"),
-      AsciiAppOption(bundleID: "dev.zed.Zed", name: "Zed"),
-      AsciiAppOption(bundleID: "com.raycast.macos", name: "Raycast"),
-    ]
-  }
-
-  private static var presetNameMap: [String: String] {
-    Dictionary(uniqueKeysWithValues: presetApps.map { ($0.bundleID, $0.name) })
-  }
-
-  @MainActor
-  private static func loadRunningApps() -> [AsciiAppOption] {
-    let ownBundleID = Bundle.main.bundleIdentifier
-    var seen = Set<String>()
-    var result: [AsciiAppOption] = []
-    for app in NSWorkspace.shared.runningApplications {
-      guard app.activationPolicy == .regular,
-            let bid = app.bundleIdentifier,
-            !bid.isEmpty,
-            bid != ownBundleID,
-            !seen.contains(bid) else {
-        continue
-      }
-      seen.insert(bid)
-      let name: String
-      if let localized = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !localized.isEmpty {
-        name = localized
-      } else {
-        name = AppNameCache.displayName(for: bid, fallbackMap: presetNameMap)
-      }
-      result.append(AsciiAppOption(bundleID: bid, name: name))
-    }
-    result.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    return result
   }
 }
 
-// MARK: - Default ASCII-mode app row & cache
+// MARK: - State shown on the page
 
-private struct AsciiAppOption: Identifiable, Hashable {
-  let bundleID: String
-  let name: String
-  var id: String { bundleID }
-}
+extension InputMethodPage {
+  /// The status card: what is true about 小飞鼠 now, and at most one thing to do next. Every
+  /// action starts the same setup again, which installs, enables and selects 小飞鼠.
+  struct Status: Equatable {
+    var tone: StatusLine.Tone
+    var title: String
+    var detail: String? = nil
+    var actionTitle: String? = nil
+    /// Enabled: the card teaches the shortcut this Mac uses to switch, in place of a detail.
+    var showsShortcut = false
 
-@MainActor
-private enum AppNameCache {
-  private static var cache: [String: String?] = [:]
-  private static let maxEntries = 128
-
-  static func displayName(for bundleID: String, fallbackMap: [String: String]) -> String {
-    if let hit = cache[bundleID] {
-      return hit ?? fallbackMap[bundleID] ?? bundleID
+    init(tone: StatusLine.Tone, title: String, detail: String? = nil, actionTitle: String? = nil, showsShortcut: Bool = false) {
+      self.tone = tone
+      self.title = title
+      self.detail = detail
+      self.actionTitle = actionTitle
+      self.showsShortcut = showsShortcut
     }
-    if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
-    if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
-       let localized = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !localized.isEmpty {
-      cache[bundleID] = localized
-      return localized
-    }
-    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-      let raw = FileManager.default.displayName(atPath: url.path)
-      let cleaned = raw.hasSuffix(".app") ? String(raw.dropLast(4)) : raw
-      if !cleaned.isEmpty {
-        cache[bundleID] = cleaned
-        return cleaned
+
+    init(install: RimeConfigManager.IMKInstallState, phase: InputMethodSetup.Phase) {
+      let off = L("小飞鼠未启用", "Momonga isn’t enabled")
+      let enabling = L("正在启用小飞鼠…", "Enabling Momonga…")
+      let repair = L("需要修复", "Needs repair")
+      // Enabled is enabled, whether or not 小飞鼠 is the input source in use right now.
+      if install == .ready {
+        self.init(tone: .ok, title: L("小飞鼠已启用", "Momonga is enabled"), showsShortcut: true)
+        return
+      }
+      switch phase {
+      case .preparing, .registering:
+        self.init(tone: .working, title: enabling, detail: phase.message)
+      // The setup's own words for these two point at the guide and at a help page this page doesn't have.
+      case .awaiting:
+        self.init(tone: .working, title: enabling,
+                  detail: L("请在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
+      case .rejected:
+        self.init(tone: .attention, title: repair,
+                  detail: L("macOS 没有接受启用请求，可以再试一次。", "macOS didn’t accept the request. You can try again."),
+                  actionTitle: L("修复", "Repair"))
+      case .delayed:
+        self.init(tone: .attention, title: off, detail: phase.message, actionTitle: L("重试", "Retry"))
+      case .notRegistered, .failed:
+        self.init(tone: .attention, title: repair, detail: phase.message, actionTitle: L("修复", "Repair"))
+      case .idle, .deferred, .pending, .ready:
+        self.init(tone: .attention, title: off, actionTitle: L("启用", "Enable"))
       }
     }
-    cache[bundleID] = .some(nil)
-    if let preset = fallbackMap[bundleID] {
-      return preset
-    }
-    return bundleID
   }
-}
 
-private struct AsciiAppRow: View {
-  let bundleID: String
-  let displayName: String
-  let onRemove: () -> Void
-  @State private var hovering = false
+  /// The line under the 词库 choice: where the chosen 词库 stands, never just that it was chosen.
+  struct SchemeLine: Equatable {
+    enum Next: Equatable { case none, retry, download, use }
+    var tone: StatusLine.Tone
+    var text: String
+    var next = Next.none
 
-  var body: some View {
-    HStack(spacing: 12) {
-      HStack(spacing: 12) {
-        if let icon = AppIconCache.icon(for: bundleID) {
-          Image(nsImage: icon)
-            .resizable()
-            .interpolation(.high)
-            .frame(width: 22, height: 22)
+    init(tone: StatusLine.Tone, text: String, next: Next = .none) {
+      self.tone = tone
+      self.text = text
+      self.next = next
+    }
+
+    /// `pending` is the choice waiting to be installed; `failed` says its last attempt failed.
+    /// `builtIn` means no 词库 is in use yet, so the built-in pinyin types meanwhile.
+    init(_ progress: WanxiangUpdateManager.SchemeProgress, pending: Bool, failed: Bool, storageError: String?,
+         builtIn: Bool, enabled: Bool) {
+      func percent(_ fraction: Double?) -> String { fraction.map { " \(Int($0 * 100))%" } ?? "…" }
+      if progress.inUse {
+        self.init(tone: .ok, text: L("使用中", "In use"))
+        return
+      }
+      if let storageError {
+        self.init(tone: .attention, text: storageError, next: .retry)
+        return
+      }
+      switch progress.download {
+      case .failed:
+        self.init(tone: .attention, text: L("下载失败", "Download failed"), next: .retry)
+        return
+      case .running(let fraction):
+        let text = L("正在下载", "Downloading") + percent(fraction)
+        self.init(tone: .working, text: builtIn ? text + L(" · 下载完成前先用内置拼音", " · Built-in Pinyin works until then") : text)
+        return
+      case .notStarted, .waiting, .done: break
+      }
+      switch progress.install {
+      case .running(let fraction):
+        self.init(tone: .working, text: L("正在安装", "Installing") + percent(fraction))
+        return
+      case .failed:
+        self.init(tone: .attention, text: L("安装失败", "Couldn’t install"), next: .retry)
+        return
+      case .notStarted, .waiting, .done: break
+      }
+      if pending {
+        if failed {
+          self.init(tone: .attention, text: L("安装失败", "Couldn’t install"), next: .retry)
+        } else if progress.install != .done && progress.download != .done {
+          self.init(tone: .working, text: L("正在下载…", "Downloading…"))
+        } else if enabled {
+          self.init(tone: .working, text: L("正在安装…", "Installing…"))
         } else {
-          Image(systemName: "app.dashed")
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.tertiary)
-            .frame(width: 22, height: 22)
-            .background(
-              RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.fillMedium)
-            )
+          self.init(tone: .info, text: L("已下载，启用小飞鼠后使用", "Downloaded. Ready once Momonga is enabled."))
         }
-
-        Text(displayName)
-          .font(.rowTitle)
-          .foregroundStyle(.primary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+        return
       }
-      .help(bundleID)
-
-      Spacer(minLength: 8)
-
-      IconButton(symbol: "xmark", help: L("移除", "Remove"), action: onRemove)
-        .opacity(hovering ? 1 : 0.45)
+      if progress.install == .done || progress.download == .done {
+        self.init(tone: .info, text: L("已下载，未使用", "Downloaded, not in use"), next: .use)
+      } else {
+        self.init(tone: .info, text: builtIn ? L("未下载 · 正在用内置拼音", "Not downloaded · Using built-in Pinyin") : L("未下载", "Not downloaded"),
+                  next: .download)
+      }
     }
-    .padding(.horizontal, Metrics.rowInset)
-    .frame(height: 44)
-    .contentShape(Rectangle())
-    .onHover { hovering = $0 }
-    .animation(.easeOut(duration: 0.14), value: hovering)
+
+    var actionTitle: String? {
+      switch next {
+      case .none: nil
+      case .retry: L("重试", "Retry")
+      case .download: L("下载", "Download")
+      case .use: L("使用", "Use")
+      }
+    }
   }
 }
 
-struct PinyinOptionsCard: View {
-  @Binding var settings: RimeSettingsSnapshot
+extension RimeSettingsSnapshot {
+  /// The main switch over both Shift keys. On means a key switches between Chinese and English;
+  /// how it switches is the per-key action under 高级, which turning the switch on keeps.
+  var shiftSwitches: Bool {
+    get { shiftLAction != .noop || shiftRAction != .noop }
+    set {
+      shiftLAction = Self.switching(shiftLAction, newValue)
+      shiftRAction = Self.switching(shiftRAction, newValue)
+    }
+  }
+
+  var capsLockSwitches: Bool {
+    get { capsLockAction != .noop }
+    set { capsLockAction = Self.switching(capsLockAction, newValue) }
+  }
+
+  private static func switching(_ action: AsciiSwitchAction, _ on: Bool) -> AsciiSwitchAction {
+    on ? (action == .noop ? .commitCode : action) : .noop
+  }
+}
+
+// MARK: - Parts
+
+/// The tone marks StatusLine uses, sized for the status card's title.
+private struct StatusMark: View {
+  let tone: StatusLine.Tone
 
   var body: some View {
-    Card {
-      if settings.canEditFuzzyPinyin {
-        FuzzyPinyinRow(pairs: $settings.fuzzyPinyin)
-          .id(settings.target)
-        RowDivider()
+    switch tone {
+    case .ok:
+      Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.ok)
+    case .working:
+      ProgressView().controlSize(.small)
+    case .attention:
+      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.warn)
+    case .info:
+      Image(systemName: "info.circle").foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct SchemeComparison: View {
+  var body: some View {
+    Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+      GridRow {
+        Text(L("万象", "Wanxiang")).font(.rowTitle.weight(.medium))
+        Text(L("会学习上下文，词库每日更新", "Learns from context, updated daily"))
+          .font(.rowTitle)
+          .foregroundStyle(.secondary)
       }
-      ToggleRow(title: L("英文标点", "English Punctuation"),
-                detail: L("输入中文时使用英文逗号、句号等标点", "Use English punctuation when typing Chinese"),
-                isOn: $settings.asciiPunctuation)
-      if settings.target == .scheme(.wanxiang) {
-        RowDivider()
-        ToggleRow(title: L("自动纠错", "Auto-Correction"),
-                  detail: L("自动修正常见拼音输入错误", "Correct common Pinyin typos"),
-                  isOn: $settings.enableCorrection)
-      }
-      if settings.target != .bundled {
-        RowDivider()
-        ToggleRow(title: L("Emoji 候选", "Emoji Candidates"), isOn: $settings.emojiEnabled)
+      GridRow {
+        Text(L("雾凇", "Wusong")).font(.rowTitle.weight(.medium))
+        Text(L("轻量，版本固定", "Lightweight, fixed version"))
+          .font(.rowTitle)
+          .foregroundStyle(.secondary)
       }
     }
+    .fixedSize()
   }
 }
 
 struct FuzzyPinyinRow: View {
   @Binding var pairs: Set<FuzzyPinyinPair>
+  var detail: String? = nil
   @State private var showingPairs = false
   @State private var previous = FuzzyPinyinPair.recommended
 
   var body: some View {
-    let title = L("模糊拼音", "Fuzzy Pinyin")
-    SettingRow(title: title, detail: L("允许相近的声母或韵母互相匹配", "Match similar initials and finals")) {
+    let title = L("模糊音", "Fuzzy Pinyin")
+    SettingRow(title: title, detail: detail) {
       if !pairs.isEmpty {
-        Button(L("选择模糊音…", "Choose Pairs…")) { showingPairs = true }
+        Button(L("选择…", "Choose…")) { showingPairs = true }
           .controlSize(.small)
           .popover(isPresented: $showingPairs, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 14) {
@@ -569,5 +632,195 @@ struct FuzzyPinyinRow: View {
         }
       }
     }
+  }
+}
+
+// MARK: - Apps that start in English
+
+private struct AsciiAppsSheet: View {
+  @Binding var apps: [String]
+  @Environment(\.dismiss) private var dismiss
+  @State private var running: [AsciiAppOption] = []
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 4) {
+        Text(L("默认英文的应用", "Apps That Start in English")).font(.headline)
+        Text(L("切换到这些应用时，小飞鼠改用英文。", "Momonga switches to English when you switch to these apps."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Card {
+        if apps.isEmpty {
+          Text(L("还没有添加应用", "No apps yet"))
+            .font(.rowDetail)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, minHeight: 88)
+        } else {
+          ScrollView {
+            VStack(spacing: 0) {
+              ForEach(Array(apps.enumerated()), id: \.element) { index, bundleID in
+                if index > 0 { RowDivider(leading: 50) }
+                AsciiAppRow(bundleID: bundleID, displayName: AppNameCache.displayName(for: bundleID, fallbackMap: Self.presetNameMap)) {
+                  withAnimation(.snappy(duration: 0.2)) { apps.removeAll { $0 == bundleID } }
+                }
+              }
+            }
+          }
+          .frame(maxHeight: 264)
+          .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      HStack {
+        addMenu
+        Spacer()
+        Button(L("完成", "Done")) { dismiss() }
+          .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(20)
+    .frame(width: 400)
+    .onAppear { running = Self.loadRunningApps() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      running = Self.loadRunningApps()
+    }
+  }
+
+  private var addMenu: some View {
+    let added = Set(apps)
+    let runningApps = running.filter { !added.contains($0.bundleID) }
+    let presets = Self.presetApps.filter { !added.contains($0.bundleID) }
+    return Menu {
+      if !runningApps.isEmpty {
+        Section(L("正在运行", "Running")) {
+          ForEach(runningApps) { app in Button(app.name) { add(app.bundleID) } }
+        }
+      }
+      if !presets.isEmpty {
+        Section(L("常用工具", "Popular Tools")) {
+          ForEach(presets) { app in Button(app.name) { add(app.bundleID) } }
+        }
+      }
+      if runningApps.isEmpty && presets.isEmpty {
+        Text(L("没有可添加的应用", "No more apps to add"))
+      }
+    } label: {
+      Label(L("添加", "Add"), systemImage: "plus")
+    }
+    .fixedSize()
+  }
+
+  private func add(_ bundleID: String) {
+    guard !apps.contains(bundleID) else { return }
+    withAnimation(.snappy(duration: 0.2)) { apps = (apps + [bundleID]).sorted() }
+  }
+
+  private static var presetApps: [AsciiAppOption] {
+    [
+      AsciiAppOption(bundleID: "com.apple.Spotlight", name: L("聚焦", "Spotlight")),
+      AsciiAppOption(bundleID: "com.apple.Terminal", name: L("终端", "Terminal")),
+      AsciiAppOption(bundleID: "com.googlecode.iterm2", name: "iTerm2"),
+      AsciiAppOption(bundleID: "com.mitchellh.ghostty", name: "Ghostty"),
+      AsciiAppOption(bundleID: "dev.warp.Warp-Stable", name: "Warp"),
+      AsciiAppOption(bundleID: "com.microsoft.VSCode", name: "VS Code"),
+      AsciiAppOption(bundleID: "com.todesktop.230313mzl4w4u92", name: "Cursor"),
+      AsciiAppOption(bundleID: "com.apple.dt.Xcode", name: "Xcode"),
+      AsciiAppOption(bundleID: "dev.zed.Zed", name: "Zed"),
+      AsciiAppOption(bundleID: "com.raycast.macos", name: "Raycast"),
+    ]
+  }
+
+  private static var presetNameMap: [String: String] {
+    Dictionary(uniqueKeysWithValues: presetApps.map { ($0.bundleID, $0.name) })
+  }
+
+  @MainActor
+  private static func loadRunningApps() -> [AsciiAppOption] {
+    let own = Bundle.main.bundleIdentifier
+    var seen = Set<String>()
+    var result: [AsciiAppOption] = []
+    for app in NSWorkspace.shared.runningApplications {
+      guard app.activationPolicy == .regular, let id = app.bundleIdentifier, !id.isEmpty, id != own,
+            seen.insert(id).inserted else { continue }
+      let localized = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      result.append(AsciiAppOption(bundleID: id, name: localized.isEmpty
+        ? AppNameCache.displayName(for: id, fallbackMap: presetNameMap) : localized))
+    }
+    return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+}
+
+private struct AsciiAppOption: Identifiable, Hashable {
+  let bundleID: String
+  let name: String
+  var id: String { bundleID }
+}
+
+@MainActor
+private enum AppNameCache {
+  private static var cache: [String: String?] = [:]
+  private static let maxEntries = 128
+
+  static func displayName(for bundleID: String, fallbackMap: [String: String]) -> String {
+    if let hit = cache[bundleID] {
+      return hit ?? fallbackMap[bundleID] ?? bundleID
+    }
+    if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
+    if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
+       let localized = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !localized.isEmpty {
+      cache[bundleID] = localized
+      return localized
+    }
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+      let raw = FileManager.default.displayName(atPath: url.path)
+      let cleaned = raw.hasSuffix(".app") ? String(raw.dropLast(4)) : raw
+      if !cleaned.isEmpty {
+        cache[bundleID] = cleaned
+        return cleaned
+      }
+    }
+    cache[bundleID] = .some(nil)
+    return fallbackMap[bundleID] ?? bundleID
+  }
+}
+
+private struct AsciiAppRow: View {
+  let bundleID: String
+  let displayName: String
+  let onRemove: () -> Void
+  @State private var hovering = false
+
+  var body: some View {
+    HStack(spacing: 12) {
+      HStack(spacing: 12) {
+        if let icon = AppIconCache.icon(for: bundleID) {
+          Image(nsImage: icon)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: 22, height: 22)
+        } else {
+          Image(systemName: "app.dashed")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.tertiary)
+            .frame(width: 22, height: 22)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.fillMedium))
+        }
+        Text(displayName)
+          .font(.rowTitle)
+          .lineLimit(1)
+          .truncationMode(.middle)
+      }
+      .help(bundleID)
+      Spacer(minLength: 8)
+      IconButton(symbol: "xmark", help: L("移除", "Remove"), action: onRemove)
+        .opacity(hovering ? 1 : 0.45)
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .frame(height: 44)
+    .contentShape(Rectangle())
+    .onHover { hovering = $0 }
+    .animation(.easeOut(duration: 0.14), value: hovering)
   }
 }
