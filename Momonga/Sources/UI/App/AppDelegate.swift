@@ -407,6 +407,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   func openMainWindow(link: StudioLink?) {
     guard coordinator != nil else { return }
     ProductDiagnostics.shared.record(.settingsOpen)
+    let appearing = window?.isVisible != true || NSApp.isHidden
     quitCheck?.cancel()
     quitCheck = nil
     if let link { nav.open(link) } else if window == nil { nav.selection = Self.firstPage }
@@ -433,6 +434,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     if isNew {
       DispatchQueue.main.async { win.makeFirstResponder(nil) }
     }
+    // A gold mark shines once as the window comes up, after the window's own animation.
+    if appearing { nav.logoCinema.shine(after: 0.4) }
   }
 
   /// The window opens on the input page, which leads with the input method's status.
@@ -544,7 +547,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
   func windowWillClose(_ notification: Notification) {
     guard (notification.object as? NSWindow) === window else { return }
-    nav.logoCinema.finish()
+    nav.logoCinema.stop()
     AppLifecycle.shared.dismissUpdateOutcome()
     scheduleAccessoryTransitionIfNoVisibleWindows()
   }

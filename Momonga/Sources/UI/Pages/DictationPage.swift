@@ -148,10 +148,10 @@ struct DictationStatus: Equatable {
     switch microphone {
     case .authorized: break
     case .notDetermined:
-      return DictationStatus(tone: .attention, text: L("需要麦克风权限", "Microphone Access Needed"),
+      return DictationStatus(tone: .attention, text: L("允许使用麦克风", "Allow Microphone"),
                              step: .allowMicrophone, stepTitle: L("允许", "Allow"))
     default:
-      return DictationStatus(tone: .attention, text: L("需要麦克风权限", "Microphone Access Needed"),
+      return DictationStatus(tone: .attention, text: L("允许使用麦克风", "Allow Microphone"),
                              step: .microphoneSettings, stepTitle: L("打开系统设置", "Open System Settings"))
     }
     if keyInUse {
@@ -170,7 +170,7 @@ struct DictationStatus: Equatable {
                              stepTitle: L("使用 ChatGPT 继续", "Continue with ChatGPT"))
     case .needsDownload(let size):
       // No size means Apple's language pack is missing, so the local model's total doesn't apply.
-      let text = size.map { download ?? $0 }.map { L("需下载模型（\($0)）", "Model Download Needed (\($0))") }
+      let text = size.map { download ?? $0 }.map { L("下载模型（\($0)）", "Download Model (\($0))") }
         ?? readiness.message
       return DictationStatus(tone: .attention, text: text, step: .download, stepTitle: L("下载", "Download"))
     case .unsupported:

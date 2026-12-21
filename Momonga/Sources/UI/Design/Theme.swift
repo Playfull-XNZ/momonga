@@ -5,6 +5,8 @@ import SwiftUI
 // MARK: - Layout metrics
 
 enum Metrics {
+  /// The settings window's sidebar, sized to its longest label so the pages get the room.
+  static let sidebarWidth: CGFloat = 176
   /// Readable measure for every page's content column.
   static let column: CGFloat = 680
   static let pageHorizontal: CGFloat = 28

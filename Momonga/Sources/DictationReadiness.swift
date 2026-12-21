@@ -20,16 +20,17 @@ enum DictationReadiness: Equatable {
   case downloading(percent: Int)
   case unsupported
 
+  /// The step itself, verb first where there is one, short enough for one line in the sidebar.
   var message: String {
     switch self {
     case .ready: return L("听写已就绪", "Dictation Ready")
-    case .needsKey(.recognition): return L("需填写语音识别密钥", "Speech Key Needed")
-    case .needsKey(.polish): return L("需填写 AI 整理密钥", "Polish Key Needed")
-    case .needsSignIn: return L("需登录 ChatGPT", "Sign In to ChatGPT")
-    case .needsDownload(_?): return L("需下载模型", "Model Download Needed")
-    case .needsDownload(nil): return L("需下载语言包", "Language Download Needed")
+    case .needsKey(.recognition): return L("填写语音识别密钥", "Add Speech Key")
+    case .needsKey(.polish): return L("填写 AI 整理密钥", "Add Polish Key")
+    case .needsSignIn: return L("登录 ChatGPT", "Sign In to ChatGPT")
+    case .needsDownload(_?): return L("下载模型", "Download Model")
+    case .needsDownload(nil): return L("下载语言包", "Install Language")
     case .downloading(let percent): return L("正在下载 \(percent)%", "Downloading \(percent)%")
-    case .unsupported: return L("本机无法使用所选引擎", "Engine Not Available")
+    case .unsupported: return L("本机不支持所选引擎", "Engine Unavailable")
     }
   }
 

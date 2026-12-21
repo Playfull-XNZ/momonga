@@ -19,7 +19,7 @@ struct StudioRootView: View {
     let px = 1 / max(displayScale, 1)
     HStack(spacing: 0) {
       Sidebar(coordinator: coordinator, nav: nav)
-        .frame(width: 204)
+        .frame(width: Metrics.sidebarWidth)
         .frame(maxHeight: .infinity)
         .background(SidebarVibrancy().ignoresSafeArea(.all, edges: .top))
 
@@ -112,6 +112,9 @@ private struct Sidebar: View {
 
   private var notice: SidebarNotice? {
     _ = keyChanges
+    #if MOMONGA_TESTS
+    if let pinned = SidebarNotice.testPinned { return pinned }
+    #endif
     return SidebarNotice.current(inputMethod: inputMethod, needsRepair: needsRepair,
                                  dictation: .dictation(coordinator), syncFailing: sync.status.problem != nil,
                                  update: lifecycle.updateOutcome)
@@ -123,7 +126,7 @@ private struct Sidebar: View {
 
       ScrollView(.vertical, showsIndicators: false) {
         sidebarItems
-        .padding(.horizontal, 10)
+        .padding(.horizontal, SidebarItemRow.inset)
         .padding(.bottom, 12)
       }
 
@@ -185,7 +188,10 @@ private struct Sidebar: View {
   }
 }
 
-private struct SidebarItemRow: View {
+struct SidebarItemRow: View {
+  /// The rows' inset from the sidebar's edges.
+  static let inset: CGFloat = 10
+
   let page: StudioPage
   let label: String
   let selected: Bool
@@ -256,18 +262,54 @@ struct SidebarNotice: Equatable {
   let tone: StatusLine.Tone
   let page: StudioPage
 
+  #if MOMONGA_TESTS
+  /// Offscreen renders pin the line, including states this Mac can't reach, such as an engine
+  /// that needs a newer macOS.
+  nonisolated(unsafe) static var testPinned: SidebarNotice?
+
+  /// Every line the sidebar can show, in its order, from the code that picks it. The download is
+  /// at 100% and the version long, the widest each gets. Width checks and renders use these.
+  static func testEveryLine() -> [(state: String, notice: SidebarNotice)] {
+    func current(_ inputMethod: RimeConfigManager.IMKInstallState = .ready, repair: Bool = false,
+                 sync: Bool = false, update: AppUpdate.Outcome? = nil) -> SidebarNotice {
+      Self.current(inputMethod: inputMethod, needsRepair: repair, dictation: nil, syncFailing: sync, update: update)!
+    }
+    func dictation(conflicts: Int = 0, microphone: AVAuthorizationStatus = .authorized,
+                   _ readiness: DictationReadiness = .ready) -> SidebarNotice {
+      Self.dictation(conflicts: conflicts, of: 2, microphone: microphone, readiness: readiness)!
+    }
+    return [
+      ("repair", current(repair: true)),
+      ("off", current(.installedDisabled)),
+      ("someKeysTaken", dictation(conflicts: 1)),
+      ("keysTaken", dictation(conflicts: 2)),
+      ("microphone", dictation(microphone: .denied)),
+      ("speechKey", dictation(.needsKey(.recognition))),
+      ("polishKey", dictation(.needsKey(.polish))),
+      ("signIn", dictation(.needsSignIn)),
+      ("model", dictation(.needsDownload(size: "~1.6 GB"))),
+      ("languagePack", dictation(.needsDownload(size: nil))),
+      ("downloading", dictation(.downloading(percent: 100))),
+      ("unsupported", dictation(.unsupported)),
+      ("sync", current(sync: true)),
+      ("updated", current(update: .updated(version: "2.10.10"))),
+      ("updateFailed", current(update: .restored(version: "2.10.9", reason: "disk"))),
+    ]
+  }
+  #endif
+
   static func current(inputMethod: RimeConfigManager.IMKInstallState, needsRepair: Bool,
                       dictation: SidebarNotice?, syncFailing: Bool,
                       update: AppUpdate.Outcome?) -> SidebarNotice? {
     if needsRepair {
-      return SidebarNotice(text: L("输入法需要修复", "Input Method Needs Repair"), tone: .attention, page: .input)
+      return SidebarNotice(text: L("修复小飞鼠", "Repair Momonga"), tone: .attention, page: .input)
     }
     if inputMethod != .ready {
-      return SidebarNotice(text: L("小飞鼠未启用", "Momonga Isn’t On"), tone: .attention, page: .input)
+      return SidebarNotice(text: L("启用小飞鼠", "Enable Momonga"), tone: .attention, page: .input)
     }
     if let dictation { return dictation }
     if syncFailing {
-      return SidebarNotice(text: L("同步出现问题", "Sync Needs Attention"), tone: .attention, page: .general)
+      return SidebarNotice(text: L("检查同步", "Check Sync"), tone: .attention, page: .general)
     }
     if let update {
       return SidebarNotice(text: update.succeeded ? update.message : L("更新失败", "Update Failed"),
@@ -279,15 +321,22 @@ struct SidebarNotice: Equatable {
   /// Dictation that is on but can't start. Off is a choice, not a problem.
   @MainActor static func dictation(_ coordinator: DictationCoordinator) -> SidebarNotice? {
     guard coordinator.settings.dictationEnabled else { return nil }
-    if !coordinator.hotKeyConflicts.isEmpty {
-      let partial = coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
-      return SidebarNotice(text: partial ? L("部分快捷键冲突", "Shortcut in Use") : L("快捷键冲突", "Shortcut Conflict"),
+    return dictation(conflicts: coordinator.hotKeyConflicts.count, of: coordinator.settings.hotKeys.count,
+                     microphone: coordinator.micAuthStatus, readiness: coordinator.readiness)
+  }
+
+  /// A shortcut another app holds comes first, then the microphone, then what the engine needs,
+  /// which is only worked out when nothing before it is wrong.
+  static func dictation(conflicts: Int, of keys: Int, microphone: AVAuthorizationStatus,
+                        readiness: @autoclosure () -> DictationReadiness) -> SidebarNotice? {
+    if conflicts > 0 {
+      return SidebarNotice(text: conflicts < keys ? L("部分快捷键冲突", "Shortcut in Use") : L("快捷键冲突", "Shortcut Conflict"),
                            tone: .attention, page: .dictation)
     }
-    if coordinator.micAuthStatus != .authorized {
-      return SidebarNotice(text: L("需要麦克风权限", "Microphone Access Needed"), tone: .attention, page: .dictation)
+    if microphone != .authorized {
+      return SidebarNotice(text: L("允许使用麦克风", "Allow Microphone"), tone: .attention, page: .dictation)
     }
-    let readiness = coordinator.readiness
+    let readiness = readiness()
     switch readiness {
     case .ready: return nil
     case .downloading: return SidebarNotice(text: readiness.message, tone: .working, page: .dictation)
@@ -303,7 +352,7 @@ struct SidebarNotice: Equatable {
   }
 }
 
-private struct SidebarNoticeRow: View {
+struct SidebarNoticeRow: View {
   let notice: SidebarNotice
   let action: () -> Void
   @Environment(\.displayScale) private var displayScale
