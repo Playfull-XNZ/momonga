@@ -51,7 +51,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-dark.png">
-    <img src="docs/images/input-light.png" width="728" alt="小飞鼠“输入”设置：显示“小飞鼠已启用”，词库可在万象与雾凇之间切换，下方是 Shift 与 Caps Lock 切换中英文、模糊音、Emoji 候选和英文标点开关">
+    <img src="docs/images/input-light.png" width="728" alt="小飞鼠“输入”设置：显示“小飞鼠已启用”，词库可在万象与雾凇之间切换，下方是拼音方式（全拼），以及 Shift 与 Caps Lock 切换中英文、模糊音、拼音容错、繁体字、Emoji 候选和英文标点开关">
   </picture>
 </p>
 
