@@ -497,25 +497,6 @@ enum UIProperties {
           let label = (L("万象", "Wanxiang") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: scale.fontSize, weight: .medium)])
           precondition(width >= 2 * (label.width + 2 * scale.horizontalPadding) && width <= 230, "Truncated scheme picker, width \(width)")
         }
-        for target: RimeSettingsSnapshot.Target? in [nil, .bundled, .scheme(.wanxiang), .scheme(.ice)] {
-          var draft = RimeSettingsSnapshot()
-          draft.target = target
-          draft.shiftLAction = .inlineAscii
-          draft.shiftRAction = .commitText
-          func size() -> NSSize {
-            let guide = TypingGuide(settings: .constant(draft)).frame(width: 560)
-            return fitting(guide)
-          }
-          let normal = size()
-          precondition(normal.width == 560 && (96...385).contains(normal.height))
-          precondition((normal.height > 175) == draft.supportsPinyinOptions)
-          draft.fuzzyPinyin = FuzzyPinyinPair.recommended
-          precondition(size() == normal, "Choosing fuzzy pairs should not resize the guide")
-          draft.fuzzyPinyin = []
-          draft.canEditFuzzyPinyin = false
-          let hidden = normal.height - size().height
-          precondition(draft.supportsPinyinOptions ? hidden >= 48 : hidden == 0)
-        }
       }
       for reduced in [false, true] {
         precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)

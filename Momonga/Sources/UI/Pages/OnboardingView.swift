@@ -67,6 +67,38 @@ enum GuideShift {
   }
 }
 
+/// Keep setup edits separate from the settings window until the user confirms.
+/// `target` is the scheme being set up, which may still be downloading.
+struct TypingGuideDraft {
+  private let initial: RimeSettingsSnapshot
+  var settings: RimeSettingsSnapshot
+
+  init(_ snapshot: RimeSettingsSnapshot = .init(), target: PinyinScheme? = nil) {
+    if let target, snapshot.target != .scheme(target) {
+      initial = RimeConfigManager.shared.snapshot(for: .scheme(target))
+    } else { initial = snapshot }
+    settings = initial
+  }
+
+  var hasChanges: Bool { settings != initial }
+
+  /// The choices made here on top of `current`. Anything else, even a setting
+  /// another Mac changed meanwhile, stays as it is.
+  func applying(to current: RimeSettingsSnapshot) -> RimeSettingsSnapshot {
+    var result = current
+    func keep<Value: Equatable>(_ field: WritableKeyPath<RimeSettingsSnapshot, Value>) {
+      if settings[keyPath: field] != initial[keyPath: field] { result[keyPath: field] = settings[keyPath: field] }
+    }
+    keep(\.shiftLAction)
+    keep(\.shiftRAction)
+    keep(\.asciiPunctuation)
+    keep(\.fuzzyPinyin)
+    keep(\.enableCorrection)
+    keep(\.emojiEnabled)
+    return result
+  }
+}
+
 struct OnboardingView: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject var nav: NavigationModel
