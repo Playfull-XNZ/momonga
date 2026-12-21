@@ -204,8 +204,17 @@ final class AudioRecorder {
 
   // MARK: - Microphone Permission
 
+  #if MOMONGA_TESTS
+  /// Offscreen renders show this permission and these microphones instead of this Mac's.
+  nonisolated(unsafe) static var testAuthorization: AVAuthorizationStatus?
+  nonisolated(unsafe) static var testInputDevices: [AudioInputDevice]?
+  #endif
+
   static func authorizationStatus() -> AVAuthorizationStatus {
-    AVCaptureDevice.authorizationStatus(for: .audio)
+    #if MOMONGA_TESTS
+    if let testAuthorization { return testAuthorization }
+    #endif
+    return AVCaptureDevice.authorizationStatus(for: .audio)
   }
 
   static func requestPermission() async -> Bool {
@@ -224,6 +233,9 @@ final class AudioRecorder {
   // MARK: - CoreAudio Device Discovery & Resolution
 
   static func availableInputDevices() -> [AudioInputDevice] {
+    #if MOMONGA_TESTS
+    if let testInputDevices { return testInputDevices }
+    #endif
     var address = AudioObjectPropertyAddress(
       mSelector: kAudioHardwarePropertyDevices,
       mScope: kAudioObjectPropertyScopeGlobal,
