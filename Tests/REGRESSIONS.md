@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 84 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 91 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -120,7 +120,7 @@
 | `V2-T7-10` | 复现（9b36800 失败） | 词频同步每次都会重写本机导出的词库。另一台 Mac 收到内容没变、只是日期更新的文件时，不再因此同步，两台 Mac 不再轮流触发同步。内容变了照常同步，即使大小和日期没变 | sync · SyncTests.peerRewrites |
 | `V2-T7-11` | 复现（9b36800 失败） | 迁移助理或克隆磁盘连同词库目录一起复制时，两台 Mac 用同一个编号导出常用词，各自把这份导出当成自己的而跳过，词频从不互相合并。设置同步发现复制后，这台 Mac 换用新的常用词编号，同步确认随之更新，设置照常同步 | sync · ProfileSyncServiceTests.copiedRimeFolder、SyncTests.configuration |
 | `V2-T3-1` | 性质 | 锁屏时登录窗口持有安全输入，听写结果条的复制保护直接读系统状态，core 在锁屏的 Mac 上失败。复制保护和音频闸门共用一个可注入的安全输入探针，测试显式打开它：打开时复制被拒、剪贴板不变 | core · switchedTranscript |
-| `V2-T3-2` | 性质 | 在“语音快捷键”的预设里选一个键，会追加到已有的键后面而不是替换。预设替换全部开始键，追加另一个键仍用“添加快捷键” | core · verifyHotKeyPresets |
+| `V2-T3-2` | 性质 | 在“语音快捷键”的预设里选一个键，会追加到已有的键后面而不是替换。预设替换全部开始键，追加另一个键仍用“添加快捷键”。预设菜单后来换成「恢复默认」，同样替换全部快捷键 | core · verifyRestoreDefault |
 | `V2-T3-3` | 性质 | 勾选“仅存内存”、带着它启动或导入设置时，本机已保存的听写记录被立即删除，没有询问。切换和重新读取设置都不再删除文件；已保存的记录照常载入并可删除单条（删除会写回文件），只有确认删除才移除文件和恢复副本；仅存内存期间的新记录即使重新开启保存也不写入 | core · historyRetention |
 | `V2-T3-4` | 性质 | Fn 也是修饰键：Fn+方向键、Fn+Delete、Fn+F 键时，45 ms 确认的按下早于另一个键，听写先响提示音、弹出 HUD 再被取消。录音照常立即开始，但提示音、HUD 和输入法要等到 Fn 按下后 150 ms；这段时间内的组合键取消不留任何痕迹，单独按住或轻点仍在 150 ms 内出现 HUD，按下、轻点和取消的判定不变 | core · fnChords |
 | `V2-T3-5` | 性质 | 松开快捷键后，识别和整理期间按 Esc 不起作用（Esc 只在录音时注册），文字稍后照常填入。处理期间用新的注册持有 Esc：按下即取消识别、整理和网络请求，之后不填入、不记账；处理结束后 Esc 立即还给前台应用 | core · escapeWhileProcessing |
@@ -155,6 +155,13 @@
 | `V2-W9-1` | 性质 | macOS 27 只在登录时把输入法加进菜单栏的输入法菜单和 ⌃空格 切换。新装后小飞鼠能打字，却要等下次登录才出现在这两处，向导和“输入”页仍说“按 ⌃空格 切换输入法”。现在只有在 macOS 27 及以后、小飞鼠由应用自己的请求在本次登录之后启用时，这句才换成“重启 Mac 后会出现在菜单栏和 ⌃空格 切换里”，按键随本机的切换设置。登录时间取自系统登录记录里本用户的 console 记录；读不到登录时间、macOS 26 及更早、从 1.4.x 升级、打开向导前已经启用，都照旧显示快捷键，下次登录后这句自动消失 | lifecycle · SwitchShortcutChecks.restartNotice，core · SetupProperties.restartNotice |
 | `V2-W10-1` | 复现（fd987aa 失败） | 测试程序在临时 HOME 里运行，默认设置却不看 HOME：命名套件和测试程序自己的 `UserDefaults.standard`（以可执行文件命名）都由 cfprefsd 写进真实的 ~/Library/Preferences。每跑一次测试都留下几个空的 `app.momonga.test*`、`app.momonga.bench.*` 文件，一台开发机上已积累三百多个。现在测试的默认设置都来自 Tests/TestDefaults.swift：以临时文件夹内绝对路径命名的套件，文件就写在那个路径，随测试文件夹删除。macOS 27 的 NSTemporaryDirectory() 不看 TMPDIR，所以直接读 TMPDIR。core、lifecycle 和页面渲染里的 AppLifecycle 与 `@AppStorage` 也改用它。run.sh 在测试前后各记一次 ~/Library/Preferences/app.momonga.* 的文件名（不读内容），多出文件就列出文件名并判失败 | run.sh 收尾检查（所有测试组），core · DiagnosticsTests、InputIconInstallerTests、AudioLifecycleTests、UIProperties.diagnosticFeedback、SetupProperties.restartNotice，lifecycle · SwitchShortcutChecks.restartNotice，benchmark · SpeechProbe |
 | `V2-W12-1` | 性质 | 2.0 把应用与输入法之间的桥接从 `/tmp/app.momonga.imk-<uid>` 移到本账户的临时文件夹（4aa9535），1.x 输入法仍在旧路径监听，从不回答。1.4.x 输入法从 `~/Library/Input Methods` 运行时手动用签名的 2.0 替换“应用程序”里的小飞鼠，启动检查每 2 秒问它是否空闲，10 分钟后放弃，每次回到小飞鼠又从头等，旧输入法一直不被替换，等待中的词库也一直停在「正在安装…」。现在只有已安装副本的版本不低于 2.0.0（按数字比较）时才经桥接询问；更旧或读不出版本的副本只看键盘停手满一秒，听写等不能中断的工作和正在写入的 Rime 设置照样挡住重启，也不回退到旧路径。2.x 副本照旧要回答；词库的等待和提交不变，换入 2.0 后同一次安装继续完成 | lifecycle · InstallerChecks（运行中的 1.4.0 和读不出版本的副本一次替换，2.0.0 的另一构建不回答时保持 busy，版本按数字比较），core · UIProperties.silentUpdates（不经桥接时不询问输入法，其余条件照旧）、SetupProperties.waitsForNewInputMethod |
+| `V2-W11-1` | 性质 | 听写快捷键可以是任意键或组合：单键（Home、F13、小键盘键、⇧+键）、分左右的修饰键单独或一起（最多 3 个）、Fn+键、鼠标中键和侧键。三种触发方式对每一种都有效，右 ⌥、右 ⌘ 不再只能按住。修饰键单独按住 0.3 秒才算按下（Fn 仍是 45 毫秒），按下时间记在键按下的那一刻，智能模式的 0.35 秒按实际按住时间算；另一侧的同名键、其他修饰键、按键或点击都算组合键，不开始听写。Caps Lock 开着或按住时切换都不算组合，存下的 Caps Lock 快捷键也不会注册 | core · HotKeyManagerTests.verifySideSpecificModifiers、verifyEveryTriggerMode、verifyOwnership、verifyStandaloneKeys，ProviderTests.verifyRightModifiers |
+| `V2-W11-2` | 性质 | ⌫ 和其他打字键不能单独录成快捷键：字母、数字、`、空格、↩、小键盘 Enter、⌫、⇥、Caps Lock、F1–F12 单独按下时拒绝并说明原因，录制继续；含 Esc 的组合、⌘ 和 ⌃ 的常用组合（⌘C、⌘V、⌘Tab、⌘空格、⌘, 、⌃Tab、⌥Tab、⌥F4 等）和超过 3 个键也拒绝，只拒绝完全相同的组合（⌘⇧C 可以）。录制时按 Esc 仍是取消。拒绝只管录制：已保存或导入的设置（例如旧版本的 F5、⌃⌥⇧⌘D）照常保留 | core · HotKeyManagerTests.verifyCapture、verifyRefusals，CoreTests.verifyShortcutSettings |
+| `V2-W11-3` | 性质 | Fn+键只在 Fn 按住时注册那个键，Fn 松开就还给打字，单按 J 照常打出 j。Fn 已确认按下（45 毫秒）后再按 J，Fn 自己的听写先取消、再开始 Fn+J；45 毫秒内按 J，Fn 不会按下；Fn 先松开时，仍按着的 Fn+J 随之结束 | core · HotKeyManagerTests.verifyFnKeys、verifyFnKeyRegistration |
+| `V2-W11-4` | 性质 | 鼠标中键和侧键只观察、不拦截，原来的功能照常。按下时修饰键必须完全一致，松开不看修饰键；漏掉松开时，0.35 秒后再按可恢复。按住某个修饰键快捷键时用鼠标快捷键，修饰键那一个取消 | core · HotKeyManagerTests.verifyMouseButtons |
+| `V2-W11-5` | 性质 | 任意快捷键都不需要新权限：全局监听只看修饰键和鼠标键，从不监听其他应用的按键；应用和输入法源码里没有辅助功能、输入监控、事件监听（event tap）、HID 或发送事件的调用 | core · HotKeyManagerTests（全局监听的事件类型断言），test-core.sh 源码检查 |
+| `V2-W11-6` | 性质 | 快捷键卡片最多一行提醒，按顺序取第一条：已被占用（写在说明文字里）、系统快捷键、单按会失去原功能的键、单按 ⇧ 切换中/英（输入法里这一侧的 Shift 设为不切换时不提醒）、🌐 键、鼠标键原功能照常。F13–F20、修饰键组合和 Fn+键不提醒 | core · UIProperties.shortcutWarnings |
+| `V2-W11-7` | 性质 | 设置文件兼容：旧版的 ⌃⌥D、Fn、右 ⌥、右 ⌘ 和多个快捷键照常载入。新字段（fn、modifierKeys、mouseButton）可选，每项仍写 keyCode 和 carbonModifiers，鼠标键的 keyCode 不是任何键，旧版本会跳过它；未知或残缺的一项只丢弃这一项。输入法菜单的「听写」项用同样的名字 | core · CoreTests.verifyShortcutSettings，controller · checkMenu |
 
 ## 后续改动的回归点
 

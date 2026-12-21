@@ -221,6 +221,8 @@ final class DictationCoordinator: ObservableObject {
   var testStartCapture: (() async -> AudioInputDevice?)?
   var testPrepared = 0
   var testWantsEscape: Bool { hotKeyManager.wantsEscape }
+  /// Renders show a key another app holds without registering anything.
+  func testHotKeyConflicts(_ keys: Set<HotKeySpec>) { hotKeyConflicts = keys }
   var testKeepsDisplayAwake: Bool { displayActivity != nil }
   /// Tests never read the installed input method, so they name the icon it would show.
   func testShowInputIcon(_ choice: InputIconChoice?) { inputIcon = choice }
@@ -733,15 +735,11 @@ final class DictationCoordinator: ObservableObject {
 
   @discardableResult
   func setHotKeys(_ keys: [HotKeySpec]) -> Bool {
-    guard !isRecordingSessionActive, !keys.isEmpty, keys.allSatisfy(\.isRecordable),
+    guard !isRecordingSessionActive, !keys.isEmpty, keys.allSatisfy(\.isWellFormed),
           Set(keys).count == keys.count else { return false }
     updateSettings { $0.hotKeys = keys }
     return settings.hotKeys == keys
   }
-
-  /// A preset replaces every start key. Adding another key stays a separate capture step.
-  @discardableResult
-  func applyHotKeyPreset(_ spec: HotKeySpec) -> Bool { setHotKeys([spec]) }
 
   func suspendHotKeyForRecording() {
     capturingShortcut = true

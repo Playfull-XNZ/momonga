@@ -248,20 +248,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     let isEn = resolveMenuIsEnglish(appLanguage: lang)
     let hotKeyStr: String
     var formattedKeys: [String] = []
-    if let hk = obj["hotKey"] as? [String: Any],
-       let keyCode = hk["keyCode"] as? Int,
-       let mods = hk["carbonModifiers"] as? Int {
-      let s = Self.formatHotKey(keyCode: keyCode, carbonModifiers: mods, isEnglish: isEn)
-      if !s.isEmpty { formattedKeys.append(s) }
-    }
-    if let extra = obj["additionalHotKeys"] as? [[String: Any]] {
-      for hk in extra {
-        if let keyCode = hk["keyCode"] as? Int,
-           let mods = hk["carbonModifiers"] as? Int {
-          let s = Self.formatHotKey(keyCode: keyCode, carbonModifiers: mods, isEnglish: isEn)
-          if !s.isEmpty && !formattedKeys.contains(s) { formattedKeys.append(s) }
-        }
-      }
+    var saved = [[String: Any]]()
+    if let hk = obj["hotKey"] as? [String: Any] { saved.append(hk) }
+    saved += obj["additionalHotKeys"] as? [[String: Any]] ?? []
+    for hk in saved {
+      if let s = Self.formatHotKey(hk, isEnglish: isEn), !formattedKeys.contains(s) { formattedKeys.append(s) }
     }
     if formattedKeys.isEmpty {
       hotKeyStr = "⌃⌥D"
@@ -286,94 +277,66 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     return NSLocalizedString(key, comment: "Menu item")
   }
 
-  private static func formatHotKey(keyCode: Int, carbonModifiers: Int, isEnglish: Bool) -> String {
-    var parts: [String] = []
-    if (carbonModifiers & controlKey) != 0 { parts.append("⌃") }
-    if (carbonModifiers & optionKey) != 0 { parts.append("⌥") }
-    if (carbonModifiers & shiftKey) != 0 { parts.append("⇧") }
-    if (carbonModifiers & cmdKey) != 0 { parts.append("⌘") }
-    let keyName: String
-    switch keyCode {
-    case kVK_Space: keyName = "Space"
-    case kVK_Return: keyName = "↩"
-    case kVK_Tab: keyName = "⇥"
-    case kVK_Delete: keyName = "⌫"
-    case kVK_Escape: keyName = "⎋"
-    case kVK_Function: keyName = "Fn"
-    case kVK_RightOption: keyName = isEnglish ? "R⌥" : "右⌥"
-    case kVK_RightCommand: keyName = isEnglish ? "R⌘" : "右⌘"
-    case kVK_F1: keyName = "F1"
-    case kVK_F2: keyName = "F2"
-    case kVK_F3: keyName = "F3"
-    case kVK_F4: keyName = "F4"
-    case kVK_F5: keyName = "F5"
-    case kVK_F6: keyName = "F6"
-    case kVK_F7: keyName = "F7"
-    case kVK_F8: keyName = "F8"
-    case kVK_F9: keyName = "F9"
-    case kVK_F10: keyName = "F10"
-    case kVK_F11: keyName = "F11"
-    case kVK_F12: keyName = "F12"
-    case kVK_ANSI_A: keyName = "A"
-    case kVK_ANSI_B: keyName = "B"
-    case kVK_ANSI_C: keyName = "C"
-    case kVK_ANSI_D: keyName = "D"
-    case kVK_ANSI_E: keyName = "E"
-    case kVK_ANSI_F: keyName = "F"
-    case kVK_ANSI_G: keyName = "G"
-    case kVK_ANSI_H: keyName = "H"
-    case kVK_ANSI_I: keyName = "I"
-    case kVK_ANSI_J: keyName = "J"
-    case kVK_ANSI_K: keyName = "K"
-    case kVK_ANSI_L: keyName = "L"
-    case kVK_ANSI_M: keyName = "M"
-    case kVK_ANSI_N: keyName = "N"
-    case kVK_ANSI_O: keyName = "O"
-    case kVK_ANSI_P: keyName = "P"
-    case kVK_ANSI_Q: keyName = "Q"
-    case kVK_ANSI_R: keyName = "R"
-    case kVK_ANSI_S: keyName = "S"
-    case kVK_ANSI_T: keyName = "T"
-    case kVK_ANSI_U: keyName = "U"
-    case kVK_ANSI_V: keyName = "V"
-    case kVK_ANSI_W: keyName = "W"
-    case kVK_ANSI_X: keyName = "X"
-    case kVK_ANSI_Y: keyName = "Y"
-    case kVK_ANSI_Z: keyName = "Z"
-    case kVK_ANSI_0: keyName = "0"
-    case kVK_ANSI_1: keyName = "1"
-    case kVK_ANSI_2: keyName = "2"
-    case kVK_ANSI_3: keyName = "3"
-    case kVK_ANSI_4: keyName = "4"
-    case kVK_ANSI_5: keyName = "5"
-    case kVK_ANSI_6: keyName = "6"
-    case kVK_ANSI_7: keyName = "7"
-    case kVK_ANSI_8: keyName = "8"
-    case kVK_ANSI_9: keyName = "9"
-    case kVK_ANSI_Grave: keyName = "`"
-    case kVK_ANSI_Minus: keyName = "-"
-    case kVK_ANSI_Equal: keyName = "="
-    case kVK_ANSI_LeftBracket: keyName = "["
-    case kVK_ANSI_RightBracket: keyName = "]"
-    case kVK_ANSI_Backslash: keyName = "\\"
-    case kVK_ANSI_Semicolon: keyName = ";"
-    case kVK_ANSI_Quote: keyName = "'"
-    case kVK_ANSI_Comma: keyName = ","
-    case kVK_ANSI_Period: keyName = "."
-    case kVK_ANSI_Slash: keyName = "/"
-    case kVK_ForwardDelete: keyName = "⌦"
-    case kVK_Home: keyName = "↖"
-    case kVK_End: keyName = "↘"
-    case kVK_PageUp: keyName = "⇞"
-    case kVK_PageDown: keyName = "⇟"
-    case kVK_LeftArrow: keyName = "←"
-    case kVK_RightArrow: keyName = "→"
-    case kVK_DownArrow: keyName = "↓"
-    case kVK_UpArrow: keyName = "↑"
-    default: keyName = "Key(\(keyCode))"
+  /// A shortcut as 小飞鼠 saves it: a key code and Carbon modifiers, with Fn, several modifier keys
+  /// or a mouse button when it has them. Named the way 小飞鼠's settings name it: ⌃⌥D, Fn+J, 左⌘+左⌥.
+  private static func formatHotKey(_ hk: [String: Any], isEnglish: Bool) -> String? {
+    guard let keyCode = hk["keyCode"] as? Int, let mods = hk["carbonModifiers"] as? Int else { return nil }
+    let fn = hk["fn"] as? Bool ?? false
+    var parts = fn ? ["Fn"] : []
+    for (mask, glyph) in [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")] where mods & mask != 0 {
+      parts.append(glyph)
     }
-    if !keyName.isEmpty { parts.append(keyName) }
-    return parts.joined()
+    if let button = hk["mouseButton"] as? Int {
+      let names = [2: ("鼠标中键", "Middle Button"), 3: ("鼠标后退键", "Back Button"), 4: ("鼠标前进键", "Forward Button")]
+      let name = names[button] ?? ("鼠标键 \(button + 1)", "Mouse Button \(button + 1)")
+      return (parts + [isEnglish ? name.1 : name.0]).joined(separator: "+")
+    }
+    let modifierNames = [63: ("Fn", "Fn"), 59: ("左⌃", "L⌃"), 62: ("右⌃", "R⌃"), 58: ("左⌥", "L⌥"), 61: ("右⌥", "R⌥"),
+                         56: ("左⇧", "L⇧"), 60: ("右⇧", "R⇧"), 55: ("左⌘", "L⌘"), 54: ("右⌘", "R⌘")]
+    if let codes = hk["modifierKeys"] as? [Int] ?? (mods == 0 && !fn && modifierNames[keyCode] != nil ? [keyCode] : nil) {
+      let names = codes.compactMap { modifierNames[$0].map { isEnglish ? $0.1 : $0.0 } }
+      return names.count == codes.count && !names.isEmpty ? names.joined(separator: "+") : nil
+    }
+    parts.append(keyName(keyCode, isEnglish: isEnglish))
+    return parts.joined(separator: fn ? "+" : "")
+  }
+
+  private static func keyName(_ keyCode: Int, isEnglish: Bool) -> String {
+    let printed: [Int: String] = [
+      kVK_ANSI_A: "A", kVK_ANSI_B: "B", kVK_ANSI_C: "C", kVK_ANSI_D: "D", kVK_ANSI_E: "E", kVK_ANSI_F: "F",
+      kVK_ANSI_G: "G", kVK_ANSI_H: "H", kVK_ANSI_I: "I", kVK_ANSI_J: "J", kVK_ANSI_K: "K", kVK_ANSI_L: "L",
+      kVK_ANSI_M: "M", kVK_ANSI_N: "N", kVK_ANSI_O: "O", kVK_ANSI_P: "P", kVK_ANSI_Q: "Q", kVK_ANSI_R: "R",
+      kVK_ANSI_S: "S", kVK_ANSI_T: "T", kVK_ANSI_U: "U", kVK_ANSI_V: "V", kVK_ANSI_W: "W", kVK_ANSI_X: "X",
+      kVK_ANSI_Y: "Y", kVK_ANSI_Z: "Z", kVK_ANSI_0: "0", kVK_ANSI_1: "1", kVK_ANSI_2: "2", kVK_ANSI_3: "3",
+      kVK_ANSI_4: "4", kVK_ANSI_5: "5", kVK_ANSI_6: "6", kVK_ANSI_7: "7", kVK_ANSI_8: "8", kVK_ANSI_9: "9",
+      kVK_ANSI_Grave: "`", kVK_ANSI_Minus: "-", kVK_ANSI_Equal: "=", kVK_ANSI_LeftBracket: "[",
+      kVK_ANSI_RightBracket: "]", kVK_ANSI_Backslash: "\\", kVK_ANSI_Semicolon: ";", kVK_ANSI_Quote: "'",
+      kVK_ANSI_Comma: ",", kVK_ANSI_Period: ".", kVK_ANSI_Slash: "/", kVK_ISO_Section: "§", kVK_JIS_Yen: "¥",
+      kVK_JIS_Underscore: "_", kVK_Return: "↩", kVK_Tab: "⇥", kVK_Delete: "⌫", kVK_ForwardDelete: "⌦",
+      kVK_Escape: "Esc", kVK_Home: "Home", kVK_End: "End", kVK_PageUp: "PgUp", kVK_PageDown: "PgDn",
+      kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓", kVK_Help: "Help",
+      kVK_JIS_Eisu: "英数", kVK_JIS_Kana: "かな",
+    ]
+    let keypad: [Int: String] = [
+      kVK_ANSI_Keypad0: "0", kVK_ANSI_Keypad1: "1", kVK_ANSI_Keypad2: "2", kVK_ANSI_Keypad3: "3",
+      kVK_ANSI_Keypad4: "4", kVK_ANSI_Keypad5: "5", kVK_ANSI_Keypad6: "6", kVK_ANSI_Keypad7: "7",
+      kVK_ANSI_Keypad8: "8", kVK_ANSI_Keypad9: "9", kVK_ANSI_KeypadDecimal: ".", kVK_ANSI_KeypadMultiply: "*",
+      kVK_ANSI_KeypadPlus: "+", kVK_ANSI_KeypadMinus: "-", kVK_ANSI_KeypadDivide: "/", kVK_ANSI_KeypadEquals: "=",
+      kVK_ANSI_KeypadClear: "Clear", kVK_ANSI_KeypadEnter: "Enter", kVK_JIS_KeypadComma: ",",
+    ]
+    let functionKeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+                        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20]
+    if let name = printed[keyCode] { return name }
+    if let index = functionKeys.firstIndex(of: keyCode) { return "F\(index + 1)" }
+    if let key = keypad[keyCode] { return isEnglish ? "Keypad \(key)" : "小键盘 \(key)" }
+    switch keyCode {
+    case kVK_Space: return isEnglish ? "Space" : "空格"
+    case kVK_VolumeUp: return isEnglish ? "Volume Up" : "音量加"
+    case kVK_VolumeDown: return isEnglish ? "Volume Down" : "音量减"
+    case kVK_Mute: return isEnglish ? "Mute" : "静音"
+    case kVK_ContextualMenu: return isEnglish ? "Menu" : "菜单键"
+    default: return isEnglish ? "Key \(keyCode)" : "按键 \(keyCode)"
+    }
   }
 
   private func companionAppURL() -> URL? {

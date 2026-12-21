@@ -28,32 +28,66 @@ struct MicrophoneSection: View {
 
 // MARK: - Hotkey recorder
 
-private extension StandaloneModifierKind {
-  var keyCapLabel: String {
+/// The one line under the shortcuts when one of them may surprise: the first that applies. A key
+/// another app holds comes first, and the guidance above the buttons already says so.
+enum ShortcutWarning: Equatable {
+  case inUse
+  case system(HotKeySpec, String)
+  case replacesKey(HotKeySpec)
+  case shiftSwitches(HotKeySpec)
+  case globe
+  case mouse
+
+  /// `fnUsage` is what the 🌐 key does on its own, 0 for nothing. `shiftSwitches` tells whether
+  /// tapping that ⇧ switches 中/英 while typing with Momonga.
+  static func first(_ shortcuts: [HotKeySpec], inUse: Set<HotKeySpec>, systemName: (HotKeySpec) -> String?,
+                    fnUsage: Int, shiftSwitches: (ModifierKey) -> Bool) -> ShortcutWarning? {
+    if shortcuts.contains(where: inUse.contains) { return .inUse }
+    for key in shortcuts {
+      if let name = systemName(key) { return .system(key, name) }
+    }
+    if let key = shortcuts.first(where: \.replacesKey) { return .replacesKey(key) }
+    for key in shortcuts {
+      if case .modifiers(let keys) = key.trigger, keys.count == 1, let shift = keys.first,
+         shift.flags.shared == .maskShift, shiftSwitches(shift) { return .shiftSwitches(key) }
+    }
+    if shortcuts.contains(.fnSpec) && fnUsage != 0 { return .globe }
+    for key in shortcuts {
+      if case .mouse = key.trigger { return .mouse }
+    }
+    return nil
+  }
+
+  /// The line under the card. A key in use has its line in the guidance instead.
+  var text: String? {
     switch self {
-    case .none: return ""
-    case .fn: return "Fn"
-    case .rightOption: return L("右⌥", "R⌥")
-    case .rightCommand: return L("右⌘", "R⌘")
+    case .inUse:
+      return nil
+    case .system(let key, let name):
+      return L("\(key.displayString) 与\(name)冲突", "\(key.displayString) is also \(name)")
+    case .replacesKey(let key):
+      return L("按 \(key.displayString) 会开始听写，不再执行原来的功能",
+               "Pressing \(key.displayString) starts dictation instead of its usual action.")
+    case .shiftSwitches(let key):
+      return L("用小飞鼠打字时，单按 \(key.displayString) 也会切换中/英",
+               "When typing with Momonga, tapping \(key.displayString) also switches Chinese/English.")
+    case .globe:
+      return L("把系统 🌐 键设为“不执行任何操作”可避免冲突", "Set the 🌐 key to Do Nothing to avoid conflicts")
+    case .mouse:
+      return L("这个鼠标键原来的功能也会照常触发", "This mouse button still does its usual action, too.")
     }
   }
 
-  var hintLabel: String {
+  /// Keyboard Settings is where the conflict goes away.
+  var opensKeyboardSettings: Bool {
     switch self {
-    case .none: return ""
-    case .fn: return "Fn"
-    case .rightOption: return L("右 ⌥", "Right ⌥")
-    case .rightCommand: return L("右 ⌘", "Right ⌘")
+    case .system, .globe: return true
+    default: return false
     }
   }
 }
 
 struct HotKeyRecorderCard: View {
-  private static let deviceLeftCommandMask: UInt64 = 0x0000_0008
-  private static let deviceRightCommandMask: UInt64 = 0x0000_0010
-  private static let deviceLeftOptionMask: UInt64 = 0x0000_0020
-  private static let deviceRightOptionMask: UInt64 = 0x0000_0040
-
   private enum Target: Equatable {
     case add
     case replace(HotKeySpec)
@@ -61,22 +95,59 @@ struct HotKeyRecorderCard: View {
 
   @ObservedObject var coordinator: DictationCoordinator
   /// The settings page asks how the key starts dictation in the same card. The guide doesn't.
-  var showsTrigger = false
+  var showsTrigger: Bool
   @State private var target: Target?
+  @State private var capture = ShortcutCapture()
   @State private var monitor: Any?
   @State private var recordingWindow: Int?
   @State private var hint: String?
   @State private var hovering = false
   @State private var hoveredKey: HotKeySpec?
-  @State private var pendingStandaloneModifier: StandaloneModifierKind = .none
-  @State private var liveModifiers: [String] = []
   @State private var fnSystemUsage = 0
-  @State private var systemShortcutConflict: (HotKeySpec, String)?
+  @State private var systemNames: [HotKeySpec: String] = [:]
+
+  init(coordinator: DictationCoordinator, showsTrigger: Bool = false) {
+    _coordinator = ObservedObject(wrappedValue: coordinator)
+    self.showsTrigger = showsTrigger
+  }
+
+  #if MOMONGA_TESTS
+  /// Renders draw the card mid-capture, and with stand-ins for this Mac's keyboard settings.
+  nonisolated(unsafe) static var testCapture: (held: Set<ModifierKey>, hint: String?)?
+  nonisolated(unsafe) static var testSystemName: ((HotKeySpec) -> String?)?
+  nonisolated(unsafe) static var testFnUsage: Int?
+  #endif
 
   private var shortcuts: [HotKeySpec] { coordinator.settings.hotKeys }
-  private var recording: Bool { target != nil }
+  private var recording: Bool {
+    #if MOMONGA_TESTS
+    if Self.testCapture != nil { return true }
+    #endif
+    return target != nil
+  }
+  /// The modifier keys held during a capture, side by side.
+  private var held: [ModifierKey] {
+    #if MOMONGA_TESTS
+    if let preview = Self.testCapture { return ModifierKey.allCases.filter(preview.held.contains) }
+    #endif
+    return ModifierKey.allCases.filter(capture.held.contains)
+  }
+  private var refusal: String? {
+    #if MOMONGA_TESTS
+    if let preview = Self.testCapture { return preview.hint }
+    #endif
+    return hint
+  }
   private var canEdit: Bool { coordinator.settings.dictationEnabled && !coordinator.isRecording && !coordinator.isProcessing }
   private let well = RoundedRectangle(cornerRadius: Metrics.innerWellRadius, style: .continuous)
+
+  private var warning: ShortcutWarning? {
+    let rime = coordinator.rimeSnapshot
+    return ShortcutWarning.first(shortcuts, inUse: coordinator.hotKeyConflicts, systemName: { systemNames[$0] },
+                                 fnUsage: fnSystemUsage) { shift in
+      (shift == .leftShift ? rime.shiftLAction : rime.shiftRAction) != .noop
+    }
+  }
 
   var body: some View {
     Card {
@@ -132,8 +203,7 @@ struct HotKeyRecorderCard: View {
       .animation(.easeOut(duration: 0.15), value: hovering)
       .animation(.snappy(duration: 0.18), value: hoveredKey)
       .animation(.snappy(duration: 0.2), value: recording)
-      .animation(.snappy(duration: 0.15), value: pendingStandaloneModifier)
-      .animation(.snappy(duration: 0.15), value: liveModifiers)
+      .animation(.snappy(duration: 0.15), value: held)
 
       RowDivider(leading: 0)
       HStack(spacing: 12) {
@@ -158,14 +228,10 @@ struct HotKeyRecorderCard: View {
             }
             .fixedSize()
           }
-          Menu(L("预设", "Presets")) {
-            preset(.fnSpec, "Fn")
-            preset(.rightOptionSpec, L("右 ⌥ Option", "Right ⌥ Option"))
-            preset(.rightCommandSpec, L("右 ⌘ Command", "Right ⌘ Command"))
-            Divider()
-            preset(.defaultSpec, L("默认 ⌃⌥D", "Default ⌃⌥D"))
+          if shortcuts != [.defaultSpec] {
+            Button(L("恢复默认", "Restore Default")) { _ = coordinator.setHotKeys([.defaultSpec]) }
+              .fixedSize()
           }
-          .fixedSize()
         }
       }
       .font(.system(size: 12, weight: .medium))
@@ -179,22 +245,25 @@ struct HotKeyRecorderCard: View {
         triggerRow
       }
 
-      if let (conflictKey, conflictTarget) = systemShortcutConflict,
-         !coordinator.hotKeyConflicts.contains(conflictKey) {
-        warning(L("\(conflictKey.displayString) 与\(conflictTarget)冲突", "\(conflictKey.displayString) is also \(conflictTarget)"))
-      }
-
-      if shortcuts.contains(.fnSpec) && fnSystemUsage != 0 {
-        warning(L("把系统 🌐 键设为“不执行任何操作”可避免冲突", "Set the 🌐 key to Do Nothing to avoid conflicts"))
+      if let warning, let text = warning.text {
+        RowDivider(leading: 0)
+        Group {
+          if warning.opensKeyboardSettings {
+            StatusLine(tone: .attention, text: text, actionTitle: L("键盘设置", "Keyboard Settings")) {
+              SystemLinks.openKeyboardSettings()
+            }
+          } else {
+            StatusLine(tone: .attention, text: text)
+          }
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
       }
     }
-    .onAppear {
-      fnSystemUsage = DictationCoordinator.fnUsage()
-      refreshSystemShortcutConflict()
-    }
+    .onAppear { refreshSystemSettings() }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      fnSystemUsage = DictationCoordinator.fnUsage()
-      refreshSystemShortcutConflict()
+      refreshSystemSettings()
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in stop() }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
@@ -202,10 +271,7 @@ struct HotKeyRecorderCard: View {
     }
     .onChange(of: shortcuts) { _, _ in
       stop()
-      refreshSystemShortcutConflict()
-    }
-    .onChange(of: coordinator.hotKeyConflicts) { _, _ in
-      refreshSystemShortcutConflict()
+      refreshSystemSettings()
     }
     .onChange(of: coordinator.settings.dictationEnabled) { _, enabled in
       if !enabled { stop() }
@@ -220,35 +286,16 @@ struct HotKeyRecorderCard: View {
   }
 
   private var triggerRow: some View {
-    let settings = coordinator.settings
-    let anyHold = shortcuts.contains(where: \.requiresHold)
-    return FieldRow(
-      title: L("触发方式", "Trigger"),
-      detail: anyHold ? L("右 ⌥、右 ⌘ 只能按住说话", "Right ⌥ and Right ⌘ are hold-only") : settings.triggerMode.caption,
-      controlWidth: 220
-    ) {
+    FieldRow(title: L("触发方式", "Trigger"), detail: coordinator.settings.triggerMode.caption, controlWidth: 220) {
       SegmentedControl(
         selection: Binding(
-          get: { coordinator.settings.onlyHoldShortcuts ? .hold : coordinator.settings.triggerMode },
+          get: { coordinator.settings.triggerMode },
           set: { mode in coordinator.updateSettings { $0.triggerMode = mode } }
         ),
         options: TriggerMode.allCases.map { SegmentOption($0, $0.shortTitle) },
         size: .compact,
         distribution: .fill
       )
-      .disabled(settings.onlyHoldShortcuts)
-    }
-  }
-
-  private func warning(_ text: String) -> some View {
-    Group {
-      RowDivider(leading: 0)
-      StatusLine(tone: .attention, text: text, actionTitle: L("键盘设置", "Keyboard Settings")) {
-        SystemLinks.openKeyboardSettings()
-      }
-      .padding(.horizontal, Metrics.rowInset)
-      .padding(.vertical, 8)
-      .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
     }
   }
 
@@ -286,57 +333,59 @@ struct HotKeyRecorderCard: View {
     .fixedSize(horizontal: false, vertical: true)
   }
 
+  /// What the capture shows under the keys: a refusal, the keys a release would record, or the prompt.
+  private var captureLine: (text: String, refused: Bool) {
+    if let refusal { return (refusal, true) }
+    guard !held.isEmpty else {
+      return (L("按下按键、组合键或鼠标侧键", "Press a key, a combination, or a mouse side button"), false)
+    }
+    let keys = HotKeySpec(.modifiers(Set(held)))
+    if let line = keys.refusalLine { return (line, true) }
+    return (L("松开 \(keys.displayString) 确认", "Release \(keys.displayString) to confirm"), false)
+  }
+
   private var recordingView: some View {
-    VStack(spacing: 10) {
-      if pendingStandaloneModifier != .none {
-        KeyCap(label: pendingStandaloneModifier.keyCapLabel, size: .large)
-          .overlay(
-            RoundedRectangle(cornerRadius: KeyCapSize.large.radius, style: .continuous)
-              .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
-              .padding(.bottom, KeyCapSize.large.depth)
-          )
-      } else {
-        HStack(spacing: 10) {
-          ForEach(liveModifiers, id: \.self) { mod in
-            KeyCap(label: mod, size: .large)
-          }
-          RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .fill(Color.accentColor.opacity(0.06))
+    let line = captureLine
+    return VStack(spacing: 10) {
+      HStack(spacing: 10) {
+        ForEach(held, id: \.self) { key in
+          KeyCap(label: key.name, size: .large)
             .overlay(
-              RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
+              RoundedRectangle(cornerRadius: KeyCapSize.large.radius, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
+                .padding(.bottom, KeyCapSize.large.depth)
             )
-            .overlay {
-              Image(systemName: "keyboard")
-                .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(Color.accentColor.opacity(0.65))
-            }
-            .frame(width: 52, height: 52)
         }
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
+          .fill(Color.accentColor.opacity(0.06))
+          .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+              .strokeBorder(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
+          )
+          .overlay {
+            Image(systemName: "keyboard")
+              .font(.system(size: 16, weight: .regular))
+              .foregroundStyle(Color.accentColor.opacity(0.65))
+          }
+          .frame(width: 52, height: 52)
       }
-      Text(pendingStandaloneModifier != .none
-        ? L("松开 \(pendingStandaloneModifier.hintLabel) 确认", "Release \(pendingStandaloneModifier.hintLabel) to confirm")
-        : (hint ?? L("请按下组合键，或单独按下 Fn、右 ⌥ 或右 ⌘", "Press a key combination, or tap Fn, Right ⌥, or Right ⌘")))
+      Text(line.text)
         .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(hint == nil ? Color.accentColor : Color.warn)
+        .foregroundStyle(line.refused ? Color.warn : Color.accentColor)
     }
     .multilineTextAlignment(.center)
     .fixedSize(horizontal: false, vertical: true)
     .padding(.vertical, 16)
   }
 
-  private func preset(_ spec: HotKeySpec, _ title: String) -> some View {
-    Button(title) { coordinator.applyHotKeyPreset(spec) }
-      .disabled(shortcuts == [spec])
-  }
-
   private func start(_ newTarget: Target) {
     guard !recording, canEdit else { return }
     hoveredKey = nil
     target = newTarget
+    capture = ShortcutCapture()
     recordingWindow = NSApp.keyWindow?.windowNumber
     coordinator.suspendHotKeyForRecording()
-    monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+    monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .otherMouseDown]) { event in
       handle(event)
     }
     if monitor == nil { stop() }
@@ -368,98 +417,31 @@ struct HotKeyRecorderCard: View {
 
   private func handle(_ event: NSEvent) -> NSEvent? {
     guard recording, canEdit else { return event }
-    if event.type == .keyDown && event.isARepeat { return nil }
-    let flags = event.modifierFlags.intersection([.control, .option, .shift, .command])
-    let raw = UInt64(event.modifierFlags.rawValue)
-
-    if event.type == .flagsChanged {
-      var modsList: [String] = []
-      if flags.contains(.control) { modsList.append("⌃") }
-      if flags.contains(.option) { modsList.append("⌥") }
-      if flags.contains(.shift) { modsList.append("⇧") }
-      if flags.contains(.command) { modsList.append("⌘") }
-      liveModifiers = modsList
-
-      switch Int(event.keyCode) {
-      case kVK_Function:
-        let fnDown = (raw & CGEventFlags.maskSecondaryFn.rawValue) != 0
-        let otherDown = !flags.isEmpty || event.modifierFlags.contains(.numericPad)
-        if fnDown && !otherDown {
-          hint = nil
-          pendingStandaloneModifier = .fn
-        } else if !fnDown && pendingStandaloneModifier == .fn && !otherDown {
-          pendingStandaloneModifier = .none
-          finish(.fnSpec)
-        } else {
-          pendingStandaloneModifier = .none
-        }
-        return nil
-
-      case kVK_RightOption:
-        let rightOptDown = (raw & Self.deviceRightOptionMask) != 0
-        let leftOptDown = (raw & Self.deviceLeftOptionMask) != 0
-        let otherDown = leftOptDown
-          || !event.modifierFlags.intersection([.command, .control, .shift, .function, .numericPad]).isEmpty
-        if rightOptDown && !otherDown {
-          hint = nil
-          pendingStandaloneModifier = .rightOption
-        } else if !rightOptDown && pendingStandaloneModifier == .rightOption && !otherDown {
-          pendingStandaloneModifier = .none
-          finish(.rightOptionSpec)
-        } else {
-          pendingStandaloneModifier = .none
-        }
-        return nil
-
-      case kVK_RightCommand:
-        let rightCmdDown = (raw & Self.deviceRightCommandMask) != 0
-        let leftCmdDown = (raw & Self.deviceLeftCommandMask) != 0
-        let otherDown = leftCmdDown
-          || !event.modifierFlags.intersection([.option, .control, .shift, .function, .numericPad]).isEmpty
-        if rightCmdDown && !otherDown {
-          hint = nil
-          pendingStandaloneModifier = .rightCommand
-        } else if !rightCmdDown && pendingStandaloneModifier == .rightCommand && !otherDown {
-          pendingStandaloneModifier = .none
-          finish(.rightCommandSpec)
-        } else {
-          pendingStandaloneModifier = .none
-        }
-        return nil
-
-      default:
-        pendingStandaloneModifier = .none
-        return event
-      }
+    let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+    let input: ShortcutCapture.Input
+    switch event.type {
+    case .keyDown:
+      if event.isARepeat { return nil }
+      input = .key(code: event.keyCode, flags: flags)
+    case .flagsChanged:
+      input = .flags(code: event.keyCode, flags: flags)
+    case .otherMouseDown:
+      input = .button(event.buttonNumber, flags: flags)
+    default:
+      return event
     }
-
-    let wasFnHeld = (pendingStandaloneModifier == .fn)
-      || (event.modifierFlags.contains(.function) && !event.modifierFlags.contains(.numericPad))
-    pendingStandaloneModifier = .none
-
-    if event.keyCode == UInt16(kVK_Escape) && flags.isEmpty {
-      stop()
-      return nil
-    }
-    var mods: UInt32 = 0
-    if flags.contains(.control) { mods |= UInt32(controlKey) }
-    if flags.contains(.option) { mods |= UInt32(optionKey) }
-    if flags.contains(.shift) { mods |= UInt32(shiftKey) }
-    if flags.contains(.command) { mods |= UInt32(cmdKey) }
-    let spec = HotKeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: mods)
-    let isShiftOnlyNonFunction = mods == UInt32(shiftKey) && !Self.isFunctionKeyCode(Int(event.keyCode))
-    guard spec.isRecordable && !isShiftOnlyNonFunction else {
-      if isShiftOnlyNonFunction {
-        hint = L("不能仅使用 ⇧ 组合普通按键，请搭配 ⌃、⌥ 或 ⌘", "Shift alone cannot be combined with regular keys. Add ⌃, ⌥, or ⌘.")
-      } else {
-        hint = wasFnHeld
-          ? L("Fn 仅支持单独使用，请使用 ⌃ ⌥ ⇧ ⌘ 录制组合键", "Fn can only be used alone. Use ⌃ ⌥ ⇧ ⌘ to record a key combination.")
-          : L("请按下组合键，或单独按下 Fn、右 ⌥ 或右 ⌘", "Press a key combination, or tap Fn, Right ⌥, or Right ⌘")
-      }
+    let wasHolding = !capture.held.isEmpty
+    let result = capture.handle(input)
+    // A refusal stays until the next try begins.
+    if !wasHolding && !capture.held.isEmpty { hint = nil }
+    switch result {
+    case .listening: break
+    case .cancel: stop()
+    case .record(let spec): finish(spec)
+    case .refuse(let spec):
+      hint = spec.refusalLine
       NSSound.beep()
-      return nil
     }
-    finish(spec)
     return nil
   }
 
@@ -468,9 +450,8 @@ struct HotKeyRecorderCard: View {
       NSEvent.removeMonitor(m)
       monitor = nil
     }
-    pendingStandaloneModifier = .none
-    liveModifiers = []
-    if recording {
+    capture = ShortcutCapture()
+    if target != nil {
       target = nil
       recordingWindow = nil
       hint = nil
@@ -478,27 +459,14 @@ struct HotKeyRecorderCard: View {
     }
   }
 
-  private func refreshSystemShortcutConflict() {
-    systemShortcutConflict = Self.firstSystemConflict(shortcuts, excluding: coordinator.hotKeyConflicts,
-                                                       lookup: HotKeyManager.systemConflictName(for:))
-  }
-
-  static func firstSystemConflict(_ shortcuts: [HotKeySpec], excluding: Set<HotKeySpec>,
-                                  lookup: (HotKeySpec) -> String?) -> (HotKeySpec, String)? {
-    for key in shortcuts where !excluding.contains(key) {
-      if let name = lookup(key) { return (key, name) }
-    }
-    return nil
-  }
-
-  private static func isFunctionKeyCode(_ code: Int) -> Bool {
-    switch code {
-    case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
-         kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12:
-      return true
-    default:
-      return false
-    }
+  private func refreshSystemSettings() {
+    var lookup: (HotKeySpec) -> String? = HotKeyManager.systemConflictName(for:)
+    fnSystemUsage = DictationCoordinator.fnUsage()
+    #if MOMONGA_TESTS
+    if let stand = Self.testSystemName { lookup = stand }
+    if let usage = Self.testFnUsage { fnSystemUsage = usage }
+    #endif
+    systemNames = Dictionary(shortcuts.compactMap { key in lookup(key).map { (key, $0) } }) { first, _ in first }
   }
 }
 

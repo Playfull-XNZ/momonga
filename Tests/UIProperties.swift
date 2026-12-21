@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 import Combine
 import AVFoundation
@@ -1156,16 +1157,7 @@ enum UIProperties {
       }
     }
 
-    let keys = [HotKeySpec.defaultSpec, .fnSpec, .rightOptionSpec, .rightCommandSpec]
-    for mask in 0..<256 {
-      let excluded = Set(keys.indices.filter { mask & (1 << $0) != 0 }.map { keys[$0] })
-      let overlapping = keys.indices.filter { mask & (16 << $0) != 0 }.map { keys[$0] }
-      let hit = HotKeyRecorderCard.firstSystemConflict(keys, excluding: excluded) { key in
-        precondition(!excluded.contains(key))
-        return overlapping.contains(key) ? "reserved" : nil
-      }
-      precondition(hit?.0 == overlapping.first { !excluded.contains($0) })
-    }
+    shortcutWarnings()
 
     let disabled = Settings()
     disabled.settings.dictationEnabled = false
@@ -2091,6 +2083,60 @@ enum UIProperties {
         let cached = measure(5_000) { index.read(records, query: query).count }
         precondition(reference.0 == cached.0 && cold.0 == cached.0)
         print("history \(count), search \(query != ""): baseline \(reference.1) ns, cold \(cold.1) ns, unchanged \(cached.1) ns")
+      }
+    }
+  }
+
+  /// At most one line under the shortcut card, the first that applies: a key in use (said by the
+  /// guidance instead), a macOS shortcut, a key that stops doing its job, ⇧ switching 中/英, the 🌐 key
+  /// and a mouse button that keeps its job. F13–F20 and modifier keys say nothing on their own.
+  private static func shortcutWarnings() {
+    func key(_ code: Int, _ modifiers: Int = 0, fn: Bool = false) -> HotKeySpec {
+      HotKeySpec(.key(UInt32(code)), carbonModifiers: UInt32(modifiers), fn: fn)
+    }
+    let home = key(kVK_Home), shiftA = key(kVK_ANSI_A, shiftKey), leftShift = HotKeySpec(.modifiers([.leftShift]))
+    let rightShift = HotKeySpec(.modifiers([.rightShift])), back = HotKeySpec(.mouse(3)), space = key(kVK_Space, controlKey)
+    func first(_ keys: [HotKeySpec], inUse: Set<HotKeySpec> = [], system: [HotKeySpec: String] = [:], fnUsage: Int = 0,
+               shift: Set<ModifierKey> = [.leftShift, .rightShift]) -> ShortcutWarning? {
+      ShortcutWarning.first(keys, inUse: inUse, systemName: { system[$0] }, fnUsage: fnUsage) { shift.contains($0) }
+    }
+    let all = [space, home, leftShift, .fnSpec, back]
+    precondition(first(all, inUse: [back], system: [space: "x"], fnUsage: 2) == .inUse)
+    precondition(first(all, system: [space: "x"], fnUsage: 2) == .system(space, "x"))
+    precondition(first(all, fnUsage: 2) == .replacesKey(home))
+    precondition(first(Array(all.dropFirst(2)), fnUsage: 2) == .shiftSwitches(leftShift))
+    precondition(first(Array(all.dropFirst(2)), fnUsage: 2, shift: [.rightShift]) == .globe)
+    precondition(first([.fnSpec, back], fnUsage: 0) == .mouse)
+    precondition(first([rightShift], shift: [.leftShift]) == nil && first([rightShift]) == .shiftSwitches(rightShift))
+    // Quiet ones: F13–F20, modifier keys, combinations with ⌃ ⌥ ⌘, Fn + key, Fn when 🌐 does nothing.
+    let quiet = [key(kVK_F13), key(kVK_F20), .rightOptionSpec, HotKeySpec(.modifiers([.leftCommand, .leftOption])),
+                 HotKeySpec(.modifiers([.leftShift, .rightShift])), .defaultSpec, key(kVK_ANSI_J, fn: true), .fnSpec,
+                 key(kVK_Home, cmdKey), key(kVK_F5)]
+    for keys in quiet.map({ [$0] }) + [quiet] { precondition(first(keys) == nil, "\(keys)") }
+    // What each kind of key does on its own.
+    for typing in [home, shiftA, key(kVK_ANSI_KeypadPlus), key(kVK_ForwardDelete), key(kVK_UpArrow), key(kVK_ANSI_Slash),
+                   key(kVK_PageDown), key(kVK_Space, shiftKey)] {
+      precondition(first([typing]) == .replacesKey(typing), typing.displayString)
+    }
+    precondition(ShortcutWarning.inUse.text == nil)
+    precondition(ShortcutWarning.system(space, "x").opensKeyboardSettings && ShortcutWarning.globe.opensKeyboardSettings)
+    precondition(!ShortcutWarning.mouse.opensKeyboardSettings && !ShortcutWarning.replacesKey(home).opensKeyboardSettings)
+    let english = L10n.shared.isEnglish
+    defer { L10n.shared.apply(preference: english ? .en : .zhHans) }
+    let lines: [(ShortcutWarning, String, String)] = [
+      (.system(space, L("系统切换输入法", "macOS Input Source Switching")), "⌃空格 与系统切换输入法冲突", "⌃Space is also macOS Input Source Switching"),
+      (.replacesKey(home), "按 Home 会开始听写，不再执行原来的功能", "Pressing Home starts dictation instead of its usual action."),
+      (.shiftSwitches(leftShift), "用小飞鼠打字时，单按 左⇧ 也会切换中/英", "When typing with Momonga, tapping L⇧ also switches Chinese/English."),
+      (.globe, "把系统 🌐 键设为“不执行任何操作”可避免冲突", "Set the 🌐 key to Do Nothing to avoid conflicts"),
+      (.mouse, "这个鼠标键原来的功能也会照常触发", "This mouse button still does its usual action, too."),
+    ]
+    for (preference, chinese) in [(AppLanguage.zhHans, true), (.en, false)] {
+      L10n.shared.apply(preference: preference)
+      for (warning, zh, en) in lines {
+        // The system name is looked up in the current language too.
+        let current: ShortcutWarning
+        if case .system(let spec, _) = warning { current = .system(spec, L("系统切换输入法", "macOS Input Source Switching")) } else { current = warning }
+        precondition(current.text == (chinese ? zh : en), current.text ?? "")
       }
     }
   }

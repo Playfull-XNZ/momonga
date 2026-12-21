@@ -76,18 +76,6 @@ extension Font {
 
 // MARK: - Model presentation helpers (UI-only vocabulary)
 
-extension HotKeySpec {
-  var keyParts: [String] {
-    var parts: [String] = []
-    if (carbonModifiers & UInt32(controlKey)) != 0 { parts.append("⌃") }
-    if (carbonModifiers & UInt32(optionKey)) != 0 { parts.append("⌥") }
-    if (carbonModifiers & UInt32(shiftKey)) != 0 { parts.append("⇧") }
-    if (carbonModifiers & UInt32(cmdKey)) != 0 { parts.append("⌘") }
-    parts.append(Self.keyName(for: keyCode))
-    return parts
-  }
-}
-
 extension PolishMode {
   var shortTitle: String {
     switch self {

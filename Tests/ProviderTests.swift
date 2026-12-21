@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
 import os
 import zlib
@@ -643,43 +644,25 @@ enum ProviderTests {
     }
   }
 
+  // Right ⌥ and right ⌘ used to be hold-only. They follow the trigger mode now, like every shortcut.
   private static func verifyRightModifiers() throws {
     var settings = AppSettings()
     settings.triggerMode = .toggle
     for key in [HotKeySpec.rightCommandSpec, .rightOptionSpec] {
       settings.hotKey = key
-      precondition(settings.effectiveTrigger(for: key) == .hold)
       let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-      precondition(decoded.onlyHoldShortcuts && decoded.effectiveTrigger(for: key) == .hold)
-      precondition(decoded.triggerMode == .toggle)
+      precondition(decoded.hotKeys == [key] && decoded.triggerMode == .toggle)
+      var router = HotKeyRouter()
+      precondition(router.register([key]) { _, _ in preconditionFailure("Modifiers never use Carbon") }.isEmpty)
+      let flags = CGEventFlags(rawValue: key == .rightCommandSpec ? CGEventFlags.maskCommand.rawValue | 0x10
+                                                                    : CGEventFlags.maskAlternate.rawValue | 0x40)
+      precondition(router.update(flags: flags, now: 1, keyIdle: 30, source: .event).isEmpty)
+      let tap = router.update(flags: [], now: 1.1, keyIdle: 30, source: .event)
+      precondition(tap == [.press(key, 1), .release(key, 1.1)])
+      var session = DictationShortcutSession.idle
+      precondition(session.press(key, mode: decoded.triggerMode, now: 1) == .start)
+      precondition(session.release(key, now: 1.1, hasText: false, cancelled: false) == .lock && session.handsFree)
     }
-    settings.hotKey = .fnSpec
-    precondition(settings.effectiveTrigger(for: .fnSpec) == .toggle)
-    settings.hotKey = .defaultSpec
-    precondition(settings.effectiveTrigger(for: .defaultSpec) == .toggle)
-
-    var gesture = RightModifierGesture()
-    func update(_ time: TimeInterval, held: Bool = true, flags: Bool = false,
-                idle: TimeInterval = 30) -> RightModifierGesture.Action {
-      gesture.update(held: held, otherFlags: flags, now: time, keyIdle: idle)
-    }
-    precondition(update(0) == .none)
-    precondition(update(0.15, held: false) == .none)
-    precondition(update(1.0) == .none)
-    precondition(update(1.2, idle: 0.01) == .none)
-    precondition(update(1.5) == .none)
-    precondition(update(1.6, held: false) == .none)
-    precondition(update(2.0) == .none)
-    precondition(update(2.299) == .none)
-    precondition(update(2.31) == .press)
-    precondition(update(2.6, idle: 0.1) == .cancel)
-    precondition(update(2.7, held: false) == .none)
-    precondition(update(3.0, flags: true) == .none)
-    precondition(update(3.5) == .none)
-    precondition(update(3.6, held: false) == .none)
-    precondition(update(4.0) == .none)
-    precondition(update(4.31) == .press)
-    precondition(update(4.8, held: false) == .release)
   }
 
   private static func verifyDictationVocabulary() throws {

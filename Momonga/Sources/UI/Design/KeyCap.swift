@@ -50,6 +50,13 @@ struct KeyCap: View {
 
   private var isDark: Bool { scheme == .dark }
 
+  /// 左⌘ or R⌥: one side's modifier, drawn with its side in the corner when large.
+  private var sided: (side: String, symbol: String)? {
+    guard label.count == 2, let side = label.first, let symbol = label.last,
+          "左右LR".contains(side), "⌃⌥⇧⌘".contains(symbol) else { return nil }
+    return (String(side), String(symbol))
+  }
+
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: size.radius, style: .continuous)
     Group {
@@ -68,16 +75,15 @@ struct KeyCap: View {
         }
         .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color.black.opacity(0.74))
         .frame(width: size.side, height: size.side)
-      } else if (label == "右⌥" || label == "右⌘" || label == "R⌥" || label == "R⌘") && size == .large {
-        let symbol = (label == "右⌥" || label == "R⌥") ? "⌥" : "⌘"
+      } else if let sided, size == .large {
         ZStack {
-          Text(L("右", "R"))
+          Text(sided.side)
             .font(.system(size: 10, weight: .medium, design: .rounded))
             .foregroundStyle(isDark ? Color.white.opacity(0.58) : Color.black.opacity(0.48))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             .padding(.top, 7)
             .padding(.trailing, 8.5)
-          Text(symbol)
+          Text(sided.symbol)
             .font(.system(size: 20, weight: .regular, design: .rounded))
             .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color.black.opacity(0.76))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
