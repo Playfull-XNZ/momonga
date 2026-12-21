@@ -2,11 +2,14 @@
 """The parallel replay and the report of Tests/NovaEval/run.sh.
 
   harness.py replay --bin B --root R --shared S --data D --work W --out O --jobs N --limit L
-                    --title T --note NOTE -- REPLAY_OPTIONS...
+                    [--splits "eval0 ..."] --title T --note NOTE -- REPLAY_OPTIONS...
       Types D's sentences with nova-eval's rime_replay B in N processes at once, each in its own
       copy of the deployed Rime folder R, and writes O/out.tsv (id<TAB>first candidate, for
       nova-eval's scorer), O/times.tsv (id<TAB>seconds since the previous answer<TAB>1 for a
-      process's first answer, which includes its start) and O/meta.json.
+      process's first answer, which includes its start) and O/meta.json. With --splits, only
+      those values of D's split column, added to the answers O already has.
+  harness.py merge --data D NEW INTO
+      Adds NEW's rows to INTO's, by id (the first column), in D's order.
   harness.py report --nova NOVA --dist DIST SETUP...
       Scores each DIST/SETUP/out.tsv with the functions of NOVA/nova_eval/score.py, also by
       sentence length, and writes DIST/SETUP/results.tsv, DIST/summary.md and DIST/summary.json.
@@ -57,9 +60,20 @@ def replay(a):
     with open(a.data, encoding="utf-8", newline="") as f:
         lines = f.read().split("\n")
     header, rows = lines[0], [line for line in lines[1:] if line]
+    order = [row.split("\t", 1)[0] for row in rows]
+    if a.splits:
+        column, wanted = header.split("\t").index("split"), set(a.splits.split())
+        rows = [row for row in rows if row.split("\t")[column] in wanted]
     if a.limit > 0:
         rows = rows[:a.limit]
     options = a.options[1:] if a.options[:1] == ["--"] else a.options
+    meta_path = os.path.join(a.out, "meta.json")
+    earlier = None
+    if a.splits and os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            earlier = json.load(f)
+        if earlier["options"] != options:
+            sys.exit(f"{a.out} has answers typed with {' '.join(earlier['options'])}")
     jobs = max(1, min(a.jobs, len(rows)))
     shards = []
     for k in range(jobs):
@@ -119,6 +133,9 @@ def replay(a):
                     message = line.split("] ", 1)[-1].strip()
                     errors[message] = errors.get(message, 0) + 1
     os.makedirs(a.out, exist_ok=True)
+    if earlier:
+        for count, message in read_tsv(os.path.join(a.out, "errors.txt")):
+            errors[message] = errors.get(message, 0) + int(count)
     with open(os.path.join(a.out, "errors.txt"), "w", encoding="utf-8") as f:
         for message, count in sorted(errors.items(), key=lambda item: -item[1]):
             f.write(f"{count}\t{message}\n")
@@ -130,17 +147,41 @@ def replay(a):
     if failed or missing:
         print(f"{len(missing)} sentences have no answer", file=sys.stderr)
         sys.exit(1)
-    with open(os.path.join(a.out, "out.tsv"), "w", encoding="utf-8") as f:
-        f.writelines(f"{sid}\t{answers[sid][0]}\n" for sid in ids)
-    with open(os.path.join(a.out, "times.tsv"), "w", encoding="utf-8") as f:
-        f.writelines(f"{sid}\t{answers[sid][1]:.4f}\t{int(answers[sid][2])}\n" for sid in ids)
-    meta = {"title": a.title, "note": a.note, "options": options, "jobs": jobs, "sentences": len(ids),
+    lines = {"out.tsv": {sid: f"{sid}\t{answers[sid][0]}\n" for sid in ids},
+             "times.tsv": {sid: f"{sid}\t{answers[sid][1]:.4f}\t{int(answers[sid][2])}\n" for sid in ids}}
+    for name, new in lines.items():
+        merge_lines(order, os.path.join(a.out, name), new, keep=earlier is not None)
+    part = {"splits": a.splits or "all", "sentences": len(ids), "jobs": jobs, "note": a.note,
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
-            "wall_seconds": round(wall, 1), "load": [round(load, 1), round(os.getloadavg()[0], 1)],
-            "librime_errors": sum(errors.values())}
-    with open(os.path.join(a.out, "meta.json"), "w", encoding="utf-8") as f:
+            "wall_seconds": round(wall, 1), "load": [round(load, 1), round(os.getloadavg()[0], 1)]}
+    parts = (earlier.get("parts", []) if earlier else []) + [part]
+    with open(os.path.join(a.out, "out.tsv"), encoding="utf-8") as f:
+        typed = sum(1 for line in f if line.strip())
+    meta = {"title": a.title, "note": a.note, "options": options, "jobs": jobs, "sentences": typed,
+            "started": parts[0]["started"], "wall_seconds": round(sum(p["wall_seconds"] for p in parts), 1),
+            "load": [x for p in parts for x in p["load"]], "librime_errors": sum(errors.values()), "parts": parts}
+    with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
-    print(f"{len(ids)} sentences in {wall:.0f} s with {jobs} processes")
+    print(f"{len(ids)} sentences in {wall:.0f} s with {jobs} processes; {typed} typed in all")
+
+
+def merge_lines(order, path, new, keep):
+    """Writes path with new's lines and, if keep, the lines it had for other ids, in data order."""
+    lines = {}
+    if keep and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = {line.split("\t", 1)[0]: line for line in f if line.strip()}
+    lines.update(new)
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines[sid] for sid in order if sid in lines)
+
+
+def merge(a):
+    with open(a.data, encoding="utf-8") as f:
+        order = [line.split("\t", 1)[0] for line in f.read().split("\n")[1:] if line]
+    with open(a.new, encoding="utf-8") as f:
+        new = {line.split("\t", 1)[0]: line for line in f if line.strip()}
+    merge_lines(order, a.into, new, keep=True)
 
 
 def load_scorer(nova):
@@ -211,7 +252,8 @@ def report(a):
             load = None
             if os.path.exists(load_path):
                 with open(load_path, encoding="utf-8") as f:
-                    load = " to ".join(line.split()[1] for line in f if line.strip())
+                    loads = [float(line.split()[1]) for line in f if line.strip()]
+                load = f"{min(loads):.1f}–{max(loads):.1f}" if loads else None
             result["typing"] = {"n": len(timed), "load": load, "mean_ms": statistics.mean(totals),
                                 "median_ms": statistics.median(totals),
                                 "p90_ms": totals[int(0.9 * (len(totals) - 1))],
@@ -276,9 +318,10 @@ def report(a):
     out += ["", "## Runs", ""]
     for s in setups:
         m = s["meta"]
-        load = m.get("load", [])
-        out.append(f"- {s['name']}: {' '.join(m['options'])}; {m['sentences']} sentences, {m['jobs']} processes, "
-                   f"{m['wall_seconds']:.0f} s from {m['started']}, load {' to '.join(map(str, load))}; "
+        load = m.get("load") or [0]
+        parts = f" in {len(m['parts'])} parts" if len(m.get("parts", [])) > 1 else ""
+        out.append(f"- {s['name']}: {' '.join(m['options'])}; {m['sentences']} sentences{parts}, {m['jobs']} processes, "
+                   f"{m['wall_seconds']:.0f} s from {m['started']}, load {min(load):.1f}–{max(load):.1f}; "
                    f"librime errors: {m['librime_errors']}; {m.get('note', '')}")
         if "typing" in s:
             out.append(f"  - timing: {s['typing']['n']} sentences, load {s['typing'].get('load', '?')}")
@@ -295,8 +338,14 @@ def main():
         p.add_argument("--" + name, required=True)
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--splits", default="")
     p.add_argument("options", nargs=argparse.REMAINDER)
     p.set_defaults(run=replay)
+    p = sub.add_parser("merge")
+    p.add_argument("--data", required=True)
+    p.add_argument("new")
+    p.add_argument("into")
+    p.set_defaults(run=merge)
     p = sub.add_parser("report")
     p.add_argument("--nova", required=True)
     p.add_argument("--dist", required=True)

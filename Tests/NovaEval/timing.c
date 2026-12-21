@@ -6,7 +6,8 @@
 //
 // Types every EVERYth sentence of DATA (nova-eval.tsv), the keys from the zrm or pinyin column,
 // pinyin without separators as rime_replay types it by default. Nothing is committed, so the
-// user dictionary learns nothing. Prints for each sentence:
+// user dictionary learns nothing. A first, untimed sentence brings the dictionaries and the
+// grammar model into memory, as the input method's read-ahead does. Prints for each sentence:
 //   id<TAB>milliseconds for all its keys<TAB>milliseconds for the slowest key<TAB>first candidate
 #include <rime_api.h>
 #include <stdio.h>
@@ -65,6 +66,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Couldn't open a session with %s\n", argv[3]);
     return 1;
   }
+  for (const char *c = "zhegeshurufayongqilaizenmeyang"; *c; ++c) api->process_key(session, *c, 0);
+  RIME_STRUCT(RimeContext, warm);
+  if (api->get_context(session, &warm)) api->free_context(&warm);
   for (long row = 0; fgets(line, sizeof line, data); ++row) {
     line[strcspn(line, "\r\n")] = 0;
     if (row % every || split(line, fields, 16) < columns) continue;

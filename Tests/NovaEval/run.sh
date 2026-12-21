@@ -21,9 +21,12 @@
 # (each sentence, right or wrong, with its time), timing.tsv and the scorer's own output.
 #   MOMONGA_STAGE     take librime from this stage (default: dist/stage when it is built, else
 #                     the pinned Squirrel runtime the build takes it from)
-#   NOVA_EVAL_JOBS    sessions at once (default 4)
+#   NOVA_EVAL_JOBS    sessions at once (default 2)
+#   NOVA_EVAL_SPLITS  only these values of nova-eval's split column, e.g. "eval0", added to the
+#                     answers the setup already has: each split has a quarter of every domain
 #   NOVA_EVAL_LIMIT   only the first N sentences
 #   NOVA_EVAL_EVERY   also time every Nth sentence the way the input method types (default 8, 0: off)
+#   NOVA_EVAL_TIMING_ONLY=1  only time again, keeping the setup's answers
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 order=(wanxiang-gram wanxiang ice nova-a wanxiang-gram-zrm wanxiang-gram-sep)
@@ -50,7 +53,8 @@ fi
 for setup in "${setups[@]}"; do
   [[ " ${order[*]} " == *" $setup "* ]] || { echo "Unknown setup $setup" >&2; exit 2; }
 done
-jobs="${NOVA_EVAL_JOBS:-4}" limit="${NOVA_EVAL_LIMIT:-0}" every="${NOVA_EVAL_EVERY:-8}"
+jobs="${NOVA_EVAL_JOBS:-2}" limit="${NOVA_EVAL_LIMIT:-0}" every="${NOVA_EVAL_EVERY:-8}"
+splits="${NOVA_EVAL_SPLITS:-}" timing_only="${NOVA_EVAL_TIMING_ONLY:-0}"
 # The app's sources need the SwiftUI macro plugin, which CLT for macOS 27 lacks (as in team-test.sh).
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 [[ -n "${SDKROOT:-}" || ! -d "$sdk" ]] || export SDKROOT="$sdk"
@@ -75,7 +79,10 @@ if [[ ! -d "$nova" ]]; then
 fi
 (cd "$nova" && shasum -a 256 -c --quiet <<< "$nova_files") || { echo "nova-eval differs from the pinned files" >&2; exit 1; }
 summary() {
-  python3 -I -B Tests/NovaEval/harness.py report --nova "$nova" --dist "$dist" "${setups[@]}"
+  local done=()
+  for setup in "${setups[@]}"; do [[ ! -f "$dist/$setup/meta.json" ]] || done+=("$setup"); done
+  [[ ${#done[@]} -gt 0 ]] || { echo "No answers in $dist yet" >&2; exit 1; }
+  python3 -I -B Tests/NovaEval/harness.py report --nova "$nova" --dist "$dist" "${done[@]}"
   echo "Results: $dist"
 }
 if [[ $report == 1 ]]; then summary; exit; fi
@@ -161,8 +168,10 @@ fi
 
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
 mkdir -p "$HOME" "$TMPDIR" "$dist"
-data="$nova/data/nova-eval.tsv" timed="$nova/data/nova-eval.tsv"
-if [[ "$limit" -gt 0 ]]; then timed="$work/first.tsv"; head -n "$((limit + 1))" "$data" > "$timed"; fi
+data="$nova/data/nova-eval.tsv" timed="$work/timed.tsv"
+# The sentences timed: those typed, then every NOVA_EVAL_EVERYth of them.
+awk -F '\t' -v splits=" $splits " -v limit="$limit" 'NR == 1 { print; next }
+  (splits == "  " || index(splits, " " $2 " ")) && (limit == 0 || n++ < limit)' "$data" > "$timed"
 deployed=" "
 for setup in "${setups[@]}"; do
   sep=none
@@ -183,19 +192,28 @@ for setup in "${setups[@]}"; do
     grep -E '^[EF][0-9]' "$work/deploy-$root.log" >&2 || true
     deployed+="$root "
   fi
-  rm -rf "${dist:?}/$setup"
-  python3 -I -B Tests/NovaEval/harness.py replay --bin "$work/rime_replay" --root "$work/roots/$root" \
-    --shared "$shared" --data "$data" --work "$work/run-$setup" --out "$dist/$setup" --jobs "$jobs" \
-    --limit "$limit" --title "$title" --note "$note" -- --schema "$schema" --keys "$keys" --sep "$sep"
-  python3 -I -B "$nova/nova_eval/score.py" --data "$data" "$dist/$setup/out.tsv" > "$dist/$setup/score.txt"
-  python3 -I -B "$nova/nova_eval/score.py" --strict --data "$data" "$dist/$setup/out.tsv" > "$dist/$setup/score-strict.txt"
+  if [[ "$timing_only" == 1 ]]; then
+    [[ -f "$dist/$setup/meta.json" ]] || { echo "$setup has no answers yet, so no timing" >&2; continue; }
+    mkdir -p "$work/run-$setup/shard-0"
+    cp -Rpc "$work/roots/$root" "$work/run-$setup/shard-0/user"
+  else
+    [[ -n "$splits" ]] || rm -rf "${dist:?}/$setup"
+    python3 -I -B Tests/NovaEval/harness.py replay --bin "$work/rime_replay" --root "$work/roots/$root" \
+      --shared "$shared" --data "$data" --work "$work/run-$setup" --out "$dist/$setup" --jobs "$jobs" \
+      --limit "$limit" --splits "$splits" --title "$title" --note "$note" \
+      -- --schema "$schema" --keys "$keys" --sep "$sep"
+    python3 -I -B "$nova/nova_eval/score.py" --data "$data" "$dist/$setup/out.tsv" > "$dist/$setup/score.txt"
+    python3 -I -B "$nova/nova_eval/score.py" --strict --data "$data" "$dist/$setup/out.tsv" > "$dist/$setup/score-strict.txt"
+  fi
   if [[ "$every" -gt 0 && "$sep" == none ]]; then
     # One process for a minute or so, at the priority the input method has, so it measures what
     # a user waits for. In a used copy: the replay committed nothing, so its user dictionary is empty.
-    sysctl -n vm.loadavg > "$dist/$setup/timing-load.txt"
-    "$work/timing" "$work/run-$setup/shard-0/user" "$shared" "$schema" "$timed" "$keys" "$every" \
-      > "$dist/$setup/timing.tsv" 2> "$work/timing-$setup.log" || { cat "$work/timing-$setup.log" >&2; exit 1; }
+    if [[ -z "$splits" ]]; then rm -f "$dist/$setup/timing-load.txt" "$dist/$setup/timing.tsv"; fi
     sysctl -n vm.loadavg >> "$dist/$setup/timing-load.txt"
+    "$work/timing" "$work/run-$setup/shard-0/user" "$shared" "$schema" "$timed" "$keys" "$every" \
+      > "$work/timing.tsv" 2> "$work/timing-$setup.log" || { cat "$work/timing-$setup.log" >&2; exit 1; }
+    sysctl -n vm.loadavg >> "$dist/$setup/timing-load.txt"
+    python3 -I -B Tests/NovaEval/harness.py merge --data "$data" "$work/timing.tsv" "$dist/$setup/timing.tsv"
   fi
   rm -rf "$work/run-$setup"
 done
