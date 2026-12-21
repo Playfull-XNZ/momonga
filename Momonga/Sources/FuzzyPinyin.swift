@@ -3,7 +3,7 @@ import Foundation
 /// Compiled by Rime alongside the scheme's exact spellings and abbreviations.
 enum FuzzyPinyinPair: String, CaseIterable, Sendable, Codable {
   case z = "z ↔ zh", c = "c ↔ ch", s = "s ↔ sh"
-  case n = "n ↔ l", f = "f ↔ h"
+  case n = "n ↔ l", f = "f ↔ h", r = "r ↔ l"
   case an = "an ↔ ang", en = "en ↔ eng", inIng = "in ↔ ing"
 
   static let recommended: Set<Self> = [.z, .c, .s, .an, .en, .inIng]
@@ -16,6 +16,7 @@ enum FuzzyPinyinPair: String, CaseIterable, Sendable, Codable {
     case .s: return Self.initial("s", "sh")
     case .n: return Self.initial("n", "l")
     case .f: return Self.initial("f", "h")
+    case .r: return Self.initial("r", "l")
     case .an: return Self.final("an")
     case .en: return Self.final("en")
     case .inIng: return Self.final("in")

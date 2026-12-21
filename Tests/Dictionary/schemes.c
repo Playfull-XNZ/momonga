@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
       && check_word(api, session, "wuanxiang", argv[3])
       && check_word(api, session, "zhongguo", "中国");
     const char *examples[][2] = {{"zongguo", "中国"}, {"cifan", "吃饭"}, {"chihan", "吃饭"},
-                                  {"sanshen", "上升"}, {"lihao", "你好"}, {"sengling", "森林"}};
+                                  {"sanshen", "上升"}, {"lihao", "你好"}, {"sengling", "森林"}, {"len", "人"}};
     for (size_t i = 0; ok && i < sizeof examples / sizeof examples[0]; ++i) {
       if (enabled) {
         ok = check_word(api, session, examples[i][0], examples[i][1]);

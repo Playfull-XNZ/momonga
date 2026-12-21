@@ -55,6 +55,7 @@ YAML
   printf '%s\n' '---' "name: $1" 'version: "1"' 'import_tables: [personal]' '...' > "user/$1.dict.yaml"
   printf '%s\twan xiang\t1000\n' "$2" >> "user/$1.dict.yaml"
   printf '中国\tzhong guo\t1000\n吃饭\tchi fan\t1000\n上升\tshang sheng\t1000\n你好\tni hao\t1000\n森林\tsen lin\t1000\n' >> "user/$1.dict.yaml"
+  printf '人\tren\t1000\n' >> "user/$1.dict.yaml"
 }
 
 # Different words for the same input expose stale dictionaries after switching.

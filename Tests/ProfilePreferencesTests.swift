@@ -82,14 +82,18 @@ enum ProfilePreferencesTests {
         let untouched = Profile.applying(scheme, to: original)
         precondition(untouched == original)
       }
+      // r ↔ l stays on each Mac: 1.x doesn't know its key.
       let pairs = FuzzyPinyinPair.allCases
+      var kept = local
+      kept.fuzzyPinyin = [.r]
       for mask in 0..<(1 << pairs.count) {
         source.fuzzyPinyin = Set(pairs.indices.filter { mask & (1 << $0) != 0 }.map { pairs[$0] })
         let values = Profile.values(source)
         let restored = Profile.applying(values, to: local)
-        precondition(restored.fuzzyPinyin == source.fuzzyPinyin)
+        precondition(restored.fuzzyPinyin == source.fuzzyPinyin.subtracting([.r]))
         let repeated = Profile.applying(values, to: restored)
         precondition(repeated == restored)
+        precondition(Profile.applying(values, to: kept).fuzzyPinyin == restored.fuzzyPinyin.union([.r]))
       }
       source.canEditFuzzyPinyin = false
       precondition(!Profile.values(source).keys.contains { $0.contains(".fuzzy.") })
@@ -121,7 +125,8 @@ enum ProfilePreferencesTests {
       "appearance.fontFace": "private-font", "appearance.fontPoint": "29", "appearance.mode": "unknown",
       "appearance.capsuleHeight": "21", "appearance.capsuleWidth": "601",
       "keys.pageSize": "9", "keys.capsLockAction": "invalid", "keys.shiftLAction": "clear\n",
-      "ice.enableCorrection": "true", "bundled.emojiEnabled": "false", "ice.fuzzy.z": "yes",
+      // *.fuzzy.r would stop 1.x Macs from syncing, so it isn't shared.
+      "ice.enableCorrection": "true", "bundled.emojiEnabled": "false", "ice.fuzzy.z": "yes", "wanxiang.fuzzy.r": "true",
       "wanxiang.userDictGuardMinCommits": "11", "wanxiang.emojiEnabled": "1", "ice.pagingKeyPreset": "brackets",
       "appearance.future": "on",
     ]

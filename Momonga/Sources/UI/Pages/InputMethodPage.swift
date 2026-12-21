@@ -599,7 +599,7 @@ struct FuzzyPinyinRow: View {
           .controlSize(.small)
           .popover(isPresented: $showingPairs, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 14) {
-              group(L("声母", "Initials"), [.z, .c, .s, .n, .f])
+              group(L("声母", "Initials"), [.z, .c, .s, .n, .f, .r])
               Divider()
               group(L("韵母", "Finals"), [.an, .en, .inIng])
             }
