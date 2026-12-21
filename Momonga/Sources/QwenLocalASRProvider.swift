@@ -1186,9 +1186,9 @@ final class LocalASRWorker {
     }
   }
 
-  /// The longest to wait for a recording's text: two minutes plus its own length (16 kHz, 16-bit
-  /// mono). An M4 takes about two and a half minutes for ten minutes of speech, and slower Macs
-  /// take longer; giving up on them would lose the whole recording.
+  /// The longest to wait for the text of some audio: two minutes plus its own length (16 kHz, 16-bit
+  /// mono). An M4 needs about a tenth of that length; giving up on a slower or busier Mac would
+  /// lose what was said.
   static func patience(audioBytes: Int) -> TimeInterval { 120 + Double(audioBytes) / 32_000 }
 
   func transcribe(_ file: URL, context: String, request: LocalASRRequest,
@@ -1441,6 +1441,56 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
 
 // MARK: - ASR Session Adapter
 
+/// Cuts a long recording at pauses into pieces of about half a minute (16 kHz, 16-bit mono). Given
+/// minutes of speech at once, every on-device model left sentences out, and Qwen3-ASR sometimes
+/// repeated itself without end. Of 30, 45 and 60 seconds, 30 lost the least.
+enum SpeechPieces {
+  /// Bytes in a second of audio.
+  static let second = 32_000
+  /// A piece ends within `search` seconds of `length`, at the quietest moment there. What is left
+  /// is cut again only when it is longer than `longest`, so no piece is just a few words.
+  static let length = 30, search = 6, longest = 45
+
+  static func cut(_ pcm: Data) -> [Data] {
+    var pieces: [Data] = []
+    var rest = pcm
+    while rest.count > longest * second {
+      let end = quietest(rest, from: (length - search) * second, to: (length + search) * second)
+      pieces.append(Data(rest.prefix(end)))
+      rest = Data(rest.dropFirst(end))
+    }
+    return pieces + [rest]
+  }
+
+  /// The middle of the quietest 0.3 s between two offsets, on a sample boundary.
+  private static func quietest(_ pcm: Data, from start: Int, to end: Int) -> Int {
+    let frame = 960 // 30 ms
+    let energy = pcm.withUnsafeBytes { raw in
+      stride(from: start, to: end, by: frame).map { offset in
+        stride(from: offset, to: offset + frame, by: 2).reduce(0.0) { sum, at in
+          let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: Int16.self)))
+          return sum + sample * sample
+        }
+      }
+    }
+    let quiet = (0...(energy.count - 10)).min { energy[$0..<$0 + 10].reduce(0, +) < energy[$1..<$1 + 10].reduce(0, +) }!
+    return start + (quiet + 5) * frame
+  }
+
+  /// Recognizes the pieces in order and joins their text. After each piece but the last, `report`
+  /// gets the text so far.
+  static func recognize(_ pcm: Data, report: (String) -> Void,
+                        piece: (Data) async throws -> String) async throws -> String {
+    let pieces = cut(pcm)
+    var text = ""
+    for (index, audio) in pieces.enumerated() {
+      text = ASRTranscript.joinSegment(text, try await piece(audio))
+      if index + 1 < pieces.count { report(text) }
+    }
+    return text
+  }
+}
+
 final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
   private let settings: AppSettings
@@ -1502,6 +1552,11 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     }
     guard !pcm.isEmpty else { return ASRResult(text: "") }
 
+    // The text so far is reported as a draft, so a failure later on doesn't lose it.
+    return ASRResult(text: try await SpeechPieces.recognize(pcm, report: { onPartialText?($0) }) { try await transcribe($0) })
+  }
+
+  private func transcribe(_ pcm: Data) async throws -> String {
     try request.check()
     let tmpURL = try LocalASRAudio.write(WAVEncoder.encode(pcm16Mono: pcm))
     defer { _ = unlink(tmpURL.path) }
@@ -1513,7 +1568,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     if lock.withLock({ cancelled }) || Task.isCancelled {
       throw CancellationError()
     }
-    return ASRResult(text: text)
+    return text
   }
 
   func cancel() {

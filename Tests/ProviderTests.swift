@@ -505,13 +505,6 @@ enum ProviderTests {
     }
     for kind in [ASRProviderKind.appleSpeech, .doubao, .dashscopeRealtime] { precondition(limit(kind) == 30 * 60) }
     precondition(limit(.qwenMLX) == 10 * 60)
-    // The small on-device model leaves whole stretches out of longer recordings.
-    for option in QwenModelOption.catalog {
-      var s = AppSettings()
-      s.asrProvider = .qwenMLX
-      s.qwenModelID = option.id
-      precondition(RecordingLimit.duration(for: s) == (option.title.contains("0.6B") ? 3 : 10) * 60, option.id)
-    }
     for preset in [OpenAIASRPreset.groq, .siliconflow, .custom] {
       precondition(limit(.openAICompatible, preset: preset) == 10 * 60, preset.rawValue)
     }

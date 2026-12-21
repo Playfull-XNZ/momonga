@@ -9,6 +9,68 @@ struct LocalASRTests {
     } catch {}
   }
 
+  /// A long recording is cut inside its pauses, loses nothing, and its text is joined in order.
+  static func checkPieces() async throws {
+    let second = SpeechPieces.second
+    // Loud speech with half-second pauses at these times, and silence nowhere else.
+    func recording(seconds: Int, pauses: [Double]) -> Data {
+      var pcm = Data(count: seconds * second)
+      pcm.withUnsafeMutableBytes { raw in
+        let samples = raw.bindMemory(to: Int16.self)
+        for i in samples.indices {
+          let time = Double(i) / 16_000
+          let quiet = pauses.contains { time >= $0 && time < $0 + 0.5 }
+          samples[i] = Int16(quiet ? (i % 7) * 3 : (i * 7919) % 16_000 - 8_000).littleEndian
+        }
+      }
+      return pcm
+    }
+    let short = recording(seconds: SpeechPieces.longest, pauses: [28])
+    precondition(SpeechPieces.cut(short) == [short], "A recording under the limit was cut")
+    precondition(SpeechPieces.cut(Data([1, 2])) == [Data([1, 2])])
+
+    // The pause within reach of each half minute wins over the half minute itself.
+    let pauses = [10.0, 26.0, 58.4, 85.0, 118.0]
+    let long = recording(seconds: 150, pauses: pauses)
+    let pieces = SpeechPieces.cut(long)
+    precondition(pieces.reduce(Data(), +) == long, "Cutting lost or repeated audio")
+    var end = 0.0
+    for piece in pieces.dropLast() {
+      end += Double(piece.count) / Double(second)
+      precondition(pauses.contains { end > $0 && end < $0 + 0.5 }, "Cut at \(end) s, inside speech")
+    }
+    precondition(pieces.count == 5, "\(pieces.count) pieces")
+
+    // Without a pause it is still cut, and no piece gets too long or only a few words.
+    for seconds in [46, 70, 600] {
+      let parts = SpeechPieces.cut(recording(seconds: seconds, pauses: []))
+      precondition(parts.reduce(0) { $0 + $1.count } == seconds * second)
+      precondition(parts.allSatisfy { $0.count >= 9 * second && $0.count <= SpeechPieces.longest * second && $0.count % 2 == 0 })
+    }
+
+    let texts = ["第一段说完了。", "Then we ship", "version two", "，就这样。", ""]
+    var reported: [String] = [], heard = 0
+    let text = try await SpeechPieces.recognize(long, report: { reported.append($0) }) { _ in
+      heard += 1
+      return texts[heard - 1]
+    }
+    precondition(text == "第一段说完了。Then we ship version two，就这样。", text)
+    precondition(reported == ["第一段说完了。", "第一段说完了。Then we ship", "第一段说完了。Then we ship version two", text])
+
+    // When a later piece fails, what came before it has already been reported.
+    reported = []
+    heard = 0
+    do {
+      _ = try await SpeechPieces.recognize(long, report: { reported.append($0) }) { _ in
+        heard += 1
+        if heard == 3 { throw LocalASRWorker.exited }
+        return texts[heard - 1]
+      }
+      fatalError("A failed piece returned text")
+    } catch { precondition(reported.last == "第一段说完了。Then we ship" && heard == 3) }
+    print("Local ASR long recordings: cuts in pauses, nothing lost, joined in order and kept after a failure passed")
+  }
+
   static func main() async throws {
     if CommandLine.arguments.last == "--upgrade" {
       try await QwenLocalModelManager.checkUpgrade(root: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -131,5 +193,6 @@ struct LocalASRTests {
     precondition(workers.allSatisfy { !$0.running })
     precondition(ProcessInfo.processInfo.systemUptime - start < 15)
     print("Local ASR worker timeouts, cancellation, synchronous stop, restart and reuse passed")
+    try await checkPieces()
   }
 }
