@@ -80,7 +80,6 @@ enum Fixture {
     try writeUpdateState()
     // Dictation is on, so the app opens at login. Only the display state is set; the system's
     // login items are never touched.
-    AppLifecycle.shared.dictationChanged(true)
     AppLifecycle.shared.loginItemChanged(.on)
     // Usage is read from the temporary HOME, so write it before anything shows it.
     UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)

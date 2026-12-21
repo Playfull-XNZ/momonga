@@ -1,24 +1,19 @@
 import Foundation
 
 /// What the settings window shows about the app's own lifecycle: the result of the last
-/// update, why 小飞鼠 is or is not running in the background, how this Mac switches input
-/// methods, and uninstalling. Views observe this object and never touch system state.
+/// update, the login item, how this Mac switches input methods, and uninstalling. Views
+/// observe this object and never touch system state.
 @MainActor final class AppLifecycle: ObservableObject {
   static let shared = AppLifecycle()
 
   /// Shown once after an update or a rollback. Cleared when the window closes or the
   /// user checks for updates again.
   @Published private(set) var updateOutcome: AppUpdate.Outcome?
-  @Published private(set) var dictationEnabled = false
   /// nil until the login item has been read once.
   @Published private(set) var loginItem: LoginItem.Status?
 
-  /// One line that explains background running, for the window and the guide.
-  var residencyReason: String { Residency.reason(dictation: dictationEnabled, loginItem: loginItem) }
-
   func show(_ outcome: AppUpdate.Outcome) { updateOutcome = outcome }
   func dismissUpdateOutcome() { updateOutcome = nil }
-  func dictationChanged(_ enabled: Bool) { dictationEnabled = enabled }
   func loginItemChanged(_ status: LoginItem.Status) { loginItem = status }
 
   // MARK: Switching input methods
@@ -93,24 +88,5 @@ struct Residency: Equatable {
   var next: Next {
     if dictation || windowOpen { return .stay }
     return unfinishedWork ? .wait : .quit
-  }
-
-  static func reason(dictation: Bool, loginItem: LoginItem.Status?) -> String {
-    guard dictation else {
-      return L("听写关闭时，关闭窗口即退出小飞鼠，进行中的下载会先完成。打字不受影响。",
-               "While dictation is off, closing this window quits Momonga once any download finishes. Typing still works.")
-    }
-    switch loginItem {
-    case .needsApproval:
-      return L("听写开启时，小飞鼠在后台等待快捷键。登录时启动还需在系统“登录项”中允许。",
-               "While dictation is on, Momonga waits in the background for the shortcut. Allow it in Login Items to open it at login.")
-    case .off:
-      // Removed in System Settings, or a copy that cannot be a login item.
-      return L("听写开启时，小飞鼠在后台等待快捷键。",
-               "While dictation is on, Momonga waits in the background for the shortcut.")
-    case .on, nil: break
-    }
-    return L("听写开启时，小飞鼠随登录启动，在后台等待快捷键。",
-             "While dictation is on, Momonga opens at login and waits in the background for the shortcut.")
   }
 }

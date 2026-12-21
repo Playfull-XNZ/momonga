@@ -235,7 +235,6 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   /// Dictation is the only reason to keep running in the background. It brings the login item
   /// with it. Turning it off with no window open quits the app.
   private func dictationChanged(_ enabled: Bool) {
-    AppLifecycle.shared.dictationChanged(enabled)
     Self.loginQueue.async {
       let status = LoginItem().follow(dictation: enabled)
       Task { @MainActor in AppLifecycle.shared.loginItemChanged(status) }

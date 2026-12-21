@@ -584,6 +584,13 @@ enum UIProperties {
         window.contentView = nil
         window.close()
       }
+      // V2-W16-2: 通用 had a 后台运行 row that only explained and looked clickable.
+      if page == .general {
+        for texts in shown.values {
+          precondition(!texts.contains { ["后台运行", "Background"].contains($0) || $0.contains("等待快捷键")
+                         || $0.contains("for the shortcut") }, "通用 still has the 后台运行 row")
+        }
+      }
       for (language, other) in [(AppLanguage.en, AppLanguage.zhHans), (.zhHans, .en)] {
         let old = shown[other]!.subtracting(shown[language]!)
         precondition(old.count > 5, "\(page): too little text to compare")

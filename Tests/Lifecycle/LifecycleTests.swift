@@ -769,7 +769,6 @@ enum LoginItemChecks {
 enum ResidencyChecks {
   // V2-T6-6: with dictation off, closing the window left 小飞鼠 running with no window and
   // no menu bar icon. Now only dictation keeps it in the background.
-  // V2-W13-1: 2.0.1 has no dictation icon in the menu bar, so no reason mentions one.
   @MainActor static func run() {
     for dictation in [false, true] {
       for window in [false, true] {
@@ -780,27 +779,7 @@ enum ResidencyChecks {
         }
       }
     }
-    let reasons = [Residency.reason(dictation: false, loginItem: nil),
-                   Residency.reason(dictation: true, loginItem: .on),
-                   Residency.reason(dictation: true, loginItem: .needsApproval),
-                   Residency.reason(dictation: true, loginItem: .off)]
-    precondition(Set(reasons).count == reasons.count)
-    precondition(!reasons[3].contains("at login") && reasons[3].contains("background"), "Never promise a login item that is off")
-    precondition(reasons[0].contains("Typing still works") && reasons[0].contains("quits"))
-    precondition(reasons[1].contains("background") && reasons[1].contains("at login"))
-    precondition(reasons.allSatisfy { !$0.contains("menu bar") && !$0.contains("icon") }, "There is no dictation icon")
-    precondition(reasons[2].contains("Login Items"))
-    precondition(Residency.reason(dictation: true, loginItem: nil) == reasons[1])
-
-    let lifecycle = AppLifecycle.shared
-    precondition(lifecycle.residencyReason == reasons[0])
-    lifecycle.dictationChanged(true)
-    lifecycle.loginItemChanged(.needsApproval)
-    precondition(lifecycle.residencyReason == reasons[2])
-    lifecycle.loginItemChanged(.on)
-    precondition(lifecycle.residencyReason == reasons[1])
-    lifecycle.dictationChanged(false)
-    print("Residency: only dictation keeps 小飞鼠 in the background, and no reason mentions a menu bar icon")
+    print("Residency: only dictation keeps 小飞鼠 in the background")
   }
 }
 

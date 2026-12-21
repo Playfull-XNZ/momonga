@@ -67,9 +67,6 @@ struct GeneralPage: View {
       }
 
       Card {
-        // Launch at login follows dictation. This row only explains it.
-        SettingRow(title: L("后台运行", "Background"), detail: lifecycle.residencyReason, icon: "power") { EmptyView() }
-        RowDivider(leading: 54)
         LinkRow(title: L("重新打开向导", "Open Setup Guide"), icon: "sparkles") {
           nav.openGuide(resuming: coordinator.settings)
         }
