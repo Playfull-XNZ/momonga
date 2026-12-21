@@ -106,7 +106,7 @@ for lang in zh-Hans zh-Hant en; do
   strings="$resources/$lang.lproj/Localizable.strings"
   cmp "MomongaIME/resources/$lang.lproj/Localizable.strings" "$strings"
   for key in menu_settings menu_voice_dictation menu_dictation_history menu_personal_dictionary \
-             Deploy "Sync user data" menu_open_config_folder deploy_start deploy_update deploy_success deploy_failure; do
+             "Sync user data" deploy_start deploy_update deploy_success deploy_failure; do
     [[ -n "$(plutil -extract "$key" raw -expect string "$strings")" ]]
   done
 done

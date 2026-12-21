@@ -945,7 +945,7 @@ extension SquirrelApplicationDelegate {
       let now = ProcessInfo.processInfo.systemUptime
       for _ in 0..<3 {
         let stale = deferredRetryWork
-        deploy()
+        rimeNeedsReload(Notification(name: .init("MomongaReloadNotification")))
         precondition(deferredDeployment != nil && deferredRetryWork != nil)
         precondition(deferredDeployment!.deadline >= now + 60)
         let current = deferredRetryWork
@@ -960,7 +960,7 @@ extension SquirrelApplicationDelegate {
       deferredDeployment!.deadline -= 35
       deferredRetryWork!.perform()
       precondition(deferredDeployment == nil && deferredRetryWork == nil)
-      deploy()
+      rimeNeedsReload(Notification(name: .init("MomongaReloadNotification")))
       let delayed = deferredRetryWork!
       drainDeferredDeploymentIfReady()
       let drain = deferredRetryWork!
@@ -973,7 +973,7 @@ extension SquirrelApplicationDelegate {
       // When the owner releases its lock, the next retry must actually
       // restart the isolated Rime instance and retire the old config.
       let previous = config!
-      deploy()
+      rimeNeedsReload(Notification(name: .init("MomongaReloadNotification")))
       let ready = deferredRetryWork!
       deploymentID = nil
       isStartingDeployment = false
@@ -992,7 +992,7 @@ extension SquirrelApplicationDelegate {
     precondition(previous?.isOpen == false && panel.activeTheme === old && panel.activeTheme.capsuleWidth == 267)
     let replacement = config
     isStartingDeployment = true
-    deploy()
+    rimeNeedsReload(Notification(name: .init("MomongaReloadNotification")))
     let delayed = deferredRetryWork!
     applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
     isStartingDeployment = false
