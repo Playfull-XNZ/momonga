@@ -12,12 +12,27 @@ struct SwitchShortcut: Equatable, Sendable {
 
   /// One line for the guide and the input page.
   var description: String {
-    var ways = Array(keys.prefix(1))
-    if globe { ways.append("🌐") }
     guard !ways.isEmpty else {
       return L("点菜单栏里的输入法图标即可切换输入法。", "Use the input menu in the menu bar to switch input methods.")
     }
     return L("按 \(ways.joined(separator: " 或 ")) 切换输入法。", "Press \(ways.joined(separator: " or ")) to switch input methods.")
+  }
+
+  /// The line in place of `description` while 小飞鼠 waits for the next login to show up in
+  /// the input menu and in switching. See `LoginSession`.
+  var restartDescription: String {
+    guard !ways.isEmpty else {
+      return L("重启 Mac 后，小飞鼠会出现在菜单栏的输入法菜单里。", "After you restart your Mac, Momonga appears in the input menu in the menu bar.")
+    }
+    return L("重启 Mac 后，小飞鼠会出现在菜单栏和 \(ways.joined(separator: " 或 ")) 切换里。",
+             "After you restart your Mac, Momonga appears in the menu bar and in \(ways.joined(separator: " or ")) switching.")
+  }
+
+  /// The first shortcut, then 🌐.
+  private var ways: [String] {
+    var ways = Array(keys.prefix(1))
+    if globe { ways.append("🌐") }
+    return ways
   }
 
   init(keys: [String], globe: Bool) {
@@ -74,5 +89,42 @@ struct SwitchShortcut: Equatable, Sendable {
     if let name = named[code] { return name }
     guard (33...126).contains(character), let scalar = Unicode.Scalar(character) else { return nil }
     return String(Character(scalar)).uppercased()
+  }
+}
+
+/// macOS 27 adds an input source to the input menu and to switching only when a login session
+/// starts. One first enabled during the session types normally but stays out of both until the
+/// user logs in again, and restarting the system's agents doesn't help.
+struct LoginSession {
+  /// When this user logged in. nil when there is no record of it.
+  var start: Date?
+  var system: OperatingSystemVersion
+
+  /// A login session outlives the app, so it is read once.
+  static let current = LoginSession(start: consoleLogin(), system: ProcessInfo.processInfo.operatingSystemVersion)
+
+  /// Whether hints should say that 小飞鼠 appears after a restart. `enabledAt` is when the app's
+  /// own request last enabled it: nil if it never did, as after an update, or when 小飞鼠 was
+  /// already on. Without a known start the usual hint stays.
+  func needsRestart(enabledAt: Date?) -> Bool {
+    guard system.majorVersion >= 27, let enabledAt, let start else { return false }
+    return enabledAt > start
+  }
+
+  /// When `user` last logged in at the console, from the system's login records that `who`
+  /// reads. loginwindow writes the record at login, so the newest one is this session's.
+  static func consoleLogin(user: String = NSUserName()) -> Date? {
+    func text<Field>(_ field: Field) -> String {
+      withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+    setutxent()
+    defer { endutxent() }
+    var latest: Date?
+    while let record = getutxent()?.pointee {
+      guard Int32(record.ut_type) == USER_PROCESS, text(record.ut_line) == "console", text(record.ut_user) == user else { continue }
+      let time = Date(timeIntervalSince1970: TimeInterval(record.ut_tv.tv_sec) + TimeInterval(record.ut_tv.tv_usec) / 1_000_000)
+      latest = max(latest ?? time, time)
+    }
+    return latest
   }
 }

@@ -4,6 +4,8 @@ import AppKit
 @MainActor
 final class InputMethodSetup: ObservableObject {
   static let shared = InputMethodSetup(select: {
+    // macOS 27 lists 小飞鼠 in the input menu only from the next login, and hints say so.
+    AppLifecycle.shared.inputMethodEnabled()
     // Test builds drive this flow with fake states and must never touch the real catalog.
     #if !MOMONGA_TESTS
     InputMethodActivation.selectAfterEnabling()
