@@ -2729,7 +2729,9 @@ enum UIProperties {
         let button = line.stepTitle!
         let verb = language == .en ? String(button.split(separator: " ")[0]) : String(button.prefix(2))
         precondition(!line.text.localizedCaseInsensitiveContains(verb), "“\(line.text)” repeats [\(button)]")
-        if readiness != .ready { precondition(line.text != readiness.message, line.text) }
+        // Where the sidebar names a step, the page states the fact instead. An engine this Mac
+        // can't run has no step to name, so both may state the same fact.
+        if readiness != .ready, readiness != .unsupported { precondition(line.text != readiness.message, line.text) }
       }
       for mic in [AVAuthorizationStatus.notDetermined, .denied] {
         precondition(status(mic: mic).text != SidebarNotice.dictation(conflicts: 0, of: 1, microphone: mic, readiness: .ready)!.text)
