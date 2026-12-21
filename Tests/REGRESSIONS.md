@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 82 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 83 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -153,6 +153,7 @@
 | `V2-W6-3` | 复现（0819fe8 失败） | 百炼 Qwen3-ASR 调用 qwen3-asr-flash，却按 Paraformer 实时版的 0.864 元/小时标价。改为 qwen3-asr-flash 的中国内地价 0.00022 元/秒（0.792 元/小时，约 ¥0.013/分钟），百炼 Paraformer 仍为 0.00024 元/秒 | core · ProviderTests.verifyCatalog |
 | `V2-W6-4` | 复现（0819fe8 失败） | `MOMONGA_SIGN_ID=-` 的测试版本也带加固运行时签名。临时签名没有 Team ID，库验证拒绝输入法自带的 librime，输入法一启动就退出（134），启用和修复都提示无法验证输入法。现在只有正式签名才加运行时；临时签名只在允许开发版的检查里通过，身份是没有团队的开发版。正式版应用按自己的身份检查输入法，下载的更新从不允许开发版，都不会接受临时签名的副本 | bundles（运行时检查、真实 sign_code 签名的小程序和库、临时签名身份），lifecycle · InstallerChecks |
 | `V2-W9-1` | 性质 | macOS 27 只在登录时把输入法加进菜单栏的输入法菜单和 ⌃空格 切换。新装后小飞鼠能打字，却要等下次登录才出现在这两处，向导和“输入”页仍说“按 ⌃空格 切换输入法”。现在只有在 macOS 27 及以后、小飞鼠由应用自己的请求在本次登录之后启用时，这句才换成“重启 Mac 后会出现在菜单栏和 ⌃空格 切换里”，按键随本机的切换设置。登录时间取自系统登录记录里本用户的 console 记录；读不到登录时间、macOS 26 及更早、从 1.4.x 升级、打开向导前已经启用，都照旧显示快捷键，下次登录后这句自动消失 | lifecycle · SwitchShortcutChecks.restartNotice，core · SetupProperties.restartNotice |
+| `V2-W10-1` | 复现（fd987aa 失败） | 测试程序在临时 HOME 里运行，默认设置却不看 HOME：命名套件和测试程序自己的 `UserDefaults.standard`（以可执行文件命名）都由 cfprefsd 写进真实的 ~/Library/Preferences。每跑一次测试都留下几个空的 `app.momonga.test*`、`app.momonga.bench.*` 文件，一台开发机上已积累三百多个。现在测试的默认设置都来自 Tests/TestDefaults.swift：以临时文件夹内绝对路径命名的套件，文件就写在那个路径，随测试文件夹删除。macOS 27 的 NSTemporaryDirectory() 不看 TMPDIR，所以直接读 TMPDIR。core、lifecycle 和页面渲染里的 AppLifecycle 与 `@AppStorage` 也改用它。run.sh 在测试前后各记一次 ~/Library/Preferences/app.momonga.* 的文件名（不读内容），多出文件就列出文件名并判失败 | run.sh 收尾检查（所有测试组），core · DiagnosticsTests、InputIconInstallerTests、AudioLifecycleTests、UIProperties.diagnosticFeedback、SetupProperties.restartNotice，lifecycle · SwitchShortcutChecks.restartNotice，benchmark · SpeechProbe |
 
 ## 后续改动的回归点
 

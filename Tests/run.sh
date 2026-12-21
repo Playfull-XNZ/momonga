@@ -2,7 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 inventory="$(mktemp -d /private/tmp/momonga-inventory.XXXXXXXX)"
-verify_sources() {
+# Defaults go to the account's own home folder whatever HOME says. Tests keep theirs in their
+# temporary folder (Tests/TestDefaults.swift). Only file names are read.
+prefs="$(id -P | cut -d: -f9)/Library/Preferences"
+preferences() { find "$prefs" -maxdepth 1 -name 'app.momonga.*' | sed 's|.*/||' | LC_ALL=C sort; }
+verify_system() {
   local result=$?
   trap - EXIT
   if [[ -s "$inventory/ready" ]]; then
@@ -12,11 +16,19 @@ verify_sources() {
     else
       echo "Input source IDs, multiplicities, enabled flags and icon URLs unchanged"
     fi
+    if preferences | LC_ALL=C comm -13 "$inventory/preferences" - > "$inventory/added" && [[ ! -s "$inventory/added" ]]; then
+      echo "No new app.momonga.* files in ~/Library/Preferences"
+    else
+      echo "Testing added these files to $prefs. Take test defaults from Tests/TestDefaults.swift:" >&2
+      cat "$inventory/added" >&2
+      result=1
+    fi
   fi
   rm -rf "$inventory"
   exit "$result"
 }
-trap verify_sources EXIT
+trap verify_system EXIT
+preferences > "$inventory/preferences"
 swiftc Tests/IMK/InputInventory.swift -o "$inventory/check"
 "$inventory/check" > "$inventory/before"
 echo yes > "$inventory/ready"
