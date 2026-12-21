@@ -62,9 +62,9 @@ enum SetupProperties {
     try await defaultScheme(home)
   }
 
-  // The guide starts 万象 on a Mac without a scheme. Choosing it isn't installing it:
-  // the download, the installation and switching to it report separately, and nothing is
-  // deployed before the input method is ready, so the built-in pinyin keeps working.
+  // The guide starts 万象 on a Mac without a scheme and without 鼠须管. Choosing it isn't
+  // installing it: the download, the installation and switching to it report separately, and
+  // nothing is deployed before the input method is ready, so the built-in pinyin keeps working.
   private static func defaultScheme(_ home: URL) async throws {
     typealias Progress = WanxiangUpdateManager.SchemeProgress
     let root = home.appendingPathComponent("setup-default")
@@ -74,6 +74,11 @@ enum SetupProperties {
     events.enabled = false
     var deployments = 0
     events.packages = { _ in [] }
+    // 鼠须管 would pick up a scheme installed into the folder it shares.
+    events.squirrelApp = root.appendingPathComponent("Squirrel.app")
+    let shared = WanxiangUpdateManager(root: root, offline: events)
+    precondition(shared.squirrelApp != nil && shared.startDefaultScheme() == nil && shared.pendingScheme == nil)
+    events.squirrelApp = nil
     let manager = WanxiangUpdateManager(root: root, offline: events)
     precondition(manager.progress(of: .wanxiang) == Progress())
     await manager.startDefaultScheme()?.value

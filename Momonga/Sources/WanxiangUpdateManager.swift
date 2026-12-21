@@ -63,6 +63,9 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
   @Published private(set) var iceInstalled = false
+  /// The installed 鼠须管, if any. It shares the Rime folder, so the UI shows
+  /// `RimeConfigManager.squirrelWarning` and the guide doesn't install a scheme into that folder.
+  @Published private(set) var squirrelApp: URL?
 
   // Remote cloud metadata
   @Published private(set) var remoteDicts: RemoteAssetInfo?
@@ -182,6 +185,7 @@ final class WanxiangUpdateManager: ObservableObject {
     var packages: ((PinyinScheme) async throws -> PinyinPackageDownloads.Packages)?
     var settings = AppSettings()
     var startsWithWanxiang = true
+    var squirrelApp: URL?
     var download: (@escaping @MainActor (Int64, Int64) -> Void) async throws -> Void = { _ in }
     var prepare: () async -> Void = {}
     var deploy: () async throws -> Void = {}
@@ -200,6 +204,7 @@ final class WanxiangUpdateManager: ObservableObject {
     metaURL = root.appendingPathComponent("meta.json")
     wanxiangInstalled = offline.startsWithWanxiang
     activeScheme = offline.startsWithWanxiang ? .wanxiang : nil
+    squirrelApp = offline.squirrelApp
     remoteDicts = offline.asset
     settingsProvider = { offline.settings }
     isUserIdle = { true }
@@ -232,6 +237,7 @@ final class WanxiangUpdateManager: ObservableObject {
     wanxiangInstalled = RimeConfigManager.shared.isWanxiangInstalled()
     iceInstalled = IcePinyin.isInstalled(at: rimeDir)
     activeScheme = PinyinScheme.deployed(at: rimeDir)
+    squirrelApp = RimeConfigManager.shared.installedSquirrel()
 
     localSchemaVersion = WanxiangInstall.installedVersion(at: rimeDir)
 
@@ -561,9 +567,10 @@ final class WanxiangUpdateManager: ObservableObject {
 
   /// For the guide on a Mac that has no scheme yet: choose 万象, download it in the background
   /// and install it once the input method is ready. The built-in pinyin keeps working until then.
+  /// Does nothing while 鼠须管 is installed: it would pick up the new scheme from the shared folder.
   @discardableResult
   func startDefaultScheme() -> Task<Void, Never>? {
-    guard pendingScheme == nil, activeScheme == nil, !wanxiangInstalled, !iceInstalled else { return nil }
+    guard pendingScheme == nil, activeScheme == nil, !wanxiangInstalled, !iceInstalled, squirrelApp == nil else { return nil }
     return useScheme(.wanxiang, includeGrammar: false)
   }
 

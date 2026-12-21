@@ -92,6 +92,7 @@ struct RimeConfigManager {
     preconditionFailure("Archive tests must not inspect the system keyboard")
   }
   func isWanxiangInstalled() -> Bool { false }
+  func installedSquirrel() -> URL? { nil }
   func integratePinyin(at root: URL, scheme: PinyinScheme) throws {
     // Like the real one, it also rewrites saved words with readings from the new dictionaries.
     let personal = root.appendingPathComponent("personal.dict.yaml")

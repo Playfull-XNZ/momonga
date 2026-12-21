@@ -556,6 +556,7 @@ enum CoreTests {
     try await verifyInputAutoSave(home)
     try await verifyNewInstall(home)
     try await verifyPersonalReadings(home)
+    try verifySquirrel(home)
 
     // Verify 2-space and 4-space schema_list YAML parsing & non-ASCII/multi-byte comments in PinyinScheme.selecting(in:).
     precondition(PinyinScheme.selectedInPatch("patch:\n  schema_list:\n  - schema: momonga_ice\n") == .ice)
@@ -1512,6 +1513,30 @@ unrelated:
     await coordinator.syncTermsNow()
     precondition(coordinator.termReading("银行") == reading("yin hang"))
     print("Personal dictionary: readings from the dictionaries, readings set by the user, presets and adding several passed")
+  }
+
+  // 鼠须管 shares the Rime folder. It is found by its bundle identifier in the user's or the
+  // system's Input Methods folder, whatever the app is called. Other input methods don't count.
+  private static func verifySquirrel(_ home: URL) throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("squirrel")
+    let manager = RimeConfigManager(home: local, request: { true })
+    func app(_ path: String, _ id: String) throws -> URL {
+      let contents = local.appendingPathComponent(path).appendingPathComponent("Contents")
+      try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+      try (["CFBundleIdentifier": id] as NSDictionary).write(to: contents.appendingPathComponent("Info.plist"))
+      return local.appendingPathComponent(path)
+    }
+    precondition(manager.installedSquirrel() == nil)
+    _ = try app("Library/Input Methods/Momonga.app", InputMethodActivation.bundleID)
+    _ = try app("System/Library/Input Methods/Squirrel.app", "org.example.other")
+    precondition(manager.installedSquirrel() == nil)
+    let user = try app("Library/Input Methods/鼠鬚管.app", RimeConfigManager.squirrelBundleID)
+    precondition(manager.installedSquirrel()?.lastPathComponent == user.lastPathComponent)
+    try fm.removeItem(at: user)
+    let system = try app("System/Library/Input Methods/Squirrel 1.0.app", RimeConfigManager.squirrelBundleID)
+    precondition(manager.installedSquirrel()?.lastPathComponent == system.lastPathComponent)
+    print("Squirrel detection passed")
   }
 
   private static func verifyOnboardingGuide() {
