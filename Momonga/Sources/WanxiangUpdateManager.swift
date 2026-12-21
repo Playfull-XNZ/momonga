@@ -15,16 +15,23 @@ enum CloudUpdateKind: String, CaseIterable, Identifiable {
 
   var id: String { rawValue }
 
+  /// The name the settings use: 通用 › 更新 lists it, and messages about it say it.
   var title: String {
     switch self {
     case .wanxiangDicts: return L("万象词库", "Wanxiang Dictionaries")
-    case .wanxiangSchema: return L("万象拼音方案", "Wanxiang Pinyin Scheme")
-    case .wanxiangGrammar: return L("万象语法模型", "Wanxiang Grammar Model")
+    case .wanxiangSchema: return PinyinScheme.wanxiang.title
+    case .wanxiangGrammar: return L("长句增强", "Long Sentence Boost")
     case .icePinyin: return PinyinScheme.ice.title
-    case .switchScheme: return L("切换拼音方案", "Switch Pinyin Scheme")
+    case .switchScheme: return L("切换词库", "Switching Dictionaries")
     case .momongaApp: return L("小飞鼠", "Momonga")
     }
   }
+}
+
+/// A download, or the lookup before it, that stopped for any reason but a cancellation: no
+/// network, the server, or a file that arrived incomplete. The user sees one plain message.
+struct DownloadFailure: Error {
+  let underlying: Error
 }
 
 struct RemoteAssetInfo: Equatable, Codable {
@@ -45,7 +52,6 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var localSchemaVersion: String = ""
   @Published private(set) var localDictsDate: Date?
   @Published private(set) var localGrammarDate: Date?
-  @Published private(set) var localGrammarSizeBytes: Int64 = 0
   @Published private(set) var localAppVersion: String = ""
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
@@ -67,7 +73,8 @@ final class WanxiangUpdateManager: ObservableObject {
   var checkError: String? {
     guard !failedChecks.isEmpty else { return nil }
     let titles = failedChecks.map(\.title).joined(separator: L("、", ", "))
-    return L("未能检查\(titles)，请重试。", "Couldn’t check \(titles). Try again.")
+    return L("没能检查\(titles)的更新，可能是网络问题，请稍后再试。",
+             "Couldn’t check \(titles) for updates. It may be a network problem. Try again later.")
   }
 
   func lastSuccess(for component: CloudUpdateKind) -> Date? {
@@ -246,12 +253,10 @@ final class WanxiangUpdateManager: ObservableObject {
 
     // 3. Local wanxiang-lts-zh-hans.gram
     let gramURL = rimeDir.appendingPathComponent("wanxiang-lts-zh-hans.gram")
-    if let vals = try? gramURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) {
+    if let vals = try? gramURL.resourceValues(forKeys: [.contentModificationDateKey]) {
       localGrammarDate = meta.grammarAssetUpdatedAt ?? vals.contentModificationDate
-      localGrammarSizeBytes = Int64(vals.fileSize ?? 0)
     } else {
       localGrammarDate = nil
-      localGrammarSizeBytes = 0
     }
 
     localAppVersion = AppUpdate.localVersion
@@ -648,7 +653,7 @@ final class WanxiangUpdateManager: ObservableObject {
           if let offline { files = try await offline.packages?(scheme) ?? [] }
           else { files = try await packages.start(scheme).value }
           #else
-          files = try await packages.start(scheme).value
+          files = try await downloading { try await packages.start(scheme).value }
           #endif
           try Task.checkCancellation()
           cachedAssets[scheme] = files
@@ -694,7 +699,9 @@ final class WanxiangUpdateManager: ObservableObject {
       } catch is CancellationError {
       } catch {
         if setupGeneration == generation, !Task.isCancelled {
-          lastSchemeFeedback = (false, error is URLError ? PinyinPackageDownloads.failureMessage(error) : error.localizedDescription)
+          lastSchemeFeedback = (false, error is URLError || error is DownloadFailure
+            ? Self.failureMessage(error, kind: pendingScheme == .ice ? .icePinyin : .wanxiangSchema)
+            : error.localizedDescription)
         }
       }
     }
@@ -792,19 +799,7 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         onUpdateStage(.failed)
         if !silent {
-          let message: String
-          if let network = error as? URLError, let kind = self.activeUpdateKind {
-            switch network.code {
-            case .notConnectedToInternet, .networkConnectionLost:
-              message = L("网络已断开，\(kind.title)下载未完成。联网后可重试。",
-                          "You’re offline. Retry the \(kind.title) download when connected.")
-            default:
-              message = L("未能下载\(kind.title)，请检查网络连接后重试。",
-                          "Couldn’t download \(kind.title). Check your connection and retry.")
-            }
-          } else {
-            message = L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)")
-          }
+          let message = Self.failureMessage(error, kind: self.activeUpdateKind)
           let fb = (false, message)
           if selection != nil { self.lastSchemeFeedback = fb } else { self.lastActionFeedback = fb }
         }
@@ -813,13 +808,47 @@ final class WanxiangUpdateManager: ObservableObject {
     active = UpdateRun(id: id, task: task, selection: selection, count: queue.count, silent: silent, kind: first)
   }
 
+  /// What a failed run says. Downloads say that the network may be the cause and to try again
+  /// later; Momonga's own messages are whole sentences already; anything else says what failed.
+  nonisolated static func failureMessage(_ error: Error, kind: CloudUpdateKind?) -> String {
+    let title = kind?.title ?? L("更新", "the update")
+    let cause = (error as? DownloadFailure)?.underlying ?? error
+    if let network = cause as? URLError {
+      if [.notConnectedToInternet, .networkConnectionLost].contains(network.code) {
+        return L("网络已断开，\(title)没有下载完。联网后再试。",
+                 "You’re offline, so \(title) didn’t finish downloading. Try again when you’re connected.")
+      }
+      return L("没能下载\(title)，可能是网络问题，请稍后再试。",
+               "Couldn’t download \(title). It may be a network problem. Try again later.")
+    }
+    if error is DownloadFailure {
+      return L("没能下载\(title)，可能是网络问题，请稍后再试。",
+               "Couldn’t download \(title). It may be a network problem. Try again later.")
+    }
+    let own = ["MomongaUpdater", "Momonga.Update"].contains((error as NSError).domain)
+    return own ? error.localizedDescription
+      : L("操作失败：\(error.localizedDescription)", "Operation failed: \(error.localizedDescription)")
+  }
+
+  /// A step that reaches the network. Whatever stops it, other than a cancellation, is a
+  /// `DownloadFailure`.
+  private func downloading<T>(_ step: () async throws -> T) async throws -> T {
+    do {
+      return try await step()
+    } catch let error where error is CancellationError || (error as? URLError)?.code == .cancelled {
+      throw error
+    } catch {
+      throw DownloadFailure(underlying: error)
+    }
+  }
+
   func uninstallGrammar() async {
     await uninstall(requiresDeploy: { $0 == .wanxiang }, remove: { try WanxiangInstall.removeGrammar(at: $0) }) { deployed in
       meta.grammarAssetUpdatedAt = nil
       saveMeta()
       return deployed
-        ? L("已卸载万象语法模型", "Wanxiang Grammar Model uninstalled")
-        : L("长句增强已移除。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Better Long Sentences removed. Choose Reload Input Method in Settings › Input › Advanced to apply it.")
+        ? L("长句增强已移除。", "Long Sentence Boost removed.")
+        : L("长句增强已移除。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Long Sentence Boost removed. Choose Reload Input Method in Settings › Input › Advanced to apply it.")
     }
   }
 
@@ -909,7 +938,7 @@ final class WanxiangUpdateManager: ObservableObject {
       let asset: RemoteAssetInfo
       switch kind {
       case .wanxiangDicts:
-        if let cached { asset = cached } else { asset = try await dictionaryAsset() }
+        if let cached { asset = cached } else { asset = try await downloading { try await dictionaryAsset() } }
         try checkRun(runID)
         if let date = asset.updatedAt, let prior = meta.dictAssetUpdatedAt, date < prior {
           throw Self.makeError(L("无法安装旧版词库", "Cannot install an older dictionary version"))
@@ -920,14 +949,17 @@ final class WanxiangUpdateManager: ObservableObject {
         try checkRun(runID)
         guard asset.digest == WanxiangInstall.schemaDigest,
               Self.compareSemver(Self.normalizeVersion(asset.versionLabel), Self.normalizeVersion(localSchemaVersion)) >= 0 else {
-          throw Self.makeError(L("该方案版本未通过本地校验，已保留现有方案", "Scheme verification failed or version is older. Kept current version."))
+          let name = PinyinScheme.wanxiang.title
+          throw Self.makeError(L("这个版本的\(name)没能通过检查，已保留现有版本。",
+                                 "This version of \(name) didn’t pass Momonga’s check, so your current version stays."))
         }
         remoteSchema = asset
       case .wanxiangGrammar:
-        asset = try await grammarAsset()
+        asset = try await downloading { try await grammarAsset() }
         try checkRun(runID)
         guard asset.digest == WanxiangInstall.grammarDigest else {
-          throw Self.makeError(L("语法模型未通过校验", "Grammar model failed verification"))
+          throw Self.makeError(L("这个版本的长句增强没能通过检查，请稍后再试。",
+                                 "This version of Long Sentence Boost didn’t pass Momonga’s check. Try again later."))
         }
         remoteGrammar = asset
       case .icePinyin:
@@ -937,7 +969,9 @@ final class WanxiangUpdateManager: ObservableObject {
       let dest = stage.appendingPathComponent(asset.downloadURL.lastPathComponent)
       let restored = cached == nil ? false : try await archiveCache.materialize(kind, asset: asset, at: dest)
       if !restored {
-        try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
+        try await downloading {
+          try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
+        }
       }
       try checkRun(runID)
       active?.progress = nil
@@ -972,7 +1006,8 @@ final class WanxiangUpdateManager: ObservableObject {
           throw Self.makeError(L("更新未生效，已尝试恢复上一版本。", "The update didn’t take effect. Momonga tried to restore the previous version."))
         }
         if let selection, PinyinScheme.deployed(at: install.root) != selection {
-          throw Self.makeError(L("拼音方案未生效，已尝试恢复原有配置", "Pinyin scheme switch could not be confirmed. Restored previous configuration."))
+          throw Self.makeError(L("没能换用\(selection.title)，已恢复原来的设置。",
+                                 "Couldn’t switch to \(selection.title). Your previous settings are back."))
         }
         return hashes
       } catch {

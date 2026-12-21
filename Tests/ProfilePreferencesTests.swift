@@ -53,6 +53,8 @@ enum ProfilePreferencesTests {
     source.appearance.fontFace = "private-font"
     precondition(Profile.values(source)["appearance.fontFace"] == nil)
     precondition(Profile.label("appearance.accent") == L("强调色", "Accent Color"))
+    // V2-W18-6: the same name as the row on 输入.
+    precondition(Profile.label("wanxiang.fuzzy.z") == L("万象 · 模糊拼音 z ↔ zh", "Wanxiang · Fuzzy z ↔ zh"))
     precondition(Profile.display("purple", for: "appearance.accent") == L("紫色", "Purple"))
     precondition(Profile.display("true", for: "appearance.hideStatusPopup") == L("关闭", "Off"))
     precondition(Profile.display("false", for: "appearance.hideMenuStatusIcon") == L("开启", "On"))
@@ -73,19 +75,25 @@ enum ProfilePreferencesTests {
       source.backtickMiddleDot = true
       source.pinyinLayout = .mspy
       source.traditional = true
+      source.fullShape = true
       let scheme = Profile.values(source).filter { $0.key.hasPrefix(prefix + ".") }
       checkDisplay(scheme)
       let applied = Profile.applying(scheme, to: local)
       precondition(applied.asciiPunctuation && applied.emojiEnabled == (target != .bundled))
       // 雾凇's 拼音容错 stays on each Mac: 1.x doesn't know its key.
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
-      // So do 拼音方式 and 繁体字, in every 词库.
-      precondition(applied.pinyinLayout == .full && !applied.traditional)
-      precondition(!Profile.values(source).keys.contains { $0.localizedCaseInsensitiveContains("layout") || $0.contains("tradition") })
+      // So do 拼音方式, 繁体字 and 全角字符, in every 词库.
+      precondition(applied.pinyinLayout == .full && !applied.traditional && !applied.fullShape)
+      // 外观's own `appearance.shape` is the candidate bar's shape, not 全角字符.
+      precondition(!Profile.values(source).keys.contains {
+        $0.localizedCaseInsensitiveContains("layout") || $0.contains("tradition")
+          || ($0.hasPrefix(prefix + ".") && $0.localizedCaseInsensitiveContains("shape"))
+      })
       if target == .scheme(.wanxiang) {
         var synced = source
         synced.pinyinLayout = .full
         synced.traditional = false
+        synced.fullShape = false
         precondition(applied == synced)
       }
       for other in [nil] + targets.filter({ $0.1 != target }).map({ Optional($0.1) }) {

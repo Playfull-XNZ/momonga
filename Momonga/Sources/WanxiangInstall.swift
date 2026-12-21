@@ -71,7 +71,7 @@ struct WanxiangInstall: Sendable {
 
   mutating func prepare(_ kind: CloudUpdateKind, download: URL, asset: RemoteAssetInfo) throws {
     let dir = stage.appendingPathComponent(kind.rawValue)
-    let invalid = UpdateArchive.error(L("万象更新清单不匹配，请检查版本", "Wanxiang update manifest mismatch"))
+    let invalid = UpdateArchive.error(L("万象的更新文件和预期不一致，请稍后再试。", "The Wanxiang update files aren’t what Momonga expects. Try again later."))
     switch kind {
     case .wanxiangDicts:
       let paths = try UpdateArchive.extract(download, to: dir, maxBytes: 256 << 20, maxEntries: 64) {
@@ -227,7 +227,7 @@ struct WanxiangInstall: Sendable {
     }
     if let selection {
       guard exists(selection.id + ".schema.yaml"), exists(selection.id + ".dict.yaml") else {
-        throw UpdateArchive.error(L("拼音方案尚未安装", "Pinyin scheme is not installed"))
+        throw UpdateArchive.error(L("这个词库还没有装好。", "This dictionary isn’t installed yet."))
       }
       try edit("default.custom.yaml", transform: selection.selecting)
     }
@@ -308,7 +308,7 @@ struct WanxiangInstall: Sendable {
           let relative = "dicts/" + name
           let digest = try UpdateArchive.sha256(root.appendingPathComponent(relative))
           guard let source = files[relative], try UpdateArchive.sha256(source) == digest else {
-            throw UpdateArchive.error(L("词典安装校验失败", "Installed dictionary verification failed"))
+            throw UpdateArchive.error(L("词库没能通过安装检查，请重试。", "The dictionary didn’t pass the install check. Try again."))
           }
           hashes[name] = digest
         }
@@ -366,7 +366,7 @@ struct WanxiangInstall: Sendable {
     try RimeDirectoryLock.withLock(at: root) {
       let fm = FileManager.default
       guard let active = PinyinScheme.deployed(at: root), active != scheme else {
-        throw UpdateArchive.error(L("请先切换至其他拼音方案后再卸载。", "Switch to another Pinyin scheme before uninstalling."))
+        throw UpdateArchive.error(L("请先换用另一个词库再卸载。", "Switch to the other dictionary before uninstalling this one."))
       }
       func regularDirectory(_ url: URL) -> Bool {
         var info = stat()

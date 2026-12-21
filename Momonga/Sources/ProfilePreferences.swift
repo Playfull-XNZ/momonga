@@ -168,16 +168,16 @@ struct ProfilePreferences {
       "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
     ]
-    // 雾凇's 拼音容错 and 模糊音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
-    // when it finds a key it doesn't know. Backups carry both. So do 拼音方式 and 繁体字,
-    // which stay on this Mac for the same reason and live in the 词库 files a backup holds.
+    // 雾凇's 拼音容错 and 模糊拼音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
+    // when it finds a key it doesn't know. Backups carry both. So do 拼音方式, 繁体字 and
+    // 全角字符, which stay on this Mac for the same reason and live in the 词库 files a backup holds.
     let pairs: [(String, FuzzyPinyinPair)] = [
       ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),
     ]
     for (prefix, target) in [("wanxiang", wanxiang), ("ice", .scheme(.ice)), ("bundled", .bundled)] {
       fields[prefix + ".asciiPunctuation"] = .toggle(\.asciiPunctuation, ("英文标点", "English Punctuation"), target: target)
       for (id, pair) in pairs {
-        fields[prefix + ".fuzzy." + id] = .toggle(\.[fuzzy: pair], ("模糊音 " + pair.rawValue, "Fuzzy " + pair.rawValue),
+        fields[prefix + ".fuzzy." + id] = .toggle(\.[fuzzy: pair], ("模糊拼音 " + pair.rawValue, "Fuzzy " + pair.rawValue),
                                                   target: target, fuzzy: true)
       }
       if target != .bundled {

@@ -55,8 +55,8 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
 
   private static let modelPatchSuffix = "grammar/language: null  # Momonga"
   private static var conflict: Error {
-    UpdateArchive.error(L("无法自动切换拼音方案。请先检查自定义的方案列表，原设置已保留。",
-                          "Couldn’t switch Pinyin schemes. Check your custom scheme list. Your settings are unchanged."))
+    UpdateArchive.error(L("没能更改输入设置，原设置已保留。如果改过配置文件夹里的文件，请先改回再试。",
+                          "Couldn’t change the input settings, so they stay as they were. If you edited files in the configuration folder, undo those edits and try again."))
   }
 
   private static func parseSingleSchemaEntry(_ content: String, inlineList: Bool) -> Self? {

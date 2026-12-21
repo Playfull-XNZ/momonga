@@ -232,8 +232,8 @@ extension RimeConfigManager {
        let backupScheme = PinyinScheme.selectedInPatch(defText),
        !isSchemeInstalled(backupScheme) {
       details.append(L(
-        "备份中的拼音方案（\(backupScheme.title)）尚未安装，导入时将保留当前拼音方案",
-        "Backup Pinyin scheme (\(backupScheme.title)) is not installed; keeping your current scheme"
+        "备份用的是\(backupScheme.title)，这台 Mac 还没装，导入后仍用现在的词库",
+        "The backup uses \(backupScheme.title), which isn’t installed on this Mac. You’ll keep your current dictionary."
       ))
     }
     if hasAppSettings {

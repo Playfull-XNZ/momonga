@@ -56,7 +56,7 @@ struct InputMethodPage: View {
       Text(L("按键、拼音选项和默认英文的应用会恢复默认，词库和词典不变。",
              "Keys, Pinyin options and apps that start in English go back to their defaults. Your dictionaries stay."))
     }
-    .alert(L("移除长句增强？", "Remove Better Long Sentences?"), isPresented: $confirmRemoveGrammar) {
+    .alert(L("移除长句增强？", "Remove Long Sentence Boost?"), isPresented: $confirmRemoveGrammar) {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("移除", "Remove"), role: .destructive) {
         removingGrammar = true
@@ -89,7 +89,7 @@ struct InputMethodPage: View {
               .font(.system(size: 14, weight: .semibold))
               .fixedSize(horizontal: false, vertical: true)
           }
-          if let detail = status.showsShortcut ? lifecycle.switchShortcutDescription : status.detail {
+          if let detail = status.showsShortcut ? lifecycle.switchShortcut.description : status.detail {
             Text(detail)
               .font(.rowDetail)
               .foregroundStyle(.secondary)
@@ -239,6 +239,11 @@ struct InputMethodPage: View {
         RowDivider()
         ToggleRow(title: L("中文时使用英文标点", "English Punctuation in Chinese"),
                   isOn: $coordinator.rimeDraft.asciiPunctuation)
+        RowDivider()
+        // Next to 英文标点, the example says what else it changes.
+        ToggleRow(title: L("全角字符", "Full-Width Characters"),
+                  detail: L("打出 １２３、ＡＢＣ，而不是 123、ABC", "Types １２３ and ＡＢＣ instead of 123 and ABC"),
+                  isOn: $coordinator.rimeDraft.fullShape)
       }
     }
   }
@@ -269,8 +274,8 @@ struct InputMethodPage: View {
   }
 
   /// What 拼音容错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules are for
-  /// full pinyin and share one list with 模糊音, so its switch is there only in full pinyin while
-  /// 模糊音 can be changed. 万象's switch adds librime's correction of nearby keys, which works in
+  /// full pinyin and share one list with 模糊拼音, so its switch is there only in full pinyin while
+  /// 模糊拼音 can be changed. 万象's switch adds librime's correction of nearby keys, which works in
   /// every layout, to upstream's typo rules for full pinyin.
   static func correctionDetail(_ draft: RimeSettingsSnapshot) -> String? {
     switch draft.target {
@@ -309,11 +314,11 @@ struct InputMethodPage: View {
         Card {
           ToggleRow(title: L("` 输入间隔号", "` Types a Middle Dot (·)"), isOn: $coordinator.rimeDraft.backtickMiddleDot)
           RowDivider()
-          ToggleRow(title: L("联想建议", "Predictive Suggestions"), isOn: $coordinator.rimeDraft.contextualSuggestions)
-          RowDivider()
           ToggleRow(title: L("上下文调序", "Context-Aware Order"), isOn: $coordinator.rimeDraft.contextReorderEnabled)
           RowDivider()
           grammarRow
+          RowDivider()
+          suggestionsRow
         }
         .disabled(settingsLocked)
       }
@@ -353,8 +358,9 @@ struct InputMethodPage: View {
     }
   }
 
-  /// The grammar model: on while it is installed, waiting or downloading. Off cancels a
-  /// download, or removes the installed files after asking.
+  /// 长句增强, 万象's grammar model: on while it is installed, waiting or downloading. Off cancels
+  /// a download, or removes the installed files after asking. This is the only place it is removed,
+  /// like the local dictation model in its own row; 管理组件 on 通用 lists only the unused 词库.
   private var grammarRow: some View {
     let downloading = updater.activeUpdateKind == .wanxiangGrammar
     let on = updater.localGrammarDate != nil || updater.pendingGrammar || downloading
@@ -368,17 +374,31 @@ struct InputMethodPage: View {
       if updater.pendingGrammar { return L("等待下载…", "Waiting to download…") }
       return updater.localGrammarDate == nil ? nil : grammarError
     }()
-    return SettingRow(title: L("长句增强（下载约 384 MB）", "Better Long Sentences (~384 MB download)"), detail: detail) {
+    return SettingRow(title: L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)"), detail: detail) {
       if failed {
         Button(L("重试", "Retry")) { updater.retrySetup() }
           .controlSize(.small)
       }
-      Toggle(L("长句增强", "Better Long Sentences"), isOn: Binding(get: { on }, set: setGrammar))
+      Toggle(L("长句增强", "Long Sentence Boost"), isOn: Binding(get: { on }, set: setGrammar))
         .toggleStyle(.switch)
         .controlSize(.small)
         .labelsHidden()
         .disabled(updater.isCommitting || removingGrammar)
     }
+  }
+
+  /// 联想建议 ranks candidates by what was typed before, with 长句增强's data. Without it the
+  /// switch does nothing, so it shows off and can't be changed until 长句增强 is installed.
+  /// The saved choice stays.
+  private var suggestionsRow: some View {
+    let reason = Self.suggestionsReason(grammarInstalled: updater.localGrammarDate != nil)
+    return ToggleRow(title: L("联想建议", "Predictive Suggestions"), detail: reason,
+                     isOn: reason == nil ? $coordinator.rimeDraft.contextualSuggestions : .constant(false))
+      .disabled(reason != nil)
+  }
+
+  static func suggestionsReason(grammarInstalled: Bool) -> String? {
+    grammarInstalled ? nil : L("需要先打开长句增强", "Turn on Long Sentence Boost first")
   }
 
   private func setGrammar(_ on: Bool) {
@@ -651,7 +671,7 @@ struct FuzzyPinyinRow: View {
   @State private var previous = FuzzyPinyinPair.recommended
 
   var body: some View {
-    let title = L("模糊音", "Fuzzy Pinyin")
+    let title = L("模糊拼音", "Fuzzy Pinyin")
     SettingRow(title: title) {
       if !pairs.isEmpty {
         Button(L("选择…", "Choose…")) { showingPairs = true }

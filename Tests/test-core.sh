@@ -51,6 +51,33 @@ if grep -rnE 'NSStatusBar|NSStatusItem|statusItem' Momonga/Sources; then
   echo "The app must not put an item in the menu bar" >&2
   exit 1
 fi
+# V2-W9-1: once 小飞鼠 is enabled, the guide and the 输入 page teach this Mac's switching shortcut.
+# 2.0.0 said instead that a restart adds it to the input menu on macOS 27, which was never shown.
+if grep -rnE '重启 Mac 后会出现|Restart your Mac to see it|LoginSession|getutxent' Momonga/Sources; then
+  echo "The guide and the 输入 page must not ask for a restart before switching to Momonga" >&2
+  exit 1
+fi
+# V2-W18-2: messages use the words the settings use, 词库 and 长句增强, not how Rime calls them.
+if grep -rnE '"[^"]*(拼音方案|方案列表|该方案|现有方案|原有配置|语法模型|[Pp]inyin [Ss]cheme|[Ss]cheme list|[Ss]cheme verification|manifest mismatch|SHA-256 verification|SHA-256 校验)' Momonga/Sources; then
+  echo "Say 词库 / dictionary and 长句增强 / Long Sentence Boost in what users read" >&2
+  exit 1
+fi
+# V2-W18-3: the guide's last step is only for trying to type. Sync is set up on 通用.
+if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/OnboardingView.swift; then
+  echo "The guide's 试一试 step must not offer sync; it stays on 通用" >&2
+  exit 1
+fi
+# V2-W18-4: 长句增强 has one name in each language, and only 输入 › 高级 removes it.
+if grep -rnE '"[^"]*(语法模型|Better Long Sentences|Grammar Model|Grammar model)' Momonga/Sources \
+  || grep -n 'uninstallGrammar' Momonga/Sources/UI/Pages/GeneralPage.swift; then
+  echo "Call it 长句增强 / Long Sentence Boost, and remove it only in 输入 › 高级" >&2
+  exit 1
+fi
+# V2-W18-6: the setting is 模糊拼音 in Chinese, as in other input methods.
+if grep -rn '模糊音' Momonga/Sources MomongaIME/sources; then
+  echo "Call it 模糊拼音" >&2
+  exit 1
+fi
 # The preview uses the AppKit event loop in its own non-activating process.
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview

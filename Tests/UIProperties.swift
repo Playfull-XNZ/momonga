@@ -866,6 +866,26 @@ enum UIProperties {
       defer { L10n.shared.apply(preference: saved) }
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
+      // V2-W18-2: messages use the names the settings show, and a failed download says the
+      // network may be the cause and to try again later.
+      for kind in CloudUpdateKind.allCases {
+        precondition(!kind.title.contains("方案") && !kind.title.contains("模型") && !kind.title.localizedCaseInsensitiveContains("scheme"))
+      }
+      let cut = WanxiangUpdateManager.failureMessage(DownloadFailure(underlying: URLError(.networkConnectionLost)), kind: .wanxiangGrammar)
+      precondition(cut.contains(L("长句增强", "Long Sentence Boost")) && cut.contains(language == .en ? "offline" : "断开"))
+      let causes: [Error] = [
+        URLError(.timedOut), DownloadFailure(underlying: URLError(.cannotFindHost)),
+        DownloadFailure(underlying: NSError(domain: "MomongaUpdater", code: 403, userInfo: [NSLocalizedDescriptionKey: "403"])),
+        DownloadFailure(underlying: UpdateArchive.error("incomplete")),
+      ]
+      for cause in causes {
+        let text = WanxiangUpdateManager.failureMessage(cause, kind: .wanxiangSchema)
+        precondition(text.contains(PinyinScheme.wanxiang.title) && !text.contains("403") && !text.contains("incomplete"))
+        precondition(text.contains(language == .en ? "network" : "网络") && text.contains(language == .en ? "later" : "稍后"))
+      }
+      precondition(WanxiangUpdateManager.failureMessage(UpdateArchive.error("whole sentence"), kind: .wanxiangSchema) == "whole sentence")
+      precondition(WanxiangUpdateManager.failureMessage(POSIXError(.ENOSPC), kind: nil).hasPrefix(L("操作失败", "Operation failed")))
+      precondition(PinyinPackageDownloads.failureMessage(UpdateArchive.error("x")).contains(language == .en ? "network" : "网络"))
       let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       defer { try? FileManager.default.removeItem(at: home) }
       let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
@@ -1757,16 +1777,26 @@ enum UIProperties {
         else { precondition(status == (checked && !failed ? L("已是最新", "Up to date") : nil)) }
       }
     }
-    // Only what isn't in use can go, and nothing at all when there is nothing extra.
+    // Only the 词库 not in use can go, and nothing at all when there is nothing extra. 长句增强
+    // is removed only in 输入 › 高级, where it is turned on (V2-W18-4).
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
-      for mask in 0..<8 {
-        let wanxiang = mask & 1 != 0, ice = mask & 2 != 0, grammar = mask & 4 != 0
-        let list = ManagedComponent.list(active: active, wanxiang: wanxiang, ice: ice, grammar: grammar)
-        precondition(list.contains(.grammar) == grammar)
-        if let active { precondition(!list.contains(.scheme(active))) }
-        precondition(list.contains(.scheme(.wanxiang)) == (wanxiang && active == .ice))
-        precondition(list.contains(.scheme(.ice)) == (ice && active == .wanxiang))
+      for mask in 0..<4 {
+        let wanxiang = mask & 1 != 0, ice = mask & 2 != 0
+        let list = GeneralPage.unusedSchemes(active: active, wanxiang: wanxiang, ice: ice)
+        if let active { precondition(!list.contains(active)) }
+        precondition(list.contains(.wanxiang) == (wanxiang && active == .ice))
+        precondition(list.contains(.ice) == (ice && active == .wanxiang))
         precondition(Set(list).count == list.count)
+      }
+    }
+    // 联想建议 ranks with 长句增强's data, so it waits for it (V2-W18-5).
+    precondition(InputMethodPage.suggestionsReason(grammarInstalled: true) == nil)
+    precondition(InputMethodPage.suggestionsReason(grammarInstalled: false)?.contains(L("长句增强", "Long Sentence Boost")) == true)
+    for scheme in PinyinScheme.allCases {
+      for grammar in [false, true] {
+        let message = GeneralPage.uninstallMessage(scheme, grammar: grammar)
+        precondition(message.contains(scheme.title))
+        precondition(message.contains(L("长句增强", "Long Sentence Boost")) == (scheme == .wanxiang && grammar))
       }
     }
   }
@@ -1877,7 +1907,7 @@ enum UIProperties {
     precondition(keys.capsLockAction == .noop && !keys.capsLockSwitches && keys.shiftSwitches)
 
     // 拼音容错 says what it accepts in the 词库 in use. 雾凇's rules are for full pinyin and share
-    // the list with 模糊音, so 双拼 or a list the user wrote by hand hides the switch. 万象's takes
+    // the list with 模糊拼音, so 双拼 or a list the user wrote by hand hides the switch. 万象's takes
     // nearby keys in every layout, and swapped letters too in full pinyin.
     var spelling = RimeSettingsSnapshot(target: .scheme(.wanxiang))
     let wanxiang = InputMethodPage.correctionDetail(spelling)

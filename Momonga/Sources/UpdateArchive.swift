@@ -47,7 +47,7 @@ enum UpdateArchive {
     if isCancelled?() == true { throw CancellationError() }
     guard let actual = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
           actual == size, try sha256(file, isCancelled: isCancelled) == digest else {
-      throw error(L("文件长度或 SHA-256 校验失败", "File size or SHA-256 verification failed"))
+      throw error(L("文件不完整或已损坏，请重新下载。", "The file is incomplete or damaged. Download it again."))
     }
   }
 

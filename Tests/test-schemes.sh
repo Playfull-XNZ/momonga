@@ -42,7 +42,7 @@ for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6
 done
 echo "New installs: as before 双拼"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
-for probe in schemes defaults spelling; do
+for probe in schemes defaults spelling shape; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
@@ -77,7 +77,7 @@ swiftc -parse-as-library -lz -larchive \
   rm -rf before-run
 )
 
-# 拼音容错 and 模糊音 in the real 词库, with the rules Momonga writes. Each change gets its
+# 拼音容错 and 模糊拼音 in the real 词库, with the rules Momonga writes. Each change gets its
 # own time because librime records configuration timestamps in whole seconds.
 spell() {
   echo "$1"
@@ -157,7 +157,7 @@ spell() {
 )
 
 # 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.
-# 模糊音 works on full pinyin before a layout's own rules, so it holds in every layout.
+# 模糊拼音 works on full pinyin before a layout's own rules, so it holds in every layout.
 # 雾凇 shows full pinyin while typing; 万象 shows the keys, as upstream does.
 layouts="flypy ziranma mspy sogou abc ziguang jiajia"
 # The keys for 你好, 中国, 小飞鼠 and 明天.
@@ -220,6 +220,28 @@ for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; 
     spell "$name, 繁体字" "$schema" "${traditional[@]}" xiaofeishu+小飛鼠
     apply layout=flypy traditional
     spell "$name, 繁体字 in 小鹤" "$schema" vsgo+中國 xnfwuu+小飛鼠
+  )
+done
+
+# V2-W18-7: 全角字符 and 中文时使用英文标点 in each real 词库, in Chinese and in English: first
+# as a new install has them, then with the keys Momonga writes for both.
+for root in new-base:wanxiang:wanxiang new-ice:momonga_ice:ice new-bundled:luna_pinyin_simp:bundled; do
+  IFS=: read -r dir schema target <<< "$root"
+  (
+    cd "$work/new/$dir-run"
+    patch="user/$schema.custom.yaml"
+    [[ -f "$patch" ]] || echo 'patch:' > "$patch"
+    [[ -f "$patch.new" ]] || cp "$patch" "$patch.new"
+    shape() {
+      echo "$1"
+      "$work/shape" "${@:2}" 2>"$work/log/shape" || { cat "$work/log/shape" >&2; exit 1; }
+    }
+    cp "$patch.new" "$patch"
+    touch -t 203001030000 "$patch"
+    shape "全角字符: $schema, new install" "$schema" 00 all
+    "$work/fuzzy" apply "$target" "$patch" punct fullshape
+    touch -t 203001030001 "$patch"
+    shape "全角字符: $schema, 英文标点 and 全角 on" "$schema" 11
   )
 done
 cd "$work"

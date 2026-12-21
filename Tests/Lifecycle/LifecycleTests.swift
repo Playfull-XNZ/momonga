@@ -12,8 +12,6 @@ func L(_ zh: String, _ en: String) -> String { en }
     let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     precondition(home.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path),
                  "Run with HOME inside the test folder")
-    // The app's own store. This binary's standard defaults would be in the real home folder.
-    AppLifecycle.shared.defaults = TestDefaults.standard
     try await InstallerChecks.run(root.appendingPathComponent("installer"))
     try await PaletteChecks.run(root.appendingPathComponent("palette"))
     try await UpdateChecks.run(root.appendingPathComponent("updates"))
@@ -1024,75 +1022,20 @@ enum SwitchShortcutChecks {
 
     let lifecycle = AppLifecycle.shared
     lifecycle.refreshSwitchShortcut { custom }
-    precondition(lifecycle.switchShortcut == custom && lifecycle.switchShortcutDescription == custom.description)
+    precondition(lifecycle.switchShortcut == custom && lifecycle.switchShortcut.description == custom.description)
     lifecycle.refreshSwitchShortcut { defaults }
     print("Switch shortcut: follows this Mac's shortcuts and 🌐 key, falls back to the input menu")
-    try restartNotice(defaults: defaults, globe: SwitchShortcut(hotKeys: nil, fnUsage: 1), none: none)
+    plainLine([defaults, SwitchShortcut(hotKeys: nil, fnUsage: 1), next, custom, none, unnamed])
   }
 
-  // V2-W9-1: macOS 27 leaves an input source first enabled during the login session out of the
-  // input menu and ⌃Space until the next login. Only then does the hint say a restart adds it.
-  @MainActor static func restartNotice(defaults: SwitchShortcut, globe: SwitchShortcut, none: SwitchShortcut) throws {
-    precondition(defaults.restartDescription == "Restart your Mac to see it in the menu bar and in ⌃Space switching.")
-    precondition(globe.restartDescription == "Restart your Mac to see it in the menu bar and in ⌃Space or 🌐 switching.")
-    precondition(none.restartDescription == "Restart your Mac to see it in the input menu in the menu bar.")
-    for line in [defaults, globe, none].map(\.restartDescription) {
-      precondition(line != defaults.description && !line.contains("Settings") && !line.contains("\n"))
+  // V2-W9-1: the line teaches switching right away and never asks for a restart. 2.0.0 said on
+  // macOS 27 that a restart adds 小飞鼠 to the input menu and ⌃Space, which was never shown to be true.
+  static func plainLine(_ shortcuts: [SwitchShortcut]) {
+    for shortcut in shortcuts {
+      let line = shortcut.description
+      precondition(shortcut.keys.isEmpty && !shortcut.globe ? line.contains("input menu") : line.hasPrefix("Press "))
+      precondition(!line.localizedCaseInsensitiveContains("restart") && !line.contains("Settings") && !line.contains("\n"))
     }
-
-    let start = Date(timeIntervalSince1970: 1_800_000_000)
-    func macOS(_ major: Int) -> OperatingSystemVersion { OperatingSystemVersion(majorVersion: major, minorVersion: 0, patchVersion: 1) }
-    // Every combination: only an enable strictly after a known session start, on 27 or later.
-    for major in [15, 26, 27, 28] {
-      for session in [nil, start] {
-        for enabled in [nil, start.addingTimeInterval(-60), start, start.addingTimeInterval(0.001), start.addingTimeInterval(86_400)] {
-          let expected = major >= 27 && session != nil && enabled.map { $0 > start } == true
-          precondition(LoginSession(start: session, system: macOS(major)).needsRestart(enabledAt: enabled) == expected)
-        }
-      }
-    }
-
-    // What the guide and the input page show, through the object they read, with its own store.
-    let store = TestDefaults.make().defaults
-    func launch() -> AppLifecycle {
-      let lifecycle = AppLifecycle()
-      lifecycle.defaults = store
-      lifecycle.loginSession = LoginSession(start: start, system: macOS(27))
-      lifecycle.refreshSwitchShortcut { defaults }
-      return lifecycle
-    }
-    let lifecycle = launch()
-    // An update from 1.4.x never recorded an enable.
-    precondition(lifecycle.inputMethodEnabledAt == nil && lifecycle.switchShortcutDescription == defaults.description)
-    // Enabled after the session started, on 27.
-    let enabled = start.addingTimeInterval(90)
-    lifecycle.inputMethodEnabled(at: enabled)
-    precondition(lifecycle.switchShortcutDescription == defaults.restartDescription)
-    precondition(launch().switchShortcutDescription == defaults.restartDescription, "Kept across relaunches")
-    lifecycle.loginSession.system = macOS(28)
-    precondition(lifecycle.switchShortcutDescription == defaults.restartDescription)
-    // macOS 26.
-    lifecycle.loginSession.system = macOS(26)
-    precondition(lifecycle.switchShortcutDescription == defaults.description)
-    // The session start can't be read.
-    lifecycle.loginSession = LoginSession(start: nil, system: macOS(27))
-    precondition(lifecycle.switchShortcutDescription == defaults.description)
-    // The next login.
-    lifecycle.loginSession = LoginSession(start: enabled.addingTimeInterval(120), system: macOS(27))
-    precondition(lifecycle.switchShortcutDescription == defaults.description)
-    // Enabled before this session started.
-    lifecycle.loginSession = LoginSession(start: start, system: macOS(27))
-    lifecycle.inputMethodEnabled(at: start.addingTimeInterval(-90))
-    precondition(lifecycle.switchShortcutDescription == defaults.description)
-    // The line follows the shortcut this Mac uses.
-    lifecycle.inputMethodEnabled(at: enabled)
-    lifecycle.refreshSwitchShortcut { none }
-    precondition(lifecycle.switchShortcutDescription == none.restartDescription)
-
-    // The real login record: read-only, and never later than now. Other accounts don't count.
-    precondition(LoginSession.consoleLogin().map { $0 <= Date() } ?? true)
-    precondition(LoginSession.consoleLogin(user: "momonga-nobody-\(UUID().uuidString)") == nil)
-    precondition(LoginSession.current.system.majorVersion == ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
-    print("Restart notice: macOS 27+, enabled by the app after this login, unknown login or earlier macOS keeps the shortcut")
+    print("Switch line: always the shortcut or the input menu, never a restart")
   }
 }

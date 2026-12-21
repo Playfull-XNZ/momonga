@@ -209,10 +209,11 @@ enum Properties {
     try fm.createSymbolicLink(at: home.appendingPathComponent("Library/Input Methods"),
                               withDestinationURL: testHome.appendingPathComponent("Library/Input Methods"))
     let manager = RimeConfigManager(home: home, request: { true })
-    let samples: [(id: String, target: RimeSettingsSnapshot.Target, punctuation: Int, pairs: Set<FuzzyPinyinPair>)] = [
-      ("wanxiang", .scheme(.wanxiang), 1, [.z, .an]),
-      ("momonga_ice", .scheme(.ice), 1, [.n, .f]),
-      ("luna_pinyin_simp", .bundled, 3, FuzzyPinyinPair.recommended)
+    // Where each 词库 lists ascii_punct and full_shape; `schemes` checks them in the real ones.
+    let samples: [(id: String, target: RimeSettingsSnapshot.Target, punctuation: Int, shape: Int, pairs: Set<FuzzyPinyinPair>)] = [
+      ("wanxiang", .scheme(.wanxiang), 1, 2, [.z, .an]),
+      ("momonga_ice", .scheme(.ice), 1, 4, [.n, .f]),
+      ("luna_pinyin_simp", .bundled, 3, 1, FuzzyPinyinPair.recommended)
     ]
     func patch(_ id: String) -> URL { root.appendingPathComponent(id + ".custom.yaml") }
     func contents(_ id: String) throws -> String { try String(contentsOf: patch(id), encoding: .utf8) }
@@ -248,15 +249,16 @@ enum Properties {
       try activate(id)
       let initial = manager.loadSnapshot()
       precondition(initial.target == sample.target && initial.supportsPinyinOptions)
-      precondition(initial.canEditFuzzyPinyin && initial.fuzzyPinyin.isEmpty && !initial.asciiPunctuation)
+      precondition(initial.canEditFuzzyPinyin && initial.fuzzyPinyin.isEmpty && !initial.asciiPunctuation && !initial.fullShape)
       precondition(initial.shiftLAction == .inlineAscii && initial.shiftRAction == .commitText && initial.capsLockAction == .clear)
       precondition(initial.emojiEnabled == (sample.target == .scheme(.ice)) && !initial.enableCorrection)
 
       var draft = initial
       draft.fuzzyPinyin = sample.pairs
       draft.asciiPunctuation = true
+      draft.fullShape = true
       if sample.target != .bundled { draft.emojiEnabled.toggle() }
-      // 拼音容错: 万象 has its own key. 雾凇's typo rules go first in the list 模糊音 uses.
+      // 拼音容错: 万象 has its own key. 雾凇's typo rules go first in the list 模糊拼音 uses.
       if sample.target != .bundled { draft.enableCorrection = true }
       let enabled = await manager.saveAndReload(draft)
       let written = try contents(id)
@@ -265,11 +267,11 @@ enum Properties {
       let rules = sample.target == .scheme(.ice) ? IcePinyin.correction : []
       precondition(written.contains("speller/algebra/+: " + FuzzyPinyinPair.encode(sample.pairs, correction: rules)! + "\n"))
       precondition(written.contains("translator/enable_correction: true") == (sample.target == .scheme(.wanxiang)))
-      if sample.target == .bundled {
-        precondition(!written.contains("switches/@1/"))
-      } else {
-        precondition(written.contains("switches/@3/reset: \(draft.emojiEnabled ? 1 : 0)"))
-      }
+      // 英文标点 and 全角字符 at their own places, and emoji wherever the 词库 has it.
+      var switches = ["switches/@\(sample.punctuation)/reset": "1", "switches/@\(sample.shape)/reset": "1"]
+      if sample.target != .bundled { switches["switches/@3/reset"] = draft.emojiEnabled ? "1" : "0" }
+      precondition(RimePatchText.values(in: written).filter { $0.key.hasPrefix("switches/") } == switches)
+      precondition(RimeConfigManager.fullShapeKey(sample.target) == "switches/@\(sample.shape)/reset")
       let fresh = RimeConfigManager(home: home, request: { true }).loadSnapshot()
       precondition(fresh == draft && manager.loadSnapshot() == fresh)
       precondition((try? untouched.map(contents)) == before, "Pinyin edits changed unrelated settings or pinned Shift defaults")
@@ -292,6 +294,8 @@ enum Properties {
       let disabled = await manager.saveAndReload(initial)
       let restored = try contents(id)
       precondition(disabled && !restored.contains("speller/algebra/+") && restored.contains(unrelated))
+      // Turned off, a switch Momonga turned on says 0, so the 词库's own default can't turn it back on.
+      precondition(RimePatchText.values(in: restored)["switches/@\(sample.shape)/reset"] == "0")
       precondition(manager.loadSnapshot() == initial)
 
       // A hand-written list must survive unrelated edits even when it contains valid Rime rules.

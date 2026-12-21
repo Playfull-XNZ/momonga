@@ -1,16 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// The 同步 row on 通用 and the optional row at the end of the guide. Both open `SyncSheet`,
-/// which says what syncs, whether it works and what to do next.
+/// The 同步 row on 通用. It opens `SyncSheet`, which says what syncs, whether it works and what
+/// to do next.
 struct VocabularySyncRow: View {
   @ObservedObject private var service: ProfileSyncService
   private var manager: RimeConfigManager { service.manager }
-  let onboarding: Bool
 
-  init(coordinator: DictationCoordinator, onboarding: Bool = false) {
+  init(coordinator: DictationCoordinator) {
     service = coordinator.profileSync
-    self.onboarding = onboarding
   }
 
   @State private var state: RimeConfigManager.SyncState?
@@ -39,24 +37,10 @@ struct VocabularySyncRow: View {
       }
   }
 
-  @ViewBuilder private var content: some View {
-    let summary = Self.summary(state, status: service.status, conflicts: service.conflicts.count)
-    if onboarding {
-      Card {
-        if state?.path == nil {
-          SettingRow(title: L("在多台 Mac 上同步？", "Sync Across Your Macs?"), icon: "icloud") {
-            Button(L("设置同步…", "Set Up Sync…")) { showSheet = true }
-              .controlSize(.small)
-              .disabled(state == nil)
-          }
-        } else {
-          LinkRow(title: L("同步", "Sync"), value: summary, icon: "icloud") { showSheet = true }
-        }
-      }
-    } else {
-      LinkRow(title: L("同步", "Sync"), value: summary, icon: "icloud") { showSheet = true }
-        .disabled(state == nil)
-    }
+  private var content: some View {
+    LinkRow(title: L("同步", "Sync"), value: Self.summary(state, status: service.status, conflicts: service.conflicts.count),
+            icon: "icloud") { showSheet = true }
+      .disabled(state == nil)
   }
 
   /// The value on the row: one word for the state, details live in the sheet.

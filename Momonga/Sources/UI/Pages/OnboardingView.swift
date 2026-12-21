@@ -92,6 +92,7 @@ struct TypingGuideDraft {
     keep(\.shiftLAction)
     keep(\.shiftRAction)
     keep(\.asciiPunctuation)
+    keep(\.fullShape)
     keep(\.fuzzyPinyin)
     keep(\.enableCorrection)
     keep(\.emojiEnabled)
@@ -211,7 +212,7 @@ struct OnboardingView: View {
       StatusLine(tone: .info, text: L("小飞鼠还没启用，可以稍后在设置里启用。", "Momonga isn’t on yet. You can enable it later in Settings."),
                  actionTitle: inputSetup.phase == .deferred ? L("启用", "Enable") : L("重试", "Retry")) { onStart() }
     case .ready:
-      StatusLine(tone: .ok, text: L("小飞鼠已启用。", "Momonga is on. ") + lifecycle.switchShortcutDescription)
+      StatusLine(tone: .ok, text: L("小飞鼠已启用。", "Momonga is on. ") + lifecycle.switchShortcut.description)
     }
   }
 
@@ -315,8 +316,6 @@ struct OnboardingView: View {
                    action: line.retry ? { updater.retrySetup() } : nil)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      VocabularySyncRow(coordinator: coordinator, onboarding: true)
-        .frame(maxWidth: .infinity)
       if !settings.dictationEnabled {
         Text(L("想用语音输入？在设置 › 听写里打开。", "Want to type by voice? Turn it on in Settings › Dictation."))
           .font(.rowDetail)

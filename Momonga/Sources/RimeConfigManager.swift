@@ -41,6 +41,10 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   var fuzzyPinyin: Set<FuzzyPinyinPair> = []
   var canEditFuzzyPinyin = true
   var asciiPunctuation = false
+  /// 全角字符: numbers and letters typed as they are come out full width (１２３, ＡＢＣ), in
+  /// Chinese and in English, and so does English punctuation. Chinese words and punctuation stay
+  /// as they are. Off by default.
+  var fullShape = false
   /// 拼音方式 and 繁体字: one setting each for both 词库, written to 万象's and 雾凇's files.
   /// The built-in pinyin reads them from there and stays full pinyin and simplified.
   /// A nil layout: the target's spelling rules are the user's own.
@@ -408,7 +412,8 @@ final class RimeConfigManager: Sendable {
       snap.pinyinLayout = wanxiangSpelling?.layout ?? iceSpelling?.layout
       snap.traditional = (wx[TraditionalCharacters.wanxiangKey] ?? iceValues[TraditionalCharacters.iceKey]) == "1"
     }
-    snap.asciiPunctuation = active[input.target == .bundled ? "switches/@3/reset" : "switches/@1/reset"] == "1"
+    snap.asciiPunctuation = active[input.target == .bundled ? TypingSwitches.bundledAsciiPunct : TypingSwitches.asciiPunct] == "1"
+    snap.fullShape = input.target.map { active[Self.fullShapeKey($0)] == "1" } ?? false
     if input.target != .bundled {
       snap.emojiEnabled = active["switches/@3/reset"].map { $0 == "1" } ?? ice
     }
@@ -494,16 +499,25 @@ final class RimeConfigManager: Sendable {
       result[frontendConfigURL] = Data(try RimePatchText.applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
     }
 
-    func punctuationEdits(_ values: [String: String], bundled: Bool = false) -> [(String, String?)] {
-      let punctuation = bundled ? "switches/@3/reset" : "switches/@1/reset"
-      guard changed(\.asciiPunctuation) && (snap.asciiPunctuation || values[punctuation] != nil) else { return [] }
-      return [(punctuation, snap.asciiPunctuation ? "1" : "0")]
+    /// 英文标点 and 全角字符 in a 词库's file. A key is written to turn its switch on, and to turn it
+    /// off only where one was written before, so a new install's files stay as they were.
+    func switchEdits(_ values: [String: String], for target: RimeSettingsSnapshot.Target) -> [(String, String?)] {
+      var edits: [(String, String?)] = []
+      let punctuation = target == .bundled ? TypingSwitches.bundledAsciiPunct : TypingSwitches.asciiPunct
+      if changed(\.asciiPunctuation) && (snap.asciiPunctuation || values[punctuation] != nil) {
+        edits.append((punctuation, snap.asciiPunctuation ? "1" : "0"))
+      }
+      let shape = Self.fullShapeKey(target)
+      if changed(\.fullShape) && (snap.fullShape || values[shape] != nil) {
+        edits.append((shape, snap.fullShape ? "1" : "0"))
+      }
+      return edits
     }
 
     if snap.target == .bundled || (resetAllSchemes && fm.fileExists(atPath: bundledCustomURL.path)) {
       let source = try readText(bundledCustomURL, fallback: "patch:\n")
       let values = RimePatchText.values(in: source)
-      var edits = punctuationEdits(values, bundled: true)
+      var edits = switchEdits(values, for: .bundled)
       let key = FuzzyPinyinPair.patchKey
       if let old = FuzzyPinyinPair.decode(values[key]) {
         if old.pairs != snap.fuzzyPinyin { edits.append((key, FuzzyPinyinPair.encode(snap.fuzzyPinyin))) }
@@ -515,7 +529,7 @@ final class RimeConfigManager: Sendable {
     }
 
     // 拼音方式 and 繁体字 are one setting for both 词库, so a change goes to both files, even one
-    // whose 词库 isn't installed yet. The other file keeps its own 模糊音 and 拼音容错.
+    // whose 词库 isn't installed yet. The other file keeps its own 模糊拼音 and 拼音容错.
     // `canEditFuzzyPinyin` tells what the draft was made from: false while the row showed 自定义
     // for rules of the user's own, which a layout picked there replaces. A draft made before the
     // user wrote such rules still has the layout it showed then, and that goes nowhere.
@@ -551,7 +565,7 @@ final class RimeConfigManager: Sendable {
     if iceTarget || layoutChanged || traditionalChanged {
       let iceText = try readText(iceCustomURL, fallback: "patch:\n")
       let values = RimePatchText.values(in: iceText)
-      var edits = iceTarget ? punctuationEdits(values) : []
+      var edits = iceTarget ? switchEdits(values, for: .scheme(.ice)) : []
       if let new = try spelling(PinyinSpelling.ice(values), target: iceTarget, correction: snap.enableCorrection) {
         edits += new.iceEdits(values)
       }
@@ -575,7 +589,7 @@ final class RimeConfigManager: Sendable {
         if changed(\.contextReorderEnabled) { edits.append(("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0")) }
         if changed(\.enableCorrection) { edits.append((PinyinSpelling.wanxiangCorrectionKey, String(snap.enableCorrection))) }
         if changed(\.contextualSuggestions) { edits.append(("translator/contextual_suggestions", String(snap.contextualSuggestions))) }
-        edits += punctuationEdits(wxValues)
+        edits += switchEdits(wxValues, for: .scheme(.wanxiang))
       }
       let old = PinyinSpelling.wanxiang(wxValues)?.spelling
       if let new = try spelling(old, target: wanxiangTarget, correction: wanxiangTarget ? snap.enableCorrection : old?.correction == true) {
@@ -599,6 +613,15 @@ final class RimeConfigManager: Sendable {
     }
 
     return result
+  }
+
+  /// Where each 词库 lists librime's full_shape switch.
+  static func fullShapeKey(_ target: RimeSettingsSnapshot.Target) -> String {
+    switch target {
+    case .scheme(.wanxiang): TypingSwitches.wanxiangFullShape
+    case .scheme(.ice): TypingSwitches.iceFullShape
+    case .bundled: TypingSwitches.bundledFullShape
+    }
   }
 
   @discardableResult

@@ -7,8 +7,11 @@ import Foundation
 //                                  installs before 拼音容错 became a setting wrote it
 //   fuzzy regenerate SCHEMA        what Momonga makes of SCHEMA when it starts
 //   fuzzy apply ice|wanxiang FILE [layout=L] [pairs=PAIRS] [correction] [traditional] [algebra=YAML]
-//                                  FILE with the spelling and 繁体字 Momonga writes for those choices;
-//                                  YAML is the installed wanxiang_algebra.yaml
+//               [punct] [fullshape]
+//                                  FILE with the spelling, 繁体字, 英文标点 and 全角字符 Momonga writes
+//                                  for those choices; YAML is the installed wanxiang_algebra.yaml
+//   fuzzy apply bundled FILE [punct] [fullshape]
+//                                  the same for the built-in pinyin, which has only these two
 //   fuzzy recompose FILE YAML      what Momonga makes of 万象's FILE when it starts or updates
 //   fuzzy layouts ZIP              checks each 双拼 layout against upstream's own scheme in ZIP
 //   fuzzy compiled BEFORE AFTER    checks that 万象's deployed schema AFTER is BEFORE without the
@@ -91,15 +94,23 @@ enum FuzzyRules {
     let text = (try? String(contentsOfFile: file, encoding: .utf8)) ?? "patch:\n"
     let values = RimePatchText.values(in: text)
     let traditional: String? = settings["traditional"] != nil ? "1" : nil
+    // Momonga writes 0 only over a 1 it wrote before; a new file has neither.
+    func on(_ option: String, _ key: String) -> (String, String?) {
+      (key, settings[option] != nil ? "1" : values[key] == nil ? nil : "0")
+    }
     var edits: [(String, String?)]
     switch target {
     case "ice":
-      edits = spelling.iceEdits(values) + [(TraditionalCharacters.iceKey, traditional)]
+      edits = spelling.iceEdits(values) + [(TraditionalCharacters.iceKey, traditional),
+                                           on("punct", TypingSwitches.asciiPunct), on("fullshape", TypingSwitches.iceFullShape)]
     case "wanxiang":
       let algebra = try settings["algebra"].map { try String(contentsOfFile: $0, encoding: .utf8) }
       edits = spelling.wanxiangEdits(values, fix: algebra.flatMap(WanxiangAlgebra.fixIndex))
         + [(PinyinSpelling.wanxiangCorrectionKey, spelling.correction ? "true" : nil),
-           (TraditionalCharacters.wanxiangKey, traditional)]
+           (TraditionalCharacters.wanxiangKey, traditional),
+           on("punct", TypingSwitches.asciiPunct), on("fullshape", TypingSwitches.wanxiangFullShape)]
+    case "bundled":
+      edits = [on("punct", TypingSwitches.bundledAsciiPunct), on("fullshape", TypingSwitches.bundledFullShape)]
     default:
       exit(2)
     }
@@ -158,7 +169,7 @@ enum FuzzyRules {
       + "'fuzz/^r([aeiouv])/l$1/', 'fuzz/^l([aeiouv])/r$1/']")
   }
 
-  // 拼音方式 with 模糊音 and 拼音容错 reads back from each 词库's file as written, from any earlier
+  // 拼音方式 with 模糊拼音 and 拼音容错 reads back from each 词库's file as written, from any earlier
   // choice, and writing it again changes nothing. Rules of the user's own read as nil.
   static func checkSpelling() {
     let all = Set(FuzzyPinyinPair.allCases)
@@ -210,7 +221,7 @@ enum FuzzyRules {
             == wanxiang(spelling, fix: other, from: text))
         }
       }
-      // Full pinyin without 模糊音 or 拼音容错 writes nothing to a new file, as before 双拼.
+      // Full pinyin without 模糊拼音 or 拼音容错 writes nothing to a new file, as before 双拼.
       if spelling == PinyinSpelling() {
         precondition(ice(spelling) == "patch:\n" && wanxiang(spelling, fix: nil) == "patch:\n")
       }
