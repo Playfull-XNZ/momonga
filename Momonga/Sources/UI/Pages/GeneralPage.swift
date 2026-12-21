@@ -506,7 +506,7 @@ enum ManagedComponent: Hashable {
 }
 
 /// Confirms what goes away. When Squirrel shares the typing folder, the user decides what
-/// happens to it; otherwise only Momonga's own files there are removed.
+/// happens to it; otherwise the folder is only Momonga's and goes to the Trash with the app.
 struct UninstallSheet: View {
   @ObservedObject var lifecycle: AppLifecycle
   /// Squirrel uses the same typing folder.
@@ -515,19 +515,22 @@ struct UninstallSheet: View {
   @State private var rime = Uninstaller.Rime.ownFiles
   @State private var problem: String?
 
-  static var removed: [String] {
-    [L("小飞鼠输入法", "The Momonga input method"),
-     L("设置、听写记录和下载的语音模型", "Settings, dictation history and downloaded speech models"),
-     L("保存的服务密钥和登录状态", "Saved service keys and sign-ins"),
-     L("登录时启动", "Opening at login"),
-     L("小飞鼠 App，移到废纸篓", "The Momonga app, moved to the Trash")]
+  static func removed(shared: Bool) -> [String] {
+    var items = [L("小飞鼠输入法", "The Momonga input method"),
+                 L("设置、听写记录和下载的语音模型", "Settings, dictation history and downloaded speech models"),
+                 L("保存的服务密钥和登录状态", "Saved service keys and sign-ins"),
+                 L("登录时启动", "Opening at login")]
+    if !shared {
+      items.append(L("词库、个人词典和输入习惯，移到废纸篓", "Dictionaries, personal words and typing history, moved to the Trash"))
+    }
+    return items + [L("小飞鼠 App，移到废纸篓", "The Momonga app, moved to the Trash")]
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text(L("卸载小飞鼠？", "Uninstall Momonga?")).font(.headline)
       VStack(alignment: .leading, spacing: 6) {
-        ForEach(Self.removed, id: \.self) { item in
+        ForEach(Self.removed(shared: shared), id: \.self) { item in
           Label(item, systemImage: "minus.circle")
             .font(.rowTitle)
             .foregroundStyle(.primary)
@@ -561,7 +564,7 @@ struct UninstallSheet: View {
         Button(L("取消", "Cancel")) { dismiss() }
           .keyboardShortcut(.cancelAction)
         Button(L("卸载", "Uninstall"), role: .destructive) {
-          problem = lifecycle.uninstall(rime: shared ? rime : .ownFiles)
+          problem = lifecycle.uninstall(rime: shared ? rime : .everything)
         }
         .buttonStyle(.borderedProminent)
         .tint(Color.danger)

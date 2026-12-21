@@ -782,9 +782,10 @@ enum UninstallChecks {
       let recorder = Recorder()
       let report = install.uninstaller(recorder).run(rime: rime)
       precondition(report.failures.isEmpty && report.trashedApp, "\(name): \(report.failures)")
+      // The whole typing folder goes to the Trash before the app.
       precondition(recorder.calls == ["sources", "stop", "login", "keychain",
-                                      "defaults app.momonga.studio,app.momonga.inputmethod.Momonga,app.momonga.inputmethod.DictationPalette",
-                                      "trash"], "\(name): \(recorder.calls)")
+                                      "defaults app.momonga.studio,app.momonga.inputmethod.Momonga,app.momonga.inputmethod.DictationPalette"]
+                   + (rime == .everything ? ["trash"] : []) + ["trash"], "\(name): \(recorder.calls)")
       precondition(recorder.login.status == .off && recorder.login.applied == nil)
       precondition(exists(install.trash.appendingPathComponent("小飞鼠.app")) && !exists(install.app))
       for path in owned where !(rime == .keep && path.hasPrefix("home/Library/Rime/")) {
@@ -794,7 +795,9 @@ enum UninstallChecks {
         precondition(exists(install.root.appendingPathComponent(path)), "\(name) removed \(path)")
       }
       switch rime {
-      case .everything: precondition(!exists(install.home.appendingPathComponent("Library/Rime")))
+      case .everything:
+        precondition(!exists(install.home.appendingPathComponent("Library/Rime")))
+        precondition(exists(install.trash.appendingPathComponent("Rime/momonga_ice.schema.yaml")))
       case .keep: precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
       case .ownFiles:
         let left = try fm.contentsOfDirectory(atPath: install.home.appendingPathComponent("Library/Rime").path)

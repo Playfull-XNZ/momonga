@@ -14,7 +14,7 @@ struct Uninstaller: Sendable {
     /// Remove only what is named after Momonga: its schema and dictionaries, its typing
     /// history, build output and state files. Shared settings and 万象 files stay.
     case ownFiles
-    /// Remove the whole folder, including anything Squirrel keeps there.
+    /// Move the whole folder to the Trash, including anything Squirrel keeps there.
     case everything
   }
 
@@ -101,8 +101,12 @@ struct Uninstaller: Sendable {
     }
     system.removeDefaults(Self.domains)
     var stuck: [String] = []
-    for item in ownedItems + rimeItems(rime) where Self.exists(item) {
+    for item in ownedItems + (rime == .everything ? [] : rimeItems(rime)) where Self.exists(item) {
       do { try FileManager.default.removeItem(at: item) } catch { stuck.append(display(item)) }
+    }
+    // The typing folder may hold files the person made, so it goes to the Trash, not away.
+    if rime == .everything, Self.exists(rimeFolder) {
+      do { try system.trash(rimeFolder) } catch { stuck.append(display(rimeFolder)) }
     }
     if !stuck.isEmpty {
       left("这些文件没能删除，可以手动移到废纸篓：\(stuck.joined(separator: "、"))",
