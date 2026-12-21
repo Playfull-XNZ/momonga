@@ -123,6 +123,8 @@ struct LocalASRTests {
     try await QwenMLXWorkerManager.checkReplacements(root: root, python: python, script: script, model: pinned)
     try await QwenMLXWorkerManager.checkIdleTime(root: root, python: python, script: script, model: pinned)
     try QwenMLXWorkerManager.checkShutdown(python: python, script: script)
+    QwenVocabulary.check()
+    try await QwenMLXWorkerManager.checkVocabularyEcho(root: root, python: python, script: script, model: pinned)
     let large = root.appendingPathComponent("hash-test")
     try Data(repeating: 0, count: 3 << 20).write(to: large)
     for cancelChunk in 1...3 {

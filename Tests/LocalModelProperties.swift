@@ -445,3 +445,120 @@ extension QwenMLXWorkerManager {
     manager.unloadSynchronously()
   }
 }
+
+extension QwenMLXWorkerManager {
+  /// Qwen gets the personal words once. Text that may be them read back (Qwen does that on a
+  /// recording without speech) is checked by a second reading without them: the second wins
+  /// unless both sound alike. A sentence that uses a word is never read twice, and a recording
+  /// too long for the words goes without them.
+  static func checkVocabularyEcho(root: URL, python: String, script: URL, model: LocalASRModel) async throws {
+    let terms = QwenVocabulary.terms(["小飞鼠", "Momonga", "邝翊珩", "Nuvolink"])
+    let prompt = QwenVocabulary.prompt(terms)
+    precondition(prompt == "以下是可能出现的词：小飞鼠、Momonga、邝翊珩、Nuvolink。", prompt)
+    let manager = QwenMLXWorkerManager()
+    let long = root.appendingPathComponent("long.wav")
+    try Data(count: 44 + (QwenVocabulary.maxSeconds + 1) * 32_000).write(to: long)
+    let cases: [(scenario: String, text: String, sent: [String])] = [
+      ("vocabulary-echo", "", [prompt, ""]),
+      ("vocabulary-homophone", "请邝翊珩来会议室。", [prompt, ""]),
+      ("vocabulary-short", "Nuvolink.", [prompt, ""]),
+      ("vocabulary-sentence", "下午三点请邝翊珩来会议室，一起过一下预算。", [prompt]),
+      ("vocabulary-long", "long recording", [""]),
+    ]
+    for item in cases {
+      let path = root.appendingPathComponent(item.scenario)
+      try LocalASRRuntime.privateDirectory(path)
+      try Data("new".utf8).write(to: path.appendingPathComponent("model.safetensors"))
+      let request = LocalASRRequest()
+      manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
+      let text = try await manager.transcribeInstalled(
+        wavURL: item.scenario == "vocabulary-long" ? long : root.appendingPathComponent("fixture.wav"), model: model,
+        path: path.path, python: python, family: .qwen3ASR, context: prompt, terms: terms, request: request,
+        script: { script })
+      precondition(text == item.text, "\(item.scenario) returned \(text)")
+      // The fixture logs the context of every request it answered.
+      let log = try String(contentsOf: root.appendingPathComponent(item.scenario + ".requests"), encoding: .utf8)
+      let sent = log.split(separator: "\n").map { line in
+        (try? JSONSerialization.jsonObject(with: Data(line.utf8), options: .fragmentsAllowed)) as? String
+      }
+      precondition(sent == item.sent, "\(item.scenario) was asked \(sent)")
+    }
+    await manager.unloadAndWait()
+    precondition(manager.lock.withLock { manager.pending.isEmpty && manager.liveProcesses.isEmpty })
+    print("Qwen personal words go out once, and a possible read-back is checked without them")
+  }
+}
+
+extension QwenVocabulary {
+  static func check() {
+    // The defaults fit, the empty dictionary sends nothing.
+    precondition(prompt(terms(AppSettings.defaultPersonalTerms)) == "以下是可能出现的词：小飞鼠、Momonga。")
+    precondition(terms([]).isEmpty && prompt([]).isEmpty)
+    // Two minutes of 16 kHz 16-bit mono after the WAV header take the words, a second more doesn't.
+    precondition(takesWords(audioBytes: 0) && takesWords(audioBytes: 44 + maxSeconds * 32_000))
+    precondition(!takesWords(audioBytes: 44 + maxSeconds * 32_000 + 32_000))
+    // A word longer than the room left is passed over, and older words still fit.
+    let long = String(repeating: "长", count: maxCharacters)
+    precondition(terms(["旧词", "Momonga", long]) == ["旧词", "Momonga"])
+    precondition(terms(["旧词", String(repeating: "x", count: maxCharacters - lead.count - 1)]).count == 1)
+
+    // Random dictionaries: the newest words that fit, in order, within the limit, and nothing
+    // left out that would have fit when its turn came.
+    var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+    func next(_ bound: Int) -> Int {
+      seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return Int(seed >> 33) % bound
+    }
+    let pieces = ["小", "飞", "鼠", "邝", "翊", "珩", "科", "技", "a", "B", "c", "7", "-"]
+    let room = maxCharacters - lead.count - 1
+    for _ in 0..<500 {
+      // Unique, as `AppSettings.dictationTerms` hands them over.
+      var seen = Set<String>()
+      let all = (0..<next(80)).map { _ in (0...next(next(4) == 0 ? 60 : 6)).map { _ in pieces[next(pieces.count)] }.joined() }
+        .filter { seen.insert($0).inserted }
+      let kept = terms(all)
+      precondition(prompt(kept).count <= maxCharacters)
+      var newer: [String] = []
+      var rest = kept[...]
+      for word in all.reversed() {
+        if rest.last == word {
+          rest = rest.dropLast()
+          newer.append(word)
+          continue
+        }
+        let used = newer.reduce(0) { $0 + $1.count } + max(0, newer.count - 1)
+        precondition(used + word.count + (newer.isEmpty ? 0 : 1) > room, "\(word) would have fit")
+      }
+      precondition(rest.isEmpty, "Kept words out of order")
+      if prompt(all).count <= maxCharacters { precondition(kept == all) }
+    }
+
+    // What the real models said on test recordings. Read-backs of the words:
+    let words = terms(["小飞鼠", "Momonga", "栖梧笔记", "邝翊珩", "璟昱科技", "曜衡数据", "Nuvolink"])
+    for echo in ["以下是可能出现的词：小飞鼠、Momonga。", "Momonga, Momonga.", "Momonga is a little flying squirrel.",
+                 "栖梧笔记，邝翊珩。璟昱科技、曜衡数据、Nuvolink。", "可能出现的词",
+                 "Nuvolink, Hangzhou Futu Science City, Suzhou Industrial Park.", "N.", "An.",
+                 "今天天气不错。以下是可能出现的词：小飞鼠。"] {
+      precondition(mayEcho(echo, terms: words), echo)
+    }
+    // Speech, read once:
+    for speech in ["下午三点，请邝翊珩来会议室，一起过一下预算。", "这周我们要把 Nuvolink 的接口接到小飞鼠里面。",
+                   "好的。", "嗯。", "", "Let's meet tomorrow at the office and review the budget.",
+                   "Please send the report to Kuang Yiheng before Friday."] {
+      precondition(!mayEcho(speech, terms: words), speech)
+    }
+    precondition(!mayEcho("Momonga.", terms: []))
+    // A short Latin word is no read-back inside other words, but is on its own.
+    precondition(!mayEcho("I said it's raining today.", terms: ["AI"]) && mayEcho("AI.", terms: ["AI"]))
+
+    for (a, b) in [("邝翊珩", "况一恒"), ("我昨天把栖梧笔记更新到了最新版", "我昨天把七五笔记更新到了最新版"),
+                   ("璟昱科技", "景钰科技"), ("Nuvolink.", "Newvelink."), ("", "")] {
+      precondition(soundAlike(a, b), "\(a) / \(b)")
+    }
+    for (a, b) in [("以下是可能出现的词：小飞鼠、Momonga。", ""), ("Momonga.", "I'm going to go."), ("N.", "嗯。"),
+                   ("好的。", "Okay."), ("Momonga, Momonga.", "")] {
+      precondition(!soundAlike(a, b), "\(a) / \(b)")
+    }
+    print("Qwen gets the newest personal words within \(maxCharacters) characters, and read-backs are told from speech")
+  }
+}
