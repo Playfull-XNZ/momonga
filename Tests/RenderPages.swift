@@ -1,0 +1,518 @@
+import AppKit
+import SwiftUI
+
+/// Offscreen screenshots for reviewing the UI without running the app. `bash Tests/render-pages.sh`
+/// compiles this with the app sources and runs it in a temporary HOME. It renders every settings
+/// page, every step of the first-run guide, the dictation history and the dictation HUD, in Chinese
+/// and English, light and dark, at 2x, and writes an index.html that shows them all.
+///
+/// Windows are borderless and never ordered in. Secrets come from an empty stand-in for the
+/// Keychain, and system states that differ between Macs are pinned in `Fixture.pinSystemState`.
+@main
+enum RenderPages {
+  @MainActor static func main() {
+    setbuf(stdout, nil)
+    let args = CommandLine.arguments
+    let output = URL(fileURLWithPath: args.count > 1 ? args[1] : "dist/renders", isDirectory: true)
+    // An optional second argument renders only the files whose name contains it.
+    let filter = args.count > 2 ? args[2] : nil
+    guard Fixture.home.standardizedFileURL.path != Fixture.realHome.standardizedFileURL.path else {
+      FileHandle.standardError.write(Data("Run this through Tests/render-pages.sh, which sets a temporary HOME.\n".utf8))
+      exit(2)
+    }
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    // A bare executable has a generic icon; pages that show the app's icon expect the real one.
+    if let url = Bundle.main.url(forResource: "Momonga", withExtension: "icns") {
+      NSApplication.shared.applicationIconImage = NSImage(contentsOf: url)
+    }
+    Task { @MainActor in
+      do {
+        try await Renderer(output: output, filter: filter).run()
+        exit(0)
+      } catch {
+        FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
+        exit(1)
+      }
+    }
+    NSApplication.shared.run()
+  }
+}
+
+// MARK: - Variants
+
+enum Language: String, CaseIterable {
+  case zh, en
+  var preference: AppLanguage { self == .zh ? .zhHans : .en }
+}
+
+enum Scheme: String, CaseIterable {
+  case light, dark
+  var appearance: NSAppearance { NSAppearance(named: self == .light ? .aqua : .darkAqua)! }
+  /// A flat stand-in for the sidebar's translucent material, which only the window server draws.
+  var sidebar: NSColor {
+    self == .light ? NSColor(srgbRed: 233 / 255, green: 233 / 255, blue: 235 / 255, alpha: 1)
+      : NSColor(srgbRed: 50 / 255, green: 50 / 255, blue: 52 / 255, alpha: 1)
+  }
+}
+
+// MARK: - Fake state
+
+@MainActor
+enum Fixture {
+  static let home = FileManager.default.homeDirectoryForCurrentUser
+  static let realHome: URL = {
+    guard let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir else { return URL(fileURLWithPath: "/") }
+    return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
+  }()
+  /// History times are fixed hours of today, so two runs on the same day match.
+  static let today = Calendar.current.startOfDay(for: Date())
+
+  /// One realistic state for everything that would otherwise depend on this Mac.
+  static func pinSystemState() throws {
+    // Everything below writes only inside the temporary HOME.
+    guard SettingsStore.shared.appSupportDir.path.hasPrefix(home.path) else { throw CocoaError(.fileWriteNoPermission) }
+    KeychainStore.testRead = { _ in .notFound }
+    AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
+    RimeConfigManager.testInstallState = .ready
+    InputMethodStatus.testRunning = true
+    try installWanxiang()
+    try writeUpdateState()
+    // Launch at login comes on with dictation. This writes only the temporary HOME's LaunchAgents.
+    guard LaunchAgentHelper.setEnabled(true, in: home) else { throw CocoaError(.fileWriteUnknown) }
+    // Usage is read from the temporary HOME, so write it before anything shows it.
+    UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)
+  }
+
+  /// The files that make the 万象 scheme count as installed and deployed.
+  private static func installWanxiang() throws {
+    let rime = home.appendingPathComponent("Library/Rime", isDirectory: true)
+    var files = [
+      "wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang\n",
+      "wanxiang.dict.yaml": "---\nname: wanxiang\nimport_tables:\n  - personal\n...\n",
+      "custom_phrase.dict.yaml": "---\nname: custom_phrase\n...\n",
+      "personal.dict.yaml": "---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n",
+      ".momonga-wanxiang-version.txt": "v18.4.1\n",
+      "build/default.yaml": "schema_list:\n  - schema: wanxiang\n",
+      "build/wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang\n",
+    ]
+    for table in WanxiangInstall.tables { files["dicts/" + table] = "---\nname: \(table)\n...\n" }
+    for (path, text) in files {
+      let url = rime.appendingPathComponent(path)
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(text.utf8).write(to: url)
+    }
+  }
+
+  /// This morning's daily check and dictionaries installed two weeks ago, as the 通用 page shows them.
+  /// Written before the update manager first loads it.
+  private static func writeUpdateState() throws {
+    let state: [String: Any] = [
+      "lastCheckedAt": today.addingTimeInterval(9 * 3600).timeIntervalSinceReferenceDate,
+      "dictAssetUpdatedAt": today.addingTimeInterval(-13 * 86_400).timeIntervalSinceReferenceDate,
+      "tableDigests": [String: String](),
+    ]
+    let url = SettingsStore.shared.appSupportDir.appendingPathComponent("update_state.json")
+    try JSONSerialization.data(withJSONObject: state).write(to: url)
+  }
+
+  /// Dictation on with a cloud engine, a few personal words and the shortcut defaults.
+  static func settings() -> AppSettings {
+    var s = AppSettings()
+    s.hasCompletedOnboarding = true
+    s.dictationEnabled = true
+    s.asrProvider = .doubao
+    s.showMenuBarIcon = true
+    s.personalTerms = ["小飞鼠", "Momonga", "读书会", "SwiftUI", "Kubernetes", "王小波"]
+    s.normalizeProviders()
+    return s
+  }
+
+  /// The built-in microphone and a headset, named the way macOS names them in each language.
+  static func microphones() -> [AudioInputDevice] {
+    [AudioInputDevice(id: "BuiltInMicrophoneDevice", deviceID: 91, name: L("MacBook Pro麦克风", "MacBook Pro Microphone"),
+                      isBuiltIn: true, isBluetooth: false, isVirtual: false),
+     AudioInputDevice(id: "AirPods-Pro:input", deviceID: 104, name: "AirPods Pro",
+                      isBuiltIn: false, isBluetooth: true, isVirtual: false)]
+  }
+
+  /// A first launch: nothing set up yet.
+  static func firstRunSettings() -> AppSettings {
+    var s = AppSettings()
+    s.onboardingStep = 0
+    s.normalizeProviders()
+    return s
+  }
+
+  static func coordinator(_ settings: AppSettings, history: [DictationRecord]) -> DictationCoordinator {
+    let rime = RimeConfigManager(home: home, request: { preconditionFailure("Renders never deploy") })
+    let c = DictationCoordinator(testRimeConfig: rime)
+    c.settings = settings
+    c.history = history
+    c.micAuthStatus = AudioRecorder.authorizationStatus()
+    c.testShowInputIcon(.momonga)
+    return c
+  }
+
+  /// Sample history in the current language: today, yesterday and older, more than one page.
+  static func history() -> [DictationRecord] {
+    let engine = settings().activeASRDisplayName
+    func at(_ day: Int, _ hour: Int, _ minute: Int) -> Date {
+      Calendar.current.date(byAdding: DateComponents(day: -day, hour: hour, minute: minute), to: today)!
+    }
+    func record(_ date: Date, _ text: String, raw: String? = nil, app: (String, String), polish: PolishMode = .raw,
+                seconds: Double, delivered: Bool = true, failure: String? = nil) -> DictationRecord {
+      DictationRecord(timestamp: date, rawText: raw ?? text, finalText: text, appName: app.0, appBundleID: app.1,
+                      delivered: delivered, failReason: failure, providerName: engine, polishMode: polish,
+                      durationMs: 900, audioDurationMs: Int(seconds * 1000))
+    }
+    let messages = (L("信息", "Messages"), "com.apple.MobileSMS")
+    let notes = (L("备忘录", "Notes"), "com.apple.Notes")
+    let reminders = (L("提醒事项", "Reminders"), "com.apple.reminders")
+    let mail = (L("邮件", "Mail"), "com.apple.mail")
+    let safari = ("Safari", "com.apple.Safari")
+    var records = [
+      record(at(0, 11, 32), "自从有了 time travel，大家就不太好意思管将来完成时叫 Future Perfect 了", app: messages, seconds: 6.1),
+      record(at(0, 10, 5), "Let's move the design review to Thursday afternoon and invite the whole team.", app: mail, seconds: 4.8),
+      record(at(0, 9, 16), "提醒我周五下班前把读书会的书单发给大家。", app: reminders, seconds: 5.4),
+      record(at(1, 16, 45), "周六读书会\n\n• 下午两点在图书馆二楼集合。\n• 每人带一本最近读完的书，选一段喜欢的文字读给大家听。\n• 结束后一起去河边散步。",
+             raw: "嗯，周六的读书会，咱们下午两点在图书馆二楼集合。然后每个人带一本最近读完的书，选一段自己喜欢的文字读给大家听。对了，结束以后一起去河边散个步。",
+             app: notes, polish: .smart, seconds: 16.5),
+      record(at(1, 14, 20), "下午三点的会改到四点，地点不变。", app: safari, seconds: 3.2, delivered: false, failure: "no_client"),
+      record(at(2, 20, 12), "那我们就按这个方案，先做一个简单版本试试看。", app: messages, seconds: 3.9),
+    ]
+    let older = [
+      "明天早上九点在公司楼下等你。", "这周的周报我已经发到群里了，大家有空看一下。", "帮我订一张周日下午去杭州的高铁票。",
+      "Can you send me the slides from yesterday's meeting?", "晚饭我来做，你回来的路上买点水果。",
+      "这个问题我们下周一再讨论吧。", "记得把发票拍照传给财务。", "The build is green again, thanks for the quick fix.",
+    ]
+    for index in 0..<20 {
+      let app = [messages, notes, mail, safari][index % 4]
+      records.append(record(at(3 + index / 3, 18 - index % 3 * 4, 10 + index % 5 * 9), older[index % older.count],
+                            app: app, seconds: 2.5 + Double(index % 6)))
+    }
+    return records
+  }
+}
+
+// MARK: - Rendering
+
+@MainActor
+final class Renderer {
+  private let output: URL
+  private let filter: String?
+  private var shots: [(area: String, title: String, file: String, note: String?)] = []
+  /// The title bar the real window draws over its content.
+  private let titlebar: CGFloat = {
+    let content = NSRect(x: 0, y: 0, width: 980, height: 680)
+    let frame = NSWindow.frameRect(forContentRect: content, styleMask: [.titled, .closable, .miniaturizable, .resizable])
+    return frame.height - content.height
+  }()
+
+  static let window = NSSize(width: 980, height: 680)
+  static let narrowWidth: CGFloat = 780
+  static let sidebarWidth: CGFloat = 204
+
+  init(output: URL, filter: String?) {
+    self.output = output
+    self.filter = filter
+  }
+
+  func run() async throws {
+    let start = Date()
+    try prepareOutput()
+    try Fixture.pinSystemState()
+    for language in Language.allCases {
+      L10n.shared.apply(preference: language.preference)
+      AudioRecorder.testInputDevices = Fixture.microphones()
+      for scheme in Scheme.allCases {
+        try await renderPages(language, scheme)
+        try await renderGuide(language, scheme)
+        try await renderHistory(language, scheme)
+        try await renderHUD(language, scheme)
+      }
+    }
+    try writeIndex()
+    print("Rendered \(shots.count) images in \(Int(Date().timeIntervalSince(start))) s to \(output.path)")
+  }
+
+  // MARK: Areas
+
+  private func renderPages(_ language: Language, _ scheme: Scheme) async throws {
+    AudioRecorder.testAuthorization = .authorized
+    for page in StudioPage.allCases {
+      for variant in ["", "full", "narrow"] {
+        let file = name("page", page.rawValue, language, scheme, variant)
+        guard wanted(file) else { continue }
+        let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
+        let nav = NavigationModel()
+        nav.selection = page
+        let width = variant == "narrow" ? Self.narrowWidth : Self.window.width
+        let root = StudioRootView(coordinator: coordinator, nav: nav)
+          .safeAreaPadding(.top, titlebar)
+        try await shoot(file, area: "page", title: page.label, scheme: scheme,
+                        size: NSSize(width: width, height: Self.window.height),
+                        fit: variant.isEmpty ? .report : .grow, expand: !variant.isEmpty, sidebar: true, root: root)
+      }
+    }
+  }
+
+  private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
+    let height = min(622, (NSScreen.main?.visibleFrame.height ?? 710) - 70)
+    for step in GuideStep.allCases {
+      let file = name("guide", "\(step.rawValue)-\(step)", language, scheme)
+      guard wanted(file) else { continue }
+      // Each step as a first launch reaches it: the microphone is allowed on its step, and the
+      // steps after the engine choice are reached only by turning dictation on.
+      AudioRecorder.testAuthorization = step.rawValue > GuideStep.microphone.rawValue ? .authorized : .notDetermined
+      var settings = Fixture.firstRunSettings()
+      settings.dictationEnabled = step.rawValue > GuideStep.models.rawValue
+      let coordinator = Fixture.coordinator(settings, history: [])
+      let nav = NavigationModel()
+      nav.onboardingStep = step.rawValue
+      nav.showOnboarding = true
+      let root = OnboardingView(coordinator: coordinator, nav: nav, onStart: {})
+      try await shoot(file, area: "guide", title: step.title, scheme: scheme,
+                          size: NSSize(width: 720, height: height), fit: .report, expand: false, sidebar: false, root: root)
+    }
+  }
+
+  /// The history list on its own, at full length, and its empty state, in the detail column.
+  private func renderHistory(_ language: Language, _ scheme: Scheme) async throws {
+    let width = Self.window.width - Self.sidebarWidth - 1
+    AudioRecorder.testAuthorization = .authorized
+    for (state, history) in [("list", Fixture.history()), ("empty", [])] {
+      let file = name("history", state, language, scheme)
+      guard wanted(file) else { continue }
+      let coordinator = Fixture.coordinator(Fixture.settings(), history: history)
+      let nav = NavigationModel()
+      nav.selection = .home
+      let root = HomePage(coordinator: coordinator, nav: nav)
+        .environment(\.locale, L10n.shared.locale)
+        .safeAreaPadding(.top, titlebar)
+      try await shoot(file, area: "history", title: state, scheme: scheme,
+                          size: NSSize(width: width, height: Self.window.height),
+                          fit: state == "list" ? .grow : .report, expand: true, sidebar: false, root: root)
+    }
+  }
+
+  private func renderHUD(_ language: Language, _ scheme: Scheme) async throws {
+    for (state, title) in hudStates() {
+      let file = name("hud", title, language, scheme)
+      guard wanted(file) else { continue }
+      let vm = HUDViewModel()
+      vm.state = state()
+      vm.isPresented = true
+      let root = ZStack {
+        HUDBackdrop()
+        DictationHUDView(vm: vm)
+      }
+      .environment(\.locale, L10n.shared.locale)
+      try await shoot(file, area: "hud", title: title, scheme: scheme, size: HUDMetrics.canvas,
+                          fit: .none, expand: false, sidebar: false, root: root)
+    }
+  }
+
+  /// The HUD states a dictation goes through, with the copy the app shows for them.
+  private func hudStates() -> [(() -> HUDVisualState, String)] {
+    let partial = L("今天下午三点开会，记得带上周的报告", "Meeting at three this afternoon, bring last week's report")
+    return [
+      ({ .recording(partialText: partial, isHandsFreeLocked: false, startedAt: Date()) }, "recording"),
+      ({ .recording(partialText: partial, isHandsFreeLocked: true, startedAt: Date().addingTimeInterval(-75)) }, "handsfree"),
+      ({ .polishing(label: nil) }, "processing"),
+      ({ .delivered(id: UUID(), text: L("今天下午三点开会，记得带上周的报告。", "Meeting at three this afternoon. Bring last week's report.")) }, "delivered"),
+      ({ .fallback(id: UUID(),
+                   text: L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。",
+                           "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
+                   title: L("需要麦克风权限", "Microphone Access Required"),
+                   hint: L("点按打开系统设置", "Click to open System Settings"),
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "failure"),
+      ({ .fallback(id: UUID(), text: partial + L("。", "."),
+                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
+                   hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft"),
+    ]
+  }
+
+  // MARK: Shooting
+
+  enum Fit {
+    /// Keep the size and record how much of the page lies below it.
+    case report
+    /// Grow the height until the scrolling content fits.
+    case grow
+    case none
+  }
+
+  /// Mounts `root` in a borderless window that is never ordered in, waits for it to settle and
+  /// writes a 2x PNG, noting any content left below the visible area.
+  private func shoot<Root: View>(_ file: String, area: String, title: String, scheme: Scheme, size: NSSize, fit: Fit,
+                                 expand: Bool, sidebar: Bool, root: Root) async throws {
+    let view = root
+      .environment(\._accessibilityReduceMotion, true)
+      .environment(\.expandAllSections, expand)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = scheme.appearance
+    window.colorSpace = .sRGB
+    let host = NSHostingView(rootView: view)
+    host.sizingOptions = []
+    host.frame = NSRect(origin: .zero, size: size)
+    window.contentView = host
+    defer {
+      window.contentView = nil
+      window.close()
+    }
+    await settle(host, for: .milliseconds(450))
+
+    var note: String?
+    let minX = sidebar ? Self.sidebarWidth : 0
+    switch fit {
+    case .none: break
+    case .report:
+      let hidden = overflow(in: host, minX: minX)
+      if hidden > 1 { note = "\(Int(hidden.rounded())) pt more below the fold" }
+    case .grow:
+      var height = size.height
+      for _ in 0..<6 {
+        let hidden = overflow(in: host, minX: minX)
+        guard hidden > 0.5 else { break }
+        height = ceil(height + hidden)
+        window.setContentSize(NSSize(width: size.width, height: height))
+        host.frame = NSRect(origin: .zero, size: NSSize(width: size.width, height: height))
+        await settle(host, for: .milliseconds(250))
+      }
+      let left = overflow(in: host, minX: minX)
+      if left > 1 { note = "still \(Int(left.rounded())) pt clipped after growing" }
+    }
+    let png = capture(host, background: sidebar ? scheme.sidebar : nil)
+    try png.write(to: output.appendingPathComponent(file))
+    shots.append((area, title, file, note))
+    print(file + (note.map { "  (\($0))" } ?? ""))
+  }
+
+  private func settle(_ host: NSView, for duration: Duration) async {
+    host.layoutSubtreeIfNeeded()
+    try? await Task.sleep(for: duration)
+    host.layoutSubtreeIfNeeded()
+    try? await Task.sleep(for: .milliseconds(50))
+    host.layoutSubtreeIfNeeded()
+  }
+
+  /// How far the tallest scrolling content in the area right of `minX` extends past its view.
+  private func overflow(in host: NSView, minX: CGFloat) -> CGFloat {
+    var hidden: CGFloat = 0
+    func visit(_ view: NSView) {
+      if let scroll = view as? NSScrollView, let document = scroll.documentView,
+         scroll.convert(scroll.bounds, to: host).minX >= minX - 1 {
+        // The title bar's safe area arrives as a content inset above the document.
+        let insets = scroll.contentInsets.top + scroll.contentInsets.bottom
+        hidden = max(hidden, document.frame.height + insets - scroll.contentView.bounds.height)
+      }
+      view.subviews.forEach(visit)
+    }
+    visit(host)
+    return hidden
+  }
+
+  /// Draws the view at 2x over `background`, which fills in for the sidebar's material.
+  private func capture(_ view: NSView, background: NSColor?) -> Data {
+    let size = view.bounds.size
+    func bitmap() -> NSBitmapImageRep {
+      let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+      rep.size = size
+      return rep
+    }
+    let content = bitmap()
+    view.cacheDisplay(in: view.bounds, to: content)
+    let image = bitmap()
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
+    if let background {
+      background.setFill()
+      NSRect(origin: .zero, size: size).fill()
+    }
+    content.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: 1,
+                 respectFlipped: false, hints: nil)
+    NSGraphicsContext.restoreGraphicsState()
+    return image.representation(using: .png, properties: [:])!
+  }
+
+  // MARK: Files
+
+  private func name(_ area: String, _ name: String, _ language: Language, _ scheme: Scheme, _ variant: String = "") -> String {
+    "\(area)-\(name)-\(language.rawValue)-\(scheme.rawValue)" + (variant.isEmpty ? "" : "-" + variant) + ".png"
+  }
+
+  private func wanted(_ file: String) -> Bool { filter.map { file.contains($0) } ?? true }
+
+  /// Removes only what an earlier run wrote, so the folder always matches the latest run.
+  private func prepareOutput() throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: output, withIntermediateDirectories: true)
+    guard filter == nil else { return }
+    for item in try fm.contentsOfDirectory(atPath: output.path)
+    where item == "index.html" || (item.hasSuffix(".png") && ["page-", "guide-", "history-", "hud-"].contains { item.hasPrefix($0) }) {
+      try fm.removeItem(at: output.appendingPathComponent(item))
+    }
+  }
+
+  private func writeIndex() throws {
+    guard filter == nil else { return }
+    func escape(_ text: String) -> String {
+      text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+    }
+    let areas = [("page", "Settings pages"), ("guide", "First-run guide"), ("history", "Dictation history"), ("hud", "Dictation HUD")]
+    var html = """
+    <!doctype html><html><head><meta charset="utf-8"><title>Momonga renders</title>
+    <style>
+    body{font:13px -apple-system,sans-serif;margin:24px;background:#f2f2f4;color:#222}
+    h2{margin:32px 0 8px}h3{margin:20px 0 6px;font-size:13px;color:#555}
+    .row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+    figure{margin:0;width:calc(25% - 9px);min-width:260px}
+    img{width:100%;border:1px solid #ccc;background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0/16px 16px}
+    figcaption{font:11px ui-monospace,monospace;color:#444;word-break:break-all;margin-top:2px}
+    .note{color:#a60}
+    </style></head><body><h1>Momonga renders</h1>
+    <p>\(shots.count) images. Click an image for full size. Plain = default window 980×680 as first seen;
+    -full = whole page at 980 pt with every collapsed section open; -narrow = whole page at the 780 pt minimum width,
+    sections open.</p>
+
+    """
+    for (area, heading) in areas {
+      let items = shots.filter { $0.area == area }
+      guard !items.isEmpty else { continue }
+      html += "<h2>\(heading)</h2>\n"
+      // One row per subject and variant, holding its language and appearance variants.
+      var groups: [(key: String, items: [(area: String, title: String, file: String, note: String?)])] = []
+      for item in items {
+        let key = item.file.replacingOccurrences(of: #"-(zh|en)-(light|dark)"#, with: "", options: .regularExpression)
+        if let index = groups.firstIndex(where: { $0.key == key }) { groups[index].items.append(item) }
+        else { groups.append((key, [item])) }
+      }
+      // Render order: pages as the sidebar lists them, then zh light, zh dark, en light, en dark.
+      for group in groups {
+        html += "<h3>\(escape(group.key.replacingOccurrences(of: ".png", with: "")))</h3><div class=\"row\">\n"
+        for item in group.items {
+          html += "<figure><a href=\"\(item.file)\"><img loading=\"lazy\" src=\"\(item.file)\"></a>"
+          html += "<figcaption>\(escape(item.file))"
+          if let note = item.note { html += "<br><span class=\"note\">\(escape(note))</span>" }
+          html += "</figcaption></figure>\n"
+        }
+        html += "</div>\n"
+      }
+    }
+    html += "</body></html>\n"
+    try Data(html.utf8).write(to: output.appendingPathComponent("index.html"))
+  }
+}
+
+/// Stands in for whatever app the HUD floats over.
+private struct HUDBackdrop: View {
+  @Environment(\.colorScheme) private var scheme
+  var body: some View {
+    LinearGradient(colors: scheme == .dark ? [Color(white: 0.16), Color(white: 0.24)] : [Color(white: 0.93), Color(white: 0.84)],
+                   startPoint: .top, endPoint: .bottom)
+  }
+}
