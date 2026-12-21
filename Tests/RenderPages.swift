@@ -256,6 +256,7 @@ final class Renderer {
       for scheme in Scheme.allCases {
         try await renderPages(language, scheme)
         try await renderGold(language, scheme)
+        try await renderNotices(language, scheme)
         try await renderGuide(language, scheme)
         try await renderHistory(language, scheme)
         try await renderHUD(language, scheme)
@@ -277,9 +278,9 @@ final class Renderer {
     for page in StudioPage.allCases {
       // The 输入 status card also as macOS 27 has it before the restart that follows enabling, and
       // 外观 with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says why.
-      // 外观 also shows the sidebar's longest bottom lines (the language download is the longest
-      // in English, the engine that needs a newer macOS the longest in Chinese), the logo's
-      // battle at a frame where the characters reach furthest left, and the gold logo.
+      // 外观 also shows the sidebar's longest bottom lines (a download at 100% is the longest in
+      // English, the engine this Mac can't run the longest in Chinese), the logo's battle at a
+      // frame where the characters reach furthest left, and the gold logo.
       for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : [])
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
@@ -312,11 +313,11 @@ final class Renderer {
   /// The sidebar's bottom line for the "notice-" variants, which stand on any page.
   private static func notice(_ variant: String) -> SidebarNotice? {
     let state: DictationReadiness? = switch variant {
-    case "notice-download": .needsDownload(size: nil)
+    case "notice-download": .downloading(percent: 100)
     case "notice-unsupported": .unsupported
     default: nil
     }
-    return state.map { SidebarNotice(text: $0.message, tone: .attention, page: .dictation) }
+    return state.flatMap { SidebarNotice.dictation(conflicts: 0, of: 1, microphone: .authorized, readiness: $0) }
   }
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
@@ -660,10 +661,67 @@ final class Renderer {
     try write(renderer.cgImage!, "gold-shine-\(scheme.rawValue)-sheet.png", title: "Shine, eight frames")
   }
 
-  private func write(_ image: CGImage, _ file: String, title: String) throws {
+  // MARK: Sidebar notices
+
+  /// Every line the sidebar's bottom can show, cropped from the window as first seen with the
+  /// sidebar's right edge, and the width each needs to stay on one line.
+  private func renderNotices(_ language: Language, _ scheme: Scheme) async throws {
+    let file = name("notices", "all", language, scheme)
+    guard wanted(file) else { return }
+    defer { SidebarNotice.testPinned = nil }
+    let band = CGSize(width: Self.sidebarWidth + 14, height: 60)
+    var tiles: [(image: CGImage, state: String, width: CGFloat)] = []
+    for (state, notice) in SidebarNotice.testEveryLine() {
+      SidebarNotice.testPinned = notice
+      let nav = NavigationModel()
+      nav.selection = .appearance
+      let root = StudioRootView(coordinator: Fixture.coordinator(Fixture.settings(), history: Fixture.history()), nav: nav)
+        .safeAreaPadding(.top, titlebar)
+      let (window, host) = mount(root, scheme: scheme, size: Self.window, expand: false)
+      await settle(host, for: .milliseconds(300))
+      let page = Self.image(capture(host, background: scheme.sidebar))
+      window.contentView = nil
+      window.close()
+      let crop = CGRect(x: 0, y: CGFloat(page.height) - 2 * band.height, width: 2 * band.width, height: 2 * band.height)
+      tiles.append((page.cropping(to: crop)!, state, Self.neededWidth(notice)))
+      if tiles.last!.width > Self.sidebarWidth { print("  \(state) needs \(tiles.last!.width) pt: “\(notice.text)” wraps") }
+    }
+    let sheet = VStack(alignment: .leading, spacing: 10) {
+      Text("Sidebar \(Int(Self.sidebarWidth)) pt · \(language.rawValue) · \(scheme.rawValue)")
+        .font(.system(size: 13, weight: .semibold))
+        .padding(.bottom, 4)
+      ForEach(tiles.indices, id: \.self) { index in
+        let tile = tiles[index]
+        HStack(spacing: 16) {
+          Image(decorative: tile.image, scale: 2)
+            .overlay(Rectangle().stroke(Color.gray.opacity(0.45), lineWidth: 0.5))
+          VStack(alignment: .leading, spacing: 2) {
+            Text(tile.state).font(.system(size: 12, weight: .medium, design: .monospaced))
+            Text(String(format: "needs %.1f of %.0f pt", tile.width, Self.sidebarWidth))
+              .font(.system(size: 11).monospacedDigit())
+              .foregroundStyle(tile.width > Self.sidebarWidth ? Color.red : Color.secondary)
+          }
+        }
+      }
+    }
+    .padding(20)
+    .background(scheme == .dark ? Color(white: 0.13) : Color.white)
+    .environment(\.colorScheme, scheme == .dark ? .dark : .light)
+    let renderer = ImageRenderer(content: sheet)
+    renderer.scale = 2
+    try write(renderer.cgImage!, file, area: "notices", title: "Every bottom line")
+  }
+
+  /// The sidebar width a bottom line needs to stay on one line, measured as the checks measure it.
+  private static func neededWidth(_ notice: SidebarNotice) -> CGFloat {
+    NSHostingView(rootView: SidebarNoticeRow(notice: notice) {}.environment(\.locale, L10n.shared.locale).fixedSize())
+      .fittingSize.width
+  }
+
+  private func write(_ image: CGImage, _ file: String, area: String = "gold", title: String) throws {
     try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
       .write(to: output.appendingPathComponent(file))
-    shots.append(("gold", title, file, nil))
+    shots.append((area, title, file, nil))
     print(file)
   }
 
@@ -730,7 +788,7 @@ final class Renderer {
     guard filter == nil else { return }
     for item in try fm.contentsOfDirectory(atPath: output.path)
     where item == "index.html" || ((item.hasSuffix(".png") || item.hasSuffix(".gif"))
-                                   && ["page-", "guide-", "history-", "hud-", "shortcut-", "gold-"].contains { item.hasPrefix($0) }) {
+                                   && ["page-", "guide-", "history-", "hud-", "shortcut-", "gold-", "notices-"].contains { item.hasPrefix($0) }) {
       try fm.removeItem(at: output.appendingPathComponent(item))
     }
   }
@@ -741,7 +799,7 @@ final class Renderer {
       text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
     }
     let areas = [("page", "Settings pages"), ("guide", "First-run guide"), ("history", "Dictation history"), ("hud", "Dictation HUD"),
-                 ("shortcut", "Shortcut card"), ("gold", "Gold logo")]
+                 ("shortcut", "Shortcut card"), ("gold", "Gold logo"), ("notices", "Sidebar notices")]
     var html = """
     <!doctype html><html><head><meta charset="utf-8"><title>Momonga renders</title>
     <style>
@@ -759,7 +817,8 @@ final class Renderer {
     -notice-download / -notice-unsupported = 外观 as first seen, with the sidebar's longest bottom line in English / Chinese;
     -battle = 外观 as first seen, during the logo's battle; -gold = 外观 as first seen, once the golden Momonga is beaten.
     Gold logo: the sidebar's top left as everyone has it and in gold, and the gold's highlight sweeping across
-    at 30 fps (3× nearest-neighbour), with eight of its frames.</p>
+    at 30 fps (3× nearest-neighbour), with eight of its frames. Sidebar notices: every line the sidebar's bottom
+    can show, each cropped from the window with the width it needs to stay on one line.</p>
 
     """
     for (area, heading) in areas {

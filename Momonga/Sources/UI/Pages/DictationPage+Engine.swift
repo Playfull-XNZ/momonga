@@ -201,7 +201,7 @@ struct RecognitionSection: View {
         statusRow(.info, L("下载语言包后，可先用 Apple 本机听写", "Download a language to use Apple On-Device meanwhile"),
                   action: L("下载语言包", "Download Language")) { apple.install(localeID: locale) }
       } else {
-        statusRow(.attention, L("需下载语言包", "Language Download Needed"), action: L("下载", "Download")) {
+        statusRow(.attention, DictationReadiness.needsDownload(size: nil).message, action: L("下载", "Download")) {
           apple.install(localeID: locale)
         }
       }

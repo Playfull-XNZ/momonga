@@ -384,6 +384,8 @@ enum UIProperties {
 
   // The sidebar is as narrow as its longest label allows. Each page's row, selected (the heavier
   // weight) and with the update dot, must fit in either language, measured at the row's own font.
+  // So must every line its bottom can show, on one line: each readiness message, the download at
+  // every percentage and every other notice, as the sidebar draws them.
   @MainActor private static func sidebarLabels() {
     struct Row: View {
       let page: StudioPage
@@ -391,6 +393,12 @@ enum UIProperties {
       var body: some View {
         SidebarItemRow(page: page, label: page.label, selected: true, showBadgeDot: true, namespace: namespace) {}
       }
+    }
+    // Bottom lines allowed a second line, by state. None needs one; one that fits again leaves the list.
+    let twoLines: Set<String> = []
+    func lineWidth(_ notice: SidebarNotice) -> CGFloat {
+      NSHostingView(rootView: SidebarNoticeRow(notice: notice) {}.environment(\.locale, L10n.shared.locale).fixedSize())
+        .fittingSize.width
     }
     let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
     defer { L10n.shared.apply(preference: saved) }
@@ -400,6 +408,25 @@ enum UIProperties {
         let row = NSHostingView(rootView: Row(page: page).fixedSize()).fittingSize.width
         let needed = row + 2 * SidebarItemRow.inset
         precondition(row > 0 && needed <= Metrics.sidebarWidth, "“\(page.label)” needs a \(needed) pt sidebar")
+      }
+      let lines = SidebarNotice.testEveryLine()
+      precondition(twoLines.isSubset(of: lines.map(\.state)))
+      let readiness: [DictationReadiness] = [.needsKey(.recognition), .needsKey(.polish), .needsSignIn,
+                                             .needsDownload(size: "~1.6 GB"), .needsDownload(size: nil), .unsupported]
+      precondition(readiness.allSatisfy { state in lines.contains { $0.notice.text == state.message } })
+      for (state, notice) in lines {
+        let width = lineWidth(notice)
+        precondition(width > 0)
+        if twoLines.contains(state) {
+          precondition(width > Metrics.sidebarWidth, "“\(notice.text)” fits now: take \(state) off the two-line list")
+        } else {
+          precondition(width <= Metrics.sidebarWidth, "“\(notice.text)” needs a \(width) pt sidebar")
+        }
+      }
+      guard !twoLines.contains("downloading") else { continue }
+      for percent in 0...100 {
+        let notice = SidebarNotice.dictation(conflicts: 0, of: 1, microphone: .authorized, readiness: .downloading(percent: percent))!
+        precondition(notice.tone == .working && lineWidth(notice) <= Metrics.sidebarWidth, "“\(notice.text)” wraps")
       }
     }
   }
@@ -2473,7 +2500,7 @@ enum UIProperties {
     precondition(download.step == .download && download.text.contains("1.7"), download.text)
     // Apple's engine misses its language pack, not the local model.
     let pack = status(readiness: .needsDownload(size: nil))
-    precondition(pack.step == .download && pack.text == L("需下载语言包", "Language Download Needed"), pack.text)
+    precondition(pack.step == .download && pack.text == L("下载语言包", "Install Language"), pack.text)
     precondition(status(readiness: .downloading(percent: 40)).tone == .working)
     precondition(status(readiness: .unsupported).step == .show(.recognition))
     // The note about opening at login shows once, after what still needs doing. It no longer
