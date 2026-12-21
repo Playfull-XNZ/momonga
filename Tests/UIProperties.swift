@@ -1108,6 +1108,32 @@ enum UIProperties {
       precondition(failed.preview == nil && !failed.saved && files.contents(atPath: output.path) == report.json)
       secure = false
     }
+
+    // The sheet's window follows its contents. At a fixed size, a longer report cut off the title and the buttons.
+    let growing = DiagnosticFeedbackDraft()
+    growing.issue = .other
+    let host = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 700, height: 640), styleMask: .titled,
+                        backing: .buffered, defer: false)
+    host.isReleasedWhenClosed = false
+    host.contentView = NSHostingView(rootView: Color.clear.sheet(isPresented: .constant(true)) {
+      DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request, draft: growing)
+    })
+    host.orderBack(nil)
+    func sheetFits(_ step: String) async {
+      let wanted = NSHostingView(rootView: DiagnosticFeedbackSheet(diagnostics: diagnostics, request: request, draft: growing)).fittingSize.height
+      let timeout = ContinuousClock.now + .seconds(10)
+      while abs((host.attachedSheet?.frame.height ?? 0) - wanted) > 2 {
+        precondition(ContinuousClock.now < timeout, "\(step): the sheet is \(host.attachedSheet?.frame.height ?? 0) high, its contents \(wanted)")
+        try? await Task.sleep(for: .milliseconds(20))
+      }
+    }
+    await sheetFits("Writing")
+    growing.prepare(using: diagnostics)
+    await growing.work?.value
+    await sheetFits("Reviewing")
+    growing.errorMessage = String(repeating: "未收到回执。请检查网络后重试。", count: 8)
+    await sheetFits("Failed")
+    host.orderOut(nil)
   }
 
   @MainActor private final class Suspension {

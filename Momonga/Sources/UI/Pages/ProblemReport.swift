@@ -253,7 +253,6 @@ struct DiagnosticFeedbackSheet: View {
     }
     .padding(22)
     .frame(width: 510)
-    .presentationSizing(.fitted)
     .interactiveDismissDisabled(draft.work != nil)
     .onDisappear { draft.clearPreview() }
   }
