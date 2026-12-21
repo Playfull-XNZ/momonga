@@ -211,6 +211,10 @@ struct InputMethodPage: View {
   private var keysCard: some View {
     let draft = coordinator.rimeDraft
     return Card {
+      if draft.supportsPinyinOptions {
+        layoutRow
+        RowDivider()
+      }
       ToggleRow(title: L("Shift 切换中英文", "Switch Chinese/English with Shift"),
                 isOn: $coordinator.rimeDraft.shiftSwitches)
       RowDivider()
@@ -226,7 +230,10 @@ struct InputMethodPage: View {
           RowDivider()
           ToggleRow(title: L("拼音容错", "Typo Tolerance"), detail: detail, isOn: $coordinator.rimeDraft.enableCorrection)
         }
+        // The built-in pinyin has neither emoji nor traditional characters of its own.
         if draft.target != .bundled {
+          RowDivider()
+          ToggleRow(title: L("繁体字", "Traditional Characters"), isOn: $coordinator.rimeDraft.traditional)
           RowDivider()
           ToggleRow(title: L("Emoji 候选", "Emoji Suggestions"), isOn: $coordinator.rimeDraft.emojiEnabled)
         }
@@ -237,14 +244,44 @@ struct InputMethodPage: View {
     }
   }
 
-  /// What 拼音容错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules share
-  /// one list with 模糊音, so the switch is there only while 模糊音 can be changed.
+  /// 拼音方式, first in the card. Spelling rules of the user's own show as 自定义 until a layout
+  /// is picked.
+  private var layoutRow: some View {
+    let draft = coordinator.rimeDraft
+    return FieldRow(title: L("拼音方式", "Pinyin Layout"), detail: Self.layoutDetail(draft), controlWidth: 220) {
+      Picker(L("拼音方式", "Pinyin Layout"), selection: $coordinator.rimeDraft.pinyinLayout) {
+        Text(PinyinLayout.full.title).tag(PinyinLayout?.some(.full))
+        Divider()
+        ForEach(PinyinLayout.shuangpin) { layout in
+          Text(layout.title).tag(PinyinLayout?.some(layout))
+        }
+        if draft.pinyinLayout == nil {
+          Divider()
+          Text(L("自定义", "Custom")).tag(PinyinLayout?.none)
+        }
+      }
+      .labelsHidden()
+    }
+  }
+
+  /// A 双拼 layout chosen while the built-in pinyin is in use waits for 万象 or 雾凇.
+  static func layoutDetail(_ draft: RimeSettingsSnapshot) -> String? {
+    draft.target == .bundled && draft.pinyinLayout != .full ? L("用万象或雾凇时生效", "Applies with Wanxiang or Wusong") : nil
+  }
+
+  /// What 拼音容错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules are for
+  /// full pinyin and share one list with 模糊音, so its switch is there only in full pinyin while
+  /// 模糊音 can be changed. 万象's switch adds librime's correction of nearby keys, which works in
+  /// every layout, to upstream's typo rules for full pinyin.
   static func correctionDetail(_ draft: RimeSettingsSnapshot) -> String? {
     switch draft.target {
     case .scheme(.wanxiang):
-      return L("按到相邻键也能认，如 nihap → 你好", "Accepts nearby-key typos, like nihap for nihao")
+      return draft.pinyinLayout == .full
+        ? L("字母顺序打反、按到相邻键也能认，如 hoa → 好", "Accepts swapped letters and nearby-key typos, like hoa for hao")
+        : L("按到相邻键也能认", "Accepts nearby-key typos")
     case .scheme(.ice):
-      return draft.canEditFuzzyPinyin ? L("字母顺序打反也能认，如 hoa → 好", "Accepts swapped letters, like hoa for hao") : nil
+      return draft.canEditFuzzyPinyin && draft.pinyinLayout == .full
+        ? L("字母顺序打反也能认，如 hoa → 好", "Accepts swapped letters, like hoa for hao") : nil
     case .bundled, nil:
       return nil
     }
