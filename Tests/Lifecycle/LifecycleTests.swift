@@ -117,10 +117,15 @@ enum InstallerChecks {
   }
 
   static func system(_ log: Log, newVersion: String = "2.0.0", build: Int = 18,
-                     development: Bool = false) -> InputMethodInstaller.System {
+                     development: Bool = false, team: String = Fixture.team) -> InputMethodInstaller.System {
     InputMethodInstaller.System(
-      verify: { bundle, _, _ in
+      verify: { bundle, _, allowDevelopment in
         let id = try Fixture.identity(bundle)
+        // An ad-hoc signature has no team. Like ReleaseVerifier, only a development check accepts it.
+        if id.team.isEmpty {
+          guard allowDevelopment else { throw ReleaseVerifier.rejected("ad-hoc signature") }
+          return .init(team: "", version: id.version, build: id.build, development: true, architecture: id.architecture)
+        }
         return development && bundle.pathExtension == "app" && bundle.lastPathComponent == "小飞鼠.app"
           ? .init(team: id.team, version: id.version, build: id.build, development: true, architecture: id.architecture) : id
       },
@@ -128,7 +133,7 @@ enum InstallerChecks {
         log.extracts += 1
         log.zhong = zhong
         let ime = stage.appendingPathComponent("Momonga.app")
-        try Fixture.bundle(ime, version: newVersion, build: build, binary: "MomongaIME")
+        try Fixture.bundle(ime, version: newVersion, build: build, binary: "MomongaIME", team: team)
         // Archives downloaded with a browser pass their quarantine on to extracted files.
         for path in ["", "Contents", "Contents/MacOS/MomongaIME", "Contents/Info.plist"] {
           Fixture.quarantine(ime.appendingPathComponent(path))
@@ -220,6 +225,26 @@ enum InstallerChecks {
     _ = try await launchCheck("damaged", installed: ("2.0.0", 18), damaged: true,
                               expected: .replaced(previous: "2.0.0"), replaced: true)
     _ = try await launchCheck("development", installed: ("1.4.1", 17), development: true, expected: .skipped, replaced: false)
+    // V2-W6-4: a signed app never takes an ad-hoc copy for its own. The launch check and the
+    // guide both replace it, even at the same version.
+    let adhocHome = root.appendingPathComponent("launch-adhoc")
+    let adhocLog = Log()
+    let signed = InputMethodInstaller(home: adhocHome, app: app, system: system(adhocLog))
+    try Fixture.bundle(signed.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME", team: "")
+    func team(_ bundle: URL) -> String? { Fixture.info(bundle)?["TestTeam"] as? String }
+    let foreign = await signed.repair(mayRestart: { true })
+    precondition(foreign == .replaced(previous: "2.0.0") && team(signed.imeURL) == Fixture.team)
+    try Fixture.bundle(signed.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME", team: "")
+    _ = try signed.prepare()
+    precondition(adhocLog.extracts == 2 && team(signed.imeURL) == Fixture.team)
+    // An ad-hoc build installs and accepts its own copy, and its launch check leaves it alone.
+    let adhocApp = root.appendingPathComponent("adhoc/小飞鼠.app")
+    try Fixture.bundle(adhocApp, version: "2.0.0", build: 18, binary: "Momonga", team: "")
+    let local = InputMethodInstaller(home: root.appendingPathComponent("launch-adhoc-own"), app: adhocApp,
+                                     system: system(Log(), team: ""))
+    _ = try local.prepare()
+    let own = await local.repair(mayRestart: { true })
+    precondition(own == .skipped && team(local.imeURL) == "")
     // A running copy is only quit at a quiet moment, then started again.
     let quiet = try await launchCheck("typing", installed: ("1.4.1", 17), running: true, idleAfter: 2,
                                       expected: .replaced(previous: "1.4.1"), replaced: true)

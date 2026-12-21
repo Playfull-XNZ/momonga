@@ -225,5 +225,38 @@ print("Development identities match and cannot pass the distribution check")
 SWIFT
   swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
   "$work/verify" "$stage" "$arch"
+elif [[ "$adhoc_build" == 1 ]]; then
+  cat > "$work/main.swift" <<'SWIFT'
+import Foundation
+func L(_ zh: String, _ en: String) -> String { en }
+let stage = URL(fileURLWithPath: CommandLine.arguments[1])
+let arch = ReleaseVerifier.Architecture(rawValue: CommandLine.arguments[2])!
+let work = URL(fileURLWithPath: CommandLine.arguments[3])
+let app = stage.appendingPathComponent("小飞鼠.app")
+let installed = stage.appendingPathComponent("Momonga.app")
+let palette = app.appendingPathComponent("Contents/Resources/MomongaDictation.app")
+// A local test build checks its own input method as a development build with no team.
+let studio = try ReleaseVerifier.verify(app, ime: false, allowDevelopment: true, assess: false, architecture: arch)
+let panel = try ReleaseVerifier.verifyPalette(palette, allowDevelopment: true, assess: false, architecture: arch)
+let ime = try ReleaseVerifier.verify(installed, ime: true, allowDevelopment: true, assess: false, architecture: arch)
+precondition(studio == ime && studio == panel && studio.development && studio.team.isEmpty)
+// What the guide and the launch repair install: the embedded copy, checked against the app.
+_ = try ReleaseVerifier.extractIME(from: app, identity: studio, to: work.appendingPathComponent("own"), assess: false)
+// No check that leaves out allowDevelopment accepts it.
+precondition((try? ReleaseVerifier.verify(app, ime: false, assess: false, architecture: arch)) == nil)
+precondition((try? ReleaseVerifier.verify(installed, ime: true, assess: false, architecture: arch)) == nil)
+precondition((try? ReleaseVerifier.verifyPalette(palette, assess: false, architecture: arch)) == nil)
+// A Developer ID app checks its input method with its own identity, so an ad-hoc copy never matches.
+let signed = ReleaseVerifier.Identity(team: "ABCDE12345", version: studio.version, build: studio.build,
+                                      development: false, architecture: arch)
+precondition((try? ReleaseVerifier.extractIME(from: app, identity: signed, to: work.appendingPathComponent("signed"),
+                                              assess: false)) == nil)
+// The updater checks a downloaded release like this.
+precondition((try? ReleaseVerifier.verifyRelease(at: stage, extractingIMETo: work.appendingPathComponent("download"),
+                                                 architecture: arch)) == nil)
+print("Ad-hoc identities match, and no release check accepts them")
+SWIFT
+  swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
+  "$work/verify" "$stage" "$arch" "$work"
 fi
 echo "Bundle signatures, resources, versions, embedded input method and update stub passed"

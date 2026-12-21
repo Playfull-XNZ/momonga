@@ -77,22 +77,35 @@ enum ReleaseVerifier {
     guard try app.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
           SecStaticCodeCreateWithPath(app as CFURL, [], &staticCode) == errSecSuccess, let code = staticCode,
           SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &details) == errSecSuccess,
-          let info = details as? [String: Any],
-          let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty,
-          let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], let leaf = certs.first,
-          let name = SecCertificateCopySubjectSummary(leaf) as? String else { throw invalid }
-    let development = allowDevelopment && name.hasPrefix("Apple Development:")
-    var requirement: SecRequirement?
-    var rule = "anchor apple generic and identifier \"\(expectedID)\""
-    if !development {
-      rule += " and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-      let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
-      let runtime: UInt32 = 0x10000 // CS_RUNTIME
-      guard let signatureFlags = info[kSecCodeInfoFlags as String] as? NSNumber,
-            signatureFlags.uint32Value & runtime != 0, info[kSecCodeInfoTimestamp as String] != nil,
-            entitlements?["com.apple.security.get-task-allow"] as? Bool != true,
-            entitlements?["com.apple.security.cs.disable-library-validation"] as? Bool != true else { throw invalid }
+          let info = details as? [String: Any] else { throw invalid }
+    let signatureFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+    let team: String
+    let development: Bool
+    var rule = "identifier \"\(expectedID)\""
+    if allowDevelopment && signatureFlags & SecCodeSignatureFlags.adhoc.rawValue != 0 {
+      // A local test build (MOMONGA_SIGN_ID=-) has no certificate and no team. Only a development
+      // check accepts it, and a signed app checks its input method with its own identity.
+      guard info[kSecCodeInfoCertificates as String] == nil,
+            (info[kSecCodeInfoTeamIdentifier as String] as? String ?? "").isEmpty else { throw invalid }
+      team = ""
+      development = true
+    } else {
+      guard let signer = info[kSecCodeInfoTeamIdentifier as String] as? String, !signer.isEmpty,
+            let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], let leaf = certs.first,
+            let name = SecCertificateCopySubjectSummary(leaf) as? String else { throw invalid }
+      team = signer
+      development = allowDevelopment && name.hasPrefix("Apple Development:")
+      rule = "anchor apple generic and " + rule
+      if !development {
+        rule += " and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        let runtime: UInt32 = 0x10000 // CS_RUNTIME
+        guard signatureFlags & runtime != 0, info[kSecCodeInfoTimestamp as String] != nil,
+              entitlements?["com.apple.security.get-task-allow"] as? Bool != true,
+              entitlements?["com.apple.security.cs.disable-library-validation"] as? Bool != true else { throw invalid }
+      }
     }
+    var requirement: SecRequirement?
     guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess,
           SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess,
           let value = componentVersion(info, expectedID: expectedID, binary: binary, architecture: architecture)
