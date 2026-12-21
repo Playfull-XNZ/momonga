@@ -1012,7 +1012,8 @@ extension SquirrelApplicationDelegate {
       let maintenance = startRime(fullCheck: false, skipMaintenance: safeMode)
       if !safeMode && maintenance { rimeAPI.join_maintenance_thread() }
       loadSettings()
-      precondition(config?.isOpen == true && !showStatusIcon)
+      // The fixture binds no switch key, so the 中/英 item, on by default, stays hidden.
+      precondition(config?.isOpen == true && !switchKeysWork && !showStatusIcon)
       createCandidatePanel()
       precondition(!NSApp.isHidden && !NSApp.isActive && panel?.isVisible == false)
       precondition(panel?.activeTheme.capsuleWidth == 267)

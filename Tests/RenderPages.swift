@@ -98,6 +98,15 @@ enum Fixture {
                                                     system: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1))
   }
 
+  /// With `off`, Shift and Caps Lock are set not to switch 中/英, as the 输入 page saves it;
+  /// otherwise the fixture's own keys apply. The coordinator reads this when it is made.
+  static func switchKeys(off: Bool) throws {
+    let file = home.appendingPathComponent("Library/Rime/default.custom.yaml")
+    guard off else { try? FileManager.default.removeItem(at: file); return }
+    let keys = ["Shift_L", "Shift_R", "Caps_Lock"].map { "  ascii_composer/switch_key/\($0): noop\n" }
+    try Data(("patch:\n" + keys.joined()).utf8).write(to: file)
+  }
+
   /// The files that make the 万象 scheme count as installed and deployed.
   private static func installWanxiang() throws {
     let rime = home.appendingPathComponent("Library/Rime", isDirectory: true)
@@ -260,11 +269,14 @@ final class Renderer {
     AudioRecorder.testAuthorization = .authorized
     defer { Fixture.pinLogin(restart: false) }
     for page in StudioPage.allCases {
-      // The 输入 status card also as macOS 27 has it before the restart that follows enabling.
-      for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : []) {
+      // The 输入 status card also as macOS 27 has it before the restart that follows enabling, and
+      // 外观 with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says why.
+      for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : [])
+                     + (page == .appearance ? ["keys-off"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         Fixture.pinLogin(restart: variant.hasPrefix("restart"))
+        try Fixture.switchKeys(off: variant == "keys-off")
         let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
         let nav = NavigationModel()
         nav.selection = page
@@ -275,6 +287,7 @@ final class Renderer {
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
                         size: NSSize(width: width, height: Self.window.height),
                         fit: open ? .grow : .report, expand: open, sidebar: true, root: root)
+        try Fixture.switchKeys(off: false)
       }
     }
   }
@@ -579,7 +592,7 @@ final class Renderer {
     </style></head><body><h1>Momonga renders</h1>
     <p>\(shots.count) images. Click an image for full size. Plain = default window 980×680 as first seen;
     -full = whole page at 980 pt with every collapsed section open; -narrow = whole page at the 780 pt minimum width,
-    sections open.</p>
+    sections open; -keys-off = 外观 in full with Shift and Caps Lock set not to switch 中/英.</p>
 
     """
     for (area, heading) in areas {

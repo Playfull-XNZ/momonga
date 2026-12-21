@@ -9,7 +9,7 @@ struct AppearancePage: View {
 
   var body: some View {
     Page(title: L("外观", "Appearance")) {
-      AppearanceControls(appearance: $coordinator.rimeDraft.appearance)
+      AppearanceControls(appearance: $coordinator.rimeDraft.appearance, switchKeysWork: coordinator.rimeDraft.switchKeysWork)
       if let choice = coordinator.inputIcon {
         Card {
           InputIconRow(choice: choice, changing: coordinator.changingIcon, needsRestart: coordinator.iconNeedsRestart) { next in
@@ -40,6 +40,8 @@ struct AppearancePage: View {
 /// The preview and everything that changes what it shows, except the bar's size under 高级.
 struct AppearanceControls: View {
   @Binding var appearance: CandidateAppearance
+  /// Whether Shift or Caps Lock switches 中/英. Without one the 中/英 item never shows.
+  var switchKeysWork = true
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   // Looking up an optional font by name can synchronously open FontRegistryUI.
@@ -107,11 +109,20 @@ struct AppearanceControls: View {
         ToggleRow(title: L("切换中英文时显示提示", "Show a Hint When Switching Chinese/English"),
                   isOn: Binding(get: { !appearance.hideStatusPopup }, set: { appearance.hideStatusPopup = !$0 }))
         RowDivider()
-        // The input method's own menu bar item, beside the system's input menu. Off unless chosen.
-        ToggleRow(title: L("菜单栏显示中/英", "Show Chinese/English in the Menu Bar"),
-                  isOn: Binding(get: { !appearance.hideMenuStatusIcon }, set: { appearance.hideMenuStatusIcon = !$0 }))
+        let modeItem = Self.modeItemRow(appearance, switchKeysWork: switchKeysWork)
+        ToggleRow(title: L("菜单栏显示中/英", "Show Chinese/English in the Menu Bar"), detail: modeItem.detail,
+                  isOn: Binding(get: { modeItem.isOn }, set: { appearance.hideMenuStatusIcon = !$0 }))
+          .disabled(!modeItem.enabled)
       }
     }
+  }
+
+  /// The row for the input method's own 中/英 item, beside the system's input menu. The item is on
+  /// by default but only shows while Shift or Caps Lock switches 中/英. Without one the row is off,
+  /// disabled and says why.
+  static func modeItemRow(_ appearance: CandidateAppearance, switchKeysWork: Bool) -> (isOn: Bool, enabled: Bool, detail: String?) {
+    (appearance.showsModeItem(switchKeys: switchKeysWork), switchKeysWork,
+     switchKeysWork ? nil : L("Shift 和 Caps Lock 都不切换中英文", "Neither Shift nor Caps Lock switches Chinese/English"))
   }
 
   private var style: some View {

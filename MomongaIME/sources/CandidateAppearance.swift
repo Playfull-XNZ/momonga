@@ -48,7 +48,9 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
   var fontFace = "PingFangSC-Regular"
   var fontPoint = 16
   var capsuleShowChevron = true
-  var hideMenuStatusIcon = true
+  /// The input method's 中/英 item in the menu bar. On by default; it only shows while a switch
+  /// key works (`showsModeItem`).
+  var hideMenuStatusIcon = false
   var hideStatusPopup = false
   var mode: Mode = .system
   var accent: Accent = .system
@@ -108,6 +110,20 @@ struct CandidateAppearance: Codable, Equatable, Sendable {
     encoder.outputFormatting = .sortedKeys
     try encoder.encode(normalized).write(to: file, options: .atomic)
   }
+
+  /// The keys the 输入 page offers for switching 中/英, as Rime names them under
+  /// ascii_composer/switch_key.
+  static let languageSwitchKeys = ["Shift_L", "Shift_R", "Caps_Lock"]
+
+  /// Whether any of these switch_key styles switches 中/英. Like librime, a key set to noop, to an
+  /// unknown style or to nothing switches nothing.
+  static func switchesLanguage(_ styles: [String?]) -> Bool {
+    let switching: Set = ["inline_ascii", "commit_text", "commit_code", "clear", "set_ascii_mode", "unset_ascii_mode"]
+    return styles.contains { $0.map(switching.contains) == true }
+  }
+
+  /// The 中/英 item shows when chosen, but never while no key switches 中/英: it could not change.
+  func showsModeItem(switchKeys: Bool) -> Bool { !hideMenuStatusIcon && switchKeys }
 
   static let didChange = Notification.Name("app.momonga.candidateAppearanceChanged")
 

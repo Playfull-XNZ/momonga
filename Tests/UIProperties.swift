@@ -29,6 +29,7 @@ enum UIProperties {
     renderedControls()
     glassSlider()
     appearanceIcon()
+    modeItem()
     brandMark()
     dictionaryLines()
     updateList()
@@ -284,6 +285,44 @@ enum UIProperties {
           precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
         }
       }
+    }
+  }
+
+  // V2-W13-2: the input method's 中/英 item in the menu bar and the floating 中/英 hint start on.
+  // The item shows only while Shift or Caps Lock switches 中/英, by one rule the 输入 page and the
+  // input method share. Without a switch key the 外观 row is off, disabled and says why in one line.
+  @MainActor private static func modeItem() {
+    let defaults = CandidateAppearance()
+    precondition(!defaults.hideMenuStatusIcon && !defaults.hideStatusPopup, "The 中/英 item and the hint start on")
+    let actions = AsciiSwitchAction.allCases
+    for left in actions {
+      for right in actions {
+        for caps in actions {
+          var snap = RimeSettingsSnapshot()
+          (snap.shiftLAction, snap.shiftRAction, snap.capsLockAction) = (left, right, caps)
+          precondition(snap.switchKeysWork == (snap.shiftSwitches || snap.capsLockSwitches), "\(left) \(right) \(caps)")
+        }
+      }
+    }
+    // Like librime: a style that is missing or unknown binds nothing; the mode-setting styles switch.
+    precondition(!CandidateAppearance.switchesLanguage([]) && !CandidateAppearance.switchesLanguage([nil, "noop", "bogus"]))
+    precondition(CandidateAppearance.switchesLanguage([nil, nil, "set_ascii_mode"]))
+    precondition(CandidateAppearance.switchesLanguage(["unset_ascii_mode"]))
+    for hide in [false, true] {
+      for keys in [false, true] {
+        let appearance = CandidateAppearance(hideMenuStatusIcon: hide)
+        precondition(appearance.showsModeItem(switchKeys: keys) == (!hide && keys))
+        let row = AppearanceControls.modeItemRow(appearance, switchKeysWork: keys)
+        precondition(row.isOn == (!hide && keys) && row.enabled == keys && (row.detail == nil) == keys)
+      }
+    }
+    let english = L10n.shared.isEnglish
+    defer { L10n.shared.apply(preference: english ? .en : .zhHans) }
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      let detail = AppearanceControls.modeItemRow(defaults, switchKeysWork: false).detail ?? ""
+      precondition(detail.contains("Shift") && detail.contains("Caps Lock")
+                   && detail.contains(language == .en ? "Chinese/English" : "中英文"), detail)
     }
   }
 

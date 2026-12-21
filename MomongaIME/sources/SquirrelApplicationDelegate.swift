@@ -94,6 +94,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
   }
   var showStatusIcon: Bool = false
+  /// Whether Shift or Caps Lock switches 中/英 in the deployed config. Read after every deploy.
+  private(set) var switchKeysWork = true
   var statusItem: NSStatusItem?
   private(set) var statusTitle = "中"
   // IMK may allocate a separate Rime session for every text field. Keep the
@@ -473,13 +475,40 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     let next = SquirrelConfig()
     _ = next.openBaseConfig()
     config = next
+    switchKeysWork = readSwitchKeysWork()
     reloadAppearance()
+  }
+
+  /// Whether left Shift, right Shift or Caps Lock switches 中/英 for the schema new sessions start
+  /// in, read the way librime's ascii_composer does: the schema's own switch_key map if it has
+  /// one, otherwise default.yaml's. Without a deployed config, assume they do.
+  private func readSwitchKeysWork() -> Bool {
+    var defaults = RimeConfig()
+    guard rimeAPI.config_open("default", &defaults) else { return true }
+    defer { _ = rimeAPI.config_close(&defaults) }
+    func styles(_ config: inout RimeConfig) -> [String?]? {
+      var iterator = RimeConfigIterator()
+      guard rimeAPI.config_begin_map(&iterator, &config, "ascii_composer/switch_key") else { return nil }
+      rimeAPI.config_end(&iterator)
+      return CandidateAppearance.languageSwitchKeys.map { key in
+        rimeAPI.config_get_cstring(&config, "ascii_composer/switch_key/" + key).map { String(cString: $0) }
+      }
+    }
+    var schemaStyles: [String?]?
+    if let id = rimeAPI.config_get_cstring(&defaults, "schema_list/@0/schema").map({ String(cString: $0) }), !id.isEmpty {
+      var schema = RimeConfig()
+      if rimeAPI.schema_open(id, &schema) {
+        schemaStyles = styles(&schema)
+        _ = rimeAPI.config_close(&schema)
+      }
+    }
+    return CandidateAppearance.switchesLanguage(schemaStyles ?? styles(&defaults) ?? [])
   }
 
   func reloadAppearance() {
     let appearance = CandidateAppearance.load()
     enableNotifications = !appearance.hideStatusPopup
-    showStatusIcon = !appearance.hideMenuStatusIcon
+    showStatusIcon = appearance.showsModeItem(switchKeys: switchKeysWork)
     refreshStatusItem()
     guard let panel, panel.activeTheme.appearance != appearance else { return }
     panel.applyAppearance(appearance)
@@ -703,6 +732,8 @@ private extension SquirrelApplicationDelegate {
   }
 
   func setupStatusItem() {
+    // Tests check `showStatusIcon` and never put an item in this Mac's menu bar.
+    #if !IMK_BRIDGE_TESTS
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = item.button {
       button.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
@@ -713,6 +744,7 @@ private extension SquirrelApplicationDelegate {
     statusItem = item
     item.button?.title = statusTitle
     updateStatusItemVisibility()
+    #endif
   }
 
   @objc func inputSourceChanged(_: Notification) {

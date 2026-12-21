@@ -113,6 +113,7 @@ final class IMKTextInput: NSObject {
       try runPanelChecks(delegate)
       try SquirrelDictationBridge.checkIntegrated(delegate)
       try SquirrelInputController.checkAppLanguage(delegate)
+      try SquirrelInputController.checkModeItem(delegate)
       #endif
     }
     if CommandLine.arguments.count == 2 {
@@ -315,6 +316,63 @@ extension SquirrelInputController {
       precondition(!switching || panel.shownStatus == (ascii ? "英" : "中"))
       panel.hide()
     }
+  }
+
+  // V2-W13-2: the 中/英 item in the menu bar is on by default, but shows only while left Shift,
+  // right Shift or Caps Lock switches 中/英. It reads the deployed config the way librime does:
+  // the schema's own switch_key map if it has one, otherwise default.yaml's. A deploy reads the
+  // keys again and a saved appearance reads the setting again.
+  static func checkModeItem(_ app: SquirrelApplicationDelegate) throws {
+    let fm = FileManager.default, root = SquirrelApp.userDir, api = sharedRimeAPI
+    let defaultPatch = root.appendingPathComponent("default.custom.yaml")
+    let schemaPatch = root.appendingPathComponent("probe.custom.yaml")
+    let appearance = CandidateAppearance.url(in: root)
+    defer { try? fm.removeItem(at: defaultPatch); try? fm.removeItem(at: schemaPatch); try? fm.removeItem(at: appearance) }
+    // librime notices a changed source by its timestamp in seconds: give every write its own.
+    var stamp = Date(timeIntervalSinceNow: -7200)
+    func deploy(_ defaults: String?, schema: String?) throws {
+      app.shutdownRime()
+      for (url, keys) in [(defaultPatch, defaults), (schemaPatch, schema)] {
+        if let keys {
+          try Data("patch:\n  ascii_composer/switch_key: \(keys)\n".utf8).write(to: url)
+          stamp += 10
+          try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: url.path)
+        } else if fm.fileExists(atPath: url.path) {
+          try fm.removeItem(at: url)
+        }
+      }
+      if app.startRime(fullCheck: true) { api.join_maintenance_thread() }
+      app.loadSettings()
+      precondition(app.config?.isOpen == true)
+    }
+    let seeded = "{Shift_L: commit_code, Shift_R: commit_code, Caps_Lock: commit_code}"
+    let off = "{Shift_L: noop, Shift_R: noop, Caps_Lock: noop}"
+    let cases: [(defaults: String?, schema: String?, switching: Bool, name: String)] = [
+      (seeded, nil, true, "the keys a new install starts with"),
+      (off, nil, false, "Shift and Caps Lock both off"),
+      ("{Shift_L: noop, Shift_R: noop, Caps_Lock: clear}", nil, true, "Caps Lock alone"),
+      ("{Shift_L: noop, Shift_R: inline_ascii, Caps_Lock: noop}", nil, true, "right Shift alone"),
+      (off, "{Caps_Lock: clear}", true, "the schema's own keys over default.yaml's"),
+      (seeded, off, false, "the schema turning the keys off"),
+      (nil, nil, false, "no switch keys at all"),
+    ]
+    try? fm.removeItem(at: appearance)
+    for c in cases {
+      try deploy(c.defaults, schema: c.schema)
+      precondition(app.switchKeysWork == c.switching, "Switch keys misread with \(c.name)")
+      // With no saved appearance the item is on and the hint is on.
+      precondition(app.showStatusIcon == c.switching && app.enableNotifications, "Default item wrong with \(c.name)")
+      for hide in [true, false] {
+        try CandidateAppearance(hideMenuStatusIcon: hide).save(in: root)
+        app.reloadAppearance()
+        precondition(app.showStatusIcon == (!hide && c.switching), "Item wrong with \(c.name), hidden: \(hide)")
+      }
+      try fm.removeItem(at: appearance)
+      app.reloadAppearance()
+      precondition(app.statusItem == nil, "Tests never put an item in the menu bar")
+    }
+    app.config?.close()
+    print("Mode item: on by default, hidden while no Shift or Caps Lock key switches 中/英, schema keys first, read again after deploys")
   }
 
   static func checkDictationKeyboard(reset: () -> Void, send: (IMKRequest) -> IMKReply) {

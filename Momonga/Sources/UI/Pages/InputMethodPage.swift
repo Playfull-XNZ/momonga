@@ -594,6 +594,12 @@ extension RimeSettingsSnapshot {
     set { capsLockAction = Self.switching(capsLockAction, newValue) }
   }
 
+  /// Whether Shift or Caps Lock switches 中/英 at all, by the rule the input method uses to show
+  /// its 中/英 item in the menu bar.
+  var switchKeysWork: Bool {
+    CandidateAppearance.switchesLanguage([shiftLAction, shiftRAction, capsLockAction].map(\.rawValue))
+  }
+
   private static func switching(_ action: AsciiSwitchAction, _ on: Bool) -> AsciiSwitchAction {
     on ? (action == .noop ? .commitCode : action) : .noop
   }

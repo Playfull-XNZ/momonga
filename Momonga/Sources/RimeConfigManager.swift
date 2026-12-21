@@ -142,7 +142,8 @@ final class RimeConfigManager: Sendable {
       capsuleWidth: width ?? defaults.capsuleWidth, capsuleHeight: height ?? defaults.capsuleHeight,
       fontFace: font ?? defaults.fontFace, fontPoint: size ?? defaults.fontPoint,
       capsuleShowChevron: arrow ?? defaults.capsuleShowChevron,
-      hideMenuStatusIcon: icon != true, hideStatusPopup: popup.map { $0 == "never" } ?? defaults.hideStatusPopup
+      hideMenuStatusIcon: icon.map { !$0 } ?? defaults.hideMenuStatusIcon,
+      hideStatusPopup: popup.map { $0 == "never" } ?? defaults.hideStatusPopup
     ).normalized
   }
 
