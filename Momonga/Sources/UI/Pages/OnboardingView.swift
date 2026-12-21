@@ -315,8 +315,6 @@ struct OnboardingView: View {
                    action: line.retry ? { updater.retrySetup() } : nil)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      VocabularySyncRow(coordinator: coordinator, onboarding: true)
-        .frame(maxWidth: .infinity)
       if !settings.dictationEnabled {
         Text(L("想用语音输入？在设置 › 听写里打开。", "Want to type by voice? Turn it on in Settings › Dictation."))
           .font(.rowDetail)

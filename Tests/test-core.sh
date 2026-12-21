@@ -57,6 +57,11 @@ if grep -rnE '重启 Mac 后会出现|Restart your Mac to see it|LoginSession|ge
   echo "The guide and the 输入 page must not ask for a restart before switching to Momonga" >&2
   exit 1
 fi
+# V2-W18-3: the guide's last step is only for trying to type. Sync is set up on 通用.
+if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/OnboardingView.swift; then
+  echo "The guide's 试一试 step must not offer sync; it stays on 通用" >&2
+  exit 1
+fi
 # The preview uses the AppKit event loop in its own non-activating process.
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview
