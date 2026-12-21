@@ -262,22 +262,24 @@ final class Renderer {
   }
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
-    let height = min(622, (NSScreen.main?.visibleFrame.height ?? 710) - 70)
-    for step in GuideStep.allCases {
-      let file = name("guide", "\(step.rawValue)-\(step)", language, scheme)
+    // Each step as a first launch reaches it: Momonga is not on yet when the guide opens, and on
+    // after the first step. "-on" shows the welcome step once it is.
+    let states: [(GuideStep, String, RimeConfigManager.IMKInstallState)] = [
+      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.scheme, "", .ready), (.practice, "", .ready),
+    ]
+    defer { RimeConfigManager.testInstallState = .ready }
+    AudioRecorder.testAuthorization = .notDetermined
+    for (step, variant, install) in states {
+      let file = name("guide", "\(step.rawValue)-\(step)", language, scheme, variant)
       guard wanted(file) else { continue }
-      // Each step as a first launch reaches it: the microphone is allowed on its step, and the
-      // steps after the engine choice are reached only by turning dictation on.
-      AudioRecorder.testAuthorization = step.rawValue > GuideStep.microphone.rawValue ? .authorized : .notDetermined
-      var settings = Fixture.firstRunSettings()
-      settings.dictationEnabled = step.rawValue > GuideStep.models.rawValue
-      let coordinator = Fixture.coordinator(settings, history: [])
+      RimeConfigManager.testInstallState = install
+      let coordinator = Fixture.coordinator(Fixture.firstRunSettings(), history: [])
       let nav = NavigationModel()
       nav.onboardingStep = step.rawValue
       nav.showOnboarding = true
       let root = OnboardingView(coordinator: coordinator, nav: nav, onStart: {})
       try await shoot(file, area: "guide", title: step.title, scheme: scheme,
-                          size: NSSize(width: 720, height: height), fit: .report, expand: false, sidebar: false, root: root)
+                      size: OnboardingView.size, fit: .report, expand: false, sidebar: false, root: root)
     }
   }
 

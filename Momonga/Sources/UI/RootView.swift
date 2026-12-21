@@ -90,13 +90,36 @@ private struct Sidebar: View {
   @ObservedObject var nav: NavigationModel
   @ObservedObject private var l10n = L10n.shared
   @ObservedObject private var updater = WanxiangUpdateManager.shared
+  @ObservedObject private var setup = InputMethodSetup.shared
+  @ObservedObject private var lifecycle = AppLifecycle.shared
+  @ObservedObject private var sync: ProfileSyncService
+  // Observed so dictation readiness follows downloads, sign-in and saved keys.
+  @ObservedObject private var models = QwenLocalModelManager.shared
+  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
+  @ObservedObject private var oauth = OpenAIOAuthManager.shared
   @Namespace private var selectionNamespace
+  /// Read from the system on appear and whenever input sources or the app's focus change.
+  @State private var inputMethod = RimeConfigManager.IMKInstallState.ready
+  @State private var needsRepair = false
+  @State private var keyChanges = 0
+
+  init(coordinator: DictationCoordinator, nav: NavigationModel) {
+    _coordinator = ObservedObject(wrappedValue: coordinator)
+    _nav = ObservedObject(wrappedValue: nav)
+    _sync = ObservedObject(wrappedValue: coordinator.profileSync)
+  }
 
   private var activePage: StudioPage { nav.selection ?? .input }
 
+  private var notice: SidebarNotice? {
+    _ = keyChanges
+    return SidebarNotice.current(inputMethod: inputMethod, needsRepair: needsRepair,
+                                 dictation: .dictation(coordinator), syncFailing: sync.status.problem != nil,
+                                 update: lifecycle.updateOutcome)
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      // Sidebar brand header
       SidebarBrandLockup(cinema: nav.logoCinema)
 
       ScrollView(.vertical, showsIndicators: false) {
@@ -107,20 +130,20 @@ private struct Sidebar: View {
 
       Spacer(minLength: 0)
 
-      let isShortcutConflict = coordinator.settings.dictationEnabled
-        && !coordinator.isRecording
-        && !coordinator.isProcessing
-        && !coordinator.hotKeyConflicts.isEmpty
-      Button {
-        nav.showDictationSettings()
-      } label: {
-        SidebarStatus(coordinator: coordinator)
-          .contentShape(Rectangle())
+      // Only real problems, each a click away from the page that fixes it. Nothing when all is well.
+      if let notice {
+        SidebarNoticeRow(notice: notice) { open(notice.page) }
+          .transition(.opacity)
       }
-      .buttonStyle(.plain)
-      .help(isShortcutConflict ? L("前往快捷键", "Open Shortcuts") : L("前往听写", "Open Dictation"))
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .animation(.easeOut(duration: 0.2), value: notice)
+    .onAppear(perform: refreshInputMethod)
+    .onReceive(Self.inputMethodChanges()) { _ in refreshInputMethod() }
+    .onChange(of: setup.phase) { _, _ in refreshInputMethod() }
+    .onReceive(NotificationCenter.default.publisher(for: KeychainStore.didChange).receive(on: RunLoop.main)) { _ in
+      keyChanges &+= 1
+    }
   }
 
   private var sidebarItems: some View {
@@ -137,6 +160,29 @@ private struct Sidebar: View {
         }
       }
     }
+  }
+
+  private func open(_ page: StudioPage) {
+    if page == .dictation {
+      nav.showDictationSettings()
+    } else {
+      withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) { nav.selection = page }
+    }
+  }
+
+  private func refreshInputMethod() {
+    inputMethod = RimeConfigManager.shared.imkInstallState()
+    needsRepair = SidebarNotice.needsRepair(setup.phase, repair: InputMethodInstaller.lastRepair)
+  }
+
+  /// The system confirmation may arrive while the window is open, or in System Settings.
+  private static func inputMethodChanges() -> AnyPublisher<Void, Never> {
+    DistributedNotificationCenter.default()
+      .publisher(for: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String))
+      .map { _ in () }
+      .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).map { _ in () })
+      .receive(on: DispatchQueue.main)
+      .eraseToAnyPublisher()
   }
 }
 
@@ -204,72 +250,93 @@ private struct SidebarItemRow: View {
   }
 }
 
-/// Show status here and route changes to the main dictation switch.
-struct SidebarStatus: View {
-  @ObservedObject var coordinator: DictationCoordinator
-  // Observed so the status follows downloads, sign-in and saved keys.
-  @ObservedObject private var models = QwenLocalModelManager.shared
-  @ObservedObject private var appleSpeech = AppleSpeechModelManager.shared
-  @ObservedObject private var oauth = OpenAIOAuthManager.shared
-  @ObservedObject private var l10n = L10n.shared
-  @Environment(\.displayScale) private var displayScale
-  @State private var hovering = false
-  @State private var keyChanges = 0
+/// The one problem the sidebar's bottom line reports, most urgent first, and the page that
+/// fixes it. Nil when everything works.
+struct SidebarNotice: Equatable {
+  let text: String
+  let tone: StatusLine.Tone
+  let page: StudioPage
 
-  init(coordinator: DictationCoordinator) { _coordinator = ObservedObject(wrappedValue: coordinator) }
-
-  var state: (text: String, color: Color, glow: Bool) {
-    if !coordinator.settings.dictationEnabled { return (L("听写已关闭", "Dictation Off"), .secondary.opacity(0.45), false) }
-    if coordinator.isRecording { return (L("正在听写…", "Dictating…"), .danger, true) }
-    if coordinator.isProcessing {
-      let polishes = coordinator.settings.polishMode != .raw
-        && coordinator.settings.llmProvider != .asrBuiltIn
-      return (polishes ? L("正在整理…", "Polishing…") : L("正在识别…", "Transcribing…"), .accentColor, true)
+  static func current(inputMethod: RimeConfigManager.IMKInstallState, needsRepair: Bool,
+                      dictation: SidebarNotice?, syncFailing: Bool,
+                      update: AppUpdate.Outcome?) -> SidebarNotice? {
+    if needsRepair {
+      return SidebarNotice(text: L("输入法需要修复", "Input Method Needs Repair"), tone: .attention, page: .input)
     }
-    if !coordinator.hotKeyConflicts.isEmpty {
-      let partial = coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
-      return (partial ? L("部分快捷键冲突", "Shortcut in Use") : L("快捷键冲突", "Shortcut Conflict"), .warn, true)
+    if inputMethod != .ready {
+      return SidebarNotice(text: L("小飞鼠未启用", "Momonga Isn’t On"), tone: .attention, page: .input)
     }
-    if coordinator.micAuthStatus != .authorized {
-      return (L("需要麦克风权限", "Microphone Required"), .warn, true)
+    if let dictation { return dictation }
+    if syncFailing {
+      return SidebarNotice(text: L("同步出现问题", "Sync Needs Attention"), tone: .attention, page: .general)
     }
-    let readiness = coordinator.readiness
-    return (readiness.message, readiness == .ready ? .ok : .warn, true)
+    if let update {
+      return SidebarNotice(text: update.succeeded ? update.message : L("更新失败", "Update Failed"),
+                           tone: update.succeeded ? .ok : .attention, page: .general)
+    }
+    return nil
   }
 
-  var body: some View {
-    let _ = keyChanges
-    let s = state
-    let px = 1 / max(displayScale, 1)
-    VStack(spacing: 0) {
-      Rectangle()
-        .fill(Color.hairline)
-        .frame(height: px)
-        .padding(.horizontal, 14)
+  /// Dictation that is on but can't start. Off is a choice, not a problem.
+  @MainActor static func dictation(_ coordinator: DictationCoordinator) -> SidebarNotice? {
+    guard coordinator.settings.dictationEnabled else { return nil }
+    if !coordinator.hotKeyConflicts.isEmpty {
+      let partial = coordinator.hotKeyConflicts.count < coordinator.settings.hotKeys.count
+      return SidebarNotice(text: partial ? L("部分快捷键冲突", "Shortcut in Use") : L("快捷键冲突", "Shortcut Conflict"),
+                           tone: .attention, page: .dictation)
+    }
+    if coordinator.micAuthStatus != .authorized {
+      return SidebarNotice(text: L("需要麦克风权限", "Microphone Access Needed"), tone: .attention, page: .dictation)
+    }
+    let readiness = coordinator.readiness
+    switch readiness {
+    case .ready: return nil
+    case .downloading: return SidebarNotice(text: readiness.message, tone: .working, page: .dictation)
+    default: return SidebarNotice(text: readiness.message, tone: .attention, page: .dictation)
+    }
+  }
 
-      HStack(spacing: 7) {
-        StatusDot(color: s.color, size: 6, glow: false)
-        Text(s.text)
-          .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(coordinator.isRecording || coordinator.isProcessing || hovering ? Color.primary : Color.secondary)
-          .lineLimit(1)
-        Spacer(minLength: 8)
-        Image(systemName: "chevron.right")
-          .font(.system(size: 10, weight: .semibold))
-          .foregroundStyle(.tertiary)
-          .opacity(hovering ? 1 : 0.45)
-      }
-      .padding(.horizontal, 16)
-      .frame(height: 40)
-      .background(hovering ? Color.fillSubtle : Color.clear)
-    }
-    .onHover { over in
-      withAnimation(.easeOut(duration: 0.12)) { hovering = over }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: KeychainStore.didChange).receive(on: RunLoop.main)) { _ in
-      keyChanges &+= 1
-    }
-    .animation(.easeOut(duration: 0.2), value: s.text)
+  /// A failed installation or launch-time repair leaves a copy that may not work.
+  static func needsRepair(_ phase: InputMethodSetup.Phase, repair: InputMethodInstaller.Repair?) -> Bool {
+    if case .failed = phase { return true }
+    if case .failed = repair { return true }
+    return false
   }
 }
 
+private struct SidebarNoticeRow: View {
+  let notice: SidebarNotice
+  let action: () -> Void
+  @Environment(\.displayScale) private var displayScale
+  @State private var hovering = false
+
+  var body: some View {
+    let px = 1 / max(displayScale, 1)
+    Button(action: action) {
+      VStack(spacing: 0) {
+        Rectangle()
+          .fill(Color.hairline)
+          .frame(height: px)
+          .padding(.horizontal, 14)
+        HStack(spacing: 4) {
+          StatusLine(tone: notice.tone, text: notice.text)
+          Spacer(minLength: 6)
+          Image(systemName: "chevron.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .opacity(hovering ? 1 : 0.5)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 40)
+        .background(hovering ? Color.fillSubtle : Color.clear)
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(L("前往“\(notice.page.label)”", "Open \(notice.page.label)"))
+    .onHover { over in
+      withAnimation(.easeOut(duration: 0.12)) { hovering = over }
+    }
+  }
+}

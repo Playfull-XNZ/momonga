@@ -1474,27 +1474,17 @@ unrelated:
   }
 
   private static func verifyOnboardingGuide() {
-    precondition(GuideStep.allCases == [.welcome, .pinyin, .typing, .dictation, .microphone, .models, .shortcuts, .practice])
-
-    var skippedAtChoice = GuideRoute(start: GuideStep.dictation.rawValue)
-    skippedAtChoice.advance(skipDictation: true)
-    precondition(skippedAtChoice.step == .practice)
-    skippedAtChoice.back()
-    precondition(skippedAtChoice.step == .dictation)
-
-    var skippedAtMic = GuideRoute(start: GuideStep.microphone.rawValue)
-    skippedAtMic.advance(skipDictation: true)
-    precondition(skippedAtMic.step == .practice)
-    skippedAtMic.back()
-    precondition(skippedAtMic.step == .microphone)
+    precondition(GuideStep.allCases == [.welcome, .scheme, .practice])
 
     var full = GuideRoute(start: 0)
     for expected in GuideStep.allCases.dropFirst() {
       full.advance()
       precondition(full.step == expected)
     }
+    full.advance()
+    precondition(full.step == .practice)
     full.back()
-    precondition(full.step == .shortcuts)
+    precondition(full.step == .scheme)
 
     var fresh = AppSettings()
     fresh.hasCompletedOnboarding = false

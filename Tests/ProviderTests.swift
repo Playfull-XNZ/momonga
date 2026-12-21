@@ -307,9 +307,12 @@ enum ProviderTests {
     owner.settings.polishMode = .raw
     owner.settings.asrProvider = .doubao
     owner.settings.doubaoEndpoint = "http://example.com/asr"
-    let status = SidebarStatus(coordinator: owner).state
+    let notice = SidebarNotice.dictation(owner)
     precondition(owner.readiness == .needsKey(.recognition))
-    precondition(status.text == owner.readiness.message && status.text != R.ready.message && status.color == .warn)
+    precondition(notice == SidebarNotice(text: owner.readiness.message, tone: .attention, page: .dictation))
+    precondition(notice?.text != R.ready.message)
+    owner.settings.dictationEnabled = false
+    precondition(SidebarNotice.dictation(owner) == nil, "Dictation that is off is not a problem")
   }
 
   @MainActor static func verifyCloudConsent() async throws {

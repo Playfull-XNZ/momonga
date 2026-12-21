@@ -55,32 +55,6 @@ enum UIProperties {
     }
   }
 
-  // A system segmented picker once rendered both PDFs in black on dark gray.
-  // Sample the ink against its own segment, including the unselected icon.
-  @MainActor private static func checkIconContrast() {
-    for scheme in [ColorScheme.light, .dark] {
-      for choice in [InputIconChoice.momonga, .zhong] {
-        let control = InputIconControls(choice: choice, changing: false, needsRestart: true) { _ in
-          preconditionFailure()
-        }
-        let row = control.picker.background(Color.card).environment(\.colorScheme, scheme)
-        let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
-        for center in [bitmap.pixelsWide / 4, bitmap.pixelsWide * 3 / 4] {
-          let mid = bitmap.pixelsHigh / 2
-          let base = bitmap.colorAt(x: center - 12, y: mid)!.usingColorSpace(.sRGB)!.redComponent
-          var ink = 0
-          for x in center-9...center+9 {
-            for y in mid-8..<mid+8 {
-              let level = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!.redComponent
-              if (scheme == .dark ? level - base : base - level) > 0.2 { ink += 1 }
-            }
-          }
-          precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
-        }
-      }
-    }
-  }
-
   @MainActor private static func endpointEvents() async {
     let base = "https://example.test/v1"
     let next = "https://example.test/v2"
@@ -471,7 +445,6 @@ enum UIProperties {
     precondition(nav.selection == .dictation && nav.historyRequested)
     diagnosticControls()
 
-    checkIconContrast()
     for language in [AppLanguage.zhHans, .en] {
       let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
       L10n.shared.apply(preference: language)
@@ -479,15 +452,6 @@ enum UIProperties {
       precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
-      // The practice page used to repeat the service name before its cloud destination.
-      for provider in ASRProviderKind.allCases {
-        var settings = AppSettings()
-        settings.asrProvider = provider
-        settings.polishMode = .raw
-        let summary = OnboardingView.practiceDictationSummary(settings)
-        precondition(summary.components(separatedBy: settings.activeASRDisplayName).count == 2)
-        if !settings.usesLocalRecognition { precondition(summary.contains(settings.audioDestinationDisplay)) }
-      }
       // 720 pt minus page margins and card gutters, divided between the three
       // speech engines. Leave room for both symbols and their spacing.
       let headerWidth: CGFloat = (720 - 80 - 20) / 3 - 28 - 34 - 24 - 20
@@ -556,12 +520,6 @@ enum UIProperties {
           precondition(draft.supportsPinyinOptions ? hidden >= 48 : hidden == 0)
         }
       }
-      for expanded in [true, false, true] {
-        let list = UpdateListState(available: [], active: nil, managing: expanded, wanxiang: true, ice: false, scheme: .wanxiang)
-        precondition(list.disclosureTitle == (expanded ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
-        precondition(list.disclosureSymbol == (expanded ? "chevron.up" : "chevron.down"))
-        precondition(NSImage(systemSymbolName: list.disclosureSymbol, accessibilityDescription: nil) != nil)
-      }
       for reduced in [false, true] {
         precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
         for contrast in [false, true] {
@@ -590,22 +548,6 @@ enum UIProperties {
               let size = host.fittingSize
               precondition(size.width == width && (58...132).contains(size.height))
             }
-          }
-        }
-      }
-    }
-    for width in [415, 680] {
-      for scheme in [ColorScheme.light, .dark] {
-        for choice in InputIconChoice.allCases {
-          for pending in [false, true] {
-            let control = InputIconControls(choice: choice, changing: false, needsRestart: pending) { _ in
-              preconditionFailure()
-            }
-            let hint = control.restartHint
-            precondition(hint.contains("Mac") && (hint.contains("重启") || hint.lowercased().contains("restart")))
-            let row = control.frame(width: CGFloat(width)).background(Color.canvas).environment(\.colorScheme, scheme)
-            let size = NSHostingView(rootView: row).fittingSize
-            precondition(size.width == CGFloat(width) && (48...82).contains(size.height), "Show only one icon row")
           }
         }
       }
@@ -1094,8 +1036,7 @@ enum UIProperties {
     for language in [AppLanguage.zhHans, .en] {
       L10n.shared.apply(preference: language)
       let chinese = language == .zhHans
-      let confirmation = SyncFolderSheet.confirmationText(Date(timeIntervalSince1970: 1_797_840_000))
-      precondition(confirmation.contains("年") == chinese && confirmation.contains("macOS"))
+      syncSummaries(chinese: chinese)
       precondition(VocabularySyncRow.message(RimeSyncSafety.Issue.symbolicLink).contains(chinese ? "符号链接" : "symbolic links"))
       precondition(VocabularySyncRow.message(POSIXError(.EAGAIN)).contains(chinese ? "重试" : "Try again"))
       precondition(VocabularySyncRow.message(RimeConfigManager.SyncFailure.noCloud).contains(chinese ? "云盘" : "iCloud Drive"))
@@ -1163,34 +1104,81 @@ enum UIProperties {
     sub.cancel()
   }
 
+  // 更新 lists only what needs attention: an update to install or one under way.
   private static func updateList() {
     let kinds: [CloudUpdateKind] = [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar, .momongaApp]
     for mask in 0..<(1 << kinds.count) {
       let pending = kinds.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element }
       for active in [nil] + CloudUpdateKind.allCases.map(Optional.some) {
-        for managing in [false, true] {
-          let list = UpdateListState(available: pending, active: active, managing: managing,
-                                     wanxiang: true, ice: true, scheme: .wanxiang)
-          let rows = list.rows
-          precondition(list.disclosureTitle == (managing ? L("收起", "Show Less") : L("管理组件", "Manage Components")))
-          precondition(list.disclosureSymbol == (managing ? "chevron.up" : "chevron.down"), "Arrow must point in the direction of the next action")
-          precondition(rows.first == .momongaApp && Set(rows).count == rows.count)
-          precondition(list.showUpdateAll == (pending.count > 1))
-          for kind in CloudUpdateKind.allCases {
-            let essential = kind == .momongaApp || kind == active || pending.contains(kind)
-            precondition(rows.contains(kind) == (essential || (managing && kind != .switchScheme)))
-          }
-        }
+        let list = UpdateListState(available: pending, active: active)
+        let rows = list.rows
+        precondition(Set(rows).count == rows.count && rows.allSatisfy { $0 == active || pending.contains($0) })
+        precondition(Set(rows) == Set(pending + [active].compactMap { $0 }))
+        precondition(!rows.contains(.momongaApp) || rows.first == .momongaApp)
+        precondition(list.showUpdateAll == (pending.count > 1))
       }
     }
-    let inactive = UpdateListState(available: [], active: nil, managing: true,
-                                   wanxiang: true, ice: true, scheme: .ice)
-    precondition(inactive.rows == [.momongaApp, .wanxiangSchema, .icePinyin])
-    precondition(inactive.inactiveScheme(for: .wanxiangSchema) == .wanxiang)
-    precondition(inactive.inactiveScheme(for: .icePinyin) == nil)
-    let fresh = UpdateListState(available: [], active: nil, managing: true,
-                                wanxiang: false, ice: false, scheme: nil)
-    precondition(fresh.rows == [.momongaApp])
+    precondition(UpdateListState(available: [], active: nil).rows.isEmpty)
+    for language in [AppLanguage.zhHans, .en] {
+      let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+      L10n.shared.apply(preference: language)
+      defer { L10n.shared.apply(preference: saved) }
+      for mask in 0..<32 {
+        let checking = mask & 1 != 0, updating = mask & 2 != 0, failed = mask & 4 != 0, checked = mask & 8 != 0
+        let available = mask & 16 != 0 ? 2 : 0
+        let status = UpdateListState.appStatus(checking: checking, updating: updating ? (1, 3) : nil,
+                                               available: available, failed: failed, checked: checked)
+        if checking { precondition(status == L("正在检查…", "Checking…")) }
+        else if updating { precondition(status?.contains("1") == true && status?.contains("3") == true) }
+        else if available > 0 { precondition(status?.contains("2") == true) }
+        // “Up to date” only after a check that reached every server.
+        else { precondition(status == (checked && !failed ? L("已是最新", "Up to date") : nil)) }
+      }
+    }
+    // Only what isn't in use can go, and nothing at all when there is nothing extra.
+    for active: PinyinScheme? in [nil, .wanxiang, .ice] {
+      for mask in 0..<8 {
+        let wanxiang = mask & 1 != 0, ice = mask & 2 != 0, grammar = mask & 4 != 0
+        let list = ManagedComponent.list(active: active, wanxiang: wanxiang, ice: ice, grammar: grammar)
+        precondition(list.contains(.grammar) == grammar)
+        if let active { precondition(!list.contains(.scheme(active))) }
+        precondition(list.contains(.scheme(.wanxiang)) == (wanxiang && active == .ice))
+        precondition(list.contains(.scheme(.ice)) == (ice && active == .wanxiang))
+        precondition(Set(list).count == list.count)
+      }
+    }
+  }
+
+  // The 同步 row and sheet say how sync is doing in words.
+  @MainActor private static func syncSummaries(chinese: Bool) {
+    func state(path: String? = "/Users/test/Sync", device: String? = "mac", paused: Bool = false,
+               accessible: Bool = true, confirmed: Date? = Date(timeIntervalSince1970: 1)) -> RimeConfigManager.SyncState {
+      RimeConfigManager.SyncState(path: path, device: device, paused: paused, accessible: accessible, confirmed: confirmed)
+    }
+    var status = ProfileSyncStatus()
+    precondition(VocabularySyncRow.summary(nil, status: status, conflicts: 0) == nil, "Say nothing while loading")
+    precondition(VocabularySyncRow.summary(state(path: nil, device: nil), status: status, conflicts: 3) == L("未开启", "Off"))
+    precondition(VocabularySyncRow.summary(state(paused: true), status: status, conflicts: 3) == L("已暂停", "Paused"))
+    precondition(VocabularySyncRow.summary(state(accessible: false), status: status, conflicts: 0) == L("需要处理", "Needs Attention"))
+    precondition(VocabularySyncRow.summary(state(), status: status, conflicts: 2) == (chinese ? "2 项待选择" : "2 to Review"))
+    precondition(VocabularySyncRow.summary(state(confirmed: nil), status: status, conflicts: 0) == L("仅常用词顺序", "Word Order Only"))
+    precondition(VocabularySyncRow.summary(state(), status: status, conflicts: 0) == L("已开启", "On"))
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    precondition(SyncSheet.health(state(), status, running: true) == .syncing)
+    precondition(SyncSheet.health(state(), status, running: false) == .waiting)
+    status.lastSuccess = now
+    precondition(SyncSheet.health(state(), status, running: false) == .synced(now))
+    precondition(SyncSheet.health(state(accessible: false), status, running: true) == .unreachable)
+    precondition(SyncSheet.health(state(paused: true), status, running: true) == .paused)
+    status.problem = .init(message: "folder", nextStep: "next", retry: nil)
+    precondition(VocabularySyncRow.summary(state(), status: status, conflicts: 2) == L("需要处理", "Needs Attention"))
+    precondition(SyncSheet.health(state(), status, running: true) == .problem("folder"))
+    precondition(SyncSheet.when(now.addingTimeInterval(-20), now: now) == L("刚刚", "just now"))
+    precondition(SyncSheet.contents([]) == L("无", "Nothing"))
+    precondition(SyncSheet.contents(ProfileSyncStatus.Content.allCases) == (chinese ? "个人词典、常用词顺序和词频、输入和外观设置"
+      : "Personal dictionary, word order and frequency, typing and appearance settings"))
+    let earlier = SyncSheet.when(now.addingTimeInterval(-180), now: now)
+    precondition(earlier.contains("3") && earlier.contains(chinese ? "分钟" : "minute"), earlier)
   }
 
   @MainActor private static func pinyinAvailability() {
@@ -1275,9 +1263,9 @@ enum UIProperties {
       let gate = UpdateControls(busy: busy, checking: checking, blocking: busy && !silent)
       precondition(gate.canEditConfiguration == (mask & 3 == 0))
       precondition(gate.canStartUpdate == (!checking && (!busy || silent)))
-      // Neither an active update nor a speech download owns the guide's navigation.
+      // Neither an active update nor a download owns the guide's navigation.
       nav.showOnboarding = false
-      nav.onboardingStep = download ? GuideStep.models.rawValue : GuideStep.practice.rawValue
+      nav.onboardingStep = download ? GuideStep.scheme.rawValue : GuideStep.practice.rawValue
       nav.openGuide()
       precondition(nav.showOnboarding && GuideRoute(start: nav.onboardingStep).step == .welcome)
       let state = LocalModelPolicy.row(installed: installed, installing: installing, uninstalling: busy)
@@ -1293,11 +1281,7 @@ enum UIProperties {
         precondition(status.showsWarning == !alive && status != .unknown)
       }
     }
-    let pending = OnboardingView.practiceSubtitle(installing: true, enabled: false)
-    let disabled = OnboardingView.practiceSubtitle(installing: false, enabled: false)
-    let enabled = OnboardingView.practiceSubtitle(installing: false, enabled: true)
-    precondition(Set([pending, disabled, enabled]).count == 3)
-    precondition(enabled.contains("nihao") && !pending.contains("nihao") && !disabled.contains("nihao"))
+    practiceLines()
 
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1519,57 +1503,128 @@ enum UIProperties {
     precondition(!panel.canBecomeMain && !panel.canBecomeKey && panel.styleMask.contains(.nonactivatingPanel))
   }
 
-  // A pending scheme or an unanswered system prompt must never add a step.
-  private static func routes() {
-    var setup = GuideRoute(start: 0)
-    for expected in [GuideStep.pinyin, .typing, .dictation] {
-      setup.advance()
-      precondition(setup.step == expected)
+  // A download or an unanswered system prompt never adds a step or holds one back.
+  @MainActor private static func routes() {
+    var route = GuideRoute(start: 0)
+    precondition(route.step == .welcome && route.offersExit)
+    for expected in [GuideStep.scheme, .practice, .practice] {
+      route.advance()
+      precondition(route.step == expected && route.offersExit == (expected != .practice))
     }
-    var queue = [GuideRoute(start: 0)]
-    var index = 0
-    while index < queue.count {
-      let source = queue[index]
-      index += 1
-      for action in 0...2 {
-        var next = source
-        if action == 0 {
-          next.back()
-          precondition(next.step == (source.previous.last ?? .welcome))
-          precondition(next.previous == Array(source.previous.dropLast()))
-        } else {
-          next.advance(skipDictation: action == 2)
-          if source.step == .practice {
-            precondition(next == source)
-          } else {
-            let skips = action == 2 && [.dictation, .microphone, .models].contains(source.step)
-            precondition(next.step == (skips ? .practice : GuideStep(rawValue: source.step.rawValue + 1)))
-            precondition(next.previous == source.previous + [source.step])
-            var restored = next
-            restored.back()
-            precondition(restored == source)
-          }
-        }
-        precondition(next.previous.count < GuideStep.allCases.count)
-        if !queue.contains(next) { queue.append(next) }
+    for expected in [GuideStep.scheme, .welcome, .welcome] {
+      route.back()
+      precondition(route.step == expected)
+    }
+    for step in GuideStep.allCases {
+      precondition(GuideRoute(start: step.rawValue).step == step)
+    }
+    // A step saved by an older guide that has no counterpart starts over.
+    for start in [Int.min, -1, GuideStep.allCases.count, 7, Int.max] {
+      precondition(GuideRoute(start: start).step == .welcome)
+    }
+    for step in GuideStep.allCases {
+      for completed in [false, true] {
+        var settings = AppSettings()
+        settings.hasCompletedOnboarding = false
+        GuideRoute(start: step.rawValue).recordExit(in: &settings, completed: completed)
+        precondition(settings.hasCompletedOnboarding == completed)
+        precondition(settings.onboardingStep == (completed ? nil : step.rawValue))
+        // Reopening a finished guide and closing it early leaves it finished.
+        var done = AppSettings()
+        done.hasCompletedOnboarding = true
+        GuideRoute(start: step.rawValue).recordExit(in: &done, completed: completed)
+        precondition(done.hasCompletedOnboarding && done.onboardingStep == nil)
       }
     }
-    precondition(queue.count == GuideStep.allCases.count + 3)
-    for start in GuideStep.allCases {
-      let route = GuideRoute(start: start.rawValue)
-      precondition(route.offersExit == (start != .practice))
-      for busy in [false, true] {
-        for permission in [false, true] {
-          let blocked = (start == .models && busy) || (start == .microphone && permission)
-          precondition(route.canContinue(dictating: busy, requestingPermission: permission) == !blocked)
-          precondition(route.offersExit || !blocked)
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .pending,
+                                            .notRegistered, .rejected, .failed(.storage), .failed(.package),
+                                            .failed(.installed), .ready]
+    for phase in phases {
+      let working = phase == .preparing || phase == .registering
+      for enabled in [false, true] {
+        let state = GuideEnableState.current(phase, enabled: enabled)
+        // Only an untouched setup offers the button; every other state continues.
+        precondition((state == .notStarted) == (phase == .idle && !enabled))
+        precondition((state == .working) == working)
+        precondition((state == .ready) == (!working && (enabled || phase == .ready)))
+        if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
+      }
+    }
+    for left in AsciiSwitchAction.allCases {
+      for right in AsciiSwitchAction.allCases {
+        var settings = RimeSettingsSnapshot()
+        settings.shiftLAction = left
+        settings.shiftRAction = right
+        settings.fuzzyPinyin = FuzzyPinyinPair.recommended
+        precondition(GuideShift.isOn(settings) == (left != .noop || right != .noop))
+        for on in [false, true] {
+          var changed = GuideShift.applying(on, to: settings)
+          precondition(GuideShift.isOn(changed) == on)
+          precondition(changed.shiftLAction == (on ? .commitCode : .noop) && changed.shiftRAction == changed.shiftLAction)
+          changed.shiftLAction = left
+          changed.shiftRAction = right
+          precondition(changed == settings, "Only the Shift keys change")
         }
       }
-      precondition(route.step == start && route.previous == Array(GuideStep.allCases.prefix(start.rawValue)))
-      precondition(queue.contains(route))
     }
-    for start in [Int.min, -1, GuideStep.allCases.count, Int.max] {
-      precondition(GuideRoute(start: start) == queue[0])
+    sidebarNotices()
+  }
+
+  // The practice step says why typing may not use Momonga or the chosen dictionary yet.
+  @MainActor private static func practiceLines() {
+    typealias Progress = WanxiangUpdateManager.SchemeProgress
+    for language in [AppLanguage.zhHans, .en] {
+      let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+      L10n.shared.apply(preference: language)
+      defer { L10n.shared.apply(preference: saved) }
+      let off = OnboardingView.practiceStatus(enabled: false, pending: (.wanxiang, Progress(download: .running(0.5))), active: nil)
+      precondition(off?.tone == .info && off?.retry == false)
+      precondition(OnboardingView.practiceStatus(enabled: true, pending: nil, active: .ice) == nil)
+      let steps: [(Progress, StatusLine.Tone, Bool)] = [
+        (Progress(download: .running(0.42)), .working, false),
+        (Progress(download: .running(nil)), .working, false),
+        (Progress(download: .failed("offline")), .attention, true),
+        (Progress(download: .done, install: .failed("disk")), .attention, true),
+        (Progress(download: .done, install: .waiting), .working, false),
+      ]
+      for (progress, tone, retry) in steps {
+        for active: PinyinScheme? in [nil, .ice] {
+          let line = OnboardingView.practiceStatus(enabled: true, pending: (.wanxiang, progress), active: active)!
+          precondition(line.tone == tone && line.retry == retry)
+          precondition(line.text.contains(PinyinScheme.wanxiang.title))
+          precondition(line.text.contains(active?.title ?? L("内置拼音", "built-in Pinyin")), line.text)
+          precondition(!line.text.contains("offline") && !line.text.contains("disk"), "Say what happened, not the error")
+        }
+      }
+      precondition(OnboardingView.downloading(0.42).contains("42"))
+    }
+  }
+
+  // The sidebar names one problem at a time, most urgent first, and nothing when all is well.
+  @MainActor private static func sidebarNotices() {
+    let dictation = SidebarNotice(text: "mic", tone: .attention, page: .dictation)
+    let outcomes: [AppUpdate.Outcome?] = [nil, .updated(version: "2.0.1"), .restored(version: "2.0.0", reason: "disk")]
+    for state in [RimeConfigManager.IMKInstallState.notInstalled, .installedDisabled, .ready] {
+      for mask in 0..<8 {
+        let repair = mask & 1 != 0, dictating = mask & 2 != 0, sync = mask & 4 != 0
+        for outcome in outcomes {
+          let notice = SidebarNotice.current(inputMethod: state, needsRepair: repair, dictation: dictating ? dictation : nil,
+                                             syncFailing: sync, update: outcome)
+          if repair || state != .ready { precondition(notice?.page == .input && notice?.tone == .attention) }
+          else if dictating { precondition(notice == dictation) }
+          else if sync { precondition(notice?.page == .general && notice?.tone == .attention) }
+          else if let outcome { precondition(notice?.page == .general && (notice?.tone == .ok) == outcome.succeeded) }
+          else { precondition(notice == nil) }
+          if let notice { precondition(!notice.text.isEmpty) }
+        }
+      }
+    }
+    precondition(SidebarNotice.needsRepair(.failed(.storage), repair: nil))
+    precondition(SidebarNotice.needsRepair(.ready, repair: .failed("copy")))
+    for repair: InputMethodInstaller.Repair? in [nil, .notInstalled, .current, .skipped, .busy, .replaced(previous: nil)] {
+      for phase in [InputMethodSetup.Phase.idle, .awaiting, .ready] {
+        precondition(!SidebarNotice.needsRepair(phase, repair: repair))
+      }
     }
   }
 
