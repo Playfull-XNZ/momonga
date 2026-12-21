@@ -34,10 +34,29 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
         assert len(payload) < 126
         self.wfile.write(bytes((0x82 if doubao_type is not None else 0x81, len(payload))) + payload)
 
+    def reply(self, status, data):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
+        request = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/compatible-mode/v1/chat/completions"):
+            # 百炼's qwen3-asr-flash: the recording in one chat request, with the realtime models' key.
+            sent = json.loads(request)
+            audio = sent["messages"][-1]["content"][0]["input_audio"]["data"]
+            if self.headers["Authorization"] != "Bearer w19-key" or sent["model"] != "qwen3-asr-flash" \
+                    or not audio.startswith("data:audio/wav;base64,"):
+                self.reply(400, {"error": {"message": "wrong key, model or audio"}})
+                return
+            self.reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": "2D"}}],
+                             "usage": {"seconds": 1.2}})
+            return
         # Batch uploads: /batch/<fixture>/audio/transcriptions. Attempts are counted in the gate folder.
         _, _, fixture, *_ = self.path.split("/")
-        self.rfile.read(int(self.headers["Content-Length"]))
         count = Path(sys.argv[1]) / f"{fixture}.count"
         attempt = int(count.read_text()) + 1 if count.exists() else 1
         count.write_text(str(attempt))
@@ -46,12 +65,7 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
             self.connection.shutdown(2)
             return
         status = 401 if fixture == "denied" else 503 if fixture == "busy-once" and attempt == 1 else 200
-        body = json.dumps({"text": "2D"} if status == 200 else {"error": {"message": "fixture"}}).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.reply(status, {"text": "2D"} if status == 200 else {"error": {"message": "fixture"}})
 
     def do_GET(self):
         self.connection.settimeout(4)

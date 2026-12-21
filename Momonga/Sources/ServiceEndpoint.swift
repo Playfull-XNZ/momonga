@@ -188,13 +188,30 @@ extension AppSettings {
     return ServiceEndpoint(endpoint.isEmpty ? Self.defaultDashscopeEndpoint : endpoint, webSocket: true)
   }
 
+  /// The one 百炼 key, for both ways it connects.
   var dashscopeAccount: KeychainAccount {
     dashscopeService?.account(.dashscopeApiKey, official: Self.defaultDashscopeEndpoint, webSocket: true) ?? .invalid
   }
 
+  /// Where Qwen3-ASR goes: 百炼's compatible path on the host and port of the realtime address, so
+  /// an international address sends it to the same region. Empty while that address is invalid.
+  var dashscopeCompatibleURL: String {
+    guard let service = dashscopeService,
+          var parts = URLComponents(url: service.url, resolvingAgainstBaseURL: false) else { return "" }
+    // ws is accepted only on the local network, where plain http is too.
+    parts.scheme = parts.scheme?.lowercased() == "ws" ? "http" : "https"
+    // A proxy may serve 百炼 under its own path prefix; keep it.
+    let realtime = "api-ws/v1/inference"
+    let path = parts.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    parts.path = "/" + (path.hasSuffix(realtime) ? String(path.dropLast(realtime.count)) : "") + "compatible-mode/v1"
+    return parts.string ?? ""
+  }
+
   var compatibleASRAccount: KeychainAccount {
-    ServiceEndpoint(effectiveOpenAIASRBaseURL)?.account(openAIASRPreset.keychainAccount,
-                                                       official: openAIASRPreset.defaultBaseURL) ?? .invalid
+    // Qwen3-ASR is a 百炼 model and reads the realtime models' key.
+    if openAIASRPreset == .dashscope { return dashscopeAccount }
+    return ServiceEndpoint(effectiveOpenAIASRBaseURL)?.account(.asrApiKey(openAIASRPreset.rawValue),
+                                                              official: openAIASRPreset.defaultBaseURL) ?? .invalid
   }
 
   var polishAccount: KeychainAccount {
@@ -225,16 +242,22 @@ extension AppSettings {
       let isOfficial = svc.origin == ServiceEndpoint(Self.defaultDoubaoEndpoint, webSocket: true)?.origin
       return isOfficial ? L("豆包语音（\(svc.displayHost)）", "Doubao Speech (\(svc.displayHost))") : svc.displayHost
     case .dashscopeRealtime:
-      guard let svc = dashscopeService else { return invalidDestination }
-      if svc.isLoopback { return localDestination }
-      let isOfficial = svc.origin == ServiceEndpoint(Self.defaultDashscopeEndpoint, webSocket: true)?.origin
-      return isOfficial ? L("阿里云百炼（\(svc.displayHost)）", "Alibaba DashScope (\(svc.displayHost))") : svc.displayHost
+      return dashscopeDestinationDisplay
     case .openAICompatible:
+      if openAIASRPreset == .dashscope { return dashscopeDestinationDisplay }
       guard let svc = ServiceEndpoint(effectiveOpenAIASRBaseURL) else { return invalidDestination }
       if svc.isLoopback { return localDestination }
       let isOfficial = openAIASRPreset != .custom && svc.origin == ServiceEndpoint(openAIASRPreset.defaultBaseURL)?.origin
       return isOfficial ? "\(openAIASRPreset.shortName) (\(svc.displayHost))" : svc.displayHost
     }
+  }
+
+  /// Every 百炼 model sends audio to the host of the one 百炼 address.
+  private var dashscopeDestinationDisplay: String {
+    guard let svc = dashscopeService else { return invalidDestination }
+    if svc.isLoopback { return localDestination }
+    let isOfficial = svc.origin == ServiceEndpoint(Self.defaultDashscopeEndpoint, webSocket: true)?.origin
+    return isOfficial ? L("阿里云百炼（\(svc.displayHost)）", "Alibaba DashScope (\(svc.displayHost))") : svc.displayHost
   }
 
   var transcriptDestination: String {

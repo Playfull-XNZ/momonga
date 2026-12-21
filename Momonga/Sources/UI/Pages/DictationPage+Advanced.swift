@@ -116,8 +116,6 @@ private struct RecognitionOptions: View {
     ]
   }
 
-  private static let dashscopeModels = ["paraformer-realtime-v2", "fun-asr-realtime"]
-
   var body: some View {
     let s = coordinator.settings
     if !s.asrProvider.isLocal {
@@ -172,20 +170,16 @@ private struct RecognitionOptions: View {
       EndpointRow(target: .doubao, draft: endpoint, coordinator: coordinator,
                   title: L("服务地址", "Server URL"), placeholder: AppSettings.defaultDoubaoEndpoint)
     case .dashscopeRealtime:
-      FieldRow(title: L("模型", "Model"), controlWidth: 220) {
-        Picker(L("模型", "Model"), selection: coordinator.binding(\.dashscopeASRModel)) {
-          ForEach(Self.options(Self.dashscopeModels.map { Choice(id: $0, name: $0) }, current: s.dashscopeASRModel), id: \.id) {
-            Text($0.name).tag($0.id)
-          }
-        }
-        .labelsHidden()
-      }
-      RowDivider()
       EndpointRow(target: .dashscope, draft: endpoint, coordinator: coordinator,
                   title: L("服务地址", "Server URL"), placeholder: AppSettings.defaultDashscopeEndpoint)
     case .openAICompatible:
       let preset = s.openAIASRPreset
-      if preset != .custom {
+      if preset == .dashscope {
+        // 百炼's Qwen3-ASR follows the same address as its realtime models.
+        EndpointRow(target: .dashscope, draft: endpoint, coordinator: coordinator,
+                    title: L("服务地址", "Server URL"), placeholder: AppSettings.defaultDashscopeEndpoint)
+        RowDivider()
+      } else if preset != .custom {
         EndpointRow(target: .speech(preset), draft: endpoint, coordinator: coordinator,
                     title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave empty for the default"),
                     placeholder: preset.defaultBaseURL)

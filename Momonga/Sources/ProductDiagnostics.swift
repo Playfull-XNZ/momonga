@@ -133,7 +133,7 @@ extension DiagnosticReport.Context {
       case .doubao: voice = .doubao
       case .appleSpeech: voice = .apple
       case .qwenMLX: voice = .qwen
-      case .openAICompatible: voice = .openAI
+      case .openAICompatible: voice = settings.openAIASRPreset == .dashscope ? .dashscope : .openAI
       case .dashscopeRealtime: voice = .dashscope
       }
     }

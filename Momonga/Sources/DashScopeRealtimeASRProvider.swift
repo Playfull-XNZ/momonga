@@ -1,7 +1,8 @@
 import Foundation
 
-// Alibaba Cloud DashScope WebSocket Real-time ASR protocol (Paraformer / Fun-ASR / Qwen3-ASR).
+// Alibaba Cloud DashScope WebSocket Real-time ASR protocol (Paraformer / Fun-ASR).
 // Endpoint: wss://dashscope.aliyuncs.com/api-ws/v1/inference
+// 百炼's Qwen3-ASR never comes here: choosing it routes to OpenAICompatibleASRSession instead.
 final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unchecked Sendable {
   private let settings: AppSettings
   private let apiKey: String
@@ -50,14 +51,7 @@ final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unche
       throw NSError(
         domain: "DashScopeASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中填写阿里云百炼模型名称。", "Enter an Alibaba DashScope model name in Settings › Dictation › Recognition first.")]
-      )
-    }
-    if model.lowercased().contains("qwen3-asr") {
-      throw NSError(
-        domain: "DashScopeASR",
-        code: -8,
-        userInfo: [NSLocalizedDescriptionKey: L("当前实时通道支持 paraformer-realtime-v2 与 fun-asr-realtime；使用 Qwen3-ASR 请在“设置 › 听写 › 识别”中选择“百炼 Qwen3-ASR”。", "This streaming endpoint supports paraformer-realtime-v2 and fun-asr-realtime. For Qwen3-ASR, choose DashScope Qwen3-ASR in Settings › Dictation › Recognition.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中选择阿里云百炼模型。", "Choose an Alibaba DashScope model in Settings › Dictation › Recognition first.")]
       )
     }
 

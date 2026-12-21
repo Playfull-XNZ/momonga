@@ -86,15 +86,19 @@ struct RecognitionSection: View {
   private var footer: String {
     if settings.usesLocalRecognition { return L("音频只在这台 Mac 上处理。", "Audio stays on this Mac.") }
     let url: String
-    switch settings.asrProvider {
-    case .doubao: url = settings.doubaoService == nil ? "" : "ok"
-    case .dashscopeRealtime: url = settings.dashscopeService == nil ? "" : "ok"
-    default: url = ServiceEndpoint(settings.effectiveOpenAIASRBaseURL) == nil ? settings.effectiveOpenAIASRBaseURL : "ok"
+    if settings.usesDashScope {
+      url = settings.dashscopeService == nil ? "" : "ok"
+    } else if settings.asrProvider == .doubao {
+      url = settings.doubaoService == nil ? "" : "ok"
+    } else {
+      url = ServiceEndpoint(settings.effectiveOpenAIASRBaseURL) == nil ? settings.effectiveOpenAIASRBaseURL : "ok"
     }
     if url == "ok" {
       return DestinationLine.audio(settings.audioDestinationDisplay)
     }
-    return url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.asrProvider == .openAICompatible
+    // Only a custom service starts without an address.
+    let custom = settings.asrProvider == .openAICompatible && settings.openAIASRPreset == .custom
+    return custom && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       ? L("填写服务地址后即可使用。", "Enter the server URL to use it.")
       : L("服务地址无效。", "The server URL isn't valid.")
   }
@@ -115,10 +119,33 @@ struct RecognitionSection: View {
         keyRow("Access Key", account: settings.doubaoAccount(.doubaoAccessKey))
       }
     case .dashscopeRealtime:
-      keyRow(L("密钥", "API Key"), account: settings.dashscopeAccount)
+      dashscopeRows
     case .openAICompatible:
-      compatibleRows
+      if settings.openAIASRPreset == .dashscope { dashscopeRows } else { compatibleRows }
     }
+  }
+
+  /// 阿里云百炼 is one engine whichever way it connects: the model decides that, and the key is shared.
+  @ViewBuilder private var dashscopeRows: some View {
+    let model = settings.speechModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let models = model.isEmpty || DashScopeModel.all.contains(model) ? DashScopeModel.all : DashScopeModel.all + [model]
+    RowDivider()
+    FieldRow(title: L("模型", "Model"),
+             detail: DashScopeModel.streams(model) ? L("边说边出字", "Text appears as you speak")
+                                                   : L("说完再出字", "Text appears when you finish"),
+             controlWidth: 250) {
+      Picker(L("模型", "Model"), selection: Binding(
+        get: { model },
+        set: { picked in
+          endpoint.flush(coordinator)
+          coordinator.updateSettings { $0.chooseDashScopeModel(picked) }
+        }
+      )) {
+        ForEach(models, id: \.self) { Text($0).tag($0) }
+      }
+      .labelsHidden()
+    }
+    keyRow(L("密钥", "API Key"), account: settings.dashscopeAccount)
   }
 
   private func keyRow(_ title: String, account: KeychainAccount,
@@ -281,7 +308,7 @@ struct RecognitionSection: View {
   private func usageRow(_ running: AppSettings) -> some View {
     let choice = running.engineChoice
     return HStack(spacing: 4) {
-      Text(DictationUsage.speech(choice, model: running.openAIASRModel, ms: usage.month().speechMs[choice.id] ?? 0))
+      Text(DictationUsage.speech(choice, model: running.speechModel, ms: usage.month().speechMs[choice.id] ?? 0))
         .monospacedDigit()
         .foregroundStyle(.secondary)
       if choice.group == .cloud, let url = choice.billingURL {
