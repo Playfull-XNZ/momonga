@@ -192,6 +192,8 @@ for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; 
       checks=("$nihao+你好" "$zhongguo+中国" "$xiaofeishu+小飞鼠" "$mingtian+明天")
       [[ "$target" == wanxiang ]] || checks[0]="$nihao+你好=ni hao"
       [[ "$layout" != flypy ]] || checks+=(zsgo-中国 lf-人 nihx-你好)
+      # In 双拼 v is a key, so 雾凇's v symbols give way to it: ve types 这, not ē.
+      [[ "$layout" != flypy || "$target" == wanxiang ]] || checks+=(ve^这)
       apply layout="$layout"
       spell "$name, $title" "$schema" "${checks[@]}"
     done
