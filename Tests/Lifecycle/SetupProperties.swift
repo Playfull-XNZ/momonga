@@ -13,6 +13,7 @@ enum SetupProperties {
     await resetSequence()
     print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
+    await restartNotice()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
       for selection: PinyinScheme? in [nil, .wanxiang, .ice] {
         let plan = PinyinPlan(choice: selection)
@@ -250,6 +251,46 @@ enum SetupProperties {
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
   }
 
+  // V2-W9-1: on macOS 27 the hint says 小飞鼠 appears in the input menu after a restart only
+  // when the app's own request enabled it during this login. The shared setup records exactly
+  // that moment; a source that was already on, as after an update, records nothing.
+  private static func restartNotice() async {
+    let lifecycle = AppLifecycle.shared
+    let setup = InputMethodSetup.shared
+    let saved = (lifecycle.defaults, lifecycle.loginSession)
+    defer { (lifecycle.defaults, lifecycle.loginSession) = saved }
+    // This binary's own defaults would be the real home folder's.
+    lifecycle.defaults = MemoryDefaults(suiteName: "app.momonga.tests.restart")!
+    let login = Date()
+    lifecycle.loginSession = LoginSession(start: login, system: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1))
+    precondition(setup.phase == .idle && lifecycle.inputMethodEnabledAt == nil)
+    precondition(setup.start(state: { .ready }, prepare: { fatalError() }, resume: {}) == nil)
+    precondition(setup.phase == .ready && lifecycle.inputMethodEnabledAt == nil, "Already on")
+    precondition(lifecycle.switchShortcutDescription == lifecycle.switchShortcut.description)
+    var on = false
+    await setup.start(state: { on ? .ready : .installedDisabled }, prepare: { URL(fileURLWithPath: "/nonexistent/Momonga.app") },
+                      enable: { _, sent in
+                        sent()
+                        on = true
+                        return .enabled
+                      }, resume: {})?.value
+    let enabled = lifecycle.inputMethodEnabledAt
+    precondition(setup.phase == .ready && enabled.map { $0 >= login } == true)
+    precondition(lifecycle.switchShortcutDescription == lifecycle.switchShortcut.restartDescription)
+    setup.refresh(state: { .ready })
+    precondition(lifecycle.inputMethodEnabledAt == enabled, "Staying on records nothing")
+    let language: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
+    L10n.shared.apply(preference: .zhHans)
+    precondition(SwitchShortcut(keys: ["⌃空格"], globe: false).restartDescription == "重启 Mac 后，小飞鼠会出现在菜单栏和 ⌃空格 切换里。")
+    precondition(SwitchShortcut(keys: [], globe: false).restartDescription == "重启 Mac 后，小飞鼠会出现在菜单栏的输入法菜单里。")
+    L10n.shared.apply(preference: language)
+    // Back to idle for the checks that follow. The next login drops the line by itself.
+    setup.refresh(state: { .installedDisabled })
+    lifecycle.loginSession.start = Date()
+    precondition(setup.phase == .idle && lifecycle.switchShortcutDescription == lifecycle.switchShortcut.description)
+    print("Restart notice: recorded only when a request makes 小飞鼠 ready, gone after the next login")
+  }
+
   // Settings an earlier version left implicit come from the scheme's own file. 恢复默认
   // gives what a new install starts with, in every scheme, and keeps keys it doesn't manage.
   private static func defaultsAndReset(_ home: URL) async throws {
@@ -446,4 +487,12 @@ enum SetupProperties {
     precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
     precondition(sources.allSatisfy { manager.lastSuccess(for: $0) == manager.lastCheckedAt })
   }
+}
+
+/// Defaults that stay in memory. A test binary's own defaults, and any suite, are written to the
+/// real ~/Library/Preferences whatever HOME says.
+private final class MemoryDefaults: UserDefaults {
+  private var values: [String: Any] = [:]
+  override func object(forKey key: String) -> Any? { values[key] }
+  override func set(_ value: Any?, forKey key: String) { values[key] = value }
 }

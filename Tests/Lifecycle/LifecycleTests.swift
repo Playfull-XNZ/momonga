@@ -1009,5 +1009,81 @@ enum SwitchShortcutChecks {
     precondition(lifecycle.switchShortcut == custom && lifecycle.switchShortcutDescription == custom.description)
     lifecycle.refreshSwitchShortcut { defaults }
     print("Switch shortcut: follows this Mac's shortcuts and 🌐 key, falls back to the input menu")
+    try restartNotice(defaults: defaults, globe: SwitchShortcut(hotKeys: nil, fnUsage: 1), none: none)
   }
+
+  // V2-W9-1: macOS 27 leaves an input source first enabled during the login session out of the
+  // input menu and ⌃Space until the next login. Only then does the hint say a restart adds it.
+  @MainActor static func restartNotice(defaults: SwitchShortcut, globe: SwitchShortcut, none: SwitchShortcut) throws {
+    precondition(defaults.restartDescription == "After you restart your Mac, Momonga appears in the menu bar and in ⌃Space switching.")
+    precondition(globe.restartDescription == "After you restart your Mac, Momonga appears in the menu bar and in ⌃Space or 🌐 switching.")
+    precondition(none.restartDescription == "After you restart your Mac, Momonga appears in the input menu in the menu bar.")
+    for line in [defaults, globe, none].map(\.restartDescription) {
+      precondition(line != defaults.description && !line.contains("Settings") && !line.contains("\n"))
+    }
+
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    func macOS(_ major: Int) -> OperatingSystemVersion { OperatingSystemVersion(majorVersion: major, minorVersion: 0, patchVersion: 1) }
+    // Every combination: only an enable strictly after a known session start, on 27 or later.
+    for major in [15, 26, 27, 28] {
+      for session in [nil, start] {
+        for enabled in [nil, start.addingTimeInterval(-60), start, start.addingTimeInterval(0.001), start.addingTimeInterval(86_400)] {
+          let expected = major >= 27 && session != nil && enabled.map { $0 > start } == true
+          precondition(LoginSession(start: session, system: macOS(major)).needsRestart(enabledAt: enabled) == expected)
+        }
+      }
+    }
+
+    // What the guide and the input page show, through the object they read. Its store stays in
+    // memory: this binary's own defaults would be the real home folder's.
+    let store = MemoryDefaults(suiteName: "app.momonga.tests.restart")!
+    func launch() -> AppLifecycle {
+      let lifecycle = AppLifecycle()
+      lifecycle.defaults = store
+      lifecycle.loginSession = LoginSession(start: start, system: macOS(27))
+      lifecycle.refreshSwitchShortcut { defaults }
+      return lifecycle
+    }
+    let lifecycle = launch()
+    // An update from 1.4.x never recorded an enable.
+    precondition(lifecycle.inputMethodEnabledAt == nil && lifecycle.switchShortcutDescription == defaults.description)
+    // Enabled after the session started, on 27.
+    let enabled = start.addingTimeInterval(90)
+    lifecycle.inputMethodEnabled(at: enabled)
+    precondition(lifecycle.switchShortcutDescription == defaults.restartDescription)
+    precondition(launch().switchShortcutDescription == defaults.restartDescription, "Kept across relaunches")
+    lifecycle.loginSession.system = macOS(28)
+    precondition(lifecycle.switchShortcutDescription == defaults.restartDescription)
+    // macOS 26.
+    lifecycle.loginSession.system = macOS(26)
+    precondition(lifecycle.switchShortcutDescription == defaults.description)
+    // The session start can't be read.
+    lifecycle.loginSession = LoginSession(start: nil, system: macOS(27))
+    precondition(lifecycle.switchShortcutDescription == defaults.description)
+    // The next login.
+    lifecycle.loginSession = LoginSession(start: enabled.addingTimeInterval(120), system: macOS(27))
+    precondition(lifecycle.switchShortcutDescription == defaults.description)
+    // Enabled before this session started.
+    lifecycle.loginSession = LoginSession(start: start, system: macOS(27))
+    lifecycle.inputMethodEnabled(at: start.addingTimeInterval(-90))
+    precondition(lifecycle.switchShortcutDescription == defaults.description)
+    // The line follows the shortcut this Mac uses.
+    lifecycle.inputMethodEnabled(at: enabled)
+    lifecycle.refreshSwitchShortcut { none }
+    precondition(lifecycle.switchShortcutDescription == none.restartDescription)
+
+    // The real login record: read-only, and never later than now. Other accounts don't count.
+    precondition(LoginSession.consoleLogin().map { $0 <= Date() } ?? true)
+    precondition(LoginSession.consoleLogin(user: "momonga-nobody-\(UUID().uuidString)") == nil)
+    precondition(LoginSession.current.system.majorVersion == ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+    print("Restart notice: macOS 27+, enabled by the app after this login, unknown login or earlier macOS keeps the shortcut")
+  }
+}
+
+/// Defaults that stay in memory. A suite, like this binary's standard defaults, is written to
+/// the real ~/Library/Preferences whatever HOME says.
+final class MemoryDefaults: UserDefaults {
+  private var values: [String: Any] = [:]
+  override func object(forKey key: String) -> Any? { values[key] }
+  override func set(_ value: Any?, forKey key: String) { values[key] = value }
 }
