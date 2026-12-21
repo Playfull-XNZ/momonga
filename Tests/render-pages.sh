@@ -5,6 +5,7 @@
 #
 #   bash Tests/render-pages.sh [output-dir]       default: dist/renders (ignored by git)
 #   bash Tests/render-pages.sh dist/renders page-polish   only files whose name contains page-polish
+#   bash Tests/render-pages.sh dist/renders page-input-,guide-   files whose name contains either
 #
 # Open <output-dir>/index.html to scan them (a full run rewrites it; a filtered run leaves it). A full
 # run takes about 3 minutes, most of it rendering. This is a review tool, not a test suite: it asserts

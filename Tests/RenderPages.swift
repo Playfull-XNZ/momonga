@@ -18,7 +18,8 @@ enum RenderPages {
     setbuf(stdout, nil)
     let args = CommandLine.arguments
     let output = URL(fileURLWithPath: args.count > 1 ? args[1] : "dist/renders", isDirectory: true)
-    // An optional second argument renders only the files whose name contains it.
+    // An optional second argument renders only the files whose name contains it, or any of its
+    // comma-separated parts.
     let filter = args.count > 2 ? args[2] : nil
     guard Fixture.home.standardizedFileURL.path != Fixture.realHome.standardizedFileURL.path else {
       FileHandle.standardError.write(Data("Run this through Tests/render-pages.sh, which sets a temporary HOME.\n".utf8))
@@ -95,6 +96,23 @@ enum Fixture {
     guard off else { try? FileManager.default.removeItem(at: file); return }
     let keys = ["Shift_L", "Shift_R", "Caps_Lock"].map { "  ascii_composer/switch_key/\($0): noop\n" }
     try Data(("patch:\n" + keys.joined()).utf8).write(to: file)
+  }
+
+  /// With `on`, 雾凇 is installed next to the 万象 in use, so 通用 › 管理组件 lists it; otherwise it
+  /// is removed again. Only its files are written: 万象 stays the 词库 in use.
+  static func unusedIce(_ on: Bool) throws {
+    let rime = home.appendingPathComponent("Library/Rime", isDirectory: true)
+    for path in IcePinyin.ownedPaths {
+      let url = rime.appendingPathComponent(path)
+      if on {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("# rime-ice stand-in\n".utf8).write(to: url)
+      } else {
+        try? FileManager.default.removeItem(at: url)
+      }
+    }
+    if !on { try? FileManager.default.removeItem(at: rime.appendingPathComponent("momonga_ice", isDirectory: true)) }
+    WanxiangUpdateManager.shared.refreshLocalInfo()
   }
 
   /// The files that make the 万象 scheme count as installed and deployed.
@@ -264,11 +282,16 @@ final class Renderer {
       // 外观 also with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says
       // why, with the sidebar's longest bottom lines (a download at 100% is the longest in English,
       // the engine this Mac can't run the longest in Chinese), the logo's battle at a frame where
-      // the characters reach furthest left, and the gold logo.
+      // the characters reach furthest left, and the gold logo. 通用 also with 雾凇 installed but not
+      // in use, so 管理组件 has a row.
       for variant in ["", "full", "narrow"]
-                     + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : []) {
+                     + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
+                     + (page == .general ? ["manage-narrow"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
+        let unusedIce = variant == "manage-narrow"
+        if unusedIce { try Fixture.unusedIce(true) }
+        defer { if unusedIce { try? Fixture.unusedIce(false) } }
         try Fixture.switchKeys(off: variant == "keys-off")
         SidebarNotice.testPinned = Self.notice(variant)
         let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
@@ -756,7 +779,10 @@ final class Renderer {
     "\(area)-\(name)-\(language.rawValue)-\(scheme.rawValue)" + (variant.isEmpty ? "" : "-" + variant) + ".png"
   }
 
-  private func wanted(_ file: String) -> Bool { filter.map { file.contains($0) } ?? true }
+  /// The filter may list several parts, separated by commas: a file is rendered if its name contains any.
+  private func wanted(_ file: String) -> Bool {
+    filter.map { $0.split(separator: ",").contains { file.contains($0) } } ?? true
+  }
 
   /// Removes only what an earlier run wrote, so the folder always matches the latest run.
   private func prepareOutput() throws {
@@ -790,7 +816,8 @@ final class Renderer {
     </style></head><body><h1>Momonga renders</h1>
     <p>\(shots.count) images. Click an image for full size. Plain = default window 980×680 as first seen;
     -full = whole page at 980 pt with every collapsed section open; -narrow = whole page at the 780 pt minimum width,
-    sections open; -keys-off = 外观 in full with Shift and Caps Lock set not to switch 中/英;
+    sections open; -manage-narrow = 通用 as -narrow, with 雾凇 installed but not in use, so 管理组件 lists it;
+    -keys-off = 外观 in full with Shift and Caps Lock set not to switch 中/英;
     -notice-download / -notice-unsupported = 外观 as first seen, with the sidebar's longest bottom line in English / Chinese;
     -battle = 外观 as first seen, during the logo's battle; -gold = 外观 as first seen, once the golden Momonga is beaten.
     Gold logo: the sidebar's top left as everyone has it and in gold, and the gold's highlight sweeping across
