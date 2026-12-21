@@ -1284,21 +1284,47 @@ enum UIProperties {
     keys.capsLockSwitches = false
     precondition(keys.capsLockAction == .noop && !keys.capsLockSwitches && keys.shiftSwitches)
 
-    // 自动纠错 says what it accepts in the 词库 in use. 雾凇's rules share the list with
-    // 模糊音, so a list the user wrote by hand hides the switch with 模糊音.
+    // 拼音容错 says what it accepts in the 词库 in use. 雾凇's rules are for full pinyin and share
+    // the list with 模糊音, so 双拼 or a list the user wrote by hand hides the switch. 万象's takes
+    // nearby keys in every layout, and swapped letters too in full pinyin.
     var spelling = RimeSettingsSnapshot(target: .scheme(.wanxiang))
     let wanxiang = InputMethodPage.correctionDetail(spelling)
     spelling.canEditFuzzyPinyin = false
-    precondition(wanxiang?.contains("nihap") == true && InputMethodPage.correctionDetail(spelling) == wanxiang)
+    precondition(wanxiang?.contains("hoa") == true && InputMethodPage.correctionDetail(spelling) == wanxiang)
+    for layout in PinyinLayout.shuangpin.map(Optional.some) + [nil] {
+      spelling.pinyinLayout = layout
+      let nearby = InputMethodPage.correctionDetail(spelling)
+      precondition(nearby != nil && nearby != wanxiang && nearby?.contains("hoa") == false)
+    }
+    spelling.pinyinLayout = .full
     spelling.target = .scheme(.ice)
     precondition(InputMethodPage.correctionDetail(spelling) == nil)
     spelling.canEditFuzzyPinyin = true
     let ice = InputMethodPage.correctionDetail(spelling)
     precondition(ice?.contains("hoa") == true && ice != wanxiang)
+    for layout in PinyinLayout.shuangpin.map(Optional.some) + [nil] {
+      spelling.pinyinLayout = layout
+      precondition(InputMethodPage.correctionDetail(spelling) == nil)
+    }
+    spelling.pinyinLayout = .full
     for target in [RimeSettingsSnapshot.Target.bundled, nil] {
       spelling.target = target
       precondition(InputMethodPage.correctionDetail(spelling) == nil)
     }
+
+    // 拼音方式 notes only that a layout picked with the built-in pinyin waits for 万象 or 雾凇.
+    for target in [RimeSettingsSnapshot.Target.scheme(.wanxiang), .scheme(.ice), .bundled, nil] {
+      for layout in PinyinLayout.allCases.map(Optional.some) + [nil] {
+        let draft = RimeSettingsSnapshot(target: target, pinyinLayout: layout)
+        let note = InputMethodPage.layoutDetail(draft)
+        precondition((note != nil) == (target == .bundled && layout != .full))
+        precondition(note == nil || (note!.contains("万象") && note!.contains("雾凇")) || note!.contains("Wanxiang"))
+      }
+    }
+    // Every layout has its own name, and 全拼 comes first.
+    let titles = PinyinLayout.allCases.map(\.title)
+    precondition(Set(titles).count == titles.count && PinyinLayout.allCases.first == .full)
+    precondition(Set(PinyinLayout.allCases.map(\.wanxiangName)).count == PinyinLayout.allCases.count)
   }
 
   @MainActor private static func updateGates() {

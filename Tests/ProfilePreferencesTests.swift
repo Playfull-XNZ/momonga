@@ -71,13 +71,23 @@ enum ProfilePreferencesTests {
       source.contextReorderEnabled = true
       source.contextualSuggestions = true
       source.backtickMiddleDot = true
+      source.pinyinLayout = .mspy
+      source.traditional = true
       let scheme = Profile.values(source).filter { $0.key.hasPrefix(prefix + ".") }
       checkDisplay(scheme)
       let applied = Profile.applying(scheme, to: local)
       precondition(applied.asciiPunctuation && applied.emojiEnabled == (target != .bundled))
-      // 雾凇's 自动纠错 stays on each Mac: 1.x doesn't know its key.
+      // 雾凇's 拼音容错 stays on each Mac: 1.x doesn't know its key.
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
-      if target == .scheme(.wanxiang) { precondition(applied == source) }
+      // So do 拼音方式 and 繁体字, in every 词库.
+      precondition(applied.pinyinLayout == .full && !applied.traditional)
+      precondition(!Profile.values(source).keys.contains { $0.localizedCaseInsensitiveContains("layout") || $0.contains("tradition") })
+      if target == .scheme(.wanxiang) {
+        var synced = source
+        synced.pinyinLayout = .full
+        synced.traditional = false
+        precondition(applied == synced)
+      }
       for other in [nil] + targets.filter({ $0.1 != target }).map({ Optional($0.1) }) {
         let original = Snapshot(target: other)
         let untouched = Profile.applying(scheme, to: original)

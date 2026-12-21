@@ -87,7 +87,7 @@ enum IcePinyin {
 
   /// Upstream's 自动纠错 rules, the active ones in their order. They read some mixed full and
   /// abbreviated input as typos: 「sih 似乎」 becomes 「shi 是」. The schema leaves them out, and
-  /// `momonga_ice.custom.yaml` adds them after the other rules while 自动纠错 is on.
+  /// `momonga_ice.custom.yaml` adds them after the other rules while 拼音容错 is on.
   static let correction = [
     "derive/([zcs])h(a|e|i|u|ai|ei|an|en|ou|uo|ua|un|ui|uan|uai|uang|ang|eng|ong)$/h$1$2/",
     "derive/([zcs])h([aeiu])$/$1$2h/",
@@ -129,8 +129,8 @@ enum IcePinyin {
   ]
 
   /// The installed schema: Momonga's header, then upstream's speller section without its
-  /// 自动纠错 block. `source` is upstream's schema or one an earlier version installed, which
-  /// still has the block. `removed` lists the rules that were left out.
+  /// 自动纠错 block, the rules 拼音容错 adds back. `source` is upstream's schema or one an earlier
+  /// version installed, which still has the block. `removed` lists the rules that were left out.
   static func schema(from source: String) -> (text: String, removed: [String])? {
     guard let start = source.range(of: "\nspeller:\n") else { return nil }
     var lines = source[start.lowerBound...].components(separatedBy: "\n")
@@ -156,7 +156,8 @@ enum IcePinyin {
 
     """
 
-  /// The engine lists only native librime components.
+  /// The engine lists only native librime components. The note keeps 拼音容错's earlier name, so
+  /// schemas installed with it stay byte for byte as they are instead of being rebuilt.
   private static let header = credit + #"""
     # Momonga (2026-12-21): the 自动纠错 spelling rules are left out. momonga_ice.custom.yaml
     # adds them while 自动纠错 is on.

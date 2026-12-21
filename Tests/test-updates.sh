@@ -439,7 +439,7 @@ print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode nor
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
   Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
-  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,RimePatchText,FuzzyPinyin,RimeSyncConfiguration}.swift \
+  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
   "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 

@@ -458,6 +458,8 @@ final class DictationCoordinator: ObservableObject {
           cur.capsLockAction == def.capsLockAction,
           cur.fuzzyPinyin == def.fuzzyPinyin,
           cur.asciiPunctuation == def.asciiPunctuation,
+          cur.pinyinLayout == def.pinyinLayout,
+          cur.traditional == def.traditional,
           cur.asciiModeApps == def.asciiModeApps else {
       return false
     }

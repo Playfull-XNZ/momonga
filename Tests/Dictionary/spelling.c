@@ -6,7 +6,8 @@
 
 // What a real 词库 offers for typed letters, with the spelling rules Momonga wrote.
 // Each argument after the schema is an input, optionally with checks: "sih" prints the
-// first page, "hoa+好" needs 好 there for the whole input, "sih-是" fails if it is there.
+// first page, "hoa+好" needs 好 there for the whole input, "sih-是" fails if it is there,
+// "sih^似乎" needs 似乎 first, and "nihc=ni hao" needs that preedit, which is then printed.
 // A candidate that covers only part of the input is printed with "…" and never counts.
 // Highlighting shows what a candidate would commit without committing it, so the user
 // dictionary learns nothing and the order stays the same from one input to the next.
@@ -14,15 +15,16 @@ static RimeApi *api;
 static RimeSessionId session;
 
 static int check(const char *argument) {
-  char input[32], text[16][64];
+  char input[32], text[16][64], preedit[128] = "";
   int full[16];
-  size_t length = strcspn(argument, "+-");
+  size_t length = strcspn(argument, "+-^=");
   if (!length || length >= sizeof input) return 0;
   snprintf(input, sizeof input, "%.*s", (int)length, argument);
   for (const char *p = input; *p; ++p)
     if (!api->process_key(session, *p, 0)) return 0;
   RIME_STRUCT(RimeContext, context);
   if (!api->get_context(session, &context)) return 0;
+  if (context.composition.preedit) snprintf(preedit, sizeof preedit, "%s", context.composition.preedit);
   int count = context.menu.num_candidates < 16 ? context.menu.num_candidates : 16;
   for (int i = 0; i < count; ++i)
     snprintf(text[i], sizeof text[i], "%s", context.menu.candidates[i].text);
@@ -38,13 +40,22 @@ static int check(const char *argument) {
     if (shown) api->free_context(&preview);
     printf(" %s%s", text[i], full[i] ? "" : "…");
   }
+  if (strchr(argument, '=')) printf("  [%s]", preedit);
   printf("\n");
   api->clear_composition(session);
   for (const char *p = argument + length; *p; ) {
     char sign = *p++, word[64];
-    size_t size = strcspn(p, "+-");
+    size_t size = strcspn(p, "+-^=");
     snprintf(word, sizeof word, "%.*s", (int)size, p);
     p += size;
+    if (sign == '=' || sign == '^') {
+      int ok = sign == '=' ? !strcmp(preedit, word) : count > 0 && full[0] && !strcmp(text[0], word);
+      if (!ok) {
+        fprintf(stderr, "%s %s %s\n", input, sign == '=' ? "does not show" : "does not put first", word);
+        return 0;
+      }
+      continue;
+    }
     int found = 0;
     for (int i = 0; i < count; ++i) found |= full[i] && !strcmp(text[i], word);
     if (found != (sign == '+')) {

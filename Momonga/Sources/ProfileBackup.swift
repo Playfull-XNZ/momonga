@@ -296,7 +296,9 @@ extension RimeConfigManager {
               files[self.rimeDir.appendingPathComponent(name)] = Data(self.sanitizeBackupDefaultCustom(raw).utf8)
             } else if name == "wanxiang.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
               let hasGrammar = fm.fileExists(atPath: self.rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path)
-              let reconciled = (try? PinyinScheme.configuringGrammar(in: raw, installed: hasGrammar)) ?? raw
+              var reconciled = (try? PinyinScheme.configuringGrammar(in: raw, installed: hasGrammar)) ?? raw
+              // Spelling rules saved with another 万象 release follow the one installed here.
+              reconciled = (try? PinyinSpelling.recomposingWanxiang(reconciled, algebra: self.wanxiangAlgebra())) ?? reconciled
               files[self.rimeDir.appendingPathComponent(name)] = Data(reconciled.utf8)
             } else {
               files[self.rimeDir.appendingPathComponent(name)] = try Data(contentsOf: src)
