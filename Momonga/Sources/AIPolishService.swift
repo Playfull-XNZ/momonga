@@ -18,6 +18,9 @@ struct PolishResult {
 }
 
 enum AIPolishService {
+  /// Low, so the polished text stays close to what was said. Every service uses it.
+  static let temperature = 0.2
+
   static func completionRequest(endpoint serviceEndpoint: ServiceEndpoint, settings: AppSettings, model: String,
                                 systemPrompt: String, text trimmed: String, apiKey: String) -> URLRequest? {
     let lowerModel = model.lowercased()
@@ -42,7 +45,7 @@ enum AIPolishService {
       ]
     ]
     if !isOpenAIReasoning {
-      body["temperature"] = settings.llmTemperature
+      body["temperature"] = temperature
     }
     if settings.llmProvider == .ollama && lowerModel.contains("qwen3") {
       body["reasoning_effort"] = "none"
@@ -531,8 +534,6 @@ enum AIPolishService {
         activeMode: activeMode,
         frontAppBundleID: frontAppBundleID
       )
-      let temperature = settings.llmTemperature
-
       do {
         let content = try await AsyncTimeout.run(seconds: 20) {
           let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)

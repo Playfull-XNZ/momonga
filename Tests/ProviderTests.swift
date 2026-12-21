@@ -75,16 +75,22 @@ enum ProviderTests {
 
   /// Requests reach the service in a form it accepts, local network services included.
   static func verifyAuditFixes() async throws {
-    // Reasoning models reject a custom temperature on any service that relays them.
+    // Reasoning models reject a custom temperature on any service that relays them. Every other
+    // model gets the one fixed temperature, whatever an earlier version saved in the settings or
+    // in a polish mode's profile.
+    precondition(AIPolishService.temperature == 0.2)
     let chat = ServiceEndpoint("https://example.test/v1/chat/completions")!
+    let saved = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"llmTemperature":0.9,"polishMode":"smart","llmProvider":"deepseek","polishModeProfiles":{"light":{"llmProvider":"openrouter","llmTemperature":1.5}}}"#.utf8))
     for (provider, model, sendsTemperature) in [(LLMProviderPreset.custom, "gpt-5-mini", false), (.openrouter, "openai/o4-mini", false),
                                                 (.openrouter, "openai/gpt-5", false), (.openai, "o3", false),
                                                 (.openrouter, "anthropic/claude-sonnet-4", true), (.deepseek, "deepseek-chat", true)] {
-      var s = AppSettings()
+      var s = saved
+      if provider == .openrouter { s.switchPolishMode(to: .light) }
+      precondition(s.llmProvider == (provider == .openrouter ? .openrouter : .deepseek))
       s.llmProvider = provider
       let request = AIPolishService.completionRequest(endpoint: chat, settings: s, model: model, systemPrompt: "s", text: "t", apiKey: "")!
       let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-      precondition((body["temperature"] != nil) == sendsTemperature, "\(provider) \(model)")
+      precondition((body["temperature"] as? Double) == (sendsTemperature ? 0.2 : nil), "\(provider) \(model)")
     }
 
     // Plain http and ws reach this Mac and the local network, never the internet. The local network
@@ -737,17 +743,21 @@ enum ProviderTests {
     precondition(badPolish.dictationEnabled && badPolish.asrProvider == .doubao && badPolish.polishMode == .raw &&
                  badPolish.isLocalPolish && badPolish.personalTerms == ["Kept"])
     let badCount = decode(#"{"dictationEnabled":true,"polishMode":"smart","llmProvider":"deepseek","asrProvider":"doubao","maxHistoryCount":-1,"llmTemperature":"hot"}"#)
-    precondition(badCount.dictationEnabled && badCount.maxHistoryCount == 100 && badCount.llmTemperature == 0.2 &&
+    precondition(badCount.dictationEnabled && badCount.maxHistoryCount == 100 &&
                  badCount.polishMode == .smart && badCount.llmProvider == .deepseek)
     let badProfile = decode(#"{"polishModeProfiles":{"smart":{"llmProvider":"gone"},"light":{"llmProvider":"deepseek"}}}"#)
     precondition(badProfile.polishModeProfiles.keys.sorted() == ["light"])
     precondition(decode(#"{"futureSetting":{"x":1},"hotKey":"bad","soundFeedbackEnabled":false}"#).soundFeedbackEnabled == false)
     // The input method switches when the text goes in. Only live text, which needs the field from
-    // the first word, switches it on press. The choice an earlier version saved is read past and
-    // not written back.
-    let oldTiming = decode(#"{"switchTiming":"switch_first","asrProvider":"doubao","dictationEnabled":true}"#)
+    // the first word, switches it on press. Settings that are now fixed behaviour (switch timing,
+    // polish temperature, idle release) are read past when an earlier version saved them, and not
+    // written back.
+    let oldTiming = decode(#"{"switchTiming":"switch_first","llmTemperature":0.9,"qwenIdleUnloadMinutes":0,"asrProvider":"doubao","dictationEnabled":true}"#)
     let resaved = String(decoding: try JSONEncoder().encode(oldTiming), as: UTF8.self)
-    precondition(oldTiming.dictationEnabled && !oldTiming.showsLiveText && !resaved.contains("switchTiming"))
+    precondition(oldTiming.dictationEnabled && !oldTiming.showsLiveText)
+    for removed in ["switchTiming", "llmTemperature", "qwenIdleUnloadMinutes"] {
+      precondition(!resaved.contains(removed), "\(removed) was saved again")
+    }
     var live = oldTiming
     live.inlineLivePreview = true
     precondition(live.showsLiveText)
@@ -1222,7 +1232,6 @@ enum ProviderTests {
       partialProfile.llmProvider == .deepseek
         && partialProfile.llmModel == LLMProviderPreset.deepseek.defaultModel
         && partialProfile.llmBaseURL == LLMProviderPreset.deepseek.defaultBaseURL
-        && partialProfile.llmTemperature == 0.2
         && !partialProfile.contextAwarePolish
     )
 

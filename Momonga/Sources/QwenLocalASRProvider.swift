@@ -1310,14 +1310,6 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
     }
   }
 
-  /// Applies a new idle time to a loaded model at once instead of after the next dictation.
-  func setIdleMinutes(_ minutes: Int) {
-    queue.async { [self] in
-      guard worker?.running == true else { return }
-      armIdleTimer(minutes)
-    }
-  }
-
   func transcribe(wavURL: URL, settings: AppSettings, request: LocalASRRequest) async throws -> String {
     guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     let id = settings.qwenModelID
@@ -1350,12 +1342,12 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
     let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
 
     return try await transcribeInstalled(wavURL: wavURL, model: model, path: path, python: python, family: family,
-                                         context: context, idleMinutes: settings.qwenIdleUnloadMinutes, request: request)
+                                         context: context, request: request)
   }
 
   private func transcribeInstalled(
     wavURL: URL, model: LocalASRModel, path: String, python: String, family: LocalMLXFamily,
-    context: String, idleMinutes: Int, request: LocalASRRequest,
+    context: String, request: LocalASRRequest,
     script: @escaping @Sendable () throws -> URL = { try LocalASRRuntime.resource("worker.py") }
   ) async throws -> String {
     let requestID = ObjectIdentifier(request)
@@ -1406,7 +1398,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
           let text = try worker.transcribe(wavURL, context: context, request: request)
-          self.armIdleTimer(idleMinutes)
+          self.armIdleTimer()
           cont.resume(returning: text)
         } catch {
           self.terminateLocked()
@@ -1416,14 +1408,15 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
     }
   }
 
-  /// Releases the model after `minutes` without dictation, replacing any earlier timer. 0 keeps it.
-  private func armIdleTimer(_ minutes: Int) {
+  /// How long a loaded model stays in memory without dictation. Its files stay on disk.
+  static let idleRelease: TimeInterval = 5 * 60
+
+  /// Releases the model after `idleRelease` without dictation, replacing any earlier timer.
+  private func armIdleTimer() {
     idleTimer?.cancel()
-    idleTimer = nil
-    guard minutes > 0 else { return }
     let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
     idleTimer = idle
-    queue.asyncAfter(deadline: .now() + Double(min(1440, minutes)) * 60, execute: idle)
+    queue.asyncAfter(deadline: .now() + Self.idleRelease, execute: idle)
   }
 
   private func terminateLocked() {

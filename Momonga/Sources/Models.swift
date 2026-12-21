@@ -216,7 +216,6 @@ struct PolishModeProfile: Codable, Equatable {
   var openAIAuthMode: OpenAIAuthMode
   var llmBaseURL: String
   var llmModel: String
-  var llmTemperature: Double
   var contextAwarePolish: Bool
 
   init(
@@ -224,14 +223,12 @@ struct PolishModeProfile: Codable, Equatable {
     openAIAuthMode: OpenAIAuthMode = .apiKey,
     llmBaseURL: String = "",
     llmModel: String = "",
-    llmTemperature: Double = 0.2,
     contextAwarePolish: Bool = false
   ) {
     self.llmProvider = llmProvider
     self.openAIAuthMode = openAIAuthMode
     self.llmBaseURL = llmBaseURL
     self.llmModel = llmModel
-    self.llmTemperature = llmTemperature
     self.contextAwarePolish = contextAwarePolish
   }
 
@@ -242,7 +239,6 @@ struct PolishModeProfile: Codable, Equatable {
     openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
     llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
     llmModel = (try? c.decode(String.self, forKey: .llmModel)) ?? llmProvider.defaultModel
-    llmTemperature = (try? c.decode(Double.self, forKey: .llmTemperature)).flatMap { (0...2).contains($0) ? $0 : nil } ?? 0.2
     contextAwarePolish = (try? c.decode(Bool.self, forKey: .contextAwarePolish)) ?? false
   }
 }
@@ -394,7 +390,6 @@ struct AppSettings: Codable, Equatable {
 
   // Local MLX & Apple Speech Settings
   var qwenModelID: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
-  var qwenIdleUnloadMinutes: Int = 5
   var appleSpeechLocale: String = "zh_CN"
 
   // AI Polish Settings
@@ -405,7 +400,6 @@ struct AppSettings: Codable, Equatable {
   var llmModel: String = "gpt-4.1-mini"
   var llmProviderModels: [String: String] = [:]
   var llmProviderBaseURLs: [String: String] = [:]
-  var llmTemperature: Double = 0.2
   var contextAwarePolish: Bool = false
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
   var polishModeProfiles: [String: PolishModeProfile] = [:]
@@ -468,7 +462,6 @@ struct AppSettings: Codable, Equatable {
     openAIASRProviderBaseURLs = read(.openAIASRProviderBaseURLs, openAIASRProviderBaseURLs)
 
     qwenModelID = read(.qwenModelID, qwenModelID, valid: { QwenModelOption.option(for: $0) != nil })
-    qwenIdleUnloadMinutes = read(.qwenIdleUnloadMinutes, qwenIdleUnloadMinutes, valid: { (0...1440).contains($0) })
     appleSpeechLocale = read(.appleSpeechLocale, appleSpeechLocale)
 
     polishMode = read(.polishMode, polishMode)
@@ -478,7 +471,6 @@ struct AppSettings: Codable, Equatable {
     llmModel = read(.llmModel, llmProvider.defaultModel)
     llmProviderModels = read(.llmProviderModels, llmProviderModels)
     llmProviderBaseURLs = read(.llmProviderBaseURLs, llmProviderBaseURLs)
-    llmTemperature = read(.llmTemperature, llmTemperature, valid: { (0...2).contains($0) })
     contextAwarePolish = read(.contextAwarePolish, contextAwarePolish)
     customSystemPrompt = read(.customSystemPrompt, customSystemPrompt)
     // A profile whose service cannot be read is dropped, so switching modes never picks a service by default.
@@ -551,7 +543,7 @@ struct AppSettings: Codable, Equatable {
   /// Otherwise it switches when the text goes in.
   var showsLiveText: Bool { inlineLivePreview && asrProvider.isStreaming }
 
-  /// Snapshots the active polish mode's provider/model/temperature/style settings into the profile map.
+  /// Snapshots the active polish mode's service, model and style settings into the profile map.
   mutating func saveCurrentPolishModeProfile() {
     guard polishMode != .raw else { return }
     let cleanModel = llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -563,7 +555,6 @@ struct AppSettings: Codable, Equatable {
       openAIAuthMode: openAIAuthMode,
       llmBaseURL: llmBaseURL,
       llmModel: llmModel,
-      llmTemperature: llmTemperature,
       contextAwarePolish: contextAwarePolish
     )
   }
@@ -652,7 +643,6 @@ struct AppSettings: Codable, Equatable {
       openAIAuthMode = saved.openAIAuthMode
       llmBaseURL = saved.llmBaseURL
       llmModel = saved.llmModel
-      llmTemperature = saved.llmTemperature
       contextAwarePolish = saved.contextAwarePolish
     } else if usesLocalRecognition {
       let preferredLocal = Self.localPolishProvider

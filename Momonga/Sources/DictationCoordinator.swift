@@ -12,9 +12,6 @@ final class DictationCoordinator: ObservableObject {
   @Published var settings: AppSettings {
     didSet {
       if oldValue.personalTerms != settings.personalTerms { profileSync.localChange() }
-      if oldValue.qwenIdleUnloadMinutes != settings.qwenIdleUnloadMinutes {
-        QwenMLXWorkerManager.shared.setIdleMinutes(settings.qwenIdleUnloadMinutes)
-      }
     }
   }
   @Published var history: [DictationRecord]

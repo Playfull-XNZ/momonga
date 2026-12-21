@@ -368,23 +368,6 @@ struct PolishOptions: View {
                         placeholder: preset.defaultBaseURL)
             RowDivider()
           }
-          if !chatGPT {
-            FieldRow(title: L("温度", "Temperature"), detail: L("越低越贴近原话", "Lower stays closer to what you said")) {
-              HStack(spacing: 12) {
-                Slider(value: Binding(
-                  get: { coordinator.settings.llmTemperature },
-                  set: { value in coordinator.updateSettings { $0.llmTemperature = (value * 20).rounded() / 20 } }
-                ), in: 0...1)
-                .controlSize(.small)
-                Text(s.llmTemperature, format: .number.precision(.fractionLength(2)))
-                  .font(.system(size: 12.5, weight: .medium))
-                  .monospacedDigit()
-                  .foregroundStyle(.secondary)
-                  .frame(width: 34, alignment: .trailing)
-              }
-            }
-            RowDivider()
-          }
           PolishTester(coordinator: coordinator, endpoint: endpoint)
         }
       }

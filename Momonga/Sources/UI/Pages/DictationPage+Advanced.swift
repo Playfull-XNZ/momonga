@@ -237,16 +237,14 @@ private struct RecognitionOptions: View {
 
 // MARK: - Local models
 
-/// Every model Momonga can run on this Mac: choose one that is here, download or delete any,
-/// and how long an idle model stays in memory. Releasing memory never deletes files.
+/// Every model Momonga can run on this Mac: choose one that is here, download or delete any.
+/// A loaded model leaves memory after five idle minutes; its files stay.
 private struct LocalModelOptions: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var models = QwenLocalModelManager.shared
   @State private var pendingDelete: QwenModelOption?
 
   private var busy: Bool { coordinator.isRecording || coordinator.isProcessing }
-
-  private static let idleMinutes = [1, 5, 15, 30, 60, 0]
 
   var body: some View {
     let s = coordinator.settings
@@ -275,23 +273,6 @@ private struct LocalModelOptions: View {
             onUninstall: { pendingDelete = option }
           )
         }
-        RowDivider()
-        FieldRow(title: L("空闲释放内存", "Free Memory When Idle"),
-                 detail: L("只释放内存，不删除模型文件", "Frees memory only. Model files stay."),
-                 controlWidth: 130) {
-          Picker(L("空闲释放内存", "Free Memory When Idle"), selection: coordinator.binding(\.qwenIdleUnloadMinutes)) {
-            ForEach(Self.idleChoices(current: s.qwenIdleUnloadMinutes), id: \.self) { Text(Self.idleTitle($0)).tag($0) }
-          }
-          .labelsHidden()
-        }
-        if models.workerLoaded {
-          RowDivider()
-          SettingRow(title: L("模型在内存中", "Model Is in Memory")) {
-            Button(L("立即释放", "Free Now")) { QwenMLXWorkerManager.shared.unloadNow() }
-              .controlSize(.small)
-              .disabled(busy)
-          }
-        }
       }
     }
     .onAppear { models.refresh() }
@@ -314,18 +295,6 @@ private struct LocalModelOptions: View {
     guard models.totalDiskBytes > 0 else { return nil }
     let size = QwenLocalModelManager.formatBytes(models.totalDiskBytes)
     return L("本机模型共占用 \(size)", "On-device models use \(size)")
-  }
-
-  private static func idleChoices(current: Int) -> [Int] {
-    idleMinutes.contains(current) ? idleMinutes : [current] + idleMinutes
-  }
-
-  private static func idleTitle(_ minutes: Int) -> String {
-    switch minutes {
-    case 0: return L("永不", "Never")
-    case 60: return L("1 小时", "1 hour")
-    default: return L("\(minutes) 分钟", minutes == 1 ? "1 minute" : "\(minutes) minutes")
-    }
   }
 }
 

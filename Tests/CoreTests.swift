@@ -1043,7 +1043,6 @@ unrelated:
       openAIAuthMode: .apiKey,
       llmBaseURL: "https://hidden-profile.example.test/v1",
       llmModel: "test-model",
-      llmTemperature: 0.2,
       contextAwarePolish: true
     )
     precondition(store.saveSettings(imported))
