@@ -71,6 +71,7 @@ extension DictationCoordinator {
     ]
     for name in interruptions {
       let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        devLog("system", name.rawValue)
         MainActor.assumeIsolated {
           self?.interruptSession()
           self?.hotKeyManager.resetTransientState()
@@ -79,6 +80,7 @@ extension DictationCoordinator {
       workspaceObservers.append(obs)
     }
     let wakeObs = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      devLog("system", "wake")
       MainActor.assumeIsolated {
         self?.hotKeyManager.resetTransientState()
       }
@@ -99,12 +101,20 @@ extension DictationCoordinator {
     let lockObs = distributedCenter.addObserver(
       forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
     ) { [weak self] _ in
+      devLog("system", "screen locked")
       MainActor.assumeIsolated {
         self?.interruptSession()
         self?.hotKeyManager.resetTransientState()
       }
     }
     distributedObservers.append(lockObs)
+    distributedObservers.append(distributedCenter.addObserver(
+      forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in devLog("system", "screen unlocked") })
+    // Only logged; the observer lives as long as the app.
+    _ = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+                                               queue: .main) { _ in
+      devLog("system", "displays changed")
+    }
   }
 
   /// Sleep, a lock, a closed lid, display sleep or a user switch: nobody is watching the cursor.

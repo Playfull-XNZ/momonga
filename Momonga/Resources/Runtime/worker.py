@@ -58,6 +58,9 @@ def _hear(audio, **options):
         text = getattr(res, "text", str(res))
         if not _loops(text):
             break
+        if penalty:
+            # The developer edition's log shows when the second try was used.
+            print("looped, trying again with the default penalty", file=sys.stderr, flush=True)
     return text
 
 if family == "qwen3ASR":

@@ -706,7 +706,11 @@ final class DictationCoordinator: ObservableObject {
     next.saveCurrentPolishModeProfile()
     guard store.saveSettings(next) else {
       storageError = L("无法保存设置，请检查文件权限", "Could not save settings. Check file permissions.")
+      devLog("failure", storageError ?? "")
       return
+    }
+    if DeveloperArchive.shared.isOn, let changes = DeveloperEnvironment.changes(from: settings, to: next) {
+      devLog("settings", changes)
     }
     settings = next
     if !settings.keepTranscriptAfterSwitch, case .delivered = hud.viewModel.state { hud.hide() }
@@ -765,6 +769,7 @@ final class DictationCoordinator: ObservableObject {
     }
     guard !capturingShortcut else { return }
     hotKeyConflicts = Set(hotKeyManager.registerMain(settings.hotKeys).keys)
+    devLog("shortcut", "registered \(settings.hotKeys.map(\.displayString)) conflicts \(hotKeyConflicts.map(\.displayString))")
   }
 
   func requestMicrophonePermission() async {

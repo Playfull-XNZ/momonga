@@ -356,6 +356,7 @@ enum AIPolishService {
         "store": false,
         "stream": true
       ])
+      DeveloperArchive.shared.noteSecrets(of: req)
       return req
     }
 

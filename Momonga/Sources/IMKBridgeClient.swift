@@ -292,7 +292,16 @@ final class IMKBridgeClient {
     return .failure(sent && operation == .commit ? "commit_reply_lost" : "bridge_timeout", detail: detail)
   }
 
+  /// Every request to the input method and its reply, in the developer edition's log.
   private nonisolated static func exchange(_ request: IMKRequest) async -> IMKReply {
+    let started = Date()
+    let reply = await transmit(request)
+    devLog("imk", "\(request.operation) ok=\(reply.ok) reason=\(reply.reason) detail=\(reply.reasonDetail ?? "")"
+      + " \(Int(Date().timeIntervalSince(started) * 1000))ms chars=\(request.text.count)")
+    return reply
+  }
+
+  private nonisolated static func transmit(_ request: IMKRequest) async -> IMKReply {
     guard !Task.isCancelled else { return .failure("bridge_timeout", detail: "client_cancelled") }
     let socket: IMKSocket
     do {

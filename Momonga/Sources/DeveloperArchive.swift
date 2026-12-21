@@ -22,6 +22,9 @@ final class DeveloperArchive: @unchecked Sendable {
   private let on = OSAllocatedUnfairLock(initialState: Switches())
   private let failure = OSAllocatedUnfairLock<String?>(initialState: nil)
   private let active = OSAllocatedUnfairLock<DictationArchive?>(initialState: nil)
+  /// Header and query values of the requests made so far. A reply can repeat one ("Invalid token:
+  /// sk-…"), so every line and record is cleaned of them before it is written.
+  private let secrets = OSAllocatedUnfairLock(initialState: Set<String>())
   let queue = DispatchQueue(label: "app.momonga.studio.developer", qos: .utility)
   /// Called on the main queue after the first failed write, with what to show.
   var onFailure: ((String) -> Void)?
@@ -100,7 +103,7 @@ final class DeveloperArchive: @unchecked Sendable {
   func log(_ area: String, _ message: @autoclosure () -> String) {
     guard isOn else { return }
     let now = Date()
-    let line = "\(Self.time.string(from: now)) [\(area)] \(message())\n"
+    let line = "\(Self.time.string(from: now)) [\(area)] \(redact(message()))\n"
     queue.async {
       self.append(Data(line.utf8), to: self.logs.appendingPathComponent(Self.day.string(from: now) + ".log"))
     }
@@ -177,7 +180,7 @@ final class DeveloperArchive: @unchecked Sendable {
         guard let data = try? Data(contentsOf: file),
               var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
         json["afterwards"] = (json["afterwards"] as? [Any] ?? []) + [entry]
-        self.write(Self.encode(json), to: file)
+        self.write(self.encoded(json), to: file)
       }
     }
   }
@@ -287,8 +290,52 @@ final class DeveloperArchive: @unchecked Sendable {
     }
   }
 
+  /// Headers that never carry a secret; every other header value is treated as one.
+  static let plainHeaders: Set<String> = ["accept", "content-type", "content-length", "user-agent", "x-title",
+                                          "accept-language", "accept-encoding", "connection"]
+
+  /// Remembers the secret values a request carries, before anything about it is written.
+  func noteSecrets(of request: URLRequest) {
+    guard isOn else { return }
+    var found = Set<String>()
+    for (name, value) in request.allHTTPHeaderFields ?? [:] where !Self.plainHeaders.contains(name.lowercased()) {
+      for part in [value, value.replacingOccurrences(of: "Bearer ", with: "")] where part.count >= 6 { found.insert(part) }
+    }
+    for item in request.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })?.queryItems ?? [] {
+      if let value = item.value, value.count >= 16 { found.insert(value) }
+    }
+    secrets.withLock { $0.formUnion(found) }
+  }
+
+  /// Replaces every remembered secret with •••, longest first.
+  func redact(_ text: String) -> String {
+    let known = secrets.withLock { $0 }
+    guard !known.isEmpty else { return text }
+    return known.sorted { $0.count > $1.count }.reduce(text) { $0.replacingOccurrences(of: $1, with: "•••") }
+  }
+
+  /// JSON that can always be written. JSONSerialization raises, past any `try`, on NaN or infinity.
   static func encode(_ json: [String: Any]) -> Data {
-    (try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])) ?? Data()
+    let safe = finite(json)
+    guard JSONSerialization.isValidJSONObject(safe) else { return Data("{}".utf8) }
+    return (try? JSONSerialization.data(withJSONObject: safe, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])) ?? Data()
+  }
+
+  /// JSON for a dictation, cleaned of every secret seen.
+  func encoded(_ json: [String: Any]) -> Data {
+    Data(redact(String(decoding: Self.encode(json), as: UTF8.self)).utf8)
+  }
+
+  private static func finite(_ value: Any) -> Any {
+    switch value {
+    case let dict as [String: Any]: return dict.mapValues(finite)
+    case let list as [Any]: return list.map(finite)
+    case let number as Double where !number.isFinite: return "\(number)"
+    case let number as Float where !number.isFinite: return "\(number)"
+    case is String, is Bool, is Int, is Double, is Float, is NSNull: return value
+    case let number as NSNumber: return number.doubleValue.isFinite ? number : "\(number)"
+    default: return "\(value)"
+    }
   }
 
   private static func formatter(_ format: String) -> DateFormatter {
@@ -466,7 +513,7 @@ final class DictationArchive: @unchecked Sendable {
     guard !closed, owner.makeFolder(folder) else { return }
     var json = self.json
     if pcmBytes > 0 { json["audio_file_bytes"] = Int(pcmBytes) + 44 }
-    owner.write(DeveloperArchive.encode(json), to: folder.appendingPathComponent("dictation.json"))
+    owner.write(owner.encoded(json), to: folder.appendingPathComponent("dictation.json"))
   }
 
   /// The last write. Fields that don't apply stay out.
@@ -499,6 +546,7 @@ extension DeveloperArchive {
   /// A network request in the log: method, host, path, status, time and size, and on failure the
   /// first 4 KB of the body. Never a header, so never a key or token.
   static func logRequest(_ request: URLRequest, started: Date, status: Int?, body: Data?, error: Error? = nil) {
+    shared.noteSecrets(of: request)
     shared.log("network", {
       let url = request.url
       let ms = Int(Date().timeIntervalSince(started) * 1000)

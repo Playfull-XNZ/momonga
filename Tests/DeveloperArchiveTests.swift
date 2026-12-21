@@ -29,6 +29,7 @@ enum DeveloperArchiveTests {
     try await deleting(home)
     try await brokenDiskChangesNothing(home)
     try logStaysQuietWhenOff(home)
+    try nonFiniteNumbers(home)
     print("Developer edition: public edition silent, notice, every outcome, secure input, crash, keys, deletion and disk failures passed")
   }
 
@@ -243,17 +244,20 @@ enum DeveloperArchiveTests {
     let savedRead = KeychainStore.testRead
     KeychainStore.testRead = { _ in .value(fakeKey) }
     defer { KeychainStore.testRead = savedRead }
-    // Port 9 on this Mac refuses at once: the request is built with the key and goes nowhere.
+    // A server on this Mac that refuses the key and repeats it, as some relay services do.
+    let server = EchoServer()
+    defer { server.close() }
     let owner = await dictate(home, polish: .light) {
       $0.settings.llmProvider = .openai
       $0.settings.openAIAuthMode = .apiKey
-      $0.settings.llmBaseURL = "http://127.0.0.1:9/v1"
+      $0.settings.llmBaseURL = "http://127.0.0.1:\(server.port)/v1"
     }
-    precondition(owner.history.first?.polishError != nil)
+    precondition(owner.history.first?.polishError?.contains(fakeKey) == true, "The server did not echo the key")
     let written = files(under: archive.root).compactMap { try? Data(contentsOf: $0) }
     precondition(!written.isEmpty)
     let log = files(under: archive.logs).compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined()
-    precondition(log.contains("[network] POST 127.0.0.1/v1/chat/completions"), "The request was not logged")
+    precondition(log.contains("[network] POST 127.0.0.1/v1/chat/completions → 401"), "The request was not logged")
+    precondition(log.contains("Invalid token: •••"), "The echoed key was not replaced")
     for data in written {
       precondition(data.range(of: Data(fakeKey.utf8)) == nil, "A key reached a developer file")
       precondition(data.range(of: Data("Bearer".utf8)) == nil, "An Authorization header reached a developer file")
@@ -312,5 +316,67 @@ enum DeveloperArchiveTests {
     var built = false
     archive.log("test", { built = true; return "x" }())
     precondition(!built)
+  }
+
+  /// JSONSerialization raises on NaN and infinity; a bad level must not stop dictation.
+  private static func nonFiniteNumbers(_ home: URL) throws {
+    let data = DeveloperArchive.encode(["nan": Double.nan, "list": [Float.infinity, 1], "nested": ["x": -Double.infinity]])
+    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    precondition(json?["nan"] as? String == "nan" && (json?["list"] as? [Any])?.count == 2)
+    let archive = fresh(home, "nan")
+    let record = archive.begin(id: UUID(), pressUptime: ProcessInfo.processInfo.systemUptime, started: Date())!
+    record.merge("audio", ["peak_rms": Double(Float.nan)])
+    record.finish(outcome: "delivered")
+    archive.queue.sync {}
+    precondition((records(archive).first?["audio"] as? [String: Any])?["peak_rms"] as? String == "nan")
+  }
+
+  /// Answers every request with 401 and the request's own key in the body.
+  final class EchoServer: @unchecked Sendable {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    private(set) var port: UInt16 = 0
+
+    init() {
+      var address = sockaddr_in()
+      address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      address.sin_family = sa_family_t(AF_INET)
+      address.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+      var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+      let bound = withUnsafeMutablePointer(to: &address) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          bind(fd, $0, length) == 0 && listen(fd, 4) == 0 && getsockname(fd, $0, &length) == 0
+        }
+      }
+      precondition(fd >= 0 && bound)
+      port = UInt16(bigEndian: address.sin_port)
+      let listener = fd
+      Thread.detachNewThread {
+        while true {
+          let client = accept(listener, nil, nil)
+          guard client >= 0 else { return }
+          var request = Data()
+          var buffer = [UInt8](repeating: 0, count: 65_536)
+          while true {
+            let count = read(client, &buffer, buffer.count)
+            guard count > 0 else { break }
+            request.append(buffer, count: count)
+            let text = String(decoding: request, as: UTF8.self)
+            guard let end = text.range(of: "\r\n\r\n") else { continue }
+            let length = text.split(separator: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
+              .flatMap { Int($0.split(separator: ":")[1].trimmingCharacters(in: .whitespaces)) } ?? 0
+            if text[end.upperBound...].utf8.count >= length { break }
+          }
+          let text = String(decoding: request, as: UTF8.self)
+          let key = text.split(separator: "\r\n").first { $0.lowercased().hasPrefix("authorization:") }
+            .map { $0.replacingOccurrences(of: "Authorization: Bearer ", with: "", options: .caseInsensitive) } ?? ""
+          let body = "{\"error\":{\"message\":\"Invalid token: \(key)\"}}"
+          let reply = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+          _ = reply.withCString { write(client, $0, strlen($0)) }
+          Darwin.close(client)
+        }
+      }
+    }
+
+    func close() { Darwin.close(fd) }
   }
 }

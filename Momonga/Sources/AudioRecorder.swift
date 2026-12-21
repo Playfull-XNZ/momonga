@@ -716,6 +716,7 @@ final class AudioRecorder {
 
   private func handleConfigurationChange(for engine: AVAudioEngine) {
     guard !isReconfiguring else { return }
+    devLog("audio", "route or format changed during recording")
     isReconfiguring = true
     defer { isReconfiguring = false }
 

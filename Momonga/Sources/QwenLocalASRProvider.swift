@@ -1150,6 +1150,18 @@ final class LocalASRWorker {
     process.standardInput = input
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
+    // The developer edition keeps what the worker says on stderr.
+    if DeveloperArchive.shared.isOn {
+      let errors = Pipe()
+      errors.fileHandleForReading.readabilityHandler = { handle in
+        let data = handle.availableData
+        guard !data.isEmpty else { handle.readabilityHandler = nil; return }
+        let text = String(decoding: data.prefix(16 * 1024), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        devLog("worker", "stderr: \(text)")
+        DeveloperArchive.shared.current?.append("recognition", "worker_stderr", text)
+      }
+      process.standardError = errors
+    }
     if let onExit {
       process.terminationHandler = { proc in onExit(proc) }
     }
@@ -1374,6 +1386,8 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
             try request.check()
             if self.lock.withLock({ self.isTerminating }) { throw CancellationError() }
             let loadedPath = path
+            let loadStarted = Date()
+            devLog("worker", "starting \(URL(fileURLWithPath: path).lastPathComponent) (\(family.rawValue))")
             self.worker = try LocalASRWorker(
               python: python, script: script(), path: path,
               family: family, request: request,
@@ -1391,6 +1405,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
                 }
               },
               onExit: { [weak self] proc in
+                devLog("worker", "stopped: status \(proc.terminationStatus) \(proc.terminationReason == .uncaughtSignal ? "signal" : "exit")")
                 guard let self else { return }
                 self.lock.withLock { self.liveProcesses[ObjectIdentifier(proc)] = nil }
                 self.queue.async { [weak self] in
@@ -1400,10 +1415,14 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
               }
             )
             self.loadedModelPath = path
+            devLog("worker", "loaded in \(Int(Date().timeIntervalSince(loadStarted) * 1000))ms")
+            DeveloperArchive.shared.current?.merge("recognition", ["load_ms": Int(Date().timeIntervalSince(loadStarted) * 1000)])
             DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(true) }
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
+          let requestStarted = Date()
           let text = try worker.transcribe(wavURL, context: context, request: request)
+          devLog("worker", "request \(Int(Date().timeIntervalSince(requestStarted) * 1000))ms memory=\(Self.footprintMB(worker.processHandle.processIdentifier))MB")
           self.armIdleTimer()
           cont.resume(returning: text)
         } catch {
@@ -1412,6 +1431,15 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
         }
       }
     }
+  }
+
+  /// The worker's memory, for the developer edition's log.
+  static func footprintMB(_ pid: pid_t) -> Int {
+    var usage = rusage_info_v4()
+    let ok = withUnsafeMutablePointer(to: &usage) {
+      $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+    }
+    return ok == 0 ? Int(usage.ri_phys_footprint >> 20) : -1
   }
 
   /// How long a loaded model stays in memory without dictation. Its files stay on disk.
@@ -1554,7 +1582,16 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     guard !pcm.isEmpty else { return ASRResult(text: "") }
 
     // The text so far is reported as a draft, so a failure later on doesn't lose it.
-    return ASRResult(text: try await SpeechPieces.recognize(pcm, report: { onPartialText?($0) }) { try await transcribe($0) })
+    let record = DeveloperArchive.shared.current
+    var offset = 0
+    return ASRResult(text: try await SpeechPieces.recognize(pcm, report: { onPartialText?($0) }) { audio in
+      let started = Date()
+      let text = try await transcribe(audio)
+      record?.append("recognition", "pieces", ["start_ms": offset / 32, "end_ms": (offset + audio.count) / 32, "text": text,
+                                               "ms": Int(Date().timeIntervalSince(started) * 1000)])
+      offset += audio.count
+      return text
+    })
   }
 
   private func transcribe(_ pcm: Data) async throws -> String {
