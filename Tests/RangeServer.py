@@ -52,8 +52,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 time.sleep(0.1)
             return
         if first:
-            # Promise the whole file, deliver half, then lose the connection.
+            # Promise the whole file, deliver half, then lose the connection. The client may
+            # report a loss before it hands over what just arrived, so let the half through first.
             self.send(200, BODY[:HALF], length=len(BODY))
+            time.sleep(0.5)
             return self.drop()
         if not ranged:
             return self.send(500, b"")
