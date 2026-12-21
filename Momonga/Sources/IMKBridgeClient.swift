@@ -113,11 +113,6 @@ final class IMKBridgeClient {
     return response.ok
   }
 
-  static func diagnostics(consent: UUID) async -> [IMETraceEvent] {
-    let response = await exchange(IMKRequest(operation: .diagnostics, session: consent))
-    return response.ok ? (response.diagnostics ?? []) : []
-  }
-
   static func claimMenuToggle(_ id: UUID) async -> Bool {
     let response = await exchange(IMKRequest(operation: .claimMenuToggle, session: id))
     return response.ok

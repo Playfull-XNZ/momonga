@@ -34,16 +34,8 @@ if [[ ${1:-} == --continuous-input ]]; then
   (cd "$work/dictation"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" "$work/test" "$PWD" --dictation)
   for scheme in base with-model momonga_ice; do
     cp -R "$fw/../SharedSupport" "$scheme/shared"
-    # Start both runs from the same pristine dictionary, before Rime can learn.
-    cp -R "$scheme" "$scheme-on"
-    mv "$scheme" "$scheme-off"
-    for trace in off on; do
-      echo "Continuous input: $scheme diagnostics=$trace"
-      (cd "$scheme-$trace"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" \
-        MOMONGA_TEST_TRACE="$trace" "$work/test" "$PWD" "$scheme")
-    done
-    cmp "$scheme-off/synthetic-client.json" "$scheme-on/synthetic-client.json"
-    echo "Continuous input: $scheme identical client marks and insertions with diagnostics off and on"
+    echo "Continuous input: $scheme"
+    (cd "$scheme"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" "$work/test" "$PWD" "$scheme")
   done
   exit 0
 fi

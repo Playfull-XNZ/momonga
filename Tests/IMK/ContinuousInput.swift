@@ -12,47 +12,23 @@ extension SquirrelApp {
     let panel = app.panel!
     panel.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 4)
     defer { panel.hide(); app.panel = nil; app.config?.close(); app.config = nil }
-    let profile = ProcessInfo.processInfo.environment["MOMONGA_TEST_TRACE"] ?? "off"
-    precondition(["off", "on"].contains(profile))
-    let enabled = profile == "on"
     let bridge = SquirrelDictationBridge()
     app.dictationBridge = bridge
-    if enabled { IMKTestEnvironment.allowTrace(UUID()) }
     bridge.start()
-    defer { bridge.stop(); app.dictationBridge = nil; IMKTestEnvironment.tracePreferences = [:] }
-    SquirrelInputController.continuousInput(panel, scheme: scheme, profile: profile, bridge: bridge)
-  }
-}
-
-extension SquirrelDictationBridge {
-  fileprivate func checkContinuousTrace(_ expected: [IMETraceEvent.Kind]?) {
-    guard let expected else { precondition(diagnostics == nil); return }
-    let events = diagnostics!.snapshot(at: IMETraceEvent.now)
-    precondition(events.map(\.kind) == Array(expected.suffix(64)))
-    let json = try! JSONEncoder().encode(events)
-    let fields = try! JSONSerialization.jsonObject(with: json) as! [[String: Any]]
-    for record in fields {
-      precondition(Set(record.keys) == ["time", "kind", "host", "app"])
-      precondition(record["time"] is NSNumber && record["host"] as? String == "other")
-      precondition(record["app"] as? String == "test.app")
-    }
+    defer { bridge.stop(); app.dictationBridge = nil }
+    SquirrelInputController.continuousInput(panel, scheme: scheme)
   }
 }
 
 extension SquirrelInputController {
-  @MainActor static func continuousInput(_ panel: SquirrelPanel, scheme: String, profile: String,
-                                        bridge: SquirrelDictationBridge) {
+  @MainActor static func continuousInput(_ panel: SquirrelPanel, scheme: String) {
     let field = IMKTextInput()
     field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
     let c = make(field)
     c.activateServer(field)
-    var trace: [IMETraceEvent.Kind] = [.imeEnter]
     var clientResults: [[[String]]] = []
-    func verifyComposition(_ end: IMETraceEvent.Kind) {
-      // Only synthetic fixture data, compared in temporary homes outside all timed sections.
+    func verifyComposition() {
       clientResults.append([field.marks, field.inserts])
-      trace += [.compositionStart, end]
-      bridge.checkContinuousTrace(profile == "on" ? trace : nil)
     }
     sharedRimeAPI.set_option(c.session, "ascii_mode", false)
     let syllables = ("ming tian zao shang wo men yi qi qu gong yuan san bu ran hou hui jia chi fan " +
@@ -88,7 +64,7 @@ extension SquirrelInputController {
       precondition(!picked.isEmpty)
       key(" ", kVK_Space, event: event)
       precondition(received > 0 && field.inserts == [picked] && !c.hasActiveComposition && !panel.isVisible)
-      verifyComposition(.compositionCommit)
+      verifyComposition()
     }
     func run(_ parts: Int, delay: Double) {
       precondition(syllables.indices.contains(parts - 1))
@@ -110,7 +86,7 @@ extension SquirrelInputController {
           check(prefix)
           key("\u{1b}", kVK_Escape, event: "cancel")
           precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
-          verifyComposition(.compositionCancel)
+          verifyComposition()
           return
         }
         prefix.append(letter)
@@ -138,7 +114,7 @@ extension SquirrelInputController {
     for n in [4, 19, 28, 38, 39, 40, 41] { autoreleasepool { run(n, delay: 0) } }
     precondition(boundaryTimes.count == 6)
     let repeatMedian = boundaryTimes.dropFirst().sorted()[2]
-    print("Input \(scheme) key17 first=\(boundaryTimes[0] / 1000) repeat_median=\(repeatMedian / 1000) us diagnostics=\(profile)")
+    print("Input \(scheme) key17 first=\(boundaryTimes[0] / 1000) repeat_median=\(repeatMedian / 1000) us")
     autoreleasepool { run(28, delay: 0.04) }
 
     // Include window dismissal in the return time, even when insertText already ran.
@@ -206,7 +182,7 @@ extension SquirrelInputController {
     precondition(c.key(" ", code: UInt16(kVK_Space)))
     precondition(field.inserts == ["passenger"] && !c.hasActiveComposition && !panel.isVisible)
     checkEditor("passenger")
-    verifyComposition(.compositionCommit)
+    verifyComposition()
 
     // A fresh deployment must use the managed scheme's punctuation. The
     // bundled profile would open a look-alike character menu on these keys.
@@ -234,7 +210,7 @@ extension SquirrelInputController {
       precondition(field.inserts.count == 1 && field.inserts[0].utf8.elementsEqual(expected.utf8))
       checkEditor(expected)
       precondition(!c.hasActiveComposition && !panel.isVisible)
-      verifyComposition(.compositionCommit)
+      verifyComposition()
     }
     // Account for both ways a text client receives plain ASCII. The host
     // inserts a key itself only when the input method returns unhandled.
@@ -274,7 +250,7 @@ extension SquirrelInputController {
         precondition(c.key("\r", code: UInt16(kVK_Return)))
         precondition(field.inserts == [word] && !c.hasActiveComposition && !panel.isVisible)
         checkEditor(word)
-        verifyComposition(.compositionCommit)
+        verifyComposition()
       }
     }
     // V2-T1-1: with the bar showing, a digit, '-', '=' or '+' that continues
@@ -303,12 +279,12 @@ extension SquirrelInputController {
       press("\u{1b}", kVK_Escape)
       precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
       checkEditor("")
-      verifyComposition(.compositionCancel)
+      verifyComposition()
     }
     func committed(_ expected: String) {
       precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible, "\(field.inserts)")
       checkEditor(expected)
-      verifyComposition(.compositionCommit)
+      verifyComposition()
     }
     func space(_ typed: String, _ expected: String) {
       let first = c.gridRows.first?.items.first?.text
@@ -375,12 +351,8 @@ extension SquirrelInputController {
 
     print("AppKit client: \(scheme) \(editor.string)")
     c.deactivateServer(field)
-    trace.append(.imeLeave)
-    bridge.checkContinuousTrace(profile == "on" ? trace : nil)
     let extraIceCases = scheme == "momonga_ice" ? 11 : 0
     precondition(clientResults.count == 14 + 9 * CandidateAppearance.Glass.allCases.count + extraIceCases + keyCases)
-    let data = try! JSONEncoder().encode(clientResults)
-    try! data.write(to: SquirrelApp.userDir.appendingPathComponent("synthetic-client.json"))
     for suffix in [".x", ".u", ".commit", ".commit.insert"] {
       let group = samples.filter { $0.key.hasSuffix(suffix) }.flatMap(\.value)
       precondition(group.count == 9 * CandidateAppearance.Glass.allCases.count)
@@ -389,11 +361,11 @@ extension SquirrelInputController {
     for event in samples.keys.sorted() {
       let values = samples[event]!.sorted()
       if values.count < 10 {
-        print("Input \(scheme) \(event) us=\(values.map { $0 / 1000 }) diagnostics=\(profile)")
+        print("Input \(scheme) \(event) us=\(values.map { $0 / 1000 })")
         continue
       }
       func us(_ percentile: Int) -> UInt64 { values[(values.count * percentile - 1) / 100] / 1000 }
-      print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us diagnostics=\(profile)")
+      print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us")
     }
   }
 }
