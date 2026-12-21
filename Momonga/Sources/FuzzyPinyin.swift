@@ -7,6 +7,8 @@ enum FuzzyPinyinPair: String, CaseIterable, Sendable, Codable {
   case an = "an ↔ ang", en = "en ↔ eng", inIng = "in ↔ ing"
 
   static let recommended: Set<Self> = [.z, .c, .s, .an, .en, .inIng]
+  /// The rules Momonga adds to the scheme's own: 雾凇's typo correction while it is on, then the
+  /// fuzzy pairs. Both add to this one list, so they are written as one value.
   static let patchKey = "speller/algebra/+"
 
   private var rules: [String] {
@@ -31,16 +33,19 @@ enum FuzzyPinyinPair: String, CaseIterable, Sendable, Codable {
     ["fuzz/\(a)([7890]?)$/\(a)g$1/", "fuzz/\(a)g([7890]?)$/\(a)$1/"]
   }
 
-  static func encode(_ pairs: Set<Self>) -> String? {
-    guard !pairs.isEmpty else { return nil }
-    let rules = allCases.filter(pairs.contains).flatMap(\.rules)
+  /// `correction`: the scheme's typo rules, which go first, or none.
+  static func encode(_ pairs: Set<Self>, correction: [String] = []) -> String? {
+    let rules = correction + allCases.filter(pairs.contains).flatMap(\.rules)
+    guard !rules.isEmpty else { return nil }
     return "['" + rules.joined(separator: "', '") + "']"
   }
 
-  /// A pre-existing custom list belongs to the user even when some rules match.
-  static func decode(_ value: String?) -> Set<Self>? {
-    guard let value else { return [] }
+  /// A pre-existing custom list belongs to the user even when some rules match. `correction`
+  /// is true when the list starts with the scheme's typo rules.
+  static func decode(_ value: String?, correction rules: [String] = []) -> (pairs: Set<Self>, correction: Bool)? {
+    guard let value else { return ([], false) }
     let pairs = Set(allCases.filter { value.contains($0.rules[0]) })
-    return encode(pairs) == value ? pairs : nil
+    if encode(pairs) == value { return (pairs, false) }
+    return !rules.isEmpty && encode(pairs, correction: rules) == value ? (pairs, true) : nil
   }
 }

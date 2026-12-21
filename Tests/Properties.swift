@@ -256,11 +256,15 @@ enum Properties {
       draft.fuzzyPinyin = sample.pairs
       draft.asciiPunctuation = true
       if sample.target != .bundled { draft.emojiEnabled.toggle() }
-      if sample.target == .scheme(.wanxiang) { draft.enableCorrection = true }
+      // 自动纠错: 万象 has its own key. 雾凇's typo rules go first in the list 模糊音 uses.
+      if sample.target != .bundled { draft.enableCorrection = true }
       let enabled = await manager.saveAndReload(draft)
       let written = try contents(id)
       precondition(enabled && written.contains("switches/@\(sample.punctuation)/reset: 1"))
       precondition(written.contains("speller/algebra/+: [") && written.contains(unrelated))
+      let rules = sample.target == .scheme(.ice) ? IcePinyin.correction : []
+      precondition(written.contains("speller/algebra/+: " + FuzzyPinyinPair.encode(sample.pairs, correction: rules)! + "\n"))
+      precondition(written.contains("translator/enable_correction: true") == (sample.target == .scheme(.wanxiang)))
       if sample.target == .bundled {
         precondition(!written.contains("switches/@1/"))
       } else {
@@ -278,7 +282,8 @@ enum Properties {
         precondition(other.target == sample.target && other.asciiPunctuation && other.canEditFuzzyPinyin)
         other.fuzzyPinyin = [.inIng]
         let accepted = await manager.saveAndReload(other)
-        precondition(accepted && manager.snapshot(for: sample.target).fuzzyPinyin == [.inIng])
+        let saved = manager.snapshot(for: sample.target)
+        precondition(accepted && saved.fuzzyPinyin == [.inIng] && saved.enableCorrection == other.enableCorrection)
         precondition((try? untouched.map(contents)) == before, "Settings for \(id) changed \(next.id)")
       }
       try activate(id)

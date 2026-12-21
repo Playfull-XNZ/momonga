@@ -470,6 +470,7 @@ final class DictationCoordinator: ObservableObject {
         && cur.contextReorderEnabled == def.contextReorderEnabled
     case .scheme(.ice):
       return cur.emojiEnabled == def.emojiEnabled
+        && cur.enableCorrection == def.enableCorrection
     case .bundled, nil:
       return true
     }

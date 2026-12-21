@@ -1,0 +1,81 @@
+#include <limits.h>
+#include <rime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// What a real 词库 offers for typed letters, with the spelling rules Momonga wrote.
+// Each argument after the schema is an input, optionally with checks: "sih" prints the
+// first page, "hoa+好" needs 好 there for the whole input, "sih-是" fails if it is there.
+// A candidate that covers only part of the input is printed with "…" and never counts.
+// Highlighting shows what a candidate would commit without committing it, so the user
+// dictionary learns nothing and the order stays the same from one input to the next.
+static RimeApi *api;
+static RimeSessionId session;
+
+static int check(const char *argument) {
+  char input[32], text[16][64];
+  int full[16];
+  size_t length = strcspn(argument, "+-");
+  if (!length || length >= sizeof input) return 0;
+  snprintf(input, sizeof input, "%.*s", (int)length, argument);
+  for (const char *p = input; *p; ++p)
+    if (!api->process_key(session, *p, 0)) return 0;
+  RIME_STRUCT(RimeContext, context);
+  if (!api->get_context(session, &context)) return 0;
+  int count = context.menu.num_candidates < 16 ? context.menu.num_candidates : 16;
+  for (int i = 0; i < count; ++i)
+    snprintf(text[i], sizeof text[i], "%s", context.menu.candidates[i].text);
+  api->free_context(&context);
+  printf("%-8s", input);
+  for (int i = 0; i < count; ++i) {
+    // False when the candidate is highlighted already, as the first one is.
+    api->highlight_candidate_on_current_page(session, (size_t)i);
+    RIME_STRUCT(RimeContext, preview);
+    int shown = api->get_context(session, &preview);
+    full[i] = shown && preview.menu.highlighted_candidate_index == i && preview.commit_text_preview
+              && !strcmp(preview.commit_text_preview, text[i]);
+    if (shown) api->free_context(&preview);
+    printf(" %s%s", text[i], full[i] ? "" : "…");
+  }
+  printf("\n");
+  api->clear_composition(session);
+  for (const char *p = argument + length; *p; ) {
+    char sign = *p++, word[64];
+    size_t size = strcspn(p, "+-");
+    snprintf(word, sizeof word, "%.*s", (int)size, p);
+    p += size;
+    int found = 0;
+    for (int i = 0; i < count; ++i) found |= full[i] && !strcmp(text[i], word);
+    if (found != (sign == '+')) {
+      fprintf(stderr, "%s %s %s\n", input, sign == '+' ? "does not offer" : "offers", word);
+      return 0;
+    }
+  }
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  // 万象's Lua components open their files by path, so give absolute folders.
+  char shared[PATH_MAX], user[PATH_MAX], log[PATH_MAX];
+  if (argc < 3 || !realpath("shared", shared) || !realpath("user", user) || !realpath("log", log)) return 2;
+  RIME_STRUCT(RimeTraits, traits);
+  traits.app_name = "rime.momonga_spelling_test";
+  traits.shared_data_dir = shared;
+  traits.user_data_dir = user;
+  traits.log_dir = log;
+  traits.min_log_level = 1;
+  api = rime_get_api();
+  api->setup(&traits);
+  api->deployer_initialize(&traits);
+  api->initialize(&traits);
+  session = api->deploy() ? api->create_session() : 0;
+  char current[64] = {0};
+  int ok = session && api->get_current_schema(session, current, sizeof current) && !strcmp(current, argv[1]);
+  if (ok) api->set_option(session, "ascii_mode", False);
+  for (int i = 2; ok && i < argc; ++i) ok = check(argv[i]);
+  if (!ok) fprintf(stderr, "Spelling check failed in %s (active schema '%s')\n", argv[1], current);
+  if (session) api->destroy_session(session);
+  api->finalize();
+  return ok ? 0 : 1;
+}

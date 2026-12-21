@@ -7,13 +7,16 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
-MOMONGA_TEST_ASSETS="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}" \
-  bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
+assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
+MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
+assets="$(cd "$assets" && pwd -P)"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
-for probe in schemes defaults; do
+for probe in schemes defaults spelling; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
+swiftc -parse-as-library -lz -larchive Momonga/Sources/{FuzzyPinyin,IcePinyin,L10n,RimeSyncConfiguration,UpdateArchive}.swift \
+  Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
 (
   cd "$work/new"
   for root in new-base:wanxiang new-ice:momonga_ice new-bundled:luna_pinyin_simp; do
@@ -24,7 +27,58 @@ done
     (cd "${root%%:*}-run" && "$work/defaults" "${root#*:}") 2>"$work/log/defaults" || { cat "$work/log/defaults" >&2; exit 1; }
   done
 )
-swiftc -parse-as-library Momonga/Sources/FuzzyPinyin.swift Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
+
+# 自动纠错 and 模糊音 in the real 词库, with the rules Momonga writes. Each change gets its
+# own time because librime records configuration timestamps in whole seconds.
+spell() {
+  echo "$1"
+  "$work/spelling" "${@:2}" 2>"$work/log/spelling" || { cat "$work/log/spelling" >&2; exit 1; }
+}
+(
+  cd "$work/new/new-ice-run"
+  patch=user/momonga_ice.custom.yaml schema=user/momonga_ice.schema.yaml
+  [[ -f "$patch" ]] || echo 'patch:' > "$patch"
+  cp "$patch" "$patch.new"
+  # V2-W4-1: 雾凇's typo rules made 「sih 似乎」 and 「zuh 组合」 spellings of shi and zhu, so
+  # typing a full syllable and then an initial gave 是 and 主. 自动纠错 is off by default.
+  spell "雾凇, 自动纠错 off (new install)" momonga_ice sih-是-时-事+似乎 zuh-主+组合 hoa-好
+  { cat "$patch.new"; "$work/fuzzy" patch - correction; } > "$patch"
+  touch -t 203001010001 "$patch"
+  spell "雾凇, 自动纠错 on" momonga_ice sih+是 zuh+主 hoa+好
+  { cat "$patch.new"; "$work/fuzzy" patch z,r correction; } > "$patch"
+  touch -t 203001010002 "$patch"
+  spell "雾凇, 自动纠错 on with z ↔ zh and r ↔ l" momonga_ice hoa+好 zongguo+中国
+  { cat "$patch.new"; "$work/fuzzy" patch z,r; } > "$patch"
+  touch -t 203001010003 "$patch"
+  spell "雾凇, 自动纠错 off with z ↔ zh and r ↔ l" momonga_ice sih-是+似乎 hoa-好 zongguo+中国 len+人
+  { cat "$patch.new"; "$work/fuzzy" patch z; } > "$patch"
+  touch -t 203001010004 "$patch"
+  spell "雾凇, 自动纠错 off with z ↔ zh" momonga_ice len-人 zongguo+中国
+  # Earlier versions installed the schema with the rules in it. Momonga rebuilds it at
+  # its first start, exactly as a new install has it, so 自动纠错 starts off there too.
+  cp "$patch.new" "$patch"
+  cp "$schema" "$schema.new"
+  "$work/fuzzy" legacy "$assets/full.zip" "$schema.new" > "$schema"
+  touch -t 203001010005 "$patch" "$schema"
+  spell "雾凇, schema from an earlier version" momonga_ice sih+是 hoa+好
+  "$work/fuzzy" regenerate "$schema"
+  cmp "$schema" "$schema.new"
+  touch -t 203001010006 "$schema"
+  spell "雾凇, schema rebuilt" momonga_ice sih-是+似乎 zuh-主+组合 hoa-好
+)
+(
+  cd "$work/new/new-base-run"
+  patch=user/wanxiang.custom.yaml
+  cp "$patch" "$patch.new"
+  # 万象's own spelling takes some swapped letters, such as hoa, with or without 自动纠错.
+  spell "万象, 自动纠错 off (new install)" wanxiang nihap-你好 hoa+好 sih zuh
+  { cat "$patch.new"; echo '  translator/enable_correction: true'; } > "$patch"
+  touch -t 203001010001 "$patch"
+  spell "万象, 自动纠错 on" wanxiang nihap+你好 hoa+好 sih zuh
+  cp "$patch.new" "$patch"
+  touch -t 203001010002 "$patch"
+  spell "万象, 自动纠错 off again" wanxiang nihap-你好
+)
 cd "$work"
 printf 'config_version: "1"\nschema_list: [{schema: wanxiang}]\n' > shared/default.yaml
 printf '%s\n' '---' 'name: personal' 'version: "1"' '...' > user/personal.dict.yaml

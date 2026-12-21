@@ -168,8 +168,8 @@ struct ProfilePreferences {
       "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
     ]
-    // 模糊音 r ↔ l stays on this Mac: a Mac still on 1.x stops syncing when it finds a key
-    // it doesn't know. Backups carry it.
+    // 雾凇's 自动纠错 and 模糊音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
+    // when it finds a key it doesn't know. Backups carry both.
     let pairs: [(String, FuzzyPinyinPair)] = [
       ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),
     ]

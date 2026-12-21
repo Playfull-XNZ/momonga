@@ -75,6 +75,7 @@ enum ProfilePreferencesTests {
       checkDisplay(scheme)
       let applied = Profile.applying(scheme, to: local)
       precondition(applied.asciiPunctuation && applied.emojiEnabled == (target != .bundled))
+      // 雾凇's 自动纠错 stays on each Mac: 1.x doesn't know its key.
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
       if target == .scheme(.wanxiang) { precondition(applied == source) }
       for other in [nil] + targets.filter({ $0.1 != target }).map({ Optional($0.1) }) {
@@ -125,7 +126,7 @@ enum ProfilePreferencesTests {
       "appearance.fontFace": "private-font", "appearance.fontPoint": "29", "appearance.mode": "unknown",
       "appearance.capsuleHeight": "21", "appearance.capsuleWidth": "601",
       "keys.pageSize": "9", "keys.capsLockAction": "invalid", "keys.shiftLAction": "clear\n",
-      // *.fuzzy.r would stop 1.x Macs from syncing, so it isn't shared.
+      // ice.enableCorrection and *.fuzzy.r would stop 1.x Macs from syncing, so they aren't shared.
       "ice.enableCorrection": "true", "bundled.emojiEnabled": "false", "ice.fuzzy.z": "yes", "wanxiang.fuzzy.r": "true",
       "wanxiang.userDictGuardMinCommits": "11", "wanxiang.emojiEnabled": "1", "ice.pagingKeyPreset": "brackets",
       "appearance.future": "on",

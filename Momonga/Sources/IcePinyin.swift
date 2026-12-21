@@ -55,11 +55,8 @@ enum IcePinyin {
       let content: String
       switch path {
       case "rime_ice.schema.yaml":
-        // Reuse the upstream spelling algebra, including typo correction. The
-        // engine below lists only native librime components.
-        let source = try read()
-        guard let start = source.range(of: "\nspeller:\n") else { throw invalid }
-        content = schema + source[start.lowerBound...]
+        guard let generated = schema(from: try read()), generated.removed == correction else { throw invalid }
+        content = generated.text
       case "default.yaml":
         // Wanxiang's default.yaml lacks the punctuation preset used by both
         // Ice translators. Keep only the local punctuation, recognizer and keys.
@@ -88,13 +85,81 @@ enum IcePinyin {
     return files
   }
 
+  /// Upstream's 自动纠错 rules, the active ones in their order. They read some mixed full and
+  /// abbreviated input as typos: 「sih 似乎」 becomes 「shi 是」. The schema leaves them out, and
+  /// `momonga_ice.custom.yaml` adds them after the other rules while 自动纠错 is on.
+  static let correction = [
+    "derive/([zcs])h(a|e|i|u|ai|ei|an|en|ou|uo|ua|un|ui|uan|uai|uang|ang|eng|ong)$/h$1$2/",
+    "derive/([zcs])h([aeiu])$/$1$2h/",
+    "derive/^([wghk])ai$/$1ia/",
+    "derive/([wfghkz])ei$/$1ie/",
+    "derive/([jqx])ie$/$1ei/",
+    "derive/([rtypsdghklzcbnm])ao$/$1oa/",
+    "derive/([ypfm])ou$/$1uo/",
+    "derive/([wrtypsdfghklzcbnm])ang$/$1nag/",
+    "derive/([wrtypsdfghklzcbnm])ang$/$1agn/",
+    "derive/([wrtpsdfghklzcbnm])eng$/$1neg/",
+    "derive/([wrtpsdfghklzcbnm])eng$/$1egn/",
+    "derive/([qtypdjlxbnm])ing$/$1nig/",
+    "derive/([qtypdjlxbnm])ing$/$1ign/",
+    "derive/([rtysdghklzcn])ong$/$1nog/",
+    "derive/([rtysdghklzcn])ong$/$1ogn/",
+    "derive/([qtpdjlxbnm])iao$/$1ioa/",
+    "derive/([qtpdjlxbnm])iao$/$1oia/",
+    "derive/([rtsghkzc])ui$/$1iu/",
+    "derive/([qjlxnm])iu$/$1ui/",
+    "derive/([qjlxn])iang$/$1aing/",
+    "derive/([qjlxn])iang$/$1inag/",
+    "derive/([g|k|h|zh|sh])ua$/$1au/",
+    "derive/([g|h|k|zh|ch|sh])uai$/$1aui/",
+    "derive/([qrtysdghjklzxcn])uan$/$1aun/",
+    "derive/([nlyjqx])ue$/$1eu/",
+    "derive/([g|h|k|zh|ch|sh])uang$/$1aung/",
+    "derive/([g|h|k|zh|ch|sh])uang$/$1uagn/",
+    "derive/([g|h|k|zh|ch|sh])uang$/$1unag/",
+    "derive/([g|h|k|zh|ch|sh])uang$/$1augn/",
+    "derive/([jqx])iong$/$1inog/",
+    "derive/([jqx])iong$/$1oing/",
+    "derive/([jqx])iong$/$1iogn/",
+    "derive/([jqx])iong$/$1oign/",
+    "derive/([rtsdghkzc])o(u|ng)$/$1o/",
+    "derive/(.+)ong$/$1on/",
+    "derive/([tl])eng$/$1en/",
+    "derive/([qwrtypsdfghjklzxcbnm])([aeio])ng$/$1ng/",
+  ]
+
+  /// The installed schema: Momonga's header, then upstream's speller section without its
+  /// 自动纠错 block. `source` is upstream's schema or one an earlier version installed, which
+  /// still has the block. `removed` lists the rules that were left out.
+  static func schema(from source: String) -> (text: String, removed: [String])? {
+    guard let start = source.range(of: "\nspeller:\n") else { return nil }
+    var lines = source[start.lowerBound...].components(separatedBy: "\n")
+    var removed: [String] = []
+    if let first = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "### 自动纠错" }) {
+      // The block runs to the end of the algebra list. Its comments start in any column.
+      var last = first
+      for index in lines.indices.dropFirst(first + 1) {
+        let text = lines[index].trimmingCharacters(in: .whitespaces)
+        if text.isEmpty || text.hasPrefix("#") { continue }
+        guard text.hasPrefix("- "), lines[index].hasPrefix("   ") else { break }
+        removed.append(YAMLScalar.value(String(text.dropFirst(2))))
+        last = index
+      }
+      lines.removeSubrange(first...last)
+    }
+    return (header + lines.joined(separator: "\n"), removed)
+  }
+
   private static let credit = """
     # https://github.com/iDvel/rime-ice/tree/2026.06.30 · GPL-3.0-only
     # Momonga (2026-12-18): isolated full-pinyin configuration without Lua.
 
     """
 
-  private static let schema = credit + #"""
+  /// The engine lists only native librime components.
+  private static let header = credit + #"""
+    # Momonga (2026-12-21): the 自动纠错 spelling rules are left out. momonga_ice.custom.yaml
+    # adds them while 自动纠错 is on.
     schema:
       schema_id: momonga_ice
       name: 雾凇拼音

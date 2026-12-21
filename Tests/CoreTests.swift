@@ -493,6 +493,7 @@ enum CoreTests {
     await verifyTypingGuide(home)
     try await verifyInputAutoSave(home)
     try await verifyNewInstall(home)
+    try await verifyCorrection(home)
     try await verifyPersonalReadings(home)
     try await verifyImportedWords(home)
     try verifySquirrel(home)
@@ -1373,6 +1374,80 @@ unrelated:
     precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
     precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
     print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
+  }
+
+  // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 自动纠错, off by
+  // default in both 词库. A schema installed earlier still has them in it: the first start
+  // rebuilds it as a new install has it and deploys once. While the switch is on, the rules
+  // go first in the one list Momonga writes, with 模糊音 after them.
+  private static func verifyCorrection(_ home: URL) async throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("correction")
+    let rime = local.appendingPathComponent("Library/Rime")
+    let build = rime.appendingPathComponent("build")
+    try fm.createDirectory(at: build, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    func text(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+
+    // Upstream's layout: rules before the block stay, notes and commented-out rules sit
+    // between the block's rules, and the block ends the list.
+    let rules = IcePinyin.correction
+    let speller = "\nspeller:\n  alphabet: zyxwvutsrqponmlkjihgfedcba\n  algebra:\n    - abbrev/^([a-z]).+$/$1/\n"
+      + "    ### v u 转换\n    - derive/^([nl])ve$/$1ue/\n\n"
+    let block = "    ### 自动纠错\n########## START\n    # 全拼简拼混输\n"
+      + rules.prefix(2).map { "    - \($0)  # zih → zhi\n" }.joined()
+      + "    # - derive/([qjx])ia$/$1ai/  # qai → qia\n########## END\n"
+      + rules.dropFirst(2).map { "    # ai\n    - \($0)\n" }.joined()
+    let earlier = "# Momonga (2026-12-18): isolated full-pinyin configuration without Lua.\nschema:\n  schema_id: momonga_ice\n"
+      + speller + block
+    guard let rebuilt = IcePinyin.schema(from: earlier), let again = IcePinyin.schema(from: rebuilt.text) else {
+      preconditionFailure("The schema has a speller section")
+    }
+    precondition(rebuilt.removed == rules && rebuilt.text.hasSuffix(speller) && !rebuilt.text.contains("derive/^([wghk])ai$"))
+    precondition(again.text == rebuilt.text && again.removed.isEmpty)
+    precondition(IcePinyin.schema(from: "schema:\n  schema_id: momonga_ice\n") == nil)
+
+    let schema = rime.appendingPathComponent("momonga_ice.schema.yaml")
+    let asked = OSAllocatedUnfairLock(initialState: 0)
+    let manager = RimeConfigManager(home: local, request: { asked.withLock { $0 += 1 }; return true })
+    let missing = await manager.regenerateIceSchema()
+    try Data(earlier.utf8).write(to: schema)
+    let first = await manager.regenerateIceSchema()
+    let second = await manager.regenerateIceSchema()
+    precondition(missing == nil && first == .applied && second == nil && asked.withLock { $0 } == 1)
+    precondition(text(schema) == rebuilt.text)
+    // While the input method isn't running, the rebuilt schema waits for its next start.
+    try Data(earlier.utf8).write(to: schema)
+    let waiting = await RimeConfigManager(home: local, request: { nil }).regenerateIceSchema()
+    precondition(waiting == .deferred && text(schema) == rebuilt.text)
+
+    // Off by default. On, the rules come first; 模糊音 joins the same list after them.
+    try Data("schema_list:\n  - schema: momonga_ice\n".utf8).write(to: build.appendingPathComponent("default.yaml"))
+    try Data("schema:\n  schema_id: momonga_ice\n".utf8).write(to: build.appendingPathComponent("momonga_ice.schema.yaml"))
+    precondition(!manager.inputDefaults(for: .scheme(.ice)).enableCorrection)
+    precondition(!manager.inputDefaults(for: .scheme(.wanxiang)).enableCorrection)
+    let custom = rime.appendingPathComponent("momonga_ice.custom.yaml")
+    func list() -> String? { RimePatchText.values(in: text(custom))[FuzzyPinyinPair.patchKey] }
+    var draft = manager.loadSnapshot()
+    precondition(draft.target == .scheme(.ice) && draft.canEditFuzzyPinyin && !draft.enableCorrection)
+    draft.enableCorrection = true
+    let on = await manager.save(draft)
+    precondition(on == .applied && list() == FuzzyPinyinPair.encode([], correction: rules) && manager.loadSnapshot() == draft)
+    draft.fuzzyPinyin = [.z, .r]
+    let both = await manager.save(draft)
+    precondition(both == .applied && list() == FuzzyPinyinPair.encode([.z, .r], correction: rules))
+    precondition(manager.loadSnapshot() == draft && !text(custom).contains("enable_correction"))
+    draft.enableCorrection = false
+    let off = await manager.save(draft)
+    precondition(off == .applied && list() == FuzzyPinyinPair.encode([.z, .r]) && manager.loadSnapshot() == draft)
+    // 恢复默认 turns it off and leaves no list behind.
+    draft.enableCorrection = true
+    _ = await manager.save(draft)
+    let reset = await manager.save(manager.inputDefaults(for: .scheme(.ice)), resetting: .inputMethod)
+    let restored = manager.loadSnapshot()
+    precondition(reset == .applied && list() == nil && !restored.enableCorrection && restored.fuzzyPinyin.isEmpty)
+    print("自动纠错: off by default, rules first in the one list, earlier schemas rebuilt once passed")
   }
 
   // V2-T5-7: a personal word takes its reading from the scheme's dictionaries, the whole

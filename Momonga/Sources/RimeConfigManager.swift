@@ -45,7 +45,9 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   // wanxiang.custom.yaml
   var emojiEnabled: Bool = false            // Rime Ice defaults to on
   var contextReorderEnabled: Bool = false   // switches/@5/reset: 0
-  var enableCorrection: Bool = false        // translator/enable_correction: false
+  /// 自动纠错 in the target 词库: 万象's translator/enable_correction, or 雾凇's typo rules
+  /// at the front of the speller/algebra/+ list. Off in both by default.
+  var enableCorrection: Bool = false
   var contextualSuggestions: Bool = false   // translator/contextual_suggestions: false
   var backtickMiddleDot: Bool = false       // punctuator/half_shape/`: '·'
 }
@@ -56,7 +58,10 @@ final class RimeConfigManager: Sendable {
     manager.migrateAppearanceIfNeeded()
     #if !MOMONGA_TESTS
     manager.seedNewInstall()
-    Task.detached(priority: .utility) { await manager.freeShiftSpace() }
+    Task.detached(priority: .utility) {
+      await manager.freeShiftSpace()
+      await manager.regenerateIceSchema()
+    }
     #endif
     return manager
   }()
@@ -285,6 +290,20 @@ final class RimeConfigManager: Sendable {
     }
   }
 
+  /// Rebuilds a 雾凇 schema installed before 自动纠错 became a setting, which still has the
+  /// rules, and deploys it. The setting starts off there too. nil: nothing to change.
+  @discardableResult
+  func regenerateIceSchema() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      let url = self.rimeDir.appendingPathComponent("momonga_ice.schema.yaml")
+      guard let before = try? String(contentsOf: url, encoding: .utf8),
+            let after = IcePinyin.schema(from: before)?.text, after != before
+      else { return nil }
+      do { return try await self.commit([url: Data(after.utf8)]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
   func loadSnapshot() -> RimeSettingsSnapshot {
     func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
     let compiled = read(compiledDefaultURL)
@@ -337,15 +356,17 @@ final class RimeConfigManager: Sendable {
     snap.shiftRAction = action("Shift_R")
     snap.capsLockAction = action("Caps_Lock")
 
-    let pairs = FuzzyPinyinPair.decode(active[FuzzyPinyinPair.patchKey])
-    snap.canEditFuzzyPinyin = pairs != nil
-    snap.fuzzyPinyin = pairs ?? []
+    let ice = input.target == .scheme(.ice)
+    let spelling = FuzzyPinyinPair.decode(active[FuzzyPinyinPair.patchKey], correction: ice ? IcePinyin.correction : [])
+    snap.canEditFuzzyPinyin = spelling != nil
+    snap.fuzzyPinyin = spelling?.pairs ?? []
     snap.asciiPunctuation = active[input.target == .bundled ? "switches/@3/reset" : "switches/@1/reset"] == "1"
     if input.target != .bundled {
-      snap.emojiEnabled = active["switches/@3/reset"].map { $0 == "1" } ?? (input.target == .scheme(.ice))
+      snap.emojiEnabled = active["switches/@3/reset"].map { $0 == "1" } ?? ice
     }
     if let v = wx["switches/@5/reset"] { snap.contextReorderEnabled = v == "1" }
-    if let v = wx["translator/enable_correction"] { snap.enableCorrection = v == "true" }
+    if ice { snap.enableCorrection = spelling?.correction == true }
+    else if let v = wx["translator/enable_correction"] { snap.enableCorrection = v == "true" }
     if let v = wx["translator/contextual_suggestions"] { snap.contextualSuggestions = v != "false" }
     snap.backtickMiddleDot = wx["'punctuator/half_shape/`'"]?.contains("·") == true
     return snap
@@ -425,16 +446,20 @@ final class RimeConfigManager: Sendable {
       result[frontendConfigURL] = Data(try RimePatchText.applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
     }
 
-    func pinyinEdits(_ values: [String: String], bundled: Bool = false) throws -> [(String, String?)] {
+    // `correction`: the scheme's typo rules, which share the list with the fuzzy pairs.
+    func pinyinEdits(_ values: [String: String], bundled: Bool = false, correction rules: [String] = []) throws -> [(String, String?)] {
       var edits: [(String, String?)] = []
       let punctuation = bundled ? "switches/@3/reset" : "switches/@1/reset"
       if changed(\.asciiPunctuation) && (snap.asciiPunctuation || values[punctuation] != nil) {
         edits.append((punctuation, snap.asciiPunctuation ? "1" : "0"))
       }
       let key = FuzzyPinyinPair.patchKey
-      if let old = FuzzyPinyinPair.decode(values[key]) {
-        if old != snap.fuzzyPinyin { edits.append((key, FuzzyPinyinPair.encode(snap.fuzzyPinyin))) }
-      } else if !snap.fuzzyPinyin.isEmpty {
+      let correction = !rules.isEmpty && snap.enableCorrection
+      if let old = FuzzyPinyinPair.decode(values[key], correction: rules) {
+        if old.pairs != snap.fuzzyPinyin || old.correction != correction {
+          edits.append((key, FuzzyPinyinPair.encode(snap.fuzzyPinyin, correction: correction ? rules : [])))
+        }
+      } else if !snap.fuzzyPinyin.isEmpty || correction {
         throw CocoaError(.fileWriteUnknown)
       }
       return edits
@@ -450,7 +475,7 @@ final class RimeConfigManager: Sendable {
     let hasIceCustom = fm.fileExists(atPath: iceCustomURL.path)
     if snap.target == .scheme(.ice) || (resetAllSchemes && (hasIceCustom || IcePinyin.isInstalled(at: rimeDir))) {
       let iceText = try readText(iceCustomURL, fallback: "patch:\n")
-      var edits = try pinyinEdits(RimePatchText.values(in: iceText))
+      var edits = try pinyinEdits(RimePatchText.values(in: iceText), correction: IcePinyin.correction)
       if changed(\.emojiEnabled) {
         edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0"))
       }
@@ -497,7 +522,7 @@ final class RimeConfigManager: Sendable {
 
   private func validateYAML(_ data: Data, for url: URL) async throws {
     guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else { throw CocoaError(.fileReadCorruptFile) }
-    let kind: String
+    let kind: String?
     let contents: Data
     if url.lastPathComponent.hasSuffix(".dict.yaml") {
       // Only the header is YAML. The body may contain private words.
@@ -507,6 +532,10 @@ final class RimeConfigManager: Sendable {
       }
       contents = Data(lines[...end].joined(separator: "\n").utf8)
       kind = String(url.lastPathComponent.dropLast(".dict.yaml".count))
+    } else if url.lastPathComponent.hasSuffix(".schema.yaml") {
+      // A whole schema only has to parse.
+      contents = data
+      kind = nil
     } else {
       contents = data
       kind = "patch"
@@ -523,7 +552,7 @@ final class RimeConfigManager: Sendable {
           try contents.write(to: file, options: .withoutOverwriting)
           let validator = Process()
           validator.executableURL = URL(fileURLWithPath: binPath)
-          validator.arguments = ["--validate-yaml", file.path, kind]
+          validator.arguments = ["--validate-yaml", file.path] + (kind.map { [$0] } ?? [])
           validator.standardOutput = FileHandle.nullDevice
           validator.standardError = FileHandle.nullDevice
           try validator.run()
