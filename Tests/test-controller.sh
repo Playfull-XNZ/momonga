@@ -19,7 +19,7 @@ for f in "$src"/*.swift; do
   esac
 done
 # Test private lifecycle transitions without changing production access control.
-for file in "$src"/{SquirrelDictationBridge,SquirrelInputController,SquirrelPanel,SquirrelApplicationDelegate}.swift Tests/IMK/{TestEnvironment,IntegratedProperties,ControllerProperties,PanelProperties,ContinuousInput,DictationPerformance}.swift; do
+for file in "$src"/{SquirrelDictationBridge,SquirrelInputController,SquirrelPanel,SquirrelApplicationDelegate}.swift Tests/IMK/{TestEnvironment,IntegratedProperties,ControllerProperties,PanelProperties,ContinuousInput,DictationPerformance,TypingRecordProperties}.swift; do
   printf '#sourceLocation(file: "%s", line: 1)\n' "$file"
   cat "$file"
   printf '\n'

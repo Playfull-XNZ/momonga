@@ -114,6 +114,7 @@ extension SquirrelApp {
     SquirrelInputController.checkSentence(panel)
     SquirrelInputController.checkBackspaceWithoutComposition()
     SquirrelInputController.checkHandoffs(app, panel)
+    SquirrelInputController.checkTypingRecord(panel)
     app.checkMaintenance(panel)
     app.checkStartup()
     panel.hide()

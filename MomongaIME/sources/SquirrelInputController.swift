@@ -275,12 +275,19 @@ final class SquirrelInputController: IMKInputController {
 
       lastModifiers = modifiers
       let asciiChanged = rimeAPI.get_option(session, "ascii_mode") != wasAscii
+      if asciiChanged {
+        TypingRecorder.shared?.mode(ascii: !wasAscii, by: trackedChanges.contains(.capsLock) ? "caps lock" : "shift")
+      }
       let panel = NSApp.squirrelAppDelegate.panel
       if anyHandled || !preedit.isEmpty || hasNonEmptyRimeInput || (panel?.hasPendingStatusMessage == true) || asciiChanged {
         rimeUpdate()
       }
 
     case .keyDown:
+      let recorder = TypingRecorder.shared
+      recorder?.keyBegan(self, event: event, ascii: rimeAPI.get_option(session, "ascii_mode"),
+                         composing: hasActiveComposition || hasRimeMenu)
+      defer { recorder?.keyEnded(handled: handled, composing: hasActiveComposition) }
       if dictationMarkedTextActive {
         let bridge = NSApp.squirrelAppDelegate.dictationBridge
         bridge?.controllerDidInterruptDictation(self)
@@ -489,6 +496,7 @@ final class SquirrelInputController: IMKInputController {
     guard gen == updateGeneration, let activeClient = self.client, activeClient === nextClient else {
       return
     }
+    TypingRecorder.shared?.activated(self, app: currentApp)
     NSApp.squirrelAppDelegate.dictationBridge?.controllerDidActivate(self, client: activeClient)
   }
 
@@ -540,6 +548,7 @@ final class SquirrelInputController: IMKInputController {
     if hasActiveComposition {
       commitComposition(sender)
     }
+    TypingRecorder.shared?.deactivated(self)
     if isDeactivating && self.client === deactivatingClient {
       self.client = nil
       self.cachedClientBundleID = nil
@@ -576,6 +585,7 @@ final class SquirrelInputController: IMKInputController {
         updateGeneration &+= 1
         resetPreedit()
       } else {
+        TypingRecorder.shared?.committed(self, text: rawText, blur: true)
         commit(string: rawText)
       }
     } else if !preedit.isEmpty {
@@ -775,7 +785,10 @@ private extension SquirrelInputController {
     }
     let desired = app.appASCII?.value ?? app.preferredASCII ?? current
     syncedASCII = desired
-    if current != desired { rimeAPI.set_option(session, "ascii_mode", desired) }
+    if current != desired {
+      rimeAPI.set_option(session, "ascii_mode", desired)
+      TypingRecorder.shared?.mode(ascii: desired, by: appASCIIRule != nil ? "app rule" : "last used")
+    }
   }
 
   private func rememberInputLanguage(_ ascii: Bool) {
@@ -841,6 +854,7 @@ private extension SquirrelInputController {
       let text = commitText.text.map { String(cString: $0) }
       _ = rimeAPI.free_commit(&commitText)
       if let text {
+        TypingRecorder.shared?.committed(self, text: text)
         return commit(string: text)
       }
     }
@@ -912,6 +926,8 @@ private extension SquirrelInputController {
     let highlighted = Int(ctx.menu.highlighted_candidate_index)
     let rawInput = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
     _ = rimeAPI.free_context(&ctx)
+    TypingRecorder.shared?.update(self, input: rawInput, preedit: rawPreedit, selectionStart: compSelStart,
+                                  schema: schemaId, page: inlinePreedit ? nil : candidates)
 
     // Leave activation, the first paint and short compositions alone.
     if pendingReadAhead && rawInput.utf8.count >= 4 {
@@ -1101,6 +1117,7 @@ private extension SquirrelInputController {
     if rimeFetchedCount < cappedTarget {
       gridExhausted = true
     }
+    TypingRecorder.shared?.shown(gridItems)
   }
 
   private func rebuildDynamicRows(theme: CapsuleStyle) {
@@ -1456,7 +1473,11 @@ private extension SquirrelInputController {
     // Control+Shift+Delete/Backspace deletes the active capsule candidate from userdb.
     if modifiers.contains(.control) && modifiers.contains(.shift)
         && (rimeKeycode == UInt32(XK_BackSpace) || rimeKeycode == UInt32(XK_Delete)) {
-      guard let highlightedIndex, rimeAPI.delete_candidate(session, highlightedIndex) else { return false }
+      guard let highlightedIndex else { return false }
+      let word = gridItems.first { $0.globalIndex == highlightedIndex }?.text ?? ""
+      let typed = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
+      guard rimeAPI.delete_candidate(session, highlightedIndex) else { return false }
+      TypingRecorder.shared?.forgot(input: typed, text: word)
       resetDynamicGrid()
       rimeUpdate()
       return true
@@ -1737,7 +1758,9 @@ private extension SquirrelInputController {
     guard let enableASCII = notification.object as? Bool else { return }
     guard session != 0 && rimeAPI.find_session(session) else { return }
 
+    let wasAscii = rimeAPI.get_option(session, "ascii_mode")
     announcingModeSwitch { rimeAPI.set_option(session, "ascii_mode", enableASCII) }
+    if wasAscii != enableASCII { TypingRecorder.shared?.mode(ascii: enableASCII, by: "menu") }
     rimeUpdate()
   }
 
@@ -2051,6 +2074,11 @@ extension SquirrelInputController {
     client.insertText(text, replacementRange: .empty)
     if gen == updateGeneration && self.client === client {
       hidePalettes()
+    }
+    if let recorder = TypingRecorder.shared, case .selection(let start) = anchor {
+      recorder.dictated(self, text: text, start: start)
+    } else {
+      TypingRecorder.shared?.dictated(self, text: text, start: nil)
     }
     return .sent(anchor)
   }

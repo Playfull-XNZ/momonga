@@ -1,0 +1,487 @@
+import AppKit
+import Carbon
+
+extension DeveloperFiles {
+  /// Called once at launch. Does nothing outside the developer edition.
+  static func start() {
+    guard isDeveloperEdition, shared == nil else { return }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let files = DeveloperFiles(root: home.appending(components: "Library", "Application Support", "Momonga", "Developer"))
+    shared = files
+    TypingRecorder.shared = TypingRecorder(files: files)
+    files.memoryTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
+      DeveloperFiles.shared?.logMemory()
+    }
+  }
+}
+
+/// Follows typing in the field that has focus and turns it into `TypingEvent`s.
+///
+/// Picks are found by comparing the state before and after each update (the converted part
+/// of the preedit, the committed text) with the candidates last shown, so space, digits,
+/// clicks, the grid, punctuation and Rime's own commits all go through the same code.
+/// Everything here runs on the main thread and only touches memory.
+final class TypingRecorder {
+  nonisolated(unsafe) static var shared: TypingRecorder?
+
+  enum Key { case letter, backspace, escape, enter, space, digit, punctuation, move, page, other }
+
+  let files: DeveloperFiles
+  /// How long an edit and a dictation are followed.
+  var editWindow: TimeInterval = 30
+  var dictationWindow: TimeInterval = 60
+
+  private weak var owner: AnyObject?
+  private var app = ""
+  private var schema = ""
+
+  // The composition in progress.
+  private var composing = false
+  private var secureAtStart = false
+  private var startedAt: TimeInterval = 0
+  private var input = "", longest = "", converted = ""
+  private var consumedLetters = 0
+  private var picks: [TypingEvent.Pick] = []
+  private var keys = 0, back = 0, moves = 0, pages = 0
+  private var slowest: TimeInterval = 0
+  private var lastLetter: TimeInterval = 0
+  private var shownItems: [CapsuleCandidateItem] = []
+  private var shownPage: [String]?
+
+  // The key being handled. nil outside `handle`, so a pick then came from a click.
+  private var key: Key?
+  private var keyStart: TimeInterval = 0
+  private var english = 0
+
+  // Text that just went in, and what has been deleted from its end since.
+  private var recent: [(text: String, input: String)] = []
+  private var recentSource = "typing"
+  private var recentAt: TimeInterval = 0
+  private var deleted = ""
+  private var deletedAt: TimeInterval = 0
+
+  private struct Dictation { weak var owner: SquirrelInputController?; let text: String; let start: Int; var length: Int }
+  private var dictation: Dictation?
+
+  init(files: DeveloperFiles) { self.files = files }
+
+  private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+  private var isSecure: Bool {
+    #if IMK_BRIDGE_TESTS
+    return IMKTestEnvironment.secure
+    #else
+    return IsSecureEventInputEnabled()
+    #endif
+  }
+
+  // MARK: Hooks
+
+  func activated(_ owner: AnyObject, app: String) {
+    files.refresh()
+    DeveloperLog.log("focus", "activate \(app)\(isSecure ? " (secure input on)" : "")")
+    take(owner)
+    self.app = app
+  }
+
+  func deactivated(_ owner: SquirrelInputController) {
+    guard owner === self.owner else { return }
+    DeveloperLog.log("focus", "deactivate \(app)")
+    guard files.typing else { return }
+    readBackDictation()
+    leaveField()
+    files.flush()
+  }
+
+  func keyBegan(_ owner: AnyObject, event: NSEvent, ascii isASCII: @autoclosure () -> Bool,
+                composing isActive: @autoclosure () -> Bool) {
+    guard files.typing else { return }
+    let ascii = isASCII(), active = isActive()
+    take(owner)
+    let now = Self.now
+    keyStart = now
+    if recentAt > 0, now - recentAt > editWindow { finishEdit() }
+    let modifiers = event.modifierFlags.intersection([.command, .option, .control])
+    let char = event.charactersIgnoringModifiers?.unicodeScalars.first
+    let kind: Key
+    switch Int(event.keyCode) {
+    case kVK_Delete, kVK_ForwardDelete: kind = .backspace
+    case kVK_Escape: kind = .escape
+    case kVK_Return, kVK_ANSI_KeypadEnter: kind = .enter
+    case kVK_Space: kind = .space
+    case kVK_LeftArrow, kVK_RightArrow, kVK_Home, kVK_End: kind = .move
+    case kVK_UpArrow, kVK_DownArrow, kVK_PageUp, kVK_PageDown, kVK_Tab: kind = .page
+    default:
+      if let char, CharacterSet.letters.contains(char), char.isASCII { kind = .letter }
+      else if let char, ("0"..."9").contains(char) { kind = .digit }
+      else if active, let char, char == "=" || char == "-" { kind = .page }
+      else if let char, char.value > 0x20, char.value < 0x7f { kind = .punctuation }
+      else { kind = .other }
+    }
+    if kind == .backspace && !modifiers.isEmpty && !active {
+      endEdit(key: modifiers.contains(.command) ? "⌘⌫" : "⌥⌫")
+    } else if modifiers.contains(.command) {
+      if char == "z" || char == "Z" { endEdit(key: "⌘Z") }
+      key = .other
+      return
+    }
+    if ascii && !active && kind == .letter {
+      english += 1
+      key = .other
+      return
+    }
+    key = kind
+    switch kind {
+    case .letter: keys += 1; lastLetter = now
+    case .backspace where active: back += 1
+    case .move where active: moves += 1
+    case .page where active: pages += 1
+    default: break
+    }
+  }
+
+  func keyEnded(handled: Bool, composing isActive: @autoclosure () -> Bool) {
+    guard let kind = key else { return }
+    let active = isActive()
+    key = nil
+    let ms = Self.now - keyStart
+    if ms > 0.05 { DeveloperLog.log("key", "slow key \(Int(ms * 1000)) ms") }
+    if active || composing { slowest = max(slowest, ms) }
+    guard !handled, !active else { return }
+    if kind == .backspace, !recent.isEmpty {
+      deleteFromRecent()
+    } else if kind != .other || !deleted.isEmpty {
+      // Any other key that reaches the app ends what we can follow.
+      finishEdit()
+    }
+  }
+
+  /// The candidates the bar fetched for the current composition, in the order shown.
+  func shown(_ items: [CapsuleCandidateItem]) {
+    guard files.typing else { return }
+    shownItems = items
+    shownPage = nil
+  }
+
+  /// After every update: what is being typed now.
+  func update(_ owner: AnyObject, input next: String, preedit: String, selectionStart: Int32, schema: String,
+              page: [String]?) {
+    guard files.typing else { return }
+    take(owner)
+    if schema != self.schema, !schema.isEmpty {
+      self.schema = schema
+      var start = TypingEvent("start")
+      start.schema = schema
+      start.version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+      start.build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+      start.macos = ProcessInfo.processInfo.operatingSystemVersionString
+      files.record(start)
+    }
+    if page != nil { shownPage = page }
+    if !composing {
+      guard !next.isEmpty else { return }
+      composing = true
+      secureAtStart = isSecure
+      startedAt = keyStart > 0 && key != nil ? keyStart : Self.now
+    }
+    if next.isEmpty {
+      cancel(by: key == .escape ? "escape" : key == .backspace ? "backspace" : "blur")
+      return
+    }
+    input = next
+    if next.count > longest.count { longest = next }
+    let split = preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(max(0, selectionStart)),
+                                   limitedBy: preedit.utf8.endIndex) ?? preedit.utf8.endIndex
+    let done = String(preedit[..<split]).trimmingCharacters(in: .whitespaces)
+    guard done != converted else { return }
+    if done.hasPrefix(converted) {
+      // A word was taken from the front, and the rest is still being typed.
+      let rest = Self.letters(String(preedit[split...]))
+      let all = Self.letters(next)
+      var pickInput: String?
+      if all.hasSuffix(rest) {
+        let upTo = all.count - rest.count
+        pickInput = Self.slice(next, letters: consumedLetters..<max(consumedLetters, upTo))
+        consumedLetters = upTo
+      }
+      addPick(String(done.dropFirst(converted.count)), input: pickInput)
+    } else {
+      // Backspace undid part of a selection.
+      while let last = picks.last, !done.hasPrefix(picks.map(\.text).joined()) {
+        picks.removeLast()
+        consumedLetters -= Self.letters(last.input ?? "").count
+      }
+      consumedLetters = max(0, consumedLetters)
+    }
+    converted = done
+  }
+
+  /// Text went in. `blur` is the raw input put in when the field lost focus.
+  func committed(_ owner: AnyObject, text: String, blur: Bool = false) {
+    guard files.typing else { return }
+    take(owner)
+    let now = Self.now
+    if !composing {
+      // Wanxiang's next-word suggestions, or a direct commit such as punctuation.
+      startedAt = keyStart > 0 && key != nil ? keyStart : now
+      secureAtStart = isSecure
+    }
+    defer { resetComposition() }
+    guard !secureAtStart, !isSecure else { return }
+    if key != nil { slowest = max(slowest, now - keyStart) }
+    var event = TypingEvent("commit")
+    event.app = app
+    event.schema = schema
+    let how: String
+    if blur { how = "blur" } else {
+      switch key {
+      case nil: how = "click"
+      case .space: how = "space"
+      case .digit: how = "digit"
+      case .enter: how = text == input ? "letters" : "auto"
+      case .punctuation: how = "punctuation"
+      default: how = "auto"
+      }
+    }
+    event.how = how
+    var pieces: [(String, String)]
+    if (how == "letters" || how == "blur") && text == input {
+      // It may be a password: keep only the length unless it is nothing but letters.
+      if Self.isLetters(text) {
+        event.input = text
+        event.text = text
+        pieces = [(text, text)]
+      } else {
+        event.length = text.count
+        pieces = []
+      }
+    } else {
+      var rest = Substring(text)
+      if rest.hasPrefix(converted) { rest = rest.dropFirst(converted.count) }
+      if !rest.isEmpty {
+        let candidates = shownTexts
+        let pick = candidates.contains(String(rest)) ? String(rest)
+          : candidates.filter { !$0.isEmpty && rest.hasPrefix($0) }.max { $0.count < $1.count } ?? String(rest)
+        addPick(pick, input: Self.slice(input, letters: consumedLetters..<Self.letters(input).count))
+      }
+      event.input = input
+      event.text = text
+      event.picks = picks
+      pieces = picks.map { ($0.text, $0.input ?? "") }
+      if let pick = picks.last?.text, text.hasSuffix(pick) == false, rest.hasPrefix(pick) {
+        pieces.append((String(rest.dropFirst(pick.count)), ""))
+      }
+    }
+    if input.isEmpty && how != "letters" && how != "blur" { event.input = "" }
+    if !input.isEmpty || how == "letters" || how == "blur" {
+      event.keys = keys
+      event.back = back
+      event.moves = moves
+      event.pages = pages
+    }
+    event.ms = Int((now - startedAt) * 1000)
+    event.slowest = Int(slowest * 1000)
+    files.record(event)
+    if !deleted.isEmpty { writeEdit(then: text) }
+    if !pieces.isEmpty { remember(pieces, source: "typing") }
+  }
+
+  func forgot(input: String, text: String) {
+    guard files.typing, !isSecure else { return }
+    var event = TypingEvent("forget")
+    event.app = app
+    event.input = input
+    event.text = text
+    files.record(event)
+  }
+
+  func mode(ascii: Bool, by cause: String) {
+    DeveloperLog.log("mode", "\(ascii ? "英" : "中") by \(cause)")
+    guard files.typing else { return }
+    var event = TypingEvent("mode")
+    event.app = app
+    event.to = ascii ? "英" : "中"
+    event.by = cause
+    files.record(event)
+  }
+
+  func dictated(_ owner: SquirrelInputController, text: String, start: Int?) {
+    guard files.typing else { return }
+    take(owner)
+    readBackDictation()
+    finishEdit()
+    var event = TypingEvent("dictation")
+    event.app = app
+    event.text = text
+    files.record(event)
+    remember([(text, "")], source: "dictation")
+    if let start {
+      // The document length just after the insert tells how much later typing grows it.
+      // Ask for it once the insert has finished, like the bridge's own read-back.
+      dictation = Dictation(owner: owner, text: text, start: start, length: NSNotFound)
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.dictation?.text == text, let o = self.dictation?.owner, !o.hasActiveComposition else { return }
+        self.dictation?.length = o.dictationDocumentLength
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + dictationWindow) { [weak self] in
+        guard let self, let d = self.dictation, d.text == text, d.owner?.hasActiveComposition == false else { return }
+        self.readBackDictation()
+      }
+    }
+  }
+
+  // MARK: Internals
+
+  private var shownTexts: [String] { shownPage ?? shownItems.map(\.text) }
+
+  private func take(_ next: AnyObject) {
+    guard next !== owner else { return }
+    if owner != nil { leaveField() }
+    owner = next
+  }
+
+  private func leaveField() {
+    if composing { cancel(by: "blur") }
+    finishEdit()
+    if english > 0 {
+      var event = TypingEvent("english")
+      event.app = app
+      event.keys = english
+      files.record(event)
+      english = 0
+    }
+    shownItems = []
+    shownPage = nil
+  }
+
+  private func addPick(_ text: String, input pickInput: String?) {
+    let texts = shownTexts
+    let rank = texts.firstIndex(of: text)
+    var seen = Array(texts.prefix(10))
+    if let rank, rank >= 10 { seen.append(text) }
+    let wait = pickInput?.isEmpty == false && lastLetter > 0 ? Int((Self.now - lastLetter) * 1000) : nil
+    picks.append(TypingEvent.Pick(input: pickInput, text: text, rank: rank, seen: seen, wait: wait))
+  }
+
+  private func cancel(by cause: String) {
+    defer { resetComposition() }
+    guard !secureAtStart, !isSecure, !longest.isEmpty else { return }
+    var event = TypingEvent("cancel")
+    event.app = app
+    event.schema = schema
+    if Self.isLetters(longest) { event.input = longest } else { event.length = longest.count }
+    event.seen = Array(shownTexts.prefix(10))
+    event.by = cause
+    files.record(event)
+  }
+
+  private func resetComposition() {
+    composing = false
+    input = ""; longest = ""; converted = ""
+    consumedLetters = 0
+    picks = []
+    keys = 0; back = 0; moves = 0; pages = 0
+    slowest = 0
+    lastLetter = 0
+    shownItems = []
+    shownPage = nil
+  }
+
+  private func remember(_ pieces: [(String, String)], source: String) {
+    if source != recentSource { recent = [] }
+    recentSource = source
+    recent += pieces.filter { !$0.0.isEmpty }
+    var total = recent.reduce(0) { $0 + $1.text.count }
+    while total > 200, recent.count > 1 { total -= recent.removeFirst().text.count }
+    recentAt = Self.now
+  }
+
+  private func deleteFromRecent() {
+    guard var last = recent.popLast(), let char = last.text.popLast() else { return }
+    deleted = String(char) + deleted
+    if deletedAt == 0 { deletedAt = Self.now }
+    if !last.text.isEmpty { recent.append(last) }
+    deletedInputs.insert(last.input, at: 0)
+  }
+  private var deletedInputs: [String] = []
+
+  /// Stop following the text that went in, writing what was deleted from it.
+  private func finishEdit(key name: String? = nil) {
+    if !deleted.isEmpty || name != nil { writeEdit(key: name) }
+    recent = []
+    recentAt = 0
+  }
+
+  /// Write what was deleted from text that just went in, and what replaced it.
+  private func writeEdit(then: String? = nil, key name: String? = nil) {
+    defer { deleted = ""; deletedAt = 0; deletedInputs = [] }
+    var event = TypingEvent("edit")
+    event.app = app
+    if !deleted.isEmpty { event.deleted = deleted }
+    var inputs: [String] = []
+    for item in deletedInputs where inputs.last != item { inputs.append(item) }
+    let joined = inputs.joined()
+    if !joined.isEmpty { event.input = joined }
+    event.then = then
+    if deletedAt > 0 { event.after = Int((Self.now - deletedAt) * 1000) }
+    event.source = recentSource
+    event.key = name
+    files.record(event)
+  }
+
+  private func endEdit(key name: String) {
+    guard recentAt > 0 else { return }
+    finishEdit(key: name)
+  }
+
+  /// Read a dictation back once and write how it looks now. Never while composing.
+  private func readBackDictation() {
+    guard let d = dictation else { return }
+    dictation = nil
+    guard let owner = d.owner, !owner.hasActiveComposition, owner === self.owner else { return }
+    let length = owner.dictationDocumentLength
+    guard length != NSNotFound, d.length != NSNotFound else { return }
+    let growth = min(200, max(0, length - d.length))
+    let count = min(d.text.utf16.count + growth, length - d.start)
+    guard d.start >= 0, count > 0, let read = owner.dictationText(in: NSRange(location: d.start, length: count)) else { return }
+    // Take the part that lines up with the dictation: its start, up to as much as it grew.
+    var now = read
+    let extra = read.utf16.count - d.text.utf16.count
+    if extra > 0 && read.hasPrefix(d.text) { now = d.text }
+    guard now != d.text, Self.similar(d.text, now) else { return }
+    var event = TypingEvent("dictation-edit")
+    event.app = app
+    event.before = d.text
+    event.now = now
+    files.record(event)
+  }
+
+  /// Mostly the same text: the shared start and end cover at least half of the original.
+  static func similar(_ a: String, _ b: String) -> Bool {
+    let x = Array(a), y = Array(b)
+    var p = 0
+    while p < x.count, p < y.count, x[p] == y[p] { p += 1 }
+    var s = 0
+    while s < x.count - p, s < y.count - p, x[x.count - 1 - s] == y[y.count - 1 - s] { s += 1 }
+    return (p + s) * 2 >= x.count
+  }
+
+  static func isLetters(_ text: String) -> Bool {
+    !text.isEmpty && text.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.letters.contains($0)) || $0 == "'" }
+  }
+
+  private static func letters(_ text: String) -> String {
+    String(text.unicodeScalars.filter { $0.isASCII && CharacterSet.letters.contains($0) }.map(Character.init))
+  }
+
+  /// The part of `input` that holds letters `range`, with the separators between them.
+  private static func slice(_ input: String, letters range: Range<Int>) -> String {
+    var result = "", count = 0
+    for char in input {
+      let isLetter = char.isASCII && char.isLetter
+      if isLetter { defer { count += 1 }; if range.contains(count) { result.append(char) } }
+      else if count > range.lowerBound && count < range.upperBound { result.append(char) }
+    }
+    return result
+  }
+}
