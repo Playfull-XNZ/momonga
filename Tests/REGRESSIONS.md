@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 108 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 117 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -250,6 +250,15 @@
 | `V2-W3F-8` 用量估算每个服务只用一个价：Groq 的 whisper-large-v3 按 turbo 的价算，OpenAI 的 gpt-4o-transcribe 和价目表上已没有的 whisper-1 都按 mini 的价算 | `core` 的 `ProviderTests.verifyCatalog` 检查 Groq、OpenAI 按模型取价，价目表上没有的模型没有价，其他服务不变；`UIProperties.dictationStatus` 检查用量行按模型估算、没有价的模型只显示分钟；`Properties` 检查月度估算按模型 | 各服务价目表是否变动（2026-12-21 核对） |
 | `V2-W7-1` 复现（0819fe8 失败），1.4.1 起的线上缺陷：个人词典里有词时（默认示例「小飞鼠」「Momonga」也算），本机 Qwen 每次识别都报「Qwen3ASR.transcribe() got an unexpected keyword argument 'context'」，不填入文字，也不写听写记录。固定版本 qwen3-asr-mlx 0.1.0 的 transcribe() 没有 context 参数。现在模型加载时检查一次：transcribe() 自己写明 context 参数才把个人词交给它，否则不传；Whisper 照旧把个人词作为 initial_prompt | `local-asr` 的 `WorkerProperties.py` 用三种 Qwen3ASR 替身运行真实 worker：没有 context 参数（同 0.1.0）和只有 `**options` 时，带个人词的请求照常返回文字；写明 context 参数时收到个人词 | 真机下载本机 Qwen 模型，个人词典保留默认示例，麦克风选系统默认，分别说中英混合和纯中文，都能填入文字并写入听写记录 |
 | `V2-W7-2` 复现（0819fe8 失败）：2.0 默认的「优先内建麦克风」在 MacBook Pro（M4 Pro）上让两种本机引擎都在识别前报「com.apple.coreaudio.avaudio error -10868」，改选「系统默认」后同一个内建麦克风却能录音。内建麦克风本来就是系统默认输入，仍被绑定到音频引擎；绑定后输入节点的输出格式可能还是绑定前的，与设备格式不符时引擎拒绝启动（-10868 即格式不支持）。现在目标已是系统默认输入时不绑定；需要绑定时（如默认输入是 AirPods 而优先内建）按所绑设备自己的格式录音；仍启动失败就改用一次系统默认输入，用原有的「改用某某」提示说明，不再循环。失败卡片写明设备名和错误码，设备 UID 和输入节点两侧的格式写进错误详情和系统日志 | `audio-devices` 的 `checkFallback` 检查目标是默认输入时不绑定；所绑设备与默认输入采样率不同时按设备格式启动；所绑设备启动失败时只改用一次系统默认并把它交给提示；两者都失败时只启动两次，错误写明设备、UID 和两侧格式；合盖时不改用合盖的内建麦克风。`checkSelectionOwnership` 改为默认输入不绑定，绑定失败只挡住需要绑定的设备 | 真机见 [本机听写的麦克风与 Qwen 个人词](INVARIANTS.md#本机听写的麦克风与-qwen-个人词) |
+| `V2-W21-1` 开发者版：公开版整个听写过程不建任何开发者文件、文件夹或默认值，开关也不生效；开发者版留下的 recording.json 在公开版启动时删除 | `core` 的 `DeveloperArchiveTests.publicEditionWritesNothing` | 无 |
+| `V2-W21-2` 开发者版：说明回答之前、选「先不保存」之后都不保存；同意后 recording.json 写成 `{"typing":true,"logs":true}`（0600），文件夹 0700，含 README.txt 和 .metadata_never_index；两个开关都关时删掉 recording.json | `core` 的 `DeveloperArchiveTests.noticeGatesSaving` | 真机见 [开发者版](INVARIANTS.md#开发者版) |
+| `V2-W21-3` 开发者版：填入成功的听写留下 audio.wav（16 kHz、16 位、单声道，即识别引擎收到的内容）和 dictation.json（时间线、引擎、设置、结果），听写记录的条目与它同一个 id，事后操作补记进去 | `core` 的 `DeveloperArchiveTests.deliveredDictation` | 真机见 [开发者版](INVARIANTS.md#开发者版) |
+| `V2-W21-4` 开发者版：识别失败和按 Esc 取消的听写也保存并标明；什么都没录到的按键只留一行日志 | `core` 的 `DeveloperArchiveTests.failedAndCancelled` | 无 |
+| `V2-W21-5` 开发者版：遇到安全输入（密码框）时删掉这次听写的文件夹，日志只写因安全输入停止 | `core` 的 `DeveloperArchiveTests.secureInputDeletes` | 真机见 [开发者版](INVARIANTS.md#开发者版) |
+| `V2-W21-6` 开发者版：录音边录边写，每段之后都更新 WAV 头；中途退出也留下能播放的文件和松开时写的 dictation.json | `core` 的 `DeveloperArchiveTests.crashLeavesPlayableAudio` | 无 |
+| `V2-W21-7` 开发者版：带已知假密钥的整理请求，所有写下的文件里都没有这个密钥，也没有 Authorization 头；网络日志只记主机、路径、状态和大小 | `core` 的 `DeveloperArchiveTests.fakeKeyNeverWritten` | 无 |
+| `V2-W21-8` 开发者版：删除一条听写记录同时删除它的录音和 dictation.json；清空记录删除全部；「删除全部」也删日志和打字记录 | `core` 的 `DeveloperArchiveTests.deleting` | 无 |
+| `V2-W21-9` 开发者版：文件夹只读（或磁盘已满）时听写照常填入，失败只报告一次 | `core` 的 `DeveloperArchiveTests.brokenDiskChangesNothing` | 无 |
 
 ## 输入源恢复的反例与局部证明
 

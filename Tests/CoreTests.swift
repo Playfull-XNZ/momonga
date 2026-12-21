@@ -59,6 +59,7 @@ enum CoreTests {
     print("Cloud Sync: file safety, preference scope, offline merge and conflict resolution passed")
     try await InputIconInstallerTests.run()
     try await DiagnosticsTests.run(home: home)
+    try await DeveloperArchiveTests.run(home: home)
     try await DeploymentProperties.run(home: home)
     try await InputMethodStartupProperties.run()
     try await SchemeArchiveCacheProperties.run(home: home)
