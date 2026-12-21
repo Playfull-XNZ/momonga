@@ -34,8 +34,10 @@ enum IconVariants {
     return modes
   }
 
+  /// Like the built Info.plist, the icons are templates. The 中 copy must keep that, so both icons
+  /// follow the menu bar the same way.
   static func info(_ modes: Modes) -> [String: Any] {
-    ["CFBundleIdentifier": id, "TISInputSourceID": id, "CFBundleVersion": "1",
+    ["CFBundleIdentifier": id, "TISInputSourceID": id, "CFBundleVersion": "1", "TISIconIsTemplate": true,
      "ComponentInputModeDict": ["tsInputModeListKey": modes, "tsVisibleInputModeOrderedArrayKey": ids]]
   }
 

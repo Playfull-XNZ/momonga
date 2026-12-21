@@ -188,6 +188,8 @@ $(input_mode_plist Hant "$icon")
 	<string>NSApplication</string>
 	<key>TICapsLockLanguageSwitchCapable</key>
 	<true/>
+	<key>TISIconIsTemplate</key>
+	<true/>
 	<key>TISInputSourceID</key>
 	<string>${BUNDLE_ID}</string>
 </dict>

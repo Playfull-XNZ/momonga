@@ -207,7 +207,7 @@ struct GeneralPage: View {
     return HStack(spacing: 12) {
       MomongaLogoShape()
         .fill(Color.secondary, style: FillStyle(eoFill: true))
-        .frame(width: 17, height: 14)
+        .frame(width: 17, height: 11)
         .frame(width: 26, height: 26)
         .background(Color.fillMedium, in: Circle())
         .accessibilityHidden(true)
