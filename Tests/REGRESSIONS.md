@@ -215,6 +215,7 @@
 | `V2-W3F-6` 卸载只认两个固定位置的 Squirrel.app：改了名的鼠须管不算共用输入文件夹，卸载不询问就把整个文件夹连同鼠须管的设置和学习记录移到废纸篓；名叫 Squirrel.app 的其他应用反倒算 | `lifecycle` 的 `UninstallChecks` 用测试文件夹代替 /Library，检查按套件标识找到改名的鼠须管（用户和系统的输入法文件夹都找），同名的其他应用不算 | 真机装有改名的鼠须管时，卸载界面询问如何处理输入设置和词库 |
 | `V2-W3F-7` 导入带设置的备份后，个人词条换成了备份里的，打字用的个人词典却还是旧词条，要等下次改词条才更新 | `core` 的 `CoreTests.verifyImportedWords` 导入只含设置的备份，检查个人词典换成备份里的词、旧词不再出现 | — |
 | `V2-W3F-8` 用量估算每个服务只用一个价：Groq 的 whisper-large-v3 按 turbo 的价算，OpenAI 的 gpt-4o-transcribe 和价目表上已没有的 whisper-1 都按 mini 的价算 | `core` 的 `ProviderTests.verifyCatalog` 检查 Groq、OpenAI 按模型取价，价目表上没有的模型没有价，其他服务不变；`UIProperties.dictationStatus` 检查用量行按模型估算、没有价的模型只显示分钟；`Properties` 检查月度估算按模型 | 各服务价目表是否变动（2026-12-21 核对） |
+| `V2-W7-1` 复现（0819fe8 失败），1.4.1 起的线上缺陷：个人词典里有词时（默认示例「小飞鼠」「Momonga」也算），本机 Qwen 每次识别都报「Qwen3ASR.transcribe() got an unexpected keyword argument 'context'」，不填入文字，也不写听写记录。固定版本 qwen3-asr-mlx 0.1.0 的 transcribe() 没有 context 参数。现在模型加载时检查一次：transcribe() 自己写明 context 参数才把个人词交给它，否则不传；Whisper 照旧把个人词作为 initial_prompt | `local-asr` 的 `WorkerProperties.py` 用三种 Qwen3ASR 替身运行真实 worker：没有 context 参数（同 0.1.0）和只有 `**options` 时，带个人词的请求照常返回文字；写明 context 参数时收到个人词 | 真机下载本机 Qwen 模型，个人词典保留默认示例，麦克风选系统默认，分别说中英混合和纯中文，都能填入文字并写入听写记录 |
 
 ## 输入源恢复的反例与局部证明
 

@@ -1,4 +1,4 @@
-import sys, json, os, contextlib
+import sys, json, os, contextlib, inspect
 
 # Reserve a dedicated protocol stream on a duplicated stdout FD and redirect
 # POSIX FD 1 -> FD 2 so native C++/Metal/Rust library output cannot corrupt JSON framing.
@@ -20,6 +20,16 @@ if not os.path.isdir(model_path):
 model = None
 mlx_whisper_mod = None
 mx = None
+qwen_context = False
+
+def _names_keyword(fn, name):
+    """True only if fn declares this keyword itself. **kwargs promises nothing: it may hand the
+    option to code that rejects it, and then every transcription fails."""
+    try:
+        param = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
 
 def _clear_mlx_cache():
     if mx is not None:
@@ -89,6 +99,9 @@ if family == "qwen3ASR":
                 model = Qwen3ASR(config, encoder, decoder, tokenizer)
             else:
                 model = Qwen3ASR.from_pretrained(model_path)
+            # The pinned qwen3-asr-mlx 0.1.0 has no `context`, and sending it failed every request.
+            # Decide once, so the personal words reach Qwen only through a parameter it names.
+            qwen_context = _names_keyword(model.transcribe, "context")
     except Exception as e:
         emit({"error": f"Failed to load local model: {e}"})
         sys.exit(1)
@@ -115,9 +128,7 @@ for raw in sys.stdin:
     try:
         req = json.loads(raw)
         if family == "qwen3ASR":
-            kwargs = {}
-            if req.get("context"):
-                kwargs["context"] = req["context"]
+            kwargs = {"context": req["context"]} if qwen_context and req.get("context") else {}
             with contextlib.redirect_stdout(sys.stderr):
                 res = model.transcribe(req["audio"], **kwargs)
             txt = getattr(res, "text", str(res))
