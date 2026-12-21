@@ -195,7 +195,7 @@
 | V2-T4-7 局域网里的 Ollama 或自建服务只能用 http，地址被拒绝 | `ProviderTests.verifyAuditFixes` 检查私有地址和 .local 可用 http/ws，不经代理，且显示为另一台设备而非本机；公网 http 仍被拒绝 | [局域网服务与本地网络权限](INVARIANTS.md#语音服务与本地模型) |
 | V2-T4-8 整段上传遇到连接中断或网关繁忙就直接失败 | `ProviderTests.verifyAuditFixes` 用本机测试服务检查断开一次、503 一次各重试一次成功，401 不重试 | — |
 | V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
-| V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | `local-asr` 的 `WorkerProperties.py` 检查 Whisper 收到语言、Qwen3-ASR 不受影响；`ProviderTests.verifyAuditFixes` 检查语言取自本机听写语言 | 真实 Whisper 模型 |
+| V2-T4-10 本机 Whisper 不知道说话语言，短句可能识别成别的语言 | 已撤回：告诉 Whisper 的语言总是中文，英文也被识别成中文。见 `V2-W3F-1` | — |
 | V2-T4-11 新用户没走引导就开听写，落在需要密钥的豆包上，侧栏却显示「听写已就绪」 | `core` 的 `ProviderTests.verifyReadiness` 检查新设置默认用本机引擎、侧栏和首页按 `DictationReadiness` 显示缺密钥、缺登录、需下载和下载进度，模型下载完成前由 Apple 本地听写接手 | 真机侧栏随保存密钥、下载进度即时更新（见 `INVARIANTS.md#语音服务与本地模型`） |
 | V2-T4-12 本机模型下载中途断网就整体失败、要从头重下，下载超过一小时也会被强行中止 | `local-asr` 的 `LocalModelProperties.checkDownloads` 用本机测试服务器断开连接，检查从已下载的位置续传、服务器不支持续传时整段重下、连不上时立即报错，失败或完成后不留 `.part` 文件 | 真实网络下断开 Wi-Fi、合盖睡眠后继续下载；限速网络下下载超过一小时不中止 |
 | V2-T4-13 连不上 Hugging Face 时无法下载本机模型 | 同一测试检查 Hugging Face 连不上或过慢时改从 ModelScope 下载并沿用到其余文件，两处都失败时提示两个来源并清理暂存 | ModelScope 是否提供同样的文件（哈希不符会拒绝安装） |
@@ -206,6 +206,14 @@
 | `V2-T1-3` 新装默认强调色改为跟随系统。已保存的选择保持不变；没有写强调色的旧文件和旧自定义色块缺少色值时，继续显示原来的蓝色 | `appearance` 的 `checkPreferences` 检查无文件时跟随系统、缺少强调色的文件读成蓝色。`core` 的 `appearanceFormats` 检查旧八字段文件读成蓝色，每种强调色保存后原样读回 | 升级后已有用户的候选栏颜色不变 |
 | `V2-T1-4` 中英切换提示开启时，激活输入法、切换应用和应用规则都会弹出「中」或「英」，与系统在光标旁的输入源提示同时出现。现改为默认开启，只在按 Shift、Caps Lock 或明确请求切换且模式确实改变时显示；系统的大写锁定提示开启时，Caps Lock 交给系统提示 | `controller` 的 `checkAppLanguage` 经真实 Rime 通知检查激活、切换应用和应用规则不出提示，Shift 切换显示「中」或「英」。`checkModeSwitches` 检查 Caps Lock 与系统提示设置一致，重复请求同一模式不提示。`PanelProperties.checkStatus` 检查切换以外的报告被丢弃 | 真机上系统大写锁定提示与本提示不同时出现 |
 | `V2-T1-5` 系统开启减少动态效果时，候选栏展开后逐行移动仍上下滑动，选中块也滑到新位置 | `PanelProperties.checkReducedMotion` 在允许动态效果时确认行会滑动，开启减少动态效果后同样的移动不再添加滑动动画 | 真机开启减少动态效果后的展开与翻行 |
+| `V2-W3F-1` 本机 Whisper 总被告知说的是中文（取自只在选 Apple 引擎时才显示的语言），说英文也识别成中文 | `local-asr` 的 `WorkerProperties.py` 检查请求里写了语言时 Whisper 也不收到语言、由它自己判断，`test-local-asr.swift` 检查发给本机模型的请求只有音频和个人词。取代 `V2-T4-10` | 真实 Whisper 模型分别说英文、中文和中英混说 |
+| `V2-W3F-2` 选 Apple 引擎且缺语言包时，开关下的状态行写成「需下载模型（约 1.7 GB）」，报的是本机模型的大小 | `core` 的 `UIProperties.dictationStatus` 检查缺语言包时显示「需下载语言包」，缺本机模型时仍显示模型加运行环境的大小 | — |
+| `V2-W3F-3` 改「空闲释放内存」后，已加载的本机模型仍按旧时间释放，改成「永不」也照样到点释放，要等下一次听写才用上新设置 | `local-asr` 的 `LocalModelProperties.checkIdleTime` 用测试脚本加载模型，检查改成「永不」立即停掉计时、改成别的时间立即重新计时、到点释放模型，没有加载模型时不计时 | 真机改设置后，模型进程按新时间退出 |
+| `V2-W3F-4` 万象词库每晚发布，用万象的人几乎每天都看到侧栏「通用」上的更新圆点 | `core` 的 `UIProperties.updateList` 检查每种更新组合下，只有小飞鼠新版本才显示圆点，词库、方案和语法模型更新只列在「通用 › 更新」中 | — |
+| `V2-W3F-5` 引擎菜单和听写页写「Apple 本机听写」「本机模型」，听写记录、浮窗和本机模型的提示却写「Apple 本地听写」「本地模型」 | `core` 的 `ProviderTests.verifyCatalog` 检查中英文下听写记录和浮窗里的 Apple 引擎名与引擎菜单一致 | 真机本机模型加载、超时和出错时的提示用词 |
+| `V2-W3F-6` 卸载只认两个固定位置的 Squirrel.app：改了名的鼠须管不算共用输入文件夹，卸载不询问就把整个文件夹连同鼠须管的设置和学习记录移到废纸篓；名叫 Squirrel.app 的其他应用反倒算 | `lifecycle` 的 `UninstallChecks` 用测试文件夹代替 /Library，检查按套件标识找到改名的鼠须管（用户和系统的输入法文件夹都找），同名的其他应用不算 | 真机装有改名的鼠须管时，卸载界面询问如何处理输入设置和词库 |
+| `V2-W3F-7` 导入带设置的备份后，个人词条换成了备份里的，打字用的个人词典却还是旧词条，要等下次改词条才更新 | `core` 的 `CoreTests.verifyImportedWords` 导入只含设置的备份，检查个人词典换成备份里的词、旧词不再出现 | — |
+| `V2-W3F-8` 用量估算每个服务只用一个价：Groq 的 whisper-large-v3 按 turbo 的价算，OpenAI 的 gpt-4o-transcribe 和价目表上已没有的 whisper-1 都按 mini 的价算 | `core` 的 `ProviderTests.verifyCatalog` 检查 Groq、OpenAI 按模型取价，价目表上没有的模型没有价，其他服务不变；`UIProperties.dictationStatus` 检查用量行按模型估算、没有价的模型只显示分钟；`Properties` 检查月度估算按模型 | 各服务价目表是否变动（2026-12-21 核对） |
 
 ## 输入源恢复的反例与局部证明
 

@@ -465,7 +465,6 @@ enum UIProperties {
                                    installedSize: state == .downloaded ? "1.61 GB" : nil,
                                    isInstallingThis: inProgress, isUninstallingThis: operation == 3,
                                    isBusyElsewhere: operation == 4,
-                                   installPhase: operation == 1 ? String(repeating: option.title, count: 4) : "",
                                    installProgress: operation == 1 ? 0.5 : nil,
                                    onSelect: {}, onInstall: {}, onCancel: {}, onUninstall: {})
             for width: CGFloat in [415, 680] {
@@ -1034,6 +1033,8 @@ enum UIProperties {
     let kinds: [CloudUpdateKind] = [.wanxiangSchema, .wanxiangDicts, .wanxiangGrammar, .momongaApp]
     for mask in 0..<(1 << kinds.count) {
       let pending = kinds.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element }
+      // Only a new app shows the sidebar dot; 万象's nightly word lists don't.
+      precondition(UpdateListState.showsSidebarDot(pending) == pending.contains(.momongaApp))
       for active in [nil] + CloudUpdateKind.allCases.map(Optional.some) {
         let list = UpdateListState(available: pending, active: active)
         let rows = list.rows
@@ -1904,6 +1905,9 @@ enum UIProperties {
     precondition(status(readiness: .needsSignIn).step == .signIn)
     let download = status(readiness: .needsDownload(size: "约 1.6 GB"))
     precondition(download.step == .download && download.text.contains("1.7"), download.text)
+    // Apple's engine misses its language pack, not the local model.
+    let pack = status(readiness: .needsDownload(size: nil))
+    precondition(pack.step == .download && pack.text == L("需下载语言包", "Language Download Needed"), pack.text)
     precondition(status(readiness: .downloading(percent: 40)).tone == .working)
     precondition(status(readiness: .unsupported).step == .show(.recognition))
     // The note about login and the menu bar shows once, after what still needs doing.
@@ -1923,12 +1927,20 @@ enum UIProperties {
 
     // Cloud usage names the cost, local usage only the minutes.
     let doubao = ServiceChoice.engine("doubao")!
-    let used = DictationUsage.speech(doubao, ms: 42 * 60_000 + 18_000)
+    let used = DictationUsage.speech(doubao, model: "", ms: 42 * 60_000 + 18_000)
     precondition(used.contains(L("42 分钟", "42 min")) && used.contains("¥0.70"), used)
-    precondition(DictationUsage.speech(doubao, ms: 0).contains(doubao.priceLabel))
-    let apple = DictationUsage.speech(ServiceChoice.engine("apple")!, ms: 120_000)
+    precondition(DictationUsage.speech(doubao, model: "", ms: 0).contains(doubao.priceLabel))
+    let apple = DictationUsage.speech(ServiceChoice.engine("apple")!, model: "", ms: 120_000)
     precondition(apple.contains(L("2.0 分钟", "2.0 min")) && !apple.contains("·"), apple)
-    precondition(DictationUsage.speech(ServiceChoice.engine("siliconflow")!, ms: 60_000).contains(L("免费", "Free")))
+    precondition(DictationUsage.speech(ServiceChoice.engine("siliconflow")!, model: "x", ms: 60_000).contains(L("免费", "Free")))
+    // Groq and OpenAI cost what the model costs. A model without a known price shows minutes only.
+    let groq = ServiceChoice.engine("groq")!
+    let hour = DictationUsage.speech(groq, model: "whisper-large-v3", ms: 60 * 60_000)
+    precondition(hour.contains("$0.11") && DictationUsage.speech(groq, model: "whisper-large-v3-turbo", ms: 60 * 60_000)
+      .contains("$0.04"), hour)
+    precondition(DictationUsage.speech(groq, model: "whisper-large-v3", ms: 0).contains(L("/分钟", "/min")))
+    let unknown = DictationUsage.speech(ServiceChoice.engine("openai")!, model: "whisper-1", ms: 60_000)
+    precondition(!unknown.contains("·") && !unknown.contains(L("免费", "Free")), unknown)
     precondition(DictationUsage.polish(calls: 120).contains("120"))
     // Chinese puts a space before a Latin name and none before a Chinese one.
     precondition(DestinationLine.text("OpenAI (api.openai.com)")

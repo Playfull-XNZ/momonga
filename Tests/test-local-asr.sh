@@ -38,6 +38,9 @@ if scenario == 'no-read':
 for line in sys.stdin:
     if scenario == 'no-response':
         block()
+    if scenario == 'keys':
+        print(json.dumps({"text": " ".join(sorted(json.loads(line)))}), flush=True)
+        continue
     print(json.dumps({"text": scenario if scenario.startswith("replacement-") else "ready"}), flush=True)
 PY
 "$python" -I -S Tests/WorkerProperties.py "$root"

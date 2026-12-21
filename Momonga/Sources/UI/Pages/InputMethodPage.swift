@@ -571,7 +571,7 @@ private struct SchemeComparison: View {
     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
       GridRow {
         Text(L("万象", "Wanxiang")).font(.rowTitle.weight(.medium))
-        Text(L("会学习上下文，词库每日更新", "Learns from context, updated daily"))
+        Text(L("词库更全，更新更勤", "Larger dictionary, updated more often"))
           .font(.rowTitle)
           .foregroundStyle(.secondary)
       }

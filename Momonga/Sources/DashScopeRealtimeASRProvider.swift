@@ -36,7 +36,7 @@ final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unche
       throw NSError(
         domain: "DashScopeASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写阿里云百炼 API Key。", "Enter your Alibaba DashScope API Key under Speech Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中填写阿里云百炼 API Key。", "Enter your Alibaba DashScope API Key in Settings › Dictation › Recognition first.")]
       )
     }
 
@@ -50,7 +50,7 @@ final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unche
       throw NSError(
         domain: "DashScopeASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写阿里云百炼模型名称。", "Enter an Alibaba DashScope model name under Speech Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中填写阿里云百炼模型名称。", "Enter an Alibaba DashScope model name in Settings › Dictation › Recognition first.")]
       )
     }
     if model.lowercased().contains("qwen3-asr") {

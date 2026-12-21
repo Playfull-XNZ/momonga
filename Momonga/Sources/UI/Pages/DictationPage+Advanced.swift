@@ -24,10 +24,13 @@ struct DictationAdvanced: View {
 private struct InsertOptions: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var lifecycle = AppLifecycle.shared
+  // Observed so the row follows Apple standing in for a local model until it's downloaded.
+  @ObservedObject private var models = QwenLocalModelManager.shared
+  @ObservedObject private var apple = AppleSpeechModelManager.shared
 
   var body: some View {
     let s = coordinator.settings
-    let streaming = s.asrProvider.isStreaming
+    let streaming = coordinator.effectiveEngine.isStreaming
     let live = streaming && s.inlineLivePreview
     FormSection(L("填入与浮窗", "Inserting and Overlay")) {
       Card {
@@ -276,7 +279,6 @@ private struct LocalModelOptions: View {
             isInstallingThis: models.activeInstallModelID == option.id,
             isUninstallingThis: models.isUninstalling(option.id),
             isBusyElsewhere: models.activeInstallModelID != nil && models.activeInstallModelID != option.id,
-            installPhase: models.installPhase,
             installProgress: models.installProgress,
             onSelect: {
               guard !busy, models.isInstalled(option.id) else { return }

@@ -10,7 +10,12 @@ import os
 final class DictationCoordinator: ObservableObject {
   lazy var profileSync = ProfileSyncService(owner: self, manager: rimeConfig)
   @Published var settings: AppSettings {
-    didSet { if oldValue.personalTerms != settings.personalTerms { profileSync.localChange() } }
+    didSet {
+      if oldValue.personalTerms != settings.personalTerms { profileSync.localChange() }
+      if oldValue.qwenIdleUnloadMinutes != settings.qwenIdleUnloadMinutes {
+        QwenMLXWorkerManager.shared.setIdleMinutes(settings.qwenIdleUnloadMinutes)
+      }
+    }
   }
   @Published var history: [DictationRecord]
   @Published private(set) var hasHistoryCopies = false
@@ -645,6 +650,8 @@ final class DictationCoordinator: ObservableObject {
     requestConsent.revoke(vocabulary: true, polish: true)
     termSync = nil
     settings = loaded
+    // Typing gets the loaded words too. A file that already has them is left as it is.
+    enqueueTerms(settings.personalTerms)
     if !loaded.dictationEnabled {
       QwenMLXWorkerManager.shared.unloadNow()
     }

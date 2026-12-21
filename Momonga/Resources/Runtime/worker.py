@@ -136,7 +136,6 @@ for raw in sys.stdin:
                     audio_input,
                     path_or_hf_repo=model_path,
                     initial_prompt=req.get("context") or None,
-                    language=req.get("language") or None,
                 )
             txt = res.get("text", "") if isinstance(res, dict) else str(res)
         emit({"text": txt})

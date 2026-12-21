@@ -804,10 +804,29 @@ enum UninstallChecks {
         precondition(left.allSatisfy { !$0.lowercased().contains("momonga") }, "\(left)")
       }
     }
+    // Squirrel shares the typing folder under any name: it is found by its bundle identifier in
+    // the user's or the system's Input Methods folder. A test folder stands in for /Library.
+    let system = root.appendingPathComponent("squirrel-system")
+    func shared(_ home: URL) -> Bool {
+      Uninstaller(home: home, app: root, temporary: root, system: Recorder().system(trashTo: root),
+                  systemLibrary: system).squirrelInstalled
+    }
+    func app(_ library: URL, _ name: String, id: String) throws {
+      let contents = library.appendingPathComponent("Input Methods/\(name)/Contents")
+      try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+      try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id], format: .xml, options: 0)
+        .write(to: contents.appendingPathComponent("Info.plist"))
+    }
     let home = root.appendingPathComponent("squirrel")
-    precondition(!Uninstaller.squirrelInstalled(home: home) || fm.fileExists(atPath: "/Library/Input Methods/Squirrel.app"))
-    try fm.createDirectory(at: home.appendingPathComponent("Library/Input Methods/Squirrel.app"), withIntermediateDirectories: true)
-    precondition(Uninstaller.squirrelInstalled(home: home))
+    precondition(!shared(home))
+    try app(home.appendingPathComponent("Library"), "Squirrel.app", id: "com.example.other")
+    precondition(!shared(home), "Another app named Squirrel.app counted as Squirrel")
+    try app(home.appendingPathComponent("Library"), "鼠鬚管.app", id: "im.rime.inputmethod.Squirrel")
+    precondition(shared(home), "Renamed Squirrel was not treated as sharing the typing folder")
+    let other = root.appendingPathComponent("squirrel-other")
+    precondition(!shared(other))
+    try app(system, "Squirrel 1.0.app", id: "im.rime.inputmethod.Squirrel")
+    precondition(shared(other), "Squirrel in the system folder was missed")
     print("Uninstall: 1.3.9 and 1.4.1 installs removed; Squirrel, iCloud and other apps left alone")
   }
 

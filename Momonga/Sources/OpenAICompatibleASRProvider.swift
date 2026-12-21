@@ -29,7 +29,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       throw NSError(
         domain: "OpenAICompatibleASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写模型名称。", "Enter a model name under Speech Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中填写模型名称。", "Enter a model name in Settings › Dictation › Recognition first.")]
       )
     }
 
@@ -38,8 +38,8 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
         domain: "OpenAICompatibleASR",
         code: -3,
         userInfo: [NSLocalizedDescriptionKey: L(
-          "请先在“语音识别”中填写 \(settings.openAIASRPreset.shortName) API Key。",
-          "Enter your \(settings.openAIASRPreset.shortName) API Key under Speech Recognition first."
+          "请先在“设置 › 听写 › 识别”中填写 \(settings.openAIASRPreset.shortName) API Key。",
+          "Enter your \(settings.openAIASRPreset.shortName) API Key in Settings › Dictation › Recognition first."
         )]
       )
     }
@@ -88,7 +88,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       throw NSError(
         domain: "OpenAICompatibleASR",
         code: -2,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写模型名称。", "Enter a model name under Speech Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中填写模型名称。", "Enter a model name in Settings › Dictation › Recognition first.")]
       )
     }
 
@@ -191,7 +191,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       throw NSError(
         domain: "OpenAICompatibleASR",
         code: -1,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中填写接口地址。", "Enter an endpoint URL under Speech Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中填写接口地址。", "Enter an endpoint URL in Settings › Dictation › Recognition first.")]
       )
     }
     let endpointString: String

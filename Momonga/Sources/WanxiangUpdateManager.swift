@@ -293,10 +293,6 @@ final class WanxiangUpdateManager: ObservableObject {
     return list
   }
 
-  var hasAnyAvailableUpdate: Bool {
-    !availableUpdateKinds.isEmpty
-  }
-
   // MARK: - Automatic Background Check (24h throttle)
 
   /// Evaluates keyboard/modifier idle duration without requiring Input Monitoring or Accessibility permissions.

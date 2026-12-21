@@ -103,7 +103,7 @@ enum LocalASRRuntime {
   }
 
   static var invalid: NSError {
-    UpdateArchive.error(L("本地模型或运行环境校验失败，请重新安装", "Local model or runtime verification failed. Reinstall the model."))
+    UpdateArchive.error(L("本机模型或运行环境校验失败，请重新安装", "On-device model or runtime verification failed. Reinstall the model."))
   }
 
   static var unreachable: NSError {
@@ -255,7 +255,6 @@ final class QwenLocalModelManager: ObservableObject {
   @Published private(set) var totalDiskBytes: Int64 = 0
   @Published private(set) var workerLoaded: Bool = false
   @Published private(set) var activeInstallModelID: String? = nil
-  @Published private(set) var installPhase: String = ""
   @Published private(set) var installProgress: Double? = nil
   @Published private(set) var uninstallingModelIDs: Set<String> = []
   @Published var lastError: (modelID: String, message: String)? = nil
@@ -426,7 +425,6 @@ final class QwenLocalModelManager: ObservableObject {
     let runID = UUID()
     activeInstallRunID = runID
     activeInstallModelID = modelID
-    installPhase = L("准备安装…", "Preparing install…")
     installProgress = nil
 
     installTask = Task { [weak self] in
@@ -454,7 +452,6 @@ final class QwenLocalModelManager: ObservableObject {
   private func finishInstall() {
     activeInstallRunID = nil
     activeInstallModelID = nil
-    installPhase = ""
     installProgress = nil
     installTask = nil
     refresh()
@@ -547,7 +544,6 @@ final class QwenLocalModelManager: ObservableObject {
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
 
-    installPhase = L("校验模型…", "Verifying model…")
     installProgress = nil
     if LocalASRRuntime.directory(final) {
       do {
@@ -583,7 +579,6 @@ final class QwenLocalModelManager: ObservableObject {
       else { throw LocalASRRuntime.invalid }
       let base = completed
       while true {
-        let source = fromMirror ? "ModelScope" : "Hugging Face"
         do {
           try await download(fromMirror ? mirror : primary, staging.appendingPathComponent(file.path), file.size) {
             [weak self] written, _ in
@@ -591,10 +586,6 @@ final class QwenLocalModelManager: ObservableObject {
               guard let self, self.activeInstallRunID == runID else { return }
               let current = base + written
               self.installProgress = min(0.99, Double(current) / Double(totalBytes))
-              self.installPhase = L(
-                "从 \(source) 下载模型 · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))",
-                "Downloading model from \(source) · \(Self.formatBytes(current)) / \(Self.formatBytes(totalBytes))"
-              )
             }
           }
           break
@@ -610,7 +601,6 @@ final class QwenLocalModelManager: ObservableObject {
     }
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
-    installPhase = L("校验模型…", "Verifying model…")
     try await model.verifyAndMark(staging)
     try Task.checkCancellation()
     guard activeInstallRunID == runID else { throw CancellationError() }
@@ -639,18 +629,16 @@ final class QwenLocalModelManager: ObservableObject {
     env["UV_NO_CONFIG"] = "1"
     env["UV_NO_PROGRESS"] = "1"
     let python = staging.appendingPathComponent("bin/python")
-    installPhase = L("配置本地运行环境…", "Setting up local runtime…")
     installProgress = nil
     try await runSubprocess(
       executable: uv,
       arguments: ["venv", "--no-config", "--managed-python", "--relocatable", "--python", LocalASRRuntime.python, staging.path],
       environment: env,
-      errorPrefix: L("配置本地运行环境失败", "Failed to set up local runtime"),
+      errorPrefix: L("配置本机运行环境失败", "Failed to set up on-device runtime"),
       runID: runID
     )
     try Task.checkCancellation()
     guard managedPython(python) else { throw LocalASRRuntime.invalid }
-    installPhase = L("安装推理组件…", "Installing inference packages…")
     try await runSubprocess(
       executable: uv,
       arguments: ["pip", "install", "--no-config", "--python", python.path, "--require-hashes",
@@ -659,7 +647,6 @@ final class QwenLocalModelManager: ObservableObject {
       runID: runID
     )
     try Task.checkCancellation()
-    installPhase = L("验证运行环境…", "Verifying runtime…")
     try await runSubprocess(
       executable: python.path, arguments: ["-I", "-c", "\(family.importCheck); print(mx.default_device())"],
       environment: env, errorPrefix: L("运行环境验证失败", "Runtime verification failed"),
@@ -676,7 +663,6 @@ final class QwenLocalModelManager: ObservableObject {
     if fm.isExecutableFile(atPath: uvBinaryURL.path), (try? LocalASRRuntime.verifyUV(uvBinaryURL)) != nil {
       return uvBinaryURL.path
     }
-    installPhase = L("下载独立环境管理工具…", "Downloading runtime manager…")
     installProgress = 0
     let base = "https://github.com/astral-sh/uv/releases/download/\(LocalASRRuntime.uvVersion)"
     let package = "uv-aarch64-apple-darwin"
@@ -1124,7 +1110,7 @@ final class LocalASRRequest: @unchecked Sendable {
       try check()
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       if remaining <= 0 {
-        throw UpdateArchive.error(L("本地模型响应超时，请重试", "The local model timed out. Please try again."))
+        throw UpdateArchive.error(L("本机模型响应超时，请重试", "The on-device model timed out. Please try again."))
       }
       let status = poll(&descriptor, 1, max(1, Int32(min(50, remaining * 1000))))
       if status == 0 || (status < 0 && errno == EINTR) { continue }
@@ -1149,7 +1135,7 @@ final class LocalASRWorker {
   var processHandle: Process { process }
 
   static var exited: NSError {
-    UpdateArchive.error(L("本地模型进程意外退出，请重试", "The local model stopped unexpectedly. Please try again."))
+    UpdateArchive.error(L("本机模型进程意外退出，请重试", "The on-device model stopped unexpectedly. Please try again."))
   }
 
   init(python: String, script: URL, path: String, family: LocalMLXFamily,
@@ -1200,10 +1186,10 @@ final class LocalASRWorker {
     }
   }
 
-  func transcribe(_ file: URL, context: String, language: String = "", request: LocalASRRequest,
+  func transcribe(_ file: URL, context: String, request: LocalASRRequest,
                   timeout: TimeInterval = 120) throws -> String {
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
-    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context, "language": language])
+    var message = try JSONSerialization.data(withJSONObject: ["audio": file.path, "context": context])
     message.append(10)
     try message.withUnsafeBytes { raw in
       var offset = 0
@@ -1324,6 +1310,14 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
     }
   }
 
+  /// Applies a new idle time to a loaded model at once instead of after the next dictation.
+  func setIdleMinutes(_ minutes: Int) {
+    queue.async { [self] in
+      guard worker?.running == true else { return }
+      armIdleTimer(minutes)
+    }
+  }
+
   func transcribe(wavURL: URL, settings: AppSettings, request: LocalASRRequest) async throws -> String {
     guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     let id = settings.qwenModelID
@@ -1354,17 +1348,14 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
 
     let terms = settings.dictationTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
     let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
-    // Whisper guesses the language from the first seconds otherwise; Qwen3-ASR detects it per word.
-    let language = family == .mlxWhisper ? settings.localSpeechLanguage : ""
 
     return try await transcribeInstalled(wavURL: wavURL, model: model, path: path, python: python, family: family,
-                                         context: context, language: language, idleMinutes: settings.qwenIdleUnloadMinutes,
-                                         request: request)
+                                         context: context, idleMinutes: settings.qwenIdleUnloadMinutes, request: request)
   }
 
   private func transcribeInstalled(
     wavURL: URL, model: LocalASRModel, path: String, python: String, family: LocalMLXFamily,
-    context: String, language: String = "", idleMinutes: Int, request: LocalASRRequest,
+    context: String, idleMinutes: Int, request: LocalASRRequest,
     script: @escaping @Sendable () throws -> URL = { try LocalASRRuntime.resource("worker.py") }
   ) async throws -> String {
     let requestID = ObjectIdentifier(request)
@@ -1414,12 +1405,8 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
             DispatchQueue.main.async { QwenLocalModelManager.shared.setWorkerLoaded(true) }
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
-          let text = try worker.transcribe(wavURL, context: context, language: language, request: request)
-          if idleMinutes > 0 {
-            let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
-            self.idleTimer = idle
-            self.queue.asyncAfter(deadline: .now() + Double(min(1440, idleMinutes)) * 60, execute: idle)
-          }
+          let text = try worker.transcribe(wavURL, context: context, request: request)
+          self.armIdleTimer(idleMinutes)
           cont.resume(returning: text)
         } catch {
           self.terminateLocked()
@@ -1427,6 +1414,16 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
         }
       }
     }
+  }
+
+  /// Releases the model after `minutes` without dictation, replacing any earlier timer. 0 keeps it.
+  private func armIdleTimer(_ minutes: Int) {
+    idleTimer?.cancel()
+    idleTimer = nil
+    guard minutes > 0 else { return }
+    let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
+    idleTimer = idle
+    queue.asyncAfter(deadline: .now() + Double(min(1440, minutes)) * 60, execute: idle)
   }
 
   private func terminateLocked() {
@@ -1461,7 +1458,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     // Fail fast before recording if user has not explicitly installed the local model.
     let modelID = settings.qwenModelID
-    let displayTitle = QwenModelOption.option(for: modelID)?.title ?? L("本地模型", "Local Model")
+    let displayTitle = QwenModelOption.option(for: modelID)?.title ?? L("本机模型", "On-Device Model")
     let installed = await MainActor.run {
       let mgr = QwenLocalModelManager.shared
       return mgr.isInstalled(modelID)
@@ -1470,7 +1467,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
       throw NSError(
         domain: "QwenMLX",
         code: -10,
-        userInfo: [NSLocalizedDescriptionKey: L("请先在“语音识别”中安装 \(displayTitle)。", "Install \(displayTitle) under Speech Recognition first.")]
+        userInfo: [NSLocalizedDescriptionKey: L("请先在“设置 › 听写 › 识别”中安装 \(displayTitle)。", "Install \(displayTitle) in Settings › Dictation › Recognition first.")]
       )
     }
     try request.check()

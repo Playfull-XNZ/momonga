@@ -59,6 +59,7 @@ struct LocalASRTests {
     try await QwenLocalModelManager.checkSubprocessCancellation(root: root)
     try await QwenLocalModelManager.checkDownloads(root: root, python: python)
     try await QwenMLXWorkerManager.checkReplacements(root: root, python: python, script: script, model: pinned)
+    try await QwenMLXWorkerManager.checkIdleTime(root: root, python: python, script: script, model: pinned)
     try QwenMLXWorkerManager.checkShutdown(python: python, script: script)
     let large = root.appendingPathComponent("hash-test")
     try Data(repeating: 0, count: 3 << 20).write(to: large)
@@ -110,15 +111,21 @@ struct LocalASRTests {
       precondition(result == "ready")
     }
     normal.stop()
+    // The request names the audio and the personal words, never a language: Whisper detects it.
+    let keys = try LocalASRWorker(python: python, script: script, path: "keys", family: .mlxWhisper,
+                                  request: LocalASRRequest(), timeout: 3)
+    let sent = try keys.transcribe(wave, context: "test", request: LocalASRRequest())
+    precondition(sent == "audio context", sent)
+    keys.stop()
     let syncStop = try worker("no-response")
     syncStop.stopSynchronously(timeout: 0.2)
     precondition(!syncStop.running)
-    let workers = [stuck, blockedWriter, waiting, normal]
+    let workers = [stuck, blockedWriter, waiting, normal, keys]
     let stopDeadline = ProcessInfo.processInfo.systemUptime + 3.0
     while workers.contains(where: \.running) && ProcessInfo.processInfo.systemUptime < stopDeadline {
       try await Task.sleep(for: .milliseconds(25))
     }
-    precondition(!stuck.running && !blockedWriter.running && !waiting.running && !normal.running)
+    precondition(workers.allSatisfy { !$0.running })
     precondition(ProcessInfo.processInfo.systemUptime - start < 15)
     print("Local ASR worker timeouts, cancellation, synchronous stop, restart and reuse passed")
   }

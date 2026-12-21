@@ -22,7 +22,7 @@ def run_worker(root, family, legacy):
         if audio == "error":
             raise ValueError("test transcription error")
         if family == "mlxWhisper":
-            return {"text": f'{options["initial_prompt"]} | {options.get("language")}'}
+            return {"text": f'{options["initial_prompt"]} | {options.get("language", "detected")}'}
         return options["context"]
 
     options = {"metal": types.SimpleNamespace(clear_cache=clear)} if legacy else {"clear_cache": clear}
@@ -47,12 +47,13 @@ def check(root):
                                     input="\n".join(requests), capture_output=True, timeout=8, check=True, text=True)
             outputs = [json.loads(line) for line in result.stdout.splitlines()]
             assert outputs[0] == {"ready": True} and len(outputs) == 1 + len(requests)
-            # Whisper is told the spoken language; Qwen3-ASR detects it itself.
-            expected = "中文 2D | zh" if family == "mlxWhisper" else "中文 2D"
+            # Neither model is told the language, even by a request that names one: Whisper
+            # detects it from the audio, so English stays English, and Qwen3-ASR per word.
+            expected = "中文 2D | detected" if family == "mlxWhisper" else "中文 2D"
             for n, response in enumerate(outputs[1:]):
                 assert response == {"text": expected} if n % 3 == 0 else "error" in response
             assert result.stderr.splitlines() == ["release"] * (1 + len(requests))
-    print("MLX worker passed the spoken language and cleared cache after load, transcription, parse errors and inference errors")
+    print("MLX worker let Whisper detect the language and cleared cache after load, transcription, parse errors and inference errors")
 
 
 if len(sys.argv) == 2:

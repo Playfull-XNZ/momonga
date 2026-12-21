@@ -170,7 +170,9 @@ struct DictationStatus: Equatable {
       return DictationStatus(tone: .attention, text: readiness.message, step: .signIn,
                              stepTitle: L("使用 ChatGPT 继续", "Continue with ChatGPT"))
     case .needsDownload(let size):
-      let text = (download ?? size).map { L("需下载模型（\($0)）", "Model Download Needed (\($0))") } ?? readiness.message
+      // No size means Apple's language pack is missing, so the local model's total doesn't apply.
+      let text = size.map { download ?? $0 }.map { L("需下载模型（\($0)）", "Model Download Needed (\($0))") }
+        ?? readiness.message
       return DictationStatus(tone: .attention, text: text, step: .download, stepTitle: L("下载", "Download"))
     case .unsupported:
       return DictationStatus(tone: .attention, text: readiness.message, step: .show(.recognition),

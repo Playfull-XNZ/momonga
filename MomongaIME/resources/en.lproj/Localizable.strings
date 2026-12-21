@@ -6,4 +6,4 @@
 "deploy_start" = "Reloading Momonga…";
 "deploy_update" = "Updating the input method…";
 "deploy_success" = "Momonga is ready.";
-"deploy_failure" = "Couldn’t apply changes. Choose Reload in the input menu to try again.";
+"deploy_failure" = "Couldn’t apply changes. Choose Reload Input Method in Momonga Settings › Input › Advanced to try again.";

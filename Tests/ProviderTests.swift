@@ -105,13 +105,6 @@ enum ProviderTests {
     lanPolish.polishMode = .light
     precondition(!lanPolish.isLocalPolish && lanPolish.transcriptDestination.contains("192.168.1.20"))
 
-    // Local Whisper is told the language set for local speech.
-    for (locale, language) in [("zh_CN", "zh"), ("zh_HK", "zh"), ("en_US", "en"), ("", "zh")] {
-      var s = AppSettings()
-      s.appleSpeechLocale = locale
-      precondition(s.localSpeechLanguage == language)
-    }
-
     // An empty final from Doubao keeps the text already recognized; a silent session stays empty.
     let doubao = DoubaoASRSession(settings: AppSettings(), credential: { _ in "" })
     doubao.parseResponseJSON(Data(#"{"result":{"text":"二 D"}}"#.utf8), isLastPacket: false)
@@ -157,7 +150,7 @@ enum ProviderTests {
       var s = AppSettings()
       s.chooseEngine(choice.id)
       precondition(s.engineChoice == choice, choice.id)
-      precondition((choice.group == .cloud) == (choice.price != nil && choice.billingURL != nil), choice.id)
+      precondition((choice.group == .cloud) == (s.speechPrice != nil && choice.billingURL != nil), choice.id)
       precondition(choice.group != .local || (choice.priceLabel == L("免费", "Free") && s.usesLocalRecognition))
     }
     for choice in ServiceChoice.polishServices {
@@ -185,10 +178,31 @@ enum ProviderTests {
     let mainLocal = ServiceChoice.engines.filter { $0.group == .local && !$0.isAdvanced }
     precondition(mainLocal.map(\.id) == ["apple", ServiceChoice.recommendedModelID] && mainLocal[1].isRecommended)
     precondition(ServiceChoice.engines.filter(\.isAdvanced).count == QwenModelOption.catalog.count - 1)
+    // History rows and the overlay call Apple's speech what the engine menu does.
+    var apple = AppSettings()
+    apple.chooseEngine("apple")
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      precondition(apple.activeASRDisplayName == apple.engineChoice.name, apple.activeASRDisplayName)
+    }
+    L10n.shared.apply(preference: saved)
     precondition(ServiceChoice.polishService("chatgpt")?.zh == "使用 ChatGPT 继续"
                  && ServiceChoice.polishService("chatgpt")?.en == "Continue with ChatGPT")
     precondition(ServiceChoice.engine("doubao")?.priceLabel == L("约 ¥0.017/分钟", "~¥0.017/min"))
     precondition(ServiceChoice.engine("custom")?.priceLabel == "" && ServiceChoice.engine("siliconflow")?.priceLabel == L("免费", "Free"))
+    // Groq and OpenAI are priced by model, and a model without a known price has none.
+    func price(_ id: String, _ model: String) -> ServiceChoice.Price? { ServiceChoice.engine(id)!.price(model: model) }
+    let usd = ServiceChoice.Price.Currency.usd
+    precondition(price("groq", "whisper-large-v3") == ServiceChoice.Price(perMinute: 0.111 / 60, currency: usd))
+    precondition(price("groq", " whisper-large-v3-turbo ") == ServiceChoice.Price(perMinute: 0.04 / 60, currency: usd))
+    precondition(price("openai", "gpt-4o-transcribe") == ServiceChoice.Price(perMinute: 0.006, currency: usd))
+    precondition(price("openai", "gpt-4o-mini-transcribe") == ServiceChoice.Price(perMinute: 0.003, currency: usd))
+    precondition(price("openai", "whisper-1") == nil && price("groq", "") == nil && price("groq", "distil-whisper") == nil)
+    // The other services keep one price whatever the model.
+    precondition(price("doubao", "any") == ServiceChoice.engine("doubao")!.price && price("doubao", "any") != nil)
+    precondition(price("siliconflow", "TeleAI/TeleSpeechASR")?.perMinute == 0 && price("dashscope-qwen", "x") != nil)
+    precondition(price("apple", "") == nil && price("custom", "whisper-1") == nil)
     var switching = AppSettings()
     switching.chooseEngine("groq")
     switching.openAIASRBaseURL = "https://proxy.example.test/v1"
@@ -237,6 +251,10 @@ enum ProviderTests {
         precondition(engine == (!model && apple ? .appleSpeech : .qwenMLX))
       }
     }
+    // While Apple stands in, words show as they're heard, though the chosen engine doesn't stream:
+    // the live text row follows the engine that runs, as the session does.
+    precondition(!qwen.asrProvider.isStreaming
+      && qwen.effectiveEngine(modelReady: { _ in false }, appleReady: { _ in true }).isStreaming)
     for kind in ASRProviderKind.allCases where kind != .qwenMLX {
       var other = qwen
       other.asrProvider = kind
