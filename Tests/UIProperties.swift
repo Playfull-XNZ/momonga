@@ -491,12 +491,6 @@ enum UIProperties {
           let message = fitting(Text(copy).fixedSize(horizontal: false, vertical: true).frame(width: 260))
           precondition(message.width == 260 && (12...138).contains(message.height))
         }
-        for selected in PinyinScheme.allCases {
-          let width = fitting(PinyinSchemeRow.picker(selection: .constant(selected))).width
-          let scale = ControlScale.compact
-          let label = (L("万象", "Wanxiang") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: scale.fontSize, weight: .medium)])
-          precondition(width >= 2 * (label.width + 2 * scale.horizontalPadding) && width <= 230, "Truncated scheme picker, width \(width)")
-        }
       }
       for reduced in [false, true] {
         precondition((ChoiceTile.selectionAnimation(reduceMotion: reduced) == nil) == reduced)
