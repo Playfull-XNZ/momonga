@@ -68,10 +68,6 @@ final class PinyinPackageDownloads {
     jobs.removeValue(forKey: scheme)?.task.cancel()
   }
 
-  func cancelAll() {
-    for scheme in PinyinScheme.allCases { cancel(scheme) }
-  }
-
   private func download(_ scheme: PinyinScheme) async throws -> Packages {
     let packages = try await retry { try await assets(scheme) }
     try Task.checkCancellation()

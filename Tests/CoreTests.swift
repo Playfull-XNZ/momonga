@@ -107,8 +107,6 @@ enum CoreTests {
     }
     let demo = DictationDemo()
     precondition(demo.step == 0 && demo.elapsed == 0 && demo.partial.isEmpty)
-    await demo.play(reduceMotion: true)
-    precondition(!demo.playing && demo.elapsed == DictationDemo.seconds && demo.partial == DictationDemo.text)
     let readme = try! String(contentsOfFile: "README.md", encoding: .utf8)
     precondition(readme.contains(DictationDemo.text))
     for (index, part) in DictationDemo.partials.enumerated() {

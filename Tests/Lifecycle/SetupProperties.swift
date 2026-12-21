@@ -150,7 +150,7 @@ enum SetupProperties {
       precondition(setup.phase == .delayed && setup.phase.canRetry)
       return .pending
     }, hintDelay: .zero, resume: resume)
-    precondition(setup.busy && setup.phase == .preparing && setup.message != nil && resumed == 0)
+    precondition(setup.busy && setup.phase == .preparing && setup.phase.message != nil && resumed == 0)
     precondition(setup.start(retry: true, state: state, prepare: { fatalError() }) == nil)
     await first?.value
     precondition(!setup.busy && setup.phase == .pending && requests == 1 && resumed == 0 && selections == 1)
@@ -186,7 +186,7 @@ enum SetupProperties {
       let failed = setup.start(retry: true, state: state, prepare: prepare, enable: { _, _ in outcome }, resume: resume)
       await failed?.value
       precondition(setup.phase == (outcome == .notRegistered ? .notRegistered : outcome == .rejected ? .rejected : .pending))
-      precondition(setup.phase.canRetry && !setup.busy && resumed == 2 && setup.message != nil)
+      precondition(setup.phase.canRetry && !setup.busy && resumed == 2 && setup.phase.message != nil)
     }
     for (failure, reason) in [(ReleaseVerifier.rejected("test"), InputMethodSetup.Phase.Failure.package), (POSIXError(.EACCES) as NSError, .storage)] {
       await setup.start(retry: true, state: state, prepare: { throw failure },
@@ -198,9 +198,9 @@ enum SetupProperties {
     precondition(setup.reconcile(state: { .ready }) == nil && setup.phase == .failed(.installed) && resumed == 2)
     let priorLanguage: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
     L10n.shared.apply(preference: .zhHans)
-    let chineseFailure = setup.message
+    let chineseFailure = setup.phase.message
     L10n.shared.apply(preference: .en)
-    precondition(chineseFailure?.contains("验证") == true && setup.message?.contains("signature") == true)
+    precondition(chineseFailure?.contains("验证") == true && setup.phase.message?.contains("signature") == true)
     L10n.shared.apply(preference: priorLanguage)
     await setup.start(retry: true, state: state, prepare: { throw InputMethodInstaller.PreparationError.registration },
                       enable: { _, _ in fatalError() }, resume: resume)?.value

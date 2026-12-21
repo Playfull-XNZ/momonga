@@ -91,17 +91,6 @@ final class DictationDemo {
     self.step = step
     if playing { wave.inputLevel = [0.62, 0.97, 0.54, 0.35, 0.8, 0.24, 0.91][step % 7] }
   }
-
-  func play(reduceMotion: Bool) async {
-    let count = Self.partials.count
-    guard !reduceMotion else { show(step: count); return }
-    let start = ContinuousClock.now
-    for index in 0...count {
-      do { try await Task.sleep(until: start + .seconds(Self.seconds) * index / count, clock: .continuous) }
-      catch { return }
-      show(step: index)
-    }
-  }
 }
 
 struct VoicePillPreview: View {
