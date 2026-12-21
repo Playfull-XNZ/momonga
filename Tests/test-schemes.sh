@@ -10,6 +10,37 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
 MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
 assets="$(cd "$assets" && pwd -P)"
+
+# With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
+# 0819fe8), apart from one line in 万象's file that leaves out its typo rules while 拼音容错 is
+# off. Every file counts by content; the record of 万象's files lists them in any order.
+fix=$(cat <<'YAML'
+  speller/algebra: {__patch: ['wanxiang_algebra:/base/全拼', {'@24': 'erase/^$/', __append: ['derive/(.+)(\d)/$1/']}]}
+YAML
+)
+manifest() {
+  (
+    cd "$1"
+    find . -type f ! -name .momonga-wanxiang-files.json ! -name wanxiang.custom.yaml -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256
+    if [[ -f .momonga-wanxiang-files.json ]]; then
+      echo "$(plutil -convert xml1 -o - .momonga-wanxiang-files.json | shasum -a 256 | cut -c1-64)  ./.momonga-wanxiang-files.json"
+    fi
+    if [[ -f wanxiang.custom.yaml ]]; then
+      echo "$(grep -vxF -e "$fix" wanxiang.custom.yaml | shasum -a 256 | cut -c1-64)  ./wanxiang.custom.yaml"
+    fi
+  )
+}
+[[ "$(grep -cxF -e "$fix" "$work/new/new-base/wanxiang.custom.yaml")" == 1 ]]
+for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6f6fcdc0 \
+              new-ice:90a599d7ed0d3463e7de03b61ebda3e6cbdf3ae9372cca4ce0959c6a108ebf2a \
+              new-bundled:9c584c9a60482739a228ff7ac7783f8d23e2cf0f2f137e54e95b27267822cc75; do
+  if [[ "$(manifest "$work/new/${pinned%%:*}" | shasum -a 256 | cut -c1-64)" != "${pinned#*:}" ]]; then
+    echo "${pinned%%:*} differs from a new install before 双拼:" >&2
+    manifest "$work/new/${pinned%%:*}" >&2
+    exit 1
+  fi
+done
+echo "New installs: as before 双拼"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
 for probe in schemes defaults spelling; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
@@ -29,6 +60,21 @@ swiftc -parse-as-library -lz -larchive \
     echo "New install: ${root#*:}"
     (cd "${root%%:*}-run" && "$work/defaults" "${root#*:}") 2>"$work/log/defaults" || { cat "$work/log/defaults" >&2; exit 1; }
   done
+  # Deployed, the one line changes only 万象's spelling rules: the rule that drops tones moves
+  # after its typo rules, so they match nothing.
+  cp -Rp new-base-run before-run
+  grep -vxF -e "$fix" new-base-run/user/wanxiang.custom.yaml > before-run/user/wanxiang.custom.yaml
+  touch -t 203001010000 before-run/user/wanxiang.custom.yaml
+  (cd before-run && "$work/spelling" wanxiang hoa+好) >/dev/null 2>"$work/log/spelling" || { cat "$work/log/spelling" >&2; exit 1; }
+  diff <(ls before-run/user/build) <(ls new-base-run/user/build)
+  for file in new-base-run/user/build/*; do
+    case "${file##*/}" in
+      wanxiang.schema.yaml | wanxiang.prism.bin | *.userdb) ;;
+      *) cmp "$file" "before-run/user/build/${file##*/}" ;;
+    esac
+  done
+  echo "万象 deployed: $("$work/fuzzy" compiled before-run/user/build/wanxiang.schema.yaml new-base-run/user/build/wanxiang.schema.yaml)"
+  rm -rf before-run
 )
 
 # 拼音容错 and 模糊音 in the real 词库, with the rules Momonga writes. Each change gets its
@@ -71,17 +117,109 @@ spell() {
 )
 (
   cd "$work/new/new-base-run"
-  patch=user/wanxiang.custom.yaml
+  patch=user/wanxiang.custom.yaml algebra=user/wanxiang_algebra.yaml
   cp "$patch" "$patch.new"
-  # 万象's own spelling takes some swapped letters, such as hoa, with or without 拼音容错.
-  spell "万象, 拼音容错 off (new install)" wanxiang nihap-你好 hoa+好 sih zuh
-  { cat "$patch.new"; echo '  translator/enable_correction: true'; } > "$patch"
+  # V2-W5-1: 万象's own full-pinyin rules read swapped letters even with 拼音容错 off, so
+  # 「sih 似乎」 and 「zuh 组合」 gave shi and zhu there too. Off, Momonga leaves them out.
+  spell "万象, 拼音容错 off (new install)" wanxiang 'sih^似乎-是' 'zuh^组合-主' hoa-好 nihap-你好 'nihao^你好' 'zhongguo^中国'
+  "$work/fuzzy" apply wanxiang "$patch" correction algebra="$algebra"
   touch -t 203001010001 "$patch"
-  spell "万象, 拼音容错 on" wanxiang nihap+你好 hoa+好 sih zuh
-  cp "$patch.new" "$patch"
+  spell "万象, 拼音容错 on: upstream's rules" wanxiang nihap+你好 'hoa^好' 'sih^是' zuh+主
+  "$work/fuzzy" apply wanxiang "$patch" pairs=z,r algebra="$algebra"
   touch -t 203001010002 "$patch"
-  spell "万象, 拼音容错 off again" wanxiang nihap-你好
+  spell "万象, 拼音容错 off with z ↔ zh and r ↔ l" wanxiang nihap-你好 hoa-好 'sih^似乎' zongguo+中国 len+人
+  # Earlier versions have upstream's rules with 拼音容错 off. Momonga writes its own at its first
+  # start, and after an update for the rules it brings. 1.4.1's translator/enable_correction:
+  # true means 拼音容错 is on, which keeps upstream's rules.
+  grep -vxF -e "$fix" "$patch.new" > "$patch"
+  touch -t 203001010003 "$patch"
+  spell "万象, from an earlier version" wanxiang 'hoa^好' 'sih^是' zuh+主 nihap-你好
+  "$work/fuzzy" recompose "$patch" "$algebra"
+  cmp "$patch" "$patch.new"
+  { grep -vxF -e "$fix" "$patch.new"; echo '  translator/enable_correction: true'; } > "$patch"
+  cp "$patch" "$patch.on"
+  "$work/fuzzy" recompose "$patch" "$algebra"
+  cmp "$patch" "$patch.on"
+  # A release whose typo rules Momonga doesn't know keeps upstream's rules. 拼音容错 then only
+  # switches 万象's own correction.
+  cp "$algebra" "$algebra.new"
+  grep -vF -e 'derive/([tl])eng$/$1en/' "$algebra.new" > "$algebra"
+  cp "$patch.new" "$patch"
+  "$work/fuzzy" recompose "$patch" "$algebra"
+  ! grep -q 'speller/algebra:' "$patch"
+  touch -t 203001010004 "$patch" "$algebra"
+  spell "万象, other typo rules" wanxiang hoa+好 nihap-你好
+  mv "$algebra.new" "$algebra"
+  "$work/fuzzy" recompose "$patch" "$algebra"
+  cmp "$patch" "$patch.new"
+  touch -t 203001010005 "$patch" "$algebra"
+  spell "万象, 拼音容错 off again" wanxiang hoa-好 nihap-你好 'sih^似乎-是'
 )
+
+# 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.
+# 模糊音 works on full pinyin before a layout's own rules, so it holds in every layout.
+# 雾凇 shows full pinyin while typing; 万象 shows the keys, as upstream does.
+layouts="flypy ziranma mspy sogou abc ziguang jiajia"
+# The keys for 你好, 中国, 小飞鼠 and 明天.
+keys() {
+  case "$1" in
+    flypy) echo "小鹤 nihc vsgo xnfwuu mktm" ;;
+    ziranma) echo "自然码 nihk vsgo xcfzuu mytm" ;;
+    mspy) echo "微软 nihk vsgo xcfzuu m;tm" ;;
+    sogou) echo "搜狗 nihk vsgo xcfzuu m;tm" ;;
+    abc) echo "智能ABC nihk asgo xzfqvu mytw" ;;
+    ziguang) echo "紫光 nihq uhgo xbfkiu m;tf" ;;
+    jiajia) echo "拼音加加 nihd vygo xkfwiu mqtj" ;;
+  esac
+}
+for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; do
+  IFS=: read -r schema target root name <<< "$scheme"
+  (
+    cd "$work/new/$root-run"
+    patch="user/$schema.custom.yaml" algebra=user/wanxiang_algebra.yaml
+    # The choices Momonga writes, then any extra line.
+    apply() {
+      cp "$patch.new" "$patch"
+      "$work/fuzzy" apply "$target" "$patch" algebra="$algebra" "$@"
+      [[ -z "${extra:-}" ]] || echo "$extra" >> "$patch"
+      touch -t "$(printf '2030010200%02d' "$stamp")" "$patch"
+      stamp=$((stamp + 1))
+    }
+    stamp=0
+    printf '小飞鼠\txiao fei shu\t1000\n' >> user/personal.dict.yaml
+    for layout in $layouts; do
+      read -r title nihao zhongguo xiaofeishu mingtian <<< "$(keys "$layout")"
+      checks=("$nihao+你好" "$zhongguo+中国" "$xiaofeishu+小飞鼠" "$mingtian+明天")
+      [[ "$target" == wanxiang ]] || checks[0]="$nihao+你好=ni hao"
+      [[ "$layout" != flypy ]] || checks+=(zsgo-中国 lf-人 nihx-你好)
+      apply layout="$layout"
+      spell "$name, $title" "$schema" "${checks[@]}"
+    done
+    apply layout=flypy pairs=z,r
+    spell "$name, 小鹤 with z ↔ zh and r ↔ l" "$schema" zsgo+中国 lf+人 nihc+你好
+    apply layout=mspy pairs=z,r
+    spell "$name, 微软 with z ↔ zh and r ↔ l" "$schema" zsgo+中国 lf+人 'm;tm+明天'
+    # The semicolon types a key, also when Chinese uses English punctuation.
+    for layout in mspy sogou ziguang; do
+      read -r title nihao zhongguo xiaofeishu mingtian <<< "$(keys "$layout")"
+      extra='  switches/@1/reset: 1' apply layout="$layout"
+      spell "$name, $title with English punctuation" "$schema" "$mingtian+明天" "$nihao+你好"
+    done
+    if [[ "$target" == wanxiang ]]; then
+      # 万象's 拼音容错 also takes nearby keys in 双拼.
+      apply layout=flypy correction
+      spell "$name, 小鹤 with 拼音容错" "$schema" nihx+你好 nihc+你好
+      # 万象 shows emoji only for words that stay the same in traditional characters.
+      traditional=(zhongguo+中國-🇨🇳 nihao+你好+👋)
+    else
+      traditional=(zhongguo+中國+🇨🇳)
+    fi
+    apply traditional
+    spell "$name, 繁体字" "$schema" "${traditional[@]}" xiaofeishu+小飛鼠
+    apply layout=flypy traditional
+    spell "$name, 繁体字 in 小鹤" "$schema" vsgo+中國 xnfwuu+小飛鼠
+  )
+done
 cd "$work"
 printf 'config_version: "1"\nschema_list: [{schema: wanxiang}]\n' > shared/default.yaml
 printf '%s\n' '---' 'name: personal' 'version: "1"' '...' > user/personal.dict.yaml

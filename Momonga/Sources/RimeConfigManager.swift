@@ -41,6 +41,11 @@ struct RimeSettingsSnapshot: Equatable, Sendable {
   var fuzzyPinyin: Set<FuzzyPinyinPair> = []
   var canEditFuzzyPinyin = true
   var asciiPunctuation = false
+  /// 拼音方式 and 繁体字: one setting each for both 词库, written to 万象's and 雾凇's files.
+  /// The built-in pinyin reads them from there and stays full pinyin and simplified.
+  /// A nil layout: the target's spelling rules are the user's own.
+  var pinyinLayout: PinyinLayout? = .full
+  var traditional = false
 
   // wanxiang.custom.yaml
   var emojiEnabled: Bool = false            // Rime Ice defaults to on
@@ -61,6 +66,7 @@ final class RimeConfigManager: Sendable {
     Task.detached(priority: .utility) {
       await manager.freeShiftSpace()
       await manager.regenerateIceSchema()
+      await manager.recomposeWanxiangSpelling()
     }
     #endif
     return manager
@@ -177,7 +183,7 @@ final class RimeConfigManager: Sendable {
   }
 
   private struct SnapshotSource: Equatable, Sendable {
-    let frontend, defaults, compiled, wanxiang, alternate: Data
+    let frontend, defaults, compiled, wanxiang, alternate, ice: Data
     let selection: PinyinScheme?
     let bundledDefault: Bool
     let target: RimeSettingsSnapshot.Target?
@@ -216,7 +222,7 @@ final class RimeConfigManager: Sendable {
       wanxiang = Data(seeded.utf8)
     }
     let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL), compiled: Data(),
-                               wanxiang: wanxiang, alternate: alternate,
+                               wanxiang: wanxiang, alternate: alternate, ice: read(iceCustomURL),
                                selection: nil, bundledDefault: false, target: target)
     var snap = parseSnapshot(input, compiled: keyboardSeed(for: target))
     snap.appearance = current.appearance
@@ -304,6 +310,27 @@ final class RimeConfigManager: Sendable {
     }
   }
 
+  /// Writes 万象's spelling rules as Momonga writes them now for the installed release, and
+  /// deploys them. An install from before 2.0 has upstream's typo rules even with 拼音容错
+  /// off; this leaves them out. Rules of the user's own stay. nil: nothing to change.
+  @discardableResult
+  func recomposeWanxiangSpelling() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      guard self.isWanxiangInstalled(),
+            let before = try? self.readText(self.wanxiangCustomURL, fallback: "patch:\n"),
+            let after = try? PinyinSpelling.recomposingWanxiang(before, algebra: self.wanxiangAlgebra()),
+            after != before
+      else { return nil }
+      do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
+  /// The installed `wanxiang_algebra.yaml`, which 万象's spelling rules come from.
+  func wanxiangAlgebra() -> String? {
+    try? String(contentsOf: rimeDir.appendingPathComponent(WanxiangAlgebra.fileName), encoding: .utf8)
+  }
+
   func loadSnapshot() -> RimeSettingsSnapshot {
     func read(_ url: URL) -> Data { (try? Data(contentsOf: url)) ?? Data() }
     let compiled = read(compiledDefaultURL)
@@ -314,9 +341,10 @@ final class RimeConfigManager: Sendable {
     let bundled = unchanged ? cached?.source.bundledDefault == true : selection == nil && bundledDefault(in: buildDefText)
     let active = target(selection, bundled: bundled)
     let useIce = active == .scheme(.ice) || (active == nil && IcePinyin.isInstalled(at: rimeDir) && !isWanxiangInstalled())
+    let ice = read(iceCustomURL)
     let input = SnapshotSource(frontend: read(frontendConfigURL), defaults: read(defaultCustomURL),
                                compiled: compiled, wanxiang: read(wanxiangCustomURL),
-                               alternate: useIce ? read(iceCustomURL) : active == .bundled ? read(bundledCustomURL) : Data(),
+                               alternate: useIce ? ice : active == .bundled ? read(bundledCustomURL) : Data(), ice: ice,
                                selection: selection, bundledDefault: bundled, target: useIce ? .scheme(.ice) : active)
     let bytes = try? CandidateAppearance.contents(of: appearanceFile)
     var snap: RimeSettingsSnapshot
@@ -357,16 +385,35 @@ final class RimeConfigManager: Sendable {
     snap.capsLockAction = action("Caps_Lock")
 
     let ice = input.target == .scheme(.ice)
-    let spelling = FuzzyPinyinPair.decode(active[FuzzyPinyinPair.patchKey], correction: ice ? IcePinyin.correction : [])
-    snap.canEditFuzzyPinyin = spelling != nil
-    snap.fuzzyPinyin = spelling?.pairs ?? []
+    let iceValues = ice ? active : RimePatchText.values(in: String(decoding: input.ice, as: UTF8.self))
+    let iceSpelling = PinyinSpelling.ice(iceValues)
+    let wanxiangSpelling = PinyinSpelling.wanxiang(wx)?.spelling
+    switch input.target {
+    case .scheme(.ice):
+      snap.canEditFuzzyPinyin = iceSpelling != nil
+      snap.fuzzyPinyin = iceSpelling?.pairs ?? []
+      snap.pinyinLayout = iceSpelling?.layout
+      snap.traditional = iceValues[TraditionalCharacters.iceKey] == "1"
+    case .scheme(.wanxiang):
+      snap.canEditFuzzyPinyin = wanxiangSpelling != nil
+      snap.fuzzyPinyin = wanxiangSpelling?.pairs ?? []
+      snap.pinyinLayout = wanxiangSpelling?.layout
+      snap.traditional = wx[TraditionalCharacters.wanxiangKey] == "1"
+    case .bundled, nil:
+      let list = FuzzyPinyinPair.decode(active[FuzzyPinyinPair.patchKey])
+      snap.canEditFuzzyPinyin = list != nil
+      snap.fuzzyPinyin = list?.pairs ?? []
+      // A choice made here waits in the 词库 files.
+      snap.pinyinLayout = wanxiangSpelling?.layout ?? iceSpelling?.layout
+      snap.traditional = (wx[TraditionalCharacters.wanxiangKey] ?? iceValues[TraditionalCharacters.iceKey]) == "1"
+    }
     snap.asciiPunctuation = active[input.target == .bundled ? "switches/@3/reset" : "switches/@1/reset"] == "1"
     if input.target != .bundled {
       snap.emojiEnabled = active["switches/@3/reset"].map { $0 == "1" } ?? ice
     }
     if let v = wx["switches/@5/reset"] { snap.contextReorderEnabled = v == "1" }
-    if ice { snap.enableCorrection = spelling?.correction == true }
-    else if let v = wx["translator/enable_correction"] { snap.enableCorrection = v == "true" }
+    if ice { snap.enableCorrection = iceSpelling?.correction == true }
+    else if let v = wx[PinyinSpelling.wanxiangCorrectionKey] { snap.enableCorrection = v == "true" }
     if let v = wx["translator/contextual_suggestions"] { snap.contextualSuggestions = v != "false" }
     snap.backtickMiddleDot = wx["'punctuator/half_shape/`'"]?.contains("·") == true
     return snap
@@ -446,55 +493,95 @@ final class RimeConfigManager: Sendable {
       result[frontendConfigURL] = Data(try RimePatchText.applying([], to: frontend, asciiApps: snap.asciiModeApps).utf8)
     }
 
-    // `correction`: the scheme's typo rules, which share the list with the fuzzy pairs.
-    func pinyinEdits(_ values: [String: String], bundled: Bool = false, correction rules: [String] = []) throws -> [(String, String?)] {
-      var edits: [(String, String?)] = []
+    func punctuationEdits(_ values: [String: String], bundled: Bool = false) -> [(String, String?)] {
       let punctuation = bundled ? "switches/@3/reset" : "switches/@1/reset"
-      if changed(\.asciiPunctuation) && (snap.asciiPunctuation || values[punctuation] != nil) {
-        edits.append((punctuation, snap.asciiPunctuation ? "1" : "0"))
-      }
-      let key = FuzzyPinyinPair.patchKey
-      let correction = !rules.isEmpty && snap.enableCorrection
-      if let old = FuzzyPinyinPair.decode(values[key], correction: rules) {
-        if old.pairs != snap.fuzzyPinyin || old.correction != correction {
-          edits.append((key, FuzzyPinyinPair.encode(snap.fuzzyPinyin, correction: correction ? rules : [])))
-        }
-      } else if !snap.fuzzyPinyin.isEmpty || correction {
-        throw CocoaError(.fileWriteUnknown)
-      }
-      return edits
+      guard changed(\.asciiPunctuation) && (snap.asciiPunctuation || values[punctuation] != nil) else { return [] }
+      return [(punctuation, snap.asciiPunctuation ? "1" : "0")]
     }
 
     if snap.target == .bundled || (resetAllSchemes && fm.fileExists(atPath: bundledCustomURL.path)) {
       let source = try readText(bundledCustomURL, fallback: "patch:\n")
-      let edits = try pinyinEdits(RimePatchText.values(in: source), bundled: true)
-        + (reset != nil ? RimeDefaults.bundledMiddleDot : [])
+      let values = RimePatchText.values(in: source)
+      var edits = punctuationEdits(values, bundled: true)
+      let key = FuzzyPinyinPair.patchKey
+      if let old = FuzzyPinyinPair.decode(values[key]) {
+        if old.pairs != snap.fuzzyPinyin { edits.append((key, FuzzyPinyinPair.encode(snap.fuzzyPinyin))) }
+      } else if !snap.fuzzyPinyin.isEmpty {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      edits += reset != nil ? RimeDefaults.bundledMiddleDot : []
       if !edits.isEmpty { result[bundledCustomURL] = Data(try RimePatchText.applying(edits, to: source).utf8) }
     }
 
+    // 拼音方式 and 繁体字 are one setting for both 词库, so a change goes to both files, even one
+    // whose 词库 isn't installed yet. The other file keeps its own 模糊音 and 拼音容错.
+    // `canEditFuzzyPinyin` tells what the draft was made from: false while the row showed 自定义
+    // for rules of the user's own, which a layout picked there replaces. A draft made before the
+    // user wrote such rules still has the layout it showed then, and that goes nowhere.
+    let takesOver = !snap.canEditFuzzyPinyin && snap.pinyinLayout != nil
+    let layoutChanged = snap.pinyinLayout != nil && changed(\.pinyinLayout)
+      && (current.pinyinLayout != nil || takesOver || reset != nil)
+    let traditionalChanged = changed(\.traditional)
+    /// The spelling to write: the snapshot's in the target's file, where anything but taking over
+    /// needs Momonga's rules. In the other file only a layout changes. Rules of the user's own stay
+    /// there, and through 恢复默认.
+    func spelling(_ old: PinyinSpelling?, target: Bool, correction: Bool) throws -> PinyinSpelling? {
+      guard target else {
+        guard var old, layoutChanged, let layout = snap.pinyinLayout else { return nil }
+        old.layout = layout
+        return old
+      }
+      guard let old else {
+        if takesOver, let layout = snap.pinyinLayout {
+          return PinyinSpelling(layout: layout, pairs: snap.fuzzyPinyin, correction: correction)
+        }
+        if !snap.fuzzyPinyin.isEmpty || correction { throw CocoaError(.fileWriteUnknown) }
+        return nil
+      }
+      return PinyinSpelling(layout: snap.pinyinLayout ?? old.layout, pairs: snap.fuzzyPinyin, correction: correction)
+    }
+    func traditionalEdit(_ values: [String: String], key: String) -> [(String, String?)] {
+      let value = snap.traditional ? "1" : nil
+      return traditionalChanged && values[key] != value ? [(key, value)] : []
+    }
+
     let hasIceCustom = fm.fileExists(atPath: iceCustomURL.path)
-    if snap.target == .scheme(.ice) || (resetAllSchemes && (hasIceCustom || IcePinyin.isInstalled(at: rimeDir))) {
+    let iceTarget = snap.target == .scheme(.ice) || (resetAllSchemes && (hasIceCustom || IcePinyin.isInstalled(at: rimeDir)))
+    if iceTarget || layoutChanged || traditionalChanged {
       let iceText = try readText(iceCustomURL, fallback: "patch:\n")
-      var edits = try pinyinEdits(RimePatchText.values(in: iceText), correction: IcePinyin.correction)
-      if changed(\.emojiEnabled) {
+      let values = RimePatchText.values(in: iceText)
+      var edits = iceTarget ? punctuationEdits(values) : []
+      if let new = try spelling(PinyinSpelling.ice(values), target: iceTarget, correction: snap.enableCorrection) {
+        edits += new.iceEdits(values)
+      }
+      if iceTarget && changed(\.emojiEnabled) {
         edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0"))
       }
-      if !edits.isEmpty || hasIceCustom {
+      edits += traditionalEdit(values, key: TraditionalCharacters.iceKey)
+      if !edits.isEmpty || (iceTarget && hasIceCustom) {
         result[iceCustomURL] = Data(try RimePatchText.applying(edits, to: iceText).utf8)
       }
     }
 
     let hasWanxiangCustom = fm.fileExists(atPath: wanxiangCustomURL.path)
-    if snap.target == .scheme(.wanxiang) || (resetAllSchemes && (isWanxiangInstalled() || hasWanxiangCustom)) {
+    let wanxiangTarget = snap.target == .scheme(.wanxiang) || (resetAllSchemes && (isWanxiangInstalled() || hasWanxiangCustom))
+    if wanxiangTarget || layoutChanged || traditionalChanged {
       var wxText = try readText(wanxiangCustomURL, fallback: "patch:\n")
-      var edits: [(String, String?)] = []
-      if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0")) }
-      if changed(\.contextReorderEnabled) { edits.append(("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0")) }
-      if changed(\.enableCorrection) { edits.append(("translator/enable_correction", String(snap.enableCorrection))) }
-      if changed(\.contextualSuggestions) { edits.append(("translator/contextual_suggestions", String(snap.contextualSuggestions))) }
       let wxValues = RimePatchText.values(in: wxText)
-      edits += try pinyinEdits(wxValues)
-      if changed(\.backtickMiddleDot) {
+      var edits: [(String, String?)] = []
+      if wanxiangTarget {
+        if changed(\.emojiEnabled) { edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0")) }
+        if changed(\.contextReorderEnabled) { edits.append(("switches/@5/reset", snap.contextReorderEnabled ? "1" : "0")) }
+        if changed(\.enableCorrection) { edits.append((PinyinSpelling.wanxiangCorrectionKey, String(snap.enableCorrection))) }
+        if changed(\.contextualSuggestions) { edits.append(("translator/contextual_suggestions", String(snap.contextualSuggestions))) }
+        edits += punctuationEdits(wxValues)
+      }
+      let old = PinyinSpelling.wanxiang(wxValues)?.spelling
+      if let new = try spelling(old, target: wanxiangTarget, correction: wanxiangTarget ? snap.enableCorrection : old?.correction == true) {
+        edits += new.wanxiangEdits(wxValues, fix: wanxiangAlgebra().flatMap(WanxiangAlgebra.fixIndex))
+      }
+      edits += traditionalEdit(wxValues, key: TraditionalCharacters.wanxiangKey)
+      if wanxiangTarget && changed(\.backtickMiddleDot) {
         let schema = try readText(wanxiangSchemaURL, fallback: "")
         edits += RimeDefaults.wanxiangMiddleDot(snap.backtickMiddleDot,
                                                 alphabet: RimeDefaults.wanxiangAlphabet(custom: wxValues, schema: schema))
@@ -505,7 +592,7 @@ final class RimeConfigManager: Sendable {
           wxText = patched
         }
       }
-      if !edits.isEmpty || hasWanxiangCustom {
+      if !edits.isEmpty || (wanxiangTarget && hasWanxiangCustom) {
         result[wanxiangCustomURL] = Data(wxText.utf8)
       }
     }

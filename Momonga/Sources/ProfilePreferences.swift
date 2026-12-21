@@ -169,7 +169,8 @@ struct ProfilePreferences {
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
     ]
     // 雾凇's 拼音容错 and 模糊音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
-    // when it finds a key it doesn't know. Backups carry both.
+    // when it finds a key it doesn't know. Backups carry both. So do 拼音方式 and 繁体字,
+    // which stay on this Mac for the same reason and live in the 词库 files a backup holds.
     let pairs: [(String, FuzzyPinyinPair)] = [
       ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),
     ]

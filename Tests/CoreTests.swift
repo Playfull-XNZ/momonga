@@ -494,6 +494,7 @@ enum CoreTests {
     try await verifyInputAutoSave(home)
     try await verifyNewInstall(home)
     try await verifyCorrection(home)
+    try await verifyPinyinLayout(home)
     try await verifyPersonalReadings(home)
     try await verifyImportedWords(home)
     try verifySquirrel(home)
@@ -1448,6 +1449,227 @@ unrelated:
     let restored = manager.loadSnapshot()
     precondition(reset == .applied && list() == nil && !restored.enableCorrection && restored.fuzzyPinyin.isEmpty)
     print("拼音容错: off by default, rules first in the one list, earlier schemas rebuilt once passed")
+  }
+
+  // 拼音方式 and 繁体字: one setting each for both 词库, written to 万象's and 雾凇's files, full
+  // pinyin and off by default and after 恢复默认. 模糊音 goes before a 双拼 layout's own rules, and
+  // 雾凇 keeps 拼音容错 for going back to full pinyin. Rules of the user's own show 自定义 and stay
+  // until a layout is picked there. A choice made with the built-in pinyin waits in the 词库 files.
+  // V2-W5-1: 万象's typo rules go while 拼音容错 is off, from the first start and after updates.
+  // Backups carry both choices.
+  private static func verifyPinyinLayout(_ home: URL) async throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("pinyin-layout")
+    let rime = local.appendingPathComponent("Library/Rime")
+    try fm.createDirectory(at: rime.appendingPathComponent("build"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    func url(_ path: String) -> URL { rime.appendingPathComponent(path) }
+    func write(_ path: String, _ text: String) throws {
+      try fm.createDirectory(at: url(path).deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(text.utf8).write(to: url(path))
+    }
+    func text(_ path: String) -> String { (try? String(contentsOf: url(path), encoding: .utf8)) ?? "" }
+    func values(_ path: String) -> [String: String] { RimePatchText.values(in: text(path)) }
+    func activate(_ id: String) throws {
+      try write("build/default.yaml", "schema_list:\n  - schema: \(id)\n")
+      try write("build/\(id).schema.yaml", "schema:\n  schema_id: \(id)\n")
+    }
+    let ice = "momonga_ice.custom.yaml", wanxiang = "wanxiang.custom.yaml", bundled = "luna_pinyin_simp.custom.yaml"
+    // 万象's full-pinyin rules drop tones at `index`, then come the typo rules.
+    func algebra(_ index: Int) -> String {
+      let rules = ["xform/Ⅰ//"] + Array(repeating: "derive/^x$/y/", count: index - 1) + [WanxiangAlgebra.toneless]
+        + WanxiangAlgebra.correction
+      return "base:\n  全拼:\n    __append:\n" + rules.map { "      - \($0)\n" }.joined()
+    }
+    func fixed(_ index: Int, _ pairs: Set<FuzzyPinyinPair> = []) -> String {
+      "{__patch: ['wanxiang_algebra:/base/全拼', {'@\(index)': 'erase/^$/', __append: "
+        + PinyinSpelling.list([WanxiangAlgebra.toneless] + FuzzyPinyinPair.rules(pairs)) + "}]}"
+    }
+    let installed = [
+      "wanxiang.schema.yaml": "schema:\n  schema_id: wanxiang\n",
+      "wanxiang.dict.yaml": "---\nname: wanxiang\nimport_tables:\n  - personal\n...\n",
+      "custom_phrase.dict.yaml": "---\nname: custom_phrase\n...\n",
+      "personal.dict.yaml": "---\nname: personal\nversion: \"1\"\nsort: by_weight\n...\n",
+      "dicts/zi.dict.yaml": "---\nname: zi\n...\n",
+      WanxiangAlgebra.fileName: algebra(3),
+    ]
+    for (path, contents) in installed { try write(path, contents) }
+    let asked = OSAllocatedUnfairLock(initialState: 0)
+    let manager = RimeConfigManager(home: local, request: { asked.withLock { $0 += 1 }; return true })
+    precondition(manager.isWanxiangInstalled())
+
+    // The first start leaves out 万象's typo rules in a file from an earlier version, once.
+    // 1.4.1's translator/enable_correction: true means 拼音容错 is on, and rules of the user's own
+    // stay as they are.
+    try write(wanxiang, "patch:\n  switches/@3/reset: 1\n")
+    let first = await manager.recomposeWanxiangSpelling()
+    let second = await manager.recomposeWanxiangSpelling()
+    precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
+    let start = "patch:\n  speller/algebra: \(fixed(3))\n  switches/@3/reset: 1\n"
+    precondition(text(wanxiang) == start && fixed(3).contains(#"(.+)(\d)"#))
+    for kept in ["patch:\n  translator/enable_correction: true\n", "patch:\n  speller/algebra/+: ['derive/^x$/y/']\n",
+                 "patch:\n  speller/algebra: {__patch: ['wanxiang_algebra:/base/全拼']}\n"] {
+      try write(wanxiang, kept)
+      let unchanged = await manager.recomposeWanxiangSpelling()
+      precondition(unchanged == nil && text(wanxiang) == kept)
+    }
+    try write(wanxiang, start)
+
+    // Full pinyin and simplified characters by default, in every 词库.
+    for target in [RimeSettingsSnapshot.Target.scheme(.ice), .scheme(.wanxiang), .bundled, nil] {
+      let defaults = manager.inputDefaults(for: target)
+      precondition(defaults.pinyinLayout == .full && !defaults.traditional)
+    }
+
+    // 雾凇: the layout, 模糊音 before it, 繁体字, and 拼音容错 kept for full pinyin. 万象's file gets
+    // the layout and 繁体字, and keeps its own 模糊音 and 拼音容错.
+    try activate("momonga_ice")
+    var draft = manager.loadSnapshot()
+    precondition(draft.target == .scheme(.ice) && draft.pinyinLayout == .full && !draft.traditional && draft.canEditFuzzyPinyin)
+    draft.pinyinLayout = .flypy
+    draft.fuzzyPinyin = [.z, .r]
+    draft.enableCorrection = true
+    draft.traditional = true
+    let picked = await manager.save(draft)
+    precondition(picked == .applied && manager.loadSnapshot() == draft)
+    let flypy = IcePinyin.layout(.flypy)!
+    var saved = values(ice)
+    precondition(saved["speller/algebra"] == PinyinSpelling.list(FuzzyPinyinPair.layoutRules([.z, .r]) + flypy.algebra))
+    precondition(saved["translator/preedit_format"] == PinyinSpelling.list(flypy.preedit))
+    precondition(saved["momonga/correction"] == "true" && saved["switches/@2/reset"] == "1")
+    precondition(saved["speller/algebra/+"] == nil && saved["speller/alphabet"] == nil)
+    precondition(text(wanxiang) == "patch:\n  switches/@7/reset: 1\n  speller/algebra: {__patch: ['wanxiang_algebra:/base/小鹤双拼']}\n"
+      + "  switches/@3/reset: 1\n")
+    draft.pinyinLayout = .mspy
+    _ = await manager.save(draft)
+    precondition(values(ice)["speller/alphabet"] == "'" + PinyinSpelling.iceSemicolonAlphabet + "'")
+    precondition(values(wanxiang)["speller/algebra"] == "{__patch: ['wanxiang_algebra:/base/微软双拼']}")
+    draft.pinyinLayout = .full
+    draft.traditional = false
+    _ = await manager.save(draft)
+    saved = values(ice)
+    precondition(saved["speller/algebra/+"] == FuzzyPinyinPair.encode([.z, .r], correction: IcePinyin.correction))
+    for key in ["speller/algebra", "translator/preedit_format", "momonga/correction", "speller/alphabet", "switches/@2/reset"] {
+      precondition(saved[key] == nil, key)
+    }
+    precondition(text(wanxiang) == start && manager.loadSnapshot() == draft)
+
+    // 万象: 模糊音 goes before the layout's rules. Back in full pinyin, upstream's typo rules stay
+    // while 拼音容错 is on and go when it is off. 雾凇's file follows the layout only.
+    try activate("wanxiang")
+    var other = manager.loadSnapshot()
+    precondition(other.target == .scheme(.wanxiang) && other.pinyinLayout == .full && other.fuzzyPinyin.isEmpty)
+    other.pinyinLayout = .ziguang
+    other.fuzzyPinyin = [.an]
+    other.enableCorrection = true
+    _ = await manager.save(other)
+    precondition(manager.loadSnapshot() == other && values(wanxiang)["translator/enable_correction"] == "true")
+    precondition(values(wanxiang)["speller/algebra"]
+      == "{__patch: [{__append: " + PinyinSpelling.list(FuzzyPinyinPair.layoutRules([.an])) + "}, 'wanxiang_algebra:/base/紫光双拼']}")
+    precondition(PinyinSpelling.ice(values(ice)) == PinyinSpelling(layout: .ziguang, pairs: [.z, .r], correction: true))
+    other.pinyinLayout = .full
+    _ = await manager.save(other)
+    precondition(values(wanxiang)["speller/algebra"] == nil && values(wanxiang)["speller/algebra/+"] == FuzzyPinyinPair.encode([.an]))
+    other.enableCorrection = false
+    _ = await manager.save(other)
+    precondition(values(wanxiang)["speller/algebra"] == fixed(3, [.an]) && values(wanxiang)["speller/algebra/+"] == nil)
+    precondition(manager.loadSnapshot() == other && PinyinSpelling.ice(values(ice))?.layout == .full)
+
+    // The built-in pinyin stays full pinyin: the choice waits in both 词库 files.
+    try activate("luna_pinyin_simp")
+    let builtIn = text(bundled)
+    var waiting = manager.loadSnapshot()
+    precondition(waiting.target == .bundled && waiting.pinyinLayout == .full && !waiting.traditional)
+    waiting.pinyinLayout = .abc
+    waiting.traditional = true
+    _ = await manager.save(waiting)
+    precondition(manager.loadSnapshot() == waiting && text(bundled) == builtIn)
+    precondition(PinyinSpelling.ice(values(ice))?.layout == .abc && PinyinSpelling.wanxiang(values(wanxiang))?.spelling.layout == .abc)
+    precondition(values(ice)["switches/@2/reset"] == "1" && values(wanxiang)["switches/@7/reset"] == "1")
+    precondition(manager.snapshot(for: .scheme(.ice)).pinyinLayout == .abc && manager.snapshot(for: .scheme(.wanxiang)).traditional)
+
+    // 恢复默认 sets full pinyin and turns 繁体字 off in both files.
+    let reset = await manager.save(manager.inputDefaults(for: .bundled), resetting: .inputMethod)
+    precondition(reset == .applied && manager.loadSnapshot().pinyinLayout == .full && !manager.loadSnapshot().traditional)
+    precondition(PinyinSpelling.ice(values(ice))?.layout == .full && values(ice)["switches/@2/reset"] == nil)
+    precondition(values(wanxiang)["speller/algebra"] == fixed(3, [.an]) && values(wanxiang)["switches/@7/reset"] == nil)
+    try activate("momonga_ice")
+    draft = manager.loadSnapshot()
+    draft.pinyinLayout = .jiajia
+    draft.traditional = true
+    _ = await manager.save(draft)
+    _ = await manager.save(manager.inputDefaults(for: .scheme(.ice)), resetting: .inputMethod)
+    precondition(PinyinSpelling.ice(values(ice)) == PinyinSpelling() && values(ice)["switches/@2/reset"] == nil)
+    precondition(PinyinSpelling.wanxiang(values(wanxiang))?.spelling.layout == .full && values(wanxiang)["switches/@7/reset"] == nil)
+
+    // Rules of the user's own show 自定义 and stay through other changes and 恢复默认. A layout
+    // picked there replaces them; the other file's own rules stay.
+    let own = "patch:\n  speller/algebra:\n    - erase/^xx$/\n    - xform/^x/y/  # mine\n"
+    let wanxiangOwn = "patch:\n  speller/algebra/+:\n    - derive/^zh/z/  # mine\n"
+    try write(ice, own)
+    try write(wanxiang, wanxiangOwn)
+    var mine = manager.loadSnapshot()
+    precondition(mine.pinyinLayout == nil && !mine.canEditFuzzyPinyin)
+    mine.asciiPunctuation = true
+    mine.traditional = true
+    _ = await manager.save(mine)
+    precondition(text(ice).contains(String(own.dropFirst("patch:\n".count))) && manager.loadSnapshot() == mine)
+    precondition(text(wanxiang).hasSuffix(String(wanxiangOwn.dropFirst("patch:\n".count))))
+    _ = await manager.save(manager.inputDefaults(for: .scheme(.ice)), resetting: .inputMethod)
+    precondition(text(ice).contains(String(own.dropFirst("patch:\n".count))) && manager.loadSnapshot().pinyinLayout == nil)
+    mine = manager.loadSnapshot()
+    mine.pinyinLayout = .sogou
+    _ = await manager.save(mine)
+    precondition(PinyinSpelling.ice(values(ice)) == PinyinSpelling(layout: .sogou) && !text(ice).contains("# mine"))
+    precondition(text(wanxiang).hasSuffix(String(wanxiangOwn.dropFirst("patch:\n".count))))
+    precondition(manager.loadSnapshot().pinyinLayout == .sogou && manager.loadSnapshot().canEditFuzzyPinyin)
+    try write(wanxiang, start)
+
+    // A 万象 update keeps both choices, and the typo rules go where the new release has them.
+    func update(_ index: Int) throws {
+      let stage = local.appendingPathComponent(UUID().uuidString)
+      try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+      var batch = WanxiangInstall(root: rime, stage: stage)
+      batch.hasSchema = true
+      for (path, contents) in [("wanxiang.schema.yaml", installed["wanxiang.schema.yaml"]!),
+                               ("wanxiang.dict.yaml", installed["wanxiang.dict.yaml"]!), (WanxiangAlgebra.fileName, algebra(index))] {
+        let source = stage.appendingPathComponent(UUID().uuidString)
+        try Data(contents.utf8).write(to: source)
+        batch.files[path] = source
+      }
+      var undo = WanxiangInstall.Rollback()
+      _ = try batch.commit(&undo, manager: manager)
+    }
+    try update(5)
+    precondition(values(wanxiang)["speller/algebra"] == fixed(5) && values(wanxiang)["switches/@3/reset"] == "1")
+    try activate("wanxiang")
+    other = manager.loadSnapshot()
+    other.pinyinLayout = .flypy
+    other.traditional = true
+    _ = await manager.save(other)
+    let chosen = text(wanxiang)
+    try update(4)
+    precondition(text(wanxiang) == chosen && manager.loadSnapshot() == other)
+
+    // Backups carry both. A full-pinyin file restored under another release follows its rules.
+    let archive = local.appendingPathComponent("layout.zip")
+    _ = try manager.exportBackup(to: archive).get()
+    _ = await manager.save(manager.inputDefaults(for: .scheme(.wanxiang)), resetting: .inputMethod)
+    precondition(manager.loadSnapshot().pinyinLayout == .full && !manager.loadSnapshot().traditional)
+    let preview = try manager.previewBackup(from: archive, current: AppSettings())
+    _ = try await manager.restoreBackup(preview).get()
+    let restored = manager.loadSnapshot()
+    precondition(restored.pinyinLayout == .flypy && restored.traditional && text(wanxiang) == chosen)
+    precondition(manager.snapshot(for: .scheme(.ice)).pinyinLayout == .flypy && manager.snapshot(for: .scheme(.ice)).traditional)
+    _ = await manager.save(manager.inputDefaults(for: .scheme(.wanxiang)), resetting: .inputMethod)
+    let fullArchive = local.appendingPathComponent("full.zip")
+    _ = try manager.exportBackup(to: fullArchive).get()
+    precondition(values(wanxiang)["speller/algebra"] == fixed(4))
+    try write(WanxiangAlgebra.fileName, algebra(6))
+    _ = try await manager.restoreBackup(manager.previewBackup(from: fullArchive, current: AppSettings())).get()
+    precondition(values(wanxiang)["speller/algebra"] == fixed(6))
+    print("拼音方式 and 繁体字: both 词库 files, 恢复默认, 自定义, the built-in pinyin, updates and backups passed")
   }
 
   // V2-T5-7: a personal word takes its reading from the scheme's dictionaries, the whole

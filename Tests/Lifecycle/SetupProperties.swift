@@ -288,6 +288,13 @@ enum SetupProperties {
       try Data("patch:\n  menu/page_size: 6\n  ascii_composer/switch_key/Shift_L: noop\n  ascii_composer/switch_key/Caps_Lock: commit_code\n  unrelated: keep\n".utf8).write(to: custom)
       c.refreshSystemStatus()
       precondition(c.rimeDraft.shiftLAction == .noop && !c.isInputMethodAtDefault)
+      // 拼音方式 and 繁体字 count too.
+      var chosen = c.rimeDraft
+      chosen.pinyinLayout = .flypy
+      chosen.traditional = true
+      let picked = await config.save(chosen)
+      c.refreshSystemStatus()
+      precondition(picked == .applied && c.rimeDraft.pinyinLayout == .flypy && c.rimeDraft.traditional && !c.isInputMethodAtDefault)
       // An edit still waiting to be saved gives way to the reset.
       c.rimeDraft.asciiPunctuation.toggle()
       let ok = await c.resetInputMethodToDefaults()
@@ -295,6 +302,7 @@ enum SetupProperties {
       precondition(ok && c.isInputMethodAtDefault && !c.isBusyForRestart && config.loadSnapshot() == reset)
       precondition([reset.shiftLAction, reset.shiftRAction, reset.capsLockAction] == [.commitCode, .commitCode, .commitCode])
       precondition(reset.emojiEnabled && !reset.asciiPunctuation && (scheme == .ice || reset.backtickMiddleDot))
+      precondition(reset.pinyinLayout == .full && !reset.traditional)
       let after = RimePatchText.values(in: try String(contentsOf: custom, encoding: .utf8))
       precondition(after["unrelated"] == "keep" && after["menu/page_size"] == "9")
     }
