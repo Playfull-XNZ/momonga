@@ -1,16 +1,15 @@
 import SwiftUI
 
+/// 词典: the words 小飞鼠 should know, for typing and for dictation. Changes reach the input
+/// method by themselves; the page only speaks up when that fails.
 struct DictionaryPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var l10n = L10n.shared
   @State private var query = ""
-  @State private var syncing = false
   @State private var confirmReset = false
   @State private var addingMany = false
-  @State private var manyTerms = ""
-  @State private var readingTerm: String?
-  @State private var reading = ""
-  @FocusState private var fieldFocused: Bool
+  @State private var retrying = false
+  @State private var feedback = RowFeedback()
 
   enum VocabularyUsage { case disabled, cloudControl, local, pinyinOnly }
 
@@ -29,206 +28,136 @@ struct DictionaryPage: View {
     let search = trimmedQuery
     let filtered = search.isEmpty ? terms : terms.filter { $0.localizedCaseInsensitiveContains(search) }
     let exists = terms.contains { $0.caseInsensitiveCompare(search) == .orderedSame }
-    let usage = Self.vocabularyUsage(settings)
-    let pageSubtitle: String = {
-      let scope = settings.dictationEnabled
-        ? L("用于拼音候选与语音听写", "For Pinyin & dictation")
-        : L("用于拼音候选", "For Pinyin candidates")
-      if terms.isEmpty { return scope }
-      return L("\(terms.count) 个词条 · \(scope)", "\(terms.count) \(terms.count == 1 ? "term" : "terms") · \(scope)")
-    }()
-    Page(
-      title: L("个人词典", "Personal Dictionary"),
-      subtitle: pageSubtitle
-    ) {
-      HStack(spacing: 8) {
-        Button(L("批量添加…", "Add Several…")) {
-          addingMany = true
+    Page(title: L("词典", "Dictionary")) {
+      FormSection(title: Self.count(shown: search.isEmpty ? nil : filtered.count, of: terms.count)) {
+        Button(L("批量添加…", "Add Several…")) { addingMany = true }
+          .buttonStyle(.link)
+          .font(.rowDetail)
+      } content: {
+        Card {
+          field(search: search, exists: exists)
+          RowDivider(leading: 0)
+          words(filtered, searching: !search.isEmpty)
+          if let failure = Self.failure(coordinator.termSync) {
+            RowDivider(leading: 0)
+            StatusLine(tone: .attention, text: failure, actionTitle: L("重试", "Retry"), action: retry)
+              .disabled(retrying)
+              .padding(.horizontal, Metrics.rowInset)
+              .padding(.vertical, 10)
+          }
+          feedback.row()
         }
-        Button(L("恢复默认…", "Reset…")) {
-          confirmReset = true
-        }
-        .disabled(terms == AppSettings.defaultPersonalTerms)
       }
-      .controlSize(.small)
-    } content: {
-      Card {
-        HStack(spacing: 10) {
-          Image(systemName: search.isEmpty || exists ? "magnifyingglass" : "plus")
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(.secondary)
-            .frame(width: 18)
-          TextField("", text: $query, prompt: Text(L("搜索或添加词条，例如 Vision Pro", "Search or add a term (e.g., Vision Pro)")).foregroundStyle(.tertiary))
-            .textFieldStyle(.plain)
-            .font(.system(size: 13.5))
-            .focused($fieldFocused)
-            .onSubmit(add)
-          if !query.isEmpty {
-            Button { query = "" } label: {
-              Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(.tertiary)
-            }
-            .buttonStyle(.plain)
-            .help(L("清除", "Clear"))
-            .accessibilityLabel(L("清除搜索", "Clear search"))
-          }
-          if !search.isEmpty {
-            if exists {
-              Text(L("已存在", "Already added")).font(.rowDetail).foregroundStyle(.tertiary)
-            } else {
-              Button(action: add) {
-                HStack(spacing: 4) {
-                  Text(L("添加", "Add"))
-                  Text("↩").foregroundStyle(.secondary)
-                }
-                .font(.system(size: 11.5, weight: .medium))
-              }
-              .controlSize(.small)
-            }
-          }
+      if Self.vocabularyUsage(settings) == .cloudControl {
+        Card {
+          ToggleRow(title: L("听写时发送给云端服务", "Share with Cloud Dictation"),
+                    detail: settings.vocabularyDestination,
+                    isOn: coordinator.binding(\.allowCloudVocabulary))
         }
-        .padding(.horizontal, Metrics.rowInset)
-        .frame(height: 44)
-
-        RowDivider(leading: 0)
-
-        Group {
-          if filtered.isEmpty {
-            Text(search.isEmpty
-                 ? L("输入常用人名或专有名词，按回车键添加", "Enter a name or term above and press Return")
-                 : L("无匹配词条，按回车键即可添加", "No matching terms — press Return to add"))
-              .font(.system(size: 12.5))
-              .foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity, minHeight: 96)
-          } else {
-            FlowLayout(spacing: 6, lineSpacing: 7) {
-              ForEach(filtered, id: \.self) { term in
-                TermChip(term: term, onEditReading: { editReading(term) }) { remove(term) }
-              }
-            }
-            .padding(.horizontal, Metrics.rowInset)
-            .padding(.vertical, 14)
-          }
-        }
-        .animation(.snappy(duration: 0.2), value: filtered)
-
-        RowDivider(leading: 0)
-
-        HStack(spacing: 12) {
-          if !search.isEmpty && !terms.isEmpty {
-            Text(L(
-              "显示 \(filtered.count) / \(terms.count) 个词条",
-              "Showing \(filtered.count) of \(terms.count) \(terms.count == 1 ? "term" : "terms")"
-            ))
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-              .monospacedDigit()
-          } else if let syncResult = coordinator.termSync?.feedback {
-            ResultLine(ok: syncResult.ok, text: syncResult.text)
-          } else {
-            Text(L("更改会自动同步到小飞鼠输入法词典", "Changes sync automatically to Momonga Input Method"))
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-          }
-          Spacer(minLength: 12)
-          if syncing {
-            ProgressView().controlSize(.mini)
-          } else {
-            Button(L("立即同步", "Sync Now")) {
-              sync()
-            }
-            .buttonStyle(.plain)
-            .font(.rowDetail)
-            .foregroundStyle(Color.accentColor)
-            .fixedSize()
-          }
-        }
-        .padding(.horizontal, Metrics.rowInset)
-        .padding(.vertical, 8)
-        .frame(minHeight: 48)
       }
-
-      if usage == .cloudControl {
-        FormSection(L("云端听写", "Cloud Dictation")) {
-          Card {
-            ToggleRow(
-              title: L("允许向云服务发送个人词典", "Share Personal Dictionary with Cloud Services"),
-              detail: settings.vocabularyDestination,
-              icon: "cloud",
-              isOn: coordinator.binding(\.allowCloudVocabulary)
-            )
-          }
-        }
-      } else if usage != .disabled {
-        Text(
-          usage == .local
-            ? L("本机语音识别与整理会自动使用以上词条，无需上传云端。", "On-device speech recognition and polish use these terms locally without uploading.")
-            : L("当前云端语音识别引擎不支持自定义词表，以上词条仅用于拼音输入。", "The current cloud speech engine does not use custom vocabulary; these terms apply to Pinyin input only.")
-        )
-        .font(.rowDetail)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 4)
+      AdvancedSection {
+        Button(L("恢复默认…", "Restore Defaults…")) { confirmReset = true }
+          .disabled(terms == AppSettings.defaultPersonalTerms)
       }
     }
-    .alert(L("恢复默认词典？", "Reset Personal Dictionary?"), isPresented: $confirmReset) {
+    .alert(L("恢复默认词典？", "Restore the Default Dictionary?"), isPresented: $confirmReset) {
       Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("恢复默认", "Reset"), role: .destructive) {
+      Button(L("恢复默认", "Restore Defaults"), role: .destructive) {
         coordinator.updateSettings { $0.personalTerms = AppSettings.defaultPersonalTerms }
         query = ""
       }
     } message: {
-      Text(L(
-        "此操作将使用默认示例词条替换当前词典，您自行添加的词条将被移除。",
-        "Replaces the current dictionary with the default terms and removes any terms you have added."
-      ))
-    }
-    .alert(L("修改拼音", "Edit Pinyin"), isPresented: Binding(
-      get: { readingTerm != nil },
-      set: { if !$0 { readingTerm = nil } }
-    ), presenting: readingTerm) { term in
-      TextField(L("例如 yin hang", "e.g. yin hang"), text: $reading)
-      Button(L("取消", "Cancel"), role: .cancel) {}
-      Button(L("保存", "Save")) { coordinator.setTermReading(reading, for: term) }
-    } message: { term in
-      Text(L("“\(term)”的拼音，每个字的拼音用空格隔开。留空则自动生成。",
-             "Pinyin for “\(term)”, one syllable per character, separated by spaces. Leave it empty to use the automatic one."))
+      let kept = AppSettings.defaultPersonalTerms.map { "“\($0)”" }
+      Text(L("你添加的词会被删除，只留下\(kept.joined(separator: "和"))。",
+             "The words you added are removed, leaving only \(kept.joined(separator: " and "))."))
     }
     .sheet(isPresented: $addingMany) {
-      VStack(alignment: .leading, spacing: 12) {
-        Text(L("批量添加", "Add Several Terms")).font(.headline)
-        Text(L("每行一个词。已有的词会跳过。", "One term per line. Terms already in the list are skipped."))
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
-        TextEditor(text: $manyTerms)
-          .font(.system(size: 13))
-          .frame(width: 360, height: 200)
-          .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.cardBorder))
-        HStack {
-          Spacer()
-          Button(L("取消", "Cancel"), role: .cancel) { addingMany = false }
-            .keyboardShortcut(.cancelAction)
-          Button(L("添加", "Add")) {
-            withAnimation(.snappy) { _ = coordinator.addPersonalTerms(manyTerms) }
-            manyTerms = ""
-            addingMany = false
-          }
-          .keyboardShortcut(.defaultAction)
-          .disabled(manyTerms.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
+      AddSeveralSheet { text in
+        let added = withAnimation(.snappy) { coordinator.addPersonalTerms(text) }
+        feedback.show(true, added == 0 ? L("这些词都已经在词典里", "All of these words are already in the dictionary")
+                                       : L("已添加 \(added) 个词", added == 1 ? "Added 1 word" : "Added \(added) words"))
       }
-      .padding(20)
     }
   }
 
-  private func editReading(_ term: String) {
-    reading = coordinator.termReading(term)?.code ?? ""
-    readingTerm = term
+  /// The section header: how many words there are, or how many of them match the search.
+  static func count(shown: Int?, of total: Int) -> String {
+    if let shown { return L("\(shown) / \(total) 个词", "\(shown) of \(total) \(total == 1 ? "word" : "words")") }
+    return L("\(total) 个词", total == 1 ? "1 word" : "\(total) words")
   }
 
-  private func matches(_ saved: String, _ term: String) -> Bool {
-    saved.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == term.lowercased()
+  /// The only sync results worth a line: the words didn't reach the input method. A word saved
+  /// for the next start, or skipped as a duplicate, still works and says nothing.
+  static func failure(_ sync: RimeConfigManager.TermSync?) -> String? {
+    switch sync {
+    case .failure: L("词典没有更新到输入法", "The dictionary didn’t reach the input method")
+    case .missingValidator: L("小飞鼠启用后才能用这些词打字", "These words work for typing once Momonga is enabled")
+    case .saved, .deferred, .invalidReading, nil: nil
+    }
+  }
+
+  private func field(search: String, exists: Bool) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: search.isEmpty || exists ? "magnifyingglass" : "plus")
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(.secondary)
+        .frame(width: 18)
+      TextField(L("搜索或添加", "Search or add a word"), text: $query,
+                prompt: Text(L("搜索或添加", "Search or add a word")).foregroundStyle(.tertiary))
+        .textFieldStyle(.plain)
+        .font(.system(size: 13.5))
+        .onSubmit(add)
+      if !query.isEmpty {
+        Button { query = "" } label: {
+          Image(systemName: "xmark.circle.fill")
+            .font(.system(size: 12))
+            .foregroundStyle(.tertiary)
+        }
+        .buttonStyle(.plain)
+        .help(L("清除", "Clear"))
+        .accessibilityLabel(L("清除搜索", "Clear search"))
+      }
+      if !search.isEmpty {
+        if exists {
+          Text(L("已存在", "Already added")).font(.rowDetail).foregroundStyle(.tertiary)
+        } else {
+          Button(action: add) {
+            HStack(spacing: 4) {
+              Text(L("添加", "Add"))
+              Text("↩").foregroundStyle(.secondary)
+            }
+            .font(.system(size: 11.5, weight: .medium))
+          }
+          .controlSize(.small)
+        }
+      }
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .frame(height: 44)
+  }
+
+  @ViewBuilder private func words(_ filtered: [String], searching: Bool) -> some View {
+    Group {
+      if filtered.isEmpty {
+        Text(searching ? L("词典里没有这个词，按回车添加", "Not in the dictionary. Press Return to add it.")
+                       : L("输入人名或专有名词，按回车添加", "Type a name or a term, then press Return"))
+          .font(.system(size: 12.5))
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, minHeight: 96)
+      } else {
+        FlowLayout(spacing: 6, lineSpacing: 7) {
+          ForEach(filtered, id: \.self) { term in
+            TermChip(term: term,
+                     reading: { coordinator.termReading(term) },
+                     setReading: { coordinator.setTermReading($0, for: term) },
+                     onRemove: { remove(term) })
+          }
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 14)
+      }
+    }
+    .animation(.snappy(duration: 0.2), value: filtered)
   }
 
   private func add() {
@@ -238,25 +167,33 @@ struct DictionaryPage: View {
   }
 
   private func remove(_ term: String) {
+    let word = term.lowercased()
     withAnimation(.snappy) {
-      coordinator.updateSettings { $0.personalTerms.removeAll { matches($0, term) } }
+      coordinator.updateSettings {
+        $0.personalTerms.removeAll { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == word }
+      }
     }
   }
 
-  private func sync() {
-    syncing = true
+  private func retry() {
+    retrying = true
     Task {
       await coordinator.syncTermsNow()
-      syncing = false
+      retrying = false
     }
   }
-
 }
 
+// MARK: - Parts
+
+/// A word. Clicking it shows its pinyin, which the user can correct for a word whose
+/// characters read differently here, such as 银行 (yin hang).
 private struct TermChip: View {
   let term: String
-  let onEditReading: () -> Void
+  let reading: () -> PersonalDictionary.Reading?
+  let setReading: (String) -> Bool
   let onRemove: () -> Void
+  @State private var editing = false
   @State private var hovering = false
   @State private var hoveringRemove = false
   @Environment(\.displayScale) private var displayScale
@@ -264,19 +201,23 @@ private struct TermChip: View {
   var body: some View {
     let px = 1 / max(displayScale, 1)
     HStack(spacing: 4) {
-      Text(term)
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(.primary.opacity(0.88))
-        .lineLimit(1)
+      Button { editing = true } label: {
+        Text(term)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(.primary.opacity(0.88))
+          .lineLimit(1)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help(L("查看或修改拼音", "See or edit its Pinyin"))
+      .popover(isPresented: $editing, arrowEdge: .bottom) {
+        ReadingEditor(term: term, load: reading, save: setReading) { editing = false }
+      }
 
       Button(action: onRemove) {
         Image(systemName: "xmark")
           .font(.system(size: 8.5, weight: .bold))
-          .foregroundStyle(
-            hoveringRemove
-              ? HierarchicalShapeStyle.primary
-              : (hovering ? .secondary : .tertiary)
-          )
+          .foregroundStyle(hoveringRemove ? HierarchicalShapeStyle.primary : (hovering ? .secondary : .tertiary))
           .frame(width: 20, height: 20)
           .contentShape(Circle())
       }
@@ -290,17 +231,99 @@ private struct TermChip: View {
     .frame(height: 26)
     .background(Capsule(style: .circular).fill(Color.controlSurface))
     .overlay(
-      Capsule(style: .circular).strokeBorder(
-        hovering ? Color.controlBorderHover : Color.cardBorder,
-        lineWidth: px
-      )
+      Capsule(style: .circular).strokeBorder(hovering || editing ? Color.controlBorderHover : Color.cardBorder, lineWidth: px)
     )
     .onHover { hovering = $0 }
     .animation(.easeOut(duration: 0.12), value: hovering)
     .animation(.easeOut(duration: 0.12), value: hoveringRemove)
     .contextMenu {
-      Button(L("修改拼音…", "Edit Pinyin…"), action: onEditReading)
-      Button(L("移除“\(term)”", "Remove “\(term)”"), role: .destructive, action: onRemove)
+      Button(L("修改拼音…", "Edit Pinyin…")) { editing = true }
+      Button(L("移除", "Remove"), role: .destructive, action: onRemove)
     }
+  }
+}
+
+/// The word's pinyin, one syllable per character. Empty returns it to the automatic one.
+private struct ReadingEditor: View {
+  let term: String
+  let load: () -> PersonalDictionary.Reading?
+  let save: (String) -> Bool
+  let close: () -> Void
+  @State private var text = ""
+  @State private var loaded: PersonalDictionary.Reading?
+  @State private var invalid = false
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text(term)
+        .font(.headline)
+        .lineLimit(2)
+      TextField(L("拼音", "Pinyin"), text: $text, prompt: Text(L("留空则自动", "Empty for automatic")))
+        .textFieldStyle(.roundedBorder)
+        .focused($focused)
+        .onSubmit(commit)
+        .onChange(of: text) { _, _ in invalid = false }
+      if invalid {
+        StatusLine(tone: .attention, text: L("每个字写一个拼音，用空格隔开", "Write one syllable per character, with spaces between"))
+      }
+      HStack {
+        if loaded?.setByUser == true {
+          Button(L("恢复自动", "Use Automatic")) {
+            if save("") { close() }
+          }
+        }
+        Spacer()
+        Button(L("完成", "Done"), action: commit)
+          .keyboardShortcut(.defaultAction)
+      }
+      .controlSize(.small)
+    }
+    .padding(14)
+    .frame(width: 260)
+    .onAppear {
+      loaded = load()
+      text = loaded?.code ?? ""
+      focused = true
+    }
+  }
+
+  private func commit() {
+    let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard typed != (loaded?.code ?? "") else { return close() }
+    if save(typed) { close() } else { invalid = true }
+  }
+}
+
+private struct AddSeveralSheet: View {
+  let add: (String) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var text = ""
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 4) {
+        Text(L("批量添加", "Add Several Words")).font(.headline)
+        Text(L("每行一个词，已有的词会跳过。", "One word per line. Words already added are skipped."))
+          .font(.rowDetail)
+          .foregroundStyle(.secondary)
+      }
+      TextEditor(text: $text)
+        .font(.system(size: 13))
+        .frame(width: 360, height: 200)
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.cardBorder))
+      HStack {
+        Spacer()
+        Button(L("取消", "Cancel"), role: .cancel) { dismiss() }
+          .keyboardShortcut(.cancelAction)
+        Button(L("添加", "Add")) {
+          add(text)
+          dismiss()
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+    }
+    .padding(20)
   }
 }

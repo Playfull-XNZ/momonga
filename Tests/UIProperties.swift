@@ -26,6 +26,7 @@ enum UIProperties {
     renderedControls()
     glassSlider()
     appearanceIcon()
+    dictionaryLines()
     updateList()
     pinyinAvailability()
     updateGates()
@@ -300,6 +301,22 @@ enum UIProperties {
           precondition(ink > 40, "Both input icons must remain visible in light and dark mode")
         }
       }
+    }
+  }
+
+  // 词典: the header counts words, or the matches while searching, and the page says
+  // nothing about syncing unless the words didn't reach the input method.
+  @MainActor private static func dictionaryLines() {
+    precondition(DictionaryPage.count(shown: nil, of: 6) == L("6 个词", "6 words"))
+    precondition(DictionaryPage.count(shown: nil, of: 1) == L("1 个词", "1 word"))
+    precondition(DictionaryPage.count(shown: 2, of: 6) == L("2 / 6 个词", "2 of 6 words"))
+    let quiet: [RimeConfigManager.TermSync?] = [nil, .saved(included: 3, skipped: 0, hasScheme: true),
+                                                .saved(included: 3, skipped: 2, hasScheme: true),
+                                                .saved(included: 3, skipped: 0, hasScheme: false),
+                                                .deferred(included: 3), .invalidReading]
+    for sync in quiet { precondition(DictionaryPage.failure(sync) == nil) }
+    for sync: RimeConfigManager.TermSync in [.failure, .missingValidator] {
+      precondition(DictionaryPage.failure(sync)?.isEmpty == false)
     }
   }
 
