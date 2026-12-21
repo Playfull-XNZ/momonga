@@ -30,7 +30,7 @@ enum ProviderEndpoint: Equatable {
     guard settings.dictationEnabled, settings[keyPath: path] == original else { return false }
     switch self {
     case .doubao: return settings.asrProvider == .doubao
-    case .dashscope: return settings.asrProvider == .dashscopeRealtime
+    case .dashscope: return settings.usesDashScope
     case .speech(let preset): return settings.asrProvider == .openAICompatible && settings.openAIASRPreset == preset
     case .polish(let provider, let mode):
       return mode != .raw && settings.polishMode == mode && settings.llmProvider == provider &&

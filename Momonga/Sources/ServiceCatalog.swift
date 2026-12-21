@@ -86,8 +86,14 @@ struct ServiceChoice: Identifiable, Equatable {
       ServiceChoice("doubao", zh: "豆包语音", en: "Doubao Speech", group: .cloud, requirements: [.apiKey], fields: [.apiKey],
                     price: Price(perMinute: 1.0 / 60, currency: cny), billing: "https://console.volcengine.com/finance/",
                     keyPage: "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default"),
-      ServiceChoice("dashscope", zh: "阿里云百炼", en: "Alibaba DashScope", group: .cloud, requirements: [.apiKey], fields: [.apiKey],
-                    price: Price(perMinute: 0.864 / 60, currency: cny), billing: "https://billing-cost.console.aliyun.com/",
+      // Mainland list prices per second, checked 2026-12-22: paraformer-realtime-v2 0.00024 CNY,
+      // fun-asr-realtime 0.00033 CNY, qwen3-asr-flash 0.00022 CNY.
+      ServiceChoice("dashscope", zh: "阿里云百炼", en: "Alibaba DashScope", group: .cloud, requirements: [.apiKey],
+                    fields: [.apiKey, .model],
+                    modelPrices: ["paraformer-realtime-v2": Price(perMinute: 0.00024 * 60, currency: cny),
+                                  "fun-asr-realtime": Price(perMinute: 0.00033 * 60, currency: cny),
+                                  "qwen3-asr-flash": Price(perMinute: 0.00022 * 60, currency: cny)],
+                    billing: "https://billing-cost.console.aliyun.com/",
                     keyPage: "https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key"),
       ServiceChoice("groq", zh: "Groq", en: "Groq", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
                     modelPrices: ["whisper-large-v3": Price(perMinute: 0.111 / 60, currency: usd),
@@ -100,11 +106,6 @@ struct ServiceChoice: Identifiable, Equatable {
       ServiceChoice("siliconflow", zh: "硅基流动", en: "SiliconFlow", group: .cloud, requirements: [.apiKey], fields: [.apiKey, .model],
                     price: Price(perMinute: 0, currency: cny), billing: "https://cloud.siliconflow.cn/",
                     keyPage: "https://cloud.siliconflow.cn/account/ak"),
-      // qwen3-asr-flash, mainland list price 0.00022 CNY/s. Paraformer above is 0.00024 CNY/s.
-      ServiceChoice("dashscope-qwen", zh: "百炼 Qwen3-ASR", en: "DashScope Qwen3-ASR", group: .cloud, requirements: [.apiKey],
-                    fields: [.apiKey, .model], price: Price(perMinute: 0.792 / 60, currency: cny),
-                    billing: "https://billing-cost.console.aliyun.com/",
-                    keyPage: "https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key"),
       ServiceChoice("custom", zh: "自定义服务…", en: "Custom Service…", group: .custom, fields: [.baseURL, .model, .apiKey]),
     ]
   }
@@ -178,7 +179,7 @@ extension AppSettings {
       case .groq: id = "groq"
       case .openai: id = "openai"
       case .siliconflow: id = "siliconflow"
-      case .dashscope: id = "dashscope-qwen"
+      case .dashscope: id = "dashscope"
       case .custom: id = "custom"
       }
     }
@@ -186,7 +187,7 @@ extension AppSettings {
   }
 
   /// The list price per minute of the chosen engine with its model. Nil when it isn't known.
-  var speechPrice: ServiceChoice.Price? { engineChoice.price(model: openAIASRModel) }
+  var speechPrice: ServiceChoice.Price? { engineChoice.price(model: speechModel) }
 
   /// Where the chosen engine hands out the key its key row asks for. Doubao's App Key and Access
   /// Key (高级 › 认证方式) come from another page, so their rows have no link.
@@ -202,16 +203,30 @@ extension AppSettings {
     switch id {
     case "apple": asrProvider = .appleSpeech
     case "doubao": asrProvider = .doubao
-    case "dashscope": asrProvider = .dashscopeRealtime
-    case "groq", "openai", "siliconflow", "dashscope-qwen", "custom":
+    case "dashscope": chooseDashScopeModel(dashscopeASRModel)
+    case "groq", "openai", "siliconflow", "custom":
       let presets: [String: OpenAIASRPreset] = ["groq": .groq, "openai": .openai, "siliconflow": .siliconflow,
-                                                "dashscope-qwen": .dashscope, "custom": .custom]
+                                                "custom": .custom]
       selectCompatibleASRPreset(presets[id]!)
       asrProvider = .openAICompatible
     default:
       guard QwenModelOption.option(for: id) != nil else { return }
       asrProvider = .qwenMLX
       qwenModelID = id
+    }
+  }
+
+  /// Chooses a 阿里云百炼 model and the connection it needs: the realtime models stream over 百炼's
+  /// WebSocket, Qwen3-ASR is sent through the compatible path when you stop. Both use the same key
+  /// and address.
+  mutating func chooseDashScopeModel(_ model: String) {
+    dashscopeASRModel = model
+    if DashScopeModel.streams(model) {
+      asrProvider = .dashscopeRealtime
+    } else {
+      selectCompatibleASRPreset(.dashscope)
+      openAIASRModel = model
+      asrProvider = .openAICompatible
     }
   }
 

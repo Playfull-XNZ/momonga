@@ -85,7 +85,7 @@ enum OpenAIASRPreset: String, Codable, CaseIterable, Identifiable {
     case .groq: return "Groq"
     case .openai: return "OpenAI"
     case .siliconflow: return L("硅基流动", "SiliconFlow")
-    case .dashscope: return L("百炼", "DashScope")
+    case .dashscope: return L("阿里云百炼", "Alibaba DashScope")
     case .custom: return L("自定义", "Custom")
     }
   }
@@ -120,12 +120,18 @@ enum OpenAIASRPreset: String, Codable, CaseIterable, Identifiable {
     case .siliconflow, .dashscope: return false
     }
   }
+}
 
-  var keychainAccount: KeychainAccount {
-    switch self {
-    case .dashscope: return .dashscopeApiKey
-    default: return .asrApiKey(rawValue)
-    }
+/// 阿里云百炼's speech models, listed as one engine. The realtime models stream over 百炼's
+/// WebSocket (`.dashscopeRealtime`). Qwen3-ASR takes the whole recording when you stop, through 百炼's
+/// OpenAI-compatible path (`.openAICompatible` with the `.dashscope` preset). Both read one key and
+/// follow one address; see `AppSettings.chooseDashScopeModel`.
+enum DashScopeModel {
+  static let all = ["paraformer-realtime-v2", "fun-asr-realtime", "qwen3-asr-flash"]
+
+  /// Whether `model` runs over the realtime connection, so text appears while you speak.
+  static func streams(_ model: String) -> Bool {
+    !model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("qwen3-asr")
   }
 }
 
@@ -394,8 +400,10 @@ struct AppSettings: Codable, Equatable {
   var doubaoAutoPunctuation: Bool = true
   var doubaoEnableNonstream: Bool = true
 
-  // DashScope Realtime ASR Settings
+  // 阿里云百炼 ASR Settings
+  /// The realtime address. Qwen3-ASR is sent to the same host, so this one address sets the region.
   var dashscopeASREndpoint: String = AppSettings.defaultDashscopeEndpoint
+  /// The 百炼 model last chosen, which also decides how it connects (`DashScopeModel.streams`).
   var dashscopeASRModel: String = "paraformer-realtime-v2"
 
   // OpenAI-Compatible ASR Settings
@@ -551,9 +559,18 @@ struct AppSettings: Codable, Equatable {
   }
 
   var effectiveOpenAIASRBaseURL: String {
+    if openAIASRPreset == .dashscope { return dashscopeCompatibleURL }
     let custom = openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
     return custom.isEmpty ? openAIASRPreset.defaultBaseURL : custom
   }
+
+  /// Either way 阿里云百炼 connects: a realtime model, or Qwen3-ASR through its compatible path.
+  var usesDashScope: Bool {
+    asrProvider == .dashscopeRealtime || (asrProvider == .openAICompatible && openAIASRPreset == .dashscope)
+  }
+
+  /// The model the chosen cloud engine runs. Services priced by model take their price from it.
+  var speechModel: String { asrProvider == .dashscopeRealtime ? dashscopeASRModel : openAIASRModel }
 
   /// True verbatim in `.raw` mode (`enable_ddc = false`); enables Doubao's built-in
   /// semantic disfluency removal only when the user selects `.light` + `.asrBuiltIn`.
@@ -710,7 +727,8 @@ struct AppSettings: Codable, Equatable {
   var activeASRDisplayName: String {
     switch asrProvider {
     case .doubao: return L("豆包语音", "Doubao Speech")
-    case .dashscopeRealtime: return L("阿里云百炼", "DashScope")
+    // Both 百炼 connections are named as the engine menu names them.
+    case .dashscopeRealtime: return L("阿里云百炼", "Alibaba DashScope")
     case .openAICompatible: return openAIASRPreset.shortName
     case .qwenMLX:
       if qwenModelID.lowercased().contains("whisper") { return "Whisper" }

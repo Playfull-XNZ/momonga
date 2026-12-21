@@ -166,7 +166,7 @@ enum UIProperties {
         precondition(s.settings.llmBaseURL == next && s.settings.llmProvider == .custom)
       }
     }
-    for id in ["groq", "openai", "siliconflow", "dashscope-qwen"] {
+    for id in ["groq", "openai", "siliconflow"] {
       let store = Settings()
       store.settings.dictationEnabled = true
       store.settings.asrProvider = .openAICompatible
@@ -714,6 +714,28 @@ enum UIProperties {
       visit(host, depth: 0)
       return found
     }
+    // Every text VoiceOver can read in the view.
+    func texts(in view: some View) async -> Set<String> {
+      let (window, host) = await mount(view, width: Metrics.column)
+      defer {
+        window.contentView = nil
+        window.close()
+      }
+      var found = Set<String>()
+      func visit(_ element: Any, depth: Int) {
+        guard depth < 80, let node = element as? NSObject else { return }
+        func call(_ name: String) -> Any? {
+          let selector = NSSelectorFromString(name)
+          return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+        }
+        for name in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"] {
+          if let text = call(name) as? String, !text.isEmpty { found.insert(text) }
+        }
+        for child in call("accessibilityChildren") as? [Any] ?? [] { visit(child, depth: depth + 1) }
+      }
+      visit(host, depth: 0)
+      return found
+    }
     // Where the accent colour is drawn left of `columnEnd`, in points from the top left.
     func accentInk(_ host: NSView, columnEnd: CGFloat) -> CGRect? {
       let size = host.bounds.size
@@ -752,6 +774,30 @@ enum UIProperties {
           precondition(keyRowLinks(shown) == (linked ? [RowLink(title: getKey, url: choice.keyPageURL!)] : []),
                        "\(choice.id) \(mode.rawValue): \(shown)")
         }
+      }
+      // V2-W19-1: 阿里云百炼 is one engine. With each of its models the 识别 card shows the model, how
+      // it works, that model's price, one 获取密钥 and the same footnote; 高级 shows the one 服务地址.
+      let bailian = ServiceChoice.engine("dashscope")!
+      for model in DashScopeModel.all {
+        var s = AppSettings()
+        s.chooseDashScopeModel(model)
+        coordinator.settings = s
+        let card = RecognitionSection(coordinator: coordinator, endpoint: EndpointDraft())
+        let linked = keyRowLinks(await links(in: card))
+        precondition(linked == [RowLink(title: getKey, url: bailian.keyPageURL!)], "\(model): \(linked)")
+        let shown = await texts(in: card)
+        let how = DashScopeModel.streams(model) ? L("边说边出字", "Text appears as you speak")
+                                                : L("说完再出字", "Text appears when you finish")
+        let footer = L("音频会发送到阿里云百炼（dashscope.aliyuncs.com）。", "Audio is sent to Alibaba DashScope (dashscope.aliyuncs.com).")
+        for text in [model, how, footer] {
+          precondition(shown.contains(text), "\(model): no “\(text)” in \(shown.sorted())")
+        }
+        let price = bailian.price(model: model)!.label
+        precondition(shown.contains { $0.hasSuffix(price) }, "\(model): no \(price) in \(shown.sorted())")
+        let advanced = await texts(in: DictationAdvanced(coordinator: coordinator, speech: EndpointDraft(), polish: EndpointDraft()))
+        // The model is chosen on the card only; 高级 no longer has a picker for it.
+        precondition(advanced.contains(L("服务地址", "Server URL")) && !advanced.contains(L("接口地址", "Base URL"))
+                     && DashScopeModel.all.allSatisfy { !advanced.contains($0) }, "\(model): \(advanced.sorted())")
       }
       for choice in ServiceChoice.polishServices {
         var s = AppSettings()
@@ -2285,7 +2331,6 @@ enum UIProperties {
       for provider in ASRProviderKind.allCases {
         settings.asrProvider = provider
         precondition(ProviderEndpoint.doubao.accepts(settings, original: settings.doubaoEndpoint) == (enabled && provider == .doubao))
-        precondition(ProviderEndpoint.dashscope.accepts(settings, original: settings.dashscopeASREndpoint) == (enabled && provider == .dashscopeRealtime))
         for old in OpenAIASRPreset.allCases {
           let target = ProviderEndpoint.speech(old)
           for new in OpenAIASRPreset.allCases {
@@ -2293,6 +2338,10 @@ enum UIProperties {
             let expected = enabled && provider == .openAICompatible && old == new
             precondition(target.accepts(settings, original: original) == expected)
             precondition(!target.accepts(settings, original: original + "/changed"))
+            // 百炼's one address serves its realtime models and qwen3-asr-flash alike.
+            let bailian = provider == .dashscopeRealtime || (provider == .openAICompatible && new == .dashscope)
+            precondition(settings.usesDashScope == bailian)
+            precondition(ProviderEndpoint.dashscope.accepts(settings, original: settings.dashscopeASREndpoint) == (enabled && bailian))
           }
         }
       }

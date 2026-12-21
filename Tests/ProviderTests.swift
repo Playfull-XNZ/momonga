@@ -11,6 +11,7 @@ enum ProviderTests {
     await verifyChoicesStayPut()
     try await verifyAuditFixes()
     verifyCatalog()
+    try await verifyDashScope()
     verifyReadiness()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
@@ -169,9 +170,7 @@ enum ProviderTests {
         precondition(choice.keyPageURL == nil, choice.id)
       }
     }
-    let bailian = ServiceChoice.engine("dashscope")?.keyPageURL
-    precondition(ServiceChoice.engine("dashscope-qwen")?.keyPageURL == bailian
-                 && ServiceChoice.polishService("dashscope")?.keyPageURL == bailian)
+    precondition(ServiceChoice.engine("dashscope")?.keyPageURL == ServiceChoice.polishService("dashscope")?.keyPageURL)
     precondition(ServiceChoice.engine("openai")?.keyPageURL == ServiceChoice.polishService("openai")?.keyPageURL)
     for kind in ASRProviderKind.allCases {
       for preset in OpenAIASRPreset.allCases {
@@ -216,16 +215,14 @@ enum ProviderTests {
     precondition(price("openai", "whisper-1") == nil && price("groq", "") == nil && price("groq", "distil-whisper") == nil)
     // The other services keep one price whatever the model.
     precondition(price("doubao", "any") == ServiceChoice.engine("doubao")!.price && price("doubao", "any") != nil)
-    precondition(price("siliconflow", "TeleAI/TeleSpeechASR")?.perMinute == 0 && price("dashscope-qwen", "x") != nil)
-    // 百炼 Qwen3-ASR calls qwen3-asr-flash at 0.00022 CNY/s. It was priced like Paraformer
-    // realtime v2, which stays at 0.00024 CNY/s.
+    precondition(price("siliconflow", "TeleAI/TeleSpeechASR")?.perMinute == 0)
+    // 阿里云百炼 is priced by model (V2-W6-3, V2-W19-1): qwen3-asr-flash 0.00022 CNY/s, Paraformer
+    // realtime v2 0.00024 CNY/s, Fun-ASR realtime 0.00033 CNY/s. A model it doesn't list has none.
     let cny = ServiceChoice.Price.Currency.cny
-    var qwen = AppSettings()
-    qwen.chooseEngine("dashscope-qwen")
-    precondition(qwen.openAIASRModel == "qwen3-asr-flash"
-                 && qwen.speechPrice == ServiceChoice.Price(perMinute: 0.792 / 60, currency: cny))
-    precondition(ServiceChoice.engine("dashscope-qwen")?.priceLabel == L("约 ¥0.013/分钟", "~¥0.013/min"))
-    precondition(ServiceChoice.engine("dashscope")?.price == ServiceChoice.Price(perMinute: 0.864 / 60, currency: cny))
+    precondition(price("dashscope", "qwen3-asr-flash") == ServiceChoice.Price(perMinute: 0.792 / 60, currency: cny))
+    precondition(price("dashscope", "paraformer-realtime-v2") == ServiceChoice.Price(perMinute: 0.864 / 60, currency: cny))
+    precondition(price("dashscope", "fun-asr-realtime") == ServiceChoice.Price(perMinute: 0.00033 * 60, currency: cny))
+    precondition(price("dashscope", "x") == nil && ServiceChoice.engine("dashscope")?.price == nil)
     precondition(price("apple", "") == nil && price("custom", "whisper-1") == nil)
     var switching = AppSettings()
     switching.chooseEngine("groq")
@@ -234,6 +231,141 @@ enum ProviderTests {
     switching.chooseEngine("custom")
     switching.chooseEngine("groq")
     precondition(switching.openAIASRBaseURL == "https://proxy.example.test/v1" && switching.asrProvider == .openAICompatible)
+  }
+
+  /// V2-W19-1: 阿里云百炼 is one engine. Its model decides how it connects: the realtime models stream
+  /// over its WebSocket, qwen3-asr-flash is uploaded through its compatible path when you stop. Every
+  /// model reads the same key, follows the same address, says where audio goes the same way and shows
+  /// its own price. What 2.0.0 saved for 百炼 Qwen3-ASR still works and crashes nothing.
+  @MainActor static func verifyDashScope() async throws {
+    let bailian = ServiceChoice.engines.filter { $0.zh.contains("百炼") || $0.id.hasPrefix("dashscope") }
+    precondition(bailian.map(\.id) == ["dashscope"] && bailian[0].fields == [.apiKey, .model] && bailian[0].group == .cloud)
+    precondition(DashScopeModel.all.first == AppSettings().dashscopeASRModel)
+
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
+                                     testStore: SettingsStore(base: root))
+    let keychain = KeychainStore.testRead
+    let language = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    defer {
+      KeychainStore.testRead = keychain
+      L10n.shared.apply(preference: language)
+    }
+    let cny = ServiceChoice.Price.Currency.cny
+    let perSecond = ["paraformer-realtime-v2": 0.00024, "fun-asr-realtime": 0.00033, "qwen3-asr-flash": 0.00022]
+    let perMinute = ["paraformer-realtime-v2": "0.014", "fun-asr-realtime": "0.02", "qwen3-asr-flash": "0.013"]
+    precondition(Set(perSecond.keys) == Set(DashScopeModel.all) && DashScopeModel.all.count == 3)
+    for model in DashScopeModel.all {
+      // Chosen from the menu after another compatible service, the last 百炼 model comes back.
+      var s = AppSettings()
+      s.chooseEngine("groq")
+      s.dashscopeASRModel = model
+      s.chooseEngine("dashscope")
+      let live = model != "qwen3-asr-flash"
+      precondition(DashScopeModel.streams(model) == live && s.engineChoice.id == "dashscope" && s.usesDashScope, model)
+      precondition(s.asrProvider == (live ? .dashscopeRealtime : .openAICompatible) && s.asrProvider.isStreaming == live, model)
+      precondition(live || (s.openAIASRPreset == .dashscope && s.openAIASRModel == model), model)
+      precondition(s.speechModel == model && s.dashscopeASRModel == model, model)
+      // Both connections read the realtime models' key: on 百炼's own address, the one 2.0.0 saved.
+      precondition(s.requiredSpeechAccounts == [s.dashscopeAccount] && s.dashscopeAccount == .dashscopeApiKey, model)
+      var asked: [KeychainAccount] = []
+      KeychainStore.testRead = { asked.append($0); return .value("w19-key") }
+      let session = owner.makeASRSession(for: s)
+      precondition(live ? session is DashScopeRealtimeASRSession : session is OpenAICompatibleASRSession, model)
+      precondition(asked == [.dashscopeApiKey], "\(model) read \(asked)")
+      // The price follows the model, on the page's usage line too.
+      precondition(s.speechPrice == ServiceChoice.Price(perMinute: perSecond[model]! * 60, currency: cny), model)
+      for language in [AppLanguage.zhHans, .en] {
+        L10n.shared.apply(preference: language)
+        let label = L("约 ¥\(perMinute[model]!)/分钟", "~¥\(perMinute[model]!)/min")
+        precondition(s.speechPrice?.label == label, "\(model): \(s.speechPrice?.label ?? "none")")
+        precondition(DictationUsage.speech(s.engineChoice, model: s.speechModel, ms: 0).hasSuffix(label), model)
+        // Audio goes to 阿里云百炼 at dashscope.aliyuncs.com, which history and the overlay name as the menu does.
+        precondition(DestinationLine.audio(s.audioDestinationDisplay)
+          == L("音频会发送到阿里云百炼（dashscope.aliyuncs.com）。", "Audio is sent to Alibaba DashScope (dashscope.aliyuncs.com)."), model)
+        precondition(s.activeASRDisplayName == s.engineChoice.name, model)
+      }
+      let host = live ? s.dashscopeService?.url.host : ServiceEndpoint(s.effectiveOpenAIASRBaseURL)?.url.host
+      precondition(host == "dashscope.aliyuncs.com", model)
+    }
+
+    // One 服务地址 sets the region for every model: qwen3-asr-flash goes to the compatible path on
+    // the same host and port, a proxy's path prefix kept, and an address saved for 2.0.0's separate
+    // entry is ignored. The key stays scoped to that address, so a key for Beijing never reaches another host.
+    for (address, compatible) in [
+      (AppSettings.defaultDashscopeEndpoint, OpenAIASRPreset.dashscope.defaultBaseURL),
+      ("wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+      ("wss://proxy.example.test:8443/bailian/api-ws/v1/inference/", "https://proxy.example.test:8443/bailian/compatible-mode/v1"),
+      ("ws://192.168.1.20:8080/api-ws/v1/inference", "http://192.168.1.20:8080/compatible-mode/v1"),
+      ("https://not-a-socket.example.test/v1", ""),
+    ] {
+      var live = AppSettings()
+      live.dictationEnabled = true
+      live.dashscopeASREndpoint = address
+      live.chooseDashScopeModel("fun-asr-realtime")
+      var upload = live
+      upload.openAIASRProviderBaseURLs["dashscope"] = "https://elsewhere.example.test/v1"
+      upload.chooseDashScopeModel("qwen3-asr-flash")
+      precondition(upload.effectiveOpenAIASRBaseURL == compatible, "\(address): \(upload.effectiveOpenAIASRBaseURL)")
+      precondition(upload.compatibleASRAccount == live.dashscopeAccount && upload.requiredSpeechAccounts == live.requiredSpeechAccounts)
+      precondition((live.dashscopeAccount == .dashscopeApiKey) == (address == AppSettings.defaultDashscopeEndpoint), address)
+      precondition(upload.audioDestinationDisplay == live.audioDestinationDisplay && upload.usesLocalRecognition == live.usesLocalRecognition)
+      // A 服务地址 being typed in 高级 still applies after switching between the two kinds of model.
+      for s in [live, upload] { precondition(ProviderEndpoint.dashscope.accepts(s, original: address), address) }
+    }
+
+    // End to end against a local 百炼 stand-in: one address and key serve both connections.
+    let gate = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: gate, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: gate) }
+    let server = Process()
+    let out = Pipe()
+    let control = Pipe()
+    server.standardInput = control
+    server.standardOutput = out
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    server.arguments = ["python3", "-I", "-u", "Tests/VoiceServer.py", gate.path]
+    try server.run()
+    defer {
+      control.fileHandleForWriting.closeFile()
+      server.waitUntilExit()
+      precondition(server.terminationStatus == 0)
+    }
+    let port = String(decoding: out.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    for model in DashScopeModel.all {
+      var s = AppSettings()
+      s.dashscopeASREndpoint = "ws://127.0.0.1:\(port)/dashscope/3200"
+      s.chooseDashScopeModel(model)
+      let account = s.dashscopeAccount
+      precondition(account != .dashscopeApiKey && account != .invalid)
+      // VoiceServer.py checks the uploaded request's key and model.
+      KeychainStore.testRead = { $0 == account ? .value("w19-key") : .notFound }
+      let session = owner.makeASRSession(for: s)
+      try await session.start()
+      let result = try await session.finish(finalChunk: Data(repeating: 0, count: 3200))
+      precondition(result.text == "2D" && result.serverAudioDurationMs == 1200, model)
+    }
+
+    // What 2.0.0 saved for 百炼 Qwen3-ASR reads as 阿里云百炼 with qwen3-asr-flash, keeps dictation
+    // on and keeps its key. The old menu ID chooses nothing, and its old minutes count for nothing.
+    let saved = #"{"dictationEnabled":true,"asrProvider":"openai_compatible","openAIASRPreset":"dashscope","openAIASRModel":"qwen3-asr-flash","openAIASRBaseURL":"https://dashscope.aliyuncs.com/compatible-mode/v1"}"#
+    let old = try JSONDecoder().decode(AppSettings.self, from: Data(saved.utf8))
+    precondition(old.dictationEnabled && old.engineChoice.id == "dashscope" && old.speechModel == "qwen3-asr-flash")
+    precondition(old.compatibleASRAccount == .dashscopeApiKey && owner.makeASRSession(for: old) is OpenAICompatibleASRSession)
+    var unchanged = old
+    unchanged.chooseEngine("dashscope-qwen")
+    precondition(unchanged == old && ServiceChoice.engine("dashscope-qwen") == nil)
+    let month = UsageStats.Month(speechMs: ["dashscope-qwen": 60_000, "dashscope": 60_000])
+    precondition(UsageStats.estimate(month, models: ["dashscope-qwen": "qwen3-asr-flash", "dashscope": "qwen3-asr-flash"])
+      == [cny: 0.00022 * 60])
+    // A hand-edited realtime connection with qwen3-asr-flash still makes a session (百炼 then reports
+    // the model it refuses), and choosing 百炼 from the menu routes the model properly.
+    var stray = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"asrProvider":"dashscope_realtime","dashscopeASRModel":"qwen3-asr-flash"}"#.utf8))
+    precondition(stray.engineChoice.id == "dashscope" && owner.makeASRSession(for: stray) is DashScopeRealtimeASRSession)
+    stray.chooseEngine("dashscope")
+    precondition(stray.asrProvider == .openAICompatible && stray.speechModel == "qwen3-asr-flash")
   }
 
   @MainActor static func verifyReadiness() {
