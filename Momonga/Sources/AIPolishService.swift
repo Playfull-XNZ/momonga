@@ -143,8 +143,8 @@ enum AIPolishService {
         text: trimmed,
         usedLLM: false,
         error: L(
-          "请先在“AI 整理”中填写 \(settings.llmProvider.displayName) API Key。",
-          "Enter your \(settings.llmProvider.displayName) API Key under AI Polish first."
+          "请先在“设置 › 听写 › AI 整理”中填写 \(settings.llmProvider.displayName) API Key。",
+          "Enter your \(settings.llmProvider.displayName) API Key in Settings › Dictation › AI Polish first."
         )
       )
     }
@@ -157,7 +157,7 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在“AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL under AI Polish first.")
+        error: L("请先在“设置 › 听写 › AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL in Settings › Dictation › AI Polish first.")
       )
     }
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,7 +165,7 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在“AI 整理”中填写模型名称。", "Enter a model name under AI Polish first.")
+        error: L("请先在“设置 › 听写 › AI 整理”中填写模型名称。", "Enter a model name in Settings › Dictation › AI Polish first.")
       )
     }
 

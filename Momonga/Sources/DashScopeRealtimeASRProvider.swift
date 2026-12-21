@@ -57,7 +57,7 @@ final class DashScopeRealtimeASRSession: WebSocketASRSession, ASRSession, @unche
       throw NSError(
         domain: "DashScopeASR",
         code: -8,
-        userInfo: [NSLocalizedDescriptionKey: L("当前实时通道支持 paraformer-realtime-v2 与 fun-asr-realtime；使用 Qwen3-ASR 请在“OpenAI 兼容”的“阿里云百炼”中选择 qwen3-asr-flash。", "This streaming endpoint supports paraformer-realtime-v2 and fun-asr-realtime. For Qwen3-ASR, select qwen3-asr-flash under OpenAI-Compatible › Alibaba DashScope.")]
+        userInfo: [NSLocalizedDescriptionKey: L("当前实时通道支持 paraformer-realtime-v2 与 fun-asr-realtime；使用 Qwen3-ASR 请在“设置 › 听写 › 识别”中选择“百炼 Qwen3-ASR”。", "This streaming endpoint supports paraformer-realtime-v2 and fun-asr-realtime. For Qwen3-ASR, choose DashScope Qwen3-ASR in Settings › Dictation › Recognition.")]
       )
     }
 
