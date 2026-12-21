@@ -281,8 +281,7 @@ extension DictationCoordinator {
       self.announce(standIn, preference: currentSettings.audioInputPreference)
 
       // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
-      let wantsInlineLive = currentSettings.inlineLivePreview && currentSettings.asrProvider.isStreaming
-      let switchNow = wantsInlineLive || (currentSettings.switchTiming == .switchFirst)
+      let wantsInlineLive = currentSettings.showsLiveText
       let asr = self.makeASRSession(for: currentSettings)
       self.observePartials(asr, recording: id, inline: wantsInlineLive)
       asr.onError = { [weak weakSelf = self] error in
@@ -311,7 +310,8 @@ extension DictationCoordinator {
           return error
         }
       }()
-      let prep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
+      // The input method switches now only for live text; otherwise when the text goes in.
+      let prep = await self.prepareWithColdBoot(switchNow: wantsInlineLive, expectedPID: originalPID) {
         self.sessionToken == id && !self.sessionWorkspaceSwitched
       }
       guard self.sessionToken == id, !Task.isCancelled,

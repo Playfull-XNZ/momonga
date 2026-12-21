@@ -742,6 +742,17 @@ enum ProviderTests {
     let badProfile = decode(#"{"polishModeProfiles":{"smart":{"llmProvider":"gone"},"light":{"llmProvider":"deepseek"}}}"#)
     precondition(badProfile.polishModeProfiles.keys.sorted() == ["light"])
     precondition(decode(#"{"futureSetting":{"x":1},"hotKey":"bad","soundFeedbackEnabled":false}"#).soundFeedbackEnabled == false)
+    // The input method switches when the text goes in. Only live text, which needs the field from
+    // the first word, switches it on press. The choice an earlier version saved is read past and
+    // not written back.
+    let oldTiming = decode(#"{"switchTiming":"switch_first","asrProvider":"doubao","dictationEnabled":true}"#)
+    let resaved = String(decoding: try JSONEncoder().encode(oldTiming), as: UTF8.self)
+    precondition(oldTiming.dictationEnabled && !oldTiming.showsLiveText && !resaved.contains("switchTiming"))
+    var live = oldTiming
+    live.inlineLivePreview = true
+    precondition(live.showsLiveText)
+    live.asrProvider = .openAICompatible
+    precondition(!live.showsLiveText, "An engine that doesn't stream has no live text to switch for")
     var settings = AppSettings()
     settings.personalTerms = ["SyntheticVocabulary"]
     precondition(settings.doubaoAccount(.doubaoApiKey) == .doubaoApiKey)

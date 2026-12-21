@@ -31,7 +31,6 @@ private struct InsertOptions: View {
   var body: some View {
     let s = coordinator.settings
     let streaming = coordinator.effectiveEngine.isStreaming
-    let live = streaming && s.inlineLivePreview
     FormSection(L("填入与浮窗", "Inserting and Overlay")) {
       Card {
         if streaming {
@@ -43,19 +42,6 @@ private struct InsertOptions: View {
                     detail: L("当前引擎说完才出文字", "This engine returns text when you finish"),
                     isOn: .constant(false))
             .disabled(true)
-        }
-        RowDivider()
-        FieldRow(title: L("切换输入法", "Switch Input Method"),
-                 detail: live ? L("实时显示时按下即切换", "Switches on press while live text is on") : nil,
-                 controlWidth: 160) {
-          Picker(L("切换输入法", "Switch Input Method"), selection: Binding(
-            get: { live ? .switchFirst : coordinator.settings.switchTiming },
-            set: { timing in coordinator.updateSettings { $0.switchTiming = timing } }
-          )) {
-            ForEach(SwitchTiming.allCases) { Text($0.title).tag($0) }
-          }
-          .labelsHidden()
-          .disabled(live)
         }
         RowDivider()
         ToggleRow(title: L("填入失败时自动拷贝", "Copy When Inserting Fails"),

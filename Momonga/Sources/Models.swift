@@ -14,19 +14,6 @@ enum TriggerMode: String, Codable, CaseIterable, Identifiable {
   var id: String { rawValue }
 }
 
-enum SwitchTiming: String, Codable, CaseIterable, Identifiable {
-  case switchLate = "switch_late"
-  case switchFirst = "switch_first"
-
-  var id: String { rawValue }
-  var title: String {
-    switch self {
-    case .switchLate: return L("填入时切换", "Switch on Insert")
-    case .switchFirst: return L("按下时切换", "Switch on Press")
-    }
-  }
-}
-
 enum AudioInputPreference: String, Codable, CaseIterable, Identifiable {
   case preferBuiltIn = "prefer_builtin"
   case systemDefault = "system_default"
@@ -366,7 +353,6 @@ struct AppSettings: Codable, Equatable {
   }
   /// How every shortcut starts dictation.
   var triggerMode: TriggerMode = .smart
-  var switchTiming: SwitchTiming = .switchLate
   var inlineLivePreview: Bool = false
   var persistHistoryToDisk: Bool = true
   var maxHistoryCount: Int = 100
@@ -450,7 +436,6 @@ struct AppSettings: Codable, Equatable {
     dictationEnabled = read(.dictationEnabled, dictationEnabled)
     hotKeys = [read(.hotKey, hotKey)] + read(.additionalHotKeys, additionalHotKeys)
     triggerMode = read(.triggerMode, triggerMode)
-    switchTiming = read(.switchTiming, switchTiming)
     inlineLivePreview = read(.inlineLivePreview, inlineLivePreview)
     persistHistoryToDisk = read(.persistHistoryToDisk, persistHistoryToDisk)
     maxHistoryCount = read(.maxHistoryCount, maxHistoryCount, valid: { (0...100_000).contains($0) })
@@ -560,6 +545,11 @@ struct AppSettings: Codable, Equatable {
   var shouldEnableDoubaoDDC: Bool {
     asrProvider == .doubao && polishMode == .light && llmProvider == .asrBuiltIn
   }
+
+  /// Live text at the cursor, which only engines that stream can show. It needs the input method
+  /// from the first word, so only then does the input method switch when the shortcut is pressed.
+  /// Otherwise it switches when the text goes in.
+  var showsLiveText: Bool { inlineLivePreview && asrProvider.isStreaming }
 
   /// Snapshots the active polish mode's provider/model/temperature/style settings into the profile map.
   mutating func saveCurrentPolishModeProfile() {
