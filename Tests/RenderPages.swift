@@ -1,6 +1,8 @@
 import AppKit
 import Carbon
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Offscreen screenshots for reviewing the UI without running the app. `bash Tests/render-pages.sh`
 /// compiles this with the app sources and runs it in a temporary HOME. It renders every settings
@@ -253,6 +255,7 @@ final class Renderer {
       AppLifecycle.shared.refreshSwitchShortcut { SwitchShortcut(keys: [L("⌃空格", "⌃Space")], globe: true) }
       for scheme in Scheme.allCases {
         try await renderPages(language, scheme)
+        try await renderGold(language, scheme)
         try await renderGuide(language, scheme)
         try await renderHistory(language, scheme)
         try await renderHUD(language, scheme)
@@ -275,10 +278,10 @@ final class Renderer {
       // The 输入 status card also as macOS 27 has it before the restart that follows enabling, and
       // 外观 with Shift and Caps Lock both set not to switch, so the 中/英 row is off and says why.
       // 外观 also shows the sidebar's longest bottom lines (the language download is the longest
-      // in English, the engine that needs a newer macOS the longest in Chinese) and the logo's
-      // battle at a frame where the characters reach furthest left.
+      // in English, the engine that needs a newer macOS the longest in Chinese), the logo's
+      // battle at a frame where the characters reach furthest left, and the gold logo.
       for variant in ["", "full", "narrow"] + (page == .input ? ["restart", "restart-narrow"] : [])
-                     + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle"] : []) {
+                     + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         Fixture.pinLogin(restart: variant.hasPrefix("restart"))
@@ -290,10 +293,11 @@ final class Renderer {
         if variant == "battle", let battle = MomongaBattle() {
           nav.logoCinema.testShow(MomongaBrandFrame(at: 99, image: battle.image(at: 99, golden: false)))
         }
+        if variant == "gold" { nav.logoCinema.testGild() }
         let width = variant.hasSuffix("narrow") ? Self.narrowWidth : Self.window.width
         // Sections open and the window grown to the whole page, except where the variant is a state
         // of the window as first seen.
-        let open = !["", "restart", "battle"].contains(variant) && !variant.hasPrefix("notice-")
+        let open = !["", "restart", "battle", "gold"].contains(variant) && !variant.hasPrefix("notice-")
         let root = StudioRootView(coordinator: coordinator, nav: nav)
           .safeAreaPadding(.top, titlebar)
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
@@ -475,26 +479,7 @@ final class Renderer {
   /// writes a 2x PNG, noting any content left below the visible area.
   private func shoot<Root: View>(_ file: String, area: String, title: String, scheme: Scheme, size: NSSize, fit: Fit,
                                  expand: Bool, sidebar: Bool, root: Root) async throws {
-    let view = root
-      .environment(\._accessibilityReduceMotion, true)
-      .environment(\.expandAllSections, expand)
-      .defaultAppStorage(TestDefaults.standard)
-    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
-                          backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.appearance = scheme.appearance
-    window.colorSpace = .sRGB
-    // The window is never ordered in, so it can't become key, and controls would draw as in a
-    // background window: grey switches, segments and default buttons. AppKit's own (private)
-    // appearance calls make them draw the way the focused settings window does.
-    for name in ["acquireKeyAppearance", "acquireMainAppearance"] {
-      let selector = NSSelectorFromString(name)
-      if window.responds(to: selector) { window.perform(selector) }
-    }
-    let host = NSHostingView(rootView: view)
-    host.sizingOptions = []
-    host.frame = NSRect(origin: .zero, size: size)
-    window.contentView = host
+    let (window, host) = mount(root, scheme: scheme, size: size, expand: expand)
     defer {
       window.contentView = nil
       window.close()
@@ -525,6 +510,31 @@ final class Renderer {
     try png.write(to: output.appendingPathComponent(file))
     shots.append((area, title, file, note))
     print(file + (note.map { "  (\($0))" } ?? ""))
+  }
+
+  /// A borderless window that is never ordered in, holding `root` the way the settings window does.
+  private func mount<Root: View>(_ root: Root, scheme: Scheme, size: NSSize, expand: Bool) -> (NSWindow, NSView) {
+    let view = root
+      .environment(\._accessibilityReduceMotion, true)
+      .environment(\.expandAllSections, expand)
+      .defaultAppStorage(TestDefaults.standard)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = scheme.appearance
+    window.colorSpace = .sRGB
+    // The window is never ordered in, so it can't become key, and controls would draw as in a
+    // background window: grey switches, segments and default buttons. AppKit's own (private)
+    // appearance calls make them draw the way the focused settings window does.
+    for name in ["acquireKeyAppearance", "acquireMainAppearance"] {
+      let selector = NSSelectorFromString(name)
+      if window.responds(to: selector) { window.perform(selector) }
+    }
+    let host = NSHostingView(rootView: view)
+    host.sizingOptions = []
+    host.frame = NSRect(origin: .zero, size: size)
+    window.contentView = host
+    return (window, host)
   }
 
   private func settle(_ host: NSView, for duration: Duration) async {
@@ -576,6 +586,135 @@ final class Renderer {
     return image.representation(using: .png, properties: [:])!
   }
 
+  // MARK: Gold logo
+
+  /// The sidebar's top left as everyone has it and once the golden Momonga is beaten, and the
+  /// gold's highlight sweeping across, frame by frame, as a GIF and a contact sheet.
+  private func renderGold(_ language: Language, _ scheme: Scheme) async throws {
+    let topLeft = name("gold", "topleft", language, scheme)
+    if wanted(topLeft) {
+      var crops: [CGImage] = []
+      for gold in [false, true] {
+        let nav = NavigationModel()
+        nav.selection = .appearance
+        if gold { nav.logoCinema.testGild() }
+        let root = StudioRootView(coordinator: Fixture.coordinator(Fixture.settings(), history: Fixture.history()), nav: nav)
+          .safeAreaPadding(.top, titlebar)
+        let (window, host) = mount(root, scheme: scheme, size: Self.window, expand: false)
+        await settle(host, for: .milliseconds(450))
+        let page = Self.image(capture(host, background: scheme.sidebar))
+        window.contentView = nil
+        window.close()
+        crops.append(page.cropping(to: CGRect(x: 0, y: 0, width: 2 * Self.sidebarWidth, height: 2 * 116))!)
+      }
+      try write(Self.sideBySide(crops), topLeft, title: "Top left, plain and gold")
+    }
+
+    // One sweep at 30 fps from the app's own timing, held on the gold before and after.
+    let gif = "gold-shine-\(scheme.rawValue).gif"
+    guard language == .zh, wanted(gif) else { return }
+    let fps = 30.0
+    let steps = Int((MomongaCinemaController.shineDuration * fps).rounded())
+    func still(_ shine: CGFloat?) -> CGImage {
+      let view = MomongaBrandHeader(frame: MomongaBrandFrame(), gold: true, shine: shine) {}
+        .frame(width: 128, height: 50, alignment: .topLeading)
+        .clipped()
+        .padding(.vertical, 6)
+        .background(Color(nsColor: scheme.sidebar))
+        .environment(\.colorScheme, scheme == .dark ? .dark : .light)
+      let renderer = ImageRenderer(content: view)
+      renderer.scale = 2
+      return renderer.cgImage!
+    }
+    let sweep = (0...steps).map { still(MomongaCinemaController.shineProgress(elapsed: Double($0) / fps)) }
+    let rest = still(nil)
+    // GIF delays are whole hundredths, so step through them at 30 fps on average: 3, 3, 4, ...
+    func hundredths(_ frame: Int) -> Double { (Double(frame) / fps * 100).rounded() / 100 }
+    let frames = [(rest, 0.6)] + sweep.indices.map { (sweep[$0], hundredths($0 + 1) - hundredths($0)) } + [(rest, 0.9)]
+    try Self.writeGIF(frames.map { (Self.upscale($0.0, by: 3), $0.1) }, to: output.appendingPathComponent(gif))
+    shots.append(("gold", "Shine", gif, "\(sweep.count) frames at 30 fps, held 0.6 s before and 0.9 s after"))
+    print(gif)
+
+    // Eight frames from across the sweep, with their time from its start.
+    let tiles = (1...8).map { index -> (image: CGImage, ms: Int) in
+      let step = index * steps / 9
+      return (Self.upscale(sweep[step], by: 2), Int((Double(step) / fps * 1000).rounded()))
+    }
+    let sheet = VStack(alignment: .leading, spacing: 16) {
+      ForEach(0..<2, id: \.self) { row in
+        HStack(spacing: 16) {
+          ForEach(0..<4, id: \.self) { column in
+            VStack(alignment: .leading, spacing: 6) {
+              Image(decorative: tiles[row * 4 + column].image, scale: 1).interpolation(.none)
+              Text("\(tiles[row * 4 + column].ms) ms").font(.system(size: 20, design: .monospaced))
+            }
+          }
+        }
+      }
+    }
+    .padding(16)
+    .background(Color(nsColor: scheme.sidebar))
+    .environment(\.colorScheme, scheme == .dark ? .dark : .light)
+    let renderer = ImageRenderer(content: sheet)
+    renderer.scale = 1
+    try write(renderer.cgImage!, "gold-shine-\(scheme.rawValue)-sheet.png", title: "Shine, eight frames")
+  }
+
+  private func write(_ image: CGImage, _ file: String, title: String) throws {
+    try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
+      .write(to: output.appendingPathComponent(file))
+    shots.append(("gold", title, file, nil))
+    print(file)
+  }
+
+  private static func image(_ png: Data) -> CGImage {
+    CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithData(png as CFData, nil)!, 0, nil)!
+  }
+
+  /// A context for redrawing `image` as it is, in its own colours.
+  private static func canvas(like image: CGImage, width: Int, height: Int) -> CGContext {
+    let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
+    return CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      ?? CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+  }
+
+  /// Images left to right, top aligned, with a grey bar between them.
+  private static func sideBySide(_ images: [CGImage], gap: Int = 16) -> CGImage {
+    let width = images.map(\.width).reduce(0, +) + gap * (images.count - 1)
+    let height = images.map(\.height).max()!
+    let context = canvas(like: images[0], width: width, height: height)
+    context.setFillColor(gray: 0.5, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    var x = 0
+    for image in images {
+      context.draw(image, in: CGRect(x: x, y: height - image.height, width: image.width, height: image.height))
+      x += image.width + gap
+    }
+    return context.makeImage()!
+  }
+
+  /// Each pixel as a square of `factor` pixels.
+  private static func upscale(_ image: CGImage, by factor: Int) -> CGImage {
+    let context = canvas(like: image, width: image.width * factor, height: image.height * factor)
+    context.interpolationQuality = .none
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width * factor, height: image.height * factor))
+    return context.makeImage()!
+  }
+
+  private static func writeGIF(_ frames: [(CGImage, Double)], to url: URL) throws {
+    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, frames.count, nil)
+    else { throw CocoaError(.fileWriteUnknown) }
+    CGImageDestinationSetProperties(destination, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+    for (image, delay) in frames {
+      CGImageDestinationAddImage(destination, image, [kCGImagePropertyGIFDictionary: [
+        kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay,
+      ]] as CFDictionary)
+    }
+    guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+  }
+
   // MARK: Files
 
   private func name(_ area: String, _ name: String, _ language: Language, _ scheme: Scheme, _ variant: String = "") -> String {
@@ -590,7 +729,8 @@ final class Renderer {
     try fm.createDirectory(at: output, withIntermediateDirectories: true)
     guard filter == nil else { return }
     for item in try fm.contentsOfDirectory(atPath: output.path)
-    where item == "index.html" || (item.hasSuffix(".png") && ["page-", "guide-", "history-", "hud-", "shortcut-"].contains { item.hasPrefix($0) }) {
+    where item == "index.html" || ((item.hasSuffix(".png") || item.hasSuffix(".gif"))
+                                   && ["page-", "guide-", "history-", "hud-", "shortcut-", "gold-"].contains { item.hasPrefix($0) }) {
       try fm.removeItem(at: output.appendingPathComponent(item))
     }
   }
@@ -601,7 +741,7 @@ final class Renderer {
       text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
     }
     let areas = [("page", "Settings pages"), ("guide", "First-run guide"), ("history", "Dictation history"), ("hud", "Dictation HUD"),
-                 ("shortcut", "Shortcut card")]
+                 ("shortcut", "Shortcut card"), ("gold", "Gold logo")]
     var html = """
     <!doctype html><html><head><meta charset="utf-8"><title>Momonga renders</title>
     <style>
@@ -617,7 +757,9 @@ final class Renderer {
     -full = whole page at 980 pt with every collapsed section open; -narrow = whole page at the 780 pt minimum width,
     sections open; -keys-off = 外观 in full with Shift and Caps Lock set not to switch 中/英;
     -notice-download / -notice-unsupported = 外观 as first seen, with the sidebar's longest bottom line in English / Chinese;
-    -battle = 外观 as first seen, during the logo's battle.</p>
+    -battle = 外观 as first seen, during the logo's battle; -gold = 外观 as first seen, once the golden Momonga is beaten.
+    Gold logo: the sidebar's top left as everyone has it and in gold, and the gold's highlight sweeping across
+    at 30 fps (3× nearest-neighbour), with eight of its frames.</p>
 
     """
     for (area, heading) in areas {

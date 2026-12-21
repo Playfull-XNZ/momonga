@@ -426,6 +426,7 @@ enum UIProperties {
       editorAfterClose()
       candidatePreview()
       await logoBattle()
+      await goldMark()
       await historyCopy()
       await deliveredPill()
       precondition(!app.isActive)
@@ -1167,7 +1168,7 @@ enum UIProperties {
       precondition(ear.prefix(3) == (golden ? [255, 219, 64] : [170, 170, 170]))
     }
 
-    let cinema = MomongaCinemaController()
+    let cinema = MomongaCinemaController(defaults: TestDefaults.make().defaults)
     let window = NSPanel(contentRect: NSRect(x: 50, y: 50, width: Metrics.sidebarWidth, height: 540),
                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     window.alphaValue = 0
@@ -1208,6 +1209,229 @@ enum UIProperties {
     precondition(cinema.frame.image != nil && cinema.frame.wink == 0)
     cinema.finish()
     precondition(window.frame == original && cinema.frame.image == nil && cinema.frame.height == 50)
+  }
+
+  // Beating the golden Momonga gilds the sidebar's mark for good, on this Mac only.
+  @MainActor private static func goldMark() async {
+    let key = MomongaGoldMark.defaultsKey
+    precondition(MomongaGoldMark.unlocks(golden: true, reached: MomongaGoldMark.hitFrame))
+    precondition(MomongaGoldMark.unlocks(golden: true, reached: MomongaBattle.end - 1))
+    precondition(!MomongaGoldMark.unlocks(golden: true, reached: MomongaGoldMark.hitFrame - 1))
+    precondition(!MomongaGoldMark.unlocks(golden: false, reached: MomongaBattle.end))
+
+    // Battles with the draw fixed (0 is the golden one in ten) and a fast clock.
+    func cinema(roll: Int, _ defaults: UserDefaults, frame: Duration = .milliseconds(1),
+                reduced: Bool = false) -> MomongaCinemaController {
+      MomongaCinemaController(defaults: defaults, drawGolden: { MomongaBattle.drawGolden { _ in roll } },
+                              frameDuration: frame, reduceMotion: { reduced })
+    }
+    func until(_ done: () -> Bool) async {
+      for _ in 0..<600 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
+      precondition(done(), "The battle or shine did not get there in time")
+    }
+
+    // Golden and played through the hit: gold at once, kept, and shone once as the battle ends.
+    let won = TestDefaults.make().defaults
+    let winner = cinema(roll: 0, won)
+    precondition(!winner.gold && winner.shineStart == nil)
+    winner.trigger(reduceMotion: false)
+    await until { !winner.isPlaying }
+    precondition(winner.gold && won.bool(forKey: key) && winner.frame.image == nil && winner.shineStart != nil)
+    precondition(MomongaCinemaController(defaults: won).gold)
+    await until { winner.shineStart == nil }
+    try? await Task.sleep(for: .seconds(MomongaCinemaController.shineDuration))
+    precondition(winner.gold && winner.shineStart == nil, "The shine must not come back by itself")
+
+    // Golden, but closed before the hit: nothing.
+    let early = TestDefaults.make().defaults
+    let quitter = cinema(roll: 0, early, frame: MomongaBattle.frameDuration)
+    quitter.trigger(reduceMotion: false)
+    await until { quitter.frame.image != nil }
+    quitter.finish()
+    precondition(!quitter.gold && early.object(forKey: key) == nil && quitter.shineStart == nil)
+
+    // Golden, closed after the hit (Esc): still won, and the gold shines.
+    let late = TestDefaults.make().defaults
+    let escaper = cinema(roll: 0, late, frame: .milliseconds(10))
+    escaper.trigger(reduceMotion: false)
+    await until { escaper.gold }
+    precondition(escaper.isPlaying && late.bool(forKey: key))
+    escaper.finish()
+    precondition(escaper.gold && escaper.frame.image == nil && escaper.shineStart != nil)
+    escaper.stop()
+    precondition(escaper.gold && escaper.shineStart == nil)
+
+    // An ordinary battle never does.
+    let plain = TestDefaults.make().defaults
+    let ordinary = cinema(roll: 3, plain)
+    ordinary.trigger(reduceMotion: false)
+    await until { !ordinary.isPlaying }
+    precondition(!ordinary.gold && plain.object(forKey: key) == nil && ordinary.shineStart == nil)
+    ordinary.shine()
+    precondition(ordinary.shineStart == nil, "Only a gold mark shines")
+
+    // Already won: gold through any battle, and winning again reveals nothing new.
+    let kept = TestDefaults.make().defaults
+    kept.set(true, forKey: key)
+    for roll in [3, 0] {
+      let veteran = cinema(roll: roll, kept)
+      precondition(veteran.gold)
+      veteran.trigger(reduceMotion: false)
+      await until { !veteran.isPlaying }
+      precondition(veteran.gold && kept.bool(forKey: key) && veteran.shineStart == nil)
+    }
+
+    // The shine: not with Reduce Motion, not during a battle, and over by itself.
+    let still = cinema(roll: 3, kept, reduced: true)
+    still.shine()
+    precondition(still.shineStart == nil)
+    let shiny = cinema(roll: 3, kept, frame: MomongaBattle.frameDuration)
+    shiny.shine(after: 0.4)
+    precondition(shiny.shineStart != nil && shiny.shineProgress(at: Date()) == nil)
+    shiny.trigger(reduceMotion: false)
+    precondition(shiny.shineStart == nil, "Playing the battle drops a waiting shine")
+    shiny.shine()
+    precondition(shiny.shineStart == nil)
+    shiny.stop()
+    shiny.shine()
+    precondition(shiny.shineStart != nil)
+    await until { shiny.shineStart == nil }
+    let progress: [(TimeInterval, CGFloat?)] = [(-0.01, nil), (0, 0), (0.3, 0.5), (0.6, 1), (0.61, nil)]
+    for (elapsed, expected) in progress {
+      precondition(MomongaCinemaController.shineProgress(elapsed: elapsed) == expected)
+    }
+
+    // The way back: five clicks on the title in a row, each within the gap of the last. Four
+    // are not enough, and clicks further apart than the gap never add up.
+    let reverted = TestDefaults.make().defaults
+    reverted.set(true, forKey: key)
+    let clicker = cinema(roll: 0, reverted)
+    for time in [0, 0.4, 0.8, 1.2] { clicker.clickTitle(at: time) }
+    precondition(clicker.gold, "Four clicks change nothing")
+    for time in [2.8, 4.4, 6.0, 7.6, 9.2, 10.8] { clicker.clickTitle(at: time) }
+    precondition(clicker.gold, "Clicks further apart than the gap never add up")
+    for time in [12.4, 12.8, 13.2, 13.6] { clicker.clickTitle(at: time) }
+    clicker.shine()
+    clicker.clickTitle(at: 14.0)
+    precondition(!clicker.gold && clicker.shineStart == nil, "The fifth click turns the gold plain, with no glint")
+    precondition(reverted.object(forKey: key) as? Bool == false && !MomongaCinemaController(defaults: reverted).gold)
+    for time in stride(from: 20.0, to: 24, by: 0.2) { clicker.clickTitle(at: time) }
+    clicker.shine()
+    precondition(!clicker.gold && clicker.shineStart == nil, "Clicking a plain title does nothing")
+    // Only winning the golden battle again brings the gold back, with the same reveal.
+    clicker.trigger(reduceMotion: false)
+    await until { !clicker.isPlaying }
+    precondition(clicker.gold && reverted.bool(forKey: key) && clicker.shineStart != nil, "Winning again regilds the mark")
+    clicker.stop()
+
+    // Real clicks reach the title, which shows nothing, and leave the logo's battle alone.
+    let wired = TestDefaults.make().defaults
+    wired.set(true, forKey: key)
+    let titled = MomongaCinemaController(defaults: wired)
+    let panel = NSPanel(contentRect: NSRect(x: 50, y: 50, width: Metrics.sidebarWidth, height: 120),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.alphaValue = 0
+    panel.ignoresMouseEvents = true
+    let host = NSHostingView(rootView: VStack(spacing: 0) {
+      SidebarBrandLockup(cinema: titled)
+      Spacer()
+    })
+    panel.contentView = host
+    panel.orderBack(nil)
+    defer { panel.orderOut(nil) }
+    try? await Task.sleep(for: .milliseconds(80))
+    host.layoutSubtreeIfNeeded()
+    for click in 1...5 {
+      precondition(titled.gold, "Gold until the fifth click")
+      func event(_ type: NSEvent.EventType) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: NSPoint(x: 60, y: host.bounds.height - 23), modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+                           eventNumber: click, clickCount: click, pressure: 1)!
+      }
+      NSApp.postEvent(event(.leftMouseUp), atStart: true)
+      panel.sendEvent(event(.leftMouseDown))
+      try? await Task.sleep(for: .milliseconds(60))
+    }
+    precondition(!titled.gold && !titled.isPlaying, "Five clicks on the title turn the gold back")
+
+    // Sample the actual SwiftUI output at 4x, away from edges, where the mark's own paths say.
+    // Paths answer `contains` from curves flattened to a fixed tolerance, which is up to half a
+    // point off on a 24-point mark, so ask paths built 16 times as large.
+    let scale: CGFloat = 4, zoom: CGFloat = 16
+    func bitmap(_ view: some View, _ scheme: ColorScheme) -> NSBitmapImageRep {
+      let renderer = ImageRenderer(content: view.environment(\.colorScheme, scheme))
+      renderer.scale = scale
+      return NSBitmapImageRep(cgImage: renderer.cgImage!)
+    }
+    func pixels(in frame: CGRect, margin: CGFloat, _ test: (CGPoint) -> Bool) -> [(x: Int, y: Int)] {
+      var found: [(x: Int, y: Int)] = []
+      for y in Int(frame.minY * scale)..<Int(frame.maxY * scale) {
+        for x in Int(frame.minX * scale)..<Int(frame.maxX * scale) {
+          let center = CGPoint(x: (CGFloat(x) + 0.5) / scale - frame.minX, y: (CGFloat(y) + 0.5) / scale - frame.minY)
+          let around = [-margin, 0, margin].flatMap { dx in
+            [-margin, 0, margin].map { CGPoint(x: (center.x + dx) * zoom, y: (center.y + $0) * zoom) }
+          }
+          if around.allSatisfy(test) { found.append((x, y)) }
+        }
+      }
+      precondition(!found.isEmpty)
+      return found
+    }
+    func rgba(_ image: NSBitmapImageRep, _ spots: [(x: Int, y: Int)]) -> [[Int]] {
+      spots.map { spot in
+        var sample = [Int](repeating: 0, count: image.samplesPerPixel)
+        image.getPixel(&sample, atX: spot.x, y: spot.y)
+        return sample
+      }
+    }
+    func gilded(_ p: [Int]) -> Bool { p[3] == 255 && p[0] >= 230 && p[2] <= 90 && p[1] - p[2] >= 100 }
+    func glinting(_ p: [Int]) -> Bool { p[3] == 255 && p[0] >= 240 && p[1] >= 225 && p[2] >= 150 }
+
+    let rest = MomongaBrandFrame.restingLogo
+    let local = CGRect(origin: .zero, size: rest.size)
+    let large = CGRect(x: 0, y: 0, width: local.width * zoom, height: local.height * zoom)
+    let mark = MomongaLogoShape().path(in: large)
+    let outline = MomongaLogoShape(includeFeatures: false).path(in: large)
+    let cover = MomongaRimCover().path(in: large)
+    // Within this of an edge, the light sidebar's outline and antialiasing mix the colours.
+    let edges = mark.strokedPath(StrokeStyle(lineWidth: 0.9 * zoom))
+    let face = pixels(in: rest, margin: 0.2) { mark.contains($0, eoFill: true) && cover.contains($0) && !edges.contains($0) }
+    let glint = pixels(in: rest, margin: 0.18) { outline.contains($0) && !cover.contains($0) && !edges.contains($0) }
+    let eyes = pixels(in: rest, margin: 0.2) { outline.contains($0) && !mark.contains($0, eoFill: true) && !edges.contains($0) }
+    for (unlocked, scheme) in [(false, ColorScheme.light), (false, .dark), (true, .light), (true, .dark)] {
+      let defaults = TestDefaults.make().defaults
+      if unlocked { defaults.set(true, forKey: key) }
+      let image = bitmap(SidebarBrandLockup(cinema: MomongaCinemaController(defaults: defaults)), scheme)
+      precondition(image.pixelsWide == Int(Metrics.sidebarWidth * scale))
+      let ink = rgba(image, face + glint)
+      if unlocked {
+        precondition(rgba(image, face).allSatisfy(gilded), "The won mark must be gold")
+        precondition(rgba(image, glint).allSatisfy(glinting), "The gold must catch the light on its edges")
+      } else {
+        // The label colour, which is a little translucent: compare it unpremultiplied.
+        let tone = scheme == .light ? 0 : 255
+        let premultiplied = !image.bitmapFormat.contains(.alphaNonpremultiplied)
+        precondition(ink.allSatisfy { p in
+          p[3] >= 200 && p.prefix(3).allSatisfy { abs((premultiplied ? $0 * 255 / p[3] : $0) - tone) <= 10 }
+        }, "Unwon, the mark keeps the label colour")
+      }
+      precondition(rgba(image, eyes).allSatisfy { $0[3] == 0 }, "The eyes and nose stay cut out")
+    }
+
+    // Mid-shine the thick band lies across the star eye: the highlight fills the gold under it
+    // with hard edges, and stays out of the eye and off the sidebar around the mark.
+    let band = MomongaShine(progress: 0.35).path(in: large)
+    for scheme in [ColorScheme.light, .dark] {
+      let image = bitmap(MomongaBrandMark(gold: true, shine: 0.35).frame(width: local.width, height: local.height), scheme)
+      precondition(rgba(image, pixels(in: local, margin: 0.3) { band.contains($0) && mark.contains($0, eoFill: true) && !edges.contains($0) })
+        .allSatisfy { $0[3] == 255 && $0.prefix(3).allSatisfy { $0 >= 235 } }, "The shine is solid near-white")
+      precondition(rgba(image, pixels(in: local, margin: 0.3) { band.contains($0) && outline.contains($0) && !mark.contains($0, eoFill: true) && !edges.contains($0) })
+        .allSatisfy { $0[3] == 0 }, "The shine keeps out of the eye")
+      precondition(rgba(image, pixels(in: local, margin: 0.3) { band.contains($0) && !outline.contains($0) && !edges.contains($0) })
+        .allSatisfy { $0[3] == 0 }, "The shine keeps to the mark")
+    }
+    precondition(MomongaShine(progress: 0).path(in: local).boundingRect.maxX <= local.minX + 0.001)
+    precondition(MomongaShine(progress: 1).path(in: local).boundingRect.minX >= local.maxX - 0.001)
   }
 
   @MainActor private static func settingsEvents() async {
