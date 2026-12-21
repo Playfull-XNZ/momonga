@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The parallel replay and the report of Tests/NovaEval/run.sh.
+"""The parallel replay, the timing and the report of Tests/NovaEval/run.sh.
 
   harness.py replay --bin B --root R --shared S --data D --work W --out O --jobs N --limit L
                     [--splits "eval0 ..."] --title T --note NOTE -- REPLAY_OPTIONS...
@@ -8,11 +8,18 @@
       nova-eval's scorer), O/times.tsv (id<TAB>seconds since the previous answer<TAB>1 for a
       process's first answer, which includes its start) and O/meta.json. With --splits, only
       those values of D's split column, added to the answers O already has.
+  harness.py timing --bin T --user U --shared S --schema X --keys K --data D --out O --work W
+                    --every N [--splits "eval0 ..."] [--context-prop P]
+      Types every Nth sentence of D (counted over all of D) that O/out.tsv has an answer for, of
+      those splits, with Tests/NovaEval/timing.c in one session as the input method does. Adds the
+      times to O/timing.tsv (started over without --splits) and the load average before and after
+      to O/timing-load.txt.
   harness.py merge --data D NEW INTO
       Adds NEW's rows to INTO's, by id (the first column), in D's order.
-  harness.py report --nova NOVA --dist DIST SETUP...
-      Scores each DIST/SETUP/out.tsv with the functions of NOVA/nova_eval/score.py, also by
-      sentence length, and writes DIST/SETUP/results.tsv, DIST/summary.md and DIST/summary.json.
+  harness.py report --nova NOVA [--data D] [--set nova-eval|long] --dist DIST SETUP...
+      Scores each DIST/SETUP/out.tsv against D (default nova-eval's data) with the functions of
+      NOVA/nova_eval/score.py, also by sentence length, compares each setup with DIST/wanxiang-gram
+      when it is there, and writes DIST/SETUP/results.tsv, DIST/summary.md and DIST/summary.json.
 """
 import argparse
 import importlib.util
@@ -47,9 +54,9 @@ def option(options, name, default):
 
 
 def copy_root(source, target):
-    # The grammar model is only read, so every copy can share one file and its cached pages.
+    # The models are only read, so every copy can share one file and its cached pages.
     def copy(src, dst):
-        if src.endswith(".gram"):
+        if src.endswith((".gram", ".gguf")):
             os.link(src, dst)
         else:
             shutil.copy2(src, dst)
@@ -184,6 +191,48 @@ def merge(a):
     merge_lines(order, a.into, new, keep=True)
 
 
+def loadavg():
+    return "{ %.2f %.2f %.2f }\n" % os.getloadavg()
+
+
+def timing(a):
+    with open(a.data, encoding="utf-8", newline="") as f:
+        lines = f.read().split("\n")
+    header, rows = lines[0], [line for line in lines[1:] if line]
+    order = [row.split("\t", 1)[0] for row in rows]
+    column, wanted = header.split("\t").index("split"), set(a.splits.split())
+    answered = {fields[0] for fields in read_tsv(os.path.join(a.out, "out.tsv"))}
+    # Counted over the whole set, so quarters timed one by one add up to the same sample.
+    picked = [row for i, row in enumerate(rows) if i % a.every == 0 and row.split("\t", 1)[0] in answered
+              and (not wanted or row.split("\t")[column] in wanted)]
+    timing_path, load_path = os.path.join(a.out, "timing.tsv"), os.path.join(a.out, "timing-load.txt")
+    if not wanted:
+        for path in (timing_path, load_path):
+            if os.path.exists(path):
+                os.remove(path)
+    if not picked:
+        return
+    os.makedirs(a.work, exist_ok=True)
+    sample, new, log = (os.path.join(a.work, name) for name in ("timed.tsv", "timing.tsv", "timing.log"))
+    with open(sample, "w", encoding="utf-8") as f:
+        f.write("\n".join([header] + picked) + "\n")
+    command = [a.bin, a.user, a.shared, a.schema, sample, a.keys, "1"] + ([a.context_prop] if a.context_prop else [])
+    with open(load_path, "a", encoding="utf-8") as f:
+        f.write(loadavg())
+    with open(new, "w", encoding="utf-8") as out, open(log, "w", encoding="utf-8") as err:
+        status = subprocess.run(command, stdout=out, stderr=err).returncode
+    with open(load_path, "a", encoding="utf-8") as f:
+        f.write(loadavg())
+    if status:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            sys.stderr.write(f.read())
+        sys.exit(f"timing failed (exit {status})")
+    with open(new, encoding="utf-8") as f:
+        times = {line.split("\t", 1)[0]: line for line in f if line.strip()}
+    merge_lines(order, timing_path, times, keep=True)
+    print(f"timed {len(times)} sentences")
+
+
 def load_scorer(nova):
     spec = importlib.util.spec_from_file_location("nova_eval_score", os.path.join(nova, "nova_eval", "score.py"))
     module = importlib.util.module_from_spec(spec)
@@ -200,15 +249,22 @@ def pct(x):
     return f"{100 * x:.1f}%"
 
 
+def answers(path):
+    return {fields[0]: fields[1] if len(fields) > 1 else "" for fields in read_tsv(path)}
+
+
 def report(a):
     score = load_scorer(a.nova)
-    rows = score.load_data(os.path.join(a.nova, "data", "nova-eval.tsv"))
+    rows = score.load_data(a.data or os.path.join(a.nova, "data", "nova-eval.tsv"))
+    # What each setup changes against 小飞鼠 2.0, sentence by sentence, when it is in the same folder.
+    baseline_path = os.path.join(a.dist, "wanxiang-gram", "out.tsv")
+    baseline = answers(baseline_path) if os.path.exists(baseline_path) else {}
     setups = []
     for name in a.setups:
         folder = os.path.join(a.dist, name)
         with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
             meta = json.load(f)
-        typed = {fields[0]: fields[1] if len(fields) > 1 else "" for fields in read_tsv(os.path.join(folder, "out.tsv"))}
+        typed = answers(os.path.join(folder, "out.tsv"))
         times = {fields[0]: (float(fields[1]), fields[2] == "1") for fields in read_tsv(os.path.join(folder, "times.tsv"))}
         subset = [row for row in rows if row["id"] in typed]
         outputs = [typed[row["id"]] for row in subset]
@@ -234,6 +290,19 @@ def report(a):
                                    str(len(keys_of(row, keys, sep))), str(int(gold == typed_norm)),
                                    str(int(row["sentence"] == got)), str(score.lev(typed_norm, gold)),
                                    f"{times[row['id']][0]:.3f}", row["sentence"], got]) + "\n")
+        if baseline and name != "wanxiang-gram":
+            versus = {"n": 0, "changed": 0, "fixed": 0, "broke": 0}
+            for row, out in zip(subset, outputs):
+                if row["id"] not in baseline:
+                    continue
+                gold = score.norm(row["sentence"])
+                mine, theirs = (score.norm(score.SPACE.sub("", x)) for x in (out, baseline[row["id"]]))
+                versus["n"] += 1
+                if mine != theirs:
+                    versus["changed"] += 1
+                    versus["fixed"] += mine == gold
+                    versus["broke"] += theirs == gold
+            result["versus"] = versus
         steady = [(times[row["id"]][0], len(keys_of(row, keys, sep))) for row in subset if not times[row["id"]][1]]
         if steady:
             seconds = sorted(s for s, _ in steady)
@@ -267,11 +336,20 @@ def report(a):
     with open(os.path.join(a.dist, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(setups, f, ensure_ascii=False, indent=1)
     commit = os.path.basename(os.path.normpath(a.nova)).rsplit("-", 1)[-1]
-    out = ["# nova-eval: whole sentences in one go", "",
-           f"nova-eval {commit}, data/nova-eval.tsv. nova-eval's replay/rime_replay types every sentence key by "
-           "key into a new librime session, and the first candidate after the last key is the answer. No setup "
-           "reads the context column. nova_eval/score.py scores the answers: normalized counts 她/它 as 他, "
-           "地/得 as 的 and 其它 as 其他; strict compares every character. Character accuracy is normalized."]
+    if a.set == "long":
+        out = ["# Long context: whole sentences in one go", "",
+               "Tests/NovaEval/longctx.py's 600 clauses of HC3-Chinese human answers (baike, open_qa, psychology), "
+               "each with the 150 characters of the answer before it, in nova-eval's format and scored by "
+               f"nova-eval {commit}'s tools."]
+    else:
+        out = ["# nova-eval: whole sentences in one go", "",
+               f"nova-eval {commit}, data/nova-eval.tsv: 5736 sentences in 23 domains, each with at most 30 "
+               "characters of the text before it."]
+    out[-1] += (" nova-eval's replay/rime_replay types every sentence key by key into a new librime session, and "
+                "the first candidate after the last key is the answer. Only the lm-context setup reads the context "
+                "column, from the session property lm_rerank_context; Rime itself ignores it. nova_eval/score.py "
+                "scores the answers: normalized counts 她/它 as 他, 地/得 as 的 and 其它 as 其他; strict compares "
+                "every character. Character accuracy is normalized.")
     out += ["", "| Setup | Exact, normalized | Exact, strict | Characters right | Sentences |", "|---|---|---|---|---|"]
     for s in setups:
         n, st = s["normalized"], s["strict"]
@@ -291,6 +369,16 @@ def report(a):
             counts = counts or lengths
         out.append("| sentences | " + " | ".join(str(counts.get(f"{low}-{high}", {}).get("n", 0))
                                                   for low, high in LENGTHS) + " |")
+    if any("versus" in s for s in setups):
+        out += ["", "## Compared with wanxiang-gram, normalized", "",
+                "Sentences whose answer differs from wanxiang-gram's (小飞鼠 2.0), and how many of those this setup "
+                "gets right that wanxiang-gram got wrong (fixed), or the other way round (broken).", "",
+                "| Setup | Sentences compared | Answers changed | Fixed | Broken | Net |", "|---|---|---|---|---|---|"]
+        for s in setups:
+            v = s.get("versus")
+            if v:
+                out.append(f"| {s['name']} | {v['n']} | {v['changed']} | {v['fixed']} | {v['broke']} | "
+                           f"{v['fixed'] - v['broke']:+d} |")
     out += ["", "## Speed", "",
             "Replay: nova-eval's rime_replay, which opens a new session for every sentence (librime loads the "
             "schema twice), in parallel processes. Typing: Tests/NovaEval/timing.c, one session as in the input "
@@ -344,6 +432,13 @@ def main():
     p.add_argument("--splits", default="")
     p.add_argument("options", nargs=argparse.REMAINDER)
     p.set_defaults(run=replay)
+    p = sub.add_parser("timing")
+    for name in ("bin", "user", "shared", "schema", "keys", "data", "out", "work"):
+        p.add_argument("--" + name, required=True)
+    p.add_argument("--every", type=int, required=True)
+    p.add_argument("--splits", default="")
+    p.add_argument("--context-prop", default="")
+    p.set_defaults(run=timing)
     p = sub.add_parser("merge")
     p.add_argument("--data", required=True)
     p.add_argument("new")
@@ -351,6 +446,8 @@ def main():
     p.set_defaults(run=merge)
     p = sub.add_parser("report")
     p.add_argument("--nova", required=True)
+    p.add_argument("--data", default="")
+    p.add_argument("--set", default="nova-eval", choices=("nova-eval", "long"))
     p.add_argument("--dist", required=True)
     p.add_argument("setups", nargs="+")
     p.set_defaults(run=report)

@@ -2,12 +2,14 @@
 // key the context the candidate panel shows. nova-eval's rime_replay, which does the scoring, opens
 // a new session for each sentence and reads the candidates once, after the last key.
 //
-//   timing USER_DIR SHARED_DIR SCHEMA DATA zrm|pinyin EVERY > timing.tsv
+//   timing USER_DIR SHARED_DIR SCHEMA DATA zrm|pinyin EVERY [CONTEXT_PROPERTY] > timing.tsv
 //
 // Types every EVERYth sentence of DATA (nova-eval.tsv), the keys from the zrm or pinyin column,
-// pinyin without separators as rime_replay types it by default. Nothing is committed, so the
-// user dictionary learns nothing. A first, untimed sentence brings the dictionaries and the
-// grammar model into memory, as the input method's read-ahead does. Prints for each sentence:
+// pinyin without separators as rime_replay types it by default. With CONTEXT_PROPERTY, each
+// sentence's context column goes to that session property before its first key ("-" when it is
+// empty), as rime_replay --context-prop does and the input method would. Nothing is committed, so
+// the user dictionary learns nothing. A first, untimed sentence brings the dictionaries and the
+// models into memory, as the input method's read-ahead does. Prints for each sentence:
 //   id<TAB>milliseconds for all its keys<TAB>milliseconds for the slowest key<TAB>first candidate
 #include <rime_api.h>
 #include <stdio.h>
@@ -38,11 +40,12 @@ static int column(char **header, int n, const char *name) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 7 || (strcmp(argv[5], "zrm") && strcmp(argv[5], "pinyin")) || atoi(argv[6]) < 1) {
-    fprintf(stderr, "usage: timing USER_DIR SHARED_DIR SCHEMA DATA zrm|pinyin EVERY\n");
+  if ((argc != 7 && argc != 8) || (strcmp(argv[5], "zrm") && strcmp(argv[5], "pinyin")) || atoi(argv[6]) < 1) {
+    fprintf(stderr, "usage: timing USER_DIR SHARED_DIR SCHEMA DATA zrm|pinyin EVERY [CONTEXT_PROPERTY]\n");
     return 2;
   }
   int every = atoi(argv[6]);
+  const char *context_property = argc == 8 ? argv[7] : NULL;
   FILE *data = fopen(argv[4], "r");
   if (!data) { perror(argv[4]); return 1; }
   static char header_line[4096], line[1 << 16], keys[4096], *header[16], *fields[16];
@@ -50,6 +53,7 @@ int main(int argc, char **argv) {
   header_line[strcspn(header_line, "\r\n")] = 0;
   int columns = split(header_line, header, 16);
   int id_column = column(header, columns, "id"), keys_column = column(header, columns, argv[5]);
+  int context_column = context_property ? column(header, columns, "context") : -1;
 
   RIME_STRUCT(RimeTraits, traits);
   traits.app_name = "rime.momonga_nova_eval_timing";
@@ -66,6 +70,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Couldn't open a session with %s\n", argv[3]);
     return 1;
   }
+  if (context_property) api->set_property(session, context_property, "-");
   for (const char *c = "zhegeshurufayongqilaizenmeyang"; *c; ++c) api->process_key(session, *c, 0);
   RIME_STRUCT(RimeContext, warm);
   if (api->get_context(session, &warm)) api->free_context(&warm);
@@ -77,6 +82,10 @@ int main(int argc, char **argv) {
       if (*c != ' ') keys[n++] = *c;
     keys[n] = 0;
     api->clear_composition(session);
+    if (context_property) {
+      const char *text = fields[context_column];
+      api->set_property(session, context_property, *text ? text : "-");
+    }
     double total = 0, slowest = 0;
     char first[8192] = "";
     for (const char *c = keys; *c; ++c) {
