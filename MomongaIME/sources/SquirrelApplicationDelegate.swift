@@ -95,7 +95,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
   var showStatusIcon: Bool = false
   var statusItem: NSStatusItem?
-  private var statusTitle = "中"
+  private(set) var statusTitle = "中"
   // IMK may allocate a separate Rime session for every text field. Keep the
   // user's choice for this process, with an override only while in a listed app.
   var preferredASCII: Bool?
@@ -169,9 +169,13 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  func updateStatusIcon(asciiMode: Bool, schemaLabel: String?) {
+  /// The 中/英 hint and the menu bar's 中/英. Each 词库 labels this switch its own way (万象 英文,
+  /// 雾凇 and the built-in pinyin Ａ), so the input method names the modes itself.
+  static func modeLabel(asciiMode: Bool) -> String { asciiMode ? "英" : "中" }
+
+  func updateStatusIcon(asciiMode: Bool) {
     DispatchQueue.main.async { [weak self] in
-      self?.applyStatusIcon(asciiMode: asciiMode, schemaLabel: schemaLabel)
+      self?.applyStatusIcon(asciiMode: asciiMode)
     }
   }
 
@@ -674,10 +678,12 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
     }
     if let optionName = optionName {
       optionName.withCString { name in
-        let short = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, true).asString
-        let long = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, false).asString
+        var short = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, true).asString
+        var long = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, false).asString
         if optionName == "ascii_mode" {
-          delegate.updateStatusIcon(asciiMode: state, schemaLabel: short)
+          delegate.updateStatusIcon(asciiMode: state)
+          short = SquirrelApplicationDelegate.modeLabel(asciiMode: state)
+          long = short
         }
         let show = {
           if delegate.enableNotifications {
@@ -790,8 +796,8 @@ private extension SquirrelApplicationDelegate {
     }
   }
 
-  func applyStatusIcon(asciiMode: Bool, schemaLabel: String?) {
-    statusTitle = schemaLabel.flatMap { $0.isEmpty ? nil : $0 } ?? (asciiMode ? "Ａ" : "中")
+  func applyStatusIcon(asciiMode: Bool) {
+    statusTitle = Self.modeLabel(asciiMode: asciiMode)
     statusItem?.button?.title = statusTitle
   }
 

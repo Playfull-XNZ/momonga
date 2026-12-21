@@ -483,9 +483,7 @@ final class SquirrelInputController: IMKInputController {
     // leave stale bits that later synthesize bogus modifier releases.
     lastModifiers = Self.currentModifiers(CGEventSource.flagsState(.combinedSessionState))
     if session != 0 && rimeAPI.find_session(session) {
-      let state = rimeAPI.get_option(session, "ascii_mode")
-      let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
-      NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
+      NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: rimeAPI.get_option(session, "ascii_mode"))
     }
     // overrideKeyboard can re-enter IMK before the activation finishes.
     guard gen == updateGeneration, let activeClient = self.client, activeClient === nextClient else {

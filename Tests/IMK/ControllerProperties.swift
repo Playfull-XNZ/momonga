@@ -206,7 +206,9 @@ extension SquirrelInputController {
     }
     try Data("patch:\n  ascii_composer/switch_key: {Shift_L: commit_code, Shift_R: inline_ascii, Caps_Lock: clear}\n".utf8)
       .write(to: root.appendingPathComponent("default.custom.yaml"))
-    try Data("patch:\n  engine/processors/@before 0: ascii_composer\n  switches: [{name: ascii_mode, states: [中, 英]}]\n".utf8)
+    // The built-in pinyin's own labels. 雾凇 also abbreviates English to Ａ and 万象 to 英; the hint
+    // and the menu bar read 中/英 whichever 词库 is in use.
+    try Data("patch:\n  engine/processors/@before 0: ascii_composer\n  switches: [{name: ascii_mode, states: [中文, 西文], abbrev: [中, Ａ]}]\n".utf8)
       .write(to: root.appendingPathComponent("probe.custom.yaml"))
     func shift(_ c: SquirrelInputController, code: Int = kVK_Shift) {
       for modifiers in [NSEvent.ModifierFlags.shift, []] {
@@ -221,6 +223,8 @@ extension SquirrelInputController {
       if switching { shift(c) }
       precondition(api.get_option(c.session, "ascii_mode") == ascii, "Shift must select the requested language")
       precondition(hinted() == switching && (!switching || panel.shownStatus == (ascii ? "英" : "中")))
+      RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+      precondition(app.statusTitle == (ascii ? "英" : "中"), "The menu bar's 中/英 follows the same labels")
       panel.hide()
     }
     try install(Data(legacy.utf8), age: 120)
