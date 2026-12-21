@@ -595,6 +595,19 @@ enum HotKeyManagerTests {
     precondition(sample(8.35, [.maskCommand, .maskAlternate], .poll) == [.press(pair, 8)])
     precondition(sample(9, flags(.leftOption)) == [.release(pair, 9)])
     precondition(sample(9.1, []).isEmpty && !router.holdingModifier)
+    // Caps Lock is a lock, not a held key. On or toggled while held, it makes no chord.
+    let capsOn = CGEventFlags.maskAlphaShift
+    precondition(sample(10, flags(.leftShift).union(capsOn)).isEmpty)
+    precondition(sample(10.1, capsOn) == [.press(leftShift, 10), .release(leftShift, 10.1)])
+    precondition(sample(11, flags(.leftCommand, .leftOption).union(capsOn)).isEmpty)
+    precondition(sample(11.35, flags(.leftCommand, .leftOption).union(capsOn), .poll) == [.press(pair, 11)])
+    precondition(sample(11.4, flags(.leftCommand, .leftOption)).isEmpty)
+    precondition(sample(11.5, []) == [.release(pair, 11.5)])
+    // It is never a shortcut itself, so a saved one never takes the key from typing.
+    var capsRouter = HotKeyRouter()
+    let caps = [key(kVK_CapsLock), key(kVK_CapsLock, cmdKey)]
+    precondition(capsRouter.register(caps) { _, _ in preconditionFailure("Caps Lock must never register") }
+                 == [caps[0]: OSStatus(paramErr), caps[1]: OSStatus(paramErr)] && !capsRouter.hasModifiers)
   }
 
   // Fn + key owns its key only while Fn is held, and Fn's own dictation never starts from it.
