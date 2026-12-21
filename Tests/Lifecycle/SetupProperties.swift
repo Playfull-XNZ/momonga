@@ -281,8 +281,8 @@ enum SetupProperties {
     precondition(lifecycle.inputMethodEnabledAt == enabled, "Staying on records nothing")
     let language: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
     L10n.shared.apply(preference: .zhHans)
-    precondition(SwitchShortcut(keys: ["⌃空格"], globe: false).restartDescription == "重启 Mac 后，小飞鼠会出现在菜单栏和 ⌃空格 切换里。")
-    precondition(SwitchShortcut(keys: [], globe: false).restartDescription == "重启 Mac 后，小飞鼠会出现在菜单栏的输入法菜单里。")
+    precondition(SwitchShortcut(keys: ["⌃空格"], globe: false).restartDescription == "重启 Mac 后会出现在菜单栏和 ⌃空格 切换里。")
+    precondition(SwitchShortcut(keys: [], globe: false).restartDescription == "重启 Mac 后会出现在菜单栏的输入法菜单里。")
     L10n.shared.apply(preference: language)
     // Back to idle for the checks that follow. The next login drops the line by itself.
     setup.refresh(state: { .installedDisabled })

@@ -1015,9 +1015,9 @@ enum SwitchShortcutChecks {
   // V2-W9-1: macOS 27 leaves an input source first enabled during the login session out of the
   // input menu and ⌃Space until the next login. Only then does the hint say a restart adds it.
   @MainActor static func restartNotice(defaults: SwitchShortcut, globe: SwitchShortcut, none: SwitchShortcut) throws {
-    precondition(defaults.restartDescription == "After you restart your Mac, Momonga appears in the menu bar and in ⌃Space switching.")
-    precondition(globe.restartDescription == "After you restart your Mac, Momonga appears in the menu bar and in ⌃Space or 🌐 switching.")
-    precondition(none.restartDescription == "After you restart your Mac, Momonga appears in the input menu in the menu bar.")
+    precondition(defaults.restartDescription == "Restart your Mac to see it in the menu bar and in ⌃Space switching.")
+    precondition(globe.restartDescription == "Restart your Mac to see it in the menu bar and in ⌃Space or 🌐 switching.")
+    precondition(none.restartDescription == "Restart your Mac to see it in the input menu in the menu bar.")
     for line in [defaults, globe, none].map(\.restartDescription) {
       precondition(line != defaults.description && !line.contains("Settings") && !line.contains("\n"))
     }

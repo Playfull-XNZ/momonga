@@ -19,13 +19,14 @@ struct SwitchShortcut: Equatable, Sendable {
   }
 
   /// The line in place of `description` while 小飞鼠 waits for the next login to show up in
-  /// the input menu and in switching. See `LoginSession`.
+  /// the input menu and in switching. See `LoginSession`. It always follows 小飞鼠已启用, so it
+  /// doesn't name 小飞鼠 again.
   var restartDescription: String {
     guard !ways.isEmpty else {
-      return L("重启 Mac 后，小飞鼠会出现在菜单栏的输入法菜单里。", "After you restart your Mac, Momonga appears in the input menu in the menu bar.")
+      return L("重启 Mac 后会出现在菜单栏的输入法菜单里。", "Restart your Mac to see it in the input menu in the menu bar.")
     }
-    return L("重启 Mac 后，小飞鼠会出现在菜单栏和 \(ways.joined(separator: " 或 ")) 切换里。",
-             "After you restart your Mac, Momonga appears in the menu bar and in \(ways.joined(separator: " or ")) switching.")
+    return L("重启 Mac 后会出现在菜单栏和 \(ways.joined(separator: " 或 ")) 切换里。",
+             "Restart your Mac to see it in the menu bar and in \(ways.joined(separator: " or ")) switching.")
   }
 
   /// The first shortcut, then 🌐.
