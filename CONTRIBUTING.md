@@ -6,7 +6,9 @@ Build both components from the [repository root](docs/guide.md#构建与测试).
 
 Command Line Tools for macOS 27 do not ship the SwiftUI macro plugin, so the companion fails to compile with “plugin for module 'SwiftUIMacros' not found”. Build with Xcode, or point `SDKROOT` at an installed macOS 26 SDK, such as `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`.
 
-Normal Apple Development and Developer ID builds include both signed input method icons. The icon picker on the Appearance page defaults to the flying squirrel. Changes take effect after restarting the Mac. For compile-only tests, `MOMONGA_SIGN_ID=-` stages just the default icon. To test a fixed 中 icon locally, set `MOMONGA_ICON=zhong` for both build scripts and tests. Release builds require the default flying squirrel and its signed 中 variant.
+Normal Apple Development and Developer ID builds include both signed input method icons. The icon picker on the Appearance page defaults to the Momonga badge. Changes take effect after restarting the Mac. For compile-only tests, `MOMONGA_SIGN_ID=-` stages just the default icon. To test a fixed 中 icon locally, set `MOMONGA_ICON=zhong` for both build scripts and tests. Release builds require the default Momonga badge and its signed 中 variant.
+
+The Momonga mark comes from `Momonga/brand-mark.svg`. After changing it, run `swift Momonga/generate-brand-assets.swift` to rewrite the input method badge and the app icon, and update `MomongaLogoShape`, which draws the mark in the app. The core tests compare that shape with the SVG. Add a directory argument to write the files and the iconset there for review instead.
 
 For each architecture, keep both the release archive and the combined app bundles below 50,000,000 bytes each. Bundle size includes the embedded input method. Separately downloaded dictionaries and models are excluded.
 

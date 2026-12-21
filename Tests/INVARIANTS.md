@@ -478,3 +478,14 @@ macOS 27 的安装向导直接请求系统设置展示确认框。`LSLaunchURLSp
 - **切换提示**　界面接入切换提示后验收。在“键盘快捷键 › 输入法”里依次把“选择上一个输入法”改成 ⇧⌘K、关掉它只留“选择输入法菜单中的下一个输入法”、两项都关掉，再把“按下 🌐 键时”设为“更改输入法”和“显示表情与符号”。每次回到小飞鼠，提示都换成当时真正可用的按键；两项都关且 🌐 不切换时，提示改用菜单栏里的输入法图标。任何情况下都不让用户去系统设置里找。
 - **临时签名的测试版本**　用 `MOMONGA_SIGN_ID=-` 构建，把小飞鼠拷到另一台 Mac 的测试账户并放进“应用程序”（被拦下时右键打开）。`codesign -dv` 显示 `flags=0x2(adhoc)`，没有 runtime。在向导里启用，输入法启动后可以打字，控制台里没有 MomongaIME 因 librime 退出的记录；在“输入”页点修复、改一项设置，都不出现“无法验证输入法”。
 - **从 AppTranslocation 运行的旧输入法**　在测试账户用 ditto 解压 1.4.0 的输入法（保留隔离属性）装进 `~/Library/Input Methods` 并启用，`ps -o command= -p "$(pgrep -x MomongaIME)"` 显示 AppTranslocation 路径。不注销，装上签名的新版小飞鼠并打开（开发版和临时签名版跳过启动检查，改在“输入”页点修复），停止打字约一秒后，同一命令显示 `~/Library/Input Methods/Momonga.app`，`xattr -r ~/Library/Input\ Methods/Momonga.app` 里没有 `com.apple.quarantine`。随后在“输入”页改一项设置（例如模糊音）能保存，打字马上按新设置出字，词库设置不提示无法验证输入法。
+
+## 小飞鼠标志与输入法徽章
+
+`Momonga/brand-mark.svg` 是标志的唯一来源。`swift Momonga/generate-brand-assets.swift` 用它生成 `MomongaIME/resources/rime-momonga.pdf` 和 `Momonga/Resources/Momonga.icns`，重跑后图标集逐字节相同，PDF 只差创建时间。「中」不由脚本生成。`bundles` 中的 `Tests/IMK/InputIcons.swift` 要求 Info.plist 顶层声明 `TISIconIsTemplate`，和系统自带输入法一样让菜单栏按模板图着色。两枚图标都须是 22×16 pt 的纯黑圆角底框，外轮廓一致，只靠挖空的图案区分；按深色菜单栏的显示方式识别两种图案，1.x 截图仍按旧飞鼠头识别。`IconVariants` 确认「中」副本保留模板声明。`core` 的 `UIProperties.brandMark` 把应用内绘制的标志与 SVG 逐像素比较，眨眼只能改变右眼。
+
+下面需在真机的测试账户中验收，两种图标各看一次，Retina 与非 Retina 屏各看一次。
+
+- **菜单栏**　浅色菜单栏里是深色底框、浅色小鼠，深色菜单栏里反过来；在两种菜单栏、桌面壁纸较亮或较暗时都清楚。底框与「中」及系统的「拼」「A」同高，切换输入法时不跳动、不变粗细。点开菜单使图标高亮时也看一次。
+- **输入法列表**　菜单栏的输入法菜单里，小飞鼠与 ABC、拼音并列时大小一致、颜色随菜单变化。⌃空格的切换浮层、光标旁的蓝色提示和“系统设置 › 键盘 › 输入法”列表都显示新徽章，不出现旧飞鼠头、白块或空白。
+- **应用图标**　程序坞、Spotlight 的应用列表、访达的图标视图和 16、32 px 列表视图、显示简介窗口，以及“输入”页的状态卡里，新图标都能认出小鼠，16 px 时不糊成一团。
+- **截图复测**　需要复核时按上文 `MOMONGA_ICON_SNAPSHOTS` 的方法用新徽章重拍 `menu.png` 和 `cursor.png`，在深色菜单栏下两种图标都应识别为自己。
