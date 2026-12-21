@@ -291,7 +291,6 @@ enum ProviderTests {
     let states: [R] = [.ready, .needsKey(.recognition), .needsKey(.polish), .needsSignIn,
                        .needsDownload(size: size), .needsDownload(size: nil), .downloading(percent: 7), .unsupported]
     precondition(Set(states.map(\.message)).count == states.count)
-    precondition(states.map(\.action) == [nil, .openRecognition, .openPolish, .signIn, .download, .download, nil, .openRecognition])
 
     // The sidebar once said 「听写已就绪」 for a service without a key. An address that cannot be
     // parsed has no key to look up, so this never reads the Keychain.

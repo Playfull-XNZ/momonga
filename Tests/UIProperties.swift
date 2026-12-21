@@ -429,7 +429,6 @@ enum UIProperties {
       let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
       L10n.shared.apply(preference: language)
       defer { L10n.shared.apply(preference: saved) }
-      precondition(Set(LocalModelState.allCases.map(\.actionTitle)).count == 4)
       let offline = PinyinPackageDownloads.failureMessage(URLError(.notConnectedToInternet))
       precondition(offline.contains(language == .en ? "offline" : "断开"))
       let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

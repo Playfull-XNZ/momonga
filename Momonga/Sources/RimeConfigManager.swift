@@ -716,29 +716,6 @@ final class RimeConfigManager: Sendable {
     case missingValidator, failure
     /// The pinyin the user typed for a word can't be its reading.
     case invalidReading
-
-    var feedback: (ok: Bool, text: String) {
-      switch self {
-      case .invalidReading:
-        return (false, L("拼音没有保存：每个字写一个拼音，用空格隔开，例如 yin hang",
-                         "Pinyin not saved. Write one syllable per character, separated by spaces, e.g. yin hang."))
-      case let .deferred(count):
-        return (true, L("已保存 \(count) 条，将在下次使用小飞鼠时生效", "Saved \(count) \(count == 1 ? "term" : "terms"). They’ll be ready next time you use Momonga."))
-      case .missingValidator:
-        return (false, L("请先安装小飞鼠输入法，再同步词典", "Install Momonga Input Method before syncing."))
-      case .failure:
-        return (false, L("词典未更新，请检查设置后重试。", "Couldn’t update your dictionary. Check your settings and try again."))
-      case let .saved(count, skipped, hasScheme):
-        if skipped > 0 {
-          return (false, L("拼音词典已收录 \(count) 条，跳过 \(skipped) 条重复或无拼音的词",
-                           "Pinyin dictionary · \(count) included, \(skipped) skipped (duplicates or no spelling)"))
-        }
-        if !hasScheme {
-          return (false, L("已保存词条，安装拼音方案后生效", "Terms saved. Install a Pinyin scheme to use them."))
-        }
-        return (true, L("拼音词典已同步，共 \(count) 条", "Pinyin dictionary synced · \(count) \(count == 1 ? "term" : "terms")"))
-      }
-    }
   }
 
   /// Writes `terms` into the personal dictionary. `readings` holds pinyin the user typed, by
