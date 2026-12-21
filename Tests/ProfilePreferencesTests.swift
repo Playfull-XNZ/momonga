@@ -84,8 +84,10 @@ enum ProfilePreferencesTests {
       precondition(applied.enableCorrection == (target == .scheme(.wanxiang)))
       // So do 拼音方式, 繁体字 and 全角字符, in every 词库.
       precondition(applied.pinyinLayout == .full && !applied.traditional && !applied.fullShape)
+      // 外观's own `appearance.shape` is the candidate bar's shape, not 全角字符.
       precondition(!Profile.values(source).keys.contains {
-        $0.localizedCaseInsensitiveContains("layout") || $0.contains("tradition") || $0.localizedCaseInsensitiveContains("shape")
+        $0.localizedCaseInsensitiveContains("layout") || $0.contains("tradition")
+          || ($0.hasPrefix(prefix + ".") && $0.localizedCaseInsensitiveContains("shape"))
       })
       if target == .scheme(.wanxiang) {
         var synced = source
