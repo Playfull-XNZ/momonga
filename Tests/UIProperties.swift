@@ -2004,6 +2004,9 @@ enum UIProperties {
     precondition(status(readiness: .needsSignIn).step == .signIn)
     let download = status(readiness: .needsDownload(size: "约 1.6 GB"))
     precondition(download.step == .download && download.text.contains("1.7"), download.text)
+    // Apple's engine misses its language pack, not the local model.
+    let pack = status(readiness: .needsDownload(size: nil))
+    precondition(pack.step == .download && pack.text == L("需下载语言包", "Language Download Needed"), pack.text)
     precondition(status(readiness: .downloading(percent: 40)).tone == .working)
     precondition(status(readiness: .unsupported).step == .show(.recognition))
     // The note about login and the menu bar shows once, after what still needs doing.

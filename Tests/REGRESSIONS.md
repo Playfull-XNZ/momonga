@@ -207,6 +207,7 @@
 | `V2-T1-4` 中英切换提示开启时，激活输入法、切换应用和应用规则都会弹出「中」或「英」，与系统在光标旁的输入源提示同时出现。现改为默认开启，只在按 Shift、Caps Lock 或明确请求切换且模式确实改变时显示；系统的大写锁定提示开启时，Caps Lock 交给系统提示 | `controller` 的 `checkAppLanguage` 经真实 Rime 通知检查激活、切换应用和应用规则不出提示，Shift 切换显示「中」或「英」。`checkModeSwitches` 检查 Caps Lock 与系统提示设置一致，重复请求同一模式不提示。`PanelProperties.checkStatus` 检查切换以外的报告被丢弃 | 真机上系统大写锁定提示与本提示不同时出现 |
 | `V2-T1-5` 系统开启减少动态效果时，候选栏展开后逐行移动仍上下滑动，选中块也滑到新位置 | `PanelProperties.checkReducedMotion` 在允许动态效果时确认行会滑动，开启减少动态效果后同样的移动不再添加滑动动画 | 真机开启减少动态效果后的展开与翻行 |
 | `V2-W3F-1` 本机 Whisper 总被告知说的是中文（取自只在选 Apple 引擎时才显示的语言），说英文也识别成中文 | `local-asr` 的 `WorkerProperties.py` 检查请求里写了语言时 Whisper 也不收到语言、由它自己判断，`test-local-asr.swift` 检查发给本机模型的请求只有音频和个人词。取代 `V2-T4-10` | 真实 Whisper 模型分别说英文、中文和中英混说 |
+| `V2-W3F-2` 选 Apple 引擎且缺语言包时，开关下的状态行写成「需下载模型（约 1.7 GB）」，报的是本机模型的大小 | `core` 的 `UIProperties.dictationStatus` 检查缺语言包时显示「需下载语言包」，缺本机模型时仍显示模型加运行环境的大小 | — |
 
 ## 输入源恢复的反例与局部证明
 
