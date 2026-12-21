@@ -188,7 +188,7 @@ extension DictationCoordinator {
     if engineSettings.asrProvider == .qwenMLX && QwenLocalModelManager.shared.requiresSelection(engineSettings) {
       shortcutSession = .idle
       audioGate.reset()
-      showFailure(L("请在“语音识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Speech Recognition."),
+      showFailure(L("请在“设置 › 听写 › 识别”中安装或选择一个可用的本地模型。", "Install or choose a model in Settings › Dictation › Recognition."),
                   title: L("本地模型不可用", "Model Unavailable"), fix: .recognition)
       return
     }

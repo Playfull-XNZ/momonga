@@ -326,8 +326,8 @@ final class AudioRecorder {
 
   private static var deviceUnavailable: NSError {
     NSError(domain: "AudioRecorder", code: -4, userInfo: [NSLocalizedDescriptionKey:
-      L("所选麦克风不可用。请重新连接或在“语音识别”中选择其他麦克风。",
-        "Microphone unavailable. Reconnect it or choose another in Speech Recognition.")])
+      L("所选麦克风不可用。请重新连接或在“设置 › 听写 › 麦克风”中选择其他麦克风。",
+        "Microphone unavailable. Reconnect it or choose another in Settings › Dictation › Microphone.")])
   }
 
   // Only “System Default” leaves device selection to the audio engine. When the chosen input is

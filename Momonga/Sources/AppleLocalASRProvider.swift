@@ -329,7 +329,7 @@ final class AppleLocalASRSession: ASRSession, @unchecked Sendable {
         throw NSError(
           domain: "MomongaAppleASR",
           code: -3,
-          userInfo: [NSLocalizedDescriptionKey: L("所选语言包尚未下载，请在“语音识别”中下载。", "The selected language pack is not downloaded yet. Download it under Speech Recognition.")]
+          userInfo: [NSLocalizedDescriptionKey: L("所选语言包尚未下载，请在“设置 › 听写 › 识别”中下载。", "The selected language pack is not downloaded yet. Download it in Settings › Dictation › Recognition.")]
         )
       }
     }
