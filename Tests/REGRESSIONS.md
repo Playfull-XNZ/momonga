@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 98 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 99 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -146,7 +146,7 @@
 | `V2-T5-6` | 性质 | 万象把 Shift+空格绑定为“下一个方案”，什么都没打时也吞掉这个键，而小飞鼠只列一个方案。安装和启动时按方案自带的按键列表关掉这一项，方案更新挪动位置时跟着改，用户自己写的同一设置不动 | core · verifyNewInstall，schemes · defaults（真实万象） |
 | `V2-T5-7` | 性质 | 个人词典给多音词逐字取读音，银行写成 yin xing、音乐写成 yin le。应先在词库里查整个词，查不到再按最长的词组拆开，剩下的字才逐字取读音。词库晚到时已存的词重新查，撤销安装也还原个人词典。用户改过的拼音在同步后保留，留空恢复自动，格式不对时不保存并说明原因 | core · verifyPersonalReadings，updates，schemes（真实万象和雾凇词库） |
 | `V2-T5-8` | 性质 | 首次装万象时除了固定版本的方案，还要向 GitHub 查询并下载每日词库，多一个会失败的环节，也装了未经核对的版本。首次安装只用固定地址、大小和校验值的基础包，它自带词库；每日词库仍是用户手动选择的更新，自动更新默认关闭 | updates，core · PinyinPackageDownloadsProperties、SchemeArchiveCacheProperties |
-| `V2-W4-1` | 复现（cc700e3 失败） | 雾凇自带的纠错规则把「sih 似乎」「zuh 组合」这类全拼后跟简拼读成 shi、zhu，首选变成“是”“主”。这些规则改由“按键与选项”里的「拼音容错」开关控制，两个词库都默认关闭。早期版本装的雾凇方案在首次启动时重建为新装的样子并部署一次；打开时这些规则按原顺序回到模糊音之前，模糊音照常可用，重装或更新雾凇后保留选择 | schemes · spelling（真实雾凇和万象），core · verifyCorrection、Properties.pinyinPreferences |
+| `V2-W4-1` | 复现（cc700e3 失败） | 雾凇自带的纠错规则把「sih 似乎」「zuh 组合」这类全拼后跟简拼读成 shi、zhu，首选变成“是”“主”。这些规则改由“按键与选项”里的「拼音容错」开关控制，两个词库都默认关闭。早期版本装的雾凇方案在首次启动时重建为新装的样子并部署一次；打开时这些规则按原顺序回到模糊拼音之前，模糊拼音照常可用，重装或更新雾凇后保留选择 | schemes · spelling（真实雾凇和万象），core · verifyCorrection、Properties.pinyinPreferences |
 | `V2-W5-1` | 复现（4ef36d6 失败） | 「拼音容错」关闭时，万象自带的全拼规则仍把「sih 似乎」「zuh 组合」读成打反的 shi、zhu，首选变成“是”“祝”，`hoa` 也打出“好”。现在关闭时小飞鼠写入的拼写规则让这些规则不再生效，打开时照万象原样。早期版本的设置在首次启动时补上一次，1.4.1 明确打开的保持打开；万象更新后按新版本重写，规则与已知的不同时保留万象原样。全拼且繁体字关闭时，新装写入的文件与之前逐字节相同，只多这一行 | schemes · spelling（真实万象）、新装逐字节比较，core · verifyPinyinLayout |
 | `V2-W6-1` | 复现（0819fe8 失败） | 用 ditto 解压的 1.4.0 保留隔离属性，macOS 从 `/private/var/folders/…/T/AppTranslocation/<UUID>/d/Momonga.app` 运行它。启动检查只认安装路径，既不等待、退出也不重启这个副本，旧输入法一直运行到注销，启动输入法时提示无法验证。现在这个副本算作已安装、正在运行：启动检查在安静时退出它，放好去掉隔离属性的输入法，再从“输入法”文件夹启动，安装的版本已经相符时也一样；启动输入法时先交给这次修复再继续，修复后仍从 AppTranslocation 运行时提示重试 | lifecycle · InstallerChecks，core · InputMethodStartupProperties |
 | `V2-W6-2` | 复现（0819fe8 失败） | 在“通用”切换界面语言后，「导出诊断日志」「同步」等行仍是原来的语言，输入、外观和听写页也有几十处。`L()` 读的是普通单例，SwiftUI 只重算观察语言对象的视图，输入没变的子视图被跳过。现在每次 `L()` 都是可观察的读取，切换后每个显示文字的视图都重算，各页面不再各自观察语言 | core · UIProperties.languageSwitch |
@@ -169,6 +169,7 @@
 | `V2-W18-3` | 性质 | 向导最后一步“试一试”只用来打字，2.0.0 却在下面放了“在多台 Mac 上同步？设置同步…”卡片，刚装好就问多台 Mac。2.0.1 去掉这张卡片，同步只在“通用 › 同步与备份 › 同步”里开启，向导里不再出现同步 | core · test-core.sh 源码检查（OnboardingView 不用同步行） |
 | `V2-W18-4` | 性质 | 长句增强有两处移除、两个英文名：“输入 › 高级”的开关关掉时移除（Better Long Sentences），“通用 › 更新 › 管理组件”又列出它可卸载（Long Sentence Boost），错误和更新列表还叫它“万象语法模型”。现在只在打开它的“输入 › 高级”里关掉移除，和本机听写模型在自己那一行下载、删除一样；管理组件只列没在用的词库，卸载万象时提示长句增强一起移除。中文一律叫长句增强，英文一律叫 Long Sentence Boost | core · UIProperties.updateList（GeneralPage.unusedSchemes、uninstallMessage）、test-core.sh 源码检查 |
 | `V2-W18-5` | 性质 | “输入 › 高级 › 万象”的联想建议写的是 librime 的 `translator/contextual_suggestions`，按前面上屏的字用长句增强的数据给候选调序。没装长句增强时小飞鼠写 `grammar/language: null`，librime 对每个候选都只加同一个惩罚分，开关没有作用。现在没装长句增强时这一行关着、不能打开，下面写“需要先打开长句增强”，并排在长句增强下面；保存的选择不变，装好后照旧生效 | core · UIProperties.updateList（InputMethodPage.suggestionsReason） |
+| `V2-W18-6` | 性质 | “输入”页和同步设置里叫“模糊音”，别的输入法和英文界面（Fuzzy Pinyin）都叫模糊拼音。中文改叫模糊拼音：“输入”页那一行、同步里各项的名字（如“万象 · 模糊拼音 z”）、README 和文档都一样 | core · ProfilePreferencesTests.globals、test-core.sh 源码检查 |
 
 ## 后续改动的回归点
 

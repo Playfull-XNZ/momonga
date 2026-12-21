@@ -269,8 +269,8 @@ struct InputMethodPage: View {
   }
 
   /// What 拼音容错 accepts in the 词库 in use, or nil without the switch. 雾凇's typo rules are for
-  /// full pinyin and share one list with 模糊音, so its switch is there only in full pinyin while
-  /// 模糊音 can be changed. 万象's switch adds librime's correction of nearby keys, which works in
+  /// full pinyin and share one list with 模糊拼音, so its switch is there only in full pinyin while
+  /// 模糊拼音 can be changed. 万象's switch adds librime's correction of nearby keys, which works in
   /// every layout, to upstream's typo rules for full pinyin.
   static func correctionDetail(_ draft: RimeSettingsSnapshot) -> String? {
     switch draft.target {
@@ -666,7 +666,7 @@ struct FuzzyPinyinRow: View {
   @State private var previous = FuzzyPinyinPair.recommended
 
   var body: some View {
-    let title = L("模糊音", "Fuzzy Pinyin")
+    let title = L("模糊拼音", "Fuzzy Pinyin")
     SettingRow(title: title) {
       if !pairs.isEmpty {
         Button(L("选择…", "Choose…")) { showingPairs = true }

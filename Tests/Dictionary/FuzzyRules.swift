@@ -158,7 +158,7 @@ enum FuzzyRules {
       + "'fuzz/^r([aeiouv])/l$1/', 'fuzz/^l([aeiouv])/r$1/']")
   }
 
-  // 拼音方式 with 模糊音 and 拼音容错 reads back from each 词库's file as written, from any earlier
+  // 拼音方式 with 模糊拼音 and 拼音容错 reads back from each 词库's file as written, from any earlier
   // choice, and writing it again changes nothing. Rules of the user's own read as nil.
   static func checkSpelling() {
     let all = Set(FuzzyPinyinPair.allCases)
@@ -210,7 +210,7 @@ enum FuzzyRules {
             == wanxiang(spelling, fix: other, from: text))
         }
       }
-      // Full pinyin without 模糊音 or 拼音容错 writes nothing to a new file, as before 双拼.
+      // Full pinyin without 模糊拼音 or 拼音容错 writes nothing to a new file, as before 双拼.
       if spelling == PinyinSpelling() {
         precondition(ice(spelling) == "patch:\n" && wanxiang(spelling, fix: nil) == "patch:\n")
       }

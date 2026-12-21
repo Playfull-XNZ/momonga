@@ -1416,7 +1416,7 @@ unrelated:
   // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 拼音容错, off by
   // default in both 词库. A schema installed earlier still has them in it: the first start
   // rebuilds it as a new install has it and deploys once. While the switch is on, the rules
-  // go first in the one list Momonga writes, with 模糊音 after them.
+  // go first in the one list Momonga writes, with 模糊拼音 after them.
   private static func verifyCorrection(_ home: URL) async throws {
     let fm = FileManager.default
     let local = home.appendingPathComponent("correction")
@@ -1459,7 +1459,7 @@ unrelated:
     let waiting = await RimeConfigManager(home: local, request: { nil }).regenerateIceSchema()
     precondition(waiting == .deferred && text(schema) == rebuilt.text)
 
-    // Off by default. On, the rules come first; 模糊音 joins the same list after them.
+    // Off by default. On, the rules come first; 模糊拼音 joins the same list after them.
     try Data("schema_list:\n  - schema: momonga_ice\n".utf8).write(to: build.appendingPathComponent("default.yaml"))
     try Data("schema:\n  schema_id: momonga_ice\n".utf8).write(to: build.appendingPathComponent("momonga_ice.schema.yaml"))
     precondition(!manager.inputDefaults(for: .scheme(.ice)).enableCorrection)
@@ -1488,7 +1488,7 @@ unrelated:
   }
 
   // 拼音方式 and 繁体字: one setting each for both 词库, written to 万象's and 雾凇's files, full
-  // pinyin and off by default and after 恢复默认. 模糊音 goes before a 双拼 layout's own rules, and
+  // pinyin and off by default and after 恢复默认. 模糊拼音 goes before a 双拼 layout's own rules, and
   // 雾凇 keeps 拼音容错 for going back to full pinyin. Rules of the user's own show 自定义 and stay
   // until a layout is picked there. A choice made with the built-in pinyin waits in the 词库 files.
   // V2-W5-1: 万象's typo rules go while 拼音容错 is off, from the first start and after updates.
@@ -1558,8 +1558,8 @@ unrelated:
       precondition(defaults.pinyinLayout == .full && !defaults.traditional)
     }
 
-    // 雾凇: the layout, 模糊音 before it, 繁体字, and 拼音容错 kept for full pinyin. 万象's file gets
-    // the layout and 繁体字, and keeps its own 模糊音 and 拼音容错.
+    // 雾凇: the layout, 模糊拼音 before it, 繁体字, and 拼音容错 kept for full pinyin. 万象's file gets
+    // the layout and 繁体字, and keeps its own 模糊拼音 and 拼音容错.
     try activate("momonga_ice")
     var draft = manager.loadSnapshot()
     precondition(draft.target == .scheme(.ice) && draft.pinyinLayout == .full && !draft.traditional && draft.canEditFuzzyPinyin)
@@ -1591,7 +1591,7 @@ unrelated:
     }
     precondition(text(wanxiang) == start && manager.loadSnapshot() == draft)
 
-    // 万象: 模糊音 goes before the layout's rules. Back in full pinyin, upstream's typo rules stay
+    // 万象: 模糊拼音 goes before the layout's rules. Back in full pinyin, upstream's typo rules stay
     // while 拼音容错 is on and go when it is off. 雾凇's file follows the layout only.
     try activate("wanxiang")
     var other = manager.loadSnapshot()

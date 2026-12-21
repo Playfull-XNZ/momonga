@@ -1689,7 +1689,7 @@ enum UIProperties {
     precondition(keys.capsLockAction == .noop && !keys.capsLockSwitches && keys.shiftSwitches)
 
     // 拼音容错 says what it accepts in the 词库 in use. 雾凇's rules are for full pinyin and share
-    // the list with 模糊音, so 双拼 or a list the user wrote by hand hides the switch. 万象's takes
+    // the list with 模糊拼音, so 双拼 or a list the user wrote by hand hides the switch. 万象's takes
     // nearby keys in every layout, and swapped letters too in full pinyin.
     var spelling = RimeSettingsSnapshot(target: .scheme(.wanxiang))
     let wanxiang = InputMethodPage.correctionDetail(spelling)

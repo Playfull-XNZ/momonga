@@ -46,12 +46,12 @@
 
 ## 强大
 
-基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊音、拼音容错（默认关闭）、繁体字、Emoji 候选都只是一个开关。[了解两套词库](docs/guide.md#输入)
+基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选都只是一个开关。[了解两套词库](docs/guide.md#输入)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-dark.png">
-    <img src="docs/images/input-light.png" width="728" alt="小飞鼠“输入”设置：显示“小飞鼠已启用”，词库可在万象与雾凇之间切换，下方是拼音方式（全拼），以及 Shift 与 Caps Lock 切换中英文、模糊音、拼音容错、繁体字、Emoji 候选和英文标点开关">
+    <img src="docs/images/input-light.png" width="728" alt="小飞鼠“输入”设置：显示“小飞鼠已启用”，词库可在万象与雾凇之间切换，下方是拼音方式（全拼），以及 Shift 与 Caps Lock 切换中英文、模糊拼音、拼音容错、繁体字、Emoji 候选和英文标点开关">
   </picture>
 </p>
 

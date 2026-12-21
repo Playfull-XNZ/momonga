@@ -48,12 +48,12 @@ enum TraditionalCharacters {
   static let wanxiangKey = "switches/@7/reset"
 }
 
-/// The spelling rules Momonga writes into a 词库's file: the layout, the 模糊音 pairs and, in
+/// The spelling rules Momonga writes into a 词库's file: the layout, the 模糊拼音 pairs and, in
 /// 雾凇, 拼音容错's typo rules. Rules Momonga didn't write are the user's own. Reading them gives
 /// nil, and Momonga leaves them alone until a layout is picked.
 ///
 /// In full pinyin, Momonga's rules follow the 词库's own. A 双拼 layout turns full pinyin into
-/// keys, so there 模糊音 goes before the layout's rules and works on full pinyin.
+/// keys, so there 模糊拼音 goes before the layout's rules and works on full pinyin.
 struct PinyinSpelling: Equatable, Sendable {
   var layout = PinyinLayout.full
   var pairs: Set<FuzzyPinyinPair> = []

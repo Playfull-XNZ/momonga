@@ -77,7 +77,7 @@ swiftc -parse-as-library -lz -larchive \
   rm -rf before-run
 )
 
-# 拼音容错 and 模糊音 in the real 词库, with the rules Momonga writes. Each change gets its
+# 拼音容错 and 模糊拼音 in the real 词库, with the rules Momonga writes. Each change gets its
 # own time because librime records configuration timestamps in whole seconds.
 spell() {
   echo "$1"
@@ -157,7 +157,7 @@ spell() {
 )
 
 # 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.
-# 模糊音 works on full pinyin before a layout's own rules, so it holds in every layout.
+# 模糊拼音 works on full pinyin before a layout's own rules, so it holds in every layout.
 # 雾凇 shows full pinyin while typing; 万象 shows the keys, as upstream does.
 layouts="flypy ziranma mspy sogou abc ziguang jiajia"
 # The keys for 你好, 中国, 小飞鼠 and 明天.

@@ -515,7 +515,7 @@ final class RimeConfigManager: Sendable {
     }
 
     // 拼音方式 and 繁体字 are one setting for both 词库, so a change goes to both files, even one
-    // whose 词库 isn't installed yet. The other file keeps its own 模糊音 and 拼音容错.
+    // whose 词库 isn't installed yet. The other file keeps its own 模糊拼音 and 拼音容错.
     // `canEditFuzzyPinyin` tells what the draft was made from: false while the row showed 自定义
     // for rules of the user's own, which a layout picked there replaces. A draft made before the
     // user wrote such rules still has the layout it showed then, and that goes nowhere.
