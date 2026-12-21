@@ -740,16 +740,17 @@ struct MomongaLogoShape: Shape {
     guard includeFeatures else { return Path(cg) }
     let dx = eyeOffsetX * unit, dy = eyeOffsetY * unit
 
-    // Left eye: a four-point star with concave sides
+    // Left eye: a four-point star with deeply curved sides and sharp points. Each side's handles
+    // sit near the centre: slightly off one axis (o) and partway out along it (u).
     let starCenter = P(81 + dx, 83 + dy)
-    let starR = 18 * scale * leftEyeScale
-    let k: CGFloat = 0.32
+    let starR = 19 * scale * leftEyeScale
+    let o = starR * 0.05, u = starR * 0.45
     let star = CGMutablePath()
     star.move(to: CGPoint(x: 0, y: -starR))
-    star.addQuadCurve(to: CGPoint(x: starR, y: 0), control: CGPoint(x: starR * k, y: -starR * k))
-    star.addQuadCurve(to: CGPoint(x: 0, y: starR), control: CGPoint(x: starR * k, y: starR * k))
-    star.addQuadCurve(to: CGPoint(x: -starR, y: 0), control: CGPoint(x: -starR * k, y: starR * k))
-    star.addQuadCurve(to: CGPoint(x: 0, y: -starR), control: CGPoint(x: -starR * k, y: -starR * k))
+    star.addCurve(to: CGPoint(x: starR, y: 0), control1: CGPoint(x: o, y: -u), control2: CGPoint(x: u, y: -o))
+    star.addCurve(to: CGPoint(x: 0, y: starR), control1: CGPoint(x: u, y: o), control2: CGPoint(x: o, y: u))
+    star.addCurve(to: CGPoint(x: -starR, y: 0), control1: CGPoint(x: -o, y: u), control2: CGPoint(x: -u, y: o))
+    star.addCurve(to: CGPoint(x: 0, y: -starR), control1: CGPoint(x: -u, y: -o), control2: CGPoint(x: -o, y: -u))
     star.closeSubpath()
     cg.addPath(star, transform: CGAffineTransform(translationX: starCenter.x, y: starCenter.y).rotated(by: leftEyeRotation))
 
