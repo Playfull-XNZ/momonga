@@ -209,6 +209,19 @@ enum ProviderTests {
       precondition(fresh.asrProvider == AppSettings.defaultEngine && fresh.asrProvider.isLocal)
     }
     precondition(AppSettings.defaultEngine == (ASRProviderKind.supportsMLX ? .qwenMLX : .appleSpeech))
+    // 1.x started everyone on Doubao. Only someone who never set it up moves to the local engine, and only once.
+    for (enabled, key) in [(false, false), (true, false), (false, true)] {
+      var old = try! JSONDecoder().decode(AppSettings.self, from: Data(#"{"asrProvider":"doubao"}"#.utf8))
+      precondition(old.settingsVersion == 1)
+      old.dictationEnabled = enabled
+      old.upgradeFrom1x(hasKey: { _ in key })
+      precondition(old.settingsVersion == 2 && old.asrProvider == (enabled || key ? .doubao : AppSettings.defaultEngine))
+    }
+    var chosen = AppSettings()
+    chosen.asrProvider = .doubao
+    var reread = try! JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(chosen))
+    reread.upgradeFrom1x(hasKey: { _ in false })
+    precondition(reread.settingsVersion == 2 && reread.asrProvider == .doubao)
     // A model that is no longer offered reads as the recommended one; an offered one is kept.
     for (stored, read) in [("someone/removed-model", ServiceChoice.recommendedModelID),
                            ("mlx-community/Qwen3-ASR-0.6B-4bit", "mlx-community/Qwen3-ASR-0.6B-4bit")] {

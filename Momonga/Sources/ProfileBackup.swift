@@ -311,6 +311,8 @@ extension RimeConfigManager {
         let src = unpack.appendingPathComponent("app/settings.json")
         if fm.fileExists(atPath: src.path) {
           var imported = try self.decodedBackupSettings(at: src)
+          // A 1.x backup is upgraded by what it says itself; a backup holds no keys.
+          imported.upgradeFrom1x(hasKey: { _ in false })
           imported.allowCloudVocabulary = false
           imported.dictationEnabled = false
           let current = fm.fileExists(atPath: self.settingsFile.path)

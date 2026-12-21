@@ -341,7 +341,10 @@ final class DictationCoordinator: ObservableObject {
       }
     }
     self.rimeConfig = .shared
-    let loadedSettings = store.loadSettings()
+    var loadedSettings = store.loadSettings()
+    let stored = loadedSettings
+    loadedSettings.upgradeFrom1x(hasKey: { !KeychainStore.get($0).isEmpty })
+    if loadedSettings != stored { store.saveSettings(loadedSettings) }
     L10n.shared.apply(preference: loadedSettings.appLanguage)
     self.settings = loadedSettings
     // Memory-only mode keeps saved entries until the user deletes them, so they always load.

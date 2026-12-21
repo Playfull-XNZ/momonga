@@ -554,6 +554,8 @@ struct DictationRecord: Identifiable, Codable, Equatable {
 // MARK: - App Settings (Non-secret config; API Keys live strictly in macOS Keychain)
 
 struct AppSettings: Codable, Equatable {
+  /// Settings written by 1.x read as 1 until `upgradeFrom1x` has run once.
+  var settingsVersion = 2
   var dictationEnabled: Bool = false
   // Retain the original first shortcut for settings written by older versions.
   var hotKey: HotKeySpec = .defaultSpec
@@ -656,6 +658,7 @@ struct AppSettings: Codable, Equatable {
       unreadable.insert(key)
       return fallback
     }
+    settingsVersion = read(.settingsVersion, 1)
     dictationEnabled = read(.dictationEnabled, dictationEnabled)
     hotKeys = [read(.hotKey, hotKey)] + read(.additionalHotKeys, additionalHotKeys)
     triggerMode = read(.triggerMode, triggerMode)
@@ -737,6 +740,16 @@ struct AppSettings: Codable, Equatable {
   /// The engine a fresh install starts with. It is always on this Mac: the recommended local model on
   /// Apple silicon (Apple speech runs until it is downloaded), otherwise Apple speech.
   static var defaultEngine: ASRProviderKind { ASRProviderKind.supportsMLX ? .qwenMLX : .appleSpeech }
+
+  /// 1.x started every install on Doubao. Someone who never turned dictation on or saved a Doubao key
+  /// moves to the engine 2.0 starts with. It runs once, so a later choice of Doubao stays.
+  mutating func upgradeFrom1x(hasKey: (KeychainAccount) -> Bool) {
+    guard settingsVersion < 2 else { return }
+    settingsVersion = 2
+    if asrProvider == .doubao && !dictationEnabled && !requiredSpeechAccounts.contains(where: hasKey) {
+      asrProvider = Self.defaultEngine
+    }
+  }
 
   var effectiveOpenAIASRBaseURL: String {
     let custom = openAIASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
