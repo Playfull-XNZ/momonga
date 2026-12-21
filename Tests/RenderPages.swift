@@ -362,6 +362,13 @@ final class Renderer {
     window.isReleasedWhenClosed = false
     window.appearance = scheme.appearance
     window.colorSpace = .sRGB
+    // The window is never ordered in, so it can't become key, and controls would draw as in a
+    // background window: grey switches, segments and default buttons. AppKit's own (private)
+    // appearance calls make them draw the way the focused settings window does.
+    for name in ["acquireKeyAppearance", "acquireMainAppearance"] {
+      let selector = NSSelectorFromString(name)
+      if window.responds(to: selector) { window.perform(selector) }
+    }
     let host = NSHostingView(rootView: view)
     host.sizingOptions = []
     host.frame = NSRect(origin: .zero, size: size)
