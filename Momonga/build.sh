@@ -5,6 +5,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/Momonga"
 SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
+# Both builds of a release share everything but this Info.plist key and the archive name.
+EDITION="${MOMONGA_EDITION:-standard}"
+[[ "$EDITION" == standard || "$EDITION" == developer ]] || {
+  echo "Expected MOMONGA_EDITION=standard or developer" >&2; exit 2
+}
 if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
   # Validate with the same parser as the signed client before compiling the app.
   cat "$ROOT/MomongaIME/sources/IMKTransport.swift" - <<'SWIFT' | swift -
@@ -171,6 +176,9 @@ if [[ -n "${MOMONGA_UPDATE_PUBLIC_KEY:-}" ]]; then
 fi
 if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
   plutil -insert MomongaDiagnosticsURL -string "$MOMONGA_DIAGNOSTICS_URL" "$APP/Contents/Info.plist"
+fi
+if [[ "$EDITION" == developer ]]; then
+  plutil -insert MomongaEdition -string developer "$APP/Contents/Info.plist"
 fi
 chmod -RP u=rwX,go=rX "$APP"
 sign_code --entitlements "$APP_DIR/Momonga.entitlements" "$APP"

@@ -17,8 +17,23 @@ swiftc -parse-as-library Tests/Lifecycle/ReleaseProperties.swift scripts/Release
   Momonga/Sources/ReleaseVerifier.swift scripts/IconExecutableCheck.swift -o "$work/check"
 "$work/check" "$work"
 diff -qr "$stage/Momonga.app" "$work/inner/Momonga.app"
-# People on 1.4.1 update in-app with the frozen 1.4.1 rules. Check the package with them.
+# The key that makes a developer build also names its archive.
+mkdir -p "$work/edition/小飞鼠.app/Contents/MacOS"
+cp "$stage/小飞鼠.app/Contents/MacOS/Momonga" "$work/edition/小飞鼠.app/Contents/MacOS/"
+for edition in standard developer beta; do
+  plist="$work/edition/小飞鼠.app/Contents/Info.plist"
+  cp "$stage/小飞鼠.app/Contents/Info.plist" "$plist"
+  plutil -replace MomongaEdition -string "$edition" "$plist"
+  named="$(bash scripts/release-name.sh "$work/edition" 2>/dev/null || echo refused)"
+  case "$edition:$named" in
+    standard:Momonga-v*|developer:MomongaDev-v*|beta:refused) ;;
+    *) echo "Unexpected archive name for the $edition edition: $named" >&2; exit 1 ;;
+  esac
+done
+# People on 1.4.1 update in-app with the frozen 1.4.1 rules. Check the package with them,
+# under the public name also when this stage holds the developer build.
 name="$(bash scripts/release-name.sh "$stage")"
+name="${name/#MomongaDev-/Momonga-}"
 ln "$work/release.tar.gz" "$work/$name"
 mkdir "$work/legacy"
 swiftc -parse-as-library scripts/legacy/check-1.4.1-update.swift \

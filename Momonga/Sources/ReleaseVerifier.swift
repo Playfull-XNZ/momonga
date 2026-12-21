@@ -2,6 +2,26 @@ import CryptoKit
 import Foundation
 import Security
 
+/// Every release has two builds with the same bundle IDs, version and input method. Only
+/// MomongaEdition in the companion's signed Info.plist tells them apart. Each updates to itself.
+enum Edition: String {
+  /// The public build.
+  case standard
+  /// For people who help find problems. It can keep each dictation and detailed logs on this Mac.
+  case developer
+
+  static let current = (try? named(in: Bundle.main.infoDictionary)) ?? .standard
+
+  /// A build with a name this version doesn't know is neither, so it can't replace one of them.
+  static func named(in info: [String: Any]?) throws -> Edition {
+    guard let name = info?["MomongaEdition"] else { return .standard }
+    guard let edition = (name as? String).flatMap(Edition.init) else {
+      throw ReleaseVerifier.rejected(L("未知的小飞鼠版本类型", "Unknown Momonga edition"))
+    }
+    return edition
+  }
+}
+
 /// Release builds and the updater share the same validation rules.
 enum ReleaseVerifier {
   static let studioID = "app.momonga.studio"
@@ -147,12 +167,19 @@ enum ReleaseVerifier {
     return try Curve25519.Signing.PublicKey(rawRepresentation: key)
   }
 
-  static func archiveName(version: String, architecture: Architecture = .current) -> String {
-    "Momonga-v\(version)-macOS-\(architecture.rawValue).tar.gz"
+  static func edition(of app: URL) throws -> Edition {
+    try Edition.named(in: Bundle(url: app)?.infoDictionary)
   }
 
-  static func manifest(version: String, digest: String, architecture: Architecture = .current) -> Data {
-    Data("\(archiveName(version: version, architecture: architecture))\n\(digest)\n".utf8)
+  /// Installed copies look for exactly this name. The developer build sorts after the public ones.
+  static func archiveName(version: String, architecture: Architecture = .current,
+                          edition: Edition = .current) -> String {
+    "Momonga\(edition == .developer ? "Dev" : "")-v\(version)-macOS-\(architecture.rawValue).tar.gz"
+  }
+
+  static func manifest(version: String, digest: String, architecture: Architecture = .current,
+                       edition: Edition = .current) -> Data {
+    Data("\(archiveName(version: version, architecture: architecture, edition: edition))\n\(digest)\n".utf8)
   }
 
   /// Normalizes extracted bundle permissions so LaunchServices / `imklaunchagent` can always

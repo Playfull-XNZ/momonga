@@ -323,13 +323,13 @@ precondition(!key.publicKey.isValidSignature(signature, for: ReleaseVerifier.man
 
 let apiURL = URL(string: "https://api.github.com/repos/example/test/releases/latest")!
 let baseURL = "https://github.com/example/test/releases/download/v1.3.0/"
-func releaseInfo(_ names: [String], prefix: String = baseURL) throws -> CoreReleaseInfo {
+func releaseInfo(_ names: [String], prefix: String = baseURL, edition: Edition = .current) throws -> CoreReleaseInfo {
   let assets: [[String: Any]] = names.map { name in
     ["name": name, "browser_download_url": prefix + name,
      "size": name.hasSuffix(".sig") ? signature.count : 1234, "digest": digest]
   }
   let data = try JSONSerialization.data(withJSONObject: ["tag_name": "v1.3.0", "assets": assets])
-  return try AppUpdate.parseGitHubRelease(data, apiURL: apiURL)
+  return try AppUpdate.parseGitHubRelease(data, apiURL: apiURL, edition: edition)
 }
 let release = try releaseInfo([otherName, otherName + ".sig", name + ".sig", name])
 precondition(release.downloadURL?.absoluteString == baseURL + name && release.assetSizeBytes == 1234)
@@ -342,6 +342,41 @@ let wrongCPU = try releaseInfo([otherName, otherName + ".sig"])
 precondition(wrongCPU.downloadURL == nil && wrongCPU.signatureURL == nil)
 let otherRepo = try releaseInfo([name, name + ".sig"], prefix: "https://github.com/example/other/releases/download/v1.3.0/")
 precondition(otherRepo.downloadURL == nil && otherRepo.signatureURL == nil)
+
+// Both builds of a release sit side by side. Each finds, verifies and installs only its own.
+precondition(Edition.current == .standard)
+let devName = "MomongaDev-v1.3.0-macOS-\(arch.rawValue).tar.gz"
+precondition(ReleaseVerifier.archiveName(version: "1.3.0", edition: .developer) == devName)
+precondition(ReleaseVerifier.manifest(version: "1.3.0", digest: digest, edition: .developer) == Data("\(devName)\n\(digest)\n".utf8))
+let both = [devName, devName + ".sig", name, name + ".sig"]
+let publicBuild = try releaseInfo(both)
+precondition(publicBuild.downloadURL == release.downloadURL && publicBuild.signatureURL == release.signatureURL)
+let devBuild = try releaseInfo(both, edition: .developer)
+precondition(devBuild.downloadURL?.absoluteString == baseURL + devName)
+precondition(devBuild.signatureURL?.absoluteString == baseURL + devName + ".sig")
+// A release without a package for this build is not an update for it.
+let publicOnly = try releaseInfo([name, name + ".sig"], edition: .developer)
+precondition(publicOnly.downloadURL == nil && publicOnly.signatureURL == nil)
+precondition(AppUpdate.isNewer(release, than: "v1.2.0") && AppUpdate.isNewer(devBuild, than: "v1.2.0"))
+precondition(!AppUpdate.isNewer(release, than: "v1.3.0") && !AppUpdate.isNewer(publicOnly, than: "v1.2.0"))
+let devSignature = try key.signature(for: ReleaseVerifier.manifest(version: "1.3.0", digest: digest, edition: .developer))
+rejects { try TrustedUpdate.extractUpdate(archive, to: file("mixed"), release: release, signature: devSignature, key: key.publicKey) }
+rejects {
+  try TrustedUpdate.extractUpdate(archive, to: file("mixed"), release: devBuild, signature: signature,
+                                  key: key.publicKey, edition: .developer)
+}
+try TrustedUpdate.extractUpdate(archive, to: file("developer"), release: devBuild, signature: devSignature,
+                                key: key.publicKey, edition: .developer)
+for (value, expected) in [(nil, .standard), ("standard", .standard), ("developer", .developer)] as [(String?, Edition)] {
+  let app = file("edition-\(value ?? "none").app")
+  try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+  let info = ["CFBundleIdentifier": "app.momonga.studio"].merging(value.map { ["MomongaEdition": $0] } ?? [:]) { $1 }
+  try PropertyListEncoder().encode(info).write(to: app.appendingPathComponent("Contents/Info.plist"))
+  let found = try ReleaseVerifier.edition(of: app)
+  precondition(found == expected)
+}
+rejects { _ = try Edition.named(in: ["MomongaEdition": "beta"]) }
+rejects { _ = try Edition.named(in: ["MomongaEdition": true]) }
 
 let unpacked = file("unpacked")
 func unpack(_ input: URL, _ sig: Data) throws {

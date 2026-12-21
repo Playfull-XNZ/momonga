@@ -102,12 +102,12 @@ enum TrustedUpdate {
     return next
   }
 
-  static func extractUpdate(_ archive: URL, to directory: URL, release: CoreReleaseInfo,
-                            signature: Data, key: Curve25519.Signing.PublicKey) throws {
+  static func extractUpdate(_ archive: URL, to directory: URL, release: CoreReleaseInfo, signature: Data,
+                            key: Curve25519.Signing.PublicKey, edition: Edition = .current) throws {
     let version = String(release.latestTag.dropFirst())
     let digest = try UpdateArchive.sha256(archive)
     guard release.digest == digest,
-          key.isValidSignature(signature, for: ReleaseVerifier.manifest(version: version, digest: digest)) else {
+          key.isValidSignature(signature, for: ReleaseVerifier.manifest(version: version, digest: digest, edition: edition)) else {
       throw ReleaseVerifier.rejected(L("更新签名无效", "Invalid update signature"))
     }
     try Task.checkCancellation()
@@ -134,6 +134,7 @@ enum TrustedUpdate {
           identity.build > max(current.build, currentIME.build),
           version.compare(current.version, options: .numeric) == .orderedDescending,
           version.compare(currentIME.version, options: .numeric) == .orderedDescending,
+          try ReleaseVerifier.edition(of: newApp) == .current,
           try ReleaseVerifier.publicKey(in: newApp).rawRepresentation == key.rawRepresentation else {
       throw ReleaseVerifier.rejected(L("更新版本或发布者与已安装版本不匹配", "Release version or publisher mismatch"))
     }

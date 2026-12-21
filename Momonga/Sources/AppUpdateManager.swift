@@ -14,8 +14,9 @@ enum AppUpdate {
     "v" + ((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0")
   }
 
+  /// A release without a package for this edition and chip is not an update.
   static func isNewer(_ remote: CoreReleaseInfo?, than local: String) -> Bool {
-    guard let remote else { return false }
+    guard let remote, remote.downloadURL != nil else { return false }
     let remoteClean = normalize(remote.latestTag)
     let localClean = normalize(local)
     guard !remoteClean.isEmpty, !localClean.isEmpty else { return false }
@@ -55,7 +56,7 @@ enum AppUpdate {
     return try parseGitHubRelease(data, apiURL: apiURL)
   }
 
-  static func parseGitHubRelease(_ data: Data, apiURL url: URL) throws -> CoreReleaseInfo {
+  static func parseGitHubRelease(_ data: Data, apiURL url: URL, edition: Edition = .current) throws -> CoreReleaseInfo {
     guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let tag = obj["tag_name"] as? String, !tag.isEmpty else {
       throw error(L("检查版本失败", "Failed to check version"))
@@ -66,7 +67,7 @@ enum AppUpdate {
       throw error(L("版本格式无效", "Invalid release version"))
     }
     let assets = obj["assets"] as? [[String: Any]] ?? []
-    let name = ReleaseVerifier.archiveName(version: String(tag.dropFirst()))
+    let name = ReleaseVerifier.archiveName(version: String(tag.dropFirst()), edition: edition)
     let archive = assets.first { ($0["name"] as? String) == name }
     let sig = assets.first { ($0["name"] as? String) == name + ".sig" }
     let prefix = String(url.path.dropFirst("/repos".count).dropLast("latest".count)) + "download/" + tag + "/"

@@ -109,10 +109,12 @@ func sign() throws {
     (identity, embeddedIME) = try ReleaseVerifier.verifyRelease(
       at: input, extractingIMETo: embedded, architecture: arch, normalizePermissions: false)
   }
-  guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version, architecture: arch) else {
-    throw ReleaseVerifier.rejected("Archive name does not match the release version")
-  }
   let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
+  let edition = try ReleaseVerifier.edition(of: unpackedStudio)
+  guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version, architecture: arch,
+                                                                 edition: edition) else {
+    throw ReleaseVerifier.rejected("Archive name does not match the release version and edition")
+  }
   let palette = unpackedStudio.appendingPathComponent("Contents/Resources/MomongaDictation.app")
   // Updaters in 1.3.9 to 1.4.1 reject a release unless this inert bundle passes their checks.
   guard try ReleaseVerifier.verifyPalette(palette, architecture: arch) == identity else {
@@ -144,7 +146,7 @@ func sign() throws {
   }
   let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
   let digest = try UpdateArchive.sha256(archive)
-  let message = ReleaseVerifier.manifest(version: identity.version, digest: digest, architecture: arch)
+  let message = ReleaseVerifier.manifest(version: identity.version, digest: digest, architecture: arch, edition: edition)
   let sig = try key.signature(for: message)
   guard publicKey.isValidSignature(sig, for: message) else {
     throw ReleaseVerifier.rejected("Signing key does not match the embedded update public key")
@@ -161,12 +163,15 @@ SWIFT
 "$WORK/verify" "$WORK" "$MOMONGA_UPDATE_KEY_FILE" "$ROOT" "$NAME" "$ARCH" "$INPUT/Momonga.app"
 # Installed 1.4.1 copies update in-app with their own, older rules. Refuse a release they reject.
 # Each copy looks only for its own chip's archive, so check as a Mac with this archive's chip.
-sed "s/static let current = Self\\..*/static let current = Self.$ARCH/" \
-  "$ROOT/scripts/legacy/v1.4.1/ReleaseVerifier.swift" > "$WORK/ReleaseVerifier.swift"
-/usr/bin/xcrun swiftc -parse-as-library "$ROOT/scripts/legacy/check-1.4.1-update.swift" \
-  "$WORK/ReleaseVerifier.swift" "$ROOT/scripts/legacy/v1.4.1/ReleaseFeed.swift" -o "$WORK/legacy-check"
-mkdir "$WORK/legacy"
-"$WORK/legacy-check" "$WORK/$NAME" "$WORK/legacy" --release "$WORK/$NAME.sig"
+# They never see the developer build, whose archive has another name.
+if [[ "$NAME" == Momonga-v* ]]; then
+  sed "s/static let current = Self\\..*/static let current = Self.$ARCH/" \
+    "$ROOT/scripts/legacy/v1.4.1/ReleaseVerifier.swift" > "$WORK/ReleaseVerifier.swift"
+  /usr/bin/xcrun swiftc -parse-as-library "$ROOT/scripts/legacy/check-1.4.1-update.swift" \
+    "$WORK/ReleaseVerifier.swift" "$ROOT/scripts/legacy/v1.4.1/ReleaseFeed.swift" -o "$WORK/legacy-check"
+  mkdir "$WORK/legacy"
+  "$WORK/legacy-check" "$WORK/$NAME" "$WORK/legacy" --release "$WORK/$NAME.sig"
+fi
 chmod 644 "$WORK/$NAME" "$WORK/$NAME.sig"
 mv "$WORK/$NAME.sig" "$DIST/$NAME.sig"
 mv "$WORK/$NAME" "$DIST/$NAME"
