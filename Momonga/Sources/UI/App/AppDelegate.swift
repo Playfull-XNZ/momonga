@@ -658,13 +658,12 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
     }
   }
 
+  /// Kept short: the latest result, dictation on or off, and the window. Everything else
+  /// lives in 听写.
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.autoenablesItems = false
     menu.removeAllItems()
 
-    let isBusy = coordinator.applyingConfiguration
-
-    // 1. Copy latest dictation
     if let last = coordinator.history.first {
       let singleLine = last.finalText
         .components(separatedBy: .whitespacesAndNewlines)
@@ -679,74 +678,18 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
       empty.isEnabled = false
       menu.addItem(empty)
     }
-    menu.addItem(.separator())
 
-    // 2. Toggle dictation
     let shortcuts = coordinator.settings.hotKeys.filter { !coordinator.hotKeyConflicts.contains($0) }
     let names = shortcuts.prefix(2).map(\.displayString).joined(separator: " / ") + (shortcuts.count > 2 ? "…" : "")
     let toggleTitle = names.isEmpty ? L("听写", "Dictation") : L("听写（\(names)）", "Dictation (\(names))")
     let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
     toggleItem.target = self
-    toggleItem.isEnabled = !isBusy
+    toggleItem.isEnabled = !coordinator.applyingConfiguration
     toggleItem.state = coordinator.settings.dictationEnabled ? .on : .off
     menu.addItem(toggleItem)
 
-    // 3. Polish mode submenu
-    let polishParent = NSMenuItem(title: L("AI 整理：\(coordinator.settings.polishMode.shortTitle)", "AI Polish: \(coordinator.settings.polishMode.shortTitle)"), action: nil, keyEquivalent: "")
-    let polishMenu = NSMenu()
-    for mode in PolishMode.allCases {
-      let choice = PolishChoice(mode: mode, settings: coordinator.settings)
-      let item = NSMenuItem(title: choice.title, action: #selector(selectPolishMode(_:)), keyEquivalent: "")
-      item.target = self
-      item.representedObject = choice
-      item.state = coordinator.settings.polishMode == mode ? .on : .off
-      polishMenu.addItem(item)
-    }
-    polishParent.isEnabled = coordinator.settings.dictationEnabled && !isBusy
-    polishParent.submenu = polishMenu
-    menu.addItem(polishParent)
-
-    // 4. Microphone submenu
-    let micParent = NSMenuItem(title: L("麦克风", "Microphone"), action: nil, keyEquivalent: "")
-    let micMenu = NSMenu()
-    let preferBuiltIn = NSMenuItem(title: L("优先内建麦克风", "Prefer Built-in Mic"), action: #selector(selectMicBuiltIn), keyEquivalent: "")
-    preferBuiltIn.target = self
-    preferBuiltIn.state = coordinator.settings.audioInputPreference == .preferBuiltIn ? .on : .off
-    micMenu.addItem(preferBuiltIn)
-
-    let sysDefault = NSMenuItem(title: L("系统默认", "System Default"), action: #selector(selectMicSystem), keyEquivalent: "")
-    sysDefault.target = self
-    sysDefault.state = coordinator.settings.audioInputPreference == .systemDefault ? .on : .off
-    micMenu.addItem(sysDefault)
-
-    let micAuthorized = AudioRecorder.authorizationStatus() == .authorized
-    let devices = (coordinator.settings.dictationEnabled && micAuthorized) ? AudioRecorder.availableInputDevices() : []
-    let selectedDisconnected = micAuthorized
-      && coordinator.settings.audioInputPreference == .specific
-      && !devices.contains(where: { $0.id == coordinator.settings.preferredMicUID })
-    if !devices.isEmpty || selectedDisconnected {
-      micMenu.addItem(.separator())
-      for dev in devices {
-        let item = NSMenuItem(title: dev.name, action: #selector(selectSpecificMic(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = dev.id
-        item.state = (coordinator.settings.audioInputPreference == .specific && coordinator.settings.preferredMicUID == dev.id) ? .on : .off
-        micMenu.addItem(item)
-      }
-      if selectedDisconnected {
-        let missing = NSMenuItem(title: L("所选设备未连接", "Disconnected Device"), action: nil, keyEquivalent: "")
-        missing.isEnabled = false
-        missing.state = .on
-        micMenu.addItem(missing)
-      }
-    }
-    micParent.isEnabled = coordinator.settings.dictationEnabled && !isBusy
-    micParent.submenu = micMenu
-    menu.addItem(micParent)
-
     menu.addItem(.separator())
 
-    // 5. Open window / Quit
     let openItem = NSMenuItem(title: L("打开小飞鼠", "Open Momonga"), action: #selector(openApp), keyEquivalent: "")
     openItem.target = self
     menu.addItem(openItem)
@@ -768,38 +711,6 @@ private final class OptionalMenuBarController: NSObject, NSMenuDelegate {
       return
     }
     coordinator.updateSettings { $0.dictationEnabled.toggle() }
-  }
-
-  @objc private func selectPolishMode(_ sender: NSMenuItem) {
-    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
-    guard let choice = sender.representedObject as? PolishChoice,
-          choice == PolishChoice(mode: choice.mode, settings: coordinator.settings) else { return }
-    coordinator.updateSettings { $0.switchPolishMode(to: choice.mode) }
-  }
-
-  @objc private func selectMicBuiltIn() {
-    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
-    coordinator.updateSettings {
-      $0.audioInputPreference = .preferBuiltIn
-      $0.preferredMicUID = ""
-    }
-  }
-
-  @objc private func selectMicSystem() {
-    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
-    coordinator.updateSettings {
-      $0.audioInputPreference = .systemDefault
-      $0.preferredMicUID = ""
-    }
-  }
-
-  @objc private func selectSpecificMic(_ sender: NSMenuItem) {
-    guard !coordinator.applyingConfiguration, coordinator.settings.dictationEnabled else { return }
-    guard let uid = sender.representedObject as? String else { return }
-    coordinator.updateSettings {
-      $0.audioInputPreference = .specific
-      $0.preferredMicUID = uid
-    }
   }
 
   @objc private func openApp() {
