@@ -309,11 +309,11 @@ struct InputMethodPage: View {
         Card {
           ToggleRow(title: L("` 输入间隔号", "` Types a Middle Dot (·)"), isOn: $coordinator.rimeDraft.backtickMiddleDot)
           RowDivider()
-          ToggleRow(title: L("联想建议", "Predictive Suggestions"), isOn: $coordinator.rimeDraft.contextualSuggestions)
-          RowDivider()
           ToggleRow(title: L("上下文调序", "Context-Aware Order"), isOn: $coordinator.rimeDraft.contextReorderEnabled)
           RowDivider()
           grammarRow
+          RowDivider()
+          suggestionsRow
         }
         .disabled(settingsLocked)
       }
@@ -380,6 +380,20 @@ struct InputMethodPage: View {
         .labelsHidden()
         .disabled(updater.isCommitting || removingGrammar)
     }
+  }
+
+  /// 联想建议 ranks candidates by what was typed before, with 长句增强's data. Without it the
+  /// switch does nothing, so it shows off and can't be changed until 长句增强 is installed.
+  /// The saved choice stays.
+  private var suggestionsRow: some View {
+    let reason = Self.suggestionsReason(grammarInstalled: updater.localGrammarDate != nil)
+    return ToggleRow(title: L("联想建议", "Predictive Suggestions"), detail: reason,
+                     isOn: reason == nil ? $coordinator.rimeDraft.contextualSuggestions : .constant(false))
+      .disabled(reason != nil)
+  }
+
+  static func suggestionsReason(grammarInstalled: Bool) -> String? {
+    grammarInstalled ? nil : L("需要先打开长句增强", "Turn on Long Sentence Boost first")
   }
 
   private func setGrammar(_ on: Bool) {

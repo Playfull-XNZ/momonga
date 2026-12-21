@@ -1571,6 +1571,9 @@ enum UIProperties {
         precondition(Set(list).count == list.count)
       }
     }
+    // 联想建议 ranks with 长句增强's data, so it waits for it (V2-W18-5).
+    precondition(InputMethodPage.suggestionsReason(grammarInstalled: true) == nil)
+    precondition(InputMethodPage.suggestionsReason(grammarInstalled: false)?.contains(L("长句增强", "Long Sentence Boost")) == true)
     for scheme in PinyinScheme.allCases {
       for grammar in [false, true] {
         let message = GeneralPage.uninstallMessage(scheme, grammar: grammar)
