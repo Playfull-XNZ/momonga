@@ -209,6 +209,7 @@ extension SquirrelInputController {
     type(c, "xu"); IMKTestEnvironment.secure = true; precondition(c.key(" ", code: space))
     IMKTestEnvironment.secure = false
     precondition(rec.events().isEmpty && f.inserts.count == 2)
+    precondition(rec.logText().contains(" secure secure input on\n") && rec.logText().contains(" secure secure input off\n"))
 
     // The switch goes off, the folder goes away or turns read-only: typing goes on and nothing comes back.
     rec = Recording("off")

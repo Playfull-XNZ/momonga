@@ -67,19 +67,29 @@ final class TypingRecorder {
 
   private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
+  private var secureLogged = false
+
+  /// Secure input, checked when a field becomes active and when a composition starts or ends.
+  /// The log notes each change.
   private var isSecure: Bool {
     #if IMK_BRIDGE_TESTS
-    return IMKTestEnvironment.secure
+    let on = IMKTestEnvironment.secure
     #else
-    return IsSecureEventInputEnabled()
+    let on = IsSecureEventInputEnabled()
     #endif
+    if on != secureLogged {
+      secureLogged = on
+      DeveloperLog.log("secure", on ? "secure input on" : "secure input off")
+    }
+    return on
   }
 
   // MARK: Hooks
 
   func activated(_ owner: AnyObject, app: String) {
     files.refresh()
-    DeveloperLog.log("focus", "activate \(app)\(isSecure ? " (secure input on)" : "")")
+    DeveloperLog.log("focus", "activate \(app)")
+    _ = isSecure
     take(owner)
     self.app = app
   }
