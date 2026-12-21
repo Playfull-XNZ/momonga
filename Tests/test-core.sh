@@ -38,6 +38,13 @@ if LC_ALL=C grep -aFq 'addGlobalMonitorForEventsMatchingMask:handler:' "$work/te
   echo "Refusing to run shortcut tests with a system-wide event monitor" >&2
   exit 1
 fi
+# Shortcuts work without Accessibility or Input Monitoring, so neither app asks for them: no
+# permission checks or prompts, event taps, HID access or posted events.
+forbidden='AXIsProcessTrusted|kAXTrustedCheckOption|CGEventTapCreate|\.tapCreate|IOHIDManager|IOHID(Request|Check)Access|CG(Request|Preflight)(Listen|Post)EventAccess|CGEventPost|\.post\(tap:'
+if grep -rnE "$forbidden" Momonga/Sources MomongaIME/sources; then
+  echo "Shortcuts must not need Accessibility or Input Monitoring" >&2
+  exit 1
+fi
 # The preview uses the AppKit event loop in its own non-activating process.
 mkdir "$work/preview"
 HOME="$work/preview" CFFIXED_USER_HOME="$work/preview" TMPDIR="$work/tmp/" "$work/test" --preview
