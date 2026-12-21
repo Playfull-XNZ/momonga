@@ -9,6 +9,12 @@ enum InputMethodStartupProperties {
   @MainActor private final class Fixture {
     var state = RimeConfigManager.IMKInstallState.ready
     var pid: Int32?
+    /// macOS runs the installed bundle from App Translocation.
+    var translocated = false
+    /// The repair quits that copy and starts the installed one, which may not be visible yet.
+    var restartWorks = true
+    var afterRestart: Int32? = 55
+    var restarts = 0
     var unchanged = true
     var verify: () throws -> Void = {}
     var launch: () throws -> Int32 = { 42 }
@@ -19,7 +25,13 @@ enum InputMethodStartupProperties {
 
     func start() async throws -> Int32 {
       try await InputMethodStartup.ensureRunning(state: { self.state }, running: {
-        self.waits >= self.visibleAfter ? self.pid : nil
+        if self.translocated { return .translocated }
+        return self.waits >= self.visibleAfter ? self.pid.map { .installed($0) } : nil
+      }, restart: {
+        self.restarts += 1
+        guard self.restartWorks else { return }
+        self.translocated = false
+        self.pid = self.afterRestart
       }, verify: {
         self.verifications += 1
         try self.verify()
@@ -94,6 +106,32 @@ enum InputMethodStartupProperties {
     let failed = Fixture()
     failed.launch = { throw CocoaError(.executableLoad) }
     try await failed.expect(.unavailable, launches: 1)
+
+    // V2-W6-1: a copy macOS runs from App Translocation is ours, never "unverified". The
+    // repair restarts it from Input Methods, then startup carries on.
+    let translocated = Fixture()
+    translocated.translocated = true
+    let restarted = try await translocated.start()
+    precondition(restarted == 55 && translocated.restarts == 1 && translocated.verifications == 0 && translocated.launches == 0)
+    let quit = Fixture()
+    quit.translocated = true
+    quit.afterRestart = nil
+    let started = try await quit.start()
+    precondition(started == 42 && quit.restarts == 1 && quit.verifications == 1 && quit.launches == 1)
+    let appeared = Fixture()
+    appeared.verify = { [unowned appeared] in appeared.translocated = true }
+    let late = try await appeared.start()
+    precondition(late == 55 && appeared.restarts == 1 && appeared.launches == 0)
+    // No quiet moment yet: say so and keep the choices, as for any copy that can't start.
+    let stuck = Fixture()
+    stuck.translocated = true
+    stuck.restartWorks = false
+    try await stuck.expect(.unavailable)
+    precondition(stuck.restarts == 1 && stuck.verifications == 0)
+    let relaunched = Fixture()
+    relaunched.restartWorks = false
+    relaunched.launch = { [unowned relaunched] in relaunched.translocated = true; return 42 }
+    try await relaunched.expect(.unavailable, launches: 1)
 
     let cancelled = Fixture()
     cancelled.verify = { withUnsafeCurrentTask { $0?.cancel() } }

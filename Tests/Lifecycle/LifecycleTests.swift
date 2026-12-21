@@ -107,6 +107,8 @@ enum InstallerChecks {
   final class Log: @unchecked Sendable {
     var stops = 0, registrations = 0, extracts = 0, launches = 0, idleChecks = 0
     var running = false
+    /// Where macOS reports the running copy, when not at the installed path.
+    var runningFrom: URL?
     var savedZhong = false
     var zhong: Bool?
     var restartsAfterStop = false
@@ -141,13 +143,21 @@ enum InstallerChecks {
         return ime
       },
       savedZhong: { log.savedZhong },
-      isRunning: { _ in log.running },
+      isRunning: { ime in log.running && log.runningFrom.map { InputMethodInstaller.isInstalledCopy($0, of: ime) } != false },
+      isTranslocated: { ime in log.running && log.runningFrom.map { InputMethodInstaller.isTranslocated($0, of: ime) } == true },
       stop: { _ in
         log.stops += 1
         log.running = log.restartsAfterStop && log.stops == 1
+        log.runningFrom = nil
         return true
       },
-      launch: { _ in log.launches += 1; log.running = true },
+      launch: { ime in
+        // Gatekeeper would run a quarantined copy from App Translocation again.
+        precondition(!Fixture.isQuarantined(ime), "Started a quarantined input method")
+        log.launches += 1
+        log.running = true
+        log.runningFrom = nil
+      },
       isRegistered: { true },
       register: { _ in log.registrations += 1; return true },
       disablePalette: {
@@ -264,6 +274,64 @@ enum InstallerChecks {
     precondition(cleared == .current && !Fixture.isQuarantined(installer.imeURL))
     precondition(log.extracts == 0 && log.stops == 0)
 
+    // V2-W6-1: 1.4.0 extracted with its quarantine runs from App Translocation. That copy is the
+    // installed one: it is quit at a quiet moment, replaced without quarantine and started from
+    // Input Methods. A matching bundle that still runs translocated is restarted the same way.
+    let translocated = URL(fileURLWithPath: "/private/var/folders/x1/abc123/T/AppTranslocation/\(UUID().uuidString)/d/Momonga.app")
+    func translocatedCopy(_ name: String, version: String, build: Int) throws -> (InputMethodInstaller, Log) {
+      let log = Log()
+      let installer = InputMethodInstaller(home: root.appendingPathComponent(name), app: app, system: system(log))
+      try Fixture.bundle(installer.imeURL, version: version, build: build, binary: "MomongaIME")
+      Fixture.quarantine(installer.imeURL)
+      log.running = true
+      log.runningFrom = translocated
+      return (installer, log)
+    }
+    for (name, version, build) in [("translocated-old", "1.4.0", 16), ("translocated-current", "2.0.0", 18)] {
+      let (installer, log) = try translocatedCopy("launch-" + name, version: version, build: build)
+      let result = await installer.repair(mayRestart: {
+        log.idleChecks += 1
+        return log.idleChecks > 2
+      }, poll: .zero, attempts: 5)
+      precondition(result == .replaced(previous: version), "\(name): \(result)")
+      precondition(log.idleChecks == 3 && log.stops == 1 && log.launches == 1 && log.running && log.runningFrom == nil, name)
+      precondition(Fixture.version(installer.imeURL) == "2.0.0" && !Fixture.isQuarantined(installer.imeURL), name)
+      let again = await installer.repair(mayRestart: { true })
+      precondition(again == .current && log.extracts == 1 && log.stops == 1, name)
+    }
+    // While typing goes on, the translocated copy keeps running untouched until a later try.
+    let (typing, typingLog) = try translocatedCopy("launch-translocated-busy", version: "2.0.0", build: 18)
+    let waiting = await typing.repair(mayRestart: { false }, poll: .zero, attempts: 3)
+    precondition(waiting == .busy && typingLog.stops == 0 && typingLog.runningFrom == translocated)
+    // The guide and the input page restart it too.
+    let (guide, guideLog) = try translocatedCopy("prepare-translocated", version: "2.0.0", build: 18)
+    _ = try guide.prepare()
+    precondition(guideLog.stops == 1 && guideLog.launches == 1 && guideLog.runningFrom == nil
+                 && !Fixture.isQuarantined(guide.imeURL))
+
+    // The rule: only Gatekeeper's mirror of this bundle, at any per-user temporary folder.
+    let ime = root.appendingPathComponent("rule/Library/Input Methods/Momonga.app")
+    let id = UUID().uuidString
+    for path in ["/private/var/folders/x1/abc123/T/AppTranslocation/\(id)/d/Momonga.app",
+                 "/var/folders/x1/abc123/T/AppTranslocation/\(id)/d/Momonga.app/"] {
+      let url = URL(fileURLWithPath: path)
+      precondition(InputMethodInstaller.isTranslocated(url, of: ime) && InputMethodInstaller.isInstalledCopy(url, of: ime), path)
+    }
+    precondition(InputMethodInstaller.isInstalledCopy(ime, of: ime) && !InputMethodInstaller.isTranslocated(ime, of: ime))
+    for path in ["/private/var/folders/x1/abc123/T/AppTranslocation/\(id)/d/Other.app",
+                 "/private/var/folders/x1/abc123/T/AppTranslocation/\(id)/d/MomongaDictation.app",
+                 "/private/var/folders/x1/abc123/T/AppTranslocation/\(id)/d/Momonga.app/Contents",
+                 "/private/var/folders/x1/abc123/T/AppTranslocation/not-a-uuid/d/Momonga.app",
+                 "/private/var/folders/x1/abc123/T/AppTranslocation/\(id)/e/Momonga.app",
+                 "/private/var/folders/x1/abc123/T/Downloads/\(id)/d/Momonga.app",
+                 "/Users/test/AppTranslocation/\(id)/d/Momonga.app",
+                 "/Applications/Momonga.app", "/Library/Input Methods/Momonga.app"] {
+      let url = URL(fileURLWithPath: path)
+      precondition(!InputMethodInstaller.isTranslocated(url, of: ime) && !InputMethodInstaller.isInstalledCopy(url, of: ime), path)
+    }
+    precondition(!InputMethodInstaller.isTranslocated(nil, of: ime) && !InputMethodInstaller.isInstalledCopy(nil, of: ime))
+    precondition(!InputMethodInstaller.isTranslocated(URL(string: "https://example.com/var/folders/a/b/T/AppTranslocation/\(id)/d/Momonga.app"), of: ime))
+
     // Never replace something at that path that is not this user's folder.
     let linked = root.appendingPathComponent("launch-linked")
     let target = InputMethodInstaller(home: linked, app: app, system: system(Log()))
@@ -271,7 +339,7 @@ enum InstallerChecks {
     try fm.createSymbolicLink(at: target.imeURL, withDestinationURL: root.appendingPathComponent("launch-old"))
     if case .failed = await target.repair(mayRestart: { true }) {} else { preconditionFailure("Followed a symlink") }
     precondition((try? target.prepare()) == nil)
-    print("Installer: outdated, damaged and rebuilt input methods are replaced at a quiet moment, quarantine removed")
+    print("Installer: outdated, damaged, rebuilt and translocated input methods are replaced at a quiet moment, quarantine removed")
 
     // Both icons are one input source. A repair keeps the icon the installed copy shows;
     // only when it cannot be read does the saved choice decide.

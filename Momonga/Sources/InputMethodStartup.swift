@@ -21,6 +21,13 @@ enum InputMethodStartup {
     }
   }
 
+  /// What runs under the input method's identifier.
+  enum Copy: Equatable {
+    case installed(Int32)
+    /// macOS started the installed bundle from App Translocation while it was quarantined.
+    case translocated
+  }
+
   static func ensureRunning() async throws -> Int32 {
     let manager = RimeConfigManager()
     let ime = manager.imeAppURL
@@ -28,9 +35,12 @@ enum InputMethodStartup {
       let apps = NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseVerifier.imeID)
         .filter { !$0.isTerminated && !InputIconInstaller.hasExited($0.processIdentifier) }
       guard let app = apps.first else { return nil }
-      guard apps.count == 1, app.bundleURL?.standardizedFileURL.path == ime.path,
-            app.processIdentifier > 1 else { throw Failure.unverified }
-      return app.processIdentifier
+      guard apps.count == 1, app.processIdentifier > 1 else { throw Failure.unverified }
+      if app.bundleURL?.standardizedFileURL.path == ime.path { return .installed(app.processIdentifier) }
+      guard InputMethodInstaller.isTranslocated(app.bundleURL, of: ime) else { throw Failure.unverified }
+      return .translocated
+    }, restart: {
+      _ = await InputMethodInstaller.repairInBackground { await WanxiangUpdateManager.shared.mayRestartNow() }.value
     }, verify: {
       let studio = Bundle.main.bundleURL
       func check() async throws -> InputIconInstaller.Directory {
@@ -58,8 +68,8 @@ enum InputMethodStartup {
   }
 
   static func ensureRunning(
-    state: () -> RimeConfigManager.IMKInstallState, running: () throws -> Int32?,
-    verify: () async throws -> () -> Bool,
+    state: () -> RimeConfigManager.IMKInstallState, running: () throws -> Copy?,
+    restart: () async -> Void, verify: () async throws -> () -> Bool,
     launch: (NSWorkspace.OpenConfiguration) async throws -> Int32, wait: () async throws -> Void
   ) async throws -> Int32 {
     func requireEnabled() throws {
@@ -70,15 +80,29 @@ enum InputMethodStartup {
       }
     }
 
+    // A translocated copy is ours, started before its quarantine was removed. The launch
+    // repair quits it at a quiet moment and starts the installed copy in its place.
+    func current() async throws -> Int32? {
+      guard let copy = try running() else { return nil }
+      if case .installed(let pid) = copy { return pid }
+      await restart()
+      try Task.checkCancellation()
+      switch try running() {
+      case .installed(let pid): return pid
+      case .translocated: throw Failure.unavailable
+      case nil: return nil
+      }
+    }
+
     try Task.checkCancellation()
-    if let pid = try running() { return pid }
+    if let pid = try await current() { return pid }
     try requireEnabled()
     let unchanged = try await verify()
     // The system may have launched the IME, or the user disabled or updated it during verification.
     try Task.checkCancellation()
     try requireEnabled()
     guard unchanged() else { throw Failure.unverified }
-    if let pid = try running() { return pid }
+    if let pid = try await current() { return pid }
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = false
     configuration.addsToRecentItems = false
@@ -93,10 +117,11 @@ enum InputMethodStartup {
     // Launch Services can return before NSRunningApplication publishes the new PID.
     for attempt in 0...20 {
       try Task.checkCancellation()
-      if let pid = try running() {
+      if let copy = try running() {
         try requireEnabled()
-        guard pid == expected, unchanged() else { throw Failure.unverified }
-        return pid
+        guard copy != .translocated else { throw Failure.unavailable }
+        guard copy == .installed(expected), unchanged() else { throw Failure.unverified }
+        return expected
       }
       if attempt < 20 { try await wait() }
     }

@@ -17,6 +17,9 @@ extension InputMethodInstaller.System {
     extract: { try TrustedUpdate.extractEmbeddedIME(to: $0, zhong: $1) },
     savedZhong: { InputIconChoice.savedZhong() },
     isRunning: { !InputMethodInstaller.running(at: $0).isEmpty },
+    isTranslocated: { ime in
+      InputMethodInstaller.running(at: ime).contains { InputMethodInstaller.isTranslocated($0.bundleURL, of: ime) }
+    },
     stop: { InputMethodInstaller.stopRunning(at: $0) },
     launch: { try? ReleaseVerifier.run("/usr/bin/open", ["-g", $0.path]) },
     isRegistered: { InputMethodInstaller.onMain { InputMethodActivation.isRegistered } },
@@ -45,11 +48,11 @@ extension InputMethodInstaller {
     return task
   }
 
+  /// Copies running from this bundle, including one macOS started from App Translocation.
   static func running(at target: URL, bundleID: String = ReleaseVerifier.imeID) -> [NSRunningApplication] {
-    let expected = target.standardizedFileURL.path
-    return onMain {
+    onMain {
       NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter {
-        !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == expected
+        !$0.isTerminated && isInstalledCopy($0.bundleURL, of: target)
           && !(kill($0.processIdentifier, 0) == -1 && errno == ESRCH)
       }
     }

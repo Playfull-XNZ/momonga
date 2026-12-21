@@ -149,6 +149,7 @@
 | `V2-W4-1` | 复现（cc700e3 失败） | 雾凇的自动纠错规则把「sih 似乎」「zuh 组合」这类全拼后跟简拼读成 shi、zhu，首选变成“是”“主”。自动纠错改为“按键与选项”里的开关，两个词库都默认关闭。早期版本装的雾凇方案在首次启动时重建为新装的样子并部署一次；打开时这些规则按原顺序回到模糊音之前，模糊音照常可用，重装或更新雾凇后保留选择 | schemes · spelling（真实雾凇和万象），core · verifyCorrection、Properties.pinyinPreferences |
 | `V2-W6-3` | 复现（0819fe8 失败） | 百炼 Qwen3-ASR 调用 qwen3-asr-flash，却按 Paraformer 实时版的 0.864 元/小时标价。改为 qwen3-asr-flash 的中国内地价 0.00022 元/秒（0.792 元/小时，约 ¥0.013/分钟），百炼 Paraformer 仍为 0.00024 元/秒 | core · ProviderTests.verifyCatalog |
 | `V2-W6-4` | 复现（0819fe8 失败） | `MOMONGA_SIGN_ID=-` 的测试版本也带加固运行时签名。临时签名没有 Team ID，库验证拒绝输入法自带的 librime，输入法一启动就退出（134），启用和修复都提示无法验证输入法。现在只有正式签名才加运行时；临时签名只在允许开发版的检查里通过，身份是没有团队的开发版。正式版应用按自己的身份检查输入法，下载的更新从不允许开发版，都不会接受临时签名的副本 | bundles（运行时检查、真实 sign_code 签名的小程序和库、临时签名身份），lifecycle · InstallerChecks |
+| `V2-W6-1` | 复现（0819fe8 失败） | 用 ditto 解压的 1.4.0 保留隔离属性，macOS 从 `/private/var/folders/…/T/AppTranslocation/<UUID>/d/Momonga.app` 运行它。启动检查只认安装路径，既不等待、退出也不重启这个副本，旧输入法一直运行到注销，启动输入法时提示无法验证。现在这个副本算作已安装、正在运行：启动检查在安静时退出它，放好去掉隔离属性的输入法，再从“输入法”文件夹启动，安装的版本已经相符时也一样；启动输入法时先交给这次修复再继续，修复后仍从 AppTranslocation 运行时提示重试 | lifecycle · InstallerChecks，core · InputMethodStartupProperties |
 
 ## 后续改动的回归点
 

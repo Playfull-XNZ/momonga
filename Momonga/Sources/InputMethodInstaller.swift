@@ -39,7 +39,10 @@ struct InputMethodInstaller: Sendable {
     var verify: @Sendable (_ bundle: URL, _ ime: Bool, _ allowDevelopment: Bool) throws -> ReleaseVerifier.Identity
     var extract: @Sendable (_ stage: URL, _ zhong: Bool) throws -> URL
     var savedZhong: @Sendable () -> Bool
+    /// A copy of this bundle runs, from its path or from App Translocation.
     var isRunning: @Sendable (_ ime: URL) -> Bool
+    /// The running copy is one macOS started from App Translocation.
+    var isTranslocated: @Sendable (_ ime: URL) -> Bool
     /// Quit the copies running from this bundle. False if one keeps running.
     var stop: @Sendable (_ ime: URL) -> Bool
     var launch: @Sendable (_ ime: URL) -> Void
@@ -77,7 +80,7 @@ struct InputMethodInstaller: Sendable {
     }
     try fm.createDirectory(at: imeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     let exists = try checkTarget()
-    let current = exists && matches(studio)
+    let current = exists && matches(studio) && !system.isTranslocated(imeURL)
     if current {
       if Self.isQuarantined(imeURL) { Self.removeQuarantine(at: imeURL) }
     } else {
@@ -96,13 +99,15 @@ struct InputMethodInstaller: Sendable {
   /// started from 1.3.8, 1.3.9 or 1.4.1 and were updated by dragging the new app over the
   /// old one. A running copy is only quit once `mayRestart` reports a quiet moment.
   /// A palette left by 1.3.9 to 1.4.1 is retired first, whatever state the input method is in.
+  /// A copy that macOS still runs from App Translocation is restarted the same way, from a
+  /// fresh bundle without quarantine, even when the installed one already matches.
   func repair(mayRestart: @Sendable () async -> Bool, poll: Duration = .seconds(2), attempts: Int = 300) async -> Repair {
     retirePalette()
     guard let studio = try? system.verify(app, false, true), !studio.development else { return .skipped }
     let exists: Bool
     do { exists = try checkTarget() } catch { return .failed(error.localizedDescription) }
     guard exists else { return .notInstalled }
-    if matches(studio) {
+    if matches(studio) && !system.isTranslocated(imeURL) {
       if Self.isQuarantined(imeURL) { Self.removeQuarantine(at: imeURL) }
       return .current
     }
@@ -150,6 +155,23 @@ struct InputMethodInstaller: Sendable {
       return .failed
     }
     return disabled && stopped ? .removed : .failed
+  }
+
+  /// Gatekeeper runs a quarantined bundle from a read-only mirror at
+  /// /var/folders/…/AppTranslocation/<UUID>/d/<name>.app. macOS reports that path for the
+  /// process, so a copy there with the input method's identifier is the installed one.
+  static func isTranslocated(_ running: URL?, of target: URL) -> Bool {
+    guard let running, running.isFileURL else { return false }
+    var parts = running.standardizedFileURL.pathComponents
+    if parts.starts(with: ["/", "private"]) { parts.remove(at: 1) }
+    guard parts.starts(with: ["/", "var", "folders"]), parts.count > 7 else { return false }
+    let tail = Array(parts.suffix(4))
+    return tail[0] == "AppTranslocation" && UUID(uuidString: tail[1]) != nil && tail[2] == "d"
+      && tail[3] == target.lastPathComponent
+  }
+
+  static func isInstalledCopy(_ running: URL?, of target: URL) -> Bool {
+    running?.standardizedFileURL.path == target.standardizedFileURL.path || isTranslocated(running, of: target)
   }
 
   private func matches(_ studio: ReleaseVerifier.Identity) -> Bool {
