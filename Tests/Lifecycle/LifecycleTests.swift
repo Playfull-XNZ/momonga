@@ -12,6 +12,8 @@ func L(_ zh: String, _ en: String) -> String { en }
     let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     precondition(home.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path),
                  "Run with HOME inside the test folder")
+    // The app's own store. This binary's standard defaults would be in the real home folder.
+    AppLifecycle.shared.defaults = TestDefaults.standard
     try await InstallerChecks.run(root.appendingPathComponent("installer"))
     try await PaletteChecks.run(root.appendingPathComponent("palette"))
     try await UpdateChecks.run(root.appendingPathComponent("updates"))
@@ -1034,9 +1036,8 @@ enum SwitchShortcutChecks {
       }
     }
 
-    // What the guide and the input page show, through the object they read. Its store stays in
-    // memory: this binary's own defaults would be the real home folder's.
-    let store = MemoryDefaults(suiteName: "app.momonga.tests.restart")!
+    // What the guide and the input page show, through the object they read, with its own store.
+    let store = TestDefaults.make().defaults
     func launch() -> AppLifecycle {
       let lifecycle = AppLifecycle()
       lifecycle.defaults = store
@@ -1078,12 +1079,4 @@ enum SwitchShortcutChecks {
     precondition(LoginSession.current.system.majorVersion == ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
     print("Restart notice: macOS 27+, enabled by the app after this login, unknown login or earlier macOS keeps the shortcut")
   }
-}
-
-/// Defaults that stay in memory. A suite, like this binary's standard defaults, is written to
-/// the real ~/Library/Preferences whatever HOME says.
-final class MemoryDefaults: UserDefaults {
-  private var values: [String: Any] = [:]
-  override func object(forKey key: String) -> Any? { values[key] }
-  override func set(_ value: Any?, forKey key: String) { values[key] = value }
 }

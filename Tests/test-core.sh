@@ -32,7 +32,7 @@ sources=()
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
 swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
-  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/{DeploymentProperties,InputMethodStartupProperties,SetupProperties}.swift Tests/Dictionary/{SchemeArchiveCacheProperties,PinyinPackageDownloadsProperties}.swift Tests/{ProfileFilesTests,ProfileMergeTests,ProfilePreferencesTests,ProfileSyncTests,ProviderTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,InputIconInstallerTests,DiagnosticsTests,CoreTests}.swift -o "$work/test"
+  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/{DeploymentProperties,InputMethodStartupProperties,SetupProperties}.swift Tests/Dictionary/{SchemeArchiveCacheProperties,PinyinPackageDownloadsProperties}.swift Tests/{ProfileFilesTests,ProfileMergeTests,ProfilePreferencesTests,ProfileSyncTests,ProviderTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,InputIconInstallerTests,DiagnosticsTests,TestDefaults,CoreTests}.swift -o "$work/test"
 # The modifier tests must only install callbacks on their in-process fixture.
 if LC_ALL=C grep -aFq 'addGlobalMonitorForEventsMatchingMask:handler:' "$work/test"; then
   echo "Refusing to run shortcut tests with a system-wide event monitor" >&2

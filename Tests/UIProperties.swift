@@ -517,6 +517,7 @@ enum UIProperties {
       let root = StudioRootView(coordinator: coordinator, nav: nav)
         .environment(\.expandAllSections, true)
         .environment(\._accessibilityReduceMotion, true)
+        .defaultAppStorage(TestDefaults.standard)
       let size = NSSize(width: 980, height: 4000)
       let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
                             backing: .buffered, defer: false)
@@ -690,9 +691,7 @@ enum UIProperties {
   }
 
   @MainActor static func diagnosticFeedback() async {
-    let domain = "test.momonga.feedback." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: domain)!
-    defer { defaults.removePersistentDomain(forName: domain) }
+    let (defaults, domain) = TestDefaults.make()
     let destination = URL(string: "https://reports.example.test/v1/reports")!
     let request = DiagnosticPermission(endpoint: destination)
     var secure = true

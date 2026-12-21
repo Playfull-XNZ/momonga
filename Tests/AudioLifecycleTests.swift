@@ -435,9 +435,7 @@ enum AudioLifecycleTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
-    let domain = "app.momonga.tests.interruption." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: domain)!
-    defer { defaults.removePersistentDomain(forName: domain) }
+    let (defaults, domain) = TestDefaults.make()
     var failures: [String] = []
     for input in Input.allCases {
       var uploads: [String] = []
@@ -1090,9 +1088,7 @@ enum AudioLifecycleTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
-    let domain = "app.momonga.tests.retry." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: domain)!
-    defer { defaults.removePersistentDomain(forName: domain) }
+    let (defaults, domain) = TestDefaults.make()
     var failures: [Outcome] = []
     for outcome in Outcome.allCases {
       var commits = 0
@@ -1557,9 +1553,7 @@ enum AudioLifecycleTests {
   }
 
   private static func configuration() throws {
-    let suite = "app.momonga.test.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = TestDefaults.make().defaults
     precondition(DictationCoordinator.fnUsage(defaults: nil) == 2)
     precondition(DictationCoordinator.fnUsage(defaults: defaults) == 2)
     for value in [-1, 0, 1, 2, 3, 99] {

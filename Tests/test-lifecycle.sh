@@ -10,7 +10,7 @@ mkdir -p "$work/home" "$work/tmp"
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" -larchive \
   Momonga/Sources/{InputMethodInstaller,ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,AppLifecycle,Uninstaller,SwitchShortcut,InputIconChoice}.swift \
   Momonga/Sources/UI/App/LoginItem.swift \
-  Tests/Lifecycle/LifecycleTests.swift -o "$work/test"
+  Tests/TestDefaults.swift Tests/Lifecycle/LifecycleTests.swift -o "$work/test"
 # The live input source, login item, Keychain and LaunchServices calls are in *Live.swift files
 # and must stay out of this binary.
 if nm -u "$work/test" | grep -E '_TIS[A-Za-z]*InputSource|_SecItemDelete|SMAppService|_LSRegisterURL'; then

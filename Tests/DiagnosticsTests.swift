@@ -5,9 +5,7 @@ enum DiagnosticsTests {
   private static let destination = "https://reports.example.test/v1/reports"
 
   static func run(home: URL) async throws {
-    let suite = "app.momonga.tests.trace." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let (defaults, suite) = TestDefaults.make()
     for value in ["http://example.test/v1/reports", destination + "?id=1", destination + "#x",
                   "https://user:secret@example.test/v1/reports", "https://example.test:65536/v1/reports",
                   "https://example.test", "https://example.test/v1/reports/", "", "https://example.test/v1",

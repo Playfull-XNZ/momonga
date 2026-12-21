@@ -147,7 +147,6 @@ extension Benchmark {
     NSApplication.shared.setActivationPolicy(.prohibited)
     let modes = SpeechProbe.Mode.allCases
     let probes = modes.map { SpeechProbe($0, home: home) }
-    defer { for probe in probes { probe.close() } }
     // Rotate first position, discard warm-up, and measure individual operations.
     for round in 0..<39 {
       for offset in probes.indices {
@@ -167,7 +166,6 @@ extension Benchmark {
     var payload: Data?
   }
   private let mode: Mode
-  private let domain = "app.momonga.bench." + UUID().uuidString
   private let center = NotificationCenter()
   private let receiver = Receiver()
   private let bridge: IMKBridgeClient
@@ -182,8 +180,9 @@ extension Benchmark {
   init(_ mode: Mode, home: URL) {
     self.mode = mode
     let endpoint = "https://reports.example.test/v1/reports"
+    let (defaults, domain) = TestDefaults.make()
     diagnostics = ProductDiagnostics(
-      defaults: UserDefaults(suiteName: domain)!, domain: domain, destination: mode == .offline ? nil : endpoint,
+      defaults: defaults, domain: domain, destination: mode == .offline ? nil : endpoint,
       upload: { [receiver] data, url, requestID in
         precondition(url.absoluteString == endpoint && receiver.payload == nil)
         receiver.payload = data
@@ -199,10 +198,6 @@ extension Benchmark {
     let config = RimeConfigManager(home: home.appendingPathComponent(mode.rawValue), request: { preconditionFailure() })
     coordinator = DictationCoordinator(testRimeConfig: config, testBridge: bridge, testCenter: center,
                                        diagnostics: diagnostics)
-  }
-
-  func close() {
-    UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain)
   }
 
   func run(warmup: Bool) async throws {

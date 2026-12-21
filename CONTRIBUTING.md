@@ -1,6 +1,6 @@
 # Contributing to Momonga
 
-Build both components from the [repository root](docs/guide.md#构建与测试). Include a regression test when changing a provider, installation path or persistence format. Keep examples synthetic. Use a temporary home and isolated Rime directories in tests. Contributions to Momonga code are provided under GPL-3.0-only.
+Build both components from the [repository root](docs/guide.md#构建与测试). Include a regression test when changing a provider, installation path or persistence format. Keep examples synthetic. Use a temporary home and isolated Rime directories in tests. A temporary home doesn't move UserDefaults, so take them from `Tests/TestDefaults.swift`. Contributions to Momonga code are provided under GPL-3.0-only.
 
 ## Testing
 

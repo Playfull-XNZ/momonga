@@ -259,8 +259,8 @@ enum SetupProperties {
     let setup = InputMethodSetup.shared
     let saved = (lifecycle.defaults, lifecycle.loginSession)
     defer { (lifecycle.defaults, lifecycle.loginSession) = saved }
-    // This binary's own defaults would be the real home folder's.
-    lifecycle.defaults = MemoryDefaults(suiteName: "app.momonga.tests.restart")!
+    // Start from an empty store.
+    lifecycle.defaults = TestDefaults.make().defaults
     let login = Date()
     lifecycle.loginSession = LoginSession(start: login, system: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1))
     precondition(setup.phase == .idle && lifecycle.inputMethodEnabledAt == nil)
@@ -487,12 +487,4 @@ enum SetupProperties {
     precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
     precondition(sources.allSatisfy { manager.lastSuccess(for: $0) == manager.lastCheckedAt })
   }
-}
-
-/// Defaults that stay in memory. A test binary's own defaults, and any suite, are written to the
-/// real ~/Library/Preferences whatever HOME says.
-private final class MemoryDefaults: UserDefaults {
-  private var values: [String: Any] = [:]
-  override func object(forKey key: String) -> Any? { values[key] }
-  override func set(_ value: Any?, forKey key: String) { values[key] = value }
 }

@@ -19,9 +19,7 @@ enum InputIconInstallerTests {
 
   private static func checkChoices() {
     typealias Choice = InputIconChoice
-    let suite = "app.momonga.test.icons." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let (defaults, suite) = TestDefaults.make()
     precondition(Choice.allCases == [.momonga, .zhong])
     precondition(Choice.load(installedZhong: false, in: defaults) == .momonga)
     precondition(!Choice.savedZhong(in: defaults))

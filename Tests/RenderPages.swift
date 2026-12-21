@@ -82,11 +82,10 @@ enum Fixture {
     AppLifecycle.shared.loginItemChanged(.on)
     // Usage is read from the temporary HOME, so write it before anything shows it.
     UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)
-    // The guide enabled 小飞鼠 at nine this morning, on macOS 27. Registered defaults stay in
-    // memory; whatever this binary writes to defaults would land in the real home folder.
-    let store = UserDefaults(suiteName: "app.momonga.render." + UUID().uuidString)!
-    store.register(defaults: [AppLifecycle.enabledKey: today.addingTimeInterval(9 * 3600)])
-    AppLifecycle.shared.defaults = store
+    // The guide enabled 小飞鼠 at nine this morning, on macOS 27. The app's own store is in the
+    // temporary folder: this binary's standard defaults would be in the real home folder.
+    TestDefaults.standard.register(defaults: [AppLifecycle.enabledKey: today.addingTimeInterval(9 * 3600)])
+    AppLifecycle.shared.defaults = TestDefaults.standard
     pinLogin(restart: false)
   }
 
@@ -379,6 +378,7 @@ final class Renderer {
     let view = root
       .environment(\._accessibilityReduceMotion, true)
       .environment(\.expandAllSections, expand)
+      .defaultAppStorage(TestDefaults.standard)
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
                           backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false

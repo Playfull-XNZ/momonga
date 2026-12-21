@@ -41,7 +41,7 @@ swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" 
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
   MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" \
-  Tests/RenderPages.swift -o "$work/render"
+  Tests/TestDefaults.swift Tests/RenderPages.swift -o "$work/render"
 echo "Built in $(( $(date +%s) - start ))s"
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/render" "$out" "${@:2}"
 [[ $# -gt 1 ]] || echo "Open $out/index.html"

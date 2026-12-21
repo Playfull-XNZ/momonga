@@ -19,5 +19,5 @@ if [[ $# -gt 0 && ! -f Momonga/Sources/ProductDiagnostics.swift ]]; then
 fi
 swiftc -Osize -j 6 -parse-as-library "${flags[@]}" -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
-  MomongaIME/sources/IMKTransport.swift "${sources[@]}" "$here/Benchmark.swift" -o "$work/test"
+  MomongaIME/sources/IMKTransport.swift "${sources[@]}" "$here/TestDefaults.swift" "$here/Benchmark.swift" -o "$work/test"
 HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work/" "$work/test" "$work"
