@@ -534,6 +534,33 @@ extension SquirrelInputController {
         }
       }
     }
+    // The dictation item names each kind of shortcut the way 小飞鼠's settings do.
+    guard let app = NSApp.delegate as? SquirrelApplicationDelegate else { preconditionFailure("No app delegate") }
+    func shortcut(_ keys: [[String: Any]], _ lang: String) throws -> String {
+      var json: [String: Any] = ["appLanguage": lang, "dictationEnabled": true, "hotKey": keys[0]]
+      if keys.count > 1 { json["additionalHotKeys"] = Array(keys.dropFirst()) }
+      try JSONSerialization.data(withJSONObject: json).write(to: dir.appendingPathComponent("settings.json"))
+      return app.readCompanionState().hotKeyDisplay
+    }
+    let shortcuts: [([String: Any], String, String)] = [
+      (["keyCode": 2, "carbonModifiers": 6144], "⌃⌥D", "⌃⌥D"),
+      (["keyCode": 63, "carbonModifiers": 0], "Fn", "Fn"),
+      (["keyCode": 61, "carbonModifiers": 0], "右⌥", "R⌥"),
+      (["keyCode": 58, "carbonModifiers": 0, "modifierKeys": [58, 55]], "左⌥+左⌘", "L⌥+L⌘"),
+      (["keyCode": 38, "carbonModifiers": 0, "fn": true], "Fn+J", "Fn+J"),
+      (["keyCode": 115, "carbonModifiers": 0], "Home", "Home"),
+      (["keyCode": 49, "carbonModifiers": 512], "⇧空格", "⇧Space"),
+      (["keyCode": 83, "carbonModifiers": 0], "小键盘 1", "Keypad 1"),
+      (["keyCode": 105, "carbonModifiers": 0], "F13", "F13"),
+      (["keyCode": 65535, "carbonModifiers": 0, "mouseButton": 3], "鼠标后退键", "Back Button"),
+      (["keyCode": 65535, "carbonModifiers": 2048, "mouseButton": 2], "⌥+鼠标中键", "⌥+Middle Button"),
+    ]
+    for (entry, zh, en) in shortcuts {
+      let chinese = try shortcut([entry], "zh-Hans"), english = try shortcut([entry], "en")
+      precondition(chinese == zh && english == en, "\(chinese) / \(english)")
+    }
+    let several = try shortcut([shortcuts[0].0, shortcuts[1].0, shortcuts[9].0], "zh-Hans")
+    precondition(several == "⌃⌥D / Fn…", several)
   }
 
   private static func checkCaretPositions() {
