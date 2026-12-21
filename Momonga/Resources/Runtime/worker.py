@@ -50,7 +50,7 @@ if family == "qwen3ASR":
             import mlx.core as mx
             import mlx.nn as nn
             from qwen3_asr_mlx import Qwen3ASR
-            from qwen3_asr_mlx.config import ModelConfig
+            from qwen3_asr_mlx.config import ModelConfig, AudioEncoderConfig, TextDecoderConfig
             from qwen3_asr_mlx.encoder import AudioEncoder
             from qwen3_asr_mlx.decoder import TextDecoder
             from qwen3_asr_mlx.tokenizer import Tokenizer
@@ -73,7 +73,13 @@ if family == "qwen3ASR":
                             return self.embed_tokens.as_linear(h)
                         return h @ self.embed_tokens.weight.T
 
-                config = ModelConfig.from_pretrained(p)
+                # The pinned 0.1.0 looks for the sizes at the top of config.json, but these models
+                # keep them in thinker_config. Its defaults are 1.7B's sizes, so 0.6B never loaded.
+                sizes = cfg_json.get("thinker_config", {})
+                config = ModelConfig(
+                    audio_encoder=AudioEncoderConfig.from_dict(sizes.get("audio_config", cfg_json)),
+                    text_decoder=TextDecoderConfig.from_dict(sizes.get("text_config", cfg_json)),
+                )
                 raw = {}
                 for sf in sorted(p.glob("*.safetensors")):
                     raw.update(mx.load(str(sf)))

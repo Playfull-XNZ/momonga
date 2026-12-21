@@ -17,7 +17,9 @@ enum RecordingLimit {
     case .appleSpeech, .doubao, .dashscopeRealtime:
       return 30 * 60
     case .qwenMLX:
-      return 10 * 60
+      // Qwen3-ASR 0.6B leaves whole stretches out of longer recordings: it returned all of three
+      // minutes of speech and lost a third of five. 1.7B returned all of ten.
+      return settings.qwenModelID.contains("0.6B") ? 3 * 60 : 10 * 60
     case .openAICompatible:
       let model = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       // Qwen3-ASR takes about three minutes of audio, and 百炼 receives it inside the request.

@@ -28,13 +28,44 @@ def run_worker(root, family, legacy, variant):
             raise ValueError("test transcription error")
         return types.SimpleNamespace(text=context or "transcribed")
 
+    class Sizes(types.SimpleNamespace):
+        """A config of qwen3-asr-mlx 0.1.0: sizes it doesn't find are 1.7B's."""
+        @classmethod
+        def audio(cls, d):
+            return cls(size=f'{d.get("encoder_layers", 24)}x{d.get("d_model", 1024)}')
+
+        @classmethod
+        def text(cls, d):
+            return cls(size=str(d.get("hidden_size", 2048)))
+
+        @classmethod
+        def from_pretrained(cls, path):  # looks only at the top of config.json
+            top = json.loads((pathlib.Path(path) / "config.json").read_text())
+            return cls(audio_encoder=cls.audio(top), text_decoder=cls.text(top))
+
+    class Layers:
+        def __init__(self, config):
+            self.size = config.size
+
+        def load_weights(self, _):
+            pass
+
+        def parameters(self):
+            return {}
+
     class Qwen3ASR:
         """One transcribe() signature per run, the way a pinned or later package may declare it."""
+        def __init__(self, config=None, encoder=None, decoder=None, tokenizer=None):
+            self.parts = encoder, decoder
+
         @classmethod
         def from_pretrained(cls, _):
             return cls()
 
-        if variant == "pinned":  # qwen3-asr-mlx 0.1.0 has no `context`
+        if variant == "quantized":  # answers with the sizes it was built with
+            def transcribe(self, audio):
+                return heard(audio, " ".join(part.size for part in self.parts))
+        elif variant == "pinned":  # qwen3-asr-mlx 0.1.0 has no `context`
             def transcribe(self, audio):
                 return heard(audio)
         elif variant == "named":
@@ -47,22 +78,32 @@ def run_worker(root, family, legacy, variant):
                 return heard(audio)
 
     options = {"metal": types.SimpleNamespace(clear_cache=clear)} if legacy else {"clear_cache": clear}
-    module("mlx", core=module("mlx.core", **options), nn=module("mlx.nn"))
+    options.update(eval=lambda *_: None)
+    module("mlx", core=module("mlx.core", **options),
+           nn=module("mlx.nn", quantize=lambda *_, **__: None, QuantizedEmbedding=object))
     module("mlx_whisper", transcribe=transcribe)
     module("qwen3_asr_mlx", Qwen3ASR=Qwen3ASR)
-    for name, kind in [("config", "ModelConfig"), ("encoder", "AudioEncoder"),
-                       ("decoder", "TextDecoder"), ("tokenizer", "Tokenizer")]:
-        module("qwen3_asr_mlx." + name, **{kind: object})
-    sys.argv = ["worker.py", str(root), family]
+    module("qwen3_asr_mlx.config", ModelConfig=Sizes, AudioEncoderConfig=types.SimpleNamespace(from_dict=Sizes.audio),
+           TextDecoderConfig=types.SimpleNamespace(from_dict=Sizes.text))
+    module("qwen3_asr_mlx.encoder", AudioEncoder=Layers)
+    module("qwen3_asr_mlx.decoder", TextDecoder=Layers)
+    module("qwen3_asr_mlx.tokenizer", Tokenizer=lambda _: None)
+    sys.argv = ["worker.py", str(root / "quantized" if variant == "quantized" else root), family]
     runpy.run_path(str(root / "Runtime" / "worker.py"), run_name="__main__")
 
 
 def check(root):
     (root / "config.json").write_text("{}")
+    # The downloadable models are quantized and keep their sizes one level down. This is 0.6B's.
+    (root / "quantized").mkdir()
+    (root / "quantized" / "config.json").write_text(json.dumps({
+        "quantization": {"bits": 4, "group_size": 64},
+        "thinker_config": {"audio_config": {"encoder_layers": 18, "d_model": 896}, "text_config": {"hidden_size": 1024}}}))
     # Every request carries personal words. Qwen gets them only through a `context` parameter
     # its transcribe() names, and transcribes all the same when it has none.
     cases = [("mlxWhisper", "-", "中文 2D | detected"), ("qwen3ASR", "pinned", "transcribed"),
-             ("qwen3ASR", "named", "中文 2D"), ("qwen3ASR", "kwargs", "transcribed")]
+             ("qwen3ASR", "named", "中文 2D"), ("qwen3ASR", "kwargs", "transcribed"),
+             ("qwen3ASR", "quantized", "18x896 1024")]
     for family, variant, expected in cases:
         for legacy in ("yes", "no"):
             requests = [json.dumps({"audio": "fixture", "context": "中文 2D", "language": "zh"}),
@@ -79,8 +120,9 @@ def check(root):
                 else:
                     assert "error" in response, (family, variant, response)
             assert result.stderr.splitlines() == ["release"] * (1 + len(requests))
-    print("MLX worker let Whisper detect the language, gave Qwen personal words only through a context "
-          "parameter it names, and cleared cache after load, transcription, parse errors and inference errors")
+    print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, gave Qwen "
+          "personal words only through a context parameter it names, and cleared cache after load, transcription, "
+          "parse errors and inference errors")
 
 
 if len(sys.argv) == 2:
