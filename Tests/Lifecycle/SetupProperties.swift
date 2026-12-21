@@ -147,7 +147,7 @@ enum SetupProperties {
       requests += 1
       precondition(setup.phase == .awaiting && !setup.phase.canRetry)
       for _ in 0..<100 where setup.phase != .delayed { try? await Task.sleep(for: .milliseconds(2)) }
-      precondition(setup.phase == .delayed && setup.phase.offersHelp && setup.phase.canRetry)
+      precondition(setup.phase == .delayed && setup.phase.canRetry)
       return .pending
     }, hintDelay: .zero, resume: resume)
     precondition(setup.busy && setup.phase == .preparing && setup.message != nil && resumed == 0)
@@ -191,7 +191,7 @@ enum SetupProperties {
     for (failure, reason) in [(ReleaseVerifier.rejected("test"), InputMethodSetup.Phase.Failure.package), (POSIXError(.EACCES) as NSError, .storage)] {
       await setup.start(retry: true, state: state, prepare: { throw failure },
                         enable: { _, _ in fatalError() }, resume: resume)?.value
-      precondition(setup.phase == .failed(reason) && setup.phase.canRetry && !setup.phase.offersHelp && resumed == 2)
+      precondition(setup.phase == .failed(reason) && setup.phase.canRetry && resumed == 2)
     }
     await setup.start(retry: true, state: { .ready }, prepare: { throw InputMethodInstaller.PreparationError.unverifiedComponent },
                       enable: { _, _ in fatalError() }, resume: resume)?.value

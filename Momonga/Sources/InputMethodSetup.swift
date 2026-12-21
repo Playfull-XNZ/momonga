@@ -30,7 +30,6 @@ final class InputMethodSetup: ObservableObject {
       return false
     }
     var canRetry: Bool { waitingForApproval || needsVerification || self == .delayed }
-    var offersHelp: Bool { self == .delayed || self == .pending || self == .rejected }
 
     var message: String? {
       switch self {
