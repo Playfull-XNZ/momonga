@@ -687,8 +687,9 @@ struct ValueStepper: View {
 
 // MARK: - Status vocabulary
 
-/// Vector Momonga head mark with animatable facial parameters.
-/// Default parameter values render the resting icon silhouette.
+/// The Momonga mark from Momonga/brand-mark.svg, with animatable facial parameters: a head with
+/// round ears, a four-point star for the left eye, a round right eye and a nose. Fill it even-odd
+/// so the features are cut out. Default values draw the resting mark, fitted to the frame.
 struct MomongaLogoShape: Shape {
   var leftEyeRotation: CGFloat = 0
   var leftEyeScale: CGFloat = 1
@@ -700,147 +701,98 @@ struct MomongaLogoShape: Shape {
   var noseLift: CGFloat = 0
   var includeFeatures: Bool = true
 
+  /// The mark's bounds in the SVG's coordinates, and how wide it is for its height.
+  static let bounds = CGRect(x: 33.49, y: 30.5, width: 153.03, height: 96.5)
+  static let aspect = bounds.width / bounds.height
+
   func path(in rect: CGRect) -> Path {
     let cg = CGMutablePath()
-    let minX: CGFloat = 11.0
-    let minY: CGFloat = 17.3
-    let srcW: CGFloat = 78.0
-    let srcH: CGFloat = 64.2
-    let scale = min(rect.width / srcW, rect.height / srcH)
-    let drawW = srcW * scale
-    let drawH = srcH * scale
-    let ox = rect.midX - drawW * 0.5
-    let oy = rect.midY - drawH * 0.5
+    let b = Self.bounds
+    let scale = min(rect.width / b.width, rect.height / b.height)
+    let ox = rect.midX - b.width * scale * 0.5
+    let oy = rect.midY - b.height * scale * 0.5
 
     func P(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-      CGPoint(
-        x: ox + (x - minX) / srcW * drawW,
-        y: oy + (y - minY) / srcH * drawH
-      )
+      CGPoint(x: ox + (x - b.minX) * scale, y: oy + (y - b.minY) * scale)
     }
+    // Offsets keep the strength they had on the old 78-unit mark, which was half this size.
+    let unit: CGFloat = 2
 
-    // Ear perk shifts only the two ear tips & adjacent tangents symmetrically
-    let eDx = earPerk * 1.9
-    let eDy = -earPerk * 4.4
+    // Ear perk lifts the ear tips up and out, less towards the head.
+    let eDx = earPerk * 1.9 * unit
+    let eDy = -earPerk * 4.4 * unit
 
-    // Outer symmetrical flying-squirrel head contour
-    cg.move(to: P(50.0, 28.0))
-    cg.addCurve(to: P(62.2, 30.8), control1: P(54.8, 28.0), control2: P(59.0, 29.0))
-    cg.addCurve(
-      to: P(81.5 + eDx, 17.5 + eDy),
-      control1: P(67.2 + eDx * 0.35, 21.8 + eDy * 0.5),
-      control2: P(74.8 + eDx * 0.75, 16.2 + eDy * 0.85)
-    )
-    cg.addCurve(
-      to: P(81.0 + eDx * 0.25, 35.5 + eDy * 0.2),
-      control1: P(85.5 + eDx * 0.85, 20.5 + eDy * 0.65),
-      control2: P(84.5 + eDx * 0.45, 29.0 + eDy * 0.35)
-    )
-    cg.addCurve(to: P(76.2, 43.2), control1: P(79.4, 38.8), control2: P(77.8, 41.2))
-    cg.addCurve(to: P(89.0, 59.8), control1: P(83.2, 47.6), control2: P(89.0, 53.2))
-    cg.addCurve(to: P(72.0, 76.2), control1: P(89.0, 68.0), control2: P(81.5, 73.8))
-    cg.addCurve(to: P(50.0, 81.5), control1: P(64.5, 78.4), control2: P(56.5, 81.5))
-    cg.addCurve(to: P(28.0, 76.2), control1: P(43.5, 81.5), control2: P(35.5, 78.4))
-    cg.addCurve(to: P(11.0, 59.8), control1: P(18.5, 73.8), control2: P(11.0, 68.0))
-    cg.addCurve(to: P(23.8, 43.2), control1: P(11.0, 53.2), control2: P(16.8, 47.6))
-    cg.addCurve(
-      to: P(19.0 - eDx * 0.25, 35.5 + eDy * 0.2),
-      control1: P(22.2, 41.2),
-      control2: P(20.6, 38.8)
-    )
-    cg.addCurve(
-      to: P(18.5 - eDx, 17.5 + eDy),
-      control1: P(15.5 - eDx * 0.45, 29.0 + eDy * 0.35),
-      control2: P(14.5 - eDx * 0.85, 20.5 + eDy * 0.65)
-    )
-    cg.addCurve(
-      to: P(37.8, 30.8),
-      control1: P(25.2 - eDx * 0.75, 16.2 + eDy * 0.85),
-      control2: P(32.8 - eDx * 0.35, 21.8 + eDy * 0.5)
-    )
-    cg.addCurve(to: P(50.0, 28.0), control1: P(41.0, 29.0), control2: P(45.2, 28.0))
+    // Head and ears, symmetric about x = 110
+    cg.move(to: P(49, 78))
+    cg.addCurve(to: P(65 - eDx * 0.6, 31 + eDy * 0.8), control1: P(19 - eDx * 0.5, 60 + eDy * 0.3),
+                control2: P(37 - eDx, 26 + eDy))
+    cg.addQuadCurve(to: P(89, 49), control: P(80 - eDx * 0.3, 33 + eDy * 0.4))
+    cg.addQuadCurve(to: P(131, 49), control: P(110, 46))
+    cg.addQuadCurve(to: P(155 + eDx * 0.6, 31 + eDy * 0.8), control: P(140 + eDx * 0.3, 33 + eDy * 0.4))
+    cg.addCurve(to: P(171, 78), control1: P(183 + eDx, 26 + eDy), control2: P(201 + eDx * 0.5, 60 + eDy * 0.3))
+    cg.addQuadCurve(to: P(182, 111), control: P(180, 95))
+    cg.addQuadCurve(to: P(166, 127), control: P(184, 127))
+    cg.addLine(to: P(54, 127))
+    cg.addQuadCurve(to: P(38, 111), control: P(36, 127))
+    cg.addQuadCurve(to: P(49, 78), control: P(40, 95))
     cg.closeSubpath()
 
     guard includeFeatures else { return Path(cg) }
+    let dx = eyeOffsetX * unit, dy = eyeOffsetY * unit
 
-    // Left eye (4-point star)
-    let starCenter = P(33.2 + eyeOffsetX, 54.0 + eyeOffsetY)
-    let starRx = 9.0 * scale * leftEyeScale
-    let starRy = 9.8 * scale * leftEyeScale
-    let innerK: CGFloat = 0.34
+    // Left eye: a four-point star with concave sides
+    let starCenter = P(81 + dx, 83 + dy)
+    let starR = 18 * scale * leftEyeScale
+    let k: CGFloat = 0.32
     let star = CGMutablePath()
-    star.move(to: CGPoint(x: 0, y: -starRy))
-    star.addQuadCurve(to: CGPoint(x: starRx, y: 0), control: CGPoint(x: starRx * innerK, y: -starRy * innerK))
-    star.addQuadCurve(to: CGPoint(x: 0, y: starRy), control: CGPoint(x: starRx * innerK, y: starRy * innerK))
-    star.addQuadCurve(to: CGPoint(x: -starRx, y: 0), control: CGPoint(x: -starRx * innerK, y: starRy * innerK))
-    star.addQuadCurve(to: CGPoint(x: 0, y: -starRy), control: CGPoint(x: -starRx * innerK, y: -starRy * innerK))
+    star.move(to: CGPoint(x: 0, y: -starR))
+    star.addQuadCurve(to: CGPoint(x: starR, y: 0), control: CGPoint(x: starR * k, y: -starR * k))
+    star.addQuadCurve(to: CGPoint(x: 0, y: starR), control: CGPoint(x: starR * k, y: starR * k))
+    star.addQuadCurve(to: CGPoint(x: -starR, y: 0), control: CGPoint(x: -starR * k, y: starR * k))
+    star.addQuadCurve(to: CGPoint(x: 0, y: -starR), control: CGPoint(x: -starR * k, y: -starR * k))
     star.closeSubpath()
-    cg.addPath(
-      star,
-      transform: CGAffineTransform(translationX: starCenter.x, y: starCenter.y)
-        .rotated(by: leftEyeRotation)
-    )
+    cg.addPath(star, transform: CGAffineTransform(translationX: starCenter.x, y: starCenter.y).rotated(by: leftEyeRotation))
 
-    // Right eye (tilted oval morphing into blink or curved wink)
-    let eyeCenter = P(66.8 + eyeOffsetX, 54.0 + eyeOffsetY)
-    let tiltRad: CGFloat = 8.0 * .pi / 180.0
+    // Right eye: a circle that blinks flat or bends into a closed, smiling wink
+    let eyeCenter = P(139 + dx, 83 + dy)
+    let r = 14 * scale
     let wink = min(max(rightEyeWink, 0), 1)
     let open = max(0.09, rightEyeOpenness)
-
-    if wink < 0.001 && abs(open - 1.0) < 0.001 {
-      let eyeRx = 7.4 * scale
-      let eyeRy = 8.2 * scale
-      let oval = CGPath(ellipseIn: CGRect(x: -eyeRx, y: -eyeRy, width: eyeRx * 2, height: eyeRy * 2), transform: nil)
-      cg.addPath(oval, transform: CGAffineTransform(translationX: eyeCenter.x, y: eyeCenter.y).rotated(by: tiltRad))
+    if wink < 0.001 && abs(open - 1) < 0.001 {
+      cg.addEllipse(in: CGRect(x: eyeCenter.x - r, y: eyeCenter.y - r, width: r * 2, height: r * 2))
     } else {
-      let stretchX: CGFloat = 1 + max(0, 1 - open) * 0.16 + wink * 0.16
-      let rx = 7.4 * scale * stretchX
-      let ry = 8.2 * scale * open
-      let k: CGFloat = 0.55228475
-
+      let rx = r * (1 + max(0, 1 - open) * 0.16 + wink * 0.16)
+      let ry = r * open
+      let c: CGFloat = 0.55228475
+      // The closed eye: an arch with its ends lowered, in units of the eye's radius.
       func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * wink }
-      let endY = mix(0, 2.7 * scale)
-      let topY = mix(-ry, -5.0 * scale)
-      let botY = mix(ry, -0.6 * scale)
-
+      let endY = mix(0, 0.33 * r)
+      let topY = mix(-ry, -0.61 * r)
+      let botY = mix(ry, -0.07 * r)
       let eye = CGMutablePath()
       eye.move(to: CGPoint(x: -rx, y: endY))
-      eye.addCurve(
-        to: CGPoint(x: 0, y: topY),
-        control1: CGPoint(x: -rx, y: mix(-k * ry, -2.0 * scale)),
-        control2: CGPoint(x: -rx * mix(k, 0.56), y: topY)
-      )
-      eye.addCurve(
-        to: CGPoint(x: rx, y: endY),
-        control1: CGPoint(x: rx * mix(k, 0.56), y: topY),
-        control2: CGPoint(x: rx, y: mix(-k * ry, -2.0 * scale))
-      )
-      eye.addCurve(
-        to: CGPoint(x: 0, y: botY),
-        control1: CGPoint(x: rx * mix(1.0, 0.74), y: mix(k * ry, 2.9 * scale)),
-        control2: CGPoint(x: rx * mix(k, 0.46), y: botY)
-      )
-      eye.addCurve(
-        to: CGPoint(x: -rx, y: endY),
-        control1: CGPoint(x: -rx * mix(k, 0.46), y: botY),
-        control2: CGPoint(x: -rx * mix(1.0, 0.74), y: mix(k * ry, 2.9 * scale))
-      )
+      eye.addCurve(to: CGPoint(x: 0, y: topY), control1: CGPoint(x: -rx, y: mix(-c * ry, -0.24 * r)),
+                   control2: CGPoint(x: -rx * mix(c, 0.56), y: topY))
+      eye.addCurve(to: CGPoint(x: rx, y: endY), control1: CGPoint(x: rx * mix(c, 0.56), y: topY),
+                   control2: CGPoint(x: rx, y: mix(-c * ry, -0.24 * r)))
+      eye.addCurve(to: CGPoint(x: 0, y: botY), control1: CGPoint(x: rx * mix(1, 0.74), y: mix(c * ry, 0.35 * r)),
+                   control2: CGPoint(x: rx * mix(c, 0.46), y: botY))
+      eye.addCurve(to: CGPoint(x: -rx, y: endY), control1: CGPoint(x: -rx * mix(c, 0.46), y: botY),
+                   control2: CGPoint(x: -rx * mix(1, 0.74), y: mix(c * ry, 0.35 * r)))
       eye.closeSubpath()
-      cg.addPath(eye, transform: CGAffineTransform(translationX: eyeCenter.x, y: eyeCenter.y).rotated(by: tiltRad * (1 - wink * 0.45)))
+      cg.addPath(eye, transform: CGAffineTransform(translationX: eyeCenter.x, y: eyeCenter.y))
     }
 
-    // Nose
-    let nTop: CGFloat = 60.2 - noseLift + eyeOffsetY * 0.45
-    let noseH: CGFloat = 5.6
-    let noseHalfW: CGFloat = 4.6
-    let nBot: CGFloat = nTop + noseH
-    let nMidY: CGFloat = nTop + noseH * 0.34
-    let nX: CGFloat = 50.0 + eyeOffsetX * 0.45
-    cg.move(to: P(nX, nTop))
-    cg.addCurve(to: P(nX + noseHalfW, nMidY), control1: P(nX + noseHalfW * 0.65, nTop), control2: P(nX + noseHalfW * 1.06, nTop + noseH * 0.10))
-    cg.addCurve(to: P(nX, nBot), control1: P(nX + noseHalfW * 0.94, nTop + noseH * 0.72), control2: P(nX + noseHalfW * 0.42, nBot))
-    cg.addCurve(to: P(nX - noseHalfW, nMidY), control1: P(nX - noseHalfW * 0.42, nBot), control2: P(nX - noseHalfW * 0.94, nTop + noseH * 0.72))
-    cg.addCurve(to: P(nX, nTop), control1: P(nX - noseHalfW * 1.06, nTop + noseH * 0.10), control2: P(nX - noseHalfW * 0.65, nTop))
+    // Nose: a rounded triangle pointing down
+    let nx = dx * 0.45, ny = -noseLift * unit + dy * 0.45
+    func N(_ x: CGFloat, _ y: CGFloat) -> CGPoint { P(x + nx, y + ny) }
+    cg.move(to: N(102.5, 101))
+    cg.addLine(to: N(117.5, 101))
+    cg.addQuadCurve(to: N(119, 104.5), control: N(121.5, 101))
+    cg.addLine(to: N(112, 112.5))
+    cg.addQuadCurve(to: N(108, 112.5), control: N(110, 115))
+    cg.addLine(to: N(101, 104.5))
+    cg.addQuadCurve(to: N(102.5, 101), control: N(98.5, 101))
     cg.closeSubpath()
 
     return Path(cg)
@@ -857,7 +809,6 @@ struct MomongaMark: View {
     let r = size * 0.26
     let shape = RoundedRectangle(cornerRadius: r, style: .continuous)
     let px = 1 / max(displayScale, 1)
-    let inset = size * 0.15
     ZStack {
       shape.fill(scheme == .dark ? Color.white.opacity(0.11) : Color.white.opacity(0.95))
       shape.strokeBorder(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09), lineWidth: px)
@@ -866,7 +817,8 @@ struct MomongaMark: View {
           scheme == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.84),
           style: FillStyle(eoFill: true)
         )
-        .padding(inset)
+        // The wide mark spans 72% of the tile, as on the app icon.
+        .frame(width: size * 0.72, height: size * 0.72 / MomongaLogoShape.aspect)
     }
     .frame(width: size, height: size)
   }

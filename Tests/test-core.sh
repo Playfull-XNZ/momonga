@@ -27,6 +27,7 @@ codesign --force --sign - --timestamp=none --options 0 "$stage_validator" >/dev/
 mv "$stage_validator" "$validator"
 cp MomongaIME/resources/{rime-momonga,rime-zhong}.pdf "$work/"
 cp Momonga/Resources/MomongaBattle.png "$work/"
+cp Momonga/brand-mark.svg "$work/"
 sources=()
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
 swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \

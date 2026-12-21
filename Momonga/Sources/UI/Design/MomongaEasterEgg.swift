@@ -36,11 +36,18 @@ struct MomongaBattle {
 
 /// The grass and final sparkle reveal the live sidebar, including its current language and appearance.
 struct MomongaBrandFrame {
+  /// The mark at rest: 24 pt wide, centred on the title's line.
+  static let restingLogo = logoRect(centerX: 28, centerY: 23, width: 24)
   var image: CGImage?
   var height: CGFloat = 50
-  var logo = CGRect(x: 16, y: 14, width: 22, height: 18)
+  var logo = Self.restingLogo
   var titleOpacity = 1.0
   var wink: CGFloat = 0
+
+  static func logoRect(centerX: CGFloat, centerY: CGFloat, width: CGFloat) -> CGRect {
+    let height = width / MomongaLogoShape.aspect
+    return CGRect(x: centerX - width / 2, y: centerY - height / 2, width: width, height: height)
+  }
 
   init(at frame: Int = 0, image: CGImage? = nil) {
     self.image = image
@@ -57,10 +64,11 @@ struct MomongaBrandFrame {
     guard frame >= 175 && frame < MomongaBattle.end else { return }
 
     let bounce = sin(.pi * progress(200, 206))
-    let width = 100 - 78 * close + 50 * pow(1 - progress(175, 184), 3) - 2 * bounce
-    let x = 102 - 75 * close
+    // From the middle of the battle to the resting mark beside the title.
+    let width = 100 - 76 * close + 50 * pow(1 - progress(175, 184), 3) - 2 * bounce
+    let x = 102 - 74 * close
     let y = 93 - 70 * close - 10 * sin(.pi * close) + 1.5 * bounce - 4 * pow(1 - progress(175, 182), 3)
-    logo = CGRect(x: x - width / 2, y: y - width * 9 / 22, width: width, height: width * 18 / 22)
+    logo = Self.logoRect(centerX: x, centerY: y, width: width)
   }
 }
 
@@ -155,7 +163,7 @@ struct MomongaBrandHeader: View {
         .foregroundStyle(.primary)
         .lineLimit(1)
         .frame(height: 18)
-        .offset(x: 46, y: 14)
+        .offset(x: 48, y: 14)
         .opacity(frame.titleOpacity)
 
       Button(action: play) {

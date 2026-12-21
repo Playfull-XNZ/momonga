@@ -28,6 +28,7 @@ enum UIProperties {
     renderedControls()
     glassSlider()
     appearanceIcon()
+    brandMark()
     dictionaryLines()
     updateList()
     pinyinAvailability()
@@ -283,6 +284,45 @@ enum UIProperties {
         }
       }
     }
+  }
+
+  // The sidebar, onboarding and 通用 draw the mark in code. At rest it must be Momonga/brand-mark.svg, the
+  // drawing the app icon and the input source badge come from, and the wink must move only the right eye.
+  @MainActor private static func brandMark() {
+    func alpha(_ width: Int, _ height: Int, _ draw: (CGContext) -> Void) -> [UInt8] {
+      var bytes = [UInt8](repeating: 0, count: width * height * 4)
+      bytes.withUnsafeMutableBytes { raw in
+        draw(CGContext(data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!)
+      }
+      return stride(from: 3, to: bytes.count, by: 4).map { bytes[$0] }
+    }
+    let bounds = MomongaLogoShape.bounds
+    let width = 306, height = Int((CGFloat(width) / MomongaLogoShape.aspect).rounded())
+    func mark(_ shape: MomongaLogoShape) -> [UInt8] {
+      let renderer = ImageRenderer(content: shape.fill(Color.black, style: FillStyle(eoFill: true))
+        .frame(width: CGFloat(width), height: CGFloat(height)))
+      renderer.scale = 1
+      let image = renderer.cgImage!
+      return alpha(width, height) { $0.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height)) }
+    }
+    // The SVG's viewBox is 220 x 160 units; bounds are in those units, y down.
+    let svg = NSImage(contentsOf: Bundle.main.url(forResource: "brand-mark", withExtension: "svg")!)!
+    let scale = CGFloat(width) / bounds.width
+    let expected = alpha(width, height) { context in
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+      svg.draw(in: CGRect(x: -bounds.minX * scale, y: CGFloat(height) - (160 - bounds.minY) * scale,
+                          width: 220 * scale, height: 160 * scale))
+      NSGraphicsContext.restoreGraphicsState()
+    }
+    let rest = mark(MomongaLogoShape())
+    let ink = expected.filter { $0 > 128 }.count
+    func differing(_ other: [UInt8]) -> [Int] { rest.indices.filter { abs(Int(rest[$0]) - Int(other[$0])) > 128 } }
+    // A one-pixel shift differs in about 1.5% of the ink.
+    precondition(ink > width * height / 2 && differing(expected).count <= ink / 200, "The app's mark must match brand-mark.svg")
+    let wink = differing(mark(MomongaLogoShape(rightEyeWink: 1)))
+    precondition(wink.count > 500 && wink.allSatisfy { $0 % width > width / 2 }, "Winking must close only the right eye")
   }
 
   // 词典: the header counts words, or the matches while searching, and the page says
