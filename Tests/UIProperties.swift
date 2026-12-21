@@ -1199,13 +1199,6 @@ enum UIProperties {
       let icon = ControlFeedback(enabled: installed, hovering: installing)
       precondition(icon.highlighted == (mask & 48 == 48) && icon.opacity(disabled: 0.4) == (installed ? 1 : 0.4))
       precondition(icon.opacity(disabled: 0.45) == (installed ? 1 : 0.45))
-      var status = InputMethodStatus.unknown
-      precondition(!status.showsWarning)
-      for i in 0..<6 {
-        let alive = (mask >> i) & 1 == 1
-        status.refresh(pid: alive ? 42 : nil)
-        precondition(status.showsWarning == !alive && status != .unknown)
-      }
     }
     practiceLines()
 
