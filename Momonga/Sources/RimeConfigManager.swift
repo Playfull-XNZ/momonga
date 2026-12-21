@@ -255,14 +255,7 @@ final class RimeConfigManager: Sendable {
     #else
     let system = URL(fileURLWithPath: "/Library", isDirectory: true)
     #endif
-    for library in [home.appendingPathComponent("Library", isDirectory: true), system] {
-      let folder = library.appendingPathComponent("Input Methods", isDirectory: true)
-      let apps = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-      if let app = apps.first(where: {
-        NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String == Self.squirrelBundleID
-      }) { return app }
-    }
-    return nil
+    return Uninstaller.installedSquirrel(home: home, systemLibrary: system)
   }
 
   /// A folder no input method has used yet gets the new-install settings in every 词库.

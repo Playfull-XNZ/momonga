@@ -38,17 +38,22 @@ struct Uninstaller: Sendable {
 
   static let keychainService = "app.momonga.studio"
   static let domains = ["app.momonga.studio", "app.momonga.inputmethod.Momonga", "app.momonga.inputmethod.DictationPalette"]
+  static let squirrelBundleID = "im.rime.inputmethod.Squirrel"
 
   let home: URL
   let app: URL
   let temporary: URL
   let system: System
+  /// The library that holds the system's Input Methods folder: /Library, or a test folder.
+  let systemLibrary: URL
 
-  init(home: URL, app: URL, temporary: URL, system: System) {
+  init(home: URL, app: URL, temporary: URL, system: System,
+       systemLibrary: URL = URL(fileURLWithPath: "/Library", isDirectory: true)) {
     self.home = home
     self.app = app
     self.temporary = temporary
     self.system = system
+    self.systemLibrary = systemLibrary
   }
 
   private var library: URL { home.appendingPathComponent("Library", isDirectory: true) }
@@ -122,10 +127,21 @@ struct Uninstaller: Sendable {
     return report
   }
 
-  /// Whether Squirrel is installed and may still use ~/Library/Rime.
-  static func squirrelInstalled(home: URL) -> Bool {
-    ["/Library/Input Methods/Squirrel.app", home.appendingPathComponent("Library/Input Methods/Squirrel.app").path]
-      .contains { FileManager.default.fileExists(atPath: $0) }
+  /// Whether Squirrel is installed, under any name, and may still use ~/Library/Rime.
+  var squirrelInstalled: Bool { Self.installedSquirrel(home: home, systemLibrary: systemLibrary) != nil }
+
+  /// The installed Squirrel, found by its bundle identifier whatever the app is called, in the
+  /// user's or the system's Input Methods folder. Setup asks the same question with this check.
+  static func installedSquirrel(home: URL, systemLibrary: URL) -> URL? {
+    for library in [home.appendingPathComponent("Library", isDirectory: true), systemLibrary] {
+      let folder = library.appendingPathComponent("Input Methods", isDirectory: true)
+      let apps = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+      if let app = apps.first(where: {
+        NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String
+          == squirrelBundleID
+      }) { return app }
+    }
+    return nil
   }
 
   private func display(_ url: URL) -> String {

@@ -44,7 +44,7 @@ import Foundation
   var finishUninstall: (Uninstaller.Report) -> Void = { _ in }
 
   /// Whether Squirrel may still use ~/Library/Rime, so the UI can word the choice.
-  var rimeIsShared: Bool { uninstaller.map { Uninstaller.squirrelInstalled(home: $0.home) } ?? false }
+  var rimeIsShared: Bool { uninstaller?.squirrelInstalled ?? false }
 
   /// Remove everything 小飞鼠 installed, move it to the Trash and quit. `rime` decides what
   /// happens to ~/Library/Rime. Returns a line saying why it cannot start now, if so.
