@@ -3,6 +3,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import wave
 
 
 def run_worker(root, family, legacy, variant):
@@ -23,14 +24,22 @@ def run_worker(root, family, legacy, variant):
             raise ValueError("test transcription error")
         return {"text": f'{options["initial_prompt"]} | {options.get("language", "detected")}'}
 
-    def heard(audio, repetition_penalty, context=""):
+    def generate(need, max_tokens=8192):
+        """Like the pinned package's generate(): at most max_tokens tokens."""
+        return [0] * min(need, max_tokens)
+
+    def heard(audio, repetition_penalty, max_tokens, context=""):
+        """Speech takes as many tokens as its file's name says, a loop runs to the cap, and the
+        package's own cap is 256 here. The answer ends with the number of tokens read."""
         if audio == "error":
             raise ValueError("test transcription error")
+        need = int(pathlib.Path(audio).stem) if audio.endswith(".wav") else 9999 if audio == "loop" else 5
+        tokens = sys.modules["qwen3_asr_mlx.model"].generate(need, max_tokens=max_tokens or 256)
         if repetition_penalty != 1:
             text = "penalized"
         else:
             text = "一遍又一遍" * 99 if audio == "loop" else context or "transcribed"
-        return types.SimpleNamespace(text=text)
+        return types.SimpleNamespace(text=f"{text} ({len(tokens)})")
 
     class Sizes(types.SimpleNamespace):
         """A config of the pinned qwen3-asr-mlx 0.3.0: the sizes come from thinker_config when it is
@@ -71,26 +80,26 @@ def run_worker(root, family, legacy, variant):
             return cls()
 
         if variant == "quantized":  # answers with the sizes it was built with
-            def transcribe(self, audio, repetition_penalty=1.2):
-                return heard(audio, repetition_penalty, " ".join(part.size for part in self.parts))
+            def transcribe(self, audio, repetition_penalty=1.2, max_tokens=None):
+                return heard(audio, repetition_penalty, max_tokens, " ".join(part.size for part in self.parts))
         elif variant == "older":  # qwen3-asr-mlx 0.1.0, pinned until 2.1, has no `context`
-            def transcribe(self, audio, repetition_penalty=1.2):
-                return heard(audio, repetition_penalty)
+            def transcribe(self, audio, repetition_penalty=1.2, max_tokens=None):
+                return heard(audio, repetition_penalty, max_tokens)
         elif variant == "named":  # 0.2.0 and later; 2.1 pins 0.3.0
-            def transcribe(self, audio, repetition_penalty=1.2, context=""):
-                return heard(audio, repetition_penalty, context)
+            def transcribe(self, audio, repetition_penalty=1.2, max_tokens=None, context=""):
+                return heard(audio, repetition_penalty, max_tokens, context)
         else:  # **options alone is no promise: here it reaches code that rejects `context`
-            def transcribe(self, audio, repetition_penalty=1.2, **options):
+            def transcribe(self, audio, repetition_penalty=1.2, max_tokens=None, **options):
                 if options:
                     raise TypeError(f"generate() got an unexpected keyword argument {next(iter(options))!r}")
-                return heard(audio, repetition_penalty)
+                return heard(audio, repetition_penalty, max_tokens)
 
     options = {"metal": types.SimpleNamespace(clear_cache=clear)} if legacy else {"clear_cache": clear}
     options.update(eval=lambda *_: None)
     module("mlx", core=module("mlx.core", **options),
            nn=module("mlx.nn", quantize=lambda *_, **__: None, QuantizedEmbedding=object))
     module("mlx_whisper", transcribe=transcribe)
-    module("qwen3_asr_mlx", Qwen3ASR=Qwen3ASR)
+    module("qwen3_asr_mlx", Qwen3ASR=Qwen3ASR, model=module("qwen3_asr_mlx.model", generate=generate))
     module("qwen3_asr_mlx.config", ModelConfig=Sizes)
     module("qwen3_asr_mlx.encoder", AudioEncoder=Layers)
     module("qwen3_asr_mlx.decoder", TextDecoder=Layers)
@@ -106,31 +115,47 @@ def check(root):
     (root / "quantized" / "config.json").write_text(json.dumps({
         "quantization": {"bits": 4, "group_size": 64},
         "thinker_config": {"audio_config": {"encoder_layers": 18, "d_model": 896}, "text_config": {"hidden_size": 1024}}}))
+    # Recordings of one and four seconds whose speech takes as many tokens as the file's name says.
+    for seconds, names in ((1, ("63", "64")), (4, ("119", "120"))):
+        for name in names:
+            with wave.open(str(root / f"{name}.wav"), "wb") as f:
+                f.setnchannels(1), f.setsampwidth(2), f.setframerate(16_000)
+                f.writeframes(bytes(seconds * 32_000))
     # Every request carries personal words. Qwen gets them only through a `context` parameter
     # its transcribe() names, and transcribes all the same when it has none.
     cases = [("mlxWhisper", "-", "中文 2D | detected"), ("qwen3ASR", "older", "transcribed"),
              ("qwen3ASR", "named", "中文 2D"), ("qwen3ASR", "kwargs", "transcribed"),
              ("qwen3ASR", "quantized", "18x896 1024")]
-    for family, variant, expected in cases:
+    for family, variant, heard in cases:
+        # Qwen's first reading stops at 30 tokens a second, 64 at least, and is read again with the
+        # package's cap when it used them all. A file the worker can't measure keeps the package's cap.
+        qwen = family == "qwen3ASR"
+        words = {"context": "中文 2D"}
+        expected = [({"audio": "fixture", "language": "zh", **words}, f"{heard} (5)" if qwen else heard),
+                    ({"audio": str(root / "63.wav"), **words}, f"{heard} (63)" if qwen else heard),
+                    ({"audio": str(root / "64.wav"), **words}, "penalized (64)" if qwen else heard),
+                    ({"audio": str(root / "119.wav"), **words}, f"{heard} (119)" if qwen else heard),
+                    ({"audio": str(root / "120.wav"), **words}, "penalized (120)" if qwen else heard),
+                    # Qwen looped without its penalty, so it gets another try with it
+                    ({"audio": "loop"}, "penalized (256)" if qwen else None),
+                    ("{", "error"), ({"audio": "error"}, "error")] * 3
         for legacy in ("yes", "no"):
-            requests = [json.dumps({"audio": "fixture", "context": "中文 2D", "language": "zh"}),
-                        "{", json.dumps({"audio": "error"}), json.dumps({"audio": "loop"})] * 6
+            requests = [item if isinstance(item, str) else json.dumps(item) for item, _ in expected]
             result = subprocess.run([sys.executable, "-I", "-S", __file__, str(root), family, legacy, variant],
                                     input="\n".join(requests), capture_output=True, timeout=8, check=True, text=True)
             outputs = [json.loads(line) for line in result.stdout.splitlines()]
             assert outputs[0] == {"ready": True} and len(outputs) == 1 + len(requests)
             # Neither model is told the language, even by a request that names one: Whisper
             # detects it from the audio, so English stays English, and Qwen3-ASR per word.
-            for n, response in enumerate(outputs[1:]):
-                if n % 4 == 0:
-                    assert response == {"text": expected}, (family, variant, response)
-                elif n % 4 == 3:  # Qwen looped without its penalty, so it gets another try with it
-                    assert family != "qwen3ASR" or response == {"text": "penalized"}, (variant, response)
-                else:
-                    assert "error" in response, (family, variant, response)
+            for (request, answer), response in zip(expected, outputs[1:]):
+                if answer == "error":
+                    assert "error" in response, (family, variant, request, response)
+                elif answer is not None:
+                    assert response == {"text": answer}, (family, variant, request, response)
             assert result.stderr.splitlines() == ["release"] * (1 + len(requests))
     print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, used Qwen's "
-          "repetition penalty only after a loop, gave it personal words only through a context parameter it names, "
+          "repetition penalty only after a loop, stopped Qwen's first reading at 30 tokens a second and read again "
+          "when it used them all, gave it personal words only through a context parameter it names, "
           "and cleared cache after load, transcription, parse errors and inference errors")
 
 

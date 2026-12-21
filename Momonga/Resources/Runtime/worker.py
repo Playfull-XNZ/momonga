@@ -1,4 +1,4 @@
-import sys, json, os, contextlib, inspect, zlib
+import sys, json, os, contextlib, inspect, zlib, wave
 
 # Reserve a dedicated protocol stream on a duplicated stdout FD and redirect
 # POSIX FD 1 -> FD 2 so native C++/Metal/Rust library output cannot corrupt JSON framing.
@@ -49,14 +49,36 @@ def _loops(text):
     data = text.encode()
     return len(data) > 3 * len(zlib.compress(data))
 
+# A loop runs until the reading's token cap, 50 a second of audio by default: 40 to 60 seconds for
+# half a minute on an M4. The first reading stops at 30 a second, 64 at least. Speech read fast stays
+# below that in every language Qwen3-ASR knows: Greek came to 23 a second, Hindi to 21, the others to
+# 11 at most, and Chinese, Cantonese and English to 7. A reading that used up its cap is read again,
+# as a loop is, so faster speech still comes back whole.
+FIRST_TOKENS_PER_SECOND, FIRST_TOKENS_MIN = 30, 64
+_reading = {"counted": False, "full": False}
+
+def _first_cap(audio):
+    """The first reading's token cap, or None to keep the package's own."""
+    if not _reading["counted"]:
+        return None
+    try:
+        with wave.open(audio, "rb") as f:
+            seconds = f.getnframes() / f.getframerate()
+    except Exception:
+        return None
+    return max(FIRST_TOKENS_MIN, int(FIRST_TOKENS_PER_SECOND * seconds))
+
 def _hear(audio, **options):
     """Qwen's text for a recording. By default the package holds back every word of the last 100
     tokens. That drops the punctuation and swaps a repeated word for a homophone, more so in longer
     recordings. Without it the model now and then loops, and only then is the default used."""
-    for penalty in ({"repetition_penalty": 1.0}, {}):
-        res = model.transcribe(audio, **penalty, **options)
+    cap = _first_cap(audio)
+    first = {"repetition_penalty": 1.0, **({"max_tokens": cap} if cap else {})}
+    for settings in (first, {}):
+        _reading["full"] = False
+        res = model.transcribe(audio, **settings, **options)
         text = getattr(res, "text", str(res))
-        if not _loops(text):
+        if not _loops(text) and not _reading["full"]:
             break
     return text
 
@@ -121,6 +143,21 @@ if family == "qwen3ASR":
             # qwen3-asr-mlx 0.1.0 had no `context`, and sending it failed every request (0.2.0 added
             # it). Decide once, so the personal words reach Qwen only through a parameter it names.
             qwen_context = _names_keyword(model.transcribe, "context")
+        # Whether a reading used up its cap: the package's generate() returns at most max_tokens.
+        # Without this count the first reading keeps the package's cap, so nothing is cut short.
+        try:
+            import qwen3_asr_mlx.model as qwen_model
+            _generate = qwen_model.generate
+
+            def _counted(*args, **kwargs):
+                tokens = _generate(*args, **kwargs)
+                _reading["full"] = "max_tokens" in kwargs and len(tokens) >= kwargs["max_tokens"]
+                return tokens
+
+            qwen_model.generate = _counted
+            _reading["counted"] = True
+        except Exception:
+            pass
     except Exception as e:
         emit({"error": f"Failed to load local model: {e}"})
         sys.exit(1)
