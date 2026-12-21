@@ -26,6 +26,7 @@ enum UIProperties {
     await microphoneNotifications()
     await diagnosticFeedback()
     await languageSwitch()
+    await keyLinks()
     renderedControls()
     glassSlider()
     appearanceIcon()
@@ -588,6 +589,150 @@ enum UIProperties {
         precondition(old.count > 5, "\(page): too little text to compare")
         let stale = switched[language]!.intersection(old)
         precondition(stale.isEmpty, "\(page) kept \(stale.sorted()) after switching to \(language.rawValue)")
+      }
+    }
+  }
+
+  /// 获取密钥: the key row of every cloud service that takes a key links to the page where that
+  /// service hands out keys, and no other key row links anywhere. The sections are read the way
+  /// VoiceOver reads them. The link sits under the title in the accent colour, on one line and clear
+  /// of the field, from the narrowest card the window allows to the widest.
+  @MainActor private static func keyLinks() async {
+    print("UI: key links")
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    let keychain = KeychainStore.testRead, locales = AppleSpeechModelManager.testLocales
+    // The sections read stand-ins instead of this Mac's secrets and language packs. Dictation stays
+    // off, so nothing asks a server for models.
+    KeychainStore.testRead = { _ in .notFound }
+    AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us"])
+    let enhanced = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+    _ = NSApp.perform(enhanced, with: NSNumber(value: true), with: "AXEnhancedUserInterface" as NSString)
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+      _ = NSApp.perform(enhanced, with: NSNumber(value: false), with: "AXEnhancedUserInterface" as NSString)
+      KeychainStore.testRead = keychain
+      AppleSpeechModelManager.testLocales = locales
+      L10n.shared.apply(preference: saved)
+      try? FileManager.default.removeItem(at: home)
+    }
+    let coordinator = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: {
+      preconditionFailure("Key rows never deploy")
+    }))
+
+    // A borderless window that is never ordered in, sized to the view.
+    func mount(_ view: some View, width: CGFloat, dark: Bool = false) async -> (NSWindow, NSView) {
+      let host = NSHostingView(rootView: view.frame(width: width).defaultAppStorage(TestDefaults.standard))
+      let size = host.fittingSize
+      let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                            backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      host.frame = NSRect(origin: .zero, size: size)
+      window.contentView = host
+      host.layoutSubtreeIfNeeded()
+      try? await Task.sleep(for: .milliseconds(100))
+      host.layoutSubtreeIfNeeded()
+      return (window, host)
+    }
+    func links(in view: some View) async -> [RowLink] {
+      let (window, host) = await mount(view, width: Metrics.column)
+      defer {
+        window.contentView = nil
+        window.close()
+      }
+      var found: [RowLink] = []
+      func visit(_ element: Any, depth: Int) {
+        guard depth < 80, let node = element as? NSObject else { return }
+        func call(_ name: String) -> Any? {
+          let selector = NSSelectorFromString(name)
+          return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+        }
+        if call("accessibilityRole") as? String == NSAccessibility.Role.link.rawValue,
+           let title = call("accessibilityLabel") as? String, let url = call("accessibilityURL") as? URL {
+          found.append(RowLink(title: title, url: url))
+        }
+        for child in call("accessibilityChildren") as? [Any] ?? [] { visit(child, depth: depth + 1) }
+      }
+      visit(host, depth: 0)
+      return found
+    }
+    // Where the accent colour is drawn left of `columnEnd`, in points from the top left.
+    func accentInk(_ host: NSView, columnEnd: CGFloat) -> CGRect? {
+      let size = host.bounds.size
+      let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+      bitmap.size = size
+      host.cacheDisplay(in: host.bounds, to: bitmap)
+      let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB)!.hueComponent
+      var ink: CGRect?
+      for y in 0..<bitmap.pixelsHigh {
+        for x in 0..<Int(columnEnd * 2) {
+          guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.5,
+                color.saturationComponent > 0.5, color.brightnessComponent > 0.35,
+                abs(color.hueComponent - accent) < 0.05 else { continue }
+          let pixel = CGRect(x: CGFloat(x) / 2, y: CGFloat(y) / 2, width: 0.5, height: 0.5)
+          ink = ink?.union(pixel) ?? pixel
+        }
+      }
+      return ink
+    }
+
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      let getKey = L("获取密钥", "Get API Key")
+      func keyRowLinks(_ shown: [RowLink]) -> [RowLink] { shown.filter { $0.title == getKey } }
+      for choice in ServiceChoice.engines {
+        for mode in DoubaoAuthMode.allCases where mode == .apiKey || choice.id == "doubao" {
+          var s = AppSettings()
+          s.chooseEngine(choice.id)
+          s.doubaoAuthMode = mode
+          coordinator.settings = s
+          // Doubao's App Key and Access Key (高级 › 认证方式) come from another page.
+          let linked = choice.group == .cloud && choice.fields.contains(.apiKey) && mode == .apiKey
+          let shown = await links(in: RecognitionSection(coordinator: coordinator, endpoint: EndpointDraft()))
+          precondition(keyRowLinks(shown) == (linked ? [RowLink(title: getKey, url: choice.keyPageURL!)] : []),
+                       "\(choice.id) \(mode.rawValue): \(shown)")
+        }
+      }
+      for choice in ServiceChoice.polishServices {
+        var s = AppSettings()
+        s.polishMode = .smart
+        s.choosePolishService(choice.id)
+        coordinator.settings = s
+        let linked = choice.group == .cloud && choice.fields.contains(.apiKey)
+        let shown = await links(in: PolishSection(coordinator: coordinator, endpoint: EndpointDraft()))
+        precondition(keyRowLinks(shown) == (linked ? [RowLink(title: getKey, url: choice.keyPageURL!)] : []),
+                     "\(choice.id): \(shown)")
+      }
+
+      // The narrowest card is the 780 pt minimum window beside 2.0's 204 pt sidebar.
+      let page = URL(string: "https://example.test/keys")!
+      let narrowest = 780 - 204 - 1 - 2 * Metrics.pageHorizontal
+      for dark in [false, true] {
+        var linkedHeights: Set<CGFloat> = []
+        for width in [narrowest, Metrics.column] {
+          let field = width - Metrics.rowInset - Metrics.fieldWidth
+          for keyPage in [page, nil] {
+            let row = KeyRow(title: L("密钥", "API Key"), account: .dashscopeApiKey, keyPage: keyPage)
+            precondition(row.link == keyPage.map { RowLink(title: getKey, url: $0) })
+            let (window, host) = await mount(row, width: width, dark: dark)
+            let ink = accentInk(host, columnEnd: field)
+            let height = host.bounds.height
+            window.contentView = nil
+            window.close()
+            guard keyPage != nil else {
+              precondition(ink == nil, "A key row without a page draws no link")
+              continue
+            }
+            linkedHeights.insert(height)
+            guard let ink else { preconditionFailure("\(language.rawValue) \(dark) \(width): no link in the accent colour") }
+            // Under the title, one line high, starting at the title's edge and ending before the field.
+            precondition(ink.minY > height / 2 && ink.height < 15 && ink.minX < Metrics.rowInset + 4
+                         && ink.maxX < field - 16, "\(language.rawValue) \(dark) \(width): \(ink) in \(host.bounds)")
+          }
+        }
+        precondition(linkedHeights.count == 1, "The key row grows at the minimum width: \(linkedHeights)")
       }
     }
   }
