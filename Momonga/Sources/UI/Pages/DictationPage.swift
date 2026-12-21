@@ -122,6 +122,8 @@ extension DictationCoordinator {
 
 /// The line under the dictation switch: what is true now and at most one next step. Microphone
 /// access comes first, then a start key another app holds, then what recognition or polish needs.
+/// The line says what is missing and its button names the step, so the two never repeat a verb.
+/// The sidebar, which has no button, names the step itself (`DictationReadiness.message`).
 struct DictationStatus: Equatable {
   enum Step: Equatable { case allowMicrophone, microphoneSettings, show(DictationAnchor), download, signIn, loginItems }
 
@@ -148,14 +150,14 @@ struct DictationStatus: Equatable {
     switch microphone {
     case .authorized: break
     case .notDetermined:
-      return DictationStatus(tone: .attention, text: L("允许使用麦克风", "Allow Microphone"),
+      return DictationStatus(tone: .attention, text: L("需要麦克风权限", "Microphone access needed"),
                              step: .allowMicrophone, stepTitle: L("允许", "Allow"))
     default:
-      return DictationStatus(tone: .attention, text: L("允许使用麦克风", "Allow Microphone"),
+      return DictationStatus(tone: .attention, text: L("麦克风权限已关闭", "Microphone access is off"),
                              step: .microphoneSettings, stepTitle: L("打开系统设置", "Open System Settings"))
     }
     if keyInUse {
-      return DictationStatus(tone: .attention, text: L("\(key) 已被其他应用占用", "\(key) Is Used by Another App"),
+      return DictationStatus(tone: .attention, text: L("\(key) 已被其他应用占用", "\(key) is used by another app"),
                              step: .show(.shortcuts), stepTitle: L("更换", "Change"))
     }
     switch readiness {
@@ -163,18 +165,16 @@ struct DictationStatus: Equatable {
     case .downloading:
       return DictationStatus(tone: .working, text: readiness.message)
     case .needsKey(let area):
-      return DictationStatus(tone: .attention, text: readiness.message,
+      return DictationStatus(tone: .attention, text: statement(readiness),
                              step: .show(area == .recognition ? .recognition : .polish), stepTitle: L("填写", "Enter Key"))
     case .needsSignIn:
-      return DictationStatus(tone: .attention, text: readiness.message, step: .signIn,
+      return DictationStatus(tone: .attention, text: statement(readiness), step: .signIn,
                              stepTitle: L("使用 ChatGPT 继续", "Continue with ChatGPT"))
-    case .needsDownload(let size):
-      // No size means Apple's language pack is missing, so the local model's total doesn't apply.
-      let text = size.map { download ?? $0 }.map { L("下载模型（\($0)）", "Download Model (\($0))") }
-        ?? readiness.message
-      return DictationStatus(tone: .attention, text: text, step: .download, stepTitle: L("下载", "Download"))
+    case .needsDownload:
+      return DictationStatus(tone: .attention, text: statement(readiness, download: download), step: .download,
+                             stepTitle: L("下载", "Download"))
     case .unsupported:
-      return DictationStatus(tone: .attention, text: readiness.message, step: .show(.recognition),
+      return DictationStatus(tone: .attention, text: statement(readiness), step: .show(.recognition),
                              stepTitle: L("更换", "Change"))
     }
     if residency {
@@ -191,6 +191,20 @@ struct DictationStatus: Equatable {
       }
     }
     return DictationStatus(tone: .ok, text: hint(key: key, trigger: trigger))
+  }
+
+  /// What recognition or polish is missing, said as a fact. `download` is what a local model
+  /// still needs; without a size, Apple's language pack is missing, so no model size applies.
+  static func statement(_ readiness: DictationReadiness, download: String? = nil) -> String {
+    switch readiness {
+    case .needsKey(.recognition): return L("需要语音识别密钥", "Speech key needed")
+    case .needsKey(.polish): return L("需要 AI 整理密钥", "Polish key needed")
+    case .needsSignIn: return L("需要登录 ChatGPT", "ChatGPT sign-in needed")
+    case .needsDownload(let size?): return L("需要本机模型（\(download ?? size)）", "On-device model needed (\(download ?? size))")
+    case .needsDownload(nil): return L("需要语言包", "Language pack needed")
+    case .unsupported: return L("本机不支持所选引擎", "This Mac can't run the chosen engine")
+    case .ready, .downloading: return readiness.message
+    }
   }
 
   static func hint(key: String, trigger: TriggerMode) -> String {

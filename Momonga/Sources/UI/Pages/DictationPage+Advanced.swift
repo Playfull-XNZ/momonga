@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 高级 on the dictation page: how text is inserted, the result overlay, engine options,
-/// local models, polish options and ways to try the setup.
+/// local models, polish options and a field to try dictation in.
 struct DictationAdvanced: View {
   @ObservedObject var coordinator: DictationCoordinator
   let speech: EndpointDraft
@@ -31,7 +31,6 @@ private struct InsertOptions: View {
   var body: some View {
     let s = coordinator.settings
     let streaming = coordinator.effectiveEngine.isStreaming
-    let live = streaming && s.inlineLivePreview
     FormSection(L("填入与浮窗", "Inserting and Overlay")) {
       Card {
         if streaming {
@@ -43,19 +42,6 @@ private struct InsertOptions: View {
                     detail: L("当前引擎说完才出文字", "This engine returns text when you finish"),
                     isOn: .constant(false))
             .disabled(true)
-        }
-        RowDivider()
-        FieldRow(title: L("切换输入法", "Switch Input Method"),
-                 detail: live ? L("实时显示时按下即切换", "Switches on press while live text is on") : nil,
-                 controlWidth: 160) {
-          Picker(L("切换输入法", "Switch Input Method"), selection: Binding(
-            get: { live ? .switchFirst : coordinator.settings.switchTiming },
-            set: { timing in coordinator.updateSettings { $0.switchTiming = timing } }
-          )) {
-            ForEach(SwitchTiming.allCases) { Text($0.title).tag($0) }
-          }
-          .labelsHidden()
-          .disabled(live)
         }
         RowDivider()
         ToggleRow(title: L("填入失败时自动拷贝", "Copy When Inserting Fails"),
@@ -227,7 +213,7 @@ private struct RecognitionOptions: View {
 
   private func runTest() {
     result = nil
-    probe.run(.speech, draft: endpoint, store: coordinator) { snap -> Result<String, Error> in
+    probe.run(draft: endpoint, store: coordinator) { snap -> Result<String, Error> in
       switch snap.asrProvider {
       case .doubao: return await DoubaoASRSession.testConnection(settings: snap)
       case .dashscopeRealtime: return await DashScopeRealtimeASRSession.testConnection(settings: snap)
@@ -245,16 +231,14 @@ private struct RecognitionOptions: View {
 
 // MARK: - Local models
 
-/// Every model Momonga can run on this Mac: choose one that is here, download or delete any,
-/// and how long an idle model stays in memory. Releasing memory never deletes files.
+/// Every model Momonga can run on this Mac: choose one that is here, download or delete any.
+/// A loaded model leaves memory after five idle minutes; its files stay.
 private struct LocalModelOptions: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var models = QwenLocalModelManager.shared
   @State private var pendingDelete: QwenModelOption?
 
   private var busy: Bool { coordinator.isRecording || coordinator.isProcessing }
-
-  private static let idleMinutes = [1, 5, 15, 30, 60, 0]
 
   var body: some View {
     let s = coordinator.settings
@@ -283,23 +267,6 @@ private struct LocalModelOptions: View {
             onUninstall: { pendingDelete = option }
           )
         }
-        RowDivider()
-        FieldRow(title: L("空闲释放内存", "Free Memory When Idle"),
-                 detail: L("只释放内存，不删除模型文件", "Frees memory only. Model files stay."),
-                 controlWidth: 130) {
-          Picker(L("空闲释放内存", "Free Memory When Idle"), selection: coordinator.binding(\.qwenIdleUnloadMinutes)) {
-            ForEach(Self.idleChoices(current: s.qwenIdleUnloadMinutes), id: \.self) { Text(Self.idleTitle($0)).tag($0) }
-          }
-          .labelsHidden()
-        }
-        if models.workerLoaded {
-          RowDivider()
-          SettingRow(title: L("模型在内存中", "Model Is in Memory")) {
-            Button(L("立即释放", "Free Now")) { QwenMLXWorkerManager.shared.unloadNow() }
-              .controlSize(.small)
-              .disabled(busy)
-          }
-        }
       }
     }
     .onAppear { models.refresh() }
@@ -323,28 +290,14 @@ private struct LocalModelOptions: View {
     let size = QwenLocalModelManager.formatBytes(models.totalDiskBytes)
     return L("本机模型共占用 \(size)", "On-device models use \(size)")
   }
-
-  private static func idleChoices(current: Int) -> [Int] {
-    idleMinutes.contains(current) ? idleMinutes : [current] + idleMinutes
-  }
-
-  private static func idleTitle(_ minutes: Int) -> String {
-    switch minutes {
-    case 0: return L("永不", "Never")
-    case 60: return L("1 小时", "1 hour")
-    default: return L("\(minutes) 分钟", minutes == 1 ? "1 minute" : "\(minutes) minutes")
-    }
-  }
 }
 
 // MARK: - Try it
 
-/// 试用听写: a field to dictate into, and a test that inserts a sample sentence through the
-/// input method.
+/// 试用听写: a field to dictate into.
 private struct TryDictation: View {
   @ObservedObject var coordinator: DictationCoordinator
   @State private var practice = ""
-  @FocusState private var focused: Bool
 
   var body: some View {
     FormSection(L("试用听写", "Try Dictation")) {
@@ -356,21 +309,11 @@ private struct TryDictation: View {
             .textFieldStyle(.plain)
             .font(.system(size: 13.5))
             .lineLimit(1...4)
-            .focused($focused)
           if !practice.isEmpty {
             IconButton(symbol: "xmark.circle.fill", help: L("清空", "Clear"), tint: Color.secondary.opacity(0.6)) {
               practice = ""
             }
           }
-          Button(L("测试填入", "Test Inserting")) {
-            focused = true
-            Task {
-              try? await Task.sleep(for: .milliseconds(150))
-              coordinator.triggerQuickInsertTest()
-            }
-          }
-          .controlSize(.small)
-          .help(L("用小飞鼠输入法在这里填入一句测试文字", "Inserts a test sentence here with the Momonga input method"))
         }
         .padding(.horizontal, Metrics.rowInset)
         .padding(.vertical, 10)

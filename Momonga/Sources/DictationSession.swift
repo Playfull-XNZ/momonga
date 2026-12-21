@@ -169,8 +169,6 @@ extension DictationCoordinator {
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
     retryCommitTask = nil
-    quickInsertTestTask?.cancel()
-    quickInsertTestTask = nil
 
     // Reject Secure Event Input synchronously before sound, mic capture, or ASR.
     imkBridge.secureInput.begin()
@@ -281,8 +279,7 @@ extension DictationCoordinator {
       self.announce(standIn, preference: currentSettings.audioInputPreference)
 
       // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
-      let wantsInlineLive = currentSettings.inlineLivePreview && currentSettings.asrProvider.isStreaming
-      let switchNow = wantsInlineLive || (currentSettings.switchTiming == .switchFirst)
+      let wantsInlineLive = currentSettings.showsLiveText
       let asr = self.makeASRSession(for: currentSettings)
       self.observePartials(asr, recording: id, inline: wantsInlineLive)
       asr.onError = { [weak weakSelf = self] error in
@@ -311,7 +308,8 @@ extension DictationCoordinator {
           return error
         }
       }()
-      let prep = await self.prepareWithColdBoot(switchNow: switchNow, expectedPID: originalPID) {
+      // The input method switches now only for live text; otherwise when the text goes in.
+      let prep = await self.prepareWithColdBoot(switchNow: wantsInlineLive, expectedPID: originalPID) {
         self.sessionToken == id && !self.sessionWorkspaceSwitched
       }
       guard self.sessionToken == id, !Task.isCancelled,
@@ -766,8 +764,6 @@ extension DictationCoordinator {
     activeProcessingTask = nil
     retryCommitTask?.cancel()
     retryCommitTask = nil
-    quickInsertTestTask?.cancel()
-    quickInsertTestTask = nil
     audioGate.reset()
     inlineMarkedActive = false
     lastInlineMarkedText = ""
@@ -831,21 +827,31 @@ extension DictationCoordinator {
     stopSafetyTimers()
     let id = sessionToken
     lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime
-    // 3-minute hard limit prevents runaway cloud billing or unbounded RAM growth
-    maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
+    // Each engine has a limit it can take; the bubble counts down its last minute.
+    let limit = RecordingLimit.duration(for: settingsAtStart ?? settings)
+    hud.showRecordingWindow(DateInterval(start: Date(), duration: limit))
+    maxDurationTimer = Timer.scheduledTimer(withTimeInterval: limit, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, self.sessionToken == id, self.isRecordingSessionActive else { return }
-        self.stopAndCommitSession()
+        self.stopByItself(RecordingLimit.reached(limit))
       }
     }
     // Non-streaming providers only return text after finish, including quiet speech.
     silenceWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, self.sessionToken == id, self.shortcutSession.handsFree,
-              ProcessInfo.processInfo.systemUptime - self.lastVoiceActivityUptime >= 30 else { return }
-        self.stopAndCommitSession()
+              ProcessInfo.processInfo.systemUptime - self.lastVoiceActivityUptime >= RecordingLimit.silence else { return }
+        self.stopByItself(RecordingLimit.silenced)
       }
     }
+  }
+
+  /// Ends a recording that reached its limit or went quiet, keeps what was said like a stop by
+  /// hand, and says why in the bubble, also for a moment after the text has gone in.
+  private func stopByItself(_ reason: String) {
+    stopAndCommitSession()
+    guard isProcessing else { return }
+    hud.showNotice(reason, seconds: 5, outlasting: true)
   }
 
   private func stopSafetyTimers() {
@@ -853,5 +859,6 @@ extension DictationCoordinator {
     maxDurationTimer = nil
     silenceWatchTimer?.invalidate()
     silenceWatchTimer = nil
+    hud.showRecordingWindow(nil)
   }
 }

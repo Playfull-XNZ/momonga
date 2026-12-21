@@ -12,9 +12,6 @@ final class DictationCoordinator: ObservableObject {
   @Published var settings: AppSettings {
     didSet {
       if oldValue.personalTerms != settings.personalTerms { profileSync.localChange() }
-      if oldValue.qwenIdleUnloadMinutes != settings.qwenIdleUnloadMinutes {
-        QwenMLXWorkerManager.shared.setIdleMinutes(settings.qwenIdleUnloadMinutes)
-      }
     }
   }
   @Published var history: [DictationRecord]
@@ -160,7 +157,6 @@ final class DictationCoordinator: ObservableObject {
   var activeStartTask: Task<StartSessionOutcome, Never>?
   var activeProcessingTask: Task<Void, Never>?
   var retryCommitTask: Task<Void, Never>?
-  var quickInsertTestTask: Task<Void, Never>?
   var inFlightProcessingASR: ASRSession?
   var inFlightPrep: IMKPrepareResult?
   var maxDurationTimer: Timer?
@@ -203,7 +199,7 @@ final class DictationCoordinator: ObservableObject {
 
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
-      quickInsertTestTask != nil || fallback != nil || applyingConfiguration ||
+      fallback != nil || applyingConfiguration ||
       termWriter != nil || appearanceSave != nil || inputSaver != nil || capturingShortcut
   }
 
@@ -877,46 +873,6 @@ final class DictationCoordinator: ObservableObject {
     return res.error
   }
 
-  func triggerQuickInsertTest() {
-    guard !applyingConfiguration, !isRecordingSessionActive, !isProcessing,
-          retryCommitTask == nil, quickInsertTestTask == nil else { return }
-    if fallback != nil { dismissFallbackAndHideHUD() }
-    quickInsertTestTask = Task { [weak self] in
-      defer { self?.quickInsertTestTask = nil }
-      guard let self else { return }
-      let prep = await self.imkBridge.prepare(switchNow: true)
-      guard !Task.isCancelled, !self.isRecordingSessionActive else {
-        self.imkBridge.restore(prep)
-        return
-      }
-      let testText = L("这是一次小飞鼠语音输入测试。", "This is a Momonga voice input test.")
-      if !prep.ok {
-        self.hud.showFallback(
-          text: L("无法定位输入光标，请先点击任意输入框后再测试。", "No text cursor found. Click any text field and try again."),
-          title: Self.friendlyFailureTitle(for: prep.reason),
-          isError: true,
-          placement: self.settings.hudScreenPlacement,
-          autoDismissSeconds: 3.5
-        )
-        return
-      }
-      let res = await self.imkBridge.commit(text: testText, prep: prep)
-      guard !Task.isCancelled, !self.isRecordingSessionActive else { return }
-      if res.ok {
-        self.dismissFallbackAndHideHUD()
-      } else {
-        self.hud.showFallback(
-          text: res.reason == "insert_unconfirmed" ? testText :
-            L("测试文本未能自动填入，请确认当前光标位于可编辑输入框中。", "Could not insert the test text. Make sure the cursor is inside an editable field."),
-          title: Self.friendlyFailureTitle(for: res.reason),
-          isError: true,
-          placement: self.settings.hudScreenPlacement,
-          autoDismissSeconds: 3.5
-        )
-      }
-    }
-  }
-
   /// Give ordinary activation 120 ms to succeed before asking Workspace to open the app.
   static func activateRetryTarget(
     activate: () -> Void, frontmost: () -> Bool, valid: () -> Bool, reopen: @MainActor () async -> Void,
@@ -1487,7 +1443,8 @@ final class DictationCoordinator: ObservableObject {
     if settings.keepTranscriptAfterSwitch, switched || unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
-      hud.hide()
+      // Why a recording stopped by itself stays for a moment after the text has gone in.
+      hud.hide(keepingNotice: true)
     }
   }
 
@@ -1542,17 +1499,6 @@ final class DictationCoordinator: ObservableObject {
     case "interrupted": return L("听写被打断，可复制下方文字", "Dictation interrupted · Copy the text below")
     default: return copied ? L("未能填入，已复制", "Couldn't insert · Copied")
                            : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
-    }
-  }
-
-  static func friendlyFailureTitle(for reason: String?) -> String {
-    switch reason {
-    case "insert_unconfirmed": return L("请检查原输入框，确认是否已填入", "Check the original field for your text")
-    case "non_editable": return L("当前位置不可输入", "Field Not Editable")
-    case "no_client": return L("未找到输入光标", "No Text Cursor")
-    case "bridge_timeout": return L("小飞鼠暂未响应", "Momonga Not Responding")
-    case "secure_input": return L("安全输入保护", "Secure Input Active")
-    default: return L("未能自动填入", "Unable to Insert")
     }
   }
 }

@@ -440,7 +440,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   /// The window opens on the input page, which leads with the input method's status.
   private static let firstPage = StudioPage.input
   private static let defaultWindowSize = NSSize(width: 980, height: 680)
-  private static let minWindowSize = NSSize(width: 780, height: 540)
+  private static let minWindowSize = Metrics.minWindowSize
 
   private func makeWindow() -> NSWindow {
     let initialSize = Self.defaultWindowSize

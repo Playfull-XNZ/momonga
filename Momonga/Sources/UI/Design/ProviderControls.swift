@@ -48,11 +48,10 @@ protocol EndpointSettings: AnyObject {
 
 extension DictationCoordinator: EndpointSettings {}
 
-// A settings change can arrive after a test has already started on the new URL.
-// Keep the tested URL even after completion to preserve that result.
+// Tests the speech service. A settings change can arrive after a test has already started on the
+// new URL. Keep the tested URL even after completion to preserve that result.
 @MainActor @Observable
 final class EndpointProbe {
-  enum Kind { case speech, polish }
   private(set) var url: String?
   private(set) var task: Task<Void, Never>?
   var running: Bool { task != nil }
@@ -78,14 +77,14 @@ final class EndpointProbe {
     return true
   }
 
-  func run<Result>(_ kind: Kind, draft: EndpointDraft, store: EndpointSettings,
+  func run<Result>(draft: EndpointDraft, store: EndpointSettings,
                    operation: @escaping @MainActor (AppSettings) async -> Result,
                    completion: @escaping @MainActor (Result) -> Void) {
     SecretFieldFlusher.flushAll()
     draft.flush(store)
     cancel()
     let snapshot = store.settings
-    url = kind == .speech ? Self.speechURL(snapshot) : snapshot.llmBaseURL
+    url = Self.speechURL(snapshot)
     task = Task { [weak self] in
       guard !Task.isCancelled else { return }
       let result = await operation(snapshot)

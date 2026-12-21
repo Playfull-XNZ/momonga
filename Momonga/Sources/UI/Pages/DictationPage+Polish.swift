@@ -341,7 +341,7 @@ final class OllamaModels {
 
 // MARK: - 高级: polish
 
-/// Polish options most people never change, and a way to try the current setup.
+/// Polish options most people never change. The section shows only when one applies.
 struct PolishOptions: View {
   @ObservedObject var coordinator: DictationCoordinator
   let endpoint: EndpointDraft
@@ -350,116 +350,24 @@ struct PolishOptions: View {
     let s = coordinator.settings
     let preset = s.llmProvider
     let chatGPT = preset == .openai && s.openAIAuthMode == .chatGPTOAuth
-    if s.polishMode != .raw && preset != .asrBuiltIn {
+    let adapts = s.polishMode != .custom
+    let address = ![LLMProviderPreset.custom, .ollama, .appleIntelligence].contains(preset) && !chatGPT
+    if s.polishMode != .raw && preset != .asrBuiltIn && (adapts || address) {
       FormSection(L("AI 整理", "AI Polish")) {
         Card {
-          if s.polishMode != .custom {
+          if adapts {
             ToggleRow(title: L("按应用调整风格", "Adapt to the App"),
                       detail: L("聊天应用省略句末句号，代码编辑器保留半角符号", "Drops final periods in chat apps and keeps ASCII punctuation in code editors"),
                       isOn: coordinator.binding(\.contextAwarePolish))
-            RowDivider()
           }
-          if ![LLMProviderPreset.custom, .ollama, .appleIntelligence].contains(preset) && !chatGPT {
+          if adapts && address { RowDivider() }
+          if address {
             EndpointRow(target: .polish(preset, s.polishMode), draft: endpoint, coordinator: coordinator,
                         title: L("接口地址", "Base URL"), detail: L("留空使用默认地址", "Leave empty for the default"),
                         placeholder: preset.defaultBaseURL)
-            RowDivider()
           }
-          if !chatGPT {
-            FieldRow(title: L("温度", "Temperature"), detail: L("越低越贴近原话", "Lower stays closer to what you said")) {
-              HStack(spacing: 12) {
-                Slider(value: Binding(
-                  get: { coordinator.settings.llmTemperature },
-                  set: { value in coordinator.updateSettings { $0.llmTemperature = (value * 20).rounded() / 20 } }
-                ), in: 0...1)
-                .controlSize(.small)
-                Text(s.llmTemperature, format: .number.precision(.fractionLength(2)))
-                  .font(.system(size: 12.5, weight: .medium))
-                  .monospacedDigit()
-                  .foregroundStyle(.secondary)
-                  .frame(width: 34, alignment: .trailing)
-              }
-            }
-            RowDivider()
-          }
-          PolishTester(coordinator: coordinator, endpoint: endpoint)
         }
       }
-    }
-  }
-}
-
-/// 整理效果测试: polish a sample sentence with the current mode, service and prompt.
-private struct PolishTester: View {
-  @ObservedObject var coordinator: DictationCoordinator
-  let endpoint: EndpointDraft
-  @State private var input = L(
-    "呃 那个我觉得今天这个会议讨论的方案 就是说 能不能先做个简单版本试试看",
-    "Um so I think for today's meeting proposal, like, can we start with a simpler prototype first"
-  )
-  @State private var output: String?
-  @State private var note: String?
-  @State private var probe = EndpointProbe()
-  @FocusState private var editorFocused: Bool
-
-  var body: some View {
-    let settings = coordinator.settings
-    VStack(alignment: .leading, spacing: 10) {
-      Text(L("整理效果测试", "Try AI Polish")).font(.rowTitle)
-      TextEditor(text: $input)
-        .font(.system(size: 13))
-        .lineSpacing(3)
-        .scrollContentBackground(.hidden)
-        .focused($editorFocused)
-        .frame(height: 52)
-        .padding(6)
-        .editorChrome(focused: editorFocused)
-      if let output {
-        Text(output)
-          .font(.system(size: 13))
-          .lineSpacing(3)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-      HStack(spacing: 10) {
-        if let note { ResultLine(ok: false, text: note) }
-        Spacer(minLength: 8)
-        if probe.running { ProgressView().controlSize(.small) }
-        Button(L("整理", "Polish")) { run() }
-          .controlSize(.small)
-          .disabled(probe.running || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-      }
-    }
-    .padding(Metrics.rowInset)
-    .onChange(of: settings.polishMode) { _, _ in reset() }
-    .onChange(of: settings.llmProvider) { _, _ in reset() }
-    .onChange(of: settings.llmModel) { _, _ in reset() }
-    .onChange(of: settings.openAIAuthMode) { _, _ in reset() }
-    .onChange(of: settings.llmBaseURL) { _, value in
-      if probe.changed(to: value) { reset() }
-    }
-    .onChange(of: settings.dictationEnabled) { _, enabled in
-      if !enabled { reset() }
-    }
-    .onDisappear { reset() }
-  }
-
-  private func reset() {
-    probe.cancel()
-    output = nil
-    note = nil
-  }
-
-  private func run() {
-    reset()
-    let text = input
-    let consent = coordinator.requestConsent
-    probe.run(.polish, draft: endpoint, store: coordinator) { settings in
-      await AIPolishService.polish(rawText: text, settings: settings, consent: consent)
-    } completion: { result in
-      output = result.error == nil ? result.text : nil
-      note = result.error
     }
   }
 }

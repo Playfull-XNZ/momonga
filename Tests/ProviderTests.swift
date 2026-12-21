@@ -13,6 +13,7 @@ enum ProviderTests {
     verifyCatalog()
     try await verifyDashScope()
     verifyReadiness()
+    verifyRecordingLimits()
     try await AudioLifecycleTests.run()
     verifyPCMLayouts()
     verifyDelivery()
@@ -76,16 +77,22 @@ enum ProviderTests {
 
   /// Requests reach the service in a form it accepts, local network services included.
   static func verifyAuditFixes() async throws {
-    // Reasoning models reject a custom temperature on any service that relays them.
+    // Reasoning models reject a custom temperature on any service that relays them. Every other
+    // model gets the one fixed temperature, whatever an earlier version saved in the settings or
+    // in a polish mode's profile.
+    precondition(AIPolishService.temperature == 0.2)
     let chat = ServiceEndpoint("https://example.test/v1/chat/completions")!
+    let saved = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"llmTemperature":0.9,"polishMode":"smart","llmProvider":"deepseek","polishModeProfiles":{"light":{"llmProvider":"openrouter","llmTemperature":1.5}}}"#.utf8))
     for (provider, model, sendsTemperature) in [(LLMProviderPreset.custom, "gpt-5-mini", false), (.openrouter, "openai/o4-mini", false),
                                                 (.openrouter, "openai/gpt-5", false), (.openai, "o3", false),
                                                 (.openrouter, "anthropic/claude-sonnet-4", true), (.deepseek, "deepseek-chat", true)] {
-      var s = AppSettings()
+      var s = saved
+      if provider == .openrouter { s.switchPolishMode(to: .light) }
+      precondition(s.llmProvider == (provider == .openrouter ? .openrouter : .deepseek))
       s.llmProvider = provider
       let request = AIPolishService.completionRequest(endpoint: chat, settings: s, model: model, systemPrompt: "s", text: "t", apiKey: "")!
       let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-      precondition((body["temperature"] != nil) == sendsTemperature, "\(provider) \(model)")
+      precondition((body["temperature"] as? Double) == (sendsTemperature ? 0.2 : nil), "\(provider) \(model)")
     }
 
     // Plain http and ws reach this Mac and the local network, never the internet. The local network
@@ -483,6 +490,70 @@ enum ProviderTests {
     precondition(notice?.text != R.ready.message)
     owner.settings.dictationEnabled = false
     precondition(SidebarNotice.dictation(owner) == nil, "Dictation that is off is not a problem")
+  }
+
+  /// Each engine gets the longest recording it can take. What decides is what runs: the engine,
+  /// and for a service that receives the whole recording, how it is sent and the model, never
+  /// which entry of the menu it came from.
+  private static func verifyRecordingLimits() {
+    func limit(_ kind: ASRProviderKind, preset: OpenAIASRPreset = .groq, model: String? = nil) -> TimeInterval {
+      var s = AppSettings()
+      s.asrProvider = kind
+      s.openAIASRPreset = preset
+      s.openAIASRModel = model ?? preset.defaultModel
+      return RecordingLimit.duration(for: s)
+    }
+    for kind in [ASRProviderKind.appleSpeech, .doubao, .dashscopeRealtime] { precondition(limit(kind) == 30 * 60) }
+    precondition(limit(.qwenMLX) == 10 * 60)
+    for preset in [OpenAIASRPreset.groq, .siliconflow, .custom] {
+      precondition(limit(.openAICompatible, preset: preset) == 10 * 60, preset.rawValue)
+    }
+    precondition(limit(.openAICompatible, preset: .openai, model: "whisper-1") == 10 * 60)
+    for model in ["gpt-4o-transcribe", "gpt-4o-mini-transcribe", " GPT-4o-Mini-Transcribe "] {
+      precondition(limit(.openAICompatible, preset: .openai, model: model) == 5 * 60, model)
+      precondition(limit(.openAICompatible, preset: .custom, model: model) == 5 * 60, "custom " + model)
+    }
+    precondition(limit(.openAICompatible, preset: .openai) == 5 * 60, "OpenAI's default model")
+    // 百炼 sends the audio inside the request, whatever the model; Qwen3-ASR is as short elsewhere.
+    precondition(limit(.openAICompatible, preset: .dashscope) == 3 * 60)
+    precondition(limit(.openAICompatible, preset: .dashscope, model: "other") == 3 * 60)
+    precondition(limit(.openAICompatible, preset: .custom, model: "qwen3-asr-flash") == 3 * 60)
+    precondition(limit(.openAICompatible, preset: .custom, model: "whisper-large-v3") == 10 * 60)
+    // 阿里云百炼 is one engine with two kinds of model, so its limit follows the model.
+    var dashscope = AppSettings()
+    dashscope.chooseEngine("dashscope")
+    for model in DashScopeModel.all {
+      dashscope.chooseDashScopeModel(model)
+      precondition(dashscope.engineChoice.id == "dashscope", model)
+      precondition(RecordingLimit.duration(for: dashscope) == (DashScopeModel.streams(model) ? 30 : 3) * 60, model)
+    }
+    for kind in ASRProviderKind.allCases {
+      for preset in OpenAIASRPreset.allCases {
+        let value = limit(kind, preset: preset)
+        precondition(value >= 3 * 60 && value.truncatingRemainder(dividingBy: 60) == 0, "\(kind) \(preset)")
+      }
+    }
+    // The bubble says the real limit, the silence, and counts down the last minute.
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    let end = Date()
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      precondition(RecordingLimit.reached(30 * 60) == L("已录满 30 分钟", "Reached the 30-minute limit"))
+      precondition(RecordingLimit.reached(5 * 60) == L("已录满 5 分钟", "Reached the 5-minute limit"))
+      precondition(RecordingLimit.reached(3 * 60) == L("已录满 3 分钟", "Reached the 3-minute limit"))
+      precondition(RecordingLimit.silenced == L("30 秒没有声音，已停止", "Stopped after 30 seconds of silence"))
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-61)) == nil)
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-60)) == L("还能说 60 秒", "60 s left"))
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-9.6)) == L("还能说 10 秒", "10 s left"))
+      precondition(RecordingLimit.remaining(until: end, at: end.addingTimeInterval(-1)) == L("还能说 1 秒", "1 s left"))
+      precondition(RecordingLimit.remaining(until: end, at: end) == nil)
+    }
+    L10n.shared.apply(preference: saved)
+    // A long recording waits longer for its reply and for the whole upload: ten minutes, six.
+    let short = OpenAICompatibleASRSession.timeouts(pcmBytes: 0)
+    precondition(short.reply == 30 && short.total == 60)
+    let tenMinutes = OpenAICompatibleASRSession.timeouts(pcmBytes: 600 * 32_000)
+    precondition(tenMinutes.reply == 90 && tenMinutes.total == 360)
   }
 
   @MainActor static func verifyCloudConsent() async throws {
@@ -883,11 +954,26 @@ enum ProviderTests {
     precondition(badPolish.dictationEnabled && badPolish.asrProvider == .doubao && badPolish.polishMode == .raw &&
                  badPolish.isLocalPolish && badPolish.personalTerms == ["Kept"])
     let badCount = decode(#"{"dictationEnabled":true,"polishMode":"smart","llmProvider":"deepseek","asrProvider":"doubao","maxHistoryCount":-1,"llmTemperature":"hot"}"#)
-    precondition(badCount.dictationEnabled && badCount.maxHistoryCount == 100 && badCount.llmTemperature == 0.2 &&
+    precondition(badCount.dictationEnabled && badCount.maxHistoryCount == 100 &&
                  badCount.polishMode == .smart && badCount.llmProvider == .deepseek)
     let badProfile = decode(#"{"polishModeProfiles":{"smart":{"llmProvider":"gone"},"light":{"llmProvider":"deepseek"}}}"#)
     precondition(badProfile.polishModeProfiles.keys.sorted() == ["light"])
     precondition(decode(#"{"futureSetting":{"x":1},"hotKey":"bad","soundFeedbackEnabled":false}"#).soundFeedbackEnabled == false)
+    // The input method switches when the text goes in. Only live text, which needs the field from
+    // the first word, switches it on press. Settings that are now fixed behaviour (switch timing,
+    // polish temperature, idle release) are read past when an earlier version saved them, and not
+    // written back.
+    let oldTiming = decode(#"{"switchTiming":"switch_first","llmTemperature":0.9,"qwenIdleUnloadMinutes":0,"asrProvider":"doubao","dictationEnabled":true}"#)
+    let resaved = String(decoding: try JSONEncoder().encode(oldTiming), as: UTF8.self)
+    precondition(oldTiming.dictationEnabled && !oldTiming.showsLiveText)
+    for removed in ["switchTiming", "llmTemperature", "qwenIdleUnloadMinutes"] {
+      precondition(!resaved.contains(removed), "\(removed) was saved again")
+    }
+    var live = oldTiming
+    live.inlineLivePreview = true
+    precondition(live.showsLiveText)
+    live.asrProvider = .openAICompatible
+    precondition(!live.showsLiveText, "An engine that doesn't stream has no live text to switch for")
     var settings = AppSettings()
     settings.personalTerms = ["SyntheticVocabulary"]
     precondition(settings.doubaoAccount(.doubaoApiKey) == .doubaoApiKey)
@@ -1357,7 +1443,6 @@ enum ProviderTests {
       partialProfile.llmProvider == .deepseek
         && partialProfile.llmModel == LLMProviderPreset.deepseek.defaultModel
         && partialProfile.llmBaseURL == LLMProviderPreset.deepseek.defaultBaseURL
-        && partialProfile.llmTemperature == 0.2
         && !partialProfile.contextAwarePolish
     )
 

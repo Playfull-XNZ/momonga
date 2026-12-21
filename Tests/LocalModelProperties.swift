@@ -340,7 +340,7 @@ extension QwenMLXWorkerManager {
           manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
           let value = try await manager.transcribeInstalled(
             wavURL: root.appendingPathComponent("fixture.wav"), model: model, path: path.path,
-            python: python, family: .qwen3ASR, context: "", idleMinutes: 0, request: request, script: { script })
+            python: python, family: .qwen3ASR, context: "", request: request, script: { script })
           precondition(value == path.lastPathComponent)
         }
       }
@@ -360,7 +360,7 @@ extension QwenMLXWorkerManager {
           manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
           return try await manager.transcribeInstalled(
             wavURL: root.appendingPathComponent("fixture.wav"), model: model, path: dir.path,
-            python: python, family: .qwen3ASR, context: "", idleMinutes: 1, request: request, script: { script })
+            python: python, family: .qwen3ASR, context: "", request: request, script: { script })
         }
         let request = LocalASRRequest()
         let active = Task { try await submit(path, request) }
@@ -394,32 +394,34 @@ extension QwenMLXWorkerManager {
     print("Overlapping model requests are serialized and replacement waits for process exit")
   }
 
-  /// A new idle time reaches a loaded model at once, not after its next dictation.
+  /// A loaded model leaves memory after five minutes without dictation, always. Each dictation
+  /// starts the wait again, and releasing memory keeps the model's files.
   static func checkIdleTime(root: URL, python: String, script: URL, model: LocalASRModel) async throws {
+    precondition(QwenMLXWorkerManager.idleRelease == 5 * 60)
     let manager = QwenMLXWorkerManager()
-    let request = LocalASRRequest()
-    manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
-    let reply = try await manager.transcribeInstalled(
-      wavURL: root.appendingPathComponent("fixture.wav"), model: model,
-      path: root.appendingPathComponent("replacement-0").path, python: python, family: .qwen3ASR,
-      context: "", idleMinutes: 5, request: request, script: { script })
-    precondition(reply == "replacement-0")
-    // Reading the timer waits for the queue, so a change made before it has been applied.
+    let path = root.appendingPathComponent("replacement-0")
+    func dictate() async throws {
+      let request = LocalASRRequest()
+      manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
+      let reply = try await manager.transcribeInstalled(
+        wavURL: root.appendingPathComponent("fixture.wav"), model: model, path: path.path,
+        python: python, family: .qwen3ASR, context: "", request: request, script: { script })
+      precondition(reply == "replacement-0")
+    }
+    // Reading the timer waits for the queue, so it sees what the dictation armed.
     func timer() -> DispatchWorkItem? { manager.queue.sync { manager.idleTimer } }
+    try await dictate()
     let first = timer()!
-    precondition(!first.isCancelled)
-    manager.setIdleMinutes(0)
-    precondition(timer() == nil && first.isCancelled, "Turning idle release off left the timer running")
-    manager.setIdleMinutes(15)
+    precondition(!first.isCancelled, "A loaded model has no idle timer")
+    try await dictate()
     let second = timer()!
-    precondition(second !== first && !second.isCancelled)
+    precondition(second !== first && first.isCancelled && !second.isCancelled, "A dictation didn't restart the wait")
     manager.queue.sync { second.perform() }
     precondition(manager.queue.sync { manager.worker == nil && manager.idleTimer == nil }, "Timer kept the model")
-    manager.setIdleMinutes(5)
-    precondition(timer() == nil, "Idle time armed a timer with no model loaded")
+    precondition(FileManager.default.fileExists(atPath: path.appendingPathComponent("model.safetensors").path))
     await manager.unloadAndWait()
     precondition(manager.lock.withLock { manager.pending.isEmpty && manager.liveProcesses.isEmpty })
-    print("A new idle time re-arms or stops the timer of a loaded model at once")
+    print("A loaded model leaves memory after five idle minutes, and each dictation restarts the wait")
   }
 
   static func checkShutdown(python: String, script: URL) throws {

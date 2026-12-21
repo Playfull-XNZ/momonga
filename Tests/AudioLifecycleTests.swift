@@ -53,6 +53,7 @@ enum AudioLifecycleTests {
     secureInput()
     secureDuringFlush()
     await revokePendingPolish()
+    await polishFallback()
     await recordingTimers()
     speechSettings()
     await coldBoot()
@@ -327,12 +328,17 @@ enum AudioLifecycleTests {
                                    (30, false, 0.061)] as [(TimeInterval?, Bool, Float?)] {
       let owner = DictationCoordinator(testRimeConfig: manager)
       owner.settings.soundFeedbackEnabled = false
-      _ = owner.testBeginPreview(nil, inline: false)
+      let (vm, _) = owner.testBeginPreview(nil, inline: false)
       owner.isRecording = true
       owner.testFireSafetyTimer(quietFor: quiet, stale: stale, level: level)
       await Task.yield()
       if !owner.isRecording || !owner.history.isEmpty { failures.append("stale / early: \(String(describing: quiet))") }
+      // The bubble knows when this engine's limit comes, to count down its last minute.
+      if vm.recordingWindow?.duration != RecordingLimit.duration(for: owner.settings) || vm.notice != nil {
+        failures.append("window: \(String(describing: vm.recordingWindow))")
+      }
       owner.cancelActiveSession()
+      if vm.recordingWindow != nil { failures.append("window kept after cancel") }
     }
 
     for amplitude: Int16 in [0, 40, 130, 300, 500] {
@@ -342,7 +348,7 @@ enum AudioLifecycleTests {
         for draft in ["", "草稿 draft"] {
           var activity = AudioRecorder.VoiceActivity()
           activity.record(rms: level, pcm: signal)
-          let duration = timer == .silence ? 30 : 180
+          let duration = timer == .silence ? 30 : 30 * 60
           activity.record(rms: 0, pcmBytes: duration * 32000 - signal.count)
           let expected = amplitude == 0 && draft.isEmpty ? [] : ["终稿 final"]
           var commits: [String] = []
@@ -356,12 +362,67 @@ enum AudioLifecycleTests {
           if commits != expected || owner.history.map(\.finalText) != expected || (expected.isEmpty && !vm.isPresented) {
             failures.append("level=\(level), draft=\(!draft.isEmpty), commits=\(commits)")
           }
+          // Once the text is in, the bubble still says why the recording stopped. Apple's speech
+          // streams, so its limit is 30 minutes. Without anything to type, the failure card says it.
+          let reason = timer == .silence ? RecordingLimit.silenced : RecordingLimit.reached(30 * 60)
+          if expected.isEmpty ? vm.notice != nil : (vm.state != .notice || vm.notice != reason || !vm.isPresented) {
+            failures.append("reason: \(timer), \(String(describing: vm.notice)), \(vm.state)")
+          }
           owner.cancelActiveSession()
         }
       }
     }
     precondition(failures.isEmpty, "Recording timeout failures: \(failures)")
-    print("Recording timers: 30 s silence, 180 s limit, very quiet audio, recovery and stale callbacks passed")
+    print("Recording timers: 30 s silence, each engine's limit, why it stopped, very quiet audio, recovery and stale callbacks passed")
+  }
+
+  /// A polish that fails or runs out of time still types the transcript as it was said, and the
+  /// record keeps why it wasn't polished.
+  @MainActor private static func polishFallback() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let keychain = KeychainStore.testRead
+    KeychainStore.testRead = { _ in .notFound }
+    // A server on this Mac that takes the request and never answers.
+    let silent = socket(AF_INET, SOCK_STREAM, 0)
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { p in
+      p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(silent, $0, length) == 0 && listen(silent, 4) == 0 && getsockname(silent, $0, &length) == 0
+      }
+    }
+    precondition(silent >= 0 && bound)
+    AIPolishService.testTimeout = 0.5
+    defer {
+      AIPolishService.testTimeout = nil
+      KeychainStore.testRead = keychain
+      close(silent)
+      try? FileManager.default.removeItem(at: home)
+    }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let port = UInt16(bigEndian: address.sin_port)
+    for (url, label) in [("http://127.0.0.1:\(port)/v1", "no answer"), ("http://127.0.0.1:1/v1", "refused")] {
+      var commits = [String]()
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .commit { commits.append(request.text) }
+        return IMKReply()
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testStore: SettingsStore(base: home))
+      owner.settings.dictationEnabled = true
+      owner.settings.llmProvider = .custom
+      owner.settings.llmBaseURL = url
+      owner.settings.llmModel = "model"
+      let text = "原样填入 As Said"
+      let start = ContinuousClock.now
+      _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Transcript { text }, activations: [],
+                                           secure: false, initialPolish: .smart)
+      precondition(commits == [text], "\(label): \(commits)")
+      precondition(owner.history.first?.finalText == text && owner.history.first?.polishError != nil, label)
+      precondition(ContinuousClock.now - start < .seconds(10), "\(label) waited too long")
+    }
   }
 
   @MainActor private static func interruptedDrafts() async {
@@ -1572,6 +1633,23 @@ enum AudioLifecycleTests {
         let config = ServiceTransport.ephemeralConfiguration(for: service, requestTimeout: request, resourceTimeout: resource)
         precondition(config.timeoutIntervalForRequest == request && config.timeoutIntervalForResource == resource)
       }
+      // Polishing may take longer the longer the text, up to two minutes. A polish that fits the
+      // shared session reuses it; a longer one gets a session that lets it finish.
+      precondition(AIPolishService.timeout(base: 20, for: "") == 20)
+      precondition(abs(AIPolishService.timeout(base: 20, for: String(repeating: "字", count: 1000)) - 40) < 0.001)
+      precondition(AIPolishService.timeout(base: 45, for: String(repeating: "字", count: 10_000)) == AIPolishService.maxTimeout)
+      precondition(AIPolishService.maxTimeout == 120)
+      let brief = AIPolishService.session(for: service, seconds: 20, waitingUpTo: 20)
+      precondition(!brief.own && brief.session === ServiceTransport.session(for: service))
+      let stream = AIPolishService.session(for: service, seconds: 50, waitingUpTo: 30)
+      precondition(!stream.own && stream.session === ServiceTransport.session(for: service))
+      for (seconds, reply) in [(40.0, 40.0), (100.0, 30.0), (120.0, 120.0)] {
+        let lengthy = AIPolishService.session(for: service, seconds: seconds, waitingUpTo: reply)
+        let config = lengthy.session.configuration
+        precondition(lengthy.own && config.timeoutIntervalForRequest == reply && config.timeoutIntervalForResource == seconds + 5)
+        if service.isLoopback { precondition(config.connectionProxyDictionary?.isEmpty == true) }
+        lengthy.session.invalidateAndCancel()
+      }
       for provider in LLMProviderPreset.allCases where ![.asrBuiltIn, .appleIntelligence].contains(provider) {
         var settings = AppSettings()
         settings.llmProvider = provider
@@ -1588,7 +1666,8 @@ enum AudioLifecycleTests {
           precondition((body["thinking"] as? [String: String]) == (ark ? ["type": "disabled"] : nil))
           let effort = provider == .ollama && models.prefix(2).contains(model)
           precondition(body["think"] == nil && (body["reasoning_effort"] as? String) == (effort ? "none" : nil))
-          precondition(request.timeoutInterval == (long ? 45 : service.isLoopback || provider == .ollama ? 30 : 20))
+          let base: TimeInterval = long ? 45 : service.isLoopback || provider == .ollama ? 30 : 20
+          precondition(request.timeoutInterval == AIPolishService.timeout(base: base, for: "input"))
         }
       }
     }

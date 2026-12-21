@@ -73,11 +73,12 @@ enum UIProperties {
       store.settings.asrProvider = target == .doubao ? .doubao : (target == .dashscope ? .dashscopeRealtime : .openAICompatible)
       store.settings.llmProvider = .custom
       store.settings.polishMode = .smart
-      let kind: EndpointProbe.Kind = target.path == \AppSettings.llmBaseURL ? .polish : .speech
+      let polish = target.path == \AppSettings.llmBaseURL
       let draft = EndpointDraft()
       let probe = EndpointProbe()
 
-      for changed in [true, false] {
+      // Only the speech service has a test.
+      for changed in [true, false] where !polish {
         store.settings[keyPath: target.path] = base
         let field = draft.binding(target, store)
         field.wrappedValue = next
@@ -88,7 +89,7 @@ enum UIProperties {
         // Start before the draft timer fires. The post-flush onChange must not
         // cancel this probe. The service deliberately ignores cancellation.
         await withCheckedContinuation { started in
-          probe.run(kind, draft: draft, store: store) { snapshot in
+          probe.run(draft: draft, store: store) { snapshot in
             await withCheckedContinuation { parked in
               resumed = parked
               started.resume()
@@ -130,8 +131,8 @@ enum UIProperties {
         await last.value
         precondition(store.settings[keyPath: target.path] == [base, base + "ab", next, base + "ab"][event])
       }
-      if target == .speech(.custom) || kind == .polish {
-        func account() -> KeychainAccount { kind == .speech ? store.settings.compatibleASRAccount : store.settings.polishAccount }
+      if target == .speech(.custom) || polish {
+        func account() -> KeychainAccount { polish ? store.settings.polishAccount : store.settings.compatibleASRAccount }
         store.settings[keyPath: target.path] = "invalid url"
         precondition(account() == .invalid)
         draft.binding(target, store).wrappedValue = next
@@ -2677,6 +2678,35 @@ enum UIProperties {
     while released != nil, ContinuousClock.now - start < .seconds(3) { await wait(20) }
     precondition(released == nil, "A closed bubble window stayed in memory")
 
+    // Why a recording stopped stays for its seconds once the text has gone in, then the bubble
+    // hides. Any other notice goes with the pill, and a new recording drops the reason.
+    do {
+      let notes = DictationHUDPanel(newWindow: transparent)
+      notes.showRecording(placement: .mainScreen)
+      notes.showNotice("mic", seconds: 5)
+      notes.showPolishing(placement: .mainScreen)
+      await wait(60)
+      notes.hide(keepingNotice: true)
+      await waitClosed(notes)
+      precondition(notes.viewModel.notice == nil)
+      notes.showRecording(placement: .mainScreen)
+      notes.showRecordingWindow(DateInterval(start: Date(), duration: 600))
+      notes.showPolishing(placement: .mainScreen)
+      notes.showNotice("limit", seconds: 0.4, outlasting: true)
+      await wait(60)
+      notes.hide(keepingNotice: true)
+      precondition(notes.viewModel.state == .notice && notes.viewModel.notice == "limit" && notes.isVisible)
+      precondition(notes.viewModel.isPresented && notes.ignoresMouseEvents)
+      await waitClosed(notes)
+      precondition(notes.viewModel.notice == nil && notes.viewModel.recordingWindow == nil)
+      notes.showPolishing(placement: .mainScreen)
+      notes.showNotice("limit", seconds: 5, outlasting: true)
+      notes.showRecording(placement: .mainScreen)
+      precondition(notes.viewModel.notice == nil, "The last recording's reason stayed on the next one")
+      notes.hide()
+      await waitClosed(notes)
+    }
+
     // What a new window adds to a show, against a show into the window of a bubble already on
     // screen. Both include the first layout and drawing. Printed for comparison, never gated.
     let timing = DictationHUDPanel(newWindow: transparent)
@@ -2913,7 +2943,32 @@ enum UIProperties {
     precondition(download.step == .download && download.text.contains("1.7"), download.text)
     // Apple's engine misses its language pack, not the local model.
     let pack = status(readiness: .needsDownload(size: nil))
-    precondition(pack.step == .download && pack.text == L("下载语言包", "Install Language"), pack.text)
+    precondition(pack.step == .download && pack.text == L("需要语言包", "Language pack needed"), pack.text)
+    // The page says what is missing and the button names the step, without repeating its verb.
+    // The sidebar has no button, so it names the step itself and reads differently.
+    let wanting: [(mic: AVAuthorizationStatus, inUse: Bool, readiness: DictationReadiness)] = [
+      (.notDetermined, false, .ready), (.denied, false, .ready), (.authorized, true, .ready),
+      (.authorized, false, .needsKey(.recognition)), (.authorized, false, .needsKey(.polish)),
+      (.authorized, false, .needsSignIn), (.authorized, false, .needsDownload(size: "约 1.6 GB")),
+      (.authorized, false, .needsDownload(size: nil)), (.authorized, false, .unsupported),
+    ]
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      for (mic, inUse, readiness) in wanting {
+        let line = status(mic: mic, inUse: inUse, readiness: readiness)
+        let button = line.stepTitle!
+        let verb = language == .en ? String(button.split(separator: " ")[0]) : String(button.prefix(2))
+        precondition(!line.text.localizedCaseInsensitiveContains(verb), "“\(line.text)” repeats [\(button)]")
+        // Where the sidebar names a step, the page states the fact instead. An engine this Mac
+        // can't run has no step to name, so both may state the same fact.
+        if readiness != .ready, readiness != .unsupported { precondition(line.text != readiness.message, line.text) }
+      }
+      for mic in [AVAuthorizationStatus.notDetermined, .denied] {
+        precondition(status(mic: mic).text != SidebarNotice.dictation(conflicts: 0, of: 1, microphone: mic, readiness: .ready)!.text)
+      }
+    }
+    L10n.shared.apply(preference: saved)
     precondition(status(readiness: .downloading(percent: 40)).tone == .working)
     precondition(status(readiness: .unsupported).step == .show(.recognition))
     // The note about opening at login shows once, after what still needs doing. It no longer
@@ -2990,5 +3045,18 @@ enum UIProperties {
       == QwenModelOption.option(for: large)!.estimatedSize)
     precondition(LocalModelDownload.consent(for: large, state: states([large]), modelSize: { _ in nil }) == nil)
     precondition(LocalModelDownload.text(90_000_000) == L("约 90 MB", "~90 MB"))
+    // The models keep their real names, whose size tells how strong each is, and the main page
+    // names the one in use with its size.
+    precondition(QwenModelOption.catalog.map(\.title)
+      == ["Qwen3-ASR 1.7B (4-bit)", "Qwen3-ASR 0.6B (4-bit)", "Qwen3-ASR 1.7B (8-bit)", "Whisper Large v3 Turbo"])
+    precondition(large == ServiceChoice.recommendedModelID)
+    let missing = LocalModelDownload.summary(for: large, state: states([]), modelSize: sizes)
+    precondition(missing == "Qwen3-ASR 1.7B (4-bit) · " + consent, missing)
+    let here = LocalModelDownload.summary(for: large, state: states([large]), modelSize: sizes)
+    precondition(here == "Qwen3-ASR 1.7B (4-bit) · " + QwenLocalModelManager.formatBytes(pinned[large]!), here)
+    precondition(LocalModelDownload.summary(for: small, state: states([], [small: .incomplete]), modelSize: sizes)
+      == "Qwen3-ASR 0.6B (4-bit) · " + L("文件不完整", "Some files are missing"))
+    precondition(LocalModelDownload.summary(for: large, state: states([large]), modelSize: { _ in nil })
+      == "Qwen3-ASR 1.7B (4-bit) · " + QwenModelOption.option(for: large)!.estimatedSize)
   }
 }

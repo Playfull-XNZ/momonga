@@ -14,19 +14,6 @@ enum TriggerMode: String, Codable, CaseIterable, Identifiable {
   var id: String { rawValue }
 }
 
-enum SwitchTiming: String, Codable, CaseIterable, Identifiable {
-  case switchLate = "switch_late"
-  case switchFirst = "switch_first"
-
-  var id: String { rawValue }
-  var title: String {
-    switch self {
-    case .switchLate: return L("填入时切换", "Switch on Insert")
-    case .switchFirst: return L("按下时切换", "Switch on Press")
-    }
-  }
-}
-
 enum AudioInputPreference: String, Codable, CaseIterable, Identifiable {
   case preferBuiltIn = "prefer_builtin"
   case systemDefault = "system_default"
@@ -235,7 +222,6 @@ struct PolishModeProfile: Codable, Equatable {
   var openAIAuthMode: OpenAIAuthMode
   var llmBaseURL: String
   var llmModel: String
-  var llmTemperature: Double
   var contextAwarePolish: Bool
 
   init(
@@ -243,14 +229,12 @@ struct PolishModeProfile: Codable, Equatable {
     openAIAuthMode: OpenAIAuthMode = .apiKey,
     llmBaseURL: String = "",
     llmModel: String = "",
-    llmTemperature: Double = 0.2,
     contextAwarePolish: Bool = false
   ) {
     self.llmProvider = llmProvider
     self.openAIAuthMode = openAIAuthMode
     self.llmBaseURL = llmBaseURL
     self.llmModel = llmModel
-    self.llmTemperature = llmTemperature
     self.contextAwarePolish = contextAwarePolish
   }
 
@@ -261,7 +245,6 @@ struct PolishModeProfile: Codable, Equatable {
     openAIAuthMode = try c.decodeIfPresent(OpenAIAuthMode.self, forKey: .openAIAuthMode) ?? .apiKey
     llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? llmProvider.defaultBaseURL
     llmModel = (try? c.decode(String.self, forKey: .llmModel)) ?? llmProvider.defaultModel
-    llmTemperature = (try? c.decode(Double.self, forKey: .llmTemperature)).flatMap { (0...2).contains($0) ? $0 : nil } ?? 0.2
     contextAwarePolish = (try? c.decode(Bool.self, forKey: .contextAwarePolish)) ?? false
   }
 }
@@ -372,7 +355,6 @@ struct AppSettings: Codable, Equatable {
   }
   /// How every shortcut starts dictation.
   var triggerMode: TriggerMode = .smart
-  var switchTiming: SwitchTiming = .switchLate
   var inlineLivePreview: Bool = false
   var persistHistoryToDisk: Bool = true
   var maxHistoryCount: Int = 100
@@ -416,7 +398,6 @@ struct AppSettings: Codable, Equatable {
 
   // Local MLX & Apple Speech Settings
   var qwenModelID: String = "mlx-community/Qwen3-ASR-1.7B-4bit"
-  var qwenIdleUnloadMinutes: Int = 5
   var appleSpeechLocale: String = "zh_CN"
 
   // AI Polish Settings
@@ -427,7 +408,6 @@ struct AppSettings: Codable, Equatable {
   var llmModel: String = "gpt-4.1-mini"
   var llmProviderModels: [String: String] = [:]
   var llmProviderBaseURLs: [String: String] = [:]
-  var llmTemperature: Double = 0.2
   var contextAwarePolish: Bool = false
   var customSystemPrompt: String = AppSettings.defaultLightPrompt
   var polishModeProfiles: [String: PolishModeProfile] = [:]
@@ -458,7 +438,6 @@ struct AppSettings: Codable, Equatable {
     dictationEnabled = read(.dictationEnabled, dictationEnabled)
     hotKeys = [read(.hotKey, hotKey)] + read(.additionalHotKeys, additionalHotKeys)
     triggerMode = read(.triggerMode, triggerMode)
-    switchTiming = read(.switchTiming, switchTiming)
     inlineLivePreview = read(.inlineLivePreview, inlineLivePreview)
     persistHistoryToDisk = read(.persistHistoryToDisk, persistHistoryToDisk)
     maxHistoryCount = read(.maxHistoryCount, maxHistoryCount, valid: { (0...100_000).contains($0) })
@@ -491,7 +470,6 @@ struct AppSettings: Codable, Equatable {
     openAIASRProviderBaseURLs = read(.openAIASRProviderBaseURLs, openAIASRProviderBaseURLs)
 
     qwenModelID = read(.qwenModelID, qwenModelID, valid: { QwenModelOption.option(for: $0) != nil })
-    qwenIdleUnloadMinutes = read(.qwenIdleUnloadMinutes, qwenIdleUnloadMinutes, valid: { (0...1440).contains($0) })
     appleSpeechLocale = read(.appleSpeechLocale, appleSpeechLocale)
 
     polishMode = read(.polishMode, polishMode)
@@ -501,7 +479,6 @@ struct AppSettings: Codable, Equatable {
     llmModel = read(.llmModel, llmProvider.defaultModel)
     llmProviderModels = read(.llmProviderModels, llmProviderModels)
     llmProviderBaseURLs = read(.llmProviderBaseURLs, llmProviderBaseURLs)
-    llmTemperature = read(.llmTemperature, llmTemperature, valid: { (0...2).contains($0) })
     contextAwarePolish = read(.contextAwarePolish, contextAwarePolish)
     customSystemPrompt = read(.customSystemPrompt, customSystemPrompt)
     // A profile whose service cannot be read is dropped, so switching modes never picks a service by default.
@@ -572,13 +549,21 @@ struct AppSettings: Codable, Equatable {
   /// The model the chosen cloud engine runs. Services priced by model take their price from it.
   var speechModel: String { asrProvider == .dashscopeRealtime ? dashscopeASRModel : openAIASRModel }
 
+  /// 百炼 receives the recording inside a chat request, as base64 audio, instead of as a file.
+  var compatibleASRUsesChatAudio: Bool { openAIASRPreset == .dashscope }
+
   /// True verbatim in `.raw` mode (`enable_ddc = false`); enables Doubao's built-in
   /// semantic disfluency removal only when the user selects `.light` + `.asrBuiltIn`.
   var shouldEnableDoubaoDDC: Bool {
     asrProvider == .doubao && polishMode == .light && llmProvider == .asrBuiltIn
   }
 
-  /// Snapshots the active polish mode's provider/model/temperature/style settings into the profile map.
+  /// Live text at the cursor, which only engines that stream can show. It needs the input method
+  /// from the first word, so only then does the input method switch when the shortcut is pressed.
+  /// Otherwise it switches when the text goes in.
+  var showsLiveText: Bool { inlineLivePreview && asrProvider.isStreaming }
+
+  /// Snapshots the active polish mode's service, model and style settings into the profile map.
   mutating func saveCurrentPolishModeProfile() {
     guard polishMode != .raw else { return }
     let cleanModel = llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -590,7 +575,6 @@ struct AppSettings: Codable, Equatable {
       openAIAuthMode: openAIAuthMode,
       llmBaseURL: llmBaseURL,
       llmModel: llmModel,
-      llmTemperature: llmTemperature,
       contextAwarePolish: contextAwarePolish
     )
   }
@@ -679,7 +663,6 @@ struct AppSettings: Codable, Equatable {
       openAIAuthMode = saved.openAIAuthMode
       llmBaseURL = saved.llmBaseURL
       llmModel = saved.llmModel
-      llmTemperature = saved.llmTemperature
       contextAwarePolish = saved.contextAwarePolish
     } else if usesLocalRecognition {
       let preferredLocal = Self.localPolishProvider

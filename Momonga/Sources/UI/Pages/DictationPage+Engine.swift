@@ -222,10 +222,10 @@ struct RecognitionSection: View {
       }
     } else if !apple.isInstalled(locale) {
       if standIn {
-        statusRow(.info, L("下载语言包后，可先用 Apple 本机听写", "Download a language to use Apple On-Device meanwhile"),
+        statusRow(.info, L("模型下载完成前，可先用 Apple 本机听写", "Apple On-Device can dictate until the model is ready"),
                   action: L("下载语言包", "Download Language")) { apple.install(localeID: locale) }
       } else {
-        statusRow(.attention, DictationReadiness.needsDownload(size: nil).message, action: L("下载", "Download")) {
+        statusRow(.attention, DictationStatus.statement(.needsDownload(size: nil)), action: L("下载", "Download")) {
           apple.install(localeID: locale)
         }
       }
@@ -242,13 +242,13 @@ struct RecognitionSection: View {
     } else if installing {
       downloadProgressRow
     } else if state == .ready {
-      SettingRow(title: L("模型", "Model"), detail: L("已下载", "Downloaded") + (models.installedSizeString(for: id).map { " · \($0)" } ?? "")) {
+      SettingRow(title: L("模型", "Model"), detail: LocalModelDownload.summary(for: id, state: models.state(of:))) {
         Button(L("删除", "Delete")) { confirmDelete = true }
           .controlSize(.small)
           .disabled(busy)
       }
     } else {
-      SettingRow(title: L("模型", "Model"), detail: LocalModelDownload.consent(for: id, state: models.state(of:))) {
+      SettingRow(title: L("模型", "Model"), detail: LocalModelDownload.summary(for: id, state: models.state(of:))) {
         Button(LocalModelDownload.action(state)) { models.install(modelID: id) }
           .controlSize(.small)
           .disabled(models.activeInstallModelID != nil)
@@ -367,6 +367,16 @@ enum LocalModelDownload {
     let size = text(need.bytes)
     if state(id) == .downloaded { return L("还需下载\(size)", "\(size) left to download") }
     return need.runtime ? L("\(size)，含运行组件", "\(size), including the runtime") : size
+  }
+
+  /// The line under 模型 on the main page: the model's real name, then its size once it is on
+  /// this Mac, or what it still needs.
+  static func summary(for id: String, state: (String) -> LocalModelState, modelSize: Sizes = manifest) -> String {
+    let option = QwenModelOption.option(for: id)
+    let size = state(id) == .ready
+      ? modelSize(id).map(QwenLocalModelManager.formatBytes) ?? option?.estimatedSize
+      : consent(for: id, state: state, modelSize: modelSize)
+    return [option?.title ?? id, size].compactMap { $0 }.joined(separator: " · ")
   }
 
   static func action(_ state: LocalModelState) -> String {

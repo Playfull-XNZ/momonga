@@ -18,6 +18,36 @@ struct PolishResult {
 }
 
 enum AIPolishService {
+  /// Low, so the polished text stays close to what was said. Every service uses it.
+  static let temperature = 0.2
+
+  /// The longest a polish may take: a base for the kind of model, plus time to write out each
+  /// character, at most `maxTimeout`. When it runs out, the transcript goes in as it was said.
+  static func timeout(base: TimeInterval, for text: String) -> TimeInterval {
+    #if MOMONGA_TESTS
+    if let testTimeout { return testTimeout }
+    #endif
+    return min(maxTimeout, base + Double(text.count) * secondsPerCharacter)
+  }
+  static let maxTimeout: TimeInterval = 120
+  static let secondsPerCharacter: TimeInterval = 0.02
+  #if MOMONGA_TESTS
+  nonisolated(unsafe) static var testTimeout: TimeInterval?
+  #endif
+
+  /// A session for one polish request that may take `seconds` in all and wait up to `reply` for
+  /// the next part of the answer. The shared session gives up sooner, so such a polish gets a
+  /// session of its own; one that fits keeps reusing the shared session's connections.
+  static func session(for endpoint: ServiceEndpoint, seconds: TimeInterval,
+                      waitingUpTo reply: TimeInterval) -> (session: URLSession, own: Bool) {
+    let shared = ServiceTransport.session(for: endpoint)
+    if reply <= shared.configuration.timeoutIntervalForRequest,
+       seconds + 5 <= shared.configuration.timeoutIntervalForResource { return (shared, false) }
+    let configuration = ServiceTransport.ephemeralConfiguration(for: endpoint, requestTimeout: reply,
+                                                                resourceTimeout: seconds + 5)
+    return (URLSession(configuration: configuration, delegate: ServiceTransport(), delegateQueue: nil), true)
+  }
+
   static func completionRequest(endpoint serviceEndpoint: ServiceEndpoint, settings: AppSettings, model: String,
                                 systemPrompt: String, text trimmed: String, apiKey: String) -> URLRequest? {
     let lowerModel = model.lowercased()
@@ -42,7 +72,7 @@ enum AIPolishService {
       ]
     ]
     if !isOpenAIReasoning {
-      body["temperature"] = settings.llmTemperature
+      body["temperature"] = temperature
     }
     if settings.llmProvider == .ollama && lowerModel.contains("qwen3") {
       body["reasoning_effort"] = "none"
@@ -55,13 +85,9 @@ enum AIPolishService {
 
     var req = URLRequest(url: serviceEndpoint.url)
     req.httpMethod = "POST"
-    if isReasoningModel {
-      req.timeoutInterval = 45.0
-    } else if settings.llmProvider == .ollama || serviceEndpoint.isLoopback {
-      req.timeoutInterval = 30.0
-    } else {
-      req.timeoutInterval = 20.0
-    }
+    let base: TimeInterval = isReasoningModel ? 45 : settings.llmProvider == .ollama || serviceEndpoint.isLoopback ? 30 : 20
+    // The reply comes in one piece once the whole text is written, so this is the wait for all of it.
+    req.timeoutInterval = timeout(base: base, for: trimmed)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     if !apiKey.isEmpty {
       req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -181,7 +207,9 @@ enum AIPolishService {
       guard consent.allowsPolish, !authorized.allowCloudVocabulary || consent.allowsVocabulary else {
         throw CancellationError()
       }
-      let (data, resp) = try await ServiceTransport.session(for: serviceEndpoint).data(for: req)
+      let transport = session(for: serviceEndpoint, seconds: req.timeoutInterval, waitingUpTo: req.timeoutInterval)
+      defer { if transport.own { transport.session.finishTasksAndInvalidate() } }
+      let (data, resp) = try await transport.session.data(for: req)
       guard let http = resp as? HTTPURLResponse else {
         return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"))
       }
@@ -288,9 +316,10 @@ enum AIPolishService {
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
 
-    guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
+    guard let service = ServiceEndpoint("https://api.openai.com/v1/responses") else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"))
     }
+    let endpoint = service.url
 
     @Sendable func prompt() -> String {
       consent.applying(to: settings).effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
@@ -315,10 +344,14 @@ enum AIPolishService {
       return req
     }
 
+    // The reply streams in as it is written; a long text may stream for up to `maxTimeout`.
+    let seconds = timeout(base: 45, for: trimmed)
+    let transport = session(for: service, seconds: seconds, waitingUpTo: 30)
+    defer { if transport.own { transport.session.finishTasksAndInvalidate() } }
     do {
-      let outcome = try await AsyncTimeout.run(seconds: 45) { () async throws -> OAuthStreamOutcome in
+      let outcome = try await AsyncTimeout.run(seconds: seconds) { () async throws -> OAuthStreamOutcome in
         let (bytes, resp) = try await OpenAIOAuthManager.shared.sendAuthorized(generation: generation) { token in
-          try await ServiceTransport.session.bytes(for: buildRequest(token: token))
+          try await transport.session.bytes(for: buildRequest(token: token))
         }
         guard let http = resp as? HTTPURLResponse else {
           return .failed(message: L("无效响应", "Invalid response"))
@@ -531,10 +564,8 @@ enum AIPolishService {
         activeMode: activeMode,
         frontAppBundleID: frontAppBundleID
       )
-      let temperature = settings.llmTemperature
-
       do {
-        let content = try await AsyncTimeout.run(seconds: 20) {
+        let content = try await AsyncTimeout.run(seconds: timeout(base: 20, for: trimmed)) {
           let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
           let session = LanguageModelSession(model: model, instructions: instructions)
           let options = GenerationOptions(temperature: temperature)

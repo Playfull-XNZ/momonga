@@ -15,19 +15,32 @@ struct DictationHUDView: View {
     }
   }
 
+  /// The notice shows above a pill, and alone once the pill has gone; never above a card.
+  private var notice: String? {
+    switch vm.state {
+    case .recording, .polishing, .delivered, .notice: vm.notice
+    default: nil
+    }
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       Spacer(minLength: 0)
-      if let notice = vm.notice, pillMode != nil {
-        HUDNotice(text: notice, appearance: vm.appearance)
-          .padding(.bottom, 8)
-          .opacity(vm.isPresented ? 1 : 0)
-          .transition(.opacity)
+      if case .recording = vm.state, let window = vm.recordingWindow {
+        // In the last minute of a recording the countdown takes the notice's place.
+        TimelineView(.periodic(from: window.start, by: 1)) { context in
+          noticeLine(RecordingLimit.remaining(until: window.end, at: context.date) ?? notice)
+        }
+      } else {
+        noticeLine(notice)
       }
       Group {
         if let mode = pillMode {
           VoicePill(mode: mode, appearance: vm.appearance, isPresented: vm.isPresented)
             .transition(.opacity)
+        } else if case .notice = vm.state {
+          // Where the pill was, so the notice stays in place.
+          Color.clear.frame(height: HUDMetrics.pillHeight)
         } else if case .delivered(let id, let text) = vm.state {
           DeliveredPill(text: text, appearance: vm.appearance) { vm.copyDelivered(id: id) }
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -68,6 +81,15 @@ struct DictationHUDView: View {
     }
     .padding(.bottom, HUDMetrics.bottomInset)
     .frame(width: HUDMetrics.canvas.width, height: HUDMetrics.canvas.height)
+  }
+
+  @ViewBuilder private func noticeLine(_ text: String?) -> some View {
+    if let text {
+      HUDNotice(text: text, appearance: vm.appearance)
+        .padding(.bottom, 8)
+        .opacity(vm.isPresented ? 1 : 0)
+        .transition(.opacity)
+    }
   }
 }
 
@@ -215,9 +237,10 @@ private struct HUDNotice: View {
       .truncationMode(.middle)
       .padding(.horizontal, 12)
       .frame(height: 26)
-      .frame(maxWidth: HUDMetrics.maxPillWidth)
       .hudGlass(RoundedRectangle(cornerRadius: appearance.cornerRadius(for: 26), style: .circular),
                 appearance: appearance, shadowRadius: 10, shadowY: 4)
+      // The glass fits the words, as the pill does, and a long line stops at the pill's width.
+      .frame(maxWidth: HUDMetrics.maxPillWidth)
   }
 }
 

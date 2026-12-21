@@ -77,7 +77,7 @@ enum Fixture {
     // Everything below writes only inside the temporary HOME.
     guard SettingsStore.shared.appSupportDir.path.hasPrefix(home.path) else { throw CocoaError(.fileWriteNoPermission) }
     KeychainStore.testRead = { _ in .notFound }
-    AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
+    pinLanguages()
     RimeConfigManager.testInstallState = .ready
     try installWanxiang()
     try writeUpdateState()
@@ -86,6 +86,12 @@ enum Fixture {
     AppLifecycle.shared.loginItemChanged(.on)
     // Usage is read from the temporary HOME, so write it before anything shows it.
     UsageStats.shared.recordSpeech(engine: "doubao", ms: 42 * 60_000 + 18_000)
+  }
+
+  /// Apple's speech has the Chinese language installed and offers four.
+  static func pinLanguages() {
+    AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
+    AppleSpeechModelManager.shared.refresh()
   }
 
   /// With `off`, Shift and Caps Lock are set not to switch 中/英, as the 输入 page saves it;
@@ -282,10 +288,13 @@ final class Renderer {
       // why, with the sidebar's longest bottom lines (a download at 100% is the longest in English,
       // the engine this Mac can't run the longest in Chinese), the logo's battle at a frame where
       // the characters reach furthest left, and the gold logo. 通用 also with 雾凇 installed but not
-      // in use, so 管理组件 has a row.
+      // in use, so 管理组件 has a row. 听写 also at the smallest window: as first seen, with a local
+      // model chosen that isn't downloaded, with Apple's speech missing its language, and scrolled
+      // to the end of 高级.
       for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
-                     + (page == .general ? ["manage-narrow"] : []) {
+                     + (page == .general ? ["manage-narrow"] : [])
+                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         let unusedIce = variant == "manage-narrow"
@@ -293,22 +302,33 @@ final class Renderer {
         defer { if unusedIce { try? Fixture.unusedIce(false) } }
         try Fixture.switchKeys(off: variant == "keys-off")
         SidebarNotice.testPinned = Self.notice(variant)
-        let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
+        var settings = Fixture.settings()
+        if variant == "min-qwen" { settings.chooseEngine(ServiceChoice.recommendedModelID) }
+        if variant == "min-pack" {
+          settings.chooseEngine("apple")
+          AppleSpeechModelManager.testLocales = (installed: [], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
+        }
+        defer { if variant == "min-pack" { Fixture.pinLanguages() } }
+        let coordinator = Fixture.coordinator(settings, history: Fixture.history())
         let nav = NavigationModel()
         nav.selection = page
         if variant == "battle", let battle = MomongaBattle() {
           nav.logoCinema.testShow(MomongaBrandFrame(at: 99, image: battle.image(at: 99, golden: false)))
         }
         if variant == "gold" { nav.logoCinema.testGild() }
-        let width = variant.hasSuffix("narrow") ? Self.narrowWidth : Self.window.width
+        let smallest = variant.hasPrefix("min")
+        let width = variant.hasSuffix("narrow") ? Self.narrowWidth : smallest ? Metrics.minWindowSize.width : Self.window.width
+        let height = smallest ? Metrics.minWindowSize.height : Self.window.height
         // Sections open and the window grown to the whole page, except where the variant is a state
-        // of the window as first seen.
-        let open = !["", "battle", "gold"].contains(variant) && !variant.hasPrefix("notice-")
+        // of the window as first seen. At the smallest size the window keeps its size.
+        let open = !["", "battle", "gold", "min", "min-qwen", "min-pack"].contains(variant)
+          && !variant.hasPrefix("notice-")
         let root = StudioRootView(coordinator: coordinator, nav: nav)
           .safeAreaPadding(.top, titlebar)
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
-                        size: NSSize(width: width, height: Self.window.height),
-                        fit: open ? .grow : .report, expand: open, sidebar: true, root: root)
+                        size: NSSize(width: width, height: height),
+                        fit: open && !smallest ? .grow : .report, expand: open, sidebar: true, root: root,
+                        scrollToEnd: variant == "min-end")
         try Fixture.switchKeys(off: false)
         SidebarNotice.testPinned = nil
       }
@@ -429,11 +449,13 @@ final class Renderer {
   }
 
   private func renderHUD(_ language: Language, _ scheme: Scheme) async throws {
-    for (state, title) in hudStates() {
+    for (state, title, notice, window) in hudStates() {
       let file = name("hud", title, language, scheme)
       guard wanted(file) else { continue }
       let vm = HUDViewModel()
       vm.state = state()
+      vm.notice = notice
+      vm.recordingWindow = window?()
       vm.isPresented = true
       let root = ZStack {
         HUDBackdrop()
@@ -445,23 +467,32 @@ final class Renderer {
     }
   }
 
-  /// The HUD states a dictation goes through, with the copy the app shows for them.
-  private func hudStates() -> [(() -> HUDVisualState, String)] {
+  /// The HUD states a dictation goes through, with the copy the app shows for them: the line
+  /// above the pill, and when the recording reaches its limit.
+  private func hudStates() -> [(() -> HUDVisualState, String, String?, (() -> DateInterval)?)] {
     let partial = L("今天下午三点开会，记得带上周的报告", "Meeting at three this afternoon, bring last week's report")
+    // A hands-free recording on a streaming engine with 42 seconds left of its 30 minutes.
+    let limit: TimeInterval = 30 * 60
+    let began = { Date().addingTimeInterval(-(limit - 42)) }
     return [
-      ({ .recording(partialText: partial, isHandsFreeLocked: false, startedAt: Date()) }, "recording"),
-      ({ .recording(partialText: partial, isHandsFreeLocked: true, startedAt: Date().addingTimeInterval(-75)) }, "handsfree"),
-      ({ .polishing(label: nil) }, "processing"),
-      ({ .delivered(id: UUID(), text: L("今天下午三点开会，记得带上周的报告。", "Meeting at three this afternoon. Bring last week's report.")) }, "delivered"),
+      ({ .recording(partialText: partial, isHandsFreeLocked: false, startedAt: Date()) }, "recording", nil, nil),
+      ({ .recording(partialText: partial, isHandsFreeLocked: true, startedAt: Date().addingTimeInterval(-75)) }, "handsfree", nil, nil),
+      ({ .recording(partialText: partial, isHandsFreeLocked: true, startedAt: began()) }, "countdown", nil,
+       { DateInterval(start: began(), duration: limit) }),
+      ({ .polishing(label: nil) }, "processing", nil, nil),
+      ({ .polishing(label: nil) }, "limit", RecordingLimit.reached(limit), nil),
+      ({ .polishing(label: nil) }, "silence", RecordingLimit.silenced, nil),
+      ({ .notice }, "limit-after", RecordingLimit.reached(10 * 60), nil),
+      ({ .delivered(id: UUID(), text: L("今天下午三点开会，记得带上周的报告。", "Meeting at three this afternoon. Bring last week's report.")) }, "delivered", nil, nil),
       ({ .fallback(id: UUID(),
                    text: L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。",
                            "Allow Momonga to access the microphone in System Settings › Privacy & Security › Microphone."),
                    title: L("需要麦克风权限", "Microphone Access Required"),
                    hint: L("点按打开系统设置", "Click to open System Settings"),
-                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "failure"),
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "failure", nil, nil),
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
-                   hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft"),
+                   hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft", nil, nil),
     ]
   }
 
@@ -478,13 +509,17 @@ final class Renderer {
   /// Mounts `root` in a borderless window that is never ordered in, waits for it to settle and
   /// writes a 2x PNG, noting any content left below the visible area.
   private func shoot<Root: View>(_ file: String, area: String, title: String, scheme: Scheme, size: NSSize, fit: Fit,
-                                 expand: Bool, sidebar: Bool, root: Root) async throws {
+                                 expand: Bool, sidebar: Bool, root: Root, scrollToEnd: Bool = false) async throws {
     let (window, host) = mount(root, scheme: scheme, size: size, expand: expand)
     defer {
       window.contentView = nil
       window.close()
     }
     await settle(host, for: .milliseconds(450))
+    if scrollToEnd {
+      self.scrollToEnd(in: host, minX: sidebar ? Self.sidebarWidth : 0)
+      await settle(host, for: .milliseconds(250))
+    }
 
     var note: String?
     let minX = sidebar ? Self.sidebarWidth : 0
@@ -543,6 +578,23 @@ final class Renderer {
     host.layoutSubtreeIfNeeded()
     try? await Task.sleep(for: .milliseconds(50))
     host.layoutSubtreeIfNeeded()
+  }
+
+  /// Scrolls the page right of `minX` to its end, as a person would to reach the last section.
+  private func scrollToEnd(in host: NSView, minX: CGFloat) {
+    func visit(_ view: NSView) {
+      if let scroll = view as? NSScrollView, let document = scroll.documentView,
+         scroll.convert(scroll.bounds, to: host).minX >= minX - 1 {
+        let clip = scroll.contentView
+        let end = document.isFlipped
+          ? document.frame.height - clip.bounds.height + scroll.contentInsets.bottom
+          : -scroll.contentInsets.bottom
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: max(clip.bounds.origin.y, end)))
+        scroll.reflectScrolledClipView(clip)
+      }
+      view.subviews.forEach(visit)
+    }
+    visit(host)
   }
 
   /// How far the tallest scrolling content in the area right of `minX` extends past its view.

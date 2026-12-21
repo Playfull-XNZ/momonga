@@ -220,7 +220,7 @@
 | V2-T4-3 换掉豆包识别后，豆包内置整理被悄悄换成别的服务并关闭 | `ProviderTests.verifyChoicesStayPut` 与 `verifyDestinations` 检查选择保留、不启用豆包内置处理，整理时保留原文并说明原因 | — |
 | V2-T4-4 换整理服务或 OpenAI 兼容预设再换回，自定义地址被清空 | `ProviderTests.verifyChoicesStayPut` 检查每个服务各自记住地址和模型，`UIProperties` 检查切换时丢弃未保存的旧地址 | — |
 | V2-T4-5 离开「语音识别」页后从本地切回云端，总是落到豆包语音 | `ProviderTests.verifyChoicesStayPut` 检查上一个云端服务写入设置并在重新读取后保留 | — |
-| V2-T4-6 经 OpenRouter 或自定义服务使用 o 系列、GPT-5 模型整理时仍发送温度，请求被拒 | `ProviderTests.verifyAuditFixes` 检查各服务的推理模型不带温度、其他模型照常带上 | 真实 OpenRouter 与自定义服务 |
+| V2-T4-6 经 OpenRouter 或自定义服务使用 o 系列、GPT-5 模型整理时仍发送温度，请求被拒 | `ProviderTests.verifyAuditFixes` 检查各服务的推理模型不带温度、其他模型带上固定的 0.2，旧版本保存的温度不再生效 | 真实 OpenRouter 与自定义服务 |
 | V2-T4-7 局域网里的 Ollama 或自建服务只能用 http，地址被拒绝 | `ProviderTests.verifyAuditFixes` 检查私有地址和 .local 可用 http/ws，不经代理，且显示为另一台设备而非本机；公网 http 仍被拒绝 | [局域网服务与本地网络权限](INVARIANTS.md#语音服务与本地模型) |
 | V2-T4-8 整段上传遇到连接中断或网关繁忙就直接失败 | `ProviderTests.verifyAuditFixes` 用本机测试服务检查断开一次、503 一次各重试一次成功，401 不重试 | — |
 | V2-T4-9 豆包最终结果为空文本时丢掉已识别的内容 | `ProviderTests.verifyAuditFixes` 检查空的最终结果保留最后一次识别文字和音频时长 | 真实豆包二遍识别 |
@@ -237,8 +237,8 @@
 | `V2-L-2` 按 Shift 切到英文时，提示和菜单栏的中/英随词库变：万象显示「英」，雾凇和内置拼音显示「Ａ」。现在输入法自己给出「中」「英」，三个词库一致；其他开关的提示仍用词库自己的字 | `controller` 的 `checkAppLanguage` 让探针方案用内置拼音的标签（中文/西文，缩写 中/Ａ），检查 Shift 切换后提示和菜单栏的中/英仍是「中」「英」 | 真机分别用万象、雾凇和内置拼音按 Shift，提示都是「中」「英」 |
 | `V2-T1-5` 系统开启减少动态效果时，候选栏展开后逐行移动仍上下滑动，选中块也滑到新位置 | `PanelProperties.checkReducedMotion` 在允许动态效果时确认行会滑动，开启减少动态效果后同样的移动不再添加滑动动画 | 真机开启减少动态效果后的展开与翻行 |
 | `V2-W3F-1` 本机 Whisper 总被告知说的是中文（取自只在选 Apple 引擎时才显示的语言），说英文也识别成中文 | `local-asr` 的 `WorkerProperties.py` 检查请求里写了语言时 Whisper 也不收到语言、由它自己判断，`test-local-asr.swift` 检查发给本机模型的请求只有音频和个人词。取代 `V2-T4-10` | 真实 Whisper 模型分别说英文、中文和中英混说 |
-| `V2-W3F-2` 选 Apple 引擎且缺语言包时，开关下的状态行写成「需下载模型（约 1.7 GB）」，报的是本机模型的大小 | `core` 的 `UIProperties.dictationStatus` 检查缺语言包时显示「下载语言包」，缺本机模型时仍显示模型加运行环境的大小 | — |
-| `V2-W3F-3` 改「空闲释放内存」后，已加载的本机模型仍按旧时间释放，改成「永不」也照样到点释放，要等下一次听写才用上新设置 | `local-asr` 的 `LocalModelProperties.checkIdleTime` 用测试脚本加载模型，检查改成「永不」立即停掉计时、改成别的时间立即重新计时、到点释放模型，没有加载模型时不计时 | 真机改设置后，模型进程按新时间退出 |
+| `V2-W3F-2` 选 Apple 引擎且缺语言包时，开关下的状态行写成「需下载模型（约 1.7 GB）」，报的是本机模型的大小 | `core` 的 `UIProperties.dictationStatus` 检查缺语言包时显示「需要语言包」，缺本机模型时仍显示模型加运行环境的大小，且状态行不重复按钮上的动词、与侧栏的说法不同 | — |
+| `V2-W3F-3` 改「空闲释放内存」后，已加载的本机模型仍按旧时间释放，改成「永不」也照样到点释放，要等下一次听写才用上新设置。2.0.1 删除这项设置，本机模型固定在空闲 5 分钟后释放 | `local-asr` 的 `LocalModelProperties.checkIdleTime` 用测试脚本加载模型，检查释放时间固定为 5 分钟、每次听写重新计时、到点释放模型并保留模型文件 | 真机空闲 5 分钟后模型进程退出 |
 | `V2-W3F-4` 万象词库每晚发布，用万象的人几乎每天都看到侧栏「通用」上的更新圆点 | `core` 的 `UIProperties.updateList` 检查每种更新组合下，只有小飞鼠新版本才显示圆点，万象词库、万象拼音和长句增强的更新只列在「通用 › 更新」中 | — |
 | `V2-W3F-5` 引擎菜单和听写页写「Apple 本机听写」「本机模型」，听写记录、浮窗和本机模型的提示却写「Apple 本地听写」「本地模型」 | `core` 的 `ProviderTests.verifyCatalog` 检查中英文下听写记录和浮窗里的 Apple 引擎名与引擎菜单一致 | 真机本机模型加载、超时和出错时的提示用词 |
 | `V2-W3F-6` 卸载只认两个固定位置的 Squirrel.app：改了名的鼠须管不算共用输入文件夹，卸载不询问就把整个文件夹连同鼠须管的设置和学习记录移到废纸篓；名叫 Squirrel.app 的其他应用反倒算 | `lifecycle` 的 `UninstallChecks` 用测试文件夹代替 /Library，检查按套件标识找到改名的鼠须管（用户和系统的输入法文件夹都找），同名的其他应用不算 | 真机装有改名的鼠须管时，卸载界面询问如何处理输入设置和词库 |
