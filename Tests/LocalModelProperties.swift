@@ -394,6 +394,34 @@ extension QwenMLXWorkerManager {
     print("Overlapping model requests are serialized and replacement waits for process exit")
   }
 
+  /// A new idle time reaches a loaded model at once, not after its next dictation.
+  static func checkIdleTime(root: URL, python: String, script: URL, model: LocalASRModel) async throws {
+    let manager = QwenMLXWorkerManager()
+    let request = LocalASRRequest()
+    manager.lock.withLock { manager.pending[ObjectIdentifier(request)] = request }
+    let reply = try await manager.transcribeInstalled(
+      wavURL: root.appendingPathComponent("fixture.wav"), model: model,
+      path: root.appendingPathComponent("replacement-0").path, python: python, family: .qwen3ASR,
+      context: "", idleMinutes: 5, request: request, script: { script })
+    precondition(reply == "replacement-0")
+    // Reading the timer waits for the queue, so a change made before it has been applied.
+    func timer() -> DispatchWorkItem? { manager.queue.sync { manager.idleTimer } }
+    let first = timer()!
+    precondition(!first.isCancelled)
+    manager.setIdleMinutes(0)
+    precondition(timer() == nil && first.isCancelled, "Turning idle release off left the timer running")
+    manager.setIdleMinutes(15)
+    let second = timer()!
+    precondition(second !== first && !second.isCancelled)
+    manager.queue.sync { second.perform() }
+    precondition(manager.queue.sync { manager.worker == nil && manager.idleTimer == nil }, "Timer kept the model")
+    manager.setIdleMinutes(5)
+    precondition(timer() == nil, "Idle time armed a timer with no model loaded")
+    await manager.unloadAndWait()
+    precondition(manager.lock.withLock { manager.pending.isEmpty && manager.liveProcesses.isEmpty })
+    print("A new idle time re-arms or stops the timer of a loaded model at once")
+  }
+
   static func checkShutdown(python: String, script: URL) throws {
     let manager = QwenMLXWorkerManager()
     let request = LocalASRRequest()

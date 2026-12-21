@@ -1333,6 +1333,14 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
     }
   }
 
+  /// Applies a new idle time to a loaded model at once instead of after the next dictation.
+  func setIdleMinutes(_ minutes: Int) {
+    queue.async { [self] in
+      guard worker?.running == true else { return }
+      armIdleTimer(minutes)
+    }
+  }
+
   func transcribe(wavURL: URL, settings: AppSettings, request: LocalASRRequest) async throws -> String {
     guard ASRProviderKind.supportsMLX else { throw LocalASRRuntime.unsupported }
     let id = settings.qwenModelID
@@ -1421,11 +1429,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
           let text = try worker.transcribe(wavURL, context: context, request: request)
-          if idleMinutes > 0 {
-            let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
-            self.idleTimer = idle
-            self.queue.asyncAfter(deadline: .now() + Double(min(1440, idleMinutes)) * 60, execute: idle)
-          }
+          self.armIdleTimer(idleMinutes)
           cont.resume(returning: text)
         } catch {
           self.terminateLocked()
@@ -1433,6 +1437,16 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
         }
       }
     }
+  }
+
+  /// Releases the model after `minutes` without dictation, replacing any earlier timer. 0 keeps it.
+  private func armIdleTimer(_ minutes: Int) {
+    idleTimer?.cancel()
+    idleTimer = nil
+    guard minutes > 0 else { return }
+    let idle = DispatchWorkItem { [weak self] in self?.terminateLocked() }
+    idleTimer = idle
+    queue.asyncAfter(deadline: .now() + Double(min(1440, minutes)) * 60, execute: idle)
   }
 
   private func terminateLocked() {
