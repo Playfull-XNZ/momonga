@@ -1,3 +1,4 @@
+import Carbon
 import Darwin
 import Foundation
 import os
@@ -45,7 +46,7 @@ enum CoreTests {
     HotKeyManagerTests.run()
     try verifyShortcutSettings()
     verifyShortcutSessions()
-    verifyHotKeyPresets()
+    verifyRestoreDefault()
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
     print("Provider, credential, final result and shortcut tests passed")
@@ -264,22 +265,55 @@ enum CoreTests {
     let legacy = Data(#"{"hotKey":{"keyCode":63,"carbonModifiers":0},"triggerMode":"toggle"}"#.utf8)
     var settings = try JSONDecoder().decode(AppSettings.self, from: legacy)
     precondition(settings.hotKeys == [.fnSpec] && settings.triggerMode == .toggle)
+    // Right ⌥ and right ⌘ from earlier versions load as themselves and follow the trigger mode.
+    let right = Data(#"{"hotKey":{"keyCode":61,"carbonModifiers":0},"additionalHotKeys":[{"keyCode":54,"carbonModifiers":0}],"triggerMode":"toggle"}"#.utf8)
+    let rightKeys = try JSONDecoder().decode(AppSettings.self, from: right)
+    precondition(rightKeys.hotKeys == [.rightOptionSpec, .rightCommandSpec] && rightKeys.triggerMode == .toggle)
     settings.hotKeys = [.rightOptionSpec, .fnSpec, .defaultSpec, .rightCommandSpec, .fnSpec]
-    let keys = settings.hotKeys
-    precondition(keys == [.rightOptionSpec, .fnSpec, .defaultSpec, .rightCommandSpec])
-    let data = try JSONEncoder().encode(settings)
-    let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
-    precondition(decoded.hotKeys == keys && !decoded.onlyHoldShortcuts)
-    precondition(decoded.effectiveTrigger(for: .rightOptionSpec) == .hold)
-    precondition(decoded.effectiveTrigger(for: .fnSpec) == .toggle)
-    precondition(decoded.effectiveTrigger(for: .defaultSpec) == .toggle)
+    precondition(settings.hotKeys == [.rightOptionSpec, .fnSpec, .defaultSpec, .rightCommandSpec])
     settings.hotKeys.removeFirst()
     precondition(settings.hotKey == .fnSpec)
-    settings.hotKeys = [.rightCommandSpec, .rightOptionSpec]
-    precondition(settings.onlyHoldShortcuts)
-    let invalid = HotKeySpec(keyCode: 0, carbonModifiers: 0)
-    settings.hotKeys = [invalid, .fnSpec, HotKeySpec(keyCode: 12, carbonModifiers: .max)]
-    precondition(settings.hotKeys == [.fnSpec])
+
+    // Every kind survives a save, including shapes the recorder refuses now: F5 alone and four keys
+    // came from earlier versions, and a saved or imported setting keeps any well-formed shortcut.
+    func key(_ code: Int, _ modifiers: Int = 0, fn: Bool = false) -> HotKeySpec {
+      HotKeySpec(.key(UInt32(code)), carbonModifiers: UInt32(modifiers), fn: fn)
+    }
+    let every: [HotKeySpec] = [
+      .defaultSpec, .fnSpec, .rightOptionSpec, .rightCommandSpec, HotKeySpec(.modifiers([.leftShift])),
+      HotKeySpec(.modifiers([.leftCommand, .leftOption])), HotKeySpec(.modifiers([.fn, .rightControl, .rightShift])),
+      key(kVK_ANSI_J, fn: true), key(kVK_Home), key(kVK_F5), key(kVK_ANSI_D, controlKey | optionKey | shiftKey | cmdKey),
+      key(kVK_ANSI_A), HotKeySpec(.mouse(3)), HotKeySpec(.mouse(2), carbonModifiers: UInt32(optionKey)),
+      HotKeySpec(.mouse(4), fn: true),
+    ]
+    settings.hotKeys = every
+    precondition(settings.hotKeys == every)
+    let data = try JSONEncoder().encode(settings)
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+    precondition(decoded.hotKeys == every && decoded.triggerMode == settings.triggerMode)
+    // Each saved shortcut keeps keyCode and carbonModifiers for earlier versions. The new fields
+    // appear only when needed, and a mouse button's key code is none a keyboard sends.
+    let saved = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    let entries = [saved["hotKey"] as! [String: Any]] + (saved["additionalHotKeys"] as! [[String: Any]])
+    precondition(entries.count == every.count && entries.allSatisfy { $0["keyCode"] is Int && $0["carbonModifiers"] is Int })
+    precondition(entries[1].keys.sorted() == ["carbonModifiers", "keyCode"] && entries[1]["keyCode"] as? Int == 63)
+    precondition(entries[2]["keyCode"] as? Int == 61 && entries[2]["modifierKeys"] == nil)
+    precondition(entries[5]["modifierKeys"] as? [Int] == [58, 55] && entries[5]["keyCode"] as? Int == 58)
+    precondition(entries[7]["fn"] as? Bool == true && entries[7]["keyCode"] as? Int == kVK_ANSI_J)
+    precondition(entries[12]["mouseButton"] as? Int == 3 && entries[12]["keyCode"] as? Int == 0xFFFF)
+
+    // Shapes no shortcut can have are dropped one by one; the rest stay.
+    let broken = Data(#"""
+    {"hotKey":{"keyCode":49,"carbonModifiers":4096},"additionalHotKeys":[
+      {"keyCode":53,"carbonModifiers":0}, {"keyCode":57,"carbonModifiers":0}, {"keyCode":61,"carbonModifiers":256},
+      {"keyCode":200,"carbonModifiers":0}, {"keyCode":12,"carbonModifiers":65535}, {"keyCode":58,"carbonModifiers":0,"modifierKeys":[58,99]},
+      {"keyCode":58,"carbonModifiers":0,"modifierKeys":[59,58,56,55]}, {"keyCode":65535,"carbonModifiers":0,"mouseButton":1},
+      {"keyCode":65535,"carbonModifiers":0,"mouseButton":3}, {"keyCode":63,"carbonModifiers":0}]}
+    """#.utf8)
+    let kept = try JSONDecoder().decode(AppSettings.self, from: broken)
+    precondition(kept.hotKeys == [key(kVK_Space, controlKey), HotKeySpec(.mouse(3)), .fnSpec], "\(kept.hotKeys)")
+    settings.hotKeys = [HotKeySpec(.modifiers([])), key(kVK_Escape), key(kVK_Escape, fn: true), key(kVK_CapsLock, cmdKey)]
+    precondition(settings.hotKeys == [.defaultSpec])
     settings.hotKeys = []
     precondition(settings.hotKeys == [.defaultSpec])
   }
@@ -308,17 +342,19 @@ enum CoreTests {
     precondition(session.release(.defaultSpec, now: 0.4, hasText: false, cancelled: false) == .finish)
   }
 
-  @MainActor private static func verifyHotKeyPresets() {
+  @MainActor private static func verifyRestoreDefault() {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, request: { preconditionFailure() }),
                                      testStore: SettingsStore(base: root))
-    precondition(owner.setHotKeys([.defaultSpec, .fnSpec]))
-    // Picking a preset replaces every key; adding one stays an explicit step.
-    precondition(owner.applyHotKeyPreset(.rightOptionSpec) && owner.settings.hotKeys == [.rightOptionSpec])
-    precondition(owner.setHotKeys(owner.settings.hotKeys + [.fnSpec]))
-    precondition(owner.applyHotKeyPreset(.fnSpec) && owner.settings.hotKeys == [.fnSpec])
-    precondition(owner.applyHotKeyPreset(.defaultSpec) && owner.settings.hotKeys == [.defaultSpec])
+    precondition(owner.setHotKeys([.defaultSpec, .fnSpec, HotKeySpec(.mouse(3))]))
+    // 恢复默认 replaces every key with ⌃⌥D; adding one stays an explicit step.
+    precondition(owner.setHotKeys([.defaultSpec]) && owner.settings.hotKeys == [.defaultSpec])
+    precondition(owner.setHotKeys(owner.settings.hotKeys + [.rightOptionSpec]))
+    precondition(owner.settings.hotKeys == [.defaultSpec, .rightOptionSpec])
+    // Duplicates and shapes no shortcut can have change nothing.
+    precondition(!owner.setHotKeys([.fnSpec, .fnSpec]) && !owner.setHotKeys([HotKeySpec(.key(UInt32(kVK_Escape)))]))
+    precondition(!owner.setHotKeys([]) && owner.settings.hotKeys == [.defaultSpec, .rightOptionSpec])
   }
 
   private static func verifyAudio() {

@@ -223,7 +223,7 @@ private struct DictationSwitchCard: View {
     let status = DictationStatus.evaluate(
       enabled: settings.dictationEnabled, microphone: coordinator.micAuthStatus,
       keyInUse: coordinator.hotKeyConflicts.contains(key), readiness: coordinator.readiness,
-      key: key.displayString, trigger: settings.effectiveTrigger(for: key),
+      key: key.displayString, trigger: settings.triggerMode,
       download: LocalModelDownload.bytes(for: settings.qwenModelID, state: models.state(of:)).map(LocalModelDownload.text),
       residency: noteVisible || (settings.dictationEnabled && !residencyNoted), loginItem: lifecycle.loginItem)
     Card {

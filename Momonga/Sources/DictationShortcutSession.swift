@@ -32,7 +32,7 @@ enum DictationShortcutSession: Equatable {
     if cancelled { return .cancel }
     let elapsed = now - since
     switch mode {
-    case .hold: return (!owner.requiresHold && elapsed < 0.12 && !hasText) ? .cancel : .finish
+    case .hold: return (elapsed < 0.12 && !hasText) ? .cancel : .finish
     case .smart where elapsed >= 0.35: return .finish
     case .smart, .toggle:
       self = .locked

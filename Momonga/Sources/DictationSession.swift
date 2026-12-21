@@ -137,8 +137,7 @@ extension DictationCoordinator {
     guard !applyingConfiguration, !capturingShortcut, settings.dictationEnabled,
           !isProcessing, retryCommitTask == nil else { return }
     if fallback != nil { dismissFallbackAndHideHUD() }
-    let action = shortcutSession.press(key, mode: settings.effectiveTrigger(for: key),
-                                       now: eventTime)
+    let action = shortcutSession.press(key, mode: settings.triggerMode, now: eventTime)
     performShortcutAction(action, key: key, at: eventTime)
   }
 
@@ -153,7 +152,7 @@ extension DictationCoordinator {
     case .ignore: break
     case .start:
       diagnostics?.record(.voiceShortcut)
-      startRecordingSession(triggeredByFn: key.isStandaloneFn, pressedAt: time)
+      startRecordingSession(triggeredByFn: key == .fnSpec, pressedAt: time)
     case .lock: hud.updateRecording(isHandsFreeLocked: true)
     case .finish: stopAndCommitSession()
     case .cancel: cancelActiveSession()
