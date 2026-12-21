@@ -9,6 +9,16 @@ if [[ "${MOMONGA_SIGN_ID:-}" == - || "${MOMONGA_ICON:-momonga}" != momonga ]]; t
   [[ "${MOMONGA_RELEASE:-0}" != 1 ]] || { echo "Release builds require both signed input method icons." >&2; exit 2; }
   INCLUDE_ICON_VARIANT=0
 fi
+# A release has a public and a developer build. Only this key in the signed Info.plist of every
+# bundle tells them apart, and the public build doesn't have it. The input method needs it too:
+# it can record typing for people who help find problems, and the public one must never be able to.
+EDITION="${MOMONGA_EDITION:-standard}"
+[[ "$EDITION" == standard || "$EDITION" == developer ]] || {
+  echo "Expected MOMONGA_EDITION=standard or developer" >&2; exit 2
+}
+mark_edition() {
+  [[ "$EDITION" == standard ]] || plutil -insert MomongaEdition -string "$EDITION" "$1/Contents/Info.plist"
+}
 case "$MOMONGA_ARCH" in
   arm64|x86_64) ;;
   *) echo "Expected MOMONGA_ARCH=arm64 or x86_64" >&2; exit 2 ;;

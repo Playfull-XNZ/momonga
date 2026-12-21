@@ -195,6 +195,7 @@ $(input_mode_plist Hant "$icon")
 </dict>
 </plist>
 PLIST_EOF
+  mark_edition "$1"
 }
 
 # Localize macOS System Settings & Input Menu display name to 小飞鼠 / Momonga

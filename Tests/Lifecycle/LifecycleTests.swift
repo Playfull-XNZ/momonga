@@ -90,7 +90,8 @@ enum Fixture {
           let build = (info["CFBundleVersion"] as? String).flatMap(Int.init) else {
       throw ReleaseVerifier.rejected("invalid signature")
     }
-    return .init(team: team, version: version, build: build, development: false, architecture: .current)
+    return .init(team: team, version: version, build: build, development: false, architecture: .current,
+                 edition: try Edition.named(in: info))
   }
 
   static func quarantine(_ url: URL) {
@@ -249,6 +250,36 @@ enum InstallerChecks {
     try Fixture.bundle(signed.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME", team: "")
     _ = try signed.prepare()
     precondition(adhocLog.extracts == 2 && team(signed.imeURL) == Fixture.team)
+    // The public and the developer build have the same version, but only the developer build's
+    // input method can record. Moving from one to the other replaces it, in both directions.
+    func mark(_ bundle: URL, _ edition: String?) throws {
+      var info = Fixture.info(bundle) ?? [:]
+      info["MomongaEdition"] = edition
+      try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+    }
+    let developerApp = root.appendingPathComponent("developer/小飞鼠.app")
+    try Fixture.bundle(developerApp, version: "2.0.0", build: 18, binary: "Momonga")
+    try mark(developerApp, "developer")
+    for (name, companion, old, new) in [("to-developer", developerApp, nil, "developer"),
+                                        ("to-public", app, "developer", nil)] as [(String, URL, String?, String?)] {
+      let log = Log()
+      var changed = system(log)
+      let extract = changed.extract
+      changed.extract = { stage, zhong in
+        let ime = try extract(stage, zhong)
+        try mark(ime, new)
+        return ime
+      }
+      let installer = InputMethodInstaller(home: root.appendingPathComponent("launch-" + name), app: companion, system: changed)
+      try Fixture.bundle(installer.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME")
+      try mark(installer.imeURL, old)
+      let result = await installer.repair(mayRestart: { _ in true })
+      precondition(result == .replaced(previous: "2.0.0") && log.extracts == 1, "\(name): \(result)")
+      precondition(Fixture.info(installer.imeURL)?["MomongaEdition"] as? String == new, name)
+      let again = await installer.repair(mayRestart: { _ in true })
+      precondition(again == .current && log.extracts == 1, name)
+    }
     // An ad-hoc build installs and accepts its own copy, and its launch check leaves it alone.
     let adhocApp = root.appendingPathComponent("adhoc/小飞鼠.app")
     try Fixture.bundle(adhocApp, version: "2.0.0", build: 18, binary: "Momonga", team: "")
