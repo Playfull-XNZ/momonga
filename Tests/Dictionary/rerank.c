@@ -1,12 +1,14 @@
 #include <limits.h>
+#include <mach/mach.h>
 #include <rime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-// The first page for typed inputs, one line each: the input, its candidates, and what the
-// language model filter reported (property lm_rerank, with lm_rerank/debug on).
+// The first page for typed inputs, one line each: the input, its candidates, what the
+// language model filter reported (property lm_rerank, with lm_rerank/debug on), and the
+// process footprint in MB.
 // Arguments after the schema:
 //   jintian     types the letters one by one, prints, and clears the input
 //   !jintian    sets the whole input at once, as a second request for the same letters does
@@ -47,7 +49,11 @@ static int show(const char *argument) {
   char report[256] = "";
   api->get_property(session, "lm_rerank", report, sizeof report);
   api->set_property(session, "lm_rerank", "");
-  printf("\t%s\n", report);
+  task_vm_info_data_t vm;
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  long footprint = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS
+                       ? (long)(vm.phys_footprint >> 20) : -1;
+  printf("\t%s\t%ld\n", report, footprint);
   fflush(stdout);
   if (pick) return api->select_candidate_on_current_page(session, (size_t)atoi(pick + 1));
   api->clear_composition(session);

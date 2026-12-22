@@ -138,6 +138,27 @@ expect "Sentences done per request" "$done_counts" "9 16 16 "
 expect "Caught up" "$(tail -1 <<< "$budget" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
 echo "Budget: ${done_counts% } of 16 sentences, then the same choice"
 
+# V2-N3-1: memory stays put. The prefix tree has a fixed number of cells (36 MB when all are used);
+# when it is full it starts over, and the model runs at most a batch at a time. The prototype ran
+# a full tree at once and grew by 90 MB. Long inputs without a budget fill the tree once.
+root memory "$model"
+a=jintiantianqihenhao b=womenquxuexiao
+fill=()
+for input in $a $a$b $b$a $a$a $a$b$a $b$a$b $a$a$a $b$b$a $a$b$b $b$a$a $a$a$b $b$b$b$a $a$a$a$b; do
+  fill+=("!$input")
+done
+memory="$(LM_RERANK_BUDGET_MS=100000 probe memory "${fill[@]}")"
+nodes=($(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$memory"))
+footprints=($(cut -f4 <<< "$memory"))
+restart=0
+for ((i = 1; i < ${#nodes[@]}; i++)); do (( nodes[i] > nodes[i - 1] || restart )) || restart=$i; done
+(( restart > 0 )) || { echo "The prefix tree never filled: ${nodes[*]}" >&2; exit 1; }
+most="$(printf '%s\n' "${footprints[@]}" | sort -n | tail -1)"
+(( most - footprints[0] <= 50 )) || { echo "Memory grew from ${footprints[0]} to $most MB" >&2; exit 1; }
+(( footprints[${#footprints[@]} - 1] - footprints[restart] <= 2 )) ||
+  { echo "Memory grew after the tree started over: ${footprints[*]}" >&2; exit 1; }
+echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the tree full after $restart inputs"
+
 # A phrase the person picked is never pushed down: 金田田七很好, picked once, comes first.
 root picked "$model"
 picked="$(probe picked 'jintiantianqihenhao#1' jintiantianqihenhao)"
