@@ -5,11 +5,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/Momonga"
 SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
-# Both builds of a release share everything but this Info.plist key and the archive name.
-EDITION="${MOMONGA_EDITION:-standard}"
-[[ "$EDITION" == standard || "$EDITION" == developer ]] || {
-  echo "Expected MOMONGA_EDITION=standard or developer" >&2; exit 2
-}
+MIC_ZH="用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。"
+MIC_EN="Used for voice dictation. Local recognition may use a temporary audio file."
+if [[ "$EDITION" == developer ]]; then
+  # The developer build keeps each recording on this Mac once its notice was accepted.
+  MIC_ZH="用于语音听写：启用听写时录音。开发者版还会把录音存在这台 Mac 上。"
+  MIC_EN="Used for voice dictation. The Developer edition also keeps recordings on this Mac."
+fi
 if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
   # Validate with the same parser as the signed client before compiling the app.
   cat "$ROOT/MomongaIME/sources/IMKTransport.swift" - <<'SWIFT' | swift -
@@ -49,6 +51,9 @@ codesign --verify --strict --deep -R='identifier "app.momonga.inputmethod.Dictat
 codesign --verify --strict --deep "$IME_APP"
 [[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {
   echo "Input method architecture does not match MOMONGA_ARCH." >&2; exit 1
+}
+[[ "$(plutil -extract MomongaEdition raw "$IME_APP/Contents/Info.plist" 2>/dev/null || echo standard)" == "$EDITION" ]] || {
+  echo "Input method was not built with MOMONGA_EDITION=$EDITION." >&2; exit 1
 }
 bad_ime_dirs="$(find "$IME_APP" -type d \( ! -perm -0555 -o -perm -0020 -o -perm -0002 \) -print)"
 if [[ -n "$bad_ime_dirs" ]]; then
@@ -130,7 +135,7 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
   <key>NSHumanReadableCopyright</key>
   <string>小飞鼠 Momonga</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。</string>
+  <string>$MIC_ZH</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSSupportsAutomaticTermination</key>
@@ -139,17 +144,17 @@ cat > "$APP/Contents/Info.plist" << PLIST_EOF
 </plist>
 PLIST_EOF
 
-cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" << 'STR_ZH'
+cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" << STR_ZH
 "CFBundleDisplayName" = "小飞鼠";
 "CFBundleName" = "小飞鼠";
 "NSHumanReadableCopyright" = "小飞鼠 Momonga";
-"NSMicrophoneUsageDescription" = "用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。";
+"NSMicrophoneUsageDescription" = "$MIC_ZH";
 STR_ZH
-cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << 'STR_EN'
+cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << STR_EN
 "CFBundleDisplayName" = "Momonga";
 "CFBundleName" = "Momonga";
 "NSHumanReadableCopyright" = "Momonga";
-"NSMicrophoneUsageDescription" = "Used for voice dictation. Local recognition may use a temporary audio file.";
+"NSMicrophoneUsageDescription" = "$MIC_EN";
 STR_EN
 
 cp "$APP_DIR/Resources/Momonga.icns" "$APP/Contents/Resources/Momonga.icns"
@@ -177,9 +182,7 @@ fi
 if [[ -n "${MOMONGA_DIAGNOSTICS_URL:-}" ]]; then
   plutil -insert MomongaDiagnosticsURL -string "$MOMONGA_DIAGNOSTICS_URL" "$APP/Contents/Info.plist"
 fi
-if [[ "$EDITION" == developer ]]; then
-  plutil -insert MomongaEdition -string developer "$APP/Contents/Info.plist"
-fi
+mark_edition "$APP"
 chmod -RP u=rwX,go=rX "$APP"
 sign_code --entitlements "$APP_DIR/Momonga.entitlements" "$APP"
 if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then

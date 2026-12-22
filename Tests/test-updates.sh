@@ -367,12 +367,9 @@ rejects {
 }
 try TrustedUpdate.extractUpdate(archive, to: file("developer"), release: devBuild, signature: devSignature,
                                 key: key.publicKey, edition: .developer)
-for (value, expected) in [(nil, .standard), ("standard", .standard), ("developer", .developer)] as [(String?, Edition)] {
-  let app = file("edition-\(value ?? "none").app")
-  try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-  let info = ["CFBundleIdentifier": "app.momonga.studio"].merging(value.map { ["MomongaEdition": $0] } ?? [:]) { $1 }
-  try PropertyListEncoder().encode(info).write(to: app.appendingPathComponent("Contents/Info.plist"))
-  let found = try ReleaseVerifier.edition(of: app)
+for (info, expected) in [([:], .standard), (["MomongaEdition": "standard"], .standard),
+                         (["MomongaEdition": "developer"], .developer)] as [([String: Any], Edition)] {
+  let found = try Edition.named(in: info)
   precondition(found == expected)
 }
 rejects { _ = try Edition.named(in: ["MomongaEdition": "beta"]) }
@@ -474,7 +471,7 @@ print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode nor
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
   Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
-  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
+  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,MomongaFilter,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
   "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 

@@ -68,7 +68,9 @@ final class RimeConfigManager: Sendable {
     #if !MOMONGA_TESTS
     manager.seedNewInstall()
     Task.detached(priority: .utility) {
-      await manager.freeShiftSpace()
+      await manager.repairFilter()
+      await manager.repairWanxiangPatch()
+      await manager.repairBundledPatch()
       await manager.regenerateIceSchema()
       await manager.recomposeWanxiangSpelling()
     }
@@ -278,25 +280,62 @@ final class RimeConfigManager: Sendable {
     guard !fm.fileExists(atPath: rimeDir.appendingPathComponent("user.yaml").path),
           !fm.fileExists(atPath: installationYAMLURL.path) else { return }
     try? withRimeDirectoryLock {
-      for (url, groups) in [(defaultCustomURL, RimeDefaults.keys.map { [$0] }), (bundledCustomURL, [RimeDefaults.bundledMiddleDot])] {
+      let groups = [(defaultCustomURL, RimeDefaults.keys.map { [$0] }), (bundledCustomURL, [RimeDefaults.bundledMiddleDot, [RimeDefaults.filter]])]
+      for (url, groups) in groups {
         guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
         let before = try readText(url, fallback: "")
         let after = try RimeDefaults.seeding(groups, into: before)
-        if after != before { try after.write(to: url, atomically: true, encoding: .utf8) }
+        guard after != before else { continue }
+        // The filter first: a listed filter librime-lua can't find empties every menu.
+        if MomongaFilter.listed(in: after), let data = MomongaFilter.update(at: rimeDir) {
+          let filter = rimeDir.appendingPathComponent(MomongaFilter.path)
+          try FileManager.default.createDirectory(at: filter.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try data.write(to: filter, options: .atomic)
+        }
+        try after.write(to: url, atomically: true, encoding: .utf8)
       }
     }
   }
 
-  /// Applies `RimeDefaults.freeingShiftSpace` to a 万象 installed before Momonga had it.
-  /// nil: nothing to change.
+  /// Writes Momonga's filter (`MomongaFilter`) when a 词库's file lists it and
+  /// the one in the Rime folder is missing or from another release. nil: nothing to change.
   @discardableResult
-  func freeShiftSpace() async -> SaveOutcome? {
+  func repairFilter() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      let listing = [self.wanxiangCustomURL, self.bundledCustomURL, self.rimeDir.appendingPathComponent("momonga_ice.schema.yaml")].contains {
+        (try? String(contentsOf: $0, encoding: .utf8)).map(MomongaFilter.listed) == true
+      }
+      guard listing, let data = MomongaFilter.update(at: self.rimeDir) else { return nil }
+      do { return try await self.commit([self.rimeDir.appendingPathComponent(MomongaFilter.path): data]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
+  /// Applies `RimeDefaults.freeingShiftSpace` and `listingFilter` to a 万象 installed
+  /// before Momonga had them. nil: nothing to change.
+  @discardableResult
+  func repairWanxiangPatch() async -> SaveOutcome? {
     await RimeMutations.shared.run {
       guard let schema = try? String(contentsOf: self.wanxiangSchemaURL, encoding: .utf8),
             let before = try? self.readText(self.wanxiangCustomURL, fallback: ""),
-            let after = try? RimeDefaults.freeingShiftSpace(in: before, schema: schema), after != before
+            let after = try? RimeDefaults.listingFilter(in: RimeDefaults.freeingShiftSpace(in: before, schema: schema)),
+            after != before
       else { return nil }
       do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
+  /// Lists Momonga's filter in the built-in pinyin's file of a folder set up before it had it,
+  /// for the list of learned words. nil: nothing to change, or no such file.
+  @discardableResult
+  func repairBundledPatch() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      guard FileManager.default.fileExists(atPath: self.bundledCustomURL.path),
+            let before = try? self.readText(self.bundledCustomURL, fallback: ""),
+            let after = try? RimeDefaults.listingFilter(in: before), after != before
+      else { return nil }
+      do { return try await self.commit([self.bundledCustomURL: Data(after.utf8)]) ? .applied : .deferred }
       catch { return .failed }
     }
   }
@@ -701,6 +740,7 @@ final class RimeConfigManager: Sendable {
   /// and the input method deploys them when it starts.
   @discardableResult
   private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws -> Bool {
+    let files = withFilter(files)
     // An untouched file is not part of this change. Never let it block the save.
     for (url, data) in files where url.pathExtension == "yaml" && (try? Data(contentsOf: url)) != data {
       try await validateYAML(data, for: url)
@@ -788,6 +828,18 @@ final class RimeConfigManager: Sendable {
     return deployed
   }
 
+  /// A file that lists Momonga's filter goes with the filter, or librime-lua empties every menu.
+  private func withFilter(_ files: [URL: Data]) -> [URL: Data] {
+    var files = files
+    let filter = rimeDir.appendingPathComponent(MomongaFilter.path)
+    if files[filter] == nil,
+       files.contains(where: { $0.key.pathExtension == "yaml" && MomongaFilter.listed(in: String(decoding: $0.value, as: UTF8.self)) }),
+       let data = MomongaFilter.update(at: rimeDir) {
+      files[filter] = data
+    }
+    return files
+  }
+
   private func triggerSync() -> Bool {
     guard inputMethodPID() != nil, syncState().enabled else { return false }
     if let syncNotifier {
@@ -868,6 +920,13 @@ final class RimeConfigManager: Sendable {
     let files = ["dicts/jichu", "dicts/diming", "dicts/mingren", "dicts/yiren", "momonga_ice/cn_dicts/base",
                  "momonga_ice/cn_dicts/ext", "momonga_ice/cn_dicts/tencent", "momonga_ice/cn_dicts/others"]
     return PersonalDictionary.readings(of: phrases, in: files.map { rimeDir.appendingPathComponent($0 + ".dict.yaml") })
+  }
+
+  /// Which of `texts` the 词库's dictionaries have: 万象's and 雾凇's phrase lists, and the
+  /// built-in pinyin's word list in the input method.
+  func listedPhrases(_ texts: Set<String>) -> Set<String> {
+    let builtIn = imeAppURL.appendingPathComponent("Contents/SharedSupport/essay.txt")
+    return Set(phraseReadings(texts).keys).union(LearnedTerms.words(texts, inWordList: builtIn))
   }
 
   private func writeTerms(_ terms: [String], readings: [String: String?]) async throws -> TermSync {

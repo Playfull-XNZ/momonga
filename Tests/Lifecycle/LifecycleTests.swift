@@ -90,7 +90,8 @@ enum Fixture {
           let build = (info["CFBundleVersion"] as? String).flatMap(Int.init) else {
       throw ReleaseVerifier.rejected("invalid signature")
     }
-    return .init(team: team, version: version, build: build, development: false, architecture: .current)
+    return .init(team: team, version: version, build: build, development: false, architecture: .current,
+                 edition: try Edition.named(in: info))
   }
 
   static func quarantine(_ url: URL) {
@@ -249,6 +250,36 @@ enum InstallerChecks {
     try Fixture.bundle(signed.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME", team: "")
     _ = try signed.prepare()
     precondition(adhocLog.extracts == 2 && team(signed.imeURL) == Fixture.team)
+    // The public and the developer build have the same version, but only the developer build's
+    // input method can record. Moving from one to the other replaces it, in both directions.
+    func mark(_ bundle: URL, _ edition: String?) throws {
+      var info = Fixture.info(bundle) ?? [:]
+      info["MomongaEdition"] = edition
+      try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+    }
+    let developerApp = root.appendingPathComponent("developer/小飞鼠.app")
+    try Fixture.bundle(developerApp, version: "2.0.0", build: 18, binary: "Momonga")
+    try mark(developerApp, "developer")
+    for (name, companion, old, new) in [("to-developer", developerApp, nil, "developer"),
+                                        ("to-public", app, "developer", nil)] as [(String, URL, String?, String?)] {
+      let log = Log()
+      var changed = system(log)
+      let extract = changed.extract
+      changed.extract = { stage, zhong in
+        let ime = try extract(stage, zhong)
+        try mark(ime, new)
+        return ime
+      }
+      let installer = InputMethodInstaller(home: root.appendingPathComponent("launch-" + name), app: companion, system: changed)
+      try Fixture.bundle(installer.imeURL, version: "2.0.0", build: 18, binary: "MomongaIME")
+      try mark(installer.imeURL, old)
+      let result = await installer.repair(mayRestart: { _ in true })
+      precondition(result == .replaced(previous: "2.0.0") && log.extracts == 1, "\(name): \(result)")
+      precondition(Fixture.info(installer.imeURL)?["MomongaEdition"] as? String == new, name)
+      let again = await installer.repair(mayRestart: { _ in true })
+      precondition(again == .current && log.extracts == 1, name)
+    }
     // An ad-hoc build installs and accepts its own copy, and its launch check leaves it alone.
     let adhocApp = root.appendingPathComponent("adhoc/小飞鼠.app")
     try Fixture.bundle(adhocApp, version: "2.0.0", build: 18, binary: "Momonga", team: "")
@@ -936,6 +967,24 @@ enum UninstallChecks {
     precondition(!shared(other))
     try app(system, "Squirrel 1.0.app", id: "im.rime.inputmethod.Squirrel")
     precondition(shared(other), "Squirrel in the system folder was missed")
+    // V2-E1-3: Momonga's filter in the typing folder stays while 万象's file, which stays,
+    // lists it, and goes with Momonga's files otherwise.
+    let filterRime = root.appendingPathComponent("filter/Library/Rime")
+    try fm.createDirectory(at: filterRime.appendingPathComponent("lua"), withIntermediateDirectories: true)
+    try Data(MomongaFilter.source.utf8).write(to: filterRime.appendingPathComponent(MomongaFilter.path))
+    func removed() -> Bool {
+      Uninstaller(home: root.appendingPathComponent("filter"), app: root, temporary: root,
+                  system: Recorder().system(trashTo: root), systemLibrary: system)
+        .rimeItems(.ownFiles).map(\.path).contains(filterRime.appendingPathComponent(MomongaFilter.path).path)
+    }
+    precondition(removed(), "The filter stayed without the line")
+    try Data("patch:\n  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga\n".utf8)
+      .write(to: filterRime.appendingPathComponent("wanxiang.custom.yaml"))
+    precondition(!removed(), "The filter went while 万象's file lists it")
+    // V2-L1-1: the built-in pinyin's file lists it too, for the list of learned words.
+    try fm.moveItem(at: filterRime.appendingPathComponent("wanxiang.custom.yaml"),
+                    to: filterRime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
+    precondition(!removed(), "The filter went while the built-in pinyin's file lists it")
     print("Uninstall: 1.3.9 and 1.4.1 installs removed; Squirrel, iCloud and other apps left alone")
   }
 

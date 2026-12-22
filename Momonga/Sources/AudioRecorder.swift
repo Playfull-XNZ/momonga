@@ -35,6 +35,8 @@ final class AudioRecorder {
   var onPCMChunk: ((Data) -> Void)?
   var onLevel: ((Float) -> Void)?
   var onDeviceError: ((String, Int) -> Void)?
+  /// The microphone of the last recording, for the developer edition's record.
+  private(set) var devDescription: [String: Any] = [:]
 
   struct VoiceActivity {
     // Count converted PCM bytes so route changes and variable tap sizes share one clock.
@@ -590,6 +592,12 @@ final class AudioRecorder {
 
     installInputTap(on: input, format: inputFormat, pipeline: pipeline)
 
+    let hardware = input.inputFormat(forBus: 0)
+    devDescription = ["name": Self.identify(setup.device, setup.activeDevice).name ?? "",
+                      "kind": setup.device.map { $0.isBuiltIn ? "built-in" : $0.isBluetooth ? "bluetooth" : $0.isVirtual ? "virtual" : "external" } ?? "system default",
+                      "sample_rate": Int(hardware.sampleRate), "channels": Int(hardware.channelCount),
+                      "bound": setup.bound]
+    devLog("audio", "microphone \(Self.identify(setup.device, setup.activeDevice).label) \(Self.describe(hardware)) \(setup.bound ? "bound" : "system default")")
     do {
       engine.prepare()
       try engine.start()
@@ -708,6 +716,7 @@ final class AudioRecorder {
 
   private func handleConfigurationChange(for engine: AVAudioEngine) {
     guard !isReconfiguring else { return }
+    devLog("audio", "route or format changed during recording")
     isReconfiguring = true
     defer { isReconfiguring = false }
 

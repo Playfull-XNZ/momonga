@@ -8,28 +8,51 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
-MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
+MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled with-model
 assets="$(cd "$assets" && pwd -P)"
 
 # With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
 # 0819fe8), apart from one line in 万象's file that leaves out its typo rules while 拼音容错 is
-# off. Every file counts by content; the record of 万象's files lists them in any order.
+# off, and Momonga's filter (V2-E1-2), listed in 万象's file and 雾凇's schema, and in the
+# built-in pinyin's file for the list of learned words (V2-L1-1).
+# Every file counts by content; the record of 万象's files lists them in any order.
 fix=$(cat <<'YAML'
   speller/algebra: {__patch: ['wanxiang_algebra:/base/全拼', {'@24': 'erase/^$/', __append: ['derive/(.+)(\d)/$1/']}]}
 YAML
 )
+capitals="  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga"
 manifest() {
   (
     cd "$1"
-    find . -type f ! -name .momonga-wanxiang-files.json ! -name wanxiang.custom.yaml -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256
+    find . -type f ! -name .momonga-wanxiang-files.json ! -name wanxiang.custom.yaml ! -path ./lua/momonga_filter.lua -print0 | LC_ALL=C sort -z \
+      | while IFS= read -r -d '' file; do
+          if [[ "$file" == ./momonga_ice.schema.yaml ]]; then
+            echo "$(sed 's/  filters: \[lua_filter@\*momonga_filter, /  filters: [/' "$file" | shasum -a 256 | cut -c1-64)  $file"
+          elif [[ "$file" == ./luna_pinyin_simp.custom.yaml ]]; then
+            echo "$(grep -vxF -e "$capitals" "$file" | shasum -a 256 | cut -c1-64)  $file"
+          else
+            shasum -a 256 "$file"
+          fi
+        done
     if [[ -f .momonga-wanxiang-files.json ]]; then
       echo "$(plutil -convert xml1 -o - .momonga-wanxiang-files.json | shasum -a 256 | cut -c1-64)  ./.momonga-wanxiang-files.json"
     fi
     if [[ -f wanxiang.custom.yaml ]]; then
-      echo "$(grep -vxF -e "$fix" wanxiang.custom.yaml | shasum -a 256 | cut -c1-64)  ./wanxiang.custom.yaml"
+      echo "$(grep -vxF -e "$fix" -e "$capitals" wanxiang.custom.yaml | shasum -a 256 | cut -c1-64)  ./wanxiang.custom.yaml"
     fi
   )
 }
+[[ "$(grep -cxF -e "$capitals" "$work/new/new-base/wanxiang.custom.yaml")" == 1 ]]
+[[ "$(grep -cxF -e "$capitals" "$work/new/new-bundled/luna_pinyin_simp.custom.yaml")" == 1 ]]
+# The filter those lines list is in the Rime folder next to them, never in the shared data:
+# a listed filter librime-lua can't find empties every menu, and Squirrel shares the folder.
+# Every run below has no Lua of Momonga's anywhere else.
+for root in new-base new-ice with-model new-bundled; do
+  grep -qxF 'return { init = init, func = filter, fini = fini }' "$work/new/$root/lua/momonga_filter.lua"
+done
+[[ -z "$(find "$frameworks/../SharedSupport" -name '*.lua')" ]]
+grep -qxF '  filters: [lua_filter@*momonga_filter, simplifier@emoji, simplifier@traditionalize, uniquifier]' \
+  "$work/new/new-ice/momonga_ice.schema.yaml"
 [[ "$(grep -cxF -e "$fix" "$work/new/new-base/wanxiang.custom.yaml")" == 1 ]]
 for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6f6fcdc0 \
               new-ice:90a599d7ed0d3463e7de03b61ebda3e6cbdf3ae9372cca4ce0959c6a108ebf2a \
@@ -46,6 +69,12 @@ for probe in schemes defaults spelling shape; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
+swiftc -parse-as-library -import-objc-header MomongaIME/sources/Squirrel-Bridging-Header.h -I MomongaIME/include \
+  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" \
+  MomongaIME/sources/{BridgingFunctions,LearnedWords,IMKTransport}.swift Tests/Dictionary/Forget.swift -o "$work/forget"
+swiftc -parse-as-library -import-objc-header MomongaIME/sources/Squirrel-Bridging-Header.h -I MomongaIME/include \
+  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" \
+  MomongaIME/sources/{BridgingFunctions,LearnedWords,IMKTransport}.swift Tests/Dictionary/Learned.swift -o "$work/learned"
 swiftc -parse-as-library -lz -larchive \
   Momonga/Sources/{FuzzyPinyin,IcePinyin,IcePinyinLayouts,PinyinLayout,L10n,RimePatchText,RimeSyncConfiguration,UpdateArchive}.swift \
   Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
@@ -156,6 +185,87 @@ spell() {
   spell "万象, 拼音容错 off again" wanxiang hoa-好 nihap-你好 'sih^似乎-是'
 )
 
+# V2-E1-1: with 拼音容错 on, a reading guessed from a neighbouring key counted for too much.
+# One pick of 看点 was enough for kanduan to give 看点 instead of 砍断, zgr gave zgrep, and
+# with 长句增强 jitituchenghongse gave 具体日程红色. The bundled librime's penalty for a
+# guessed key is 100 times stricter. Picking a word teaches the user dictionary, so these run
+# in copies.
+(
+  cd "$work/new"
+  cp -Rp new-base-run correction-run
+  mkdir with-model-run with-model-run/log
+  ln -s "$frameworks/../SharedSupport" with-model-run/shared
+  mv with-model with-model-run/user
+  for run in correction-run with-model-run; do
+    "$work/fuzzy" apply wanxiang "$run/user/wanxiang.custom.yaml" correction algebra="$run/user/wanxiang_algebra.yaml"
+    touch -t 203001010100 "$run/user/wanxiang.custom.yaml"
+  done
+  (cd correction-run && spell "万象, 拼音容错 on, 看点 picked three times" wanxiang 'kanduan^砍断+看点' \
+    'kandian>看点' 'kandian>看点' 'kandian>看点' 'kanduan^砍断+看点' nihap+你好 'zgr^中国人')
+  (cd with-model-run && spell "万象 with 长句增强, 拼音容错 on" wanxiang 'jitituchenghongse^集体涂成红色' 'zgr^中国人')
+)
+
+# V2-E1-2: two or more capitals gave English words that start with them: EA offered EAR, EAT
+# and EACH but not EA, Space committed EAR, and jiaogeiEA could give 交给ear. What was typed
+# now comes first, once; lower case, a single capital and Unicode codes stay as they were.
+# The built-in pinyin commits capitals as typed by itself. 万象 puts a space between English
+# words committed one after another, so the sentence goes first.
+(
+  cd "$work/new"
+  (cd new-base-run && spell "万象, capitals" wanxiang 'jiaogeiEA~交给EA' 'EA^EA~EA' 'HR^HR' 'VR^VR' \
+    'AI^AI#AI' 'CEO^CEO#CEO' 'ea^鄂A' 'Ea^Ear' 'U4E00^一')
+  (cd new-ice-run && spell "雾凇, capitals" momonga_ice 'jiaogeiEA~交给EA' 'EA^EA~EA' 'HR^HR#HR' 'VR^VR' \
+    'AI^AI#AI' 'CEO^CEO#CEO' 'ea^ear' 'Ea^ear')
+  (cd new-bundled-run && spell "Built-in pinyin, capitals" luna_pinyin_simp 'jiaogeiEA~交给EA' 'EA~EA' 'AI~AI' 'ea^额啊')
+)
+
+# V2-E1-3: after Control-Shift-Delete a word 万象 had learned came first again with 长句增强,
+# put together from pieces learned along with it, and 万象's auto_phrase also deleted the word
+# that came first next. With 繁体字 on, the deleted word came first all the same. Forget.swift
+# deletes as the input method does, in copies.
+(
+  cd "$work/new"
+  forget() {
+    echo "$1"
+    rm -rf forget-run
+    cp -Rp "$2" forget-run
+    if [[ -f forget-run/user/momonga_ice.custom.yaml.new ]]; then
+      mv forget-run/user/momonga_ice.custom.yaml.new forget-run/user/momonga_ice.custom.yaml
+      touch -t 203001020000 forget-run/user/momonga_ice.custom.yaml
+    fi
+    (cd forget-run && "$work/forget" "${@:3}") 2>"$work/log/forget" || { cat "$work/log/forget" >&2; exit 1; }
+  }
+  forget "万象, delete a learned word" new-base-run wanxiang
+  forget "万象 with 繁体字, delete a learned word" new-base-run wanxiang traditional
+  forget "万象 with 长句增强, delete a learned word" with-model-run wanxiang model
+  forget "万象 with 长句增强 and 繁体字, delete a learned word" with-model-run wanxiang model traditional
+  forget "雾凇, delete a learned word" new-ice-run momonga_ice
+  forget "雾凇 with 繁体字, delete a learned word" new-ice-run momonga_ice traditional
+  rm -rf forget-run
+)
+
+# V2-L1-1: the companion's list of learned words: listed, deleted, 20,000 more entries timed.
+# Each 词库, 长句增强, and 小鹤双拼, whose keys differ from the codes the list holds.
+(
+  cd "$work/new"
+  learned() {
+    echo "$1"
+    rm -rf "learned-$2"
+    cp -Rp "$2" "learned-$2"
+    [[ -z "${layout:-}" ]] || "$work/fuzzy" apply "$target" "learned-$2/user/$3.custom.yaml" \
+      algebra="learned-$2/user/wanxiang_algebra.yaml" layout="$layout"
+    (cd "learned-$2" && "$work/learned" "$3" "${@:4}") 2>"$work/log/learned" || { cat "$work/log/learned" >&2; exit 1; }
+    rm -rf "learned-$2"
+  }
+  learned "万象, learned words" new-base-run wanxiang wanxiang
+  learned "万象 with 长句增强, learned words" with-model-run wanxiang wanxiang
+  learned "雾凇, learned words" new-ice-run momonga_ice momonga_ice
+  learned "Built-in pinyin, learned words" new-bundled-run luna_pinyin_simp luna_pinyin
+  layout=flypy target=wanxiang learned "万象 in 小鹤双拼, learned words" new-base-run wanxiang wanxiang yigvvgtu uiyj
+  [[ -f new-ice-run/user/momonga_ice.custom.yaml ]] || echo 'patch:' > new-ice-run/user/momonga_ice.custom.yaml
+  layout=flypy target=ice learned "雾凇 in 小鹤双拼, learned words" new-ice-run momonga_ice momonga_ice yigvvgtu uiyj
+)
+
 # 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.
 # 模糊拼音 works on full pinyin before a layout's own rules, so it holds in every layout.
 # 雾凇 shows full pinyin while typing; 万象 shows the keys, as upstream does.
@@ -189,7 +299,7 @@ for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; 
     printf '小飞鼠\txiao fei shu\t1000\n' >> user/personal.dict.yaml
     for layout in $layouts; do
       read -r title nihao zhongguo xiaofeishu mingtian <<< "$(keys "$layout")"
-      checks=("$nihao+你好" "$zhongguo+中国" "$xiaofeishu+小飞鼠" "$mingtian+明天")
+      checks=("$nihao+你好" "$zhongguo+中国" "$xiaofeishu+小飞鼠" "$mingtian+明天" EA^EA 'AI^AI#AI')
       [[ "$target" == wanxiang ]] || checks[0]="$nihao+你好=ni hao"
       [[ "$layout" != flypy ]] || checks+=(zsgo-中国 lf-人 nihx-你好)
       # In 双拼 v is a key, so 雾凇's v symbols give way to it: ve types 这, not ē.
@@ -217,9 +327,9 @@ for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; 
       traditional=(zhongguo+中國+🇨🇳)
     fi
     apply traditional
-    spell "$name, 繁体字" "$schema" "${traditional[@]}" xiaofeishu+小飛鼠
+    spell "$name, 繁体字" "$schema" "${traditional[@]}" xiaofeishu+小飛鼠 EA^EA
     apply layout=flypy traditional
-    spell "$name, 繁体字 in 小鹤" "$schema" vsgo+中國 xnfwuu+小飛鼠
+    spell "$name, 繁体字 in 小鹤" "$schema" vsgo+中國 xnfwuu+小飛鼠 EA^EA
   )
 done
 

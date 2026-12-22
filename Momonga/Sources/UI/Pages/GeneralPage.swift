@@ -9,6 +9,7 @@ struct GeneralPage: View {
   @ObservedObject private var updater = WanxiangUpdateManager.shared
   @ObservedObject private var lifecycle = AppLifecycle.shared
   @ObservedObject private var sync: ProfileSyncService
+  @ObservedObject private var developer = DeveloperModel.shared
   @Environment(\.expandAllSections) private var expandAll
   @State private var backupFeedback = RowFeedback()
   @State private var resetFeedback = RowFeedback()
@@ -46,6 +47,10 @@ struct GeneralPage: View {
       }
 
       updateSection
+
+      if developer.isDeveloper {
+        DeveloperSection(model: developer, settings: coordinator.settings)
+      }
 
       FormSection(L("同步与备份", "Sync & Backup"),
                   footer: L("备份含个人词典和服务地址，不含密钥和听写记录。",
@@ -200,7 +205,8 @@ struct GeneralPage: View {
         .background(Color.fillMedium, in: Circle())
         .accessibilityHidden(true)
       HStack(alignment: .firstTextBaseline, spacing: 5) {
-        Text(L("小飞鼠 ", "Momonga ") + Self.version(updater.localAppVersion)).font(.rowTitle)
+        Text(L("小飞鼠 ", "Momonga ") + Self.version(updater.localAppVersion)
+          + (developer.isDeveloper ? L(" 开发者版", " Developer") : "")).font(.rowTitle)
         if let status {
           Text("· " + status).font(.rowTitle).foregroundStyle(.secondary).monospacedDigit()
         }

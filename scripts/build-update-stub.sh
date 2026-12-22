@@ -24,6 +24,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>ComponentInvisibleInSystemUI</key><true/>
 </dict></plist>
 PLIST
+mark_edition "$APP"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
 printf 'int main(void) { return 0; }\n' |
   clang -x c -Os -arch "$MOMONGA_ARCH" -mmacosx-version-min=15.0 -o "$APP/Contents/MacOS/MomongaDictation" -

@@ -2,12 +2,12 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Every release has two builds with the same bundle IDs, version and input method. Only
-/// MomongaEdition in the companion's signed Info.plist tells them apart. Each updates to itself.
+/// Every release has two builds with the same code, bundle IDs and version. Only MomongaEdition
+/// in the signed Info.plist of the app and its input method tells them apart. Each updates to itself.
 enum Edition: String {
-  /// The public build.
+  /// The public build. Its bundles don't have the key.
   case standard
-  /// For people who help find problems. It can keep each dictation and detailed logs on this Mac.
+  /// For people who help find problems. It can keep dictations, typing and logs on this Mac.
   case developer
 
   static let current = (try? named(in: Bundle.main.infoDictionary)) ?? .standard
@@ -53,6 +53,7 @@ enum ReleaseVerifier {
     let build: Int
     let development: Bool
     let architecture: Architecture
+    var edition = Edition.standard
   }
 
   static let errorDomain = "Momonga.Release"
@@ -131,13 +132,14 @@ enum ReleaseVerifier {
           let value = componentVersion(info, expectedID: expectedID, binary: binary, architecture: architecture)
     else { throw invalid }
     if !development && assess { try run("/usr/bin/syspolicy_check", ["distribution", app.path]) }
-    return Identity(team: team, version: value.version, build: value.build, development: development, architecture: architecture)
+    return Identity(team: team, version: value.version, build: value.build, development: development,
+                    architecture: architecture, edition: value.edition)
   }
 
   // NSBundle can cache old versions across an atomic replacement at the same URL.
   // Read the metadata from the same code object used for signature verification.
   static func componentVersion(_ info: [String: Any], expectedID: String, binary: String,
-                               architecture: Architecture) -> (version: String, build: Int)? {
+                               architecture: Architecture) -> (version: String, build: Int, edition: Edition)? {
     guard let plist = info[kSecCodeInfoPList as String] as? [String: Any],
           plist["CFBundleIdentifier"] as? String == expectedID,
           plist["CFBundleExecutable"] as? String == binary,
@@ -149,14 +151,15 @@ enum ReleaseVerifier {
           let version = plist["CFBundleShortVersionString"] as? String,
           version.range(of: #"^[0-9]{1,9}(\.[0-9]{1,9}){2,3}$"#, options: .regularExpression) != nil,
           let raw = plist["CFBundleVersion"] as? String,
-          let build = Int(raw), build > 0 else { return nil }
+          let build = Int(raw), build > 0,
+          let edition = try? Edition.named(in: plist) else { return nil }
     if expectedID == paletteID {
       guard plist["InputMethodType"] as? String == "palette",
             plist["InputMethodServerControllerClass"] as? String == "MomongaPaletteController",
             plist["ComponentInvisibleInSystemUI"] as? Bool == true,
             plist["ComponentInputModeDict"] == nil else { return nil }
     }
-    return (version, build)
+    return (version, build, edition)
   }
 
   static func publicKey(in app: URL) throws -> Curve25519.Signing.PublicKey {
@@ -165,10 +168,6 @@ enum ReleaseVerifier {
       throw rejected(L("缺少更新校验公钥", "Missing update verification key"))
     }
     return try Curve25519.Signing.PublicKey(rawRepresentation: key)
-  }
-
-  static func edition(of app: URL) throws -> Edition {
-    try Edition.named(in: Bundle(url: app)?.infoDictionary)
   }
 
   /// Installed copies look for exactly this name. The developer build sorts after the public ones.

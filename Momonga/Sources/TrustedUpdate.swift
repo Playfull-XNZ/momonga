@@ -130,11 +130,10 @@ enum TrustedUpdate {
     let (identity, standardIME) = try ReleaseVerifier.verifyRelease(
       at: extracted, extractingIMETo: stage.appendingPathComponent("embedded"))
     let newApp = extracted.appendingPathComponent("小飞鼠.app")
-    guard identity.team == current.team, identity.version == version,
+    guard identity.team == current.team, identity.version == version, identity.edition == .current,
           identity.build > max(current.build, currentIME.build),
           version.compare(current.version, options: .numeric) == .orderedDescending,
           version.compare(currentIME.version, options: .numeric) == .orderedDescending,
-          try ReleaseVerifier.edition(of: newApp) == .current,
           try ReleaseVerifier.publicKey(in: newApp).rawRepresentation == key.rawRepresentation else {
       throw ReleaseVerifier.rejected(L("更新版本或发布者与已安装版本不匹配", "Release version or publisher mismatch"))
     }

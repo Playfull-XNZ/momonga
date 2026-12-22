@@ -33,6 +33,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     // Ignore SIGPIPE so closed loopback sockets or exited worker pipes return EPIPE cleanly.
     signal(SIGPIPE, SIG_IGN)
     let args = CommandLine.arguments
+    // Started by a running 小飞鼠 to look at the input sources, before anything else begins.
+    if let status = InputMethodProbe.answer(args) { exit(status) }
 
     // Single instance: serialize startup with an atomic non-blocking POSIX flock
     // so concurrent launches never mutually exit or register duplicate hotkeys.
@@ -85,11 +87,15 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     LocalASRAudio.cleanAbandonedFiles()
     LoginItem().removeLegacyAgent()
+    DeveloperArchive.shared.launch()
 
     coordinator = DictationCoordinator()
+    devLog("app", "launch \(launchedAtLogin ? "at login" : "") \(DeveloperEnvironment.line(settings: coordinator.settings))")
+    DeveloperModel.shared.observe()
     ProductDiagnostics.shared.record(.appStarted)
     WanxiangUpdateManager.shared.onUpdateStage = { stage in
       let diagnostics = ProductDiagnostics.shared
+      devLog("update", "dictionary update \(stage)")
       switch stage {
       case .started: diagnostics.record(.updateStart)
       case .completed: diagnostics.record(.updateDone)
@@ -139,6 +145,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     lifecycle.uninstaller = Uninstaller()
     lifecycle.prepareUninstall = { [weak self] in self?.prepareUninstall() }
     lifecycle.finishUninstall = { [weak self] report in self?.finishUninstall(report) }
+    lifecycle.reopen = { [weak self] in await self?.reopen() }
 
     setupMainMenu()
     L10n.shared.$revision
@@ -221,10 +228,20 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
       openMainWindow(link: link)
 
-      if !coordinator.settings.hasCompletedOnboarding { nav.openGuide(resuming: coordinator.settings) }
+      // The developer edition's notice opens the guide once it is answered.
+      if !coordinator.settings.hasCompletedOnboarding && !DeveloperArchive.shared.needsNotice {
+        nav.openGuide(resuming: coordinator.settings)
+      }
     }
     if let index = args.firstIndex(of: "--menu-toggle"), index + 1 < args.count {
       claimMenuToggle(args[index + 1])
+    }
+    if args.contains(AppReopen.argument) {
+      // The click that enabled 小飞鼠 also makes it the current input source, once the window is up.
+      Task {
+        try? await Task.sleep(for: .milliseconds(500))
+        InputMethodActivation.selectAfterEnabling()
+      }
     }
     TrustedUpdate.acknowledgeLaunch()
     startupWork -= 1
@@ -281,6 +298,21 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
       }
     }
+  }
+
+  /// Quit and open again for `InputMethodSetup`. A dictation, an installation or unsaved settings
+  /// go first. Returns only if it cannot quit.
+  private func reopen() async {
+    let updater = WanxiangUpdateManager.shared
+    repeat {
+      // Also leaves the line that says why on screen for a moment.
+      do { try await Task.sleep(for: .seconds(1)) } catch { return }
+    } while updater.restartBlocked() || updater.changesBlocked() || updater.isBusy
+    do { try AppReopen.afterQuit(page: (nav.selection ?? .input).rawValue) } catch { return }
+    devLog("setup", "reopening to see the enabled input method")
+    // The guide is a sheet, and macOS doesn't quit an app with an open sheet.
+    for window in NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
+    NSApp.terminate(nil)
   }
 
   /// Stop everything that could write files while they are being removed.
@@ -349,6 +381,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    devLog("app", "quit")
     if let observer = windowCloseObserver {
       NotificationCenter.default.removeObserver(observer)
       windowCloseObserver = nil
@@ -423,6 +456,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       NSApp.unhideWithoutActivation()
     }
     coordinator.refreshSystemStatus()
+    DeveloperModel.shared.noticeIfNeeded()
 
     let isNew = window == nil
     let win = window ?? makeWindow()

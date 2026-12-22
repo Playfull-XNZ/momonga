@@ -6,6 +6,7 @@ import Foundation
 final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendable {
   private let settings: AppSettings
   private let consent: DictationConsent
+  private let context: String?
   private let apiKey: String
   private let appKey: String
   private let accessKey: String
@@ -13,9 +14,11 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
   private var latestText: String = ""
   private var serverAudioDurationMs: Int?
 
-  init(settings: AppSettings, consent: DictationConsent = .init(), credential: (KeychainAccount) -> String = KeychainStore.get) {
+  init(settings: AppSettings, consent: DictationConsent = .init(), context: String? = nil,
+       credential: (KeychainAccount) -> String = KeychainStore.get) {
     self.settings = settings
     self.consent = consent
+    self.context = context
     self.apiKey = credential(settings.doubaoAccount(.doubaoApiKey))
     self.appKey = credential(settings.doubaoAccount(.doubaoAppKey))
     self.accessKey = credential(settings.doubaoAccount(.doubaoAccessKey))
@@ -104,13 +107,22 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
     if !tableID.isEmpty {
       corpus["boosting_table_id"] = tableID
     }
-    let hotwords = consent.applying(to: settings).cloudTerms
+    let authorized = consent.applying(to: settings)
+    let hotwords = authorized.cloudTerms
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .prefix(50)
       .map { ["word": $0] }
-    if !hotwords.isEmpty,
-       let ctxData = try? JSONSerialization.data(withJSONObject: ["hotwords": hotwords]),
+    // `context` holds words or earlier text, as documented; `speechContext` is nil when words go.
+    // Earlier text is dialog history, up to 800 tokens; 150 characters fit.
+    var contextObj: [String: Any] = [:]
+    if !hotwords.isEmpty {
+      contextObj["hotwords"] = hotwords
+    } else if let context = authorized.speechContext(context) {
+      contextObj = ["context_type": "dialog_ctx", "context_data": [["text": context]]]
+    }
+    if !contextObj.isEmpty,
+       let ctxData = try? JSONSerialization.data(withJSONObject: contextObj),
        let ctxStr = String(data: ctxData, encoding: .utf8) {
       corpus["context"] = ctxStr
     }

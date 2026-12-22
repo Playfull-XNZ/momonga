@@ -43,6 +43,7 @@ awk '{ if ($0 == "  - schema: luna_pinyin") print "  - schema: luna_pinyin_simp"
   "$APP/Contents/SharedSupport/default.yaml" > "$APP/Contents/SharedSupport/default.yaml.tmp" \
   && mv "$APP/Contents/SharedSupport/default.yaml.tmp" "$APP/Contents/SharedSupport/default.yaml"
 cp "$SEED/Frameworks/librime.1.dylib" "$APP/Contents/Frameworks/"
+bash "$ROOT/scripts/patch-librime.sh" "$APP/Contents/Frameworks/librime.1.dylib"
 cp "$SEED/MacOS/rime_deployer" "$SEED/MacOS/rime_dict_manager" "$APP/Contents/MacOS/"
 cp "$ROOT/MomongaIME/data/squirrel.yaml" "$APP/Contents/SharedSupport/"
 install_notices
@@ -195,6 +196,7 @@ $(input_mode_plist Hant "$icon")
 </dict>
 </plist>
 PLIST_EOF
+  mark_edition "$1"
 }
 
 # Localize macOS System Settings & Input Menu display name to 小飞鼠 / Momonga
@@ -227,6 +229,11 @@ cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << IME_EN
 "NSHumanReadableCopyright" = "Momonga";
 IME_EN
 
+# 长句增强's language model filter runs on Apple silicon only. On Intel, 长句增强 stays the grammar alone.
+if [[ "$MOMONGA_ARCH" == arm64 ]]; then
+  echo "==> Building the language model filter..."
+  bash "$ROOT/scripts/build-lm-rerank.sh" "$FW/librime.1.dylib" "$FW/rime-plugins/librime-lm-rerank.dylib"
+fi
 source "$ROOT/scripts/signed-runtime.sh"
 for component in "$FW"/*.dylib "$FW"/rime-plugins/*.dylib "$APP"/Contents/MacOS/rime_*; do
   select_runtime_arch "$component"

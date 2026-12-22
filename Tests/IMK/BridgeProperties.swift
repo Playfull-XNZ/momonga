@@ -93,8 +93,37 @@ enum BridgeProperties {
     precondition(info.st_uid == getuid() && info.st_mode & 0o022 == 0, "Another account can write to \(parent)")
   }
 
+  // The prepare reply's text before the cursor: absent from older replies, kept up to the
+  // limit, dropped when longer, and far below the frame limit at its largest.
+  private static func checkContextField() throws {
+    let old = try JSONDecoder().decode(IMKReply.self, from: Data(#"{"ok":true,"reason":"","previousInputSource":"x"}"#.utf8))
+    precondition(old.context == nil && old.boundedContext == nil && old.previousInputSource == "x")
+    let widest = String(repeating: "👨‍👩‍👧", count: IMKReply.contextLimit)
+    for (text, kept) in [("前文", true), ("", false), (widest, true), (widest + "字", false), (String(repeating: "\"", count: 150), true)] {
+      let data = try JSONEncoder().encode(IMKReply(previousInputSource: "x", context: text))
+      precondition(data.count < 8 * 1024)
+      let reply = try JSONDecoder().decode(IMKReply.self, from: data)
+      precondition(reply.context == text && reply.boundedContext == (kept ? text : nil))
+    }
+    // Corrections: absent, a full list, and any list longer or with longer pieces than the input method sends.
+    precondition(old.corrections == nil && old.boundedCorrections.isEmpty)
+    let one = IMKCorrection(heard: "后选", typed: "候选", before: "这些", after: "词")
+    let long = String(repeating: "字", count: 33)
+    for (list, kept) in [([one], true), (Array(repeating: one, count: IMKCorrection.limit), true),
+                         (Array(repeating: one, count: IMKCorrection.limit + 1), false),
+                         ([IMKCorrection(heard: long, typed: "字", before: "", after: "")], false),
+                         ([IMKCorrection(heard: "字", typed: "字", before: "一二三四五", after: "")], false),
+                         ([IMKCorrection(heard: "", typed: "字", before: "", after: "")], false)] {
+      let data = try JSONEncoder().encode(IMKReply(corrections: list))
+      precondition(data.count < 8 * 1024)
+      let reply = try JSONDecoder().decode(IMKReply.self, from: data)
+      precondition(reply.corrections == list && reply.boundedCorrections == (kept ? list : []))
+    }
+  }
+
   static func run() throws {
     checkSocketLocation()
+    try checkContextField()
     try checkReadDeadline()
     try checkSendBackpressure()
     var fds: [Int32] = [0, 0]

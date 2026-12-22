@@ -165,6 +165,34 @@ enum Fixture {
     return s
   }
 
+  /// Words learned from typing, most used first.
+  static func learned() -> [LearnedEntry] {
+    ["异轨征途", "星河长歌", "火花科技", "林晓棠", "云栖智能", "苏沐晴", "蓝鲸灵", "小鹿快跑", "极光互娱", "张雨萱", "北辰实验室",
+     "青柠工作室", "陆星辞", "小满读书会"].enumerated().map {
+      LearnedEntry(text: $1, shown: $1, code: "x", commits: 3, weight: -Double($0))
+    }
+  }
+
+  /// 1,500 made-up names learned from typing, for the page with more than it shows at first.
+  static func manyLearned() -> [LearnedEntry] {
+    let first = Array("星云海山林青白赤金银晨暮风雪竹"), second = Array("河光川石岚松叶火月影湖岩桥峰谷")
+    let third = ["科技", "工作室", "物语", "传媒", "笔记", "实验室", "互娱"]
+    var words = [String]()
+    for c in third { for a in first { for b in second { words.append("\(a)\(b)\(c)") } } }
+    return words.prefix(1500).enumerated().map { LearnedEntry(text: $1, shown: $1, code: "x", commits: 3, weight: -Double($0)) }
+  }
+
+  /// Words corrected after a dictation, most recent first. 星河长歌 was learned from typing too.
+  static func corrected(_ file: URL, on: Bool) throws {
+    guard on else { return _ = unlink(file.path) }
+    let words = [("Claude", 0), ("星河长歌", 1), ("周予安", 2)].map {
+      CorrectedWord(word: $0.0, count: 1, lastUsed: today.addingTimeInterval(-3600 * Double($0.1)))
+    }
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(words).write(to: file)
+  }
+
   /// The built-in microphone and a headset, named the way macOS names them in each language.
   static func microphones() -> [AudioInputDevice] {
     [AudioInputDevice(id: "BuiltInMicrophoneDevice", deviceID: 91, name: L("MacBook Pro麦克风", "MacBook Pro Microphone"),
@@ -272,6 +300,7 @@ final class Renderer {
         try await renderHistory(language, scheme)
         try await renderHUD(language, scheme)
         try await renderShortcuts(language, scheme)
+        try await renderDeveloper(language, scheme)
       }
     }
     try writeIndex()
@@ -290,11 +319,12 @@ final class Renderer {
       // the characters reach furthest left, and the gold logo. 通用 also with 雾凇 installed but not
       // in use, so 管理组件 has a row. 听写 also at the smallest window: as first seen, with a local
       // model chosen that isn't downloaded, with Apple's speech missing its language, and scrolled
-      // to the end of 高级.
+      // to the end of 高级, and with 参考光标前的文字 naming both a cloud engine and a cloud AI 整理.
       for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
-                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end"] : []) {
+                     + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow", "learned-many"] : [])
+                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         let unusedIce = variant == "manage-narrow"
@@ -304,12 +334,32 @@ final class Renderer {
         SidebarNotice.testPinned = Self.notice(variant)
         var settings = Fixture.settings()
         if variant == "min-qwen" { settings.chooseEngine(ServiceChoice.recommendedModelID) }
+        // Cloud speech and cloud AI 整理 both named under 参考光标前的文字, switched on.
+        if variant.hasPrefix("context") {
+          settings.polishMode = .smart
+          settings.llmProvider = .deepseek
+          settings.llmBaseURL = LLMProviderPreset.deepseek.defaultBaseURL
+          settings.allowCursorContext = true
+        }
         if variant == "min-pack" {
           settings.chooseEngine("apple")
           AppleSpeechModelManager.testLocales = (installed: [], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
         }
         defer { if variant == "min-pack" { Fixture.pinLanguages() } }
+        if variant.hasPrefix("learned") && variant != "learned-one" { settings.allowCloudVocabulary = true }
+        // Corrected words stand first in the same list, one of them also learned from typing.
+        let correctedFile = SettingsStore.shared.appSupportDir.appendingPathComponent("corrected-words.json")
+        try Fixture.corrected(correctedFile, on: variant.hasPrefix("learned") && variant != "learned-one")
+        defer { try? Fixture.corrected(correctedFile, on: false) }
         let coordinator = Fixture.coordinator(settings, history: Fixture.history())
+        // 词典 with learned words: some (also searched, and narrow), one, or more than it shows at first.
+        let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1))
+          : variant == "learned-many" ? Fixture.manyLearned() : variant.hasPrefix("learned") ? Fixture.learned() : []
+        coordinator.learnedTerms.fetch = { learned }
+        coordinator.learnedTerms.listed = { _ in [] }
+        await coordinator.learnedTerms.refresh(handMade: settings.personalTerms)
+        DictionaryPage.testQuery = variant == "learned-search" ? L("小", "小") : ""
+        defer { DictionaryPage.testQuery = "" }
         let nav = NavigationModel()
         nav.selection = page
         if variant == "battle", let battle = MomongaBattle() {
@@ -636,6 +686,67 @@ final class Renderer {
                  respectFlipped: false, hints: nil)
     NSGraphicsContext.restoreGraphicsState()
     return image.representation(using: .png, properties: [:])!
+  }
+
+  // MARK: Developer edition
+
+  /// The developer edition: 通用 with its section, the sidebar tag and the version label, the notice
+  /// before anything is kept, and the question before clearing the history.
+  private func renderDeveloper(_ language: Language, _ scheme: Scheme) async throws {
+    let saved = DeveloperArchive.shared
+    defer {
+      DeveloperArchive.shared = saved
+      DeveloperModel.shared.observe()
+    }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("developer-render", isDirectory: true)
+    DeveloperArchive.shared = DeveloperArchive(edition: .developer, root: root, defaults: TestDefaults.make().defaults)
+    DeveloperArchive.shared.set(.init(dictations: true, typing: true))
+    DeveloperArchive.shared.queue.sync {}
+    // 1,200 characters: 188 of 200 words were the first candidate, 6 were changed right away.
+    let typing = DeveloperArchive.shared.typing
+    try FileManager.default.createDirectory(at: typing, withIntermediateDirectories: true)
+    let lines = (0..<200).map { n in
+      #"{"k":"commit","input":"jintianxiawukaihui","text":"今天下午开会","how":"space","ms":1800,"slowest":9,"picks":[{"input":"jintianxiawukaihui","text":"今天下午开会","rank":\#(n < 12 ? 1 : 0),"seen":["今天下午开会"]}]}"#
+    } + Array(repeating: #"{"k":"edit","deleted":"会","input":"jintianxiawukaihui","source":"typing"}"#, count: 6)
+    try Data(lines.joined(separator: "\n").utf8)
+      .write(to: typing.appendingPathComponent(DeveloperArchive.day.string(from: Date()) + ".jsonl"))
+    DeveloperModel.shared.observe()
+    AudioRecorder.testAuthorization = .authorized
+
+    for variant in ["", "narrow"] {
+      let file = name("developer", "general", language, scheme, variant)
+      guard wanted(file) else { continue }
+      let coordinator = Fixture.coordinator(Fixture.settings(), history: Fixture.history())
+      let nav = NavigationModel()
+      nav.selection = .general
+      let width = variant == "narrow" ? Self.narrowWidth : Self.window.width
+      try await shoot(file, area: "developer", title: L("通用", "General"), scheme: scheme,
+                      size: NSSize(width: width, height: Self.window.height), fit: .grow, expand: true, sidebar: true,
+                      root: StudioRootView(coordinator: coordinator, nav: nav).safeAreaPadding(.top, titlebar))
+    }
+    let notice = name("developer", "notice", language, scheme)
+    if wanted(notice) {
+      try await shoot(notice, area: "developer", title: L("说明", "Notice"), scheme: scheme,
+                      size: NSSize(width: 440, height: 400), fit: .report, expand: false, sidebar: false,
+                      root: DeveloperNoticeView { _ in }.background(Color(nsColor: .windowBackgroundColor)))
+    }
+    let confirm = name("developer", "history-confirm", language, scheme)
+    if wanted(confirm) {
+      // The history's question, as macOS draws it.
+      let alert = NSAlert()
+      alert.icon = NSImage(named: "Momonga")
+      alert.messageText = L("清空全部听写记录？", "Clear All Dictation History?")
+      alert.informativeText = DictationHistory.clearMessage(correctedWords: true)
+      alert.addButton(withTitle: L("清空", "Clear")).hasDestructiveAction = true
+      alert.addButton(withTitle: L("取消", "Cancel"))
+      alert.window.appearance = scheme.appearance
+      alert.layout()
+      let view = alert.window.contentView!
+      let png = capture(view, background: scheme == .dark ? NSColor(white: 0.19, alpha: 1) : NSColor(white: 0.95, alpha: 1))
+      try png.write(to: output.appendingPathComponent(confirm))
+      shots.append(("developer", L("清空记录", "Clear history"), confirm, nil))
+      print(confirm)
+    }
   }
 
   // MARK: Gold logo

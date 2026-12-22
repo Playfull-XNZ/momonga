@@ -110,9 +110,8 @@ func sign() throws {
       at: input, extractingIMETo: embedded, architecture: arch, normalizePermissions: false)
   }
   let unpackedStudio = input.appendingPathComponent("小飞鼠.app")
-  let edition = try ReleaseVerifier.edition(of: unpackedStudio)
   guard archive.lastPathComponent == ReleaseVerifier.archiveName(version: identity.version, architecture: arch,
-                                                                 edition: edition) else {
+                                                                 edition: identity.edition) else {
     throw ReleaseVerifier.rejected("Archive name does not match the release version and edition")
   }
   let palette = unpackedStudio.appendingPathComponent("Contents/Resources/MomongaDictation.app")
@@ -146,7 +145,8 @@ func sign() throws {
   }
   let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
   let digest = try UpdateArchive.sha256(archive)
-  let message = ReleaseVerifier.manifest(version: identity.version, digest: digest, architecture: arch, edition: edition)
+  let message = ReleaseVerifier.manifest(version: identity.version, digest: digest, architecture: arch,
+                                         edition: identity.edition)
   let sig = try key.signature(for: message)
   guard publicKey.isValidSignature(sig, for: message) else {
     throw ReleaseVerifier.rejected("Signing key does not match the embedded update public key")

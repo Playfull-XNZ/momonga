@@ -152,10 +152,15 @@ def check(root):
                     assert "error" in response, (family, variant, request, response)
                 elif answer is not None:
                     assert response == {"text": answer}, (family, variant, request, response)
-            assert result.stderr.splitlines() == ["release"] * (1 + len(requests))
+            # Each second reading says why on stderr, for the developer edition's log.
+            tries = [f'{"looped" if item["audio"] == "loop" else "used its token cap"}, trying again with the default penalty'
+                     for item, answer in expected if qwen and str(answer).startswith("penalized")]
+            lines = result.stderr.splitlines()
+            assert [line for line in lines if line != "release"] == tries, (family, variant, lines)
+            assert lines.count("release") == 1 + len(requests)
     print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, used Qwen's "
           "repetition penalty only after a loop, stopped Qwen's first reading at 30 tokens a second and read again "
-          "when it used them all, gave it personal words only through a context parameter it names, "
+          "when it used them all, said why it read again, gave it personal words only through a context parameter it names, "
           "and cleared cache after load, transcription, parse errors and inference errors")
 
 

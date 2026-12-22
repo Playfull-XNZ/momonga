@@ -193,6 +193,37 @@ struct InstanceProperties {
     }
   }
 
+  /// V2-RM8-1: the app quits and opens again, with a stand-in for `open` and for the app.
+  static func checkReopening() throws {
+    let tools = root.appendingPathComponent("tools"), log = file("opened")
+    try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
+    let open = tools.appendingPathComponent("open")
+    // The first two calls fail, as they do while LaunchServices still counts the app as running.
+    try Data("""
+      #!/bin/sh
+      if kill -0 "$(cat "\(root.path)/app.pid")" 2>/dev/null; then echo "too early" >> "\(log.path)"; fi
+      printf '%s|' "$@" >> "\(log.path)"
+      echo >> "\(log.path)"
+      [ "$(wc -l < "\(log.path)")" -ge 3 ]
+
+      """.utf8).write(to: open)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: open.path)
+    let app = Process()
+    app.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    app.arguments = ["0.6"]
+    try app.run()
+    try Data(String(app.processIdentifier).utf8).write(to: file("app.pid"))
+    let bundle = URL(fileURLWithPath: "/Applications/小 飞鼠.app")
+    let shell = try AppReopen.afterQuit(page: "input", app: bundle, id: "app.momonga.studio", pid: app.processIdentifier,
+                                        path: tools.path + ":/usr/bin:/bin")
+    precondition(getpgid(shell) == shell, "It must outlive the app's process group")
+    var status: Int32 = 0
+    precondition(waitpid(shell, &status, 0) == shell && status == 0)
+    let calls = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+    let rest = "--args|\(AppReopen.argument)|--tab|input|"
+    precondition(calls == ["\(bundle.path)|\(rest)", "-b|app.momonga.studio|\(rest)", "\(bundle.path)|\(rest)"], "\(calls)")
+  }
+
   static func checkLaunchReceipts() throws {
     let id = UUID()
     let stage = TrustedUpdate.Swap.directory(for: Bundle.main.bundleURL, id: id)
@@ -231,6 +262,7 @@ struct InstanceProperties {
     try checkLockRecovery()
     checkForwarding()
     try checkGroups()
+    try checkReopening()
     try checkLaunchReceipts()
     print("Single-instance races, handoff and update process groups passed")
   }

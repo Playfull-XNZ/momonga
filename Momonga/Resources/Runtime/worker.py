@@ -78,8 +78,12 @@ def _hear(audio, **options):
         _reading["full"] = False
         res = model.transcribe(audio, **settings, **options)
         text = getattr(res, "text", str(res))
-        if not _loops(text) and not _reading["full"]:
+        why = "looped" if _loops(text) else "used its token cap" if _reading["full"] else ""
+        if not why:
             break
+        if settings:
+            # The developer edition's log shows when the second try was used, and why.
+            print(f"{why}, trying again with the default penalty", file=sys.stderr, flush=True)
     return text
 
 if family == "qwen3ASR":
