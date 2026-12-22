@@ -45,6 +45,8 @@ for line in sys.stdin:
 PY
 "$python" -I -S Tests/WorkerProperties.py "$root"
 cat Momonga/Sources/QwenLocalASRProvider.swift Tests/LocalModelProperties.swift > "$root/Local.swift"
+# Corrected and learned words come from the input method, which this build leaves out.
+echo 'enum CorrectedWords { static let hints: [String] = [] }; enum LearnedTerms { static let hints: [String] = [] }' >> "$root/Local.swift"
 swiftc -D MOMONGA_TESTS -larchive -lz "$root/Local.swift" Tests/AppleSpeechFixture.swift Momonga/Sources/AppleLocalASRProvider.swift Momonga/Sources/{UpdateArchive,ASRProvider,L10n,Models,HotKeySpec,KeychainStore,ServiceEndpoint,DeveloperArchive,ReleaseVerifier}.swift Tests/test-local-asr.swift -o "$root/test"
 "$root/test" "$root" "$python"
 # Keep production manifest validation above. A fresh process reads the small
