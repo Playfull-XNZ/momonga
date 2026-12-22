@@ -319,6 +319,8 @@ enum SetupProperties {
       let later = InputMethodSetup(select: { picked += 1 })
       await later.start(state: state, prepare: { url }, dictionary: { _ in await slow.build() },
                         enable: { _, sent in sent(); return outcome }, resume: {})?.value
+      // This stand-in answers at once, so the dictionary's task may only be about to begin.
+      await settle { slow.started == 1 }
       precondition(later.phase == (outcome == .rejected ? .rejected : .pending) && slow.started == 1 && slow.finished == 0)
       enabled = true
       later.refresh(state: state)
@@ -346,7 +348,7 @@ enum SetupProperties {
                         enable: { _, sent in sent(); return .pending }, resume: {})?.value
     let again = retried.start(retry: true, state: state, prepare: { url }, dictionary: { _ in await kept.build() },
                               enable: { _, sent in sent(); enabled = true; return .enabled }, resume: {})
-    await settle { retried.phase == .preparing }
+    await settle { retried.phase == .preparing && enabled && kept.started == 1 }
     precondition(retried.phase == .preparing && retryPicks == 0 && kept.started == 1)
     kept.open = true
     await again?.value
