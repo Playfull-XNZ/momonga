@@ -91,6 +91,8 @@ final class IMKBridgeClient {
 
   private let send: @MainActor (IMKRequest) async -> IMKReply
   let secureInput: SecureInputCheck
+  /// Gets what the person corrected after the last dictation, when a prepare reply carries it.
+  var onCorrections: (@MainActor ([IMKCorrection]) -> Void)?
 
   #if MOMONGA_TESTS
   init(testExchange: @escaping @MainActor (IMKRequest) async -> IMKReply,
@@ -157,6 +159,8 @@ final class IMKBridgeClient {
       recordingStarted: recordingStarted
     )
     let reply = await send(request)
+    // The input method hands pieces over once, so they count even when this prepare is dropped.
+    if reply.ok, case let pieces = reply.boundedCorrections, !pieces.isEmpty { onCorrections?(pieces) }
     guard !Task.isCancelled, currentSession == id, reply.ok else {
       if reply.ok || reply.reason == "bridge_timeout" {
         restore(result(reply))

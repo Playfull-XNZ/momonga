@@ -61,6 +61,7 @@ enum CoreTests {
     try await DiagnosticsTests.run(home: home)
     try await DeveloperArchiveTests.run(home: home)
     try TypingStatsTests.run(home: home)
+    try await CorrectedWordsTests.run(home: home)
     try await DeploymentProperties.run(home: home)
     try await InputMethodStartupProperties.run()
     try await SchemeArchiveCacheProperties.run(home: home)
