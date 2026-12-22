@@ -17,11 +17,8 @@ struct WanxiangInstall: Sendable {
   static let modelName = "lm_rerank/gpt2.gguf"
   static let modelSize: Int64 = 116_198_144
   static let modelDigest = "sha256:b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3"
-  /// Where the model comes from, tried in order. Another source is one more line: the size and
-  /// digest decide what is installed.
-  static let modelSources = [
-    URL(string: "https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf")!,
-  ]
+  /// Its original address. Mirror.pinned has it, so ModelScope's copy is asked first.
+  static let modelURL = URL(string: "https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf")!
   /// The plugin is only built for Apple silicon. On Intel, 长句增强 is the grammar alone.
   static var languageModel: Bool {
     #if arch(arm64)
@@ -30,6 +27,10 @@ struct WanxiangInstall: Sendable {
     false
     #endif
   }
+  /// The grammar is pinned like the base: GitHub's LTS release has since replaced this file, and
+  /// ModelScope keeps these exact bytes.
+  static let grammarURL = URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(grammarName)")!
+  static let grammarSize: Int64 = 383_924_268
   private static let schemaReceipt = ".momonga-wanxiang-files.json"
   private static let versionFile = ".momonga-wanxiang-version.txt"
   private static let coreFiles = ["wanxiang.schema.yaml", "wanxiang.dict.yaml"]
@@ -129,9 +130,9 @@ struct WanxiangInstall: Sendable {
       }
       hasSchema = true
     case .wanxiangGrammar:
-      guard asset.digest == Self.grammarDigest, let date = asset.updatedAt else { throw invalid }
+      guard asset.digest == Self.grammarDigest else { throw invalid }
       files[Self.grammarName] = download
-      grammarDate = date
+      grammarDate = asset.updatedAt ?? Date()
     case .icePinyin:
       let ice = try IcePinyin.prepare(archive: download, at: dir)
       guard files.keys.allSatisfy({ ice[$0] == nil }) else { throw invalid }

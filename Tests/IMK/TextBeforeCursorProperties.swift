@@ -463,7 +463,11 @@ extension SquirrelInputController {
       }
     }
     func median(_ v: [UInt64]) -> Double { Double(v.sorted()[v.count / 2]) / 1000 }
-    let cost = median(samples[true]!) - median(samples[false]!)
+    // Both sides typed the same keys in the same order, so each key is compared with itself: the
+    // spread between keys is several times what is measured here.
+    precondition(samples[true]!.count == samples[false]!.count)
+    let differences = zip(samples[true]!, samples[false]!).map { Double($0) - Double($1) }.sorted()
+    let cost = differences[differences.count / 2] / 1000
     print("Text before cursor \(scheme): per key median on=\(median(samples[true]!)) off=\(median(samples[false]!)) cost=\(cost) us, \(reads) client queries between keys")
     precondition(cost < 50, "Following the text before the cursor costs \(cost) us per key")
     precondition(calls == 0, "\(calls) client queries while a key was handled")

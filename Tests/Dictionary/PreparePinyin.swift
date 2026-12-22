@@ -121,7 +121,7 @@ enum PreparePinyin {
       : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
                   version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)
     let lm = wanted.isDisjoint(with: ["with-lm", "new-lm", "on"]) || !WanxiangInstall.languageModel ? nil
-      : try asset(WanxiangInstall.modelSources[0], version: "v1", size: WanxiangInstall.modelSize,
+      : try asset(WanxiangInstall.modelURL, version: "v1", size: WanxiangInstall.modelSize,
                   digest: WanxiangInstall.modelDigest)
     let ice = wanted.isDisjoint(with: ["momonga_ice", "new-ice"]) ? nil
       : try asset(IcePinyin.url, version: IcePinyin.version, size: IcePinyin.size, digest: IcePinyin.digest)

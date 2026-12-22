@@ -573,17 +573,30 @@ enum SetupProperties {
       let previous = manager.lastCheckedAt
       let dates = sources.map(manager.lastSuccess)
       events.failedChecks = Set(sources.enumerated().compactMap { (mask & (1 << $0.offset)) != 0 ? $0.element : nil })
-      await manager.checkAll(silent: mask.isMultiple(of: 2))
+      let silent = mask.isMultiple(of: 2)
+      await manager.checkAll(silent: silent)
+      // V2-DL-10: the daily check doesn't report 万象's dictionaries (on GitHub) while they don't
+      // update by themselves. Checking by hand does.
+      let shown = silent ? events.failedChecks.subtracting([.wanxiangDicts]) : events.failedChecks
       let fresh = WanxiangUpdateManager(root: root, offline: events)
       for state in [manager, fresh] {
-        precondition(state.checkError != nil && state.lastCheckedAt == previous && !state.isChecking)
-        precondition(Set(state.failedChecks) == events.failedChecks)
+        precondition(!state.isChecking && Set(state.failedChecks) == shown)
+        precondition(shown.isEmpty ? state.checkError == nil && state.lastCheckedAt != previous
+                                   : state.checkError != nil && state.lastCheckedAt == previous)
         for (index, source) in sources.enumerated() where events.failedChecks.contains(source) {
-          precondition(state.lastSuccess(for: source) == dates[index])
-          precondition(!state.availableUpdateKinds.contains(source) && state.checkError!.contains(source.title))
+          precondition(state.lastSuccess(for: source) == dates[index] && !state.availableUpdateKinds.contains(source))
+          precondition(!shown.contains(source) || state.checkError!.contains(source.title))
         }
+        precondition(shown.contains(.wanxiangDicts) || state.checkError?.contains(CloudUpdateKind.wanxiangDicts.title) != true)
       }
     }
+    events.failedChecks = [.wanxiangDicts]
+    events.settings.autoUpdateWanxiangDicts = true
+    await manager.checkAll(silent: true)
+    precondition(manager.failedChecks == [.wanxiangDicts] && manager.checkError != nil)
+    events.settings.autoUpdateWanxiangDicts = false
+    await manager.checkAll(silent: true)
+    precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
     events.failedChecks.removeAll()
     await manager.checkAll(silent: true)
     precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
