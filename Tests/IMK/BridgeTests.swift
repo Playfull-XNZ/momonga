@@ -7,6 +7,7 @@ final class SquirrelInputController {
   var activeClientBundleID = "example.first"
   var cachedClientBundleID: String? { activeClientBundleID }
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
+  func insertAtDeactivation(_ text: String) { inserted.append(text) }
   var inserted: [String] = []
   var textBeforeCursor: String?
   var corrections: [IMKCorrection] = []
