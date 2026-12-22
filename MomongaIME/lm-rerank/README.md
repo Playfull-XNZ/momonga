@@ -7,4 +7,4 @@
 
 ## tree_lm.h
 
-[tree_lm.h](tree_lm.h) is Nova's scorer, unchanged, from [nova-ime/nova-macos](https://github.com/nova-ime/nova-macos) at commit `1fd649233ccd855f848877092db58dd09ff3b230`, file `nova-lm/tree_lm.h` (SHA-256 `755089c468ad78f85e91a0ca45a1d10db54e3c0ee943d9f4012c5b68b630234a`). Copyright the Nova 星语 authors. It is licensed under the GNU General Public License, version 3, the same license as Momonga ([LICENSE](../../LICENSE)).
+[tree_lm.h](tree_lm.h) is Nova's scorer from [nova-ime/nova-macos](https://github.com/nova-ime/nova-macos) at commit `1fd649233ccd855f848877092db58dd09ff3b230`, file `nova-lm/tree_lm.h` (SHA-256 `755089c468ad78f85e91a0ca45a1d10db54e3c0ee943d9f4012c5b68b630234a`), modified for Momonga on 2026-12-23: `compact()` was added, which drops nodes of the prefix tree and moves the kept ones down with their KV cells. Nothing else changed. Copyright the Nova 星语 authors. It is licensed under the GNU General Public License, version 3, the same license as Momonga ([LICENSE](../../LICENSE)).

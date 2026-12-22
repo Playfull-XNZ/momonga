@@ -8,6 +8,9 @@
 // Hybrid architecture (qwen35, Gated DeltaNet + Gated Full Attention): recurrent layers cannot share state
 // per tree node, so set_hybrid_context() + score_hybrid_candidates() cache the context and longest common
 // candidate prefix in host snapshots (~3 copies of recurrent state) and evaluate each candidate suffix once.
+//
+// Modified for Momonga on 2026-12-23: compact() added, which drops nodes and moves the kept ones down
+// with their KV cells. Otherwise as in Nova; see README.md.
 #pragma once
 
 #include <cstdlib>
@@ -808,6 +811,49 @@ class TreeLM {
     nodes_.resize(keep);
     if (done_ > keep) done_ = keep;
     if (lg_cache_n_ > 0 && keep < lg_cache_c0_ + lg_cache_n_) lg_cache_n_ = 0;
+  }
+
+  // Momonga: keeps the nodes marked in `keep` with their ancestors and drops the others (dense
+  // architectures, everything flushed). The kept nodes move down in their order, with their KV
+  // cells, hidden states and lse, so they score exactly as before: a node's cells depend on its
+  // ancestors and its depth only. Returns each old node's new id, -1 for a dropped one.
+  std::vector<int> compact(std::vector<char> keep) {
+    if (is_hybrid_ || done_ != (int)nodes_.size() || keep.size() != nodes_.size())
+      throw std::logic_error("compact: hybrid, unflushed or wrong size");
+    for (int i = (int)nodes_.size() - 1; i >= 0; i--)  // a parent comes before its children
+      if (keep[i] && nodes_[i].parent >= 0) keep[nodes_[i].parent] = 1;
+    std::vector<int> id(nodes_.size(), -1);
+    std::vector<char> cells;
+    int n = 0;
+    for (int i = 0; i < (int)nodes_.size();) {
+      if (!keep[i]) {
+        i++;
+        continue;
+      }
+      int run = 0;  // kept nodes i .. i + run - 1, which go to n .. n + run - 1
+      for (; i + run < (int)nodes_.size() && keep[i + run]; run++) {
+        Node &nd = nodes_[i + run];
+        if (nd.parent >= 0 && id[nd.parent] < 0) throw std::logic_error("compact: a kept node's parent is dropped");
+        nd.parent = nd.parent >= 0 ? id[nd.parent] : -1;
+        id[i + run] = n + run;
+        if (n != i) nodes_[n + run] = std::move(nd);
+      }
+      if (n != i) {
+        for (int l = 0; l < L_; l++) {
+          for (ggml_tensor *t : {kc_[l], vc_[l]}) {
+            cells.resize((size_t)run * t->nb[1]);
+            ggml_backend_tensor_get(t, cells.data(), (size_t)i * t->nb[1], cells.size());
+            ggml_backend_tensor_set(t, cells.data(), (size_t)n * t->nb[1], cells.size());
+          }
+        }
+      }
+      n += run;
+      i += run;
+    }
+    nodes_.resize(n);
+    done_ = n;
+    lg_cache_n_ = 0;
+    return id;
   }
 
   // parent < 0 starts a root. Returns the node id, or -1 when the tree is full (or hybrid).
