@@ -86,10 +86,10 @@ enum PreparePinyin {
 
   static func prepare() throws {
     let wanted = Set(roots)
-    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base"]) ? nil
+    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base", "new-with-model"]) ? nil
       : try asset(WanxiangInstall.baseURL, version: WanxiangInstall.version, size: WanxiangInstall.baseSize,
                   digest: WanxiangInstall.schemaDigest)
-    let model = !wanted.contains("with-model") ? nil
+    let model = wanted.isDisjoint(with: ["with-model", "new-with-model"]) ? nil
       : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
                   version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)
     let ice = wanted.isDisjoint(with: ["momonga_ice", "new-ice"]) ? nil
@@ -97,7 +97,8 @@ enum PreparePinyin {
     for name in roots {
       switch name {
       case "base", "new-base": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!)])
-      case "with-model": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
+      case "with-model", "new-with-model":
+        try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
       case "momonga_ice", "new-ice": try install(name, scheme: .ice, files: [(.icePinyin, ice!)])
       case "new-bundled": try install(name, scheme: nil, files: [])
       default: throw UpdateArchive.error("Unknown test root \(name)")
