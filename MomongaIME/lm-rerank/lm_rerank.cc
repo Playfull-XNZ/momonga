@@ -32,10 +32,13 @@
 //     further down goes away. Otherwise the menu stays as it is.
 //   - When a word for the whole input follows librime's sentence, such as 你好 guessed for "nihap",
 //     the menu stays as it is too: a sentence in front would push the word down.
-//   - A word of two or more characters that the person picked before keeps its place in librime's
-//     sentence: another sentence goes in front only with the same word over the same syllables, and
-//     the written one keeps those characters there. Picked single characters don't count, or the
-//     model would stop helping after a day of typing.
+//   - A word of two or more characters that the person picked before, or that is in their 个人词典
+//     (personal.dict.yaml), keeps its place where librime's sentence has it: another sentence goes in
+//     front only with the same word over the same syllables, and the written one keeps those
+//     characters there. Where librime's sentence has another word, the 个人词典's doesn't count.
+//     Picked single characters don't count, or the model would stop helping after a day of typing.
+//     The 个人词典 is read when a schema loads, again only when the file changed (the app redeploys
+//     after every change); of a file over 1 MB only the first MB counts.
 //   - The written sentence is a librime sentence of dictionary words, so that choosing it teaches
 //     the user dictionary as choosing librime's does: one of the others when it has the same text,
 //     or else librime's words where it agrees with them and elsewhere the dictionary's entries of its
@@ -109,6 +112,7 @@
 #include <thread>
 #include <typeinfo>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "tree_lm.h"
@@ -127,6 +131,7 @@ using std::string;
 using std::u32string;
 using std::vector;
 using Clock = std::chrono::steady_clock;
+using Terms = std::unordered_set<string>;
 
 constexpr char kProperty[] = "lm_rerank_context";
 constexpr size_t kContextChars = 50;  // more reads worse with this model (N2's long-context rows)
@@ -147,6 +152,8 @@ constexpr double kReadingWeight = 0.5;
 constexpr double kBeamMargin = 1.0;
 constexpr double kRareShare = 0.005;
 constexpr char kCharacterTable[] = "dicts/zi.dict.yaml";
+constexpr char kTermsFile[] = "personal.dict.yaml";  // the 个人词典
+constexpr size_t kTermsBytes = 1 << 20;               // of it read at most
 // nova-model release v1, gpt2.gguf.
 constexpr off_t kModelSize = 116198144;
 constexpr char kModelSha256[] = "b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3";
@@ -306,6 +313,86 @@ static void release_if_idle(void* idle) {
   if (state().filters > 0 || state().idle != reinterpret_cast<uintptr_t>(idle)) return;
   state().model.reset();  // freed when a background thread lets go of it too
   state().file.clear();
+}
+
+static string trimmed(const string& s, const char* around = " \t") {
+  size_t a = s.find_first_not_of(around), b = s.find_last_not_of(around);
+  return a == string::npos ? string() : s.substr(a, b - a + 1);
+}
+
+// The words of the 个人词典 (personal.dict.yaml in the user folder, which the app imports into the
+// schema's dictionary), as librime reads the file: after the header's "...", the column named text
+// in the header's columns (the first by default). Of a file over 1 MB only the first MB counts, so
+// that loading a schema stays quick; lines that aren't entries count for nothing.
+static void read_terms(const string& path, Terms* terms) {
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) return;
+  string data(kTermsBytes, '\0');
+  size_t size = 0;
+  for (ssize_t n; size < data.size() && (n = read(fd, &data[size], data.size() - size)) > 0;) size += (size_t)n;
+  close(fd);
+  data.resize(size);
+  if (size == kTermsBytes) data.resize(data.rfind('\n') == string::npos ? 0 : data.rfind('\n') + 1);
+  vector<string> columns;
+  bool body = false, listing = false;
+  size_t column = 0;
+  for (size_t at = 0; at < data.size();) {
+    size_t stop = std::min(data.find('\n', at), data.size());
+    string line = data.substr(at, stop - at);
+    at = stop + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!body) {
+      string item = trimmed(line);
+      if (item == "...") {
+        body = true;
+        auto text = std::find(columns.begin(), columns.end(), "text");
+        if (!columns.empty() && text == columns.end()) return;
+        column = columns.empty() ? 0 : (size_t)(text - columns.begin());
+      } else if (item.empty() || item[0] == '#') {
+        // blank or a comment
+      } else if (listing && item.compare(0, 2, "- ") == 0) {
+        columns.push_back(trimmed(item.substr(2), " \t'\""));
+      } else if ((listing = line.compare(0, 8, "columns:") == 0)) {
+        string value = trimmed(line.substr(8));
+        if (!value.empty() && value.front() == '[' && value.back() == ']') {
+          listing = false;
+          for (size_t a = 1, b; a < value.size(); a = b + 1) {
+            b = std::min(value.find(',', a), value.size() - 1);
+            if (string name = trimmed(value.substr(a, b - a), " \t'\""); !name.empty()) columns.push_back(name);
+          }
+        }
+      }
+      continue;
+    }
+    if (line.empty() || line[0] == '#') continue;
+    size_t a = 0;
+    for (size_t k = 0; k < column && a != string::npos; k++)
+      if ((a = line.find('\t', a)) != string::npos) a++;
+    if (a == string::npos) continue;
+    size_t b = line.find('\t', a);
+    string text = line.substr(a, b == string::npos ? string::npos : b - a);
+    if (decode(text).size() >= 2) terms->insert(text);
+  }
+}
+
+// The 个人词典's words, read when a schema loads, and again only when the file changed: the app
+// redeploys after every change, which loads the schemas again.
+static std::shared_ptr<const Terms> personal_terms(const string& path) {
+  static std::mutex* lock = new std::mutex;
+  static string* identity = new string;  // the file's when it was read
+  static auto* terms = new std::shared_ptr<const Terms>(std::make_shared<Terms>());
+  struct stat st;
+  string now = stat(path.c_str(), &st) != 0 ? string()
+               : path + "\n" + std::to_string(st.st_ino) + "\n" + std::to_string(st.st_size) + "\n" +
+                     std::to_string(st.st_mtimespec.tv_sec) + "." + std::to_string(st.st_mtimespec.tv_nsec);
+  std::lock_guard<std::mutex> guard(*lock);
+  if (now != *identity) {
+    auto fresh = std::make_shared<Terms>();
+    if (!now.empty()) read_terms(path, fresh.get());
+    *terms = std::move(fresh);
+    *identity = now;
+  }
+  return *terms;
 }
 
 // The pinned model only: a damaged file would crash ggml, which trusts the sizes inside it. The
@@ -503,8 +590,14 @@ static bool librime_sentence(const rime::Candidate& c, bool* corrected) {
   return true;
 }
 
+// Whether a word of librime's sentence is the person's own: of two or more characters, picked at
+// least once or in the 个人词典.
+static bool own_word(const rime::DictEntry& e, const Terms& terms) {
+  return decode(e.text).size() >= 2 && (e.commit_count > 0 || terms.count(e.text));
+}
+
 // The words of one of librime's sentences, each where it starts and ends in the input. With
-// `picked`, only words of two or more characters the person picked at least once.
+// `terms`, only the person's own words (own_word).
 struct Word {
   size_t start, end;
   string text;
@@ -513,15 +606,14 @@ struct Word {
     return start == o.start && end == o.end && text == o.text && code == o.code;
   }
 };
-static vector<Word> words(const rime::Candidate& sentence, bool picked) {
+static vector<Word> words(const rime::Candidate& sentence, const Terms* terms) {
   const auto& s = static_cast<const rime::Sentence&>(sentence);  // librime_sentence checked the class
   vector<Word> out;
   size_t at = 0;
   for (size_t i = 0; i < s.components().size() && i < s.word_lengths().size(); i++) {
     const auto& e = s.components()[i];
     size_t end = at + s.word_lengths()[i];
-    if (!picked || (e.commit_count > 0 && decode(e.text).size() >= 2))
-      out.push_back({at, end, e.text, e.code});
+    if (!terms || own_word(e, *terms)) out.push_back({at, end, e.text, e.code});
     at = end;
   }
   return out;
@@ -604,6 +696,7 @@ class LmRerankFilter : public rime::Filter {
     if (!model.empty() && model[0] != '/') model = (user / model).string();
     path_ = model;
     table_ = (user / kCharacterTable).string();
+    terms_ = personal_terms((user / kTermsFile).string());
     sync_ = getenv("LM_RERANK_SYNC") != nullptr;
     if (const char* e = getenv("LM_RERANK_BUDGET_MS")) budget_ms_ = atof(e);
     if (const char* e = getenv("LM_RERANK_SLOW_MS")) slow_ms_ = atof(e);
@@ -691,7 +784,7 @@ class LmRerankFilter : public rime::Filter {
   // The written sentence's syllables (from librime's sentence) and the person's characters in them.
   struct Plan {
     vector<string> syllables;  // without tones, as the character table has them
-    vector<int> pins;          // the token of a picked word's character at that syllable, else -1
+    vector<int> pins;          // the token of the person's own word's character there, else -1
     vector<string> pin_texts;
   };
 
@@ -792,11 +885,11 @@ class LmRerankFilter : public rime::Filter {
     };
     add(pulled.back(), corrected);
     if (items.empty()) return Report("unscored", t0), nullptr;  // nothing to compare with
-    // The others need the words the person picked in librime's, where librime has them.
-    auto kept = words(*pulled.back(), true);
+    // The others need the person's own words in librime's, where librime has them.
+    auto kept = words(*pulled.back(), terms_.get());
     size_t left_out = 0;
     for (auto& [sentence, guess] : More(pulled)) {
-      auto own = kept.empty() ? vector<Word>() : words(*sentence, false);
+      auto own = kept.empty() ? vector<Word>() : words(*sentence, nullptr);
       auto has = [&](const Word& w) { return std::find(own.begin(), own.end(), w) != own.end(); };
       if (std::all_of(kept.begin(), kept.end(), has)) add(sentence, guess); else left_out++;
     }
@@ -945,7 +1038,7 @@ class LmRerankFilter : public rime::Filter {
 
   // The syllables of librime's sentence for the written one, and the characters of the person's
   // words in it, which keep their places. False when there is no written sentence for it: no
-  // character table, a syllable or a picked word that doesn't go character by character.
+  // character table, a syllable or a word of the person's that doesn't go character by character.
   bool MakePlan(const Model& m, const rime::Candidate& sentence, Plan* plan) {
     if (m.readings.empty() || !dict_) return false;
     const auto& s = static_cast<const rime::Sentence&>(sentence);
@@ -960,7 +1053,7 @@ class LmRerankFilter : public rime::Filter {
     size_t at = 0;
     for (const auto& e : s.components()) {
       u32string text = decode(e.text);
-      if (e.commit_count > 0 && text.size() >= 2) {
+      if (own_word(e, *terms_)) {
         if (text.size() != e.code.size() || at + text.size() > raw.size()) return false;
         for (size_t k = 0; k < text.size(); k++) {
           auto it = is_han(text[k]) ? m.vocab.find(text[k]) : m.vocab.end();
@@ -1262,6 +1355,7 @@ class LmRerankFilter : public rime::Filter {
   }
 
   string path_, table_;
+  std::shared_ptr<const Terms> terms_;  // the 个人词典's words, as when the schema loaded
   bool sync_ = false, report_ = false;
   double budget_ms_ = kBudgetMs, slow_ms_ = kSlowMs;
   Clock::time_point resting_until_;  // see kSlowMs

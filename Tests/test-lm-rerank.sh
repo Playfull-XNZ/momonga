@@ -2,7 +2,7 @@
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
 # the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
-# filter behind it, the sentence the model writes itself, and a missing or damaged model.
+# filter behind it, the sentence the model writes itself, the 个人词典, and a missing or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -378,6 +378,69 @@ eighth="$(LM_RERANK_CELLS=128 LM_RERANK_BUDGET_MS=100000 probe cells-128 "${long
    "$(tail -1 <<< "$eighth" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
   { echo "128 cells: $(tail -1 <<< "$eighth")" >&2; exit 1; }
 echo "Tree: 256 cells as 1024 with $drops of ${#long[@]} inputs dropping; 128 cells full, librime's stands"
+
+# V2-N3-19: a word in the 个人词典 keeps its place where librime's sentence has it, as a picked word
+# does, among the other sentences and in the written one. The app writes the words into
+# personal.dict.yaml and imports it into the dictionary. With the name 金田 there, librime's
+# 金田田七很好 gives way to 金田天气很好, not to 今天天气很好; once 今天 is picked, librime's sentence
+# has 今天 there and 金田 doesn't bind. The file is read when the schema loads and again after a
+# redeploy when it changed. Without one nothing changes (the checks above); without the header's end
+# it has no words, broken lines count for nothing, and of a file over 1 MB only the first MB counts.
+terms() {  # NAME [LINE...]: the 个人词典 as the app writes it, the lines in its block, imported
+  local user="$work/$1/user"
+  shift
+  { printf '%s\n' '---' 'name: personal' 'version: "1"' 'sort: by_weight' '...' '# BEGIN SQUIRREL_APP_TERMS'
+    printf '%s\n' "$@"
+    echo '# END SQUIRREL_APP_TERMS'; } > "$user/personal.dict.yaml"
+  if ! grep -q '^import_tables:' "$user/lmtest.dict.yaml"; then
+    awk '$0 == "..." && !done { print "import_tables:"; print "  - personal"; done = 1 } { print }' \
+      "$user/lmtest.dict.yaml" > "$work/dict.yaml"
+    mv "$work/dict.yaml" "$user/lmtest.dict.yaml"
+  fi
+}
+jintian=$'金田\tjin tian\t1000'
+root terms "$model"
+terms terms "$jintian"
+listed="$(LM_RERANK_BUDGET_MS=100000 probe terms jintiantianqihenhao)"
+[[ "$(menu "$listed" jintiantianqihenhao)" == 金田天气很好\ * && "$(report "$listed" jintiantianqihenhao)" == *" learned=1 "* ]] ||
+  { echo "Replaced although in the 个人词典: $listed" >&2; exit 1; }
+written terms-written
+terms terms-written "$jintian"
+listed="$(LM_RERANK_BUDGET_MS=100000 probe terms-written jintiantianqihenhao 'jintian#今天' jintiantianqihenhao)"
+expect "个人词典, written" "$(sed -n 1p <<< "$listed" | cut -f2 | cut -d ' ' -f1)" 金田天气很好
+[[ "$(sed -n 1p <<< "$listed" | cut -f3)" == *" learned=1 beam=won "* ]] || { echo "Not kept: $listed" >&2; exit 1; }
+expect "个人词典, after picking 今天" "$(sed -n 3p <<< "$listed" | cut -f2 | cut -d ' ' -f1)" 今天天气很好
+# Taken out of the file while the input method runs: after the redeploy it no longer binds.
+written terms-changed
+terms terms-changed "$jintian"
+(cd "$work/terms-changed" && LM_RERANK_SYNC=1 LM_RERANK_SLOW_MS=100000 LM_RERANK_BUDGET_MS=100000 \
+  "$work/rerank" lmtest jintiantianqihenhao '~5000' '*' jintiantianqihenhao > out.txt 2> stderr) &
+changing=$!
+for ((i = 0; i < 600; i++)); do [[ -s "$work/terms-changed/out.txt" ]] && break; sleep 0.1; done
+terms terms-changed
+wait "$changing" || { cat "$work/terms-changed/stderr" >&2; exit 1; }
+expect "个人词典 changed" "$(cut -f2 "$work/terms-changed/out.txt" | cut -d ' ' -f1 | tr '\n' ' ')" "金田天气很好 今天天气很好 "
+# Other files, not imported so that only the filter reads them (金田 is in the dictionary anyway):
+# the first candidate and learned= with each.
+variant() {
+  written "$1"
+  cat > "$work/$1/user/personal.dict.yaml"
+  local line
+  line="$(LM_RERANK_BUDGET_MS=100000 probe "$1" jintiantianqihenhao)"
+  echo "$(cut -f2 <<< "$line" | cut -d ' ' -f1) $(grep -o 'learned=[0-9]*' <<< "$line")"
+}
+header() { printf '%s\n' '---' 'name: personal' 'version: "1"' 'sort: by_weight'; }
+filler() { for ((i = 0; i < 100000; i++)); do printf '词%d\tci\t1\n' "$i"; done; }
+expect "个人词典 without the header's end" "$({ header; echo "$jintian"; } | variant terms-open)" "今天天气很好 learned=0"
+expect "个人词典 with broken lines" "$({ header; echo '...'; printf '\xff\xfe\x00\n\t\t\t\n\tjin\t1\n\xe9\x87\n'
+  printf '%s\r\n' "$jintian"; } | variant terms-broken)" "金田天气很好 learned=1"
+expect "个人词典 with its own columns" "$({ header; printf '%s\n' 'columns:' '  - code' '  - text' '...'
+  printf 'jin tian\t金田\n'; } | variant terms-columns)" "金田天气很好 learned=1"
+expect "个人词典 over 1 MB, in the first" "$({ header; echo '...'; echo "$jintian"; filler; } | variant terms-early)" \
+  "金田天气很好 learned=1"
+expect "个人词典 over 1 MB, after it" "$({ header; echo '...'; filler; echo "$jintian"; } | variant terms-late)" \
+  "今天天气很好 learned=0"
+echo "个人词典: 金田天气很好 instead of 今天天气很好, not after picking 今天 or taking it out; broken and huge files"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"
