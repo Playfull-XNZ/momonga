@@ -290,6 +290,7 @@ final class DictationCoordinator: ObservableObject {
   lazy var testPasteboard = NSPasteboard.withUniqueName()
   var testRejectCopy = false
   var testPrepareRetry: (() -> IMKPrepareResult)?
+  var testInputSource: String?
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
   let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
@@ -830,7 +831,7 @@ final class DictationCoordinator: ObservableObject {
       devLog("settings", changes)
     }
     settings = next
-    if !settings.keepTranscriptAfterSwitch, case .delivered = hud.viewModel.state { hud.hide() }
+    if !settings.keepUnconfirmedTranscript, case .delivered = hud.viewModel.state { hud.hide() }
     if settings.appLanguage != oldLang {
       L10n.shared.apply(preference: settings.appLanguage)
     }
@@ -1145,7 +1146,7 @@ final class DictationCoordinator: ObservableObject {
         self.persistHistory()
       }
       if res.ok {
-        self.didDeliver(text, original: ctx.prep, successful: prep, receipt: res.reason)
+        self.didDeliver(text, receipt: res.reason)
       } else {
         self.recordFallback(res.reason, retry: true)
         self.presentDraft(ctx, reason: res.reason)
@@ -1231,17 +1232,44 @@ final class DictationCoordinator: ObservableObject {
       : nil
 
     let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
-    presentDraft(draft, reason: reason, hint: fnHint, retriesRecognition: recording != nil)
+    presentDraft(draft, reason: reason, hint: fnHint,
+                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail, prep: prep),
+                 retriesRecognition: recording != nil)
   }
 
-  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil, retriesRecognition: Bool = false) {
+  /// macOS often hands 小飞鼠 the field only after a click when dictation switched to it from
+  /// another input source. A retry prepares again and writes into the field focused then, in the
+  /// same app, so say how to get there.
+  private func borrowedSourceHint(reason: String, detail: String?, prep: IMKPrepareResult) -> String? {
+    let noField = reason == "no_client"
+      || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
+    let source = prep.previousInputSource
+    guard noField, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) else { return nil }
+    #if MOMONGA_TESTS
+    let current = testInputSource
+    #else
+    let current = Self.currentTISInputSourceID()
+    #endif
+    let stays = !settings.switchBackAfterDictation && current?.hasPrefix(Self.momongaInputSourcePrefix) == true
+    return Self.borrowedSourceHint(staysOnMomonga: stays)
+  }
+
+  static func borrowedSourceHint(staysOnMomonga: Bool) -> String {
+    staysOnMomonga
+      ? L("已切换到小飞鼠。点一下输入框，再按「重新填入」。", "Switched to Momonga. Click the text field, then Retry Insert.")
+      : L("先切换到小飞鼠，点一下输入框，再按「重新填入」。", "Switch to Momonga, click the text field, then Retry Insert.")
+  }
+
+  /// `retryHint` points to 重新填入, so it shows only with that button.
+  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil, retryHint: String? = nil,
+                            retriesRecognition: Bool = false) {
     let prep = draft.prep
     let canRetry = prep.pid == sessionTargetPID && prep.frontApp == sessionTargetBundle
       && canRetryInsert(reason: reason, bundleID: prep.frontApp, pid: prep.pid)
     let id = hud.showFallback(
       text: draft.text,
       title: Self.draftTitle(reason: reason, copied: draft.alreadyCopied),
-      hint: hint,
+      hint: hint ?? (canRetry && !retriesRecognition ? retryHint : nil),
       canRetryInsert: canRetry && !retriesRecognition,
       retriesRecognition: retriesRecognition,
       alreadyCopied: draft.alreadyCopied,
@@ -1285,6 +1313,13 @@ final class DictationCoordinator: ObservableObject {
     guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
           let source = list.first else { return OSStatus(paramErr) }
     return TISSelectInputSource(source)
+  }
+
+  /// The input method's rule for a source this app borrowed on a cold start: with switching back
+  /// off, 小飞鼠 stays selected.
+  private func restoreBorrowedSource(_ id: String) {
+    guard settings.switchBackAfterDictation || id.hasPrefix(Self.momongaInputSourcePrefix) else { return }
+    Self.selectTISInputSource(id: id)
   }
 
   private static func selectEnabledMomongaInputSource(preferred: String = "") -> String? {
@@ -1354,7 +1389,7 @@ final class DictationCoordinator: ObservableObject {
   func prepareWithColdBoot(
     switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
   ) async -> IMKPrepareResult {
-    let first = await imkBridge.prepare(switchNow: switchNow,
+    let first = await imkBridge.prepare(switchNow: switchNow, switchBack: settings.switchBackAfterDictation,
                                         expectedPID: expectedPID, recordingStarted: sessionStartUptime)
     guard !first.ok else { return first }
     return await retryPrepare(.coldOnly, reason: first.reason, detail: first.reasonDetail,
@@ -1369,11 +1404,11 @@ final class DictationCoordinator: ObservableObject {
       wake: { await self.wakeIMEViaTISIfColdBoot(expectedPID: expectedPID) },
       wait: { try? await Task.sleep(for: .milliseconds(120)) },
       prepare: {
-        await self.imkBridge.prepare(switchNow: switchNow,
+        await self.imkBridge.prepare(switchNow: switchNow, switchBack: self.settings.switchBackAfterDictation,
                                      expectedPID: expectedPID, fallbackPreviousSource: $0,
                                      recordingStarted: self.sessionStartUptime)
       },
-      current: Self.currentTISInputSourceID, restoreSource: { Self.selectTISInputSource(id: $0) },
+      current: Self.currentTISInputSourceID, restoreSource: { self.restoreBorrowedSource($0) },
       restoreSession: imkBridge.restore, sourceChanged: {
         // A manual switch also invalidates a later automatic retry at commit.
         if phase == .coldOnly, self.retryCommitTask == nil, valid() { self.sessionWorkspaceSwitched = true }
@@ -1445,7 +1480,7 @@ final class DictationCoordinator: ObservableObject {
       running: { RimeConfigManager.shared.inputMethodPID() != nil },
       socketReady: Self.isIMKSocketPresent, current: Self.currentTISInputSourceID,
       select: Self.selectEnabledMomongaInputSource, alternate: Self.selectAlternateInputSource,
-      restore: { Self.selectTISInputSource(id: $0) }, now: { ProcessInfo.processInfo.systemUptime },
+      restore: { self.restoreBorrowedSource($0) }, now: { ProcessInfo.processInfo.systemUptime },
       wait: { try? await Task.sleep(for: .milliseconds($0)) })
   }
 
@@ -1594,19 +1629,18 @@ final class DictationCoordinator: ObservableObject {
 
     guard !self.abortIfSecure(reason: commitRes.reason) else { return }
     finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-    if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep, receipt: commitRes.reason) }
+    if commitRes.ok { self.didDeliver(finalText, receipt: commitRes.reason) }
   }
 
-  private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult, receipt: String) {
+  private func didDeliver(_ text: String, receipt: String) {
     diagnostics?.record(.voiceInserted)
     // The editor did not say whether the text arrived. Nothing shows it is
     // missing, so keep the text one tap away instead of warning.
     let unverified = receipt == "inserted_unverified"
     if unverified { diagnostics?.record(.receiptUncertain) }
     clearFallbackContext()
-    let source = original.previousInputSource.isEmpty ? successful.previousInputSource : original.previousInputSource
-    let switched = !source.isEmpty && !source.hasPrefix(Self.momongaInputSourcePrefix)
-    if settings.keepTranscriptAfterSwitch, switched || unverified {
+    // Text that went in needs no bubble, from whichever input source the dictation started.
+    if settings.keepUnconfirmedTranscript, unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
       // Why a recording stopped by itself stays for a moment after the text has gone in.

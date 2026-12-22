@@ -49,9 +49,14 @@ private struct InsertOptions: View {
                   isOn: coordinator.binding(\.autoCopyOnFallback))
         RowDivider()
         ToggleRow(title: L("填入后保留听写结果", "Keep Results After Inserting"),
-                  detail: L("无法确认已填入时，浮窗保留 5 秒，点按可复制",
-                            "Keeps text for 5 seconds when it may not have gone in. Click to copy."),
-                  isOn: coordinator.binding(\.keepTranscriptAfterSwitch))
+                  detail: L("只在应用没有确认文字已填入时，浮窗保留 5 秒，点按可复制",
+                            "Keeps the text for 5 seconds only when the app doesn't confirm it went in. Click to copy."),
+                  isOn: coordinator.binding(\.keepUnconfirmedTranscript))
+        RowDivider()
+        ToggleRow(title: L("听写后切回原来的输入法", "Switch Back After Dictation"),
+                  detail: L("关闭时停在小飞鼠，下一次听写更容易填入",
+                            "Off: stays on Momonga, so the next dictation goes in more reliably"),
+                  isOn: coordinator.binding(\.switchBackAfterDictation))
         RowDivider()
         FieldRow(title: L("浮窗位置", "Overlay"), controlWidth: 230) {
           SegmentedControl(

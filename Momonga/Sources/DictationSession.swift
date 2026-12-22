@@ -32,7 +32,7 @@ extension DictationCoordinator {
     }
 
     hud.viewModel.onCopyDelivered = { [weak self] text in
-      guard let self, self.settings.keepTranscriptAfterSwitch, !self.secureInput() else { return false }
+      guard let self, self.settings.keepUnconfirmedTranscript, !self.secureInput() else { return false }
       return self.copyText(text)
     }
     hud.viewModel.onCopyFallback = { [weak self] copiedText, fallbackID in

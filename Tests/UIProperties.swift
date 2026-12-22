@@ -2636,7 +2636,9 @@ enum UIProperties {
           reject = fail
           clickPanel(window, at: target)
           try? await Task.sleep(for: .milliseconds(60))
-          precondition(copies == [text] && !window.isKeyWindow && !NSApp.isActive)
+          precondition(copies == [text], "The click didn't copy within 60 ms (copies: \(copies.count))")
+          precondition(!window.isKeyWindow, "The click made the result window key")
+          precondition(!NSApp.isActive, "The click activated the app")
           precondition(vm.fallbackCardSize == expected && vm.isPresented && panel.window === window)
           copies.removeAll()
         }
@@ -2865,6 +2867,19 @@ enum UIProperties {
     print("Dictation bubble: a new window per bubble, kept through its states, closed and released after it hides")
   }
 
+  /// The settings window can become key. There a selectable text view tracks the mouse itself
+  /// and swallows the mouse-up, which a panel that can't become key never shows (2.0.3 passed
+  /// this test that way while a click on a history entry copied nothing). This test process never
+  /// becomes active, so it hands each mouse-down to the view under the pointer as a key window
+  /// does: a text view directly, everything else through the window, which accepts the first
+  /// click. The view then reads the queued drag and mouse-up itself.
+  private final class KeyWindowPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+  }
+  private final class FirstClickHost<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  }
+
   @MainActor private static func historyCopy() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let coordinator = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }))
@@ -2872,8 +2887,9 @@ enum UIProperties {
     defer { board.releaseGlobally() }
     board.clearContents()
     precondition(board.setString("sentinel", forType: .string))
-    var record = samples(1, at: Date())[0]
-    record.finalText += "\n第二行  "
+    let record = DictationRecord(timestamp: Date(), rawText: "语音 0", finalText: "第 0 条 👨‍👩‍👧‍👦 • café\n第二行  ",
+                                 appName: "Test", appBundleID: "example.test", delivered: false, providerName: "Test",
+                                 polishMode: .raw, durationMs: 1200)
     var copied: [String] = []
     var rejectWrite = false
     let row = RecordRow(record: record, repolishChoices: [], onCopy: { text in
@@ -2882,18 +2898,24 @@ enum UIProperties {
     }, onDelete: { preconditionFailure() }, onRepolish: { _ in preconditionFailure() },
        onRestoreOriginal: { preconditionFailure() }, onDismissPolishError: { preconditionFailure() },
        onAddTerm: { _ in preconditionFailure() })
-    let host = NSHostingView(rootView: row.frame(width: 500))
-    let box = NSRect(origin: .zero, size: host.fittingSize)
-    let panel = NSPanel(contentRect: box, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let host = FirstClickHost(rootView: row.frame(width: 500))
+    let panel = KeyWindowPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize),
+                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.alphaValue = 0
-    panel.ignoresMouseEvents = true
     panel.contentView = host
     panel.orderBack(nil)
     defer { panel.orderOut(nil) }
     func settle(_ delay: Duration) async {
       try? await Task.sleep(for: delay)
       host.layoutSubtreeIfNeeded()
-      precondition(!panel.isKeyWindow && !NSApp.isActive)
+      precondition(!NSApp.isActive)
+    }
+    await settle(.milliseconds(80))
+    panel.setContentSize(host.fittingSize)
+    await settle(.milliseconds(80))
+    let box = host.bounds
+    func textView(_ view: NSView) -> NSTextView? {
+      (view as? NSTextView) ?? view.subviews.lazy.compactMap(textView).first
     }
     // The sample text leaves the middle of the transcript blank.
     func badge() -> Data {
@@ -2903,21 +2925,35 @@ enum UIProperties {
       return bitmap.representation(using: .png, properties: [:])!
     }
     func click(_ x: CGFloat, fromTop y: CGFloat, drag: CGFloat = 0) async {
-      clickPanel(panel, at: NSPoint(x: x, y: box.height - y), drag: drag)
+      let point = NSPoint(x: x, y: box.height - y)
+      func event(_ type: NSEvent.EventType, offset: CGFloat = 0) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: NSPoint(x: point.x + offset, y: point.y), modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+      }
+      NSApp.postEvent(event(.leftMouseUp, offset: drag), atStart: true)
+      if drag != 0 { NSApp.postEvent(event(.leftMouseDragged, offset: drag), atStart: true) }
+      if let text = host.hitTest(point) as? NSTextView { text.mouseDown(with: event(.leftMouseDown)) }
+      else { panel.sendEvent(event(.leftMouseDown)) }
       await settle(.milliseconds(50))
     }
-    await settle(.milliseconds(80))
     let size = host.fittingSize
     let initial = badge()
-    await click(24, fromTop: 18, drag: 65)
-    precondition(copied.isEmpty && board.string(forType: .string) == "sentinel")
-    await click(24, fromTop: 18)
-    precondition(copied == [record.finalText] && board.string(forType: .string) == record.finalText)
+    // A click on the metadata line, beside 未填入, copies the whole entry. (Here a click routed
+    // through the window right after one handed to the text view is lost once; untested on a
+    // real Mac, where the window routes both, so the window-routed click comes first.)
+    await click(120, fromTop: box.height - 14)
+    precondition(copied == [record.finalText] && board.string(forType: .string) == record.finalText,
+                 "A click on the metadata line copied \(copied.count)")
     await settle(.milliseconds(700))
     let success = badge()
     precondition(success != initial)
-    await click(box.width - 40, fromTop: 38)
-    precondition(copied == [record.finalText, record.finalText])
+    // Dragging selects part of the text and copies nothing.
+    await click(24, fromTop: 18, drag: 65)
+    precondition(copied.count == 1 && (textView(host)?.selectedRange().length ?? 0) > 0, "A drag copied or selected nothing")
+    // A click on the text copies the whole entry, also while the last confirmation still shows.
+    await click(24, fromTop: 18)
+    precondition(copied == [record.finalText, record.finalText], "A click on the text copied \(copied.count)")
     await settle(.milliseconds(700))
     precondition(badge() != initial, "The first timeout must not clear a newer confirmation")
     precondition(host.fittingSize == size)
@@ -2925,11 +2961,11 @@ enum UIProperties {
     precondition(badge() == initial)
     rejectWrite = true
     let previous = board.changeCount
-    await click(24, fromTop: 38)
+    await click(box.width - 40, fromTop: 18)
     await settle(.milliseconds(250))
     let failure = badge()
     precondition(copied.count == 3 && board.changeCount == previous && failure != initial && failure != success)
-    print("History: drag, full-width copy, repeated clicks and failure feedback passed")
+    print("History: a click on the text or the metadata line copies, a drag selects, repeated clicks and failure feedback passed")
   }
 
   private static func history() {

@@ -506,6 +506,22 @@ final class Renderer {
                           size: NSSize(width: width, height: Self.window.height),
                           fit: state == "list" ? .grow : .report, expand: true, sidebar: false, root: root)
     }
+    // One entry that wasn't inserted, hovered, and the confirmation after a click copied it.
+    let unsent = Fixture.history().first { !$0.delivered } ?? Fixture.history()[0]
+    for (state, hovered, copied) in [("row-hover", true, false), ("row-copied", true, true)] {
+      let file = name("history", state, language, scheme)
+      guard wanted(file) else { continue }
+      let root = RecordRow(record: unsent, repolishChoices: [], onCopy: { _ in true }, onDelete: {},
+                           onRepolish: { _ in }, onRestoreOriginal: {}, onDismissPolishError: {}, onAddTerm: { _ in true },
+                           testHovering: hovered, testCopied: copied)
+        .frame(width: width - 48)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color.canvas)
+        .environment(\.locale, L10n.shared.locale)
+      try await shoot(file, area: "history", title: state, scheme: scheme,
+                      size: NSSize(width: width, height: 140), fit: .none, expand: false, sidebar: false, root: root)
+    }
   }
 
   /// The shortcut card at the settings column's width: capturing, refusing, modifier keys alone,
@@ -631,6 +647,15 @@ final class Renderer {
                    title: L("识别中断，可复制草稿", "Recognition stopped · Copy draft"),
                    hint: nil, isError: false, canRetryInsert: false, alreadyCopied: false) }, "kept-draft", nil, nil),
       ({ .polishing(label: DictationCoordinator.retryLabel(0.35)) }, "retrying", nil, nil),
+      // Dictation started from ABC and no field took the text.
+      ({ .fallback(id: UUID(), text: partial + L("。", "."),
+                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
+                   hint: DictationCoordinator.borrowedSourceHint(staysOnMomonga: true),
+                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-borrowed-stays", nil, nil),
+      ({ .fallback(id: UUID(), text: partial + L("。", "."),
+                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
+                   hint: DictationCoordinator.borrowedSourceHint(staysOnMomonga: false),
+                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-borrowed-switch-back", nil, nil),
     ]
   }
 
