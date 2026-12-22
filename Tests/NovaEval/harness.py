@@ -323,6 +323,8 @@ def report(a):
             by_id = {row["id"]: row for row in rows}
             all_keys = sum(len(keys_of(by_id[t[0]], keys, sep)) for t in timed)
             same = sum(1 for t in timed if t[0] in typed and (t[3] if len(t) > 3 else "") == typed[t[0]])
+            # Each key's time, which timing.c records since 2.1's reranker (older files have none).
+            per_key = sorted(float(x) for t in timed if len(t) > 4 and t[4] for x in t[4].split(","))
             load_path = os.path.join(folder, "timing-load.txt")
             load = None
             if os.path.exists(load_path):
@@ -337,6 +339,10 @@ def report(a):
                                 "slowest_key_p99_ms": slowest[int(0.99 * (len(slowest) - 1))],
                                 "slowest_key_max_ms": slowest[-1],
                                 "same_as_replay": same}
+            if per_key:
+                result["typing"].update({"key_median_ms": statistics.median(per_key),
+                                         "key_p95_ms": per_key[int(0.95 * (len(per_key) - 1))],
+                                         "key_p99_ms": per_key[int(0.99 * (len(per_key) - 1))]})
         setups.append(result)
 
     with open(os.path.join(a.dist, "summary.json"), "w", encoding="utf-8") as f:
@@ -390,14 +396,18 @@ def report(a):
             "schema twice), in parallel processes. Typing: Tests/NovaEval/timing.c, one session as in the input "
             "method, the context read after every key; a sample of the sentences, one process at normal "
             "priority. Both depend on how busy the machine was (load averages under Runs).", "",
-            "| Setup | Replay, s per sentence (median) | Typing, ms per sentence (median / p90) | Typing, ms per key "
-            "| Slowest key, ms (median / p99 / max) | Same first candidate as the replay |",
+            "| Setup | Replay, s per sentence (median) | Typing, ms per sentence (median / p90) | Typing, ms per key, "
+            "mean (median / p95 / p99) | Slowest key of a sentence, ms (median / p99 / max) | Same first candidate as "
+            "the replay |",
             "|---|---|---|---|---|---|"]
     for s in setups:
         r, t = s.get("replay"), s.get("typing")
         replay_text = f"{r['median']:.3f} ({s['meta']['jobs']} processes)" if r else "–"
         if t:
-            out.append(f"| {s['name']} | {replay_text} | {t['median_ms']:.0f} / {t['p90_ms']:.0f} | {t['per_key_ms']:.1f} | "
+            keys_text = f"{t['per_key_ms']:.1f}"
+            if "key_median_ms" in t:
+                keys_text += f" ({t['key_median_ms']:.1f} / {t['key_p95_ms']:.1f} / {t['key_p99_ms']:.1f})"
+            out.append(f"| {s['name']} | {replay_text} | {t['median_ms']:.0f} / {t['p90_ms']:.0f} | {keys_text} | "
                        f"{t['slowest_key_median_ms']:.0f} / {t['slowest_key_p99_ms']:.0f} / {t['slowest_key_max_ms']:.0f} | "
                        f"{t['same_as_replay']}/{t['n']} |")
         else:

@@ -11,6 +11,7 @@
 // the user dictionary learns nothing. A first, untimed sentence brings the dictionaries and the
 // models into memory, as the input method's read-ahead does. Prints for each sentence:
 //   id<TAB>milliseconds for all its keys<TAB>milliseconds for the slowest key<TAB>first candidate
+//   <TAB>each key's milliseconds, separated by commas
 #include <rime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,7 +88,8 @@ int main(int argc, char **argv) {
       api->set_property(session, context_property, *text ? text : "-");
     }
     double total = 0, slowest = 0;
-    char first[8192] = "";
+    char first[8192] = "", spent_list[1 << 14] = "";
+    size_t listed = 0;
     for (const char *c = keys; *c; ++c) {
       double start = now_ms();
       api->process_key(session, (unsigned char)*c, 0);
@@ -98,12 +100,14 @@ int main(int argc, char **argv) {
         api->free_context(&context);
       }
       double spent = now_ms() - start;
+      if (listed < sizeof spent_list - 32)
+        listed += snprintf(spent_list + listed, sizeof spent_list - listed, "%s%.3f", listed ? "," : "", spent);
       total += spent;
       if (spent > slowest) slowest = spent;
     }
     for (char *c = first; *c; ++c)
       if (*c == '\t' || *c == '\n') *c = ' ';
-    printf("%s\t%.3f\t%.3f\t%s\n", fields[id_column], total, slowest, first);
+    printf("%s\t%.3f\t%.3f\t%s\t%s\n", fields[id_column], total, slowest, first, spent_list);
   }
   api->clear_composition(session);
   api->destroy_session(session);
