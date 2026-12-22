@@ -267,8 +267,8 @@
 | `V2-C1-4` 光标前的文字最多 150 个字，截断不切开表情或组合字符；读回从半个字开始时丢掉那半个 | `controller` 的 `checkTextBeforeCursor` | 无 |
 | `V2-C1-5` 光标前的文字：处理按键时从不询问客户端；跟随的开销每键中位数小于 0.05 毫秒；万象在下一段的第一个字母之前拿到它，雾凇不设 | `continuous-input` 的 `measureTextBeforeCursor` | 无 |
 | `V2-C1-6` 听写准备的回复带可选的 `context`；旧回复没有它也能解析，超过 150 个字的值伴侣应用丢弃 | `imk-bridge` 的 `checkContextField` 和 `normal` | 无 |
-| `V2-D4-1` 光标前的文字给听写：默认关；同意后接在词典词后面发给 OpenAI 兼容识别（`prompt`，Whisper 只给末尾 60 个字）、千问3-ASR（系统消息）和豆包（`corpus.context` 的 `dialog_ctx`）；硅基流动、百炼实时、本机引擎和连接测试不给；本机 AI 整理直接用，云端整理要同意；换服务或地址收回同意，正在进行的听写随之停发，新同意只管下一次；重试发同样的请求 | `core` 的 `ProviderTests.verifyCursorContext` | 真机见 [光标前的文字给听写](INVARIANTS.md#21光标前的文字给听写) |
-| `V2-D4-2` 光标前的文字不回到输入框：识别结果开头或结尾重复它 8 个字以上时去掉，整句都是它时当作没说话；再说一遍其中的词照常填入；整理结果多出 8 个字以上它有、原文没有的连续文字时改用识别原文；听写记录和开发者版日志里没有这段文字 | `core` 的 `ProviderTests.verifyCursorContext`、`DeveloperArchiveTests.cursorContextNeverReturns` | 同上 |
+| `V2-D4-1` 光标前的文字给听写：默认关；同意后接在词典词后面发给 OpenAI 兼容识别（`prompt`，Whisper 只给末尾 60 个字）、千问3-ASR（系统消息）和豆包（`corpus.context` 的 `dialog_ctx`，与词典词二选一，共享了词典词就只发词）；硅基流动、百炼实时、本机引擎和连接测试不给；本机 AI 整理直接用，云端整理要同意；换服务或地址收回同意，正在进行的听写随之停发，新同意只管下一次；重试发同样的请求 | `core` 的 `ProviderTests.verifyCursorContext` | 真机见 [光标前的文字给听写](INVARIANTS.md#21光标前的文字给听写) |
+| `V2-D4-2` 光标前的文字不回到输入框：录音里没人说话时，识别结果开头或结尾 8 个字以上与它相同的部分去掉，整句都是它时什么都不填；有人说话时结果照常填入，只有字数超过录音每秒 8 个字能装下的，才去掉重复的开头或结尾，且不会去成空的；同一句再说一遍、新句子开头 9 个字与它相同都照常填入；光标处实时显示不去掉；整理结果多出 8 个字以上它有、原文没有的连续文字时改用识别原文；听写记录和开发者版日志里没有这段文字 | `core` 的 `ProviderTests.verifyCursorContext`、`DeveloperArchiveTests.cursorContextNeverReturns` | 同上 |
 | `V2-D4-3` 导入备份时关掉「参考光标前的文字」 | `core` 的 `CoreTests` 备份恢复 | 无 |
 
 ## 输入源恢复的反例与局部证明
