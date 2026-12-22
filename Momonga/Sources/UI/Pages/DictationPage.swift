@@ -292,14 +292,8 @@ private struct DictationSwitchCard: View {
     case .show(let anchor): show(anchor)
     case .signIn: oauth.startSignIn()
     case .loginItems: SystemLinks.openLoginItems()
-    case .download:
-      // The readiness line describes the engine that would run: the chosen local model, or
-      // Apple's speech and its language.
-      if coordinator.effectiveEngine == .qwenMLX {
-        models.install(modelID: coordinator.settings.qwenModelID)
-      } else {
-        apple.install(localeID: coordinator.settings.appleSpeechLocale)
-      }
+    // The readiness line describes the engine that would run.
+    case .download: coordinator.downloadEngine()
     }
   }
 }
