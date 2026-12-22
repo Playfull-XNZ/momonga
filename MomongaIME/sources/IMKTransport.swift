@@ -55,6 +55,9 @@ struct IMKRequest: Codable {
   var switchNow = false
   var text = ""
   var fallbackPreviousSource: String? = nil
+  // Whether the session returns to the input source it borrowed 小飞鼠 from.
+  // Missing means an older app, which expects the source back.
+  var switchBack: Bool? = nil
   // Unlike the individual request timestamp, this precedes microphone
   // startup and stays fixed across retry attempts.
   var recordingStarted: TimeInterval? = nil
@@ -127,11 +130,13 @@ struct IMKReply: Codable {
     Self(ok: false, reason: reason, reasonDetail: detail)
   }
 
-  /// The learned words, the most used first, as many as fit in one frame.
+  /// The learned words, the most used first, as many as fit in one frame: about 3,000. The
+  /// companion never sees the rest, so its list, search and 「全部删除…」 cover only these.
   static func listing(_ entries: [LearnedEntry]) -> Self {
     var kept = entries.sorted { $0.weight > $1.weight }
     while let size = try? JSONEncoder().encode(Self(learned: kept)).count, size > IMKSocket.maxFrame {
-      kept.removeLast(max(1, kept.count * (size - IMKSocket.maxFrame) / size + kept.count / 50))
+      // A list many times the frame would otherwise ask for more than it holds.
+      kept.removeLast(min(kept.count, max(1, kept.count * (size - IMKSocket.maxFrame) / size + kept.count / 50)))
     }
     return Self(learned: kept)
   }

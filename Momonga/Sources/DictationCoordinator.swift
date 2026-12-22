@@ -19,6 +19,24 @@ final class DictationCoordinator: ObservableObject {
   }
   let learnedTerms = LearnedTermsModel()
   @Published var history: [DictationRecord]
+  /// Recordings of dictations that couldn't be recognized, by entry. `keptIDs` lists them for 听写记录.
+  private(set) var keptRecordings: KeptRecordings!
+  @Published private(set) var keptIDs = Set<UUID>()
+  /// Entries being recognized again, with how far the recording has been sent when that takes time.
+  struct Retrying: Equatable { var progress: Double? }
+  @Published var retrying: [UUID: Retrying] = [:]
+  /// Why the last new try of an entry didn't work, until quit.
+  @Published var retryNotes: [UUID: String] = [:]
+  var retryTasks: [UUID: Task<Void, Never>] = [:]
+  /// The entry the bubble is trying again. A new dictation leaves that try to finish in the list.
+  var bubbleRetry: UUID?
+  /// The card that offers 「再试一次」, its entry, and where the text was meant to go.
+  var keptCard: (card: UUID, record: UUID, prep: IMKPrepareResult?)?
+  /// The whole recording of the dictation in progress.
+  let recordingTape = RecordingTape()
+  var sessionHeardVoice = false
+  /// The engine failed while the recording went on; what was said is kept when it ends.
+  var recognitionLost: Error?
   @Published private(set) var hasHistoryCopies = false
   @Published var rimeSnapshot: RimeSettingsSnapshot {
     didSet {
@@ -122,6 +140,43 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
+  /// Loads the kept recordings that belong to `history` and removes any other file. Tests start
+  /// without a history and load it later.
+  func startKeptRecordings(reconciling: Bool = true) {
+    keptRecordings = KeptRecordings(folder: store.appSupportDir.appendingPathComponent("Recordings", isDirectory: true))
+    guard reconciling else { return }
+    keptRecordings.reconcile(entries: Set(history.filter(KeptRecordings.canKeep).map(\.id)))
+    keptIDs = keptRecordings.ids
+  }
+
+  /// Keeps `pcm` for a new entry, on disk only where the entry itself is saved.
+  func keepRecording(_ pcm: Data, for id: UUID) {
+    let saved = settings.persistHistoryToDisk && settingsAtStart?.persistHistoryToDisk != false
+    keptRecordings.keep(pcm, for: id, onDisk: saved)
+    if !keptRecordings.isOnDisk(id) { volatileHistory.insert(id) }
+    keptIDs = keptRecordings.ids
+  }
+
+  /// A recording whose text is there goes.
+  func forgetKept(_ id: UUID) {
+    keptRecordings.remove(id)
+    keptIDs = keptRecordings.ids
+  }
+
+  /// Saves a changed entry where it is saved.
+  func saveHistoryEntryChange(_ id: UUID) {
+    if !volatileHistory.contains(id) { persistHistory() }
+  }
+
+  private func forgetRecordings(_ ids: some Sequence<UUID>) {
+    for id in ids {
+      retryTasks[id]?.cancel()
+      retryNotes[id] = nil
+    }
+    keptRecordings.remove(ids)
+    keptIDs = keptRecordings.ids
+  }
+
   private func clearHistoryFile() {
     hasHistoryCopies = !store.deletePersistedHistory()
     if hasHistoryCopies {
@@ -203,6 +258,8 @@ final class DictationCoordinator: ObservableObject {
   var reportedPartial = false
   var reportedPreview = false
   var fragments: OSAllocatedUnfairLock<(sequence: UInt64, draft: String)>?
+  /// The loudest level of this recording so far, for checking live results off the main actor.
+  let loudestLevel = OSAllocatedUnfairLock(initialState: Float(0))
   var lastInlineMarkedText: String = ""
   var inlineMarkedActive = false
   enum InlinePreview { case atCursor, deferred, unavailable }
@@ -223,7 +280,7 @@ final class DictationCoordinator: ObservableObject {
 
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
-      fallback != nil || applyingConfiguration ||
+      !retryTasks.isEmpty || fallback != nil || applyingConfiguration ||
       termWriter != nil || appearanceSave != nil || inputSaver != nil || capturingShortcut
   }
 
@@ -233,6 +290,7 @@ final class DictationCoordinator: ObservableObject {
   lazy var testPasteboard = NSPasteboard.withUniqueName()
   var testRejectCopy = false
   var testPrepareRetry: (() -> IMKPrepareResult)?
+  var testInputSource: String?
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
   let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
@@ -292,7 +350,7 @@ final class DictationCoordinator: ObservableObject {
                            stopTimer: TimerLimit? = nil, initialPolish: PolishMode = .raw,
                            retention: [Bool] = [false], previewBeforeActivation: String? = nil,
                            interruption: NSNotification.Name? = nil,
-                           engine: ASRProviderKind = .appleSpeech) async -> HUDViewModel {
+                           engine: ASRProviderKind = .appleSpeech, speech: Data? = nil) async -> HUDViewModel {
     settings.persistHistoryToDisk = retention.first ?? false
     settings.soundFeedbackEnabled = false
     settings.asrProvider = engine
@@ -302,7 +360,11 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     let (vm, preview) = testBeginPreview(nil, inline: !prep.deferred)
     for persist in retention.dropFirst() { updateSettings { $0.persistHistoryToDisk = persist } }
-    observePartials(asr, recording: sessionToken, inline: !prep.deferred)
+    observePartials(asr, recording: sessionToken, inline: !prep.deferred, sent: settings.speechContext(prep.context))
+    if let speech {
+      audioRecorder.onPCMChunk?(speech)
+      sessionHeardVoice = true
+    }
     if !partial.isEmpty { asr.onPartialText?(partial) }
     sessionTargetPID = changedTarget ? prep.pid + 1 : prep.pid
     sessionTargetBundle = changedTarget ? "original" : prep.frontApp
@@ -358,7 +420,17 @@ final class DictationCoordinator: ObservableObject {
     observeSleep(testCenter)
     observePreviewLoss()
     startCorrectedWords()
+    startKeptRecordings(reconciling: false)
     diagnostics?.context = { [weak self] in self?.diagnosticContext(scheme: nil) ?? .init() }
+  }
+
+  /// Renders list entries with a kept recording without keeping any.
+  func testShowKept(_ ids: Set<UUID>) { keptIDs = ids }
+
+  /// Reads the saved history as a start of the app does.
+  func testLoadHistory() {
+    history = store.loadHistory()
+    startKeptRecordings()
   }
 
   func testBeginPreview(_ prep: IMKPrepareResult?, inline: Bool) -> (HUDViewModel, (String, UInt64) -> Void) {
@@ -412,6 +484,7 @@ final class DictationCoordinator: ObservableObject {
     hud.applyAppearance(snap.appearance)
 
     storageError = store.settingsLoadError
+    startKeptRecordings()
     setupCallbacks()
     observeSleep(NSWorkspace.shared.notificationCenter)
     observePreviewLoss()
@@ -724,14 +797,18 @@ final class DictationCoordinator: ObservableObject {
     mutate(&next)
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
-    // The dictionary and the text before the cursor go to the same services: a new one needs fresh consent.
+    // A grant covers the services shown when it was given: none left, or a new one, takes it back.
     let recipients = next.dictionaryRecipients
-    if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
-      if settings.allowCloudVocabulary { next.allowCloudVocabulary = false }
-      if settings.allowCursorContext { next.allowCursorContext = false }
+    if settings.allowCloudVocabulary, recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
+      next.allowCloudVocabulary = false
     }
     // Sharing the learned words again needs its own consent again.
     if !next.allowCloudVocabulary { next.allowCloudLearnedWords = false }
+    // The text before the cursor has its own services: Doubao takes it only without shared words.
+    let readers = next.cursorContextRecipients
+    if settings.allowCursorContext, readers.isEmpty || !readers.isSubset(of: settings.cursorContextRecipients) {
+      next.allowCursorContext = false
+    }
     let disabled = oldEnabled && !next.dictationEnabled
     requestConsent.revoke(
       vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms
@@ -740,7 +817,10 @@ final class DictationCoordinator: ObservableObject {
         next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode,
       context: disabled || (settings.allowCursorContext && !next.allowCursorContext)
     )
-    if oldEnabled && !next.dictationEnabled { cancelActiveSession() }
+    if oldEnabled && !next.dictationEnabled {
+      cancelActiveSession()
+      for task in retryTasks.values { task.cancel() }
+    }
     next.saveCurrentPolishModeProfile()
     guard store.saveSettings(next) else {
       storageError = L("无法保存设置，请检查文件权限", "Could not save settings. Check file permissions.")
@@ -751,7 +831,7 @@ final class DictationCoordinator: ObservableObject {
       devLog("settings", changes)
     }
     settings = next
-    if !settings.keepTranscriptAfterSwitch, case .delivered = hud.viewModel.state { hud.hide() }
+    if !settings.keepUnconfirmedTranscript, case .delivered = hud.viewModel.state { hud.hide() }
     if settings.appLanguage != oldLang {
       L10n.shared.apply(preference: settings.appLanguage)
     }
@@ -823,10 +903,14 @@ final class DictationCoordinator: ObservableObject {
     if settings.persistHistoryToDisk || saved {
       persistHistory()
     }
+    forgetRecordings([record.id])
   }
 
   func clearHistory() {
     DeveloperArchive.shared.deleteDictations()
+    forgetRecordings(history.map(\.id))
+    keptRecordings.removeAll()
+    keptIDs = []
     history.removeAll()
     volatileHistory.removeAll()
     correctedWords.clear()
@@ -840,6 +924,7 @@ final class DictationCoordinator: ObservableObject {
   func deleteSavedHistory() {
     DeveloperArchive.shared.deleteDictations()
     volatileHistory.formUnion(history.map(\.id))
+    keptRecordings.moveToMemory()
     correctedWords.deleteFile()
     clearHistoryFile()
   }
@@ -959,6 +1044,11 @@ final class DictationCoordinator: ObservableObject {
 
   func retryCommitFallback() {
     guard let ctx = fallback?.retry else { return }
+    insertAgain(ctx)
+  }
+
+  /// 「重新填入」: the same app and field get the text, otherwise the card offers it to copy.
+  func insertAgain(_ ctx: Draft, label: String = L("重新填入…", "Retrying…")) {
     let bundleID = ctx.prep.frontApp
     let expectedPID = ctx.prep.pid
     let text = ctx.text
@@ -966,7 +1056,7 @@ final class DictationCoordinator: ObservableObject {
 
     fallback = nil
     hotKeyManager.unregisterEscape()
-    hud.showPolishing(label: L("重新填入…", "Retrying…"), placement: settings.hudScreenPlacement)
+    hud.showPolishing(label: label, placement: settings.hudScreenPlacement)
     retryCommitTask?.cancel()
     sessionToken = UUID()
     let gen = sessionToken
@@ -1056,7 +1146,7 @@ final class DictationCoordinator: ObservableObject {
         self.persistHistory()
       }
       if res.ok {
-        self.didDeliver(text, original: ctx.prep, successful: prep, receipt: res.reason)
+        self.didDeliver(text, receipt: res.reason)
       } else {
         self.recordFallback(res.reason, retry: true)
         self.presentDraft(ctx, reason: res.reason)
@@ -1103,7 +1193,8 @@ final class DictationCoordinator: ObservableObject {
     polishMode: PolishMode,
     durationMs: Int,
     audioDurationMs: Int,
-    triggeredByFn: Bool = false
+    triggeredByFn: Bool = false,
+    recording: Data? = nil
   ) {
     if let failure {
       // An interruption is not an insertion fault.
@@ -1117,7 +1208,9 @@ final class DictationCoordinator: ObservableObject {
       polishError: polishError, providerName: provider, polishMode: polishMode,
       durationMs: durationMs, audioDurationMs: audioDurationMs
     )
-    appendHistory(record)
+    // The recording is written before the entry, so neither is ever left without the other.
+    if let recording { keepRecording(recording, for: record.id) }
+    appendHistoryEntry(record)
     devRecord?.merge("polish", ["mode": polishMode.rawValue])
     if let polishError { devRecord?.merge("polish", ["error": polishError]) }
     var outcome: [String: Any] = ["final_text": final, "inserted": failure == nil, "app": name, "bundle_id": bundle]
@@ -1139,22 +1232,51 @@ final class DictationCoordinator: ObservableObject {
       : nil
 
     let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
-    presentDraft(draft, reason: reason, hint: fnHint)
+    presentDraft(draft, reason: reason, hint: fnHint,
+                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail, prep: prep),
+                 retriesRecognition: recording != nil)
   }
 
-  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil) {
+  /// macOS often hands 小飞鼠 the field only after a click when dictation switched to it from
+  /// another input source. A retry prepares again and writes into the field focused then, in the
+  /// same app, so say how to get there.
+  private func borrowedSourceHint(reason: String, detail: String?, prep: IMKPrepareResult) -> String? {
+    let noField = reason == "no_client"
+      || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
+    let source = prep.previousInputSource
+    guard noField, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) else { return nil }
+    #if MOMONGA_TESTS
+    let current = testInputSource
+    #else
+    let current = Self.currentTISInputSourceID()
+    #endif
+    let stays = !settings.switchBackAfterDictation && current?.hasPrefix(Self.momongaInputSourcePrefix) == true
+    return Self.borrowedSourceHint(staysOnMomonga: stays)
+  }
+
+  static func borrowedSourceHint(staysOnMomonga: Bool) -> String {
+    staysOnMomonga
+      ? L("已切换到小飞鼠。点一下输入框，再按「重新填入」。", "Switched to Momonga. Click the text field, then Retry Insert.")
+      : L("先切换到小飞鼠，点一下输入框，再按「重新填入」。", "Switch to Momonga, click the text field, then Retry Insert.")
+  }
+
+  /// `retryHint` points to 重新填入, so it shows only with that button.
+  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil, retryHint: String? = nil,
+                            retriesRecognition: Bool = false) {
     let prep = draft.prep
     let canRetry = prep.pid == sessionTargetPID && prep.frontApp == sessionTargetBundle
       && canRetryInsert(reason: reason, bundleID: prep.frontApp, pid: prep.pid)
     let id = hud.showFallback(
       text: draft.text,
       title: Self.draftTitle(reason: reason, copied: draft.alreadyCopied),
-      hint: hint,
-      canRetryInsert: canRetry,
+      hint: hint ?? (canRetry && !retriesRecognition ? retryHint : nil),
+      canRetryInsert: canRetry && !retriesRecognition,
+      retriesRecognition: retriesRecognition,
       alreadyCopied: draft.alreadyCopied,
       placement: settings.hudScreenPlacement
     )
-    fallback = (id, canRetry ? draft : nil)
+    fallback = (id, canRetry && !retriesRecognition ? draft : nil)
+    if retriesRecognition { keptCard = (id, draft.recordID, prep) }
   }
 
   // MARK: - Cold-Boot IME Wake & Transient Recovery Helpers
@@ -1191,6 +1313,13 @@ final class DictationCoordinator: ObservableObject {
     guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
           let source = list.first else { return OSStatus(paramErr) }
     return TISSelectInputSource(source)
+  }
+
+  /// The input method's rule for a source this app borrowed on a cold start: with switching back
+  /// off, 小飞鼠 stays selected.
+  private func restoreBorrowedSource(_ id: String) {
+    guard settings.switchBackAfterDictation || id.hasPrefix(Self.momongaInputSourcePrefix) else { return }
+    Self.selectTISInputSource(id: id)
   }
 
   private static func selectEnabledMomongaInputSource(preferred: String = "") -> String? {
@@ -1260,7 +1389,7 @@ final class DictationCoordinator: ObservableObject {
   func prepareWithColdBoot(
     switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
   ) async -> IMKPrepareResult {
-    let first = await imkBridge.prepare(switchNow: switchNow,
+    let first = await imkBridge.prepare(switchNow: switchNow, switchBack: settings.switchBackAfterDictation,
                                         expectedPID: expectedPID, recordingStarted: sessionStartUptime)
     guard !first.ok else { return first }
     return await retryPrepare(.coldOnly, reason: first.reason, detail: first.reasonDetail,
@@ -1275,11 +1404,11 @@ final class DictationCoordinator: ObservableObject {
       wake: { await self.wakeIMEViaTISIfColdBoot(expectedPID: expectedPID) },
       wait: { try? await Task.sleep(for: .milliseconds(120)) },
       prepare: {
-        await self.imkBridge.prepare(switchNow: switchNow,
+        await self.imkBridge.prepare(switchNow: switchNow, switchBack: self.settings.switchBackAfterDictation,
                                      expectedPID: expectedPID, fallbackPreviousSource: $0,
                                      recordingStarted: self.sessionStartUptime)
       },
-      current: Self.currentTISInputSourceID, restoreSource: { Self.selectTISInputSource(id: $0) },
+      current: Self.currentTISInputSourceID, restoreSource: { self.restoreBorrowedSource($0) },
       restoreSession: imkBridge.restore, sourceChanged: {
         // A manual switch also invalidates a later automatic retry at commit.
         if phase == .coldOnly, self.retryCommitTask == nil, valid() { self.sessionWorkspaceSwitched = true }
@@ -1351,7 +1480,7 @@ final class DictationCoordinator: ObservableObject {
       running: { RimeConfigManager.shared.inputMethodPID() != nil },
       socketReady: Self.isIMKSocketPresent, current: Self.currentTISInputSourceID,
       select: Self.selectEnabledMomongaInputSource, alternate: Self.selectAlternateInputSource,
-      restore: { Self.selectTISInputSource(id: $0) }, now: { ProcessInfo.processInfo.systemUptime },
+      restore: { self.restoreBorrowedSource($0) }, now: { ProcessInfo.processInfo.systemUptime },
       wait: { try? await Task.sleep(for: .milliseconds($0)) })
   }
 
@@ -1500,19 +1629,18 @@ final class DictationCoordinator: ObservableObject {
 
     guard !self.abortIfSecure(reason: commitRes.reason) else { return }
     finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-    if commitRes.ok { self.didDeliver(finalText, original: prep, successful: effectiveCommitPrep, receipt: commitRes.reason) }
+    if commitRes.ok { self.didDeliver(finalText, receipt: commitRes.reason) }
   }
 
-  private func didDeliver(_ text: String, original: IMKPrepareResult, successful: IMKPrepareResult, receipt: String) {
+  private func didDeliver(_ text: String, receipt: String) {
     diagnostics?.record(.voiceInserted)
     // The editor did not say whether the text arrived. Nothing shows it is
     // missing, so keep the text one tap away instead of warning.
     let unverified = receipt == "inserted_unverified"
     if unverified { diagnostics?.record(.receiptUncertain) }
     clearFallbackContext()
-    let source = original.previousInputSource.isEmpty ? successful.previousInputSource : original.previousInputSource
-    let switched = !source.isEmpty && !source.hasPrefix(Self.momongaInputSourcePrefix)
-    if settings.keepTranscriptAfterSwitch, switched || unverified {
+    // Text that went in needs no bubble, from whichever input source the dictation started.
+    if settings.keepUnconfirmedTranscript, unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
       // Why a recording stopped by itself stays for a moment after the text has gone in.
@@ -1537,7 +1665,7 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func appendHistory(_ record: DictationRecord) {
+  func appendHistoryEntry(_ record: DictationRecord) {
     // Device loss ends processing before its draft is saved. The recording's
     // privacy choice still applies after the recorder has shut down.
     if !settings.persistHistoryToDisk || settingsAtStart?.persistHistoryToDisk == false {
@@ -1546,6 +1674,7 @@ final class DictationCoordinator: ObservableObject {
     history.insert(record, at: 0)
     let limit = min(10_000, max(1, settings.maxHistoryCount))
     if history.count > limit {
+      forgetRecordings(history.suffix(history.count - limit).map(\.id))
       history.removeLast(history.count - limit)
       volatileHistory.formIntersection(history.map(\.id))
     }
@@ -1555,11 +1684,12 @@ final class DictationCoordinator: ObservableObject {
   }
 
   /// `context` is the text before the cursor; the session sends it only where `speechContext` allows.
-  func makeASRSession(for settings: AppSettings, context: String? = nil) -> ASRSession {
+  func makeASRSession(for settings: AppSettings, context: String? = nil, consent: DictationConsent? = nil) -> ASRSession {
+    let consent = consent ?? consentAtStart
     switch settings.asrProvider {
-    case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart, context: context)
+    case .doubao: return DoubaoASRSession(settings: settings, consent: consent, context: context)
     case .dashscopeRealtime: return DashScopeRealtimeASRSession(settings: settings)
-    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consentAtStart, context: context)
+    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consent, context: context)
     case .qwenMLX: return QwenLocalASRSession(settings: settings)
     case .appleSpeech: return AppleLocalASRSession(settings: settings)
     }

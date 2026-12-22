@@ -184,6 +184,7 @@ struct HotKeyRecorderCard: View {
                 .onHover { hoveredKey = $0 ? key : nil }
                 .accessibilityLabel(editLabel(key))
                 .help(editLabel(key))
+                .overlay(alignment: .topTrailing) { removeButton(key) }
               }
             }
             guidance
@@ -218,16 +219,6 @@ struct HotKeyRecorderCard: View {
           }
           .buttonStyle(.plain)
           Spacer(minLength: 4)
-          if shortcuts.count > 1 {
-            Menu(L("移除", "Remove")) {
-              ForEach(shortcuts, id: \.self) { key in
-                Button(key.displayString) {
-                  _ = coordinator.setHotKeys(shortcuts.filter { $0 != key })
-                }
-              }
-            }
-            .fixedSize()
-          }
           if shortcuts != [.defaultSpec] {
             Button(L("恢复默认", "Restore Default")) { _ = coordinator.setHotKeys([.defaultSpec]) }
               .fixedSize()
@@ -297,6 +288,22 @@ struct HotKeyRecorderCard: View {
         distribution: .fill
       )
     }
+  }
+
+  /// Every shortcut removes itself, so there is no list to pick it from. The last one stays.
+  private func removeButton(_ key: HotKeySpec) -> some View {
+    let label = L("移除快捷键 \(key.displayString)", "Remove shortcut \(key.displayString)")
+    return Button { _ = coordinator.setHotKeys(shortcuts.filter { $0 != key }) } label: {
+      Image(systemName: "xmark.circle.fill")
+        .font(.system(size: 16))
+        .symbolRenderingMode(.palette)
+        .foregroundStyle(Color.white, Color(nsColor: .systemGray))
+        .frame(width: 24, height: 24)
+        .contentShape(Circle())
+    }
+    .offset(x: 11, y: -11)
+    .accessibilityLabel(label)
+    .help(label)
   }
 
   private func editLabel(_ key: HotKeySpec) -> String {

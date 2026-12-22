@@ -214,18 +214,24 @@ struct GeneralPage: View {
       Spacer(minLength: 8)
       if updater.isChecking {
         ProgressView().controlSize(.small)
-      } else if list.showUpdateAll && list.active == nil && !updater.isBlockingBusy {
-        Button(L("全部更新", "Update All")) {
-          managing = false
-          updater.startUpdateAll()
+      } else {
+        let actions = list.appActions(busy: updater.isBusy, blocking: updater.isBlockingBusy)
+        if actions.contains(.check) {
+          let check = Button(L("检查更新", "Check for Updates")) {
+            lifecycle.dismissUpdateOutcome()
+            Task { await updater.checkAll(silent: false) }
+          }
+          .disabled(!updater.controls.canStartUpdate)
+          // Beside listed updates it stays quiet; alone it is the row's button.
+          if list.available.isEmpty { check } else { check.buttonStyle(.borderless) }
         }
-        .buttonStyle(.borderedProminent)
-      } else if list.available.isEmpty && !updater.isBusy {
-        Button(L("检查更新", "Check for Updates")) {
-          lifecycle.dismissUpdateOutcome()
-          Task { await updater.checkAll(silent: false) }
+        if actions.contains(.updateAll) {
+          Button(L("全部更新", "Update All")) {
+            managing = false
+            updater.startUpdateAll()
+          }
+          .buttonStyle(.borderedProminent)
         }
-        .disabled(!updater.controls.canStartUpdate)
       }
     }
     .controlSize(.small)
@@ -354,8 +360,10 @@ struct GeneralPage: View {
       label = Self.version(updater.remoteSchema?.versionLabel ?? "")
       bytes = updater.remoteSchema?.sizeBytes
     case .wanxiangGrammar:
-      label = WanxiangUpdateManager.formatDate(updater.remoteGrammar?.updatedAt)
-      bytes = updater.remoteGrammar?.sizeBytes
+      // 长句增强 from before the language model gets the model: no new grammar date then.
+      label = updater.hasGrammarUpdate ? WanxiangUpdateManager.formatDate(updater.remoteGrammar?.updatedAt)
+        : L("语言模型", "Language model")
+      bytes = updater.grammarUpdateBytes
     case .icePinyin:
       label = IcePinyin.version
     case .switchScheme:
@@ -455,6 +463,13 @@ struct UpdateListState {
   let active: CloudUpdateKind?
 
   var showUpdateAll: Bool { available.count > 1 }
+
+  /// The buttons of the app row. 检查更新 stays while updates are listed, so a new 小飞鼠 can be
+  /// fetched while 万象's nightly dictionary waits there (V2-RM9-1).
+  enum AppAction { case check, updateAll }
+  func appActions(busy: Bool, blocking: Bool) -> [AppAction] {
+    (busy ? [] : [.check]) + (showUpdateAll && active == nil && !blocking ? [.updateAll] : [])
+  }
 
   var rows: [CloudUpdateKind] {
     let order = [CloudUpdateKind.momongaApp] + CloudUpdateKind.allCases.filter { $0 != .momongaApp }

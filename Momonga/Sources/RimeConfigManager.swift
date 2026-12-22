@@ -73,6 +73,7 @@ final class RimeConfigManager: Sendable {
       await manager.repairBundledPatch()
       await manager.regenerateIceSchema()
       await manager.recomposeWanxiangSpelling()
+      await manager.addExtraWords()
     }
     #endif
     return manager
@@ -370,6 +371,23 @@ final class RimeConfigManager: Sendable {
     }
   }
 
+  /// Gives a 万象 installed by an earlier version the extra words, or this version's copy of
+  /// them, and deploys them. nil: nothing to change.
+  @discardableResult
+  func addExtraWords(from bundled: URL? = WanxiangInstall.bundledWords) async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      let main = self.rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+      let table = self.rimeDir.appendingPathComponent(WanxiangInstall.wordsFile)
+      guard self.isWanxiangInstalled(), let bundled, let words = try? Data(contentsOf: bundled),
+            let before = try? String(contentsOf: main, encoding: .utf8),
+            let after = try? PersonalDictionary.integrated(before, table: WanxiangInstall.wordsTable),
+            after != before || (try? Data(contentsOf: table)) != words
+      else { return nil }
+      do { return try await self.commit([main: Data(after.utf8), table: words]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
   /// The installed `wanxiang_algebra.yaml`, which 万象's spelling rules come from.
   func wanxiangAlgebra() -> String? {
     try? String(contentsOf: rimeDir.appendingPathComponent(WanxiangAlgebra.fileName), encoding: .utf8)
@@ -642,7 +660,8 @@ final class RimeConfigManager: Sendable {
       }
       wxText = try RimePatchText.applying(edits, to: wxText)
       if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {
-        if let patched = try? PinyinScheme.configuringGrammar(in: wxText, installed: false) {
+        if let patched = try? PinyinScheme.configuringLanguageModel(
+          in: PinyinScheme.configuringGrammar(in: wxText, installed: false), installed: false) {
           wxText = patched
         }
       }

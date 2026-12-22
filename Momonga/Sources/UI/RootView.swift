@@ -300,7 +300,7 @@ struct SidebarNotice: Equatable {
       ("speechKey", dictation(.needsKey(.recognition))),
       ("polishKey", dictation(.needsKey(.polish))),
       ("signIn", dictation(.needsSignIn)),
-      ("model", dictation(.needsDownload(size: "~1.6 GB"))),
+      ("model", dictation(.needsDownload(size: "~1.7 GB"))),
       ("languagePack", dictation(.needsDownload(size: nil))),
       ("downloading", dictation(.downloading(percent: 100))),
       ("unsupported", dictation(.unsupported)),

@@ -1052,7 +1052,10 @@ extension SquirrelDictationBridge {
     precondition(bridge.session?.request.session == last && commit(last).ok)
     // Clearing A's mark may start C synchronously, including while B tries to
     // replace A. C inherits the original source, unless the user selects another.
+    // The session that ends last decides whether to switch back; with switching
+    // back off, 小飞鼠 stays selected and nothing is left to restore later.
     enum End: CaseIterable { case replace, cancel, expire, commitReply }
+    for (oldBack, nextBack) in [(nil, nil), (true, true), (false, false), (true, false), (false, true)] as [(Bool?, Bool?)] {
     for prior in [Self.abcID, "test.previous", Self.momongaIDs[1]] {
       for ending in End.allCases {
         for inline in [false, true] {
@@ -1060,15 +1063,15 @@ extension SquirrelDictationBridge {
             reset()
             original.activateServer(a)
             let old = UUID(), next = UUID()
-            let start = send(IMKRequest(operation: .prepare, session: old, pid: target.0,
-                                        bundle: target.1, switchNow: true, fallbackPreviousSource: prior))
+            let start = send(IMKRequest(operation: .prepare, session: old, pid: target.0, bundle: target.1,
+                                        switchNow: true, fallbackPreviousSource: prior, switchBack: oldBack))
             precondition(start.ok && start.previousInputSource == prior)
             preview(old)
             var switches = [String]()
             IMKTestEnvironment.onSelectSource = { switches.append($0) }
             func beginNext() {
               let result = send(IMKRequest(operation: .prepare, session: next, pid: target.0,
-                                           bundle: target.1, switchNow: inline))
+                                           bundle: target.1, switchNow: inline, switchBack: nextBack))
               precondition(result.ok && result.previousInputSource == prior,
                            "lost source during \(ending), inline=\(inline): \(prior) -> \(result.previousInputSource)")
             }
@@ -1094,14 +1097,100 @@ extension SquirrelDictationBridge {
             precondition(a.inserts == before + (ending == .commitReply ? ["提交"] : []))
             if manual { IMKTestEnvironment.currentSource = "test.user" }
             precondition(send(IMKRequest(operation: .restore, session: next)).ok)
-            precondition(!bridge.hasActiveSession && bridge.pendingRestore == nil)
-            precondition(switches == (manual ? [] : [prior]))
-            precondition(IMKTestEnvironment.currentSource == (manual ? "test.user" : prior))
+            let returns = !manual && (nextBack ?? true || prior.hasPrefix(Self.momongaPrefix))
+            precondition(!bridge.hasActiveSession && bridge.pendingRestore == nil && (returns || bridge.returningSource == nil))
+            precondition(switches == (returns ? [prior] : []), "switch back \(String(describing: nextBack)): \(switches)")
+            precondition(IMKTestEnvironment.currentSource == (manual ? "test.user" : returns ? prior : Self.squirrelHansID))
             IMKTestEnvironment.onSelectSource = nil
           }
         }
       }
     }
+    }
+
+    // Starting from ABC with switching back off, 小飞鼠 stays selected however the
+    // session ends: inserted, no field, cancelled or too short, timed out. The
+    // person's own switch wins either way. The next dictation starts on 小飞鼠.
+    enum Finish: CaseIterable { case inserted, noField, cancelled, expired, manual }
+    for back in [false, true] {
+      for finish in Finish.allCases {
+        reset()
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.abcID
+        let editor = IMKTextInput()
+        editor.bundle = host
+        editor.selection = NSRange(location: 15, length: 0)
+        editor.rect = NSRect(x: 140, y: 220, width: 1, height: 18)
+        editor.advanceOnInsert = true
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: editor)!
+        defer { ctrl.deactivateServer(editor) }
+        var switches = [String]()
+        IMKTestEnvironment.onSelectSource = { switches.append($0) }
+        defer { IMKTestEnvironment.onSelectSource = nil }
+        func drain() {
+          let deadline = Date().addingTimeInterval(1)
+          while bridge.pendingRestore != nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        let id = UUID()
+        let prep = exchange(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host,
+                                       switchNow: true, switchBack: back)) {
+          ctrl.activateServer(editor)
+          ctrl.deactivateServer(editor)
+          bridge.activationTimer?.perform()
+        }
+        precondition(prep.ok && prep.previousInputSource == Self.abcID && switches == [Self.squirrelHansID])
+        switch finish {
+        case .inserted, .noField:
+          let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {
+            if finish == .inserted { ctrl.activateServer(editor) }
+            bridge.activationTimer?.perform()
+          }
+          precondition(result.ok == (finish == .inserted), "\(finish): \(result)")
+          if finish == .noField {
+            // The card tells the person what to do only when the dictation started elsewhere.
+            precondition(result.reason == "no_client" && result.reasonDetail == "activation_timeout"
+                         && result.previousInputSource == Self.abcID, "\(result)")
+          }
+        case .cancelled: precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+        case .expired: bridge.session!.expiry!.perform()
+        case .manual:
+          IMKTestEnvironment.currentSource = "test.user"
+          bridge.inputSourceDidChange()
+          precondition(send(IMKRequest(operation: .restore, session: id)).ok)
+        }
+        drain()
+        precondition(bridge.session == nil && bridge.pendingRestore == nil)
+        precondition((back && finish != .manual) || bridge.returningSource == nil)
+        let expected = finish == .manual ? "test.user" : back ? Self.abcID : Self.squirrelHansID
+        precondition(IMKTestEnvironment.currentSource == expected,
+                     "switch back \(back), \(finish): ended on \(IMKTestEnvironment.currentSource)")
+        precondition(switches == [Self.squirrelHansID] + (back && finish != .manual ? [Self.abcID] : []))
+        guard !back && finish != .manual else { continue }
+        // The person clicks a field in the same app and presses 重新填入, or dictates again:
+        // a new session on 小飞鼠 writes into that field.
+        let clicked = IMKTextInput()
+        clicked.bundle = host
+        clicked.selection = NSRange(location: 3, length: 0)
+        clicked.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+        clicked.advanceOnInsert = true
+        let other = SquirrelInputController(server: nil, delegate: nil, client: clicked)!
+        defer { other.deactivateServer(clicked) }
+        other.activateServer(clicked)
+        let next = UUID()
+        let again = send(IMKRequest(operation: .prepare, session: next, pid: 101, bundle: host, switchBack: false))
+        precondition(again.ok && again.previousInputSource == Self.squirrelHansID)
+        let retried = exchange(IMKRequest(operation: .commit, session: next, text: "固定短句")) {
+          bridge.activationTimer?.perform()
+        }
+        precondition(retried.ok && clicked.inserts == ["固定短句"], "retry after \(finish): \(retried)")
+        drain()
+        precondition(IMKTestEnvironment.currentSource == Self.squirrelHansID && switches == [Self.squirrelHansID])
+      }
+    }
+    // The checks below start from the shared editor.
+    reset()
+    original.activateServer(a)
 
     for key in ["a", "x", "c", "v"] {
       reset()

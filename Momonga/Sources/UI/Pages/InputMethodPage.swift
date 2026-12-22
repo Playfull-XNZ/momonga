@@ -67,7 +67,9 @@ struct InputMethodPage: View {
         }
       }
     } message: {
-      Text(L("下载的 384 MB 文件会被删除，需要时可以再次下载。", "The 384 MB download is deleted. You can download it again anytime."))
+      Text(updater.localModel
+        ? L("下载的约 500 MB 文件会被删除，需要时可以再次下载。", "The ~500 MB download is deleted. You can download it again anytime.")
+        : L("下载的 384 MB 文件会被删除，需要时可以再次下载。", "The 384 MB download is deleted. You can download it again anytime."))
     }
   }
 
@@ -98,7 +100,9 @@ struct InputMethodPage: View {
         }
         Spacer(minLength: 12)
         if let action = status.actionTitle {
-          Button(action) { setup.start(retry: true) }
+          Button(action) {
+            if setup.phase == .leftover { setup.removeInSettings() } else { setup.start(retry: true) }
+          }
             .disabled(updater.isCommitting)
         }
       }
@@ -374,7 +378,11 @@ struct InputMethodPage: View {
       if updater.pendingGrammar { return L("等待下载…", "Waiting to download…") }
       return updater.localGrammarDate == nil ? nil : grammarError
     }()
-    return SettingRow(title: L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)"), detail: detail) {
+    // The grammar, and on Apple silicon the language model with it: 500,122,412 bytes together.
+    let title = WanxiangInstall.languageModel
+      ? L("长句增强（下载约 500 MB）", "Long Sentence Boost (~500 MB download)")
+      : L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)")
+    return SettingRow(title: title, detail: detail) {
       if failed {
         Button(L("重试", "Retry")) { updater.retrySetup() }
           .controlSize(.small)
@@ -465,6 +473,7 @@ struct InputMethodPage: View {
   }
 
   private func refresh() {
+    setup.refresh()
     coordinator.refreshSystemStatus()
     refreshInstallState()
     updater.refreshLocalInfo()
@@ -497,7 +506,7 @@ extension InputMethodPage {
       let enabling = L("正在启用小飞鼠…", "Enabling Momonga…")
       let repair = L("需要修复", "Needs repair")
       // Enabled is enabled, whether or not 小飞鼠 is the input source in use right now.
-      if install == .ready {
+      if install == .ready, phase != .leftover {
         self.init(tone: .ok, title: L("小飞鼠已启用", "Momonga is enabled"), showsShortcut: true)
         return
       }
@@ -508,6 +517,9 @@ extension InputMethodPage {
       case .awaiting:
         self.init(tone: .working, title: enabling,
                   detail: L("请在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
+      case .leftover:
+        self.init(tone: .attention, title: L("小飞鼠不在输入法菜单里", "Momonga isn’t in the input menu"),
+                  detail: phase.message, actionTitle: L("打开系统设置", "Open System Settings"))
       case .rejected:
         self.init(tone: .attention, title: repair,
                   detail: L("macOS 没有接受启用请求，可以再试一次。", "macOS didn’t accept the request. You can try again."),

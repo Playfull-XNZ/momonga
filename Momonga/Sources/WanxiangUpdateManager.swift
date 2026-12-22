@@ -52,6 +52,8 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var localSchemaVersion: String = ""
   @Published private(set) var localDictsDate: Date?
   @Published private(set) var localGrammarDate: Date?
+  /// 长句增强's language model is in place (Apple silicon only).
+  @Published private(set) var localModel = false
   @Published private(set) var localAppVersion: String = ""
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
@@ -159,8 +161,8 @@ final class WanxiangUpdateManager: ObservableObject {
     .appendingPathComponent("SchemeDownloads", isDirectory: true))
   private lazy var packages: PinyinPackageDownloads = {
     let loader = PinyinPackageDownloads(cache: archiveCache, assets: { try await Self.schemeAssets($0) }, fetch: { asset, file, progress in
-      try await Self.transfer(from: asset.downloadURL, to: file, expectedSize: asset.sizeBytes,
-                              digest: asset.digest, progress: progress)
+      try await Self.transfer(from: Mirror.sources(for: asset.downloadURL, digest: asset.digest), to: file,
+                              expectedSize: asset.sizeBytes, digest: asset.digest, progress: progress)
     })
     loader.onChange = { [weak self] scheme, state in self?.packageStates[scheme] = state }
     return loader
@@ -258,6 +260,8 @@ final class WanxiangUpdateManager: ObservableObject {
     } else {
       localGrammarDate = nil
     }
+    let model = try? rimeDir.appendingPathComponent(WanxiangInstall.modelName).resourceValues(forKeys: [.fileSizeKey])
+    localModel = WanxiangInstall.languageModel && model?.fileSize.map(Int64.init) == WanxiangInstall.modelSize
 
     localAppVersion = AppUpdate.localVersion
   }
@@ -285,6 +289,15 @@ final class WanxiangUpdateManager: ObservableObject {
     return remoteDate.timeIntervalSince(localDate) > 3600
   }
 
+  /// 长句增强 from before the language model: updating 长句增强 brings the model, after a click or
+  /// with the other updates, never in the background.
+  var missingModel: Bool { WanxiangInstall.languageModel && localGrammarDate != nil && !localModel }
+
+  /// What updating 长句增强 downloads: the grammar when it is newer, the model when it is missing.
+  var grammarUpdateBytes: Int64 {
+    (hasGrammarUpdate ? remoteGrammar?.sizeBytes ?? 0 : 0) + (missingModel ? WanxiangInstall.modelSize : 0)
+  }
+
   var hasMomongaAppUpdate: Bool { AppUpdate.isNewer(remoteMomongaRelease, than: localAppVersion) }
 
   var availableUpdateKinds: [CloudUpdateKind] {
@@ -292,7 +305,7 @@ final class WanxiangUpdateManager: ObservableObject {
     if wanxiangInstalled && (activeScheme == .wanxiang || activeScheme == nil) {
       if hasSchemaUpdate { list.append(.wanxiangSchema) }
       if hasDictsUpdate { list.append(.wanxiangDicts) }
-      if localGrammarDate != nil && hasGrammarUpdate { list.append(.wanxiangGrammar) }
+      if localGrammarDate != nil && (hasGrammarUpdate || missingModel) { list.append(.wanxiangGrammar) }
     }
     if hasMomongaAppUpdate { list.append(.momongaApp) }
     return list
@@ -403,7 +416,8 @@ final class WanxiangUpdateManager: ObservableObject {
       case .momongaApp:
         return .release(try await AppUpdate.fetchLatest())
       case .wanxiangDicts:
-        return .asset(try await Self.nightlyAsset())
+        // Only GitHub lists them, and it can trickle: the check doesn't wait longer than this.
+        return .asset(try await Download.within(15) { try await Self.nightlyAsset() })
       case .wanxiangSchema:
         return .asset(Self.wanxiangBase)
       case .wanxiangGrammar:
@@ -445,8 +459,11 @@ final class WanxiangUpdateManager: ObservableObject {
     // after a partial check. Only successful components advance their dates.
     var dates = meta.lastSuccess ?? [:]
     let now = Date()
+    // 万象's daily dictionaries are checked on GitHub. When it can't be reached, the daily check
+    // says so only if they update by themselves; checking by hand always says so.
+    let quiet: Set<CloudUpdateKind> = silent && settingsProvider?().autoUpdateWanxiangDicts != true ? [.wanxiangDicts] : []
     failedChecks = targets.filter { kind in
-      if case .failed = results[kind] { return true }
+      if case .failed = results[kind] { return !quiet.contains(kind) }
       dates[kind.rawValue] = now
       return false
     }
@@ -526,6 +543,62 @@ final class WanxiangUpdateManager: ObservableObject {
   func startDefaultScheme() -> Task<Void, Never>? {
     guard pendingScheme == nil, activeScheme == nil, !wanxiangInstalled, !iceInstalled, squirrelApp == nil else { return nil }
     return useScheme(.wanxiang, includeGrammar: false)
+  }
+
+  /// Sets 万象 up from the app's own copy before the input method starts for the first time, so
+  /// the first word already comes from the full dictionary. Compiling takes a few seconds and is
+  /// done by the input method's `rime_deployer`, as Squirrel's installer does. If anything stands in
+  /// the way the folder stays as it was, and 万象 arrives the usual way once 小飞鼠 is enabled.
+  func installBundledScheme(ime: URL) async {
+    guard let archive = WanxiangInstall.bundledBase, !isBusy, !inputMethodRunning, activeScheme == nil,
+          !wanxiangInstalled, !iceInstalled, squirrelApp == nil else { return }
+    isCommitting = true
+    let root = rimeDir, asset = Self.wanxiangBase
+    let done = await RimeMutations.shared.run {
+      await Task.detached(priority: .userInitiated) {
+        (try? Self.installBundled(archive, asset: asset, ime: ime, root: root)) != nil
+      }.value
+    }
+    isCommitting = false
+    refreshLocalInfo()
+    guard done, pendingScheme == .wanxiang || pendingScheme == nil else { return }
+    if pendingScheme == .wanxiang { cancelSetup(.wanxiang) }
+    didApplySetup()
+  }
+
+  nonisolated static func installBundled(_ archive: URL, asset: RemoteAssetInfo, ime: URL, root: URL,
+                                         words: URL? = WanxiangInstall.bundledWords, manager: RimeConfigManager = .shared) throws {
+    let stage = try temporaryStage()
+    var keepStage = false
+    defer { if !keepStage { try? FileManager.default.removeItem(at: stage) } }
+    var install = WanxiangInstall(root: root, stage: stage)
+    install.selection = .wanxiang
+    install.words = words
+    try UpdateArchive.verify(archive, size: asset.sizeBytes, digest: asset.digest ?? "")
+    try install.prepare(.wanxiangSchema, download: archive, asset: asset)
+    var undo = WanxiangInstall.Rollback()
+    do {
+      _ = try install.commit(&undo, manager: manager)
+      let build = root.appendingPathComponent("build", isDirectory: true)
+      let contents = ime.appendingPathComponent("Contents", isDirectory: true)
+      let deployer = Process()
+      deployer.executableURL = contents.appendingPathComponent("MacOS/rime_deployer")
+      deployer.arguments = ["--build", root.path, contents.appendingPathComponent("SharedSupport").path, build.path]
+      deployer.currentDirectoryURL = stage
+      deployer.standardInput = FileHandle.nullDevice
+      deployer.standardOutput = FileHandle.nullDevice
+      deployer.standardError = FileHandle.nullDevice
+      try deployer.run()
+      let limit = DispatchWorkItem { deployer.terminate() }
+      DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: limit)
+      deployer.waitUntilExit()
+      limit.cancel()
+      guard deployer.terminationReason == .exit, deployer.terminationStatus == 0,
+            PinyinScheme.deployed(at: root) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
+    } catch {
+      do { try undo.restore() } catch let failure { keepStage = true; throw failure }
+      throw error
+    }
   }
 
   /// Where a scheme stands. Choosing one doesn't install it: the download, the installation into
@@ -626,6 +699,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func cancelPendingGrammar() {
     guard pendingScheme == nil, pendingGrammar, !isCommitting else { return }
     if activeUpdateKind == .wanxiangGrammar { active?.task.cancel() }
+    try? FileManager.default.removeItem(at: grammarDownloads)
     if storeSetup(PendingSetup()) { lastSchemeFeedback = nil }
   }
 
@@ -845,6 +919,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func uninstallGrammar() async {
     await uninstall(requiresDeploy: { $0 == .wanxiang }, remove: { try WanxiangInstall.removeGrammar(at: $0) }) { deployed in
       meta.grammarAssetUpdatedAt = nil
+      try? FileManager.default.removeItem(at: grammarDownloads)
       saveMeta()
       return deployed
         ? L("长句增强已移除。", "Long Sentence Boost removed.")
@@ -856,6 +931,7 @@ final class WanxiangUpdateManager: ObservableObject {
     await uninstall(requiresDeploy: { $0 != nil }, remove: { try WanxiangInstall.removeInactiveScheme(scheme, at: $0) }) { deployed in
       if scheme == .wanxiang {
         meta.dictAssetUpdatedAt = nil
+        try? FileManager.default.removeItem(at: grammarDownloads)
         meta.tableDigests = nil
         meta.grammarAssetUpdatedAt = nil
         meta.remoteDicts = nil
@@ -904,8 +980,14 @@ final class WanxiangUpdateManager: ObservableObject {
       return asset
     }
     #endif
-    return try await Self.fetchGitHubAsset(
-      apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS", assetName: WanxiangInstall.grammarName)
+    return Self.grammarPinned
+  }
+
+  /// Only these exact bytes install, so there is nothing newer to ask GitHub for. Without a date,
+  /// no update is ever offered for it.
+  private nonisolated static var grammarPinned: RemoteAssetInfo {
+    RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil, downloadURL: WanxiangInstall.grammarURL,
+                    sizeBytes: WanxiangInstall.grammarSize, releasePageURL: nil, digest: WanxiangInstall.grammarDigest)
   }
 
   private func dictionaryAsset() async throws -> RemoteAssetInfo {
@@ -955,13 +1037,8 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         remoteSchema = asset
       case .wanxiangGrammar:
-        asset = try await downloading { try await grammarAsset() }
-        try checkRun(runID)
-        guard asset.digest == WanxiangInstall.grammarDigest else {
-          throw Self.makeError(L("这个版本的长句增强没能通过检查，请稍后再试。",
-                                 "This version of Long Sentence Boost didn’t pass Momonga’s check. Try again later."))
-        }
-        remoteGrammar = asset
+        try await addGrammar(&pending, runID: runID)
+        continue
       case .icePinyin:
         asset = Self.iceAsset
       case .momongaApp, .switchScheme: continue
@@ -970,7 +1047,8 @@ final class WanxiangUpdateManager: ObservableObject {
       let restored = cached == nil ? false : try await archiveCache.materialize(kind, asset: asset, at: dest)
       if !restored {
         try await downloading {
-          try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
+          try await downloadFile(from: Mirror.sources(for: asset.downloadURL, digest: asset.digest), to: dest,
+                                 expectedSize: asset.sizeBytes, digest: asset.digest)
         }
       }
       try checkRun(runID)
@@ -1037,8 +1115,92 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.tableDigests = hashes
     }
     if let date = install.grammarDate { meta.grammarAssetUpdatedAt = date }
+    if install.grammarDate != nil || install.files[WanxiangInstall.modelName] != nil {
+      try? FileManager.default.removeItem(at: grammarDownloads)
+    }
     saveMeta()
     refreshLocalInfo()
+  }
+
+  /// 长句增强: the grammar when it is missing or newer, and on Apple silicon the language model when it
+  /// isn't there yet, with one progress for both.
+  private func addGrammar(_ pending: inout WanxiangInstall, runID: UUID) async throws {
+    let model = WanxiangInstall.languageModel && !localModel
+    var grammar: RemoteAssetInfo?
+    if localGrammarDate == nil || hasGrammarUpdate || !model {
+      let asset = try await downloading { try await grammarAsset() }
+      try checkRun(runID)
+      guard asset.digest == WanxiangInstall.grammarDigest else {
+        throw Self.makeError(L("这个版本的长句增强没能通过检查，请稍后再试。",
+                               "This version of Long Sentence Boost didn’t pass Momonga’s check. Try again later."))
+      }
+      remoteGrammar = asset
+      grammar = asset
+    }
+    let total = (grammar?.sizeBytes ?? 0) + (model ? WanxiangInstall.modelSize : 0)
+    if let grammar {
+      let file = try await downloading {
+        try await keptDownload(WanxiangInstall.grammarURL, size: grammar.sizeBytes, digest: WanxiangInstall.grammarDigest,
+                               before: 0, total: total)
+      }
+      try checkRun(runID)
+      #if MOMONGA_TESTS
+      if let offline { await offline.prepare() } else {
+        pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: grammar)
+      }
+      #else
+      pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: grammar)
+      #endif
+    }
+    if model {
+      let file = try await downloading {
+        try await keptDownload(WanxiangInstall.modelURL, size: WanxiangInstall.modelSize, digest: WanxiangInstall.modelDigest,
+                               before: grammar?.sizeBytes ?? 0, total: total)
+      }
+      try checkRun(runID)
+      pending.files[WanxiangInstall.modelName] = file
+    }
+    active?.progress = nil
+  }
+
+  /// 长句增强's files download into a folder that outlives the run, so a dropped connection, a retry or
+  /// a relaunch continues where the download stopped. Removed once installed, or when 长句增强 is
+  /// turned off.
+  private var grammarDownloads: URL {
+    metaURL.deletingLastPathComponent().appendingPathComponent("GrammarDownloads", isDirectory: true)
+  }
+
+  /// One of 长句增强's files in `grammarDownloads`, with one progress for both (`keptFile`).
+  private func keptDownload(_ url: URL, size: Int64, digest: String, before: Int64, total: Int64) async throws -> URL {
+    guard let id = active?.id else { throw CancellationError() }
+    let progress: @Sendable (Int64, Int64) -> Void = { [weak self] written, _ in
+      Task { @MainActor in
+        guard let self, self.active?.id == id, !self.isCommitting, self.active?.task.isCancelled == false else { return }
+        self.active?.progress = min(0.99, Double(before + written) / Double(total))
+        self.active?.phase = L("正在下载", "Downloading")
+          + " · \(Self.formatBytes(before + written)) / \(Self.formatBytes(total))"
+      }
+    }
+    let file = grammarDownloads.appendingPathComponent(url.lastPathComponent)
+    #if MOMONGA_TESTS
+    if let offline { try await offline.download { progress($0, $1) }; return file }
+    #endif
+    try FileManager.default.createDirectory(at: grammarDownloads, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+    try await Self.keptFile(url, at: file, size: size, digest: digest, onProgress: progress)
+    return file
+  }
+
+  /// A pinned file at `file`. One already there whole isn't fetched again. Otherwise ModelScope's
+  /// copy first and the original address second (`Download.file`); a cut download stays for the
+  /// next try, which continues it.
+  nonisolated static func keptFile(_ url: URL, at file: URL, size: Int64, digest: String,
+                                   fetch: Download.Fetch = Download.stream { Mirror.trusted($0) },
+                                   onProgress: @escaping Download.Progress = { _, _ in }) async throws {
+    if (try? await Task.detached { try UpdateArchive.verify(file, size: size, digest: digest) }.value) != nil { return }
+    try? FileManager.default.removeItem(at: file)
+    try await Download.file(from: Mirror.sources(for: url, digest: digest), to: file, size: size, digest: digest,
+                            keep: true, fetch: fetch, onProgress: onProgress)
   }
 
   private func beginCommit(silent: Bool, runID: UUID) async throws {
@@ -1144,7 +1306,7 @@ final class WanxiangUpdateManager: ObservableObject {
     )
   }
 
-  private static func temporaryStage() throws -> URL {
+  private nonisolated static func temporaryStage() throws -> URL {
     let stage = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-update-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     return stage
@@ -1158,7 +1320,7 @@ final class WanxiangUpdateManager: ObservableObject {
     active?.task.cancel()
   }
 
-  private func downloadFile(from url: URL, to dest: URL, expectedSize: Int64, digest: String?) async throws {
+  private func downloadFile(from sources: [URL], to dest: URL, expectedSize: Int64, digest: String?) async throws {
     guard let id = active?.id else { throw CancellationError() }
     let transfer = UUID()
     active?.transfer = transfer
@@ -1172,62 +1334,32 @@ final class WanxiangUpdateManager: ObservableObject {
     #if MOMONGA_TESTS
     if let offline { return try await offline.download(progress) }
     #endif
-    try await Self.transfer(from: url, to: dest, expectedSize: expectedSize, digest: digest, progress: progress)
+    try await Self.transfer(from: sources, to: dest, expectedSize: expectedSize, digest: digest, progress: progress)
     try checkRun(id)
   }
 
-  private nonisolated static func transfer(from url: URL, to dest: URL, expectedSize: Int64, digest: String?,
+  /// From ModelScope first when it holds the file, then from GitHub (`Download.file`).
+  private nonisolated static func transfer(from sources: [URL], to dest: URL, expectedSize: Int64, digest: String?,
                                           progress: @escaping PinyinPackageDownloads.Progress) async throws {
     guard expectedSize > 0, expectedSize <= 1024 * 1024 * 1024, let digest,
           digest.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil,
-          url.scheme == "https", url.host == "github.com", url.path.contains("/releases/download/"),
-          url.user == nil, url.password == nil, url.port == nil else {
+          !sources.isEmpty, sources.allSatisfy(Mirror.isSource) else {
       throw Self.makeError(L("下载地址、文件大小或校验信息无效", "Invalid download URL, file size, or checksum"))
     }
     try Task.checkCancellation()
-    final class CancelBox: @unchecked Sendable {
-      let lock = NSLock()
-      var task: URLSessionDownloadTask?
-      var cancelled = false
+    // The app brings this one along. The checks are the same as for a download.
+    if digest == WanxiangInstall.schemaDigest, let bundled = WanxiangInstall.bundledBase {
+      try await Task.detached {
+        try FileManager.default.copyItem(at: bundled, to: dest)
+        try UpdateArchive.verify(dest, size: expectedSize, digest: digest)
+      }.value
+      return await progress(expectedSize, expectedSize)
     }
-    let cancelBox = CancelBox()
-    try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-        let delegate = UpdateDownloadDelegate(destURL: dest, fallbackTotal: expectedSize,
-          onProgress: { written, total in
-            Task { @MainActor in progress(written, total) }
-          }, onComplete: { cont.resume(with: $0) })
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 1800
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        var req = URLRequest(url: url)
-        req.setValue("Momonga", forHTTPHeaderField: "User-Agent")
-        let task = session.downloadTask(with: req)
-        let shouldCancel: Bool = cancelBox.lock.withLock {
-          cancelBox.task = task
-          return cancelBox.cancelled
-        }
-        if shouldCancel {
-          task.cancel()
-        } else {
-          task.resume()
-        }
-      }
-    } onCancel: {
-      let taskToCancel: URLSessionDownloadTask? = cancelBox.lock.withLock {
-        cancelBox.cancelled = true
-        return cancelBox.task
-      }
-      taskToCancel?.cancel()
+    try await Download.file(from: sources, to: dest, size: expectedSize, digest: digest,
+                            fetch: Download.stream { Mirror.trusted($0) }) { written, total in
+      Task { @MainActor in progress(written, total) }
     }
     try Task.checkCancellation()
-    try await Self.verifyFile(dest, size: expectedSize, digest: digest)
-    try Task.checkCancellation()
-  }
-
-  private nonisolated static func verifyFile(_ file: URL, size: Int64, digest: String) async throws {
-    try UpdateArchive.verify(file, size: size, digest: digest)
   }
 
   // MARK: - GitHub API Helpers
@@ -1358,99 +1490,5 @@ final class WanxiangUpdateManager: ObservableObject {
       try JSONEncoder().encode(meta).write(to: metaURL, options: .atomic)
       return true
     } catch { return false }
-  }
-}
-
-private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-  private let destURL: URL
-  private let fallbackTotal: Int64
-  private let onProgress: @Sendable (Int64, Int64) -> Void
-  private let onComplete: @Sendable (Result<Void, Error>) -> Void
-  private let lock = NSLock()
-  private var finished = false
-
-  init(
-    destURL: URL,
-    fallbackTotal: Int64,
-    onProgress: @escaping @Sendable (Int64, Int64) -> Void,
-    onComplete: @escaping @Sendable (Result<Void, Error>) -> Void
-  ) {
-    self.destURL = destURL
-    self.fallbackTotal = fallbackTotal
-    self.onProgress = onProgress
-    self.onComplete = onComplete
-  }
-
-  private func finish(_ result: Result<Void, Error>, session: URLSession) {
-    let shouldCall: Bool = lock.withLock {
-      if finished { return false }
-      finished = true
-      return true
-    }
-    session.finishTasksAndInvalidate()
-    if shouldCall { onComplete(result) }
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    downloadTask: URLSessionDownloadTask,
-    didWriteData bytesWritten: Int64,
-    totalBytesWritten: Int64,
-    totalBytesExpectedToWrite: Int64
-  ) {
-    if let error = UpdateArchive.downloadError(
-      status: (downloadTask.response as? HTTPURLResponse)?.statusCode, received: totalBytesWritten,
-      total: totalBytesExpectedToWrite, limit: fallbackTotal, domain: "MomongaUpdater",
-      oversized: UpdateArchive.error(L("下载超出预期大小", "Download too large"))
-    ) {
-      downloadTask.cancel()
-      finish(.failure(error), session: session)
-      return
-    }
-    onProgress(totalBytesWritten, fallbackTotal)
-  }
-
-  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                  newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-    let hosts = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
-    guard let url = request.url, url.scheme == "https", let host = url.host, hosts.contains(host) else {
-      completionHandler(nil)
-      return
-    }
-    completionHandler(request)
-  }
-
-  func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-    if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-      if [502, 503, 504].contains(http.statusCode) {
-        finish(.failure(URLError(.resourceUnavailable)), session: session)
-        return
-      }
-      finish(.failure(NSError(
-        domain: "MomongaUpdater",
-        code: http.statusCode,
-        userInfo: [NSLocalizedDescriptionKey: L("下载失败（\(http.statusCode)）", "Download failed (\(http.statusCode))")]
-      )), session: session)
-      return
-    }
-    do {
-      try? FileManager.default.removeItem(at: destURL)
-      try FileManager.default.moveItem(at: location, to: destURL)
-      finish(.success(()), session: session)
-    } catch {
-      finish(.failure(error), session: session)
-    }
-  }
-
-  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if let error {
-      if (error as NSError).code == NSURLErrorCancelled {
-        finish(.failure(CancellationError()), session: session)
-      } else {
-        finish(.failure(error), session: session)
-      }
-    } else {
-      finish(.failure(UpdateArchive.error(L("下载未完成", "Download did not complete"))), session: session)
-    }
   }
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
-# the text before the cursor, loading in the background, sitting out on a busy Mac, and a missing
-# or damaged model.
+# the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
+# filter behind it, and a missing or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -72,12 +72,13 @@ YAML
   dictionary > "$dir/user/lmtest.dict.yaml"
   printf '好天气\tjintiantianqi\t1\n' > "$dir/user/custom_phrase.txt"
   [[ -n "${2:-}" ]] || return 0
+  # The plugin makes 15 sentences of its own for the app; 30 here give it more to choose from on a
+  # small dictionary.
   cat > "$dir/user/lmtest.custom.yaml" <<YAML
 patch:
-  translator/max_sentences: 30
-  translator/sentence_cutoff_threshold: 100
-  'engine/filters/@before 0': lm_rerank_filter
+  'engine/filters/@before 00': lm_rerank_filter
   lm_rerank/model: $2
+  lm_rerank/sentences: 30
   lm_rerank/report: true
 YAML
 }
@@ -220,6 +221,42 @@ expect "Sitting out" "$(sed -n 2p <<< "$brake" | cut -f2)" "$first_today"
 expect "Back" "$(sed -n 3p <<< "$brake" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
 echo "Brake: after slow scoring, a second of librime's first, then the model's choice"
 
+# Momonga's own filter in the folder NAME, listed as the app lists it for 万象.
+momonga_filter() {
+  mkdir "$work/$1/user/lua"
+  sed -n '/static let source = #"""/,/^"""#$/p' Momonga/Sources/MomongaFilter.swift | sed '1d;$d' \
+    > "$work/$1/user/lua/momonga_filter.lua"
+  [[ -f "$work/$1/user/lmtest.custom.yaml" ]] || echo 'patch:' > "$work/$1/user/lmtest.custom.yaml"
+  echo "  'engine/filters/@before 0': lua_filter@*momonga_filter" >> "$work/$1/user/lmtest.custom.yaml"
+}
+# V2-N3-9: Momonga's own filter right behind the model's, as the app lists both for 万象. A sentence
+# deleted from the menu (Control-Shift-Delete) stays off first place even when the model puts it first.
+root momonga "$model"
+momonga_filter momonga
+momonga="$(probe momonga 'jintiantianqihenhao-0' jintiantianqihenhao)"
+[[ -s "$work/momonga/user/momonga_forgotten.list" ]] || { echo "Nothing deleted" >&2; exit 1; }
+expect "Before deleting" "$(sed -n 1p <<< "$momonga" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
+expect "Deleted" "$(sed -n 2p <<< "$momonga" | cut -f2)" "$(menu "$lm" jintiantianqihenhao | awk '{t = $1; $1 = $2; $2 = t; print}')"
+[[ "$(sed -n 2p <<< "$momonga" | cut -f3)" == *" moved=1 "* ]] || { echo "The model didn't put it first" >&2; exit 1; }
+echo "Behind the model, Momonga's filter keeps a deleted 今天天气很好 second, which the model puts first"
+
+# V2-N3-10: the model's sentences come from a second translator that hears no keys or commits, so
+# the user dictionary learns as without the model. The model's 今天天气很好, picked, counts once;
+# Backspace right after forgets it; Control-Shift-Delete deletes it and keeps 经天, picked in between.
+# Without the model the same happens to librime's 金田田七很好. The companion's list reads the learned
+# words.
+steps=('jintiantianqihenhao#0' '<' '^' '?j' 'jintiantianqihenhao#0' '^' '?j' 'jingtian#经天' '^' '?j'
+  'jintiantianqihenhao-0' '^' '?j')
+root learning "$model"
+momonga_filter learning
+root learning-plain
+momonga_filter learning-plain
+learning="$(probe learning "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')"
+plain="$(probe learning-plain "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')"
+expect "Learned without the model" "${plain//金田田七很好/今天天气很好}" "$learning"
+expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|经天:1"
+echo "Learning with the model: the model's sentence counts once, Backspace forgets it, deleting keeps the rest"
+
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"
 cp "$model" "$work/models/flipped.gguf"
@@ -234,3 +271,26 @@ for broken in "$work/models/missing.gguf" "$work/models/truncated.gguf" "$work/m
   [[ "$(report "$result" jintiantianqihenhao)" == *" no model" ]] || { echo "Scored with a $name model" >&2; exit 1; }
   echo "Model $name: as without the model"
 done
+
+# V2-N3-12: nova-eval's replays only score answers, so harness.py lifts the time limit unless the
+# caller sets it. A stand-in for rime_replay answers each sentence with the limits it was given.
+mkdir -p "$work/nova/root"
+cat > "$work/nova/replay" <<'SH'
+#!/bin/bash
+for data; do :; done
+tail -n +2 "$data" | while IFS=$'\t' read -r id _; do
+  printf '%s\t%s,%s\n' "$id" "${LM_RERANK_BUDGET_MS-}" "${LM_RERANK_SLOW_MS-}"
+done
+SH
+chmod +x "$work/nova/replay"
+printf 'id\tsentence\n1\t今天\n2\t天气\n3\t很好\n' > "$work/nova/data.tsv"
+limits() {
+  rm -rf "$work/nova/run" "$work/nova/out"
+  python3 -I -B Tests/NovaEval/harness.py replay --bin "$work/nova/replay" --root "$work/nova/root" \
+    --shared "$work/nova/root" --data "$work/nova/data.tsv" --work "$work/nova/run" --out "$work/nova/out" \
+    --jobs 2 --title limits --note limits -- > /dev/null
+  cut -f2 "$work/nova/out/out.tsv" | sort -u | tr '\n' ' '
+}
+expect "Replay limits" "$(unset LM_RERANK_BUDGET_MS LM_RERANK_SLOW_MS; limits)" "100000,100000 "
+expect "Replay limits as set" "$(unset LM_RERANK_BUDGET_MS; export LM_RERANK_SLOW_MS=50; limits)" "100000,50 "
+echo "nova-eval's replays: no time limit unless asked"

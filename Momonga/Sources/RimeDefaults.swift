@@ -82,12 +82,14 @@ enum RimeDefaults {
   /// as typed (`EA` gives EA before EAR, EAT and EACH) and keeps deleted words off first place.
   /// A 词库 update leaves the line and the filter alone. 雾凇's schema, which Momonga writes,
   /// lists it itself. The built-in pinyin's file lists it too, for the list of learned words;
-  /// that pinyin already commits capitals as typed.
+  /// that pinyin already commits capitals as typed. With 长句增强's language model, its filter goes
+  /// in front of this one (`PinyinScheme.languageModelFilter`), so this one has the last word.
   static let filter = ("'engine/filters/@before 0'", "lua_filter@*momonga_filter  # Momonga")
 
-  /// Adds `filter` once. A filter list or engine of the user's own stays as it is.
+  /// Adds `filter` once. A filter list or engine of the user's own stays as it is; the language
+  /// model's line is Momonga's.
   static func listingFilter(in custom: String) throws -> String {
-    let keys = Set(RimePatchText.values(in: custom).keys.map(bare))
+    let keys = Set(RimePatchText.values(in: custom).keys.map(bare)).subtracting([PinyinScheme.languageModelFilter])
     guard !keys.contains(where: { $0 == "engine" || $0.hasPrefix("engine/filters") }) else { return custom }
     return try RimePatchText.applying([filter], to: custom)
   }

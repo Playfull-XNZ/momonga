@@ -299,9 +299,16 @@ extension RimeConfigManager {
             } else if name == "wanxiang.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
               let hasGrammar = fm.fileExists(atPath: self.rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path)
               var reconciled = (try? PinyinScheme.configuringGrammar(in: raw, installed: hasGrammar)) ?? raw
+              let hasModel = hasGrammar && WanxiangInstall.languageModel
+                && fm.fileExists(atPath: self.rimeDir.appendingPathComponent(WanxiangInstall.modelName).path)
+              reconciled = (try? PinyinScheme.configuringLanguageModel(in: reconciled, installed: hasModel)) ?? reconciled
               // Spelling rules saved with another 万象 release follow the one installed here.
               reconciled = (try? PinyinSpelling.recomposingWanxiang(reconciled, algebra: self.wanxiangAlgebra())) ?? reconciled
+              // A backup from before Momonga's filter lists it; `commit` writes the filter with it.
+              reconciled = (try? RimeDefaults.listingFilter(in: reconciled)) ?? reconciled
               files[self.rimeDir.appendingPathComponent(name)] = Data(reconciled.utf8)
+            } else if name == "luna_pinyin_simp.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
+              files[self.rimeDir.appendingPathComponent(name)] = Data(((try? RimeDefaults.listingFilter(in: raw)) ?? raw).utf8)
             } else {
               files[self.rimeDir.appendingPathComponent(name)] = try Data(contentsOf: src)
             }
@@ -322,7 +329,8 @@ extension RimeConfigManager {
           imported.hasCompletedOnboarding = current.hasCompletedOnboarding
           imported.onboardingStep = current.onboardingStep
           imported.autoCopyOnFallback = current.autoCopyOnFallback
-          imported.keepTranscriptAfterSwitch = current.keepTranscriptAfterSwitch
+          imported.keepUnconfirmedTranscript = current.keepUnconfirmedTranscript
+          imported.switchBackAfterDictation = current.switchBackAfterDictation
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
           imported.persistHistoryToDisk = current.persistHistoryToDisk

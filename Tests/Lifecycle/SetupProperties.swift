@@ -14,6 +14,7 @@ enum SetupProperties {
     await resetSequence()
     print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
+    await leftoverRecord()
     await switchLine()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
       for selection: PinyinScheme? in [nil, .wanxiang, .ice] {
@@ -143,8 +144,12 @@ enum SetupProperties {
     let state: @MainActor () -> InputMethodSetup.State = { enabled ? .ready : .installedDisabled }
     let resume: @MainActor () -> Void = { resumed += 1 }
     let prepare: InputMethodSetup.Prepare = { files.withLock { $0 += 1 }; return url }
-    let first = setup.start(state: state, prepare: prepare, enable: { path, sent in
-      precondition(path == url && setup.phase == .registering)
+    var dictionaries = 0
+    let first = setup.start(state: state, prepare: prepare, dictionary: { path in
+      precondition(path == url && setup.phase == .preparing, "The dictionary comes before the input method can start")
+      dictionaries += 1
+    }, enable: { path, sent in
+      precondition(path == url && setup.phase == .registering && dictionaries == 1)
       sent()
       requests += 1
       precondition(setup.phase == .awaiting && !setup.phase.canRetry)
@@ -167,7 +172,7 @@ enum SetupProperties {
     precondition(setup.phase == .ready && requests == 1 && selections == 2)
     let ready = setup.start(state: state, prepare: { fatalError() }, resume: resume)
     precondition(ready == nil && resumed == 1 && files.withLock { $0 } == 1)
-    precondition(selections == 2, "A source that was already on is left as it is")
+    precondition(selections == 3, "Asked for while macOS already has it on, it becomes the current source")
     enabled = false
     setup.refresh(state: state)
     precondition(setup.phase == .idle)
@@ -182,7 +187,7 @@ enum SetupProperties {
       return .enabled
     }, resume: resume)
     await retry?.value
-    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready && selections == 3)
+    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready && selections == 4)
     enabled = false
     for outcome in [InputMethodActivation.Outcome.notRegistered, .cancelled, .rejected, .enabled, .pending] {
       let failed = setup.start(retry: true, state: state, prepare: prepare, enable: { _, _ in outcome }, resume: resume)
@@ -200,7 +205,7 @@ enum SetupProperties {
       setup.refresh(state: { .ready })
       precondition(setup.reconcile(state: { .ready }) == nil && setup.phase == .reopening)
     }, resume: resume)?.value
-    precondition(reopened == 1 && setup.phase == .pending && setup.phase.canRetry && resumed == 2 && selections == 3)
+    precondition(reopened == 1 && setup.phase == .pending && setup.phase.canRetry && resumed == 2 && selections == 4)
     for (failure, reason) in [(ReleaseVerifier.rejected("test"), InputMethodSetup.Phase.Failure.package), (POSIXError(.EACCES) as NSError, .storage)] {
       await setup.start(retry: true, state: state, prepare: { throw failure },
                         enable: { _, _ in fatalError() }, resume: resume)?.value
@@ -247,17 +252,17 @@ enum SetupProperties {
     }, resume: resume)
     await next?.value
     await waiting?.value
-    precondition(setup.phase == .ready && resumed == 3 && selections == 4)
+    precondition(setup.phase == .ready && resumed == 3 && selections == 5)
     let saved: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
     defer { L10n.shared.apply(preference: saved) }
     for language: AppLanguage in [.zhHans, .en] {
       L10n.shared.apply(preference: language)
-      let phases: [InputMethodSetup.Phase] = [.preparing, .registering, .awaiting, .delayed, .pending, .notRegistered, .rejected, .failed(.package), .failed(.storage), .failed(.installed), .deferred, .ready, .reopening]
+      let phases: [InputMethodSetup.Phase] = [.preparing, .registering, .awaiting, .delayed, .pending, .notRegistered, .rejected, .failed(.package), .failed(.storage), .failed(.installed), .deferred, .leftover, .ready, .reopening]
       let messages = phases.compactMap(\.message)
       precondition(Set(messages).count == phases.count)
       for (i, message) in messages.enumerated() {
         precondition(!message.isEmpty && message.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) == (language == .zhHans))
-        precondition(phases[i].canRetry == (3...10).contains(i))
+        precondition(phases[i].canRetry == (3...11).contains(i))
       }
     }
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
@@ -418,11 +423,64 @@ enum SetupProperties {
       precondition(restored.pendingGrammar == !cancel)
       offline.download = { _ in downloads += 1 }
       await restored.resumeSetup()?.value
-      precondition(downloads == (cancel ? 1 : 2) && !restored.pendingGrammar)
+      // On Apple silicon, 长句增强 is the grammar and the language model.
+      let files = WanxiangInstall.languageModel ? 2 : 1
+      precondition(downloads == (cancel ? 1 : 1 + files) && !restored.pendingGrammar)
       precondition(!WanxiangUpdateManager(root: root, offline: offline).pendingGrammar)
     }
     print("Setup: cancellation failures visible, grammar retry independent of the scheme")
   }
+  /// V2-203-2: deleted and installed again, 小飞鼠 was "enabled" by macOS's old record and missing
+  /// from the input menu. Setup now waits until the user removed that record, then asks macOS.
+  private static func leftoverRecord() async {
+    let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
+    for scenario in ["clean", "leftover", "late", "already installed", "not in the menu"] {
+      var noted = false, installed = scenario == "already installed" || scenario == "not in the menu"
+      var on = scenario != "clean", visible = scenario != "late"
+      var requests = 0, selections = 0, checks = 0, opened = 0
+      weak var watched: InputMethodSetup?
+      let record = InputMethodLeftover(noted: { noted }, note: { noted = $0 }, enabled: {
+        checks += 1
+        if watched?.phase == .leftover, checks > 5 { on = false }
+        return on && visible
+      }, interval: .zero)
+      let setup = InputMethodSetup(leftover: record, select: { selections += 1 })
+      watched = setup
+      let state: @MainActor () -> InputMethodSetup.State = { !installed ? .notInstalled : on ? .ready : .installedDisabled }
+      let begin: @MainActor (InputMethodSetup) -> Task<Void, Never>? = { setup in
+        setup.start(retry: true, state: state, prepare: { url }, dictionary: { _ in installed = true }, enable: { _, sent in
+          visible = true
+          if on { return .enabled }
+          sent()
+          precondition(!noted && setup.phase == .awaiting)
+          requests += 1
+          on = true
+          return .enabled
+        }, resume: {})
+      }
+      if scenario == "not in the menu" {
+        setup.refresh(state: state)
+        await begin(setup)?.value
+        precondition(setup.phase == .ready && requests == 0 && selections == 1)
+        await setup.startOver(begin)?.value
+      } else {
+        await begin(setup)?.value
+      }
+      precondition(setup.phase == .ready && !noted, scenario)
+      precondition(requests == (scenario == "already installed" ? 0 : 1), scenario)
+      precondition(selections == (scenario == "not in the menu" ? 2 : 1), scenario)
+      // Quit while the old record is there: the next launch says so and never calls it ready.
+      noted = true
+      let relaunched = InputMethodSetup(leftover: record)
+      relaunched.refresh(state: state)
+      precondition(relaunched.phase == .leftover && relaunched.phase.canRetry && !relaunched.busy)
+      var starts = 0
+      relaunched.removeInSettings(open: { opened += 1 }, start: { _ in starts += 1 })
+      precondition(opened == 1 && starts == 1)
+    }
+    print("Setup leftover: clean, old record, late record, update, missing from the menu and relaunch passed")
+  }
+
   private static func resumeGuide() throws {
     for step in GuideStep.allCases {
       let nav = NavigationModel()
@@ -515,17 +573,30 @@ enum SetupProperties {
       let previous = manager.lastCheckedAt
       let dates = sources.map(manager.lastSuccess)
       events.failedChecks = Set(sources.enumerated().compactMap { (mask & (1 << $0.offset)) != 0 ? $0.element : nil })
-      await manager.checkAll(silent: mask.isMultiple(of: 2))
+      let silent = mask.isMultiple(of: 2)
+      await manager.checkAll(silent: silent)
+      // V2-DL-10: the daily check doesn't report 万象's dictionaries (on GitHub) while they don't
+      // update by themselves. Checking by hand does.
+      let shown = silent ? events.failedChecks.subtracting([.wanxiangDicts]) : events.failedChecks
       let fresh = WanxiangUpdateManager(root: root, offline: events)
       for state in [manager, fresh] {
-        precondition(state.checkError != nil && state.lastCheckedAt == previous && !state.isChecking)
-        precondition(Set(state.failedChecks) == events.failedChecks)
+        precondition(!state.isChecking && Set(state.failedChecks) == shown)
+        precondition(shown.isEmpty ? state.checkError == nil && state.lastCheckedAt != previous
+                                   : state.checkError != nil && state.lastCheckedAt == previous)
         for (index, source) in sources.enumerated() where events.failedChecks.contains(source) {
-          precondition(state.lastSuccess(for: source) == dates[index])
-          precondition(!state.availableUpdateKinds.contains(source) && state.checkError!.contains(source.title))
+          precondition(state.lastSuccess(for: source) == dates[index] && !state.availableUpdateKinds.contains(source))
+          precondition(!shown.contains(source) || state.checkError!.contains(source.title))
         }
+        precondition(shown.contains(.wanxiangDicts) || state.checkError?.contains(CloudUpdateKind.wanxiangDicts.title) != true)
       }
     }
+    events.failedChecks = [.wanxiangDicts]
+    events.settings.autoUpdateWanxiangDicts = true
+    await manager.checkAll(silent: true)
+    precondition(manager.failedChecks == [.wanxiangDicts] && manager.checkError != nil)
+    events.settings.autoUpdateWanxiangDicts = false
+    await manager.checkAll(silent: true)
+    precondition(manager.failedChecks.isEmpty && manager.checkError == nil)
     events.failedChecks.removeAll()
     await manager.checkAll(silent: true)
     precondition(manager.failedChecks.isEmpty && manager.checkError == nil)

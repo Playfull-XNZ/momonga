@@ -48,6 +48,8 @@ final class TypingRecorder {
   private var lastLetter: TimeInterval = 0
   private var shownItems: [CapsuleCandidateItem] = []
   private var shownPage: [String]?
+  /// What 长句增强's language model did for the menu shown, which a pick then came from.
+  private var report = ""
 
   // The key being handled. nil outside `handle`, so a pick then came from a click.
   private var key: Key?
@@ -178,9 +180,11 @@ final class TypingRecorder {
   }
 
   /// After every update: what is being typed now.
+  /// `lm` is the language model filter's report for the new menu (the property lm_rerank).
   func update(_ owner: SquirrelInputController, input next: String, preedit: String, selectionStart: Int32, schema: String,
-              page: [String]?) {
+              page: [String]?, lm: String = "") {
     guard files.typing else { return }
+    defer { report = lm }
     take(owner)
     if schema != self.schema, !schema.isEmpty {
       self.schema = schema
@@ -395,7 +399,8 @@ final class TypingRecorder {
     var seen = Array(texts.prefix(10))
     if let rank, rank >= 10 { seen.append(text) }
     let wait = pickInput?.isEmpty == false && lastLetter > 0 ? Int((Self.now - lastLetter) * 1000) : nil
-    picks.append(TypingEvent.Pick(input: pickInput, text: text, rank: rank, seen: seen, wait: wait))
+    picks.append(TypingEvent.Pick(input: pickInput, text: text, rank: rank, seen: seen, wait: wait,
+                                  lm: report.isEmpty ? nil : report))
   }
 
   private func cancel(by cause: String) {
@@ -420,6 +425,7 @@ final class TypingRecorder {
     lastLetter = 0
     shownItems = []
     shownPage = nil
+    report = ""
   }
 
   private func remember(_ pieces: [(String, String)], source: String) {

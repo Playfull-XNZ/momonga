@@ -375,6 +375,190 @@ for (info, expected) in [([:], .standard), (["MomongaEdition": "standard"], .sta
 rejects { _ = try Edition.named(in: ["MomongaEdition": "beta"]) }
 rejects { _ = try Edition.named(in: ["MomongaEdition": true]) }
 
+// V2-DL-5..7: the release list on ModelScope. Only this build's files are taken, the addresses
+// are Momonga's own, and anything unexpected makes the whole list unusable.
+func feed(_ edit: (inout [String: Any]) -> Void = { _ in }, assets: [[String: Any]]? = nil) -> Data {
+  var names: [String] = []
+  for flavor in [Edition.standard, .developer] {
+    for chip in ReleaseVerifier.Architecture.allCases {
+      let archive = ReleaseVerifier.archiveName(version: "1.3.0", architecture: chip, edition: flavor)
+      names += [archive, archive + ".sig"]
+    }
+  }
+  var object: [String: Any] = ["version": "1.3.0", "build": 21, "tag": "v1.3.0", "assets": assets ?? names.map { name in
+    ["name": name, "path": "app/v1.3.0/" + name, "size": name.hasSuffix(".sig") ? 64 : 1234,
+     "sha256": String((name == "Momonga-v1.3.0-macOS-\(arch.rawValue).tar.gz" ? digest : "sha256:" + String(repeating: "a", count: 64)).dropFirst(7))]
+  }]
+  edit(&object)
+  return try! JSONSerialization.data(withJSONObject: object)
+}
+let copy = try AppUpdate.parseMirrorFeed(feed())
+precondition(copy.latestTag == "v1.3.0" && copy.digest == digest && copy.assetSizeBytes == 1234 && copy.signatureSize == 64)
+precondition(copy.downloadURL?.absoluteString == "https://github.com/Playfull-XNZ/momonga/releases/download/v1.3.0/" + name)
+precondition(copy.signatureURL?.absoluteString == "https://github.com/Playfull-XNZ/momonga/releases/download/v1.3.0/" + name + ".sig")
+let devCopy = try AppUpdate.parseMirrorFeed(feed(), edition: .developer)
+precondition(devCopy.downloadURL?.lastPathComponent == devName && devCopy.digest != digest)
+// Downloads ask ModelScope's copy first, GitHub second.
+precondition(AppUpdate.sources(copy.downloadURL!, tag: copy.latestTag).map(\.absoluteString) == [
+  "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/app/v1.3.0/" + name, copy.downloadURL!.absoluteString])
+// The copy's list says the same as GitHub's would, apart from GitHub's own dates.
+let fromGitHub = try AppUpdate.parseGitHubRelease(JSONSerialization.data(withJSONObject: ["tag_name": "v1.3.0", "assets": [name, name + ".sig"].map {
+  ["name": $0, "browser_download_url": "https://github.com/Playfull-XNZ/momonga/releases/download/v1.3.0/" + $0,
+   "size": $0.hasSuffix(".sig") ? 64 : 1234, "digest": $0.hasSuffix(".sig") ? copy.signatureDigest! : digest]
+}]), apiURL: AppUpdate.apiURL)
+precondition(fromGitHub.downloadURL == copy.downloadURL && fromGitHub.signatureURL == copy.signatureURL && fromGitHub.digest == copy.digest
+  && fromGitHub.signatureDigest == copy.signatureDigest && fromGitHub.assetSizeBytes == copy.assetSizeBytes)
+// A list without this build's files is no update for it.
+let onlyOther = try AppUpdate.parseMirrorFeed(feed(assets: [["name": otherName, "path": "app/v1.3.0/" + otherName, "size": 1, "sha256": String(repeating: "b", count: 64)]]))
+precondition(onlyOther.downloadURL == nil && !AppUpdate.isNewer(onlyOther, than: "v1.2.0"))
+let entry = { (change: [String: Any]) -> [[String: Any]] in
+  var asset: [String: Any] = ["name": name, "path": "app/v1.3.0/" + name, "size": 1234, "sha256": String(digest.dropFirst(7))]
+  asset.merge(change) { $1 }
+  return [asset]
+}
+let hostile: [Data] = [
+  Data("not json".utf8), Data("[]".utf8), Data(repeating: 0x20, count: AppUpdate.feedLimit + 1),
+  feed { $0["tag"] = "v1.3.1" }, feed { $0["version"] = "1.3.0/../x"; $0["tag"] = "v1.3.0/../x" },
+  feed { $0["assets"] = "none" }, feed { $0.removeValue(forKey: "tag") },
+  feed(assets: Array(repeating: entry([:])[0], count: 2)),
+  feed(assets: entry(["path": "app/v1.3.0/../../files/" + name])), feed(assets: entry(["path": "/app/v1.3.0/" + name])),
+  feed(assets: entry(["path": "https://evil.example/" + name])), feed(assets: entry(["path": "app/v1.2.0/" + name])),
+  feed(assets: entry(["name": "../" + name, "path": "app/v1.3.0/../" + name])), feed(assets: entry(["name": "evil.sh", "path": "app/v1.3.0/evil.sh"])),
+  feed(assets: entry(["size": 0])), feed(assets: entry(["size": -5])), feed(assets: entry(["size": "1234"])), feed(assets: entry(["size": 1 << 40])),
+  feed(assets: entry(["sha256": String(repeating: "A", count: 64)])), feed(assets: entry(["sha256": String(repeating: "a", count: 63)])),
+  feed(assets: entry(["sha256": digest])), feed(assets: Array(repeating: entry([:])[0], count: 17)),
+]
+for (index, data) in hostile.enumerated() {
+  do { _ = try AppUpdate.parseMirrorFeed(data); fatalError("Hostile release list \(index) accepted") } catch {}
+}
+// Which list wins. GitHub is asked only when ModelScope has nothing newer.
+let older = try AppUpdate.parseMirrorFeed(feed { $0["version"] = "1.2.0"; $0["tag"] = "v1.2.0"; $0["assets"] = [] })
+let unreachable = URLError(.cannotConnectToHost)
+nonisolated(unsafe) var askedGitHub = 0
+func pick(_ mirror: CoreReleaseInfo?, _ github: CoreReleaseInfo?, local: String = "v1.2.0") async throws -> CoreReleaseInfo {
+  try await AppUpdate.latest(local: local, mirror: {
+    guard let mirror else { throw unreachable }
+    return mirror
+  }, github: {
+    askedGitHub += 1
+    guard let github else { throw unreachable }
+    return github
+  })
+}
+var picked = try await pick(copy, fromGitHub)
+precondition(picked == copy && askedGitHub == 0)
+picked = try await pick(nil, fromGitHub)
+precondition(picked == fromGitHub && askedGitHub == 1)
+// ModelScope's copy is late: GitHub's newer release is found. GitHub unreachable: up to date.
+picked = try await pick(older, fromGitHub)
+precondition(picked == fromGitHub && askedGitHub == 2)
+let upToDate = try await pick(older, nil)
+precondition(upToDate == older && !AppUpdate.isNewer(upToDate, than: "v1.2.0") && askedGitHub == 3)
+picked = try await pick(copy, fromGitHub, local: "v1.3.0")
+precondition(picked == copy && askedGitHub == 4)
+picked = try await pick(onlyOther, fromGitHub)
+precondition(picked == fromGitHub)
+// GitHub trickles: ModelScope's answer comes once GitHub's few seconds are up.
+let started = Date()
+picked = try await AppUpdate.latest(local: "v1.2.0", githubWithin: 0.3, mirror: { older }, github: {
+  try await Task.sleep(for: .seconds(20))
+  return fromGitHub
+})
+precondition(picked == older && Date().timeIntervalSince(started) < 3)
+do { _ = try await pick(nil, nil); fatalError("Two unreachable lists gave an answer") } catch let error as URLError {
+  precondition(error.code == .cannotConnectToHost)
+}
+// The trust chain doesn't change with the list: the signature covers the name and digest, so a
+// list with other bytes, or another build's signature, is refused whichever source gave it.
+var forged = copy
+forged.digest = "sha256:" + String(repeating: "a", count: 64)
+rejects { try TrustedUpdate.extractUpdate(archive, to: file("forged"), release: forged, signature: signature, key: key.publicKey) }
+rejects { try TrustedUpdate.extractUpdate(archive, to: file("forged"), release: copy, signature: devSignature, key: key.publicKey) }
+try TrustedUpdate.extractUpdate(archive, to: file("from-copy"), release: copy, signature: signature, key: key.publicKey)
+
+// V2-DL-8: downloads reach GitHub's releases and ModelScope, and nothing else.
+for allowed in ["https://github.com/a/b", "https://release-assets.githubusercontent.com/x", "https://objects.githubusercontent.com/x",
+                "https://www.modelscope.cn/models/x", "https://cdn-lfs-cn-1.modelscope.cn/prod/x", "https://CDN-LFS-CN-BEIJING-2.modelscope.cn/x"] {
+  precondition(Mirror.trusted(URL(string: allowed)), allowed)
+}
+for refused in ["http://www.modelscope.cn/x", "http://github.com/x", "https://modelscope.cn/x", "https://evil.modelscope.cn/x",
+                "https://cdn-lfs-cn-.modelscope.cn/x", "https://cdn-lfs-cn-1.b.modelscope.cn/x", "https://x.cdn-lfs-cn-1.modelscope.cn/x",
+                "https://cdn-lfs-cn-1.modelscope.cn.evil.example/x", "https://www.modelscope.cn.evil.example/x",
+                "https://www.modelscope.cn:8443/x", "https://user@www.modelscope.cn/x", "https://cdn-lfs-us-1.modelscope.cn/x",
+                "https://api.github.com/x", "https://github.com.evil.example/x", "ftp://github.com/x"] {
+  precondition(!Mirror.trusted(URL(string: refused)), refused)
+}
+precondition(!Mirror.trusted(nil))
+precondition(Mirror.isSource(URL(string: "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/app/v1.3.0/" + name)!))
+precondition(Mirror.isSource(URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/dict-nightly/base-dicts.zip")!))
+for refused in ["https://www.modelscope.cn/models/someone/else/resolve/master/x.zip", "https://github.com/a/b/archive/main.zip",
+                "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/../../other/x"] {
+  precondition(!Mirror.isSource(URL(string: refused)!), refused)
+}
+// V2-DL-9: pinned files come from ModelScope first, under their digest; anything else only from GitHub.
+let files = "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/files/"
+for (pinned, folder) in [(WanxiangInstall.baseURL, "505f97a4cf66fc53"), (WanxiangInstall.grammarURL, "8faf066988a00fdd"),
+                         (WanxiangInstall.modelURL, "b72e0c8728e05454"), (IcePinyin.url, "675d23b070be00e1")] {
+  let entry = Mirror.pinned.first { $0.url == pinned }!
+  precondition(Mirror.sources(for: pinned, digest: entry.digest) == [URL(string: files + folder + "/" + pinned.lastPathComponent)!, pinned])
+  precondition(Mirror.sources(for: pinned, digest: nil) == [pinned])
+}
+let nightlyURL = URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/dict-nightly/base-dicts.zip")!
+precondition(Mirror.sources(for: nightlyURL, digest: "sha256:" + String(repeating: "c", count: 64)) == [nightlyURL])
+// A newer asset with a pinned file's digest is that file: it comes from ModelScope too.
+precondition(Mirror.sources(for: nightlyURL, digest: WanxiangInstall.schemaDigest) == [URL(string: files + "505f97a4cf66fc53/rime-wanxiang-base.zip")!, nightlyURL])
+// V2-DL-11: 长句增强's grammar is pinned. GitHub's LTS release replaced the file, so its list has
+// nothing to offer; the pinned entry installs without a date from GitHub.
+var grammarBatch = WanxiangInstall(root: root, stage: file(UUID().uuidString))
+let gram = file("pinned.gram")
+try Data("gram".utf8).write(to: gram)
+try grammarBatch.prepare(.wanxiangGrammar, download: gram, asset: RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil,
+  downloadURL: WanxiangInstall.grammarURL, sizeBytes: WanxiangInstall.grammarSize, releasePageURL: nil, digest: WanxiangInstall.grammarDigest))
+precondition(grammarBatch.grammarDate != nil && grammarBatch.files[WanxiangInstall.grammarName] == gram)
+// V2-N3-11: 长句增强's language model is pinned like the grammar. ModelScope's copy is asked first and
+// GitHub when that fails; what arrived stays, and the next try continues it.
+let model = file("gpt2.gguf")
+nonisolated(unsafe) var askedFor: [String] = []
+nonisolated(unsafe) var partSizes: [Int64] = []
+let failing: Download.Fetch = { url, destination, _, _, _ in
+  askedFor.append(url.absoluteString)
+  let part = destination.appendingPathExtension("part")
+  partSizes.append(((try? FileManager.default.attributesOfItem(atPath: part.path))?[.size] as? Int64) ?? 0)
+  if partSizes.count == 1 { try Data("half".utf8).write(to: part) }
+  throw URLError(.cannotConnectToHost)
+}
+for _ in 0..<2 {
+  do {
+    try await WanxiangUpdateManager.keptFile(WanxiangInstall.modelURL, at: model, size: WanxiangInstall.modelSize,
+                                             digest: WanxiangInstall.modelDigest, fetch: failing)
+    fatalError("A model no source delivered was installed")
+  } catch let error as URLError {
+    precondition(error.code == .cannotConnectToHost)
+  }
+}
+let modelCopy = files + "b72e0c8728e05454/gpt2.gguf"
+precondition(askedFor == [modelCopy, WanxiangInstall.modelURL.absoluteString, modelCopy, WanxiangInstall.modelURL.absoluteString], "\(askedFor)")
+precondition(partSizes == [0, 4, 4, 4], "\(partSizes)")
+// The same two sources: GitHub delivers when ModelScope fails (a small stand-in for the model).
+let standIn = Data("model".utf8), standInFile = file("stand-in.gguf")
+try standIn.write(to: standInFile)
+let standInDigest = try UpdateArchive.sha256(standInFile)
+try FileManager.default.removeItem(at: standInFile)
+askedFor = []
+let delivered = try await Download.file(from: Mirror.sources(for: WanxiangInstall.modelURL, digest: WanxiangInstall.modelDigest),
+                                        to: standInFile, size: 5, digest: standInDigest) { url, destination, _, _, _ in
+  askedFor.append(url.host ?? "")
+  guard url.host == "github.com" else { throw URLError(.cannotConnectToHost) }
+  try standIn.write(to: destination)
+}
+precondition(delivered == 1 && askedFor == ["www.modelscope.cn", "github.com"] && (try? Data(contentsOf: standInFile)) == standIn,
+             "\(askedFor)")
+// A whole file already there isn't fetched again.
+try await WanxiangUpdateManager.keptFile(WanxiangInstall.modelURL, at: standInFile, size: 5, digest: standInDigest) { _, _, _, _, _ in
+  fatalError("A whole file was fetched again")
+}
+print("ModelScope release lists, hostile lists, the newer of two lists, download hosts and pinned sources passed")
+
 let unpacked = file("unpacked")
 func unpack(_ input: URL, _ sig: Data) throws {
   try TrustedUpdate.extractUpdate(input, to: unpacked, release: release, signature: sig, key: key.publicKey)
@@ -470,8 +654,8 @@ try TrustedUpdate.Swap.script.write(to: file("swap.sh"), atomically: true, encod
 print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode normalization and rollback tests passed")
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
-  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
-  Momonga/Sources/{WanxiangInstall,WanxiangUpdateManager,RimeDeployment,RimeDefaults,MomongaFilter,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
+  Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,Download,Mirror,PinnedFiles,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
+  Momonga/Sources/{WanxiangInstall,PersonalDictionary,WanxiangUpdateManager,RimeDeployment,RimeDefaults,MomongaFilter,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
   "$TMP/main.swift" -o "$TMP/check"
 "$TMP/check" "$TMP"
 

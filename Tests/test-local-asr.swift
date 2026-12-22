@@ -1,5 +1,9 @@
 import Foundation
 
+// Words learned from typing and corrections have their own suites; this one needs none.
+enum CorrectedWords { static var hints: [String] { [] } }
+enum LearnedTerms { static var hints: [String] { [] } }
+
 @main
 struct LocalASRTests {
   static func rejected(_ operation: () throws -> Void) {
@@ -163,6 +167,7 @@ struct LocalASRTests {
     let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     precondition(support.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/"))
     try await QwenLocalModelManager.checkSubprocessCancellation(root: root)
+    try await QwenLocalModelManager.checkUVMirrors(root: root)
     try await QwenLocalModelManager.checkDownloads(root: root, python: python)
     try await QwenMLXWorkerManager.checkReplacements(root: root, python: python, script: script, model: pinned)
     try await QwenMLXWorkerManager.checkIdleTime(root: root, python: python, script: script, model: pinned)
