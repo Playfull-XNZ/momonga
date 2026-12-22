@@ -71,7 +71,9 @@ enum KeptRecordingTests {
   /// Every way a dictation with speech ends without its text keeps the recording; Esc, secure
   /// input and silence never do. On disk only where the entry is saved.
   @MainActor private static func failures() async throws {
-    let prep = IMKPrepareResult.fixture(ok: true, previous: nil)
+    // From ABC, where a failed insert points to 「重新填入」. A card with a kept recording never does.
+    let prep = IMKPrepareResult.fixture(ok: true, previous: "com.apple.keylayout.ABC")
+    func noRetryHint(_ hint: String?) -> Bool { hint?.contains(L("重新填入", "Retry Insert")) != true }
     let dropped = { () throws -> String in throw URLError(.networkConnectionLost) }
     struct Case { let name: String; let asr: @MainActor () throws -> String; let partial: String; let speech: Bool
       let secure: Bool; let device: Bool; let retention: [Bool]; let kept: Bool; let onDisk: Bool }
@@ -105,12 +107,14 @@ enum KeptRecordingTests {
       if c.partial.isEmpty {
         precondition(entry.audioDurationMs == 1000, c.name)
         precondition(entry.failReason == DictationRecord.unrecognized && entry.finalText.isEmpty && entry.failDetail?.isEmpty == false, c.name)
-        guard case .fallback(let card, _, _, _, true, false, false) = vm.state, vm.retriesRecognition == card else {
+        guard case .fallback(let card, _, _, let hint, true, false, false) = vm.state, vm.retriesRecognition == card,
+              noRetryHint(hint) else {
           preconditionFailure("\(c.name): \(vm.state)")
         }
       } else {
         precondition(entry.failReason == "incomplete" && entry.finalText == c.partial, c.name)
-        guard case .fallback(let card, "说到一半", _, _, false, false, _) = vm.state, vm.retriesRecognition == card else {
+        guard case .fallback(let card, "说到一半", _, let hint, false, false, _) = vm.state, vm.retriesRecognition == card,
+              noRetryHint(hint) else {
           preconditionFailure("\(c.name): \(vm.state)")
         }
       }
@@ -187,7 +191,9 @@ enum KeptRecordingTests {
     let keychain = KeychainStore.testRead
     KeychainStore.testRead = { _ in .value("w19-key") }
     defer { KeychainStore.testRead = keychain }
-    let prep = IMKPrepareResult.fixture(ok: true, previous: nil)
+    // From ABC, where a failed insert points to 「重新填入」. A card with a kept recording never does.
+    let prep = IMKPrepareResult.fixture(ok: true, previous: "com.apple.keylayout.ABC")
+    func noRetryHint(_ hint: String?) -> Bool { hint?.contains(L("重新填入", "Retry Insert")) != true }
 
     @MainActor func failed(_ home: URL, seconds: Double = 1, commits: ((String) -> Void)? = nil) async -> (DictationCoordinator, HUDViewModel, UUID) {
       let owner = owner(home, commits: commits)
@@ -243,8 +249,8 @@ enum KeptRecordingTests {
       guard case .fallback(let card, _, _, _, true, false, false) = vm.state else { preconditionFailure() }
       vm.onFallbackAction?(.retry, card)
       precondition(owner.retryTasks.isEmpty && attempts("too-long") == 0 && owner.keptIDs == [id])
-      guard case .fallback(let again, let message, _, _, true, false, false) = vm.state, vm.retriesRecognition == again,
-            message.contains("3"), message == owner.retryNotes[id] else { preconditionFailure("\(vm.state)") }
+      guard case .fallback(let again, let message, _, let hint, true, false, false) = vm.state, vm.retriesRecognition == again,
+            message.contains("3"), message == owner.retryNotes[id], noRetryHint(hint) else { preconditionFailure("\(vm.state)") }
     }
 
     // From the bubble: the text goes where it was meant to go, by the rules of 「重新填入」.
