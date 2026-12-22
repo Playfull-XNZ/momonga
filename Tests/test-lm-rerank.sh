@@ -72,6 +72,7 @@ YAML
   dictionary > "$dir/user/lmtest.dict.yaml"
   printf '好天气\tjintiantianqi\t1\n' > "$dir/user/custom_phrase.txt"
   [[ -n "${2:-}" ]] || return 0
+  # The app asks for 15 sentences; 30 here give the filter more to choose from on a small dictionary.
   cat > "$dir/user/lmtest.custom.yaml" <<YAML
 patch:
   translator/max_sentences: 30

@@ -603,7 +603,8 @@ final class RimeConfigManager: Sendable {
       }
       wxText = try RimePatchText.applying(edits, to: wxText)
       if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {
-        if let patched = try? PinyinScheme.configuringGrammar(in: wxText, installed: false) {
+        if let patched = try? PinyinScheme.configuringLanguageModel(
+          in: PinyinScheme.configuringGrammar(in: wxText, installed: false), installed: false) {
           wxText = patched
         }
       }

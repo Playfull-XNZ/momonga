@@ -1,6 +1,6 @@
 # 长句增强's language model
 
-`librime-lm-rerank.dylib` is a librime plugin with one filter, `lm_rerank_filter`. With 长句增强 on, 万象 hands it 30 whole-input sentences made with its grammar; the filter scores them with GPT-2 and puts the one the model prefers first, 万象's own first right behind it. Nothing else in the candidate list moves. See the comment at the top of [lm_rerank.cc](lm_rerank.cc) for the rules.
+`librime-lm-rerank.dylib` is a librime plugin with one filter, `lm_rerank_filter`. With 长句增强 on, 万象 hands it 15 whole-input sentences made with its grammar (30 took librime itself too long); the filter scores them with GPT-2 and puts the one the model prefers first, 万象's own first right behind it. Nothing else in the candidate list moves. See the comment at the top of [lm_rerank.cc](lm_rerank.cc) for the rules.
 
 - Apple silicon only. `scripts/build-lm-rerank.sh` builds it with the Command Line Tools from pinned ggml, librime and Boost sources.
 - The model is `gpt2.gguf` from [nova-ime/nova-model](https://github.com/nova-ime/nova-model) release `v1` (116,198,144 bytes, SHA-256 `b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3`), licensed under the GPL-3.0. The plugin loads only that file.

@@ -89,6 +89,20 @@ enum Properties {
             let repeatDisable = try PinyinScheme.configuringGrammar(in: disabled, installed: false)
             let restored = try PinyinScheme.configuringGrammar(in: disabled, installed: true)
             precondition(disabled != base && disabled == repeatDisable && restored == base, "\(base)")
+            // 长句增强's model patch touches only its own direct entries, look-alikes elsewhere stay.
+            let nested = prefix + indent + indent + "translator/max_sentences: 5" + nl + sibling
+              + nl + indent + "lm_rerank/model: elsewhere"
+            let untouched = try PinyinScheme.configuringLanguageModel(in: nested, installed: false)
+            precondition(untouched == nested)
+            for report in [false, true] {
+              let on = try PinyinScheme.configuringLanguageModel(in: nested, installed: true, report: report)
+              let again = try PinyinScheme.configuringLanguageModel(in: on, installed: true, report: report)
+              let other = try PinyinScheme.configuringLanguageModel(in: on, installed: true, report: !report)
+              let off = try PinyinScheme.configuringLanguageModel(in: other, installed: false)
+              precondition(on != nested && again == on && other != on && off == nested, "\(nested)")
+              precondition(on.contains(nl + indent + "'engine/filters/@before 00': lm_rerank_filter  # Momonga" + nl)
+                && on.contains("lm_rerank/report: true") == report, on)
+            }
           }
         }
       }
@@ -580,7 +594,8 @@ enum Properties {
                   "build/" + other.id + ".schema.yaml", other.id + ".schema.yaml"]
       let managed = [target.id + ".schema.yaml", target.id + ".dict.yaml", "build/" + target.id + ".schema.yaml",
                      "build/" + target.id + ".table.bin"]
-        + (target == .wanxiang ? ["dicts/zi.dict.yaml", WanxiangInstall.grammarName] : ["build/momonga_ice_en.table.bin"])
+        + (target == .wanxiang ? ["dicts/zi.dict.yaml", WanxiangInstall.grammarName, WanxiangInstall.modelName]
+                               : ["build/momonga_ice_en.table.bin"])
       for name in kept + managed {
         let file = dir.appendingPathComponent(name)
         try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

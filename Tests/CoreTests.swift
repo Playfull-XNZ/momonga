@@ -630,6 +630,27 @@ enum CoreTests {
     precondition(!FileManager.default.fileExists(atPath: gram.path))
     let afterGrammarRemove = try String(contentsOf: schema, encoding: .utf8)
     precondition(afterGrammarRemove.contains("grammar/language: null"))
+    // 长句增强's language model: installing the grammar and the model writes its patch, and removing
+    // 长句增强 takes out the patch, both files and the model's folder.
+    let modelStage = home.appendingPathComponent("model-stage")
+    try FileManager.default.createDirectory(at: modelStage, withIntermediateDirectories: true)
+    var withModel = WanxiangInstall(root: root, stage: modelStage)
+    for (path, value) in [(WanxiangInstall.grammarName, "grammar"), (WanxiangInstall.modelName, "model")] {
+      let source = modelStage.appendingPathComponent(UUID().uuidString)
+      try Data(value.utf8).write(to: source)
+      withModel.files[path] = source
+    }
+    withModel.grammarDate = Date()
+    var modelUndo = WanxiangInstall.Rollback()
+    _ = try withModel.commit(&modelUndo, manager: manager)
+    let model = root.appendingPathComponent(WanxiangInstall.modelName)
+    let patched = try String(contentsOf: schema, encoding: .utf8)
+    precondition(FileManager.default.fileExists(atPath: model.path) && !patched.contains("grammar/language: null"))
+    precondition(patched.contains("'engine/filters/@before 00': lm_rerank_filter") == WanxiangInstall.languageModel)
+    try WanxiangInstall.removeGrammar(at: root)
+    let unpatched = try String(contentsOf: schema, encoding: .utf8)
+    precondition(!FileManager.default.fileExists(atPath: model.deletingLastPathComponent().path))
+    precondition(unpatched.contains("grammar/language: null") && !unpatched.contains("lm_rerank"), unpatched)
     // Re-enabling grammar semantically strips edited null patches while preserving custom grammar models.
     let editedNull = "patch:\n  grammar/language: null   # user note\n"
     let strippedNull = try PinyinScheme.configuringGrammar(in: editedNull, installed: true)

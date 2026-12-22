@@ -126,6 +126,34 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
     return patch.text
   }
 
+  /// The key of the language model's filter line. librime applies a patch's keys in sorted order and
+  /// reads the index as a number, so this line goes in after any `@before 0` line of the same file
+  /// and puts its filter in front of that line's.
+  static let languageModelFilter = "engine/filters/@before 00"
+
+  /// 长句增强's language model on 万象, only while the grammar, the model and the plugin are all
+  /// there: librime hands over 15 whole sentences instead of one, and the plugin's filter comes
+  /// first, so it sees them before anything else changes the menu. The developer edition also turns
+  /// on the filter's report, which its typing record keeps.
+  static func configuringLanguageModel(in source: String, installed: Bool,
+                                       report: Bool = Edition.current == .developer) throws -> String {
+    let wanted = installed
+      ? ["translator/max_sentences: 15", "translator/sentence_cutoff_threshold: 100",
+         "'\(languageModelFilter)': lm_rerank_filter", "lm_rerank/model: \(WanxiangInstall.modelName)"]
+        + (report ? ["lm_rerank/report: true"] : [])
+      : []
+    let keys: Set = ["translator/max_sentences", "translator/sentence_cutoff_threshold", languageModelFilter,
+                     "lm_rerank/model", "lm_rerank/report"]
+    var patch = try Patch(source)
+    let ours = patch.entries.filter { keys.contains(patch.key($0)) }
+    guard ours.map({ patch.content($0) }) != wanted else { return source }
+    if !ours.isEmpty { patch.remove(Set(ours)) }
+    guard installed else { return patch.text }
+    var added = try Patch(patch.text)
+    for line in wanted.reversed() { added.insert(line + "  # Momonga") }
+    return added.text
+  }
+
   // Index direct children of the patch map. A similarly named key in a different
   // map, or in a nested customization, does not belong to the scheme selector.
   private struct Patch {
