@@ -736,7 +736,7 @@ final class Renderer {
       let alert = NSAlert()
       alert.icon = NSImage(named: "Momonga")
       alert.messageText = L("清空全部听写记录？", "Clear All Dictation History?")
-      alert.informativeText = DictationHistory.clearMessage
+      alert.informativeText = DictationHistory.clearMessage(correctedWords: true)
       alert.addButton(withTitle: L("清空", "Clear")).hasDestructiveAction = true
       alert.addButton(withTitle: L("取消", "Cancel"))
       alert.window.appearance = scheme.appearance
