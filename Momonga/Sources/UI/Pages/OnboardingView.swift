@@ -41,15 +41,17 @@ struct GuideRoute: Equatable {
 /// user continue: a declined or failed system prompt never blocks the guide. `.notListed` means
 /// macOS has 小飞鼠 on from an earlier copy, so it isn't in the input menu until the user removes it.
 enum GuideEnableState: Equatable {
-  case notStarted, working, awaiting, noPrompt, later, notListed, ready
+  case notStarted, working, opening, awaiting, noPrompt, later, notListed, ready
 
-  static func current(_ phase: InputMethodSetup.Phase, enabled: Bool) -> GuideEnableState {
+  /// `opening`: on macOS 27 the request launches System Settings, whose prompt only comes once it
+  /// is up, so until then the guide says it is opening.
+  static func current(_ phase: InputMethodSetup.Phase, enabled: Bool, settingsUp: Bool = true) -> GuideEnableState {
     switch phase {
     case .preparing, .registering, .reopening: return .working
     case .leftover: return .notListed
     case _ where enabled, .ready: return .ready
     case .idle: return .notStarted
-    case .awaiting: return .awaiting
+    case .awaiting: return settingsUp ? .awaiting : .opening
     case .delayed: return .noPrompt
     case .deferred, .pending, .notRegistered, .rejected, .failed: return .later
     }
@@ -116,6 +118,8 @@ struct OnboardingView: View {
   @State private var route: GuideRoute
   private let onStart: @MainActor () -> Void
   @State private var enabled = false
+  /// Whether System Settings is running, for the line shown while macOS 27 asks.
+  @State private var settingsUp = OnboardingView.settingsRunning()
   @State private var shiftOn = true
   /// Set once the user flips Shift here, so a later 词库 choice gets the same setting.
   @State private var shiftChoice: Bool?
@@ -142,7 +146,16 @@ struct OnboardingView: View {
     #if MOMONGA_TESTS
     if let state = Self.testEnableState { return state }
     #endif
-    return .current(inputSetup.phase, enabled: enabled)
+    return .current(inputSetup.phase, enabled: enabled, settingsUp: !Self.asksInSettings || settingsUp)
+  }
+
+  /// macOS 27 asks in System Settings; earlier versions show the prompt by themselves.
+  private static var asksInSettings: Bool {
+    KeyboardApproval.usesSettings(on: ProcessInfo.processInfo.operatingSystemVersion)
+  }
+
+  private static func settingsRunning() -> Bool {
+    !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").isEmpty
   }
 
   var body: some View {
@@ -176,6 +189,12 @@ struct OnboardingView: View {
       refresh()
     }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+      settingsUp = Self.settingsRunning()
+    }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+      settingsUp = Self.settingsRunning()
+    }
     .onChange(of: nav.onboardingStep) { _, index in route = GuideRoute(start: index) }
     .onChange(of: inputSetup.phase) { _, _ in refresh() }
     .onChange(of: updater.isBusy) { _, busy in if !busy { updater.refreshLocalInfo() } }
@@ -230,6 +249,12 @@ struct OnboardingView: View {
       EmptyView()
     case .working:
       StatusLine(tone: .working, text: L("正在启用…", "Turning on…"))
+    case .opening:
+      StatusLine(tone: .working, text: L("正在打开系统设置…", "Opening System Settings…"))
+    case .awaiting where Self.asksInSettings:
+      // True from the moment System Settings is up, before and after its prompt appears.
+      StatusLine(tone: .info, text: L("系统设置会弹出提示，点“允许”后回到这里。",
+                                      "System Settings will ask. Click Allow, then come back here."))
     case .awaiting:
       StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
     case .noPrompt:
@@ -486,6 +511,7 @@ struct OnboardingView: View {
   private func refresh() {
     inputSetup.refresh()
     enabled = RimeConfigManager.shared.imkInstallState() == .ready
+    settingsUp = Self.settingsRunning()
     updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()
     if step == .scheme { loadShift() }

@@ -2302,6 +2302,9 @@ enum UIProperties {
         precondition((state == .notListed) == (phase == .leftover))
         precondition((state == .ready) == (!working && phase != .leftover && (enabled || phase == .ready)))
         if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
+        // Waiting for macOS 27's prompt: "opening" until System Settings is up, then what to do.
+        let opening = GuideEnableState.current(phase, enabled: enabled, settingsUp: false)
+        precondition(phase == .awaiting && !enabled ? opening == .opening && state == .awaiting : opening == state)
       }
     }
     for left in AsciiSwitchAction.allCases {

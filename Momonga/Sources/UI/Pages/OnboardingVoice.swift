@@ -284,45 +284,50 @@ struct GuideEnginePage: View {
     }
   }
 
-  /// One row for every cloud service: the menu names the chosen one, and the row itself picks the first.
+  /// One row for every cloud service. A click anywhere on it opens the list of services; nothing is
+  /// chosen until the person picks one.
   private func cloudRow(_ choice: ServiceChoice, selected: Bool) -> some View {
-    HStack(spacing: 12) {
-      Button {
-        guard !selected, let first = Self.services(current: choice.id).first else { return }
-        coordinator.updateSettings { $0.chooseEngine(first.id) }
-      } label: {
-        HStack(spacing: 12) {
-          SelectionMark(selected: selected).frame(width: 16)
-          VStack(alignment: .leading, spacing: 3) {
-            Text(L("云端识别", "Cloud Service")).font(.rowTitle)
-            Text(L("要联网，用你自己的密钥，由服务商计费。", "Needs internet and your own key. The service bills you."))
-              .font(.rowDetail)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
+    Menu {
+      ForEach(Self.services(current: choice.id)) { service in
+        Toggle(service.name, isOn: Binding(
+          get: { selected && service.id == choice.id },
+          set: { on in
+            guard on, !(selected && service.id == choice.id) else { return }
+            coordinator.updateSettings { $0.chooseEngine(service.id) }
           }
-          Spacer(minLength: 8)
-        }
-        .contentShape(Rectangle())
+        ))
       }
-      .buttonStyle(.plain)
-      .accessibilityAddTraits(selected ? .isSelected : [])
-      Picker(L("云端识别", "Cloud Service"), selection: Binding<String?>(
-        get: { selected ? choice.id : nil },
-        set: { id in
-          guard let id, id != choice.id else { return }
-          coordinator.updateSettings { $0.chooseEngine(id) }
+    } label: {
+      HStack(spacing: 12) {
+        SelectionMark(selected: selected).frame(width: 16)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(L("云端识别", "Cloud Service")).font(.rowTitle).foregroundStyle(.primary)
+          Text(L("要联网，用你自己的密钥，由服务商计费。", "Needs internet and your own key. The service bills you."))
+            .font(.rowDetail)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
-      )) {
-        if !selected { Text(L("选择服务", "Choose")).tag(String?.none) }
-        ForEach(Self.services(current: choice.id)) { Text($0.name).tag(Optional($0.id)) }
+        Spacer(minLength: 8)
+        HStack(spacing: 4) {
+          Text(selected ? choice.name : L("选择服务", "Choose"))
+            .font(.rowDetail)
+            .foregroundStyle(selected ? .primary : .secondary)
+          Image(systemName: "chevron.up.chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.secondary)
+        }
+        .fixedSize()
       }
-      .labelsHidden()
-      .pickerStyle(.menu)
-      .fixedSize()
+      .padding(.horizontal, Metrics.rowInset)
+      .padding(.vertical, 11)
+      .contentShape(Rectangle())
     }
-    .padding(.horizontal, Metrics.rowInset)
-    .padding(.vertical, 11)
-    .accessibilityElement(children: .contain)
+    .menuStyle(.button)
+    .buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .accessibilityLabel(L("云端识别", "Cloud Service"))
+    .accessibilityValue(selected ? choice.name : L("未选择", "None"))
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
   /// The key can also wait: 完成 works without it.

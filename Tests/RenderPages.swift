@@ -441,6 +441,8 @@ final class Renderer {
     }
     let states = [
       State(step: .enable, install: .installedDisabled),
+      State(step: .enable, variant: "working", install: .installedDisabled, enable: .working),
+      State(step: .enable, variant: "opening", install: .installedDisabled, enable: .opening),
       State(step: .enable, variant: "waiting", install: .installedDisabled, enable: .awaiting),
       State(step: .enable, variant: "not-listed", enable: .notListed),
       State(step: .enable, variant: "on"),
@@ -453,6 +455,7 @@ final class Renderer {
       State(step: .engine, dictation: true, microphone: .authorized),
       State(step: .engine, variant: "apple", dictation: true, microphone: .authorized, engine: "apple"),
       State(step: .engine, variant: "cloud", dictation: true, microphone: .authorized, engine: "doubao"),
+      State(step: .engine, variant: "cloud-openai", dictation: true, microphone: .authorized, engine: "openai"),
     ]
     defer {
       RimeConfigManager.testInstallState = .ready
