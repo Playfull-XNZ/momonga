@@ -1,0 +1,87 @@
+#include <limits.h>
+#include <mach/mach.h>
+#include <rime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// The first page for typed inputs, one line each: the input, its candidates, what the
+// language model filter reported (property lm_rerank, with lm_rerank/debug on), and the
+// process footprint in MB.
+// Arguments after the schema:
+//   jintian     types the letters one by one, prints, and clears the input
+//   !jintian    sets the whole input at once, as a second request for the same letters does
+//   jintian#1   types, prints, and picks candidate 1, which the user dictionary learns
+//   @text       sets the text before the cursor (property lm_rerank_context)
+//   ~100        waits 100 ms
+//   ^           closes the session and opens a new one, as when an app quits and another starts
+static RimeApi *api;
+static RimeSessionId session;
+
+static int open_session(const char *schema) {
+  session = api->create_session();
+  if (!session || !api->select_schema(session, schema)) return 0;
+  api->set_option(session, "ascii_mode", False);
+  return 1;
+}
+
+static int show(const char *argument) {
+  char input[128];
+  const char *pick = strchr(argument, '#');
+  int at_once = argument[0] == '!';
+  if (at_once) argument++;
+  size_t length = pick ? (size_t)(pick - argument) : strlen(argument);
+  if (!length || length >= sizeof input) return 0;
+  snprintf(input, sizeof input, "%.*s", (int)length, argument);
+  if (at_once) {
+    if (!api->set_input(session, input)) return 0;
+  } else {
+    for (const char *p = input; *p; ++p)
+      if (!api->process_key(session, *p, 0)) return 0;
+  }
+  RIME_STRUCT(RimeContext, context);
+  if (!api->get_context(session, &context)) return 0;
+  printf("%s\t", input);
+  for (int i = 0; i < context.menu.num_candidates; ++i)
+    printf("%s%s", i ? " " : "", context.menu.candidates[i].text);
+  api->free_context(&context);
+  char report[256] = "";
+  api->get_property(session, "lm_rerank", report, sizeof report);
+  api->set_property(session, "lm_rerank", "");
+  task_vm_info_data_t vm;
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  long footprint = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS
+                       ? (long)(vm.phys_footprint >> 20) : -1;
+  printf("\t%s\t%ld\n", report, footprint);
+  fflush(stdout);
+  if (pick) return api->select_candidate_on_current_page(session, (size_t)atoi(pick + 1));
+  api->clear_composition(session);
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  char shared[PATH_MAX], user[PATH_MAX], log[PATH_MAX];
+  if (argc < 2 || !realpath("shared", shared) || !realpath("user", user) || !realpath("log", log)) return 2;
+  RIME_STRUCT(RimeTraits, traits);
+  traits.app_name = "rime.momonga_rerank_test";
+  traits.shared_data_dir = shared;
+  traits.user_data_dir = user;
+  traits.log_dir = log;
+  traits.min_log_level = 1;
+  api = rime_get_api();
+  api->setup(&traits);
+  api->deployer_initialize(&traits);
+  api->initialize(&traits);
+  int ok = api->deploy() && open_session(argv[1]);
+  for (int i = 2; ok && i < argc; ++i) {
+    if (argv[i][0] == '@') api->set_property(session, "lm_rerank_context", argv[i] + 1);
+    else if (argv[i][0] == '~') usleep((useconds_t)atoi(argv[i] + 1) * 1000);
+    else if (argv[i][0] == '^') ok = api->destroy_session(session) && open_session(argv[1]);
+    else ok = show(argv[i]);
+  }
+  if (!ok) fprintf(stderr, "Rerank probe failed in %s\n", argv[1]);
+  if (session) api->destroy_session(session);
+  api->finalize();
+  return ok ? 0 : 1;
+}
