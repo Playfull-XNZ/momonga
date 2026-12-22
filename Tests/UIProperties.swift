@@ -36,6 +36,7 @@ enum UIProperties {
     dictionaryLines()
     updateList()
     pinyinAvailability()
+    guideAllowsQuit()
     updateGates()
     windowEvents()
     deferredCloseSequences()
@@ -1858,6 +1859,17 @@ enum UIProperties {
       : "Personal dictionary, word order and frequency, typing and appearance settings"))
     let earlier = SyncSheet.when(now.addingTimeInterval(-180), now: now)
     precondition(earlier.contains("3") && earlier.contains(chinese ? "分钟" : "minute"), earlier)
+  }
+
+  /// V2-203-4: with the guide open, ⌘Q did nothing, because macOS keeps an app with an open sheet.
+  @MainActor private static func guideAllowsQuit() {
+    let sheet = NSWindow(contentRect: .init(x: 0, y: 0, width: 100, height: 100), styleMask: .titled, backing: .buffered, defer: true)
+    sheet.isReleasedWhenClosed = false
+    precondition(sheet.preventsApplicationTerminationWhenModal)
+    let host = NSHostingView(rootView: Color.clear.background(QuitsWithOpenSheet()))
+    sheet.contentView = host
+    host.layoutSubtreeIfNeeded()
+    precondition(!sheet.preventsApplicationTerminationWhenModal, "The guide must not keep the app from quitting")
   }
 
   @MainActor private static func pinyinAvailability() {

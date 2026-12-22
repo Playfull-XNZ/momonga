@@ -167,6 +167,7 @@ struct OnboardingView: View {
     .buttonBorderShape(.capsule)
     .environment(\.locale, l10n.locale)
     .interactiveDismissDisabled(true)
+    .background(QuitsWithOpenSheet())
     .onAppear {
       if step != .enable { inputSetup.resumeGuide() }
       // The download runs while the user reads the guide. Continue never waits for it.
@@ -496,4 +497,17 @@ private struct GuideEntrance: ViewModifier {
       .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: shown)
       .onAppear { shown = true }
   }
+}
+
+/// macOS doesn't quit an app with an open sheet unless the sheet's window allows it. The guide
+/// keeps its place, so quitting from it is safe.
+struct QuitsWithOpenSheet: NSViewRepresentable {
+  final class Anchor: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      window?.preventsApplicationTerminationWhenModal = false
+    }
+  }
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+  func updateNSView(_ view: Anchor, context: Context) {}
 }
