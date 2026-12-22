@@ -107,8 +107,38 @@ final class InputMethodSetup: ObservableObject {
   /// also when macOS already had it on. Found ready by a mere refresh, it is left as it is.
   private func becomeReady(asked: Bool = false) {
     let requested = asked || busy || phase.waitingForApproval
+    // 小飞鼠 starts once it is the current source, so it never starts before its dictionary is built.
+    if let building = firstDictionary {
+      phase = .preparing
+      let wait = UUID()
+      readyAfterDictionary = wait
+      Task {
+        await building.task.value
+        guard readyAfterDictionary == wait, phase == .preparing else { return }
+        readyAfterDictionary = nil
+        phase = .ready
+        if requested { select() }
+      }
+      return
+    }
     phase = .ready
     if requested { select() }
+  }
+
+  /// The dictionary being built for the first time, while macOS asks the user. Nothing selects
+  /// 小飞鼠 before it is done.
+  private var firstDictionary: (id: UUID, task: Task<Void, Never>)?
+  private var readyAfterDictionary: UUID?
+
+  private func buildDictionary(_ build: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+    if let firstDictionary { return firstDictionary.task }
+    let id = UUID()
+    let task = Task { @MainActor in
+      await build()
+      if firstDictionary?.id == id { firstDictionary = nil }
+    }
+    firstDictionary = (id, task)
+    return task
   }
   var busy: Bool {
     phase == .preparing || phase == .registering || phase == .awaiting || phase == .delayed || phase == .reopening
@@ -208,9 +238,9 @@ final class InputMethodSetup: ObservableObject {
           }
         }.value
         try Task.checkCancellation()
-        // Before macOS can start the input method, so it never starts with the small built-in one.
-        await dictionary(ime)
-        try Task.checkCancellation()
+        // Built while macOS asks, which takes the user a few seconds anyway. It survives a retry
+        // or a closed guide, and 小飞鼠 is selected only once it is done.
+        let built = buildDictionary { await dictionary(ime) }
         var reminder: Task<Void, Never>?
         defer { reminder?.cancel() }
         var outcome: InputMethodActivation.Outcome
@@ -235,6 +265,10 @@ final class InputMethodSetup: ObservableObject {
           // Enabled without a request: the earlier copy's record only showed up now.
         } while leftover.noted() && (outcome == .enabled || outcome == .outdated)
         if state() == .ready {
+          // Allowed: still "enabling" until the dictionary is there, then ready and selected.
+          phase = .preparing
+          await built.value
+          try Task.checkCancellation()
           becomeReady()
           resume()
         } else {
@@ -245,6 +279,8 @@ final class InputMethodSetup: ObservableObject {
           case .outdated:
             // The new launch finds 小飞鼠 ready and goes on from there.
             phase = .reopening
+            // Reopening quits this process: the dictionary must not be cut off.
+            await built.value
             await reopen()
             if !Task.isCancelled { phase = .pending }
           }

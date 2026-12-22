@@ -555,9 +555,12 @@ final class WanxiangUpdateManager: ObservableObject {
     isCommitting = true
     let root = rimeDir, asset = Self.wanxiangBase
     let done = await RimeMutations.shared.run {
-      await Task.detached(priority: .userInitiated) {
+      let built = await Task.detached(priority: .userInitiated) {
         (try? Self.installBundled(archive, asset: asset, ime: ime, root: root)) != nil
       }.value
+      // macOS may have started 小飞鼠 meanwhile, on the files it found then: it reloads them now.
+      if built, await MainActor.run(body: { self.inputMethodRunning }) { _ = await RimeConfigManager.requestDeployment() }
+      return built
     }
     isCommitting = false
     refreshLocalInfo()
@@ -579,7 +582,11 @@ final class WanxiangUpdateManager: ObservableObject {
     var undo = WanxiangInstall.Rollback()
     do {
       _ = try install.commit(&undo, manager: manager)
-      let build = root.appendingPathComponent("build", isDirectory: true)
+      // Built aside and moved in file by file, so an input method that starts meanwhile never
+      // reads a half-written table.
+      let deployed = stage.appendingPathComponent("deployed", isDirectory: true)
+      let build = deployed.appendingPathComponent("build", isDirectory: true)
+      try FileManager.default.createDirectory(at: build, withIntermediateDirectories: true)
       let contents = ime.appendingPathComponent("Contents", isDirectory: true)
       let deployer = Process()
       deployer.executableURL = contents.appendingPathComponent("MacOS/rime_deployer")
@@ -594,10 +601,27 @@ final class WanxiangUpdateManager: ObservableObject {
       deployer.waitUntilExit()
       limit.cancel()
       guard deployer.terminationReason == .exit, deployer.terminationStatus == 0,
-            PinyinScheme.deployed(at: root) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
+            PinyinScheme.deployed(at: deployed) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
+      try manager.withRimeDirectoryLock { try moveBuild(build, into: root.appendingPathComponent("build", isDirectory: true)) }
+      guard PinyinScheme.deployed(at: root) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
     } catch {
       do { try undo.restore() } catch let failure { keepStage = true; throw failure }
       throw error
+    }
+  }
+
+  /// Moves each built file over the one in `target` with rename(2), which replaces it in one step.
+  nonisolated static func moveBuild(_ source: URL, into target: URL) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: target, withIntermediateDirectories: true)
+    for name in try fm.contentsOfDirectory(atPath: source.path) {
+      let from = source.appendingPathComponent(name), to = target.appendingPathComponent(name)
+      var isDirectory: ObjCBool = false
+      if fm.fileExists(atPath: from.path, isDirectory: &isDirectory), isDirectory.boolValue {
+        try moveBuild(from, into: to)
+      } else if rename(from.path, to.path) != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      }
     }
   }
 
