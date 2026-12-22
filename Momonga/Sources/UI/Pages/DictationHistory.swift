@@ -278,6 +278,12 @@ struct RecordRow: View {
   let onDismissPolishError: () -> Void
   let onAddTerm: (String) -> Bool
 
+  #if MOMONGA_TESTS
+  /// Renders show a hovered row and the 已复制 confirmation.
+  var testHovering = false
+  var testCopied = false
+  #endif
+
   @State private var hovering = false
   @State private var repolishHovering = false
   @State private var rawToggleHovering = false
@@ -349,22 +355,9 @@ struct RecordRow: View {
   }
 
   private var transcript: some View {
-    Text(record.finalText)
-      .font(.system(size: 13.5))
-      .lineSpacing(2.5)
-      .foregroundStyle(.primary)
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
+    // The text view owns the mouse: a drag selects part of the text, a click copies the entry.
+    TranscriptText(text: record.finalText) { copy(record.finalText) }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(Rectangle())
-      // Let the native text view handle drag selection alongside single clicks.
-      .simultaneousGesture(TapGesture().onEnded { copy(record.finalText) })
-      .focusable(interactions: .activate)
-      .onKeyPress(keys: [.space, .return], phases: .down) { key in
-        guard key.modifiers.isEmpty else { return .ignored }
-        copy(record.finalText)
-        return .handled
-      }
       .accessibilityAddTraits(.isButton)
       .accessibilityHint(L("复制整条记录", "Copy entire entry"))
       .accessibilityAction { copy(record.finalText) }
@@ -616,7 +609,15 @@ struct RecordRow: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(hovering || showAddTermPopover ? Color.fillSubtle : Color.clear)
     .contentShape(Rectangle())
+    // The metadata line and the padding. The text view and the buttons take their own clicks.
+    .onTapGesture { copy(record.finalText) }
     .onHover { hovering = $0 }
+    #if MOMONGA_TESTS
+    .onAppear {
+      if testHovering { hovering = true }
+      if testCopied { copyFeedback = CopyFeedback(success: true) }
+    }
+    #endif
     .animation(.easeOut(duration: 0.14), value: hovering || showAddTermPopover)
     .contextMenu {
       Button(L("复制", "Copy")) { copy(record.finalText) }
@@ -745,5 +746,62 @@ private struct AddTermPopoverContent: View {
     } else {
       feedback = (false, L("“\(clean)”已在词典中", "“\(clean)” is already in the dictionary"))
     }
+  }
+}
+
+/// A history entry's text. `.textSelection(.enabled)` makes SwiftUI host an NSTextView that, in a
+/// window able to become key, tracks the mouse itself and swallows the mouse-up, so a tap gesture
+/// on it never fires. Here the text view decides: after its own tracking, a single click that
+/// left nothing selected copies the entry, and so do Space and Return.
+private struct TranscriptText: NSViewRepresentable {
+  let text: String
+  let onClick: () -> Void
+
+  final class View: NSTextView {
+    var onClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+      super.mouseDown(with: event)
+      guard event.clickCount == 1, selectedRange().length == 0 else { return }
+      onClick?()
+    }
+
+    // Space or Return copies the entry, as a click does.
+    override func keyDown(with event: NSEvent) {
+      let plain = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function]).isEmpty
+      if plain, event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76 { onClick?() } else { super.keyDown(with: event) }
+    }
+  }
+
+  func makeNSView(context: Context) -> View {
+    let view = View(usingTextLayoutManager: false)
+    view.isEditable = false
+    view.isSelectable = true
+    view.drawsBackground = false
+    view.isRichText = false
+    view.textContainerInset = .zero
+    view.textContainer?.lineFragmentPadding = 0
+    view.textContainer?.widthTracksTextView = true
+    view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    return view
+  }
+
+  func updateNSView(_ view: View, context: Context) {
+    view.onClick = onClick
+    guard view.string != text else { return }
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = 2.5
+    view.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [
+      .font: NSFont.systemFont(ofSize: 13.5), .foregroundColor: NSColor.labelColor, .paragraphStyle: style,
+    ]))
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: View, context: Context) -> CGSize? {
+    guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
+    let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 10_000
+    container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+    layout.ensureLayout(for: container)
+    let used = layout.usedRect(for: container)
+    return CGSize(width: width < 10_000 ? width : ceil(used.width), height: ceil(used.height))
   }
 }
