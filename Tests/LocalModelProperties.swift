@@ -449,6 +449,70 @@ extension QwenLocalModelManager {
     }
     print("Installer prelaunch, concurrent and running process cancellation passed")
   }
+
+  /// V2-DL-15: uv gets Python and packages from the mirrors in China first and the originals once more.
+  static func checkUVMirrors(root: URL) async throws {
+    let dir = root.appendingPathComponent("uv-mirrors")
+    try LocalASRRuntime.privateDirectory(dir)
+    let staging = dir.appendingPathComponent("venv"), lock = dir.appendingPathComponent("lock.txt")
+    let (venvFirst, venvSecond) = venvAttempts(staging: staging, environment: ["PATH": "/usr/bin:/bin"])
+    precondition(venvFirst.arguments == venvSecond.arguments && venvFirst.arguments.contains(staging.path))
+    precondition(venvFirst.environment["UV_PYTHON_INSTALL_MIRROR"] == "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/python")
+    precondition(venvFirst.environment["UV_HTTP_TIMEOUT"] == "15" && venvFirst.environment["PATH"] == "/usr/bin:/bin")
+    precondition(venvSecond.environment == ["PATH": "/usr/bin:/bin"])
+    let (pipFirst, pipSecond) = pipAttempts(python: staging.appendingPathComponent("bin/python"), lock: lock, environment: [:])
+    for (attempt, index) in [(pipFirst, "https://mirrors.aliyun.com/pypi/simple"), (pipSecond, "https://pypi.org/simple")] {
+      let args = attempt.arguments
+      precondition(args.contains("--require-hashes") && args.contains("--no-build") && args.last == lock.path)
+      precondition(args[args.firstIndex(of: "--index-url")! + 1] == index && args.filter { $0.hasPrefix("http") }.count == 1)
+    }
+    precondition(pipFirst.environment == ["UV_HTTP_TIMEOUT": "15"] && pipSecond.environment.isEmpty)
+
+    // A stand-in uv: logs each call, then fails or hangs as the scenario says.
+    let uv = dir.appendingPathComponent("uv"), log = dir.appendingPathComponent("calls")
+    try """
+    #!/bin/sh
+    echo "${UV_PYTHON_INSTALL_MIRROR:-original}" >> "\(log.path)"
+    case "$SCENARIO:$UV_PYTHON_INSTALL_MIRROR" in
+      works:*|second:) exit 0 ;;
+      hang:*) sleep 5 ;;
+    esac
+    echo "stand-in failed" >&2; exit 3
+    """.write(to: uv, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: uv.path)
+    let manager = QwenLocalModelManager(testRoot: root)
+    for (scenario, calls, fails) in [("works", ["mirror"], false), ("second", ["mirror", "original"], false),
+                                     ("both", ["mirror", "original"], true), ("hang", ["mirror"], true)] {
+      try? FileManager.default.removeItem(at: log)
+      try? FileManager.default.removeItem(at: staging)
+      let id = UUID()
+      manager.activeInstallRunID = id
+      var cleaned = 0
+      let attempts = (UVAttempt(arguments: [], environment: ["SCENARIO": scenario, "UV_PYTHON_INSTALL_MIRROR": "mirror"]),
+                      UVAttempt(arguments: [], environment: ["SCENARIO": scenario]))
+      let task = Task { @MainActor in
+        try await manager.runTwice(uv.path, attempts, errorPrefix: "Test", runID: id) { cleaned += 1 }
+      }
+      if scenario == "hang" {
+        try await Task.sleep(for: .milliseconds(300))
+        task.cancel()
+      }
+      do {
+        try await task.value
+        precondition(!fails, "\(scenario) should fail")
+      } catch is CancellationError {
+        precondition(scenario == "hang", "\(scenario) cancelled")
+      } catch {
+        precondition(scenario == "both" && error.localizedDescription.contains("stand-in failed"), "\(scenario): \(error)")
+      }
+      if scenario == "hang" { try await Task.sleep(for: .milliseconds(200)) }
+      let logged = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
+      precondition(logged == calls, "\(scenario) ran \(logged)")
+      precondition(cleaned == calls.count - 1, "\(scenario) cleaned \(cleaned) times")
+    }
+    manager.activeInstallRunID = nil
+    print("uv mirrors first, originals once more, cancelling stops passed")
+  }
 }
 
 extension QwenMLXWorkerManager {

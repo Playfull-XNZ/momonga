@@ -628,22 +628,16 @@ final class QwenLocalModelManager: ObservableObject {
     env["UV_NO_PROGRESS"] = "1"
     let python = staging.appendingPathComponent("bin/python")
     installProgress = nil
-    try await runSubprocess(
-      executable: uv,
-      arguments: ["venv", "--no-config", "--managed-python", "--relocatable", "--python", LocalASRRuntime.python, staging.path],
-      environment: env,
-      errorPrefix: L("配置本机运行环境失败", "Failed to set up on-device runtime"),
-      runID: runID
-    )
+    try await runTwice(uv, Self.venvAttempts(staging: staging, environment: env),
+                       errorPrefix: L("配置本机运行环境失败", "Failed to set up on-device runtime"), runID: runID) {
+      // uv cleans its own Python download; only a half-made environment stays behind.
+      if fm.fileExists(atPath: staging.path) { try fm.removeItem(at: staging) }
+    }
     try Task.checkCancellation()
     guard managedPython(python) else { throw LocalASRRuntime.invalid }
-    try await runSubprocess(
-      executable: uv,
-      arguments: ["pip", "install", "--no-config", "--python", python.path, "--require-hashes",
-                  "--no-build", "--index-url", "https://pypi.org/simple", "-r", lock.path],
-      environment: env, errorPrefix: L("安装推理组件失败", "Failed to install inference packages"),
-      runID: runID
-    )
+    // A failed install leaves only hash-checked files in uv's cache, which the second attempt reuses.
+    try await runTwice(uv, Self.pipAttempts(python: python, lock: lock, environment: env),
+                       errorPrefix: L("安装推理组件失败", "Failed to install inference packages"), runID: runID) {}
     try Task.checkCancellation()
     try await runSubprocess(
       executable: python.path, arguments: ["-I", "-c", "\(family.importCheck); print(mx.default_device())"],
@@ -654,6 +648,57 @@ final class QwenLocalModelManager: ObservableObject {
     let version = try runtimeVersion(family)
     try Data(version.utf8).write(to: staging.appendingPathComponent(".verified"), options: .atomic)
     try LocalASRRuntime.publish(staging, to: venvDir(for: family))
+  }
+
+  /// One uv command as it runs: the mirrors in China first, then the originals.
+  struct UVAttempt {
+    var arguments: [String]
+    var environment: [String: String]
+  }
+
+  /// Python comes from Momonga's ModelScope copy first, python-build-standalone on GitHub second.
+  /// uv checks its built-in checksum for either. The first attempt gives up after 15 s without an
+  /// answer, so being offline costs one long wait, not two.
+  static func venvAttempts(staging: URL, environment: [String: String]) -> (UVAttempt, UVAttempt) {
+    let arguments = ["venv", "--no-config", "--managed-python", "--relocatable", "--python", LocalASRRuntime.python, staging.path]
+    var first = environment
+    first["UV_PYTHON_INSTALL_MIRROR"] = Mirror.base + "python"
+    first["UV_HTTP_TIMEOUT"] = "15"
+    return (UVAttempt(arguments: arguments, environment: first), UVAttempt(arguments: arguments, environment: environment))
+  }
+
+  static let pypiMirror = "https://mirrors.aliyun.com/pypi/simple"
+  static let pypi = "https://pypi.org/simple"
+
+  /// Packages come from Alibaba Cloud's PyPI mirror first, PyPI second; the lock file's hashes are
+  /// required from both.
+  static func pipAttempts(python: URL, lock: URL, environment: [String: String]) -> (UVAttempt, UVAttempt) {
+    func arguments(_ index: String) -> [String] {
+      ["pip", "install", "--no-config", "--python", python.path, "--require-hashes",
+       "--no-build", "--index-url", index, "-r", lock.path]
+    }
+    var first = environment
+    first["UV_HTTP_TIMEOUT"] = "15"
+    return (UVAttempt(arguments: arguments(pypiMirror), environment: first),
+            UVAttempt(arguments: arguments(pypi), environment: environment))
+  }
+
+  /// Runs the first attempt, and if it fails, cleans up and runs the second once. Cancelling
+  /// never starts the second attempt.
+  private func runTwice(
+    _ executable: String, _ attempts: (UVAttempt, UVAttempt), errorPrefix: String, runID: UUID,
+    clean: () throws -> Void
+  ) async throws {
+    do {
+      try await runSubprocess(executable: executable, arguments: attempts.0.arguments,
+                              environment: attempts.0.environment, errorPrefix: errorPrefix, runID: runID)
+    } catch {
+      if error is CancellationError || Task.isCancelled || activeInstallRunID != runID { throw error }
+      try clean()
+      try Task.checkCancellation()
+      try await runSubprocess(executable: executable, arguments: attempts.1.arguments,
+                              environment: attempts.1.environment, errorPrefix: errorPrefix, runID: runID)
+    }
   }
 
   private func resolveOrDownloadUV(runID: UUID) async throws -> String {
