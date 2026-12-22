@@ -482,15 +482,18 @@ extension SquirrelDictationBridge {
           bridge.activationTimer?.perform()
         }
         precondition(prep.ok)
+        let written = editor.inserts.count
         let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {
           if attempt == .manual || attempt == .refocused { ctrl.activateServer(editor) }
           if attempt == .manual { ctrl.deactivateServer(editor) }
           bridge.activationTimer?.perform()
         }
-        let delivered = attempt == .refocused
-        precondition(result.ok == delivered && result.reason == (delivered ? "inserted" : "no_client"),
+        // An activation macOS takes back before it settles gets the text at its deactivation.
+        let delivered = attempt == .refocused || attempt == .manual
+        let reason = attempt == .manual ? "inserted_unverified" : delivered ? "inserted" : "no_client"
+        precondition(result.ok == delivered && result.reason == reason,
                      "Retry after disconnected editor: \(host) \(attempt) \(result)")
-        precondition(!commit(id).ok && editor.inserts == (delivered ? ["固定短句"] : []))
+        precondition(!commit(id).ok && editor.inserts.count == written + (delivered ? 1 : 0))
         precondition(bridge.session == nil && bridge.pendingRestore == nil && IMKTestEnvironment.currentSource == Self.abcID)
       }
     }
@@ -1188,6 +1191,120 @@ extension SquirrelDictationBridge {
         precondition(IMKTestEnvironment.currentSource == Self.squirrelHansID && switches == [Self.squirrelHansID])
       }
     }
+    // After a switch from another input source, macOS often hands 小飞鼠 the field for a moment
+    // (test MacBook: activate, 0–13 ms, deactivate). The text goes in at that deactivation when
+    // every check of the ordinary path holds, with one insert call, never into another client.
+    enum Hand: Equatable {
+      case brief(TimeInterval), none, held, twoActivations, otherApp, secure, sourceChanged, leftApp, newerRequest, replyLost
+    }
+    let hands: [Hand] = [.brief(0.0003), .brief(0.0015), .brief(0.005), .none, .held, .twoActivations, .otherApp,
+                         .secure, .sourceChanged, .leftApp, .newerRequest, .replyLost]
+    for back in [false, true] {
+      for hand in hands {
+        reset()
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.abcID
+        func editor(_ bundle: String) -> IMKTextInput {
+          let field = IMKTextInput()
+          field.bundle = bundle
+          field.selection = NSRange(location: 4, length: 0)
+          field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+          field.advanceOnInsert = true
+          return field
+        }
+        let field = editor(hand == .otherApp ? "test.other" : host), outer = editor(host)
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        let outerCtrl = SquirrelInputController(server: nil, delegate: nil, client: outer)!
+        defer { ctrl.deactivateServer(field); outerCtrl.deactivateServer(outer) }
+        let id = UUID()
+        let prep = send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchBack: back))
+        precondition(prep.ok && IMKTestEnvironment.currentSource == Self.abcID)
+        var commitSocket = socket
+        var lostPeer: Int32 = -1
+        if hand == .replyLost {
+          var lost = [Int32](repeating: -1, count: 2)
+          precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &lost) == 0)
+          commitSocket = try IMKSocket(lost[0])
+          lostPeer = lost[1]
+        }
+        var newer: [IMKReply] = []
+        IMKTestEnvironment.activate = {
+          switch hand {
+          case .none: return
+          case .held: ctrl.activateServer(field); return
+          case .twoActivations:
+            // An outer view first, then the editor; only the activation being settled can take the text.
+            outerCtrl.activateServer(outer)
+            ctrl.activateServer(field)
+            outerCtrl.deactivateServer(outer)
+          default: ctrl.activateServer(field)
+          }
+          switch hand {
+          case .brief(let gap): Thread.sleep(forTimeInterval: gap)
+          case .secure: IMKTestEnvironment.secure = true
+          case .sourceChanged: IMKTestEnvironment.currentSource = "test.user"
+          case .leftApp: IMKTestEnvironment.target = (102, "test.other")
+          case .newerRequest:
+            bridge.testInjectRequest(IMKRequest(operation: .prepare, session: UUID(), pid: 101, bundle: host,
+                                                switchBack: back), socket: socket) { newer.append($0) }
+          case .replyLost: close(lostPeer)
+          default: break
+          }
+          ctrl.deactivateServer(field)
+        }
+        defer { IMKTestEnvironment.activate = nil }
+        var replies: [IMKReply] = []
+        bridge.testInjectRequest(IMKRequest(operation: .commit, session: id, text: "固定短句"), socket: commitSocket) {
+          replies.append($0)
+        }
+        // The ordinary path: the activation wait runs out, or the held activation settles.
+        bridge.activationTimer?.perform()
+        let deadline = Date().addingTimeInterval(2)
+        while (hand == .replyLost ? bridge.session != nil : replies.isEmpty || bridge.pendingRestore != nil),
+              Date() < deadline {
+          RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        var writes = hand == .held || hand == .twoActivations
+        if case .brief = hand { writes = true }
+        precondition(field.inserts == (writes ? ["固定短句"] : []) && outer.inserts.isEmpty,
+                     "\(hand), back \(back): \(field.inserts) \(outer.inserts) \(replies)")
+        if hand == .replyLost {
+          precondition(replies.isEmpty && bridge.session == nil)
+        } else {
+          precondition(replies.count == 1 && replies[0].ok == writes, "\(hand), back \(back): \(replies)")
+        }
+        if writes {
+          // Nothing confirms a write into a client macOS took back.
+          precondition(replies[0].reason == (hand == .held ? "inserted" : "inserted_unverified"), "\(hand): \(replies[0])")
+          precondition(IMKTestEnvironment.currentSource == (back ? Self.abcID : Self.squirrelHansID),
+                       "\(hand), back \(back): ended on \(IMKTestEnvironment.currentSource)")
+        }
+        if hand == .secure { precondition(replies[0].reason == "secure_input") }
+        if hand == .newerRequest { precondition(newer.count == 1 && newer[0].ok) }
+        // A late activation and deactivation never write a second time.
+        ctrl.activateServer(field)
+        ctrl.deactivateServer(field)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        precondition(field.inserts.count == (writes ? 1 : 0))
+        guard back, hand == .none else { continue }
+        // With switching back on, the failure returned to ABC; 重新填入 switches again and
+        // takes the same moment.
+        precondition(IMKTestEnvironment.currentSource == Self.abcID)
+        let again = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: again, pid: 101, bundle: host, switchBack: back)).ok)
+        IMKTestEnvironment.activate = {
+          ctrl.activateServer(field)
+          Thread.sleep(forTimeInterval: 0.0015)
+          ctrl.deactivateServer(field)
+        }
+        let retried = exchange(IMKRequest(operation: .commit, session: again, text: "固定短句")) {
+          bridge.activationTimer?.perform()
+        }
+        precondition(retried.ok && field.inserts == ["固定短句"], "重新填入: \(retried)")
+      }
+    }
+
     // The checks below start from the shared editor.
     reset()
     original.activateServer(a)
