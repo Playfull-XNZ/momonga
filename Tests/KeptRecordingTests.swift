@@ -165,6 +165,8 @@ enum KeptRecordingTests {
   /// longer than the engine of now takes, stops with Esc, and goes on in the list when a new
   /// dictation starts. Deleting, clearing and the end of the list take the recording along.
   @MainActor private static func retries() async throws {
+    let usage = UsageStats.shared.months
+    defer { UsageStats.shared.testRestore(usage) }
     let gate = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: gate, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: gate) }
