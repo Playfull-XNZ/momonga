@@ -119,6 +119,7 @@ struct LocalASRTests {
     let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     precondition(support.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/"))
     try await QwenLocalModelManager.checkSubprocessCancellation(root: root)
+    try await QwenLocalModelManager.checkUVMirrors(root: root)
     try await QwenLocalModelManager.checkDownloads(root: root, python: python)
     try await QwenMLXWorkerManager.checkReplacements(root: root, python: python, script: script, model: pinned)
     try await QwenMLXWorkerManager.checkIdleTime(root: root, python: python, script: script, model: pinned)
