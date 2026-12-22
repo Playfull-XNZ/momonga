@@ -165,6 +165,19 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         self?.dictationChanged(enabled)
       }
       .store(in: &cancellables)
+    coordinator.$settings
+      .map(\.dictationEnabled)
+      .removeDuplicates()
+      .combineLatest(nav.$showOnboarding.removeDuplicates())
+      .compactMap { LoginItem.target(dictation: $0, guideOpen: $1) }
+      .removeDuplicates()
+      .sink { enabled in
+        Self.loginQueue.async {
+          let status = LoginItem().follow(dictation: enabled)
+          Task { @MainActor in AppLifecycle.shared.loginItemChanged(status) }
+        }
+      }
+      .store(in: &cancellables)
 
     DistributedNotificationCenter.default().addObserver(
       self,
@@ -250,12 +263,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   /// Dictation is the only reason to keep running in the background. It brings the login item
-  /// with it. Turning it off with no window open quits the app.
+  /// with it (see `LoginItem.target`). Turning it off with no window open quits the app.
   private func dictationChanged(_ enabled: Bool) {
-    Self.loginQueue.async {
-      let status = LoginItem().follow(dictation: enabled)
-      Task { @MainActor in AppLifecycle.shared.loginItemChanged(status) }
-    }
     if !enabled { quitWhenIdle() }
   }
 
