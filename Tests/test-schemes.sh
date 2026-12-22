@@ -8,7 +8,15 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
-MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
+# MOMONGA_TEST_LM=1: 万象 has 长句增强 on, with the language model on Apple silicon, and every 万象
+# check below runs that way. Only the record of a new install then differs, by those files.
+base=new-base; [[ -z "${MOMONGA_TEST_LM:-}" ]] || base=new-lm
+MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" $base new-ice new-bundled
+if [[ $base == new-lm ]]; then
+  mv "$work/new/new-lm" "$work/new/new-base"
+  echo "万象 with 长句增强: $(grep -c lm_rerank_filter "$work/new/new-base/wanxiang.custom.yaml") filter line," \
+    "model $(ls "$work/new/new-base/lm_rerank" 2>/dev/null || echo missing)"
+fi
 assets="$(cd "$assets" && pwd -P)"
 
 # With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
@@ -34,6 +42,7 @@ manifest() {
 for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6f6fcdc0 \
               new-ice:90a599d7ed0d3463e7de03b61ebda3e6cbdf3ae9372cca4ce0959c6a108ebf2a \
               new-bundled:9c584c9a60482739a228ff7ac7783f8d23e2cf0f2f137e54e95b27267822cc75; do
+  [[ $base == new-base || ${pinned%%:*} != new-base ]] || continue
   if [[ "$(manifest "$work/new/${pinned%%:*}" | shasum -a 256 | cut -c1-64)" != "${pinned#*:}" ]]; then
     echo "${pinned%%:*} differs from a new install before 双拼:" >&2
     manifest "$work/new/${pinned%%:*}" >&2
