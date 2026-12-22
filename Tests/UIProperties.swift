@@ -2251,11 +2251,11 @@ enum UIProperties {
   @MainActor private static func routes() {
     var route = GuideRoute(start: 0)
     precondition(route.step == .enable && route.offersExit)
-    for expected in [GuideStep.scheme, .voice, .voice] {
+    for expected in [GuideStep.scheme, .voice, .engine, .engine] {
       route.advance()
-      precondition(route.step == expected && route.offersExit == (expected != .voice))
+      precondition(route.step == expected && route.offersExit == (expected == .scheme))
     }
-    for expected in [GuideStep.scheme, .enable, .enable] {
+    for expected in [GuideStep.voice, .scheme, .enable, .enable] {
       route.back()
       precondition(route.step == expected)
     }
@@ -2356,28 +2356,6 @@ enum UIProperties {
         precondition(GuideVoice.microphone(status).step == .microphoneSettings)
       }
 
-      // The engine: Apple's speech stands in for the local model until it is downloaded, with
-      // the size on the button and the progress while it downloads.
-      func engine(_ readiness: DictationReadiness, standIn: Bool = false, progress: Double? = nil, failed: Bool = false,
-                  destination: String? = nil) -> GuideVoice.Line {
-        GuideVoice.engine(readiness: readiness, standIn: standIn, modelProgress: progress, failed: failed,
-                          size: L("约 1.6 GB", "~1.6 GB"), destination: destination)
-      }
-      let standIn = engine(.ready, standIn: true)
-      precondition(standIn.step == .download && standIn.stepTitle!.contains("1.6") && standIn.text.contains("Apple"))
-      let loading = engine(.ready, standIn: true, progress: 0.42)
-      precondition(loading.tone == .working && loading.step == nil && loading.text.contains("42") && loading.text.contains("Apple"))
-      precondition(engine(.ready, standIn: true, failed: true).step == .retry)
-      precondition(engine(.ready, standIn: true, progress: 0.4, failed: true).step == nil, "A new download hides the old failure")
-      precondition(engine(.needsDownload(size: "x")).step == .download && engine(.needsDownload(size: "x")).text.contains("1.6"))
-      precondition(engine(.needsDownload(size: nil)).step == .download)
-      precondition(engine(.downloading(percent: 7)).tone == .working && engine(.downloading(percent: 7)).step == nil)
-      precondition(engine(.needsKey(.recognition)).step == .settings && engine(.unsupported).step == .settings)
-      for ready in [DictationReadiness.ready, .needsKey(.polish), .needsSignIn] {
-        precondition(engine(ready).tone == .ok && engine(ready).step == nil)
-        precondition(engine(ready, destination: "Doubao").text.contains("Doubao"))
-      }
-
       // The bottom line: off, the first thing missing, or ready with the key to press.
       func status(_ enabled: Bool, _ mic: AVAuthorizationStatus, _ readiness: DictationReadiness) -> DictationStatus {
         DictationStatus.evaluate(enabled: enabled, microphone: mic, keyInUse: false, readiness: readiness, key: "⌃⌥D",
@@ -2395,25 +2373,46 @@ enum UIProperties {
       precondition(GuideVoice.summary(status(true, .authorized, .unsupported), readiness: .unsupported, enabled: true).step == nil)
 
       // The page shows one thing at a time: what is missing, with its button, before anything else.
-      func lines(_ mic: AVAuthorizationStatus, _ readiness: DictationReadiness, _ line: GuideVoice.Line, globe: Bool = false) -> (main: GuideVoice.Line, extra: GuideVoice.Line?) {
-        GuideVoice.lines(status(true, mic, readiness), microphone: mic, engine: line, readiness: readiness, globeBusy: globe)
+      // What the engine needs is the next step's business.
+      func lines(_ mic: AVAuthorizationStatus, _ readiness: DictationReadiness, inUse: Bool = false,
+                 globe: Bool = false) -> (main: GuideVoice.Line, extra: GuideVoice.Line?) {
+        let status = DictationStatus.evaluate(enabled: true, microphone: mic, keyInUse: inUse, readiness: readiness, key: "⌃⌥D",
+                                              trigger: .hold, download: nil, residency: false, loginItem: nil)
+        return GuideVoice.lines(status, microphone: mic, readiness: readiness, keyInUse: inUse, globeBusy: globe)
       }
-      // Fn is the default, so the guide says when macOS also uses that key, but only once all works.
-      precondition(lines(.authorized, .ready, standIn, globe: true).main == ready)
-      precondition(lines(.authorized, .ready, standIn, globe: true).extra?.step == .keyboardSettings)
-      precondition(lines(.notDetermined, .ready, standIn, globe: true).extra == nil)
+      let missing: [DictationReadiness] = [.needsDownload(size: "x"), .needsKey(.recognition), .unsupported, .downloading(percent: 7)]
       for (mic, step) in [(AVAuthorizationStatus.notDetermined, GuideVoice.Step.allowMicrophone), (.denied, .microphoneSettings)] {
-        for line in [standIn, loading, engine(.ready), engine(.unsupported)] {
-          precondition(lines(mic, .ready, line).main.step == step && lines(mic, .ready, line).extra == nil)
+        for readiness in missing + [.ready] {
+          let page = lines(mic, readiness, globe: true)
+          precondition(page.main.step == step && page.extra == nil)
         }
       }
-      precondition(lines(.authorized, .ready, engine(.ready)) == (ready, nil))
-      precondition(lines(.authorized, .ready, standIn) == (ready, standIn) && lines(.authorized, .ready, loading).extra == loading)
-      for missing in [DictationReadiness.needsDownload(size: "x"), .needsKey(.recognition), .unsupported, .downloading(percent: 7)] {
-        precondition(lines(.authorized, missing, engine(missing)) == (engine(missing), nil))
+      precondition(lines(.authorized, .ready) == (ready, nil))
+      // Fn is the default, so the guide says when macOS also uses that key, but only once all works.
+      let globe = lines(.authorized, .ready, globe: true)
+      precondition(globe.main == ready && globe.extra?.step == .keyboardSettings)
+      for readiness in missing {
+        let page = lines(.authorized, readiness, globe: true)
+        precondition(page.main.tone == .ok && page.main.step == nil && page.main != ready && page.extra == nil)
       }
+      let taken = lines(.authorized, .ready, inUse: true)
+      precondition(taken.main.tone == .attention && taken.extra == nil)
       for polish in [DictationReadiness.needsKey(.polish), .needsSignIn] {
-        precondition(lines(.authorized, polish, engine(polish)).main.step == .settings)
+        precondition(lines(.authorized, polish).main.step == .settings)
+      }
+      // The choice says what sets the engines apart, and the size before anything is downloaded.
+      precondition(GuideEnginePage.qwenDetail(size: "1.7 GB").contains("1.7 GB") && !GuideEnginePage.qwenDetail(size: nil).contains("GB"))
+      let apple = [(true, true), (true, false), (false, false)].map { GuideEnginePage.appleDetail(supported: $0.0, installed: $0.1) }
+      precondition(Set(apple).count == 3 && apple[2].contains("26"))
+      // The cloud menu has every service with a key page; a custom one only when already chosen.
+      let menu = GuideEnginePage.services(current: "apple")
+      precondition(menu.map(\.id) == ServiceChoice.engines.filter { $0.group == .cloud }.map(\.id) && menu.count >= 5)
+      precondition(menu.allSatisfy { $0.keyPageURL != nil })
+      precondition(GuideEnginePage.services(current: "custom").last?.id == "custom")
+      for service in menu {
+        var settings = AppSettings()
+        settings.chooseEngine(service.id)
+        precondition(settings.engineChoice.id == service.id && settings.requiredSpeechAccounts.count == 1 && settings.engineKeyPage != nil)
       }
     }
   }

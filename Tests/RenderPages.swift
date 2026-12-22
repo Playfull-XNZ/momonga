@@ -361,6 +361,7 @@ final class Renderer {
       var microphone = AVAuthorizationStatus.notDetermined
       var languagePack = true
       var globe = 0
+      var engine: String? = nil
     }
     let states = [
       State(step: .enable, install: .installedDisabled),
@@ -373,6 +374,9 @@ final class Renderer {
       State(step: .voice, variant: "no-pack", dictation: true, microphone: .authorized, languagePack: false),
       State(step: .voice, variant: "ready", dictation: true, microphone: .authorized),
       State(step: .voice, variant: "globe", dictation: true, microphone: .authorized, globe: 2),
+      State(step: .engine, dictation: true, microphone: .authorized),
+      State(step: .engine, variant: "apple", dictation: true, microphone: .authorized, engine: "apple"),
+      State(step: .engine, variant: "cloud", dictation: true, microphone: .authorized, engine: "doubao"),
     ]
     defer {
       RimeConfigManager.testInstallState = .ready
@@ -391,6 +395,7 @@ final class Renderer {
       AppleSpeechModelManager.shared.refresh()
       var settings = Fixture.firstRunSettings()
       settings.dictationEnabled = state.dictation
+      if let engine = state.engine { settings.chooseEngine(engine) }
       let coordinator = Fixture.coordinator(settings, history: [])
       let nav = NavigationModel()
       nav.onboardingStep = state.step.rawValue

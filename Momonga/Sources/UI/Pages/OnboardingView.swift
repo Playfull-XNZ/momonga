@@ -4,18 +4,19 @@ import SwiftUI
 /// The raw values are saved while the guide is unfinished, so they never change: a guide left
 /// at 2 by an older version, which ended with a typing test, resumes on 语音输入.
 enum GuideStep: Int, CaseIterable {
-  case enable, scheme, voice
+  case enable, scheme, voice, engine
 
   var title: String {
     switch self {
     case .enable: L("启用", "Turn On")
     case .scheme: L("选择词库", "Choose a Dictionary")
     case .voice: L("语音输入", "Voice Input")
+    case .engine: L("选择识别方式", "Choose How It Listens")
     }
   }
 }
 
-/// Three steps in order. The guide never waits for a download or a system prompt.
+/// The steps in order; the last one only follows once voice input is on. The guide never waits for a download or a system prompt.
 struct GuideRoute: Equatable {
   private(set) var step: GuideStep
 
@@ -26,8 +27,8 @@ struct GuideRoute: Equatable {
   mutating func advance() { step = GuideStep(rawValue: step.rawValue + 1) ?? step }
   mutating func back() { step = GuideStep(rawValue: step.rawValue - 1) ?? step }
 
-  /// The last step ends with 完成 instead.
-  var offersExit: Bool { step != .voice }
+  /// The voice steps have their own ways out.
+  var offersExit: Bool { step == .enable || step == .scheme }
 
   func recordExit(in settings: inout AppSettings, completed: Bool) {
     guard !settings.hasCompletedOnboarding else { return }
@@ -195,6 +196,7 @@ struct OnboardingView: View {
         nav.open(.page(.dictation))
         closeGuide(completed: true)
       }
+    case .engine: GuideEnginePage(coordinator: coordinator)
     }
   }
 
@@ -373,7 +375,7 @@ struct OnboardingView: View {
           Button(settings.hasCompletedOnboarding ? L("关闭", "Close") : L("稍后设置", "Set Up Later")) {
             closeGuide(completed: false)
           }
-        } else if !settings.dictationEnabled {
+        } else if step == .voice && !settings.dictationEnabled {
           Button(L("不用语音", "Skip")) { closeGuide(completed: true) }
         }
       }
@@ -388,7 +390,7 @@ struct OnboardingView: View {
     Button(action: proceed) {
       HStack(spacing: 8) {
         Text(actionTitle)
-        if step == .voice && settings.dictationEnabled { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
+        if step == .engine { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
       }
       .font(.system(size: 14, weight: .semibold))
       .frame(minWidth: 140, minHeight: 28)
@@ -409,7 +411,9 @@ struct OnboardingView: View {
       default: return L("继续", "Continue")
       }
     case .scheme: return L("继续", "Continue")
-    case .voice: return settings.dictationEnabled ? L("完成", "Done") : L("打开语音输入", "Turn On Voice Input")
+    case .voice:
+      return settings.dictationEnabled ? L("继续", "Continue") : L("打开语音输入", "Turn On Voice Input")
+    case .engine: return coordinator.guideNeedsDownload ? L("下载并完成", "Download and Finish") : L("完成", "Done")
     }
   }
 
@@ -430,10 +434,13 @@ struct OnboardingView: View {
       }
     case .scheme: route.advance()
     case .voice:
-      guard !settings.dictationEnabled else { return closeGuide(completed: true) }
+      guard !settings.dictationEnabled else { return route.advance() }
       coordinator.updateSettings { $0.dictationEnabled = true }
       // The user just asked to speak, so macOS's question makes sense now.
       if coordinator.micAuthStatus == .notDetermined { Task { await coordinator.requestMicrophonePermission() } }
+    case .engine:
+      if coordinator.guideNeedsDownload { coordinator.downloadGuideEngine() }
+      closeGuide(completed: true)
     }
   }
 

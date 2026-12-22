@@ -1848,7 +1848,7 @@ unrelated:
   }
 
   private static func verifyOnboardingGuide() {
-    precondition(GuideStep.allCases == [.enable, .scheme, .voice])
+    precondition(GuideStep.allCases == [.enable, .scheme, .voice, .engine])
 
     var full = GuideRoute(start: 0)
     for expected in GuideStep.allCases.dropFirst() {
@@ -1856,9 +1856,9 @@ unrelated:
       precondition(full.step == expected)
     }
     full.advance()
-    precondition(full.step == .voice)
+    precondition(full.step == .engine)
     full.back()
-    precondition(full.step == .scheme)
+    precondition(full.step == .voice)
 
     // Default settings start with polish off (.raw) so skipped onboarding never arms unconfigured cloud LLM.
     precondition(AppSettings().polishMode == .raw)
