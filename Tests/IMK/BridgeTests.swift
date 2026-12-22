@@ -676,7 +676,12 @@ struct BridgeTests {
       case ("learned-words", .forgetLearned):
         forgotten = request.learned
         reply(IMKReply())
-      case ("learned-large", .learnedWords): reply(.listing(learnedEntries(40_000)))
+      case ("learned-large", .learnedWords):
+        // V2-REV-4: a list many times the frame (here ~48 MB) is cut to what fits, without a trap.
+        let long = String(repeating: "词", count: 40_000)
+        let huge = (0..<200).map { LearnedEntry(text: long, shown: long, code: "ci \($0)", commits: 2, weight: 0) }
+        precondition(IMKReply.listing(huge).learned?.isEmpty == true)
+        reply(.listing(learnedEntries(40_000)))
       case ("learned-slow", .learnedWords):
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { reply(.listing(learnedEntries(3))) }
       default: fatalError("Unexpected \(request.operation) in \(scenario)")

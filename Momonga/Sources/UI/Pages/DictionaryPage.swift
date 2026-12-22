@@ -24,7 +24,8 @@ struct DictionaryPage: View {
   }
 
   /// Learned words shown before 「显示全部」: hundreds of chips make the page slow to open and
-  /// too long to scan. Search and 「全部删除…」 still cover all of them.
+  /// too long to scan. Search and 「全部删除…」 still cover every listed word: the input method
+  /// lists the ~3,000 most used (`IMKReply.listing`), never more.
   static let learnedShownFirst = 100
 
   #if MOMONGA_TESTS
