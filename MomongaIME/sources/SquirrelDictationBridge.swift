@@ -13,6 +13,7 @@ final class SquirrelDictationBridge {
   private final class Session {
     let request: IMKRequest
     let previousSource: String
+    var switchBack: Bool { request.switchBack ?? true }
     var expectedClientBundle: String { initialPanelBundle ?? request.bundle }
     let initialSource: String
     var ownedSource: String?
@@ -522,6 +523,8 @@ final class SquirrelDictationBridge {
     guard session == nil, let pending = pendingRestore else { return }
     pendingRestore = nil
     guard let owned = pending.ownedSource else { return }
+    // With switching back off, 小飞鼠 stays selected, so the next dictation finds the field.
+    guard pending.switchBack || pending.previousSource.hasPrefix(Self.momongaPrefix) else { return }
     performRestore(to: pending.previousSource, from: owned)
   }
 
@@ -1017,7 +1020,10 @@ final class SquirrelDictationBridge {
   private func failAcquire(_ s: Session, reason: String, detail: String?, reply: @escaping Reply) {
     s.pendingReply = nil
     end(s)
-    reply(.failure(reason, detail: detail))
+    // Tells the app the dictation started from another input source.
+    var failure = IMKReply.failure(reason, detail: detail)
+    failure.previousInputSource = s.previousSource
+    reply(failure)
   }
 
   private func completeCommitReply(_ s: Session, ok: Bool, reason: String, reasonDetail: String?, reply: @escaping Reply) {

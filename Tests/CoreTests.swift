@@ -1063,7 +1063,8 @@ unrelated:
     precondition(manager.saveAppearance(currentLook))
     var current = AppSettings()
     current.persistHistoryToDisk = false
-    current.keepTranscriptAfterSwitch = false
+    current.keepUnconfirmedTranscript = true
+    current.switchBackAfterDictation = true
     precondition(store.saveSettings(current))
     let preview = try manager.previewBackup(from: archive, current: current)
     precondition(preview.hasAppSettings)
@@ -1083,9 +1084,11 @@ unrelated:
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
     precondition(!restored.persistHistoryToDisk)
-    precondition(!restored.keepTranscriptAfterSwitch)
+    // Both stay as set on this Mac; a missing value reads as the default, off.
+    precondition(restored.keepUnconfirmedTranscript && restored.switchBackAfterDictation)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-    precondition(migrated.keepTranscriptAfterSwitch && AppSettings().keepTranscriptAfterSwitch)
+    precondition(!migrated.keepUnconfirmedTranscript && !AppSettings().keepUnconfirmedTranscript)
+    precondition(!migrated.switchBackAfterDictation && !AppSettings().switchBackAfterDictation)
     precondition(restored.doubaoEndpoint == imported.doubaoEndpoint && (try? Data(contentsOf: identity)) == device)
     let legacy = home.appendingPathComponent("legacy.zip")
     let oldIdentity = check.appendingPathComponent("rime/installation.yaml")

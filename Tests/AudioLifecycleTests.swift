@@ -64,6 +64,7 @@ enum AudioLifecycleTests {
     try await workspaceWithDraft()
     await uninterruptedDelivery()
     await switchedTranscript()
+    await borrowedSourceHint()
     await failedInsertion()
     await interruptedDrafts()
     await interruptionDiagnostics()
@@ -629,8 +630,8 @@ enum AudioLifecycleTests {
     print("Voice: Secure Input held by another app does not block dictation")
   }
 
-  // An editor that cannot confirm the text gets no warning. The text stays one
-  // tap away for five seconds instead.
+  // An editor that cannot confirm the text gets no warning. With 「填入后保留听写结果」
+  // on, the text stays one tap away for five seconds instead.
   @MainActor private static func unverifiedDelivery() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
@@ -640,6 +641,7 @@ enum AudioLifecycleTests {
         request.operation == .commit ? IMKReply(reason: reason) : IMKReply()
       })
       let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      owner.settings.keepUnconfirmedTranscript = true
       let board = owner.testPasteboard
       defer { board.releaseGlobally() }
       board.setString("original", forType: .string)
@@ -983,7 +985,31 @@ enum AudioLifecycleTests {
     let store = SettingsStore(base: home)
     let abc = "com.apple.keylayout.ABC"
     let text = String(repeating: "保留完整的听写 🎙️ ", count: 12) + "\n第二行"
-    precondition(AppSettings().keepTranscriptAfterSwitch)
+    precondition(!AppSettings().keepUnconfirmedTranscript)
+    // Settings saved by 2.0.3 hold the old keepTranscriptAfterSwitch = true. It no longer shows the
+    // text, neither after an unconfirmed insertion nor after dictating from ABC.
+    var saved = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(AppSettings())) as! [String: Any]
+    saved.removeValue(forKey: "keepUnconfirmedTranscript")
+    saved["keepTranscriptAfterSwitch"] = true
+    try! FileManager.default.createDirectory(at: store.appSupportDir, withIntermediateDirectories: true)
+    try! JSONSerialization.data(withJSONObject: saved).write(to: store.appSupportDir.appendingPathComponent("settings.json"))
+    let loaded = store.loadSettings()
+    precondition(store.settingsLoadError == nil && !loaded.keepUnconfirmedTranscript)
+    for (receipt, source) in [("inserted_unverified", ""), ("inserted", abc), ("inserted_unverified", abc)] {
+      let bridge = IMKBridgeClient(testExchange: { request in
+        if request.operation == .preview || request.operation == .restore { return IMKReply() }
+        return IMKReply(reason: receipt)
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testStore: store)
+      owner.settings = loaded
+      let vm = await owner.testFinishRecording(.fixture(ok: true, previous: source), asr: Transcript { text },
+                                               activations: [], secure: false)
+      precondition(owner.history.first?.delivered == true && !vm.isPresented && vm.state == .hidden,
+                   "Old setting kept a bubble: \(receipt) from \(source)")
+    }
+    // Text that went in leaves no bubble, from whichever source the dictation started.
+    // Only an editor that didn't say whether it arrived keeps it, and only when the setting is on.
+    for receipt in ["inserted", "inserted_unverified"] {
     for deferred in [false, true] {
       for autoCopy in [false, true] {
         for source in [abc, "app.momonga.inputmethod.Momonga.Hans", "app.momonga.inputmethod.Momonga.Hant", "com.apple.keylayout.US", "test.other.ime", ""] {
@@ -993,10 +1019,10 @@ enum AudioLifecycleTests {
               if request.operation == .preview || request.operation == .restore { return IMKReply() }
               precondition(request.operation == .commit)
               commits += 1
-              return commits == 1 ? IMKReply(reason: "inserted") : .failure("insert_unconfirmed")
+              return commits == 1 ? IMKReply(reason: receipt) : .failure("insert_unconfirmed")
             })
             let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testStore: store)
-            owner.settings.keepTranscriptAfterSwitch = enabled
+            owner.settings.keepUnconfirmedTranscript = enabled
             owner.settings.autoCopyOnFallback = autoCopy
             let board = owner.testPasteboard
             defer { board.releaseGlobally() }
@@ -1006,8 +1032,8 @@ enum AudioLifecycleTests {
                                                      previewBeforeActivation: deferred ? nil : "预览")
             precondition(commits == 1 && owner.history.first?.delivered == true && board.string(forType: .string) == "original")
             var staleID: UUID?
-            if (source == abc || source == "com.apple.keylayout.US" || source == "test.other.ime") && enabled {
-              guard case .delivered(let id, let full) = vm.state else { preconditionFailure("Missing transcript after switching") }
+            if receipt == "inserted_unverified" && enabled {
+              guard case .delivered(let id, let full) = vm.state else { preconditionFailure("Missing transcript when unverified") }
               precondition(vm.isPresented && full == text && !vm.copyDelivered(id: UUID()))
               owner.testRejectCopy = true
               precondition(!vm.copyDelivered(id: id) && board.string(forType: .string) == "original")
@@ -1019,7 +1045,7 @@ enum AudioLifecycleTests {
               precondition(vm.copyDelivered(id: id) && board.string(forType: .string) == text && commits == 1)
               staleID = id
             } else {
-              precondition(!vm.isPresented && vm.state == .hidden)
+              precondition(!vm.isPresented && vm.state == .hidden, "\(receipt) from \(source): \(vm.state)")
             }
             guard source == abc else { continue }
             // A later failure still owns its full recovery card, even with the success pill disabled.
@@ -1027,7 +1053,7 @@ enum AudioLifecycleTests {
             _ = await owner.testFinishRecording(next, asr: Transcript(), activations: [], secure: false)
             guard case .fallback(_, "测试草稿", _, _, false, false, false) = vm.state else { preconditionFailure() }
             if let staleID { precondition(!vm.copyDelivered(id: staleID)) }
-            precondition(commits == 2 && vm.isPresented && board.string(forType: .string) == (enabled ? text : "original"))
+            precondition(commits == 2 && vm.isPresented && board.string(forType: .string) == (staleID != nil ? text : "original"))
             _ = await owner.testFinishRecording(next, asr: Transcript { text }, activations: [], secure: true)
             guard case .fallback(_, let warning, _, _, true, false, false) = vm.state else { preconditionFailure() }
             precondition(!warning.contains(text) && commits == 2 && owner.history.count == 2 && store.loadHistory().isEmpty)
@@ -1035,7 +1061,73 @@ enum AudioLifecycleTests {
         }
       }
     }
-    print("Voice: optional transcript after switching, manual copy, stale clicks, recovery and secure input passed")
+    }
+    print("Voice: no bubble after inserting, optional transcript when unverified, manual copy, stale clicks, recovery and secure input passed")
+  }
+
+  /// When dictation switched to 小飞鼠 from another input source and no field took the text, the
+  /// card says how to use 重新填入: click the field, on 小飞鼠, then press it. Never to dictate again.
+  @MainActor private static func borrowedSourceHint() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let abc = "com.apple.keylayout.ABC", hans = "app.momonga.inputmethod.Momonga.Hans"
+    precondition(!AppSettings().switchBackAfterDictation)
+    let stays = DictationCoordinator.borrowedSourceHint(staysOnMomonga: true)
+    let first = DictationCoordinator.borrowedSourceHint(staysOnMomonga: false)
+    precondition(stays != first && [stays, first].allSatisfy { $0.contains(L("重新填入", "Retry Insert")) })
+    let failures: [(String, String?, Bool)] = [
+      ("no_client", "activation_timeout", true), ("no_client", nil, true),
+      ("focus_changed", "activation_timeout", true), ("non_editable", "activation_timeout", true),
+      ("focus_changed", "client_changed", false), ("non_editable", "activation_deadline", false),
+      ("insert_unconfirmed", "session_ended_after_write", false),
+    ]
+    for (reason, detail, noField) in failures {
+      for source in [abc, "test.other.ime", hans, ""] {
+        for switchBack in [false, true] {
+          for current in [hans, abc] {
+            for retry in [false, true] {
+              var commits = 0
+              let bridge = IMKBridgeClient(testExchange: { request in
+                if request.operation == .restore { return IMKReply() }
+                precondition(request.operation == .commit && request.text == "测试草稿")
+                commits += 1
+                return commits == 1 ? .failure(reason, detail: detail) : IMKReply(reason: "inserted")
+              })
+              let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+              owner.settings.switchBackAfterDictation = switchBack
+              owner.testInputSource = current
+              // The retry prepares again: the field focused then, in the same app.
+              if retry { owner.testPrepareRetry = { .fixture(ok: true, previous: hans) } }
+              let prep = IMKPrepareResult.fixture(ok: true, previous: source)
+              let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false)
+              guard case .fallback(let id, "测试草稿", let title, let hint, false, let canRetry, _) = vm.state else {
+                preconditionFailure("\(reason): \(vm.state)")
+              }
+              let borrowed = noField && (source == abc || source == "test.other.ime")
+              // Points to 重新填入 only when the card has it, and says 小飞鼠 is selected only when it is.
+              let expected = borrowed && canRetry ? (!switchBack && current == hans ? stays : first) : nil
+              precondition(hint == expected, "\(reason) \(detail ?? "") from \(source), back \(switchBack), on \(current), retry \(canRetry): \(hint ?? "none")")
+              precondition(!retry || reason == "insert_unconfirmed" || canRetry)
+              if reason != "insert_unconfirmed" {
+                precondition(title == L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"))
+              }
+              guard borrowed, canRetry, source == abc, current == hans else { continue }
+              // Clicking into a field of the same app, or a source change, leaves the card and its button.
+              owner.applicationActivated(prep.pid, active: true)
+              try? await Task.sleep(for: .milliseconds(300))
+              guard case .fallback(id, "测试草稿", _, hint, false, true, _) = vm.state, vm.isPresented else {
+                preconditionFailure("The card closed before Retry Insert: \(vm.state)")
+              }
+              vm.onFallbackAction?(.retry, id)
+              await owner.testRetryTask?.value
+              precondition(commits == 2 && owner.history.first?.delivered == true && !vm.isPresented)
+            }
+          }
+        }
+      }
+    }
+    print("Voice: a failure after switching from another input source points to Retry Insert, which still works")
   }
 
   @MainActor private static func failedInsertion() async {

@@ -318,7 +318,8 @@ extension RimeConfigManager {
           imported.hasCompletedOnboarding = current.hasCompletedOnboarding
           imported.onboardingStep = current.onboardingStep
           imported.autoCopyOnFallback = current.autoCopyOnFallback
-          imported.keepTranscriptAfterSwitch = current.keepTranscriptAfterSwitch
+          imported.keepUnconfirmedTranscript = current.keepUnconfirmedTranscript
+          imported.switchBackAfterDictation = current.switchBackAfterDictation
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
           imported.persistHistoryToDisk = current.persistHistoryToDisk

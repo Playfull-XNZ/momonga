@@ -51,6 +51,9 @@ struct IMKRequest: Codable {
   var switchNow = false
   var text = ""
   var fallbackPreviousSource: String? = nil
+  // Whether the session returns to the input source it borrowed 小飞鼠 from.
+  // Missing means an older app, which expects the source back.
+  var switchBack: Bool? = nil
   // Unlike the individual request timestamp, this precedes microphone
   // startup and stays fixed across retry attempts.
   var recordingStarted: TimeInterval? = nil

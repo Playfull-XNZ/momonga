@@ -532,6 +532,15 @@ final class Renderer {
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
                    hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft", nil, nil),
+      // Dictation started from ABC and no field took the text.
+      ({ .fallback(id: UUID(), text: partial + L("。", "."),
+                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
+                   hint: DictationCoordinator.borrowedSourceHint(staysOnMomonga: true),
+                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-borrowed-stays", nil, nil),
+      ({ .fallback(id: UUID(), text: partial + L("。", "."),
+                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
+                   hint: DictationCoordinator.borrowedSourceHint(staysOnMomonga: false),
+                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-borrowed-switch-back", nil, nil),
     ]
   }
 

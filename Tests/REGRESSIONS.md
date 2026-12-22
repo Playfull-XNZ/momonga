@@ -66,7 +66,10 @@
 | `V2-T2-2` | 性质 | Raycast、Alfred 等不激活的面板不会成为前台应用，终稿因此送不进面板。已在小飞鼠时，绑定开始录音前小飞鼠正在服务的那个输入框，且它须晚于前台应用的激活。早于前台激活的旧面板客户端仍被拒绝 | imk-bridge · panel-client、spotlight-overlay-rejected |
 | `V2-T2-3` | 性质 | 录音中切到别的应用，一次切换就让本轮不再自动填入。输入法记住开始时的输入框，回到同一输入框照常写入一次。回到别的输入框或停止时仍在别处，不写入，保留可复制的草稿，不自动重试。从其他键盘开始且填入时才切换时，输入法没见过该输入框，同样给草稿。切走前显示过预览时仍按可能残留处理 | imk-bridge · return-same-field、return-same-field-switch-first、return-other-field、away-at-commit、return-from-abc、BridgeProperties，core · workspaceRoundTrip、workspaceWithDraft |
 | `V2-T2-4` | 性质 | 其他应用长期开着系统安全输入时，普通输入框也被拦下并提示安全输入保护。小飞鼠为当前输入源且服务目标输入框时，开始前已开启的标志不再拦截。没有可用客户端、换成其他键盘或录音中新开启时，仍按系统标志拦截，不写入并保留错误原因 | imk-bridge · secure-held-elsewhere、secure、reentrant、activation-masks-secure，core · secureInputElsewhere、secureInput、secureDuringFlush |
-| `V2-T2-5` | 性质 | Chrome、VS Code、终端等编辑器回读滞后、把光标移走或不回报时，文字已写入却提示核对输入框。只有编辑器给出相反证据才提醒：光标没动、标记残留、Safari 读回别的文字。无从确认时照常算送达，保留 5 秒可复制结果。终稿仍只提交一次 | controller · IntegratedProperties 的 late、elsewhere、unsupported、ignored 及 Safari 终稿结果，core · unverifiedDelivery |
+| `V2-T2-5` | 性质 | Chrome、VS Code、终端等编辑器回读滞后、把光标移走或不回报时，文字已写入却提示核对输入框。只有编辑器给出相反证据才提醒：光标没动、标记残留、Safari 读回别的文字。无从确认时照常算送达，打开“填入后保留听写结果”时保留 5 秒可复制结果。终稿仍只提交一次 | controller · IntegratedProperties 的 late、elsewhere、unsupported、ignored 及 Safari 终稿结果，core · unverifiedDelivery |
+| `V2-204-SRC-1` | 复现（真机） | 从 ABC 等其他输入法开始听写时，小飞鼠用 TISSelectInputSource 切过去，macOS 常常要等一次按键、点按或换焦点才把输入框交给它，结果什么都没填（no_client / activation_timeout，文本编辑和 Safari 网页 10 次里 9 次）。之后又切回原输入法，下一次照样失败。现在只要切到过小飞鼠，听写结束后就停在小飞鼠：填入、失败、取消、太短、超时都一样。“听写 › 高级 › 听写后切回原来的输入法”默认关，打开时同以前。这个选择随每次准备请求交给输入法；应用冷启动时自己切换的地方用同一规则。人在听写中或之后自己切换，两种设置下都以人为准。嵌套会话由最后结束的会话决定是否切回，关闭时不留下待恢复的记录 | controller · IntegratedProperties（从 ABC 开始的五种结束方式 × 两种设置；嵌套会话加五种设置组合），core · CoreTests（默认关，恢复备份不覆盖本机的选择） |
+| `V2-204-SRC-2` | 复现（真机） | 填不进时卡片只写“未能填入”，不说该怎么办。现在原因是 no_client，或激活超时（activation_timeout）的 non_editable / focus_changed，且听写从其他输入法开始时，标题不变，下面一行写：停在小飞鼠时「已切换到小飞鼠。点一下输入框，再按「重新填入」。」，切回时「先切换到小飞鼠，点一下输入框，再按「重新填入」。」。只有卡片上有“重新填入”按钮时才显示，从不叫人再说一遍。点输入框或切换输入法都不会关掉卡片；重新填入会重新准备，写进此刻同一应用里有焦点的输入框。小飞鼠不是当前输入法时（比如人已经切走）不说“已切换”，改用后一句。Fn 提示适用时仍显示 Fn 提示。输入法的失败回复带上开始时的输入法，开启“光标处实时显示”时也能判断 | core · AudioLifecycleTests.borrowedSourceHint，controller · IntegratedProperties（no_client 回复带 ABC） |
+| `V2-204-SRC-3` | 复现（真机） | 文字已经填入，浮窗仍显示整段结果和复制按钮：从其他输入法开始时每次都显示。现在填入成功后不显示，不论从哪个输入法开始；只有编辑器回执是 inserted_unverified 且打开“填入后保留听写结果”时才显示 5 秒。这个开关存为新的 keepUnconfirmedTranscript，默认关；2.0.3 存下的 keepTranscriptAfterSwitch = true 不再起作用，不做迁移 | core · AudioLifecycleTests.switchedTranscript（含旧设置文件）、CoreTests |
 
 ## 快捷键、语音服务和本地模型
 
@@ -295,9 +298,9 @@
 1. 初始状态没有活动会话和待恢复会话。
 2. 结束 A 先移除活动会话。需要恢复时，在回复或清理标记之前把 A 放进唯一的 `pendingRestore` 槽。没有待恢复来源时槽为空。
 3. 仅当当前来源仍为原会话借用的输入源时，新会话才继承恢复权。期间若嵌套准备 C，外层 B 会发现 `latestPrepare` 已更新并返回。旧会话恢复前必须核对对象身份，因此不能取走 C 的恢复权。
-4. 立即恢复和提交后的延迟恢复共用同一操作。只有当前无活动会话且槽仍由目标会话占有时，才能先清空该槽，再核对当前输入源仍与借用的标识完全一致。过期回调无法重复消费该槽。
+4. 立即恢复和提交后的延迟恢复共用同一操作。只有当前无活动会话且槽仍由目标会话占有时，才能先清空该槽，再核对当前输入源仍与借用的标识完全一致。过期回调无法重复消费该槽。清空后再看该会话是否切回：关闭“听写后切回原来的输入法”时不切换，原来是小飞鼠的另一种模式时除外。
 5. 收到其他输入源的切换通知时，撤销尚未执行的恢复。已请求系统切回时，只有仍报告原借用模式、未观察到其他来源和新激活、距请求不足 250 毫秒时，才可将恢复目标交给下一轮。此记录本身不能发起切换。
 
 每个转移都保持恢复权至多一份。该结论只约束应用内的所有权交接。系统可能拒绝选源。用户重新选择同一标识且没有可观察的切换通知时，无法仅凭最终标识辨别用户意图。
 
-`IntegratedProperties.checkIntegrated` 用 3 种原输入源、4 种结束时机、两种行内预览设置及是否另选第三方来源验证 48 个组合。另从草稿、刷新、重放、清除、失活与换代理中选取连续 3 步，逐步比对两端的标记、丢失通知和是否有误提交，共 216 条短序列。`BridgeProperties` 交叉检验 4 种代理更换时机和 4 种终稿结果。均使用隔离的输入源和编辑器替身。
+`IntegratedProperties.checkIntegrated` 用 3 种原输入源、4 种结束时机、两种行内预览设置及是否另选第三方来源验证 48 个组合，再乘以前后两个会话是否切回的 5 种设置组合，共 240 个。另从草稿、刷新、重放、清除、失活与换代理中选取连续 3 步，逐步比对两端的标记、丢失通知和是否有误提交，共 216 条短序列。`BridgeProperties` 交叉检验 4 种代理更换时机和 4 种终稿结果。均使用隔离的输入源和编辑器替身。

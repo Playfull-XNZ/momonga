@@ -365,7 +365,11 @@ struct AppSettings: Codable, Equatable {
   var preferredMicUID: String = ""
   var soundFeedbackEnabled: Bool = true
   var autoCopyOnFallback: Bool = false
-  var keepTranscriptAfterSwitch: Bool = true
+  /// Shows the text for a moment after an insertion the editor didn't confirm. Replaces
+  /// keepTranscriptAfterSwitch, which also kept it after dictating from another input source.
+  var keepUnconfirmedTranscript: Bool = false
+  /// Off: 小飞鼠 stays selected after dictating from another input source.
+  var switchBackAfterDictation: Bool = false
   var hudScreenPlacement: HUDScreenPlacement = .mouseScreen
 
   // ASR Settings
@@ -447,7 +451,8 @@ struct AppSettings: Codable, Equatable {
     preferredMicUID = read(.preferredMicUID, preferredMicUID)
     soundFeedbackEnabled = read(.soundFeedbackEnabled, soundFeedbackEnabled)
     autoCopyOnFallback = read(.autoCopyOnFallback, autoCopyOnFallback)
-    keepTranscriptAfterSwitch = read(.keepTranscriptAfterSwitch, keepTranscriptAfterSwitch)
+    keepUnconfirmedTranscript = read(.keepUnconfirmedTranscript, keepUnconfirmedTranscript)
+    switchBackAfterDictation = read(.switchBackAfterDictation, switchBackAfterDictation)
     hudScreenPlacement = read(.hudScreenPlacement, hudScreenPlacement)
 
     asrProvider = read(.asrProvider, Self.defaultEngine)
