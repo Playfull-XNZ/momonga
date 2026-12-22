@@ -271,3 +271,26 @@ for broken in "$work/models/missing.gguf" "$work/models/truncated.gguf" "$work/m
   [[ "$(report "$result" jintiantianqihenhao)" == *" no model" ]] || { echo "Scored with a $name model" >&2; exit 1; }
   echo "Model $name: as without the model"
 done
+
+# V2-N3-12: nova-eval's replays only score answers, so harness.py lifts the time limit unless the
+# caller sets it. A stand-in for rime_replay answers each sentence with the limits it was given.
+mkdir -p "$work/nova/root"
+cat > "$work/nova/replay" <<'SH'
+#!/bin/bash
+for data; do :; done
+tail -n +2 "$data" | while IFS=$'\t' read -r id _; do
+  printf '%s\t%s,%s\n' "$id" "${LM_RERANK_BUDGET_MS-}" "${LM_RERANK_SLOW_MS-}"
+done
+SH
+chmod +x "$work/nova/replay"
+printf 'id\tsentence\n1\t今天\n2\t天气\n3\t很好\n' > "$work/nova/data.tsv"
+limits() {
+  rm -rf "$work/nova/run" "$work/nova/out"
+  python3 -I -B Tests/NovaEval/harness.py replay --bin "$work/nova/replay" --root "$work/nova/root" \
+    --shared "$work/nova/root" --data "$work/nova/data.tsv" --work "$work/nova/run" --out "$work/nova/out" \
+    --jobs 2 --title limits --note limits -- > /dev/null
+  cut -f2 "$work/nova/out/out.tsv" | sort -u | tr '\n' ' '
+}
+expect "Replay limits" "$(unset LM_RERANK_BUDGET_MS LM_RERANK_SLOW_MS; limits)" "100000,100000 "
+expect "Replay limits as set" "$(unset LM_RERANK_BUDGET_MS; export LM_RERANK_SLOW_MS=50; limits)" "100000,50 "
+echo "nova-eval's replays: no time limit unless asked"

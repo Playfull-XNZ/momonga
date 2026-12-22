@@ -34,8 +34,9 @@
 # app's own install already put lm_rerank_filter into wanxiang.custom.yaml, the app's filter line
 # is added (the filter goes first and makes its own sentences). The model, nova-model v1's
 # gpt2.gguf, goes to lm_rerank/gpt2.gguf in the Rime folder: downloaded and checked, or taken from
-# NOVA_EVAL_LM_MODEL. LM_RERANK_SYNC=1 makes the plugin load it before the first key; any other
-# LM_RERANK_* setting reaches the plugin and goes into the notes.
+# NOVA_EVAL_LM_MODEL. LM_RERANK_SYNC=1 makes the plugin load it before the first key; the replays
+# also lift its time limit (harness.py), the timing keeps it; any other LM_RERANK_* setting reaches
+# the plugin and goes into the notes.
 #
 # Results go to dist/nova-eval (dist/nova-eval/long for the long set): summary.md, and for each
 # setup out.tsv (the answers), results.tsv (each sentence, right or wrong, with its time),
