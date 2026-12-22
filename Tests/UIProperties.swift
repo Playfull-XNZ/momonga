@@ -2630,7 +2630,9 @@ enum UIProperties {
           reject = fail
           clickPanel(window, at: target)
           try? await Task.sleep(for: .milliseconds(60))
-          precondition(copies == [text] && !window.isKeyWindow && !NSApp.isActive)
+          precondition(copies == [text], "The click didn't copy within 60 ms (copies: \(copies.count))")
+          precondition(!window.isKeyWindow, "The click made the result window key")
+          precondition(!NSApp.isActive, "The click activated the app")
           precondition(vm.fallbackCardSize == expected && vm.isPresented && panel.window === window)
           copies.removeAll()
         }
