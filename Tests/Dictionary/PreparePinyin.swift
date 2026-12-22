@@ -99,6 +99,21 @@ enum PreparePinyin {
       case "base", "new-base": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!)])
       case "with-model": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
       case "momonga_ice", "new-ice": try install(name, scheme: .ice, files: [(.icePinyin, ice!)])
+      case "first-start":
+        // The app's own copy, set up before the input method has ever run.
+        let home = work.appendingPathComponent(name), root = home.appendingPathComponent("Library/Rime")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let manager = RimeConfigManager(home: home)
+        manager.seedNewInstall()
+        let stage = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MOMONGA_STAGE"] ?? "dist/stage")
+        let resources = stage.appendingPathComponent("小飞鼠.app/Contents/Resources")
+        let source = RemoteAssetInfo(versionLabel: WanxiangInstall.version, updatedAt: nil, downloadURL: WanxiangInstall.baseURL,
+                                     sizeBytes: WanxiangInstall.baseSize, releasePageURL: nil, digest: WanxiangInstall.schemaDigest)
+        try WanxiangUpdateManager.installBundled(
+          resources.appendingPathComponent("rime-wanxiang-base.zip"), asset: source,
+          ime: stage.appendingPathComponent("Momonga.app"), root: root,
+          words: resources.appendingPathComponent(WanxiangInstall.wordsFile), manager: manager)
+        try fm.moveItem(at: root, to: output.appendingPathComponent(name))
       case "new-bundled": try install(name, scheme: nil, files: [])
       default: throw UpdateArchive.error("Unknown test root \(name)")
       }

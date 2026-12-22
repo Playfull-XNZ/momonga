@@ -1,7 +1,7 @@
 # Shared by both staging scripts. Keep release metadata in one place.
 umask 022
-MOMONGA_VERSION=2.0.2
-MOMONGA_BUILD=20
+MOMONGA_VERSION=2.0.3
+MOMONGA_BUILD=21
 MOMONGA_ARCH="${MOMONGA_ARCH:-$(uname -m)}"
 # Ad-hoc test builds (MOMONGA_SIGN_ID=-) and explicitly single-icon builds have no switchable payload.
 INCLUDE_ICON_VARIANT=1
@@ -72,6 +72,16 @@ stage_app() {
   chmod 644 "$STAGE/LICENSE"
   mv "$APP" "$STAGE/"
   printf 'Built %s/%s\n' "$STAGE" "${APP##*/}"
+}
+# A pinned file into $WORK, from MOMONGA_ASSETS if that folder has it.
+pinned() {
+  local file="$WORK/$1"
+  if [[ -f "${MOMONGA_ASSETS:-}/$1" ]]; then
+    cp "$MOMONGA_ASSETS/$1" "$file"
+  else
+    curl --fail --silent --show-error --location --proto '=https' --retry 3 "$3" -o "$file"
+  fi
+  [[ "$(shasum -a 256 "$file" | cut -d ' ' -f1)" == "$2" ]] || { echo "$1 checksum mismatch" >&2; exit 1; }
 }
 install_notices() {
   local resources="$APP/Contents/Resources"

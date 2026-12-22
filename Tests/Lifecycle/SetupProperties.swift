@@ -143,8 +143,12 @@ enum SetupProperties {
     let state: @MainActor () -> InputMethodSetup.State = { enabled ? .ready : .installedDisabled }
     let resume: @MainActor () -> Void = { resumed += 1 }
     let prepare: InputMethodSetup.Prepare = { files.withLock { $0 += 1 }; return url }
-    let first = setup.start(state: state, prepare: prepare, enable: { path, sent in
-      precondition(path == url && setup.phase == .registering)
+    var dictionaries = 0
+    let first = setup.start(state: state, prepare: prepare, dictionary: { path in
+      precondition(path == url && setup.phase == .preparing, "The dictionary comes before the input method can start")
+      dictionaries += 1
+    }, enable: { path, sent in
+      precondition(path == url && setup.phase == .registering && dictionaries == 1)
       sent()
       requests += 1
       precondition(setup.phase == .awaiting && !setup.phase.canRetry)
@@ -167,7 +171,7 @@ enum SetupProperties {
     precondition(setup.phase == .ready && requests == 1 && selections == 2)
     let ready = setup.start(state: state, prepare: { fatalError() }, resume: resume)
     precondition(ready == nil && resumed == 1 && files.withLock { $0 } == 1)
-    precondition(selections == 2, "A source that was already on is left as it is")
+    precondition(selections == 3, "Asked for while macOS already has it on, it becomes the current source")
     enabled = false
     setup.refresh(state: state)
     precondition(setup.phase == .idle)
@@ -182,7 +186,7 @@ enum SetupProperties {
       return .enabled
     }, resume: resume)
     await retry?.value
-    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready && selections == 3)
+    precondition(files.withLock { $0 } == 3 && resumed == 2 && requests == 2 && setup.phase == .ready && selections == 4)
     enabled = false
     for outcome in [InputMethodActivation.Outcome.notRegistered, .cancelled, .rejected, .enabled, .pending] {
       let failed = setup.start(retry: true, state: state, prepare: prepare, enable: { _, _ in outcome }, resume: resume)
@@ -200,7 +204,7 @@ enum SetupProperties {
       setup.refresh(state: { .ready })
       precondition(setup.reconcile(state: { .ready }) == nil && setup.phase == .reopening)
     }, resume: resume)?.value
-    precondition(reopened == 1 && setup.phase == .pending && setup.phase.canRetry && resumed == 2 && selections == 3)
+    precondition(reopened == 1 && setup.phase == .pending && setup.phase.canRetry && resumed == 2 && selections == 4)
     for (failure, reason) in [(ReleaseVerifier.rejected("test"), InputMethodSetup.Phase.Failure.package), (POSIXError(.EACCES) as NSError, .storage)] {
       await setup.start(retry: true, state: state, prepare: { throw failure },
                         enable: { _, _ in fatalError() }, resume: resume)?.value
@@ -247,7 +251,7 @@ enum SetupProperties {
     }, resume: resume)
     await next?.value
     await waiting?.value
-    precondition(setup.phase == .ready && resumed == 3 && selections == 4)
+    precondition(setup.phase == .ready && resumed == 3 && selections == 5)
     let saved: AppLanguage = L10n.shared.isEnglish ? .en : .zhHans
     defer { L10n.shared.apply(preference: saved) }
     for language: AppLanguage in [.zhHans, .en] {

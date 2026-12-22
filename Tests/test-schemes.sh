@@ -8,7 +8,7 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
-MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled
+MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" new-base new-ice new-bundled first-start
 assets="$(cd "$assets" && pwd -P)"
 
 # With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
@@ -75,6 +75,22 @@ swiftc -parse-as-library -lz -larchive \
   done
   echo "万象 deployed: $("$work/fuzzy" compiled before-run/user/build/wanxiang.schema.yaml new-base-run/user/build/wanxiang.schema.yaml)"
   rm -rf before-run
+)
+
+# V2-203-1: the full dictionary comes with the app and is compiled before the input method first
+# runs. Its first start compiles nothing and knows 机械迷城, which 万象 alone gets wrong.
+(
+  cd "$work/new"
+  mkdir first-start-run first-start-run/log
+  ln -s "$frameworks/../SharedSupport" first-start-run/shared
+  mv first-start first-start-run/user
+  cd first-start-run
+  stat -f '%N %m' user/build/*.bin > built
+  "$work/spelling" wanxiang 'jixiemicheng^机械迷城' 'xiaofeishu^小飞鼠' 'nihao^你好' 2>"$work/log/spelling" ||
+    { cat "$work/log/spelling" >&2; exit 1; }
+  # Only luna_pinyin's or a user's own files may be new.
+  stat -f '%N %m' $(cut -d ' ' -f1 built) | diff built -
+  echo "First start: the full dictionary, nothing left to compile"
 )
 
 # 拼音容错 and 模糊拼音 in the real 词库, with the rules Momonga writes. Each change gets its

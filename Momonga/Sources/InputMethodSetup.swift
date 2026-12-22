@@ -65,10 +65,10 @@ final class InputMethodSetup: ObservableObject {
     self.select = select
   }
 
-  /// Ready after a request or approval that was in flight: select 小飞鼠 so the user can
-  /// type at once. A source that was already on when setup started is left as it is.
-  private func becomeReady() {
-    let requested = busy || phase.waitingForApproval
+  /// Ready after the user asked for it or approved it: select 小飞鼠 so they can type at once,
+  /// also when macOS already had it on. Found ready by a mere refresh, it is left as it is.
+  private func becomeReady(asked: Bool = false) {
+    let requested = asked || busy || phase.waitingForApproval
     phase = .ready
     if requested { select() }
   }
@@ -116,6 +116,7 @@ final class InputMethodSetup: ObservableObject {
   @discardableResult
   func start(retry: Bool = false, state: @escaping @MainActor () -> State = { RimeConfigManager.shared.imkInstallState() },
              prepare: @escaping Prepare = { try InputMethodInstaller().prepare() },
+             dictionary: @escaping @MainActor (URL) async -> Void = { await WanxiangUpdateManager.shared.installBundledScheme(ime: $0) },
              enable: @escaping Enable = {
                await InputMethodSession.enable(at: $0, ask: { await InputMethodProbe.ask() }, onRequest: $1)
              },
@@ -127,7 +128,7 @@ final class InputMethodSetup: ObservableObject {
     attempt = nil
     previous?.cancel()
     if !phase.needsVerification, state() == .ready {
-      becomeReady()
+      becomeReady(asked: true)
       resume()
       return nil
     }
@@ -146,6 +147,9 @@ final class InputMethodSetup: ObservableObject {
             return try prepare()
           }
         }.value
+        try Task.checkCancellation()
+        // Before macOS can start the input method, so it never starts with the small built-in one.
+        await dictionary(ime)
         try Task.checkCancellation()
         phase = .registering
         var reminder: Task<Void, Never>?

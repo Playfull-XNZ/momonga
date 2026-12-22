@@ -19,8 +19,9 @@ enum PersonalDictionary {
   }
 
   /// Adds `personal` to the imports of a scheme's main dictionary.
-  static func integrated(_ source: String) throws -> String {
+  static func integrated(_ source: String, table: String = "personal") throws -> String {
     // Only the YAML header can contain imports. Never tokenize the dictionary body.
+    let names = [table, "'\(table)'", "\"\(table)\""]
     var rest = source[...]
     var header: Substring?
     var inList = false
@@ -45,7 +46,7 @@ enum PersonalDictionary {
         guard item.hasPrefix("- ") else { inList = false; continue }
         listIndent = line.prefix { $0 == " " }
         let name = item.dropFirst().trimmingCharacters(in: .whitespaces)
-        if ["personal", "'personal'", "\"personal\""].contains(name) { imported = true }
+        if names.contains(name) { imported = true }
       }
     }
     guard ended, let header else { throw CocoaError(.fileReadCorruptFile) }
@@ -55,17 +56,17 @@ enum PersonalDictionary {
     if value.isEmpty {
       if imported { return source }
       let newline = String(source[header.endIndex])
-      result.insert(contentsOf: newline + (listIndent ?? "  ") + "- personal", at: header.endIndex)
+      result.insert(contentsOf: newline + (listIndent ?? "  ") + "- " + table, at: header.endIndex)
     } else {
       guard value.first == "[", value.last == "]", let end = field.lastIndex(of: "]") else {
         throw CocoaError(.fileReadCorruptFile)
       }
       let items = value.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
       if items.split(separator: ",").contains(where: {
-        ["personal", "'personal'", "\"personal\""].contains($0.trimmingCharacters(in: .whitespaces))
+        names.contains($0.trimmingCharacters(in: .whitespaces))
       }) { return source }
       let separator = items.isEmpty || items.hasSuffix(",") ? "" : ", "
-      result.insert(contentsOf: separator + "personal", at: end)
+      result.insert(contentsOf: separator + table, at: end)
     }
     return result
   }

@@ -528,6 +528,62 @@ final class WanxiangUpdateManager: ObservableObject {
     return useScheme(.wanxiang, includeGrammar: false)
   }
 
+  /// Sets 万象 up from the app's own copy before the input method starts for the first time, so
+  /// the first word already comes from the full dictionary. Compiling takes a few seconds and is
+  /// done by the input method's `rime_deployer`, as Squirrel's installer does. If anything stands in
+  /// the way the folder stays as it was, and 万象 arrives the usual way once 小飞鼠 is enabled.
+  func installBundledScheme(ime: URL) async {
+    guard let archive = WanxiangInstall.bundledBase, !isBusy, !inputMethodRunning, activeScheme == nil,
+          !wanxiangInstalled, !iceInstalled, squirrelApp == nil else { return }
+    isCommitting = true
+    let root = rimeDir, asset = Self.wanxiangBase
+    let done = await RimeMutations.shared.run {
+      await Task.detached(priority: .userInitiated) {
+        (try? Self.installBundled(archive, asset: asset, ime: ime, root: root)) != nil
+      }.value
+    }
+    isCommitting = false
+    refreshLocalInfo()
+    guard done, pendingScheme == .wanxiang || pendingScheme == nil else { return }
+    if pendingScheme == .wanxiang { cancelSetup(.wanxiang) }
+    didApplySetup()
+  }
+
+  nonisolated static func installBundled(_ archive: URL, asset: RemoteAssetInfo, ime: URL, root: URL,
+                                         words: URL? = WanxiangInstall.bundledWords, manager: RimeConfigManager = .shared) throws {
+    let stage = try temporaryStage()
+    var keepStage = false
+    defer { if !keepStage { try? FileManager.default.removeItem(at: stage) } }
+    var install = WanxiangInstall(root: root, stage: stage)
+    install.selection = .wanxiang
+    install.words = words
+    try UpdateArchive.verify(archive, size: asset.sizeBytes, digest: asset.digest ?? "")
+    try install.prepare(.wanxiangSchema, download: archive, asset: asset)
+    var undo = WanxiangInstall.Rollback()
+    do {
+      _ = try install.commit(&undo, manager: manager)
+      let build = root.appendingPathComponent("build", isDirectory: true)
+      let contents = ime.appendingPathComponent("Contents", isDirectory: true)
+      let deployer = Process()
+      deployer.executableURL = contents.appendingPathComponent("MacOS/rime_deployer")
+      deployer.arguments = ["--build", root.path, contents.appendingPathComponent("SharedSupport").path, build.path]
+      deployer.currentDirectoryURL = stage
+      deployer.standardInput = FileHandle.nullDevice
+      deployer.standardOutput = FileHandle.nullDevice
+      deployer.standardError = FileHandle.nullDevice
+      try deployer.run()
+      let limit = DispatchWorkItem { deployer.terminate() }
+      DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: limit)
+      deployer.waitUntilExit()
+      limit.cancel()
+      guard deployer.terminationReason == .exit, deployer.terminationStatus == 0,
+            PinyinScheme.deployed(at: root) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
+    } catch {
+      do { try undo.restore() } catch let failure { keepStage = true; throw failure }
+      throw error
+    }
+  }
+
   /// Where a scheme stands. Choosing one doesn't install it: the download, the installation into
   /// the input method and switching to it each report their own state.
   struct SchemeProgress: Equatable {
@@ -1144,7 +1200,7 @@ final class WanxiangUpdateManager: ObservableObject {
     )
   }
 
-  private static func temporaryStage() throws -> URL {
+  private nonisolated static func temporaryStage() throws -> URL {
     let stage = FileManager.default.temporaryDirectory.appendingPathComponent("momonga-update-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     return stage
@@ -1185,6 +1241,14 @@ final class WanxiangUpdateManager: ObservableObject {
       throw Self.makeError(L("下载地址、文件大小或校验信息无效", "Invalid download URL, file size, or checksum"))
     }
     try Task.checkCancellation()
+    // The app brings this one along. The checks are the same as for a download.
+    if digest == WanxiangInstall.schemaDigest, let bundled = WanxiangInstall.bundledBase {
+      try await Task.detached {
+        try FileManager.default.copyItem(at: bundled, to: dest)
+        try UpdateArchive.verify(dest, size: expectedSize, digest: digest)
+      }.value
+      return await progress(expectedSize, expectedSize)
+    }
     final class CancelBox: @unchecked Sendable {
       let lock = NSLock()
       var task: URLSessionDownloadTask?

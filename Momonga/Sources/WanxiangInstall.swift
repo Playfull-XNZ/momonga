@@ -16,8 +16,16 @@ struct WanxiangInstall: Sendable {
   static let tables = Set(["abbrev", "cuoyin", "diming", "duoyin", "en", "jichu", "mingren", "mixed",
                            "t9_abbrev", "yiren", "zi"].map { $0 + ".dict.yaml" })
 
+  /// The base inside the app, so a new install needs no download.
+  static let bundledBase = Bundle.main.url(forResource: "rime-wanxiang-base", withExtension: "zip")
+  /// Whole words 万象 lacks, made by scripts/extra-words.py. The app brings its own copy.
+  static let wordsTable = "momonga_words"
+  static let wordsFile = wordsTable + ".dict.yaml"
+  static let bundledWords = Bundle.main.url(forResource: wordsTable, withExtension: "dict.yaml")
+
   let root: URL
   let stage: URL
+  var words = Self.bundledWords
   var files: [String: URL] = [:]
   var hasSchema = false
   var selection: PinyinScheme?
@@ -92,6 +100,12 @@ struct WanxiangInstall: Sendable {
         // The nightly channel owns existing tables. Schema updates only seed missing ones.
         if path.hasPrefix("dicts/"), files[path] != nil { continue }
         files[path] = dir.appendingPathComponent(path)
+      }
+      if let words {
+        let main = dir.appendingPathComponent("wanxiang.dict.yaml")
+        let text = try PersonalDictionary.integrated(String(contentsOf: main, encoding: .utf8), table: Self.wordsTable)
+        try text.write(to: main, atomically: true, encoding: .utf8)
+        files[Self.wordsFile] = words
       }
       hasSchema = true
     case .wanxiangGrammar:
@@ -396,6 +410,7 @@ struct WanxiangInstall: Sendable {
       case .wanxiang:
         try removeFile(grammarName)
         try removeFile(versionFile)
+        try removeFile(wordsFile)
         for path in coreFiles { try removeFile(path) }
         for table in tables { try removeFile("dicts/" + table) }
         let receipt = root.appendingPathComponent(schemaReceipt)

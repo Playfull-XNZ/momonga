@@ -71,6 +71,7 @@ final class RimeConfigManager: Sendable {
       await manager.freeShiftSpace()
       await manager.regenerateIceSchema()
       await manager.recomposeWanxiangSpelling()
+      await manager.addExtraWords()
     }
     #endif
     return manager
@@ -327,6 +328,23 @@ final class RimeConfigManager: Sendable {
             after != before
       else { return nil }
       do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
+  /// Gives a 万象 installed by an earlier version the extra words, or this version's copy of
+  /// them, and deploys them. nil: nothing to change.
+  @discardableResult
+  func addExtraWords(from bundled: URL? = WanxiangInstall.bundledWords) async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      let main = self.rimeDir.appendingPathComponent("wanxiang.dict.yaml")
+      let table = self.rimeDir.appendingPathComponent(WanxiangInstall.wordsFile)
+      guard self.isWanxiangInstalled(), let bundled, let words = try? Data(contentsOf: bundled),
+            let before = try? String(contentsOf: main, encoding: .utf8),
+            let after = try? PersonalDictionary.integrated(before, table: WanxiangInstall.wordsTable),
+            after != before || (try? Data(contentsOf: table)) != words
+      else { return nil }
+      do { return try await self.commit([main: Data(after.utf8), table: words]) ? .applied : .deferred }
       catch { return .failed }
     }
   }
