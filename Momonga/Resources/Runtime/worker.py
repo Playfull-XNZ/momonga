@@ -1,4 +1,4 @@
-import sys, json, os, contextlib, inspect, zlib
+import sys, json, os, contextlib, inspect, zlib, wave
 
 # Reserve a dedicated protocol stream on a duplicated stdout FD and redirect
 # POSIX FD 1 -> FD 2 so native C++/Metal/Rust library output cannot corrupt JSON framing.
@@ -43,24 +43,68 @@ def _clear_mlx_cache():
         except Exception:
             pass
 
+# MLX keeps the GPU buffers it frees for reuse, by default until they fill 95% of the GPU's working set
+# (11.25 GiB on a 16 GB Mac). Qwen3-ASR's decoder makes a new, slightly larger buffer for every token,
+# and the old ones are too small to be used again, so the cache grows through each reading until the
+# request is done. Measured with 1.7B 4-bit on a 16 GB Mac, the worker reached 5.3 GiB on English read
+# aloud, 6.2 GiB on 41.5 seconds of fast Chinese and 11.4 GiB on a piece whose reading looped. Without
+# the cache it stayed at 2.8-2.9 GiB in all three, with the same text. Readings took from 6% less to 6%
+# more time, and the piece that looped 20-36% less. Whisper keeps MLX's default: it wasn't measured.
+MLX_CACHE_LIMIT = 0
+
+def _limit_mlx_cache():
+    if mx is not None:
+        try:
+            mx.set_cache_limit(MLX_CACHE_LIMIT)
+        except AttributeError:
+            try:
+                mx.metal.set_cache_limit(MLX_CACHE_LIMIT)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
 def _loops(text):
     """True for the same few words over and over. Speech compresses to no less than half its size,
     even with words really repeated."""
     data = text.encode()
     return len(data) > 3 * len(zlib.compress(data))
 
+# A loop runs until the reading's token cap, 50 a second of audio by default: 40 to 60 seconds for
+# half a minute on an M4. The first reading stops at 30 a second, 64 at least. Speech read fast stays
+# below that in every language Qwen3-ASR knows: Greek came to 23 a second, Hindi to 21, the others to
+# 11 at most, and Chinese, Cantonese and English to 7. A reading that used up its cap is read again,
+# as a loop is, so faster speech still comes back whole.
+FIRST_TOKENS_PER_SECOND, FIRST_TOKENS_MIN = 30, 64
+_reading = {"counted": False, "full": False}
+
+def _first_cap(audio):
+    """The first reading's token cap, or None to keep the package's own."""
+    if not _reading["counted"]:
+        return None
+    try:
+        with wave.open(audio, "rb") as f:
+            seconds = f.getnframes() / f.getframerate()
+    except Exception:
+        return None
+    return max(FIRST_TOKENS_MIN, int(FIRST_TOKENS_PER_SECOND * seconds))
+
 def _hear(audio, **options):
     """Qwen's text for a recording. By default the package holds back every word of the last 100
     tokens. That drops the punctuation and swaps a repeated word for a homophone, more so in longer
     recordings. Without it the model now and then loops, and only then is the default used."""
-    for penalty in ({"repetition_penalty": 1.0}, {}):
-        res = model.transcribe(audio, **penalty, **options)
+    cap = _first_cap(audio)
+    first = {"repetition_penalty": 1.0, **({"max_tokens": cap} if cap else {})}
+    for settings in (first, {}):
+        _reading["full"] = False
+        res = model.transcribe(audio, **settings, **options)
         text = getattr(res, "text", str(res))
-        if not _loops(text):
+        why = "looped" if _loops(text) else "used its token cap" if _reading["full"] else ""
+        if not why:
             break
-        if penalty:
-            # The developer edition's log shows when the second try was used.
-            print("looped, trying again with the default penalty", file=sys.stderr, flush=True)
+        if settings:
+            # The developer edition's log shows when the second try was used, and why.
+            print(f"{why}, trying again with the default penalty", file=sys.stderr, flush=True)
     return text
 
 if family == "qwen3ASR":
@@ -70,7 +114,7 @@ if family == "qwen3ASR":
             import mlx.core as mx
             import mlx.nn as nn
             from qwen3_asr_mlx import Qwen3ASR
-            from qwen3_asr_mlx.config import ModelConfig, AudioEncoderConfig, TextDecoderConfig
+            from qwen3_asr_mlx.config import ModelConfig
             from qwen3_asr_mlx.encoder import AudioEncoder
             from qwen3_asr_mlx.decoder import TextDecoder
             from qwen3_asr_mlx.tokenizer import Tokenizer
@@ -93,13 +137,9 @@ if family == "qwen3ASR":
                             return self.embed_tokens.as_linear(h)
                         return h @ self.embed_tokens.weight.T
 
-                # The pinned 0.1.0 looks for the sizes at the top of config.json, but these models
-                # keep them in thinker_config. Its defaults are 1.7B's sizes, so 0.6B never loaded.
-                sizes = cfg_json.get("thinker_config", {})
-                config = ModelConfig(
-                    audio_encoder=AudioEncoderConfig.from_dict(sizes.get("audio_config", cfg_json)),
-                    text_decoder=TextDecoderConfig.from_dict(sizes.get("text_config", cfg_json)),
-                )
+                # These models keep their sizes in thinker_config. 0.1.0 read only the top of
+                # config.json and built 0.6B at 1.7B's sizes; 0.1.1 and later read thinker_config.
+                config = ModelConfig.from_pretrained(p)
                 raw = {}
                 for sf in sorted(p.glob("*.safetensors")):
                     raw.update(mx.load(str(sf)))
@@ -125,9 +165,24 @@ if family == "qwen3ASR":
                 model = Qwen3ASR(config, encoder, decoder, tokenizer)
             else:
                 model = Qwen3ASR.from_pretrained(model_path)
-            # The pinned qwen3-asr-mlx 0.1.0 has no `context`, and sending it failed every request.
-            # Decide once, so the personal words reach Qwen only through a parameter it names.
+            # qwen3-asr-mlx 0.1.0 had no `context`, and sending it failed every request (0.2.0 added
+            # it). Decide once, so the personal words reach Qwen only through a parameter it names.
             qwen_context = _names_keyword(model.transcribe, "context")
+        # Whether a reading used up its cap: the package's generate() returns at most max_tokens.
+        # Without this count the first reading keeps the package's cap, so nothing is cut short.
+        try:
+            import qwen3_asr_mlx.model as qwen_model
+            _generate = qwen_model.generate
+
+            def _counted(*args, **kwargs):
+                tokens = _generate(*args, **kwargs)
+                _reading["full"] = "max_tokens" in kwargs and len(tokens) >= kwargs["max_tokens"]
+                return tokens
+
+            qwen_model.generate = _counted
+            _reading["counted"] = True
+        except Exception:
+            pass
     except Exception as e:
         emit({"error": f"Failed to load local model: {e}"})
         sys.exit(1)
@@ -144,6 +199,8 @@ else:
     emit({"error": f"Unsupported local model type: {family}"})
     sys.exit(1)
 
+if family == "qwen3ASR":
+    _limit_mlx_cache()
 _clear_mlx_cache()
 emit({"ready": True})
 

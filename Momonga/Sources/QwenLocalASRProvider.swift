@@ -17,9 +17,10 @@ enum LocalMLXFamily: String, Codable, CaseIterable, Sendable {
 
   /// About what the family's runtime downloads the first time: uv, Python and the packages pinned
   /// in Runtime/<family>.txt. Settings add it to the model size before asking to download.
+  /// Qwen's figure is for macOS 26 and later, whose MLX Metal package is larger than macOS 15's.
   var runtimeDownloadBytes: Int64 {
     switch self {
-    case .qwen3ASR: return 90_000_000
+    case .qwen3ASR: return 140_000_000
     case .mlxWhisper: return 230_000_000
     }
   }
@@ -1120,6 +1121,115 @@ final class LocalASRWorker {
   deinit { stop() }
 }
 
+/// What local Qwen is told about the personal dictionary, and a check on what it says back.
+///
+/// Qwen3-ASR reads the words as a line of text before the audio. With 13 rare names and products
+/// in real-model tests, a short Chinese sentence fixed the most: lines past about 150 characters
+/// fixed fewer, and every word added a little time. Without speech (a tap, a breath, room noise)
+/// Qwen may read the line back instead of returning nothing, whatever its length.
+enum QwenVocabulary {
+  /// The whole line, lead and final 。 included.
+  static let maxCharacters = 150
+  static let lead = "以下是可能出现的词："
+  /// The model that is told every word, learned ones included. On 1.7B (4-bit and 8-bit) any line
+  /// cost punctuation in tests; only words the person entered or put right are worth that.
+  static let everyWordModel = "mlx-community/Qwen3-ASR-0.6B-4bit"
+
+  /// The words for `modelID`'s line: the hand-made ones, then the corrected ones (most recent
+  /// first), then, on 0.6B only, the ones learned from typing (most used first). On 1.7B the line
+  /// goes out only when there is a hand-made word besides the two defaults or a corrected word.
+  static func terms(for modelID: String, handMade: [String], corrected: [String], learned: [String]) -> [String] {
+    let every = modelID == everyWordModel
+    let defaults = Set(AppSettings.defaultPersonalTerms.map { $0.lowercased() })
+    guard every || !corrected.isEmpty || handMade.contains(where: { !defaults.contains($0.lowercased()) })
+    else { return [] }
+    return terms(handMade, then: corrected + (every ? learned : []))
+  }
+
+  /// The words that fit. Hand-made words go first, newest first: they are appended as they are
+  /// added, so the end of the list is what was taught most recently. The room left goes to `others`
+  /// in their order. A word too long for the room left is skipped, and later, shorter words can
+  /// still fit. Each word goes once; the line lists the hand-made words in dictionary order, then
+  /// the others.
+  static func terms(_ handMade: [String], then others: [String] = []) -> [String] {
+    var room = maxCharacters - lead.count - 1
+    var seen = Set<String>()
+    func fits(_ term: String) -> Bool {
+      let cost = term.count + (seen.isEmpty ? 0 : 1)
+      guard cost <= room, seen.insert(term.lowercased()).inserted else { return false }
+      room -= cost
+      return true
+    }
+    var own: [String] = []
+    for term in handMade.reversed() where fits(term) { own.append(term) }
+    var rest: [String] = []
+    for term in others where fits(term) { rest.append(term) }
+    return own.reversed() + rest
+  }
+
+  static func prompt(_ terms: [String]) -> String {
+    terms.isEmpty ? "" : lead + terms.joined(separator: "、") + "。"
+  }
+
+  /// Whether `text` may be the line read back rather than speech: it has the lead, a dictionary
+  /// word, or nothing but the line's own character pairs, or it is a few Latin words (Qwen's
+  /// "N." for 嗯) while the words are Chinese. Eight Chinese characters that the line doesn't
+  /// pair up are speech, so dictation that uses a word in a sentence is taken as it is.
+  static func mayEcho(_ text: String, terms: [String]) -> Bool {
+    let said = letters(text)
+    guard !said.isEmpty, !terms.isEmpty else { return false }
+    let flat = String(said)
+    if flat.contains(String(letters(lead))) { return true }
+    let line = letters(prompt(terms))
+    var pairs = Set<String>()
+    for i in line.indices.dropLast() { pairs.insert(String(line[i...i + 1])) }
+    func paired(_ i: Int) -> Bool {
+      (i > 0 && pairs.contains(String(said[i - 1...i])))
+        || (i + 1 < said.count && pairs.contains(String(said[i...i + 1])))
+    }
+    if said.indices.filter({ isHan(said[$0]) && !paired($0) }).count >= 8 { return false }
+    // Short Latin words like "AI" also occur inside other words; the pair check covers them.
+    if terms.contains(where: { term in
+      let word = letters(term)
+      return (word.contains(where: isHan) || word.count >= 4) && flat.contains(String(word))
+    }) { return true }
+    if said.count >= 2 && said.indices.allSatisfy(paired) { return true }
+    let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).count
+    return terms.contains { $0.contains(where: isHan) } && !said.contains(where: isHan) && words <= 3
+  }
+
+  /// Whether two readings of one recording sound alike: compared as unaccented pinyin and Latin
+  /// letters, at most 40% apart. 邝翊珩 and 况一恒 are alike; a word list and "" are not.
+  static func soundAlike(_ a: String, _ b: String) -> Bool {
+    let x = sound(a), y = sound(b)
+    guard !x.isEmpty || !y.isEmpty else { return true }
+    guard !x.isEmpty, !y.isEmpty else { return false }
+    var row = Array(0...y.count)
+    for i in 1...x.count {
+      var diagonal = row[0]
+      row[0] = i
+      for j in 1...y.count {
+        let above = row[j]
+        row[j] = min(row[j] + 1, row[j - 1] + 1, diagonal + (x[i - 1] == y[j - 1] ? 0 : 1))
+        diagonal = above
+      }
+    }
+    return Double(row[y.count]) <= 0.4 * Double(max(x.count, y.count))
+  }
+
+  private static func isHan(_ c: Character) -> Bool { c.unicodeScalars.contains { $0.properties.isIdeographic } }
+
+  private static func letters(_ text: String) -> [Character] {
+    text.lowercased().filter { $0.isLetter || $0.isNumber }.map { $0 }
+  }
+
+  private static func sound(_ text: String) -> [Character] {
+    let latin = text.applyingTransform(.toLatin, reverse: false) ?? text
+    let plain = latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin
+    return plain.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.map { $0 }
+  }
+}
+
 final class QwenMLXWorkerManager: @unchecked Sendable {
   static let shared = QwenMLXWorkerManager()
 
@@ -1211,16 +1321,35 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
       throw error
     }
 
-    let terms = settings.hintTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
-    let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
+    let qwenTerms = family == .qwen3ASR
+      ? QwenVocabulary.terms(for: id, handMade: settings.dictationTerms(),
+                             corrected: CorrectedWords.hints, learned: LearnedTerms.hints)
+      : []
+    if family == .qwen3ASR { devLog("worker", "personal words \(qwenTerms.count)") }
+    let context = family == .qwen3ASR
+      ? QwenVocabulary.prompt(qwenTerms)
+      : settings.hintTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
 
     return try await transcribeInstalled(wavURL: wavURL, model: model, path: path, python: python, family: family,
-                                         context: context, request: request)
+                                         context: context, terms: qwenTerms, request: request)
   }
 
+  /// One recording through `worker`. `terms` are the Qwen words that `context` names. When Qwen's
+  /// text may be the words read back, the recording is read once more without them, and the second
+  /// reading wins unless both sound alike (then the first keeps the dictionary's spelling).
+  static func read(_ wavURL: URL, with worker: LocalASRWorker, context: String, terms: [String],
+                   request: LocalASRRequest) throws -> String {
+    guard !terms.isEmpty else { return try worker.transcribe(wavURL, context: context, request: request) }
+    let text = try worker.transcribe(wavURL, context: context, request: request)
+    guard QwenVocabulary.mayEcho(text, terms: terms) else { return text }
+    let plain = try worker.transcribe(wavURL, context: "", request: request)
+    return QwenVocabulary.soundAlike(text, plain) ? text : plain
+  }
+
+  /// `terms` are the Qwen words `context` names; see `read`.
   private func transcribeInstalled(
     wavURL: URL, model: LocalASRModel, path: String, python: String, family: LocalMLXFamily,
-    context: String, request: LocalASRRequest,
+    context: String, terms: [String] = [], request: LocalASRRequest,
     script: @escaping @Sendable () throws -> URL = { try LocalASRRuntime.resource("worker.py") }
   ) async throws -> String {
     let requestID = ObjectIdentifier(request)
@@ -1276,7 +1405,8 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
           }
           guard let worker = self.worker else { throw LocalASRWorker.exited }
           let requestStarted = Date()
-          let text = try worker.transcribe(wavURL, context: context, request: request)
+          let text = try Self.read(wavURL, with: worker, context: context,
+                                   terms: family == .qwen3ASR ? terms : [], request: request)
           devLog("worker", "request \(Int(Date().timeIntervalSince(requestStarted) * 1000))ms memory=\(Self.footprintMB(worker.processHandle.processIdentifier))MB")
           self.armIdleTimer()
           cont.resume(returning: text)
@@ -1359,6 +1489,40 @@ enum SpeechPieces {
     }
     let quiet = (0...(energy.count - 10)).min { energy[$0..<$0 + 10].reduce(0, +) < energy[$1..<$1 + 10].reduce(0, +) }!
     return start + (quiet + 5) * frame
+  }
+
+  /// Whether to keep the text heard in a piece. In a quiet room (silence, hiss, a fan, breathing)
+  /// Qwen3-ASR now and then writes a word such as "I." or "The.". In the test no tenth of a second
+  /// of those pieces reached `AudioLevel.voice`, while the softest speech, a short 「嗯」, rose above
+  /// it for three tenths of a second. So up to three words from such a piece are dropped.
+  static func keeps(_ text: String, heardIn pcm: Data) -> Bool {
+    words(in: text) > 3 || heardVoice(pcm)
+  }
+
+  /// Whether some tenth of a second of `pcm` is louder than `AudioLevel.voice`.
+  static func heardVoice(_ pcm: Data) -> Bool {
+    let tenth = second / 10
+    return stride(from: pcm.startIndex, to: pcm.endIndex - tenth + 1, by: tenth).contains { offset in
+      AudioLevel.of(int16PCM: pcm[offset..<offset + tenth]) > AudioLevel.voice
+    }
+  }
+
+  /// Latin words and numbers count one each, and so does every Chinese character.
+  static func words(in text: String) -> Int {
+    var count = 0
+    var inWord = false
+    for c in text {
+      if c.unicodeScalars.contains(where: { $0.properties.isIdeographic }) {
+        count += 1
+        inWord = false
+      } else if c.isLetter || c.isNumber {
+        if !inWord { count += 1 }
+        inWord = true
+      } else {
+        inWord = false
+      }
+    }
+    return count
   }
 
   /// Recognizes the pieces in order and joins their text. After each piece but the last, `report`
@@ -1461,7 +1625,7 @@ final class QwenLocalASRSession: ASRSession, @unchecked Sendable {
     if lock.withLock({ cancelled }) || Task.isCancelled {
       throw CancellationError()
     }
-    return text
+    return SpeechPieces.keeps(text, heardIn: pcm) ? text : ""
   }
 
   func cancel() {

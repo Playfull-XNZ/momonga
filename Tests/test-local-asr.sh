@@ -16,7 +16,7 @@ for lock in ['qwen3ASR.txt', 'mlxWhisper.txt']:
     assert items and all(re.fullmatch(r'[a-z0-9-]+==[a-z0-9.]+(?: +--hash=sha256:[0-9a-f]{64})+', line) for line in items)
 PY
 cat > "$root/fixture.py" <<'PY'
-import json, signal, sys, time
+import json, os, signal, sys, time
 scenario = sys.argv[1]
 def block():
     if sys.argv[1].startswith('/'):
@@ -41,11 +41,23 @@ for line in sys.stdin:
     if scenario == 'keys':
         print(json.dumps({"text": " ".join(sorted(json.loads(line)))}), flush=True)
         continue
+    if scenario.startswith('vocabulary-'):
+        # Answers the way Qwen read a test recording with the personal words and without them,
+        # and logs each request's words next to the model folder.
+        context = json.loads(line)["context"]
+        with open(os.path.join(os.path.dirname(sys.argv[1]), scenario + '.requests'), 'a', encoding='utf-8') as log:
+            log.write(json.dumps(context, ensure_ascii=False) + '\n')
+        heard = {'vocabulary-echo': (context, ''),
+                 'vocabulary-homophone': ('请邝翊珩来会议室。', '请况一恒来会议室。'),
+                 'vocabulary-short': ('Nuvolink.', 'Newvelink.'),
+                 'vocabulary-sentence': ('下午三点请邝翊珩来会议室，一起过一下预算。', 'read twice')}[scenario]
+        print(json.dumps({"text": heard[0] if context else heard[1]}), flush=True)
+        continue
     print(json.dumps({"text": scenario if scenario.startswith("replacement-") else "ready"}), flush=True)
 PY
 "$python" -I -S Tests/WorkerProperties.py "$root"
 cat Momonga/Sources/QwenLocalASRProvider.swift Tests/LocalModelProperties.swift > "$root/Local.swift"
-swiftc -D MOMONGA_TESTS -larchive -lz "$root/Local.swift" Tests/AppleSpeechFixture.swift Momonga/Sources/AppleLocalASRProvider.swift Momonga/Sources/{Download,Mirror,UpdateArchive,ASRProvider,L10n,Models,HotKeySpec,KeychainStore,ServiceEndpoint,DeveloperArchive,ReleaseVerifier}.swift Tests/test-local-asr.swift -o "$root/test"
+swiftc -D MOMONGA_TESTS -larchive -lz "$root/Local.swift" Tests/AppleSpeechFixture.swift Momonga/Sources/AppleLocalASRProvider.swift Momonga/Sources/{Download,Mirror,UpdateArchive,ASRProvider,L10n,Models,HotKeySpec,KeychainStore,ServiceEndpoint,DeveloperArchive,ReleaseVerifier,AudioLevel}.swift Tests/test-local-asr.swift -o "$root/test"
 "$root/test" "$root" "$python"
 # Keep production manifest validation above. A fresh process reads the small
 # fixture manifest from this disposable bundle, with the real IDs and revisions.
