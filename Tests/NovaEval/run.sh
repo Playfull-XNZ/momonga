@@ -50,6 +50,8 @@
 #                         answers the setup already has: each of eval0..eval3 has a quarter of
 #                         every domain
 #   NOVA_EVAL_LIMIT       only the first N sentences (of each quarter)
+#   NOVA_EVAL_SAMPLE      only every Nth sentence, counted over the whole set, so every domain keeps
+#                         its share; with NOVA_EVAL_EVERY at the same N, the timing types them all
 #   NOVA_EVAL_EVERY       also time every Nth sentence the way the input method types (default 8,
 #                         0: off)
 #   NOVA_EVAL_TIMING_ONLY=1  only time again, keeping the setup's answers
@@ -168,7 +170,7 @@ main() {
   for testset in "${sets[@]}"; do
     [[ $testset == nova-eval || $testset == long ]] || { echo "Unknown set $testset (nova-eval or long)" >&2; exit 2; }
   done
-  jobs="${NOVA_EVAL_JOBS:-2}" limit="${NOVA_EVAL_LIMIT:-0}" every="${NOVA_EVAL_EVERY:-8}"
+  jobs="${NOVA_EVAL_JOBS:-2}" limit="${NOVA_EVAL_LIMIT:-0}" every="${NOVA_EVAL_EVERY:-8}" sample="${NOVA_EVAL_SAMPLE:-0}"
   splits="${NOVA_EVAL_SPLITS:-}" timing_only="${NOVA_EVAL_TIMING_ONLY:-0}"
   mkdir -p "${NOVA_EVAL_DIST:-dist/nova-eval}"
   dist_root="$(cd "${NOVA_EVAL_DIST:-dist/nova-eval}" && pwd -P)"
@@ -352,7 +354,7 @@ YAML
         for chunk in "${chunks[@]}"; do
           with_heavy_lock "${harness[@]}" replay --bin "$work/rime_replay" --root "$work/roots/$root" \
             --shared "$shared" --data "$data" --work "$work/run-$setup" --out "$dist/$setup" --jobs "$jobs" \
-            --limit "$limit" --splits "$chunk" --title "$title" --note "$setup_note" -- "${options[@]}"
+            --limit "$limit" --sample "$sample" --splits "$chunk" --title "$title" --note "$setup_note" -- "${options[@]}"
           rm -rf "$work/run-$setup"
         done
         python3 -I -B "$nova/nova_eval/score.py" --data "$data" "$dist/$setup/out.tsv" > "$dist/$setup/score.txt"

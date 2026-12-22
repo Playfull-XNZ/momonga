@@ -2,12 +2,13 @@
 """The parallel replay, the timing and the report of Tests/NovaEval/run.sh.
 
   harness.py replay --bin B --root R --shared S --data D --work W --out O --jobs N --limit L
-                    [--splits "eval0 ..."] --title T --note NOTE -- REPLAY_OPTIONS...
+                    [--sample N] [--splits "eval0 ..."] --title T --note NOTE -- REPLAY_OPTIONS...
       Types D's sentences with nova-eval's rime_replay B in N processes at once, each in its own
       copy of the deployed Rime folder R, and writes O/out.tsv (id<TAB>first candidate, for
       nova-eval's scorer), O/times.tsv (id<TAB>seconds since the previous answer<TAB>1 for a
-      process's first answer, which includes its start) and O/meta.json. With --splits, only
-      those values of D's split column, added to the answers O already has.
+      process's first answer, which includes its start) and O/meta.json. With --sample, only every
+      Nth sentence of D, counted over all of D as timing counts. With --splits, only those values of
+      D's split column, added to the answers O already has.
   harness.py timing --bin T --user U --shared S --schema X --keys K --data D --out O --work W
                     --every N [--splits "eval0 ..."] [--context-prop P]
       Types every Nth sentence of D (counted over all of D) that O/out.tsv has an answer for, of
@@ -68,6 +69,8 @@ def replay(a):
         lines = f.read().split("\n")
     header, rows = lines[0], [line for line in lines[1:] if line]
     order = [row.split("\t", 1)[0] for row in rows]
+    if a.sample > 1:
+        rows = rows[::a.sample]
     if a.splits:
         column, wanted = header.split("\t").index("split"), set(a.splits.split())
         rows = [row for row in rows if row.split("\t")[column] in wanted]
@@ -158,7 +161,7 @@ def replay(a):
              "times.tsv": {sid: f"{sid}\t{answers[sid][1]:.4f}\t{int(answers[sid][2])}\n" for sid in ids}}
     for name, new in lines.items():
         merge_lines(order, os.path.join(a.out, name), new, keep=earlier is not None)
-    part = {"splits": a.splits or "all", "sentences": len(ids), "jobs": jobs, "note": a.note,
+    part = {"splits": a.splits or "all", "sample": max(a.sample, 1), "sentences": len(ids), "jobs": jobs, "note": a.note,
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
             "wall_seconds": round(wall, 1), "load": [round(load, 1), round(os.getloadavg()[0], 1)]}
     parts = (earlier.get("parts", []) if earlier else []) + [part]
@@ -167,6 +170,9 @@ def replay(a):
     meta = {"title": a.title, "note": a.note, "options": options, "jobs": jobs, "sentences": typed,
             "started": parts[0]["started"], "wall_seconds": round(sum(p["wall_seconds"] for p in parts), 1),
             "load": [x for p in parts for x in p["load"]], "librime_errors": sum(errors.values()), "parts": parts}
+    samples = {p.get("sample", 1) for p in parts}
+    if samples != {1}:
+        meta["sample"] = samples.pop() if len(samples) == 1 else "mixed"
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
     print(f"{len(ids)} sentences in {wall:.0f} s with {jobs} processes; {typed} typed in all")
@@ -410,6 +416,10 @@ def report(a):
         load = m.get("load")
         load = f"load {min(load):.1f}–{max(load):.1f}" if load else "load not recorded"
         parts = f" in {len(m['parts'])} parts" if len(m.get("parts", [])) > 1 else ""
+        if m.get("sample") == "mixed":
+            parts += ", sampled unevenly"
+        elif m.get("sample"):
+            parts += f", 1 in {m['sample']} of the set"
         note = f"; {m['note']}" if m.get("note") else ""
         out.append(f"- {s['name']}: {' '.join(m['options'])}; {m['sentences']} sentences{parts}, {m['jobs']} processes, "
                    f"{m['wall_seconds']:.0f} s from {m['started']}, {load}; "
@@ -429,6 +439,7 @@ def main():
         p.add_argument("--" + name, required=True)
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--sample", type=int, default=0)
     p.add_argument("--splits", default="")
     p.add_argument("options", nargs=argparse.REMAINDER)
     p.set_defaults(run=replay)
