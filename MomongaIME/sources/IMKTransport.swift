@@ -80,6 +80,17 @@ struct IMKRequest: Codable {
   }
 }
 
+/// A piece of a dictation that the person replaced by typing: what was heard, what they typed
+/// instead, and up to four characters of what stands before and after it now.
+struct IMKCorrection: Codable, Equatable {
+  var heard, typed, before, after: String
+
+  static let limit = 20
+  var bounded: Bool {
+    (1...32).contains(heard.count) && (1...32).contains(typed.count) && before.count <= 4 && after.count <= 4
+  }
+}
+
 struct IMKReply: Codable {
   var ok = true
   var reason = ""
@@ -90,9 +101,18 @@ struct IMKReply: Codable {
   var context: String? = nil
   static let contextLimit = 150
 
+  /// What the person corrected after earlier dictations, for the companion's hints.
+  var corrections: [IMKCorrection]? = nil
+
   /// The context, or nil when it is longer than any the input method sends.
   var boundedContext: String? {
     context.flatMap { $0.isEmpty || $0.count > Self.contextLimit ? nil : $0 }
+  }
+
+  /// The corrections, or none when there are more or longer ones than the input method sends.
+  var boundedCorrections: [IMKCorrection] {
+    guard let corrections, corrections.count <= IMKCorrection.limit, corrections.allSatisfy(\.bounded) else { return [] }
+    return corrections
   }
 
   static func failure(_ reason: String, detail: String? = nil) -> Self {

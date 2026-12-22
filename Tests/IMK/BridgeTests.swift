@@ -9,6 +9,8 @@ final class SquirrelInputController {
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
   var inserted: [String] = []
   var textBeforeCursor: String?
+  var corrections: [IMKCorrection] = []
+  func takeDictationCorrections() -> [IMKCorrection] { defer { corrections = [] }; return corrections }
   var preview = ""
   var rangeBefore = NSRange(location: 0, length: 0)
   var dictationMarkedRange: NSRange {
@@ -145,6 +147,7 @@ struct BridgeTests {
     let server = SquirrelDictationBridge()
     let controller = SquirrelInputController()
     controller.textBeforeCursor = "前面的字"
+    controller.corrections = [IMKCorrection(heard: "后", typed: "候", before: "这个", after: "选")]
     let recycled = SquirrelInputController()
     // Named steps the client requests by file. Each runs once on the main queue.
     var steps: [String: () -> Void] = [:]
@@ -701,7 +704,8 @@ struct BridgeTests {
     case "secure-held-elsewhere":
       let prepared = try prepare(id)
       precondition(prepared.ok, "prepare while another app holds Secure Input: \(prepared)")
-      precondition(prepared.context == nil, "context while Secure Input is on: \(prepared)")
+      // Secure Input held by another app hides nothing; without a served client it would block.
+      precondition(prepared.context == "前面的字", "context while another app holds Secure Input: \(prepared)")
       let reply = try commit(id, "final")
       precondition(reply.ok && reply.reason == "inserted", "commit while another app holds Secure Input: \(reply)")
       // Without a client served by the input method, the system flag decides.
@@ -870,6 +874,8 @@ struct BridgeTests {
       precondition(result.ok, "prepare failed for \(scenario): \(result)")
       // The field's text before the cursor comes with the prepare reply.
       precondition(scenario != "normal" || result.boundedContext == "前面的字", "context: \(result)")
+      // So do the corrections made after earlier dictations, once.
+      precondition(scenario != "normal" || result.boundedCorrections.map(\.typed) == ["候"], "corrections: \(result)")
       if scenario.hasPrefix("manual-abc-") {
         selectABCManually()
         if scenario == "manual-abc-before-restore" {

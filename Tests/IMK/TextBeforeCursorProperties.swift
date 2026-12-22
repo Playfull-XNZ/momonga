@@ -9,13 +9,15 @@ final class FakeDocument {
   /// nil: answers truthfully. Otherwise what the app answers instead.
   var readable = true
   var answer: ((NSRange) -> String?)?
+  /// Characters selected before the cursor: the next insert or Backspace replaces them.
+  var selected = 0
 
   init(_ text: String = "", bundle: String = "com.example.editor", readable: Bool = true) {
     left = text
     self.readable = readable
     field.bundle = bundle
     field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
-    field.onInsert = { [unowned self] text, _ in self.left += text as! String; self.sync() }
+    field.onInsert = { [unowned self] text, _ in self.dropSelection(); self.left += text as! String; self.sync() }
     field.readback = { [unowned self] range in
       if let answer = self.answer { return answer(range) }
       let all = (self.left + self.right) as NSString
@@ -26,10 +28,25 @@ final class FakeDocument {
   }
 
   func sync() {
-    field.selection = readable ? NSRange(location: left.utf16.count, length: 0) : NSRange(location: NSNotFound, length: 0)
+    let width = String(left.suffix(selected)).utf16.count
+    field.selection = readable ? NSRange(location: left.utf16.count - width, length: width) : NSRange(location: NSNotFound, length: 0)
+    field.documentLength = readable ? (left + right).utf16.count : NSNotFound
+  }
+
+  /// Select the `count` characters before character `offset`, as a drag with the mouse does.
+  func select(_ count: Int, endingAt offset: Int) {
+    move(to: offset)
+    selected = count
+    sync()
+  }
+
+  private func dropSelection() {
+    left = String(left.dropLast(selected))
+    selected = 0
   }
 
   func move(to offset: Int) {
+    selected = 0
     let all = left + right
     let i = all.index(all.startIndex, offsetBy: min(offset, all.count))
     left = String(all[..<i]); right = String(all[i...])
@@ -47,7 +64,7 @@ final class FakeDocument {
     case _ where mods == .command && value == "a": move(to: 0)
     case kVK_Delete where mods == .option || mods == .command: left = String(left.dropLast(3))
     case kVK_LeftArrow where !mods.isEmpty || flags.contains(.shift): move(to: 0)
-    case kVK_Delete: if !left.isEmpty { left.removeLast() }
+    case kVK_Delete: if selected > 0 { dropSelection() } else if !left.isEmpty { left.removeLast() }
     case kVK_ForwardDelete: if !right.isEmpty { right.removeFirst() }
     case kVK_Return: left += "\n"
     case kVK_LeftArrow: if let c = left.popLast() { right.insert(c, at: right.startIndex) }
@@ -56,7 +73,7 @@ final class FakeDocument {
     case kVK_DownArrow, kVK_End: move(to: Int.max)
     case kVK_Tab: left += "\t"
     case kVK_Escape: break
-    default: if mods.isEmpty { left += value }
+    default: if mods.isEmpty { dropSelection(); left += value }
     }
   }
 }
@@ -213,22 +230,29 @@ extension SquirrelInputController {
     precondition(c.kept.isEmpty)
     context.idleLimit = 60
 
-    // Secure input before, during and after: nothing read, nothing kept, cleared at once.
+    // Secure input already on when the field became active belongs to another app (a password
+    // manager left open): it changes nothing.
     IMKTestEnvironment.secure = true
     var asked = 0
     (d, c) = field("密码框旁边的字")
-    d.field.hook = { if $0 == "readback" || $0 == "selected" { asked += 1 } }
     settle()
+    precondition(c.kept == "密码框旁边的字")
+    c.commitWord(d)
+    precondition(c.kept == "密码框旁边的字一")
+    // Once it went off, it decides: on again, nothing read, nothing kept, cleared at once.
+    IMKTestEnvironment.secure = false
+    precondition(!c.kept.isEmpty)
+    IMKTestEnvironment.secure = true
+    precondition(c.kept.isEmpty && context.text.isEmpty)
+    d.field.hook = { if $0 == "readback" || $0 == "selected" { asked += 1 } }
+    context.clicked(); settle()
     c.commitWord(d); settle()
     precondition(c.kept.isEmpty && asked == 0)
     IMKTestEnvironment.secure = false
     c.commitWord(d)
     precondition(c.kept == "一")
     settle()
-    precondition(c.kept == "密码框旁边的字一一" && asked > 0)
-    IMKTestEnvironment.secure = true
-    precondition(c.kept.isEmpty && context.text.isEmpty)
-    IMKTestEnvironment.secure = false
+    precondition(c.kept == "密码框旁边的字一一一" && asked > 0)
     c.commitWord(d)
     IMKTestEnvironment.secure = true
     sharedRimeAPI.set_option(c.session, "ascii_mode", true)
@@ -407,5 +431,161 @@ extension SquirrelInputController {
     precondition(calls == 0, "\(calls) client queries while a key was handled")
     precondition(reads > 0)
     precondition(scheme == "momonga_ice" ? handed == 0 && property().isEmpty : handed == 60)
+  }
+}
+
+extension SquirrelInputController {
+  private func typeWord(_ doc: FakeDocument, _ letters: String) {
+    for l in letters { precondition(press(doc, String(l))) }
+    precondition(press(doc, " ", code: kVK_Space) && !hasActiveComposition)
+  }
+
+  private func dictate(_ text: String) {
+    guard case .sent = insertDictationText(text, policy: .standard, beginWrite: { _ in true }, allowed: { true }) else {
+      preconditionFailure("dictation not sent")
+    }
+  }
+
+  /// What a person fixes by typing after a dictation comes back with the next prepare reply.
+  static func checkDictationCorrections(_ panel: SquirrelPanel) {
+    let saved = TextBeforeCursor.shared
+    defer { TextBeforeCursor.shared = saved; IMKTestEnvironment.secure = false }
+    var open: [(FakeDocument, SquirrelInputController)] = []
+    defer { for (d, c) in open { c.deactivateServer(d.field) } }
+    func field(_ text: String = "", readable: Bool = true, fresh: Bool = true) -> (FakeDocument, SquirrelInputController) {
+      for (d, c) in open { c.deactivateServer(d.field) }
+      if fresh {
+        TextBeforeCursor.shared = TextBeforeCursor()
+        context.quiet = 0.01
+        context.corrections.quiet = 0.01
+      }
+      let d = FakeDocument(text, readable: readable)
+      let c = Self.open(d)
+      open = [(d, c)]
+      return (d, c)
+    }
+    func piece(_ heard: String, _ typed: String, _ before: String, _ after: String) -> IMKCorrection {
+      IMKCorrection(heard: heard, typed: typed, before: before, after: after)
+    }
+    let heard = "明天早上我们一起去公丁散步"
+    let fixed = [piece("丁", "园", "一起去公", "散步")]
+    /// Select 丁 with the mouse and type 园 over it.
+    func selectAndRetype(_ d: FakeDocument, _ c: SquirrelInputController, at index: Int = 11, start: Int = 0) {
+      d.select(1, endingAt: start + index)
+      context.clicked()
+      c.typeWord(d, "yuan")
+    }
+
+    // Select and retype, then leave the field.
+    var (d, c) = field()
+    c.dictate(heard); settle()
+    selectAndRetype(d, c)
+    precondition(d.left + d.right == "明天早上我们一起去公园散步")
+    c.deactivateServer(d.field)
+    precondition(c.takeDictationCorrections() == fixed)
+    precondition(c.takeDictationCorrections().isEmpty)
+
+    // The same, finished by the next dictation's prepare instead, after text that came before.
+    (d, c) = field("前面已有的字。")
+    c.dictate(heard); settle()
+    selectAndRetype(d, c, start: 7)
+    precondition(c.takeDictationCorrections() == fixed)
+
+    // Backspace from the end and typing, in an app that gives text back and in one that doesn't.
+    for readable in [true, false] {
+      (d, c) = field(readable: readable)
+      c.dictate("我们去公丁"); settle()
+      precondition(!c.press(d, "\u{7f}", code: kVK_Delete))
+      c.typeWord(d, "yuan")
+      // Going on after the fix is no correction.
+      c.typeWord(d, "san"); c.typeWord(d, "bu")
+      precondition(d.left == "我们去公园散步")
+      precondition(c.takeDictationCorrections() == [piece("丁", "园", "我们去公", readable ? "散步" : "散步")], "readable \(readable)")
+    }
+
+    // Two fixes in one sentence.
+    (d, c) = field()
+    c.dictate("明天早丁我们一起去公丁散步"); settle()
+    d.select(1, endingAt: 4); context.clicked(); c.typeWord(d, "shang")
+    selectAndRetype(d, c)
+    precondition(c.takeDictationCorrections() == [piece("丁", "上", "明天早", "我们一起"), piece("丁", "园", "一起去公", "散步")])
+
+    // Rewriting: more than a third changed, or more than three places.
+    (d, c) = field()
+    c.dictate(heard); settle()
+    d.select(6, endingAt: 12); context.clicked(); c.typeWord(d, "yuan")
+    precondition(c.takeDictationCorrections().isEmpty)
+    (d, c) = field()
+    c.dictate("丁明丁天丁早丁上丁我们一起去公园散步然后回家吃饭"); settle()
+    for i in [1, 3, 5, 7] { d.select(1, endingAt: i); context.clicked(); c.typeWord(d, "xu") }
+    precondition(c.takeDictationCorrections().isEmpty)
+
+    // Pasted text, undo, another dictation and an edit the app made itself never count.
+    for spoil in ["paste", "undo", "menu", "dictation"] {
+      (d, c) = field()
+      c.dictate(heard); settle()
+      switch spoil {
+      case "paste": precondition(!c.press(d, "v", flags: .command)); selectAndRetype(d, c)
+      case "undo": selectAndRetype(d, c); precondition(!c.press(d, "z", flags: .command))
+      case "menu": d.select(1, endingAt: 11); d.left = String(d.left.dropLast()) + "园"; d.selected = 0; d.sync(); context.clicked()
+      default: d.select(1, endingAt: 11); context.clicked(); c.dictate("园")
+      }
+      precondition(c.takeDictationCorrections().isEmpty, spoil)
+    }
+
+    // Another field and back: only until the field is left.
+    (d, c) = field()
+    c.dictate(heard); settle()
+    let first = d
+    (d, c) = field(fresh: false)
+    c.typeWord(d, "xu")
+    first.field.selection = NSRange(location: first.left.utf16.count, length: 0)
+    c.deactivateServer(d.field)
+    let back = Self.open(first)
+    open = [(first, back)]
+    selectAndRetype(first, back)
+    precondition(back.takeDictationCorrections().isEmpty)
+
+    // An app that gives nothing back: a fix in the middle can't be known.
+    (d, c) = field(readable: false)
+    c.dictate(heard); settle()
+    selectAndRetype(d, c)
+    precondition(c.takeDictationCorrections().isEmpty)
+
+    // Two minutes: what happens later isn't followed.
+    (d, c) = field()
+    context.corrections.window = 0.05
+    c.dictate(heard)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    selectAndRetype(d, c)
+    precondition(c.takeDictationCorrections().isEmpty)
+
+    // Secure input at the dictation, during the fix, at the end, and with a piece waiting.
+    for moment in ["dictation", "fix", "end", "waiting"] {
+      (d, c) = field()
+      IMKTestEnvironment.secure = moment == "dictation"
+      c.dictate(heard); settle()
+      IMKTestEnvironment.secure = false
+      d.select(1, endingAt: 11); context.clicked()
+      IMKTestEnvironment.secure = moment == "fix"
+      c.typeWord(d, "yuan")
+      IMKTestEnvironment.secure = false
+      if moment == "waiting" {
+        c.deactivateServer(d.field); c.activateServer(d.field)
+        IMKTestEnvironment.secure = true
+        precondition(!c.press(d, "\u{F700}", code: kVK_UpArrow))
+        IMKTestEnvironment.secure = false
+      }
+      IMKTestEnvironment.secure = moment == "end"
+      precondition(c.takeDictationCorrections().isEmpty, moment)
+      IMKTestEnvironment.secure = false
+    }
+    // Without secure input the same steps give the piece.
+    (d, c) = field()
+    c.dictate(heard); settle()
+    selectAndRetype(d, c)
+    c.deactivateServer(d.field); c.activateServer(d.field)
+    precondition(c.takeDictationCorrections() == fixed)
+    print("Dictation corrections: select and retype, Backspace from the end, two fixes, rewriting, paste, undo, other field, unreadable app, two minutes and secure input passed")
   }
 }
