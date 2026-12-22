@@ -77,6 +77,8 @@ final class HUDViewModel: ObservableObject {
   /// The failure card that opens the setting that fixes it when clicked. Other failure cards let clicks through.
   var clickableError: UUID?
   var onErrorClick: ((UUID) -> Void)?
+  /// The card whose recording was kept, with 「再试一次」.
+  @Published var retriesRecognition: UUID?
 }
 
 // MARK: - Waveform model (display-synced, frame-rate independent smoothing)
@@ -212,6 +214,12 @@ final class DictationHUDPanel {
     present(.polishing(label: label), placement: placement)
   }
 
+  /// Changes the label of the bubble that is working, such as how far a new try has come.
+  func updatePolishing(label: String?) {
+    guard case .polishing(let current) = viewModel.state, current != label else { return }
+    viewModel.state = .polishing(label: label)
+  }
+
   func showDelivered(_ text: String, placement: HUDScreenPlacement) {
     ignoresMouseEvents = false
     viewModel.fallbackCardSize = .zero
@@ -227,14 +235,16 @@ final class DictationHUDPanel {
     isError: Bool = false,
     clickable: Bool = false,
     canRetryInsert: Bool = false,
+    retriesRecognition: Bool = false,
     alreadyCopied: Bool = false,
     placement: HUDScreenPlacement = .mouseScreen,
     autoDismissSeconds: TimeInterval? = nil
   ) -> UUID {
-    ignoresMouseEvents = isError && !clickable
+    ignoresMouseEvents = isError && !clickable && !retriesRecognition
     viewModel.fallbackCardSize = .zero
     let fallbackID = UUID()
     viewModel.clickableError = isError && clickable ? fallbackID : nil
+    viewModel.retriesRecognition = retriesRecognition ? fallbackID : nil
     let effectiveTitle = title ?? (isError ? L("听写未完成", "Dictation Failed") : L("未能自动填入", "Unable to Insert"))
     present(
       .fallback(
@@ -471,7 +481,8 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
       cardW = min(measured.width, HUDMetrics.maxPillWidth)
       cardH = HUDMetrics.pillHeight
       radius = vm.appearance.cornerRadius(for: cardH)
-    case .fallback(let id, _, _, _, let isError, _, _) where !isError || id == vm.clickableError:
+    case .fallback(let id, _, _, _, let isError, _, _)
+      where !isError || id == vm.clickableError || id == vm.retriesRecognition:
       cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
       let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
       cardH = measured.height > 0 ? min(measured.height, maxH) : 120

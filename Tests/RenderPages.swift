@@ -219,6 +219,33 @@ enum Fixture {
     return c
   }
 
+  /// Dictations that couldn't be recognized, at the top of the sample history.
+  static func keptHistory() -> [DictationRecord] {
+    let engine = settings().activeASRDisplayName
+    let notes = (L("备忘录", "Notes"), "com.apple.Notes")
+    func unrecognized(_ minute: Int, _ reason: String, seconds: Double) -> DictationRecord {
+      DictationRecord(timestamp: Calendar.current.date(byAdding: DateComponents(hour: 11, minute: minute), to: today)!,
+                      rawText: "", finalText: "", appName: notes.0, appBundleID: notes.1, delivered: false,
+                      failReason: DictationRecord.unrecognized, failDetail: reason, providerName: engine,
+                      polishMode: .raw, durationMs: 900, audioDurationMs: Int(seconds * 1000))
+    }
+    let draft = DictationRecord(timestamp: Calendar.current.date(byAdding: DateComponents(hour: 11, minute: 40), to: today)!,
+                                rawText: L("周六读书会改到下午三点", "The book club moves to three on Saturday"),
+                                finalText: L("周六读书会改到下午三点", "The book club moves to three on Saturday"),
+                                appName: notes.0, appBundleID: notes.1, delivered: false, failReason: "incomplete",
+                                failDetail: "stream_interrupted", providerName: engine, polishMode: .raw,
+                                durationMs: 900, audioDurationMs: 48_000)
+    return [
+      unrecognized(55, L("网络连接已中断。", "The network connection was lost."), seconds: 182),
+      unrecognized(50, L("识别服务返回错误（HTTP 503）：服务暂时不可用，请稍后再试。如果一直出现，请在“设置 › 听写 › 识别”中换一个识别服务。",
+                         "The recognition service returned an error (HTTP 503): the service is temporarily unavailable. Try again later, or choose another engine in Settings › Dictation › Recognition."),
+                   seconds: 64),
+      unrecognized(45, L("请求超时。", "The request timed out."), seconds: 1500),
+      draft,
+      unrecognized(30, L("未识别到文字，请重试。", "No speech recognized. Please try again."), seconds: 9),
+    ] + history().prefix(6)
+  }
+
   /// Sample history in the current language: today, yesterday and older, more than one page.
   static func history() -> [DictationRecord] {
     let engine = settings().activeASRDisplayName
@@ -422,10 +449,16 @@ final class Renderer {
   private func renderHistory(_ language: Language, _ scheme: Scheme) async throws {
     let width = Self.window.width - Self.sidebarWidth - 1
     AudioRecorder.testAuthorization = .authorized
-    for (state, history) in [("list", Fixture.history()), ("empty", [])] {
+    for (state, history) in [("list", Fixture.history()), ("empty", []), ("kept", Fixture.keptHistory())] {
       let file = name("history", state, language, scheme)
       guard wanted(file) else { continue }
       let coordinator = Fixture.coordinator(Fixture.settings(), history: history)
+      if state == "kept" {
+        // Kept recordings: a short and a long reason, one being tried again, a draft that stopped
+        // early, and an entry of 2.0.2 without a recording.
+        coordinator.testShowKept(Set(history.prefix(4).map(\.id)))
+        coordinator.retrying[history[2].id] = .init(progress: 0.35)
+      }
       let nav = NavigationModel()
       nav.open(.history)
       let root = DictationPage(coordinator: coordinator, nav: nav)
@@ -504,6 +537,7 @@ final class Renderer {
       guard wanted(file) else { continue }
       let vm = HUDViewModel()
       vm.state = state()
+      vm.retriesRecognition = Self.keptCard
       vm.notice = notice
       vm.recordingWindow = window?()
       vm.isPresented = true
@@ -519,6 +553,8 @@ final class Renderer {
 
   /// The HUD states a dictation goes through, with the copy the app shows for them: the line
   /// above the pill, and when the recording reaches its limit.
+  private static let keptCard = UUID()
+
   private func hudStates() -> [(() -> HUDVisualState, String, String?, (() -> DateInterval)?)] {
     let partial = L("今天下午三点开会，记得带上周的报告", "Meeting at three this afternoon, bring last week's report")
     // A hands-free recording on a streaming engine with 42 seconds left of its 30 minutes.
@@ -543,6 +579,19 @@ final class Renderer {
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
                    hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft", nil, nil),
+      // A recording that couldn't be recognized stays, with 「再试一次」; a failure a setting fixes
+      // still names it.
+      ({ .fallback(id: Self.keptCard, text: L("网络连接已中断。", "The network connection was lost."),
+                   title: L("没能识别，录音已保留", "Couldn't Recognize · Recording Kept"),
+                   hint: nil, isError: true, canRetryInsert: false, alreadyCopied: false) }, "kept", nil, nil),
+      ({ .fallback(id: Self.keptCard, text: L("请先在“设置 › 听写 › 识别”中填写豆包 API Key。", "Enter your Doubao API Key in Settings › Dictation › Recognition first."),
+                   title: L("没能识别，录音已保留", "Couldn't Recognize · Recording Kept"),
+                   hint: L("点按打开“听写”", "Click to open Dictation"),
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "kept-fix", nil, nil),
+      ({ .fallback(id: Self.keptCard, text: partial,
+                   title: L("识别中断，可复制草稿", "Recognition stopped · Copy draft"),
+                   hint: nil, isError: false, canRetryInsert: false, alreadyCopied: false) }, "kept-draft", nil, nil),
+      ({ .polishing(label: DictationCoordinator.retryLabel(0.35)) }, "retrying", nil, nil),
     ]
   }
 

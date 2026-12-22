@@ -48,6 +48,7 @@ enum CoreTests {
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
     try await LearnedTermsTests.run()
+    try await KeptRecordingTests.run()
     print("Provider, credential, final result and shortcut tests passed")
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
