@@ -118,6 +118,30 @@ enum LearnedTerms {
   }
 }
 
+/// One word of the 词典 page's 「学到的词」: corrected after a dictation, learned from typing, or both.
+struct LearnedWord: Identifiable, Equatable {
+  let word: String
+  let corrected: Bool
+  /// What typing learned, for deleting it in the input method too.
+  let typed: LearnedTerm?
+  var id: String { word.lowercased() }
+
+  /// Corrected words first, most recent first, then the ones learned from typing, most used
+  /// first. Each word once, and none that the dictionary already has.
+  static func merged(corrected: [CorrectedWord], typed: [LearnedTerm], handMade: [String]) -> [LearnedWord] {
+    var seen = Set(handMade.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+    let byWord = Dictionary(typed.map { ($0.word.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+    var result = [LearnedWord]()
+    for word in corrected.sorted(by: { $0.lastUsed > $1.lastUsed }) where seen.insert(word.word.lowercased()).inserted {
+      result.append(LearnedWord(word: word.word, corrected: true, typed: byWord[word.word.lowercased()]))
+    }
+    for term in typed where seen.insert(term.word.lowercased()).inserted {
+      result.append(LearnedWord(word: term.word, corrected: false, typed: term))
+    }
+    return result
+  }
+}
+
 /// The 词典 page's list of learned words. The input method reads them each time; the companion
 /// keeps them only in memory.
 @MainActor

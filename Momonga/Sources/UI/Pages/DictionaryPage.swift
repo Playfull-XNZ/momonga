@@ -5,6 +5,7 @@ import SwiftUI
 struct DictionaryPage: View {
   @ObservedObject var coordinator: DictationCoordinator
   @ObservedObject private var learned: LearnedTermsModel
+  @ObservedObject private var corrected: CorrectedWords
   @State private var query: String
   @State private var confirmReset = false
   @State private var confirmForgetAll = false
@@ -29,6 +30,7 @@ struct DictionaryPage: View {
   init(coordinator: DictationCoordinator) {
     self.coordinator = coordinator
     learned = coordinator.learnedTerms
+    corrected = coordinator.correctedWords
     #if MOMONGA_TESTS
     _query = State(initialValue: Self.testQuery)
     #else
@@ -64,9 +66,10 @@ struct DictionaryPage: View {
           feedback.row()
         }
       }
-      let learnedShown = search.isEmpty ? learned.terms : learned.terms.filter { $0.word.localizedCaseInsensitiveContains(search) }
+      let learnedAll = LearnedWord.merged(corrected: corrected.words, typed: learned.terms, handMade: settings.personalTerms)
+      let learnedShown = search.isEmpty ? learnedAll : learnedAll.filter { $0.word.localizedCaseInsensitiveContains(search) }
       if !learnedShown.isEmpty {
-        FormSection(title: L("打字学到的词", "Learned from Typing"), footer: Self.learnedFooter(settings)) {
+        FormSection(title: L("学到的词", "Learned Words"), footer: Self.learnedFooter(settings)) {
           Button(search.isEmpty ? L("全部删除…", "Delete All…") : L("删除这些…", "Delete These…")) { confirmForgetAll = true }
             .buttonStyle(.link)
             .font(.rowDetail)
@@ -75,12 +78,13 @@ struct DictionaryPage: View {
             learnedWords(learnedShown)
           }
         }
-        .alert(L("删除 \(learnedShown.count) 个打字学到的词？", learnedShown.count == 1 ? "Delete 1 Learned Word?" : "Delete \(learnedShown.count) Learned Words?"),
+        .alert(L("删除 \(learnedShown.count) 个学到的词？", learnedShown.count == 1 ? "Delete 1 Learned Word?" : "Delete \(learnedShown.count) Learned Words?"),
                isPresented: $confirmForgetAll) {
           Button(L("取消", "Cancel"), role: .cancel) {}
           Button(L("删除", "Delete"), role: .destructive) { forget(learnedShown) }
         } message: {
-          Text(L("打字时它们不会再排在前面，直到你再次选中。", "They no longer come first when you type, until you pick them again."))
+          Text(L("打字时它们不再排在前面，听写也不再参考，直到你再次选中或改正。",
+                 "They no longer come first when you type, and dictation stops using them, until you pick or correct them again."))
         }
       }
       if Self.vocabularyUsage(settings) == .cloudControl {
@@ -90,8 +94,8 @@ struct DictionaryPage: View {
                     isOn: coordinator.binding(\.allowCloudVocabulary))
           if settings.allowCloudVocabulary {
             RowDivider()
-            ToggleRow(title: L("也发送打字学到的词", "Include Words Learned from Typing"),
-                      detail: L("来自你打过的字，默认不发送", "They come from what you typed. Off unless you turn it on."),
+            ToggleRow(title: L("也发送学到的词", "Include Learned Words"),
+                      detail: L("来自你打过的字和改过的听写，默认不发送", "They come from what you typed and corrected. Off unless you turn it on."),
                       isOn: coordinator.binding(\.allowCloudLearnedWords))
           }
         }
@@ -128,15 +132,17 @@ struct DictionaryPage: View {
     return L("\(total) 个词", total == 1 ? "1 word" : "\(total) words")
   }
 
-  /// What the learned words do for dictation, in one line. nil: dictation doesn't use them.
-  static func learnedFooter(_ settings: AppSettings) -> String? {
-    switch vocabularyUsage(settings) {
-    case .local: L("听写也会参考这些词。", "Dictation uses these words too.")
+  /// Where the learned words come from, and what they do for dictation.
+  static func learnedFooter(_ settings: AppSettings) -> String {
+    let source = L("打字时常选的词，和听写后你改正过的词。", "Words you often pick when typing, and words you corrected after a dictation.")
+    let use: String? = switch vocabularyUsage(settings) {
+    case .local: L("听写也会参考它们。", "Dictation uses them too.")
     case .cloudControl where settings.allowCloudVocabulary && settings.allowCloudLearnedWords:
-      L("听写也会参考这些词。", "Dictation uses these words too.")
-    case .cloudControl: L("在下方开启发送后，听写也会参考这些词。", "Dictation uses these words too once you share them below.")
+      L("听写也会参考它们。", "Dictation uses them too.")
+    case .cloudControl: L("在下方开启发送后，听写也会参考它们。", "Dictation uses them too once you share them below.")
     case .disabled, .pinyinOnly: nil
     }
+    return use.map { source + L("", " ") + $0 } ?? source
   }
 
   /// The only sync results worth a line: the words didn't reach the input method. A word saved
@@ -213,25 +219,29 @@ struct DictionaryPage: View {
     .animation(.snappy(duration: 0.2), value: filtered)
   }
 
-  private func learnedWords(_ terms: [LearnedTerm]) -> some View {
+  private func learnedWords(_ words: [LearnedWord]) -> some View {
     FlowLayout(spacing: 6, lineSpacing: 7) {
-      ForEach(terms) { term in
-        LearnedChip(word: term.word, add: { adopt(term) }, delete: { forget([term]) })
+      ForEach(words) { word in
+        LearnedChip(word: word.word, corrected: word.corrected, add: { adopt(word) }, delete: { forget([word]) })
       }
     }
     .padding(.horizontal, Metrics.rowInset)
     .padding(.vertical, 14)
-    .animation(.snappy(duration: 0.2), value: terms.map(\.word))
+    .animation(.snappy(duration: 0.2), value: words.map(\.word))
   }
 
   /// The word moves into the dictionary above.
-  private func adopt(_ term: LearnedTerm) {
-    _ = withAnimation(.snappy) { coordinator.addPersonalTerm(term.word) }
+  private func adopt(_ word: LearnedWord) {
+    _ = withAnimation(.snappy) { coordinator.addPersonalTerm(word.word) }
   }
 
-  private func forget(_ terms: [LearnedTerm]) {
+  /// Deletes what dictation corrected and what typing learned.
+  private func forget(_ words: [LearnedWord]) {
+    for word in words where word.corrected { corrected.forget(word.word) }
+    let typed = words.compactMap(\.typed)
+    guard !typed.isEmpty else { return }
     let handMade = coordinator.settings.personalTerms
-    Task { await learned.forget(terms, handMade: handMade) }
+    Task { await learned.forget(typed, handMade: handMade) }
   }
 
   private func add() {
@@ -317,10 +327,11 @@ private struct TermChip: View {
   }
 }
 
-/// A word learned from typing. Dashed and without a fill, so it doesn't read as one of the
-/// dictionary's own words, with its two actions always in sight.
+/// A learned word. Dashed and without a fill, so it doesn't read as one of the dictionary's
+/// own words, with its two actions always in sight.
 private struct LearnedChip: View {
   let word: String
+  let corrected: Bool
   let add: () -> Void
   let delete: () -> Void
   @State private var hovering = false
@@ -334,6 +345,7 @@ private struct LearnedChip: View {
         .foregroundStyle(.primary.opacity(0.78))
         .lineLimit(1)
         .padding(.trailing, 3)
+        .help(corrected ? L("听写后改正过", "Corrected after a dictation") : L("打字时常选", "Often picked when typing"))
       action("plus", tag: 0, help: L("加入词典", "Add to Dictionary"),
              label: L("把\(word)加入词典", "Add \(word) to the dictionary"), perform: add)
       action("xmark", tag: 1, help: L("删除", "Delete"), label: L("删除\(word)", "Delete \(word)"), perform: delete)

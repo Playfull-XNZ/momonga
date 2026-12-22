@@ -1,11 +1,41 @@
 import Foundation
 
-/// The 词典 page's list of words learned from typing, and what dictation gets from it.
+/// The 词典 page's list of learned words, and what dictation gets from it.
 enum LearnedTermsTests {
   @MainActor static func run() async throws {
     choosing()
+    merging()
     try await model()
     try dictation()
+    try engines()
+  }
+
+  /// Corrected words as `CorrectedWords` keeps them, most recent first. A file is how it is set.
+  @MainActor static func corrected(_ words: [String]) throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("corrected-words.json")
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(words.enumerated().map { CorrectedWord(word: $1, count: 1, lastUsed: start - Double($0)) }).write(to: file)
+    _ = CorrectedWords(file: file, keepsFile: { false }, lookup: { _ in [:] })
+    precondition(CorrectedWords.hints == words)
+  }
+
+  /// One list on the page: corrected words first, most recent first, then the ones learned from
+  /// typing; a word in both shows once and deletes both; none the dictionary has.
+  static func merging() {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    let corrected = [CorrectedWord(word: "星河长歌", count: 1, lastUsed: start - 60), CorrectedWord(word: "Claude", count: 2, lastUsed: start),
+                     CorrectedWord(word: "小飞鼠", count: 1, lastUsed: start - 30)]
+    let typed = ["异轨征途", "星河长歌", "momonga"].map { LearnedTerm(word: $0, entries: [entry($0, 3)], commits: 3, weight: -1) }
+    let list = LearnedWord.merged(corrected: corrected, typed: typed, handMade: ["小飞鼠", "Momonga"])
+    precondition(list.map(\.word) == ["Claude", "星河长歌", "异轨征途"], "\(list.map(\.word))")
+    precondition(list.map(\.corrected) == [true, true, false])
+    precondition(list[0].typed == nil && list[1].typed?.word == "星河长歌" && list[2].typed?.word == "异轨征途")
+    precondition(LearnedWord.merged(corrected: [], typed: [], handMade: []).isEmpty)
   }
 
   static func entry(_ shown: String, _ commits: Int, _ weight: Double = -5, text: String? = nil) -> LearnedEntry {
@@ -110,14 +140,20 @@ enum LearnedTermsTests {
 
   /// V2-L1-4: dictation on this Mac uses the learned words after the hand-made ones; a cloud
   /// service gets them only with both consents.
-  static func dictation() throws {
+  @MainActor static func dictation() throws {
     let saved = LearnedTerms.hints
     defer { LearnedTerms.hints = saved }
+    defer { try? corrected([]) }
     LearnedTerms.hints = ["异轨征途", "小飞鼠", "星河长歌"]
+    try corrected([])
     var s = AppSettings()
     s.personalTerms = ["小飞鼠", "Momonga"]
     precondition(s.hintTerms() == ["小飞鼠", "Momonga", "异轨征途", "星河长歌"])
     precondition(s.hintTerms(limit: 3) == ["小飞鼠", "Momonga", "异轨征途"])
+    // Corrected words go between the dictionary and the words learned from typing, each word once.
+    try corrected(["Claude", "异轨征途", "MOMONGA"])
+    precondition(s.hintTerms() == ["小飞鼠", "Momonga", "Claude", "异轨征途", "星河长歌"])
+    try corrected([])
     precondition(s.dictationTerms() == ["小飞鼠", "Momonga"], "the dictionary itself stays hand-made")
     precondition(s.cloudTerms.isEmpty)
     s.allowCloudLearnedWords = true
@@ -140,5 +176,57 @@ enum LearnedTermsTests {
     // Saved, the consent stays; it starts off.
     let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
     precondition(decoded.allowCloudLearnedWords && !AppSettings().allowCloudLearnedWords)
+  }
+
+  /// V2-L1-6: what each engine gets from the three sources, with and without consent, in order,
+  /// without duplicates and within its own limit.
+  @MainActor static func engines() throws {
+    let saved = LearnedTerms.hints
+    defer { LearnedTerms.hints = saved }
+    defer { try? corrected([]) }
+    let own = (1...30).map { "手写\($0)词" }, fixed = (1...30).map { "改正\($0)词" }, typed = (1...30).map { "打字\($0)词" }
+    // Duplicates across sources count once, where they first come.
+    try corrected(fixed + [own[0]])
+    LearnedTerms.hints = [fixed[0]] + typed
+    var s = AppSettings()
+    s.personalTerms = own
+    s.dictationEnabled = true
+    let all = own + fixed + typed
+    // Local engines: Qwen and Apple take 100, the local cleanup 100, Apple Intelligence's prompt 30.
+    precondition(s.hintTerms(limit: 100) == all && s.hintTerms(limit: 30) == own)
+    precondition(Set(all).count == all.count)
+    // Cloud: nothing without the first consent, the dictionary alone without the second.
+    precondition(s.cloudTerms.isEmpty)
+    s.allowCloudVocabulary = true
+    precondition(s.cloudTerms == own)
+    s.allowCloudLearnedWords = true
+    precondition(s.cloudTerms == all)
+
+    func has(_ data: Data, _ word: String) -> Bool { data.range(of: Data(word.utf8)) != nil }
+    for consent in [false, true] {
+      s.allowCloudLearnedWords = consent
+      // 豆包 takes 50 hotwords: the 30 hand-made, then 20 corrected with consent.
+      s.asrProvider = .doubao
+      s.normalizeProviders()
+      let frame = try DoubaoASRSession(settings: s, credential: { _ in "mock" }).buildFullClientRequestFrame()
+      precondition(has(frame, own[29]) && has(frame, fixed[19]) == consent && !has(frame, fixed[20]) && !has(frame, typed[0]))
+      // OpenAI-compatible services and 百炼 take 40: then 10 corrected with consent.
+      s.asrProvider = .openAICompatible
+      for preset in [OpenAIASRPreset.groq, .dashscope] {
+        s.openAIASRPreset = preset
+        s.openAIASRBaseURL = "https://asr.example.test/v1"
+        let asr = OpenAICompatibleASRSession(settings: s, credential: { _ in "mock" })
+        let body = preset == .dashscope ? try asr.buildDashScopeChatAudioBody(wavData: Data([0]), model: "mock")
+          : asr.buildMultipartBody(wavData: Data([0]), model: "mock", boundary: "mock")
+        precondition(has(body, own[29]) && has(body, fixed[9]) == consent && !has(body, fixed[10]) && !has(body, typed[0]))
+      }
+    }
+    // A cloud cleanup prompt takes 100: all of them with consent, the dictionary alone without.
+    s.llmProvider = .deepseek
+    s.polishMode = .light
+    s.allowCloudLearnedWords = true
+    precondition(s.effectiveSystemPrompt().contains(typed[29]))
+    s.allowCloudLearnedWords = false
+    precondition(!s.effectiveSystemPrompt().contains(fixed[0]) && s.effectiveSystemPrompt().contains(own[29]))
   }
 }

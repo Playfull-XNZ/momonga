@@ -615,21 +615,23 @@ struct AppSettings: Codable, Equatable {
     return terms
   }
 
-  /// The words dictation on this Mac is told about: the hand-made ones, then the ones learned
-  /// from typing, most used first.
+  /// The words dictation on this Mac is told about: the hand-made ones, then the ones corrected
+  /// after a dictation, most recent first (an engine got them wrong already), then the ones
+  /// learned from typing, most used first. Each once.
   func hintTerms(limit: Int = .max) -> [String] {
-    Self.merging(dictationTerms(), LearnedTerms.hints, limit: limit)
+    Self.merging([dictationTerms(), CorrectedWords.hints, LearnedTerms.hints], limit: limit)
   }
 
-  /// The words cloud services get, with the person's consent for each kind.
+  /// The words cloud services get, in the same order. Corrected and learned words come from what
+  /// the person said and typed, so they need a consent of their own.
   var cloudTerms: [String] {
-    allowCloudVocabulary ? Self.merging(dictationTerms(), allowCloudLearnedWords ? LearnedTerms.hints : [], limit: .max) : []
+    guard allowCloudVocabulary else { return [] }
+    return Self.merging([dictationTerms()] + (allowCloudLearnedWords ? [CorrectedWords.hints, LearnedTerms.hints] : []), limit: .max)
   }
 
-  private static func merging(_ first: [String], _ then: [String], limit: Int) -> [String] {
-    var seen = Set(first.map { $0.lowercased() })
-    let more = then.filter { seen.insert($0.lowercased()).inserted }
-    return Array((first + more).prefix(limit))
+  private static func merging(_ groups: [[String]], limit: Int) -> [String] {
+    var seen = Set<String>()
+    return Array(groups.joined().filter { seen.insert($0.lowercased()).inserted }.prefix(limit))
   }
 
   var connectionProbe: AppSettings {

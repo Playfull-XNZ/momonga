@@ -173,6 +173,17 @@ enum Fixture {
     }
   }
 
+  /// Words corrected after a dictation, most recent first. 星河长歌 was learned from typing too.
+  static func corrected(_ file: URL, on: Bool) throws {
+    guard on else { return _ = unlink(file.path) }
+    let words = [("Claude", 0), ("星河长歌", 1), ("周予安", 2)].map {
+      CorrectedWord(word: $0.0, count: 1, lastUsed: today.addingTimeInterval(-3600 * Double($0.1)))
+    }
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(words).write(to: file)
+  }
+
   /// The built-in microphone and a headset, named the way macOS names them in each language.
   static func microphones() -> [AudioInputDevice] {
     [AudioInputDevice(id: "BuiltInMicrophoneDevice", deviceID: 91, name: L("MacBook Pro麦克风", "MacBook Pro Microphone"),
@@ -320,8 +331,12 @@ final class Renderer {
         }
         defer { if variant == "min-pack" { Fixture.pinLanguages() } }
         if variant.hasPrefix("learned") && variant != "learned-one" { settings.allowCloudVocabulary = true }
+        // Corrected words stand first in the same list, one of them also learned from typing.
+        let correctedFile = SettingsStore.shared.appSupportDir.appendingPathComponent("corrected-words.json")
+        try Fixture.corrected(correctedFile, on: variant.hasPrefix("learned") && variant != "learned-one")
+        defer { try? Fixture.corrected(correctedFile, on: false) }
         let coordinator = Fixture.coordinator(settings, history: Fixture.history())
-        // 词典 with words learned from typing: many (also searched, and narrow), or one.
+        // 词典 with learned words: many (also searched, and narrow), or one.
         let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1)) : variant.hasPrefix("learned") ? Fixture.learned() : []
         coordinator.learnedTerms.fetch = { learned }
         coordinator.learnedTerms.listed = { _ in [] }
