@@ -324,13 +324,22 @@ extension SquirrelInputController {
   /// Random keys and clicks with recording on: never a trap, every line parses, and each
   /// commit's picks joined together are its text or the start of it.
   static func checkTypingRecordRandom(_ panel: SquirrelPanel) {
+    // V2-W22-1: letters without a match, a ; after them and moves in between gave a pick 「；」 for
+    // "naaht" in a commit of 「naaht；iafsa」.
+    let given = UInt64(ProcessInfo.processInfo.environment["TYPING_SEED"] ?? "")
+    for seed in given.map({ [$0] }) ?? [1084938518524, UInt64.random(in: 1...UInt64.max)] {
+      checkTypingRecordRandom(panel, seed: seed)
+    }
+  }
+
+  private static func checkTypingRecordRandom(_ panel: SquirrelPanel, seed first: UInt64) {
     defer { DeveloperFiles.shared = nil; TypingRecorder.shared = nil }
-    let rec = Recording("random")
+    let rec = Recording("random-\(first)")
     let field = IMKTextInput()
     field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
     let c = make(field)
     defer { c.deactivateServer(field) }
-    var seed = UInt64(ProcessInfo.processInfo.environment["TYPING_SEED"] ?? "") ?? UInt64.random(in: 1...UInt64.max)
+    var seed = first
     print("Typing record random seed: \(seed)")
     func next(_ n: Int) -> Int {
       seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17

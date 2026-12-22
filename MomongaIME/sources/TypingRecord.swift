@@ -267,10 +267,11 @@ final class TypingRecorder {
       }
     } else {
       var rest = Substring(text)
-      if rest.hasPrefix(converted) {
+      if rest.hasPrefix(converted), converted == picks.map(\.text).joined() {
         rest = rest.dropFirst(converted.count)
       } else {
-        // Rime put in something other than what was selected so far: keep only what went in.
+        // Rime put in something other than what was selected so far, or the cursor moved about and
+        // the picks don't add up: keep only what went in.
         picks = []
         consumedLetters = 0
       }
