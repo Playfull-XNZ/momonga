@@ -432,6 +432,35 @@ extension SquirrelInputController {
     precondition(reads > 0)
     precondition(scheme == "momonga_ice" ? handed == 0 && property().isEmpty : handed == 60)
   }
+
+  /// With 长句增强's language model, its report on as in the developer edition: the text before the
+  /// cursor reaches the model through the input method. The filter reports how many tokens of
+  /// context it read, one for the start alone.
+  @MainActor static func checkLanguageModelContext(_ panel: SquirrelPanel) {
+    let saved = TextBeforeCursor.shared
+    defer { TextBeforeCursor.shared = saved }
+    TextBeforeCursor.shared = TextBeforeCursor()
+    func tokens(after text: String) -> Int {
+      let doc = FakeDocument(text)
+      let c = open(doc)
+      defer { c.deactivateServer(doc.field) }
+      RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+      // The model loads and reads the context in the background, as in the app; until then the
+      // filter reports why it didn't choose.
+      for _ in 0..<100 {
+        for letter in "jintiantianqihenhao" { precondition(c.key(String(letter))) }
+        var buffer = [CChar](repeating: 0, count: 256)
+        let report = sharedRimeAPI.get_property(c.session, "lm_rerank", &buffer, buffer.count - 1) ? String(cString: buffer) : ""
+        precondition(c.key("\u{1b}", code: UInt16(kVK_Escape)) && !c.hasActiveComposition)
+        if let range = report.range(of: #"ctx=\d+"#, options: .regularExpression) { return Int(report[range].dropFirst(4))! }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+      }
+      preconditionFailure("The language model never chose")
+    }
+    let none = tokens(after: ""), some = tokens(after: "我们说好了明天")
+    print("Language model through the input method: \(some) tokens of context after 我们说好了明天, \(none) without")
+    precondition(none == 1 && some == 8)
+  }
 }
 
 extension SquirrelInputController {

@@ -8,7 +8,15 @@ fw="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -
 optimization=-Onone
 if [[ ${1:-} == --continuous-input ]]; then
   optimization=-Osize
-  bash Tests/Dictionary/prepare-pinyin.sh "$work"
+  if [[ -n "${MOMONGA_TEST_LM:-}" ]]; then
+    # 长句增强 with its language model, as the app installs it on Apple silicon, and the filter's
+    # report on, as in the developer edition.
+    bash Tests/Dictionary/prepare-pinyin.sh "$work" base with-lm momonga_ice
+    mv "$work/with-lm" "$work/with-model"
+    echo '  lm_rerank/report: true' >> "$work/with-model/wanxiang.custom.yaml"
+  else
+    bash Tests/Dictionary/prepare-pinyin.sh "$work"
+  fi
 fi
 src=MomongaIME/sources
 sources=(Momonga/Sources/RimeSyncConfiguration.swift)
