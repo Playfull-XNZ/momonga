@@ -173,6 +173,15 @@ enum Fixture {
     }
   }
 
+  /// 1,500 made-up names learned from typing, for the page with more than it shows at first.
+  static func manyLearned() -> [LearnedEntry] {
+    let first = Array("星云海山林青白赤金银晨暮风雪竹"), second = Array("河光川石岚松叶火月影湖岩桥峰谷")
+    let third = ["科技", "工作室", "物语", "传媒", "笔记", "实验室", "互娱"]
+    var words = [String]()
+    for c in third { for a in first { for b in second { words.append("\(a)\(b)\(c)") } } }
+    return words.prefix(1500).enumerated().map { LearnedEntry(text: $1, shown: $1, code: "x", commits: 3, weight: -Double($0)) }
+  }
+
   /// Words corrected after a dictation, most recent first. 星河长歌 was learned from typing too.
   static func corrected(_ file: URL, on: Bool) throws {
     guard on else { return _ = unlink(file.path) }
@@ -314,7 +323,7 @@ final class Renderer {
       for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
-                     + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow"] : [])
+                     + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow", "learned-many"] : [])
                      + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
@@ -343,8 +352,9 @@ final class Renderer {
         try Fixture.corrected(correctedFile, on: variant.hasPrefix("learned") && variant != "learned-one")
         defer { try? Fixture.corrected(correctedFile, on: false) }
         let coordinator = Fixture.coordinator(settings, history: Fixture.history())
-        // 词典 with learned words: many (also searched, and narrow), or one.
-        let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1)) : variant.hasPrefix("learned") ? Fixture.learned() : []
+        // 词典 with learned words: some (also searched, and narrow), one, or more than it shows at first.
+        let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1))
+          : variant == "learned-many" ? Fixture.manyLearned() : variant.hasPrefix("learned") ? Fixture.learned() : []
         coordinator.learnedTerms.fetch = { learned }
         coordinator.learnedTerms.listed = { _ in [] }
         await coordinator.learnedTerms.refresh(handMade: settings.personalTerms)

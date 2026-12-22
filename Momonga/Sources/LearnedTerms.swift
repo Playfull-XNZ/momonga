@@ -166,6 +166,9 @@ final class LearnedTermsModel: ObservableObject {
   /// Words deleted while a refresh runs: it may have read the dictionary before the deletion.
   private var deletedDuringRefresh = Set<String>()
   private var keeping: Task<Void, Never>?
+  /// The last choice and what it came from. Reading the 词库's dictionaries takes about a second
+  /// with 12,000 entries, so an unchanged list skips it.
+  private var chosenBefore: (entries: [LearnedEntry], handMade: [String], chosen: [LearnedTerm])?
 
   /// Dictation's words stay current: shortly after launch, then every half hour.
   func keepCurrent(handMade: @escaping @MainActor () -> [String]) {
@@ -190,8 +193,14 @@ final class LearnedTermsModel: ObservableObject {
         terms = []
         return
       }
-      let listed = self.listed
-      let chosen = await Task.detached { LearnedTerms.choose(entries, handMade: handMade, listed: listed) }.value
+      let chosen: [LearnedTerm]
+      if let before = chosenBefore, before.entries == entries, before.handMade == handMade {
+        chosen = before.chosen
+      } else {
+        let listed = self.listed
+        chosen = await Task.detached { LearnedTerms.choose(entries, handMade: handMade, listed: listed) }.value
+        chosenBefore = (entries, handMade, chosen)
+      }
       show(chosen.filter { !deletedDuringRefresh.contains($0.word) })
     }
     refreshing = task

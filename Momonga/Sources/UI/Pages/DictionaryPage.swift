@@ -9,6 +9,7 @@ struct DictionaryPage: View {
   @State private var query: String
   @State private var confirmReset = false
   @State private var confirmForgetAll = false
+  @State private var showAllLearned = false
   @State private var addingMany = false
   @State private var retrying = false
   @State private var feedback = RowFeedback()
@@ -21,6 +22,10 @@ struct DictionaryPage: View {
     if settings.asrProvider.isLocal || (settings.polishMode != .raw && settings.isLocalPolish) { return .local }
     return .pinyinOnly
   }
+
+  /// Learned words shown before 「显示全部」: hundreds of chips make the page slow to open and
+  /// too long to scan. Search and 「全部删除…」 still cover all of them.
+  static let learnedShownFirst = 100
 
   #if MOMONGA_TESTS
   /// Renders show the page with this in the search field.
@@ -75,7 +80,15 @@ struct DictionaryPage: View {
             .font(.rowDetail)
         } content: {
           Card {
-            learnedWords(learnedShown)
+            learnedWords(showAllLearned ? learnedShown : Array(learnedShown.prefix(Self.learnedShownFirst)))
+            if !showAllLearned && learnedShown.count > Self.learnedShownFirst {
+              Button(L("显示全部 \(learnedShown.count) 个", "Show All \(learnedShown.count)")) { showAllLearned = true }
+                .buttonStyle(.link)
+                .font(.rowDetail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Metrics.rowInset)
+                .padding(.bottom, 14)
+            }
           }
         }
         .alert(L("删除 \(learnedShown.count) 个学到的词？", learnedShown.count == 1 ? "Delete 1 Learned Word?" : "Delete \(learnedShown.count) Learned Words?"),
@@ -117,6 +130,8 @@ struct DictionaryPage: View {
              "The words you added are removed, leaving only \(kept.joined(separator: " and "))."))
     }
     .task { await learned.refresh(handMade: coordinator.settings.personalTerms) }
+    // A new search shows the first ones again, so typing stays quick after 「显示全部」.
+    .onChange(of: trimmedQuery) { showAllLearned = false }
     .sheet(isPresented: $addingMany) {
       AddSeveralSheet { text in
         let added = withAnimation(.snappy) { coordinator.addPersonalTerms(text) }

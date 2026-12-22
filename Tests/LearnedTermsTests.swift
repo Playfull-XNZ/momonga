@@ -152,6 +152,17 @@ enum LearnedTermsTests {
     await model.refresh(handMade: [])
     precondition(model.terms.map(\.word) == ["异轨征途", "星河长歌"], "a later refresh shows what the dictionary has")
 
+    // The 词库's dictionaries are read again only when the entries or the hand-made words change.
+    let asks = Counter()
+    model.listed = { _ in asks.add(); return [] }
+    await model.refresh(handMade: [])
+    precondition(asks.value == 0 && model.terms.map(\.word) == ["异轨征途", "星河长歌"])
+    await model.refresh(handMade: ["星河长歌"])
+    precondition(asks.value == 1 && model.terms.map(\.word) == ["异轨征途"])
+    answer = [entry("异轨征途", 4, -3)]
+    await model.refresh(handMade: ["星河长歌"])
+    precondition(asks.value == 2 && model.terms.first?.commits == 4)
+
     // No answer: the section hides, dictation keeps the words it had.
     answer = [entry("星河长歌", 2, -5)]
     await model.refresh(handMade: [])
@@ -262,4 +273,12 @@ enum LearnedTermsTests {
     let words = try DoubaoASRSession(settings: s, credential: { _ in "mock" }).buildFullClientRequestFrame()
     precondition(has(words, fixed[0]))
   }
+}
+
+/// Counts calls from any thread.
+private final class Counter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+  var value: Int { lock.withLock { count } }
+  func add() { lock.withLock { count += 1 } }
 }
