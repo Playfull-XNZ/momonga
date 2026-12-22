@@ -175,6 +175,7 @@
 | `V2-W18-5` | 性质 | “输入 › 高级 › 万象”的联想建议写的是 librime 的 `translator/contextual_suggestions`，按前面上屏的字用长句增强的数据给候选调序。没装长句增强时小飞鼠写 `grammar/language: null`，librime 对每个候选都只加同一个惩罚分，开关没有作用。现在没装长句增强时这一行关着、不能打开，下面写“需要先打开长句增强”，并排在长句增强下面；保存的选择不变，装好后照旧生效 | core · UIProperties.updateList（InputMethodPage.suggestionsReason） |
 | `V2-W18-6` | 性质 | “输入”页和同步设置里叫“模糊音”，别的输入法和英文界面（Fuzzy Pinyin）都叫模糊拼音。中文改叫模糊拼音：“输入”页那一行、同步里各项的名字（如“万象 · 模糊拼音 z”）、README 和文档都一样 | core · ProfilePreferencesTests.globals、test-core.sh 源码检查 |
 | `V2-W18-7` | 性质 | 2.0.1 新增“全角字符”开关，在“中文时使用英文标点”下面，默认关闭，恢复默认关闭。它写 librime 的 full_shape：万象 `switches/@2/reset`、雾凇 `@4`、内置拼音 `@1`，三个词库各记一份，向导保留它的改动，不跟着同步（1.x 不认识新键）。真实 librime 里中文时：全角开时数字和回车上屏的字母变成全角（１２３、ａ）；没开英文标点时 `,.` 仍是“，。”；两项都开时英文标点也是全角的“，．”；英文时也打成全角（１ ａ ， ．） | core · Properties.pinyinPreferences、SetupProperties.defaultsAndReset、CoreTests.verifyTypingGuide、ProfilePreferencesTests.schemes，schemes · shape.c |
+| `V2-203-GUIDE` | 性质 | 向导最后一步“试一试”让人在输入框里打字，却没帮人把语音输入设置好；第一步在小飞鼠还没出现在输入法菜单里时就说已启用。2.0.3 的第一步画出右上角的输入法菜单并选中小飞鼠，只有小飞鼠真的列在菜单里才说“已在输入法菜单里”，已启用但还没列出时单独说明，不提重启或注销。第二步万象随应用附带，只显示“正在设置”或“使用中”，不显示下载；雾凇照旧显示下载进度和重试。第三步“语音输入”取代“试一试”：打开语音输入，麦克风一行显示真实权限和“允许”或“打开系统设置”，引擎一行显示所用引擎（Apple 芯片默认 Qwen 本机模型，下载好之前由 Apple 本机听写代替，按钮写下载大小，下载中写进度；Intel 默认 Apple 本机听写，缺语言包时可下载，系统太旧时去设置换引擎），快捷键可看可改，最下面一行用 `DictationStatus` 说还缺什么或“准备好了，按住…说话”。打开这一页不请求权限也不开始下载，“完成”一键跳过。旧版停在第 3 步的向导恢复到这一页 | core · UIProperties.routes（GuideEnableState 的 listed、旧编号 2 恢复到语音输入）、UIProperties.guideLines（万象不显示下载、麦克风、引擎、最下面一行）、test-core.sh 源码检查（向导没有输入框，不提重启、注销） |
 
 ## 后续改动的回归点
 

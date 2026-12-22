@@ -1843,7 +1843,7 @@ unrelated:
   }
 
   private static func verifyOnboardingGuide() {
-    precondition(GuideStep.allCases == [.welcome, .scheme, .practice])
+    precondition(GuideStep.allCases == [.enable, .scheme, .voice])
 
     var full = GuideRoute(start: 0)
     for expected in GuideStep.allCases.dropFirst() {
@@ -1851,7 +1851,7 @@ unrelated:
       precondition(full.step == expected)
     }
     full.advance()
-    precondition(full.step == .practice)
+    precondition(full.step == .voice)
     full.back()
     precondition(full.step == .scheme)
 

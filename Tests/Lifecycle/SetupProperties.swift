@@ -283,7 +283,7 @@ enum SetupProperties {
                         on = true
                         return .enabled
                       }, resume: {})?.value
-    precondition(setup.phase == .ready && GuideEnableState.current(setup.phase, enabled: true) == .ready)
+    precondition(setup.phase == .ready && GuideEnableState.current(setup.phase, enabled: true, listed: true) == .ready)
     // The 输入 page's status card shows the line in place of a detail, with nothing to do.
     let status = InputMethodPage.Status(install: .ready, phase: setup.phase)
     precondition(status.showsShortcut && status.detail == nil && status.actionTitle == nil)

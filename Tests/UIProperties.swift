@@ -1986,16 +1986,16 @@ enum UIProperties {
       precondition(gate.canStartUpdate == (!checking && (!busy || silent)))
       // Neither an active update nor a download owns the guide's navigation.
       nav.showOnboarding = false
-      nav.onboardingStep = download ? GuideStep.scheme.rawValue : GuideStep.practice.rawValue
+      nav.onboardingStep = download ? GuideStep.scheme.rawValue : GuideStep.voice.rawValue
       nav.openGuide()
-      precondition(nav.showOnboarding && GuideRoute(start: nav.onboardingStep).step == .welcome)
+      precondition(nav.showOnboarding && GuideRoute(start: nav.onboardingStep).step == .enable)
       let state = LocalModelPolicy.row(installed: installed, installing: installing, uninstalling: busy)
       precondition(state == (busy ? .uninstalling : installing ? .installing : installed ? .installed : .available))
       let icon = ControlFeedback(enabled: installed, hovering: installing)
       precondition(icon.highlighted == (mask & 48 == 48) && icon.opacity(disabled: 0.4) == (installed ? 1 : 0.4))
       precondition(icon.opacity(disabled: 0.45) == (installed ? 1 : 0.45))
     }
-    practiceLines()
+    guideLines()
 
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -2232,21 +2232,23 @@ enum UIProperties {
   // A download or an unanswered system prompt never adds a step or holds one back.
   @MainActor private static func routes() {
     var route = GuideRoute(start: 0)
-    precondition(route.step == .welcome && route.offersExit)
-    for expected in [GuideStep.scheme, .practice, .practice] {
+    precondition(route.step == .enable && route.offersExit)
+    for expected in [GuideStep.scheme, .voice, .voice] {
       route.advance()
-      precondition(route.step == expected && route.offersExit == (expected != .practice))
+      precondition(route.step == expected && route.offersExit == (expected != .voice))
     }
-    for expected in [GuideStep.scheme, .welcome, .welcome] {
+    for expected in [GuideStep.scheme, .enable, .enable] {
       route.back()
       precondition(route.step == expected)
     }
     for step in GuideStep.allCases {
       precondition(GuideRoute(start: step.rawValue).step == step)
     }
-    // A step saved by an older guide that has no counterpart starts over.
+    // A guide left on its old typing step (2) resumes on 语音输入; a step that has no
+    // counterpart starts over.
+    precondition(GuideRoute(start: 2).step == .voice)
     for start in [Int.min, -1, GuideStep.allCases.count, 7, Int.max] {
-      precondition(GuideRoute(start: start).step == .welcome)
+      precondition(GuideRoute(start: start).step == .enable)
     }
     for step in GuideStep.allCases {
       for completed in [false, true] {
@@ -2268,12 +2270,17 @@ enum UIProperties {
     for phase in phases {
       let working = phase == .preparing || phase == .registering || phase == .reopening
       for enabled in [false, true] {
-        let state = GuideEnableState.current(phase, enabled: enabled)
-        // Only an untouched setup offers the button; every other state continues.
-        precondition((state == .notStarted) == (phase == .idle && !enabled))
-        precondition((state == .working) == working)
-        precondition((state == .ready) == (!working && (enabled || phase == .ready)))
-        if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
+        for listed in [false, true] {
+          let state = GuideEnableState.current(phase, enabled: enabled, listed: listed)
+          // Only an untouched setup offers the button; every other state continues.
+          precondition((state == .notStarted) == (phase == .idle && !enabled))
+          precondition((state == .working) == working)
+          // Ready only once 小飞鼠 is in the input menu; enabled before that is its own state.
+          let on = !working && (enabled || phase == .ready)
+          precondition((state == .ready) == (on && listed))
+          precondition((state == .notListed) == (on && !listed))
+          if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
+        }
       }
     }
     for left in AsciiSwitchAction.allCases {
@@ -2296,33 +2303,81 @@ enum UIProperties {
     sidebarNotices()
   }
 
-  // The practice step says why typing may not use Momonga or the chosen dictionary yet.
-  @MainActor private static func practiceLines() {
+  // The 词库 rows and the voice page say what is true now, with one step for what is missing.
+  @MainActor private static func guideLines() {
     typealias Progress = WanxiangUpdateManager.SchemeProgress
     for language in [AppLanguage.zhHans, .en] {
       let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
       L10n.shared.apply(preference: language)
       defer { L10n.shared.apply(preference: saved) }
-      let off = OnboardingView.practiceStatus(enabled: false, pending: (.wanxiang, Progress(download: .running(0.5))), active: nil)
-      precondition(off?.tone == .info && off?.retry == false)
-      precondition(OnboardingView.practiceStatus(enabled: true, pending: nil, active: .ice) == nil)
+      let downloading = L("正在下载", "Downloading")
       let steps: [(Progress, StatusLine.Tone, Bool)] = [
         (Progress(download: .running(0.42)), .working, false),
         (Progress(download: .running(nil)), .working, false),
+        (Progress(download: .waiting), .working, false),
         (Progress(download: .failed("offline")), .attention, true),
         (Progress(download: .done, install: .failed("disk")), .attention, true),
         (Progress(download: .done, install: .waiting), .working, false),
       ]
-      for (progress, tone, retry) in steps {
-        for active: PinyinScheme? in [nil, .ice] {
-          let line = OnboardingView.practiceStatus(enabled: true, pending: (.wanxiang, progress), active: active)!
+      for scheme in PinyinScheme.allCases {
+        precondition(OnboardingView.schemeStatus(scheme, progress: Progress(inUse: true), pending: false)?.tone == .ok)
+        precondition(OnboardingView.schemeStatus(scheme, progress: Progress(download: .running(0.5)), pending: false) == nil)
+        for (progress, tone, retry) in steps {
+          guard let line = OnboardingView.schemeStatus(scheme, progress: progress, pending: true) else {
+            preconditionFailure("A 词库 being set up always says so")
+          }
           precondition(line.tone == tone && line.retry == retry)
-          precondition(line.text.contains(PinyinScheme.wanxiang.title))
-          precondition(line.text.contains(active?.title ?? L("内置拼音", "built-in Pinyin")), line.text)
           precondition(!line.text.contains("offline") && !line.text.contains("disk"), "Say what happened, not the error")
+          // 万象 comes with the app: never shown as downloading.
+          if scheme == .wanxiang { precondition(!line.text.contains(downloading), line.text) }
         }
       }
-      precondition(OnboardingView.downloading(0.42).contains("42"))
+      precondition(OnboardingView.schemeStatus(.ice, progress: Progress(download: .running(0.42)), pending: true)?.text.contains("42") == true)
+
+      // One row each for the microphone: allowed, or the one button that fixes it.
+      precondition(GuideVoice.microphone(.authorized) == GuideVoice.Line(tone: .ok, text: L("已允许", "Allowed")))
+      precondition(GuideVoice.microphone(.notDetermined).step == .allowMicrophone)
+      for status in [AVAuthorizationStatus.denied, .restricted] {
+        precondition(GuideVoice.microphone(status).step == .microphoneSettings)
+      }
+
+      // The engine: Apple's speech stands in for the local model until it is downloaded, with
+      // the size on the button and the progress while it downloads.
+      func engine(_ readiness: DictationReadiness, standIn: Bool = false, progress: Double? = nil, failed: Bool = false,
+                  destination: String? = nil) -> GuideVoice.Line {
+        GuideVoice.engine(readiness: readiness, standIn: standIn, modelProgress: progress, failed: failed,
+                          size: L("约 1.6 GB", "~1.6 GB"), destination: destination)
+      }
+      let standIn = engine(.ready, standIn: true)
+      precondition(standIn.step == .download && standIn.stepTitle!.contains("1.6") && standIn.text.contains("Apple"))
+      let loading = engine(.ready, standIn: true, progress: 0.42)
+      precondition(loading.tone == .working && loading.step == nil && loading.text.contains("42") && loading.text.contains("Apple"))
+      precondition(engine(.ready, standIn: true, failed: true).step == .retry)
+      precondition(engine(.ready, standIn: true, progress: 0.4, failed: true).step == nil, "A new download hides the old failure")
+      precondition(engine(.needsDownload(size: "x")).step == .download && engine(.needsDownload(size: "x")).text.contains("1.6"))
+      precondition(engine(.needsDownload(size: nil)).step == .download)
+      precondition(engine(.downloading(percent: 7)).tone == .working && engine(.downloading(percent: 7)).step == nil)
+      precondition(engine(.needsKey(.recognition)).step == .settings && engine(.unsupported).step == .settings)
+      for ready in [DictationReadiness.ready, .needsKey(.polish), .needsSignIn] {
+        precondition(engine(ready).tone == .ok && engine(ready).step == nil)
+        precondition(engine(ready, destination: "Doubao").text.contains("Doubao"))
+      }
+
+      // The bottom line: off, the first thing missing, or ready with the key to press.
+      func status(_ enabled: Bool, _ mic: AVAuthorizationStatus, _ readiness: DictationReadiness) -> DictationStatus {
+        DictationStatus.evaluate(enabled: enabled, microphone: mic, keyInUse: false, readiness: readiness, key: "⌃⌥D",
+                                 trigger: .hold, download: nil, residency: false, loginItem: nil)
+      }
+      let off = GuideVoice.summary(status(false, .authorized, .ready), readiness: .ready, enabled: false)
+      precondition(off.tone == .info && off.step == nil)
+      let ready = GuideVoice.summary(status(true, .authorized, .ready), readiness: .ready, enabled: true)
+      precondition(ready.tone == .ok && ready.text.contains("⌃⌥D") && ready.step == nil)
+      let mic = GuideVoice.summary(status(true, .notDetermined, .ready), readiness: .ready, enabled: true)
+      precondition(mic.tone == .attention && mic.step == nil, "The microphone row has the button")
+      for polish in [DictationReadiness.needsKey(.polish), .needsSignIn] {
+        precondition(GuideVoice.summary(status(true, .authorized, polish), readiness: polish, enabled: true).step == .settings)
+      }
+      precondition(GuideVoice.summary(status(true, .authorized, .unsupported), readiness: .unsupported, enabled: true).step == nil)
     }
   }
 
