@@ -64,6 +64,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   let store: SettingsStore
+  private(set) var correctedWords: CorrectedWords!
   @Published private var volatileHistory = Set<UUID>()
   var settingsAtStart: AppSettings?
   private(set) var requestConsent = DictationConsent()
@@ -100,6 +101,20 @@ final class DictationCoordinator: ObservableObject {
     let records = history.filter { !volatileHistory.contains($0.id) }
     if !store.saveHistory(records) {
       storageError = L("无法保存听写记录", "Could not save history")
+    }
+  }
+
+  /// What the person corrects after a dictation becomes a hint for later ones. Kept beside the
+  /// history and, like it, only in memory while history is.
+  private func startCorrectedWords() {
+    let rime = rimeConfig
+    correctedWords = CorrectedWords(
+      file: store.appSupportDir.appendingPathComponent("corrected-words.json"),
+      keepsFile: { [weak self] in self?.settings.persistHistoryToDisk ?? false },
+      lookup: { rime.phraseReadings($0) })
+    imkBridge.onCorrections = { [weak self] pieces in
+      guard let words = self?.correctedWords else { return }
+      Task { await words.learn(pieces) }
     }
   }
 
@@ -338,6 +353,7 @@ final class DictationCoordinator: ObservableObject {
     hud.applyAppearance(snap.appearance)
     observeSleep(testCenter)
     observePreviewLoss()
+    startCorrectedWords()
     diagnostics?.context = { [weak self] in self?.diagnosticContext(scheme: nil) ?? .init() }
   }
 
@@ -395,6 +411,7 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     observeSleep(NSWorkspace.shared.notificationCenter)
     observePreviewLoss()
+    startCorrectedWords()
     registerConfiguredHotKey()
     profileSync.start()
     diagnostics?.context = { [weak self] in
@@ -741,6 +758,7 @@ final class DictationCoordinator: ObservableObject {
       // A recording that saw memory-only mode stays out of the file.
       settingsAtStart?.persistHistoryToDisk = false
     }
+    if !oldPersist && settings.persistHistoryToDisk { correctedWords.save() }
   }
 
   @discardableResult
@@ -792,6 +810,7 @@ final class DictationCoordinator: ObservableObject {
     DeveloperArchive.shared.deleteDictations()
     history.removeAll()
     volatileHistory.removeAll()
+    correctedWords.clear()
     clearHistoryFile()
   }
 
@@ -802,6 +821,7 @@ final class DictationCoordinator: ObservableObject {
   func deleteSavedHistory() {
     DeveloperArchive.shared.deleteDictations()
     volatileHistory.formUnion(history.map(\.id))
+    correctedWords.deleteFile()
     clearHistoryFile()
   }
 

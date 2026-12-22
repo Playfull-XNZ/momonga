@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Builds librime-lm-rerank.dylib, 长句增强's language model filter (MomongaIME/lm-rerank), for
+# Apple silicon with the Command Line Tools alone. Nova's scorer is in the repository; ggml and the
+# headers of librime and Boost come from pinned archives, checked and kept in a cache.
+#
+#   bash scripts/build-lm-rerank.sh LIBRIME_DYLIB OUTPUT
+#
+# LIBRIME_DYLIB is the librime.1.dylib the plugin will run with (1.17.0, from the pinned Squirrel).
+# MOMONGA_LM_CACHE: where the checked archives stay (default ~/Library/Caches/app.momonga.build).
+set -euo pipefail
+[[ $# -eq 2 ]] || { echo "Usage: $0 LIBRIME_DYLIB OUTPUT" >&2; exit 2; }
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CACHE="${MOMONGA_LM_CACHE:-$HOME/Library/Caches/app.momonga.build}"
+mkdir -p "$CACHE"
+
+GGML_COMMIT=1b7fc2e968acd728a254926a97e673ce375e0942  # ggml v1.3.0
+GGML_SHA=599f23a93a771419598462322a404708e2d41a243600f31dca6fd79bb43d7c5a
+LIBRIME_COMMIT=33e78140250125871856cdc5b42ddc6a5fcd3cd4  # librime 1.17.0, as the pinned Squirrel ships
+LIBRIME_SHA=d3f48c2c58f718402229031d8d95fde9cac07ababa8fecf7d18b91946f27fee6
+BOOST_VERSION=1.89.0  # what librime 1.17.0 is built with: signals2 objects cross into the plugin
+BOOST_SHA=875cc413afa6b86922b6df3b2ad23dec4511c8a741753e57c1129e7fa753d700
+
+fetch() {  # URL SHA256 NAME
+  local file="$CACHE/$3"
+  if [[ ! -f "$file" ]]; then
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 \
+      -o "$file.part" "$1"
+    mv "$file.part" "$file"
+  fi
+  [[ "$(shasum -a 256 "$file" | cut -d ' ' -f1)" == "$2" ]] || { echo "Checksum mismatch: $1" >&2; rm -f "$file"; exit 1; }
+  echo "$file"
+}
+ggml_tar="$(fetch "https://github.com/ggml-org/ggml/archive/$GGML_COMMIT.tar.gz" "$GGML_SHA" "ggml-$GGML_COMMIT.tar.gz")"
+rime_tar="$(fetch "https://github.com/rime/librime/archive/$LIBRIME_COMMIT.tar.gz" "$LIBRIME_SHA" "librime-$LIBRIME_COMMIT.tar.gz")"
+boost_tar="$(fetch "https://github.com/boostorg/boost/releases/download/boost-$BOOST_VERSION/boost-$BOOST_VERSION-b2-nodocs.tar.xz" \
+  "$BOOST_SHA" "boost-$BOOST_VERSION-b2-nodocs.tar.xz")"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/momonga-lm-rerank.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+tar -xzf "$ggml_tar" -C "$work"
+tar -xzf "$rime_tar" -C "$work" "librime-$LIBRIME_COMMIT/src"
+tar -xJf "$boost_tar" -C "$work" "boost-$BOOST_VERSION/boost"
+ggml="$work/ggml-$GGML_COMMIT"
+mkdir -p "$work/gen/rime" "$work/obj"
+# What CMake would generate. librime's logging stays off: LOG() compiles to nothing.
+printf '#pragma once\n#define GGML_VERSION "1.3.0"\n#define GGML_COMMIT "%s"\n#define GGML_VERSION_MAJOR (1)\n#define GGML_VERSION_MINOR (3)\n#define GGML_VERSION_PATCH (0)\n' \
+  "${GGML_COMMIT:0:8}" > "$work/gen/ggml-version.h"
+printf '#ifndef RIME_BUILD_CONFIG_H_\n#define RIME_BUILD_CONFIG_H_\n#endif\n' > "$work/gen/rime/build_config.h"
+
+# ggml's CPU backend as its CMake build makes it for Apple silicon without -DGGML_NATIVE: the M1's
+# instructions (dot product, half floats), the repacked weight layouts, Accelerate, no OpenMP.
+# The temporary folder's name stays out of the binary, so that the same sources give the same bytes.
+target=(-arch arm64 -mmacosx-version-min=15.0 -march=armv8.2-a+dotprod+fp16 -O3 -DNDEBUG -fvisibility=hidden
+        "-ffile-prefix-map=$work=." "-ffile-prefix-map=$ROOT=.")
+defines=(-DGGML_SCHED_MAX_COPIES=4 -D_DARWIN_C_SOURCE -D_XOPEN_SOURCE=600)
+cpu=(-DGGML_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -DACCELERATE_LAPACK_ILP64 -DGGML_USE_CPU_REPACK
+     -I "$ggml/src/ggml-cpu")
+for source in ggml.c ggml.cpp ggml-alloc.c ggml-backend.cpp ggml-backend-meta.cpp ggml-threading.cpp \
+              ggml-quants.c gguf.cpp ggml-backend-reg.cpp ggml-backend-dl.cpp \
+              ggml-cpu/{ggml-cpu.c,ggml-cpu.cpp,repack.cpp,quants.c,traits.cpp,binary-ops.cpp,unary-ops.cpp} \
+              ggml-cpu/{vec.cpp,ops.cpp,tiled/tiled.cpp,tiled/tiled-kernel.cpp,arch/arm/quants.c,arch/arm/repack.cpp}; do
+  flags=("${target[@]}" "${defines[@]}" -I "$ggml" -I "$ggml/src" -I "$work/gen" -I "$ggml/include")
+  case "$source" in
+    ggml-backend-reg.cpp) flags+=(-DGGML_USE_CPU) ;;
+    ggml-cpu/*) flags+=("${cpu[@]}") ;;
+  esac
+  case "$source" in
+    *.c) compiler=(clang -std=gnu11) ;;
+    *) compiler=(clang++ -std=gnu++17) ;;
+  esac
+  "${compiler[@]}" "${flags[@]}" -c "$ggml/src/$source" -o "$work/obj/${source//\//-}.o"
+done
+
+clang++ -std=c++17 "${target[@]}" -DACCELERATE_NEW_LAPACK -Wno-deprecated-declarations \
+  -I "$work/gen" -I "$work/librime-$LIBRIME_COMMIT/src" -I "$work/boost-$BOOST_VERSION" -I "$ggml/include" \
+  -c "$ROOT/MomongaIME/lm-rerank/lm_rerank.cc" -o "$work/lm_rerank.o"
+mkdir -p "$(dirname "$2")"
+clang++ -dynamiclib "${target[@]}" -Wl,-dead_strip -install_name @rpath/librime-lm-rerank.dylib \
+  "$work/lm_rerank.o" "$work"/obj/*.o "$1" -framework Accelerate -o "$2"

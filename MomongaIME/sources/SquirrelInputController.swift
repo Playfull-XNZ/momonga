@@ -1505,7 +1505,7 @@ private extension SquirrelInputController {
       guard let highlightedIndex else { return false }
       let word = gridItems.first { $0.globalIndex == highlightedIndex }?.text ?? ""
       let typed = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
-      guard rimeAPI.delete_candidate(session, highlightedIndex) else { return false }
+      guard LearnedWords.forget(session: session, index: highlightedIndex) else { return false }
       TypingRecorder.shared?.forgot(input: typed, text: word)
       resetDynamicGrid()
       rimeUpdate()

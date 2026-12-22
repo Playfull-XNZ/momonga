@@ -78,6 +78,19 @@ enum RimeDefaults {
     return edits.isEmpty ? custom : try RimePatchText.applying(edits, to: custom)
   }
 
+  /// 万象's line for Momonga's filter (`MomongaFilter`), which puts two or more capitals first
+  /// as typed (`EA` gives EA before EAR, EAT and EACH) and keeps deleted words off first place.
+  /// A 词库 update leaves the line and the filter alone. 雾凇's schema, which Momonga writes,
+  /// lists it itself; the built-in pinyin already commits capitals as typed.
+  static let filter = ("'engine/filters/@before 0'", "lua_filter@*momonga_filter  # Momonga")
+
+  /// Adds `filter` once. A filter list or engine of the user's own stays as it is.
+  static func listingFilter(in custom: String) throws -> String {
+    let keys = Set(RimePatchText.values(in: custom).keys.map(bare))
+    guard !keys.contains(where: { $0 == "engine" || $0.hasPrefix("engine/filters") }) else { return custom }
+    return try RimePatchText.applying([filter], to: custom)
+  }
+
   /// Positions in the schema's own `key_binder/bindings` list that select a scheme on Shift+space.
   static func shiftSpaceBindings(in schema: String) -> [Int] {
     let lines = schema.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")

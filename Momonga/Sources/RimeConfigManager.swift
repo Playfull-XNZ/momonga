@@ -68,7 +68,8 @@ final class RimeConfigManager: Sendable {
     #if !MOMONGA_TESTS
     manager.seedNewInstall()
     Task.detached(priority: .utility) {
-      await manager.freeShiftSpace()
+      await manager.repairFilter()
+      await manager.repairWanxiangPatch()
       await manager.regenerateIceSchema()
       await manager.recomposeWanxiangSpelling()
     }
@@ -287,14 +288,29 @@ final class RimeConfigManager: Sendable {
     }
   }
 
-  /// Applies `RimeDefaults.freeingShiftSpace` to a 万象 installed before Momonga had it.
-  /// nil: nothing to change.
+  /// Writes Momonga's filter (`MomongaFilter`) when 万象's file or 雾凇's schema lists it and
+  /// the one in the Rime folder is missing or from another release. nil: nothing to change.
   @discardableResult
-  func freeShiftSpace() async -> SaveOutcome? {
+  func repairFilter() async -> SaveOutcome? {
+    await RimeMutations.shared.run {
+      let listing = [self.wanxiangCustomURL, self.rimeDir.appendingPathComponent("momonga_ice.schema.yaml")].contains {
+        (try? String(contentsOf: $0, encoding: .utf8)).map(MomongaFilter.listed) == true
+      }
+      guard listing, let data = MomongaFilter.update(at: self.rimeDir) else { return nil }
+      do { return try await self.commit([self.rimeDir.appendingPathComponent(MomongaFilter.path): data]) ? .applied : .deferred }
+      catch { return .failed }
+    }
+  }
+
+  /// Applies `RimeDefaults.freeingShiftSpace` and `listingFilter` to a 万象 installed
+  /// before Momonga had them. nil: nothing to change.
+  @discardableResult
+  func repairWanxiangPatch() async -> SaveOutcome? {
     await RimeMutations.shared.run {
       guard let schema = try? String(contentsOf: self.wanxiangSchemaURL, encoding: .utf8),
             let before = try? self.readText(self.wanxiangCustomURL, fallback: ""),
-            let after = try? RimeDefaults.freeingShiftSpace(in: before, schema: schema), after != before
+            let after = try? RimeDefaults.listingFilter(in: RimeDefaults.freeingShiftSpace(in: before, schema: schema)),
+            after != before
       else { return nil }
       do { return try await self.commit([self.wanxiangCustomURL: Data(after.utf8)]) ? .applied : .deferred }
       catch { return .failed }
@@ -701,6 +717,7 @@ final class RimeConfigManager: Sendable {
   /// and the input method deploys them when it starts.
   @discardableResult
   private func commit(_ files: [URL:Data], appearance: CandidateAppearance? = nil) async throws -> Bool {
+    let files = withFilter(files)
     // An untouched file is not part of this change. Never let it block the save.
     for (url, data) in files where url.pathExtension == "yaml" && (try? Data(contentsOf: url)) != data {
       try await validateYAML(data, for: url)
@@ -786,6 +803,18 @@ final class RimeConfigManager: Sendable {
       throw error
     }
     return deployed
+  }
+
+  /// A file that lists Momonga's filter goes with the filter, or librime-lua empties every menu.
+  private func withFilter(_ files: [URL: Data]) -> [URL: Data] {
+    var files = files
+    let filter = rimeDir.appendingPathComponent(MomongaFilter.path)
+    if files[filter] == nil,
+       files.contains(where: { $0.key.pathExtension == "yaml" && MomongaFilter.listed(in: String(decoding: $0.value, as: UTF8.self)) }),
+       let data = MomongaFilter.update(at: rimeDir) {
+      files[filter] = data
+    }
+    return files
   }
 
   private func triggerSync() -> Bool {

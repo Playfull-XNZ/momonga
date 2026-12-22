@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
+# whose sentences are known: what may move, what never moves, guessed readings, the time budget,
+# the text before the cursor, loading in the background, and a missing or damaged model.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
+plugin="$frameworks/rime-plugins/librime-lm-rerank.dylib"
+if [[ "$(lipo -archs "$frameworks/librime.1.dylib")" != arm64 ]]; then
+  # V2-N3: Intel keeps 长句增强 as it was, without the plugin.
+  [[ ! -e "$plugin" ]] || { echo "The Intel runtime has the language model filter" >&2; exit 1; }
+  echo "Intel: no language model filter"
+  exit 0
+fi
+[[ -f "$plugin" ]] || { echo "No $plugin" >&2; exit 1; }
+assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
+mkdir -p "$assets"
+model="$assets/gpt2.gguf"
+model_sha=b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3
+if [[ ! -f "$model" ]]; then
+  echo "Downloading gpt2.gguf (116 MB)"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize 116198144 \
+    -o "$model.part" https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf
+  mv "$model.part" "$model"
+fi
+[[ "$(shasum -a 256 "$model" | cut -d ' ' -f1)" == "$model_sha" ]] || { echo "Invalid $model" >&2; exit 1; }
+work="$(mktemp -d /private/tmp/momonga-lm-rerank.XXXXXXXX)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work"/{home,tmp,models}
+export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
+clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/rerank.c \
+  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/rerank"
+
+# Each word's weight decides librime's own order. 金田 and 田七 outweigh 今天 and 天气, so librime puts
+# 金田田七很好 first; GPT-2 prefers 今天天气很好. "jing tian" reads 经天; the correction rule lets
+# "jing" stand for "jin" too, as 拼音容错 does, which makes 金田 and 今天 guesses there.
+dictionary() {
+  printf '%s\n' '---' 'name: lmtest' 'version: "1"' 'sort: by_weight' '...'
+  printf '%s\t%s\t%s\n' 今天 'jin tian' 100 金田 'jin tian' 1000 天气 'tian qi' 100 田七 'tian qi' 1000 \
+    很好 'hen hao' 1000 经天 'jing tian' 1000 今 jin 10 金 jin 10 经 jing 10 天 tian 10 田 tian 10 \
+    气 qi 10 七 qi 10 很 hen 10 好 hao 10 我们 'wo men' 1000 去 qu 1000 学校 'xue xiao' 1000 握 wo 10 \
+    门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000
+}
+# A fresh Rime folder: NAME [MODEL [RULE]]. With a model, 长句增强's patch as the app writes it, with
+# debug on. max_homophones as 万象 has it; a custom phrase for "jintiantianqi", as the person adds them.
+root() {
+  local dir="$work/$1" rule="${3:-derive/^jin$/jing/correction}"
+  mkdir -p "$dir"/{shared,user,log}
+  printf 'config_version: "1"\nschema_list: [{schema: lmtest}]\n' > "$dir/shared/default.yaml"
+  cat > "$dir/user/lmtest.schema.yaml" <<YAML
+schema: {schema_id: lmtest, name: lmtest, version: "1"}
+switches:
+  - {name: ascii_mode}
+engine:
+  processors: [speller, selector, navigator, express_editor]
+  segmentors: [abc_segmentor, fallback_segmentor]
+  translators: [script_translator, table_translator@custom_phrase]
+speller:
+  alphabet: abcdefghijklmnopqrstuvwxyz
+  algebra: ["$rule"]
+translator:
+  dictionary: lmtest
+  max_homophones: 8
+custom_phrase: {dictionary: "", user_dict: custom_phrase, db_class: stabledb, initial_quality: 99}
+menu:
+  page_size: 10
+YAML
+  dictionary > "$dir/user/lmtest.dict.yaml"
+  printf '好天气\tjintiantianqi\t1\n' > "$dir/user/custom_phrase.txt"
+  [[ -n "${2:-}" ]] || return 0
+  cat > "$dir/user/lmtest.custom.yaml" <<YAML
+patch:
+  translator/max_sentences: 30
+  translator/sentence_cutoff_threshold: 100
+  'engine/filters/@before 0': lm_rerank_filter
+  lm_rerank/model: $2
+  lm_rerank/debug: true
+YAML
+}
+# The probe's lines for these arguments, in the folder NAME. The model loads and reads the
+# context on the key path, unless ASYNC is set.
+probe() {
+  local name=$1
+  shift
+  (cd "$work/$name" && if [[ -n "${ASYNC:-}" ]]; then "$work/rerank" lmtest "$@"; else
+    LM_RERANK_SYNC=1 "$work/rerank" lmtest "$@"; fi) 2>"$work/$name/stderr" ||
+    { cat "$work/$name/stderr" >&2; exit 1; }
+}
+# Field 2 (the candidates) or 3 (the filter's report) of the line for INPUT.
+menu() { awk -F '\t' -v input="$2" '$1 == input { print $2; exit }' <<< "$1"; }
+report() { awk -F '\t' -v input="$2" '$1 == input { print $3; exit }' <<< "$1"; }
+expect() {  # WHAT GOT WANTED
+  [[ "$2" == "$3" ]] || { printf '%s\n  got:    %s\n  wanted: %s\n' "$1" "$2" "$3" >&2; exit 1; }
+}
+
+inputs=(jintiantianqihenhao jintiantianqi womenquxuexiao tushuguan qiqi agutianqi jingtiantianqihenhao)
+root today
+today="$(probe today "${inputs[@]}")"
+root lm "$model"
+lm="$(probe lm "${inputs[@]}")"
+
+# What may move: a sentence the model prefers goes first, librime's first right behind it, and
+# everything else follows in librime's order. librime's other sentences stay out, as without the model.
+first_today="$(menu "$today" jintiantianqihenhao)"
+expect "Whole sentences" "$(menu "$lm" jintiantianqihenhao)" "今天天气很好 $first_today"
+echo "Moves: 今天天气很好 before 金田田七很好"
+# What never moves: the person's own phrase before the sentences, the sentence when the model
+# agrees, a word for the whole input (librime then makes no sentences), and sentences of two
+# characters or with other characters than Han ones.
+expect "Custom phrase" "$(menu "$lm" jintiantianqi)" "$(menu "$today" jintiantianqi | sed 's/^好天气 /好天气 今天天气 /')"
+[[ "$(menu "$today" jintiantianqi)" == 好天气\ 金田田七\ * ]] || { echo "No custom phrase first" >&2; exit 1; }
+for input in womenquxuexiao tushuguan qiqi agutianqi; do
+  expect "Unchanged: $input" "$(menu "$lm" "$input")" "$(menu "$today" "$input")"
+done
+[[ "$(report "$lm" womenquxuexiao)" == *" items=4 "* ]] || { echo "Not scored: womenquxuexiao" >&2; exit 1; }
+for input in qiqi agutianqi; do
+  [[ "$(report "$lm" "$input")" == *" unscored" ]] || { echo "Scored: $input" >&2; exit 1; }
+done
+echo "Unchanged: a custom phrase, the model agreeing, a word for the whole input, 气气, A股田七"
+
+# Guessed readings never move up. For "jing…" librime makes 金田… and 今天… as guesses too, and the
+# model picks among what was typed. The same rule without the correction tag makes them readings
+# like any other, and then 今天天气很好 goes first.
+guess="$(menu "$lm" jingtiantianqihenhao)"
+[[ "$guess" == 经天* && "$(report "$lm" jingtiantianqihenhao)" == *" guesses=16" ]] ||
+  { echo "A guessed reading moved up: $guess ($(report "$lm" jingtiantianqihenhao))" >&2; exit 1; }
+root plain "$model" 'derive/^jin$/jing/'
+plain="$(probe plain jingtiantianqihenhao)"
+expect "Without the tag" "$(menu "$plain" jingtiantianqihenhao | cut -d ' ' -f1)" 今天天气很好
+echo "Guessed readings stay down: $(cut -d ' ' -f1-2 <<< "$guess")"
+
+# The budget: with none left, a key scores one batch and the next request goes on from there. Its
+# sentences keep librime's order meanwhile, and in the end the choice is the one without a budget.
+root budget "$model"
+budget="$(LM_RERANK_BUDGET_MS=0 probe budget '!jintiantianqihenhao' '!jintiantianqihenhao' '!jintiantianqihenhao')"
+done_counts="$(sed -n 's/.* done=\([0-9]*\) .*/\1/p' <<< "$budget" | tr '\n' ' ')"
+expect "Sentences done per request" "$done_counts" "9 16 16 "
+expect "Caught up" "$(tail -1 <<< "$budget" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
+echo "Budget: ${done_counts% } of 16 sentences, then the same choice"
+
+# V2-N3-1: memory stays put. The prefix tree has a fixed number of cells (36 MB when all are used);
+# when it is full it starts over, and the model runs at most a batch at a time. The prototype ran
+# a full tree at once and grew by 90 MB. Long inputs without a budget fill the tree once.
+root memory "$model"
+a=jintiantianqihenhao b=womenquxuexiao
+fill=()
+for input in $a $a$b $b$a $a$a $a$b$a $b$a$b $a$a$a $b$b$a $a$b$b $b$a$a $a$a$b $b$b$b$a $a$a$a$b; do
+  fill+=("!$input")
+done
+memory="$(LM_RERANK_BUDGET_MS=100000 probe memory "${fill[@]}")"
+nodes=($(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$memory"))
+footprints=($(cut -f4 <<< "$memory"))
+restart=0
+for ((i = 1; i < ${#nodes[@]}; i++)); do (( nodes[i] > nodes[i - 1] || restart )) || restart=$i; done
+(( restart > 0 )) || { echo "The prefix tree never filled: ${nodes[*]}" >&2; exit 1; }
+most="$(printf '%s\n' "${footprints[@]}" | sort -n | tail -1)"
+(( most - footprints[0] <= 50 )) || { echo "Memory grew from ${footprints[0]} to $most MB" >&2; exit 1; }
+(( footprints[${#footprints[@]} - 1] - footprints[restart] <= 2 )) ||
+  { echo "Memory grew after the tree started over: ${footprints[*]}" >&2; exit 1; }
+echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the tree full after $restart inputs"
+
+# A phrase the person picked is never pushed down: 金田田七很好, picked once, comes first.
+root picked "$model"
+picked="$(probe picked 'jintiantianqihenhao#1' jintiantianqihenhao)"
+expect "Picked" "$(tail -1 <<< "$picked" | cut -f2 | cut -d ' ' -f1)" 金田田七很好
+echo "Picked phrases stay first"
+
+# The text before the cursor: the model reads its last 50 characters, and nothing without it.
+root context "$model"
+long="$(printf '天%.0s' {1..80})"
+context="$(probe context jintiantianqihenhao "@$long" jintiantianqihenhao @- jintiantianqihenhao)"
+expect "Contexts" "$(sed -n 's/.* ctx=\([0-9]*\) .*/\1/p' <<< "$context" | tr '\n' ' ')" "1 51 1 "
+echo "Context: none, the last 50 characters, none"
+
+# In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
+# then the model's choice comes. A new session finds the model still there.
+root async "$model"
+waits=()
+for _ in {1..50}; do waits+=('~100' '!jintiantianqihenhao'); done
+async="$(ASYNC=1 probe async jintiantianqihenhao "${waits[@]}" '^' '!jintiantianqihenhao')"
+[[ "$(tail -1 <<< "$async" | cut -f3)" == *" items=16 "* ]] || { echo "A new session waits for the model again" >&2; exit 1; }
+expect "Before the model" "$(head -1 <<< "$async" | cut -f2)" "$first_today"
+# A request may also find the model busy with the context, which is librime's first too.
+steps="$(cut -f3 <<< "$async" | sed 's/^ms=[0-9.]* //; s/^items=.*/scored/' | grep -v busy | uniq | tr '\n' ' ')"
+expect "Steps in the background" "$steps" "no model context scored "
+before="$(awk -F '\t' '$3 !~ /items=/ { print $2 }' <<< "$async" | sort -u)"
+after="$(awk -F '\t' '$3 ~ /items=/ { print $2 }' <<< "$async" | sort -u)"
+expect "Meanwhile" "$before" "$first_today"
+expect "Then" "$after" "$(menu "$lm" jintiantianqihenhao)"
+echo "In the background: $(grep -c 'no model' <<< "$async") requests before the model, then its choice"
+
+# A missing or damaged model: 万象 as without the model, no delay and no message.
+head -c 1048576 "$model" > "$work/models/truncated.gguf"
+cp "$model" "$work/models/flipped.gguf"
+printf 'X' | dd of="$work/models/flipped.gguf" bs=1 seek=60000000 conv=notrunc 2>/dev/null
+for broken in "$work/models/missing.gguf" "$work/models/truncated.gguf" "$work/models/flipped.gguf"; do
+  name="$(basename "$broken" .gguf)"
+  root "$name" "$broken"
+  result="$(probe "$name" "${inputs[@]}")"
+  for input in "${inputs[@]}"; do
+    expect "$name model: $input" "$(menu "$result" "$input")" "$(menu "$today" "$input")"
+  done
+  [[ "$(report "$result" jintiantianqihenhao)" == *" no model" ]] || { echo "Scored with a $name model" >&2; exit 1; }
+  echo "Model $name: as without the model"
+done

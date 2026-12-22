@@ -226,6 +226,8 @@ final class SquirrelDictationBridge {
   private func corrections(_ controller: SquirrelInputController?, _ s: Session) -> [IMKCorrection]? {
     guard let controller, !isSecureInput(for: s) else { return nil }
     let pieces = controller.takeDictationCorrections()
+    // How many, never the words.
+    if !pieces.isEmpty { DeveloperLog.log("dictation", "corrections \(pieces.count)") }
     return pieces.isEmpty ? nil : pieces
   }
 
