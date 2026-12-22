@@ -99,16 +99,23 @@ extension LearnedWords {
     result()
   }
 
+  /// Room for one letter's entries. A var for tests.
+  static var propertyBuffer = 1 << 20
+
+  /// librime copies with strncpy: a value that fills the buffer has no NUL at its end, so the
+  /// last byte stays out of reach and stays 0.
   private static func property(_ api: RimeApi_stdbool, _ session: RimeSessionId, _ name: String) -> String {
-    var buffer = [CChar](repeating: 0, count: 1 << 20)
-    guard api.get_property(session, name, &buffer, buffer.count) else { return "" }
+    var buffer = [CChar](repeating: 0, count: propertyBuffer)
+    guard api.get_property(session, name, &buffer, buffer.count - 1) else { return "" }
     return String(cString: buffer)
   }
 
   /// The filter's lines: text, text as shown, code, times picked whole, weight. A line cut off
   /// at the end of a full buffer is left out.
   static func entries(in result: String) -> [LearnedEntry] {
-    result.split(separator: "\n").compactMap { line in
+    // Every line the filter writes ends with a line break; one without was cut off.
+    let complete = result.lastIndex(of: "\n").map { result[...$0] } ?? ""
+    return complete.split(separator: "\n").compactMap { line in
       let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
       guard fields.count == 5, let commits = Int(fields[3]), let weight = Double(fields[4]) else { return nil }
       return LearnedEntry(text: String(fields[0]), shown: String(fields[1]), code: String(fields[2]),

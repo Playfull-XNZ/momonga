@@ -161,6 +161,14 @@ enum Learned {
     precondition(entries.count > 10_000, "listed \(entries.count)")
     precondition(longest < 0.1, "a piece took \(longest) s")
     precondition(size <= IMKSocket.maxFrame && reply.learned!.count > 1000)
+    // V2-L1-7: a letter whose entries fill the buffer. librime leaves no NUL at its end, which
+    // made reading it trap; now the last byte stays 0 and the line cut off is left out.
+    LearnedWords.propertyBuffer = 4096
+    let (small, _) = wait { LearnedWords.list(busy: { false }, done: $0) }
+    LearnedWords.propertyBuffer = 1 << 20
+    let cut = small ?? []
+    precondition(!cut.isEmpty && cut.count < entries.count && Set(cut).isSubset(of: Set(entries)), "cut off: \(cut.count)")
+    print("\(schema) with a full buffer: \(cut.count) complete entries")
     api.destroy_session(session)
     api.finalize()
   }
