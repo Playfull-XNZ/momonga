@@ -75,6 +75,10 @@ for scenario in \
   away-at-commit \
   return-from-abc \
   secure-held-elsewhere \
+  learned-words \
+  learned-large \
+  learned-slow \
+  learned-untrusted \
   untrusted; do
   echo "IMK $scenario"
   rm -f "$root/done" "$root/recycle" "$root/recycled" "$root/deactivate" "$root/deactivated" \
@@ -86,7 +90,7 @@ for scenario in \
   for _ in {1..100}; do [[ -S "$root/ipc/v2.sock" ]] && break; sleep 0.02; done
   [[ -S "$root/ipc/v2.sock" ]]
   client="$studio"
-  if [[ $scenario == untrusted ]]; then client="$root/probe"; fi
+  if [[ $scenario == untrusted || $scenario == learned-untrusted ]]; then client="$root/probe"; fi
   "$client" "$root" client "$scenario"
   touch "$root/done"
   wait "$server"

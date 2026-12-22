@@ -13,7 +13,8 @@ assets="$(cd "$assets" && pwd -P)"
 
 # With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
 # 0819fe8), apart from one line in 万象's file that leaves out its typo rules while 拼音容错 is
-# off, and Momonga's filter (V2-E1-2), listed in 万象's file and 雾凇's schema.
+# off, and Momonga's filter (V2-E1-2), listed in 万象's file and 雾凇's schema, and in the
+# built-in pinyin's file for the list of learned words (V2-L1-1).
 # Every file counts by content; the record of 万象's files lists them in any order.
 fix=$(cat <<'YAML'
   speller/algebra: {__patch: ['wanxiang_algebra:/base/全拼', {'@24': 'erase/^$/', __append: ['derive/(.+)(\d)/$1/']}]}
@@ -27,6 +28,8 @@ manifest() {
       | while IFS= read -r -d '' file; do
           if [[ "$file" == ./momonga_ice.schema.yaml ]]; then
             echo "$(sed 's/  filters: \[lua_filter@\*momonga_filter, /  filters: [/' "$file" | shasum -a 256 | cut -c1-64)  $file"
+          elif [[ "$file" == ./luna_pinyin_simp.custom.yaml ]]; then
+            echo "$(grep -vxF -e "$capitals" "$file" | shasum -a 256 | cut -c1-64)  $file"
           else
             shasum -a 256 "$file"
           fi
@@ -40,13 +43,13 @@ manifest() {
   )
 }
 [[ "$(grep -cxF -e "$capitals" "$work/new/new-base/wanxiang.custom.yaml")" == 1 ]]
+[[ "$(grep -cxF -e "$capitals" "$work/new/new-bundled/luna_pinyin_simp.custom.yaml")" == 1 ]]
 # The filter those lines list is in the Rime folder next to them, never in the shared data:
 # a listed filter librime-lua can't find empties every menu, and Squirrel shares the folder.
 # Every run below has no Lua of Momonga's anywhere else.
-for root in new-base new-ice with-model; do
+for root in new-base new-ice with-model new-bundled; do
   grep -qxF 'return { init = init, func = filter, fini = fini }' "$work/new/$root/lua/momonga_filter.lua"
 done
-[[ ! -e "$work/new/new-bundled/lua/momonga_filter.lua" ]]
 [[ -z "$(find "$frameworks/../SharedSupport" -name '*.lua')" ]]
 grep -qxF '  filters: [lua_filter@*momonga_filter, simplifier@emoji, simplifier@traditionalize, uniquifier]' \
   "$work/new/new-ice/momonga_ice.schema.yaml"
@@ -68,7 +71,10 @@ for probe in schemes defaults spelling shape; do
 done
 swiftc -parse-as-library -import-objc-header MomongaIME/sources/Squirrel-Bridging-Header.h -I MomongaIME/include \
   "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" \
-  MomongaIME/sources/{BridgingFunctions,LearnedWords}.swift Tests/Dictionary/Forget.swift -o "$work/forget"
+  MomongaIME/sources/{BridgingFunctions,LearnedWords,IMKTransport}.swift Tests/Dictionary/Forget.swift -o "$work/forget"
+swiftc -parse-as-library -import-objc-header MomongaIME/sources/Squirrel-Bridging-Header.h -I MomongaIME/include \
+  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" \
+  MomongaIME/sources/{BridgingFunctions,LearnedWords,IMKTransport}.swift Tests/Dictionary/Learned.swift -o "$work/learned"
 swiftc -parse-as-library -lz -larchive \
   Momonga/Sources/{FuzzyPinyin,IcePinyin,IcePinyinLayouts,PinyinLayout,L10n,RimePatchText,RimeSyncConfiguration,UpdateArchive}.swift \
   Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
@@ -236,6 +242,28 @@ spell() {
   forget "雾凇, delete a learned word" new-ice-run momonga_ice
   forget "雾凇 with 繁体字, delete a learned word" new-ice-run momonga_ice traditional
   rm -rf forget-run
+)
+
+# V2-L1-1: the companion's list of learned words: listed, deleted, 20,000 more entries timed.
+# Each 词库, 长句增强, and 小鹤双拼, whose keys differ from the codes the list holds.
+(
+  cd "$work/new"
+  learned() {
+    echo "$1"
+    rm -rf "learned-$2"
+    cp -Rp "$2" "learned-$2"
+    [[ -z "${layout:-}" ]] || "$work/fuzzy" apply "$target" "learned-$2/user/$3.custom.yaml" \
+      algebra="learned-$2/user/wanxiang_algebra.yaml" layout="$layout"
+    (cd "learned-$2" && "$work/learned" "$3" "${@:4}") 2>"$work/log/learned" || { cat "$work/log/learned" >&2; exit 1; }
+    rm -rf "learned-$2"
+  }
+  learned "万象, learned words" new-base-run wanxiang wanxiang
+  learned "万象 with 长句增强, learned words" with-model-run wanxiang wanxiang
+  learned "雾凇, learned words" new-ice-run momonga_ice momonga_ice
+  learned "Built-in pinyin, learned words" new-bundled-run luna_pinyin_simp luna_pinyin
+  layout=flypy target=wanxiang learned "万象 in 小鹤双拼, learned words" new-base-run wanxiang wanxiang yigvvgtu uiyj
+  [[ -f new-ice-run/user/momonga_ice.custom.yaml ]] || echo 'patch:' > new-ice-run/user/momonga_ice.custom.yaml
+  layout=flypy target=ice learned "雾凇 in 小鹤双拼, learned words" new-ice-run momonga_ice momonga_ice yigvvgtu uiyj
 )
 
 # 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.

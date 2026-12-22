@@ -4,8 +4,10 @@ import SwiftUI
 /// method by themselves; the page only speaks up when that fails.
 struct DictionaryPage: View {
   @ObservedObject var coordinator: DictationCoordinator
-  @State private var query = ""
+  @ObservedObject private var learned: LearnedTermsModel
+  @State private var query: String
   @State private var confirmReset = false
+  @State private var confirmForgetAll = false
   @State private var addingMany = false
   @State private var retrying = false
   @State private var feedback = RowFeedback()
@@ -17,6 +19,21 @@ struct DictionaryPage: View {
     if settings.hasCloudVocabularyConsumer || settings.allowCloudVocabulary { return .cloudControl }
     if settings.asrProvider.isLocal || (settings.polishMode != .raw && settings.isLocalPolish) { return .local }
     return .pinyinOnly
+  }
+
+  #if MOMONGA_TESTS
+  /// Renders show the page with this in the search field.
+  static var testQuery = ""
+  #endif
+
+  init(coordinator: DictationCoordinator) {
+    self.coordinator = coordinator
+    learned = coordinator.learnedTerms
+    #if MOMONGA_TESTS
+    _query = State(initialValue: Self.testQuery)
+    #else
+    _query = State(initialValue: "")
+    #endif
   }
 
   private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -47,11 +64,36 @@ struct DictionaryPage: View {
           feedback.row()
         }
       }
+      let learnedShown = search.isEmpty ? learned.terms : learned.terms.filter { $0.word.localizedCaseInsensitiveContains(search) }
+      if !learnedShown.isEmpty {
+        FormSection(title: L("打字学到的词", "Learned from Typing"), footer: Self.learnedFooter(settings)) {
+          Button(search.isEmpty ? L("全部删除…", "Delete All…") : L("删除这些…", "Delete These…")) { confirmForgetAll = true }
+            .buttonStyle(.link)
+            .font(.rowDetail)
+        } content: {
+          Card {
+            learnedWords(learnedShown)
+          }
+        }
+        .alert(L("删除 \(learnedShown.count) 个打字学到的词？", learnedShown.count == 1 ? "Delete 1 Learned Word?" : "Delete \(learnedShown.count) Learned Words?"),
+               isPresented: $confirmForgetAll) {
+          Button(L("取消", "Cancel"), role: .cancel) {}
+          Button(L("删除", "Delete"), role: .destructive) { forget(learnedShown) }
+        } message: {
+          Text(L("打字时它们不会再排在前面，直到你再次选中。", "They no longer come first when you type, until you pick them again."))
+        }
+      }
       if Self.vocabularyUsage(settings) == .cloudControl {
         Card {
           ToggleRow(title: L("听写时发送给云端服务", "Share with Cloud Dictation"),
                     detail: settings.vocabularyDestination,
                     isOn: coordinator.binding(\.allowCloudVocabulary))
+          if settings.allowCloudVocabulary {
+            RowDivider()
+            ToggleRow(title: L("也发送打字学到的词", "Include Words Learned from Typing"),
+                      detail: L("来自你打过的字，默认不发送", "They come from what you typed. Off unless you turn it on."),
+                      isOn: coordinator.binding(\.allowCloudLearnedWords))
+          }
         }
       }
       AdvancedSection {
@@ -70,6 +112,7 @@ struct DictionaryPage: View {
       Text(L("你添加的词会被删除，只留下\(kept.joined(separator: "和"))。",
              "The words you added are removed, leaving only \(kept.joined(separator: " and "))."))
     }
+    .task { await learned.refresh(handMade: coordinator.settings.personalTerms) }
     .sheet(isPresented: $addingMany) {
       AddSeveralSheet { text in
         let added = withAnimation(.snappy) { coordinator.addPersonalTerms(text) }
@@ -83,6 +126,17 @@ struct DictionaryPage: View {
   static func count(shown: Int?, of total: Int) -> String {
     if let shown { return L("\(shown) / \(total) 个词", "\(shown) of \(total) \(total == 1 ? "word" : "words")") }
     return L("\(total) 个词", total == 1 ? "1 word" : "\(total) words")
+  }
+
+  /// What the learned words do for dictation, in one line. nil: dictation doesn't use them.
+  static func learnedFooter(_ settings: AppSettings) -> String? {
+    switch vocabularyUsage(settings) {
+    case .local: L("听写也会参考这些词。", "Dictation uses these words too.")
+    case .cloudControl where settings.allowCloudVocabulary && settings.allowCloudLearnedWords:
+      L("听写也会参考这些词。", "Dictation uses these words too.")
+    case .cloudControl: L("在下方开启发送后，听写也会参考这些词。", "Dictation uses these words too once you share them below.")
+    case .disabled, .pinyinOnly: nil
+    }
   }
 
   /// The only sync results worth a line: the words didn't reach the input method. A word saved
@@ -157,6 +211,27 @@ struct DictionaryPage: View {
       }
     }
     .animation(.snappy(duration: 0.2), value: filtered)
+  }
+
+  private func learnedWords(_ terms: [LearnedTerm]) -> some View {
+    FlowLayout(spacing: 6, lineSpacing: 7) {
+      ForEach(terms) { term in
+        LearnedChip(word: term.word, add: { adopt(term) }, delete: { forget([term]) })
+      }
+    }
+    .padding(.horizontal, Metrics.rowInset)
+    .padding(.vertical, 14)
+    .animation(.snappy(duration: 0.2), value: terms.map(\.word))
+  }
+
+  /// The word moves into the dictionary above.
+  private func adopt(_ term: LearnedTerm) {
+    _ = withAnimation(.snappy) { coordinator.addPersonalTerm(term.word) }
+  }
+
+  private func forget(_ terms: [LearnedTerm]) {
+    let handMade = coordinator.settings.personalTerms
+    Task { await learned.forget(terms, handMade: handMade) }
   }
 
   private func add() {
@@ -239,6 +314,61 @@ private struct TermChip: View {
       Button(L("修改拼音…", "Edit Pinyin…")) { editing = true }
       Button(L("移除", "Remove"), role: .destructive, action: onRemove)
     }
+  }
+}
+
+/// A word learned from typing. Dashed and without a fill, so it doesn't read as one of the
+/// dictionary's own words, with its two actions always in sight.
+private struct LearnedChip: View {
+  let word: String
+  let add: () -> Void
+  let delete: () -> Void
+  @State private var hovering = false
+  @State private var hoveringAction: Int?
+  @Environment(\.displayScale) private var displayScale
+
+  var body: some View {
+    HStack(spacing: 0) {
+      Text(word)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.primary.opacity(0.78))
+        .lineLimit(1)
+        .padding(.trailing, 3)
+      action("plus", tag: 0, help: L("加入词典", "Add to Dictionary"),
+             label: L("把\(word)加入词典", "Add \(word) to the dictionary"), perform: add)
+      action("xmark", tag: 1, help: L("删除", "Delete"), label: L("删除\(word)", "Delete \(word)"), perform: delete)
+    }
+    .padding(.leading, 10)
+    .padding(.trailing, 3)
+    .frame(height: 26)
+    .overlay(
+      Capsule(style: .circular)
+        .strokeBorder(hovering ? Color.controlBorderHover : Color.controlBorder,
+                      style: StrokeStyle(lineWidth: max(1 / max(displayScale, 1), 0.75), dash: [3, 2.5]))
+    )
+    .contentShape(Capsule(style: .circular))
+    .onHover { hovering = $0 }
+    .animation(.easeOut(duration: 0.12), value: hovering)
+    .contextMenu {
+      Button(L("加入词典", "Add to Dictionary"), action: add)
+      Button(L("删除", "Delete"), role: .destructive, action: delete)
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(word)
+  }
+
+  private func action(_ symbol: String, tag: Int, help: String, label: String, perform: @escaping () -> Void) -> some View {
+    Button(action: perform) {
+      Image(systemName: symbol)
+        .font(.system(size: 8.5, weight: .bold))
+        .foregroundStyle(hoveringAction == tag ? HierarchicalShapeStyle.primary : (hovering ? .secondary : .tertiary))
+        .frame(width: 20, height: 20)
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hoveringAction = $0 ? tag : (hoveringAction == tag ? nil : hoveringAction) }
+    .help(help)
+    .accessibilityLabel(label)
   }
 }
 

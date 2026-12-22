@@ -47,6 +47,7 @@ enum CoreTests {
     verifyRestoreDefault()
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
+    try await LearnedTermsTests.run()
     print("Provider, credential, final result and shortcut tests passed")
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
@@ -1353,6 +1354,9 @@ unrelated:
     precondition(seeded["ascii_composer/switch_key/Caps_Lock"] == "commit_code")
     seeded = values(bundled)
     precondition(seeded["'punctuator/half_shape/`'"] == "'·'" && seeded["recognizer/patterns/reverse_lookup"] == "\"\"")
+    // V2-L1-1: the built-in pinyin lists Momonga's filter, which the list of learned words reads
+    // through, and the filter is there next to it.
+    precondition(MomongaFilter.listed(in: text(bundled)) && text(fresh.rime.appendingPathComponent(MomongaFilter.path)) == MomongaFilter.source)
     let once = text(keys) + text(bundled)
     manager.seedNewInstall()
     let snapshot = manager.loadSnapshot()
@@ -1388,6 +1392,18 @@ unrelated:
     let dot = values(used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
     let page = values(used.rime.appendingPathComponent("default.custom.yaml"))
     precondition(reset == .applied && dot["'punctuator/full_shape/`'"] == "'·'" && page["menu/page_size"] == "9")
+    // V2-L1-1: a folder set up before gets the filter's line in the built-in pinyin's file at
+    // launch, together with the filter, once. A folder without that file gets nothing.
+    let usedBundled = used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml")
+    precondition(!MomongaFilter.listed(in: text(usedBundled)))
+    let listedNow = await usedManager.repairBundledPatch()
+    let listedAgain = await usedManager.repairBundledPatch()
+    precondition(listedNow == .applied && listedAgain == nil && MomongaFilter.listed(in: text(usedBundled))
+      && text(used.rime.appendingPathComponent(MomongaFilter.path)) == MomongaFilter.source)
+    let bare = try folder("no-bundled")
+    let nothing = await RimeConfigManager(home: bare.home, request: { true }).repairBundledPatch()
+    let bareFiles = try fm.contentsOfDirectory(atPath: bare.rime.path).filter { $0 != RimeDirectoryLock.lockFilename }
+    precondition(nothing == nil && bareFiles.isEmpty)
 
     // The binding is found in the schema's own list, whatever its style. The patch
     // follows the schema when an update moves it and leaves the user's own keys alone.

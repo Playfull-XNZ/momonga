@@ -165,6 +165,14 @@ enum Fixture {
     return s
   }
 
+  /// Words learned from typing, most used first.
+  static func learned() -> [LearnedEntry] {
+    ["异轨征途", "星河长歌", "火花科技", "林晓棠", "云栖智能", "苏沐晴", "蓝鲸灵", "小鹿快跑", "极光互娱", "张雨萱", "北辰实验室",
+     "青柠工作室", "陆星辞", "小满读书会"].enumerated().map {
+      LearnedEntry(text: $1, shown: $1, code: "x", commits: 3, weight: -Double($0))
+    }
+  }
+
   /// The built-in microphone and a headset, named the way macOS names them in each language.
   static func microphones() -> [AudioInputDevice] {
     [AudioInputDevice(id: "BuiltInMicrophoneDevice", deviceID: 91, name: L("MacBook Pro麦克风", "MacBook Pro Microphone"),
@@ -295,6 +303,7 @@ final class Renderer {
       for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
+                     + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow"] : [])
                      + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
@@ -310,7 +319,15 @@ final class Renderer {
           AppleSpeechModelManager.testLocales = (installed: [], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
         }
         defer { if variant == "min-pack" { Fixture.pinLanguages() } }
+        if variant.hasPrefix("learned") && variant != "learned-one" { settings.allowCloudVocabulary = true }
         let coordinator = Fixture.coordinator(settings, history: Fixture.history())
+        // 词典 with words learned from typing: many (also searched, and narrow), or one.
+        let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1)) : variant.hasPrefix("learned") ? Fixture.learned() : []
+        coordinator.learnedTerms.fetch = { learned }
+        coordinator.learnedTerms.listed = { _ in [] }
+        await coordinator.learnedTerms.refresh(handMade: settings.personalTerms)
+        DictionaryPage.testQuery = variant == "learned-search" ? L("小", "小") : ""
+        defer { DictionaryPage.testQuery = "" }
         let nav = NavigationModel()
         nav.selection = page
         if variant == "battle", let battle = MomongaBattle() {

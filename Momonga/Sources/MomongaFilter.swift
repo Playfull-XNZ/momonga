@@ -1,10 +1,11 @@
 import Foundation
 
-/// Momonga's Lua filter for 万象 and 雾凇: two or more capitals come first as typed, and a
-/// deleted learned word stays off first place until it is picked again (the input method's
-/// `LearnedWords.forget`). It lives in the Rime folder, at `path`, next to the line that lists it
-/// (`RimeDefaults.filter` in 万象's file, and 雾凇's schema), never in the input method's shared
-/// data: a listed filter librime-lua can't find empties every menu, and Squirrel, which can
+/// Momonga's Lua filter for 万象, 雾凇 and the built-in pinyin: two or more capitals come first
+/// as typed, a deleted learned word stays off first place until it is picked again (the input
+/// method's `LearnedWords.forget`), and the companion's list of learned words reads the user
+/// dictionary through it. It lives in the Rime folder, at `path`, next to the line that lists
+/// it (`RimeDefaults.filter` in 万象's and the built-in pinyin's files, and 雾凇's schema), never
+/// in the input method's shared data: a listed filter librime-lua can't find empties every menu, and Squirrel, which can
 /// share the Rime folder, reads the same lines. Every write of a file that lists it writes the
 /// filter in the same transaction, and launch brings it up to date.
 enum MomongaFilter {
@@ -34,6 +35,16 @@ enum MomongaFilter {
 -- maker puts the word together from them again. The pieces stay, since some are words the
 -- person uses, and the word moves to second place. Picking it learns it again, and then it
 -- leaves the list.
+--
+-- The companion's list of learned words asks through a session of the input method's own,
+-- never one in use. Setting the property momonga_learned to a letter puts the entries of the
+-- user dictionary whose code starts with it into momonga_learned_result, one per line: text,
+-- text as shown, code, times picked as a whole and weight, separated by tabs. Only words of 2
+-- to 8 characters picked as a whole at least once; the companion chooses from them. The
+-- built-in pinyin keeps traditional characters and shows them simplified (its option zh_hans).
+-- Setting momonga_learned_target to a code and a text, separated by a tab, makes that entry
+-- the first candidate of the session's next menu, so the input method can delete it as below.
+-- momonga_learned_found says whether there is such an entry.
 --
 -- The input method deletes a word by setting the context property momonga_forget to the
 -- candidate's index. The list keeps a hash of the word as the 词库 gave it, before 繁体字 and
@@ -89,8 +100,52 @@ local function capitals(input, segment, typed, out)
   if first then out(Candidate("raw", segment.start, segment._end, typed, "")) end
 end
 
+local function length(text)
+  local ok, count = pcall(utf8.len, text)
+  return ok and count or 0
+end
+
+-- The user dictionary's entries for `code`, or whose code starts with `code` when `whole`.
+local function entries(env, code, whole)
+  env.memory = env.memory or Memory(env.engine, env.engine.schema)
+  local found = {}
+  if env.memory:user_lookup(code, whole) then
+    for entry in env.memory:iter_user() do found[#found + 1] = entry end
+  end
+  return found
+end
+
+local function learned(env, context, letter)
+  if letter == "" then return end
+  if context:get_option("zh_hans") and not env.simplify then
+    env.simplify = Opencc(env.engine.schema.config:get_string("zh_hans/opencc_config") or "t2s.json")
+  end
+  local simplify = context:get_option("zh_hans") and env.simplify
+  local lines = {}
+  for _, entry in ipairs(entries(env, letter, true)) do
+    local count = length(entry.text)
+    if entry.commit_count >= 1 and count >= 2 and count <= 8 and not entry.text:find("[\t\n]") then
+      local shown = simplify and simplify:convert(entry.text) or entry.text
+      lines[#lines + 1] = string.format("%s\t%s\t%s\t%d\t%.4f\n", entry.text, shown,
+        trimmed(entry.custom_code), entry.commit_count, entry.weight)
+    end
+  end
+  context:set_property("momonga_learned_result", table.concat(lines))
+end
+
+local function target(env, context, value)
+  local code, text = value:match("^([^\t]+)\t([^\t]+)$")
+  env.target = nil
+  for _, entry in ipairs(code and entries(env, code, false) or {}) do
+    if entry.text == text then env.target = entry end
+  end
+  context:set_property("momonga_learned_found", env.target and "1" or "")
+end
+
 local function init(env)
   env.forget = env.engine.context.property_update_notifier:connect(function(context, name)
+    if name == "momonga_learned" then return learned(env, context, context:get_property(name)) end
+    if name == "momonga_learned_target" then return target(env, context, context:get_property(name)) end
     if name ~= "momonga_forget" then return end
     local index = tonumber(context:get_property(name))
     local segment = context.composition:back()
@@ -106,6 +161,7 @@ end
 
 local function fini(env)
   env.forget:disconnect()
+  if env.memory then env.memory:disconnect() end
 end
 
 local function filter(input, env)
@@ -121,6 +177,11 @@ local function filter(input, env)
       candidate = plain
     end
     yield(candidate)
+  end
+  if env.target then
+    out(Phrase(env.memory, "user_phrase", segment.start, segment._end, env.target):toCandidate())
+    for candidate in input:iter() do out(candidate) end
+    return
   end
   if typed:match("^%u%u+$") then return capitals(input, segment, typed, out) end
   local first, held = next(forgotten) ~= nil, nil

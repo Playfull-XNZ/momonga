@@ -373,7 +373,7 @@ final class AppleLocalASRSession: ASRSession, @unchecked Sendable {
       throw CancellationError()
     }
 
-    let terms = settings.dictationTerms(limit: 100)
+    let terms = settings.hintTerms(limit: 100)
     if !terms.isEmpty {
       let ctx = AnalysisContext()
       ctx.contextualStrings[.general] = terms

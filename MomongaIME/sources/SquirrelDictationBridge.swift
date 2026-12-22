@@ -172,6 +172,9 @@ final class SquirrelDictationBridge {
   }
 
   var maintenanceBlocked: () -> Bool = { false }
+  /// Lists or deletes the words the user dictionary learned (`LearnedWords`). The app delegate
+  /// sets it; requests the delegate can't answer fail.
+  var learnedWords: (IMKRequest, @escaping (IMKReply) -> Void) -> Void = { _, reply in reply(.failure("input_busy")) }
 
   var hasPendingInput: Bool {
     hasActiveSession || pendingRestore != nil || isTransitioningInputSource
@@ -623,6 +626,10 @@ final class SquirrelDictationBridge {
     if req.operation == .canInterrupt {
       // No client calls, input text or session mutations in a maintenance probe.
       reply(maintenanceBlocked() || hasPendingInput ? .failure("input_busy") : IMKReply())
+      return
+    }
+    if req.operation == .learnedWords || req.operation == .forgetLearned {
+      learnedWords(req, reply)
       return
     }
     if req.operation == .claimMenuToggle {

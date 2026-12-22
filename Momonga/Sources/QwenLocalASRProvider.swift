@@ -1356,7 +1356,7 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
       throw error
     }
 
-    let terms = settings.dictationTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
+    let terms = settings.hintTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")
     let context = !terms.isEmpty && family == .qwen3ASR ? "Vocabulary: \(terms)" : terms
 
     return try await transcribeInstalled(wavURL: wavURL, model: model, path: path, python: python, family: family,

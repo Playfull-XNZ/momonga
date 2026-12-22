@@ -119,6 +119,19 @@ final class IMKBridgeClient {
     return response.ok
   }
 
+  /// What the user dictionary learned. nil: the input method isn't running or didn't answer.
+  static func learnedWords() async -> [LearnedEntry]? {
+    let reply = await exchange(IMKRequest(operation: .learnedWords, session: UUID()))
+    return reply.ok ? reply.learned ?? [] : nil
+  }
+
+  /// Deletes learned words as ⌃⇧⌫ does. false: one or more weren't deleted.
+  static func forgetLearned(_ entries: [LearnedEntry]) async -> Bool {
+    var request = IMKRequest(operation: .forgetLearned, session: UUID())
+    request.learned = entries
+    return await exchange(request).ok
+  }
+
   static func claimMenuToggle(_ id: UUID) async -> Bool {
     let response = await exchange(IMKRequest(operation: .claimMenuToggle, session: id))
     return response.ok

@@ -421,6 +421,9 @@ struct AppSettings: Codable, Equatable {
   // Personal Code-switching Dictionary
   var personalTerms: [String] = AppSettings.defaultPersonalTerms
   var allowCloudVocabulary = false
+  /// Cloud services also get the words learned from typing. A consent of its own: they come
+  /// from what the person typed. Only counts with `allowCloudVocabulary`.
+  var allowCloudLearnedWords = false
 
   init() {}
 
@@ -492,6 +495,7 @@ struct AppSettings: Codable, Equatable {
 
     personalTerms = read(.personalTerms, personalTerms)
     allowCloudVocabulary = read(.allowCloudVocabulary, allowCloudVocabulary)
+    allowCloudLearnedWords = read(.allowCloudLearnedWords, allowCloudLearnedWords)
 
     // A default here could name a cloud service the user never chose, so leave the affected feature off.
     if !unreadable.isDisjoint(with: [.asrProvider, .doubaoEndpoint, .dashscopeASREndpoint, .openAIASRPreset, .openAIASRBaseURL]) {
@@ -611,11 +615,27 @@ struct AppSettings: Codable, Equatable {
     return terms
   }
 
-  var cloudTerms: [String] { allowCloudVocabulary ? dictationTerms() : [] }
+  /// The words dictation on this Mac is told about: the hand-made ones, then the ones learned
+  /// from typing, most used first.
+  func hintTerms(limit: Int = .max) -> [String] {
+    Self.merging(dictationTerms(), LearnedTerms.hints, limit: limit)
+  }
+
+  /// The words cloud services get, with the person's consent for each kind.
+  var cloudTerms: [String] {
+    allowCloudVocabulary ? Self.merging(dictationTerms(), allowCloudLearnedWords ? LearnedTerms.hints : [], limit: .max) : []
+  }
+
+  private static func merging(_ first: [String], _ then: [String], limit: Int) -> [String] {
+    var seen = Set(first.map { $0.lowercased() })
+    let more = then.filter { seen.insert($0.lowercased()).inserted }
+    return Array((first + more).prefix(limit))
+  }
 
   var connectionProbe: AppSettings {
     var probe = self
     probe.allowCloudVocabulary = false
+    probe.allowCloudLearnedWords = false
     probe.personalTerms = []
     probe.doubaoBoostingTableID = ""
     return probe
@@ -783,7 +803,7 @@ struct AppSettings: Codable, Equatable {
       }
     }
 
-    let cleanedTerms = isLocalPolish ? dictationTerms(limit: 100) : Array(cloudTerms.prefix(100))
+    let cleanedTerms = isLocalPolish ? hintTerms(limit: 100) : Array(cloudTerms.prefix(100))
     if !cleanedTerms.isEmpty {
       parts.append("常用中英专有名词与大小写参考（如语音中有对应词请优先使用以下拼写）：\n" + cleanedTerms.joined(separator: ", "))
     }
