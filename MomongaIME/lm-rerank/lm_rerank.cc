@@ -29,8 +29,8 @@
 // Context: the session property lm_rerank_context, the text before the cursor ("-" or nothing:
 // none), of which the model reads the last 50 characters. A new value runs on a background thread
 // as soon as it is set, before the first letter when the input method sets it early enough. What was
-// already picked in this composition (its last 50 characters) starts every sentence, so a pick needs
-// no new context.
+// already picked in this composition (its last 50 characters, as the dictionary gave them, before
+// 繁体字 changes them) starts every sentence, so a pick needs no new context.
 //
 // Schema options: lm_rerank/model, the model file (relative paths are in the user folder; default
 // lm_rerank/gpt2.gguf); lm_rerank/sentences, how many the second translator makes (default 15; 0:
@@ -473,12 +473,13 @@ class LmRerankFilter : public rime::Filter {
     return state().model;
   }
 
-  // What was already picked in this composition, before this segment.
+  // What was already picked in this composition, before this segment, as the dictionary gave it:
+  // the filters after this one (繁体字 and others) don't change what the model reads.
   string Picked() const {
     string text;
     for (const auto& segment : engine_->context()->composition())
       if (segment.end <= start_ && segment.status >= rime::Segment::kSelected)
-        if (auto c = segment.GetSelectedCandidate()) text += c->text();
+        if (auto c = segment.GetSelectedCandidate()) text += rime::Candidate::GetGenuineCandidate(c)->text();
     return text;
   }
 

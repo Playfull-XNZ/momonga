@@ -43,6 +43,7 @@ dictionary() {
     气 qi 10 七 qi 10 很 hen 10 好 hao 10 我们 'wo men' 1000 去 qu 1000 学校 'xue xiao' 1000 握 wo 10 \
     门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000 事实 'shi shi' 1000 \
     实施 'shi shi' 100 时事 'shi shi' 10 重要 'zhong yao' 1000 中药 'zhong yao' 100 政策 'zheng ce' 1000 \
+    新闻 'xin wen' 1000 \
     事 shi 10 实 shi 10 是 shi 10 中 zhong 10 要 yao 10 药 yao 10
 }
 # A fresh Rime folder: NAME [MODEL [RULE]]. With a model, 长句增强's patch as the app writes it, with
@@ -193,6 +194,22 @@ expect "After picking 政策" "$(first 4)" 实施很重要
 [[ "$(sed -n 4p <<< "$picking" | cut -f3)" == *" ctx=1 picked=2 "* && "$alone" != 实施很重要 ]] ||
   { printf 'The picked text made no difference:\n%s\n' "$picking" >&2; exit 1; }
 echo "Context: none, the last 50 characters, none; 实施很重要 after a picked 政策, $alone alone"
+# V2-N3-13: the model reads what was picked as the dictionary gave it, before 繁体字 changes it. In
+# 通繁 the menu shows 新聞時事很重要 for "xin wen shi shi hen zhong yao". With 新聞 picked, 時事很重要
+# stays first, as after a simplified 新闻; read as 新聞, the rest went back to 事實很重要.
+root traditional "$model"
+ln -s "$frameworks/../SharedSupport/opencc" "$work/traditional/shared/opencc"
+cat >> "$work/traditional/user/lmtest.custom.yaml" <<'YAML'
+  switches/@next: {name: trad, reset: 1}
+  engine/filters/@next: simplifier
+  simplifier: {opencc_config: s2t.json, option_name: trad}
+YAML
+traditional="$(LM_RERANK_BUDGET_MS=100000 probe traditional 'xinwenshishihenzhongyao#新聞' =)"
+expect "通繁, the whole input" "$(sed -n 1p <<< "$traditional" | cut -f2 | cut -d ' ' -f1)" 新聞時事很重要
+expect "通繁, after picking 新聞" "$(sed -n 2p <<< "$traditional" | cut -f2 | cut -d ' ' -f1)" 時事很重要
+[[ "$(sed -n 2p <<< "$traditional" | cut -f3)" == *" picked=2 "* ]] ||
+  { printf 'Nothing picked:\n%s\n' "$traditional" >&2; exit 1; }
+echo "通繁: 時事很重要 after a picked 新聞, as in the whole sentence"
 
 # In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
 # then the model's choice comes. A new session finds the model still there.
