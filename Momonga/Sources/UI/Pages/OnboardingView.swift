@@ -373,6 +373,8 @@ struct OnboardingView: View {
           Button(settings.hasCompletedOnboarding ? L("关闭", "Close") : L("稍后设置", "Set Up Later")) {
             closeGuide(completed: false)
           }
+        } else if !settings.dictationEnabled {
+          Button(L("不用语音", "Skip")) { closeGuide(completed: true) }
         }
       }
       .buttonStyle(.plain)
@@ -386,7 +388,7 @@ struct OnboardingView: View {
     Button(action: proceed) {
       HStack(spacing: 8) {
         Text(actionTitle)
-        if step == .voice { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
+        if step == .voice && settings.dictationEnabled { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
       }
       .font(.system(size: 14, weight: .semibold))
       .frame(minWidth: 140, minHeight: 28)
@@ -407,7 +409,7 @@ struct OnboardingView: View {
       default: return L("继续", "Continue")
       }
     case .scheme: return L("继续", "Continue")
-    case .voice: return L("完成", "Done")
+    case .voice: return settings.dictationEnabled ? L("完成", "Done") : L("打开语音输入", "Turn On Voice Input")
     }
   }
 
@@ -427,7 +429,11 @@ struct OnboardingView: View {
       default: route.advance()
       }
     case .scheme: route.advance()
-    case .voice: closeGuide(completed: true)
+    case .voice:
+      guard !settings.dictationEnabled else { return closeGuide(completed: true) }
+      coordinator.updateSettings { $0.dictationEnabled = true }
+      // The user just asked to speak, so macOS's question makes sense now.
+      if coordinator.micAuthStatus == .notDetermined { Task { await coordinator.requestMicrophonePermission() } }
     }
   }
 

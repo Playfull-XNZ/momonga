@@ -4,7 +4,7 @@ import SwiftUI
 /// What the guide's voice page says about each part of dictation. Readiness itself comes from
 /// `DictationReadiness` and `DictationStatus`; this only words it for the guide's rows.
 enum GuideVoice {
-  enum Step: Equatable { case allowMicrophone, microphoneSettings, download, retry, settings }
+  enum Step: Equatable { case allowMicrophone, microphoneSettings, download, retry, settings, keyboardSettings }
 
   struct Line: Equatable {
     var tone: StatusLine.Tone
@@ -72,10 +72,32 @@ enum GuideVoice {
       return Line(tone: status.tone, text: status.text)
     }
   }
+
+  /// All the page says once voice input is on: one line with the first thing missing and its
+  /// button, or that it is ready. `extra` would improve it but isn't needed: first the system's
+  /// own use of the 🌐 key, then a download.
+  static func lines(_ status: DictationStatus, microphone mic: AVAuthorizationStatus, engine: Line,
+                    readiness: DictationReadiness, globeBusy: Bool) -> (main: Line, extra: Line?) {
+    var main = summary(status, readiness: readiness, enabled: true)
+    guard mic == .authorized else {
+      let allow = microphone(mic)
+      main.step = allow.step
+      main.stepTitle = allow.stepTitle
+      return (main, nil)
+    }
+    if status.tone == .ok, globeBusy {
+      return (main, Line(tone: .info, text: L("把系统 🌐 键设为“不执行任何操作”可避免冲突", "Set the 🌐 key to Do Nothing to avoid conflicts"),
+                         step: .keyboardSettings, stepTitle: L("键盘设置", "Keyboard Settings")))
+    }
+    if status.tone == .ok { return (main, engine.tone == .ok ? nil : engine) }
+    // The engine's own line knows its button and its progress.
+    if main.step == nil, engine.tone != .ok, engine.tone != .info { return (engine, nil) }
+    return (main, nil)
+  }
 }
 
-/// The guide's last step: turn on voice input, allow the microphone, see the engine and its
-/// download, and learn or change the shortcut. Nothing is asked or downloaded until a click.
+/// The guide's last step: the keys to hold, and one line with what is still missing. The guide's
+/// main button turns voice input on. Nothing is asked or downloaded until a click.
 struct GuideVoicePage: View {
   @ObservedObject var coordinator: DictationCoordinator
   /// Opens 设置 › 听写 for what the guide doesn't cover: keys, sign-in, another engine.
@@ -85,6 +107,10 @@ struct GuideVoicePage: View {
   @ObservedObject private var oauth = OpenAIOAuthManager.shared
   @State private var editingShortcut = false
   @State private var keyChanges = 0
+  @State private var globeUsage = 0
+  #if MOMONGA_TESTS
+  nonisolated(unsafe) static var testGlobeUsage: Int?
+  #endif
 
   private var settings: AppSettings { coordinator.settings }
 
@@ -100,34 +126,36 @@ struct GuideVoicePage: View {
     let status = DictationStatus.evaluate(
       enabled: enabled, microphone: coordinator.micAuthStatus, keyInUse: keyInUse, readiness: readiness,
       key: key.displayString, trigger: settings.triggerMode, download: size, residency: false, loginItem: nil)
+    let engine = engineLine(readiness, size: size)
     VStack(spacing: 16) {
       Text(GuideStep.voice.title)
         .font(.system(size: 24, weight: .bold, design: .rounded))
         .frame(maxWidth: .infinity)
         .padding(.top, 6)
         .accessibilityAddTraits(.isHeader)
-      Card {
-        ToggleRow(title: L("用语音打字", "Type with Your Voice"), detail: L("说话，文字填入光标处", "Speak, and the words appear where you type"),
-                  icon: "waveform", isOn: Binding(
-          get: { coordinator.settings.dictationEnabled },
-          set: { on in coordinator.updateSettings { $0.dictationEnabled = on } }
-        ))
-        RowDivider()
-        Group {
-          row(icon: "mic", title: L("麦克风", "Microphone"), GuideVoice.microphone(coordinator.micAuthStatus))
-          RowDivider()
-          row(icon: "cpu", title: settings.engineChoice.name, engineLine(readiness, size: size))
-          RowDivider()
-          shortcutRow(key, inUse: keyInUse)
-        }
-        .dictationSetting(enabled)
+      Text(L("不想打字时就说话，文字会填入光标处。", "Speak instead of typing. The words appear at the cursor."))
+        .font(.system(size: 13))
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+      VStack(spacing: 10) {
+        KeyCapsRow(parts: key.keyParts, size: .large).fixedSize()
+        Button(L("更换快捷键", "Change Shortcut")) { editingShortcut = true }
+          .buttonStyle(.link)
+          .font(.rowDetail)
+          .popover(isPresented: $editingShortcut, arrowEdge: .bottom) {
+            HotKeyRecorderCard(coordinator: coordinator, showsTrigger: false)
+              .frame(width: 420)
+              .padding(14)
+          }
       }
-      VStack(spacing: 6) {
-        summary(GuideVoice.summary(status, readiness: readiness, enabled: enabled))
-        if !enabled {
-          Text(L("不用语音？直接点“完成”。", "Don’t need it? Just click Done."))
-            .font(.rowDetail)
-            .foregroundStyle(.secondary)
+      .padding(.vertical, 22)
+      if enabled {
+        let lines = GuideVoice.lines(status, microphone: coordinator.micAuthStatus, engine: engine, readiness: readiness,
+                                     globeBusy: key == .fnSpec && globeUsage != 0)
+        VStack(spacing: 12) {
+          summary(lines.main)
+          if let extra = lines.extra { hint(extra) }
         }
       }
     }
@@ -136,10 +164,19 @@ struct GuideVoicePage: View {
       // Reads what is on this Mac; nothing is asked or downloaded.
       models.refresh()
       apple.refresh()
+      readGlobe()
     }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in readGlobe() }
     .onReceive(NotificationCenter.default.publisher(for: KeychainStore.didChange).receive(on: RunLoop.main)) { _ in
       keyChanges &+= 1
     }
+  }
+
+  private func readGlobe() {
+    #if MOMONGA_TESTS
+    if let usage = Self.testGlobeUsage { globeUsage = usage; return }
+    #endif
+    globeUsage = DictationCoordinator.fnUsage()
   }
 
   private func engineLine(_ readiness: DictationReadiness, size: String?) -> GuideVoice.Line {
@@ -151,32 +188,6 @@ struct GuideVoicePage: View {
       readiness: readiness, standIn: qwen && coordinator.effectiveEngine == .appleSpeech,
       modelProgress: installing ? models.installProgress ?? 0 : nil, failed: failed, size: size,
       destination: settings.usesLocalRecognition ? nil : settings.audioDestinationDisplay)
-  }
-
-  private func row(icon: String, title: String, _ line: GuideVoice.Line) -> some View {
-    GuideVoiceRow(icon: icon, title: title, tone: line.tone, text: line.text) {
-      if let step = line.step, let title = line.stepTitle {
-        Button(title) { perform(step) }
-          .controlSize(.small)
-      }
-    }
-  }
-
-  private func shortcutRow(_ key: HotKeySpec, inUse: Bool) -> some View {
-    // The keys are drawn; how to press them is in the line at the bottom.
-    GuideVoiceRow(icon: "keyboard", title: L("快捷键", "Shortcut"),
-                  tone: .attention, text: inUse ? L("已被其他应用占用", "Used by another app") : nil) {
-      HStack(spacing: 8) {
-        KeyCapsRow(parts: key.keyParts).fixedSize()
-        Button(L("更换", "Change")) { editingShortcut = true }
-          .controlSize(.small)
-          .popover(isPresented: $editingShortcut, arrowEdge: .bottom) {
-            HotKeyRecorderCard(coordinator: coordinator, showsTrigger: false)
-              .frame(width: 420)
-              .padding(14)
-          }
-      }
-    }
   }
 
   private func summary(_ line: GuideVoice.Line) -> some View {
@@ -201,11 +212,27 @@ struct GuideVoicePage: View {
     .frame(maxWidth: .infinity, alignment: .center)
   }
 
+  /// What would make it better, quietly: voice input already works.
+  private func hint(_ line: GuideVoice.Line) -> some View {
+    HStack(spacing: 8) {
+      if line.tone == .working { ProgressView().controlSize(.mini) }
+      Text((line.step == .keyboardSettings ? "" : settings.engineChoice.name + L("：", ": ")) + line.text)
+        .font(.rowDetail)
+        .foregroundStyle(.secondary)
+      if let step = line.step, let title = line.stepTitle {
+        Button(title) { perform(step) }
+          .buttonStyle(.link)
+          .font(.rowDetail)
+      }
+    }
+  }
+
   private func perform(_ step: GuideVoice.Step) {
     switch step {
     case .allowMicrophone: Task { await coordinator.requestMicrophonePermission() }
     case .microphoneSettings: SystemLinks.openMicrophonePrivacy()
     case .settings: openSettings()
+    case .keyboardSettings: SystemLinks.openKeyboardSettings()
     case .download:
       // While Apple's speech stands in, the button is for the chosen local model.
       if settings.asrProvider == .qwenMLX {
@@ -221,29 +248,5 @@ struct GuideVoicePage: View {
         coordinator.downloadEngine()
       }
     }
-  }
-}
-
-/// One row of the voice page: an icon, what it is, its state now, and at most one control.
-private struct GuideVoiceRow<Trailing: View>: View {
-  let icon: String
-  let title: String
-  let tone: StatusLine.Tone
-  let text: String?
-  @ViewBuilder var trailing: () -> Trailing
-
-  var body: some View {
-    HStack(spacing: 12) {
-      RowIcon(symbol: icon)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(title).font(.rowTitle)
-        if let text { StatusLine(tone: tone, text: text) }
-      }
-      Spacer(minLength: 8)
-      trailing()
-    }
-    .padding(.horizontal, Metrics.rowInset)
-    .padding(.vertical, 9)
-    .frame(minHeight: 54)
   }
 }

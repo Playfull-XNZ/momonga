@@ -185,7 +185,7 @@ enum HotKeyManagerTests {
   @MainActor private static func verifyEscapeRelease() {
     let manager = HotKeyManager(testCenter: NotificationCenter(), held: .fnSpec, verified: true)
     var stale: [(TimeInterval) -> Bool] = []
-    for key in [HotKeySpec.fnSpec, .defaultSpec, .rightOptionSpec] {
+    for key in [HotKeySpec.fnSpec, .controlOptionD, .rightOptionSpec] {
       for mode in TriggerMode.allCases {
         for locked in [false, true] {
           var session: DictationShortcutSession = locked ? .locked : .pressed(key, mode, 1)
@@ -242,7 +242,7 @@ enum HotKeyManagerTests {
   }
 
   private static func verifyOwnership() {
-    let keys: [HotKeySpec] = [.fnSpec, .defaultSpec, .rightOptionSpec, .rightCommandSpec]
+    let keys: [HotKeySpec] = [.fnSpec, .controlOptionD, .rightOptionSpec, .rightCommandSpec]
     for owner in keys {
       for mode in TriggerMode.allCases {
         var pressed = DictationShortcutSession.idle
@@ -297,7 +297,7 @@ enum HotKeyManagerTests {
   private static func verifyRegistration() {
     var router = HotKeyRouter()
     var ids: [HotKeySpec: UInt32] = [:]
-    let first = HotKeySpec.defaultSpec
+    let first = HotKeySpec.controlOptionD
     let second = HotKeySpec(keyCode: UInt32(kVK_F10), carbonModifiers: 0)
     let conflict = HotKeySpec(keyCode: UInt32(kVK_F11), carbonModifiers: 0)
     let escape = HotKeySpec(keyCode: UInt32(kVK_Escape), carbonModifiers: 0)
@@ -497,10 +497,10 @@ enum HotKeyManagerTests {
     // 8. Carbon hotkey stale-press recovery after missed key-up release.
     var carbonRouter = HotKeyRouter()
     var comboID: UInt32 = 0
-    precondition(carbonRouter.register([.defaultSpec]) { id, _ in comboID = id; return noErr }.isEmpty)
-    precondition(carbonRouter.carbon(id: comboID, pressed: true, now: 50.0) == [.press(.defaultSpec, 50.0)])
+    precondition(carbonRouter.register([.controlOptionD]) { id, _ in comboID = id; return noErr }.isEmpty)
+    precondition(carbonRouter.carbon(id: comboID, pressed: true, now: 50.0) == [.press(.controlOptionD, 50.0)])
     precondition(carbonRouter.carbon(id: comboID, pressed: true, now: 50.1).isEmpty)
-    precondition(carbonRouter.carbon(id: comboID, pressed: true, now: 51.0) == [.press(.defaultSpec, 51.0)])
+    precondition(carbonRouter.carbon(id: comboID, pressed: true, now: 51.0) == [.press(.controlOptionD, 51.0)])
 
     // 9. DictationShortcutSession: a hold under 0.12s without text cancels for every shortcut, right ⌥
     // included now that it follows the trigger mode, and event timestamps preserve tap-to-lock across
@@ -532,10 +532,10 @@ enum HotKeyManagerTests {
     // Stale-press recovery after missed key-up works in ALL trigger modes (.toggle, .smart, .hold).
     for mode in [TriggerMode.toggle, .smart, .hold] {
       var session = DictationShortcutSession.idle
-      precondition(session.press(.defaultSpec, mode: mode, now: 300.0) == .start)
-      precondition(session.press(.defaultSpec, mode: mode, now: 300.1) == .ignore)
+      precondition(session.press(.controlOptionD, mode: mode, now: 300.0) == .start)
+      precondition(session.press(.controlOptionD, mode: mode, now: 300.1) == .ignore)
       precondition(session.press(.fnSpec, mode: mode, now: 301.0) == .ignore)
-      precondition(session.press(.defaultSpec, mode: mode, now: 301.0) == .finish)
+      precondition(session.press(.controlOptionD, mode: mode, now: 301.0) == .finish)
     }
   }
 
@@ -762,7 +762,7 @@ enum HotKeyManagerTests {
   // a long hold finishes on release in 智能 and 按住, and pressing again ends a lock.
   private static func verifyEveryTriggerMode() {
     let kinds: [HotKeySpec] = [
-      .defaultSpec, key(kVK_Home), key(kVK_F13), .fnSpec, .rightOptionSpec, .rightCommandSpec,
+      .controlOptionD, key(kVK_Home), key(kVK_F13), .fnSpec, .rightOptionSpec, .rightCommandSpec,
       HotKeySpec(.modifiers([.leftShift])), HotKeySpec(.modifiers([.leftCommand, .leftOption])),
       key(kVK_ANSI_J, fn: true), HotKeySpec(.mouse(3)), HotKeySpec(.mouse(2), carbonModifiers: UInt32(cmdKey)),
     ]
@@ -821,7 +821,7 @@ enum HotKeyManagerTests {
     // ⌃⌥D: modifiers, then the key with them.
     let controlOption = flags(.leftControl, .leftOption)
     precondition(run([.flags(code: 59, flags: flags(.leftControl)), .flags(code: 58, flags: controlOption),
-                      .key(code: code(kVK_ANSI_D), flags: controlOption)]) == [.listening, .listening, .record(.defaultSpec)])
+                      .key(code: code(kVK_ANSI_D), flags: controlOption)]) == [.listening, .listening, .record(.controlOptionD)])
     // Modifiers alone: the most held at once, by side, on release.
     let pair = HotKeySpec(.modifiers([.leftCommand, .leftOption]))
     precondition(run([.flags(code: 55, flags: flags(.leftCommand)), .flags(code: 58, flags: flags(.leftCommand, .leftOption)),
@@ -911,7 +911,7 @@ enum HotKeyManagerTests {
     precondition(key(kVK_Delete).refusalLine == "这个快捷键系统要用，请换一个")
     precondition(key(kVK_ANSI_C, cmdKey).refusalLine == "这个快捷键系统要用，请换一个")
     precondition(key(kVK_ANSI_D, controlKey | optionKey | shiftKey).refusalLine == "最多 3 个键")
-    precondition(HotKeySpec.defaultSpec.refusalLine == nil)
+    precondition(HotKeySpec.controlOptionD.refusalLine == nil)
     L10n.shared.apply(preference: .en)
     precondition(key(kVK_ANSI_J).refusalLine == "J needs a modifier key.")
     precondition(key(kVK_Delete).refusalLine == "This shortcut is reserved. Try another.")
@@ -924,7 +924,7 @@ enum HotKeyManagerTests {
     defer { L10n.shared.apply(preference: english ? .en : .zhHans) }
     let pair = HotKeySpec(.modifiers([.leftCommand, .leftOption]))
     let named: [(HotKeySpec, String, String)] = [
-      (.defaultSpec, "⌃⌥D", "⌃⌥D"), (.fnSpec, "Fn", "Fn"), (.rightOptionSpec, "右⌥", "R⌥"),
+      (.controlOptionD, "⌃⌥D", "⌃⌥D"), (.fnSpec, "Fn", "Fn"), (.rightOptionSpec, "右⌥", "R⌥"),
       (pair, "左⌥+左⌘", "L⌥+L⌘"), (key(kVK_ANSI_J, fn: true), "Fn+J", "Fn+J"), (key(kVK_ANSI_K, cmdKey), "⌘K", "⌘K"),
       (key(kVK_Home), "Home", "Home"), (key(kVK_Delete, optionKey), "⌥⌫", "⌥⌫"), (key(kVK_Space, shiftKey), "⇧空格", "⇧Space"),
       (key(kVK_ANSI_Keypad1), "小键盘 1", "Keypad 1"), (key(kVK_F13), "F13", "F13"),

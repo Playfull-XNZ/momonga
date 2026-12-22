@@ -245,7 +245,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     let sync = Self.isSyncEnabled(in: SquirrelApp.userDir)
     guard let data = try? Data(contentsOf: Self.companionSettingsURL),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      return CompanionState(dictationEnabled: false, hotKeyDisplay: "⌃⌥D", appLanguage: "system", syncEnabled: sync)
+      return CompanionState(dictationEnabled: false, hotKeyDisplay: "Fn", appLanguage: "system", syncEnabled: sync)
     }
     let enabled = obj["dictationEnabled"] as? Bool ?? false
     let lang = obj["appLanguage"] as? String ?? "system"
@@ -259,7 +259,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
       if let s = Self.formatHotKey(hk, isEnglish: isEn), !formattedKeys.contains(s) { formattedKeys.append(s) }
     }
     if formattedKeys.isEmpty {
-      hotKeyStr = "⌃⌥D"
+      hotKeyStr = "Fn"
     } else {
       hotKeyStr = formattedKeys.prefix(2).joined(separator: " / ") + (formattedKeys.count > 2 ? "…" : "")
     }

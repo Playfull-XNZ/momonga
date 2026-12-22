@@ -2393,6 +2393,28 @@ enum UIProperties {
         precondition(GuideVoice.summary(status(true, .authorized, polish), readiness: polish, enabled: true).step == .settings)
       }
       precondition(GuideVoice.summary(status(true, .authorized, .unsupported), readiness: .unsupported, enabled: true).step == nil)
+
+      // The page shows one thing at a time: what is missing, with its button, before anything else.
+      func lines(_ mic: AVAuthorizationStatus, _ readiness: DictationReadiness, _ line: GuideVoice.Line, globe: Bool = false) -> (main: GuideVoice.Line, extra: GuideVoice.Line?) {
+        GuideVoice.lines(status(true, mic, readiness), microphone: mic, engine: line, readiness: readiness, globeBusy: globe)
+      }
+      // Fn is the default, so the guide says when macOS also uses that key, but only once all works.
+      precondition(lines(.authorized, .ready, standIn, globe: true).main == ready)
+      precondition(lines(.authorized, .ready, standIn, globe: true).extra?.step == .keyboardSettings)
+      precondition(lines(.notDetermined, .ready, standIn, globe: true).extra == nil)
+      for (mic, step) in [(AVAuthorizationStatus.notDetermined, GuideVoice.Step.allowMicrophone), (.denied, .microphoneSettings)] {
+        for line in [standIn, loading, engine(.ready), engine(.unsupported)] {
+          precondition(lines(mic, .ready, line).main.step == step && lines(mic, .ready, line).extra == nil)
+        }
+      }
+      precondition(lines(.authorized, .ready, engine(.ready)) == (ready, nil))
+      precondition(lines(.authorized, .ready, standIn) == (ready, standIn) && lines(.authorized, .ready, loading).extra == loading)
+      for missing in [DictationReadiness.needsDownload(size: "x"), .needsKey(.recognition), .unsupported, .downloading(percent: 7)] {
+        precondition(lines(.authorized, missing, engine(missing)) == (engine(missing), nil))
+      }
+      for polish in [DictationReadiness.needsKey(.polish), .needsSignIn] {
+        precondition(lines(.authorized, polish, engine(polish)).main.step == .settings)
+      }
     }
   }
 
@@ -2986,7 +3008,7 @@ enum UIProperties {
     precondition(first([rightShift], shift: [.leftShift]) == nil && first([rightShift]) == .shiftSwitches(rightShift))
     // Quiet ones: F13–F20, modifier keys, combinations with ⌃ ⌥ ⌘, Fn + key, Fn when 🌐 does nothing.
     let quiet = [key(kVK_F13), key(kVK_F20), .rightOptionSpec, HotKeySpec(.modifiers([.leftCommand, .leftOption])),
-                 HotKeySpec(.modifiers([.leftShift, .rightShift])), .defaultSpec, key(kVK_ANSI_J, fn: true), .fnSpec,
+                 HotKeySpec(.modifiers([.leftShift, .rightShift])), .controlOptionD, key(kVK_ANSI_J, fn: true), .fnSpec,
                  key(kVK_Home, cmdKey), key(kVK_F5)]
     for keys in quiet.map({ [$0] }) + [quiet] { precondition(first(keys) == nil, "\(keys)") }
     // What each kind of key does on its own.
@@ -3019,7 +3041,7 @@ enum UIProperties {
 
   /// The line under the dictation switch, the usage line and what a local model still downloads.
   @MainActor private static func dictationStatus() {
-    let key = HotKeySpec.defaultSpec.displayString
+    let key = HotKeySpec.controlOptionD.displayString
     func status(enabled: Bool = true, mic: AVAuthorizationStatus = .authorized, inUse: Bool = false,
                 readiness: DictationReadiness = .ready, residency: Bool = false,
                 login: LoginItem.Status? = .on) -> DictationStatus {
