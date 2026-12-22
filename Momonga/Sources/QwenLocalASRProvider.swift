@@ -1276,19 +1276,40 @@ enum QwenVocabulary {
   /// The whole line, lead and final 。 included.
   static let maxCharacters = 150
   static let lead = "以下是可能出现的词："
-  /// The newest words that fit, in dictionary order. Words are appended as they are added, so the
-  /// end of the list is what was taught most recently. A word too long for the space left is
-  /// skipped, and older, shorter words can still fit.
-  static func terms(_ all: [String]) -> [String] {
+  /// The model that is told every word, learned ones included. On 1.7B (4-bit and 8-bit) any line
+  /// cost punctuation in tests; only words the person entered or put right are worth that.
+  static let everyWordModel = "mlx-community/Qwen3-ASR-0.6B-4bit"
+
+  /// The words for `modelID`'s line: the hand-made ones, then the corrected ones (most recent
+  /// first), then, on 0.6B only, the ones learned from typing (most used first). On 1.7B the line
+  /// goes out only when there is a hand-made word besides the two defaults or a corrected word.
+  static func terms(for modelID: String, handMade: [String], corrected: [String], learned: [String]) -> [String] {
+    let every = modelID == everyWordModel
+    let defaults = Set(AppSettings.defaultPersonalTerms.map { $0.lowercased() })
+    guard every || !corrected.isEmpty || handMade.contains(where: { !defaults.contains($0.lowercased()) })
+    else { return [] }
+    return terms(handMade, then: corrected + (every ? learned : []))
+  }
+
+  /// The words that fit. Hand-made words go first, newest first: they are appended as they are
+  /// added, so the end of the list is what was taught most recently. The room left goes to `others`
+  /// in their order. A word too long for the room left is skipped, and later, shorter words can
+  /// still fit. Each word goes once; the line lists the hand-made words in dictionary order, then
+  /// the others.
+  static func terms(_ handMade: [String], then others: [String] = []) -> [String] {
     var room = maxCharacters - lead.count - 1
-    var kept: [String] = []
-    for term in all.reversed() {
-      let cost = term.count + (kept.isEmpty ? 0 : 1)
-      guard cost <= room else { continue }
-      kept.append(term)
+    var seen = Set<String>()
+    func fits(_ term: String) -> Bool {
+      let cost = term.count + (seen.isEmpty ? 0 : 1)
+      guard cost <= room, seen.insert(term.lowercased()).inserted else { return false }
       room -= cost
+      return true
     }
-    return kept.reversed()
+    var own: [String] = []
+    for term in handMade.reversed() where fits(term) { own.append(term) }
+    var rest: [String] = []
+    for term in others where fits(term) { rest.append(term) }
+    return own.reversed() + rest
   }
 
   static func prompt(_ terms: [String]) -> String {
@@ -1445,7 +1466,11 @@ final class QwenMLXWorkerManager: @unchecked Sendable {
       throw error
     }
 
-    let qwenTerms = family == .qwen3ASR ? QwenVocabulary.terms(settings.dictationTerms()) : []
+    let qwenTerms = family == .qwen3ASR
+      ? QwenVocabulary.terms(for: id, handMade: settings.dictationTerms(),
+                             corrected: CorrectedWords.hints, learned: LearnedTerms.hints)
+      : []
+    if family == .qwen3ASR { devLog("worker", "personal words \(qwenTerms.count)") }
     let context = family == .qwen3ASR
       ? QwenVocabulary.prompt(qwenTerms)
       : settings.hintTerms(limit: 100).map { String($0.prefix(128)) }.joined(separator: ", ")

@@ -527,6 +527,34 @@ extension QwenVocabulary {
       if prompt(all).count <= maxCharacters { precondition(kept == all) }
     }
 
+    // Which words go out. On 1.7B: no line with only the two defaults (in any case) and words
+    // learned from typing; a hand-made word of the person's own or a corrected word brings the line
+    // back, never with learned words. 0.6B gets every word, each once.
+    let defaults = AppSettings.defaultPersonalTerms, learned = ["异轨征途", "星河长歌"]
+    for id in ["mlx-community/Qwen3-ASR-1.7B-4bit", "mlx-community/Qwen3-ASR-1.7B-8bit"] {
+      precondition(terms(for: id, handMade: defaults, corrected: [], learned: learned).isEmpty)
+      precondition(terms(for: id, handMade: ["momonga", "小飞鼠"], corrected: [], learned: learned).isEmpty)
+      precondition(terms(for: id, handMade: [], corrected: [], learned: learned).isEmpty)
+      precondition(terms(for: id, handMade: defaults + ["邝翊珩"], corrected: [], learned: learned)
+                   == ["小飞鼠", "Momonga", "邝翊珩"])
+      precondition(terms(for: id, handMade: ["邝翊珩"], corrected: [], learned: learned) == ["邝翊珩"])
+      precondition(terms(for: id, handMade: defaults, corrected: ["栖梧笔记"], learned: learned)
+                   == ["小飞鼠", "Momonga", "栖梧笔记"])
+      precondition(terms(for: id, handMade: [], corrected: ["栖梧笔记"], learned: learned) == ["栖梧笔记"])
+    }
+    precondition(terms(for: everyWordModel, handMade: defaults, corrected: [], learned: []) == defaults)
+    precondition(terms(for: everyWordModel, handMade: [], corrected: [], learned: learned) == learned)
+    precondition(terms(for: everyWordModel, handMade: defaults, corrected: ["栖梧笔记", "MOMONGA"],
+                       learned: learned + ["栖梧笔记"]) == ["小飞鼠", "Momonga", "栖梧笔记", "异轨征途", "星河长歌"])
+    // When the room runs out: hand-made words first, newest first, then corrected, then learned.
+    let many = (10..<37).map { "手写\($0)" }  // 27 words of 4 characters: 134 of the 139 left
+    precondition(terms(for: everyWordModel, handMade: many, corrected: ["改正", "很长的改正"], learned: ["学到的", "学"])
+                 == many + ["改正", "学"])
+    precondition(terms(for: "mlx-community/Qwen3-ASR-1.7B-4bit", handMade: many, corrected: ["改正"], learned: ["学"])
+                 == many + ["改正"])
+    let more = (10..<40).map { "手写\($0)" }  // 30 words: the 28 newest fill the room
+    precondition(terms(for: everyWordModel, handMade: more, corrected: ["改正"], learned: ["学"]) == Array(more.suffix(28)))
+
     // What the real models said on test recordings. Read-backs of the words:
     let words = terms(["小飞鼠", "Momonga", "栖梧笔记", "邝翊珩", "璟昱科技", "曜衡数据", "Nuvolink"])
     for echo in ["以下是可能出现的词：小飞鼠、Momonga。", "Momonga, Momonga.", "Momonga is a little flying squirrel.",
@@ -553,6 +581,7 @@ extension QwenVocabulary {
                    ("好的。", "Okay."), ("Momonga, Momonga.", "")] {
       precondition(!soundAlike(a, b), "\(a) / \(b)")
     }
-    print("Qwen gets the newest personal words within \(maxCharacters) characters, and read-backs are told from speech")
+    print("Qwen 1.7B gets personal words only with a word of the person's own and never learned ones, 0.6B every word, "
+          + "hand-made words newest first within \(maxCharacters) characters, and read-backs are told from speech")
   }
 }
