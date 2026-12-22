@@ -1,5 +1,9 @@
 import Foundation
 
+// Words learned from typing and corrections have their own suites; this one needs none.
+enum CorrectedWords { static var hints: [String] { [] } }
+enum LearnedTerms { static var hints: [String] { [] } }
+
 @main
 struct LocalASRTests {
   static func rejected(_ operation: () throws -> Void) {

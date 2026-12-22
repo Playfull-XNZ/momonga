@@ -35,6 +35,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with lock:
             seen[scenario] = seen.get(scenario, 0) + 1
             first = seen[scenario] == 1
+        if scenario.startswith("src-"):
+            return self.source(scenario[4:], ranged, start)
         if scenario == "missing":
             return self.send(404, b"")
         if scenario == "dead":
@@ -62,6 +64,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if scenario == "ignore-range":
             return self.send(200, BODY)
         return self.send(206, BODY[start:], start=start)
+
+
+    def source(self, kind, ranged, start):
+        """One source among several: each answers the same way every time."""
+        wrong = bytes(255 - b for b in BODY)
+        if kind == "ok":
+            return self.send(206, BODY[start:], start=start) if ranged else self.send(200, BODY)
+        if kind == "ranged":  # only ever continues a file
+            return self.send(206, BODY[start:], start=start) if ranged else self.send(500, b"")
+        if kind == "wrong":
+            return self.send(206, wrong[start:], start=start) if ranged else self.send(200, wrong)
+        if kind == "short":  # a complete answer that is half the file
+            return self.send(200, BODY[:HALF])
+        if kind == "error":
+            return self.send(500, b"")
+        if kind == "hang":
+            time.sleep(20)
+            return self.drop()
+        if kind in ("cut", "wrong-cut"):  # half the file, then gone for good
+            if ranged:
+                return self.send(500, b"")
+            self.send(200, (BODY if kind == "cut" else wrong)[:HALF], length=len(BODY))
+            time.sleep(0.5)
+            return self.drop()
+        if kind == "redirect":  # to a host the downloader doesn't trust
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_address[1]}/src-ok")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if kind == "huge":
+            return self.send(200, BODY)
+        if kind == "endless":  # no length: the client has to stop by itself
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            for _ in range(64):
+                self.wfile.write(BODY[:65536])
+            return
+        return self.send(404, b"")
 
 
 class Server(http.server.ThreadingHTTPServer):
