@@ -21,7 +21,8 @@
 //   ?j          prints the learned words whose codes start with j, as the companion's list reads
 //               them through Momonga's filter: "text:times picked", separated by spaces. Reading
 //               them adds a listener of commits to the session, as the list's own session has.
-//   =           prints the menu as it is, after picking part of the input
+//   =           prints the menu as it is, after picking part of the input; =#1 (or =#text) then
+//               picks from it
 //   @text       sets the text before the cursor (property lm_rerank_context)
 //   ~100        waits 100 ms
 //   ^           closes the session and opens a new one, as when an app quits and another starts
@@ -37,10 +38,10 @@ static int open_session(const char *schema) {
 }
 
 static int show(const char *argument) {
-  char input[128];
+  char input[1024];
   const char *pick = strchr(argument, '#');
   const char *forget = strchr(argument, '-');
-  int at_once = argument[0] == '!', as_is = !strcmp(argument, "=");
+  int at_once = argument[0] == '!', as_is = argument[0] == '=' && (!argument[1] || argument[1] == '#');
   if (at_once) argument++;
   size_t length = pick ? (size_t)(pick - argument) : forget ? (size_t)(forget - argument) : strlen(argument);
   if (!length || length >= sizeof input) return 0;

@@ -1,5 +1,6 @@
 // lm_rerank_filter: 长句增强's language model. Nova's GPT-2 (nova-model v1) picks a sentence for the
-// whole input; the menu is librime's own, with the model's choice in front of librime's sentence.
+// whole input, or writes one; the menu is librime's own, with the model's sentence in front of
+// librime's.
 //
 // Per key:
 //   - librime's sentence for the whole input comes among the first candidates. When it has at least
@@ -9,8 +10,22 @@
 //     prefixes in one prefix tree of KV cells (Nova's tree_lm.h), so a key runs only the prefixes it
 //     adds. librime itself keeps one sentence: more in the menu would hide words with the same text
 //     and take its four places for guesses (拼音容错).
+//   - Then the model writes a sentence of its own over the syllables of librime's sentence (after
+//     Nova's nova_lm_filter): at each syllable it tries every character with that reading in 万象's
+//     character table (dicts/zi.dict.yaml; readings under 0.5% of a character's use left out), and
+//     keeps the 20 best by log p + 0.5 * ln P(reading | character). The best of the last 20 takes the
+//     chosen sentence's place when it beats that one's log p by more than 1. It runs only when all
+//     the sentences are scored and time is left, and not when librime's sentence is a guess of
+//     拼音容错; its syllables stay done for the next key, which redoes only those whose reading
+//     changed.
 //   - Scoring stops when the key's time budget is used up, after at least one batch. The sentences
-//     done so far count; the tree keeps the rest of the work for the next key.
+//     done so far count; the tree keeps the rest of the work for the next key. When the time runs
+//     out before the written sentence is done, the chosen one stands.
+//   - The tree has room for 1024 nodes. When it is full, the prefixes of earlier keys go; the
+//     context, this key's sentences and the written sentence's last syllable stay, moved down with
+//     their cells, so they score as before. Only when that leaves too little room does every prefix
+//     go. Whatever has to run again then runs a batch at a time within the budget, over the next
+//     keys.
 //   - Scoring that takes more than 50 ms means a busy or slow Mac: for the next second the model
 //     sits out, so typing keeps up.
 //   - When the model prefers another sentence, it goes in front of librime's, and the same text
@@ -18,8 +33,14 @@
 //   - When a word for the whole input follows librime's sentence, such as 你好 guessed for "nihap",
 //     the menu stays as it is too: a sentence in front would push the word down.
 //   - A word of two or more characters that the person picked before keeps its place in librime's
-//     sentence: another sentence goes in front only with the same word over the same syllables.
-//     Picked single characters don't count, or the model would stop helping after a day of typing.
+//     sentence: another sentence goes in front only with the same word over the same syllables, and
+//     the written one keeps those characters there. Picked single characters don't count, or the
+//     model would stop helping after a day of typing.
+//   - The written sentence is a librime sentence of dictionary words, so that choosing it teaches
+//     the user dictionary as choosing librime's does: one of the others when it has the same text,
+//     or else librime's words where it agrees with them and elsewhere the dictionary's entries of its
+//     text over the typed keys, the fewest of them, with their own readings (tones). When a character
+//     has no entry over the typed keys, it isn't offered.
 //   - The second translator makes sentences of what was typed only. librime's may have a corrected
 //     reading (拼音容错); then one of what was typed may still go before it. A reading that the
 //     spelling rules mark as a correction never moves up either.
@@ -34,18 +55,25 @@
 //
 // Schema options: lm_rerank/model, the model file (relative paths are in the user folder; default
 // lm_rerank/gpt2.gguf); lm_rerank/sentences, how many the second translator makes (default 15; 0:
-// no second translator, so nothing to choose from); and lm_rerank/report, which puts what the
-// filter did for the last key into the property lm_rerank: "ms=<time> items=<sentences>
-// done=<scored> moved=<1 when the model put another sentence first> … learned=<the person's words
-// in librime's sentence> …", or "ms=<time> <why the model didn't choose>".
+// no second translator); and lm_rerank/report, which puts what the filter did for the last key into
+// the property lm_rerank: "ms=<time> items=<sentences> done=<scored> moved=<1 when the model put
+// another sentence first> … learned=<the person's words in librime's sentence> beam=<the written
+// sentence: off, time, full (the tree had to start over), none (a syllable without characters),
+// lost, won or unlisted (won, but not spelled by the dictionary)> steps=<its syllables done for this key> bnew=<nodes it ran>
+// drop=<nodes the full tree dropped for this key> …", or
+// "ms=<time> <why the model didn't choose>".
 // For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path,
-// LM_RERANK_BUDGET_MS sets the budget and LM_RERANK_SLOW_MS the time after which the model sits out.
+// LM_RERANK_BUDGET_MS sets the budget, LM_RERANK_SLOW_MS the time after which the model sits out and
+// LM_RERANK_CELLS the tree's size (at least 64).
 
+#include <rime/algo/algebra.h>
+#include <rime/algo/syllabifier.h>
 #include <rime/candidate.h>
 #include <rime/common.h>
 #include <rime/config.h>
 #include <rime/context.h>
 #include <rime/deployer.h>
+#include <rime/dict/dictionary.h>
 #include <rime/engine.h>
 #include <rime/filter.h>
 #include <rime/gear/translator_commons.h>
@@ -65,11 +93,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -109,6 +140,13 @@ constexpr auto kRest = std::chrono::seconds(1);  // ... leaves the model out thi
 constexpr int kThreads = 4;
 constexpr size_t kOthersBefore = 4;   // whole-input candidates of other kinds before the sentences
 constexpr int64_t kKeepSeconds = 60;  // the model stays this long after the last session's filter
+// The written sentence (G1's C15): its width, the weight of the reading term, the margin in nats by
+// which it must beat the chosen sentence, the share under which a reading is left out, and the table.
+constexpr size_t kBeamWidth = 20;
+constexpr double kReadingWeight = 0.5;
+constexpr double kBeamMargin = 1.0;
+constexpr double kRareShare = 0.005;
+constexpr char kCharacterTable[] = "dicts/zi.dict.yaml";
 // nova-model release v1, gpt2.gguf.
 constexpr off_t kModelSize = 116198144;
 constexpr char kModelSha256[] = "b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3";
@@ -130,19 +168,119 @@ static u32string decode(const string& s) {
   return out;
 }
 
+static string encode(char32_t c) {
+  string s;
+  if (c < 0x80) {
+    s += (char)c;
+  } else if (c < 0x800) {
+    s += (char)(0xc0 | (c >> 6));
+    s += (char)(0x80 | (c & 0x3f));
+  } else if (c < 0x10000) {
+    s += (char)(0xe0 | (c >> 12));
+    s += (char)(0x80 | ((c >> 6) & 0x3f));
+    s += (char)(0x80 | (c & 0x3f));
+  } else {
+    s += (char)(0xf0 | (c >> 18));
+    s += (char)(0x80 | ((c >> 12) & 0x3f));
+    s += (char)(0x80 | ((c >> 6) & 0x3f));
+    s += (char)(0x80 | (c & 0x3f));
+  }
+  return s;
+}
+
 static bool is_han(char32_t c) {
   return (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0xf900 && c <= 0xfaff) ||
          (c >= 0x20000 && c <= 0x2ffff);
 }
 
+// Letters with tone marks (and ü) as the keys type them.
+static const std::map<char32_t, char>& plain_letters() {
+  static const auto* map = new std::map<char32_t, char>{
+      {U'ā', 'a'}, {U'á', 'a'}, {U'ǎ', 'a'}, {U'à', 'a'}, {U'ē', 'e'}, {U'é', 'e'}, {U'ě', 'e'}, {U'è', 'e'},
+      {U'ī', 'i'}, {U'í', 'i'}, {U'ǐ', 'i'}, {U'ì', 'i'}, {U'ō', 'o'}, {U'ó', 'o'}, {U'ǒ', 'o'}, {U'ò', 'o'},
+      {U'ū', 'u'}, {U'ú', 'u'}, {U'ǔ', 'u'}, {U'ù', 'u'}, {U'ǖ', 'v'}, {U'ǘ', 'v'}, {U'ǚ', 'v'}, {U'ǜ', 'v'},
+      {U'ü', 'v'}, {U'ń', 'n'}, {U'ň', 'n'}, {U'ǹ', 'n'}, {U'ḿ', 'm'}};
+  return *map;
+}
+
+// A syllable of librime's code without tones, lower case, as the character table has it; "" when it
+// has another letter.
+static string toneless(const string& syllable) {
+  string out;
+  for (char32_t c : decode(syllable)) {
+    if (c < 0x80) out += (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    else if (auto it = plain_letters().find(c); it != plain_letters().end()) out += it->second;
+    else return "";
+  }
+  return out;
+}
+
+// A reading in the character table as the keys type it: tone marks and other combining marks off,
+// ü as v, lower case; "" unless that leaves letters a to z only.
+static string plain_reading(const string& reading) {
+  string out;
+  bool bare_u = false;  // the last letter was a u without marks, which a combining diaeresis makes v
+  for (char32_t c : decode(reading)) {
+    if (c >= 0x300 && c <= 0x36f) {  // combining marks
+      if (c == 0x308 && bare_u) out.back() = 'v';
+      bare_u = false;
+    } else if (c < 0x80) {
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return "";
+      out += (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+      bare_u = out.back() == 'u';
+    } else {
+      static const std::map<char32_t, char> kUpper = {
+          {U'Ā', 'a'}, {U'Á', 'a'}, {U'Ǎ', 'a'}, {U'À', 'a'}, {U'Ē', 'e'}, {U'É', 'e'}, {U'Ě', 'e'}, {U'È', 'e'},
+          {U'Ī', 'i'}, {U'Í', 'i'}, {U'Ǐ', 'i'}, {U'Ì', 'i'}, {U'Ō', 'o'}, {U'Ó', 'o'}, {U'Ǒ', 'o'}, {U'Ò', 'o'},
+          {U'Ū', 'u'}, {U'Ú', 'u'}, {U'Ǔ', 'u'}, {U'Ù', 'u'}, {U'Ǖ', 'v'}, {U'Ǘ', 'v'}, {U'Ǚ', 'v'}, {U'Ǜ', 'v'},
+          {U'Ü', 'v'}, {U'Ń', 'n'}, {U'Ň', 'n'}, {U'Ǹ', 'n'}, {U'Ḿ', 'm'}, {U'ê', 'e'}, {U'Ê', 'e'},
+          {U'ế', 'e'}, {U'Ế', 'e'}, {U'ề', 'e'}, {U'Ề', 'e'}};
+      auto it = plain_letters().find(c);
+      if (it == plain_letters().end() && (it = kUpper.find(c)) == kUpper.end()) return "";
+      out += it->second;
+      bare_u = false;
+    }
+  }
+  return out;
+}
+
+// A whole number as Python's int() reads one: spaces around, a sign; anything else isn't one.
+static bool parse_weight(const string& s, long long* out) {
+  size_t i = 0, n = s.size();
+  while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f')) i++;
+  while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\v' || s[n - 1] == '\f'))
+    n--;
+  bool negative = false;
+  if (i < n && (s[i] == '+' || s[i] == '-')) negative = s[i++] == '-';
+  if (i == n) return false;
+  long long value = 0;
+  for (; i < n; i++) {
+    if (s[i] < '0' || s[i] > '9' || value > 100000000000000LL) return false;
+    value = value * 10 + (s[i] - '0');
+  }
+  *out = negative ? -value : value;
+  return true;
+}
+
+struct Reading {
+  int token;
+  double lshare;  // ln of the reading's share of the character's use; 0 for its only reading
+  string text;    // the character
+};
+
 struct Model {
   nova_lm::TreeLM lm;
   std::unordered_map<char32_t, int> vocab;
   int cls = -1, unk = -1;
+  // Syllable without tones -> its characters in the table's order (by code point). Empty without
+  // 万象's character table: then the model only picks.
+  std::unordered_map<string, vector<Reading>> readings;
+  int cells = kCells;  // the tree's size (LM_RERANK_CELLS for tests)
   // `tree` guards the rest: [CLS] and the context in cells 0.., then the sentence prefixes.
   std::mutex tree;
   vector<int> context;                          // empty until a context runs
   std::unordered_map<uint64_t, int> prefixes;  // (parent node, token) -> node
+  uint64_t generation = 0;                      // new whenever nodes are dropped or moved
 };
 
 // One model per process, shared by every session: loaded with the first filter, kept until a
@@ -150,7 +288,7 @@ struct Model {
 struct State {
   std::mutex lock;  // held only briefly, never while the model runs
   std::shared_ptr<Model> model;
-  string file;      // path, size and time of the model file that `model` or `failed` is for
+  string file;      // path, size and time of the model file (and the character table) that `model` or `failed` is for
   bool loading = false, failed = false;
   int filters = 0;
   uintptr_t idle = 0;  // how often `filters` fell to 0, so that a late release can tell
@@ -193,11 +331,59 @@ static bool verified(const string& path) {
   return ok && !strcmp(hex, kModelSha256);
 }
 
-static void load(string path, string file) {
+// 万象's character table: for every character, each reading as the keys type it and its share of the
+// character's weight over all its readings (a weight of 0 counts as 1), as G1's readings.py (after
+// Nova's rare_readings.py) wrote the table the written sentence was measured with, shares rounded to
+// six digits like there. Kept: Han characters the model knows, readings with a share of 0.5% or more.
+static void read_readings(Model& m, const string& path) {
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) return;
+  std::map<char32_t, std::map<string, long long>> weights;
+  bool body = false;
+  char* buf = nullptr;
+  size_t cap = 0;
+  for (ssize_t n; (n = getline(&buf, &cap, f)) > 0;) {
+    string line(buf, (size_t)n);
+    if (line.compare(0, 3, "...") == 0) {
+      body = true;
+      continue;
+    }
+    if (!body || line[0] == '#') continue;
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    size_t a = line.find('\t'), b = a == string::npos ? a : line.find('\t', a + 1);
+    if (b == string::npos) continue;
+    size_t c = line.find('\t', b + 1);
+    u32string character = decode(line.substr(0, a));
+    long long weight;
+    string code = plain_reading(line.substr(a + 1, b - a - 1));
+    if (character.size() != 1 || code.empty() ||
+        !parse_weight(line.substr(b + 1, c == string::npos ? string::npos : c - b - 1), &weight))
+      continue;
+    weights[character[0]][code] += weight;
+  }
+  free(buf);
+  fclose(f);
+  for (const auto& [character, codes] : weights) {
+    long long total = 0;
+    for (const auto& [code, weight] : codes) total += weight;
+    auto known = is_han(character) ? m.vocab.find(character) : m.vocab.end();
+    if (total <= 0 || known == m.vocab.end()) continue;
+    for (const auto& [code, weight] : codes) {
+      char digits[32];
+      std::snprintf(digits, sizeof digits, "%.6g", (double)std::max(weight, 1LL) / (double)total);
+      double share = strtod(digits, nullptr);
+      if (share < kRareShare) continue;
+      m.readings[code].push_back({known->second, share >= 1 ? 0.0 : std::log(share), encode(character)});
+    }
+  }
+}
+
+static void load(string path, string table, string file) {
   auto m = std::make_shared<Model>();
+  if (const char* e = getenv("LM_RERANK_CELLS")) m->cells = std::max(64, atoi(e));
   bool ok = false;
   try {
-    ok = verified(path) && m->lm.load(path, kThreads, kCells);
+    ok = verified(path) && m->lm.load(path, kThreads, m->cells);
   } catch (...) {
     ok = false;
   }
@@ -208,6 +394,13 @@ static void load(string path, string file) {
     else if (u32string t = decode(tokens[i]); t.size() == 1) m->vocab.emplace(t[0], i);
   }
   ok = ok && m->cls >= 0 && m->unk >= 0;
+  if (ok) {
+    try {
+      read_readings(*m, table);
+    } catch (...) {
+      m->readings.clear();
+    }
+  }
   std::lock_guard<std::mutex> lock(state().lock);
   if (state().file != file) return;  // another file came meanwhile
   state().loading = false;
@@ -234,15 +427,30 @@ static vector<int> context_tokens(const Model& m, const string& text) {
   return tokens;
 }
 
+// A new number each time any model's tree drops or moves nodes, so that a node id is good only for
+// the tree it came from.
+static uint64_t next_generation() {
+  static std::atomic<uint64_t> n{0};
+  return ++n;
+}
+
 // Under m.tree. A new context drops every prefix.
 static void run_context(Model& m, const vector<int>& want) {
   m.context.clear();
   m.prefixes.clear();
+  m.generation = next_generation();
   m.lm.truncate(0);
   int parent = -1;
   for (int t : want) parent = m.lm.add(parent, t);
   m.lm.flush(true);
   m.context = want;
+}
+
+// Under m.tree: every prefix goes, the context stays.
+static void drop_prefixes(Model& m) {
+  m.lm.truncate((int)m.context.size());
+  m.prefixes.clear();
+  m.generation = next_generation();
 }
 
 // The background thread: runs the newest wanted context until none is left.
@@ -279,15 +487,17 @@ static void want_context(const std::shared_ptr<Model>& m, vector<int> want) {
   std::thread(run_contexts, m).detach();
 }
 
+// A phrase's syllable splitter, which librime keeps for its sentences (protected in Phrase).
+struct PhraseAccess : rime::Phrase {
+  static const rime::an<rime::PhraseSyllabifier>& of(const rime::Phrase& p) { return p.*(&PhraseAccess::syllabifier_); }
+};
+
 // librime's own sentences, which script_translator made: other components may use the type name.
 // Sets `corrected` when one of its syllables is a guess of 拼音容错.
 static bool librime_sentence(const rime::Candidate& c, bool* corrected) {
   if (c.type() != "sentence" || strcmp(typeid(c).name(), "N4rime8SentenceE")) return false;
-  struct Access : rime::Phrase {
-    static rime::PhraseSyllabifier* of(const rime::Phrase& p) { return (p.*(&Access::syllabifier_)).get(); }
-  };
   const auto& s = static_cast<const rime::Sentence&>(c);
-  auto* syllabifier = Access::of(s);
+  auto* syllabifier = PhraseAccess::of(s).get();
   if (!syllabifier || strcmp(typeid(*syllabifier).name(), "N4rime17ScriptSyllabifierE")) return false;
   *corrected = static_cast<rime::ScriptSyllabifier*>(syllabifier)->IsCorrection(s.code(), s.end() - s.start());
   return true;
@@ -374,17 +584,37 @@ class LmRerankFilter : public rime::Filter {
         if (auto* component = rime::Translator::Require("script_translator"))
           sentences_.reset(component->Create(rime::Ticket(quiet_.get(), "translator")));
       }
+      // As script_translator reads them: for the written sentence's syllables, words and comment.
+      if (!config->GetString("translator/delimiter", &delimiters_)) config->GetString("speller/delimiter", &delimiters_);
+      if (delimiters_.empty()) delimiters_ = " ";
+      config->GetBool("translator/enable_completion", &completion_);
+      config->GetBool("translator/strict_spelling", &strict_);
+      config->GetInt("translator/spelling_hints", &spelling_hints_);
+      config->GetBool("translator/always_show_comments", &always_comments_);
+      comment_format_.Load(config->GetList("translator/comment_format"));
+      for (size_t i = 0, n = config->GetListSize("translator/dictionary_exclude"); i < n; i++)
+        if (string word; config->GetString("translator/dictionary_exclude/@" + std::to_string(i), &word))
+          blacklist_.insert(word);
+      if (auto* component = rime::Dictionary::Require("dictionary")) {
+        dict_.reset(component->Create(rime::Ticket(engine_, "translator")));
+        if (dict_ && (!dict_->Load() || !dict_->prism())) dict_.reset();
+      }
     }
-    if (!model.empty() && model[0] != '/')
-      model = (rime::Service::instance().deployer().user_data_dir / model).string();
+    auto user = rime::Service::instance().deployer().user_data_dir;
+    if (!model.empty() && model[0] != '/') model = (user / model).string();
     path_ = model;
+    table_ = (user / kCharacterTable).string();
     sync_ = getenv("LM_RERANK_SYNC") != nullptr;
     if (const char* e = getenv("LM_RERANK_BUDGET_MS")) budget_ms_ = atof(e);
     if (const char* e = getenv("LM_RERANK_SLOW_MS")) slow_ms_ = atof(e);
-    struct stat st;
-    string file = stat(path_.c_str(), &st) == 0
-                      ? path_ + "\n" + std::to_string(st.st_size) + "\n" + std::to_string(st.st_mtimespec.tv_sec)
-                      : "";
+    auto signature = [](const string& path) {
+      struct stat st;
+      return stat(path.c_str(), &st) == 0
+                 ? path + "\n" + std::to_string(st.st_size) + "\n" + std::to_string(st.st_mtimespec.tv_sec)
+                 : string();
+    };
+    string file = signature(path_);
+    if (!file.empty()) file += "\n" + signature(table_);  // a new character table loads both again
     {
       std::lock_guard<std::mutex> lock(state().lock);
       ++state().filters;
@@ -458,17 +688,46 @@ class LmRerankFilter : public rime::Filter {
     double score = -INFINITY;
   };
 
+  // The written sentence's syllables (from librime's sentence) and the person's characters in them.
+  struct Plan {
+    vector<string> syllables;  // without tones, as the character table has them
+    vector<int> pins;          // the token of a picked word's character at that syllable, else -1
+    vector<string> pin_texts;
+  };
+
+  // One of the beam's sentences so far.
+  struct Hyp {
+    string text;
+    double lm = 0, reading = 0;
+    int from = -1;   // the sentence one character shorter: its place in the step before (the root's: 0)
+    int token = -1;  // the last character
+    int node = -1;   // the last character's node, once it has run and while the tree keeps it
+  };
+
+  // What the beam did on earlier keys. Its scores hold for the same context and picked text; the
+  // tree may drop or move its nodes meanwhile, and a dropped one runs again when it is needed.
+  struct Beam {
+    vector<int> context, picked;  // the model's context and the picked text, as tokens
+    uint64_t generation = 0;      // the tree's, for the nodes
+    vector<Hyp> root;             // the empty sentence; its node is the picked text's last
+    vector<string> syllables;
+    vector<int> pins;
+    vector<vector<Hyp>> steps;    // steps[i]: the best after syllables 0..i
+  };
+
+  enum class BeamEnd { kDone, kTime, kFull, kNone };
+
   std::shared_ptr<Model> Acquire() {
     std::unique_lock<std::mutex> lock(state().lock);
     if (state().model || state().loading || state().failed) return state().model;
     state().loading = true;
-    string path = path_, file = state().file;
+    string path = path_, table = table_, file = state().file;
     if (!sync_) {
-      std::thread(load, path, file).detach();
+      std::thread(load, path, table, file).detach();
       return nullptr;
     }
     lock.unlock();
-    load(path, file);
+    load(path, table, file);
     lock.lock();
     return state().model;
   }
@@ -493,7 +752,7 @@ class LmRerankFilter : public rime::Filter {
   }
 
   // The sentence to put in front of librime's, the last of `pulled`: the model's choice among it and
-  // the second translator's, or none.
+  // the second translator's, or its own, or none.
   rime::an<rime::Candidate> Choose(const vector<rime::an<rime::Candidate>>& pulled, bool corrected) {
     auto t0 = Clock::now();
     if (t0 < resting_until_) return Report("resting", t0), nullptr;
@@ -517,6 +776,7 @@ class LmRerankFilter : public rime::Filter {
     }
     vector<int> picked = context_tokens(*m, Picked());
     picked.erase(picked.begin());  // [CLS]
+    SyncBeam(*m, picked);
     // Sentences the model can score: at least 3 characters, all of them Han ones it knows.
     vector<Item> items;
     auto add = [&](const rime::an<rime::Candidate>& sentence, bool guess) {
@@ -540,11 +800,18 @@ class LmRerankFilter : public rime::Filter {
       auto has = [&](const Word& w) { return std::find(own.begin(), own.end(), w) != own.end(); };
       if (std::all_of(kept.begin(), kept.end(), has)) add(sentence, guess); else left_out++;
     }
-    if (items.size() < 2) return Report(left_out ? "learned" : "unscored", t0), nullptr;
+    // The written sentence goes over librime's syllables, so not over a guess of 拼音容错.
+    Plan plan;
+    bool beam = !corrected && MakePlan(*m, *pulled.back(), &plan);
+    if (items.size() < 2 && !beam) return Report(left_out ? "learned" : "unscored", t0), nullptr;
     size_t done = 0;
+    BeamEnd end = BeamEnd::kTime;
+    beam_steps_ = beam_new_ = 0;
+    dropped_ = 0;
     auto scoring = Clock::now();
     try {
-      done = Score(*m, items, t0);
+      done = Score(*m, items, beam ? (int)Valid(plan) - 1 : -1, t0);
+      if (beam && done == items.size()) end = RunBeam(*m, plan, items, t0);
     } catch (...) {
       m->context.clear();
       return Report("failed", t0), nullptr;
@@ -558,16 +825,34 @@ class LmRerankFilter : public rime::Filter {
       guesses += items[k].corrected;
       if (!items[k].corrected && items[k].score > best->score) best = &items[k];
     }
+    rime::an<rime::Candidate> shown = best == &items[0] ? nullptr : best->sentence;
+    const char* written = !beam                    ? "off"
+                          : end == BeamEnd::kTime ? "time"
+                          : end == BeamEnd::kFull ? "full"
+                          : end == BeamEnd::kNone ? "none"
+                                                  : "lost";
+    if (beam && end == BeamEnd::kDone) {
+      const auto& last = beam_.steps.back();
+      const Hyp& top = *std::max_element(last.begin(), last.end(), [](const Hyp& x, const Hyp& y) {
+        return x.lm + kReadingWeight * x.reading < y.lm + kReadingWeight * y.reading;
+      });
+      if (top.lm + kReadingWeight * top.reading > best->score + kBeamMargin) {
+        auto own = Written(pulled.back(), top.text, items);
+        written = own ? "won" : "unlisted";
+        if (own) shown = own == pulled.back() ? nullptr : own;
+      }
+    }
     if (report_) {
-      char line[160];
+      char line[256];
       std::snprintf(line, sizeof line,
-                    "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu learned=%zu "
-                    "guesses=%zu",
-                    ms_since(t0), items.size(), done, best != &items[0], new_nodes_, m->lm.size(),
-                    m->context.size(), picked.size(), kept.size(), guesses);
+                    "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu learned=%zu beam=%s "
+                    "steps=%zu bnew=%zu drop=%d guesses=%zu",
+                    ms_since(t0), items.size(), done, shown != nullptr, new_nodes_, m->lm.size(),
+                    m->context.size(), picked.size(), kept.size(), written, beam_steps_, beam_new_, dropped_,
+                    guesses);
       engine_->context()->set_property("lm_rerank", line);
     }
-    return best == &items[0] ? nullptr : best->sentence;
+    return shown;
   }
 
   // The second translator's sentences for this segment, each with whether it has a guess, without
@@ -589,37 +874,46 @@ class LmRerankFilter : public rime::Filter {
     return more;
   }
 
+  // The node of `token` after `parent`, or -1.
+  static int Node(const Model& m, int parent, int token) {
+    auto it = m.prefixes.find((uint64_t)(uint32_t)parent << 32 | (uint32_t)token);
+    return it == m.prefixes.end() ? -1 : it->second;
+  }
+
+  // The node of `token` after `parent`, added (to run at the next flush) if it is new; -1 when the
+  // tree is full.
+  static int Child(Model& m, int parent, int token, size_t* added) {
+    int id = Node(m, parent, token);
+    if (id >= 0) return id;
+    if ((id = m.lm.add(parent, token)) < 0) return -1;
+    m.prefixes.emplace((uint64_t)(uint32_t)parent << 32 | (uint32_t)token, id);
+    ++*added;
+    return id;
+  }
+
   // Scores the items in order, a batch of new nodes at a time, until the budget is used up.
-  // Returns how many are done. Under m.tree.
-  size_t Score(Model& m, vector<Item>& items, Clock::time_point t0) {
+  // Returns how many are done. When the tree is full, the old prefixes go, but not the beam's
+  // sentences at step `frontier`. Under m.tree.
+  size_t Score(Model& m, vector<Item>& items, int frontier, Clock::time_point t0) {
     const int tail = (int)m.context.size() - 1;
     new_nodes_ = 0;
     // An item needs the nodes of its prefixes: the last character takes its score from the one before.
-    auto node = [&](int parent, int token) {
-      auto it = m.prefixes.find((uint64_t)(uint32_t)parent << 32 | (uint32_t)token);
-      return it == m.prefixes.end() ? -1 : it->second;
-    };
     auto missing = [&](const Item& item) {
       int k = 0, last = (int)item.tokens.size() - 1;
-      for (int parent = tail; k < last && (parent = node(parent, item.tokens[k])) >= 0;) k++;
+      for (int parent = tail; k < last && (parent = Node(m, parent, item.tokens[k])) >= 0;) k++;
       return last - k;
     };
     auto add = [&](const Item& item) {
       for (int k = 0, parent = tail; k + 1 < (int)item.tokens.size(); k++) {
-        int id = node(parent, item.tokens[k]);
-        if (id < 0) {
-          id = m.lm.add(parent, item.tokens[k]);
-          if (id < 0) throw std::runtime_error("tree full");
-          new_nodes_++;
-          m.prefixes.emplace((uint64_t)(uint32_t)parent << 32 | (uint32_t)item.tokens[k], id);
-        }
-        parent = id;
+        size_t added = 0;
+        if ((parent = Child(m, parent, item.tokens[k], &added)) < 0) throw std::runtime_error("tree full");
+        new_nodes_ += (int)added;
       }
     };
     auto score = [&](Item& item) {
       double s = m.lm.logp(tail, item.tokens[0]);
       for (int k = 1, parent = tail; k < (int)item.tokens.size(); k++) {
-        parent = node(parent, item.tokens[k - 1]);
+        parent = Node(m, parent, item.tokens[k - 1]);
         s += m.lm.logp(parent, item.tokens[k]);
       }
       item.score = std::isfinite(s) ? s : -INFINITY;
@@ -631,11 +925,10 @@ class LmRerankFilter : public rime::Filter {
     };
     for (int pending = 0; added < items.size(); added++) {
       int need = missing(items[added]);
-      if (m.lm.size() + need > kCells) {  // full: keep the context, start the prefixes over
+      if (m.lm.size() + need > m.cells) {  // full: the old prefixes go
         flush();
         pending = 0;
-        m.lm.truncate((int)m.context.size());
-        m.prefixes.clear();
+        MakeRoom(m, items, frontier, need);
         need = missing(items[added]);
       }
       if (pending > 0 && pending + need > kBatch) {
@@ -650,6 +943,317 @@ class LmRerankFilter : public rime::Filter {
     return done;
   }
 
+  // The syllables of librime's sentence for the written one, and the characters of the person's
+  // words in it, which keep their places. False when there is no written sentence for it: no
+  // character table, a syllable or a picked word that doesn't go character by character.
+  bool MakePlan(const Model& m, const rime::Candidate& sentence, Plan* plan) {
+    if (m.readings.empty() || !dict_) return false;
+    const auto& s = static_cast<const rime::Sentence&>(sentence);
+    vector<string> raw;
+    if (!dict_->Decode(s.code(), &raw) || raw.empty()) return false;
+    for (const auto& syllable : raw) {
+      plan->syllables.push_back(toneless(syllable));
+      if (plan->syllables.back().empty()) return false;
+    }
+    plan->pins.assign(raw.size(), -1);
+    plan->pin_texts.assign(raw.size(), string());
+    size_t at = 0;
+    for (const auto& e : s.components()) {
+      u32string text = decode(e.text);
+      if (e.commit_count > 0 && text.size() >= 2) {
+        if (text.size() != e.code.size() || at + text.size() > raw.size()) return false;
+        for (size_t k = 0; k < text.size(); k++) {
+          auto it = is_han(text[k]) ? m.vocab.find(text[k]) : m.vocab.end();
+          if (it == m.vocab.end()) return false;
+          plan->pins[at + k] = it->second;
+          plan->pin_texts[at + k] = encode(text[k]);
+        }
+      }
+      at += e.code.size();
+    }
+    return at == raw.size();
+  }
+
+  // The beam's sentences after syllable i (i = -1: the empty one).
+  vector<Hyp>& Step(int i) { return i < 0 ? beam_.root : beam_.steps[i]; }
+
+  void ForgetNodes() {
+    for (auto& h : beam_.root) h.node = -1;
+    for (auto& step : beam_.steps)
+      for (auto& h : step) h.node = -1;
+  }
+
+  // The beam's scores hold for the same context and picked text, its nodes for the same tree.
+  void SyncBeam(const Model& m, const vector<int>& picked) {
+    if (beam_.context != m.context || beam_.picked != picked) {
+      beam_ = Beam();
+      beam_.context = m.context;
+      beam_.picked = picked;
+    } else if (beam_.generation != m.generation) {
+      ForgetNodes();  // another session's typing dropped or moved them
+    }
+    beam_.generation = m.generation;
+  }
+
+  // How many of the beam's steps hold for this plan: their syllables and picked characters are the same.
+  size_t Valid(const Plan& plan) const {
+    size_t keep = 0;
+    while (keep < beam_.steps.size() && keep < plan.syllables.size() &&
+           beam_.syllables[keep] == plan.syllables[keep] && beam_.pins[keep] == plan.pins[keep])
+      keep++;
+    return keep;
+  }
+
+  // Under m.tree, every node run: room for `need` more nodes. Keeps the context, the items'
+  // prefixes and the beam's sentences at step `frontier` (-1: the empty one), each with its
+  // ancestors; the other prefixes go. When that leaves too little room, every prefix goes and this
+  // returns false.
+  bool MakeRoom(Model& m, const vector<Item>& items, int frontier, int need) {
+    const int before = m.lm.size(), tail = (int)m.context.size() - 1;
+    vector<char> keep(before, 0);
+    std::fill(keep.begin(), keep.begin() + tail + 1, 1);
+    for (const auto& item : items)
+      for (int k = 0, p = tail; k + 1 < (int)item.tokens.size() && (p = Node(m, p, item.tokens[k])) >= 0; k++)
+        keep[p] = 1;
+    auto mark = [&](int node) {
+      if (node >= 0 && node < before) keep[node] = 1;
+    };
+    for (const auto& h : beam_.root) mark(h.node);
+    if (frontier < (int)beam_.steps.size() && !beam_.root.empty()) {
+      for (int j = 0; j < (int)Step(frontier).size(); j++) {
+        int i = frontier, at = j;  // the nearest sentence on the way back whose node is there
+        for (; i >= 0 && Step(i)[at].node < 0; i--) at = Step(i)[at].from;
+        if (i >= 0) mark(Step(i)[at].node);
+      }
+    }
+    vector<int> id = m.lm.compact(keep);
+    std::unordered_map<uint64_t, int> prefixes;
+    for (const auto& [key, node] : m.prefixes)
+      if (id[node] >= 0) prefixes.emplace((uint64_t)(uint32_t)id[(int)(key >> 32)] << 32 | (key & 0xffffffffu), id[node]);
+    m.prefixes.swap(prefixes);
+    m.generation = next_generation();
+    for (auto& h : beam_.root) h.node = h.node >= 0 && h.node < before ? id[h.node] : -1;
+    for (auto& step : beam_.steps)
+      for (auto& h : step) h.node = h.node >= 0 && h.node < before ? id[h.node] : -1;
+    beam_.generation = m.generation;
+    dropped_ += before - m.lm.size();
+    if (m.lm.size() + need <= m.cells) return true;
+    dropped_ += m.lm.size() - (tail + 1);
+    drop_prefixes(m);
+    ForgetNodes();
+    beam_.generation = m.generation;
+    return false;
+  }
+
+  // How many nodes Step(i)[j] lacks, with the sentences before it (at most).
+  int Missing(int i, int j) {
+    int n = 0;
+    for (; i >= 0 && Step(i)[j].node < 0; j = Step(i)[j].from, i--) n++;
+    return n;
+  }
+
+  // The node of Step(i)[j], adding it and the missing ones before it; -1 when the tree is full.
+  int Ensure(Model& m, int i, int j, size_t* added) {
+    Hyp& h = Step(i)[j];
+    if (h.node < 0 && i >= 0) {
+      int parent = Ensure(m, i - 1, h.from, added);
+      if (parent >= 0) h.node = Child(m, parent, h.token, added);
+    }
+    return h.node;
+  }
+
+  // The character beam over the plan's syllables, after the picked characters, from the earlier
+  // keys' steps that still hold; the best of the last syllable are then in beam_.steps.back().
+  // Stops when the budget is used up (before a syllable or between batches of nodes) or when the
+  // tree has to start over: the next key goes on from there. Under m.tree.
+  BeamEnd RunBeam(Model& m, const Plan& plan, const vector<Item>& items, Clock::time_point t0) {
+    const int tail = (int)m.context.size() - 1;
+    size_t keep = Valid(plan), added = 0;
+    beam_.steps.resize(keep);
+    beam_.syllables.resize(keep);
+    beam_.pins.resize(keep);
+    auto run = [&]() {
+      if (!added) return;
+      m.lm.flush();
+      beam_new_ += added;
+      added = 0;
+    };
+    // Room for `need` more nodes, keeping the sentences at step `frontier`; false when the tree
+    // had to start over.
+    auto room = [&](int frontier, int need) {
+      if (m.lm.size() + need <= m.cells) return true;
+      run();
+      return MakeRoom(m, items, frontier, need);
+    };
+    // The empty sentence: after the picked text, whose nodes are the items' first ones.
+    if (!room((int)keep - 1, (int)beam_.picked.size())) return BeamEnd::kFull;
+    int start = tail;
+    for (int t : beam_.picked) start = Child(m, start, t, &added);
+    run();
+    if (beam_.root.empty()) {
+      Hyp root;
+      for (int k = 0, parent = tail; k < (int)beam_.picked.size(); k++) {
+        root.lm += m.lm.logp(parent, beam_.picked[k]);
+        parent = Node(m, parent, beam_.picked[k]);
+      }
+      beam_.root = {root};
+    }
+    beam_.root[0].node = start;
+    for (size_t i = keep; i < plan.syllables.size(); i++) {
+      if (ms_since(t0) >= budget_ms_) return BeamEnd::kTime;
+      vector<Reading> pinned;
+      const vector<Reading>* readings = &pinned;
+      if (plan.pins[i] >= 0) {
+        pinned.push_back({plan.pins[i], 0.0, plan.pin_texts[i]});
+      } else {
+        auto found = m.readings.find(plan.syllables[i]);
+        if (found == m.readings.end() || found->second.empty()) return BeamEnd::kNone;
+        readings = &found->second;
+      }
+      // The nodes of the sentences this syllable extends, and of those before them that the tree
+      // dropped, a batch at a time.
+      const int last = (int)i - 1;
+      for (int j = 0; j < (int)Step(last).size(); j++) {
+        int need = Missing(last, j);
+        if (need == 0) continue;
+        if (!room(last, need)) return BeamEnd::kFull;
+        if (Ensure(m, last, j, &added) < 0) return run(), BeamEnd::kFull;
+        if (added >= (size_t)kBatch) {
+          run();
+          if (ms_since(t0) >= budget_ms_) return BeamEnd::kTime;
+        }
+      }
+      run();
+      const vector<Hyp>& from = Step(last);
+      vector<Hyp> next;
+      for (int j = 0; j < (int)from.size(); j++) {
+        const Hyp& h = from[j];
+        for (const auto& r : *readings) {
+          double lm = h.lm + m.lm.logp(h.node, r.token), reading = h.reading + r.lshare;
+          double s = lm + kReadingWeight * reading;
+          if (next.size() == kBeamWidth && s <= next.back().lm + kReadingWeight * next.back().reading) continue;
+          Hyp n;
+          n.text = h.text + r.text;
+          n.lm = lm;
+          n.reading = reading;
+          n.from = j;
+          n.token = r.token;
+          auto at = std::find_if(next.begin(), next.end(),
+                                 [&](const Hyp& o) { return o.lm + kReadingWeight * o.reading < s; });
+          next.insert(at, std::move(n));
+          if (next.size() > kBeamWidth) next.pop_back();
+        }
+      }
+      beam_.steps.push_back(std::move(next));
+      beam_.syllables.push_back(plan.syllables[i]);
+      beam_.pins.push_back(plan.pins[i]);
+      beam_steps_++;
+    }
+    return BeamEnd::kDone;
+  }
+
+  // The written sentence as librime's sentence of the same keys, so that choosing it teaches the
+  // user dictionary: the second translator's sentence when it has this text; else librime's words
+  // where they agree with it, and between them the fewest dictionary entries of its text over the
+  // typed keys, with their own readings. nullptr when a character has no such entry.
+  rime::an<rime::Candidate> Written(const rime::an<rime::Candidate>& first, const string& text,
+                                    const vector<Item>& items) {
+    for (const auto& item : items)
+      if (item.sentence->text() == text) return item.sentence;
+    if (!dict_) return nullptr;
+    const auto& s = static_cast<const rime::Sentence&>(*first);
+    u32string chars = decode(text);
+    string input = engine_->context()->input().substr(start_, end_ - start_);
+    rime::SyllableGraph graph;
+    rime::Syllabifier(delimiters_, completion_, strict_).BuildSyllableGraph(input, *dict_->prism(), &graph);
+    vector<std::pair<rime::DictEntry, size_t>> parts;  // entries and where they end in the segment
+    size_t at = 0, syllable = 0, from = 0, first_syllable = 0;
+    bool open = false;  // librime's words from `from` on don't agree
+    auto close = [&]() {
+      if (!open) return true;
+      open = false;
+      return Words(graph, from, at, chars.substr(first_syllable, syllable - first_syllable), &parts);
+    };
+    for (size_t i = 0; i < s.components().size() && i < s.word_lengths().size(); i++) {
+      const auto& e = s.components()[i];
+      size_t n = e.code.size();
+      u32string own = decode(e.text);
+      if (own.size() == n && syllable + n <= chars.size() && chars.compare(syllable, n, own) == 0) {
+        if (!close()) return nullptr;
+        parts.push_back({e, at + s.word_lengths()[i]});
+      } else if (!open) {
+        open = true;
+        from = at;
+        first_syllable = syllable;
+      }
+      at += s.word_lengths()[i];
+      syllable += n;
+    }
+    if (syllable != chars.size() || at != input.size() || !close()) return nullptr;
+    auto out = rime::New<rime::Sentence>(s.language());
+    out->set_start(start_);
+    out->set_end(start_);
+    for (const auto& [entry, end] : parts) out->Extend(entry, start_ + end, s.weight());
+    out->set_quality(s.quality());
+    out->set_syllabifier(PhraseAccess::of(s));
+    out->set_preedit(s.preedit());  // the same keys
+    string spelling = Spell(out->code());
+    if (!spelling.empty() && (always_comments_ || spelling != out->preedit())) out->set_comment(spelling);
+    return out;
+  }
+
+  // The fewest dictionary entries that spell `chars` from `from` to `to` (positions in the segment)
+  // along the typed keys' syllables, longer words first, appended to `out` with where each ends.
+  bool Words(const rime::SyllableGraph& graph, size_t from, size_t to, const u32string& chars,
+             vector<std::pair<rime::DictEntry, size_t>>* out) {
+    using Place = std::pair<size_t, size_t>;  // a position and how many characters are spelled
+    std::map<Place, std::pair<Place, rime::an<rime::DictEntry>>> way;  // the step that reached it
+    std::map<size_t, vector<std::pair<size_t, rime::an<rime::DictEntry>>>> entries;  // by start
+    std::deque<Place> queue{{from, 0}};
+    way[{from, 0}] = {{from, 0}, nullptr};
+    while (!queue.empty()) {
+      Place here = queue.front();
+      queue.pop_front();
+      if (here == Place{to, chars.size()}) {
+        vector<std::pair<rime::DictEntry, size_t>> path;
+        for (Place p = here; p != Place{from, 0}; p = way[p].first) path.push_back({*way[p].second, p.first});
+        out->insert(out->end(), path.rbegin(), path.rend());
+        return true;
+      }
+      auto list = entries.find(here.first);
+      if (list == entries.end()) {
+        list = entries.emplace(here.first, vector<std::pair<size_t, rime::an<rime::DictEntry>>>()).first;
+        if (auto collector = dict_->Lookup(graph, here.first, &blacklist_)) {
+          for (auto it = collector->rbegin(); it != collector->rend(); ++it) {
+            if (it->first > to) continue;
+            for (auto& iter = it->second; !iter.exhausted(); iter.Next())
+              if (auto e = iter.Peek(); e && !e->text.empty() && chars.find(decode(e->text)) != u32string::npos)
+                list->second.emplace_back(it->first, e);
+          }
+        }
+      }
+      for (const auto& [end, e] : list->second) {
+        u32string t = decode(e->text);
+        if (here.second + t.size() > chars.size() || chars.compare(here.second, t.size(), t) != 0) continue;
+        Place there{end, here.second + t.size()};
+        if (way.count(there)) continue;
+        way[there] = {here, e};
+        queue.push_back(there);
+      }
+    }
+    return false;
+  }
+
+  // The comment librime gives its sentences: their spelling, with tones.
+  string Spell(const rime::Code& code) {
+    vector<string> syllables;
+    if ((int)code.size() > spelling_hints_ || !dict_->Decode(code, &syllables) || syllables.empty()) return "";
+    string out;
+    for (size_t i = 0; i < syllables.size(); i++) out += (i ? string(1, delimiters_[0]) : string()) + syllables[i];
+    comment_format_.Apply(&out);
+    return out;
+  }
+
   void Report(const char* why, Clock::time_point t0) {
     if (!report_) return;
     char line[96];
@@ -657,15 +1261,24 @@ class LmRerankFilter : public rime::Filter {
     engine_->context()->set_property("lm_rerank", line);
   }
 
-  string path_;
+  string path_, table_;
   bool sync_ = false, report_ = false;
   double budget_ms_ = kBudgetMs, slow_ms_ = kSlowMs;
   Clock::time_point resting_until_;  // see kSlowMs
   int new_nodes_ = 0;  // for the report
+  size_t beam_steps_ = 0, beam_new_ = 0;
+  int dropped_ = 0;  // nodes the tree dropped for this key
   size_t start_ = 0, end_ = 0;
   std::set<string> tags_;  // the segment's
   std::unique_ptr<QuietEngine> quiet_;
   std::unique_ptr<rime::Translator> sentences_;  // the second one; goes before its engine
+  std::unique_ptr<rime::Dictionary> dict_;       // librime's, for syllables, words and comments
+  string delimiters_;
+  bool completion_ = true, strict_ = false, always_comments_ = false;
+  int spelling_hints_ = 0;
+  rime::Projection comment_format_;
+  rime::hash_set<string> blacklist_;
+  Beam beam_;
   rime::connection notifier_;
 };
 

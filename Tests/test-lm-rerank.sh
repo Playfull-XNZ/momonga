@@ -2,7 +2,7 @@
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
 # the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
-# filter behind it, and a missing or damaged model.
+# filter behind it, the sentence the model writes itself, and a missing or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -149,7 +149,7 @@ expect "Caught up" "$(tail -1 <<< "$budget" | cut -f2)" "$(menu "$lm" jintiantia
 echo "Budget: ${done_counts% } of 16 sentences, then the same choice"
 
 # V2-N3-1: memory stays put. The prefix tree has a fixed number of cells (36 MB when all are used);
-# when it is full it starts over, and the model runs at most a batch at a time. The prototype ran
+# when it is full the old prefixes go (V2-N3-18), and the model runs at most a batch at a time. The prototype ran
 # a full tree at once and grew by 90 MB. Long inputs without a budget fill the tree once.
 root memory "$model"
 a=jintiantianqihenhao b=womenquxuexiao
@@ -273,6 +273,111 @@ plain="$(probe learning-plain "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')
 expect "Learned without the model" "${plain//金田田七很好/今天天气很好}" "$learning"
 expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|经天:1"
 echo "Learning with the model: the model's sentence counts once, Backspace forgets it, deleting keeps the rest"
+
+# The written sentence (C15): with 万象's character table, here a small one, the model also writes a
+# sentence of its own, a character at a time over the syllables of librime's sentence, and puts it
+# first when it beats the best of the others by more than 1 nat. Without the time limit here, so that
+# it always finishes. The table for the folder NAME:
+characters() {
+  mkdir -p "$work/$1/user/dicts"
+  {
+    printf '%s\n' '---' 'name: zi' 'version: "1"' 'sort: by_weight' '...'
+    printf '%s\t%s\t%s\n' 今 jīn 100 金 jīn 100 经 jīng 100 天 tiān 100 田 tián 100 气 qì 100 七 qī 100 \
+      很 hěn 100 好 hǎo 100 好 hào 10 事 shì 100 实 shí 100 是 shì 100 时 shí 100 施 shī 100 \
+      中 zhōng 100 中 zhòng 10 重 zhòng 100 要 yào 100 要 yāo 10 药 yào 100
+  } > "$work/$1/user/dicts/zi.dict.yaml"
+}
+# A folder NAME with the table and without the second translator, so that only the written
+# sentence can move.
+written() {
+  root "$1" "$model"
+  characters "$1"
+  sed -i '' 's/sentences: 30/sentences: 0/' "$work/$1/user/lmtest.custom.yaml"
+}
+# V2-N3-14: the written 今天天气很好 goes before librime's 金田田七很好, and the rest of the menu stays
+# as without the model. Where librime's is better nothing moves, and a syllable without characters
+# in the table writes nothing. Without the table nothing is written.
+written written
+writing="$(LM_RERANK_BUDGET_MS=100000 probe written jintiantianqihenhao shishihenzhongyao womenquxuexiao)"
+expect "Written" "$(menu "$writing" jintiantianqihenhao)" "今天天气很好 $first_today"
+[[ "$(report "$writing" jintiantianqihenhao)" == *" beam=won "* ]] ||
+  { echo "Not written: $(report "$writing" jintiantianqihenhao)" >&2; exit 1; }
+[[ "$(menu "$writing" shishihenzhongyao)" == 事实很重要\ * && "$(report "$writing" shishihenzhongyao)" == *" beam=lost "* ]] ||
+  { echo "Moved: $(menu "$writing" shishihenzhongyao) ($(report "$writing" shishihenzhongyao))" >&2; exit 1; }
+expect "No characters" "$(menu "$writing" womenquxuexiao)" "$(menu "$today" womenquxuexiao)"
+[[ "$(report "$writing" womenquxuexiao)" == *" beam=none "* ]] || { echo "Written without characters" >&2; exit 1; }
+root unwritten "$model"
+sed -i '' 's/sentences: 30/sentences: 0/' "$work/unwritten/user/lmtest.custom.yaml"
+unwritten="$(LM_RERANK_BUDGET_MS=100000 probe unwritten jintiantianqihenhao)"
+expect "Without the table" "$(menu "$unwritten" jintiantianqihenhao)" "$first_today"
+[[ "$(report "$unwritten" jintiantianqihenhao)" == *" unscored" ]] || { echo "Written without the table" >&2; exit 1; }
+echo "Written: 今天天气很好 before 金田田七很好; nothing where librime's is better, without characters or without the table"
+
+# V2-N3-15: choosing the written sentence teaches the user dictionary as choosing librime's does:
+# it counts once, as one phrase, in the companion's list; typed again it comes first, also without
+# the model; Control-Shift-Delete deletes it. Deleted before it was ever chosen, it stays off first
+# place although the model writes it again, also in a new session.
+written written-learning
+momonga_filter written-learning
+learned="$(LM_RERANK_BUDGET_MS=100000 probe written-learning 'jintiantianqihenhao#0' '^' '?j' '?t' '?h' jintiantianqihenhao)"
+expect "Learned" "$(grep '^?' <<< "$learned" | cut -f2 | tr '\n' '|')" "今天天气很好:1|||"
+expect "Typed again" "$(tail -1 <<< "$learned" | cut -f2 | cut -d ' ' -f1)" 今天天气很好
+sleep 1  # librime sees a changed file by its time in seconds
+grep -v lm_rerank "$work/written-learning/user/lmtest.custom.yaml" > "$work/without.yaml"
+mv "$work/without.yaml" "$work/written-learning/user/lmtest.custom.yaml"
+without="$(LM_RERANK_BUDGET_MS=100000 probe written-learning jintiantianqihenhao 'jintiantianqihenhao-0' '^' '?j')"
+expect "Without the model" "$(head -1 <<< "$without" | cut -f2 | cut -d ' ' -f1)" 今天天气很好
+[[ "$(head -1 <<< "$without" | cut -f3)" == "" ]] || { echo "The model is still there" >&2; exit 1; }
+expect "Deleted" "$(tail -1 <<< "$without" | cut -f2)" ""
+written written-deleted
+momonga_filter written-deleted
+deleted="$(LM_RERANK_BUDGET_MS=100000 probe written-deleted 'jintiantianqihenhao-0' jintiantianqihenhao '^' jintiantianqihenhao)"
+for line in 2 3; do
+  expect "Deleted, written again ($line)" "$(sed -n "${line}p" <<< "$deleted" | cut -f2 | cut -d ' ' -f1-2)" "金田田七很好 今天天气很好"
+  [[ "$(sed -n "${line}p" <<< "$deleted" | cut -f3)" == *" beam=won "* ]] || { echo "Not written again" >&2; exit 1; }
+done
+echo "Written and chosen: learned once and whole, first again also without the model, deleted; deleted unchosen: second"
+
+# V2-N3-16: a word the person picked keeps its place in the written sentence: after 金田 it writes
+# 金田天气很好, after 今天 then 今天天气很好.
+written written-pins
+pins="$(LM_RERANK_BUDGET_MS=100000 probe written-pins 'jintian#金田' jintiantianqihenhao 'jintian#今天' jintiantianqihenhao)"
+expect "After 金田" "$(sed -n 2p <<< "$pins" | cut -f2 | cut -d ' ' -f1)" 金田天气很好
+expect "After 今天" "$(sed -n 4p <<< "$pins" | cut -f2 | cut -d ' ' -f1)" 今天天气很好
+[[ "$(sed -n 2p <<< "$pins" | cut -f3)" == *" learned=1 beam=won "* ]] || { echo "Not pinned: $pins" >&2; exit 1; }
+echo "Picked words stay in the written sentence: 金田天气很好"
+
+# V2-N3-17: nothing is written over a guess of 拼音容错. Without 经 in the dictionary librime's
+# sentence for "jing…" reads it as "jin", a guess, and as before the model only picks among
+# sentences of what was typed: here none.
+root written-guess "$model"
+characters written-guess
+sed -i '' '/^经/d' "$work/written-guess/user/lmtest.dict.yaml"
+guessed="$(LM_RERANK_BUDGET_MS=100000 probe written-guess jingtiantianqihenhao)"
+[[ "$(menu "$guessed" jingtiantianqihenhao)" == 金田田七很好\ * &&
+   "$(report "$guessed" jingtiantianqihenhao)" == *" moved=0 "*" beam=off "*" guesses=16" ]] ||
+  { echo "Written over a guess: $guessed" >&2; exit 1; }
+echo "Over a guess: nothing written"
+
+# V2-N3-18: when the written sentences need more of the tree than is free, the old prefixes go and
+# the kept nodes move down with their cells, so a quarter of the cells gives the same menus, with
+# drops on the way. An eighth can't hold the written sentences: they stop ("full") and librime's
+# stands.
+a=jintiantianqihenhao c=shishihenzhongyao
+long=("!$a$c" "!$c$a" "!$a$c$a" "!$c$a$c" "!$a$a$c" "!$c$c$a" "!$a$c$c$a")
+written cells
+whole="$(LM_RERANK_BUDGET_MS=100000 probe cells "${long[@]}")"
+written cells-256
+quarter="$(LM_RERANK_CELLS=256 LM_RERANK_BUDGET_MS=100000 probe cells-256 "${long[@]}")"
+expect "A quarter of the cells" "$(cut -f2 <<< "$quarter")" "$(cut -f2 <<< "$whole")"
+drops="$(grep -c ' drop=[1-9]' <<< "$quarter")"
+(( drops >= 3 )) || { echo "Only $drops drops with 256 cells" >&2; exit 1; }
+written cells-128
+eighth="$(LM_RERANK_CELLS=128 LM_RERANK_BUDGET_MS=100000 probe cells-128 "${long[@]}")"
+[[ "$(tail -1 <<< "$eighth" | cut -f3)" == *" beam=full "* &&
+   "$(tail -1 <<< "$eighth" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
+  { echo "128 cells: $(tail -1 <<< "$eighth")" >&2; exit 1; }
+echo "Tree: 256 cells as 1024 with $drops of ${#long[@]} inputs dropping; 128 cells full, librime's stands"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"

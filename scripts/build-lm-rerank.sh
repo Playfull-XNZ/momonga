@@ -38,7 +38,7 @@ boost_tar="$(fetch "https://github.com/boostorg/boost/releases/download/boost-$B
 work="$(mktemp -d "${TMPDIR:-/tmp}/momonga-lm-rerank.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 tar -xzf "$ggml_tar" -C "$work"
-tar -xzf "$rime_tar" -C "$work" "librime-$LIBRIME_COMMIT/src"
+tar -xzf "$rime_tar" -C "$work" "librime-$LIBRIME_COMMIT/src" "librime-$LIBRIME_COMMIT/include/darts.h"
 tar -xJf "$boost_tar" -C "$work" "boost-$BOOST_VERSION/boost"
 ggml="$work/ggml-$GGML_COMMIT"
 mkdir -p "$work/gen/rime" "$work/obj"
@@ -46,6 +46,11 @@ mkdir -p "$work/gen/rime" "$work/obj"
 printf '#pragma once\n#define GGML_VERSION "1.3.0"\n#define GGML_COMMIT "%s"\n#define GGML_VERSION_MAJOR (1)\n#define GGML_VERSION_MINOR (3)\n#define GGML_VERSION_PATCH (0)\n' \
   "${GGML_COMMIT:0:8}" > "$work/gen/ggml-version.h"
 printf '#ifndef RIME_BUILD_CONFIG_H_\n#define RIME_BUILD_CONFIG_H_\n#endif\n' > "$work/gen/rime/build_config.h"
+# The written sentence reads librime's dictionary (rime/dict/dictionary.h). Its headers include
+# darts.h, which the librime archive has, and marisa.h for the string table of a compiled table,
+# which the plugin never touches: these names are all it needs.
+printf '#pragma once\nnamespace marisa {\nclass Trie {};\nclass Keyset {};\nclass Agent {};\n}  // namespace marisa\n' \
+  > "$work/gen/marisa.h"
 
 # ggml's CPU backend as its CMake build makes it for Apple silicon without -DGGML_NATIVE: the M1's
 # instructions (dot product, half floats), the repacked weight layouts, Accelerate, no OpenMP.
@@ -72,7 +77,8 @@ for source in ggml.c ggml.cpp ggml-alloc.c ggml-backend.cpp ggml-backend-meta.cp
 done
 
 clang++ -std=c++17 "${target[@]}" -DACCELERATE_NEW_LAPACK -Wno-deprecated-declarations \
-  -I "$work/gen" -I "$work/librime-$LIBRIME_COMMIT/src" -I "$work/boost-$BOOST_VERSION" -I "$ggml/include" \
+  -I "$work/gen" -I "$work/librime-$LIBRIME_COMMIT/src" -I "$work/librime-$LIBRIME_COMMIT/include" \
+  -I "$work/boost-$BOOST_VERSION" -I "$ggml/include" \
   -c "$ROOT/MomongaIME/lm-rerank/lm_rerank.cc" -o "$work/lm_rerank.o"
 mkdir -p "$(dirname "$2")"
 clang++ -dynamiclib "${target[@]}" -Wl,-dead_strip -install_name @rpath/librime-lm-rerank.dylib \
