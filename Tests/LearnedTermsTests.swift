@@ -85,6 +85,12 @@ enum LearnedTermsTests {
     // A piece picked more often than the longer word stays.
     let pieces = LearnedTerms.choose([entry("苏沐晴", 2), entry("苏沐", 3)], handMade: []) { dictionary.intersection($0) }
     precondition(Set(pieces.map(\.word)) == ["苏沐晴", "苏沐"])
+    // V2-L1-10: everyday pieces of sentences the dictionary splits badly are not names, picked
+    // however often; names with 小, 老, 会 or 能 in them still are.
+    let talk = ["我去了", "你好啊", "那行吧", "不太行", "给我看", "上午试验", "与海豚", "一组创意"]
+    let names = ["小满读书会", "云栖智能", "老猫同学", "傅砚之"]
+    let everyday = LearnedTerms.choose((talk + names).map { entry($0, 5) }, handMade: []) { dictionary.intersection($0) }
+    precondition(Set(everyday.map(\.word)) == Set(names), "chose \(everyday.map(\.word))")
 
     // The built-in pinyin's word list: one word per line, a tab and a weight.
     let list = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -129,6 +135,22 @@ enum LearnedTermsTests {
     let many = (0..<450).map { LearnedTerm(word: "词\($0)", entries: [entry("词\($0)", 2)], commits: 2, weight: 0) }
     await model.forget(many, handMade: [])
     precondition(deleted.map(\.count) == [200, 200, 50])
+
+    // V2-L1-9: deleted while a refresh runs that read the dictionary before the deletion, a
+    // word stays out of its result and out of dictation's words. The next refresh reads anew.
+    model.delete = { _ in true }
+    let before = [entry("异轨征途", 3, -3), entry("星河长歌", 2, -5)]
+    model.fetch = { try? await Task.sleep(for: .milliseconds(300)); return before }
+    await model.refresh(handMade: [])
+    let slow = Task { await model.refresh(handMade: []) }
+    try await Task.sleep(for: .milliseconds(50))
+    await model.forget(model.terms.filter { $0.word == "异轨征途" }, handMade: [])
+    await slow.value
+    precondition(model.terms.map(\.word) == ["星河长歌"] && LearnedTerms.hints == ["星河长歌"], "\(model.terms.map(\.word))")
+    model.fetch = { answer }
+    answer = before
+    await model.refresh(handMade: [])
+    precondition(model.terms.map(\.word) == ["异轨征途", "星河长歌"], "a later refresh shows what the dictionary has")
 
     // No answer: the section hides, dictation keeps the words it had.
     answer = [entry("星河长歌", 2, -5)]
@@ -228,5 +250,16 @@ enum LearnedTermsTests {
     precondition(s.effectiveSystemPrompt().contains(typed[29]))
     s.allowCloudLearnedWords = false
     precondition(!s.effectiveSystemPrompt().contains(fixed[0]) && s.effectiveSystemPrompt().contains(own[29]))
+
+    // 豆包 takes words or earlier text, never both: learned words alone, with no hand-made ones,
+    // still count as words, so the earlier text stays home.
+    s.personalTerms = []
+    s.allowCloudLearnedWords = true
+    s.allowCursorContext = true
+    s.asrProvider = .doubao
+    s.normalizeProviders()
+    precondition(s.cloudTerms.first == fixed[0] && !s.speechTakesContext && s.speechContext("前文") == nil)
+    let words = try DoubaoASRSession(settings: s, credential: { _ in "mock" }).buildFullClientRequestFrame()
+    precondition(has(words, fixed[0]))
   }
 }

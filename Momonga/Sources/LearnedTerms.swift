@@ -29,10 +29,19 @@ enum LearnedTerms {
   /// Anything else needs two picks: one is too often a sentence or a mistake picked once.
   static let picks = 2
 
+  /// What marks a piece of a sentence rather than a name: particles and pronouns, which names
+  /// don't contain (「你好啊」, 「我去了」), ...
+  static let particles = Set("的了吗呢吧啊呀嘛哦么我你他她它们这那不没也都就还很太是把被给")
+  /// ... and these as a word's first or last character, or left on their own after the split
+  /// (「一组创意」, 「上午试验了」, 「与海豚」). Names keep 小, 老, 阿, 会 and 能 (读书会, 云栖智能).
+  static let function = particles.union("一个在有和跟去来要说让得地着过又再才上下到对从为与于以及而且但并或将向往像")
+
   /// The words to list, most used first. `listed` tells which of the given texts the 词库's
   /// dictionaries have. Rules, in order:
   /// - 2 to 8 Chinese characters, picked as a whole at least `picks` times;
   /// - not in the 词库 and not among the hand-made words;
+  /// - no particle or pronoun anywhere, and no `function` character at either end or left on
+  ///   its own after the split (「我去了」, 「给我看」);
   /// - made of words the 词库 has, such as 今天下午开会 or 这个问题很重要: only if it is two or more
   ///   such words and nothing else, picked at least `compoundPicks` times;
   /// - not a piece of another listed word picked at least as often.
@@ -56,8 +65,10 @@ enum LearnedTerms {
     terms = terms.filter { term in
       let texts = Set([term.word] + term.entries.map(\.text))
       guard texts.isDisjoint(with: known) else { return false }
-      let words = texts.map { split($0, known: known) }.min { $0.singles < $1.singles } ?? (0, 0)
-      return words.words < 2 || (words.singles == 0 && term.commits >= compoundPicks)
+      let words = texts.map { split($0, known: known) }.min { $0.singles.count < $1.singles.count } ?? (0, [])
+      guard !term.word.contains(where: particles.contains), !function.contains(term.word.first!),
+            !function.contains(term.word.last!), !words.singles.contains(where: function.contains) else { return false }
+      return words.words < 2 || (words.singles.isEmpty && term.commits >= compoundPicks)
     }
     return terms.filter { term in
       !terms.contains { $0.word.count > term.word.count && $0.word.contains(term.word) && $0.commits >= term.commits }
@@ -96,24 +107,24 @@ enum LearnedTerms {
   }
 
   /// The text as dictionary words of two or more characters and single characters, with as few
-  /// single characters as can be, then as few parts.
-  private static func split(_ text: String, known: Set<String>) -> (words: Int, singles: Int) {
+  /// single characters as can be, then as few parts. `singles`: the characters left on their own.
+  static func split(_ text: String, known: Set<String>) -> (words: Int, singles: [Character]) {
     let characters = Array(text)
-    // best[i]: the split of the first i characters, as (singles, parts, words).
-    var best: [(singles: Int, parts: Int, words: Int)?] = Array(repeating: nil, count: characters.count + 1)
-    best[0] = (0, 0, 0)
-    for end in 1...characters.count {
+    // best[i]: the split of the first i characters.
+    var best: [(parts: Int, words: Int, singles: [Character])?] = Array(repeating: nil, count: characters.count + 1)
+    best[0] = (0, 0, [])
+    for end in 1...max(characters.count, 1) where end <= characters.count {
       for start in 0..<end {
         guard let before = best[start] else { continue }
         let length = end - start
         guard length == 1 || known.contains(String(characters[start..<end])) else { continue }
-        let next = (singles: before.singles + (length == 1 ? 1 : 0), parts: before.parts + 1,
-                    words: before.words + (length == 1 ? 0 : 1))
-        if let current = best[end], (current.singles, current.parts) <= (next.singles, next.parts) { continue }
+        let next = (parts: before.parts + 1, words: before.words + (length == 1 ? 0 : 1),
+                    singles: before.singles + (length == 1 ? [characters[start]] : []))
+        if let current = best[end], (current.singles.count, current.parts) <= (next.singles.count, next.parts) { continue }
         best[end] = next
       }
     }
-    let result = best[characters.count]!
+    let result = best[characters.count] ?? (0, 0, [])
     return (result.words, result.singles)
   }
 }
@@ -152,6 +163,8 @@ final class LearnedTermsModel: ObservableObject {
   var delete: ([LearnedEntry]) async -> Bool = { await IMKBridgeClient.forgetLearned($0) }
   var listed: @Sendable (Set<String>) -> Set<String> = { RimeConfigManager.shared.listedPhrases($0) }
   private var refreshing: Task<Void, Never>?
+  /// Words deleted while a refresh runs: it may have read the dictionary before the deletion.
+  private var deletedDuringRefresh = Set<String>()
   private var keeping: Task<Void, Never>?
 
   /// Dictation's words stay current: shortly after launch, then every half hour.
@@ -169,13 +182,17 @@ final class LearnedTermsModel: ObservableObject {
   func refresh(handMade: [String]) async {
     if let refreshing { return await refreshing.value }
     let task = Task {
-      defer { refreshing = nil }
+      defer {
+        refreshing = nil
+        deletedDuringRefresh = []
+      }
       guard let entries = await fetch() else {
         terms = []
         return
       }
       let listed = self.listed
-      show(await Task.detached { LearnedTerms.choose(entries, handMade: handMade, listed: listed) }.value)
+      let chosen = await Task.detached { LearnedTerms.choose(entries, handMade: handMade, listed: listed) }.value
+      show(chosen.filter { !deletedDuringRefresh.contains($0.word) })
     }
     refreshing = task
     await task.value
@@ -190,6 +207,7 @@ final class LearnedTermsModel: ObservableObject {
   /// Deletes at once; the list asks again if the input method couldn't.
   func forget(_ words: [LearnedTerm], handMade: [String]) async {
     let gone = Set(words.map(\.word))
+    if refreshing != nil { deletedDuringRefresh.formUnion(gone) }
     show(terms.filter { !gone.contains($0.word) })
     var deleted = true
     // Batches stay well under the bridge's frame size.
