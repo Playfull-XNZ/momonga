@@ -4,7 +4,7 @@
 
 ## 安装与更新
 
-支持 **macOS 15 及以上版本**。打开苹果菜单 →“关于本机”，按“芯片”或“处理器”选择[下载包](https://github.com/Playfull-XNZ/momonga/releases/latest)。
+支持 **macOS 15 及以上版本**。打开苹果菜单 →“关于本机”，按“芯片”或“处理器”选择[下载包](https://github.com/Playfull-XNZ/momonga/releases/latest)；在国内可从[魔搭 ModelScope](https://www.modelscope.cn/models/Playfull/momonga-downloads/files) 的 `app` 文件夹下载同样的文件（`Momonga-` 开头的是正式版）。
 
 | 你的 Mac | 下载文件名结尾 | 本机听写 |
 | --- | --- | --- |
