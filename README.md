@@ -4,7 +4,7 @@
 <h1 align="center">小飞鼠 Momonga</h1>
 <p align="center"><strong>小飞鼠，一个有点洁癖的 Mac 原生输入法</strong></p>
 <p align="center">
-  <a href="https://github.com/Playfull-XNZ/momonga/releases/latest"><strong>下载小飞鼠</strong></a>　·　
+  <a href="https://github.com/Playfull-XNZ/momonga/releases/latest"><strong>下载小飞鼠</strong></a>（<a href="https://www.modelscope.cn/models/Playfull/momonga-downloads/files">国内下载</a>）　·　
   <a href="docs/guide.md">使用指南</a>　·　
   <a href="docs/guide.md#构建与测试">从源码构建</a>
 </p>
@@ -98,7 +98,7 @@
 
 ## 易用
 
-按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)，解压后把小飞鼠拖到“应用程序”并打开。跟着向导启用小飞鼠、选择词库、设置语音输入。万象词库随应用附带，雾凇在后台下载。应用与词库都可以在设置里更新。
+按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)（国内可从[魔搭](https://www.modelscope.cn/models/Playfull/momonga-downloads/files)的 `app` 文件夹下载，文件相同），解压后把小飞鼠拖到“应用程序”并打开。跟着向导启用小飞鼠、选择词库、设置语音输入。万象词库随应用附带，雾凇在后台下载。应用与词库都可以在设置里更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [听写与识别引擎](docs/guide.md#听写) · [问题排查](docs/guide.md#问题排查) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
