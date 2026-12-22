@@ -85,6 +85,15 @@ struct IMKReply: Codable {
   var reason = ""
   var reasonDetail: String? = nil
   var previousInputSource = ""
+  /// A prepare reply's text before the cursor, at most `contextLimit` characters, for the
+  /// speech model and AI cleanup. Absent when the field has none or secure input is on.
+  var context: String? = nil
+  static let contextLimit = 150
+
+  /// The context, or nil when it is longer than any the input method sends.
+  var boundedContext: String? {
+    context.flatMap { $0.isEmpty || $0.count > Self.contextLimit ? nil : $0 }
+  }
 
   static func failure(_ reason: String, detail: String? = nil) -> Self {
     Self(ok: false, reason: reason, reasonDetail: detail)

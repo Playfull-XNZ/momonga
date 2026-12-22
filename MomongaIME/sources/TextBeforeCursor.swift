@@ -1,0 +1,248 @@
+import AppKit
+import Carbon
+
+/// What stands before the cursor in the field being typed in, for the next composition and for
+/// dictation.
+///
+/// Read from the app where it answers sensibly. Otherwise followed from what this input method
+/// put in and the keys that reached the app. At most `limit` characters, kept only in memory and
+/// never written anywhere. A wrong context is worse than none, so anything that might have moved
+/// the cursor without our knowing forgets it. Main thread only.
+final class TextBeforeCursor {
+  nonisolated(unsafe) static var shared: TextBeforeCursor? = TextBeforeCursor()
+  static let limit = 150
+
+  enum Source: String { case real, own, none }
+  enum Reading { case text(String, partial: Bool, seconds: TimeInterval), unreadable, busy }
+
+  var idleLimit: TimeInterval = 60
+  /// A read waits this long after the last event, so it never meets a key or a commit in progress.
+  var quiet: TimeInterval = 0.05
+  var slowRead: TimeInterval = 0.2
+
+  private(set) var text = ""
+  /// For the developer log: whether the app answered in this field.
+  var source: Source { text.isEmpty ? .none : answered ? .real : .own }
+  /// New on every change, so the controller hands Rime a new value only when there is one.
+  /// Counted across instances, so a replaced instance never repeats a version.
+  private(set) var version: UInt64 = 0
+  nonisolated(unsafe) private static var versions: UInt64 = 0
+  private weak var owner: SquirrelInputController?
+  /// Cleared for the rest of the field's time when the app gives no answer, a wrong one or a slow one.
+  private var readable = true
+  private var answered = false
+  /// What ← went past, nearest first, so → can follow it back.
+  private var passed = ""
+  /// Our last insertion, which the next read has to end with.
+  private var expected: String?
+  private var events: UInt64 = 0
+  private var inKey = false
+  private var lastActivity: TimeInterval = 0
+  private var idleArmed = false
+  private var monitor: Any?
+
+  private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+  private static var isSecure: Bool {
+    #if IMK_BRIDGE_TESTS
+    IMKTestEnvironment.secure
+    #else
+    IsSecureEventInputEnabled()
+    #endif
+  }
+
+  /// Secure input. As in the dictation bridge, a flag that was already on when the field became
+  /// active belongs to another app, since macOS never lets an input method serve a secure field;
+  /// a password manager left open must not switch this off all day. Once it goes off, the flag decides.
+  private var secureElsewhere = false
+  var secure: Bool {
+    let on = Self.isSecure
+    if !on { secureElsewhere = false }
+    return on && !secureElsewhere
+  }
+
+  init() {
+    bump()
+    // A click can move the cursor anywhere. Mouse-down needs no permission to observe, and
+    // clicks in this process, such as on the candidate bar, never reach a global monitor.
+    monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+      [weak self] _ in self?.clicked()
+    }
+  }
+
+  deinit { monitor.map(NSEvent.removeMonitor) }
+
+  // MARK: Hooks
+
+  /// A field became active, or the controller got a new client: start over and ask the app.
+  func activated(_ owner: SquirrelInputController) {
+    self.owner = owner
+    secureElsewhere = Self.isSecure
+    readable = true
+    answered = false
+    forget()
+    scheduleRead()
+  }
+
+  func deactivated(_ owner: SquirrelInputController) {
+    guard owner === self.owner else { return }
+    forget()
+    self.owner = nil
+  }
+
+  func keyBegan() {
+    inKey = true
+    events &+= 1
+  }
+
+  /// A key went to the app when `handled` is false. Only plain typing, Backspace, Return and
+  /// single steps with ← → can be followed. Every other key forgets.
+  func keyEnded(_ owner: SquirrelInputController, event: NSEvent, handled: Bool) {
+    inKey = false
+    guard owner === self.owner, !handled else { return }
+    touch()
+    expected = nil
+    if secure { forget(); return }
+    let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+    let shift = event.modifierFlags.contains(.shift)
+    switch Int(event.keyCode) {
+    case _ where !modifiers.isEmpty: forgetAndRead()
+    case kVK_Delete:
+      if !text.isEmpty { text.removeLast(); bump() }
+    case kVK_ForwardDelete:
+      if !passed.isEmpty { passed.removeFirst() }
+    case kVK_Return, kVK_ANSI_KeypadEnter:
+      append("\n")
+    case kVK_LeftArrow where !shift && !text.isEmpty:
+      passed.insert(text.removeLast(), at: passed.startIndex)
+      if passed.count > Self.limit { passed.removeLast() }
+      bump()
+      scheduleRead()
+    case kVK_RightArrow where !shift && !passed.isEmpty:
+      append(String(passed.removeFirst()))
+      scheduleRead()
+    default:
+      // Printable characters, never control or function keys (U+F700 and up).
+      if let chars = event.characters, !chars.isEmpty,
+         chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f && !(0xF700...0xF8FF).contains($0.value) }) {
+        append(chars)
+      } else {
+        forgetAndRead()
+      }
+    }
+  }
+
+  /// Text went in from a commit or a dictation. `intact` is false when the field changed or
+  /// another event arrived during the insert, so we cannot tell where it landed.
+  func inserted(_ owner: SquirrelInputController, text inserted: String, intact: Bool) {
+    guard owner === self.owner else { return }
+    events &+= 1
+    touch()
+    guard intact, !secure else { forget(); return }
+    append(inserted)
+    expected = inserted
+    scheduleRead()
+  }
+
+  func clicked() {
+    guard owner != nil else { return }
+    events &+= 1
+    forgetAndRead()
+  }
+
+  /// The text for this controller's field, empty when there is none or it is not this field's.
+  func current(for owner: SquirrelInputController) -> (version: UInt64, text: String) {
+    guard owner === self.owner else { return (0, "") }
+    if !text.isEmpty && (secure || idle) { forget() }
+    return (version, text)
+  }
+
+  // MARK: Internals
+
+  /// Our own memory goes stale after a minute without typing. Text the app gave is read again instead.
+  private var idle: Bool { !answered && Self.now - lastActivity > idleLimit }
+
+  private func touch() {
+    lastActivity = Self.now
+    guard !idleArmed, !text.isEmpty else { return }
+    armIdle(after: idleLimit)
+  }
+
+  private func armIdle(after delay: TimeInterval) {
+    idleArmed = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self else { return }
+      self.idleArmed = false
+      let left = self.lastActivity + self.idleLimit - Self.now
+      if self.idle { self.forget() } else if !self.text.isEmpty && left > 0 { self.armIdle(after: left) }
+    }
+  }
+
+  private func append(_ more: String) {
+    text += more
+    if text.utf16.count > Self.limit, text.count > Self.limit { text = String(text.suffix(Self.limit)) }
+    bump()
+    touch()
+  }
+
+  private func bump() {
+    Self.versions &+= 1
+    version = Self.versions
+  }
+
+  private func forget() {
+    expected = nil
+    passed = ""
+    guard !text.isEmpty else { return }
+    text = ""
+    bump()
+  }
+
+  private func forgetAndRead() {
+    forget()
+    scheduleRead()
+  }
+
+  /// Ask the app once things are quiet: no key, commit or click for `quiet` seconds.
+  private func scheduleRead() {
+    guard readable, owner != nil else { return }
+    events &+= 1
+    let mark = events
+    DispatchQueue.main.asyncAfter(deadline: .now() + quiet) { [weak self] in self?.read(mark) }
+  }
+
+  private func read(_ mark: UInt64) {
+    guard mark == events, !inKey, readable, let owner, !secure else { return }
+    switch owner.readTextBeforeCursor(limit: Self.limit * 2) {
+    case .busy:
+      return
+    case .unreadable:
+      giveUp(owner, "no answer")
+    case let .text(read, partial, seconds):
+      guard mark == events, owner === self.owner else { return }
+      guard seconds <= slowRead else { giveUp(owner, "slow answer"); return }
+      // The first character may be cut in half by the start of the span.
+      var value = partial ? String(read.dropFirst()) : read
+      value.removeAll { $0 == "\u{FFFC}" }
+      if value.count > Self.limit { value = String(value.suffix(Self.limit)) }
+      if let expected, !value.hasSuffix(String(expected.suffix(20))) {
+        giveUp(owner, "answer without our text")
+        return
+      }
+      expected = nil
+      passed = ""
+      answered = true
+      if value != text {
+        text = value
+        bump()
+      }
+    }
+  }
+
+  private func giveUp(_ owner: SquirrelInputController, _ why: String) {
+    DeveloperLog.log("context", "app not readable: \(why)")
+    readable = false
+    answered = false
+    forget()
+  }
+}
