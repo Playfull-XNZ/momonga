@@ -40,7 +40,8 @@
 //     The 个人词典 is read when a schema loads, again only when the file changed (the app redeploys
 //     after every change); of a file over 1 MB only the first MB counts.
 //   - The written sentence is a librime sentence of dictionary words, so that choosing it teaches
-//     the user dictionary as choosing librime's does: one of the others when it has the same text,
+//     the user dictionary as choosing librime's does: one of the others when it has the same text
+//     (nothing moves when that one is already above librime's, such as the person's own phrase),
 //     or else librime's words where it agrees with them and elsewhere the dictionary's entries of its
 //     text over the typed keys, the fewest of them, with their own readings (tones). When a character
 //     has no entry over the typed keys, it isn't offered.
@@ -930,9 +931,9 @@ class LmRerankFilter : public rime::Filter {
         return x.lm + kReadingWeight * x.reading < y.lm + kReadingWeight * y.reading;
       });
       if (top.lm + kReadingWeight * top.reading > best->score + kBeamMargin) {
-        auto own = Written(pulled.back(), top.text, items);
+        auto own = Written(pulled, top.text, items);
         written = own ? "won" : "unlisted";
-        if (own) shown = own == pulled.back() ? nullptr : own;
+        if (own) shown = std::find(pulled.begin(), pulled.end(), own) == pulled.end() ? own : nullptr;
       }
     }
     if (report_) {
@@ -1246,15 +1247,18 @@ class LmRerankFilter : public rime::Filter {
   }
 
   // The written sentence as librime's sentence of the same keys, so that choosing it teaches the
-  // user dictionary: the second translator's sentence when it has this text; else librime's words
-  // where they agree with it, and between them the fewest dictionary entries of its text over the
-  // typed keys, with their own readings. nullptr when a character has no such entry.
-  rime::an<rime::Candidate> Written(const rime::an<rime::Candidate>& first, const string& text,
+  // user dictionary: a candidate of `pulled` (the whole-input ones up to librime's sentence) or the
+  // second translator's sentence when it has this text; else librime's words where they agree with
+  // it, and between them the fewest dictionary entries of its text over the typed keys, with their
+  // own readings. nullptr when a character has no such entry.
+  rime::an<rime::Candidate> Written(const vector<rime::an<rime::Candidate>>& pulled, const string& text,
                                     const vector<Item>& items) {
+    for (const auto& c : pulled)
+      if (c->text() == text) return c;
     for (const auto& item : items)
       if (item.sentence->text() == text) return item.sentence;
     if (!dict_) return nullptr;
-    const auto& s = static_cast<const rime::Sentence&>(*first);
+    const auto& s = static_cast<const rime::Sentence&>(*pulled.back());
     u32string chars = decode(text);
     string input = engine_->context()->input().substr(start_, end_ - start_);
     rime::SyllableGraph graph;

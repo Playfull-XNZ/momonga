@@ -313,6 +313,16 @@ expect "Without the table" "$(menu "$unwritten" jintiantianqihenhao)" "$first_to
 [[ "$(report "$unwritten" jintiantianqihenhao)" == *" unscored" ]] || { echo "Written without the table" >&2; exit 1; }
 echo "Written: 今天天气很好 before 金田田七很好; nothing where librime's is better, without characters or without the table"
 
+# V2-N3-21: a written sentence with the text of a candidate already above librime's, here the
+# person's own phrase, moves nothing. It went in front of librime's too, and the menu had the text twice.
+written written-phrase
+printf '%s\t%s\t1\n' 今天天气很好 jintiantianqihenhao >> "$work/written-phrase/user/custom_phrase.txt"
+phrase="$(LM_RERANK_BUDGET_MS=100000 probe written-phrase jintiantianqihenhao)"
+expect "The person's phrase" "$(menu "$phrase" jintiantianqihenhao)" "今天天气很好 $first_today"
+[[ "$(report "$phrase" jintiantianqihenhao)" == *" moved=0 "*" beam=won "* ]] ||
+  { echo "Not written: $(report "$phrase" jintiantianqihenhao)" >&2; exit 1; }
+echo "Written as the person's own phrase: once, where the phrase is"
+
 # V2-N3-15: choosing the written sentence teaches the user dictionary as choosing librime's does:
 # it counts once, as one phrase, in the companion's list; typed again it comes first, also without
 # the model; Control-Shift-Delete deletes it. Deleted before it was ever chosen, it stays off first
