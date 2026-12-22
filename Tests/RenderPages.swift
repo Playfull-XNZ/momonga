@@ -541,6 +541,7 @@ final class Renderer {
       State(name: "globe", keys: [.fnSpec], fnUsage: 2),
       State(name: "mouse", keys: [HotKeySpec(.mouse(3))]),
       State(name: "guide", keys: [.defaultSpec], showsTrigger: false),
+      State(name: "guide-two", keys: [.fnSpec, key(kVK_Home)], showsTrigger: false),
     ]
     AudioRecorder.testAuthorization = .authorized
     defer {
