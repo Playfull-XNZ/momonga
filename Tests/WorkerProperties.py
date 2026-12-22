@@ -19,6 +19,12 @@ def run_worker(root, family, legacy, variant):
     def clear():
         print("release", file=sys.stderr, flush=True)
 
+    cache = {"limit": None}  # MLX's default: no limit below the GPU's working set
+
+    def limit(size):
+        cache["limit"] = size
+        print(f"cache limit {size}", file=sys.stderr, flush=True)
+
     def transcribe(audio, **options):
         if audio == "error":
             raise ValueError("test transcription error")
@@ -31,6 +37,8 @@ def run_worker(root, family, legacy, variant):
     def heard(audio, repetition_penalty, max_tokens, context=""):
         """Speech takes as many tokens as its file's name says, a loop runs to the cap, and the
         package's own cap is 256 here. The answer ends with the number of tokens read."""
+        if cache["limit"] != 0:
+            raise RuntimeError(f"Qwen read with MLX's cache limit at {cache['limit']}")
         if audio == "error":
             raise ValueError("test transcription error")
         need = int(pathlib.Path(audio).stem) if audio.endswith(".wav") else 9999 if audio == "loop" else 5
@@ -94,7 +102,8 @@ def run_worker(root, family, legacy, variant):
                     raise TypeError(f"generate() got an unexpected keyword argument {next(iter(options))!r}")
                 return heard(audio, repetition_penalty, max_tokens)
 
-    options = {"metal": types.SimpleNamespace(clear_cache=clear)} if legacy else {"clear_cache": clear}
+    memory = {"clear_cache": clear, "set_cache_limit": limit}
+    options = {"metal": types.SimpleNamespace(**memory)} if legacy else dict(memory)
     options.update(eval=lambda *_: None)
     module("mlx", core=module("mlx.core", **options),
            nn=module("mlx.nn", quantize=lambda *_, **__: None, QuantizedEmbedding=object))
@@ -156,11 +165,17 @@ def check(root):
             tries = [f'{"looped" if item["audio"] == "loop" else "used its token cap"}, trying again with the default penalty'
                      for item, answer in expected if qwen and str(answer).startswith("penalized")]
             lines = result.stderr.splitlines()
-            assert [line for line in lines if line != "release"] == tries, (family, variant, lines)
+            # Qwen's MLX cache is limited once, before anything else (each reading checks it is
+            # still 0); Whisper keeps MLX's default.
+            limits = ["cache limit 0"] if qwen else []
+            assert [line for line in lines if line.startswith("cache limit")] == limits, (family, variant, lines)
+            assert lines[:len(limits)] == limits, (family, variant, lines)
+            assert [line for line in lines[len(limits):] if line != "release"] == tries, (family, variant, lines)
             assert lines.count("release") == 1 + len(requests)
     print("MLX worker loaded quantized models at their own sizes, let Whisper detect the language, used Qwen's "
           "repetition penalty only after a loop, stopped Qwen's first reading at 30 tokens a second and read again "
           "when it used them all, said why it read again, gave it personal words only through a context parameter it names, "
+          "turned off MLX's buffer cache for Qwen before its first request, "
           "and cleared cache after load, transcription, parse errors and inference errors")
 
 

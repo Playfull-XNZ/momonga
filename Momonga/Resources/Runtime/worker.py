@@ -43,6 +43,26 @@ def _clear_mlx_cache():
         except Exception:
             pass
 
+# MLX keeps the GPU buffers it frees for reuse, by default until they fill 95% of the GPU's working set
+# (11.25 GiB on a 16 GB Mac). Qwen3-ASR's decoder makes a new, slightly larger buffer for every token
+# and never reuses the old ones, so the cache grows through each reading until the request is done:
+# 3.6 GiB for 38 seconds of English with 1.7B 4-bit, up to that ceiling for denser speech or a loop.
+# Without the cache the worker stays at the model's own size (2.9 GiB for 1.7B 4-bit), the text is the
+# same, and long readings take 2-5% longer. Whisper keeps MLX's default: it wasn't measured.
+MLX_CACHE_LIMIT = 0
+
+def _limit_mlx_cache():
+    if mx is not None:
+        try:
+            mx.set_cache_limit(MLX_CACHE_LIMIT)
+        except AttributeError:
+            try:
+                mx.metal.set_cache_limit(MLX_CACHE_LIMIT)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
 def _loops(text):
     """True for the same few words over and over. Speech compresses to no less than half its size,
     even with words really repeated."""
@@ -178,6 +198,8 @@ else:
     emit({"error": f"Unsupported local model type: {family}"})
     sys.exit(1)
 
+if family == "qwen3ASR":
+    _limit_mlx_cache()
 _clear_mlx_cache()
 emit({"ready": True})
 
