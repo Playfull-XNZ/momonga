@@ -15,6 +15,8 @@
 //   !jintian    sets the whole input at once, as a second request for the same letters does
 //   jintian#1   types, prints, and picks candidate 1 (or the one with the text after #), which
 //               the user dictionary learns
+//   jintian-0   types, prints, and deletes candidate 0 as Control-Shift-Delete does
+//               (LearnedWords.forget): property momonga_forget, then librime's deletion
 //   =           prints the menu as it is, after picking part of the input
 //   @text       sets the text before the cursor (property lm_rerank_context)
 //   ~100        waits 100 ms
@@ -32,9 +34,10 @@ static int open_session(const char *schema) {
 static int show(const char *argument) {
   char input[128];
   const char *pick = strchr(argument, '#');
+  const char *forget = strchr(argument, '-');
   int at_once = argument[0] == '!', as_is = !strcmp(argument, "=");
   if (at_once) argument++;
-  size_t length = pick ? (size_t)(pick - argument) : strlen(argument);
+  size_t length = pick ? (size_t)(pick - argument) : forget ? (size_t)(forget - argument) : strlen(argument);
   if (!length || length >= sizeof input) return 0;
   snprintf(input, sizeof input, "%.*s", (int)length, argument);
   if (at_once) {
@@ -53,7 +56,7 @@ static int show(const char *argument) {
   }
   api->free_context(&context);
   char report[256] = "";
-  api->get_property(session, "lm_rerank", report, sizeof report);
+  api->get_property(session, "lm_rerank", report, sizeof report - 1);
   api->set_property(session, "lm_rerank", "");
   task_vm_info_data_t vm;
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -62,8 +65,14 @@ static int show(const char *argument) {
   printf("\t%s\t%ld\n", report, footprint);
   fflush(stdout);
   if (pick) return picked >= 0 && api->select_candidate_on_current_page(session, (size_t)picked);
+  int deleted = 1;
+  if (forget) {
+    api->set_property(session, "momonga_forget", forget + 1);
+    deleted = api->delete_candidate(session, (size_t)atoi(forget + 1));
+    api->set_property(session, "momonga_forget", "");
+  }
   api->clear_composition(session);
-  return 1;
+  return deleted;
 }
 
 int main(int argc, char **argv) {

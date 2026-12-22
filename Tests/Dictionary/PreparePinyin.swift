@@ -6,11 +6,34 @@ enum PreparePinyin {
   static let work = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
   static let output = URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
   /// Roots to make. "new-…" roots start as a new install: the app seeds the folder at
-  /// its first launch, before any scheme arrives; "new-lm" is 万象 with 长句增强 and, on Apple
-  /// silicon, its language model. Default: the roots the controller suite loads.
+  /// its first launch, before any scheme arrives; "with-lm" and "new-lm" are 万象 with 长句增强 and,
+  /// on Apple silicon, its language model. "off:DIR", "on:DIR" and "update:DIR" change the Rime
+  /// folder DIR, made earlier, as the app does when 长句增强 is turned off or on and when a 词库
+  /// update comes. Default: the roots the controller suite loads.
   static let roots = CommandLine.arguments.count > 4
     ? Array(CommandLine.arguments.dropFirst(4)) : ["base", "with-model", "momonga_ice"]
   static let fm = FileManager.default
+
+  /// One of the steps above, in place: the app's manager works only on its home's Rime folder.
+  static func change(_ step: String, _ folder: URL, base: RemoteAssetInfo?, grammar: RemoteAssetInfo?,
+                     lm: RemoteAssetInfo?) throws {
+    let home = work.appendingPathComponent("change-" + UUID().uuidString)
+    let root = home.appendingPathComponent("Library/Rime")
+    try fm.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.moveItem(at: folder, to: root)
+    defer { try? fm.moveItem(at: root, to: folder) }
+    var batch = WanxiangInstall(root: root, stage: home.appendingPathComponent("stage"))
+    switch step {
+    case "off": return try WanxiangInstall.removeGrammar(at: root)
+    case "on":
+      try batch.prepare(.wanxiangGrammar, download: grammar!.downloadURL, asset: grammar!)
+      if let lm { batch.files[WanxiangInstall.modelName] = lm.downloadURL }
+    case "update": try batch.prepare(.wanxiangSchema, download: base!.downloadURL, asset: base!)
+    default: throw UpdateArchive.error("Unknown step \(step)")
+    }
+    var rollback = WanxiangInstall.Rollback()
+    _ = try batch.commit(&rollback, manager: RimeConfigManager(home: home))
+  }
 
   // Only cache verified downloads. Verify a private snapshot on cache hits too.
   static func asset(_ url: URL, version: String, size: Int64, digest: String) throws -> RemoteAssetInfo {
@@ -89,14 +112,15 @@ enum PreparePinyin {
   }
 
   static func prepare() throws {
-    let wanted = Set(roots)
-    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base", "new-with-model", "new-lm"]) ? nil
+    // A step needs what it installs: "on" the grammar and the model, "update" the base.
+    let wanted = Set(roots.map { String($0.prefix { $0 != ":" }) })
+    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base", "new-with-model", "with-lm", "new-lm", "update"]) ? nil
       : try asset(WanxiangInstall.baseURL, version: WanxiangInstall.version, size: WanxiangInstall.baseSize,
                   digest: WanxiangInstall.schemaDigest)
-    let model = wanted.isDisjoint(with: ["with-model", "new-with-model", "new-lm"]) ? nil
+    let model = wanted.isDisjoint(with: ["with-model", "new-with-model", "with-lm", "new-lm", "on"]) ? nil
       : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
                   version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)
-    let lm = !wanted.contains("new-lm") || !WanxiangInstall.languageModel ? nil
+    let lm = wanted.isDisjoint(with: ["with-lm", "new-lm", "on"]) || !WanxiangInstall.languageModel ? nil
       : try asset(WanxiangInstall.modelSources[0], version: "v1", size: WanxiangInstall.modelSize,
                   digest: WanxiangInstall.modelDigest)
     let ice = wanted.isDisjoint(with: ["momonga_ice", "new-ice"]) ? nil
@@ -106,10 +130,14 @@ enum PreparePinyin {
       case "base", "new-base": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!)])
       case "with-model", "new-with-model":
         try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
-      case "new-lm":
+      case "with-lm", "new-lm":
         try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)], languageModel: lm)
       case "momonga_ice", "new-ice": try install(name, scheme: .ice, files: [(.icePinyin, ice!)])
       case "new-bundled": try install(name, scheme: nil, files: [])
+      case let step where step.contains(":"):
+        let colon = step.firstIndex(of: ":")!
+        try change(String(step[..<colon]), URL(fileURLWithPath: String(step[step.index(after: colon)...])),
+                   base: base, grammar: model, lm: lm)
       default: throw UpdateArchive.error("Unknown test root \(name)")
       }
     }

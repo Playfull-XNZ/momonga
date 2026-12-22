@@ -127,8 +127,8 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
   }
 
   /// The key of the language model's filter line. librime applies a patch's keys in sorted order and
-  /// reads the index as a number, so this line goes in after any `@before 0` line of the same file
-  /// and puts its filter in front of that line's.
+  /// reads the index as a number, so this line goes in after Momonga's own filter's `@before 0`
+  /// (`RimeDefaults.filter`) and puts the language model in front of it. Neither line names the other.
   static let languageModelFilter = "engine/filters/@before 00"
 
   /// 长句增强's language model on 万象, only while the grammar, the model and the plugin are all

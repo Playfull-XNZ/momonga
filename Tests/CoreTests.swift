@@ -1503,6 +1503,18 @@ unrelated:
       let kept = try RimeDefaults.listingFilter(in: own)
       precondition(kept == own)
     }
+    // V2-N3-9: 长句增强's language model line (@before 00) and this one (@before 0) go in side by side,
+    // whichever comes first: neither takes, blocks or changes the other's line, and turning the
+    // model off gives back the file with this line alone.
+    let model = try PinyinScheme.configuringLanguageModel(in: plain, installed: true, report: false)
+    for start in [model, capitals] {
+      let both = try PinyinScheme.configuringLanguageModel(in: RimeDefaults.listingFilter(in: start), installed: true, report: false)
+      let listed = try RimeDefaults.listingFilter(in: both)
+      let rewritten = try PinyinScheme.configuringLanguageModel(in: both, installed: true, report: false)
+      let off = try PinyinScheme.configuringLanguageModel(in: both, installed: false)
+      precondition(both.contains(line) && both.contains("  'engine/filters/@before 00': lm_rerank_filter  # Momonga\n"), both)
+      precondition(listed == both && rewritten == both && off == capitals, off)
+    }
 
     // A 万象 installed before these fixes gets the patch once, at launch, and deploys it.
     let earlier = try folder("shift-space")

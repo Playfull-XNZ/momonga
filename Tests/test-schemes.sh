@@ -8,12 +8,17 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
-# MOMONGA_TEST_LM=1: 万象 has 长句增强 on, with the language model on Apple silicon, and every 万象
-# check below runs that way. Only the record of a new install then differs, by those files.
-base=new-base; [[ -z "${MOMONGA_TEST_LM:-}" ]] || base=new-lm
-MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" $base new-ice new-bundled with-model
-if [[ $base == new-lm ]]; then
+# MOMONGA_TEST_LM=1: 长句增强 brings its language model on Apple silicon, as the app installs it
+# there, and both 万象 folders have it on, so every 万象 check below runs with the model. Only the
+# record of a new install then differs, by those files.
+lm="${MOMONGA_TEST_LM:-}"
+export MOMONGA_PREPARE_TOOL="$work/prepare"
+roots=(new-base new-ice new-bundled with-model)
+[[ -z "$lm" ]] || roots=(new-lm new-ice new-bundled with-lm)
+MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" "${roots[@]}"
+if [[ -n "$lm" ]]; then
   mv "$work/new/new-lm" "$work/new/new-base"
+  mv "$work/new/with-lm" "$work/new/with-model"
   echo "万象 with 长句增强: $(grep -c lm_rerank_filter "$work/new/new-base/wanxiang.custom.yaml") filter line," \
     "model $(ls "$work/new/new-base/lm_rerank" 2>/dev/null || echo missing)"
 fi
@@ -65,7 +70,7 @@ grep -qxF '  filters: [lua_filter@*momonga_filter, simplifier@emoji, simplifier@
 for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6f6fcdc0 \
               new-ice:90a599d7ed0d3463e7de03b61ebda3e6cbdf3ae9372cca4ce0959c6a108ebf2a \
               new-bundled:9c584c9a60482739a228ff7ac7783f8d23e2cf0f2f137e54e95b27267822cc75; do
-  [[ $base == new-base || ${pinned%%:*} != new-base ]] || continue
+  [[ -z "$lm" || ${pinned%%:*} != new-base ]] || continue
   if [[ "$(manifest "$work/new/${pinned%%:*}" | shasum -a 256 | cut -c1-64)" != "${pinned#*:}" ]]; then
     echo "${pinned%%:*} differs from a new install before 双拼:" >&2
     manifest "$work/new/${pinned%%:*}" >&2
@@ -114,6 +119,36 @@ swiftc -parse-as-library -lz -larchive \
   echo "万象 deployed: $("$work/fuzzy" compiled before-run/user/build/wanxiang.schema.yaml new-base-run/user/build/wanxiang.schema.yaml)"
   rm -rf before-run
 )
+
+# V2-N3-9: the pinned librime builds 万象 with 长句增强's language model filter first, Momonga's own
+# filter next, then 万象's, as installed, after turning 长句增强 off (Momonga's then comes first)
+# and on again, and after a 词库 update: the app's own steps on one folder, deployed after each.
+if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
+  steps="$work/new/steps-run"
+  filters() {
+    awk '/^engine:/ {e = 1; next} e && /^[^ ]/ {e = 0} e && /^  filters:/ {f = 1; next}
+         f && !/^    - / {f = 0} f {sub(/^    - /, ""); gsub(/"/, ""); printf "%s ", $0}' "$steps/user/build/wanxiang.schema.yaml"
+  }
+  cp -Rp "$work/new/new-base-run" "$steps"
+  installed="$(filters)"
+  [[ "$installed" == "lm_rerank_filter lua_filter@*momonga_filter lua_filter@*wanxiang."* ]] ||
+    { echo "The filters as installed: $installed" >&2; exit 1; }
+  stamp=0
+  for step in off on update; do
+    MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/steps" "$step:$steps/user" >/dev/null
+    touch -t "$(printf '2030010400%02d' $stamp)" "$steps/user/wanxiang.custom.yaml"
+    stamp=$((stamp + 1))
+    (cd "$steps" && "$work/defaults" wanxiang) >/dev/null 2>"$work/log/defaults" || { cat "$work/log/defaults" >&2; exit 1; }
+    wanted="$installed"
+    [[ $step != off ]] || wanted="${installed#lm_rerank_filter }"
+    [[ "$(filters)" == "$wanted" ]] || { printf '%s: %s\nwanted: %s\n' "$step" "$(filters)" "$wanted" >&2; exit 1; }
+    if [[ $step == off ]]; then [[ ! -e "$steps/user/lm_rerank" ]]; else [[ -f "$steps/user/lm_rerank/gpt2.gguf" ]]; fi
+  done
+  # librime logs an error for a component it can't create.
+  if grep -rs "error creating" "$steps/log"; then echo "A component didn't load" >&2; exit 1; fi
+  echo "万象's filters: $(cut -d ' ' -f1-3 <<< "$installed")…, after off without the first, the same on again and after an update"
+  rm -rf "$steps"
+fi
 
 # 拼音容错 and 模糊拼音 in the real 词库, with the rules Momonga writes. Each change gets its
 # own time because librime records configuration timestamps in whole seconds.

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
-# the text before the cursor, loading in the background, sitting out on a busy Mac, and a missing
-# or damaged model.
+# the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
+# filter behind it, and a missing or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -77,7 +77,7 @@ YAML
 patch:
   translator/max_sentences: 30
   translator/sentence_cutoff_threshold: 100
-  'engine/filters/@before 0': lm_rerank_filter
+  'engine/filters/@before 00': lm_rerank_filter
   lm_rerank/model: $2
   lm_rerank/report: true
 YAML
@@ -220,6 +220,25 @@ expect "After slow scoring" "$steps" "scored resting scored "
 expect "Sitting out" "$(sed -n 2p <<< "$brake" | cut -f2)" "$first_today"
 expect "Back" "$(sed -n 3p <<< "$brake" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
 echo "Brake: after slow scoring, a second of librime's first, then the model's choice"
+
+# Momonga's own filter in the folder NAME, listed as the app lists it for 万象.
+momonga_filter() {
+  mkdir "$work/$1/user/lua"
+  sed -n '/static let source = #"""/,/^"""#$/p' Momonga/Sources/MomongaFilter.swift | sed '1d;$d' \
+    > "$work/$1/user/lua/momonga_filter.lua"
+  [[ -f "$work/$1/user/lmtest.custom.yaml" ]] || echo 'patch:' > "$work/$1/user/lmtest.custom.yaml"
+  echo "  'engine/filters/@before 0': lua_filter@*momonga_filter" >> "$work/$1/user/lmtest.custom.yaml"
+}
+# V2-N3-9: Momonga's own filter right behind the model's, as the app lists both for 万象. A sentence
+# deleted from the menu (Control-Shift-Delete) stays off first place even when the model puts it first.
+root momonga "$model"
+momonga_filter momonga
+momonga="$(probe momonga 'jintiantianqihenhao-0' jintiantianqihenhao)"
+[[ -s "$work/momonga/user/momonga_forgotten.list" ]] || { echo "Nothing deleted" >&2; exit 1; }
+expect "Before deleting" "$(sed -n 1p <<< "$momonga" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
+expect "Deleted" "$(sed -n 2p <<< "$momonga" | cut -f2)" "$(menu "$lm" jintiantianqihenhao | awk '{t = $1; $1 = $2; $2 = t; print}')"
+[[ "$(sed -n 2p <<< "$momonga" | cut -f3)" == *" moved=1 "* ]] || { echo "The model didn't put it first" >&2; exit 1; }
+echo "Behind the model, Momonga's filter keeps a deleted 今天天气很好 second, which the model puts first"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"
