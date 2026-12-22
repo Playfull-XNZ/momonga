@@ -107,9 +107,9 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     }
     reset()
     var notices = 0
-    let first = Task { await InputMethodSession.enable(at: path) { notices += 1 } }
+    let first = Task { await InputMethodSession.enable(at: path, ask: no) { notices += 1 } }
     await awaitRequest()
-    let overlap = await InputMethodSession.enable(at: path) { notices += 1 }
+    let overlap = await InputMethodSession.enable(at: path, ask: no) { notices += 1 }
     precondition(overlap == .cancelled && notices == 1)
     for _ in 0..<50 { KeyboardApproval.changed() }
     try? await Task.sleep(for: .milliseconds(30))
@@ -118,11 +118,11 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     KeyboardApproval.changed()
     let result = await first.value
     precondition(result == .enabled && changes == [parent])
-    let again = await InputMethodSession.enable(at: path) { notices += 1 }
+    let again = await InputMethodSession.enable(at: path, ask: no) { notices += 1 }
     precondition(again == .enabled && changes == [parent] && notices == 1)
 
     reset()
-    let cancelled = Task { await InputMethodSession.enable(at: path) }
+    let cancelled = Task { await InputMethodSession.enable(at: path, ask: no) }
     await awaitRequest()
     cancelled.cancel()
     let stopped = await cancelled.value
@@ -132,7 +132,7 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     precondition(stopped == .cancelled && changes == [parent] && reads == previous)
 
     reset()
-    let missed = Task { await InputMethodSession.enable(at: path) }
+    let missed = Task { await InputMethodSession.enable(at: path, ask: no) }
     await awaitRequest()
     catalog[0] = TISInputSource(parent, true)
     let viaTimer = await missed.value
@@ -140,9 +140,93 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
 
     reset()
     status = -50
-    let failed = await InputMethodSession.enable(at: path)
+    let failed = await InputMethodSession.enable(at: path, ask: no)
     precondition(failed == .rejected && changes == [parent])
     print("Async setup: one request, overlapping clicks, notifications, cancellation and missed notification passed")
+  }
+
+  /// V2-RM8-1: 小飞鼠 was wiped while macOS had it enabled, then installed again by an app that had
+  /// started in between. That app's list of input sources stayed as it was, so the guide kept
+  /// asking for a permission macOS had no reason to show.
+  @MainActor static func testOutdated() async {
+    var questions = 0
+    func enable(_ answer: @escaping @MainActor (Int) -> Bool, interval: TimeInterval = 10) async -> Activation.Outcome {
+      questions = 0
+      return await InputMethodSession.enable(at: path, ask: {
+        await MainActor.run {
+          questions += 1
+          return answer(questions)
+        }
+      }, interval: interval, settle: .milliseconds(50))
+    }
+    // The question comes before any request to the user, with or without a registration first.
+    for registered in [true, false] {
+      reset(registered)
+      let install = Task { @MainActor in
+        guard !registered else { return }
+        while changes.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+        catalog = [TISInputSource(parent, false), TISInputSource(hans, true)]
+      }
+      let outcome = await enable { _ in true }
+      await install.value
+      precondition(outcome == .outdated && questions == 1 && changes == (registered ? [] : ["register"]))
+    }
+    // This process may only have been a moment late.
+    reset()
+    let late = await enable { _ in
+      catalog[0] = TISInputSource(parent, true)
+      return true
+    }
+    precondition(late == .enabled && questions == 1 && changes.isEmpty)
+    // Off for everyone: one request as before, and the question again while waiting.
+    reset()
+    let waited = await enable({ $0 == 3 }, interval: 0)
+    precondition(waited == .outdated && questions == 3 && changes == [parent])
+    reset()
+    let calm = Task { await enable { _ in false } }
+    for _ in 0..<100 where changes.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+    for _ in 0..<20 { KeyboardApproval.changed() }
+    try? await Task.sleep(for: .milliseconds(100))
+    precondition(questions == 1 && changes == [parent], "A burst of notifications starts no processes")
+    calm.cancel()
+    let stopped = await calm.value
+    precondition(stopped == .cancelled)
+    // Nobody is asked once this process sees it itself.
+    reset(parentEnabled: true)
+    let ready = await enable { _ in fatalError() }
+    precondition(ready == .enabled && questions == 0)
+    print("Outdated list: a new process is asked before the user, once per interval, and its yes ends the wait")
+  }
+
+  /// The question itself, answered by stand-ins for the app's binary.
+  static func testProbe(in folder: URL) async throws {
+    typealias Probe = InputMethodProbe
+    for (parentEnabled, simplified) in [(true, true), (true, false), (false, true), (false, false)] {
+      reset(parentEnabled: parentEnabled, simplified: simplified)
+      precondition(Probe.answer(["小飞鼠", Probe.argument]) == (parentEnabled && simplified ? Probe.yes : 1))
+    }
+    reads = 0
+    for other in [[], ["小飞鼠"], ["小飞鼠", "--background"], ["小飞鼠", Probe.argument, "--tab"], ["小飞鼠", "--tab", Probe.argument]] {
+      precondition(Probe.answer(other) == nil && reads == 0, "Any other launch starts the app")
+    }
+    func binary(_ name: String, _ script: String) throws -> URL {
+      let url = folder.appendingPathComponent(name)
+      try Data("#!/bin/sh\n\(script)\n".utf8).write(to: url)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+      return url
+    }
+    let yes = await Probe.ask(try binary("yes", "[ $# = 1 ] && [ \"$1\" = \(Probe.argument) ] && exit \(Probe.yes); exit 1"))
+    precondition(yes)
+    // 0 is what a second launch of a running 小飞鼠 ends with.
+    for (name, script) in [("no", "exit 1"), ("handed-over", "exit 0"), ("crashed", "kill -10 $$")] {
+      let answer = await Probe.ask(try binary(name, script))
+      precondition(!answer, "\(name) is not a yes")
+    }
+    let missing = await Probe.ask(folder.appendingPathComponent("missing")), unknown = await Probe.ask(nil)
+    let start = Date()
+    let slow = await Probe.ask(try binary("slow", "exec sleep 30"), limit: 0.2)
+    precondition(!missing && !unknown && !slow && Date().timeIntervalSince(start) < 5)
+    print("Question to a new process: only its own exit status counts, a missing or slow one is a no")
   }
 
   static func testDelayedModes() {
@@ -241,8 +325,12 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     print("Selection after enabling: once, keeps a selected mode, never under a disabled parent")
   }
 
-  @MainActor static func main() async {
+  static func no() async -> Bool { false }
+
+  @MainActor static func main() async throws {
     await testSession()
+    await testOutdated()
+    try await testProbe(in: URL(fileURLWithPath: CommandLine.arguments[1]))
     testDelayedModes()
     testSelection()
     // The user can remove Momonga while macOS is enabling its first mode.

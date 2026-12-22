@@ -67,7 +67,13 @@ enum KeyboardApproval {
 
   /// The caller verifies that the installed bundle is signed by the same team
   /// as the application, before passing its final path here.
-  static func enable(at verifiedIME: URL, onRequest: @MainActor () -> Void = {}) async -> InputMethodActivation.Outcome {
+  ///
+  /// `ask` is the answer of a new process, whose list of input sources is always current. It comes
+  /// before anything is asked of the user, and again every `interval` seconds of the wait. If it
+  /// is yes and this process still sees 小飞鼠 off after `settle`, waiting longer won't help.
+  static func enable(at verifiedIME: URL, ask: () async -> Bool, interval: TimeInterval = 10,
+                     settle: Duration = .seconds(1),
+                     onRequest: @MainActor () -> Void = {}) async -> InputMethodActivation.Outcome {
     guard !active, !Task.isCancelled else { return .cancelled }
     active = true
     defer { active = false }
@@ -91,9 +97,18 @@ enum KeyboardApproval {
     }
 
     var attempt = InputMethodActivation.Attempt(at: verifiedIME, now: ProcessInfo.processInfo.systemUptime)
+    var nextAsk: TimeInterval = 0
     sink.yield(())
     for await _ in events {
       guard !Task.isCancelled else { return .cancelled }
+      if ProcessInfo.processInfo.systemUptime >= nextAsk, InputMethodActivation.isRegistered {
+        if await ask() {
+          try? await Task.sleep(for: settle)
+          if !Task.isCancelled, !InputMethodActivation.isEnabled { return .outdated }
+        }
+        guard !Task.isCancelled else { return .cancelled }
+        nextAsk = ProcessInfo.processInfo.systemUptime + interval
+      }
       if let outcome = attempt.advance(now: ProcessInfo.processInfo.systemUptime,
                                        onRequest: onRequest, requestParent: KeyboardApproval.request) {
         return outcome
