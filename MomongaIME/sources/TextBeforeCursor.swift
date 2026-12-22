@@ -14,6 +14,10 @@ final class TextBeforeCursor {
 
   enum Source: String { case real, own, none }
   enum Reading { case text(String, partial: Bool, seconds: TimeInterval), unreadable, busy }
+  enum Insert { case typed, dictated(start: Int?) }
+
+  /// What the person corrects after a dictation, followed through the same hooks.
+  let corrections = DictationCorrections()
 
   var idleLimit: TimeInterval = 60
   /// A read waits this long after the last event, so it never meets a key or a commit in progress.
@@ -63,6 +67,7 @@ final class TextBeforeCursor {
 
   init() {
     bump()
+    corrections.isSecure = { [unowned self] in self.secure }
     // A click can move the cursor anywhere. Mouse-down needs no permission to observe, and
     // clicks in this process, such as on the candidate bar, never reach a global monitor.
     monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
@@ -76,6 +81,7 @@ final class TextBeforeCursor {
 
   /// A field became active, or the controller got a new client: start over and ask the app.
   func activated(_ owner: SquirrelInputController) {
+    corrections.finish()
     self.owner = owner
     secureElsewhere = Self.isSecure
     readable = true
@@ -86,6 +92,7 @@ final class TextBeforeCursor {
 
   func deactivated(_ owner: SquirrelInputController) {
     guard owner === self.owner else { return }
+    corrections.left(owner)
     forget()
     self.owner = nil
   }
@@ -102,31 +109,42 @@ final class TextBeforeCursor {
     guard owner === self.owner, !handled else { return }
     touch()
     expected = nil
-    if secure { forget(); return }
+    if secure { forget(); corrections.drop(); return }
     let modifiers = event.modifierFlags.intersection([.command, .control, .option])
     let shift = event.modifierFlags.contains(.shift)
     switch Int(event.keyCode) {
-    case _ where !modifiers.isEmpty: forgetAndRead()
+    case _ where !modifiers.isEmpty:
+      // Pasting and undo bring in text nobody typed.
+      let key = event.charactersIgnoringModifiers?.lowercased()
+      corrections.lost(tainted: modifiers == .command && ["v", "z", "y"].contains(key))
+      forgetAndRead()
     case kVK_Delete:
+      corrections.backspace(owner)
       if !text.isEmpty { text.removeLast(); bump() }
     case kVK_ForwardDelete:
+      corrections.lost()
       if !passed.isEmpty { passed.removeFirst() }
     case kVK_Return, kVK_ANSI_KeypadEnter:
+      corrections.lost()
       append("\n")
     case kVK_LeftArrow where !shift && !text.isEmpty:
+      corrections.lost()
       passed.insert(text.removeLast(), at: passed.startIndex)
       if passed.count > Self.limit { passed.removeLast() }
       bump()
       scheduleRead()
     case kVK_RightArrow where !shift && !passed.isEmpty:
+      corrections.lost()
       append(String(passed.removeFirst()))
       scheduleRead()
     default:
       // Printable characters, never control or function keys (U+F700 and up).
       if let chars = event.characters, !chars.isEmpty,
          chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f && !(0xF700...0xF8FF).contains($0.value) }) {
+        corrections.typed(owner, chars)
         append(chars)
       } else {
+        corrections.lost()
         forgetAndRead()
       }
     }
@@ -134,11 +152,16 @@ final class TextBeforeCursor {
 
   /// Text went in from a commit or a dictation. `intact` is false when the field changed or
   /// another event arrived during the insert, so we cannot tell where it landed.
-  func inserted(_ owner: SquirrelInputController, text inserted: String, intact: Bool) {
+  func inserted(_ owner: SquirrelInputController, text inserted: String, intact: Bool, as kind: Insert = .typed) {
     guard owner === self.owner else { return }
     events &+= 1
     touch()
-    guard intact, !secure else { forget(); return }
+    if secure { corrections.drop() }
+    guard intact, !secure else { corrections.lost(); forget(); return }
+    switch kind {
+    case .typed: corrections.typed(owner, inserted)
+    case .dictated(let start): corrections.dictated(owner, text: inserted, start: start)
+    }
     append(inserted)
     expected = inserted
     scheduleRead()
@@ -147,6 +170,7 @@ final class TextBeforeCursor {
   func clicked() {
     guard owner != nil else { return }
     events &+= 1
+    corrections.lost()
     forgetAndRead()
   }
 

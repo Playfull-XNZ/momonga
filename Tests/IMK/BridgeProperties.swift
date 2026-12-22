@@ -105,6 +105,20 @@ enum BridgeProperties {
       let reply = try JSONDecoder().decode(IMKReply.self, from: data)
       precondition(reply.context == text && reply.boundedContext == (kept ? text : nil))
     }
+    // Corrections: absent, a full list, and any list longer or with longer pieces than the input method sends.
+    precondition(old.corrections == nil && old.boundedCorrections.isEmpty)
+    let one = IMKCorrection(heard: "后选", typed: "候选", before: "这些", after: "词")
+    let long = String(repeating: "字", count: 33)
+    for (list, kept) in [([one], true), (Array(repeating: one, count: IMKCorrection.limit), true),
+                         (Array(repeating: one, count: IMKCorrection.limit + 1), false),
+                         ([IMKCorrection(heard: long, typed: "字", before: "", after: "")], false),
+                         ([IMKCorrection(heard: "字", typed: "字", before: "一二三四五", after: "")], false),
+                         ([IMKCorrection(heard: "", typed: "字", before: "", after: "")], false)] {
+      let data = try JSONEncoder().encode(IMKReply(corrections: list))
+      precondition(data.count < 8 * 1024)
+      let reply = try JSONDecoder().decode(IMKReply.self, from: data)
+      precondition(reply.corrections == list && reply.boundedCorrections == (kept ? list : []))
+    }
   }
 
   static func run() throws {

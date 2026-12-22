@@ -1876,6 +1876,11 @@ extension SquirrelInputController {
     return text.isEmpty ? nil : text
   }
 
+  /// What the person corrected after earlier dictations, for the next prepare reply.
+  func takeDictationCorrections() -> [IMKCorrection] {
+    TextBeforeCursor.shared?.corrections.take() ?? []
+  }
+
   // Used only when a source switch did not produce an activation. Both
   // queries may synchronously replace the client or invalidate the session.
   func hasLiveDictationCaret(allowed: () -> Bool) -> Bool {
@@ -2132,7 +2137,11 @@ extension SquirrelInputController {
     let gen = updateGeneration
     client.insertText(text, replacementRange: .empty)
     let intact = gen == updateGeneration && self.client === client
-    TextBeforeCursor.shared?.inserted(self, text: text, intact: intact)
+    if case .selection(let start) = anchor {
+      TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: start))
+    } else {
+      TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: nil))
+    }
     if intact {
       hidePalettes()
     }
