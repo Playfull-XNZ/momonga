@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 // The first page for typed inputs, one line each: the input, its candidates, what the
-// language model filter reported (property lm_rerank, with lm_rerank/debug on), and the
+// language model filter reported (property lm_rerank, with lm_rerank/report on), and the
 // process footprint in MB.
 // Arguments after the schema:
 //   jintian     types the letters one by one, prints, and clears the input

@@ -42,7 +42,7 @@ dictionary() {
     门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000
 }
 # A fresh Rime folder: NAME [MODEL [RULE]]. With a model, 长句增强's patch as the app writes it, with
-# debug on. max_homophones as 万象 has it; a custom phrase for "jintiantianqi", as the person adds them.
+# its report on. max_homophones as 万象 has it; a custom phrase for "jintiantianqi", as the person adds them.
 root() {
   local dir="$work/$1" rule="${3:-derive/^jin$/jing/correction}"
   mkdir -p "$dir"/{shared,user,log}
@@ -74,7 +74,7 @@ patch:
   translator/sentence_cutoff_threshold: 100
   'engine/filters/@before 0': lm_rerank_filter
   lm_rerank/model: $2
-  lm_rerank/debug: true
+  lm_rerank/report: true
 YAML
 }
 # The probe's lines for these arguments, in the folder NAME. The model loads and reads the
@@ -116,6 +116,8 @@ done
 for input in qiqi agutianqi; do
   [[ "$(report "$lm" "$input")" == *" unscored" ]] || { echo "Scored: $input" >&2; exit 1; }
 done
+# Every key leaves its own report, so the developer edition never records an older one.
+[[ "$(report "$lm" tushuguan)" == *" no choice" ]] || { echo "No report for tushuguan" >&2; exit 1; }
 echo "Unchanged: a custom phrase, the model agreeing, a word for the whole input, 气气, A股田七"
 
 # Guessed readings never move up. For "jing…" librime makes 金田… and 今天… as guesses too, and the
