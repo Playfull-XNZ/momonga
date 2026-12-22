@@ -3,9 +3,11 @@ import Foundation
 /// Follows the last dictation in its field until the person is done with it, and keeps the pieces
 /// they replaced by typing with this input method: what the speech model most likely misheard.
 ///
-/// Done means leaving the field, the next dictation, or two minutes. Then the text is read back
-/// once, never at a key. Where the app gives nothing back, our own memory covers the most common
-/// case: Backspace from the end, then typing something else. Pasting, undo and rewriting discard it.
+/// The text is read back shortly after each change, while the field is still active, never at a
+/// key: an app the person left may be busy or quitting. Done means leaving the field, the next
+/// dictation, or two minutes; then the last read counts, or, if something changed after it or
+/// the app gives nothing back, our own memory, which covers the most common case: Backspace from
+/// the end, then typing something else. Pasting, undo and rewriting discard it.
 /// Everything stays in memory until the next prepare reply takes it. Main thread only, driven by
 /// `TextBeforeCursor`, which also decides about secure input.
 final class DictationCorrections {
@@ -33,10 +35,14 @@ final class DictationCorrections {
     var retyped = ""
     var following = true
     var tainted = false
+    /// The pieces the last read found, nil before one or where the app gives nothing back.
+    var read: [IMKCorrection]?
+    var changed = false
   }
 
   private var followed: Followed?
   private var serial: UInt64 = 0
+  private var edits: UInt64 = 0
   private(set) var pending: [IMKCorrection] = []
 
   // MARK: Hooks
@@ -59,6 +65,7 @@ final class DictationCorrections {
     guard followed?.owner === owner else { return }
     followed!.typed += text
     if followed!.following { followed!.retyped += text }
+    changed()
   }
 
   func backspace(_ owner: SquirrelInputController) {
@@ -71,12 +78,14 @@ final class DictationCorrections {
       f.following = false
     }
     followed = f
+    changed()
   }
 
   /// Any other change our own memory cannot follow. Pasting and undo bring in text nobody typed.
   func lost(tainted: Bool = false) {
     followed?.following = false
     if tainted { followed?.tainted = true }
+    changed()
   }
 
   /// The person left the field.
@@ -109,13 +118,34 @@ final class DictationCorrections {
     }
   }
 
-  /// The field is gone or a new one became active: finish what is followed.
+  /// Read back once things are quiet, while the field is the active one: `left` and `activated`
+  /// finish it before another becomes active.
+  private func changed() {
+    guard followed != nil else { return }
+    followed!.changed = true
+    edits &+= 1
+    scheduleRead(edits, after: quiet)
+  }
+
+  private func scheduleRead(_ mark: UInt64, after delay: TimeInterval) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self, mark == self.edits, let f = self.followed, !f.tainted, !self.isSecure() else { return }
+      // A word being composed comes in with a change of its own; look again if it doesn't.
+      if f.owner?.hasActiveComposition == true { self.scheduleRead(mark, after: 1); return }
+      let pieces = self.readBack(f)
+      guard self.followed?.serial == f.serial, mark == self.edits else { return }
+      self.followed?.read = pieces
+      self.followed?.changed = false
+    }
+  }
+
+  /// The field is gone or a new one became active: finish what is followed, without asking the app.
   func finish() {
     guard let f = followed else { return }
     followed = nil
     if isSecure() { drop(); return }
     guard !f.tainted else { return }
-    let pieces = readBack(f) ?? ownMemory(f)
+    let pieces = (f.changed ? nil : f.read) ?? ownMemory(f)
     pending = Array((pending + pieces).suffix(Self.pendingLimit))
   }
 

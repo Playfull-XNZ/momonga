@@ -507,11 +507,12 @@ extension SquirrelInputController {
     }
     let heard = "明天早上我们一起去公丁散步"
     let fixed = [piece("丁", "园", "一起去公", "散步")]
-    /// Select 丁 with the mouse and type 园 over it.
+    /// Select 丁 with the mouse and type 园 over it, then pause, long enough for a read.
     func selectAndRetype(_ d: FakeDocument, _ c: SquirrelInputController, at index: Int = 11, start: Int = 0) {
       d.select(1, endingAt: start + index)
       context.clicked()
       c.typeWord(d, "yuan")
+      settle()
     }
 
     // Select and retype, then leave the field.
@@ -551,11 +552,12 @@ extension SquirrelInputController {
     // Rewriting: more than a third changed, or more than three places.
     (d, c) = field()
     c.dictate(heard); settle()
-    d.select(6, endingAt: 12); context.clicked(); c.typeWord(d, "yuan")
+    d.select(6, endingAt: 12); context.clicked(); c.typeWord(d, "yuan"); settle()
     precondition(c.takeDictationCorrections().isEmpty)
     (d, c) = field()
     c.dictate("丁明丁天丁早丁上丁我们一起去公园散步然后回家吃饭"); settle()
     for i in [1, 3, 5, 7] { d.select(1, endingAt: i); context.clicked(); c.typeWord(d, "xu") }
+    settle()
     precondition(c.takeDictationCorrections().isEmpty)
 
     // Pasted text, undo, another dictation and an edit the app made itself never count.
@@ -589,6 +591,21 @@ extension SquirrelInputController {
     c.dictate(heard); settle()
     selectAndRetype(d, c)
     precondition(c.takeDictationCorrections().isEmpty)
+
+    // V2-REV-5: leaving the field, the next dictation and the two minutes ask the app nothing;
+    // they use the last read. A change after it leaves our own memory, here nothing.
+    for late in [false, true] {
+      (d, c) = field()
+      c.dictate(heard); settle()
+      selectAndRetype(d, c)
+      if late { c.typeWord(d, "xu") }
+      var asked = 0
+      d.field.hook = { if $0 == "readback" || $0 == "length" { asked += 1 } }
+      c.deactivateServer(d.field)
+      precondition(asked == 0, "asked the app \(asked) times after it was left")
+      precondition(c.takeDictationCorrections() == (late ? [] : fixed), "late \(late)")
+      d.field.hook = nil
+    }
 
     // Two minutes: what happens later isn't followed.
     (d, c) = field()
