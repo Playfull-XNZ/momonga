@@ -1,10 +1,49 @@
 import AppKit
 import Carbon
 
+/// Stands in for a running System Settings.
+final class FakeApp: QuittableApp {
+  let refuses: Bool
+  var steps: [String] = []
+  private(set) var isTerminated = false
+  init(refuses: Bool) { self.refuses = refuses }
+  func terminate() -> Bool {
+    steps.append("quit")
+    if !refuses { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.isTerminated = true } }
+    return true
+  }
+  func forceTerminate() -> Bool {
+    steps.append("end")
+    isTerminated = true
+    return true
+  }
+}
+
 /// Inspects the actual descriptor through a recording launch closure. No app
 /// or URL opens, no source is registered and no Apple event is delivered.
 @main enum KeyboardApprovalTests {
-  static func main() throws {
+  /// V2-RM8-2: it quits by itself when it can, is ended when a sheet keeps it open, and is gone
+  /// before the request in both cases.
+  @MainActor static func testClosing() async {
+    for refuses in [false, true] {
+      let app = FakeApp(refuses: refuses)
+      await KeyboardApproval.close([app], patience: .milliseconds(300))
+      precondition(app.isTerminated && app.steps == (refuses ? ["quit", "end"] : ["quit"]))
+    }
+    let kept = FakeApp(refuses: true)
+    let cancelled = Task { await KeyboardApproval.close([kept], patience: .seconds(5)) }
+    try? await Task.sleep(for: .milliseconds(50))
+    cancelled.cancel()
+    await cancelled.value
+    precondition(!kept.isTerminated && kept.steps == ["quit"], "A cancelled request ends nothing")
+    let start = ContinuousClock.now
+    await KeyboardApproval.close([])
+    precondition(ContinuousClock.now - start < .milliseconds(100), "Nothing to wait for")
+    print("System Settings: quits before the request, is ended when it refuses, stays after a cancelled one")
+  }
+
+  static func main() async throws {
+    await testClosing()
     let settings = URL(fileURLWithPath: "/System/Applications/System Settings.app")
     for version in [15, 26, 27, 28] {
       for minor in [0, 1, 2] {

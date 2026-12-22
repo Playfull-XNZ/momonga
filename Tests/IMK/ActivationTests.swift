@@ -32,6 +32,7 @@ private var now: TimeInterval = 0
 private var status: OSStatus = noErr
 private var active = true
 private var reads = 0
+private var closings = 0 // of System Settings
 func TISCreateInputSourceList(_ filter: CFDictionary?, _ all: Bool) -> Unmanaged<CFArray>? {
   reads += 1
   guard let filter = filter as? [String: String], filter["bundle"] == parent else {
@@ -70,7 +71,14 @@ func TISSelectInputSource(_ item: TISInputSource) -> OSStatus {
 let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as CFString
 @MainActor enum KeyboardApproval {
   static let center = NotificationCenter()
-  static func request(_ source: TISInputSource) -> OSStatus { TISEnableInputSource(source) }
+  static func closeSettings() async {
+    precondition(!changes.contains(parent), "The prompt is on screen already")
+    closings += 1
+  }
+  static func request(_ source: TISInputSource) -> OSStatus {
+    precondition(closings == 1, "V2-RM8-2: a System Settings that is running never shows the prompt")
+    return TISEnableInputSource(source)
+  }
   static func changed() {
     center.post(name: .init(kTISNotifyEnabledKeyboardInputSourcesChanged as String), object: nil)
   }
@@ -87,6 +95,7 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     status = noErr
     active = true
     reads = 0
+    closings = 0
   }
 
   static func run(_ tick: () -> Void = {}) -> Activation.Outcome {
@@ -107,9 +116,9 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     }
     reset()
     var notices = 0
-    let first = Task { await InputMethodSession.enable(at: path, ask: no) { notices += 1 } }
+    let first = Task { await InputMethodSession.enable(at: path, ask: no, onRequest: { notices += 1 }) }
     await awaitRequest()
-    let overlap = await InputMethodSession.enable(at: path, ask: no) { notices += 1 }
+    let overlap = await InputMethodSession.enable(at: path, ask: no, onRequest: { notices += 1 })
     precondition(overlap == .cancelled && notices == 1)
     for _ in 0..<50 { KeyboardApproval.changed() }
     try? await Task.sleep(for: .milliseconds(30))
@@ -118,8 +127,8 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     KeyboardApproval.changed()
     let result = await first.value
     precondition(result == .enabled && changes == [parent])
-    let again = await InputMethodSession.enable(at: path, ask: no) { notices += 1 }
-    precondition(again == .enabled && changes == [parent] && notices == 1)
+    let again = await InputMethodSession.enable(at: path, ask: no, onRequest: { notices += 1 })
+    precondition(again == .enabled && changes == [parent] && notices == 1 && closings == 1)
 
     reset()
     let cancelled = Task { await InputMethodSession.enable(at: path, ask: no) }
@@ -170,6 +179,7 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
       let outcome = await enable { _ in true }
       await install.value
       precondition(outcome == .outdated && questions == 1 && changes == (registered ? [] : ["register"]))
+      precondition(closings == 0, "Nothing is asked of the user")
     }
     // This process may only have been a moment late.
     reset()
@@ -177,7 +187,7 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
       catalog[0] = TISInputSource(parent, true)
       return true
     }
-    precondition(late == .enabled && questions == 1 && changes.isEmpty)
+    precondition(late == .enabled && questions == 1 && changes.isEmpty && closings == 0)
     // Off for everyone: one request as before, and the question again while waiting.
     reset()
     let waited = await enable({ $0 == 3 }, interval: 0)
@@ -194,7 +204,17 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     // Nobody is asked once this process sees it itself.
     reset(parentEnabled: true)
     let ready = await enable { _ in fatalError() }
-    precondition(ready == .enabled && questions == 0)
+    precondition(ready == .enabled && questions == 0 && closings == 0)
+    // A slow answer costs none of the five seconds macOS has for the registration.
+    reset()
+    var clock: TimeInterval = 100
+    let slow = Task {
+      await InputMethodSession.enable(at: path, ask: { await MainActor.run { clock += 6; return false } }, clock: { clock })
+    }
+    for _ in 0..<100 where changes.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+    precondition(changes == [parent], "The request was given up because the question took long")
+    slow.cancel()
+    _ = await slow.value
     print("Outdated list: a new process is asked before the user, once per interval, and its yes ends the wait")
   }
 

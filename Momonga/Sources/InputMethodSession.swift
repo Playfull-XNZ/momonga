@@ -60,7 +60,40 @@ enum KeyboardApproval {
     // prompt and records the user's choice. A successful launch is not consent.
     return (try? withLaunchSpec(settings: settings, caller: name) { LSOpenFromURLSpec(&$0, nil) }) ?? OSStatus(paramErr)
   }
+
+  /// System Settings shows the prompt only when the request starts it. One that is already running
+  /// just goes to the Keyboard page (macOS 27), so it has to quit first.
+  @MainActor static func closeSettings() async {
+    guard usesSettings(on: ProcessInfo.processInfo.operatingSystemVersion) else { return }
+    await close(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences"))
+  }
+
+  /// An app may refuse to quit while it shows a sheet, such as the prompt of the last request.
+  /// It is then ended: System Settings has nothing to save.
+  @MainActor static func close(_ apps: [any QuittableApp], patience: Duration = .seconds(1)) async {
+    func wait() async {
+      let end = ContinuousClock.now + patience
+      while apps.contains(where: { !$0.isTerminated }), ContinuousClock.now < end, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(50))
+      }
+    }
+    guard !apps.isEmpty else { return }
+    for app in apps { _ = app.terminate() }
+    await wait()
+    guard !Task.isCancelled else { return }
+    for app in apps where !app.isTerminated { _ = app.forceTerminate() }
+    await wait()
+    // Launch Services needs a moment to forget it. Asked too early, it wakes the one that is going.
+    try? await Task.sleep(for: .milliseconds(200))
+  }
 }
+
+protocol QuittableApp {
+  var isTerminated: Bool { get }
+  func terminate() -> Bool
+  func forceTerminate() -> Bool
+}
+extension NSRunningApplication: QuittableApp {}
 
 @MainActor enum InputMethodSession {
   private static var active = false
@@ -73,6 +106,7 @@ enum KeyboardApproval {
   /// is yes and this process still sees 小飞鼠 off after `settle`, waiting longer won't help.
   static func enable(at verifiedIME: URL, ask: () async -> Bool, interval: TimeInterval = 10,
                      settle: Duration = .seconds(1),
+                     clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                      onRequest: @MainActor () -> Void = {}) async -> InputMethodActivation.Outcome {
     guard !active, !Task.isCancelled else { return .cancelled }
     active = true
@@ -96,20 +130,30 @@ enum KeyboardApproval {
       sink.finish()
     }
 
-    var attempt = InputMethodActivation.Attempt(at: verifiedIME, now: ProcessInfo.processInfo.systemUptime)
+    var attempt = InputMethodActivation.Attempt(at: verifiedIME, now: clock())
     var nextAsk: TimeInterval = 0
+    var settingsClosed = false
+    // Waiting for other processes doesn't count against the limits of the attempt.
+    var elsewhere: TimeInterval = 0
     sink.yield(())
     for await _ in events {
       guard !Task.isCancelled else { return .cancelled }
-      if ProcessInfo.processInfo.systemUptime >= nextAsk, InputMethodActivation.isRegistered {
+      let start = clock()
+      if start >= nextAsk, InputMethodActivation.isRegistered {
         if await ask() {
           try? await Task.sleep(for: settle)
           if !Task.isCancelled, !InputMethodActivation.isEnabled { return .outdated }
         }
+        // The request to the user comes next.
+        if !settingsClosed, !Task.isCancelled, !InputMethodActivation.isEnabled {
+          settingsClosed = true
+          await KeyboardApproval.closeSettings()
+        }
         guard !Task.isCancelled else { return .cancelled }
-        nextAsk = ProcessInfo.processInfo.systemUptime + interval
+        elsewhere += clock() - start
+        nextAsk = clock() + interval
       }
-      if let outcome = attempt.advance(now: ProcessInfo.processInfo.systemUptime,
+      if let outcome = attempt.advance(now: clock() - elsewhere,
                                        onRequest: onRequest, requestParent: KeyboardApproval.request) {
         return outcome
       }
