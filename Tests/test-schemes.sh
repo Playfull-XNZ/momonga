@@ -58,6 +58,9 @@ for probe in schemes defaults spelling shape; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
+swiftc -parse-as-library -import-objc-header MomongaIME/sources/Squirrel-Bridging-Header.h -I MomongaIME/include \
+  "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" \
+  MomongaIME/sources/{BridgingFunctions,LearnedWords}.swift Tests/Dictionary/Forget.swift -o "$work/forget"
 swiftc -parse-as-library -lz -larchive \
   Momonga/Sources/{FuzzyPinyin,IcePinyin,IcePinyinLayouts,PinyinLayout,L10n,RimePatchText,RimeSyncConfiguration,UpdateArchive}.swift \
   Tests/Dictionary/FuzzyRules.swift -o "$work/fuzzy"
@@ -200,6 +203,31 @@ spell() {
   (cd new-ice-run && spell "雾凇, capitals" momonga_ice 'jiaogeiEA~交给EA' 'EA^EA~EA' 'HR^HR#HR' 'VR^VR' \
     'AI^AI#AI' 'CEO^CEO#CEO' 'ea^ear' 'Ea^ear')
   (cd new-bundled-run && spell "Built-in pinyin, capitals" luna_pinyin_simp 'jiaogeiEA~交给EA' 'EA~EA' 'AI~AI' 'ea^额啊')
+)
+
+# V2-E1-3: after Control-Shift-Delete a word 万象 had learned came first again with 长句增强,
+# put together from pieces learned along with it, and 万象's auto_phrase also deleted the word
+# that came first next. With 繁体字 on, the deleted word came first all the same. Forget.swift
+# deletes as the input method does, in copies.
+(
+  cd "$work/new"
+  forget() {
+    echo "$1"
+    rm -rf forget-run
+    cp -Rp "$2" forget-run
+    if [[ -f forget-run/user/momonga_ice.custom.yaml.new ]]; then
+      mv forget-run/user/momonga_ice.custom.yaml.new forget-run/user/momonga_ice.custom.yaml
+      touch -t 203001020000 forget-run/user/momonga_ice.custom.yaml
+    fi
+    (cd forget-run && "$work/forget" "${@:3}") 2>"$work/log/forget" || { cat "$work/log/forget" >&2; exit 1; }
+  }
+  forget "万象, delete a learned word" new-base-run wanxiang
+  forget "万象 with 繁体字, delete a learned word" new-base-run wanxiang traditional
+  forget "万象 with 长句增强, delete a learned word" with-model-run wanxiang model
+  forget "万象 with 长句增强 and 繁体字, delete a learned word" with-model-run wanxiang model traditional
+  forget "雾凇, delete a learned word" new-ice-run momonga_ice
+  forget "雾凇 with 繁体字, delete a learned word" new-ice-run momonga_ice traditional
+  rm -rf forget-run
 )
 
 # 拼音方式: each 双拼 layout in both real 词库, with the rules Momonga writes, and 繁体字.
