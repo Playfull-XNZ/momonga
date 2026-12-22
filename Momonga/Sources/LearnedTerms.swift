@@ -166,8 +166,8 @@ final class LearnedTermsModel: ObservableObject {
   /// Words deleted while a refresh runs: it may have read the dictionary before the deletion.
   private var deletedDuringRefresh = Set<String>()
   private var keeping: Task<Void, Never>?
-  /// The last choice and what it came from. Reading the 词库's dictionaries takes about a second
-  /// with 12,000 entries, so an unchanged list skips it.
+  /// The last choice and what it came from. Reading the 词库's dictionaries for the ~3,000 entries
+  /// the input method sends takes about 0.2 s; an unchanged list, as most refreshes are, skips it.
   private var chosenBefore: (entries: [LearnedEntry], handMade: [String], chosen: [LearnedTerm])?
 
   /// Dictation's words stay current: shortly after launch, then every half hour.
