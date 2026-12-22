@@ -6,7 +6,8 @@ import Foundation
 /// feed, archive name and signature and run the same swap protocol, so keep them unchanged.
 /// scripts/legacy/v1.4.1 checks every release against the 1.4.1 rules.
 enum AppUpdate {
-  /// The only release source. A custom source could be cleared, which turned update checks off.
+  /// The only release source, with its copy on ModelScope (`Mirror`). A custom source could be
+  /// cleared, which turned update checks off.
   static let repo = "Playfull-XNZ/momonga"
   static let apiURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
 
@@ -45,15 +46,89 @@ enum AppUpdate {
 
   // MARK: - Release feed
 
-  static func fetchLatest() async throws -> CoreReleaseInfo {
-    var request = URLRequest(url: apiURL, timeoutInterval: 10)
-    request.setValue("Momonga/1.2", forHTTPHeaderField: "User-Agent")
-    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-    let (data, response) = try await URLSession.shared.data(for: request)
-    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-      throw error(L("检查版本失败", "Failed to check version"))
+  /// The newest release. ModelScope's `app/latest.json` is asked first. When it can't be read, or
+  /// lists nothing newer than `local`, GitHub is asked too, so a release whose copy is still on
+  /// its way is found; an unreachable GitHub then leaves ModelScope's answer. The newer one wins.
+  /// Whichever answers, the signature, publisher and version checks that follow are the same.
+  static func fetchLatest(local: String = localVersion) async throws -> CoreReleaseInfo {
+    try await latest(local: local, mirror: { try await fetchMirror() }, github: { try await fetchGitHub() })
+  }
+
+  static func latest(local: String, mirror: () async throws -> CoreReleaseInfo,
+                     github: () async throws -> CoreReleaseInfo) async throws -> CoreReleaseInfo {
+    let copy = try? await mirror()
+    if let copy, isNewer(copy, than: local) { return copy }
+    do {
+      let release = try await github()
+      return isNewer(release, than: local) ? release : copy ?? release
+    } catch {
+      if let copy { return copy }
+      throw error
+    }
+  }
+
+  static func fetchGitHub() async throws -> CoreReleaseInfo {
+    let data: Data
+    do {
+      data = try await Download.data(from: apiURL, limit: 1 << 20, headers: ["Accept": "application/vnd.github+json"]) {
+        $0?.scheme == "https" && $0?.host == "api.github.com"
+      }
+    } catch let error as URLError {
+      throw error
+    } catch {
+      throw self.error(L("检查版本失败", "Failed to check version"))
     }
     return try parseGitHubRelease(data, apiURL: apiURL)
+  }
+
+  /// `app/latest.json` on ModelScope: version, build, tag, and for each file its name, path,
+  /// size and SHA-256. It is untrusted until the signature check, so anything unexpected in it
+  /// makes the whole list unusable.
+  static let feedLimit = 64 << 10
+
+  static func fetchMirror() async throws -> CoreReleaseInfo {
+    try parseMirrorFeed(try await Download.data(from: Mirror.url("app/latest.json"), limit: feedLimit) { Mirror.trusted($0) })
+  }
+
+  static func parseMirrorFeed(_ data: Data, edition: Edition = .current) throws -> CoreReleaseInfo {
+    let invalid = error(L("检查版本失败", "Failed to check version"))
+    guard data.count <= feedLimit, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let version = obj["version"] as? String, let tag = obj["tag"] as? String, tag == "v" + version,
+          tag.range(of: #"^v[0-9]+(\.[0-9]+){2,3}$"#, options: .regularExpression) != nil,
+          let assets = obj["assets"] as? [[String: Any]], assets.count <= 16 else { throw invalid }
+    var names = Set<String>()
+    for flavor in [Edition.standard, .developer] {
+      for chip in ReleaseVerifier.Architecture.allCases {
+        let name = ReleaseVerifier.archiveName(version: version, architecture: chip, edition: flavor)
+        names.formUnion([name, name + ".sig"])
+      }
+    }
+    var files: [String: (size: Int64, digest: String)] = [:]
+    for asset in assets {
+      guard let name = asset["name"] as? String, names.contains(name), files[name] == nil,
+            asset["path"] as? String == "app/\(tag)/\(name)",
+            let size = (asset["size"] as? NSNumber)?.int64Value, size > 0, size <= 1 << 30,
+            let sha = asset["sha256"] as? String, sha.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+      else { throw invalid }
+      files[name] = (size, "sha256:" + sha)
+    }
+    let name = ReleaseVerifier.archiveName(version: version, edition: edition)
+    let archive = files[name], signature = files[name + ".sig"]
+    return CoreReleaseInfo(latestTag: tag, publishedAt: nil,
+      releaseURL: URL(string: "https://github.com/\(repo)/releases/tag/\(tag)"),
+      downloadURL: archive == nil ? nil : asset(tag, name), assetSizeBytes: archive?.size, digest: archive?.digest,
+      signatureURL: signature == nil ? nil : asset(tag, name + ".sig"), signatureSize: signature?.size,
+      signatureDigest: signature?.digest)
+  }
+
+  /// A file of a release on GitHub, the address both lists lead to.
+  static func asset(_ tag: String, _ name: String) -> URL {
+    URL(string: "https://github.com/\(repo)/releases/download/\(tag)/\(name)")!
+  }
+
+  /// Where a release file is downloaded from: ModelScope's copy, then GitHub.
+  static func sources(_ url: URL, tag: String) -> [URL] {
+    [Mirror.url("app/\(tag)/\(url.lastPathComponent)"), url]
   }
 
   static func parseGitHubRelease(_ data: Data, apiURL url: URL, edition: Edition = .current) throws -> CoreReleaseInfo {
@@ -97,7 +172,8 @@ enum AppUpdate {
   /// Hooks into the shared update run that drives the update list.
   struct Run {
     var phase: @MainActor (_ text: String, _ progress: Double?) -> Void
-    var download: @MainActor (_ from: URL, _ to: URL, _ size: Int64, _ digest: String?) async throws -> Void
+    /// From the first of `from` that delivers exactly `size` bytes with `digest`.
+    var download: @MainActor (_ from: [URL], _ to: URL, _ size: Int64, _ digest: String?) async throws -> Void
     var mayRestartNow: @MainActor () async -> Bool
     /// The swap is about to start and can no longer be cancelled.
     var commit: @MainActor () -> Void
@@ -107,7 +183,11 @@ enum AppUpdate {
   /// Download, verify and hand over to the swapper, then quit. The new version starts by itself.
   @MainActor static func install(checked: CoreReleaseInfo?, run: Run) async throws {
     let release = try await fetchLatest()
-    guard let checked, checked == release else {
+    // The two lists describe the same release alike, apart from the date only GitHub has.
+    guard let checked, checked.latestTag == release.latestTag, checked.downloadURL == release.downloadURL,
+          checked.assetSizeBytes == release.assetSizeBytes, checked.digest == release.digest,
+          checked.signatureURL == release.signatureURL, checked.signatureSize == release.signatureSize,
+          checked.signatureDigest == release.signatureDigest else {
       throw error(L("发布源或版本已变化，请重新检查更新", "Release changed. Check for updates again."))
     }
     try Task.checkCancellation()
@@ -121,8 +201,8 @@ enum AppUpdate {
     defer { try? FileManager.default.removeItem(at: stage) }
     let archive = stage.appendingPathComponent(url.lastPathComponent)
     let signature = archive.appendingPathExtension("sig")
-    try await run.download(sigURL, signature, sigSize, release.signatureDigest)
-    try await run.download(url, archive, size, release.digest)
+    try await run.download(sources(sigURL, tag: release.latestTag), signature, sigSize, release.signatureDigest)
+    try await run.download(sources(url, tag: release.latestTag), archive, size, release.digest)
     try Task.checkCancellation()
     run.phase(L("正在校验发布者和安装包…", "Verifying publisher and packages…"), nil)
     let plan = try await TrustedUpdate.prepare(archive: archive, signature: signature, release: release, stage: stage)

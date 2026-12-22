@@ -1,0 +1,20 @@
+import Foundation
+
+/// The third-party files Momonga installs only with these exact bytes. ModelScope holds a copy of
+/// each under `files/<first 16 hex digits of the SHA-256>/<name>`.
+extension Mirror {
+  /// The files ModelScope holds, by their original address. Another one is one more line.
+  static let pinned: [(url: URL, size: Int64, digest: String)] = [
+    (WanxiangInstall.baseURL, WanxiangInstall.baseSize, WanxiangInstall.schemaDigest),
+    (WanxiangInstall.grammarURL, WanxiangInstall.grammarSize, WanxiangInstall.grammarDigest),
+    (IcePinyin.url, IcePinyin.size, IcePinyin.digest),
+  ]
+
+  /// Where to get a file, in order: ModelScope's copy when it holds these exact bytes, then the
+  /// original address.
+  static func sources(for url: URL, digest: String?) -> [URL] {
+    guard let digest, pinned.contains(where: { $0.digest == digest }), digest.hasPrefix("sha256:") else { return [url] }
+    let folder = digest.dropFirst("sha256:".count).prefix(16)
+    return [Self.url("files/\(folder)/\(url.lastPathComponent)"), url]
+  }
+}
