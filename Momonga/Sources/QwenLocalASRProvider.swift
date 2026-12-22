@@ -874,8 +874,9 @@ final class QwenLocalModelManager: ObservableObject {
 /// request, while it keeps making progress within `patience`, so sleep or a Wi-Fi change costs only
 /// what was in flight. A request fails after `idleTimeout` seconds without data; there is no
 /// overall time limit. With `giveUpWhenSlow`, a source that stays very slow fails early so the
-/// caller can switch to its mirror. The partial file never outlives the call.
-private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+/// caller can switch to its mirror. The partial file never outlives the call, unless `keep` is set:
+/// then a partial file from an earlier call is continued, and one that fails stays for the next.
+final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   static let idleTimeout: TimeInterval = 30
   static let slowBytesPerSecond: Double = 100_000
   static var tooSlow: NSError { UpdateArchive.error(L("下载速度过慢", "Download too slow")) }
@@ -906,18 +907,24 @@ private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @
   func download(
     from url: URL,
     to destination: URL,
+    keep: Bool = false,
     onProgress: @escaping @Sendable (Int64, Int64) -> Void
   ) async throws {
     let fm = FileManager.default
     let partial = destination.appendingPathExtension("part")
-    try? fm.removeItem(at: partial)
-    defer { try? fm.removeItem(at: partial) }
-    guard fm.createFile(atPath: partial.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-      throw LocalASRRuntime.invalid
+    let kept = keep ? ((try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int64) ?? -1 : -1
+    if kept < 0 || kept > expectedSize {
+      try? fm.removeItem(at: partial)
+      guard fm.createFile(atPath: partial.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+        throw LocalASRRuntime.invalid
+      }
     }
+    defer { if !keep { try? fm.removeItem(at: partial) } }
     self.onProgress = onProgress
+    let start = max(kept, 0)
+    lock.withLock { written = start }
     var lastProgress = Date()
-    while true {
+    while start < expectedSize {
       let before = lock.withLock { written }
       do {
         try await attempt(url, partial: partial)
@@ -926,7 +933,7 @@ private final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @
         let now = lock.withLock { written }
         if now > before { lastProgress = Date() }
         // A source that never delivered is unreachable: say so at once instead of waiting.
-        guard now > 0, Date().timeIntervalSince(lastProgress) < patience else { throw error }
+        guard now > start, Date().timeIntervalSince(lastProgress) < patience else { throw error }
         try await Task.sleep(for: .seconds(2))
       }
     }

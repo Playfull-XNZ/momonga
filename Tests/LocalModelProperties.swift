@@ -232,6 +232,17 @@ extension QwenLocalModelManager {
     for scenario in ["drop", "ignore-range"] {
       guard case .success(let data) = await fetch(scenario), data == body else { fatalError("\(scenario) did not resume") }
     }
+    // With `keep`, a failed call leaves its partial file, and the next call continues it.
+    let kept = root.appendingPathComponent("download-kept")
+    let keptURL = { (scenario: String) in URL(string: "http://127.0.0.1:\(port)/\(scenario)")! }
+    let keeper = { StreamingFileDownloader(expectedSize: Int64(body.count), giveUpWhenSlow: false) }
+    guard (try? await keeper().download(from: keptURL("dead"), to: kept, keep: true) { _, _ in }) == nil,
+          fm.fileExists(atPath: kept.path + ".part") else { fatalError("Failed download lost its partial file") }
+    try body.prefix(body.count / 2).write(to: kept.appendingPathExtension("part"))
+    try await keeper().download(from: keptURL("ranged"), to: kept, keep: true) { _, _ in }
+    guard try Data(contentsOf: kept) == body, !fm.fileExists(atPath: kept.path + ".part") else {
+      fatalError("Kept partial file not continued")
+    }
     let started = Date()
     guard case .failure(let dead) = await fetch("dead"), dead is URLError,
           Date().timeIntervalSince(started) < 10 else { fatalError("Unreachable source kept retrying") }

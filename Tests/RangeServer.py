@@ -39,6 +39,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(404, b"")
         if scenario == "dead":
             return self.drop()
+        if scenario == "ranged":  # only ever continues a file
+            return self.send(206, BODY[start:], start=start) if ranged else self.send(500, b"")
         if scenario == "oversize":
             return self.send(200, BODY + b"x")
         if scenario in ("slow", "slow-small"):
