@@ -165,6 +165,34 @@ enum Fixture {
     return s
   }
 
+  /// Words learned from typing, most used first.
+  static func learned() -> [LearnedEntry] {
+    ["异轨征途", "星河长歌", "火花科技", "林晓棠", "云栖智能", "苏沐晴", "蓝鲸灵", "小鹿快跑", "极光互娱", "张雨萱", "北辰实验室",
+     "青柠工作室", "陆星辞", "小满读书会"].enumerated().map {
+      LearnedEntry(text: $1, shown: $1, code: "x", commits: 3, weight: -Double($0))
+    }
+  }
+
+  /// 1,500 made-up names learned from typing, for the page with more than it shows at first.
+  static func manyLearned() -> [LearnedEntry] {
+    let first = Array("星云海山林青白赤金银晨暮风雪竹"), second = Array("河光川石岚松叶火月影湖岩桥峰谷")
+    let third = ["科技", "工作室", "物语", "传媒", "笔记", "实验室", "互娱"]
+    var words = [String]()
+    for c in third { for a in first { for b in second { words.append("\(a)\(b)\(c)") } } }
+    return words.prefix(1500).enumerated().map { LearnedEntry(text: $1, shown: $1, code: "x", commits: 3, weight: -Double($0)) }
+  }
+
+  /// Words corrected after a dictation, most recent first. 星河长歌 was learned from typing too.
+  static func corrected(_ file: URL, on: Bool) throws {
+    guard on else { return _ = unlink(file.path) }
+    let words = [("Claude", 0), ("星河长歌", 1), ("周予安", 2)].map {
+      CorrectedWord(word: $0.0, count: 1, lastUsed: today.addingTimeInterval(-3600 * Double($0.1)))
+    }
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(words).write(to: file)
+  }
+
   /// The built-in microphone and a headset, named the way macOS names them in each language.
   static func microphones() -> [AudioInputDevice] {
     [AudioInputDevice(id: "BuiltInMicrophoneDevice", deviceID: 91, name: L("MacBook Pro麦克风", "MacBook Pro Microphone"),
@@ -295,6 +323,7 @@ final class Renderer {
       for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
+                     + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow", "learned-many"] : [])
                      + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
@@ -317,7 +346,20 @@ final class Renderer {
           AppleSpeechModelManager.testLocales = (installed: [], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
         }
         defer { if variant == "min-pack" { Fixture.pinLanguages() } }
+        if variant.hasPrefix("learned") && variant != "learned-one" { settings.allowCloudVocabulary = true }
+        // Corrected words stand first in the same list, one of them also learned from typing.
+        let correctedFile = SettingsStore.shared.appSupportDir.appendingPathComponent("corrected-words.json")
+        try Fixture.corrected(correctedFile, on: variant.hasPrefix("learned") && variant != "learned-one")
+        defer { try? Fixture.corrected(correctedFile, on: false) }
         let coordinator = Fixture.coordinator(settings, history: Fixture.history())
+        // 词典 with learned words: some (also searched, and narrow), one, or more than it shows at first.
+        let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1))
+          : variant == "learned-many" ? Fixture.manyLearned() : variant.hasPrefix("learned") ? Fixture.learned() : []
+        coordinator.learnedTerms.fetch = { learned }
+        coordinator.learnedTerms.listed = { _ in [] }
+        await coordinator.learnedTerms.refresh(handMade: settings.personalTerms)
+        DictionaryPage.testQuery = variant == "learned-search" ? L("小", "小") : ""
+        defer { DictionaryPage.testQuery = "" }
         let nav = NavigationModel()
         nav.selection = page
         if variant == "battle", let battle = MomongaBattle() {

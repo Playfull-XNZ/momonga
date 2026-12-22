@@ -47,6 +47,7 @@ enum CoreTests {
     verifyRestoreDefault()
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
+    try await LearnedTermsTests.run()
     print("Provider, credential, final result and shortcut tests passed")
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
@@ -531,6 +532,7 @@ enum CoreTests {
     precondition(!reloadedIce.emojiEnabled)
     await verifyTypingGuide(home)
     try await verifyInputAutoSave(home)
+    try await verifySyncedSaveFailure(home)
     try await verifyNewInstall(home)
     try await verifyCorrection(home)
     try await verifyPinyinLayout(home)
@@ -1277,6 +1279,38 @@ unrelated:
     precondition(restored)
   }
 
+  // V2-L1-8: settings from another Mac that this Mac can't save were retried every 15 seconds,
+  // and with 拼音方式 or 繁体字 each try rebuilt the 词库. Now the save's failure ends the sync
+  // as an error: the sync page says so and backs off from 30 seconds, doubling.
+  @MainActor private static func verifySyncedSaveFailure(_ home: URL) async throws {
+    let fm = FileManager.default
+    let base = home.appendingPathComponent("synced-save-failure")
+    let folder = base.appendingPathComponent("shared"), other = base.appendingPathComponent("other")
+    let mine = base.appendingPathComponent("mine")
+    for url in [folder, other, mine] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+    let config = RimeConfigManager(home: home, request: { false })
+    let refused = DictationCoordinator(testRimeConfig: config)
+    let original = refused.rimeSnapshot
+    var changed = original
+    changed.traditional.toggle()
+    let defaults = config.inputDefaults(for: original.target)
+    let terms = refused.settings.personalTerms
+    let theirs = try ProfileSync.exchange(root: other, folder: folder, snapshot: changed, defaults: defaults, terms: terms)
+    try ProfileSync.acknowledge(theirs, root: other, folder: folder)
+    let plan = try ProfileSync.exchange(root: mine, folder: folder, snapshot: original, defaults: defaults, terms: terms)
+    precondition(plan.snapshot.traditional == changed.traditional)
+    var thrown: Error?
+    do { _ = try await refused.applyProfile(plan, original: original, terms: terms, state: config.syncState()) }
+    catch { thrown = error }
+    guard case DictationCoordinator.ProfileApplyFailure.notSaved? = thrown else { preconditionFailure("not an error: \(String(describing: thrown))") }
+    precondition(config.loadSnapshot() == original && refused.inputSaveStatus == .failed)
+    let (message, next) = ProfileSyncService.explain(thrown!)
+    precondition(message == L("其他 Mac 上改的输入设置没能存到这台 Mac", "Typing settings from another Mac couldn’t be saved on this Mac"))
+    precondition(next == L("小飞鼠会自动重试。", "Momonga retries automatically."))
+    precondition(ProfileSyncService.delay(after: 1) == 30 && ProfileSyncService.delay(after: 2) == 60 && ProfileSyncService.delay(after: 9) == 1800)
+    try? fm.removeItem(at: base)
+  }
+
   // Input settings apply as soon as they change. Quick edits share one deployment,
   // edits made during a save follow it, and a refused change puts the setting in
   // effect back on screen.
@@ -1356,6 +1390,9 @@ unrelated:
     precondition(seeded["ascii_composer/switch_key/Caps_Lock"] == "commit_code")
     seeded = values(bundled)
     precondition(seeded["'punctuator/half_shape/`'"] == "'·'" && seeded["recognizer/patterns/reverse_lookup"] == "\"\"")
+    // V2-L1-1: the built-in pinyin lists Momonga's filter, which the list of learned words reads
+    // through, and the filter is there next to it.
+    precondition(MomongaFilter.listed(in: text(bundled)) && text(fresh.rime.appendingPathComponent(MomongaFilter.path)) == MomongaFilter.source)
     let once = text(keys) + text(bundled)
     manager.seedNewInstall()
     let snapshot = manager.loadSnapshot()
@@ -1391,6 +1428,18 @@ unrelated:
     let dot = values(used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
     let page = values(used.rime.appendingPathComponent("default.custom.yaml"))
     precondition(reset == .applied && dot["'punctuator/full_shape/`'"] == "'·'" && page["menu/page_size"] == "9")
+    // V2-L1-1: a folder set up before gets the filter's line in the built-in pinyin's file at
+    // launch, together with the filter, once. A folder without that file gets nothing.
+    let usedBundled = used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml")
+    precondition(!MomongaFilter.listed(in: text(usedBundled)))
+    let listedNow = await usedManager.repairBundledPatch()
+    let listedAgain = await usedManager.repairBundledPatch()
+    precondition(listedNow == .applied && listedAgain == nil && MomongaFilter.listed(in: text(usedBundled))
+      && text(used.rime.appendingPathComponent(MomongaFilter.path)) == MomongaFilter.source)
+    let bare = try folder("no-bundled")
+    let nothing = await RimeConfigManager(home: bare.home, request: { true }).repairBundledPatch()
+    let bareFiles = try fm.contentsOfDirectory(atPath: bare.rime.path).filter { $0 != RimeDirectoryLock.lockFilename }
+    precondition(nothing == nil && bareFiles.isEmpty)
 
     // The binding is found in the schema's own list, whatever its style. The patch
     // follows the schema when an update moves it and leaves the user's own keys alone.

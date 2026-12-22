@@ -42,7 +42,11 @@ struct IMETraceEvent {
 struct IMKRequest: Codable {
   static let previewLost = Notification.Name("app.momonga.inlinePreviewLost")
   static let diagnosticsChanged = Notification.Name("app.momonga.diagnosticsChanged")
-  enum Operation: String, Codable { case prepare, preview, refreshPreview, commit, restore, claimMenuToggle, canInterrupt }
+  enum Operation: String, Codable {
+    case prepare, preview, refreshPreview, commit, restore, claimMenuToggle, canInterrupt
+    /// The words the user dictionary learned, and deleting some of them (`learned`).
+    case learnedWords, forgetLearned
+  }
   let operation: Operation
   let session: UUID
   var issued = ProcessInfo.processInfo.systemUptime
@@ -54,6 +58,7 @@ struct IMKRequest: Codable {
   // Unlike the individual request timestamp, this precedes microphone
   // startup and stays fixed across retry attempts.
   var recordingStarted: TimeInterval? = nil
+  var learned: [LearnedEntry]? = nil
 
   // The bridge accepts strictly increasing preview timestamps per session.
   // Derive a one-use notification token only on loss, never exposing the session.
@@ -71,6 +76,8 @@ struct IMKRequest: Codable {
     switch operation {
     case .preview, .refreshPreview, .canInterrupt: return issued + 0.8
     case .commit: return issued + 4.5
+    // Each word takes a few milliseconds, between which typing goes on.
+    case .forgetLearned: return issued + 30
     default: return issued + 3.5
     }
   }
@@ -108,6 +115,7 @@ struct IMKReply: Codable {
   var boundedContext: String? {
     context.flatMap { $0.isEmpty || $0.count > Self.contextLimit ? nil : $0 }
   }
+  var learned: [LearnedEntry]? = nil
 
   /// The corrections, or none when there are more or longer ones than the input method sends.
   var boundedCorrections: [IMKCorrection] {
@@ -117,6 +125,31 @@ struct IMKReply: Codable {
 
   static func failure(_ reason: String, detail: String? = nil) -> Self {
     Self(ok: false, reason: reason, reasonDetail: detail)
+  }
+
+  /// The learned words, the most used first, as many as fit in one frame.
+  static func listing(_ entries: [LearnedEntry]) -> Self {
+    var kept = entries.sorted { $0.weight > $1.weight }
+    while let size = try? JSONEncoder().encode(Self(learned: kept)).count, size > IMKSocket.maxFrame {
+      kept.removeLast(max(1, kept.count * (size - IMKSocket.maxFrame) / size + kept.count / 50))
+    }
+    return Self(learned: kept)
+  }
+}
+
+/// An entry the user dictionary learned while the person typed, as the input method reads it:
+/// `text` as stored and `shown` as typed (the built-in pinyin stores traditional characters),
+/// its code, how often it was picked as a whole, and librime's weight, which grows with use
+/// and fades with time.
+struct LearnedEntry: Codable, Equatable, Hashable {
+  let text: String
+  let shown: String
+  let code: String
+  let commits: Int
+  let weight: Double
+
+  private enum CodingKeys: String, CodingKey {
+    case text = "t", shown = "s", code = "c", commits = "n", weight = "w"
   }
 }
 
@@ -264,7 +297,7 @@ final class IMKSocket: @unchecked Sendable {
   private let fd: Int32
   private let lock = NSLock()
   private var cancelled = false
-  private static let maxFrame = 256 * 1024
+  static let maxFrame = 256 * 1024
   enum Failure: Error {
     case connect(Int32)
     case peerAuth

@@ -421,6 +421,9 @@ struct AppSettings: Codable, Equatable {
   // Personal Code-switching Dictionary
   var personalTerms: [String] = AppSettings.defaultPersonalTerms
   var allowCloudVocabulary = false
+  /// Cloud services also get the words learned from typing. A consent of its own: they come
+  /// from what the person typed. Only counts with `allowCloudVocabulary`.
+  var allowCloudLearnedWords = false
   /// Lets cloud services read the text before the cursor. Like the dictionary's grant it covers
   /// only the services shown when it was turned on, and backups never carry it.
   var allowCursorContext = false
@@ -495,6 +498,7 @@ struct AppSettings: Codable, Equatable {
 
     personalTerms = read(.personalTerms, personalTerms)
     allowCloudVocabulary = read(.allowCloudVocabulary, allowCloudVocabulary)
+    allowCloudLearnedWords = read(.allowCloudLearnedWords, allowCloudLearnedWords)
     allowCursorContext = read(.allowCursorContext, allowCursorContext)
 
     // A default here could name a cloud service the user never chose, so leave the affected feature off.
@@ -615,11 +619,29 @@ struct AppSettings: Codable, Equatable {
     return terms
   }
 
-  var cloudTerms: [String] { allowCloudVocabulary ? dictationTerms() : [] }
+  /// The words dictation on this Mac is told about: the hand-made ones, then the ones corrected
+  /// after a dictation, most recent first (an engine got them wrong already), then the ones
+  /// learned from typing, most used first. Each once.
+  func hintTerms(limit: Int = .max) -> [String] {
+    Self.merging([dictationTerms(), CorrectedWords.hints, LearnedTerms.hints], limit: limit)
+  }
+
+  /// The words cloud services get, in the same order. Corrected and learned words come from what
+  /// the person said and typed, so they need a consent of their own.
+  var cloudTerms: [String] {
+    guard allowCloudVocabulary else { return [] }
+    return Self.merging([dictationTerms()] + (allowCloudLearnedWords ? [CorrectedWords.hints, LearnedTerms.hints] : []), limit: .max)
+  }
+
+  private static func merging(_ groups: [[String]], limit: Int) -> [String] {
+    var seen = Set<String>()
+    return Array(groups.joined().filter { seen.insert($0.lowercased()).inserted }.prefix(limit))
+  }
 
   var connectionProbe: AppSettings {
     var probe = self
     probe.allowCloudVocabulary = false
+    probe.allowCloudLearnedWords = false
     probe.allowCursorContext = false
     probe.personalTerms = []
     probe.doubaoBoostingTableID = ""
@@ -788,7 +810,7 @@ struct AppSettings: Codable, Equatable {
       }
     }
 
-    let cleanedTerms = isLocalPolish ? dictationTerms(limit: 100) : Array(cloudTerms.prefix(100))
+    let cleanedTerms = isLocalPolish ? hintTerms(limit: 100) : Array(cloudTerms.prefix(100))
     if !cleanedTerms.isEmpty {
       parts.append("常用中英专有名词与大小写参考（如语音中有对应词请优先使用以下拼写）：\n" + cleanedTerms.joined(separator: ", "))
     }

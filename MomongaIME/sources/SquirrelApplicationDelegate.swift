@@ -115,6 +115,14 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
         return self.isDeploying || self.iCloudSync?.isLibrimeSyncActive == true
           || self.panel?.inputController?.hasActiveComposition == true
       }
+      bridge.learnedWords = { [weak self] request, reply in
+        let busy = { self.map { $0.isDeploying || $0.iCloudSync?.isLibrimeSyncActive == true } ?? true }
+        if request.operation == .learnedWords {
+          LearnedWords.list(busy: busy) { reply($0.map(IMKReply.listing) ?? .failure("input_busy")) }
+        } else {
+          LearnedWords.forget(request.learned ?? [], busy: busy) { reply($0 ? IMKReply() : .failure("not_deleted")) }
+        }
+      }
       dictationBridge = bridge
     }
     dictationBridge?.start()
@@ -661,7 +669,11 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
       SquirrelApplicationDelegate.showMessage(msgText: NSLocalizedString("deploy_" + messageValue, comment: ""))
     }
     return
-  } else if messageType == "option" {
+  }
+  // The session that lists or deletes learned words is no one's input. Other messages than
+  // deployment's come on the main thread.
+  if LearnedWords.sessions.contains(sessionId) { return }
+  if messageType == "option" {
     let state = messageValue?.first != "!"
     let optionName: String?
     if state {

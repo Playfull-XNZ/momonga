@@ -189,7 +189,7 @@ final class ProfileSyncService: ObservableObject {
       guard generation == version else { return }
       if decision != nil { choice = nil }
       conflicts = plan.conflicts
-      guard let applied = await owner.applyProfile(plan, original: original, terms: terms, state: state) else {
+      guard let applied = try await owner.applyProfile(plan, original: original, terms: terms, state: state) else {
         if version == generation {
           issue = L("有更改等待应用，输入法空闲后会自动应用", "Changes are waiting. They apply when typing is idle.")
           schedule(after: 15)
@@ -328,6 +328,8 @@ final class ProfileSyncService: ObservableObject {
       return (L("同步文件夹里的文件过多或过大", "Too many or too large files in the sync folder"),
               L("最多支持 64 台设备、共 32 MB。请删除不再使用的 Mac 留下的 Momonga- 文件。",
                 "Up to 64 devices and 32 MB are supported. Delete Momonga- files left by Macs you no longer use."))
+    case DictationCoordinator.ProfileApplyFailure.notSaved:
+      return (L("其他 Mac 上改的输入设置没能存到这台 Mac", "Typing settings from another Mac couldn’t be saved on this Mac"), later)
     case ProfileFiles.Issue.conflict:
       return (L("同步文件在写入时被修改", "A sync file changed while it was being written"), later)
     case ProfileFiles.Issue.damaged:

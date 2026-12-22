@@ -11,9 +11,13 @@ final class DictationCoordinator: ObservableObject {
   lazy var profileSync = ProfileSyncService(owner: self, manager: rimeConfig)
   @Published var settings: AppSettings {
     didSet {
-      if oldValue.personalTerms != settings.personalTerms { profileSync.localChange() }
+      if oldValue.personalTerms != settings.personalTerms {
+        profileSync.localChange()
+        learnedTerms.handMadeChanged(settings.personalTerms)
+      }
     }
   }
+  let learnedTerms = LearnedTermsModel()
   @Published var history: [DictationRecord]
   @Published private(set) var hasHistoryCopies = false
   @Published var rimeSnapshot: RimeSettingsSnapshot {
@@ -414,6 +418,7 @@ final class DictationCoordinator: ObservableObject {
     startCorrectedWords()
     registerConfiguredHotKey()
     profileSync.start()
+    learnedTerms.keepCurrent { [weak self] in self?.settings.personalTerms ?? [] }
     diagnostics?.context = { [weak self] in
       self?.diagnosticContext(scheme: WanxiangUpdateManager.shared.activeScheme) ?? .init()
     }
@@ -568,6 +573,17 @@ final class DictationCoordinator: ObservableObject {
   /// time the input method starts, or not saved (the settings show what is in effect).
   enum InputSaveStatus: Equatable { case saving, applied, deferred, failed }
   @Published private(set) var inputSaveStatus: InputSaveStatus?
+
+  /// A save made elsewhere, such as settings synced from another Mac, shown on 输入 as its own.
+  func showInputSave(_ outcome: RimeConfigManager.SaveOutcome) {
+    switch outcome {
+    case .applied: inputSaveStatus = .applied
+    case .deferred: inputSaveStatus = .deferred
+    case .failed:
+      diagnostics?.capture(.deploymentFailed)
+      inputSaveStatus = .failed
+    }
+  }
   private var inputSaver: Task<Void, Never>?
   private var inputSaveDelay: Task<Void, Never>?
 
@@ -714,9 +730,12 @@ final class DictationCoordinator: ObservableObject {
       if settings.allowCloudVocabulary { next.allowCloudVocabulary = false }
       if settings.allowCursorContext { next.allowCursorContext = false }
     }
+    // Sharing the learned words again needs its own consent again.
+    if !next.allowCloudVocabulary { next.allowCloudLearnedWords = false }
     let disabled = oldEnabled && !next.dictationEnabled
     requestConsent.revoke(
-      vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms)),
+      vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms
+        || (settings.allowCloudLearnedWords && !next.allowCloudLearnedWords))),
       polish: disabled || next.polishMode != settings.polishMode || next.llmProvider != settings.llmProvider ||
         next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode,
       context: disabled || (settings.allowCursorContext && !next.allowCursorContext)

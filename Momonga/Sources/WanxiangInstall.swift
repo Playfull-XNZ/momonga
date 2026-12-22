@@ -404,9 +404,12 @@ struct WanxiangInstall: Sendable {
       switch scheme {
       case .ice:
         for path in IcePinyin.ownedPaths { try removeFile(path) }
-        // Momonga's filter goes with the last file that lists it. 万象's own file stays.
-        let custom = (try? String(contentsOf: root.appendingPathComponent("wanxiang.custom.yaml"), encoding: .utf8)) ?? ""
-        if !MomongaFilter.listed(in: custom), MomongaFilter.update(at: root) == nil {
+        // Momonga's filter goes with the last file that lists it. 万象's and the built-in
+        // pinyin's own files stay.
+        let listing = ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"].contains {
+          MomongaFilter.listed(in: (try? String(contentsOf: root.appendingPathComponent($0), encoding: .utf8)) ?? "")
+        }
+        if !listing, MomongaFilter.update(at: root) == nil {
           try removeFile(MomongaFilter.path)
           if regularDirectory(root.appendingPathComponent("lua")) { _ = rmdir(root.appendingPathComponent("lua").path) }
         }

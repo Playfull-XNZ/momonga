@@ -81,7 +81,8 @@ enum RimeDefaults {
   /// 万象's line for Momonga's filter (`MomongaFilter`), which puts two or more capitals first
   /// as typed (`EA` gives EA before EAR, EAT and EACH) and keeps deleted words off first place.
   /// A 词库 update leaves the line and the filter alone. 雾凇's schema, which Momonga writes,
-  /// lists it itself; the built-in pinyin already commits capitals as typed.
+  /// lists it itself. The built-in pinyin's file lists it too, for the list of learned words;
+  /// that pinyin already commits capitals as typed.
   static let filter = ("'engine/filters/@before 0'", "lua_filter@*momonga_filter  # Momonga")
 
   /// Adds `filter` once. A filter list or engine of the user's own stays as it is.

@@ -248,6 +248,7 @@ extension RimeConfigManager {
         details.append(L("将替换自定义提示词", "Replaces the custom prompt."))
       }
       next.allowCloudVocabulary = false
+      next.allowCloudLearnedWords = false
       next.allowCursorContext = false
       next.normalizeProviders()
       for (label, before, after) in [
@@ -313,6 +314,7 @@ extension RimeConfigManager {
           // A 1.x backup is upgraded by what it says itself; a backup holds no keys.
           imported.upgradeFrom1x(hasKey: { _ in false })
           imported.allowCloudVocabulary = false
+          imported.allowCloudLearnedWords = false
           imported.allowCursorContext = false
           imported.dictationEnabled = false
           let current = fm.fileExists(atPath: self.settingsFile.path)

@@ -981,6 +981,10 @@ enum UninstallChecks {
     try Data("patch:\n  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga\n".utf8)
       .write(to: filterRime.appendingPathComponent("wanxiang.custom.yaml"))
     precondition(!removed(), "The filter went while 万象's file lists it")
+    // V2-L1-1: the built-in pinyin's file lists it too, for the list of learned words.
+    try fm.moveItem(at: filterRime.appendingPathComponent("wanxiang.custom.yaml"),
+                    to: filterRime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
+    precondition(!removed(), "The filter went while the built-in pinyin's file lists it")
     print("Uninstall: 1.3.9 and 1.4.1 installs removed; Squirrel, iCloud and other apps left alone")
   }
 
