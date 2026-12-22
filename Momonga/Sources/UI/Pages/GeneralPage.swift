@@ -354,8 +354,10 @@ struct GeneralPage: View {
       label = Self.version(updater.remoteSchema?.versionLabel ?? "")
       bytes = updater.remoteSchema?.sizeBytes
     case .wanxiangGrammar:
-      label = WanxiangUpdateManager.formatDate(updater.remoteGrammar?.updatedAt)
-      bytes = updater.remoteGrammar?.sizeBytes
+      // 长句增强 from before the language model gets the model: no new grammar date then.
+      label = updater.hasGrammarUpdate ? WanxiangUpdateManager.formatDate(updater.remoteGrammar?.updatedAt)
+        : L("语言模型", "Language model")
+      bytes = updater.grammarUpdateBytes
     case .icePinyin:
       label = IcePinyin.version
     case .switchScheme:
