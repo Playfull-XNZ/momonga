@@ -72,13 +72,13 @@ YAML
   dictionary > "$dir/user/lmtest.dict.yaml"
   printf '好天气\tjintiantianqi\t1\n' > "$dir/user/custom_phrase.txt"
   [[ -n "${2:-}" ]] || return 0
-  # The app asks for 15 sentences; 30 here give the filter more to choose from on a small dictionary.
+  # The plugin makes 15 sentences of its own for the app; 30 here give it more to choose from on a
+  # small dictionary.
   cat > "$dir/user/lmtest.custom.yaml" <<YAML
 patch:
-  translator/max_sentences: 30
-  translator/sentence_cutoff_threshold: 100
   'engine/filters/@before 00': lm_rerank_filter
   lm_rerank/model: $2
+  lm_rerank/sentences: 30
   lm_rerank/report: true
 YAML
 }
@@ -239,6 +239,22 @@ expect "Before deleting" "$(sed -n 1p <<< "$momonga" | cut -f2)" "$(menu "$lm" j
 expect "Deleted" "$(sed -n 2p <<< "$momonga" | cut -f2)" "$(menu "$lm" jintiantianqihenhao | awk '{t = $1; $1 = $2; $2 = t; print}')"
 [[ "$(sed -n 2p <<< "$momonga" | cut -f3)" == *" moved=1 "* ]] || { echo "The model didn't put it first" >&2; exit 1; }
 echo "Behind the model, Momonga's filter keeps a deleted 今天天气很好 second, which the model puts first"
+
+# V2-N3-10: the model's sentences come from a second translator that hears no keys or commits, so
+# the user dictionary learns as without the model. The model's 今天天气很好, picked, counts once;
+# Backspace right after forgets it; Control-Shift-Delete deletes it and keeps 金田田七. Without the
+# model the same happens to librime's 金田田七很好. The companion's list reads the learned words.
+steps=('jintiantianqihenhao#0' '<' '^' '?j' 'jintiantianqihenhao#0' '^' '?j' 'jintiantianqi#金田田七' '^' '?j'
+  'jintiantianqihenhao-0' '^' '?j')
+root learning "$model"
+momonga_filter learning
+root learning-plain
+momonga_filter learning-plain
+learning="$(probe learning "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')"
+plain="$(probe learning-plain "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')"
+expect "Learned without the model" "${plain//金田田七很好/今天天气很好}" "$learning"
+expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|金田田七:1"
+echo "Learning with the model: the model's sentence counts once, Backspace forgets it, deleting keeps the rest"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"

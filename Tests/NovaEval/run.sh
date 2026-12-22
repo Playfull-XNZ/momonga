@@ -31,8 +31,8 @@
 #
 # The lm setups need the reranker in librime's rime-plugins folder: a 2.1 stage has it, or
 # NOVA_EVAL_LM_PLUGIN names a librime-lm-rerank.dylib to add to a copy of the runtime. Unless the
-# app's own install already put lm_rerank_filter into wanxiang.custom.yaml, the prototype's patch
-# is added (万象 hands over 30 whole sentences, the filter goes first). The model, nova-model v1's
+# app's own install already put lm_rerank_filter into wanxiang.custom.yaml, the app's filter line
+# is added (the filter goes first and makes its own sentences). The model, nova-model v1's
 # gpt2.gguf, goes to lm_rerank/gpt2.gguf in the Rime folder: downloaded and checked, or taken from
 # NOVA_EVAL_LM_MODEL. LM_RERANK_SYNC=1 makes the plugin load it before the first key; any other
 # LM_RERANK_* setting reaches the plugin and goes into the notes.
@@ -292,7 +292,7 @@ main() {
   fi
   local lm_note=""
   if [[ $wants_lm == 1 ]]; then
-    local model="$cache/gpt2-v1.gguf" patch="the prototype's patch"
+    local model="$cache/gpt2-v1.gguf" patch="the app's patch, added"
     if [[ ! -f "$model" && -n "${NOVA_EVAL_LM_MODEL:-}" ]]; then
       cp -c "$NOVA_EVAL_LM_MODEL" "$model" 2>/dev/null || cp "$NOVA_EVAL_LM_MODEL" "$model"
     fi
@@ -304,9 +304,7 @@ main() {
       patch="the app's own patch"
     else
       cat >> "$work/roots/lm/wanxiang.custom.yaml" <<'YAML'
-  translator/max_sentences: 30  # nova-eval harness: the lm_rerank prototype's patch
-  translator/sentence_cutoff_threshold: 100
-  'engine/filters/@before 0': lm_rerank_filter
+  'engine/filters/@before 00': lm_rerank_filter  # nova-eval harness: the app's patch
 YAML
     fi
     lm_note=", reranker $(basename "$reranker") (sha256 $(shasum -a 256 "$reranker" | cut -c1-12)), gpt2.gguf v1, $patch"

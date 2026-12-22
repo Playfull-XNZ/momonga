@@ -1515,6 +1515,13 @@ unrelated:
       precondition(both.contains(line) && both.contains("  'engine/filters/@before 00': lm_rerank_filter  # Momonga\n"), both)
       precondition(listed == both && rewritten == both && off == capitals, off)
     }
+    // V2-N3-10: the model's patch leaves librime's sentences alone, which Squirrel and older
+    // versions read too. The translator lines test builds wrote go with the next write, on or off.
+    let leftover = "patch:\n  translator/max_sentences: 15  # Momonga\n"
+      + "  translator/sentence_cutoff_threshold: 100  # Momonga\n  switches/@3/reset: 0\n"
+    let cleaned = try PinyinScheme.configuringLanguageModel(in: leftover, installed: true, report: false)
+    let cleanedOff = try PinyinScheme.configuringLanguageModel(in: leftover, installed: false)
+    precondition(!model.contains("translator/") && cleaned == model && cleanedOff == plain, cleaned)
 
     // A 万象 installed before these fixes gets the patch once, at launch, and deploys it.
     let earlier = try folder("shift-space")

@@ -79,7 +79,7 @@ for pinned in new-base:9e63f4474fe456fac8334629d952377d4a9806188fc30bc7ed41eddb6
 done
 echo "New installs: as before 双拼"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
-for probe in schemes defaults spelling shape; do
+for probe in schemes defaults spelling shape rerank; do
   clang -Wall -Wextra -Werror -I MomongaIME/include "Tests/Dictionary/$probe.c" \
     "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/$probe"
 done
@@ -148,6 +148,143 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
   if grep -rs "error creating" "$steps/log"; then echo "A component didn't load" >&2; exit 1; fi
   echo "万象's filters: $(cut -d ' ' -f1-3 <<< "$installed")…, after off without the first, the same on again and after an update"
   rm -rf "$steps"
+fi
+
+# V2-N3-10: with 长句增强's language model and 拼音容错 on, nihap offered neither 你好 nor 你号. librime
+# made 15 sentences for the model to choose from: one of guessed readings hid the word 你好 of the same
+# text, the filter dropped it with the other extra sentences, and those still took the four places
+# for guessed readings, 你号's too. Squirrel and earlier versions share the file but not the filter,
+# so they would have listed all 15. Now librime makes one sentence, as without the model, and the
+# filter makes its own with a second translator. With the model, each menu is the one without it but for one
+# sentence it moved or put in front: four words picked once and 在 30 times, then each input of
+# lm-menu-inputs.txt, with 拼音容错 off and on, every sentence scored.
+if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
+  read -r -a inputs <<< "$(grep -v '^#' Tests/Dictionary/lm-menu-inputs.txt | tr '\n' ' ')"
+  # librime as Squirrel and earlier versions have it: the same, without the model's filter.
+  mkdir -p "$work/bare/rime-plugins"
+  cp -c "$frameworks/librime.1.dylib" "$work/bare/"
+  for plugin in "$frameworks"/rime-plugins/*.dylib; do
+    [[ $plugin == */librime-lm-rerank.dylib ]] || cp -c "$plugin" "$work/bare/rime-plugins/"
+  done
+  clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/rerank.c \
+    "$work/bare/librime.1.dylib" -Xlinker -rpath -Xlinker "$work/bare" -o "$work/rerank-bare"
+  (
+    cd "$work/new"
+    export LM_RERANK_SYNC=1 LM_RERANK_BUDGET_MS=100000 LM_RERANK_SLOW_MS=100000
+    # A copy of the new install, NAME: WITH or without the model's filter, 拼音容错 off or on, the
+    # filter's report on and 30 candidates a page.
+    copy() {
+      rm -rf "$1-run"
+      cp -Rpc new-base-run "$1-run"
+      rm -rf "$1-run/log" && mkdir "$1-run/log"
+      local patch="$1-run/user/wanxiang.custom.yaml"
+      [[ $3 == off ]] || "$work/fuzzy" apply wanxiang "$patch" correction algebra="$1-run/user/wanxiang_algebra.yaml"
+      { if [[ $2 == with ]]; then cat "$patch"; else grep -v lm_rerank_filter "$patch"; fi
+        printf '  %s\n' 'menu/page_size: 30' 'lm_rerank/report: true' "${@:4}"; } > "$1-run/patch"
+      mv "$1-run/patch" "$patch"
+      touch -t 203001030000 "$patch"
+    }
+    rerank() {  # NAME PROBE STEPS…
+      (cd "$1-run" && "$2" wanxiang "${@:3}") 2>"$work/log/rerank" || { cat "$work/log/rerank" >&2; exit 1; }
+    }
+    menu() { awk -F '\t' -v input="$2" '$1 == input { print $2; exit }' "$1"; }
+    first() { menu "$@" | cut -d ' ' -f1; }
+    report() { awk -F '\t' -v input="$2" '$1 == input { print $3; exit }' "$1"; }
+    # The model's lines against those without it: the same, or the same but for one candidate the
+    # model put earlier, by its own report. Prints the input and that candidate.
+    moved() {
+      paste "$1" "$2" | awk -F '\t' '
+        $1 != $5 { print "Different inputs: " $1 " / " $5 > "/dev/stderr"; bad = 1; next }
+        $2 == $6 { next }
+        {
+          n = split($2, m, " "); k = split($6, b, " ")
+          for (i = 1; i <= n && m[i] == b[i]; i++);
+          x = m[i]; mm = ""; bb = ""; c = 0
+          for (j = 1; j <= n; j++) if (m[j] != x) { mm = mm " " m[j]; c++ }
+          for (j = 1; j <= k && c > 0; j++) if (b[j] != x) { bb = bb " " b[j]; c-- }
+          if (mm != bb || $3 !~ / moved=1 /) {
+            printf "%s\n  with the model: %s (%s)\n  without:        %s\n", $1, $2, $3, $6 > "/dev/stderr"
+            bad = 1; next
+          }
+          print $1 "\t" x
+        }
+        END { exit bad }'
+    }
+    steps=('shishi#实施' 'kandian#看点' 'yuanzhuo#圆桌' 'shiyan#誓言')
+    for _ in {1..30}; do steps+=('zai#在'); done
+    steps+=(nihap xiexiw jintiantianqihenhao kanduan)
+    for input in "${inputs[@]}"; do steps+=("!$input"); done
+    for correction in off on; do
+      copy "model-$correction" with $correction
+      copy "plain-$correction" without $correction
+      rerank "model-$correction" "$work/rerank" "${steps[@]}" > "model-$correction.txt"
+      rerank "plain-$correction" "$work/rerank" "${steps[@]}" > "plain-$correction.txt"
+      moved "model-$correction.txt" "plain-$correction.txt" > "moved-$correction.txt"
+      (( $(wc -l < "moved-$correction.txt") >= 5 )) ||
+        { echo "The model moved too little with 拼音容错 $correction:" >&2; cat "moved-$correction.txt" >&2; exit 1; }
+    done
+    for word in 你好 你号; do [[ " $(menu model-on.txt nihap) " == *" $word "* ]] || { echo "nihap without $word" >&2; exit 1; }; done
+    [[ " $(menu model-on.txt xiexiw) " == *" 谢谢 "* ]] || { echo "xiexiw without 谢谢" >&2; exit 1; }
+    echo "万象 with the language model: ${#steps[@]} menus as without it, but for a sentence in front in" \
+      "$(wc -l < moved-off.txt) with 拼音容错 off and $(wc -l < moved-on.txt) on; nihap has 你好 and 你号"
+    # A word of two or more characters the person picked keeps its place: 看点 and 誓言, picked once,
+    # stay in the sentence, by the filter's report. A picked single character doesn't hold a better
+    # sentence back: after 30 picks librime's sentence has the person's 在 (fewer leave its own), the
+    # model's 再.
+    for case in zhegekandian:看点 shiyanhenzhongyao:誓言; do
+      input="${case%%:*}" why="$(report model-off.txt "${case%%:*}")"
+      [[ "$(first model-off.txt "$input")" == *"${case#*:}"* && ($why == *" learned=1 "* || $why == *" learned") ]] ||
+        { echo "$input: $(menu model-off.txt "$input") ($why)" >&2; exit 1; }
+    done
+    [[ "$(first plain-off.txt zhegefanganwomenzaitaolunyixia)" == 这个方案我们在讨论一下 &&
+       "$(first model-off.txt zhegefanganwomenzaitaolunyixia)" == 这个方案我们再讨论一下 ]] ||
+      { echo "A picked 在 held the model back: $(menu model-off.txt zhegefanganwomenzaitaolunyixia)" >&2; exit 1; }
+    echo "Picked words: 看点 and 誓言 stay in the sentence, a picked 在 lets 这个方案我们再讨论一下 go first"
+
+    # Squirrel and earlier versions leave out the filter they don't have, with an error, and their
+    # menus are those without it.
+    copy bare with off
+    rerank bare "$work/rerank-bare" "${steps[@]}" > bare-off.txt
+    diff <(cut -f1-2 plain-off.txt) <(cut -f1-2 bare-off.txt) >&2 || { echo "Without the filter, other menus" >&2; exit 1; }
+    errors="$(cat bare-run/log/*.ERROR.* | sed -n 's/^E.*\] //p' | sort | uniq -c | sed 's/^ *//')" || true
+    [[ "$errors" == "2 error creating filter: 'lm_rerank_filter'" ]] || { echo "librime's errors: $errors" >&2; exit 1; }
+    echo "Without the filter (Squirrel, earlier versions): the menus without the model, librime's error once per schema"
+
+    # Learning as without the model, in the companion's list of learned words: a pick, a pick and
+    # Backspace, two picks, and Control-Shift-Delete. Backspace forgets nothing here, with or without
+    # the model: 万象's auto_phrase ends librime's transaction at every commit (test-lm-rerank.sh
+    # checks Backspace without 万象). The model's own sentence, picked, counts once.
+    steps=('^' '?t' 'tashuotamingtianhuilai#他说他明天会来' '^' '?t' 'tamenzaigongsijiaban#他们在公司加班' '<'
+      tianqi '^' '?t' 'tianqi#天气' 'tianqi#天气' '^' '?t' 'tianqi-0' tianqi '^' '?t')
+    copy learning-model with off
+    copy learning-plain without off
+    rerank learning-model "$work/rerank" "${steps[@]}" > learning-model.txt
+    rerank learning-plain "$work/rerank" "${steps[@]}" > learning-plain.txt
+    diff <(grep '^?' learning-plain.txt) <(grep '^?' learning-model.txt) >&2 || { echo "Learned otherwise" >&2; exit 1; }
+    (( $(wc -l < learning-model-run/user/momonga_forgotten.list) == 1 ))
+    copy own with off
+    rerank own "$work/rerank" 'tashuotamingtianhuilai#他说他明天回来' '^' '?t' > own.txt
+    [[ " $(grep '^?' own.txt | cut -f2) " == *" 他说他明天回来:1 "* ]] || { echo "The model's own: $(cat own.txt)" >&2; exit 1; }
+    echo "Learning with the model: $(grep '^?' learning-model.txt | tail -1 | cut -f2), as without it; its own sentence counts once"
+
+    # Memory: the second translator shares librime's dictionaries, so it adds little; 20 redeploys
+    # after the long inputs add nothing.
+    longs=()
+    for input in "${inputs[@]}"; do (( ${#input} < 15 )) || longs+=("!$input"); done
+    copy memory-none with off 'lm_rerank/sentences: 0'
+    copy memory with off
+    rerank memory-none "$work/rerank" "${longs[@]}" > memory-none.txt
+    redeploys=()
+    for _ in {1..20}; do redeploys+=('*' '!jintiantianqihenhao'); done
+    rerank memory "$work/rerank" "${longs[@]}" "${redeploys[@]}" > memory.txt
+    none="$(head -1 memory-none.txt | cut -f4)" one="$(head -1 memory.txt | cut -f4)"
+    after=($(tail -20 memory.txt | cut -f4))
+    (( one - none <= 10 )) || { echo "The second translator took $none → $one MB" >&2; exit 1; }
+    (( after[19] - after[0] <= 2 )) || { echo "Memory grew with redeploys: ${after[*]}" >&2; exit 1; }
+    echo "Memory: $none MB without the second translator, $one MB with it; ${after[0]} → ${after[19]} MB over 20 redeploys"
+    for name in {model,plain}-{off,on} bare learning-{model,plain} own memory{,-none}; do rm -rf "$name-run" "$name.txt"; done
+    rm moved-{off,on}.txt bare-off.txt
+  )
 fi
 
 # 拼音容错 and 模糊拼音 in the real 词库, with the rules Momonga writes. Each change gets its
