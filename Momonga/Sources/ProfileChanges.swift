@@ -8,10 +8,14 @@ extension DictationCoordinator {
       !changingIcon && !applyingConfiguration && store.settingsLoadError == nil
   }
 
+  /// The input settings from another Mac couldn't be saved here. Sync backs off and says so,
+  /// since 拼音方式 and 繁体字 rebuild the 词库 on each try.
+  enum ProfileApplyFailure: Error { case notSaved }
+
   /// Returns what this Mac holds after applying the plan, or nil to try again later.
   /// A value this Mac cannot hold is reported back instead of being retried forever.
   func applyProfile(_ plan: ProfileSync.Plan, original: RimeSettingsSnapshot, terms: [String],
-                    state: RimeConfigManager.SyncState) async -> (snapshot: RimeSettingsSnapshot, terms: [String])? {
+                    state: RimeConfigManager.SyncState) async throws -> (snapshot: RimeSettingsSnapshot, terms: [String])? {
     let next = plan.snapshot
     var typing = next
     typing.appearance = original.appearance
@@ -28,7 +32,7 @@ extension DictationCoordinator {
       applyingConfiguration = false
       // 输入 says how it went, as for a change made there: 拼音方式 and 繁体字 rebuild the 词库.
       showInputSave(outcome)
-      guard outcome != .failed else { return nil }
+      guard outcome != .failed else { throw ProfileApplyFailure.notSaved }
       let fresh = rimeConfig.loadSnapshot()
       rimeSnapshot = fresh
       guard rimeDraft == original else { return nil }
