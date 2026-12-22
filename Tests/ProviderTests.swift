@@ -429,7 +429,7 @@ enum ProviderTests {
       R.evaluate(s, engine: engine ?? s.asrProvider, local: local, hasKey: keys.contains, signedIn: signedIn)
     }
     let size = QwenModelOption.option(for: ServiceChoice.recommendedModelID)!.estimatedSize
-    precondition(check(qwen, local: .init(installed: false)) == .needsDownload(size: size) && size.contains("1.6 GB"))
+    precondition(check(qwen, local: .init(installed: false)) == .needsDownload(size: size) && size.contains("1.7 GB"))
     precondition(check(qwen, local: .init(installed: false, progress: 0.425)) == .downloading(percent: 42))
     precondition(check(qwen) == .ready && check(qwen, engine: .appleSpeech) == .ready)
     var apple = AppSettings()

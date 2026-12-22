@@ -14,6 +14,7 @@ enum SetupProperties {
     await resetSequence()
     print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
+    await leftoverRecord()
     await switchLine()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
       for selection: PinyinScheme? in [nil, .wanxiang, .ice] {
@@ -256,12 +257,12 @@ enum SetupProperties {
     defer { L10n.shared.apply(preference: saved) }
     for language: AppLanguage in [.zhHans, .en] {
       L10n.shared.apply(preference: language)
-      let phases: [InputMethodSetup.Phase] = [.preparing, .registering, .awaiting, .delayed, .pending, .notRegistered, .rejected, .failed(.package), .failed(.storage), .failed(.installed), .deferred, .ready, .reopening]
+      let phases: [InputMethodSetup.Phase] = [.preparing, .registering, .awaiting, .delayed, .pending, .notRegistered, .rejected, .failed(.package), .failed(.storage), .failed(.installed), .deferred, .leftover, .ready, .reopening]
       let messages = phases.compactMap(\.message)
       precondition(Set(messages).count == phases.count)
       for (i, message) in messages.enumerated() {
         precondition(!message.isEmpty && message.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) == (language == .zhHans))
-        precondition(phases[i].canRetry == (3...10).contains(i))
+        precondition(phases[i].canRetry == (3...11).contains(i))
       }
     }
     print("Setup approval: incomplete install, restored guide, progress, absent prompt, retry, late Allow, delayed catalog, registration failure and bilingual recovery passed")
@@ -287,7 +288,7 @@ enum SetupProperties {
                         on = true
                         return .enabled
                       }, resume: {})?.value
-    precondition(setup.phase == .ready && GuideEnableState.current(setup.phase, enabled: true, listed: true) == .ready)
+    precondition(setup.phase == .ready && GuideEnableState.current(setup.phase, enabled: true) == .ready)
     // The 输入 page's status card shows the line in place of a detail, with nothing to do.
     let status = InputMethodPage.Status(install: .ready, phase: setup.phase)
     precondition(status.showsShortcut && status.detail == nil && status.actionTitle == nil)
@@ -427,6 +428,57 @@ enum SetupProperties {
     }
     print("Setup: cancellation failures visible, grammar retry independent of the scheme")
   }
+  /// V2-203-2: deleted and installed again, 小飞鼠 was "enabled" by macOS's old record and missing
+  /// from the input menu. Setup now waits until the user removed that record, then asks macOS.
+  private static func leftoverRecord() async {
+    let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
+    for scenario in ["clean", "leftover", "late", "already installed", "not in the menu"] {
+      var noted = false, installed = scenario == "already installed" || scenario == "not in the menu"
+      var on = scenario != "clean", visible = scenario != "late"
+      var requests = 0, selections = 0, checks = 0, opened = 0
+      weak var watched: InputMethodSetup?
+      let record = InputMethodLeftover(noted: { noted }, note: { noted = $0 }, enabled: {
+        checks += 1
+        if watched?.phase == .leftover, checks > 5 { on = false }
+        return on && visible
+      }, interval: .zero)
+      let setup = InputMethodSetup(leftover: record, select: { selections += 1 })
+      watched = setup
+      let state: @MainActor () -> InputMethodSetup.State = { !installed ? .notInstalled : on ? .ready : .installedDisabled }
+      let begin: @MainActor (InputMethodSetup) -> Task<Void, Never>? = { setup in
+        setup.start(retry: true, state: state, prepare: { url }, dictionary: { _ in installed = true }, enable: { _, sent in
+          visible = true
+          if on { return .enabled }
+          sent()
+          precondition(!noted && setup.phase == .awaiting)
+          requests += 1
+          on = true
+          return .enabled
+        }, resume: {})
+      }
+      if scenario == "not in the menu" {
+        setup.refresh(state: state)
+        await begin(setup)?.value
+        precondition(setup.phase == .ready && requests == 0 && selections == 1)
+        await setup.startOver(begin)?.value
+      } else {
+        await begin(setup)?.value
+      }
+      precondition(setup.phase == .ready && !noted, scenario)
+      precondition(requests == (scenario == "already installed" ? 0 : 1), scenario)
+      precondition(selections == (scenario == "not in the menu" ? 2 : 1), scenario)
+      // Quit while the old record is there: the next launch says so and never calls it ready.
+      noted = true
+      let relaunched = InputMethodSetup(leftover: record)
+      relaunched.refresh(state: state)
+      precondition(relaunched.phase == .leftover && relaunched.phase.canRetry && !relaunched.busy)
+      var starts = 0
+      relaunched.removeInSettings(open: { opened += 1 }, start: { _ in starts += 1 })
+      precondition(opened == 1 && starts == 1)
+    }
+    print("Setup leftover: clean, old record, late record, update, missing from the menu and relaunch passed")
+  }
+
   private static func resumeGuide() throws {
     for step in GuideStep.allCases {
       let nav = NavigationModel()

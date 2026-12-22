@@ -1,21 +1,55 @@
 import AppKit
 
+/// macOS 27 keeps an input method switched on after its files are deleted. Installed again, it is
+/// on without anyone allowing it, and macOS leaves it out of the input menu: only a real change
+/// from off to on puts it there, and only the user can switch it off, in System Settings.
+@MainActor
+struct InputMethodLeftover {
+  /// Set from the start of a new installation until macOS is asked to enable it, so it also
+  /// survives quitting. While it is set, "enabled" doesn't mean 小飞鼠 is in the input menu.
+  var noted: () -> Bool
+  var note: (Bool) -> Void
+  var enabled: () async -> Bool
+  var interval: Duration = .milliseconds(500)
+
+  static let key = "inputMethodLeftFromEarlierCopy"
+  static let system = InputMethodLeftover(
+    noted: { UserDefaults.standard.bool(forKey: key) },
+    note: { on in
+      // Only macOS 27 keeps its own record. Elsewhere the menu follows what is enabled.
+      guard on, KeyboardApproval.usesSettings(on: ProcessInfo.processInfo.operatingSystemVersion) else {
+        return UserDefaults.standard.removeObject(forKey: key)
+      }
+      UserDefaults.standard.set(true, forKey: key)
+    },
+    // This process may see an old list, so a new one is asked as well.
+    enabled: { if InputMethodActivation.isEnabled { return true }; return await InputMethodProbe.ask() })
+  static let none = InputMethodLeftover(noted: { false }, note: { _ in }, enabled: { false })
+}
+
 /// A single installation may outlive the guide and finish on the settings page.
 @MainActor
 final class InputMethodSetup: ObservableObject {
-  static let shared = InputMethodSetup(select: {
+  static let shared = InputMethodSetup(leftover: sharedLeftover, select: {
     // Test builds drive this flow with fake states and must never touch the real catalog.
     #if !MOMONGA_TESTS
     InputMethodActivation.selectAfterEnabling()
     #endif
   })
+  private static var sharedLeftover: InputMethodLeftover {
+    #if MOMONGA_TESTS
+    .none
+    #else
+    .system
+    #endif
+  }
   typealias State = RimeConfigManager.IMKInstallState
   typealias Prepare = @Sendable () throws -> URL
   typealias Enable = @MainActor (URL, @MainActor () -> Void) async -> InputMethodActivation.Outcome
 
   enum Phase: Equatable {
     enum Failure { case storage, package, installed }
-    case idle, deferred, preparing, registering, awaiting, delayed, reopening, pending, notRegistered, rejected, failed(Failure), ready
+    case idle, deferred, preparing, leftover, registering, awaiting, delayed, reopening, pending, notRegistered, rejected, failed(Failure), ready
 
     // Restoring a guide or receiving a system notification can only read back
     // an outstanding request. A preparation failure always needs verification.
@@ -29,13 +63,15 @@ final class InputMethodSetup: ObservableObject {
       if case .failed = self { return true }
       return false
     }
-    var canRetry: Bool { waitingForApproval || needsVerification || self == .delayed }
+    var canRetry: Bool { waitingForApproval || needsVerification || self == .delayed || self == .leftover }
 
     var message: String? {
       switch self {
       case .idle: nil
       case .deferred: L("小飞鼠尚未启用。可继续设置。", "Momonga isn’t enabled yet. You can continue setup.")
       case .preparing: L("正在安装小飞鼠输入法…", "Installing Momonga Input Method…")
+      case .leftover: L("这台 Mac 还留着上次安装的记录。在系统设置的列表里选中小飞鼠，点左下角的“−”移除，它才会出现在输入法菜单里。",
+                         "This Mac still has a record of an earlier copy. Select Momonga in the System Settings list and click − at the bottom left, so it can appear in the input menu.")
       case .registering: L("正在向 macOS 注册输入法…", "Registering Momonga with macOS…")
       case .awaiting: L("请在输入法提示中点“允许”或“添加”。可继续设置。", "Choose Allow or Add in the input method prompt. You can continue setup.")
       // The prompt may still be on screen, so this repeats what to do in it.
@@ -57,11 +93,13 @@ final class InputMethodSetup: ObservableObject {
   @Published private(set) var phase: Phase = .idle
   private var attempt: Task<Void, Never>?
   private var followup: Task<Void, Never>?
+  private let leftover: InputMethodLeftover
   private let select: @MainActor () -> Void
 
   /// `select` runs once each time the user's own request makes 小飞鼠 ready. Its result
   /// is ignored: a failed selection, or a system prompt about it, never blocks setup.
-  init(select: @escaping @MainActor () -> Void = {}) {
+  init(leftover: InputMethodLeftover? = nil, select: @escaping @MainActor () -> Void = {}) {
+    self.leftover = leftover ?? .none
     self.select = select
   }
 
@@ -82,7 +120,27 @@ final class InputMethodSetup: ObservableObject {
     phase = .deferred
   }
 
+  /// 小飞鼠 is on but the user doesn't see it in the input menu: switch it off and on once more.
+  @discardableResult
+  func startOver(_ start: @MainActor (InputMethodSetup) -> Task<Void, Never>? = { $0.start(retry: true) }) -> Task<Void, Never>? {
+    guard phase == .idle || phase == .ready else { return nil }
+    leftover.note(true)
+    return start(self)
+  }
+
+  /// The user is about to remove 小飞鼠 in System Settings. After a relaunch nobody watches for it yet.
+  func removeInSettings(open: @MainActor () -> Void = { KeyboardApproval.openInputSources() },
+                        start: @MainActor (InputMethodSetup) -> Void = { $0.start(retry: true) }) {
+    guard phase == .leftover else { return }
+    if attempt == nil { start(self) }
+    open()
+  }
+
   func refresh(state: () -> State = { RimeConfigManager.shared.imkInstallState() }) {
+    if phase == .idle || phase == .deferred, leftover.noted(), state() == .ready {
+      phase = .leftover
+      return
+    }
     guard phase.waitingForApproval || phase == .ready else { return }
     if state() == .ready {
       if phase != .ready { becomeReady() }
@@ -127,11 +185,13 @@ final class InputMethodSetup: ObservableObject {
     let previous = attempt
     attempt = nil
     previous?.cancel()
-    if !phase.needsVerification, state() == .ready {
+    if !phase.needsVerification, state() == .ready, !leftover.noted() {
       becomeReady(asked: true)
       resume()
       return nil
     }
+    // Nothing installed yet: whatever macOS has on is from an earlier copy.
+    if state() == .notInstalled { leftover.note(true) }
     phase = .preparing
     let task = Task {
       // An explicit retry must not overlap an observer from the previous attempt.
@@ -151,17 +211,29 @@ final class InputMethodSetup: ObservableObject {
         // Before macOS can start the input method, so it never starts with the small built-in one.
         await dictionary(ime)
         try Task.checkCancellation()
-        phase = .registering
         var reminder: Task<Void, Never>?
         defer { reminder?.cancel() }
-        let outcome = await enable(ime) {
-          phase = .awaiting
-          reminder = Task {
-            do { try await Task.sleep(for: hintDelay) } catch { return }
-            if !Task.isCancelled && phase == .awaiting { phase = .delayed }
+        var outcome: InputMethodActivation.Outcome
+        repeat {
+          while leftover.noted(), await leftover.enabled() {
+            try Task.checkCancellation()
+            phase = .leftover
+            try await Task.sleep(for: leftover.interval)
           }
-        }
-        try Task.checkCancellation()
+          try Task.checkCancellation()
+          phase = .registering
+          outcome = await enable(ime) {
+            // The user's answer to this is a real change, so the input menu follows it.
+            leftover.note(false)
+            phase = .awaiting
+            reminder = Task {
+              do { try await Task.sleep(for: hintDelay) } catch { return }
+              if !Task.isCancelled && phase == .awaiting { phase = .delayed }
+            }
+          }
+          try Task.checkCancellation()
+          // Enabled without a request: the earlier copy's record only showed up now.
+        } while leftover.noted() && (outcome == .enabled || outcome == .outdated)
         if state() == .ready {
           becomeReady()
           resume()

@@ -37,15 +37,16 @@ struct GuideRoute: Equatable {
 }
 
 /// What the first step says about enabling 小飞鼠. Every state but `.notStarted` lets the
-/// user continue: a declined or failed system prompt never blocks the guide. `.ready` means
-/// 小飞鼠 is in the input menu at the top right; enabled but not listed there yet is `.notListed`.
+/// user continue: a declined or failed system prompt never blocks the guide. `.notListed` means
+/// macOS has 小飞鼠 on from an earlier copy, so it isn't in the input menu until the user removes it.
 enum GuideEnableState: Equatable {
   case notStarted, working, awaiting, noPrompt, later, notListed, ready
 
-  static func current(_ phase: InputMethodSetup.Phase, enabled: Bool, listed: Bool) -> GuideEnableState {
+  static func current(_ phase: InputMethodSetup.Phase, enabled: Bool) -> GuideEnableState {
     switch phase {
     case .preparing, .registering, .reopening: return .working
-    case _ where enabled, .ready: return listed ? .ready : .notListed
+    case .leftover: return .notListed
+    case _ where enabled, .ready: return .ready
     case .idle: return .notStarted
     case .awaiting: return .awaiting
     case .delayed: return .noPrompt
@@ -140,13 +141,8 @@ struct OnboardingView: View {
     #if MOMONGA_TESTS
     if let state = Self.testEnableState { return state }
     #endif
-    return .current(inputSetup.phase, enabled: enabled, listed: listedInInputMenu)
+    return .current(inputSetup.phase, enabled: enabled)
   }
-
-  // MARK: Listed in the input menu
-  /// Whether macOS lists 小飞鼠 in the input menu at the top right. This is the only place the
-  /// guide learns it; until the input method code can tell, it is taken as listed.
-  private var listedInInputMenu: Bool { true }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -203,15 +199,22 @@ struct OnboardingView: View {
 
   private var enableStep: some View {
     VStack(spacing: 16) {
-      heading(L("欢迎使用小飞鼠", "Welcome to Momonga"))
-      Text(L("启用后，小飞鼠会出现在屏幕右上角的输入法菜单里。",
-             "Once it’s on, Momonga appears in the input menu at the top right of your screen."))
+      let removing = enableState == .notListed
+      heading(removing ? L("先移除旧的小飞鼠", "Remove the Old Momonga First") : L("欢迎使用小飞鼠", "Welcome to Momonga"))
+      Text(removing
+           ? L("这台 Mac 还留着上次安装的记录。打开系统设置，在列表里选中小飞鼠，点左下角的“−”，之后会自动继续。",
+               "This Mac still has a record of an earlier copy. Open System Settings, select Momonga in the list and click − at the bottom left. Setup then continues by itself.")
+           : L("启用后，小飞鼠会出现在屏幕右上角的输入法菜单里。",
+               "Once it’s on, Momonga appears in the input menu at the top right of your screen."))
         .font(.system(size: 13))
         .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
-      GuideInputMenuArt()
-        .padding(.vertical, 6)
+        .frame(maxWidth: 440)
+      Group {
+        if removing { GuideRemoveArt() } else { GuideInputMenuArt() }
+      }
+      .padding(.vertical, 6)
       enableStatus
         .frame(maxWidth: 440)
         .frame(minHeight: 22)
@@ -234,10 +237,17 @@ struct OnboardingView: View {
       StatusLine(tone: .attention, text: L("小飞鼠还没启用。", "Momonga isn’t on yet."),
                  actionTitle: inputSetup.phase == .deferred ? L("启用", "Turn On") : L("重试", "Try Again")) { onStart() }
     case .notListed:
-      StatusLine(tone: .working, text: L("已启用，正在加入输入法菜单…", "Turned on. Adding it to the input menu…"))
+      // The page itself says what to do.
+      EmptyView()
     case .ready:
-      StatusLine(tone: .ok, text: L("小飞鼠已在输入法菜单里。", "Momonga is in the input menu. ") + lifecycle.switchShortcut.description)
+      StatusLine(tone: .ok, text: L("小飞鼠已在输入法菜单里。", "Momonga is in the input menu. ") + lifecycle.switchShortcut.description,
+                 actionTitle: canStartOver ? L("菜单里没有？", "Not in the menu?") : nil) { inputSetup.startOver() }
     }
+  }
+
+  /// Only macOS 27 can have 小飞鼠 on and leave it out of the menu.
+  private var canStartOver: Bool {
+    KeyboardApproval.usesSettings(on: ProcessInfo.processInfo.operatingSystemVersion)
   }
 
   private var schemeStep: some View {
@@ -389,7 +399,12 @@ struct OnboardingView: View {
 
   private var actionTitle: String {
     switch step {
-    case .enable: return enableState == .notStarted ? L("启用小飞鼠", "Turn On Momonga") : L("继续", "Continue")
+    case .enable:
+      switch enableState {
+      case .notStarted: return L("启用小飞鼠", "Turn On Momonga")
+      case .notListed: return L("打开系统设置", "Open System Settings")
+      default: return L("继续", "Continue")
+      }
     case .scheme: return L("继续", "Continue")
     case .voice: return L("完成", "Done")
     }
@@ -401,7 +416,15 @@ struct OnboardingView: View {
     switch step {
     case .enable:
       // Enabling asks macOS once; the result shows here and the user continues when ready.
-      if enableState == .notStarted { onStart() } else { route.advance() }
+      switch enableState {
+      case .notStarted: onStart()
+      case .notListed: inputSetup.removeInSettings()
+      case .ready:
+        // Already on when the guide opened: make it the current input source all the same.
+        if inputSetup.phase == .idle { onStart() }
+        route.advance()
+      default: route.advance()
+      }
     case .scheme: route.advance()
     case .voice: closeGuide(completed: true)
     }
@@ -447,6 +470,7 @@ struct OnboardingView: View {
   }
 
   private func refresh() {
+    inputSetup.refresh()
     enabled = RimeConfigManager.shared.imkInstallState() == .ready
     updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()

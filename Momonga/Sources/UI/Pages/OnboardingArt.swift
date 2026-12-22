@@ -36,7 +36,6 @@ struct GuideInputMenuArt: View {
   private func menuBar(dark: Bool) -> some View {
     HStack(spacing: 14) {
       Spacer()
-      Image(systemName: "wifi")
       Image(systemName: "battery.75percent")
       // The input menu, open.
       MomongaLogoShape()
@@ -92,4 +91,45 @@ struct GuideInputMenuArt: View {
   }
 
   private var dark: Bool { scheme == .dark }
+}
+
+/// The list of input methods in System Settings with 小飞鼠 selected and − marked, so the user
+/// knows what to click there.
+struct GuideRemoveArt: View {
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    let dark = scheme == .dark
+    let window = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    VStack(alignment: .leading, spacing: 2) {
+      row(L("所有输入法", "All Input Sources"), selected: false)
+      row("ABC", selected: false)
+      row(L("小飞鼠", "Momonga"), selected: true)
+      Divider().padding(.vertical, 3)
+      HStack(spacing: 8) {
+        Image(systemName: "plus").foregroundStyle(.secondary)
+        Image(systemName: "minus")
+          .frame(width: 22, height: 18)
+          .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.accentColor, lineWidth: 2))
+        Spacer()
+      }
+      .font(.system(size: 12, weight: .semibold))
+      .padding(.leading, 8)
+    }
+    .padding(8)
+    .frame(width: 230)
+    .background(dark ? Color.black.opacity(0.28) : Color.white.opacity(0.7), in: window)
+    .overlay(window.strokeBorder(Color.cardBorder))
+    .frame(height: 128)
+    .accessibilityHidden(true)
+  }
+
+  private func row(_ title: String, selected: Bool) -> some View {
+    Text(title)
+      .font(.system(size: 13, weight: selected ? .semibold : .regular))
+      .foregroundStyle(selected ? Color.white : Color.primary)
+      .padding(.horizontal, 8)
+      .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+      .background(selected ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+  }
 }

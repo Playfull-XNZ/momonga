@@ -46,7 +46,7 @@
 
 ## 强大
 
-基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选、全角字符都只是一个开关。[了解两套词库](docs/guide.md#输入)
+基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，万象随应用附带，雾凇一键下载，随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选、全角字符都只是一个开关。[了解两套词库](docs/guide.md#输入)
 
 <p align="center">
   <picture>

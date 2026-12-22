@@ -1863,18 +1863,24 @@ enum UIProperties {
   @MainActor private static func pinyinAvailability() {
     // Enabled is enabled in every setup phase, whether or not 小飞鼠 is running. Otherwise the
     // card offers exactly one way forward, and nothing while macOS is still working on it.
-    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .reopening, .pending,
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .leftover, .registering, .awaiting, .delayed, .reopening, .pending,
                                             .notRegistered, .rejected, .failed(.storage), .failed(.package),
                                             .failed(.installed), .ready]
     for phase in phases {
       let ready = InputMethodPage.Status(install: .ready, phase: phase)
-      precondition(ready.tone == .ok && ready.showsShortcut && ready.actionTitle == nil)
+      if phase == .leftover {
+        precondition(ready.tone == .attention && !ready.showsShortcut && ready.actionTitle == L("打开系统设置", "Open System Settings"))
+      } else {
+        precondition(ready.tone == .ok && ready.showsShortcut && ready.actionTitle == nil)
+      }
       for install: RimeConfigManager.IMKInstallState in [.notInstalled, .installedDisabled] {
         let status = InputMethodPage.Status(install: install, phase: phase)
         precondition(!status.showsShortcut && !status.title.isEmpty)
         switch phase {
         case .preparing, .registering, .awaiting, .reopening:
           precondition(status.tone == .working && status.actionTitle == nil && status.detail?.isEmpty == false)
+        case .leftover:
+          precondition(status.tone == .attention && status.actionTitle == L("打开系统设置", "Open System Settings"))
         case .delayed:
           precondition(status.tone == .attention && status.actionTitle == L("重试", "Retry"))
         case .notRegistered, .rejected, .failed:
@@ -2264,23 +2270,20 @@ enum UIProperties {
         precondition(done.hasCompletedOnboarding && done.onboardingStep == nil)
       }
     }
-    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .reopening, .pending,
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .leftover, .registering, .awaiting, .delayed, .reopening, .pending,
                                             .notRegistered, .rejected, .failed(.storage), .failed(.package),
                                             .failed(.installed), .ready]
     for phase in phases {
       let working = phase == .preparing || phase == .registering || phase == .reopening
       for enabled in [false, true] {
-        for listed in [false, true] {
-          let state = GuideEnableState.current(phase, enabled: enabled, listed: listed)
-          // Only an untouched setup offers the button; every other state continues.
-          precondition((state == .notStarted) == (phase == .idle && !enabled))
-          precondition((state == .working) == working)
-          // Ready only once 小飞鼠 is in the input menu; enabled before that is its own state.
-          let on = !working && (enabled || phase == .ready)
-          precondition((state == .ready) == (on && listed))
-          precondition((state == .notListed) == (on && !listed))
-          if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
-        }
+        let state = GuideEnableState.current(phase, enabled: enabled)
+        // Only an untouched setup offers the button; every other state continues.
+        precondition((state == .notStarted) == (phase == .idle && !enabled))
+        precondition((state == .working) == working)
+        // An earlier copy's record is never called ready: 小飞鼠 isn't in the input menu yet.
+        precondition((state == .notListed) == (phase == .leftover))
+        precondition((state == .ready) == (!working && phase != .leftover && (enabled || phase == .ready)))
+        if !enabled && (phase.waitingForApproval || phase.needsVerification) { precondition(state == .later) }
       }
     }
     for left in AsciiSwitchAction.allCases {
