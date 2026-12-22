@@ -27,6 +27,9 @@ import Foundation
     if value != switchShortcut { switchShortcut = value }
   }
 
+  /// Set by the app delegate. Quits 小飞鼠 and opens it again. Returns only if that fails.
+  var reopen: () async -> Void = {}
+
   // MARK: Uninstall
 
   @Published private(set) var uninstalling = false

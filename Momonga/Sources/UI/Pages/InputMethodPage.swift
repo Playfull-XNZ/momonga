@@ -502,7 +502,7 @@ extension InputMethodPage {
         return
       }
       switch phase {
-      case .preparing, .registering:
+      case .preparing, .registering, .reopening:
         self.init(tone: .working, title: enabling, detail: phase.message)
       // The setup's own words for these two point at the guide and at a help page this page doesn't have.
       case .awaiting:

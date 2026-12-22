@@ -190,6 +190,17 @@ enum SetupProperties {
       precondition(setup.phase == (outcome == .notRegistered ? .notRegistered : outcome == .rejected ? .rejected : .pending))
       precondition(setup.phase.canRetry && !setup.busy && resumed == 2 && setup.phase.message != nil)
     }
+    // V2-RM8-1: macOS has it on and only a new process sees that. The app opens again instead of
+    // sending the user to a prompt that never comes. If it cannot quit, the user can retry.
+    var reopened = 0
+    await setup.start(retry: true, state: state, prepare: prepare, enable: { _, _ in .outdated }, reopen: {
+      reopened += 1
+      precondition(setup.phase == .reopening && setup.busy && !setup.phase.canRetry && setup.phase.message != nil)
+      precondition(setup.start(retry: true, state: state, prepare: { fatalError() }) == nil)
+      setup.refresh(state: { .ready })
+      precondition(setup.reconcile(state: { .ready }) == nil && setup.phase == .reopening)
+    }, resume: resume)?.value
+    precondition(reopened == 1 && setup.phase == .pending && setup.phase.canRetry && resumed == 2 && selections == 3)
     for (failure, reason) in [(ReleaseVerifier.rejected("test"), InputMethodSetup.Phase.Failure.package), (POSIXError(.EACCES) as NSError, .storage)] {
       await setup.start(retry: true, state: state, prepare: { throw failure },
                         enable: { _, _ in fatalError() }, resume: resume)?.value
@@ -241,7 +252,7 @@ enum SetupProperties {
     defer { L10n.shared.apply(preference: saved) }
     for language: AppLanguage in [.zhHans, .en] {
       L10n.shared.apply(preference: language)
-      let phases: [InputMethodSetup.Phase] = [.preparing, .registering, .awaiting, .delayed, .pending, .notRegistered, .rejected, .failed(.package), .failed(.storage), .failed(.installed), .deferred, .ready]
+      let phases: [InputMethodSetup.Phase] = [.preparing, .registering, .awaiting, .delayed, .pending, .notRegistered, .rejected, .failed(.package), .failed(.storage), .failed(.installed), .deferred, .ready, .reopening]
       let messages = phases.compactMap(\.message)
       precondition(Set(messages).count == phases.count)
       for (i, message) in messages.enumerated() {

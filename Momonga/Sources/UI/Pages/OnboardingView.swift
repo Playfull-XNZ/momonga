@@ -41,7 +41,7 @@ enum GuideEnableState: Equatable {
 
   static func current(_ phase: InputMethodSetup.Phase, enabled: Bool) -> GuideEnableState {
     switch phase {
-    case .preparing, .registering: return .working
+    case .preparing, .registering, .reopening: return .working
     case _ where enabled: return .ready
     case .idle: return .notStarted
     case .awaiting: return .awaiting
@@ -201,7 +201,7 @@ struct OnboardingView: View {
     case .notStarted:
       EmptyView()
     case .working:
-      StatusLine(tone: .working, text: L("正在启用…", "Enabling…"))
+      StatusLine(tone: .working, text: (inputSetup.phase == .reopening ? inputSetup.phase.message : nil) ?? L("正在启用…", "Enabling…"))
     case .awaiting:
       StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
     case .noPrompt:

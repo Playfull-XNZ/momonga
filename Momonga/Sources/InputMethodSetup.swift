@@ -15,7 +15,7 @@ final class InputMethodSetup: ObservableObject {
 
   enum Phase: Equatable {
     enum Failure { case storage, package, installed }
-    case idle, deferred, preparing, registering, awaiting, delayed, pending, notRegistered, rejected, failed(Failure), ready
+    case idle, deferred, preparing, registering, awaiting, delayed, reopening, pending, notRegistered, rejected, failed(Failure), ready
 
     // Restoring a guide or receiving a system notification can only read back
     // an outstanding request. A preparation failure always needs verification.
@@ -40,6 +40,7 @@ final class InputMethodSetup: ObservableObject {
       case .awaiting: L("请在输入法提示中点“允许”或“添加”。可继续设置。", "Choose Allow or Add in the input method prompt. You can continue setup.")
       // The prompt may still be on screen, so this repeats what to do in it.
       case .delayed: L("请在系统提示中点“允许”或“添加”。没看到提示，就点“重试”。", "Choose Allow or Add in the system prompt. No prompt? Click Retry.")
+      case .reopening: L("正在重新打开小飞鼠…", "Reopening Momonga…")
       case .pending: L("可重试，或稍后在“设置 › 输入”中启用。", "Retry now, or enable it later in Settings › Input.")
       case .notRegistered: L("macOS 尚未识别小飞鼠。请重试，仍未识别时可注销后重新登录。", "macOS hasn’t registered Momonga. Retry, or log out and back in if needed.")
       case .rejected: L("macOS 未接受启用请求，请重试。", "macOS didn’t accept the request. Try again.")
@@ -71,7 +72,9 @@ final class InputMethodSetup: ObservableObject {
     phase = .ready
     if requested { select() }
   }
-  var busy: Bool { phase == .preparing || phase == .registering || phase == .awaiting || phase == .delayed }
+  var busy: Bool {
+    phase == .preparing || phase == .registering || phase == .awaiting || phase == .delayed || phase == .reopening
+  }
 
   // A restored guide may start past Welcome without a live installation.
   func resumeGuide(state: () -> State = { RimeConfigManager.shared.imkInstallState() }) {
@@ -113,7 +116,10 @@ final class InputMethodSetup: ObservableObject {
   @discardableResult
   func start(retry: Bool = false, state: @escaping @MainActor () -> State = { RimeConfigManager.shared.imkInstallState() },
              prepare: @escaping Prepare = { try InputMethodInstaller().prepare() },
-             enable: @escaping Enable = { await InputMethodSession.enable(at: $0, onRequest: $1) },
+             enable: @escaping Enable = {
+               await InputMethodSession.enable(at: $0, ask: { await InputMethodProbe.ask() }, onRequest: $1)
+             },
+             reopen: @escaping @MainActor () async -> Void = { await AppLifecycle.shared.reopen() },
              hintDelay: Duration = .seconds(15),
              resume: @escaping @MainActor () -> Void = { WanxiangUpdateManager.shared.resumeSetup() }) -> Task<Void, Never>? {
     guard phase == .idle || phase == .ready || (retry && phase.canRetry) else { return nil }
@@ -160,6 +166,11 @@ final class InputMethodSetup: ObservableObject {
           case .notRegistered: phase = .notRegistered
           case .rejected: phase = .rejected
           case .pending, .cancelled, .enabled: phase = .pending
+          case .outdated:
+            // The new launch finds 小飞鼠 ready and goes on from there.
+            phase = .reopening
+            await reopen()
+            if !Task.isCancelled { phase = .pending }
           }
         }
       } catch {

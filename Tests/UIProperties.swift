@@ -1863,7 +1863,7 @@ enum UIProperties {
   @MainActor private static func pinyinAvailability() {
     // Enabled is enabled in every setup phase, whether or not 小飞鼠 is running. Otherwise the
     // card offers exactly one way forward, and nothing while macOS is still working on it.
-    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .pending,
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .reopening, .pending,
                                             .notRegistered, .rejected, .failed(.storage), .failed(.package),
                                             .failed(.installed), .ready]
     for phase in phases {
@@ -1873,7 +1873,7 @@ enum UIProperties {
         let status = InputMethodPage.Status(install: install, phase: phase)
         precondition(!status.showsShortcut && !status.title.isEmpty)
         switch phase {
-        case .preparing, .registering, .awaiting:
+        case .preparing, .registering, .awaiting, .reopening:
           precondition(status.tone == .working && status.actionTitle == nil && status.detail?.isEmpty == false)
         case .delayed:
           precondition(status.tone == .attention && status.actionTitle == L("重试", "Retry"))
@@ -2262,11 +2262,11 @@ enum UIProperties {
         precondition(done.hasCompletedOnboarding && done.onboardingStep == nil)
       }
     }
-    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .pending,
+    let phases: [InputMethodSetup.Phase] = [.idle, .deferred, .preparing, .registering, .awaiting, .delayed, .reopening, .pending,
                                             .notRegistered, .rejected, .failed(.storage), .failed(.package),
                                             .failed(.installed), .ready]
     for phase in phases {
-      let working = phase == .preparing || phase == .registering
+      let working = phase == .preparing || phase == .registering || phase == .reopening
       for enabled in [false, true] {
         let state = GuideEnableState.current(phase, enabled: enabled)
         // Only an untouched setup offers the button; every other state continues.

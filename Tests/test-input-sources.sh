@@ -22,8 +22,9 @@ sed '/^import Carbon$/d' Momonga/Sources/InputMethodActivation.swift >"$work/Act
     sed 's/DistributedNotificationCenter.default()/KeyboardApproval.center/'
 } >"$work/Session.swift"
 grep -q 'let center = KeyboardApproval.center' "$work/Session.swift"
-swiftc -parse-as-library "$work/Activation.swift" "$work/Session.swift" Tests/IMK/ActivationTests.swift -o "$work/activation"
-"$work/activation"
+swiftc -parse-as-library "$work/Activation.swift" "$work/Session.swift" Momonga/Sources/InputMethodProbe.swift \
+  Tests/IMK/ActivationTests.swift -o "$work/activation"
+"$work/activation" "$work"
 
 # Exercise the macOS 27 launch specification without invoking Launch Services.
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" \

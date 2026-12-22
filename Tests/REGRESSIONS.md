@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 118 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 119 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -251,6 +251,7 @@
 | `V2-W7-1` 复现（0819fe8 失败），1.4.1 起的线上缺陷：个人词典里有词时（默认示例「小飞鼠」「Momonga」也算），本机 Qwen 每次识别都报「Qwen3ASR.transcribe() got an unexpected keyword argument 'context'」，不填入文字，也不写听写记录。固定版本 qwen3-asr-mlx 0.1.0 的 transcribe() 没有 context 参数。现在模型加载时检查一次：transcribe() 自己写明 context 参数才把个人词交给它，否则不传；Whisper 照旧把个人词作为 initial_prompt | `local-asr` 的 `WorkerProperties.py` 用三种 Qwen3ASR 替身运行真实 worker：没有 context 参数（同 0.1.0）和只有 `**options` 时，带个人词的请求照常返回文字；写明 context 参数时收到个人词 | 真机下载本机 Qwen 模型，个人词典保留默认示例，麦克风选系统默认，分别说中英混合和纯中文，都能填入文字并写入听写记录 |
 | `V2-W7-2` 复现（0819fe8 失败）：2.0 默认的「优先内建麦克风」在 MacBook Pro（M4 Pro）上让两种本机引擎都在识别前报「com.apple.coreaudio.avaudio error -10868」，改选「系统默认」后同一个内建麦克风却能录音。内建麦克风本来就是系统默认输入，仍被绑定到音频引擎；绑定后输入节点的输出格式可能还是绑定前的，与设备格式不符时引擎拒绝启动（-10868 即格式不支持）。现在目标已是系统默认输入时不绑定；需要绑定时（如默认输入是 AirPods 而优先内建）按所绑设备自己的格式录音；仍启动失败就改用一次系统默认输入，用原有的「改用某某」提示说明，不再循环。失败卡片写明设备名和错误码，设备 UID 和输入节点两侧的格式写进错误详情和系统日志 | `audio-devices` 的 `checkFallback` 检查目标是默认输入时不绑定；所绑设备与默认输入采样率不同时按设备格式启动；所绑设备启动失败时只改用一次系统默认并把它交给提示；两者都失败时只启动两次，错误写明设备、UID 和两侧格式；合盖时不改用合盖的内建麦克风。`checkSelectionOwnership` 改为默认输入不绑定，绑定失败只挡住需要绑定的设备 | 真机见 [本机听写的麦克风与 Qwen 个人词](INVARIANTS.md#本机听写的麦克风与-qwen-个人词) |
 | `V2-RM7-1` 首次启用：系统的确认提示还开着，向导过 6 秒就改说「没看到系统提示？」并让人重试，像是已经失败。现在过 15 秒才加上「没看到提示？」和「重试」，在系统提示中点什么一直写着；「输入」页同样 | `lifecycle`、`core` 的 `SetupProperties` 检查等待、提醒和重试的状态；文案和时间由真机确认 | 真机见 [安装时只发起一次系统确认](INVARIANTS.md#安装时只发起一次系统确认) |
+| `V2-RM8-1` 清空后在同一次登录里重装：输入法已经能打字，应用却一直说未启用，词库停在等待安装，在小飞鼠自己的窗口里也打不出小飞鼠，要退出重开才好。macOS 留着原来的启用状态，不弹确认，也不通知在组件缺席时启动的进程更新输入源目录。现在先问一个新进程，它读到已启用时，应用自己重新打开一次再继续 | `input-sources` 的 `testOutdated`、`testProbe`，`core` 的 `SetupProperties`，`instances` 的 `checkReopening` | 真机见 [安装时只发起一次系统确认](INVARIANTS.md#安装时只发起一次系统确认) |
 | `V2-W21-1` 开发者版：公开版整个听写过程不建任何开发者文件、文件夹或默认值，开关也不生效；开发者版留下的 recording.json 在公开版启动时删除 | `core` 的 `DeveloperArchiveTests.publicEditionWritesNothing` | 无 |
 | `V2-W21-2` 开发者版：说明回答之前、选「先不保存」之后都不保存；同意后 recording.json 写成 `{"typing":true,"logs":true}`（0600），文件夹 0700，含 README.txt 和 .metadata_never_index；两个开关都关时删掉 recording.json | `core` 的 `DeveloperArchiveTests.noticeGatesSaving` | 真机见 [开发者版](INVARIANTS.md#开发者版) |
 | `V2-W21-3` 开发者版：填入成功的听写留下 audio.wav（16 kHz、16 位、单声道，即识别引擎收到的内容）和 dictation.json（时间线、引擎、设置、结果），听写记录的条目与它同一个 id，事后操作补记进去 | `core` 的 `DeveloperArchiveTests.deliveredDictation` | 真机见 [开发者版](INVARIANTS.md#开发者版) |
