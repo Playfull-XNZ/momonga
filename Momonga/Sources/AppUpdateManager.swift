@@ -50,16 +50,18 @@ enum AppUpdate {
   /// lists nothing newer than `local`, GitHub is asked too, so a release whose copy is still on
   /// its way is found; an unreachable GitHub then leaves ModelScope's answer. The newer one wins.
   /// Whichever answers, the signature, publisher and version checks that follow are the same.
+  /// Where GitHub only trickles, that second question gets `githubWithin` seconds, so ModelScope's
+  /// answer is never held up for long.
   static func fetchLatest(local: String = localVersion) async throws -> CoreReleaseInfo {
     try await latest(local: local, mirror: { try await fetchMirror() }, github: { try await fetchGitHub() })
   }
 
-  static func latest(local: String, mirror: () async throws -> CoreReleaseInfo,
-                     github: () async throws -> CoreReleaseInfo) async throws -> CoreReleaseInfo {
+  static func latest(local: String, githubWithin: Double = 5, mirror: () async throws -> CoreReleaseInfo,
+                     github: @escaping @Sendable () async throws -> CoreReleaseInfo) async throws -> CoreReleaseInfo {
     let copy = try? await mirror()
     if let copy, isNewer(copy, than: local) { return copy }
     do {
-      let release = try await github()
+      let release = copy == nil ? try await github() : try await Download.within(githubWithin, github)
       return isNewer(release, than: local) ? release : copy ?? release
     } catch {
       if let copy { return copy }

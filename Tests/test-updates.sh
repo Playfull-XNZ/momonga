@@ -458,6 +458,13 @@ picked = try await pick(copy, fromGitHub, local: "v1.3.0")
 precondition(picked == copy && askedGitHub == 4)
 picked = try await pick(onlyOther, fromGitHub)
 precondition(picked == fromGitHub)
+// GitHub trickles: ModelScope's answer comes once GitHub's few seconds are up.
+let started = Date()
+picked = try await AppUpdate.latest(local: "v1.2.0", githubWithin: 0.3, mirror: { older }, github: {
+  try await Task.sleep(for: .seconds(20))
+  return fromGitHub
+})
+precondition(picked == older && Date().timeIntervalSince(started) < 3)
 do { _ = try await pick(nil, nil); fatalError("Two unreachable lists gave an answer") } catch let error as URLError {
   precondition(error.code == .cannotConnectToHost)
 }
@@ -498,7 +505,7 @@ for (pinned, folder) in [(WanxiangInstall.baseURL, "505f97a4cf66fc53"), (Wanxian
 let nightlyURL = URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/download/dict-nightly/base-dicts.zip")!
 precondition(Mirror.sources(for: nightlyURL, digest: "sha256:" + String(repeating: "c", count: 64)) == [nightlyURL])
 // A newer asset with a pinned file's digest is that file: it comes from ModelScope too.
-precondition(Mirror.sources(for: nightlyURL, digest: WanxiangInstall.schemaDigest).first?.host == "www.modelscope.cn")
+precondition(Mirror.sources(for: nightlyURL, digest: WanxiangInstall.schemaDigest) == [URL(string: files + "505f97a4cf66fc53/rime-wanxiang-base.zip")!, nightlyURL])
 // V2-DL-11: 长句增强's grammar is pinned. GitHub's LTS release replaced the file, so its list has
 // nothing to offer; the pinned entry installs without a date from GitHub.
 var grammarBatch = WanxiangInstall(root: root, stage: file(UUID().uuidString))
