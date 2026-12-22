@@ -572,6 +572,17 @@ final class DictationCoordinator: ObservableObject {
   /// time the input method starts, or not saved (the settings show what is in effect).
   enum InputSaveStatus: Equatable { case saving, applied, deferred, failed }
   @Published private(set) var inputSaveStatus: InputSaveStatus?
+
+  /// A save made elsewhere, such as settings synced from another Mac, shown on 输入 as its own.
+  func showInputSave(_ outcome: RimeConfigManager.SaveOutcome) {
+    switch outcome {
+    case .applied: inputSaveStatus = .applied
+    case .deferred: inputSaveStatus = .deferred
+    case .failed:
+      diagnostics?.capture(.deploymentFailed)
+      inputSaveStatus = .failed
+    }
+  }
   private var inputSaver: Task<Void, Never>?
   private var inputSaveDelay: Task<Void, Never>?
 

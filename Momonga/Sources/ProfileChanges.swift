@@ -24,9 +24,11 @@ extension DictationCoordinator {
     guard current, readyForProfile, rimeSnapshot == original, settings.personalTerms == terms else { return nil }
     if typing != original {
       applyingConfiguration = true
-      let saved = await rimeConfig.saveAndReload(typing)
+      let outcome = await rimeConfig.save(typing)
       applyingConfiguration = false
-      guard saved else { return nil }
+      // 输入 says how it went, as for a change made there: 拼音方式 and 繁体字 rebuild the 词库.
+      showInputSave(outcome)
+      guard outcome != .failed else { return nil }
       let fresh = rimeConfig.loadSnapshot()
       rimeSnapshot = fresh
       guard rimeDraft == original else { return nil }

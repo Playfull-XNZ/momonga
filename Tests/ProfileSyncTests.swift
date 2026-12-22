@@ -292,6 +292,7 @@ enum ProfileSyncTests {
     try copiedDevice()
     try laterReAdd()
     try changeDuringConflict()
+    try typingSettings()
   }
 
   private struct Basic {
@@ -463,6 +464,79 @@ enum ProfileSyncTests {
   }
 
   /// V2-T7-7: changing an item on a Mac while its conflict is open settles it with that value.
+  /// V2-L1-5: 拼音方式, 繁体字, 全角字符, 雾凇's 拼音容错 and 模糊拼音 r ↔ l stayed on each Mac.
+  /// They sync both ways now. A Mac whose 词库 can't hold 拼音方式 yet gets it once it can;
+  /// spelling rules of the user's own stay; two Macs changing it at once ask which to keep.
+  private static func typingSettings() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let folder = root.appendingPathComponent("共享")
+    var a = Mac(root: root.appendingPathComponent("A"), folder: folder)
+    var b = Mac(root: root.appendingPathComponent("B"), folder: folder)
+    var c = Mac(root: root.appendingPathComponent("C"), folder: folder)
+    var d = Mac(root: root.appendingPathComponent("D"), folder: folder)
+    for url in [a.root, b.root, c.root, d.root, folder] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+    b.snapshot.target = .scheme(.ice)
+    // C uses the built-in pinyin and has neither 词库's file yet: it shows no 拼音方式.
+    c.snapshot.target = .bundled
+    c.snapshot.pinyinLayout = nil
+    c.limits = { if $0.target == .bundled { $0.pinyinLayout = nil } }
+    // D wrote spelling rules of its own (自定义).
+    d.snapshot.pinyinLayout = nil
+    d.snapshot.canEditFuzzyPinyin = false
+    for mac in [a, b, c, d] { _ = try mac.plan() }
+    try a.sync(); try b.sync(); try c.sync(); try d.sync()
+
+    a.snapshot.pinyinLayout = .flypy
+    a.snapshot.traditional = true
+    a.snapshot.fullShape = true
+    a.snapshot.fuzzyPinyin = [.r]
+    try a.sync()
+    try b.sync()
+    precondition(b.snapshot.pinyinLayout == .flypy && b.snapshot.traditional)
+    // 全角字符 and 模糊拼音 belong to each 词库, as 英文标点 does.
+    precondition(!b.snapshot.fullShape && b.snapshot.fuzzyPinyin.isEmpty)
+    b.snapshot.enableCorrection = true
+    b.snapshot.fuzzyPinyin = [.r, .n]
+    b.snapshot.fullShape = true
+    b.snapshot.pinyinLayout = .mspy
+    try b.sync()
+    try a.sync()
+    precondition(a.snapshot.pinyinLayout == .mspy && a.snapshot.fuzzyPinyin == [.r] && !a.snapshot.enableCorrection)
+    a.snapshot.target = .scheme(.ice)
+    try a.sync()
+    precondition(a.snapshot.enableCorrection && a.snapshot.fuzzyPinyin == [.r, .n] && a.snapshot.fullShape)
+    a.snapshot.target = .scheme(.wanxiang)
+    a.snapshot.enableCorrection = false
+    a.snapshot.fuzzyPinyin = [.r]
+
+    // C keeps 繁体字 now and gets 拼音方式 once 万象 is there.
+    try c.sync()
+    precondition(c.snapshot.traditional && c.snapshot.pinyinLayout == nil)
+    c.snapshot.target = .scheme(.wanxiang)
+    c.snapshot.pinyinLayout = .full
+    try c.sync()
+    precondition(c.snapshot.pinyinLayout == .mspy && c.snapshot.traditional && c.snapshot.fullShape)
+    // D keeps its own rules and shares none of them.
+    try d.sync()
+    precondition(d.snapshot.pinyinLayout == nil && d.snapshot.traditional)
+
+    // Both change 拼音方式 before syncing: each keeps its own until one is picked, and the
+    // question names the setting and both choices in plain words.
+    a.snapshot.pinyinLayout = .ziranma
+    b.snapshot.pinyinLayout = .sogou
+    try a.sync()
+    let conflicts = try b.sync()
+    precondition(conflicts.map(\.key) == ["pinyin.layout"] && b.snapshot.pinyinLayout == .sogou)
+    precondition(ProfilePreferences.label("pinyin.layout") == L("拼音方式", "Pinyin Layout"))
+    precondition(Set(conflicts[0].values.map { ProfilePreferences.display($0, for: "pinyin.layout") })
+      == [PinyinLayout.ziranma.title, PinyinLayout.sogou.title])
+    try b.sync(.init(conflict: conflicts[0], value: "ziranma"))
+    try a.sync()
+    precondition(a.snapshot.pinyinLayout == .ziranma && b.snapshot.pinyinLayout == .ziranma)
+  }
+
   private static func changeDuringConflict() throws {
     try world { _, a, b, _ in
       a.snapshot.appearance.accent = .purple
