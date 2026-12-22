@@ -213,7 +213,7 @@ extension QwenLocalModelManager {
     let size = Int64(body.count)
     func source(_ path: String) -> URL { URL(string: "http://127.0.0.1:\(port)/\(path)")! }
     let fetch: Download.Fetch = { url, destination, size, giveUp, progress in
-      try await StreamingFileDownloader(expectedSize: size, giveUpWhenSlow: giveUp, slowWindow: 0.5)
+      try await StreamingFileDownloader(expectedSize: size, slowerThan: giveUp?.below, slowWindow: 0.5)
         .download(from: url, to: destination, keep: true, onProgress: progress)
     }
     var count = 0
@@ -223,7 +223,7 @@ extension QwenLocalModelManager {
       let started = Date()
       do {
         let used = try await Download.file(from: paths.map(source), to: destination, size: size, digest: digest,
-                                           keep: keep, fetch: fetch)
+                                           keep: keep, comparedFrom: 0, fetch: fetch)
         precondition((try? Data(contentsOf: destination)) == body, "Kept other bytes")
         precondition(!fm.fileExists(atPath: destination.path + ".part"), "Partial file left behind")
         return (.success(used), Date().timeIntervalSince(started))
@@ -255,6 +255,51 @@ extension QwenLocalModelManager {
           (try? fm.attributesOfItem(atPath: root.appendingPathComponent("kept.part").path))?[.size] as? Int64 == size / 2
     else { fatalError("Kept partial file lost") }
     guard case .success(0) = await get(["src-ranged"], keep: true, name: "kept").0 else { fatalError("Kept partial file not continued") }
+    // A cut connection continues from the same source, with or without a promised length.
+    for cutting in ["src-cutting", "src-cutting-nolength"] {
+      guard case .success(0) = await get([cutting, "src-error"]).0 else { fatalError("\(cutting) not continued from the same source") }
+    }
+    // Slow sources: the next one has to beat the first; if none does, the fastest finishes the
+    // file without switching again. What arrived is always continued.
+    var tried: [String] = []
+    var windows: [TimeInterval?] = []
+    let recording: Download.Fetch = { url, destination, size, slow, progress in
+      tried.append(url.lastPathComponent)
+      windows.append(slow?.after)
+      try await fetch(url, destination, size, slow, progress)
+    }
+    func slow(_ paths: [String]) async throws -> Int {
+      tried = []
+      windows = []
+      count += 1
+      let destination = root.appendingPathComponent("slow-\(count)")
+      let used = try await Download.file(from: paths.map(source), to: destination, size: size, digest: digest,
+                                         comparedFrom: 0, fetch: recording)
+      precondition((try? Data(contentsOf: destination)) == body)
+      return used
+    }
+    let used330 = try await slow(["src-crawl", "src-crawl-slower"])
+    precondition(used330 == 0 && tried == ["src-crawl", "src-crawl-slower", "src-crawl"], "\(tried)")
+    precondition(windows == [10, 5, nil], "\(windows)")
+    let used331 = try await slow(["src-crawl-slower", "src-crawl"])
+    precondition(used331 == 1 && tried == ["src-crawl-slower", "src-crawl"], "\(tried)")
+    let used271 = try await slow(["src-crawl", "src-ranged"])
+    precondition(used271 == 1 && tried == ["src-crawl", "src-ranged"], "\(tried)")
+    let used260 = try await slow(["src-crawl", "src-error"])
+    precondition(used260 == 0 && tried == ["src-crawl", "src-error", "src-crawl"], "\(tried)")
+    // A small file never switches for slowness.
+    let small = body.prefix(4000)
+    try small.write(to: sample)
+    let smallDigest = try UpdateArchive.sha256(sample)
+    windows = []
+    try await Download.file(from: [source("slow-small"), source("src-ok")], to: root.appendingPathComponent("small"),
+                            size: 4000, digest: smallDigest, fetch: recording)
+    precondition(windows == [nil], "\(windows)")
+    // A length that isn't the pinned size is stopped before its body arrives.
+    let refused = Date()
+    guard case .success(1) = await get(["src-smaller-slow", "src-ok"]).0, Date().timeIntervalSince(refused) < 2 else {
+      fatalError("A file of another size was downloaded first")
+    }
     // Offline, the first failure is the answer: the next source isn't asked.
     var asked = 0
     do {
@@ -276,7 +321,7 @@ extension QwenLocalModelManager {
     }
     let listed = try await Download.data(from: source("src-ok"), limit: 2 << 20, trusted: StreamingFileDownloader.https)
     precondition(listed == body)
-    print("Downloads go to the next source on 404, 500, short, wrong, slow, silent or redirected answers, continue across sources and keep only pinned bytes")
+    print("Downloads continue cut connections, go to the next source on 404, 500, short, wrong, slow, silent or redirected answers, keep the fastest of slow sources, continue across sources and keep only pinned bytes")
   }
 
   static func checkDownloads(root: URL, python: String) async throws {
@@ -316,7 +361,7 @@ extension QwenLocalModelManager {
           big.localizedDescription == Download.invalid.localizedDescription else { fatalError("Oversized file accepted") }
     // Only a source with a mirror gives up on a slow connection.
     guard case .failure(let slow) = await fetch("slow", giveUpWhenSlow: true),
-          slow.localizedDescription == StreamingFileDownloader.tooSlow.localizedDescription else { fatalError("Slow source kept") }
+          slow is StreamingFileDownloader.TooSlow else { fatalError("Slow source kept") }
     guard case .success(let small) = await fetch("slow-small", size: 4000), small == body.prefix(4000) else {
       fatalError("Slow source without a mirror was dropped")
     }
@@ -336,9 +381,9 @@ extension QwenLocalModelManager {
                               files: ["config.json", "model.safetensors"].map { .init(path: $0, size: 3, sha256: digest) })
     let id = QwenModelOption.catalog[0].id
     let ms = "www.modelscope.cn", hf = "huggingface.co"
-    // Only a source with another one after it gives up on a slow connection.
-    for (working, expected, giveUp) in [([String](), [ms, hf], [true, false]), ([hf], [ms, hf, hf], [true, false, true]),
-                                        ([ms, hf], [ms, ms], [true, true])] {
+    // Files this small never switch sources for slowness.
+    for (working, expected, giveUp) in [([String](), [ms, hf], [false, false]), ([hf], [ms, hf, hf], [false, false, false]),
+                                        ([ms, hf], [ms, ms], [false, false])] {
       var requested: [URL] = []
       var impatient: [Bool] = []
       let run = UUID()
@@ -346,7 +391,7 @@ extension QwenLocalModelManager {
       do {
         try await manager.downloadModel(model, modelID: id, runID: run) { url, destination, _, giveUp, _ in
           requested.append(url)
-          impatient.append(giveUp)
+          impatient.append(giveUp != nil)
           guard working.contains(url.host ?? "") else { throw URLError(.timedOut) }
           try Data("new".utf8).write(to: destination)
         }

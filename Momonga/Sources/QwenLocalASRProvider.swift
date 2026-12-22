@@ -670,8 +670,8 @@ final class QwenLocalModelManager: ObservableObject {
     try LocalASRRuntime.privateDirectory(stage)
     defer { try? fm.removeItem(at: stage) }
     let archive = stage.appendingPathComponent("uv.tar.gz")
-    // ModelScope doesn't hold uv, so it comes from GitHub alone.
-    try await Download.file(from: [url], to: archive, size: LocalASRRuntime.archiveSize,
+    // Momonga's ModelScope copy first, like the other pinned files; GitHub trickles in China.
+    try await Download.file(from: [Mirror.copy(digest: LocalASRRuntime.archiveHash, name: url.lastPathComponent), url], to: archive, size: LocalASRRuntime.archiveSize,
                             digest: LocalASRRuntime.archiveHash, fetch: downloadFile) { [weak self] written, _ in
       Task { @MainActor in
         guard let self, self.activeInstallRunID == runID else { return }
@@ -695,10 +695,10 @@ final class QwenLocalModelManager: ObservableObject {
     from url: URL,
     to destination: URL,
     size: Int64,
-    giveUpWhenSlow: Bool,
+    slow: Download.Slow?,
     onProgress: @escaping @Sendable (Int64, Int64) -> Void
   ) async throws {
-    let downloader = StreamingFileDownloader(expectedSize: size, giveUpWhenSlow: giveUpWhenSlow)
+    let downloader = StreamingFileDownloader(expectedSize: size, slowerThan: slow?.below, slowWindow: slow?.after ?? 10)
     activeDownloader = downloader
     defer {
       if activeDownloader === downloader { activeDownloader = nil }

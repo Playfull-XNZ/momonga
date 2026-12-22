@@ -13,8 +13,8 @@ extension Mirror {
   /// Where to get a file, in order: ModelScope's copy when it holds these exact bytes, then the
   /// original address.
   static func sources(for url: URL, digest: String?) -> [URL] {
-    guard let digest, pinned.contains(where: { $0.digest == digest }), digest.hasPrefix("sha256:") else { return [url] }
-    let folder = digest.dropFirst("sha256:".count).prefix(16)
-    return [Self.url("files/\(folder)/\(url.lastPathComponent)"), url]
+    guard let digest, let file = pinned.first(where: { $0.digest == digest }), digest.hasPrefix("sha256:") else { return [url] }
+    // Under the pinned file's own name, whatever the asset is called now.
+    return [copy(digest: digest, name: file.url.lastPathComponent), url]
   }
 }
