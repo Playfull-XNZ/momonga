@@ -5,8 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/Momonga"
 SRC="$APP_DIR/Sources"
 source "$ROOT/scripts/build-common.sh"
-MIC_ZH="用于语音听写：启用听写时录音。本地模型可能使用临时音频文件。"
-MIC_EN="Used for voice dictation. Local recognition may use a temporary audio file."
+MIC_ZH="用于语音听写：启用听写时录音。没能识别的录音会留在这台 Mac 上，直到识别出来或被删除。本地模型可能使用临时音频文件。"
+MIC_EN="Used for voice dictation. A recording that couldn't be recognized stays on this Mac until it is recognized or deleted. Local recognition may use a temporary audio file."
 if [[ "$EDITION" == developer ]]; then
   # The developer build keeps each recording on this Mac once its notice was accepted.
   MIC_ZH="用于语音听写：启用听写时录音。开发者版还会把录音存在这台 Mac 上。"
