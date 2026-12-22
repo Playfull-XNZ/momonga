@@ -203,6 +203,8 @@ final class DictationCoordinator: ObservableObject {
   var reportedPartial = false
   var reportedPreview = false
   var fragments: OSAllocatedUnfairLock<(sequence: UInt64, draft: String)>?
+  /// The loudest level of this recording so far, for checking live results off the main actor.
+  let loudestLevel = OSAllocatedUnfairLock(initialState: Float(0))
   var lastInlineMarkedText: String = ""
   var inlineMarkedActive = false
   enum InlinePreview { case atCursor, deferred, unavailable }
@@ -302,7 +304,7 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     let (vm, preview) = testBeginPreview(nil, inline: !prep.deferred)
     for persist in retention.dropFirst() { updateSettings { $0.persistHistoryToDisk = persist } }
-    observePartials(asr, recording: sessionToken, inline: !prep.deferred)
+    observePartials(asr, recording: sessionToken, inline: !prep.deferred, sent: settings.speechContext(prep.context))
     if !partial.isEmpty { asr.onPartialText?(partial) }
     sessionTargetPID = changedTarget ? prep.pid + 1 : prep.pid
     sessionTargetBundle = changedTarget ? "original" : prep.frontApp

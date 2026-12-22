@@ -440,7 +440,8 @@ final class DictationArchive: @unchecked Sendable {
       guard !self.closed else { return }
       var rec = self.json["recognition"] as? [String: Any] ?? [:]
       let kept = rec["reply"] as? String ?? ""
-      guard rec["reply_cut"] == nil else { return }
+      // A reply that repeated the text before the cursor is not kept, nor what follows it.
+      guard rec["reply_cut"] == nil, rec["echo_removed"] == nil else { return }
       if kept.utf8.count + text.utf8.count > DeveloperArchive.maxReplyBytes {
         rec["reply"] = kept + String(decoding: text.utf8.prefix(DeveloperArchive.maxReplyBytes - kept.utf8.count), as: UTF8.self)
         rec["reply_cut"] = "cut at 1 MB"

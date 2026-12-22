@@ -319,7 +319,7 @@ extension DictationCoordinator {
       // for the input method's reply in any case, so this costs only the connection time.
       let early = consent.applying(to: currentSettings).speechTakesContext ? await prepare() : nil
       let asr = self.makeASRSession(for: currentSettings, context: early?.context)
-      self.observePartials(asr, recording: id, inline: wantsInlineLive)
+      self.observePartials(asr, recording: id, inline: wantsInlineLive, sent: currentSettings.speechContext(early?.context))
       asr.onError = { [weak weakSelf = self] error in
         Task { @MainActor in
           guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
@@ -410,10 +410,18 @@ extension DictationCoordinator {
 
   // Streaming providers can emit the first words inside finish(). Capture them
   // before the main-actor hop. Late fragments never update a submitted edit.
-  func observePartials(_ asr: ASRSession, recording id: UUID, inline: Bool) {
+  /// `sent` is the text before the cursor the engine got. What a live result repeats from it is
+  /// removed here, as from the final text, so nothing after this shows it, counts it as speech,
+  /// records it or keeps it as the draft.
+  func observePartials(_ asr: ASRSession, recording id: UUID, inline: Bool, sent: String? = nil) {
     let fragments = OSAllocatedUnfairLock(initialState: (sequence: UInt64(0), draft: ""))
     self.fragments = fragments
-    asr.onPartialText = { [weak self] partial in
+    let loudest = loudestLevel, started = sessionStartTime, record = devRecord
+    asr.onPartialText = { [weak self] heard in
+      let partial = CursorContext.trimmingEchoPartial(heard, context: sent, spoke: loudest.withLock { $0 } > 0.02,
+                                                      seconds: Date().timeIntervalSince(started))
+      // The engine's raw messages hold the repeat too, so they go, as when the final text has it.
+      if partial != heard { record?.merge("recognition", ["reply": "", "echo_removed": true]) }
       let seq = fragments.withLock { state in
         state.sequence &+= 1
         if partial.contains(where: { !$0.isWhitespace }) { state.draft = partial }
@@ -438,8 +446,10 @@ extension DictationCoordinator {
     lastInlineMarkedText = ""
     inlineMarkedActive = false
     inlinePreview = .atCursor
+    loudestLevel.withLock { $0 = 0 }
     audioRecorder.onLevel = { [weak self] level in
       guard let self, self.sessionToken == id, self.isRecording, !self.abortIfSecure() else { return }
+      self.loudestLevel.withLock { $0 = max($0, level) }
       self.hud.updateAudioLevel(level)
       if level > 0.02 { self.lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
     }
