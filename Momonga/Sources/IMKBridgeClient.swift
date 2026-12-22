@@ -9,6 +9,8 @@ struct IMKPrepareResult {
   let frontApp: String
   let frontAppName: String
   let previousInputSource: String
+  /// What stands before the cursor in the target field, for the speech model and AI cleanup.
+  let context: String?
   fileprivate let session: UUID
   let pid: pid_t
 }
@@ -18,7 +20,7 @@ extension IMKPrepareResult {
   static func fixture(ok: Bool, previous: String?, deferred: Bool = true) -> Self {
     Self(ok: ok, reason: ok ? "" : "bridge_timeout", reasonDetail: ok ? nil : "read_timeout",
          deferred: deferred, frontApp: "test", frontAppName: "test", previousInputSource: previous ?? "",
-         session: UUID(), pid: 1)
+         context: nil, session: UUID(), pid: 1)
   }
 }
 #endif
@@ -133,7 +135,7 @@ final class IMKBridgeClient {
       IMKPrepareResult(
         ok: reply.ok, reason: reply.reason, reasonDetail: reply.reasonDetail,
         deferred: !switchNow, frontApp: bundle, frontAppName: name,
-        previousInputSource: reply.previousInputSource, session: id, pid: pid
+        previousInputSource: reply.previousInputSource, context: reply.boundedContext, session: id, pid: pid
       )
     }
     guard !Task.isCancelled else { return result(.failure("no_client", detail: "client_cancelled")) }

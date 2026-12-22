@@ -8,6 +8,7 @@ final class SquirrelInputController {
   var cachedClientBundleID: String? { activeClientBundleID }
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
   var inserted: [String] = []
+  var textBeforeCursor: String?
   var preview = ""
   var rangeBefore = NSRange(location: 0, length: 0)
   var dictationMarkedRange: NSRange {
@@ -143,6 +144,7 @@ struct BridgeTests {
 
     let server = SquirrelDictationBridge()
     let controller = SquirrelInputController()
+    controller.textBeforeCursor = "前面的字"
     let recycled = SquirrelInputController()
     // Named steps the client requests by file. Each runs once on the main queue.
     var steps: [String: () -> Void] = [:]
@@ -699,6 +701,7 @@ struct BridgeTests {
     case "secure-held-elsewhere":
       let prepared = try prepare(id)
       precondition(prepared.ok, "prepare while another app holds Secure Input: \(prepared)")
+      precondition(prepared.context == nil, "context while Secure Input is on: \(prepared)")
       let reply = try commit(id, "final")
       precondition(reply.ok && reply.reason == "inserted", "commit while another app holds Secure Input: \(reply)")
       // Without a client served by the input method, the system flag decides.
@@ -865,6 +868,8 @@ struct BridgeTests {
       }
       let result = try IMKSocket().exchange(prep)
       precondition(result.ok, "prepare failed for \(scenario): \(result)")
+      // The field's text before the cursor comes with the prepare reply.
+      precondition(scenario != "normal" || result.boundedContext == "前面的字", "context: \(result)")
       if scenario.hasPrefix("manual-abc-") {
         selectABCManually()
         if scenario == "manual-abc-before-restore" {
