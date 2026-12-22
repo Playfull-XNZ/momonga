@@ -244,6 +244,7 @@ extension DictationCoordinator {
     }
 
     let currentSettings = engineSettings
+    let consent = consentAtStart
     activeStartTask?.cancel()
     activeStartTask = Task<StartSessionOutcome, Never> { [weak self] in
       guard let self, self.isRecordingSessionActive, self.sessionToken == id, !Task.isCancelled,
@@ -308,7 +309,16 @@ extension DictationCoordinator {
 
       // 2. Run IMK prepare AND ASR connection concurrently for lowest possible latency
       let wantsInlineLive = currentSettings.showsLiveText
-      let asr = self.makeASRSession(for: currentSettings)
+      // The input method switches now only for live text; otherwise when the text goes in.
+      func prepare() async -> IMKPrepareResult {
+        await self.prepareWithColdBoot(switchNow: wantsInlineLive, expectedPID: originalPID) {
+          self.sessionToken == id && !self.sessionWorkspaceSwitched
+        }
+      }
+      // An engine that reads the text before the cursor needs it before it connects. Audio waits
+      // for the input method's reply in any case, so this costs only the connection time.
+      let early = consent.applying(to: currentSettings).speechTakesContext ? await prepare() : nil
+      let asr = self.makeASRSession(for: currentSettings, context: early?.context)
       self.observePartials(asr, recording: id, inline: wantsInlineLive)
       asr.onError = { [weak weakSelf = self] error in
         Task { @MainActor in
@@ -338,10 +348,8 @@ extension DictationCoordinator {
           return error
         }
       }()
-      // The input method switches now only for live text; otherwise when the text goes in.
-      let prep = await self.prepareWithColdBoot(switchNow: wantsInlineLive, expectedPID: originalPID) {
-        self.sessionToken == id && !self.sessionWorkspaceSwitched
-      }
+      let prep: IMKPrepareResult
+      if let early { prep = early } else { prep = await prepare() }
       guard self.sessionToken == id, !Task.isCancelled,
             !self.abortIfSecure(reason: prep.reason) else {
         asr.cancel()
@@ -699,7 +707,15 @@ extension DictationCoordinator {
           for chunk in drained.queued { finalAudio.append(chunk) }
         }
         finalAudio.append(stopRes.remainingPCM)
-        asrResult = try await asr.finish(finalChunk: finalAudio)
+        let heard = try await asr.finish(finalChunk: finalAudio)
+        // What an engine repeats from the text before the cursor never goes into the field. Consent
+        // taken back while it listened doesn't recall what was sent when it connected.
+        let sent = currentSettings.speechContext(prep.context)
+        // Voice activity is the level the silence timer uses; the length is what was recorded.
+        asrResult = ASRResult(text: CursorContext.trimmingEcho(heard.text, context: sent, spoke: stopRes.peakRMS > 0.02,
+                                                               seconds: Double(stopRes.audioDurationMs) / 1000),
+                              serverAudioDurationMs: heard.serverAudioDurationMs)
+        if asrResult.text != heard.text { self.devRecord?.merge("recognition", ["reply": "", "echo_removed": true]) }
         self.devRecord?.event("final", ["text": asrResult.text])
         self.devRecord?.merge("recognition", ["raw_text": asrResult.text])
       } catch {
@@ -766,8 +782,14 @@ extension DictationCoordinator {
         frontAppBundleID: targetBundle,
         fromDictationASR: true,
         oauthGeneration: oauthGeneration,
-        consent: consent
+        consent: consent,
+        context: prep.context
       )
+      // Cleaned text that repeats the text before the cursor gives way to what was recognized.
+      if CursorContext.echoes(polished.text, raw: rawText, context: polishSettings.polishContext(prep.context)) {
+        self.devRecord?.merge("polish", ["reply": "", "echo": true])
+        polished = PolishResult(text: rawText, usedLLM: polished.usedLLM, error: nil)
+      }
       self.devRecord?.event("polish_end", polished.error.map { ["error": $0] } ?? [:])
       let finalMode: PolishMode = consent.allowsPolish ? polishSettings.polishMode : .raw
       if finalMode == .raw {

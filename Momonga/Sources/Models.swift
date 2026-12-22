@@ -421,6 +421,9 @@ struct AppSettings: Codable, Equatable {
   // Personal Code-switching Dictionary
   var personalTerms: [String] = AppSettings.defaultPersonalTerms
   var allowCloudVocabulary = false
+  /// Lets cloud services read the text before the cursor. Like the dictionary's grant it covers
+  /// only the services shown when it was turned on, and backups never carry it.
+  var allowCursorContext = false
 
   init() {}
 
@@ -492,6 +495,7 @@ struct AppSettings: Codable, Equatable {
 
     personalTerms = read(.personalTerms, personalTerms)
     allowCloudVocabulary = read(.allowCloudVocabulary, allowCloudVocabulary)
+    allowCursorContext = read(.allowCursorContext, allowCursorContext)
 
     // A default here could name a cloud service the user never chose, so leave the affected feature off.
     if !unreadable.isDisjoint(with: [.asrProvider, .doubaoEndpoint, .dashscopeASREndpoint, .openAIASRPreset, .openAIASRBaseURL]) {
@@ -616,6 +620,7 @@ struct AppSettings: Codable, Equatable {
   var connectionProbe: AppSettings {
     var probe = self
     probe.allowCloudVocabulary = false
+    probe.allowCursorContext = false
     probe.personalTerms = []
     probe.doubaoBoostingTableID = ""
     return probe
