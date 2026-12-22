@@ -5,7 +5,7 @@ Momonga maintains a modified fork of [rime/squirrel](https://github.com/rime/squ
 ## Changes for 2.1
 
 - Make librime's penalty for a syllable read from a neighbouring key 100 times stricter. The build changes `kCorrectionCredibility` (`src/rime/algo/syllabifier.cc`) in the pinned librime 1.17.0 from log(0.01) to log(0.0001), in both the arm64 and the x86_64 code, and checks every byte before and after (`scripts/patch-librime.sh`). With 拼音容错 on, a word picked once or 长句增强 no longer turns a correct reading into a guessed one as easily.
-- Ship a Lua filter in the shared data (`lua/momonga_filter.lua`) that puts two or more capital letters first as typed, ahead of the English completions 万象 and 雾凇 offer for them.
+- Put two or more capital letters first as typed, ahead of the English completions 万象 and 雾凇 offer for them, with a Lua filter (`lua/momonga_filter.lua`). The companion writes it into the Rime folder together with the line that lists it, so Squirrel sharing the folder finds it too. The shared data has no Lua.
 - Delete learned words through one function (`LearnedWords.forget`), used by Control-Shift-Delete. It sets the context property `momonga_forget` to the candidate's index while librime deletes it. The filter then lists a hash of the word as the 词库 gave it, before 繁体字 changes it, in `momonga_forgotten.list`, and keeps it off first place until it is picked again, since the sentence maker could put it together again from pieces learned with it. During the deletion the filter offers a plain copy as the first candidate, so the second user dictionary 万象's auto_phrase keeps doesn't delete the next word as well.
 
 ## Changes on 2026-12-21

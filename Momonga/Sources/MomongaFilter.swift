@@ -1,5 +1,27 @@
--- Momonga's own filter, first in the 词库's list of filters. The input method ships it in its
--- shared data, so 词库 updates leave it alone.
+import Foundation
+
+/// Momonga's Lua filter for 万象 and 雾凇: two or more capitals come first as typed, and a
+/// deleted learned word stays off first place until it is picked again (the input method's
+/// `LearnedWords.forget`). It lives in the Rime folder, at `path`, next to the line that lists it
+/// (`RimeDefaults.filter` in 万象's file, and 雾凇's schema), never in the input method's shared
+/// data: a listed filter librime-lua can't find empties every menu, and Squirrel, which can
+/// share the Rime folder, reads the same lines. Every write of a file that lists it writes the
+/// filter in the same transaction, and launch brings it up to date.
+enum MomongaFilter {
+  static let path = "lua/momonga_filter.lua"
+
+  /// Whether a 词库 file lists the filter.
+  static func listed(in text: String) -> Bool { text.contains("lua_filter@*momonga_filter") }
+
+  /// The filter to write into `root`, or nil when the one there is this one.
+  static func update(at root: URL) -> Data? {
+    let data = Data(source.utf8)
+    return (try? Data(contentsOf: root.appendingPathComponent(path))) == data ? nil : data
+  }
+
+  static let source = #"""
+-- 小飞鼠 Momonga's filter, first in the 词库's list of filters. Momonga writes this file into
+-- the Rime folder together with the line that lists it, and keeps it up to date.
 --
 -- Two or more capital letters come first as typed, the 词库's own candidates follow. 万象 and
 -- 雾凇 read capitals as the start of an English word, so `EA` offered EAR, EAT and EACH but
@@ -124,3 +146,6 @@ local function filter(input, env)
 end
 
 return { init = init, func = filter, fini = fini }
+
+"""#
+}

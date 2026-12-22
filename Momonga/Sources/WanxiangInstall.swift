@@ -247,6 +247,17 @@ struct WanxiangInstall: Sendable {
         return try PinyinSpelling.recomposingWanxiang(text, algebra: algebra)
       }
     }
+    // A file that lists Momonga's filter goes with the filter, or librime-lua empties every menu.
+    let listing = ["wanxiang.custom.yaml", "momonga_ice.schema.yaml"].contains { path in
+      (try? String(contentsOf: entries[path] ?? root.appendingPathComponent(path), encoding: .utf8)).map(MomongaFilter.listed) == true
+    }
+    if listing, let data = MomongaFilter.update(at: root) {
+      try validateDestination(MomongaFilter.path)
+      let staged = stage.appendingPathComponent(MomongaFilter.path)
+      try fm.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try data.write(to: staged, options: .atomic)
+      entries[MomongaFilter.path] = staged
+    }
   }
 
   func commit(_ rollback: inout Rollback, manager: RimeConfigManager = .shared) throws -> [String: String] {
@@ -393,6 +404,12 @@ struct WanxiangInstall: Sendable {
       switch scheme {
       case .ice:
         for path in IcePinyin.ownedPaths { try removeFile(path) }
+        // Momonga's filter goes with the last file that lists it. 万象's own file stays.
+        let custom = (try? String(contentsOf: root.appendingPathComponent("wanxiang.custom.yaml"), encoding: .utf8)) ?? ""
+        if !MomongaFilter.listed(in: custom), MomongaFilter.update(at: root) == nil {
+          try removeFile(MomongaFilter.path)
+          if regularDirectory(root.appendingPathComponent("lua")) { _ = rmdir(root.appendingPathComponent("lua").path) }
+        }
       case .wanxiang:
         try removeFile(grammarName)
         try removeFile(versionFile)

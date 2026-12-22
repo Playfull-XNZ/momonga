@@ -156,8 +156,8 @@ enum IcePinyin {
 
     """
 
-  /// The engine lists native librime components and one filter of Momonga's own, which puts
-  /// two or more capitals first as typed (`lua/momonga_filter.lua` in the input method).
+  /// The engine lists native librime components and one filter of Momonga's own
+  /// (`MomongaFilter`, written next to this schema).
   /// The note keeps 拼音容错's earlier name.
   private static let header = credit + #"""
     # Momonga (2026-12-21): the 自动纠错 spelling rules are left out. momonga_ice.custom.yaml

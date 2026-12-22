@@ -13,7 +13,7 @@ assets="$(cd "$assets" && pwd -P)"
 
 # With 全拼 and 繁体字 off, a new install is byte for byte what 2.0 wrote before 双拼 (v2 at
 # 0819fe8), apart from one line in 万象's file that leaves out its typo rules while 拼音容错 is
-# off, and the filter that puts capitals first (V2-E1-2) in 万象's file and 雾凇's schema.
+# off, and Momonga's filter (V2-E1-2), listed in 万象's file and 雾凇's schema.
 # Every file counts by content; the record of 万象's files lists them in any order.
 fix=$(cat <<'YAML'
   speller/algebra: {__patch: ['wanxiang_algebra:/base/全拼', {'@24': 'erase/^$/', __append: ['derive/(.+)(\d)/$1/']}]}
@@ -23,7 +23,7 @@ capitals="  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga"
 manifest() {
   (
     cd "$1"
-    find . -type f ! -name .momonga-wanxiang-files.json ! -name wanxiang.custom.yaml -print0 | LC_ALL=C sort -z \
+    find . -type f ! -name .momonga-wanxiang-files.json ! -name wanxiang.custom.yaml ! -path ./lua/momonga_filter.lua -print0 | LC_ALL=C sort -z \
       | while IFS= read -r -d '' file; do
           if [[ "$file" == ./momonga_ice.schema.yaml ]]; then
             echo "$(sed 's/  filters: \[lua_filter@\*momonga_filter, /  filters: [/' "$file" | shasum -a 256 | cut -c1-64)  $file"
@@ -40,6 +40,14 @@ manifest() {
   )
 }
 [[ "$(grep -cxF -e "$capitals" "$work/new/new-base/wanxiang.custom.yaml")" == 1 ]]
+# The filter those lines list is in the Rime folder next to them, never in the shared data:
+# a listed filter librime-lua can't find empties every menu, and Squirrel shares the folder.
+# Every run below has no Lua of Momonga's anywhere else.
+for root in new-base new-ice with-model; do
+  grep -qxF 'return { init = init, func = filter, fini = fini }' "$work/new/$root/lua/momonga_filter.lua"
+done
+[[ ! -e "$work/new/new-bundled/lua/momonga_filter.lua" ]]
+[[ -z "$(find "$frameworks/../SharedSupport" -name '*.lua')" ]]
 grep -qxF '  filters: [lua_filter@*momonga_filter, simplifier@emoji, simplifier@traditionalize, uniquifier]' \
   "$work/new/new-ice/momonga_ice.schema.yaml"
 [[ "$(grep -cxF -e "$fix" "$work/new/new-base/wanxiang.custom.yaml")" == 1 ]]
