@@ -94,6 +94,14 @@ final class UsageStats: ObservableObject {
     save()
   }
 
+  #if MOMONGA_TESTS
+  /// Puts back totals a test saved, so its retries don't show up in later tests.
+  func testRestore(_ saved: [String: Month]) {
+    months = saved
+    save()
+  }
+  #endif
+
   private func save() {
     try? JSONEncoder().encode(months).write(to: url, options: .atomic)
   }

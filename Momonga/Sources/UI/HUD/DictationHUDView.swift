@@ -58,6 +58,7 @@ struct DictationHUDView: View {
             hint: hint,
             isError: isError,
             canRetryInsert: canRetryInsert,
+            retriesRecognition: vm.retriesRecognition == id,
             alreadyCopied: alreadyCopied,
             onCopy: { vm.copyFallback(id: id) },
             onRetry: { vm.onFallbackAction?(.retry, id) },
@@ -396,6 +397,8 @@ private struct FallbackCard: View {
   let hint: String?
   let isError: Bool
   let canRetryInsert: Bool
+  /// The recording was kept: 「再试一次」 recognizes it again.
+  let retriesRecognition: Bool
   let onCopy: () -> Bool
   let onRetry: () -> Void
   let onHistory: () -> Void
@@ -413,6 +416,7 @@ private struct FallbackCard: View {
     hint: String? = nil,
     isError: Bool,
     canRetryInsert: Bool,
+    retriesRecognition: Bool = false,
     alreadyCopied: Bool = false,
     onCopy: @escaping () -> Bool,
     onRetry: @escaping () -> Void,
@@ -427,6 +431,7 @@ private struct FallbackCard: View {
     self.hint = hint
     self.isError = isError
     self.canRetryInsert = canRetryInsert
+    self.retriesRecognition = retriesRecognition
     self.onCopy = onCopy
     self.onRetry = onRetry
     self.onHistory = onHistory
@@ -448,7 +453,7 @@ private struct FallbackCard: View {
           .foregroundStyle(.secondary)
           .lineLimit(1)
         Spacer(minLength: 8)
-        if !isError {
+        if !isError || retriesRecognition {
           HUDIconButton(symbol: "clock.arrow.circlepath", help: L("查看听写记录", "View Dictation History"), action: onHistory)
           HUDIconButton(symbol: "xmark", help: L("关闭", "Dismiss"), action: onDismiss)
         }
@@ -471,15 +476,33 @@ private struct FallbackCard: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-      if !isError {
+      if isError && retriesRecognition {
+        HStack {
+          Spacer()
+          Button(action: onRetry) {
+            HStack(spacing: 5) {
+              Image(systemName: "arrow.clockwise")
+                .font(.system(size: 10.5, weight: .semibold))
+              Text(L("再试一次", "Try Again"))
+                .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 13)
+            .frame(height: 28)
+            .background(buttonShape.fill(Color(nsColor: appearance.accentFill)))
+            .contentShape(buttonShape)
+          }
+          .buttonStyle(.plain)
+        }
+      } else if !isError {
         HStack(spacing: 8) {
           Spacer()
-          if canRetryInsert {
+          if canRetryInsert || retriesRecognition {
             Button(action: onRetry) {
               HStack(spacing: 4) {
-                Image(systemName: "arrow.uturn.backward")
+                Image(systemName: retriesRecognition ? "arrow.clockwise" : "arrow.uturn.backward")
                   .font(.system(size: 10, weight: .semibold))
-                Text(L("重新填入", "Retry Insert"))
+                Text(retriesRecognition ? L("再试一次", "Try Again") : L("重新填入", "Retry Insert"))
                   .font(.system(size: 12, weight: .medium))
               }
               .foregroundStyle(scheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.84))
@@ -519,7 +542,7 @@ private struct FallbackCard: View {
     }
     .padding(.horizontal, 16)
     .padding(.top, 12)
-    .padding(.bottom, isError ? 14 : 12)
+    .padding(.bottom, isError && !retriesRecognition ? 14 : 12)
     .frame(width: HUDMetrics.cardWidth)
     .hudGlass(cardShape, appearance: appearance, shadowRadius: 10, shadowY: 4)
     .contentShape(cardShape)

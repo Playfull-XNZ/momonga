@@ -19,6 +19,24 @@ final class DictationCoordinator: ObservableObject {
   }
   let learnedTerms = LearnedTermsModel()
   @Published var history: [DictationRecord]
+  /// Recordings of dictations that couldn't be recognized, by entry. `keptIDs` lists them for 听写记录.
+  private(set) var keptRecordings: KeptRecordings!
+  @Published private(set) var keptIDs = Set<UUID>()
+  /// Entries being recognized again, with how far the recording has been sent when that takes time.
+  struct Retrying: Equatable { var progress: Double? }
+  @Published var retrying: [UUID: Retrying] = [:]
+  /// Why the last new try of an entry didn't work, until quit.
+  @Published var retryNotes: [UUID: String] = [:]
+  var retryTasks: [UUID: Task<Void, Never>] = [:]
+  /// The entry the bubble is trying again. A new dictation leaves that try to finish in the list.
+  var bubbleRetry: UUID?
+  /// The card that offers 「再试一次」, its entry, and where the text was meant to go.
+  var keptCard: (card: UUID, record: UUID, prep: IMKPrepareResult?)?
+  /// The whole recording of the dictation in progress.
+  let recordingTape = RecordingTape()
+  var sessionHeardVoice = false
+  /// The engine failed while the recording went on; what was said is kept when it ends.
+  var recognitionLost: Error?
   @Published private(set) var hasHistoryCopies = false
   @Published var rimeSnapshot: RimeSettingsSnapshot {
     didSet {
@@ -120,6 +138,43 @@ final class DictationCoordinator: ObservableObject {
       guard let words = self?.correctedWords else { return }
       Task { await words.learn(pieces) }
     }
+  }
+
+  /// Loads the kept recordings that belong to `history` and removes any other file. Tests start
+  /// without a history and load it later.
+  func startKeptRecordings(reconciling: Bool = true) {
+    keptRecordings = KeptRecordings(folder: store.appSupportDir.appendingPathComponent("Recordings", isDirectory: true))
+    guard reconciling else { return }
+    keptRecordings.reconcile(entries: Set(history.filter(KeptRecordings.canKeep).map(\.id)))
+    keptIDs = keptRecordings.ids
+  }
+
+  /// Keeps `pcm` for a new entry, on disk only where the entry itself is saved.
+  func keepRecording(_ pcm: Data, for id: UUID) {
+    let saved = settings.persistHistoryToDisk && settingsAtStart?.persistHistoryToDisk != false
+    keptRecordings.keep(pcm, for: id, onDisk: saved)
+    if !keptRecordings.isOnDisk(id) { volatileHistory.insert(id) }
+    keptIDs = keptRecordings.ids
+  }
+
+  /// A recording whose text is there goes.
+  func forgetKept(_ id: UUID) {
+    keptRecordings.remove(id)
+    keptIDs = keptRecordings.ids
+  }
+
+  /// Saves a changed entry where it is saved.
+  func saveHistoryEntryChange(_ id: UUID) {
+    if !volatileHistory.contains(id) { persistHistory() }
+  }
+
+  private func forgetRecordings(_ ids: some Sequence<UUID>) {
+    for id in ids {
+      retryTasks[id]?.cancel()
+      retryNotes[id] = nil
+    }
+    keptRecordings.remove(ids)
+    keptIDs = keptRecordings.ids
   }
 
   private func clearHistoryFile() {
@@ -225,7 +280,7 @@ final class DictationCoordinator: ObservableObject {
 
   var isBusyForRestart: Bool {
     isRecordingSessionActive || isRecording || isProcessing || retryCommitTask != nil ||
-      fallback != nil || applyingConfiguration ||
+      !retryTasks.isEmpty || fallback != nil || applyingConfiguration ||
       termWriter != nil || appearanceSave != nil || inputSaver != nil || capturingShortcut
   }
 
@@ -294,7 +349,7 @@ final class DictationCoordinator: ObservableObject {
                            stopTimer: TimerLimit? = nil, initialPolish: PolishMode = .raw,
                            retention: [Bool] = [false], previewBeforeActivation: String? = nil,
                            interruption: NSNotification.Name? = nil,
-                           engine: ASRProviderKind = .appleSpeech) async -> HUDViewModel {
+                           engine: ASRProviderKind = .appleSpeech, speech: Data? = nil) async -> HUDViewModel {
     settings.persistHistoryToDisk = retention.first ?? false
     settings.soundFeedbackEnabled = false
     settings.asrProvider = engine
@@ -305,6 +360,10 @@ final class DictationCoordinator: ObservableObject {
     let (vm, preview) = testBeginPreview(nil, inline: !prep.deferred)
     for persist in retention.dropFirst() { updateSettings { $0.persistHistoryToDisk = persist } }
     observePartials(asr, recording: sessionToken, inline: !prep.deferred, sent: settings.speechContext(prep.context))
+    if let speech {
+      audioRecorder.onPCMChunk?(speech)
+      sessionHeardVoice = true
+    }
     if !partial.isEmpty { asr.onPartialText?(partial) }
     sessionTargetPID = changedTarget ? prep.pid + 1 : prep.pid
     sessionTargetBundle = changedTarget ? "original" : prep.frontApp
@@ -360,7 +419,17 @@ final class DictationCoordinator: ObservableObject {
     observeSleep(testCenter)
     observePreviewLoss()
     startCorrectedWords()
+    startKeptRecordings(reconciling: false)
     diagnostics?.context = { [weak self] in self?.diagnosticContext(scheme: nil) ?? .init() }
+  }
+
+  /// Renders list entries with a kept recording without keeping any.
+  func testShowKept(_ ids: Set<UUID>) { keptIDs = ids }
+
+  /// Reads the saved history as a start of the app does.
+  func testLoadHistory() {
+    history = store.loadHistory()
+    startKeptRecordings()
   }
 
   func testBeginPreview(_ prep: IMKPrepareResult?, inline: Bool) -> (HUDViewModel, (String, UInt64) -> Void) {
@@ -414,6 +483,7 @@ final class DictationCoordinator: ObservableObject {
     hud.applyAppearance(snap.appearance)
 
     storageError = store.settingsLoadError
+    startKeptRecordings()
     setupCallbacks()
     observeSleep(NSWorkspace.shared.notificationCenter)
     observePreviewLoss()
@@ -746,7 +816,10 @@ final class DictationCoordinator: ObservableObject {
         next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode,
       context: disabled || (settings.allowCursorContext && !next.allowCursorContext)
     )
-    if oldEnabled && !next.dictationEnabled { cancelActiveSession() }
+    if oldEnabled && !next.dictationEnabled {
+      cancelActiveSession()
+      for task in retryTasks.values { task.cancel() }
+    }
     next.saveCurrentPolishModeProfile()
     guard store.saveSettings(next) else {
       storageError = L("无法保存设置，请检查文件权限", "Could not save settings. Check file permissions.")
@@ -829,10 +902,14 @@ final class DictationCoordinator: ObservableObject {
     if settings.persistHistoryToDisk || saved {
       persistHistory()
     }
+    forgetRecordings([record.id])
   }
 
   func clearHistory() {
     DeveloperArchive.shared.deleteDictations()
+    forgetRecordings(history.map(\.id))
+    keptRecordings.removeAll()
+    keptIDs = []
     history.removeAll()
     volatileHistory.removeAll()
     correctedWords.clear()
@@ -846,6 +923,7 @@ final class DictationCoordinator: ObservableObject {
   func deleteSavedHistory() {
     DeveloperArchive.shared.deleteDictations()
     volatileHistory.formUnion(history.map(\.id))
+    keptRecordings.moveToMemory()
     correctedWords.deleteFile()
     clearHistoryFile()
   }
@@ -965,6 +1043,11 @@ final class DictationCoordinator: ObservableObject {
 
   func retryCommitFallback() {
     guard let ctx = fallback?.retry else { return }
+    insertAgain(ctx)
+  }
+
+  /// 「重新填入」: the same app and field get the text, otherwise the card offers it to copy.
+  func insertAgain(_ ctx: Draft, label: String = L("重新填入…", "Retrying…")) {
     let bundleID = ctx.prep.frontApp
     let expectedPID = ctx.prep.pid
     let text = ctx.text
@@ -972,7 +1055,7 @@ final class DictationCoordinator: ObservableObject {
 
     fallback = nil
     hotKeyManager.unregisterEscape()
-    hud.showPolishing(label: L("重新填入…", "Retrying…"), placement: settings.hudScreenPlacement)
+    hud.showPolishing(label: label, placement: settings.hudScreenPlacement)
     retryCommitTask?.cancel()
     sessionToken = UUID()
     let gen = sessionToken
@@ -1109,7 +1192,8 @@ final class DictationCoordinator: ObservableObject {
     polishMode: PolishMode,
     durationMs: Int,
     audioDurationMs: Int,
-    triggeredByFn: Bool = false
+    triggeredByFn: Bool = false,
+    recording: Data? = nil
   ) {
     if let failure {
       // An interruption is not an insertion fault.
@@ -1123,7 +1207,9 @@ final class DictationCoordinator: ObservableObject {
       polishError: polishError, providerName: provider, polishMode: polishMode,
       durationMs: durationMs, audioDurationMs: audioDurationMs
     )
-    appendHistory(record)
+    // The recording is written before the entry, so neither is ever left without the other.
+    if let recording { keepRecording(recording, for: record.id) }
+    appendHistoryEntry(record)
     devRecord?.merge("polish", ["mode": polishMode.rawValue])
     if let polishError { devRecord?.merge("polish", ["error": polishError]) }
     var outcome: [String: Any] = ["final_text": final, "inserted": failure == nil, "app": name, "bundle_id": bundle]
@@ -1145,10 +1231,10 @@ final class DictationCoordinator: ObservableObject {
       : nil
 
     let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
-    presentDraft(draft, reason: reason, hint: fnHint)
+    presentDraft(draft, reason: reason, hint: fnHint, retriesRecognition: recording != nil)
   }
 
-  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil) {
+  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil, retriesRecognition: Bool = false) {
     let prep = draft.prep
     let canRetry = prep.pid == sessionTargetPID && prep.frontApp == sessionTargetBundle
       && canRetryInsert(reason: reason, bundleID: prep.frontApp, pid: prep.pid)
@@ -1156,11 +1242,13 @@ final class DictationCoordinator: ObservableObject {
       text: draft.text,
       title: Self.draftTitle(reason: reason, copied: draft.alreadyCopied),
       hint: hint,
-      canRetryInsert: canRetry,
+      canRetryInsert: canRetry && !retriesRecognition,
+      retriesRecognition: retriesRecognition,
       alreadyCopied: draft.alreadyCopied,
       placement: settings.hudScreenPlacement
     )
-    fallback = (id, canRetry ? draft : nil)
+    fallback = (id, canRetry && !retriesRecognition ? draft : nil)
+    if retriesRecognition { keptCard = (id, draft.recordID, prep) }
   }
 
   // MARK: - Cold-Boot IME Wake & Transient Recovery Helpers
@@ -1543,7 +1631,7 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private func appendHistory(_ record: DictationRecord) {
+  func appendHistoryEntry(_ record: DictationRecord) {
     // Device loss ends processing before its draft is saved. The recording's
     // privacy choice still applies after the recorder has shut down.
     if !settings.persistHistoryToDisk || settingsAtStart?.persistHistoryToDisk == false {
@@ -1552,6 +1640,7 @@ final class DictationCoordinator: ObservableObject {
     history.insert(record, at: 0)
     let limit = min(10_000, max(1, settings.maxHistoryCount))
     if history.count > limit {
+      forgetRecordings(history.suffix(history.count - limit).map(\.id))
       history.removeLast(history.count - limit)
       volatileHistory.formIntersection(history.map(\.id))
     }
@@ -1561,11 +1650,12 @@ final class DictationCoordinator: ObservableObject {
   }
 
   /// `context` is the text before the cursor; the session sends it only where `speechContext` allows.
-  func makeASRSession(for settings: AppSettings, context: String? = nil) -> ASRSession {
+  func makeASRSession(for settings: AppSettings, context: String? = nil, consent: DictationConsent? = nil) -> ASRSession {
+    let consent = consent ?? consentAtStart
     switch settings.asrProvider {
-    case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart, context: context)
+    case .doubao: return DoubaoASRSession(settings: settings, consent: consent, context: context)
     case .dashscopeRealtime: return DashScopeRealtimeASRSession(settings: settings)
-    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consentAtStart, context: context)
+    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consent, context: context)
     case .qwenMLX: return QwenLocalASRSession(settings: settings)
     case .appleSpeech: return AppleLocalASRSession(settings: settings)
     }

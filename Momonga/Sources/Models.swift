@@ -268,6 +268,9 @@ extension FixedWidthInteger {
 // MARK: - Dictation History
 
 struct DictationRecord: Identifiable, Codable, Equatable {
+  /// `failReason` of a dictation whose recording couldn't be recognized; `failDetail` says why.
+  static let unrecognized = "unrecognized"
+
   let id: UUID
   let timestamp: Date
   let rawText: String

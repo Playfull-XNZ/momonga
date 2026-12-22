@@ -130,6 +130,8 @@ class VoiceHandler(http.server.BaseHTTPRequestHandler):
                 if opcode == 1:
                     assert json.loads(packet)["header"]["action"] == "finish-task"
                     break
+                if opcode == 8:
+                    return  # The client stopped (Esc), so there is nothing to finish.
                 assert opcode == 2 and len(packet) <= 6400
                 received += len(packet)
             assert received == int(amount)

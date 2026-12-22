@@ -44,8 +44,9 @@ extension DictationCoordinator {
       return true
     }
     hud.viewModel.onFallbackAction = { [weak self] action, fallbackID in
+      guard let self, !self.keptCardAction(action, card: fallbackID) else { return }
       // A button release can arrive after its card has been replaced.
-      guard let self, self.fallback?.id == fallbackID else { return }
+      guard self.fallback?.id == fallbackID else { return }
       switch action {
       case .retry: self.retryCommitFallback()
       case .history:
@@ -57,8 +58,10 @@ extension DictationCoordinator {
     hud.viewModel.onErrorClick = { [weak self] card in self?.openFix(card: card) }
 
     let gate = audioGate
+    let tape = recordingTape
     audioRecorder.onPCMChunk = { chunk in
       gate.ingestChunk(chunk)
+      tape.append(chunk)
       DeveloperArchive.shared.current?.appendPCM(chunk)
     }
   }
@@ -119,7 +122,8 @@ extension DictationCoordinator {
 
   /// Sleep, a lock, a closed lid, display sleep or a user switch: nobody is watching the cursor.
   /// Recording stops, what was captured is transcribed and kept as a draft in history, and its
-  /// copyable card stays up for the user's return. Nothing is typed and no audio is kept.
+  /// copyable card stays up for the user's return. Nothing is typed. The audio is kept only when
+  /// it couldn't be recognized, like that of any dictation.
   private func interruptSession() {
     guard isRecordingSessionActive || isProcessing else { return }
     devLog("system", "sleep, lock or user switch during a dictation")
@@ -144,7 +148,7 @@ extension DictationCoordinator {
   }
 
   func handleEscapePressed() {
-    if isRecordingSessionActive || isProcessing || retryCommitTask != nil {
+    if isRecordingSessionActive || isProcessing || retryCommitTask != nil || bubbleRetry != nil {
       devLog("shortcut", "Esc cancels")
       devStopReason("esc")
       if settings.soundFeedbackEnabled { AudioFeedback.playCancel() }
@@ -188,6 +192,9 @@ extension DictationCoordinator {
 
   private func startRecordingSession(_ key: HotKeySpec, pressedAt: TimeInterval) {
     let triggeredByFn = key == .fnSpec
+    // A try the bubble was showing finishes in 听写记录.
+    bubbleRetry = nil
+    keptCard = nil
     sessionStartUptime = ProcessInfo.processInfo.systemUptime
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
@@ -324,13 +331,8 @@ extension DictationCoordinator {
         Task { @MainActor in
           guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
           owner.devRecord?.error(error, step: "recognition")
-          owner.devStopReason("error")
-          if owner.recoverableDraft.isEmpty {
-            owner.diagnostics?.capture(.recognitionFailed, target: owner.sessionTargetBundle)
-            owner.abortWithError(error.localizedDescription, title: L("语音识别失败", "Recognition Failed"), fix: .recognition)
-          } else {
-            owner.stopAndCommitSession()
-          }
+          // What is said from now on stays in the recording; finishing reports this error.
+          owner.recognitionStopped(error)
         }
       }
       if self.isRecordingSessionActive {
@@ -370,13 +372,13 @@ extension DictationCoordinator {
       if let error { self.devRecord?.error(error, step: "connect") } else { self.devRecord?.event("engine_connected") }
       if self.isRecordingSessionActive {
         if let error {
-          self.diagnostics?.capture(.recognitionFailed, target: originalBundle)
-          self.abortWithError(error.localizedDescription, fix: .recognition)
+          // The recording goes on; when it ends, finishing reports this error and keeps it.
+          self.recognitionStopped(error)
         } else if self.audioGate.markReadyAndFlush() {
           self.diagnostics?.record(.voiceReady)
         } else if !self.abortIfSecure() {
           self.diagnostics?.capture(.audioFailed, target: originalBundle)
-          self.abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
+          self.abortKeeping(Self.incompleteRecording)
         }
       }
       return StartSessionOutcome(prep: prep, asr: asr, asrStartError: error)
@@ -438,6 +440,9 @@ extension DictationCoordinator {
   }
 
   func beginRecordingCallbacks(_ id: UUID) {
+    recordingTape.begin()
+    sessionHeardVoice = false
+    recognitionLost = nil
     fragments = nil
     latestPartialText = ""
     latestPartialSeq = 0
@@ -451,7 +456,10 @@ extension DictationCoordinator {
       guard let self, self.sessionToken == id, self.isRecording, !self.abortIfSecure() else { return }
       self.loudestLevel.withLock { $0 = max($0, level) }
       self.hud.updateAudioLevel(level)
-      if level > 0.02 { self.lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime }
+      if level > 0.02 {
+        self.lastVoiceActivityUptime = ProcessInfo.processInfo.systemUptime
+        self.sessionHeardVoice = true
+      }
     }
     // AudioRecorder reports route failures on the main queue after stopping.
     audioRecorder.onDeviceError = { [weak self] message, duration in
@@ -462,19 +470,29 @@ extension DictationCoordinator {
       self.devRecord?.merge("audio", ["duration_ms": duration])
       let draft = self.recoverableDraft
       guard let prep = self.preparedContext, !draft.isEmpty else {
-        self.abortWithError(message, fix: .microphone)
+        self.abortKeeping(message, fix: .microphone)
         return
       }
+      let recording = self.recordingTape.take()
+      let heard = self.sessionHeardVoice
       self.cancelActiveSession(keepingRecord: true)
-      self.saveInterruptedDraft(draft, prep: prep, detail: "device_disconnected", audioDurationMs: duration)
+      self.saveInterruptedDraft(draft, prep: prep, detail: "device_disconnected", audioDurationMs: duration,
+                                recording: heard ? recording : nil)
     }
   }
 
-  private func saveInterruptedDraft(_ text: String, prep: IMKPrepareResult, detail: String, audioDurationMs: Int) {
+  /// A draft that stopped early keeps the recording it came from, when somebody spoke.
+  private func saveInterruptedDraft(_ text: String, prep: IMKPrepareResult, detail: String, audioDurationMs: Int,
+                                    recording: Data?) {
+    let kept = recording.flatMap { $0.isEmpty || audioGate.blockIfSecure() ? nil : $0 }
     saveTranscript(raw: text, final: text, prep: prep, failure: ("incomplete", detail),
       polishError: nil, provider: (settingsAtStart ?? settings).activeASRDisplayName,
       polishMode: .raw, durationMs: Int(Date().timeIntervalSince(sessionStartTime) * 1000),
-      audioDurationMs: audioDurationMs)
+      audioDurationMs: audioDurationMs, recording: kept)
+  }
+
+  static var incompleteRecording: String {
+    L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again.")
   }
 
   func observePreviewLoss() {
@@ -588,6 +606,10 @@ extension DictationCoordinator {
     let stopRes = audioRecorder.stopAndFlushRemaining()
     #endif
     let drained = audioGate.stopAndDrainPreBuffer()
+    recordingTape.append(stopRes.remainingPCM)
+    let recording = recordingTape.take()
+    if stopRes.peakRMS > 0.02 { sessionHeardVoice = true }
+    let heard = sessionHeardVoice
     if abortIfSecure() {
       pendingStartTask?.cancel()
       return
@@ -598,7 +620,10 @@ extension DictationCoordinator {
     if drained.overflow {
       diagnostics?.capture(.audioFailed, target: sessionTargetBundle)
       pendingStartTask?.cancel()
-      abortWithError(L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again."))
+      let prep = preparedContext
+      let message = recognitionLost?.localizedDescription ?? Self.incompleteRecording
+      invalidateSession()
+      failKeeping(message, fix: recognitionLost == nil ? nil : .recognition, prep: prep, recording: recording, heard: heard)
       return
     }
     // A macOS permission dialog can stay open indefinitely. Only wait for
@@ -738,11 +763,13 @@ extension DictationCoordinator {
         guard !self.abortIfSecure() else { return }
         self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         if !draft.isEmpty {
-          self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs)
+          self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs,
+                                    recording: heard ? recording : nil)
         } else {
           let cancelled = error is CancellationError
-          self.showFailure(cancelled ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription,
-                           title: L("语音识别失败", "Recognition Failed"), fix: cancelled ? nil : .recognition)
+          self.failKeeping(cancelled ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription,
+                           title: L("语音识别失败", "Recognition Failed"), fix: cancelled ? nil : .recognition,
+                           prep: prep, recording: recording, heard: heard)
         }
         return
       }
@@ -766,9 +793,11 @@ extension DictationCoordinator {
         }
         self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         if draft.isEmpty {
-          self.showFailure(L("未识别到文字，请重试。", "No speech recognized. Please try again."))
+          self.failKeeping(L("未识别到文字，请重试。", "No speech recognized. Please try again."), prep: prep,
+                           recording: recording, heard: heard)
         } else {
-          self.saveInterruptedDraft(draft, prep: prep, detail: "empty_result", audioDurationMs: stopRes.audioDurationMs)
+          self.saveInterruptedDraft(draft, prep: prep, detail: "empty_result", audioDurationMs: stopRes.audioDurationMs,
+                                    recording: heard ? recording : nil)
         }
         return
       }
@@ -835,7 +864,13 @@ extension DictationCoordinator {
 
   // Invalidate ownership before stopping providers. Cancellation and errors
   // must make exactly the same late callbacks inert, regardless of HUD state.
-  private func invalidateSession() {
+  func invalidateSession() {
+    recordingTape.discard()
+    if let id = bubbleRetry {
+      bubbleRetry = nil
+      retryTasks[id]?.cancel()
+    }
+    keptCard = nil
     fragments = nil
     sessionToken = UUID()
     shortcutSession = .idle
@@ -879,7 +914,7 @@ extension DictationCoordinator {
   enum FailureFix { case microphoneAccess, microphone, recognition }
 
   /// Where each fix lives; nil is the microphone pane of System Settings. Pages move here, not at the failures.
-  private static func page(for fix: FailureFix) -> StudioPage? {
+  static func page(for fix: FailureFix) -> StudioPage? {
     switch fix {
     case .microphoneAccess: nil
     case .microphone, .recognition: .dictation
@@ -888,7 +923,7 @@ extension DictationCoordinator {
 
   /// Every failure card goes through here. The message says what happened and what to do next.
   /// When a setting fixes it, the card names the setting and opens it when clicked.
-  private func showFailure(_ message: String, title: String = L("听写未完成", "Dictation Failed"),
+  func showFailure(_ message: String, title: String = L("听写未完成", "Dictation Failed"),
                            fix: FailureFix? = nil, autoDismissSeconds: TimeInterval = 4.5) {
     devFailed(message, title: title)
     let hint = fix.map { fix in
