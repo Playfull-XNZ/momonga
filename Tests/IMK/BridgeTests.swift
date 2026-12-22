@@ -701,7 +701,8 @@ struct BridgeTests {
     case "secure-held-elsewhere":
       let prepared = try prepare(id)
       precondition(prepared.ok, "prepare while another app holds Secure Input: \(prepared)")
-      precondition(prepared.context == nil, "context while Secure Input is on: \(prepared)")
+      // Secure Input held by another app hides nothing; without a served client it would block.
+      precondition(prepared.context == "前面的字", "context while another app holds Secure Input: \(prepared)")
       let reply = try commit(id, "final")
       precondition(reply.ok && reply.reason == "inserted", "commit while another app holds Secure Input: \(reply)")
       // Without a client served by the input method, the system flag decides.

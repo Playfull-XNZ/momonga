@@ -51,6 +51,16 @@ final class TextBeforeCursor {
     #endif
   }
 
+  /// Secure input. As in the dictation bridge, a flag that was already on when the field became
+  /// active belongs to another app, since macOS never lets an input method serve a secure field;
+  /// a password manager left open must not switch this off all day. Once it goes off, the flag decides.
+  private var secureElsewhere = false
+  var secure: Bool {
+    let on = Self.isSecure
+    if !on { secureElsewhere = false }
+    return on && !secureElsewhere
+  }
+
   init() {
     bump()
     // A click can move the cursor anywhere. Mouse-down needs no permission to observe, and
@@ -67,6 +77,7 @@ final class TextBeforeCursor {
   /// A field became active, or the controller got a new client: start over and ask the app.
   func activated(_ owner: SquirrelInputController) {
     self.owner = owner
+    secureElsewhere = Self.isSecure
     readable = true
     answered = false
     forget()
@@ -91,7 +102,7 @@ final class TextBeforeCursor {
     guard owner === self.owner, !handled else { return }
     touch()
     expected = nil
-    if Self.isSecure { forget(); return }
+    if secure { forget(); return }
     let modifiers = event.modifierFlags.intersection([.command, .control, .option])
     let shift = event.modifierFlags.contains(.shift)
     switch Int(event.keyCode) {
@@ -127,7 +138,7 @@ final class TextBeforeCursor {
     guard owner === self.owner else { return }
     events &+= 1
     touch()
-    guard intact, !Self.isSecure else { forget(); return }
+    guard intact, !secure else { forget(); return }
     append(inserted)
     expected = inserted
     scheduleRead()
@@ -142,7 +153,7 @@ final class TextBeforeCursor {
   /// The text for this controller's field, empty when there is none or it is not this field's.
   func current(for owner: SquirrelInputController) -> (version: UInt64, text: String) {
     guard owner === self.owner else { return (0, "") }
-    if !text.isEmpty && (Self.isSecure || idle) { forget() }
+    if !text.isEmpty && (secure || idle) { forget() }
     return (version, text)
   }
 
@@ -201,7 +212,7 @@ final class TextBeforeCursor {
   }
 
   private func read(_ mark: UInt64) {
-    guard mark == events, !inKey, readable, let owner, !Self.isSecure else { return }
+    guard mark == events, !inKey, readable, let owner, !secure else { return }
     switch owner.readTextBeforeCursor(limit: Self.limit * 2) {
     case .busy:
       return

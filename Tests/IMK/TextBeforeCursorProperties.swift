@@ -213,22 +213,29 @@ extension SquirrelInputController {
     precondition(c.kept.isEmpty)
     context.idleLimit = 60
 
-    // Secure input before, during and after: nothing read, nothing kept, cleared at once.
+    // Secure input already on when the field became active belongs to another app (a password
+    // manager left open): it changes nothing.
     IMKTestEnvironment.secure = true
     var asked = 0
     (d, c) = field("密码框旁边的字")
-    d.field.hook = { if $0 == "readback" || $0 == "selected" { asked += 1 } }
     settle()
+    precondition(c.kept == "密码框旁边的字")
+    c.commitWord(d)
+    precondition(c.kept == "密码框旁边的字一")
+    // Once it went off, it decides: on again, nothing read, nothing kept, cleared at once.
+    IMKTestEnvironment.secure = false
+    precondition(!c.kept.isEmpty)
+    IMKTestEnvironment.secure = true
+    precondition(c.kept.isEmpty && context.text.isEmpty)
+    d.field.hook = { if $0 == "readback" || $0 == "selected" { asked += 1 } }
+    context.clicked(); settle()
     c.commitWord(d); settle()
     precondition(c.kept.isEmpty && asked == 0)
     IMKTestEnvironment.secure = false
     c.commitWord(d)
     precondition(c.kept == "一")
     settle()
-    precondition(c.kept == "密码框旁边的字一一" && asked > 0)
-    IMKTestEnvironment.secure = true
-    precondition(c.kept.isEmpty && context.text.isEmpty)
-    IMKTestEnvironment.secure = false
+    precondition(c.kept == "密码框旁边的字一一一" && asked > 0)
     c.commitWord(d)
     IMKTestEnvironment.secure = true
     sharedRimeAPI.set_option(c.session, "ascii_mode", true)
