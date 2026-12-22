@@ -140,15 +140,15 @@ enum CorrectedWordsTests {
     let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: base), testBridge: bridge, testStore: store)
     owner.correctedWords.clear()
     reply.corrections = [piece("克劳德", "Claude", "问", "吧")]
-    _ = await bridge.prepare(switchNow: false)
+    _ = await bridge.prepare(switchNow: false, switchBack: false)
     for _ in 0..<200 where owner.correctedWords.words.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
     precondition(owner.correctedWords.words.map(\.word) == ["Claude"] && FileManager.default.fileExists(atPath: file.path))
     // Too many pieces, or a failed reply: nothing.
     reply.corrections = Array(repeating: piece("克劳德", "Kimi"), count: IMKCorrection.limit + 1)
-    _ = await bridge.prepare(switchNow: false)
+    _ = await bridge.prepare(switchNow: false, switchBack: false)
     reply = .failure("no_client")
     reply.corrections = [piece("克劳德", "Kimi")]
-    _ = await bridge.prepare(switchNow: false)
+    _ = await bridge.prepare(switchNow: false, switchBack: false)
     try await Task.sleep(for: .milliseconds(100))
     precondition(owner.correctedWords.words.map(\.word) == ["Claude"])
 
@@ -163,7 +163,7 @@ enum CorrectedWordsTests {
     owner.updateSettings { $0.persistHistoryToDisk = false }
     reply = IMKReply()
     reply.corrections = [piece("后", "候", "", "选")]
-    _ = await bridge.prepare(switchNow: false)
+    _ = await bridge.prepare(switchNow: false, switchBack: false)
     try await Task.sleep(for: .milliseconds(100))
     precondition(!FileManager.default.fileExists(atPath: file.path))
     owner.updateSettings { $0.persistHistoryToDisk = true }
