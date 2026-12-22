@@ -10,6 +10,10 @@ struct WanxiangInstall: Sendable {
   static let schemaDigest = "sha256:505f97a4cf66fc53a309c94107e76cec276492d0539b81f5ae189421d842b6de"
   static let grammarDigest = "sha256:8faf066988a00fdd31e0d80f231e0b8db8ea78f3412b3214c700fd3ebb53af0e"
   static let grammarName = "wanxiang-lts-zh-hans.gram"
+  /// The grammar is pinned like the base: GitHub's LTS release has since replaced this file, and
+  /// ModelScope keeps these exact bytes.
+  static let grammarURL = URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(grammarName)")!
+  static let grammarSize: Int64 = 383_924_268
   private static let schemaReceipt = ".momonga-wanxiang-files.json"
   private static let versionFile = ".momonga-wanxiang-version.txt"
   private static let coreFiles = ["wanxiang.schema.yaml", "wanxiang.dict.yaml"]
@@ -109,9 +113,9 @@ struct WanxiangInstall: Sendable {
       }
       hasSchema = true
     case .wanxiangGrammar:
-      guard asset.digest == Self.grammarDigest, let date = asset.updatedAt else { throw invalid }
+      guard asset.digest == Self.grammarDigest else { throw invalid }
       files[Self.grammarName] = download
-      grammarDate = date
+      grammarDate = asset.updatedAt ?? Date()
     case .icePinyin:
       let ice = try IcePinyin.prepare(archive: download, at: dir)
       guard files.keys.allSatisfy({ ice[$0] == nil }) else { throw invalid }

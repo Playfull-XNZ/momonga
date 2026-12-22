@@ -152,7 +152,7 @@ extension QwenLocalModelManager {
         manager.activeInstallRunID = old
         manager.installProgress = nil
         let operation = Task { @MainActor in
-          try await manager.downloadModel(model, modelID: id, runID: old) { _, destination, size, progress in
+          try await manager.downloadModel(model, modelID: id, runID: old) { _, destination, size, _, progress in
             precondition(destination.deletingLastPathComponent().path == oldStage.path && size == 3)
             try Data("new".utf8).write(to: destination)
             try LocalASRRuntime.privateDirectory(freshStage)
@@ -173,7 +173,7 @@ extension QwenLocalModelManager {
       // Foreign content can arrive while an otherwise valid repair is downloading.
       let protected = target.appendingPathComponent("README.md/keep")
       do {
-        try await manager.downloadModel(model, modelID: id, runID: fresh) { _, destination, _, _ in
+        try await manager.downloadModel(model, modelID: id, runID: fresh) { _, destination, _, _, _ in
           try Data("new".utf8).write(to: destination)
           try fm.createDirectory(at: protected.deletingLastPathComponent(), withIntermediateDirectories: true)
           try Data("keep".utf8).write(to: protected)
@@ -184,7 +184,7 @@ extension QwenLocalModelManager {
         precondition(!fm.fileExists(atPath: freshStage.path))
       }
       try fm.removeItem(at: protected.deletingLastPathComponent())
-      try await manager.downloadModel(model, modelID: id, runID: fresh) { _, destination, _, _ in
+      try await manager.downloadModel(model, modelID: id, runID: fresh) { _, destination, _, _, _ in
         try Data("new".utf8).write(to: destination)
       }
       precondition(model.state(in: target, runtimeReady: true) == .ready && manager.installProgress == 1)
@@ -201,6 +201,127 @@ extension QwenLocalModelManager {
       precondition(!fm.fileExists(atPath: oldStage.path) && !fm.fileExists(atPath: target.path))
     }
     print("Install generation, cancellation, staging cleanup and uninstall isolation passed")
+  }
+
+  /// V2-DL-1..3: one file from several sources, ModelScope first (`Download.file`), against the
+  /// loopback server. A source that fails in any way hands over; only the pinned bytes are kept.
+  static func checkSources(root: URL, port: Int, body: Data) async throws {
+    let fm = FileManager.default
+    let sample = root.appendingPathComponent("sources-body")
+    try body.write(to: sample)
+    let digest = try UpdateArchive.sha256(sample)
+    let size = Int64(body.count)
+    func source(_ path: String) -> URL { URL(string: "http://127.0.0.1:\(port)/\(path)")! }
+    let fetch: Download.Fetch = { url, destination, size, giveUp, progress in
+      try await StreamingFileDownloader(expectedSize: size, slowerThan: giveUp?.below, slowWindow: 0.5)
+        .download(from: url, to: destination, keep: true, onProgress: progress)
+    }
+    var count = 0
+    func get(_ paths: [String], keep: Bool = false, name: String? = nil) async -> (Result<Int, Error>, TimeInterval) {
+      count += 1
+      let destination = root.appendingPathComponent(name ?? "sources-\(count)")
+      let started = Date()
+      do {
+        let used = try await Download.file(from: paths.map(source), to: destination, size: size, digest: digest,
+                                           keep: keep, comparedFrom: 0, fetch: fetch)
+        precondition((try? Data(contentsOf: destination)) == body, "Kept other bytes")
+        precondition(!fm.fileExists(atPath: destination.path + ".part"), "Partial file left behind")
+        return (.success(used), Date().timeIntervalSince(started))
+      } catch {
+        precondition(!fm.fileExists(atPath: destination.path), "Kept a file that failed")
+        precondition(keep || !fm.fileExists(atPath: destination.path + ".part"), "Partial file left behind")
+        return (.failure(error), Date().timeIntervalSince(started))
+      }
+    }
+    guard case .success(0) = await get(["src-ok", "src-error"]).0 else { fatalError("First source not used") }
+    // 404, 500, a short answer, other bytes, a trickle, a redirect to an untrusted host: the next
+    // source delivers. The short answer and the trickle are continued, not started again.
+    for first in ["missing", "src-error", "src-short", "src-wrong", "slow", "src-redirect"] {
+      guard case .success(1) = await get([first, "src-ok"]).0 else { fatalError("\(first): the next source wasn't asked") }
+    }
+    // A connection that is gone for good after half the file: the next source continues it.
+    guard case .success(1) = await get(["src-cut", "src-ranged"]).0 else { fatalError("Not continued from the next source") }
+    // A wrong half never stays: the joined file fails its check and that source starts from zero.
+    guard case .success(1) = await get(["src-wrong-cut", "src-ok"]).0 else { fatalError("Wrong half kept") }
+    // No first byte for about 10 s: the next source.
+    let (hung, waited) = await get(["src-hang", "src-ok"])
+    guard case .success(1) = hung, waited >= 9, waited < 16 else { fatalError("A source without a first byte kept waiting (\(waited) s)") }
+    // Both fail; wrong bytes from both are never kept.
+    guard case .failure = await get(["src-error", "missing"]).0 else { fatalError("Both failing sources accepted") }
+    guard case .failure(let wrong) = await get(["src-wrong", "src-wrong"]).0,
+          wrong.localizedDescription == Download.invalid.localizedDescription else { fatalError("Wrong bytes accepted") }
+    // With `keep`, a failed download keeps what it has, and the next call continues it elsewhere.
+    guard case .failure = await get(["src-cut", "src-error"], keep: true, name: "kept").0,
+          (try? fm.attributesOfItem(atPath: root.appendingPathComponent("kept.part").path))?[.size] as? Int64 == size / 2
+    else { fatalError("Kept partial file lost") }
+    guard case .success(0) = await get(["src-ranged"], keep: true, name: "kept").0 else { fatalError("Kept partial file not continued") }
+    // A cut connection continues from the same source, with or without a promised length.
+    for cutting in ["src-cutting", "src-cutting-nolength"] {
+      guard case .success(0) = await get([cutting, "src-error"]).0 else { fatalError("\(cutting) not continued from the same source") }
+    }
+    // Slow sources: the next one has to beat the first; if none does, the fastest finishes the
+    // file without switching again. What arrived is always continued.
+    var tried: [String] = []
+    var windows: [TimeInterval?] = []
+    let recording: Download.Fetch = { url, destination, size, slow, progress in
+      tried.append(url.lastPathComponent)
+      windows.append(slow?.after)
+      try await fetch(url, destination, size, slow, progress)
+    }
+    func slow(_ paths: [String]) async throws -> Int {
+      tried = []
+      windows = []
+      count += 1
+      let destination = root.appendingPathComponent("slow-\(count)")
+      let used = try await Download.file(from: paths.map(source), to: destination, size: size, digest: digest,
+                                         comparedFrom: 0, fetch: recording)
+      precondition((try? Data(contentsOf: destination)) == body)
+      return used
+    }
+    let used330 = try await slow(["src-crawl", "src-crawl-slower"])
+    precondition(used330 == 0 && tried == ["src-crawl", "src-crawl-slower", "src-crawl"], "\(tried)")
+    precondition(windows == [10, 5, nil], "\(windows)")
+    let used331 = try await slow(["src-crawl-slower", "src-crawl"])
+    precondition(used331 == 1 && tried == ["src-crawl-slower", "src-crawl"], "\(tried)")
+    let used271 = try await slow(["src-crawl", "src-ranged"])
+    precondition(used271 == 1 && tried == ["src-crawl", "src-ranged"], "\(tried)")
+    let used260 = try await slow(["src-crawl", "src-error"])
+    precondition(used260 == 0 && tried == ["src-crawl", "src-error", "src-crawl"], "\(tried)")
+    // A small file never switches for slowness.
+    let small = body.prefix(4000)
+    try small.write(to: sample)
+    let smallDigest = try UpdateArchive.sha256(sample)
+    windows = []
+    try await Download.file(from: [source("slow-small"), source("src-ok")], to: root.appendingPathComponent("small"),
+                            size: 4000, digest: smallDigest, fetch: recording)
+    precondition(windows == [nil], "\(windows)")
+    // A length that isn't the pinned size is stopped before its body arrives.
+    let refused = Date()
+    guard case .success(1) = await get(["src-smaller-slow", "src-ok"]).0, Date().timeIntervalSince(refused) < 2 else {
+      fatalError("A file of another size was downloaded first")
+    }
+    // Offline, the first failure is the answer: the next source isn't asked.
+    var asked = 0
+    do {
+      try await Download.file(from: [source("src-ok"), source("src-ok")], to: root.appendingPathComponent("offline"),
+                              size: size, digest: digest) { _, _, _, _, _ in
+        asked += 1
+        throw URLError(.notConnectedToInternet)
+      }
+      fatalError("Offline download succeeded")
+    } catch let error as URLError {
+      precondition(error.code == .notConnectedToInternet && asked == 1)
+    }
+    // A release list is small: a longer answer, said or not, is refused, and so is a redirect.
+    for path in ["src-huge", "src-endless", "src-redirect"] {
+      do {
+        _ = try await Download.data(from: source(path), limit: 64 << 10, trusted: StreamingFileDownloader.https)
+        fatalError("\(path) accepted")
+      } catch let error as NSError where error.localizedDescription == Download.invalid.localizedDescription {}
+    }
+    let listed = try await Download.data(from: source("src-ok"), limit: 2 << 20, trusted: StreamingFileDownloader.https)
+    precondition(listed == body)
+    print("Downloads continue cut connections, go to the next source on 404, 500, short, wrong, slow, silent or redirected answers, keep the fastest of slow sources, continue across sources and keep only pinned bytes")
   }
 
   static func checkDownloads(root: URL, python: String) async throws {
@@ -237,16 +358,18 @@ extension QwenLocalModelManager {
           Date().timeIntervalSince(started) < 10 else { fatalError("Unreachable source kept retrying") }
     guard case .failure(let missing) = await fetch("missing"), (missing as NSError).code == 404 else { fatalError("404 accepted") }
     guard case .failure(let big) = await fetch("oversize"),
-          big.localizedDescription == LocalASRRuntime.invalid.localizedDescription else { fatalError("Oversized file accepted") }
+          big.localizedDescription == Download.invalid.localizedDescription else { fatalError("Oversized file accepted") }
     // Only a source with a mirror gives up on a slow connection.
     guard case .failure(let slow) = await fetch("slow", giveUpWhenSlow: true),
-          slow.localizedDescription == StreamingFileDownloader.tooSlow.localizedDescription else { fatalError("Slow source kept") }
+          slow is StreamingFileDownloader.TooSlow else { fatalError("Slow source kept") }
     guard case .success(let small) = await fetch("slow-small", size: 4000), small == body.prefix(4000) else {
       fatalError("Slow source without a mirror was dropped")
     }
 
-    // Hugging Face fails: this file and the rest come from ModelScope. If the mirror fails too, the
-    // message names both and nothing is left behind.
+    try await checkSources(root: root, port: port, body: body)
+
+    // V2-DL-4: ModelScope comes first. When it fails, this file and the rest come from Hugging
+    // Face; when both fail, the message names both and nothing is left behind.
     try LocalASRRuntime.privateDirectory(root.appendingPathComponent("mirror"))
     let manager = QwenLocalModelManager(testRoot: root.appendingPathComponent("mirror"))
     try LocalASRRuntime.privateDirectory(manager.rootDir)
@@ -257,27 +380,31 @@ extension QwenLocalModelManager {
     let model = LocalASRModel(revision: String(repeating: "b", count: 40),
                               files: ["config.json", "model.safetensors"].map { .init(path: $0, size: 3, sha256: digest) })
     let id = QwenModelOption.catalog[0].id
-    for mirrorWorks in [false, true] {
+    let ms = "www.modelscope.cn", hf = "huggingface.co"
+    // Files this small never switch sources for slowness.
+    for (working, expected, giveUp) in [([String](), [ms, hf], [false, false]), ([hf], [ms, hf, hf], [false, false, false]),
+                                        ([ms, hf], [ms, ms], [false, false])] {
       var requested: [URL] = []
+      var impatient: [Bool] = []
       let run = UUID()
       manager.activeInstallRunID = run
       do {
-        try await manager.downloadModel(model, modelID: id, runID: run) { url, destination, _, _ in
+        try await manager.downloadModel(model, modelID: id, runID: run) { url, destination, _, giveUp, _ in
           requested.append(url)
-          if url.host == "huggingface.co" { throw URLError(.cannotConnectToHost) }
-          if !mirrorWorks { throw URLError(.timedOut) }
+          impatient.append(giveUp != nil)
+          guard working.contains(url.host ?? "") else { throw URLError(.timedOut) }
           try Data("new".utf8).write(to: destination)
         }
-        precondition(mirrorWorks)
+        precondition(!working.isEmpty)
       } catch {
-        precondition(!mirrorWorks && error.localizedDescription == LocalASRRuntime.unreachable.localizedDescription)
+        precondition(working.isEmpty && error.localizedDescription == LocalASRRuntime.unreachable.localizedDescription)
       }
-      let hosts = requested.map { $0.host ?? "" }
-      precondition(hosts == (mirrorWorks ? ["huggingface.co", "www.modelscope.cn", "www.modelscope.cn"]
-                                         : ["huggingface.co", "www.modelscope.cn"]))
-      precondition(requested[1].path == "/models/\(id)/resolve/master/config.json")
-      precondition(model.state(in: manager.modelDir(for: id), runtimeReady: true) == (mirrorWorks ? .ready : .missing))
+      precondition(requested.map { $0.host ?? "" } == expected)
+      precondition(impatient == giveUp)
+      precondition(requested[0].path == "/models/\(id)/resolve/master/config.json")
+      precondition(model.state(in: manager.modelDir(for: id), runtimeReady: true) == (working.isEmpty ? .missing : .ready))
       precondition(!fm.fileExists(atPath: manager.stagingDir(for: id, runID: run).path))
+      try? fm.removeItem(at: manager.modelDir(for: id))
     }
 
     // Staging folders from an install that quitting interrupted are removed at the next launch.
