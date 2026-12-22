@@ -403,7 +403,8 @@ final class WanxiangUpdateManager: ObservableObject {
       case .momongaApp:
         return .release(try await AppUpdate.fetchLatest())
       case .wanxiangDicts:
-        return .asset(try await Self.nightlyAsset())
+        // Only GitHub lists them, and it can trickle: the check doesn't wait longer than this.
+        return .asset(try await Download.within(15) { try await Self.nightlyAsset() })
       case .wanxiangSchema:
         return .asset(Self.wanxiangBase)
       case .wanxiangGrammar:
