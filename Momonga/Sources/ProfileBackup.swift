@@ -301,7 +301,11 @@ extension RimeConfigManager {
               var reconciled = (try? PinyinScheme.configuringGrammar(in: raw, installed: hasGrammar)) ?? raw
               // Spelling rules saved with another 万象 release follow the one installed here.
               reconciled = (try? PinyinSpelling.recomposingWanxiang(reconciled, algebra: self.wanxiangAlgebra())) ?? reconciled
+              // A backup from before Momonga's filter lists it; `commit` writes the filter with it.
+              reconciled = (try? RimeDefaults.listingFilter(in: reconciled)) ?? reconciled
               files[self.rimeDir.appendingPathComponent(name)] = Data(reconciled.utf8)
+            } else if name == "luna_pinyin_simp.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
+              files[self.rimeDir.appendingPathComponent(name)] = Data(((try? RimeDefaults.listingFilter(in: raw)) ?? raw).utf8)
             } else {
               files[self.rimeDir.appendingPathComponent(name)] = try Data(contentsOf: src)
             }

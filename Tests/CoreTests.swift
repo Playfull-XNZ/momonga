@@ -1062,6 +1062,10 @@ unrelated:
     let savedLook = CandidateAppearance(capsulePlacement: "below", capsuleWidth: 340, fontPoint: 17)
     let currentLook = CandidateAppearance(capsuleWidth: 462, fontPoint: 23)
     precondition(manager.saveAppearance(savedLook))
+    // V2-REV-7: both 词库 files as a backup from before Momonga's filter holds them.
+    let older = "patch:\n  menu/page_size: 7\n"
+    let restoredCustoms = ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"].map { home.appendingPathComponent("Library/Rime/" + $0) }
+    for url in restoredCustoms { try Data(older.utf8).write(to: url) }
     _ = try manager.exportBackup(to: archive).get()
     let check = home.appendingPathComponent("verify")
     try UpdateArchive.extractBackup(archive, to: check, allowedPaths: RimeConfigManager.backupPaths)
@@ -1087,6 +1091,11 @@ unrelated:
     precondition(manager.loadSnapshot().appearance == currentLook)
     let result = try await manager.restoreBackup(preview).get()
     precondition(manager.loadSnapshot().appearance == savedLook)
+    for url in restoredCustoms {
+      let text = try String(contentsOf: url, encoding: .utf8)
+      precondition(MomongaFilter.listed(in: text) && text.contains("menu/page_size: 7"), "restored \(url.lastPathComponent) without the filter")
+    }
+    precondition((try? String(contentsOf: home.appendingPathComponent("Library/Rime/" + MomongaFilter.path), encoding: .utf8)) == MomongaFilter.source)
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
