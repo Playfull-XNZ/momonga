@@ -445,8 +445,11 @@ final class WanxiangUpdateManager: ObservableObject {
     // after a partial check. Only successful components advance their dates.
     var dates = meta.lastSuccess ?? [:]
     let now = Date()
+    // 万象's daily dictionaries are checked on GitHub. When it can't be reached, the daily check
+    // says so only if they update by themselves; checking by hand always says so.
+    let quiet: Set<CloudUpdateKind> = silent && settingsProvider?().autoUpdateWanxiangDicts != true ? [.wanxiangDicts] : []
     failedChecks = targets.filter { kind in
-      if case .failed = results[kind] { return true }
+      if case .failed = results[kind] { return !quiet.contains(kind) }
       dates[kind.rawValue] = now
       return false
     }
