@@ -576,17 +576,20 @@ extension SquirrelDictationBridge {
             bridge.activationTimer?.perform()
           }
           let delivered = event == .same || event == .replacement
+          // A commit's field activated and taken back before any insert gets the text at the deactivation.
+          let atDeactivation = event == .withdrawn && !inline
           precondition(result.ok == (!inline || delivered))
           if result.ok {
             result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) {
               bridge.activationTimer?.perform()
             }
           }
-          let expected = delivered ? "inserted" : event == .secure ? "secure_input" : "focus_changed"
+          let expected = atDeactivation ? "inserted_unverified" : delivered ? "inserted"
+            : event == .secure ? "secure_input" : "focus_changed"
           precondition(field.hook == nil && bridge.session == nil && !commit(id).ok)
           precondition(field.marks.isEmpty && other.marks.isEmpty)
-          if result.ok != delivered || result.reason != expected ||
-             field.inserts != (event == .same ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
+          if result.ok != (delivered || atDeactivation) || result.reason != expected ||
+             field.inserts != (event == .same || atDeactivation ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
             caretFailures.append("\(host) \(query) inline=\(inline) \(event) \(result.reason) \(result.reasonDetail ?? "-")")
           }
           let manual = event == .switched || event == .beforeNotification
@@ -1194,11 +1197,17 @@ extension SquirrelDictationBridge {
     // After a switch from another input source, macOS often hands 小飞鼠 the field for a moment
     // (test MacBook: activate, 0–13 ms, deactivate). The text goes in at that deactivation when
     // every check of the ordinary path holds, with one insert call, never into another client.
+    // Measured on 2.0.9: macOS sometimes holds the activation 35–51 ms, past the 28 ms settle wait,
+    // while the ordinary path is still on its way to insertText. `late` takes the field back at
+    // that time while the range read is slow; `during` takes it back at one step of the ordinary path.
     enum Hand: Equatable {
       case brief(TimeInterval), none, held, twoActivations, otherApp, secure, sourceChanged, leftApp, newerRequest, replyLost
+      case late(TimeInterval), during(String)
     }
     let hands: [Hand] = [.brief(0.0003), .brief(0.0015), .brief(0.005), .none, .held, .twoActivations, .otherApp,
-                         .secure, .sourceChanged, .leftApp, .newerRequest, .replyLost]
+                         .secure, .sourceChanged, .leftApp, .newerRequest, .replyLost,
+                         .late(0.027), .late(0.028), .late(0.029), .late(0.035), .late(0.050),
+                         .during("acquiring"), .during("selected"), .during("write"), .during("insert")]
     for back in [false, true] {
       for hand in hands {
         reset()
@@ -1229,10 +1238,40 @@ extension SquirrelDictationBridge {
           lostPeer = lost[1]
         }
         var newer: [IMKReply] = []
+        var activated = 0.0, armed = false, fired = false
+        func takeBack() {
+          guard !fired else { return }
+          fired = true
+          ctrl.deactivateServer(field)
+        }
+        if case .late = hand {
+          // A synchronous read that waits for the app, during which IMK delivers its messages.
+          field.hook = { event in
+            guard event == "selected", activated > 0 else { return }
+            while ProcessInfo.processInfo.systemUptime < activated + 0.060 {
+              RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
+            }
+          }
+        }
+        if case .during(let step) = hand {
+          bridge.testStep = { name in
+            if name == step && (step == "acquiring" || step == "write") { takeBack() }
+          }
+          field.hook = { event in
+            if event == step && (step == "insert" || armed) { takeBack() }
+          }
+        }
+        defer { bridge.testStep = nil; field.hook = nil }
         IMKTestEnvironment.activate = {
           switch hand {
           case .none: return
-          case .held: ctrl.activateServer(field); return
+          case .held, .during: ctrl.activateServer(field); return
+          case .late(let after):
+            ctrl.activateServer(field)
+            activated = ProcessInfo.processInfo.systemUptime
+            let timer = Timer(timeInterval: after, repeats: false) { _ in takeBack() }
+            RunLoop.main.add(timer, forMode: .common)
+            return
           case .twoActivations:
             // An outer view first, then the editor; only the activation being settled can take the text.
             outerCtrl.activateServer(outer)
@@ -1258,25 +1297,38 @@ extension SquirrelDictationBridge {
         bridge.testInjectRequest(IMKRequest(operation: .commit, session: id, text: "固定短句"), socket: commitSocket) {
           replies.append($0)
         }
-        // The ordinary path: the activation wait runs out, or the held activation settles.
-        bridge.activationTimer?.perform()
+        // The commit's first range read is the ordinary path's.
+        armed = true
+        // The ordinary path: the activation wait runs out, or the held activation settles. A late
+        // deactivation keeps the real settle wait.
+        if case .late = hand {} else { bridge.activationTimer?.perform() }
         let deadline = Date().addingTimeInterval(2)
         while (hand == .replyLost ? bridge.session != nil : replies.isEmpty || bridge.pendingRestore != nil),
               Date() < deadline {
           RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
         var writes = hand == .held || hand == .twoActivations
-        if case .brief = hand { writes = true }
+        switch hand {
+        case .brief, .late, .during: writes = true
+        default: break
+        }
         precondition(field.inserts == (writes ? ["固定短句"] : []) && outer.inserts.isEmpty,
                      "\(hand), back \(back): \(field.inserts) \(outer.inserts) \(replies)")
+        // Taken back during the ordinary insertText: written once; the answer may only be honest.
+        let duringInsert = hand == .during("insert")
         if hand == .replyLost {
           precondition(replies.isEmpty && bridge.session == nil)
         } else {
-          precondition(replies.count == 1 && replies[0].ok == writes, "\(hand), back \(back): \(replies)")
+          precondition(replies.count == 1 && (replies[0].ok == writes || duringInsert && replies[0].reason == "insert_unconfirmed"),
+                       "\(hand), back \(back): \(replies)")
         }
+        if case .during = hand { precondition(fired, "\(hand): never taken back") }
+        if case .late = hand { precondition(fired, "\(hand): never taken back") }
         if writes {
           // Nothing confirms a write into a client macOS took back.
-          precondition(replies[0].reason == (hand == .held ? "inserted" : "inserted_unverified"), "\(hand): \(replies[0])")
+          let expected = hand == .held ? ["inserted"]
+            : duringInsert ? ["inserted", "inserted_unverified", "insert_unconfirmed"] : ["inserted_unverified"]
+          precondition(expected.contains(replies[0].reason), "\(hand), back \(back): \(replies[0])")
           precondition(IMKTestEnvironment.currentSource == (back ? Self.abcID : Self.squirrelHansID),
                        "\(hand), back \(back): ended on \(IMKTestEnvironment.currentSource)")
         }
