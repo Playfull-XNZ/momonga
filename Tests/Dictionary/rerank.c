@@ -13,8 +13,16 @@
 //   jintian#1   types, prints, and picks candidate 1, which the user dictionary learns
 //   @text       sets the text before the cursor (property lm_rerank_context)
 //   ~100        waits 100 ms
+//   ^           closes the session and opens a new one, as when an app quits and another starts
 static RimeApi *api;
 static RimeSessionId session;
+
+static int open_session(const char *schema) {
+  session = api->create_session();
+  if (!session || !api->select_schema(session, schema)) return 0;
+  api->set_option(session, "ascii_mode", False);
+  return 1;
+}
 
 static int show(const char *argument) {
   char input[128];
@@ -59,12 +67,11 @@ int main(int argc, char **argv) {
   api->setup(&traits);
   api->deployer_initialize(&traits);
   api->initialize(&traits);
-  session = api->deploy() ? api->create_session() : 0;
-  int ok = session && api->select_schema(session, argv[1]);
-  if (ok) api->set_option(session, "ascii_mode", False);
+  int ok = api->deploy() && open_session(argv[1]);
   for (int i = 2; ok && i < argc; ++i) {
     if (argv[i][0] == '@') api->set_property(session, "lm_rerank_context", argv[i] + 1);
     else if (argv[i][0] == '~') usleep((useconds_t)atoi(argv[i] + 1) * 1000);
+    else if (argv[i][0] == '^') ok = api->destroy_session(session) && open_session(argv[1]);
     else ok = show(argv[i]);
   }
   if (!ok) fprintf(stderr, "Rerank probe failed in %s\n", argv[1]);

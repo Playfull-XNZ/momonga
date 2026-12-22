@@ -41,6 +41,8 @@
 #include <rime_api.h>
 
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -84,6 +86,7 @@ constexpr int kBatch = 32;            // nodes per run of the model, which bound
 constexpr double kBudgetMs = 15;
 constexpr int kThreads = 4;
 constexpr size_t kOthersBefore = 4;   // whole-input candidates of other kinds before the sentences
+constexpr int64_t kKeepSeconds = 60;  // the model stays this long after the last session's filter
 // nova-model release v1, gpt2.gguf.
 constexpr off_t kModelSize = 116198144;
 constexpr char kModelSha256[] = "b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3";
@@ -120,13 +123,15 @@ struct Model {
   std::unordered_map<uint64_t, int> prefixes;  // (parent node, token) -> node
 };
 
-// One model per process, shared by every session and loaded while a filter exists.
+// One model per process, shared by every session: loaded with the first filter, kept until a
+// minute after the last.
 struct State {
   std::mutex lock;  // held only briefly, never while the model runs
   std::shared_ptr<Model> model;
   string file;      // path, size and time of the model file that `model` or `failed` is for
   bool loading = false, failed = false;
   int filters = 0;
+  uintptr_t idle = 0;  // how often `filters` fell to 0, so that a late release can tell
   vector<int> wanted;  // the context the background thread runs next
   bool running = false;
 };
@@ -134,6 +139,13 @@ struct State {
 static State& state() {
   static State* s = new State;  // never destroyed: a background thread may outlive exit
   return *s;
+}
+
+static void release_if_idle(void* idle) {
+  std::lock_guard<std::mutex> lock(state().lock);
+  if (state().filters > 0 || state().idle != reinterpret_cast<uintptr_t>(idle)) return;
+  state().model.reset();  // freed when a background thread lets go of it too
+  state().file.clear();
 }
 
 // The pinned model only: a damaged file would crash ggml, which trusts the sizes inside it.
@@ -295,10 +307,12 @@ class LmRerankFilter : public rime::Filter {
   ~LmRerankFilter() override {
     notifier_.disconnect();
     std::lock_guard<std::mutex> lock(state().lock);
-    if (--state().filters == 0) {
-      state().model.reset();  // freed when a background thread lets go of it too
-      state().file.clear();
-    }
+    // Sessions come and go, and a redeploy replaces them all: the model goes only when 长句增强
+    // has been gone for a while.
+    if (--state().filters == 0)
+      dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, kKeepSeconds * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                       reinterpret_cast<void*>(++state().idle), release_if_idle);
   }
 
   bool AppliesToSegment(rime::Segment* segment) override {
@@ -513,6 +527,10 @@ class LmRerankFilter : public rime::Filter {
 }  // namespace lm_rerank
 
 static void rime_lm_rerank_initialize() {
+  // librime unloads its plugins at exit, when a thread or timer of this one may still run.
+  Dl_info info;
+  if (dladdr(reinterpret_cast<void*>(&rime_lm_rerank_initialize), &info))
+    dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
   rime::Registry::instance().Register("lm_rerank_filter", new rime::Component<lm_rerank::LmRerankFilter>);
 }
 

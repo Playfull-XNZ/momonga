@@ -152,11 +152,12 @@ expect "Contexts" "$(sed -n 's/.* ctx=\([0-9]*\) .*/\1/p' <<< "$context" | tr '\
 echo "Context: none, the last 50 characters, none"
 
 # In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
-# then the model's choice comes.
+# then the model's choice comes. A new session finds the model still there.
 root async "$model"
 waits=()
 for _ in {1..50}; do waits+=('~100' '!jintiantianqihenhao'); done
-async="$(ASYNC=1 probe async jintiantianqihenhao "${waits[@]}")"
+async="$(ASYNC=1 probe async jintiantianqihenhao "${waits[@]}" '^' '!jintiantianqihenhao')"
+[[ "$(tail -1 <<< "$async" | cut -f3)" == *" items=16 "* ]] || { echo "A new session waits for the model again" >&2; exit 1; }
 expect "Before the model" "$(head -1 <<< "$async" | cut -f2)" "$first_today"
 # A request may also find the model busy with the context, which is librime's first too.
 steps="$(cut -f3 <<< "$async" | sed 's/^ms=[0-9.]* //; s/^items=.*/scored/' | grep -v busy | uniq | tr '\n' ' ')"
