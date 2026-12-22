@@ -683,7 +683,10 @@ enum CoreTests {
     _ = try batch.commit(&undo, manager: manager)
     precondition(FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("managed.bin").path))
     precondition(FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("managed.ocd2").path))
+    // V2-REV-9: the filter goes with 万象 when only 万象's own file, which stays, listed it.
+    try Data(MomongaFilter.source.utf8).write(to: iceFilter)
     try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root)
+    precondition(!FileManager.default.fileExists(atPath: iceFilter.path), "filter left after 万象 was removed")
     precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path))
     precondition(FileManager.default.fileExists(atPath: customPhrase.path))
     precondition(FileManager.default.fileExists(atPath: schema.path))
