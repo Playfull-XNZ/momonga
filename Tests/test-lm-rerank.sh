@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
-# the text before the cursor, loading in the background, and a missing or damaged model.
+# the text before the cursor, loading in the background, sitting out on a busy Mac, and a missing
+# or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -33,16 +34,19 @@ clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/rerank.c \
 
 # Each word's weight decides librime's own order. 金田 and 田七 outweigh 今天 and 天气, so librime puts
 # 金田田七很好 first; GPT-2 prefers 今天天气很好. "jing tian" reads 经天; the correction rule lets
-# "jing" stand for "jin" too, as 拼音容错 does, which makes 金田 and 今天 guesses there.
+# "jing" stand for "jin" too, as 拼音容错 does, which makes 金田 and 今天 guesses there. For "shi shi"
+# the text before decides: 实施 after 政策, 时事 after 新闻.
 dictionary() {
   printf '%s\n' '---' 'name: lmtest' 'version: "1"' 'sort: by_weight' '...'
   printf '%s\t%s\t%s\n' 今天 'jin tian' 100 金田 'jin tian' 1000 天气 'tian qi' 100 田七 'tian qi' 1000 \
     很好 'hen hao' 1000 经天 'jing tian' 1000 今 jin 10 金 jin 10 经 jing 10 天 tian 10 田 tian 10 \
     气 qi 10 七 qi 10 很 hen 10 好 hao 10 我们 'wo men' 1000 去 qu 1000 学校 'xue xiao' 1000 握 wo 10 \
-    门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000
+    门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000 事实 'shi shi' 1000 \
+    实施 'shi shi' 100 时事 'shi shi' 10 重要 'zhong yao' 1000 中药 'zhong yao' 100 政策 'zheng ce' 1000 \
+    事 shi 10 实 shi 10 是 shi 10 中 zhong 10 要 yao 10 药 yao 10
 }
 # A fresh Rime folder: NAME [MODEL [RULE]]. With a model, 长句增强's patch as the app writes it, with
-# debug on. max_homophones as 万象 has it; a custom phrase for "jintiantianqi", as the person adds them.
+# its report on. max_homophones as 万象 has it; a custom phrase for "jintiantianqi", as the person adds them.
 root() {
   local dir="$work/$1" rule="${3:-derive/^jin$/jing/correction}"
   mkdir -p "$dir"/{shared,user,log}
@@ -74,15 +78,17 @@ patch:
   translator/sentence_cutoff_threshold: 100
   'engine/filters/@before 0': lm_rerank_filter
   lm_rerank/model: $2
-  lm_rerank/debug: true
+  lm_rerank/report: true
 YAML
 }
 # The probe's lines for these arguments, in the folder NAME. The model loads and reads the
-# context on the key path, unless ASYNC is set.
+# context on the key path, unless ASYNC is set. It sits out after slow scoring only where a
+# check sets LM_RERANK_SLOW_MS: this Mac may be busy.
 probe() {
   local name=$1
   shift
-  (cd "$work/$name" && if [[ -n "${ASYNC:-}" ]]; then "$work/rerank" lmtest "$@"; else
+  (cd "$work/$name" && export LM_RERANK_SLOW_MS="${LM_RERANK_SLOW_MS:-100000}" &&
+    if [[ -n "${ASYNC:-}" ]]; then "$work/rerank" lmtest "$@"; else
     LM_RERANK_SYNC=1 "$work/rerank" lmtest "$@"; fi) 2>"$work/$name/stderr" ||
     { cat "$work/$name/stderr" >&2; exit 1; }
 }
@@ -116,6 +122,8 @@ done
 for input in qiqi agutianqi; do
   [[ "$(report "$lm" "$input")" == *" unscored" ]] || { echo "Scored: $input" >&2; exit 1; }
 done
+# Every key leaves its own report, so the developer edition never records an older one.
+[[ "$(report "$lm" tushuguan)" == *" no choice" ]] || { echo "No report for tushuguan" >&2; exit 1; }
 echo "Unchanged: a custom phrase, the model agreeing, a word for the whole input, 气气, A股田七"
 
 # Guessed readings never move up. For "jing…" librime makes 金田… and 今天… as guesses too, and the
@@ -161,7 +169,7 @@ echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the t
 
 # A phrase the person picked is never pushed down: 金田田七很好, picked once, comes first.
 root picked "$model"
-picked="$(probe picked 'jintiantianqihenhao#1' jintiantianqihenhao)"
+picked="$(probe picked 'jintiantianqihenhao#金田田七很好' jintiantianqihenhao)"
 expect "Picked" "$(tail -1 <<< "$picked" | cut -f2 | cut -d ' ' -f1)" 金田田七很好
 echo "Picked phrases stay first"
 
@@ -170,7 +178,20 @@ root context "$model"
 long="$(printf '天%.0s' {1..80})"
 context="$(probe context jintiantianqihenhao "@$long" jintiantianqihenhao @- jintiantianqihenhao)"
 expect "Contexts" "$(sed -n 's/.* ctx=\([0-9]*\) .*/\1/p' <<< "$context" | tr '\n' ' ')" "1 51 1 "
-echo "Context: none, the last 50 characters, none"
+# What was picked earlier in the same input counts as text before too: "shi shi hen zhong yao"
+# reads 实施很重要 after 政策, whether 政策 is before the cursor or picked first. The picked text
+# starts every sentence instead of changing the context, so the menu right after the pick has the
+# model's choice, not one that comes only with the next key.
+root picking "$model"
+picking="$(LM_RERANK_BUDGET_MS=100000 probe picking shishihenzhongyao @政策 shishihenzhongyao @- \
+  'zhengceshishihenzhongyao#政策' =)"
+first() { sed -n "$1p" <<< "$picking" | cut -f2 | cut -d ' ' -f1; }
+alone="$(first 1)"
+expect "After 政策 before the cursor" "$(first 2)" 实施很重要
+expect "After picking 政策" "$(first 4)" 实施很重要
+[[ "$(sed -n 4p <<< "$picking" | cut -f3)" == *" ctx=1 picked=2 "* && "$alone" != 实施很重要 ]] ||
+  { printf 'The picked text made no difference:\n%s\n' "$picking" >&2; exit 1; }
+echo "Context: none, the last 50 characters, none; 实施很重要 after a picked 政策, $alone alone"
 
 # In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
 # then the model's choice comes. A new session finds the model still there.
@@ -188,6 +209,16 @@ after="$(awk -F '\t' '$3 ~ /items=/ { print $2 }' <<< "$async" | sort -u)"
 expect "Meanwhile" "$before" "$first_today"
 expect "Then" "$after" "$(menu "$lm" jintiantianqihenhao)"
 echo "In the background: $(grep -c 'no model' <<< "$async") requests before the model, then its choice"
+
+# V2-N3-5: a busy Mac. After slow scoring (here any) the model sits out for a second, with librime's
+# first sentence meanwhile, and then chooses again.
+root brake "$model"
+brake="$(LM_RERANK_SLOW_MS=0 probe brake '!jintiantianqihenhao' '!jintiantianqihenhao' '~1100' '!jintiantianqihenhao')"
+steps="$(cut -f3 <<< "$brake" | sed 's/^ms=[0-9.]* //; s/^items=.*/scored/' | tr '\n' ' ')"
+expect "After slow scoring" "$steps" "scored resting scored "
+expect "Sitting out" "$(sed -n 2p <<< "$brake" | cut -f2)" "$first_today"
+expect "Back" "$(sed -n 3p <<< "$brake" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
+echo "Brake: after slow scoring, a second of librime's first, then the model's choice"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"

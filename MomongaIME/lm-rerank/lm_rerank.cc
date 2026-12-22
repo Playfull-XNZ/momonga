@@ -8,22 +8,28 @@
 //     one prefix tree of KV cells (Nova's tree_lm.h), so a key runs only the prefixes it adds.
 //   - Scoring stops when the key's time budget is used up, after at least one batch. The sentences
 //     done so far count; the tree keeps the rest of the work for the next key.
+//   - Scoring that takes more than 50 ms means a busy or slow Mac: for the next second the model
+//     sits out, so typing keeps up.
 //   - When the model prefers another sentence, it goes first and librime's first right behind it.
 //     Otherwise librime's first stays alone, as without the model. The other sentences, which
 //     librime makes only for this, are left out.
 //   - A sentence with a corrected reading (拼音容错) never moves up. librime's first may be one; then
 //     a sentence of what was typed may still go before it.
-//   - Until the model is loaded, while it runs the context, or if it is missing or damaged, only
-//     librime's first sentence stays.
+//   - Until the model is loaded, while it runs the context or sits out, or if it is missing or
+//     damaged, only librime's first sentence stays.
 //
 // Context: the session property lm_rerank_context, the text before the cursor ("-" or nothing:
 // none), of which the model reads the last 50 characters. A new value runs on a background thread
-// as soon as it is set, before the first letter when the input method sets it early enough.
+// as soon as it is set, before the first letter when the input method sets it early enough. What was
+// already picked in this composition (its last 50 characters) starts every sentence, so a pick needs
+// no new context.
 //
 // Schema options: lm_rerank/model, the model file (relative paths are in the user folder; default
-// lm_rerank/gpt2.gguf), and lm_rerank/debug, which puts timings into the property lm_rerank.
-// For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path, and
-// LM_RERANK_BUDGET_MS sets the budget.
+// lm_rerank/gpt2.gguf), and lm_rerank/report, which puts what the filter did for the last key into
+// the property lm_rerank: "ms=<time> items=<sentences> done=<scored> moved=<1 when the model put
+// another sentence first> …", or "ms=<time> <why the model didn't choose>".
+// For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path,
+// LM_RERANK_BUDGET_MS sets the budget and LM_RERANK_SLOW_MS the time after which the model sits out.
 
 #include <rime/candidate.h>
 #include <rime/common.h>
@@ -84,6 +90,8 @@ constexpr size_t kMinChars = 3;
 constexpr int kCells = 1024;          // KV cells, 36 KB each: the context and the prefixes
 constexpr int kBatch = 32;            // nodes per run of the model, which bounds its buffers
 constexpr double kBudgetMs = 15;
+constexpr double kSlowMs = 50;          // scoring slower than this ...
+constexpr auto kRest = std::chrono::seconds(1);  // ... leaves the model out this long
 constexpr int kThreads = 4;
 constexpr size_t kOthersBefore = 4;   // whole-input candidates of other kinds before the sentences
 constexpr int64_t kKeepSeconds = 60;  // the model stays this long after the last session's filter
@@ -148,7 +156,9 @@ static void release_if_idle(void* idle) {
   state().file.clear();
 }
 
-// The pinned model only: a damaged file would crash ggml, which trusts the sizes inside it.
+// The pinned model only: a damaged file would crash ggml, which trusts the sizes inside it. The
+// model stays memory-mapped while in use, so the app never writes into the file: it downloads to
+// another name, checks, renames, and removes with unlink.
 static bool verified(const string& path) {
   int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
@@ -276,13 +286,14 @@ class LmRerankFilter : public rime::Filter {
     string model = "lm_rerank/gpt2.gguf";
     if (auto* config = engine_->schema() ? engine_->schema()->config() : nullptr) {
       config->GetString(name_space_ + "/model", &model);
-      config->GetBool(name_space_ + "/debug", &debug_);
+      config->GetBool(name_space_ + "/report", &report_);
     }
     if (!model.empty() && model[0] != '/')
       model = (rime::Service::instance().deployer().user_data_dir / model).string();
     path_ = model;
     sync_ = getenv("LM_RERANK_SYNC") != nullptr;
     if (const char* e = getenv("LM_RERANK_BUDGET_MS")) budget_ms_ = atof(e);
+    if (const char* e = getenv("LM_RERANK_SLOW_MS")) slow_ms_ = atof(e);
     struct stat st;
     string file = stat(path_.c_str(), &st) == 0
                       ? path_ + "\n" + std::to_string(st.st_size) + "\n" + std::to_string(st.st_mtimespec.tv_sec)
@@ -340,6 +351,7 @@ class LmRerankFilter : public rime::Filter {
       pulled.push_back(c);
       translation->Next();
     }
+    if (sentences.size() < 2) Report("no choice", Clock::now());  // so that no older report stays
     if (pulled.empty()) return translation;
     size_t first = sentences.empty() ? pulled.size() : sentences[0];
     size_t chosen = sentences.size() >= 2 ? Choose(pulled, sentences, corrected) : first;
@@ -377,6 +389,15 @@ class LmRerankFilter : public rime::Filter {
     return state().model;
   }
 
+  // What was already picked in this composition, before this segment.
+  string Picked() const {
+    string text;
+    for (const auto& segment : engine_->context()->composition())
+      if (segment.end <= start_ && segment.status >= rime::Segment::kSelected)
+        if (auto c = segment.GetSelectedCandidate()) text += c->text();
+    return text;
+  }
+
   void TakeContext(rime::Context* ctx) {
     std::shared_ptr<Model> m;
     {
@@ -391,6 +412,7 @@ class LmRerankFilter : public rime::Filter {
                 const vector<bool>& corrected) {
     auto t0 = Clock::now();
     const size_t first = sentences[0];
+    if (t0 < resting_until_) return Report("resting", t0), first;
     auto m = Acquire();
     if (!m) return Report("no model", t0), first;  // loading, missing or damaged
     std::unique_lock<std::mutex> tree(m->tree, std::try_to_lock);
@@ -409,16 +431,18 @@ class LmRerankFilter : public rime::Filter {
         return Report("failed", t0), first;
       }
     }
+    vector<int> picked = context_tokens(*m, Picked());
+    picked.erase(picked.begin());  // [CLS]
     vector<Item> items;
     for (size_t k = 0; k < sentences.size(); k++) {
-      Item item{sentences[k], corrected[k], {}};
+      Item item{sentences[k], corrected[k], picked};
       u32string text = decode(pulled[item.index]->text());
       for (char32_t c : text) {
         auto it = m->vocab.find(c);
         if (!is_han(c) || it == m->vocab.end()) break;
         item.tokens.push_back(it->second);
       }
-      if (text.size() < kMinChars || item.tokens.size() != text.size()) {
+      if (text.size() < kMinChars || item.tokens.size() != picked.size() + text.size()) {
         if (k == 0) return Report("unscored", t0), first;  // nothing to compare with
         continue;
       }
@@ -426,12 +450,15 @@ class LmRerankFilter : public rime::Filter {
     }
     if (items.size() < 2) return Report("unscored", t0), first;
     size_t done = 0;
+    auto scoring = Clock::now();
     try {
       done = Score(*m, items, t0);
     } catch (...) {
       m->context.clear();
       return Report("failed", t0), first;
     }
+    // A Mac this busy or slow needs the time for typing: the model sits out for a while.
+    if (ms_since(scoring) > slow_ms_) resting_until_ = Clock::now() + kRest;
     // librime's first competes even as a guess; the other guesses never move up.
     const Item* best = &items[0];
     size_t guesses = items[0].corrected;
@@ -439,10 +466,12 @@ class LmRerankFilter : public rime::Filter {
       guesses += items[k].corrected;
       if (!items[k].corrected && items[k].score > best->score) best = &items[k];
     }
-    if (debug_) {
-      char line[128];
-      std::snprintf(line, sizeof line, "ms=%.2f items=%zu done=%zu new=%d nodes=%d ctx=%zu guesses=%zu",
-                    ms_since(t0), items.size(), done, new_nodes_, m->lm.size(), m->context.size(), guesses);
+    if (report_) {
+      char line[160];
+      std::snprintf(line, sizeof line,
+                    "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu guesses=%zu",
+                    ms_since(t0), items.size(), done, best->index != first, new_nodes_, m->lm.size(),
+                    m->context.size(), picked.size(), guesses);
       engine_->context()->set_property("lm_rerank", line);
     }
     return best->index;
@@ -510,15 +539,16 @@ class LmRerankFilter : public rime::Filter {
   }
 
   void Report(const char* why, Clock::time_point t0) {
-    if (!debug_) return;
+    if (!report_) return;
     char line[96];
     std::snprintf(line, sizeof line, "ms=%.2f %s", ms_since(t0), why);
     engine_->context()->set_property("lm_rerank", line);
   }
 
   string path_;
-  bool sync_ = false, debug_ = false;
-  double budget_ms_ = kBudgetMs;
+  bool sync_ = false, report_ = false;
+  double budget_ms_ = kBudgetMs, slow_ms_ = kSlowMs;
+  Clock::time_point resting_until_;  // see kSlowMs
   int new_nodes_ = 0;  // for the report
   size_t start_ = 0, end_ = 0;
   rime::connection notifier_;
