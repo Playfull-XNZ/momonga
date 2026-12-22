@@ -602,7 +602,7 @@ final class WanxiangUpdateManager: ObservableObject {
       limit.cancel()
       guard deployer.terminationReason == .exit, deployer.terminationStatus == 0,
             PinyinScheme.deployed(at: deployed) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
-      try manager.withRimeDirectoryLock { try moveBuild(build, into: root.appendingPathComponent("build", isDirectory: true)) }
+      try RimeDirectoryLock.withLock(at: root) { try moveBuild(build, into: root.appendingPathComponent("build", isDirectory: true)) }
       guard PinyinScheme.deployed(at: root) == .wanxiang else { throw CocoaError(.executableRuntimeMismatch) }
     } catch {
       do { try undo.restore() } catch let failure { keepStage = true; throw failure }
