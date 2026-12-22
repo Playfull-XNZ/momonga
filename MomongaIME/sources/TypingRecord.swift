@@ -31,7 +31,8 @@ final class TypingRecorder {
   var editWindow: TimeInterval = 30
   var dictationWindow: TimeInterval = 60
 
-  private weak var owner: AnyObject?
+  private weak var owner: SquirrelInputController?
+  /// The app of that field. Kept, so what is written after leaving still names the right one.
   private var app = ""
   private var schema = ""
 
@@ -60,7 +61,11 @@ final class TypingRecorder {
   private var deleted = ""
   private var deletedAt: TimeInterval = 0
 
-  private struct Dictation { weak var owner: SquirrelInputController?; let text: String; let start: Int; var length: Int }
+  private struct Dictation {
+    weak var owner: SquirrelInputController?
+    let app: String, text: String, start: Int
+    var length: Int
+  }
   private var dictation: Dictation?
 
   init(files: DeveloperFiles) { self.files = files }
@@ -86,12 +91,11 @@ final class TypingRecorder {
 
   // MARK: Hooks
 
-  func activated(_ owner: AnyObject, app: String) {
+  func activated(_ owner: SquirrelInputController) {
     files.refresh()
+    take(owner, activated: true)
     DeveloperLog.log("focus", "activate \(app)")
     _ = isSecure
-    take(owner)
-    self.app = app
   }
 
   func deactivated(_ owner: SquirrelInputController) {
@@ -103,7 +107,7 @@ final class TypingRecorder {
     files.flush()
   }
 
-  func keyBegan(_ owner: AnyObject, event: NSEvent, ascii isASCII: @autoclosure () -> Bool,
+  func keyBegan(_ owner: SquirrelInputController, event: NSEvent, ascii isASCII: @autoclosure () -> Bool,
                 composing isActive: @autoclosure () -> Bool) {
     guard files.typing else { return }
     let ascii = isASCII(), active = isActive()
@@ -174,7 +178,7 @@ final class TypingRecorder {
   }
 
   /// After every update: what is being typed now.
-  func update(_ owner: AnyObject, input next: String, preedit: String, selectionStart: Int32, schema: String,
+  func update(_ owner: SquirrelInputController, input next: String, preedit: String, selectionStart: Int32, schema: String,
               page: [String]?) {
     guard files.typing else { return }
     take(owner)
@@ -227,7 +231,7 @@ final class TypingRecorder {
   }
 
   /// Text went in. `blur` is the raw input put in when the field lost focus.
-  func committed(_ owner: AnyObject, text: String, blur: Bool = false) {
+  func committed(_ owner: SquirrelInputController, text: String, blur: Bool = false) {
     guard files.typing else { return }
     take(owner)
     let now = Self.now
@@ -312,9 +316,10 @@ final class TypingRecorder {
     files.record(event)
   }
 
-  func mode(ascii: Bool, by cause: String) {
+  func mode(_ owner: SquirrelInputController, ascii: Bool, by cause: String) {
     DeveloperLog.log("mode", "\(ascii ? "英" : "中") by \(cause)")
     guard files.typing else { return }
+    take(owner)
     var event = TypingEvent("mode")
     event.app = app
     event.to = ascii ? "英" : "中"
@@ -335,7 +340,7 @@ final class TypingRecorder {
     if let start {
       // The document length just after the insert tells how much later typing grows it.
       // Ask for it once the insert has finished, like the bridge's own read-back.
-      dictation = Dictation(owner: owner, text: text, start: start, length: NSNotFound)
+      dictation = Dictation(owner: owner, app: app, text: text, start: start, length: NSNotFound)
       DispatchQueue.main.async { [weak self] in
         guard let self, self.dictation?.text == text, let o = self.dictation?.owner, !o.hasActiveComposition else { return }
         self.dictation?.length = o.dictationDocumentLength
@@ -351,10 +356,23 @@ final class TypingRecorder {
 
   private var shownTexts: [String] { shownPage ?? shownItems.map(\.text) }
 
-  private func take(_ next: AnyObject) {
-    guard next !== owner else { return }
-    if owner != nil { leaveField() }
-    owner = next
+  private func take(_ next: SquirrelInputController, activated: Bool = false) {
+    let isNew = next !== owner
+    if isNew {
+      if owner != nil { leaveField() }
+      owner = next
+    }
+    // Some fields can't name their app yet when they become active, only with the first key.
+    // Until then, and for one that never does, it is the app in front.
+    if let name = next.appName { app = name } else if isNew || activated { app = Self.frontApp }
+  }
+
+  private static var frontApp: String {
+    #if IMK_BRIDGE_TESTS
+    IMKTestEnvironment.target.1
+    #else
+    NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+    #endif
   }
 
   private func leaveField() {
@@ -467,7 +485,7 @@ final class TypingRecorder {
     if extra > 0 && read.hasPrefix(d.text) { now = d.text }
     guard now != d.text, Self.similar(d.text, now) else { return }
     var event = TypingEvent("dictation-edit")
-    event.app = app
+    event.app = d.app
     event.before = d.text
     event.now = now
     files.record(event)

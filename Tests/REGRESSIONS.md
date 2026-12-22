@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 121 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 122 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -253,6 +253,7 @@
 | `V2-RM7-1` 首次启用：系统的确认提示还开着，向导过 6 秒就改说「没看到系统提示？」并让人重试，像是已经失败。现在过 15 秒才加上「没看到提示？」和「重试」，在系统提示中点什么一直写着；「输入」页同样 | `lifecycle`、`core` 的 `SetupProperties` 检查等待、提醒和重试的状态；文案和时间由真机确认 | 真机见 [安装时只发起一次系统确认](INVARIANTS.md#安装时只发起一次系统确认) |
 | `V2-RM8-1` 清空后在同一次登录里重装：输入法已经能打字，应用却一直说未启用，词库停在等待安装，在小飞鼠自己的窗口里也打不出小飞鼠，要退出重开才好。macOS 留着原来的启用状态，不弹确认，也不通知在组件缺席时启动的进程更新输入源目录。现在先问一个新进程，它读到已启用时，应用自己重新打开一次再继续 | `input-sources` 的 `testOutdated`、`testProbe`，`core` 的 `SetupProperties`，`instances` 的 `checkReopening` | 真机见 [安装时只发起一次系统确认](INVARIANTS.md#安装时只发起一次系统确认) |
 | `V2-RM8-2` 系统设置已经开着时点“启用小飞鼠”或“重试”，只跳到“键盘”页，不弹确认，关掉系统设置再点才行。第一次没点“允许”的人，重试时也会这样。macOS 27 只在请求启动系统设置时弹确认。现在请求前先让它退出，不肯退出就结束它 | `input-sources` 的 `testSession`、`testOutdated`（先关再请求，已启用时不关，询问变慢不影响请求）和 `testClosing` | 真机见 [安装时只发起一次系统确认](INVARIANTS.md#安装时只发起一次系统确认) |
+| `V2-RM8-3` 开发者版的打字记录：有的输入框激活时还报不出应用，到第一个按键才报得出。记录只在激活时取一次，这个输入框里的每一行 `app` 就都是空的；下一个输入框已经激活时才写下的听写改动，记成了下一个应用；激活时恢复中英文的那一行，记成了上一个应用。现在每次都向当前输入框取，报不出时用最前面的应用，听写改动用听写时的应用 | `controller` 的 `checkTypingRecord`（`app-names`、`app-dictation`、`app-mode`） | 真机见 [打字记录和输入法日志](INVARIANTS.md#打字记录和输入法日志) |
 | `V2-W21-1` 开发者版：公开版整个听写过程不建任何开发者文件、文件夹或默认值，开关也不生效；开发者版留下的 recording.json 在公开版启动时删除 | `core` 的 `DeveloperArchiveTests.publicEditionWritesNothing` | 无 |
 | `V2-W21-2` 开发者版：说明回答之前、选「先不保存」之后都不保存；同意后 recording.json 写成 `{"typing":true,"logs":true}`（0600），文件夹 0700，含 README.txt 和 .metadata_never_index；两个开关都关时删掉 recording.json | `core` 的 `DeveloperArchiveTests.noticeGatesSaving` | 真机见 [开发者版](INVARIANTS.md#开发者版) |
 | `V2-W21-3` 开发者版：填入成功的听写留下 audio.wav（16 kHz、16 位、单声道，即识别引擎收到的内容）和 dictation.json（时间线、引擎、设置、结果），听写记录的条目与它同一个 id，事后操作补记进去 | `core` 的 `DeveloperArchiveTests.deliveredDictation` | 真机见 [开发者版](INVARIANTS.md#开发者版) |

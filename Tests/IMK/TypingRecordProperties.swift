@@ -25,7 +25,7 @@ extension SquirrelInputController {
     }
 
     /// Every line written so far, parsed one by one.
-    func events() -> [[String: Any]] {
+    func events(modes: Bool = false) -> [[String: Any]] {
       DeveloperFiles.shared?.flush(wait: true)
       let folder = root.appending(component: "Typing")
       guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [] }
@@ -34,7 +34,7 @@ extension SquirrelInputController {
         return text.split(separator: "\n").map {
           try! JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
         }
-      }.filter { !["start", "mode"].contains($0["k"] as? String) }
+      }.filter { $0["k"] as? String != "start" && (modes || $0["k"] as? String != "mode") }
     }
 
     func logText() -> String {
@@ -50,11 +50,11 @@ extension SquirrelInputController {
     let space = UInt16(kVK_Space), back = UInt16(kVK_Delete)
     var previous: (IMKTextInput, SquirrelInputController)?
     defer { previous.map { $0.1.deactivateServer($0.0) } }
-    func field() -> (IMKTextInput, SquirrelInputController) {
+    func field(_ app: String = "com.example.editor") -> (IMKTextInput, SquirrelInputController) {
       previous.map { $0.1.deactivateServer($0.0) }
       let f = IMKTextInput()
       f.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
-      f.bundle = "com.example.editor"
+      f.bundle = app
       let c = make(f)
       c.activateServer(f)
       sharedRimeAPI.set_option(c.session, "ascii_mode", false)
@@ -198,6 +198,46 @@ extension SquirrelInputController {
     c.deactivateServer(f)
     e = rec.events().filter { $0["k"] as? String == "dictation-edit" }
     precondition(e.count == 1 && e[0]["before"] as? String == "你好" && e[0]["now"] as? String == "你们好", "\(e)")
+
+    // V2-RM8-3: the app a line names. One that can't say at activation, only with the first key,
+    // one that never says, and one the next field is already active after.
+    rec = Recording("app-names")
+    (f, c) = field("")
+    f.bundle = "com.example.late"
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    (f, c) = field("")
+    type(c, "xu"); precondition(c.key(" ", code: space))
+    e = rec.events()
+    precondition(e.map { $0["app"] as? String } == ["com.example.late", IMKTestEnvironment.target.1], "\(e)")
+    rec = Recording("app-dictation")
+    (f, c) = field()
+    f.documentLength = 3
+    guard case .sent = c.insertDictationText("你好", policy: .standard, beginWrite: { _ in true }, allowed: { true }) else {
+      preconditionFailure("dictation not sent")
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    f.documentLength = 4
+    f.readback = { range in range.location == 1 ? String("你们好".prefix(range.length)) : nil }
+    let next = IMKTextInput()
+    next.bundle = "com.example.next"
+    let other = make(next)
+    other.activateServer(next)
+    precondition(!c.key("\u{f702}", code: UInt16(kVK_LeftArrow)))
+    c.deactivateServer(f)
+    other.deactivateServer(next)
+    e = rec.events()
+    precondition(e.map { $0["k"] as? String } == ["dictation", "dictation-edit"]
+                 && e.allSatisfy { $0["app"] as? String == "com.example.editor" }, "\(e)")
+    // A mode restored when a field becomes active belongs to that field.
+    rec = Recording("app-mode")
+    NSApp.squirrelAppDelegate.preferredASCII = true
+    defer { NSApp.squirrelAppDelegate.preferredASCII = nil }
+    (f, c) = field("com.example.first")
+    NSApp.squirrelAppDelegate.preferredASCII = true
+    (f, c) = field("com.example.second")
+    NSApp.squirrelAppDelegate.preferredASCII = nil
+    e = rec.events(modes: true)
+    precondition(e.map { $0["app"] as? String } == ["com.example.first", "com.example.second"], "\(e)")
 
     // Secure input: nothing.
     rec = Recording("secure")
