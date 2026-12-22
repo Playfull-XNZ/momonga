@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
-# the text before the cursor, loading in the background, and a missing or damaged model.
+# the text before the cursor, loading in the background, sitting out on a busy Mac, and a missing
+# or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -81,11 +82,13 @@ patch:
 YAML
 }
 # The probe's lines for these arguments, in the folder NAME. The model loads and reads the
-# context on the key path, unless ASYNC is set.
+# context on the key path, unless ASYNC is set. It sits out after slow scoring only where a
+# check sets LM_RERANK_SLOW_MS: this Mac may be busy.
 probe() {
   local name=$1
   shift
-  (cd "$work/$name" && if [[ -n "${ASYNC:-}" ]]; then "$work/rerank" lmtest "$@"; else
+  (cd "$work/$name" && export LM_RERANK_SLOW_MS="${LM_RERANK_SLOW_MS:-100000}" &&
+    if [[ -n "${ASYNC:-}" ]]; then "$work/rerank" lmtest "$@"; else
     LM_RERANK_SYNC=1 "$work/rerank" lmtest "$@"; fi) 2>"$work/$name/stderr" ||
     { cat "$work/$name/stderr" >&2; exit 1; }
 }
@@ -206,6 +209,16 @@ after="$(awk -F '\t' '$3 ~ /items=/ { print $2 }' <<< "$async" | sort -u)"
 expect "Meanwhile" "$before" "$first_today"
 expect "Then" "$after" "$(menu "$lm" jintiantianqihenhao)"
 echo "In the background: $(grep -c 'no model' <<< "$async") requests before the model, then its choice"
+
+# V2-N3-5: a busy Mac. After slow scoring (here any) the model sits out for a second, with librime's
+# first sentence meanwhile, and then chooses again.
+root brake "$model"
+brake="$(LM_RERANK_SLOW_MS=0 probe brake '!jintiantianqihenhao' '!jintiantianqihenhao' '~1100' '!jintiantianqihenhao')"
+steps="$(cut -f3 <<< "$brake" | sed 's/^ms=[0-9.]* //; s/^items=.*/scored/' | tr '\n' ' ')"
+expect "After slow scoring" "$steps" "scored resting scored "
+expect "Sitting out" "$(sed -n 2p <<< "$brake" | cut -f2)" "$first_today"
+expect "Back" "$(sed -n 3p <<< "$brake" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
+echo "Brake: after slow scoring, a second of librime's first, then the model's choice"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
 head -c 1048576 "$model" > "$work/models/truncated.gguf"
