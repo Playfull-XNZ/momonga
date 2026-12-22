@@ -226,7 +226,7 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
     for word in 你好 你号; do [[ " $(menu model-on.txt nihap) " == *" $word "* ]] || { echo "nihap without $word" >&2; exit 1; }; done
     [[ " $(menu model-on.txt xiexiw) " == *" 谢谢 "* ]] || { echo "xiexiw without 谢谢" >&2; exit 1; }
     echo "万象 with the language model: ${#steps[@]} menus as without it, but for a sentence in front in" \
-      "$(wc -l < moved-off.txt) with 拼音容错 off and $(wc -l < moved-on.txt) on; nihap has 你好 and 你号"
+      "$(grep -c . moved-off.txt) with 拼音容错 off and $(grep -c . moved-on.txt) on; nihap has 你好 and 你号"
     # A word of two or more characters the person picked keeps its place: 看点 and 誓言, picked once,
     # stay in the sentence, by the filter's report. A picked single character doesn't hold a better
     # sentence back: after 30 picks librime's sentence has the person's 在 (fewer leave its own), the

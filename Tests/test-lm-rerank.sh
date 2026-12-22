@@ -242,9 +242,10 @@ echo "Behind the model, Momonga's filter keeps a deleted 今天天气很好 seco
 
 # V2-N3-10: the model's sentences come from a second translator that hears no keys or commits, so
 # the user dictionary learns as without the model. The model's 今天天气很好, picked, counts once;
-# Backspace right after forgets it; Control-Shift-Delete deletes it and keeps 金田田七. Without the
-# model the same happens to librime's 金田田七很好. The companion's list reads the learned words.
-steps=('jintiantianqihenhao#0' '<' '^' '?j' 'jintiantianqihenhao#0' '^' '?j' 'jintiantianqi#金田田七' '^' '?j'
+# Backspace right after forgets it; Control-Shift-Delete deletes it and keeps 经天, picked in between.
+# Without the model the same happens to librime's 金田田七很好. The companion's list reads the learned
+# words.
+steps=('jintiantianqihenhao#0' '<' '^' '?j' 'jintiantianqihenhao#0' '^' '?j' 'jingtian#经天' '^' '?j'
   'jintiantianqihenhao-0' '^' '?j')
 root learning "$model"
 momonga_filter learning
@@ -253,7 +254,7 @@ momonga_filter learning-plain
 learning="$(probe learning "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')"
 plain="$(probe learning-plain "${steps[@]}" | grep '^?' | cut -f2 | tr '\n' '|')"
 expect "Learned without the model" "${plain//金田田七很好/今天天气很好}" "$learning"
-expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|金田田七:1"
+expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|经天:1"
 echo "Learning with the model: the model's sentence counts once, Backspace forgets it, deleting keeps the rest"
 
 # A missing or damaged model: 万象 as without the model, no delay and no message.
