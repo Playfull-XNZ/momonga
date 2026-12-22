@@ -1,31 +1,34 @@
 import AppKit
 import SwiftUI
 
+/// The raw values are saved while the guide is unfinished, so they never change: a guide left
+/// at 2 by an older version, which ended with a typing test, resumes on 语音输入.
 enum GuideStep: Int, CaseIterable {
-  case welcome, scheme, practice
+  case enable, scheme, voice, engine
 
   var title: String {
     switch self {
-    case .welcome: L("欢迎", "Welcome")
+    case .enable: L("启用", "Turn On")
     case .scheme: L("选择词库", "Choose a Dictionary")
-    case .practice: L("试一试", "Try It")
+    case .voice: L("语音输入", "Voice Input")
+    case .engine: L("选择识别方式", "Choose How It Listens")
     }
   }
 }
 
-/// Three steps in order. The guide never waits for a download or a system prompt.
+/// The steps in order; the last one only follows once voice input is on. The guide never waits for a download or a system prompt.
 struct GuideRoute: Equatable {
   private(set) var step: GuideStep
 
   init(start: Int) {
-    step = GuideStep(rawValue: start) ?? .welcome
+    step = GuideStep(rawValue: start) ?? .enable
   }
 
   mutating func advance() { step = GuideStep(rawValue: step.rawValue + 1) ?? step }
   mutating func back() { step = GuideStep(rawValue: step.rawValue - 1) ?? step }
 
-  /// The last step ends with 完成 instead.
-  var offersExit: Bool { step != .practice }
+  /// The voice steps have their own ways out.
+  var offersExit: Bool { step == .enable || step == .scheme }
 
   func recordExit(in settings: inout AppSettings, completed: Bool) {
     guard !settings.hasCompletedOnboarding else { return }
@@ -34,19 +37,20 @@ struct GuideRoute: Equatable {
   }
 }
 
-/// What the welcome step says about enabling 小飞鼠. Every state but `.notStarted` lets the
-/// user continue: a declined or failed system prompt never blocks the guide.
+/// What the first step says about enabling 小飞鼠. Every state but `.notStarted` lets the
+/// user continue: a declined or failed system prompt never blocks the guide. `.notListed` means
+/// macOS has 小飞鼠 on from an earlier copy, so it isn't in the input menu until the user removes it.
 enum GuideEnableState: Equatable {
-  case notStarted, working, awaiting, noPrompt, later, ready
+  case notStarted, working, awaiting, noPrompt, later, notListed, ready
 
   static func current(_ phase: InputMethodSetup.Phase, enabled: Bool) -> GuideEnableState {
     switch phase {
     case .preparing, .registering, .reopening: return .working
-    case _ where enabled: return .ready
+    case .leftover: return .notListed
+    case _ where enabled, .ready: return .ready
     case .idle: return .notStarted
     case .awaiting: return .awaiting
     case .delayed: return .noPrompt
-    case .ready: return .ready
     case .deferred, .pending, .notRegistered, .rejected, .failed: return .later
     }
   }
@@ -117,8 +121,6 @@ struct OnboardingView: View {
   @State private var shiftChoice: Bool?
   @State private var savingShift = false
   @State private var error: String?
-  @State private var tryItText = ""
-  @FocusState private var tryItFocused: Bool
 
   init(coordinator: DictationCoordinator, nav: NavigationModel, onStart: @escaping @MainActor () -> Void) {
     self.onStart = onStart
@@ -131,7 +133,17 @@ struct OnboardingView: View {
 
   private var settings: AppSettings { coordinator.settings }
   private var step: GuideStep { route.step }
-  private var enableState: GuideEnableState { .current(inputSetup.phase, enabled: enabled) }
+  #if MOMONGA_TESTS
+  /// Renders show the first step in states only a real system prompt reaches.
+  nonisolated(unsafe) static var testEnableState: GuideEnableState?
+  #endif
+
+  private var enableState: GuideEnableState {
+    #if MOMONGA_TESTS
+    if let state = Self.testEnableState { return state }
+    #endif
+    return .current(inputSetup.phase, enabled: enabled)
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -149,15 +161,16 @@ struct OnboardingView: View {
     }
     .frame(width: Self.size.width, height: Self.size.height)
     .background {
-      RadialGradient(colors: [.accentColor.opacity(step == .welcome ? 0.13 : 0.06), .clear],
+      RadialGradient(colors: [.accentColor.opacity(step == .enable ? 0.13 : 0.06), .clear],
                      center: .init(x: 0.5, y: 0.22), startRadius: 0, endRadius: 320)
         .background(Color.canvas)
     }
     .buttonBorderShape(.capsule)
     .environment(\.locale, l10n.locale)
     .interactiveDismissDisabled(true)
+    .background(QuitsWithOpenSheet())
     .onAppear {
-      if step != .welcome { inputSetup.resumeGuide() }
+      if step != .enable { inputSetup.resumeGuide() }
       // The download runs while the user reads the guide. Continue never waits for it.
       updater.startDefaultScheme()
       refresh()
@@ -169,7 +182,6 @@ struct OnboardingView: View {
     .onChange(of: step) { _, next in
       error = nil
       if next == .scheme { loadShift() }
-      if next != .practice { tryItFocused = false }
     }
   }
 
@@ -177,22 +189,38 @@ struct OnboardingView: View {
 
   @ViewBuilder private var page: some View {
     switch step {
-    case .welcome: welcomeStep
+    case .enable: enableStep
     case .scheme: schemeStep
-    case .practice: practiceStep
+    case .voice:
+      GuideVoicePage(coordinator: coordinator) {
+        nav.open(.page(.dictation))
+        closeGuide(completed: true)
+      }
+    case .engine: GuideEnginePage(coordinator: coordinator)
     }
   }
 
-  private var welcomeStep: some View {
-    VStack(spacing: 22) {
-      GuideWelcomeArt()
-      Text(L("小飞鼠，一个有点洁癖的 Mac 原生输入法", "Momonga, a tidy native input method for Mac"))
-        .font(.system(size: 26, weight: .bold, design: .rounded))
+  private var enableStep: some View {
+    VStack(spacing: 16) {
+      let removing = enableState == .notListed
+      heading(removing ? L("先移除旧的小飞鼠", "Remove the Old Momonga First") : L("欢迎使用小飞鼠", "Welcome to Momonga"))
+      Text(removing
+           ? L("这台 Mac 还留着上次安装的记录。打开系统设置，在列表里选中小飞鼠，点左下角的“−”，之后会自动继续。",
+               "This Mac still has a record of an earlier copy. Open System Settings, select Momonga in the list and click − at the bottom left. Setup then continues by itself.")
+           : L("启用后，小飞鼠会出现在屏幕右上角的输入法菜单里。",
+               "Once it’s on, Momonga appears in the input menu at the top right of your screen."))
+        .font(.system(size: 13))
+        .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
-        .accessibilityAddTraits(.isHeader)
+        .frame(maxWidth: 440)
+      Group {
+        if removing { GuideRemoveArt() } else { GuideInputMenuArt() }
+      }
+      .padding(.vertical, 6)
       enableStatus
         .frame(maxWidth: 440)
+        .frame(minHeight: 22)
     }
   }
 
@@ -201,19 +229,28 @@ struct OnboardingView: View {
     case .notStarted:
       EmptyView()
     case .working:
-      StatusLine(tone: .working, text: (inputSetup.phase == .reopening ? inputSetup.phase.message : nil) ?? L("正在启用…", "Enabling…"))
+      StatusLine(tone: .working, text: L("正在启用…", "Turning on…"))
     case .awaiting:
       StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。", "Choose Allow or Add in the system prompt."))
     case .noPrompt:
-      StatusLine(tone: .info, text: L("在系统提示中点“允许”或“添加”。没看到提示？", "Choose Allow or Add in the system prompt. No prompt?"),
-                 actionTitle: L("重试", "Retry")) { onStart() }
+      StatusLine(tone: .info, text: L("没看到系统提示？", "Don’t see the system prompt?"),
+                 actionTitle: L("重试", "Try Again")) { onStart() }
     case .later:
       // A resumed guide never asked; any other way here means macOS didn't turn it on.
-      StatusLine(tone: .info, text: L("小飞鼠还没启用，可以稍后在设置里启用。", "Momonga isn’t on yet. You can enable it later in Settings."),
-                 actionTitle: inputSetup.phase == .deferred ? L("启用", "Enable") : L("重试", "Retry")) { onStart() }
+      StatusLine(tone: .attention, text: L("小飞鼠还没启用。", "Momonga isn’t on yet."),
+                 actionTitle: inputSetup.phase == .deferred ? L("启用", "Turn On") : L("重试", "Try Again")) { onStart() }
+    case .notListed:
+      // The page itself says what to do.
+      EmptyView()
     case .ready:
-      StatusLine(tone: .ok, text: L("小飞鼠已启用。", "Momonga is on. ") + lifecycle.switchShortcut.description)
+      StatusLine(tone: .ok, text: L("小飞鼠已在输入法菜单里。", "Momonga is in the input menu. ") + lifecycle.switchShortcut.description,
+                 actionTitle: canStartOver ? L("菜单里没有？", "Not in the menu?") : nil) { inputSetup.startOver() }
     }
+  }
+
+  /// Only macOS 27 can have 小飞鼠 on and leave it out of the menu.
+  private var canStartOver: Bool {
+    KeyboardApproval.usesSettings(on: ProcessInfo.processInfo.operatingSystemVersion)
   }
 
   private var schemeStep: some View {
@@ -258,9 +295,9 @@ struct OnboardingView: View {
       }
       .buttonStyle(.plain)
       .accessibilityAddTraits(selected ? [.isSelected] : [])
-      if let status = schemeStatus(scheme) {
+      if let status = Self.schemeStatus(scheme, progress: updater.progress(of: scheme), pending: updater.pendingScheme == scheme) {
         StatusLine(tone: status.tone, text: status.text,
-                   actionTitle: status.retry ? L("重试", "Retry") : nil,
+                   actionTitle: status.retry ? L("重试", "Try Again") : nil,
                    action: status.retry ? { updater.retrySetup() } : nil)
           .fixedSize()
       }
@@ -270,13 +307,22 @@ struct OnboardingView: View {
     .frame(minHeight: 52)
   }
 
-  /// Download, installation and use are reported separately and only when they are true.
-  private func schemeStatus(_ scheme: PinyinScheme) -> (tone: StatusLine.Tone, text: String, retry: Bool)? {
-    let progress = updater.progress(of: scheme)
+  /// Use, download and installation are reported separately and only when they are true. 万象
+  /// comes with the app, so it is never shown as downloading: it is being set up or in use.
+  static func schemeStatus(_ scheme: PinyinScheme, progress: WanxiangUpdateManager.SchemeProgress,
+                           pending: Bool) -> (tone: StatusLine.Tone, text: String, retry: Bool)? {
     if progress.inUse { return (.ok, L("使用中", "In Use"), false) }
-    guard updater.pendingScheme == scheme else { return nil }
+    guard pending else { return nil }
+    let failed: Bool
+    switch (progress.download, progress.install) {
+    case (.failed, _), (_, .failed): failed = true
+    default: failed = false
+    }
+    if scheme == .wanxiang {
+      return failed ? (.attention, L("没有设置好", "Setup Didn’t Finish"), true) : (.working, L("正在设置", "Setting Up"), false)
+    }
     switch progress.download {
-    case .running(let fraction): return (.working, Self.downloading(fraction), false)
+    case .running(let fraction): return (.working, downloading(fraction), false)
     case .failed: return (.attention, L("下载失败", "Download Failed"), true)
     case .notStarted, .waiting: return (.working, L("准备下载", "Preparing"), false)
     case .done: break
@@ -292,66 +338,6 @@ struct OnboardingView: View {
     guard let fraction else { return L("正在下载", "Downloading") }
     let percent = Int((min(max(fraction, 0), 1) * 100).rounded(.down))
     return L("正在下载 \(percent)%", "Downloading \(percent)%")
-  }
-
-  private var practiceStep: some View {
-    VStack(spacing: 16) {
-      heading(GuideStep.practice.title)
-      TextField(L("在这里打字试试", "Type something here"), text: $tryItText, axis: .vertical)
-        .font(.system(size: 18))
-        .textFieldStyle(.plain)
-        .focused($tryItFocused)
-        .lineLimit(3...4)
-        .padding(18)
-        .cardSurface()
-        .overlay {
-          RoundedRectangle(cornerRadius: Metrics.cardRadius)
-            .strokeBorder(tryItFocused ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1.5)
-            .allowsHitTesting(false)
-        }
-        .onAppear { tryItFocused = true }
-      if let line = Self.practiceStatus(enabled: enabled, pending: pendingDownload, active: updater.activeScheme) {
-        StatusLine(tone: line.tone, text: line.text,
-                   actionTitle: line.retry ? L("重试", "Retry") : nil,
-                   action: line.retry ? { updater.retrySetup() } : nil)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-      if !settings.dictationEnabled {
-        Text(L("想用语音输入？在设置 › 听写里打开。", "Want to type by voice? Turn it on in Settings › Dictation."))
-          .font(.rowDetail)
-          .foregroundStyle(.secondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-    }
-    .frame(maxWidth: 480)
-  }
-
-  /// The scheme still on its way, if any, with how far it got.
-  private var pendingDownload: (scheme: PinyinScheme, progress: WanxiangUpdateManager.SchemeProgress)? {
-    guard let scheme = updater.pendingScheme, updater.activeScheme != scheme || !updater.installed(scheme) else { return nil }
-    return (scheme, updater.progress(of: scheme))
-  }
-
-  /// One line under the text field: why typing may not use 小飞鼠 or the chosen 词库 yet.
-  static func practiceStatus(enabled: Bool, pending: (scheme: PinyinScheme, progress: WanxiangUpdateManager.SchemeProgress)?,
-                             active: PinyinScheme?) -> (tone: StatusLine.Tone, text: String, retry: Bool)? {
-    guard enabled else {
-      return (.info, L("小飞鼠还没启用，可以稍后在设置里启用。", "Momonga isn’t on yet. You can enable it later in Settings."), false)
-    }
-    guard let pending else { return nil }
-    let meanwhile = active?.title ?? L("内置拼音", "built-in Pinyin")
-    switch pending.progress.download {
-    case .failed:
-      return (.attention, L("\(pending.scheme.title)下载失败，先用\(meanwhile)。", "\(pending.scheme.title) didn’t download. Using \(meanwhile) for now."), true)
-    case .running(let fraction):
-      return (.working, L("\(pending.scheme.title)\(downloading(fraction))，下载完成前先用\(meanwhile)。",
-                          "\(pending.scheme.title): \(downloading(fraction)). Using \(meanwhile) until it’s ready."), false)
-    default:
-      if case .failed = pending.progress.install {
-        return (.attention, L("\(pending.scheme.title)没有装好，先用\(meanwhile)。", "\(pending.scheme.title) didn’t install. Using \(meanwhile) for now."), true)
-      }
-      return (.working, L("\(pending.scheme.title)即将可用，先用\(meanwhile)。", "\(pending.scheme.title) is almost ready. Using \(meanwhile) for now."), false)
-    }
   }
 
   private func heading(_ title: String) -> some View {
@@ -379,7 +365,7 @@ struct OnboardingView: View {
       .accessibilityLabel(step.title)
       .accessibilityValue("\(step.rawValue + 1) / \(GuideStep.allCases.count)")
       HStack {
-        if step != .welcome {
+        if step != .enable {
           Button { route.back() } label: {
             Label(L("上一步", "Back"), systemImage: "chevron.left")
           }
@@ -389,6 +375,8 @@ struct OnboardingView: View {
           Button(settings.hasCompletedOnboarding ? L("关闭", "Close") : L("稍后设置", "Set Up Later")) {
             closeGuide(completed: false)
           }
+        } else if step == .voice && !settings.dictationEnabled {
+          Button(L("不用语音", "Skip")) { closeGuide(completed: true) }
         }
       }
       .buttonStyle(.plain)
@@ -402,7 +390,7 @@ struct OnboardingView: View {
     Button(action: proceed) {
       HStack(spacing: 8) {
         Text(actionTitle)
-        if step == .practice { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
+        if step == .engine { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
       }
       .font(.system(size: 14, weight: .semibold))
       .frame(minWidth: 140, minHeight: 28)
@@ -416,9 +404,16 @@ struct OnboardingView: View {
 
   private var actionTitle: String {
     switch step {
-    case .welcome: return enableState == .notStarted ? L("启用小飞鼠", "Enable Momonga") : L("继续", "Continue")
+    case .enable:
+      switch enableState {
+      case .notStarted: return L("启用小飞鼠", "Turn On Momonga")
+      case .notListed: return L("打开系统设置", "Open System Settings")
+      default: return L("继续", "Continue")
+      }
     case .scheme: return L("继续", "Continue")
-    case .practice: return L("完成", "Done")
+    case .voice:
+      return settings.dictationEnabled ? L("继续", "Continue") : L("打开语音输入", "Turn On Voice Input")
+    case .engine: return coordinator.guideNeedsDownload ? L("下载并完成", "Download and Finish") : L("完成", "Done")
     }
   }
 
@@ -426,11 +421,26 @@ struct OnboardingView: View {
 
   private func proceed() {
     switch step {
-    case .welcome:
+    case .enable:
       // Enabling asks macOS once; the result shows here and the user continues when ready.
-      if enableState == .notStarted { onStart() } else { route.advance() }
+      switch enableState {
+      case .notStarted: onStart()
+      case .notListed: inputSetup.removeInSettings()
+      case .ready:
+        // Already on when the guide opened: make it the current input source all the same.
+        if inputSetup.phase == .idle { onStart() }
+        route.advance()
+      default: route.advance()
+      }
     case .scheme: route.advance()
-    case .practice: closeGuide(completed: true)
+    case .voice:
+      guard !settings.dictationEnabled else { return route.advance() }
+      coordinator.updateSettings { $0.dictationEnabled = true }
+      // The user just asked to speak, so macOS's question makes sense now.
+      if coordinator.micAuthStatus == .notDetermined { Task { await coordinator.requestMicrophonePermission() } }
+    case .engine:
+      if coordinator.guideNeedsDownload { coordinator.downloadGuideEngine() }
+      closeGuide(completed: true)
     }
   }
 
@@ -474,6 +484,7 @@ struct OnboardingView: View {
   }
 
   private func refresh() {
+    inputSetup.refresh()
     enabled = RimeConfigManager.shared.imkInstallState() == .ready
     updater.refreshLocalInfo()
     coordinator.refreshSystemStatus()
@@ -499,4 +510,17 @@ private struct GuideEntrance: ViewModifier {
       .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: shown)
       .onAppear { shown = true }
   }
+}
+
+/// macOS doesn't quit an app with an open sheet unless the sheet's window allows it. The guide
+/// keeps its place, so quitting from it is safe.
+struct QuitsWithOpenSheet: NSViewRepresentable {
+  final class Anchor: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      window?.preventsApplicationTerminationWhenModal = false
+    }
+  }
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+  func updateNSView(_ view: Anchor, context: Context) {}
 }

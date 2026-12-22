@@ -6,7 +6,7 @@ import Foundation
 // LearnedWords lists and deletes in a session of its own, a piece per turn of the main thread.
 // A title typed in pieces and then as a whole is listed; deleting it removes it from the list
 // and from first place, and leaves other words and the session in use alone. A missing word
-// deletes nothing. Then 20,000 entries are added and the longest wait between pieces is timed.
+// deletes nothing. Then 50,000 entries are added and the longest wait between pieces is timed.
 @main
 enum Learned {
   static let api = sharedRimeAPI
@@ -149,14 +149,35 @@ enum Learned {
     print("\(schema): listed \(before.count), \(after.count) after deleting \(word)")
 
     api.destroy_session(session)
-    fill(db, 20_000)
+    fill(db, 50_000)
+    // V2-REV-6: the two longest steps on the main thread, a session of its own and one letter,
+    // while the person's session is open, as it is in the input method. The first session after
+    // the fill loads the 词库 again and is timed on its own.
+    let cold = Date()
     session = api.create_session()
+    let first = Date().timeIntervalSince(cold)
+    var created = 0.0, letter = (0.0, "")
+    for _ in 0..<3 {
+      let start = Date()
+      let probe = api.create_session()
+      created = max(created, Date().timeIntervalSince(start))
+      for key in "abcdefghijklmnopqrstuvwxyz".map(String.init) {
+        let start = Date()
+        api.set_property(probe, "momonga_learned", key)
+        var buffer = [CChar](repeating: 0, count: 1 << 20)
+        _ = api.get_property(probe, "momonga_learned_result", &buffer, buffer.count - 1)
+        if Date().timeIntervalSince(start) > letter.0 { letter = (Date().timeIntervalSince(start), key) }
+      }
+      api.destroy_session(probe)
+    }
+    print(String(format: "%@ with 50,000 more entries: first session %.1f ms, a session of its own %.1f ms, the longest letter (%@) %.1f ms",
+                 schema, first * 1000, created * 1000, letter.1, letter.0 * 1000))
     let started = Date()
     let (big, longest) = wait { LearnedWords.list(busy: { false }, done: $0) }
     let entries = big ?? []
     let reply = IMKReply.listing(entries)
     let size = try! JSONEncoder().encode(reply).count
-    print(String(format: "%@ with 20,000 more entries: %d listed in %.0f ms, longest wait %.1f ms, reply %d entries, %d bytes",
+    print(String(format: "%@ with 50,000 more entries: %d listed in %.0f ms, longest wait %.1f ms, reply %d entries, %d bytes",
                  schema, entries.count, Date().timeIntervalSince(started) * 1000, longest * 1000, reply.learned!.count, size))
     precondition(entries.count > 10_000, "listed \(entries.count)")
     precondition(longest < 0.1, "a piece took \(longest) s")

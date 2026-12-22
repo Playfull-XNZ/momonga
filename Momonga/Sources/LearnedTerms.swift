@@ -153,8 +153,8 @@ struct LearnedWord: Identifiable, Equatable {
   }
 }
 
-/// The 词典 page's list of learned words. The input method reads them each time; the companion
-/// keeps them only in memory.
+/// The 词典 page's list of learned words. The input method reads them each time and sends the
+/// ~3,000 most used; the companion keeps them only in memory.
 @MainActor
 final class LearnedTermsModel: ObservableObject {
   /// Empty while the input method doesn't answer, or has nothing to show.

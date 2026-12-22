@@ -32,7 +32,7 @@ sources=()
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Momonga/Sources -name '*.swift' -print0)
 swiftc -parse-as-library -D MOMONGA_TESTS -target "$(uname -m)-apple-macos15.0" \
   -Xlinker -weak_framework -Xlinker FoundationModels -lz -larchive \
-  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/{DeploymentProperties,InputMethodStartupProperties,SetupProperties}.swift Tests/Dictionary/{SchemeArchiveCacheProperties,PinyinPackageDownloadsProperties}.swift Tests/{ProfileFilesTests,ProfileMergeTests,ProfilePreferencesTests,ProfileSyncTests,ProviderTests,LearnedTermsTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,InputIconInstallerTests,DiagnosticsTests,DeveloperArchiveTests,TypingStatsTests,CorrectedWordsTests,TestDefaults,CoreTests}.swift -o "$work/test"
+  MomongaIME/sources/{IMKTransport,CandidateAppearance,CapsuleStyle,SquirrelCapsuleView}.swift "${sources[@]}" Tests/Lifecycle/{DeploymentProperties,InputMethodStartupProperties,SetupProperties}.swift Tests/Dictionary/{SchemeArchiveCacheProperties,PinyinPackageDownloadsProperties}.swift Tests/{ProfileFilesTests,ProfileMergeTests,ProfilePreferencesTests,ProfileSyncTests,ProviderTests,LearnedTermsTests,AudioLifecycleTests,HotKeyManagerTests,Properties,UIProperties,InputIconInstallerTests,DiagnosticsTests,DeveloperArchiveTests,TypingStatsTests,CorrectedWordsTests,KeptRecordingTests,TestDefaults,CoreTests}.swift -o "$work/test"
 # The modifier tests must only install callbacks on their in-process fixture.
 if LC_ALL=C grep -aFq 'addGlobalMonitorForEventsMatchingMask:handler:' "$work/test"; then
   echo "Refusing to run shortcut tests with a system-wide event monitor" >&2
@@ -62,9 +62,15 @@ if grep -rnE '"[^"]*(拼音方案|方案列表|该方案|现有方案|原有配�
   echo "Say 词库 / dictionary and 长句增强 / Long Sentence Boost in what users read" >&2
   exit 1
 fi
-# V2-W18-3: the guide's last step is only for trying to type. Sync is set up on 通用.
-if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/OnboardingView.swift; then
-  echo "The guide's 试一试 step must not offer sync; it stays on 通用" >&2
+# V2-W18-3: the guide never offers sync. Sync is set up on 通用.
+if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/Onboarding*.swift; then
+  echo "The guide must not offer sync; it stays on 通用" >&2
+  exit 1
+fi
+# V2-203-GUIDE: the guide sets up voice input instead of a typing test, and never tells people to
+# restart or log out.
+if grep -nE 'TextField|重启|重新启动|注销|重新登录|[Rr]estart|[Ll]og (out|in)' Momonga/Sources/UI/Pages/Onboarding*.swift; then
+  echo "The guide has no typing test and never mentions restarting or logging out" >&2
   exit 1
 fi
 # V2-W18-4: 长句增强 has one name in each language, and only 输入 › 高级 removes it.

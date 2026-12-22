@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon
 import ImageIO
 import SwiftUI
@@ -219,6 +220,33 @@ enum Fixture {
     return c
   }
 
+  /// Dictations that couldn't be recognized, at the top of the sample history.
+  static func keptHistory() -> [DictationRecord] {
+    let engine = settings().activeASRDisplayName
+    let notes = (L("备忘录", "Notes"), "com.apple.Notes")
+    func unrecognized(_ minute: Int, _ reason: String, seconds: Double) -> DictationRecord {
+      DictationRecord(timestamp: Calendar.current.date(byAdding: DateComponents(hour: 11, minute: minute), to: today)!,
+                      rawText: "", finalText: "", appName: notes.0, appBundleID: notes.1, delivered: false,
+                      failReason: DictationRecord.unrecognized, failDetail: reason, providerName: engine,
+                      polishMode: .raw, durationMs: 900, audioDurationMs: Int(seconds * 1000))
+    }
+    let draft = DictationRecord(timestamp: Calendar.current.date(byAdding: DateComponents(hour: 11, minute: 40), to: today)!,
+                                rawText: L("周六读书会改到下午三点", "The book club moves to three on Saturday"),
+                                finalText: L("周六读书会改到下午三点", "The book club moves to three on Saturday"),
+                                appName: notes.0, appBundleID: notes.1, delivered: false, failReason: "incomplete",
+                                failDetail: "stream_interrupted", providerName: engine, polishMode: .raw,
+                                durationMs: 900, audioDurationMs: 48_000)
+    return [
+      unrecognized(55, L("网络连接已中断。", "The network connection was lost."), seconds: 182),
+      unrecognized(50, L("识别服务返回错误（HTTP 503）：服务暂时不可用，请稍后再试。如果一直出现，请在“设置 › 听写 › 识别”中换一个识别服务。",
+                         "The recognition service returned an error (HTTP 503): the service is temporarily unavailable. Try again later, or choose another engine in Settings › Dictation › Recognition."),
+                   seconds: 64),
+      unrecognized(45, L("请求超时。", "The request timed out."), seconds: 1500),
+      draft,
+      unrecognized(30, L("未识别到文字，请重试。", "No speech recognized. Please try again."), seconds: 9),
+    ] + history().prefix(6)
+  }
+
   /// Sample history in the current language: today, yesterday and older, more than one page.
   static func history() -> [DictationRecord] {
     let engine = settings().activeASRDisplayName
@@ -396,23 +424,60 @@ final class Renderer {
   }
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
-    // Each step as a first launch reaches it: Momonga is not on yet when the guide opens, and on
-    // after the first step. "-on" shows the welcome step once it is, with the switching shortcut.
-    let states: [(GuideStep, String, RimeConfigManager.IMKInstallState)] = [
-      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.scheme, "", .ready), (.practice, "", .ready),
+    // Each step as a first launch reaches it. The first step before it starts, waiting for the
+    // system prompt, turned on but not in the input menu yet, and ready. The voice step with
+    // everything off, on without the microphone, on with Apple's speech missing its language (so
+    // the local model is what's missing), and ready while Apple's speech stands in for the model.
+    struct State {
+      var step: GuideStep
+      var variant = ""
+      var install = RimeConfigManager.IMKInstallState.ready
+      var enable: GuideEnableState? = nil
+      var dictation = false
+      var microphone = AVAuthorizationStatus.notDetermined
+      var languagePack = true
+      var globe = 0
+      var engine: String? = nil
+    }
+    let states = [
+      State(step: .enable, install: .installedDisabled),
+      State(step: .enable, variant: "waiting", install: .installedDisabled, enable: .awaiting),
+      State(step: .enable, variant: "not-listed", enable: .notListed),
+      State(step: .enable, variant: "on"),
+      State(step: .scheme),
+      State(step: .voice, variant: "off"),
+      State(step: .voice, variant: "partly", dictation: true),
+      State(step: .voice, variant: "no-pack", dictation: true, microphone: .authorized, languagePack: false),
+      State(step: .voice, variant: "ready", dictation: true, microphone: .authorized),
+      State(step: .voice, variant: "globe", dictation: true, microphone: .authorized, globe: 2),
+      State(step: .engine, dictation: true, microphone: .authorized),
+      State(step: .engine, variant: "apple", dictation: true, microphone: .authorized, engine: "apple"),
+      State(step: .engine, variant: "cloud", dictation: true, microphone: .authorized, engine: "doubao"),
     ]
-    defer { RimeConfigManager.testInstallState = .ready }
-    AudioRecorder.testAuthorization = .notDetermined
-    for (step, variant, install) in states {
-      let file = name("guide", "\(step.rawValue)-\(step)", language, scheme, variant)
+    defer {
+      RimeConfigManager.testInstallState = .ready
+      OnboardingView.testEnableState = nil
+      Fixture.pinLanguages()
+    }
+    for state in states {
+      let file = name("guide", "\(state.step.rawValue)-\(state.step)", language, scheme, state.variant)
       guard wanted(file) else { continue }
-      RimeConfigManager.testInstallState = install
-      let coordinator = Fixture.coordinator(Fixture.firstRunSettings(), history: [])
+      RimeConfigManager.testInstallState = state.install
+      OnboardingView.testEnableState = state.enable
+      GuideVoicePage.testGlobeUsage = state.globe
+      AudioRecorder.testAuthorization = state.microphone
+      AppleSpeechModelManager.testLocales = (installed: state.languagePack ? ["zh_cn"] : [],
+                                             supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
+      AppleSpeechModelManager.shared.refresh()
+      var settings = Fixture.firstRunSettings()
+      settings.dictationEnabled = state.dictation
+      if let engine = state.engine { settings.chooseEngine(engine) }
+      let coordinator = Fixture.coordinator(settings, history: [])
       let nav = NavigationModel()
-      nav.onboardingStep = step.rawValue
+      nav.onboardingStep = state.step.rawValue
       nav.showOnboarding = true
       let root = OnboardingView(coordinator: coordinator, nav: nav, onStart: {})
-      try await shoot(file, area: "guide", title: step.title, scheme: scheme,
+      try await shoot(file, area: "guide", title: state.step.title, scheme: scheme,
                       size: OnboardingView.size, fit: .report, expand: false, sidebar: false, root: root)
     }
   }
@@ -422,10 +487,16 @@ final class Renderer {
   private func renderHistory(_ language: Language, _ scheme: Scheme) async throws {
     let width = Self.window.width - Self.sidebarWidth - 1
     AudioRecorder.testAuthorization = .authorized
-    for (state, history) in [("list", Fixture.history()), ("empty", [])] {
+    for (state, history) in [("list", Fixture.history()), ("empty", []), ("kept", Fixture.keptHistory())] {
       let file = name("history", state, language, scheme)
       guard wanted(file) else { continue }
       let coordinator = Fixture.coordinator(Fixture.settings(), history: history)
+      if state == "kept" {
+        // Kept recordings: a short and a long reason, one being tried again, a draft that stopped
+        // early, and an entry of 2.0.2 without a recording.
+        coordinator.testShowKept(Set(history.prefix(4).map(\.id)))
+        coordinator.retrying[history[2].id] = .init(progress: 0.35)
+      }
       let nav = NavigationModel()
       nav.open(.history)
       let root = DictationPage(coordinator: coordinator, nav: nav)
@@ -455,21 +526,22 @@ final class Renderer {
     let space = key(kVK_Space, controlKey)
     let states = [
       State(name: "default", keys: [.defaultSpec]),
-      State(name: "recording", keys: [.defaultSpec], capture: ([], nil)),
-      State(name: "recording-modifiers", keys: [.defaultSpec], capture: ([.leftCommand, .leftOption], nil)),
-      State(name: "recording-refused", keys: [.defaultSpec], capture: ([], key(kVK_Delete).refusalLine)),
-      State(name: "recording-letter", keys: [.defaultSpec], capture: ([], key(kVK_ANSI_J).refusalLine)),
-      State(name: "recording-too-many", keys: [.defaultSpec], capture: ([.fn, .leftControl, .leftOption, .leftCommand], nil)),
+      State(name: "recording", keys: [.controlOptionD], capture: ([], nil)),
+      State(name: "recording-modifiers", keys: [.controlOptionD], capture: ([.leftCommand, .leftOption], nil)),
+      State(name: "recording-refused", keys: [.controlOptionD], capture: ([], key(kVK_Delete).refusalLine)),
+      State(name: "recording-letter", keys: [.controlOptionD], capture: ([], key(kVK_ANSI_J).refusalLine)),
+      State(name: "recording-too-many", keys: [.controlOptionD], capture: ([.fn, .leftControl, .leftOption, .leftCommand], nil)),
       State(name: "modifier-only", keys: [HotKeySpec(.modifiers([.leftCommand, .leftOption]))]),
       State(name: "right-option", keys: [.rightOptionSpec]),
-      State(name: "several", keys: [.defaultSpec, .fnSpec, key(kVK_ANSI_J, fn: true), HotKeySpec(.mouse(3))], fnUsage: 0),
-      State(name: "in-use", keys: [.defaultSpec, .fnSpec], inUse: [.defaultSpec], fnUsage: 2),
+      State(name: "several", keys: [.controlOptionD, .fnSpec, key(kVK_ANSI_J, fn: true), HotKeySpec(.mouse(3))], fnUsage: 0),
+      State(name: "in-use", keys: [.controlOptionD, .fnSpec], inUse: [.controlOptionD], fnUsage: 2),
       State(name: "system", keys: [space], system: [space: L("系统切换输入法", "macOS Input Source Switching")]),
       State(name: "replaces", keys: [key(kVK_Home)]),
       State(name: "shift", keys: [HotKeySpec(.modifiers([.leftShift]))]),
       State(name: "globe", keys: [.fnSpec], fnUsage: 2),
       State(name: "mouse", keys: [HotKeySpec(.mouse(3))]),
       State(name: "guide", keys: [.defaultSpec], showsTrigger: false),
+      State(name: "guide-two", keys: [.fnSpec, key(kVK_Home)], showsTrigger: false),
     ]
     AudioRecorder.testAuthorization = .authorized
     defer {
@@ -504,6 +576,7 @@ final class Renderer {
       guard wanted(file) else { continue }
       let vm = HUDViewModel()
       vm.state = state()
+      vm.retriesRecognition = Self.keptCard
       vm.notice = notice
       vm.recordingWindow = window?()
       vm.isPresented = true
@@ -519,6 +592,8 @@ final class Renderer {
 
   /// The HUD states a dictation goes through, with the copy the app shows for them: the line
   /// above the pill, and when the recording reaches its limit.
+  private static let keptCard = UUID()
+
   private func hudStates() -> [(() -> HUDVisualState, String, String?, (() -> DateInterval)?)] {
     let partial = L("今天下午三点开会，记得带上周的报告", "Meeting at three this afternoon, bring last week's report")
     // A hands-free recording on a streaming engine with 42 seconds left of its 30 minutes.
@@ -543,6 +618,19 @@ final class Renderer {
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
                    hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft", nil, nil),
+      // A recording that couldn't be recognized stays, with 「再试一次」; a failure a setting fixes
+      // still names it.
+      ({ .fallback(id: Self.keptCard, text: L("网络连接已中断。", "The network connection was lost."),
+                   title: L("没能识别，录音已保留", "Couldn't Recognize · Recording Kept"),
+                   hint: nil, isError: true, canRetryInsert: false, alreadyCopied: false) }, "kept", nil, nil),
+      ({ .fallback(id: Self.keptCard, text: L("请先在“设置 › 听写 › 识别”中填写豆包 API Key。", "Enter your Doubao API Key in Settings › Dictation › Recognition first."),
+                   title: L("没能识别，录音已保留", "Couldn't Recognize · Recording Kept"),
+                   hint: L("点按打开“听写”", "Click to open Dictation"),
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "kept-fix", nil, nil),
+      ({ .fallback(id: Self.keptCard, text: partial,
+                   title: L("识别中断，可复制草稿", "Recognition stopped · Copy draft"),
+                   hint: nil, isError: false, canRetryInsert: false, alreadyCopied: false) }, "kept-draft", nil, nil),
+      ({ .polishing(label: DictationCoordinator.retryLabel(0.35)) }, "retrying", nil, nil),
     ]
   }
 
@@ -736,7 +824,7 @@ final class Renderer {
       let alert = NSAlert()
       alert.icon = NSImage(named: "Momonga")
       alert.messageText = L("清空全部听写记录？", "Clear All Dictation History?")
-      alert.informativeText = DictationHistory.clearMessage
+      alert.informativeText = DictationHistory.clearMessage(correctedWords: true)
       alert.addButton(withTitle: L("清空", "Clear")).hasDestructiveAction = true
       alert.addButton(withTitle: L("取消", "Cancel"))
       alert.window.appearance = scheme.appearance

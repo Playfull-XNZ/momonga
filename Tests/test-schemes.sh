@@ -13,8 +13,8 @@ assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
 # record of a new install then differs, by those files.
 lm="${MOMONGA_TEST_LM:-}"
 export MOMONGA_PREPARE_TOOL="$work/prepare"
-roots=(new-base new-ice new-bundled with-model)
-[[ -z "$lm" ]] || roots=(new-lm new-ice new-bundled with-lm)
+roots=(new-base new-ice new-bundled with-model first-start)
+[[ -z "$lm" ]] || roots=(new-lm new-ice new-bundled with-lm first-start)
 MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" "${roots[@]}"
 if [[ -n "$lm" ]]; then
   mv "$work/new/new-lm" "$work/new/new-base"
@@ -287,6 +287,22 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
   )
 fi
 
+# V2-203-1: the full dictionary comes with the app and is compiled before the input method first
+# runs. Its first start compiles nothing and knows 机械迷城, which 万象 alone gets wrong.
+(
+  cd "$work/new"
+  mkdir first-start-run first-start-run/log
+  ln -s "$frameworks/../SharedSupport" first-start-run/shared
+  mv first-start first-start-run/user
+  cd first-start-run
+  stat -f '%N %m' user/build/*.bin > built
+  "$work/spelling" wanxiang 'jixiemicheng^机械迷城' 'xiaofeishu^小飞鼠' 'nihao^你好' 2>"$work/log/spelling" ||
+    { cat "$work/log/spelling" >&2; exit 1; }
+  # Only luna_pinyin's or a user's own files may be new.
+  stat -f '%N %m' $(cut -d ' ' -f1 built) | diff built -
+  echo "First start: the full dictionary, nothing left to compile"
+)
+
 # 拼音容错 and 模糊拼音 in the real 词库, with the rules Momonga writes. Each change gets its
 # own time because librime records configuration timestamps in whole seconds.
 spell() {
@@ -425,7 +441,7 @@ spell() {
   rm -rf forget-run
 )
 
-# V2-L1-1: the companion's list of learned words: listed, deleted, 20,000 more entries timed.
+# V2-L1-1: the companion's list of learned words: listed, deleted, 50,000 more entries timed.
 # Each 词库, 长句增强, and 小鹤双拼, whose keys differ from the codes the list holds.
 (
   cd "$work/new"

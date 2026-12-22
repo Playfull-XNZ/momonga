@@ -61,6 +61,12 @@ enum KeyboardApproval {
     return (try? withLaunchSpec(settings: settings, caller: name) { LSOpenFromURLSpec(&$0, nil) }) ?? OSStatus(paramErr)
   }
 
+  /// The list behind 键盘 › 输入法 › 编辑…, with − below it (macOS 27).
+  @MainActor static func openInputSources() {
+    guard let url = URL(string: "x-apple.systempreferences:\(extensionID)?InputSources") else { return }
+    NSWorkspace.shared.open(url)
+  }
+
   /// System Settings shows the prompt only when the request starts it. One that is already running
   /// just goes to the Keyboard page (macOS 27), so it has to quit first.
   @MainActor static func closeSettings() async {

@@ -127,11 +127,13 @@ struct IMKReply: Codable {
     Self(ok: false, reason: reason, reasonDetail: detail)
   }
 
-  /// The learned words, the most used first, as many as fit in one frame.
+  /// The learned words, the most used first, as many as fit in one frame: about 3,000. The
+  /// companion never sees the rest, so its list, search and 「全部删除…」 cover only these.
   static func listing(_ entries: [LearnedEntry]) -> Self {
     var kept = entries.sorted { $0.weight > $1.weight }
     while let size = try? JSONEncoder().encode(Self(learned: kept)).count, size > IMKSocket.maxFrame {
-      kept.removeLast(max(1, kept.count * (size - IMKSocket.maxFrame) / size + kept.count / 50))
+      // A list many times the frame would otherwise ask for more than it holds.
+      kept.removeLast(min(kept.count, max(1, kept.count * (size - IMKSocket.maxFrame) / size + kept.count / 50)))
     }
     return Self(learned: kept)
   }

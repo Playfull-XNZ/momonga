@@ -90,7 +90,10 @@ struct HotKeySpec: Hashable {
     }
   }
 
-  static let defaultSpec = HotKeySpec(keyCode: UInt32(kVK_ANSI_D), carbonModifiers: UInt32(controlKey | optionKey))
+  /// Fn on its own, as dictation apps do.
+  static let defaultSpec = fnSpec
+  /// The default until 2.0.2. Anyone who has it keeps it.
+  static let controlOptionD = HotKeySpec(keyCode: UInt32(kVK_ANSI_D), carbonModifiers: UInt32(controlKey | optionKey))
   static let fnSpec = HotKeySpec(.modifiers([.fn]))
   static let rightOptionSpec = HotKeySpec(.modifiers([.rightOption]))
   static let rightCommandSpec = HotKeySpec(.modifiers([.rightCommand]))

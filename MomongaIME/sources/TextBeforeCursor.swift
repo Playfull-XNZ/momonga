@@ -37,6 +37,9 @@ final class TextBeforeCursor {
   private var answered = false
   /// What ← went past, nearest first, so → can follow it back.
   private var passed = ""
+  /// The line being typed holds only plain keys. A prompt that shows nothing, such as a password
+  /// in Terminal, takes keys like that, so Return forgets the line.
+  private var lineTyped = true
   /// Our last insertion, which the next read has to end with.
   private var expected: String?
   private var events: UInt64 = 0
@@ -120,22 +123,39 @@ final class TextBeforeCursor {
       forgetAndRead()
     case kVK_Delete:
       corrections.backspace(owner)
-      if !text.isEmpty { text.removeLast(); bump() }
+      if !text.isEmpty {
+        if text.removeLast() == "\n" { lineTyped = false }
+        bump()
+      }
     case kVK_ForwardDelete:
       corrections.lost()
       if !passed.isEmpty { passed.removeFirst() }
     case kVK_Return, kVK_ANSI_KeypadEnter:
       corrections.lost()
-      append("\n")
+      if lineTyped {
+        // Only this line goes; commits and dictations before it stay, with their line breaks.
+        let kept = text.lastIndex(of: "\n").map { String(text[...$0]) } ?? ""
+        passed = ""
+        if kept != text { text = kept; bump() }
+      } else {
+        append("\n")
+      }
+      lineTyped = true
+      // An app that answers may have taken the line away, as a chat does with a sent message.
+      if answered { scheduleRead() }
     case kVK_LeftArrow where !shift && !text.isEmpty:
       corrections.lost()
-      passed.insert(text.removeLast(), at: passed.startIndex)
+      let moved = text.removeLast()
+      if moved == "\n" { lineTyped = false }
+      passed.insert(moved, at: passed.startIndex)
       if passed.count > Self.limit { passed.removeLast() }
       bump()
       scheduleRead()
     case kVK_RightArrow where !shift && !passed.isEmpty:
       corrections.lost()
-      append(String(passed.removeFirst()))
+      let moved = passed.removeFirst()
+      if moved == "\n" { lineTyped = true }
+      append(String(moved))
       scheduleRead()
     default:
       // Printable characters, never control or function keys (U+F700 and up).
@@ -162,6 +182,7 @@ final class TextBeforeCursor {
     case .typed: corrections.typed(owner, inserted)
     case .dictated(let start): corrections.dictated(owner, text: inserted, start: start)
     }
+    lineTyped = false
     append(inserted)
     expected = inserted
     scheduleRead()
@@ -217,6 +238,7 @@ final class TextBeforeCursor {
   private func forget() {
     expected = nil
     passed = ""
+    lineTyped = true
     guard !text.isEmpty else { return }
     text = ""
     bump()
@@ -256,6 +278,8 @@ final class TextBeforeCursor {
       expected = nil
       passed = ""
       answered = true
+      // The app's own text: its last line is no prompt's.
+      lineTyped = value.isEmpty || value.hasSuffix("\n")
       if value != text {
         text = value
         bump()

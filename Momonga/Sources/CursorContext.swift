@@ -74,4 +74,15 @@ enum CursorContext {
     let left = String(chars).trimmingCharacters(in: .whitespacesAndNewlines)
     return spoke && left.isEmpty ? text : left
   }
+
+  /// A live result, checked as the final one is with what was recorded so far. A result shorter
+  /// than `echoRun` that stands whole in the context may be the start of a repeat, so it waits
+  /// for more where the final check would trim.
+  static func trimmingEchoPartial(_ text: String, context: String?, spoke: Bool, seconds: Double) -> String {
+    let checked = trimmingEcho(text, context: context, spoke: spoke, seconds: seconds)
+    guard checked == text, let context, context.count >= echoRun else { return checked }
+    let core = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trims = !spoke || Double(spokenUnits(text)) > seconds * unitsPerSecond
+    return trims && !core.isEmpty && core.count < echoRun && context.contains(core) ? "" : checked
+  }
 }

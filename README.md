@@ -8,7 +8,7 @@
   <a href="docs/guide.md">使用指南</a>　·　
   <a href="docs/guide.md#构建与测试">从源码构建</a>
 </p>
-<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 14 MB　·　已通过 Apple 公证</sub></p>
+<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 42 MB　·　已通过 Apple 公证</sub></p>
 
 <p align="center">
   <picture>
@@ -46,7 +46,7 @@
 
 ## 强大
 
-基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选、全角字符都只是一个开关。[了解两套词库](docs/guide.md#输入)
+基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，万象随应用附带，雾凇一键下载，随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选、全角字符都只是一个开关。[了解两套词库](docs/guide.md#输入)
 
 <p align="center">
   <picture>
@@ -92,13 +92,13 @@
 
 拼音在本机处理。听写通过 macOS 原生输入法框架填入文字，选用本机识别和本机整理即可离线使用。光标前的文字只在你同意后才发给云端服务。日常打字与听写**无需辅助功能、输入监控或屏幕录制权限**。[查看数据去向](docs/guide.md#隐私与数据)
 
-愿意帮忙找问题的人可以装开发者版：在你同意后，它把听写录音、打字记录和运行日志原样保存在这台 Mac 上，不上传。正式版不保存这些。[了解开发者版](docs/guide.md#开发者版)
+愿意帮忙找问题的人可以装开发者版：在你同意后，它把听写录音、打字记录和运行日志原样保存在这台 Mac 上，不上传。正式版不保存这些，只有没能识别的录音会留在这台 Mac 上，直到识别出来或被删除。[了解开发者版](docs/guide.md#开发者版)
 
 遇到问题，在「通用 › 报告问题」里先预览，再决定是否发送。小飞鼠不会自动发送报告。报告不含你在其他 App 中输入或听写的文字、录音和 App 标识。[了解问题报告](docs/guide.md#问题排查)
 
 ## 易用
 
-按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)，解压后把小飞鼠拖到“应用程序”并打开。向导只有三步：启用小飞鼠、选择词库、试一试。词库在后台下载，下载完成前先用内置拼音。应用与词库都可以在设置里更新。
+按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)，解压后把小飞鼠拖到“应用程序”并打开。跟着向导启用小飞鼠、选择词库、设置语音输入。万象词库随应用附带，雾凇在后台下载。应用与词库都可以在设置里更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [听写与识别引擎](docs/guide.md#听写) · [问题排查](docs/guide.md#问题排查) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 

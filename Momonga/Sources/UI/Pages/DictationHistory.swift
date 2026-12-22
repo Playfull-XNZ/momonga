@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 /// 听写记录, opened from the dictation page: search, pages of 20, click to copy, repolish,
-/// add a word to the dictionary and delete. Nothing here leaves this Mac.
+/// add a word to the dictionary, try a kept recording again and delete. Nothing here leaves
+/// this Mac except a recording tried again, to the engine chosen now.
 struct DictationHistory: View {
   @ObservedObject var coordinator: DictationCoordinator
   let back: () -> Void
@@ -82,13 +83,17 @@ struct DictationHistory: View {
       Button(L("取消", "Cancel"), role: .cancel) {}
       Button(L("清空", "Clear"), role: .destructive) { coordinator.clearHistory() }
     } message: {
-      Text(Self.clearMessage)
+      Text(Self.clearMessage(correctedWords: !coordinator.correctedWords.words.isEmpty))
     }
   }
 
-  /// The developer edition also deletes what it kept, and says so.
-  static var clearMessage: String {
-    L("这台 Mac 上的记录和恢复副本都会删除，用量统计不变。", "Entries and recovery copies on this Mac are deleted. Usage totals stay.")
+  /// Says what goes with the entries: the words corrected after dictations, if there are any,
+  /// and what the developer edition kept.
+  static func clearMessage(correctedWords: Bool) -> String {
+    (correctedWords
+      ? L("这台 Mac 上的记录和恢复副本都会删除，听写后改正过的词也会忘掉。用量统计不变。",
+          "Entries and recovery copies on this Mac are deleted, and the words you corrected after dictations are forgotten. Usage totals stay.")
+      : L("这台 Mac 上的记录和恢复副本都会删除，用量统计不变。", "Entries and recovery copies on this Mac are deleted. Usage totals stay."))
       + (DeveloperArchive.shared.edition == .developer
         ? L("开发者版保存的录音和识别结果也一并删除。", " The recordings and text kept by the Developer edition are deleted too.") : "")
   }
@@ -102,7 +107,12 @@ struct DictationHistory: View {
       onRepolish: { choice in _ = await coordinator.repolishRecord(record.id, choice: choice) },
       onRestoreOriginal: { coordinator.restoreOriginalText(for: record.id) },
       onDismissPolishError: { coordinator.clearPolishError(for: record.id) },
-      onAddTerm: { term in coordinator.addPersonalTerm(term) }
+      onAddTerm: { term in coordinator.addPersonalTerm(term) },
+      recording: coordinator.keptIDs.contains(record.id) || record.failReason == DictationRecord.unrecognized
+        ? RecordRow.Recording(kept: coordinator.keptIDs.contains(record.id), retrying: coordinator.retrying[record.id],
+                              note: coordinator.retryNotes[record.id])
+        : nil,
+      onRetry: { coordinator.retryRecognition(record.id) }
     )
   }
 
@@ -277,6 +287,14 @@ struct RecordRow: View {
   let onRestoreOriginal: () -> Void
   let onDismissPolishError: () -> Void
   let onAddTerm: (String) -> Bool
+  /// The kept recording of a dictation that couldn't be recognized, or of a draft that stopped early.
+  struct Recording: Equatable {
+    var kept: Bool
+    var retrying: DictationCoordinator.Retrying?
+    var note: String?
+  }
+  var recording: Recording? = nil
+  var onRetry: () -> Void = {}
 
   @State private var hovering = false
   @State private var repolishHovering = false
@@ -288,6 +306,8 @@ struct RecordRow: View {
   @State private var newTerm = ""
   @Environment(\.displayScale) private var displayScale
   @Environment(\.locale) private var locale
+
+  private var unrecognized: Bool { record.failReason == DictationRecord.unrecognized }
 
   private var hasRaw: Bool {
     record.rawText.trimmingCharacters(in: .whitespacesAndNewlines) != record.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -348,7 +368,18 @@ struct RecordRow: View {
     AccessibilityNotification.Announcement(feedback.title).post()
   }
 
-  private var transcript: some View {
+  @ViewBuilder private var transcript: some View {
+    if unrecognized {
+      Text(L("没能识别这段录音", "This recording couldn't be recognized"))
+        .font(.system(size: 13.5))
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      copyableTranscript
+    }
+  }
+
+  private var copyableTranscript: some View {
     Text(record.finalText)
       .font(.system(size: 13.5))
       .lineSpacing(2.5)
@@ -393,7 +424,6 @@ struct RecordRow: View {
   }
 
   var body: some View {
-    let px = 1 / max(displayScale, 1)
     VStack(alignment: .leading, spacing: 4) {
       transcript
 
@@ -434,7 +464,7 @@ struct RecordRow: View {
           }
           .layoutPriority(-1)
 
-          if !record.delivered {
+          if !record.delivered && !unrecognized {
             HStack(spacing: 6) {
               Text("·")
                 .font(.system(size: 11))
@@ -496,45 +526,7 @@ struct RecordRow: View {
           }
 
           HStack(spacing: 2) {
-            Menu {
-              repolishMenu
-            } label: {
-              Group {
-                if repolishing {
-                  ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.75)
-                } else {
-                  Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(repolishHovering ? Color.primary : Color.secondary)
-                }
-              }
-              .frame(width: 22, height: 22)
-              .background(
-                Circle()
-                  .fill(repolishHovering ? Color.fillMedium : Color.clear)
-              )
-              .contentShape(Circle())
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(repolishing)
-            .onHover { repolishHovering = $0 }
-            .help(L("重新整理", "Repolish"))
-
-            RowActionButton(symbol: "character.book.closed", help: L("加入个人词典", "Add to Dictionary")) {
-              openAddTermPopover()
-            }
-            .popover(isPresented: $showAddTermPopover, arrowEdge: .bottom) {
-              AddTermPopoverContent(
-                term: $newTerm,
-                onSubmit: onAddTerm,
-                onDismiss: { showAddTermPopover = false }
-              )
-            }
+            if !unrecognized { textActions }
 
             RowActionButton(
               symbol: "trash",
@@ -555,60 +547,9 @@ struct RecordRow: View {
       }
       .frame(height: 22)
 
-      // Optional inline polish error notice
-      if let err = record.polishError, !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        HStack(spacing: 5) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.system(size: 10))
-            .foregroundStyle(Color.warn)
-          Text(L("整理未完成：\(err)", "Polish failed: \(err)"))
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-          Spacer(minLength: 4)
-          Button(action: onDismissPolishError) {
-            Image(systemName: "xmark")
-              .font(.system(size: 9, weight: .semibold))
-              .foregroundStyle(.tertiary)
-              .frame(width: 16, height: 16)
-              .contentShape(Circle())
-          }
-          .buttonStyle(.plain)
-          .help(L("关闭提示", "Dismiss"))
-        }
-        .padding(.top, 2)
-      }
+      if let recording { recordingLine(recording) }
 
-      // Optional expandable raw drawer
-      if hasRaw && showRaw {
-        Text(record.rawText)
-          .font(.system(size: 12))
-          .lineSpacing(2.5)
-          .foregroundStyle(.secondary)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.leading, 12)
-          .padding(.trailing, 10)
-          .padding(.vertical, 8)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-              .fill(Color.fillSubtle)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-              .strokeBorder(Color.hairline, lineWidth: px)
-          )
-          .overlay(alignment: .leading) {
-            Capsule(style: .circular)
-              .fill(Color.secondary.opacity(0.35))
-              .frame(width: 2)
-              .padding(.leading, 4)
-              .padding(.vertical, 7)
-          }
-          .padding(.top, 5)
-          .transition(.opacity.combined(with: .move(edge: .top)))
-      }
+      polishAndRaw
     }
     .padding(.horizontal, 16)
     .padding(.top, 10)
@@ -619,18 +560,160 @@ struct RecordRow: View {
     .onHover { hovering = $0 }
     .animation(.easeOut(duration: 0.14), value: hovering || showAddTermPopover)
     .contextMenu {
-      Button(L("复制", "Copy")) { copy(record.finalText) }
-      if hasRaw {
-        Button(L("复制原文", "Copy Original")) { copy(record.rawText) }
+      if !unrecognized {
+        Button(L("复制", "Copy")) { copy(record.finalText) }
+        if hasRaw {
+          Button(L("复制原文", "Copy Original")) { copy(record.rawText) }
+        }
+        Menu(L("重新整理", "Repolish")) {
+          repolishMenu
+        }
+        Button(L("加入个人词典…", "Add to Dictionary…")) {
+          openAddTermPopover()
+        }
+        Divider()
       }
-      Menu(L("重新整理", "Repolish")) {
-        repolishMenu
+      if recording?.kept == true, recording?.retrying == nil {
+        Button(L("再试一次", "Try Again"), action: onRetry)
+        Divider()
       }
-      Button(L("加入个人词典…", "Add to Dictionary…")) {
-        openAddTermPopover()
-      }
-      Divider()
       Button(L("删除", "Delete"), role: .destructive, action: onDelete)
+    }
+  }
+
+  /// What became of the recording, and 「再试一次」 while it is kept.
+  private func recordingLine(_ recording: Recording) -> some View {
+    let text: String
+    if let retrying = recording.retrying {
+      text = retrying.progress.map { L("正在识别… \(Int($0 * 100))%", "Recognizing… \(Int($0 * 100))%") }
+        ?? L("正在识别…", "Recognizing…")
+    } else if let note = recording.note {
+      text = L("没能识别：\(note)", "Couldn't recognize: \(note)")
+    } else if unrecognized {
+      text = recording.kept ? record.failDetail ?? "" : L("录音已不在这台 Mac 上", "The recording is no longer on this Mac")
+    } else {
+      text = L("识别中断，录音已保留", "Recognition stopped · Recording kept")
+    }
+    return HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Image(systemName: recording.retrying != nil || recording.kept ? "waveform" : "exclamationmark.triangle.fill")
+        .font(.system(size: 10))
+        .foregroundStyle(recording.note != nil || (unrecognized && recording.retrying == nil) ? Color.warn : Color.secondary)
+      Text(text)
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .lineLimit(3)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      if recording.retrying != nil {
+        ProgressView()
+          .controlSize(.mini)
+      } else if recording.kept {
+        Button(L("再试一次", "Try Again"), action: onRetry)
+          .controlSize(.small)
+          .fixedSize()
+      }
+    }
+    .padding(.top, 2)
+  }
+
+  @ViewBuilder private var textActions: some View {
+    Menu {
+      repolishMenu
+    } label: {
+      Group {
+        if repolishing {
+          ProgressView()
+            .controlSize(.mini)
+            .scaleEffect(0.75)
+        } else {
+          Image(systemName: "sparkles")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(repolishHovering ? Color.primary : Color.secondary)
+        }
+      }
+      .frame(width: 22, height: 22)
+      .background(
+        Circle()
+          .fill(repolishHovering ? Color.fillMedium : Color.clear)
+      )
+      .contentShape(Circle())
+    }
+    .menuStyle(.button)
+    .buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .disabled(repolishing)
+    .onHover { repolishHovering = $0 }
+    .help(L("重新整理", "Repolish"))
+
+    RowActionButton(symbol: "character.book.closed", help: L("加入个人词典", "Add to Dictionary")) {
+      openAddTermPopover()
+    }
+    .popover(isPresented: $showAddTermPopover, arrowEdge: .bottom) {
+      AddTermPopoverContent(
+        term: $newTerm,
+        onSubmit: onAddTerm,
+        onDismiss: { showAddTermPopover = false }
+      )
+    }
+  }
+
+  @ViewBuilder private var polishAndRaw: some View {
+    let px = 1 / max(displayScale, 1)
+    // Optional inline polish error notice
+    if let err = record.polishError, !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      HStack(spacing: 5) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 10))
+          .foregroundStyle(Color.warn)
+        Text(L("整理未完成：\(err)", "Polish failed: \(err)"))
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
+        Spacer(minLength: 4)
+        Button(action: onDismissPolishError) {
+          Image(systemName: "xmark")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .frame(width: 16, height: 16)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(L("关闭提示", "Dismiss"))
+      }
+      .padding(.top, 2)
+    }
+
+    // Optional expandable raw drawer
+    if hasRaw && showRaw {
+      Text(record.rawText)
+        .font(.system(size: 12))
+        .lineSpacing(2.5)
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.leading, 12)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(Color.fillSubtle)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(Color.hairline, lineWidth: px)
+        )
+        .overlay(alignment: .leading) {
+          Capsule(style: .circular)
+            .fill(Color.secondary.opacity(0.35))
+            .frame(width: 2)
+            .padding(.leading, 4)
+            .padding(.vertical, 7)
+        }
+        .padding(.top, 5)
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
   }
 

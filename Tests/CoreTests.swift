@@ -48,6 +48,7 @@ enum CoreTests {
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
     try await LearnedTermsTests.run()
+    try await KeptRecordingTests.run()
     print("Provider, credential, final result and shortcut tests passed")
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
@@ -271,8 +272,8 @@ enum CoreTests {
     let right = Data(#"{"hotKey":{"keyCode":61,"carbonModifiers":0},"additionalHotKeys":[{"keyCode":54,"carbonModifiers":0}],"triggerMode":"toggle"}"#.utf8)
     let rightKeys = try JSONDecoder().decode(AppSettings.self, from: right)
     precondition(rightKeys.hotKeys == [.rightOptionSpec, .rightCommandSpec] && rightKeys.triggerMode == .toggle)
-    settings.hotKeys = [.rightOptionSpec, .fnSpec, .defaultSpec, .rightCommandSpec, .fnSpec]
-    precondition(settings.hotKeys == [.rightOptionSpec, .fnSpec, .defaultSpec, .rightCommandSpec])
+    settings.hotKeys = [.rightOptionSpec, .fnSpec, .controlOptionD, .rightCommandSpec, .fnSpec]
+    precondition(settings.hotKeys == [.rightOptionSpec, .fnSpec, .controlOptionD, .rightCommandSpec])
     settings.hotKeys.removeFirst()
     precondition(settings.hotKey == .fnSpec)
 
@@ -282,7 +283,7 @@ enum CoreTests {
       HotKeySpec(.key(UInt32(code)), carbonModifiers: UInt32(modifiers), fn: fn)
     }
     let every: [HotKeySpec] = [
-      .defaultSpec, .fnSpec, .rightOptionSpec, .rightCommandSpec, HotKeySpec(.modifiers([.leftShift])),
+      .controlOptionD, .fnSpec, .rightOptionSpec, .rightCommandSpec, HotKeySpec(.modifiers([.leftShift])),
       HotKeySpec(.modifiers([.leftCommand, .leftOption])), HotKeySpec(.modifiers([.fn, .rightControl, .rightShift])),
       key(kVK_ANSI_J, fn: true), key(kVK_Home), key(kVK_F5), key(kVK_ANSI_D, controlKey | optionKey | shiftKey | cmdKey),
       key(kVK_ANSI_A), HotKeySpec(.mouse(3)), HotKeySpec(.mouse(2), carbonModifiers: UInt32(optionKey)),
@@ -318,6 +319,11 @@ enum CoreTests {
     precondition(settings.hotKeys == [.defaultSpec])
     settings.hotKeys = []
     precondition(settings.hotKeys == [.defaultSpec])
+    // V2-203-5: a new installation starts with Fn. The old default stays for whoever saved it.
+    precondition(HotKeySpec.defaultSpec == .fnSpec && AppSettings().hotKeys == [.fnSpec])
+    let before = Data(#"{"hotKey":{"keyCode":2,"carbonModifiers":6144}}"#.utf8)
+    let upgraded = try JSONDecoder().decode(AppSettings.self, from: before)
+    precondition(upgraded.hotKeys == [.controlOptionD])
   }
 
   private static func verifyShortcutSessions() {
@@ -325,23 +331,23 @@ enum CoreTests {
     for mode in TriggerMode.allCases {
       session = .idle
       precondition(session.press(.fnSpec, mode: mode, now: 0) == .start)
-      precondition(session.press(.defaultSpec, mode: .toggle, now: 0.01) == .ignore)
-      precondition(session.release(.defaultSpec, now: 0.03, hasText: false, cancelled: true) == .ignore)
-      precondition(session.release(.defaultSpec, now: 0.04, hasText: true, cancelled: false) == .ignore)
+      precondition(session.press(.controlOptionD, mode: .toggle, now: 0.01) == .ignore)
+      precondition(session.release(.controlOptionD, now: 0.03, hasText: false, cancelled: true) == .ignore)
+      precondition(session.release(.controlOptionD, now: 0.04, hasText: true, cancelled: false) == .ignore)
       let action = session.release(.fnSpec, now: 0.2, hasText: false, cancelled: false)
       if mode == .hold {
         precondition(action == .finish)
       } else {
         precondition(action == .lock && session.handsFree)
-        precondition(session.press(.defaultSpec, mode: .hold, now: 1) == .finish)
+        precondition(session.press(.controlOptionD, mode: .hold, now: 1) == .finish)
       }
     }
     session = .idle
     precondition(session.press(.rightOptionSpec, mode: .hold, now: 0) == .start)
     precondition(session.release(.rightOptionSpec, now: 0.5, hasText: true, cancelled: true) == .cancel)
     session = .idle
-    precondition(session.press(.defaultSpec, mode: .smart, now: 0) == .start)
-    precondition(session.release(.defaultSpec, now: 0.4, hasText: false, cancelled: false) == .finish)
+    precondition(session.press(.controlOptionD, mode: .smart, now: 0) == .start)
+    precondition(session.release(.controlOptionD, now: 0.4, hasText: false, cancelled: false) == .finish)
   }
 
   @MainActor private static func verifyRestoreDefault() {
@@ -349,8 +355,8 @@ enum CoreTests {
     defer { try? FileManager.default.removeItem(at: root) }
     let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, request: { preconditionFailure() }),
                                      testStore: SettingsStore(base: root))
-    precondition(owner.setHotKeys([.defaultSpec, .fnSpec, HotKeySpec(.mouse(3))]))
-    // 恢复默认 replaces every key with ⌃⌥D; adding one stays an explicit step.
+    precondition(owner.setHotKeys([.controlOptionD, .fnSpec, HotKeySpec(.mouse(3))]))
+    // 恢复默认 replaces every key with Fn; adding one stays an explicit step.
     precondition(owner.setHotKeys([.defaultSpec]) && owner.settings.hotKeys == [.defaultSpec])
     precondition(owner.setHotKeys(owner.settings.hotKeys + [.rightOptionSpec]))
     precondition(owner.settings.hotKeys == [.defaultSpec, .rightOptionSpec])
@@ -704,7 +710,10 @@ enum CoreTests {
     _ = try batch.commit(&undo, manager: manager)
     precondition(FileManager.default.fileExists(atPath: luaDataDir.appendingPathComponent("managed.bin").path))
     precondition(FileManager.default.fileExists(atPath: openccWxDir.appendingPathComponent("managed.ocd2").path))
+    // V2-REV-9: the filter goes with 万象 when only 万象's own file, which stays, listed it.
+    try Data(MomongaFilter.source.utf8).write(to: iceFilter)
     try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root)
+    precondition(!FileManager.default.fileExists(atPath: iceFilter.path), "filter left after 万象 was removed")
     precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path))
     precondition(FileManager.default.fileExists(atPath: customPhrase.path))
     precondition(FileManager.default.fileExists(atPath: schema.path))
@@ -1080,6 +1089,10 @@ unrelated:
     let savedLook = CandidateAppearance(capsulePlacement: "below", capsuleWidth: 340, fontPoint: 17)
     let currentLook = CandidateAppearance(capsuleWidth: 462, fontPoint: 23)
     precondition(manager.saveAppearance(savedLook))
+    // V2-REV-7: both 词库 files as a backup from before Momonga's filter holds them.
+    let older = "patch:\n  menu/page_size: 7\n"
+    let restoredCustoms = ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"].map { home.appendingPathComponent("Library/Rime/" + $0) }
+    for url in restoredCustoms { try Data(older.utf8).write(to: url) }
     _ = try manager.exportBackup(to: archive).get()
     let check = home.appendingPathComponent("verify")
     try UpdateArchive.extractBackup(archive, to: check, allowedPaths: RimeConfigManager.backupPaths)
@@ -1105,6 +1118,11 @@ unrelated:
     precondition(manager.loadSnapshot().appearance == currentLook)
     let result = try await manager.restoreBackup(preview).get()
     precondition(manager.loadSnapshot().appearance == savedLook)
+    for url in restoredCustoms {
+      let text = try String(contentsOf: url, encoding: .utf8)
+      precondition(MomongaFilter.listed(in: text) && text.contains("menu/page_size: 7"), "restored \(url.lastPathComponent) without the filter")
+    }
+    precondition((try? String(contentsOf: home.appendingPathComponent("Library/Rime/" + MomongaFilter.path), encoding: .utf8)) == MomongaFilter.source)
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
@@ -1971,7 +1989,7 @@ unrelated:
   }
 
   private static func verifyOnboardingGuide() {
-    precondition(GuideStep.allCases == [.welcome, .scheme, .practice])
+    precondition(GuideStep.allCases == [.enable, .scheme, .voice, .engine])
 
     var full = GuideRoute(start: 0)
     for expected in GuideStep.allCases.dropFirst() {
@@ -1979,9 +1997,9 @@ unrelated:
       precondition(full.step == expected)
     }
     full.advance()
-    precondition(full.step == .practice)
+    precondition(full.step == .engine)
     full.back()
-    precondition(full.step == .scheme)
+    precondition(full.step == .voice)
 
     // Default settings start with polish off (.raw) so skipped onboarding never arms unconfigured cloud LLM.
     precondition(AppSettings().polishMode == .raw)
