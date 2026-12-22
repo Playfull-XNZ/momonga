@@ -46,6 +46,8 @@ final class SquirrelDictationBridge {
     var previewing = false
     var committing = false
     var inserting = false
+    // A dictation calls insertText at most once, by whichever path gets there first.
+    var insertCalled = false
     var lastPreview: TimeInterval = 0
     var visiblePreviewID: IMKRequest.PreviewID?
     #if IMK_BRIDGE_TESTS
@@ -162,6 +164,22 @@ final class SquirrelDictationBridge {
   private var settleRejectedClientID: ObjectIdentifier?
   private var settleAllowSameAfterUptime: TimeInterval = 0
   private var pendingRestore: Session?
+  /// A commit waiting for the field after selecting 小飞鼠, and the activation it is settling.
+  private struct Handover {
+    let session: Session
+    let request: IMKRequest
+    let socket: IMKSocket
+    let reply: Reply
+    let selected = ProcessInfo.processInfo.systemUptime
+    weak var controller: SquirrelInputController?
+    var clientID: ObjectIdentifier?
+    var bundle = ""
+    var activated: TimeInterval = 0
+    func ms(_ from: TimeInterval, _ to: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String {
+      String(format: "%.1f ms", (to - from) * 1000)
+    }
+  }
+  private var handover: Handover?
   private var returningSource: (borrowed: String, target: String, issued: TimeInterval)?
 
   var isTransitioningInputSource: Bool {
@@ -429,6 +447,9 @@ final class SquirrelDictationBridge {
   }
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
+    if let h = handover, h.controller === controller, pendingSettledController === controller {
+      insertAtDeactivation(h, controller)
+    }
     if pendingSettledController === controller {
       pendingSettledController = nil
       activationSettleWork?.cancel()
@@ -473,6 +494,13 @@ final class SquirrelDictationBridge {
       return
     }
     pendingSettledController = controller
+    if handover?.session === s {
+      handover?.controller = controller
+      handover?.clientID = controller.dictationClientIdentity
+      handover?.bundle = controller.cachedClientBundleID ?? ""
+      handover?.activated = ProcessInfo.processInfo.systemUptime
+      if let h = handover { DeveloperLog.log("bridge", "activation \(h.ms(h.selected)) after selecting") }
+    }
     activationSettleWork?.cancel()
     let delay = activationSettleDelay
     let work = DispatchWorkItem { [weak self] in
@@ -505,6 +533,7 @@ final class SquirrelDictationBridge {
     activationSettleWork?.cancel()
     activationSettleWork = nil
     pendingSettledController = nil
+    handover = nil
     activationSettleDelay = 0
     settleRejectedClientID = nil
     settleAllowSameAfterUptime = 0
@@ -937,6 +966,45 @@ final class SquirrelDictationBridge {
     }
   }
 
+  /// After a switch from another input source, macOS often hands 小飞鼠 the field for a
+  /// millisecond and takes it back before the activation settles. The ordinary path begins only
+  /// once it settles, so it would never see that field. Like an input method that commits its
+  /// composition on deactivation, the text goes into the client this activation gave, while
+  /// deactivateServer still holds it, if every check of the ordinary path still holds. The window
+  /// is the settle wait itself: once the activation settles the ordinary path owns it, and this
+  /// insert clears the wait. Nothing can confirm the result: the client is gone afterwards.
+  private func insertAtDeactivation(_ h: Handover, _ controller: SquirrelInputController) {
+    let s = h.session
+    DeveloperLog.log("bridge", "deactivation \(h.ms(h.selected)) after selecting, held \(h.ms(h.activated))")
+    func refused(_ why: String) { DeveloperLog.log("bridge", "no insert at deactivation: \(why)") }
+    guard session === s, s.committing, !s.insertCalled, !s.inserting, s.pendingReply != nil else {
+      return refused("session_changed")
+    }
+    guard h.request.valid, h.socket.connected else { return refused("request_gone") }
+    guard controller.hasActiveClient, controller.dictationClientIdentity == h.clientID else {
+      return refused("client_changed")
+    }
+    // Secure Input, a lost session, and the app in front; leaving marks the session.
+    if let failure = localFocusFailure(s) { return refused(failure.detail) }
+    guard s.leftDetail == nil || s.isOrigin(controller) else { return refused("left_app") }
+    guard currentInputSourceID() == s.expectedSource else { return refused("input_source_changed") }
+    guard matchesClient(h.bundle, for: s, freshActivation: true) else { return refused("client_bundle") }
+    // The checks above call the system; Secure Input may have turned on meanwhile.
+    guard !isSecureInput(for: s) else { return refused("secure_input_os") }
+    s.insertCalled = true
+    s.inserting = true
+    clearActivationWait()
+    controller.insertAtDeactivation(h.request.text)
+    DeveloperLog.log("bridge", "inserted at deactivation \(h.ms(h.selected)) after selecting")
+    // Answer on the next turn, off the IMK call stack. A session ended meanwhile answers
+    // insert_unconfirmed from `end`.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.session === s, s.pendingReply != nil else { return }
+      s.inserting = false
+      self.completeCommitReply(s, ok: true, reason: "inserted_unverified", reasonDetail: nil, reply: h.reply)
+    }
+  }
+
   private func matchingClient(_ s: Session) -> SquirrelInputController? {
     guard let live = activeController, live.hasActiveClient,
           accepts(live, for: s, freshActivation: lastActivationUptime >= s.request.issued),
@@ -977,6 +1045,9 @@ final class SquirrelDictationBridge {
       // A source change may briefly activate an outer view before the editor.
       activationSettleDelay = 0.028
     }
+    // Only the final text can go in when macOS takes the field back before the activation settles.
+    handover = reason == .selecting && request.operation == .commit
+      ? Handover(session: s, request: request, socket: socket, reply: reply) : nil
     settleRejectedClientID = rejected
     settleAllowSameAfterUptime = ProcessInfo.processInfo.systemUptime + 0.04
     let existing = reason == .selecting ? activeController : nil
@@ -1091,7 +1162,7 @@ final class SquirrelDictationBridge {
     socket: IMKSocket,
     reply: @escaping Reply
   ) {
-    guard canContinue(s, request, socket, reply) else { return }
+    guard canContinue(s, request, socket, reply), !s.insertCalled else { return }
     // A second activation may win between the callback and this main-queue turn.
     let controller = activeController ?? candidate
     let fresh = s.boundFromFreshActivation || lastActivationUptime >= s.request.issued
@@ -1125,7 +1196,11 @@ final class SquirrelDictationBridge {
         s.ownedSource = nil
         return false
       }
-      if phase == .insert { s.inserting = true }
+      if phase == .insert {
+        guard !s.insertCalled else { return false }
+        s.insertCalled = true
+        s.inserting = true
+      }
       return true
     }) {
       self.focusFailure(s, controller) == nil && request.valid && socket.connected

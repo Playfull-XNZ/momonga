@@ -2965,7 +2965,50 @@ enum UIProperties {
     await settle(.milliseconds(250))
     let failure = badge()
     precondition(copied.count == 3 && board.changeCount == previous && failure != initial && failure != success)
-    print("History: a click on the text or the metadata line copies, a drag selects, repeated clicks and failure feedback passed")
+
+    // An entry without text: no click copies anything or shows 已复制.
+    let empty = DictationRecord(timestamp: Date(), rawText: "", finalText: "", appName: "Test", appBundleID: "example.test",
+                                delivered: false, failReason: DictationRecord.unrecognized, failDetail: "超时",
+                                providerName: "Test", polishMode: .raw, durationMs: 1200, audioDurationMs: 1200)
+    var emptyCopies = 0
+    let emptyRow = RecordRow(record: empty, repolishChoices: [], onCopy: { text in
+      emptyCopies += 1
+      return coordinator.copyText(text)
+    }, onDelete: { preconditionFailure() }, onRepolish: { _ in preconditionFailure() },
+       onRestoreOriginal: { preconditionFailure() }, onDismissPolishError: { preconditionFailure() },
+       onAddTerm: { _ in preconditionFailure() }, recording: RecordRow.Recording(kept: false, retrying: nil, note: nil))
+    let emptyHost = FirstClickHost(rootView: emptyRow.frame(width: 500))
+    let emptyPanel = KeyWindowPanel(contentRect: NSRect(origin: .zero, size: emptyHost.fittingSize),
+                                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    emptyPanel.alphaValue = 0
+    emptyPanel.contentView = emptyHost
+    emptyPanel.orderBack(nil)
+    defer { emptyPanel.orderOut(nil) }
+    try? await Task.sleep(for: .milliseconds(80))
+    emptyPanel.setContentSize(emptyHost.fittingSize)
+    try? await Task.sleep(for: .milliseconds(80))
+    emptyHost.layoutSubtreeIfNeeded()
+    let emptyBox = emptyHost.bounds
+    func snapshot() -> Data {
+      let bitmap = emptyHost.bitmapImageRepForCachingDisplay(in: emptyBox)!
+      emptyHost.cacheDisplay(in: emptyBox, to: bitmap)
+      return bitmap.representation(using: .png, properties: [:])!
+    }
+    let before = snapshot(), changes = board.changeCount
+    for (x, y) in [(24, 18), (emptyBox.midX, 18), (120, emptyBox.height - 14)] as [(CGFloat, CGFloat)] {
+      let point = NSPoint(x: x, y: emptyBox.height - y)
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        emptyPanel.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: emptyPanel.windowNumber, context: nil, eventNumber: 0,
+                                                clickCount: 1, pressure: 1)!)
+      }
+      try? await Task.sleep(for: .milliseconds(120))
+      emptyHost.layoutSubtreeIfNeeded()
+    }
+    precondition(emptyCopies == 0 && board.changeCount == changes, "A click on an entry without text copied \(emptyCopies)")
+    precondition(snapshot() == before, "A click on an entry without text changed the row")
+    print("History: a click on the text or the metadata line copies, a drag selects, repeated clicks and failure feedback passed; an entry without text copies nothing")
   }
 
   private static func history() {

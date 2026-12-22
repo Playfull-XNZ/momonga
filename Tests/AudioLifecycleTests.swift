@@ -65,6 +65,7 @@ enum AudioLifecycleTests {
     await uninterruptedDelivery()
     await switchedTranscript()
     await borrowedSourceHint()
+    await borrowedSourceAfterAutomaticRetry()
     await failedInsertion()
     await interruptedDrafts()
     await interruptionDiagnostics()
@@ -344,7 +345,7 @@ enum AudioLifecycleTests {
 
     for amplitude: Int16 in [0, 40, 130, 300, 500] {
       let signal = [Int16](repeating: amplitude, count: 320).withUnsafeBytes { Data($0) }
-      let level = AudioRecorder.computeInt16PCMRMS(data: signal)
+      let level = AudioLevel.of(int16PCM: signal)
       for timer in DictationCoordinator.TimerLimit.allCases {
         for draft in ["", "草稿 draft"] {
           var activity = AudioRecorder.VoiceActivity()
@@ -378,7 +379,7 @@ enum AudioLifecycleTests {
     for timer in DictationCoordinator.TimerLimit.allCases {
       let hum = [Int16](repeating: 130, count: 320).withUnsafeBytes { Data($0) }
       var activity = AudioRecorder.VoiceActivity()
-      activity.record(rms: AudioRecorder.computeInt16PCMRMS(data: hum), pcm: hum)
+      activity.record(rms: AudioLevel.of(int16PCM: hum), pcm: hum)
       activity.record(rms: 0, pcmBytes: 30 * 32000)
       let owner = DictationCoordinator(testRimeConfig: manager, testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
       owner.testAudioResult = activity.result(remainingPCM: Data())
@@ -1128,6 +1129,52 @@ enum AudioLifecycleTests {
       }
     }
     print("Voice: a failure after switching from another input source points to Retry Insert, which still works")
+  }
+
+  /// The automatic retry after a failed commit prepares again while 小飞鼠 is selected. The
+  /// card still judges the dictation by the input source it started from.
+  @MainActor private static func borrowedSourceAfterAutomaticRetry() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let abc = "com.apple.keylayout.ABC", hans = "app.momonga.inputmethod.Momonga.Hans"
+    let stays = DictationCoordinator.borrowedSourceHint(staysOnMomonga: true)
+    let first = DictationCoordinator.borrowedSourceHint(staysOnMomonga: false)
+    for source in [abc, "test.other.ime", hans] {
+      for switchBack in [false, true] {
+        for secondInserts in [false, true] {
+          var commits = 0
+          var prepares = 0
+          let bridge = IMKBridgeClient(testExchange: { request in
+            if request.operation == .restore { return IMKReply() }
+            precondition(request.operation == .commit && request.text == "测试草稿")
+            commits += 1
+            return commits == 2 && secondInserts ? IMKReply(reason: "inserted")
+              : .failure("no_client", detail: "activation_timeout")
+          })
+          let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+          owner.settings.switchBackAfterDictation = switchBack
+          // Off, 小飞鼠 stays selected after the failure; on, the input method went back first.
+          let current = switchBack && source != hans ? source : hans
+          owner.testInputSource = current
+          owner.testAutomaticRetry = { prepares += 1; return .fixture(ok: true, previous: current) }
+          owner.testPrepareRetry = { .fixture(ok: true, previous: current) }
+          let prep = IMKPrepareResult.fixture(ok: true, previous: source)
+          let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false)
+          precondition(prepares == 1 && commits == 2, "The automatic retry didn't run: \(prepares) \(commits)")
+          if secondInserts {
+            precondition(owner.history.first?.delivered == true && !vm.isPresented)
+            continue
+          }
+          guard case .fallback(_, "测试草稿", _, let hint, false, true, _) = vm.state else {
+            preconditionFailure("from \(source), back \(switchBack): \(vm.state)")
+          }
+          let expected = source == hans ? nil : (!switchBack && current == hans ? stays : first)
+          precondition(hint == expected, "from \(source), back \(switchBack): \(hint ?? "none")")
+        }
+      }
+    }
+    print("Voice: the card judges a failed dictation by the input source it started from, also after the automatic retry")
   }
 
   @MainActor private static func failedInsertion() async {
