@@ -249,6 +249,7 @@ extension RimeConfigManager {
       }
       next.allowCloudVocabulary = false
       next.allowCloudLearnedWords = false
+      next.allowCursorContext = false
       next.normalizeProviders()
       for (label, before, after) in [
         (L("音频", "Audio"), current.audioDestination, next.audioDestination),
@@ -314,6 +315,7 @@ extension RimeConfigManager {
           imported.upgradeFrom1x(hasKey: { _ in false })
           imported.allowCloudVocabulary = false
           imported.allowCloudLearnedWords = false
+          imported.allowCursorContext = false
           imported.dictationEnabled = false
           let current = fm.fileExists(atPath: self.settingsFile.path)
             ? try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: self.settingsFile)) : AppSettings()

@@ -424,6 +424,9 @@ struct AppSettings: Codable, Equatable {
   /// Cloud services also get the words learned from typing. A consent of its own: they come
   /// from what the person typed. Only counts with `allowCloudVocabulary`.
   var allowCloudLearnedWords = false
+  /// Lets cloud services read the text before the cursor. Like the dictionary's grant it covers
+  /// only the services shown when it was turned on, and backups never carry it.
+  var allowCursorContext = false
 
   init() {}
 
@@ -496,6 +499,7 @@ struct AppSettings: Codable, Equatable {
     personalTerms = read(.personalTerms, personalTerms)
     allowCloudVocabulary = read(.allowCloudVocabulary, allowCloudVocabulary)
     allowCloudLearnedWords = read(.allowCloudLearnedWords, allowCloudLearnedWords)
+    allowCursorContext = read(.allowCursorContext, allowCursorContext)
 
     // A default here could name a cloud service the user never chose, so leave the affected feature off.
     if !unreadable.isDisjoint(with: [.asrProvider, .doubaoEndpoint, .dashscopeASREndpoint, .openAIASRPreset, .openAIASRBaseURL]) {
@@ -638,6 +642,7 @@ struct AppSettings: Codable, Equatable {
     var probe = self
     probe.allowCloudVocabulary = false
     probe.allowCloudLearnedWords = false
+    probe.allowCursorContext = false
     probe.personalTerms = []
     probe.doubaoBoostingTableID = ""
     return probe

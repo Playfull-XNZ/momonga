@@ -27,6 +27,7 @@ enum DeveloperArchiveTests {
     try crashLeavesPlayableAudio(home)
     try await fakeKeyNeverWritten(home)
     try await deleting(home)
+    try await cursorContextNeverReturns(home)
     try await brokenDiskChangesNothing(home)
     try logStaysQuietWhenOff(home)
     try nonFiniteNumbers(home)
@@ -48,7 +49,8 @@ enum DeveloperArchiveTests {
   }
 
   @MainActor private static func dictate(_ home: URL, text: @escaping () throws -> String = { "开发者版测试" },
-                                         secure: Bool = false, polish: PolishMode = .raw,
+                                         secure: Bool = false, polish: PolishMode = .raw, context: String? = nil,
+                                         engine: ASRProviderKind = .appleSpeech, peak: Float = 0.3, ms: Int = 200,
                                          configure: (DictationCoordinator) -> Void = { _ in }) async -> DictationCoordinator {
     let store = home.appendingPathComponent("store-\(UUID().uuidString)")
     let manager = RimeConfigManager(home: store, request: { preconditionFailure() })
@@ -56,10 +58,10 @@ enum DeveloperArchiveTests {
                                      testStore: SettingsStore(base: store))
     owner.settings.dictationEnabled = true
     configure(owner)
-    owner.testAudioResult = AudioStopResult(remainingPCM: pcm, totalPCMBytes: pcm.count, audioDurationMs: 200, peakRMS: 0.3,
+    owner.testAudioResult = AudioStopResult(remainingPCM: pcm, totalPCMBytes: pcm.count, audioDurationMs: ms, peakRMS: peak,
                                             containsSignal: true, activeVoiceFrames: 8, pauseCount: 0, pauseDurationMs: 0)
-    _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: Speech(text), activations: [],
-                                         secure: secure, initialPolish: polish)
+    _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil, context: context), asr: Speech(text), activations: [],
+                                         secure: secure, initialPolish: polish, engine: engine)
     DeveloperArchive.shared.queue.sync {}
     return owner
   }
@@ -439,5 +441,33 @@ enum DeveloperArchiveTests {
     }
 
     func close() { Darwin.close(fd) }
+  }
+
+  /// V2-D4-2: a cloud engine that repeats the text before the cursor when nobody spoke, or more
+  /// than the recording could hold, never puts it into the field, the history or the developer log,
+  /// which keeps only its length. A sentence really said again goes through.
+  @MainActor private static func cursorContextNeverReturns(_ home: URL) async throws {
+    let context = "下周和青隼科技的林砚开会，"
+    let archive = fresh(home, "context")
+    func dictate(_ heard: String, consent: Bool = true, peak: Float = 0.3, ms: Int = 200) async -> DictationCoordinator {
+      await Self.dictate(home, text: { heard }, context: context, engine: .doubao, peak: peak, ms: ms) {
+        $0.settings.allowCursorContext = consent
+      }
+    }
+    let echoed = await dictate(context + "地点在三楼。")
+    precondition(echoed.history.first?.rawText == "地点在三楼。" && echoed.history.first?.finalText == "地点在三楼。")
+    let silent = await dictate(context, peak: 0)
+    precondition(silent.history.isEmpty)
+    let name = await dictate("林砚说好")
+    precondition(name.history.first?.finalText == "林砚说好")
+    archive.queue.sync {}
+    let written = files(under: archive.root).compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+    precondition(!written.isEmpty && !written.contains { $0.contains("青隼科技") }, "The developer log kept the text before the cursor")
+    // Said again in a recording long enough for it: it stays.
+    let again = await dictate(context, ms: 3000)
+    precondition(again.history.first?.finalText == context)
+    // Without consent the engine never got it, so nothing is taken out.
+    let unshared = await dictate(context + "地点在三楼。", consent: false)
+    precondition(unshared.history.first?.finalText == context + "地点在三楼。")
   }
 }

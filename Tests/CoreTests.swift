@@ -1042,6 +1042,7 @@ unrelated:
     var imported = AppSettings()
     imported.dictationEnabled = true
     imported.allowCloudVocabulary = true
+    imported.allowCursorContext = true
     imported.asrProvider = .appleSpeech
     imported.polishMode = .light
     imported.llmProvider = .openai
@@ -1085,6 +1086,8 @@ unrelated:
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
+    // V2-D4-3: a backup never carries consent to send the text before the cursor.
+    precondition(!restored.allowCursorContext)
     precondition(!restored.persistHistoryToDisk)
     precondition(!restored.keepTranscriptAfterSwitch)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))

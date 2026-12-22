@@ -19,10 +19,10 @@ struct IMKPrepareResult {
 
 #if MOMONGA_TESTS
 extension IMKPrepareResult {
-  static func fixture(ok: Bool, previous: String?, deferred: Bool = true) -> Self {
+  static func fixture(ok: Bool, previous: String?, deferred: Bool = true, context: String? = nil) -> Self {
     Self(ok: ok, reason: ok ? "" : "bridge_timeout", reasonDetail: ok ? nil : "read_timeout",
          deferred: deferred, frontApp: "test", frontAppName: "test", previousInputSource: previous ?? "",
-         context: nil, corrections: [], session: UUID(), pid: 1)
+         context: context, corrections: [], session: UUID(), pid: 1)
   }
 }
 #endif

@@ -310,12 +310,12 @@ final class Renderer {
       // the characters reach furthest left, and the gold logo. 通用 also with 雾凇 installed but not
       // in use, so 管理组件 has a row. 听写 also at the smallest window: as first seen, with a local
       // model chosen that isn't downloaded, with Apple's speech missing its language, and scrolled
-      // to the end of 高级.
+      // to the end of 高级, and with 参考光标前的文字 naming both a cloud engine and a cloud AI 整理.
       for variant in ["", "full", "narrow"]
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
                      + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow"] : [])
-                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end"] : []) {
+                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         let unusedIce = variant == "manage-narrow"
@@ -325,6 +325,13 @@ final class Renderer {
         SidebarNotice.testPinned = Self.notice(variant)
         var settings = Fixture.settings()
         if variant == "min-qwen" { settings.chooseEngine(ServiceChoice.recommendedModelID) }
+        // Cloud speech and cloud AI 整理 both named under 参考光标前的文字, switched on.
+        if variant.hasPrefix("context") {
+          settings.polishMode = .smart
+          settings.llmProvider = .deepseek
+          settings.llmBaseURL = LLMProviderPreset.deepseek.defaultBaseURL
+          settings.allowCursorContext = true
+        }
         if variant == "min-pack" {
           settings.chooseEngine("apple")
           AppleSpeechModelManager.testLocales = (installed: [], supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
