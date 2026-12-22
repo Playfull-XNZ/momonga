@@ -88,6 +88,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(200, (BODY if kind == "cut" else wrong)[:HALF], length=len(BODY))
             time.sleep(0.5)
             return self.drop()
+        if kind in ("cutting", "cutting-nolength"):  # every answer stops after 400 KB
+            end = min(start + 400_000, len(BODY))
+            self.send_response(206 if ranged else 200)
+            if kind == "cutting":
+                self.send_header("Content-Length", str(len(BODY) - start))
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            if ranged:
+                self.send_header("Content-Range", f"bytes {start}-{len(BODY) - 1}/{len(BODY)}")
+            self.end_headers()
+            self.wfile.write(BODY[start:end])
+            self.wfile.flush()
+            return self.drop()
+        if kind in ("crawl", "crawl-slower"):  # the first 64 KB of every answer crawl, then the rest
+            self.send_response(206 if ranged else 200)
+            self.send_header("Content-Length", str(len(BODY) - start))
+            if ranged:
+                self.send_header("Content-Range", f"bytes {start}-{len(BODY) - 1}/{len(BODY)}")
+            self.end_headers()
+            pause = 0.1 if kind == "crawl" else 0.2
+            offset = start
+            while offset < min(start + 65536, len(BODY)):
+                self.wfile.write(BODY[offset:offset + 2048])
+                self.wfile.flush()
+                offset += 2048
+                time.sleep(pause)
+            self.wfile.write(BODY[offset:])
+            return
+        if kind == "smaller-slow":  # another, smaller file, sent slowly
+            self.send_response(200)
+            self.send_header("Content-Length", str(HALF))
+            self.end_headers()
+            for offset in range(0, HALF, 65536):
+                self.wfile.write(BODY[offset:offset + 65536])
+                self.wfile.flush()
+                time.sleep(0.2)
+            return
         if kind == "redirect":  # to a host the downloader doesn't trust
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_address[1]}/src-ok")

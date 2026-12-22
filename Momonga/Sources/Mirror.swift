@@ -9,6 +9,11 @@ enum Mirror {
 
   static func url(_ path: String) -> URL { URL(string: base + path)! }
 
+  /// Where ModelScope keeps a pinned file: `files/<first 16 hex digits of its SHA-256>/<name>`.
+  static func copy(digest: String, name: String) -> URL {
+    url("files/\(digest.dropFirst("sha256:".count).prefix(16))/\(name)")
+  }
+
   /// An address Momonga downloads from: a GitHub release asset or a file in its ModelScope copy.
   static func isSource(_ url: URL) -> Bool {
     guard trusted(url), !url.pathComponents.contains("..") else { return false }
