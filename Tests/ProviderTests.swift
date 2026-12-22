@@ -1007,15 +1007,25 @@ enum ProviderTests {
     s.allowCursorContext = false
     precondition(try! qwenSystem(s, context: context).isEmpty)
 
+    // Doubao takes words or earlier text, as documented, never both: shared words win.
     s.asrProvider = .doubao
     s.allowCloudVocabulary = true
     precondition(try! doubaoContext(s, context: context)["context_data"] == nil)
     s.allowCursorContext = true
-    let doubao = try doubaoContext(s, context: context)
-    precondition(doubao["context_type"] as? String == "dialog_ctx")
+    precondition(!s.speechTakesContext && s.speechContext(context) == nil)
+    let words = try! doubaoContext(s, context: context)
+    precondition(words.keys.sorted() == ["hotwords"] && (words["hotwords"] as? [[String: String]]) == [["word": "小飞鼠"]])
+    precondition(!s.hasCursorContextConsumer, "Only the engine would use it, and it gets the words")
+    s.allowCloudVocabulary = false
+    let doubao = try! doubaoContext(s, context: context)
+    precondition(doubao.keys.sorted() == ["context_data", "context_type"] && doubao["context_type"] as? String == "dialog_ctx")
     precondition((doubao["context_data"] as? [[String: String]]) == [["text": context]])
-    precondition((doubao["hotwords"] as? [[String: String]]) == [["word": "小飞鼠"]])
-    precondition(try! doubaoContext(s, context: nil)["context_data"] == nil)
+    s.allowCloudVocabulary = true
+    s.personalTerms = [" "]
+    precondition((try! doubaoContext(s, context: context))["context_type"] as? String == "dialog_ctx", "No words to share")
+    s.personalTerms = ["小飞鼠"]
+    s.allowCloudVocabulary = false
+    precondition(try! doubaoContext(s, context: nil).isEmpty)
     precondition(try! doubaoContext(s.connectionProbe, context: context).isEmpty)
 
     // Consent taken back while a dictation runs stops it for that dictation; the next asks again.
@@ -1025,6 +1035,8 @@ enum ProviderTests {
     let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
                                      testStore: SettingsStore(base: root))
     owner.settings = s
+    owner.settings.allowCursorContext = true
+    owner.settings.allowCloudVocabulary = false
     owner.settings.dictationEnabled = true
     owner.settings.polishMode = .smart
     owner.settings.llmProvider = .deepseek
@@ -1091,15 +1103,29 @@ enum ProviderTests {
     precondition(!CursorContext.echoes("下周和青隼科技的林砚开会。", raw: "下周和青隼科技的林砚开会", context: context),
                  "Saying it again is not an echo")
     precondition(!CursorContext.echoes(context, raw: "", context: nil))
-    // Speech: a repeated start or end goes, a word said again stays.
-    precondition(CursorContext.trimmingEcho(context + "地点在三楼。", context: context) == "地点在三楼。")
-    precondition(CursorContext.trimmingEcho("青隼科技的林砚开会，地点在三楼。", context: context) == "地点在三楼。")
-    precondition(CursorContext.trimmingEcho("地点在三楼。" + context, context: context) == "地点在三楼。")
-    precondition(CursorContext.trimmingEcho(context, context: context).isEmpty)
-    precondition(CursorContext.trimmingEcho("和林砚开会", context: context) == "和林砚开会")
-    precondition(CursorContext.trimmingEcho("林砚，地点在三楼。", context: context) == "林砚，地点在三楼。")
-    precondition(CursorContext.trimmingEcho("地点在三楼。", context: nil) == "地点在三楼。")
-    precondition(CursorContext.trimmingEcho("", context: context).isEmpty)
+    // Speech: the recording decides. Nobody spoke: what stands in the context goes.
+    func heard(_ text: String, spoke: Bool = true, seconds: Double = 3) -> String {
+      CursorContext.trimmingEcho(text, context: context, spoke: spoke, seconds: seconds)
+    }
+    precondition(heard(context, spoke: false).isEmpty)
+    precondition(heard(context + "地点在三楼。", spoke: false) == "地点在三楼。")
+    precondition(heard("地点在三楼。" + context, spoke: false) == "地点在三楼。")
+    precondition(heard("林砚，地点在三楼。", spoke: false) == "林砚，地点在三楼。")
+    // Somebody spoke: the same sentence said again stays, short or long, and so does a new
+    // sentence that starts with 9 characters of the context.
+    precondition(heard("青隼科技的林砚", seconds: 1) == "青隼科技的林砚")
+    precondition(heard(context, seconds: 2) == context)
+    precondition(heard("下周和青隼科技的林砚说好了", seconds: 2) == "下周和青隼科技的林砚说好了")
+    precondition(heard(context + context, seconds: 1) == context + context, "Nothing would be left")
+    // More than the recording could hold: the repeated start or end goes.
+    let sixty = String(repeating: "前文很长", count: 15)
+    precondition(sixty.count == 60)
+    precondition(CursorContext.trimmingEcho(sixty + "地点在三楼", context: sixty + "。", spoke: true, seconds: 3) == "地点在三楼")
+    precondition(CursorContext.trimmingEcho("地点在三楼" + sixty, context: sixty, spoke: true, seconds: 3) == "地点在三楼")
+    precondition(heard(context + "地点在三楼。", seconds: 0.5) == "地点在三楼。")
+    precondition(CursorContext.spokenUnits("用 SwiftUI 写 3 个 app，OK") == 7)
+    precondition(CursorContext.trimmingEcho("地点在三楼。", context: nil, spoke: false, seconds: 0) == "地点在三楼。")
+    precondition(heard("", spoke: false).isEmpty)
     print("Cursor context: engines, AI 整理, consent and echoes passed")
   }
 

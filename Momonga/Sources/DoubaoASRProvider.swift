@@ -113,12 +113,13 @@ final class DoubaoASRSession: WebSocketASRSession, ASRSession, @unchecked Sendab
       .filter { !$0.isEmpty }
       .prefix(50)
       .map { ["word": $0] }
+    // `context` holds words or earlier text, as documented; `speechContext` is nil when words go.
+    // Earlier text is dialog history, up to 800 tokens; 150 characters fit.
     var contextObj: [String: Any] = [:]
-    if !hotwords.isEmpty { contextObj["hotwords"] = hotwords }
-    // Doubao reads earlier text as dialog history, up to 800 tokens; 150 characters fit.
-    if let context = authorized.speechContext(context) {
-      contextObj["context_type"] = "dialog_ctx"
-      contextObj["context_data"] = [["text": context]]
+    if !hotwords.isEmpty {
+      contextObj["hotwords"] = hotwords
+    } else if let context = authorized.speechContext(context) {
+      contextObj = ["context_type": "dialog_ctx", "context_data": [["text": context]]]
     }
     if !contextObj.isEmpty,
        let ctxData = try? JSONSerialization.data(withJSONObject: contextObj),

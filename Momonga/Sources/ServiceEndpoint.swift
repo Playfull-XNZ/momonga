@@ -306,9 +306,9 @@ extension AppSettings {
   }
 
   /// The cloud services, by name, that would get the dictionary or the text before the cursor.
-  private var cloudRecipientNames: [String] {
+  private func cloudRecipientNames(speech: Bool) -> [String] {
     var targets = [String]()
-    if cloudASRSupportsVocabulary {
+    if speech {
       let dest = audioDestinationDisplay
       if dest != localDestination && dest != invalidDestination {
         targets.append(dest)
@@ -324,7 +324,7 @@ extension AppSettings {
   }
 
   var vocabularyDestination: String {
-    let targets = cloudRecipientNames
+    let targets = cloudRecipientNames(speech: cloudASRSupportsVocabulary)
     if targets.isEmpty {
       return L("当前配置不发送个人词典", "This configuration does not send your dictionary")
     }
@@ -333,17 +333,24 @@ extension AppSettings {
       : L("开启后发送至\(targets.joined(separator: "、"))", "If enabled, shared with \(targets.joined(separator: ", "))")
   }
 
-  /// The same cloud services that take the dictionary also take the text before the cursor.
-  var hasCursorContextConsumer: Bool { !cloudRecipientNames.isEmpty }
+  /// Doubao's `corpus.context` is documented as words or earlier text, not both. Shared words win.
+  private var doubaoSendsWords: Bool { asrProvider == .doubao && !cloudTerms.isEmpty }
+
+  /// The engine counts only when it would take the text, AI 整理 whenever it is in the cloud.
+  private var cursorContextNames: [String] {
+    cloudRecipientNames(speech: cloudASRSupportsVocabulary && !doubaoSendsWords)
+  }
+
+  var hasCursorContextConsumer: Bool { !cursorContextNames.isEmpty }
 
   var cursorContextDestination: String {
-    let targets = cloudRecipientNames
+    let targets = cursorContextNames
     return L("听写时把光标前最多 150 个字发给\(targets.joined(separator: "、"))，人名和语气更准",
              "Sends up to 150 characters before the cursor to \(targets.joined(separator: ", ")) when you dictate, for better names and tone")
   }
 
   /// A cloud engine gets the text before the cursor only with consent. Engines on this Mac never do.
-  var speechTakesContext: Bool { allowCursorContext && cloudASRSupportsVocabulary }
+  var speechTakesContext: Bool { allowCursorContext && cloudASRSupportsVocabulary && !doubaoSendsWords }
 
   func speechContext(_ context: String?) -> String? {
     guard speechTakesContext, let context, !context.isEmpty else { return nil }

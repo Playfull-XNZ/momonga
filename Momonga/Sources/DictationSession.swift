@@ -319,8 +319,7 @@ extension DictationCoordinator {
       // for the input method's reply in any case, so this costs only the connection time.
       let early = consent.applying(to: currentSettings).speechTakesContext ? await prepare() : nil
       let asr = self.makeASRSession(for: currentSettings, context: early?.context)
-      self.observePartials(asr, recording: id, inline: wantsInlineLive,
-                           context: consent.applying(to: currentSettings).speechContext(early?.context))
+      self.observePartials(asr, recording: id, inline: wantsInlineLive)
       asr.onError = { [weak weakSelf = self] error in
         Task { @MainActor in
           guard let owner = weakSelf, owner.sessionToken == id, owner.isRecordingSessionActive else { return }
@@ -411,12 +410,10 @@ extension DictationCoordinator {
 
   // Streaming providers can emit the first words inside finish(). Capture them
   // before the main-actor hop. Late fragments never update a submitted edit.
-  /// `context` is the text before the cursor the engine got; live text never shows it repeated.
-  func observePartials(_ asr: ASRSession, recording id: UUID, inline: Bool, context: String? = nil) {
+  func observePartials(_ asr: ASRSession, recording id: UUID, inline: Bool) {
     let fragments = OSAllocatedUnfairLock(initialState: (sequence: UInt64(0), draft: ""))
     self.fragments = fragments
-    asr.onPartialText = { [weak self] heard in
-      let partial = CursorContext.trimmingEcho(heard, context: context)
+    asr.onPartialText = { [weak self] partial in
       let seq = fragments.withLock { state in
         state.sequence &+= 1
         if partial.contains(where: { !$0.isWhitespace }) { state.draft = partial }
@@ -714,7 +711,9 @@ extension DictationCoordinator {
         // What an engine repeats from the text before the cursor never goes into the field. Consent
         // taken back while it listened doesn't recall what was sent when it connected.
         let sent = currentSettings.speechContext(prep.context)
-        asrResult = ASRResult(text: CursorContext.trimmingEcho(heard.text, context: sent),
+        // Voice activity is the level the silence timer uses; the length is what was recorded.
+        asrResult = ASRResult(text: CursorContext.trimmingEcho(heard.text, context: sent, spoke: stopRes.peakRMS > 0.02,
+                                                               seconds: Double(stopRes.audioDurationMs) / 1000),
                               serverAudioDurationMs: heard.serverAudioDurationMs)
         if asrResult.text != heard.text { self.devRecord?.merge("recognition", ["reply": "", "echo_removed": true]) }
         self.devRecord?.event("final", ["text": asrResult.text])

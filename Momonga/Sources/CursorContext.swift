@@ -28,11 +28,33 @@ enum CursorContext {
     }
   }
 
-  /// A speech engine repeats its context at the start or the end of what it heard. Removes a
-  /// stretch there of `echoRun` or more characters that also stands in the context. A shorter one,
-  /// such as a name said again, stays.
-  static func trimmingEcho(_ text: String, context: String?) -> String {
+  /// The most a person says in a second: Han characters, or runs of Latin letters or digits.
+  static let unitsPerSecond = 8.0
+
+  /// Han characters plus runs of Latin letters or digits, about what one says in a beat each.
+  static func spokenUnits(_ text: String) -> Int {
+    var units = 0, inRun = false
+    for scalar in text.unicodeScalars {
+      let latin = scalar.isASCII && CharacterSet.alphanumerics.contains(scalar)
+      if latin {
+        if !inRun { units += 1 }
+      } else if scalar.properties.isIdeographic {
+        units += 1
+      }
+      inRun = latin
+    }
+    return units
+  }
+
+  /// A speech engine repeats its context at the start or the end of what it heard. Repeating
+  /// costs no speaking time, so the recording decides: when nobody spoke, a start or end of
+  /// `echoRun` or more characters that stands in the context goes, and a result made only of it
+  /// leaves nothing. When somebody spoke, the result stays unless it holds more than the recording
+  /// could; then the repeated start or end goes, as long as something is left. People say the same
+  /// sentence again, and losing their words is worse than a line they can delete.
+  static func trimmingEcho(_ text: String, context: String?, spoke: Bool, seconds: Double) -> String {
     guard let context, context.count >= echoRun else { return text }
+    if spoke && Double(spokenUnits(text)) <= seconds * unitsPerSecond { return text }
     var chars = Array(text)
     func longestRun(_ piece: (Int) -> String) -> Int {
       var n = 0
@@ -49,6 +71,7 @@ enum CursorContext {
       let joints = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
       chars = Array(chars.drop { $0.unicodeScalars.allSatisfy(joints.contains) })
     }
-    return String(chars).trimmingCharacters(in: .whitespacesAndNewlines)
+    let left = String(chars).trimmingCharacters(in: .whitespacesAndNewlines)
+    return spoke && left.isEmpty ? text : left
   }
 }
