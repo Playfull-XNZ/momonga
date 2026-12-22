@@ -428,6 +428,21 @@ let hostile: [Data] = [
   feed(assets: entry(["sha256": String(repeating: "A", count: 64)])), feed(assets: entry(["sha256": String(repeating: "a", count: 63)])),
   feed(assets: entry(["sha256": digest])), feed(assets: Array(repeating: entry([:])[0], count: 17)),
 ]
+// FI-4: the disk image for people is published beside the archives but never listed here: a list
+// that names it is refused whole, by every version that reads this list.
+let dmg = ReleaseVerifier.archiveName(version: "1.3.0", architecture: arch, edition: .standard).replacingOccurrences(of: ".tar.gz", with: ".dmg")
+let withImage = feed { object in
+  var assets = object["assets"] as! [[String: Any]]
+  assets.append(["name": dmg, "path": "app/v1.3.0/" + dmg, "size": 41_000_000, "sha256": String(repeating: "c", count: 64)])
+  object["assets"] = assets
+}
+rejects { _ = try AppUpdate.parseMirrorFeed(withImage) }
+// On GitHub the image sits beside the archive and changes nothing.
+let gitHubWithImage = try AppUpdate.parseGitHubRelease(JSONSerialization.data(withJSONObject: ["tag_name": "v1.3.0", "assets": [dmg, name, name + ".sig"].map {
+  ["name": $0, "browser_download_url": "https://github.com/Playfull-XNZ/momonga/releases/download/v1.3.0/" + $0,
+   "size": $0.hasSuffix(".sig") ? 64 : 1234, "digest": $0.hasSuffix(".sig") ? copy.signatureDigest! : digest]
+}]), apiURL: AppUpdate.apiURL)
+precondition(gitHubWithImage.downloadURL == fromGitHub.downloadURL && gitHubWithImage.digest == fromGitHub.digest)
 for (index, data) in hostile.enumerated() {
   do { _ = try AppUpdate.parseMirrorFeed(data); fatalError("Hostile release list \(index) accepted") } catch {}
 }

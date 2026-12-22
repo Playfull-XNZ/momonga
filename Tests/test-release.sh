@@ -30,6 +30,16 @@ for edition in standard developer beta; do
     *) echo "Unexpected archive name for the $edition edition: $named" >&2; exit 1 ;;
   esac
 done
+# FI-4: the disk image for people has its own name beside the archive, and is never mounted here.
+dmgname="$(bash scripts/release-name.sh "$stage" --dmg)"
+[[ "$dmgname" == "$(bash scripts/release-name.sh "$stage" | sed 's/\.tar\.gz$/.dmg/')" ]] || { echo "Unexpected image name $dmgname" >&2; exit 1; }
+if bash scripts/release-name.sh "$stage" --zip 2>/dev/null; then echo "release-name.sh accepted an unknown option" >&2; exit 1; fi
+mkdir "$work/dmg"
+image="$(env -u MOMONGA_DMG_SIGN_ID bash scripts/make-dmg.sh "$stage" "$work/dmg")"
+[[ "$image" == "$work/dmg/$dmgname" && -s "$image" ]] || { echo "make-dmg.sh wrote $image" >&2; exit 1; }
+hdiutil imageinfo "$image" 2>/dev/null | grep -q '^Format: ULMO' || { echo "The image is not ULMO" >&2; exit 1; }
+hdiutil verify -quiet "$image"
+if bash scripts/make-dmg.sh "$stage" "$work/dmg" 2>/dev/null; then echo "make-dmg.sh replaced an existing image" >&2; exit 1; fi
 # People on 1.4.1 update in-app with the frozen 1.4.1 rules. Check the package with them,
 # under the public name also when this stage holds the developer build.
 name="$(bash scripts/release-name.sh "$stage")"
