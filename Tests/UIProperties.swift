@@ -1785,6 +1785,12 @@ enum UIProperties {
         precondition(Set(rows) == Set(pending + [active].compactMap { $0 }))
         precondition(!rows.contains(.momongaApp) || rows.first == .momongaApp)
         precondition(list.showUpdateAll == (pending.count > 1))
+        // V2-RM9-1: 检查更新 stays within reach while anything is listed, unless work is under way.
+        for busy in [false, true] {
+          let actions = list.appActions(busy: busy, blocking: busy)
+          precondition(actions.contains(.check) == !busy)
+          precondition(actions.contains(.updateAll) == (!busy && pending.count > 1 && active == nil))
+        }
       }
     }
     precondition(UpdateListState(available: [], active: nil).rows.isEmpty)
