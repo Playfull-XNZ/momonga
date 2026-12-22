@@ -21,6 +21,7 @@ enum ProviderTests {
     try await verifyStreamingProperties()
     try verifyRightModifiers()
     try verifyDictationVocabulary()
+    try await verifyCursorContext()
     try await verifyDestinations()
     verifyPolish()
     try await verifyFinalResults()
@@ -938,6 +939,168 @@ enum ProviderTests {
     precondition(settings.effectiveSystemPrompt().contains("小飞鼠, Momonga, Example"))
     let probe = try doubaoWords(settings.connectionProbe)
     precondition(probe.isEmpty)
+  }
+
+  /// V2-D4-1: what each engine and AI 整理 gets of the text before the cursor, with and without
+  /// consent, too long, empty, from secure input (nil), after the service changed, and again on a retry.
+  @MainActor private static func verifyCursorContext() async throws {
+    let context = "下周和青隼科技的林砚开会，"
+    let long = String(repeating: "前", count: 90) + String(repeating: "后", count: 60)
+    func multipart(_ s: AppSettings, model: String, context: String?, consent: DictationConsent = .init()) throws -> String {
+      let asr = OpenAICompatibleASRSession(settings: s, consent: consent, context: context, credential: { _ in "mock" })
+      let body = asr.buildMultipartBody(wavData: Data([0]), model: model, boundary: "B")
+      let text = String(decoding: body, as: UTF8.self)
+      guard let start = text.range(of: "name=\"prompt\"\r\n\r\n") else { return "" }
+      return text[start.upperBound...].components(separatedBy: "\r\n")[0]
+    }
+    func qwenSystem(_ s: AppSettings, context: String?, consent: DictationConsent = .init()) throws -> String {
+      let asr = OpenAICompatibleASRSession(settings: s, consent: consent, context: context, credential: { _ in "mock" })
+      let body = try JSONSerialization.jsonObject(with: asr.buildDashScopeChatAudioBody(wavData: Data([0]), model: "qwen3-asr-flash")) as! [String: Any]
+      let messages = body["messages"] as! [[String: Any]]
+      guard messages.first?["role"] as? String == "system" else { return "" }
+      return ((messages[0]["content"] as! [[String: Any]])[0]["text"] as? String) ?? ""
+    }
+    func doubaoContext(_ s: AppSettings, context: String?, consent: DictationConsent = .init()) throws -> [String: Any] {
+      let frame = try DoubaoASRSession(settings: s, consent: consent, context: context, credential: { _ in "" }).buildFullClientRequestFrame()
+      let payload = try JSONSerialization.jsonObject(with: frame.dropFirst(8)) as? [String: Any]
+      let corpus = (payload?["request"] as? [String: Any])?["corpus"] as? [String: Any]
+      guard let raw = corpus?["context"] as? String else { return [:] }
+      return try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] ?? [:]
+    }
+
+    var s = AppSettings()
+    s.personalTerms = ["小飞鼠"]
+    s.allowCloudVocabulary = true
+    s.asrProvider = .openAICompatible
+    s.openAIASRPreset = .openai
+    s.openAIASRBaseURL = OpenAIASRPreset.openai.defaultBaseURL
+    precondition(!s.allowCursorContext && s.speechContext(context) == nil, "Off by default")
+    precondition(try! multipart(s, model: "gpt-4o-mini-transcribe", context: context) == "小飞鼠")
+    s.allowCursorContext = true
+    // After the dictionary words; Whisper gets only the end of a long one.
+    precondition(try! multipart(s, model: "gpt-4o-mini-transcribe", context: context) == "小飞鼠\n" + context)
+    precondition(try! multipart(s, model: "gpt-4o-mini-transcribe", context: long) == "小飞鼠\n" + long)
+    precondition(try! multipart(s, model: "whisper-1", context: long) == "小飞鼠\n" + String(long.suffix(CursorContext.whisperLimit)))
+    for none in [nil, ""] as [String?] {
+      precondition(try! multipart(s, model: "whisper-1", context: none) == "小飞鼠")
+    }
+    s.openAIASRPreset = .groq
+    s.openAIASRBaseURL = OpenAIASRPreset.groq.defaultBaseURL
+    precondition(try! multipart(s, model: "whisper-large-v3-turbo", context: context) == "小飞鼠\n" + context)
+    // SiliconFlow ignores a prompt, and an engine on this Mac never gets it.
+    s.openAIASRPreset = .siliconflow
+    s.openAIASRBaseURL = OpenAIASRPreset.siliconflow.defaultBaseURL
+    precondition(try! multipart(s, model: "FunAudioLLM/SenseVoiceSmall", context: context).isEmpty)
+    s.openAIASRPreset = .custom
+    s.openAIASRBaseURL = "http://127.0.0.1:9000/v1"
+    precondition(s.speechContext(context) == nil && (try! multipart(s, model: "whisper-1", context: context)) == "小飞鼠")
+    for engine in [ASRProviderKind.appleSpeech, .qwenMLX, .dashscopeRealtime] {
+      var local = s
+      local.asrProvider = engine
+      precondition(local.speechContext(context) == nil)
+    }
+    s.openAIASRPreset = .dashscope
+    s.openAIASRBaseURL = OpenAIASRPreset.dashscope.defaultBaseURL
+    precondition(try! qwenSystem(s, context: context) == "小飞鼠\n前文：" + context)
+    s.allowCloudVocabulary = false
+    precondition(try! qwenSystem(s, context: context) == "前文：" + context)
+    s.allowCursorContext = false
+    precondition(try! qwenSystem(s, context: context).isEmpty)
+
+    s.asrProvider = .doubao
+    s.allowCloudVocabulary = true
+    precondition(try! doubaoContext(s, context: context)["context_data"] == nil)
+    s.allowCursorContext = true
+    let doubao = try doubaoContext(s, context: context)
+    precondition(doubao["context_type"] as? String == "dialog_ctx")
+    precondition((doubao["context_data"] as? [[String: String]]) == [["text": context]])
+    precondition((doubao["hotwords"] as? [[String: String]]) == [["word": "小飞鼠"]])
+    precondition(try! doubaoContext(s, context: nil)["context_data"] == nil)
+    precondition(try! doubaoContext(s.connectionProbe, context: context).isEmpty)
+
+    // Consent taken back while a dictation runs stops it for that dictation; the next asks again.
+    // Changing the service takes it back like the dictionary's.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: root, imePIDProvider: { nil }),
+                                     testStore: SettingsStore(base: root))
+    owner.settings = s
+    owner.settings.dictationEnabled = true
+    owner.settings.polishMode = .smart
+    owner.settings.llmProvider = .deepseek
+    owner.settings.llmBaseURL = LLMProviderPreset.deepseek.defaultBaseURL
+    precondition(owner.settings.hasCursorContextConsumer)
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      let line = owner.settings.cursorContextDestination
+      precondition(line.contains("150") && line.contains("api.deepseek.com") && line.contains("openspeech.bytedance.com"))
+    }
+    L10n.shared.apply(preference: .system)
+    let captured = owner.settings, consent = owner.requestConsent
+    let session = DoubaoASRSession(settings: captured, consent: consent, context: context, credential: { _ in "" })
+    let first = try session.buildFullClientRequestFrame()
+    precondition(first.range(of: Data("林砚".utf8)) != nil)
+    // A retry sends the same request again.
+    precondition(try! session.buildFullClientRequestFrame() == first)
+    owner.isRecording = true
+    owner.updateSettings { $0.doubaoEndpoint = "wss://asr.example.test/v1" }
+    precondition(!owner.settings.allowCursorContext && !owner.requestConsent.applying(to: owner.settings).allowCursorContext)
+    precondition(try! session.buildFullClientRequestFrame().range(of: Data("林砚".utf8)) == nil)
+    precondition(consent.applying(to: captured).polishContext(context) == nil)
+    owner.updateSettings { $0.allowCursorContext = true }
+    precondition(try! session.buildFullClientRequestFrame().range(of: Data("林砚".utf8)) == nil, "A new grant never reaches a running dictation")
+    precondition(owner.requestConsent.applying(to: owner.settings).polishContext(context) == context)
+    owner.updateSettings { $0.llmBaseURL = "https://other.example.test/v1" }
+    precondition(!owner.settings.allowCursorContext, "A new AI 整理 address needs fresh consent")
+    owner.isRecording = false
+    owner.updateSettings { $0.allowCursorContext = true }
+    owner.updateSettings { $0.polishMode = .raw; $0.asrProvider = .appleSpeech }
+    precondition(!owner.settings.hasCursorContextConsumer && !owner.settings.allowCursorContext)
+
+    // AI 整理: on this Mac without asking, a cloud one only with consent, never when off or built in.
+    var p = AppSettings()
+    p.polishMode = .light
+    p.llmProvider = .appleIntelligence
+    precondition(p.polishContext(context) == context && p.polishContext("") == nil && p.polishContext(nil) == nil)
+    p.llmProvider = .ollama
+    p.llmBaseURL = LLMProviderPreset.ollama.defaultBaseURL
+    precondition(p.isLocalPolish && p.polishContext(context) == context)
+    p.llmProvider = .deepseek
+    p.llmBaseURL = LLMProviderPreset.deepseek.defaultBaseURL
+    precondition(p.polishContext(context) == nil)
+    p.allowCursorContext = true
+    precondition(p.polishContext(context) == context)
+    p.polishMode = .raw
+    precondition(p.polishContext(context) == nil)
+    p.polishMode = .light
+    p.llmProvider = .asrBuiltIn
+    precondition(p.polishContext(context) == nil)
+    let prompt = AIPolishService.withContext("基础提示", context)
+    precondition(prompt.hasPrefix("基础提示\n\n") && prompt.hasSuffix("\n" + context) && prompt.contains("仅供参考"))
+    precondition(AIPolishService.withContext("基础提示", nil) == "基础提示")
+    let chat = ServiceEndpoint("https://api.deepseek.com/chat/completions")!
+    let request = AIPolishService.completionRequest(endpoint: chat, settings: p, model: "deepseek-chat",
+                                                    systemPrompt: prompt, text: "地点在三楼", apiKey: "")!
+    let messages = (try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any])["messages"] as! [[String: String]]
+    precondition(messages[0]["content"]!.hasSuffix(context) && messages[1]["content"] == "地点在三楼", "The context is never text to clean")
+
+    // Echoes: cleaned text may not add 8 characters in a row from the context that weren't said.
+    precondition(CursorContext.echoes(context + "地点在三楼。", raw: "地点在三楼", context: context))
+    precondition(CursorContext.echoes("青隼科技的林砚开会，地点在三楼。", raw: "地点在三楼", context: context))
+    precondition(!CursorContext.echoes("林砚说地点在三楼。", raw: "林砚说地点在三楼", context: context))
+    precondition(!CursorContext.echoes("下周和青隼科技的林砚开会。", raw: "下周和青隼科技的林砚开会", context: context),
+                 "Saying it again is not an echo")
+    precondition(!CursorContext.echoes(context, raw: "", context: nil))
+    // Speech: a repeated start or end goes, a word said again stays.
+    precondition(CursorContext.trimmingEcho(context + "地点在三楼。", context: context) == "地点在三楼。")
+    precondition(CursorContext.trimmingEcho("青隼科技的林砚开会，地点在三楼。", context: context) == "地点在三楼。")
+    precondition(CursorContext.trimmingEcho("地点在三楼。" + context, context: context) == "地点在三楼。")
+    precondition(CursorContext.trimmingEcho(context, context: context).isEmpty)
+    precondition(CursorContext.trimmingEcho("和林砚开会", context: context) == "和林砚开会")
+    precondition(CursorContext.trimmingEcho("林砚，地点在三楼。", context: context) == "林砚，地点在三楼。")
+    precondition(CursorContext.trimmingEcho("地点在三楼。", context: nil) == "地点在三楼。")
+    precondition(CursorContext.trimmingEcho("", context: context).isEmpty)
+    print("Cursor context: engines, AI 整理, consent and echoes passed")
   }
 
   private static func verifyDestinations() async throws {

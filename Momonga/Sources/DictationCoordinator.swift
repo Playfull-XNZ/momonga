@@ -272,10 +272,11 @@ final class DictationCoordinator: ObservableObject {
                            partial: String = "", deviceFailure: Bool = false, changedTarget: Bool = false,
                            stopTimer: TimerLimit? = nil, initialPolish: PolishMode = .raw,
                            retention: [Bool] = [false], previewBeforeActivation: String? = nil,
-                           interruption: NSNotification.Name? = nil) async -> HUDViewModel {
+                           interruption: NSNotification.Name? = nil,
+                           engine: ASRProviderKind = .appleSpeech) async -> HUDViewModel {
     settings.persistHistoryToDisk = retention.first ?? false
     settings.soundFeedbackEnabled = false
-    settings.asrProvider = .appleSpeech
+    settings.asrProvider = engine
     settings.polishMode = initialPolish
     settingsAtStart = settings
     consentAtStart = requestConsent
@@ -656,7 +657,7 @@ final class DictationCoordinator: ObservableObject {
     }
     L10n.shared.apply(preference: loaded.appLanguage)
     cancelActiveSession()
-    requestConsent.revoke(vocabulary: true, polish: true)
+    requestConsent.revoke(vocabulary: true, polish: true, context: true)
     termSync = nil
     settings = loaded
     // Typing gets the loaded words too. A file that already has them is left as it is.
@@ -690,17 +691,18 @@ final class DictationCoordinator: ObservableObject {
     mutate(&next)
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
-    if settings.allowCloudVocabulary && next.allowCloudVocabulary {
-      let recipients = next.dictionaryRecipients
-      if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
-        next.allowCloudVocabulary = false
-      }
+    // The dictionary and the text before the cursor go to the same services: a new one needs fresh consent.
+    let recipients = next.dictionaryRecipients
+    if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
+      if settings.allowCloudVocabulary { next.allowCloudVocabulary = false }
+      if settings.allowCursorContext { next.allowCursorContext = false }
     }
     let disabled = oldEnabled && !next.dictationEnabled
     requestConsent.revoke(
       vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms)),
       polish: disabled || next.polishMode != settings.polishMode || next.llmProvider != settings.llmProvider ||
-        next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode
+        next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode,
+      context: disabled || (settings.allowCursorContext && !next.allowCursorContext)
     )
     if oldEnabled && !next.dictationEnabled { cancelActiveSession() }
     next.saveCurrentPolishModeProfile()
@@ -1513,11 +1515,12 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  func makeASRSession(for settings: AppSettings) -> ASRSession {
+  /// `context` is the text before the cursor; the session sends it only where `speechContext` allows.
+  func makeASRSession(for settings: AppSettings, context: String? = nil) -> ASRSession {
     switch settings.asrProvider {
-    case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart)
+    case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart, context: context)
     case .dashscopeRealtime: return DashScopeRealtimeASRSession(settings: settings)
-    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consentAtStart)
+    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consentAtStart, context: context)
     case .qwenMLX: return QwenLocalASRSession(settings: settings)
     case .appleSpeech: return AppleLocalASRSession(settings: settings)
     }

@@ -66,6 +66,7 @@ private struct DictationSettingsList: View {
           MicrophoneSection(coordinator: coordinator)
           PolishSection(coordinator: coordinator, endpoint: polishEndpoint)
             .id(DictationAnchor.polish)
+          CursorContextCard(coordinator: coordinator)
         }
         .dictationSetting(enabled)
         // Saved text stays reachable while dictation is off.
@@ -78,6 +79,23 @@ private struct DictationSettingsList: View {
         guard let anchor else { return }
         target = nil
         withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(anchor, anchor: .top) }
+      }
+    }
+  }
+}
+
+/// Consent to send the text before the cursor, below the services that would get it. AI 整理 on
+/// this Mac gets it without asking, so the card shows only when a cloud service would.
+private struct CursorContextCard: View {
+  @ObservedObject var coordinator: DictationCoordinator
+
+  var body: some View {
+    let s = coordinator.settings
+    if s.hasCursorContextConsumer {
+      Card {
+        ToggleRow(title: L("参考光标前的文字", "Use Text Before the Cursor"),
+                  detail: s.cursorContextDestination,
+                  isOn: coordinator.binding(\.allowCursorContext))
       }
     }
   }
