@@ -244,7 +244,7 @@ spell() {
   rm -rf forget-run
 )
 
-# V2-L1-1: the companion's list of learned words: listed, deleted, 20,000 more entries timed.
+# V2-L1-1: the companion's list of learned words: listed, deleted, 50,000 more entries timed.
 # Each 词库, 长句增强, and 小鹤双拼, whose keys differ from the codes the list holds.
 (
   cd "$work/new"
