@@ -642,8 +642,14 @@ enum CoreTests {
     var rejectedActive = false
     do { try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root) } catch { rejectedActive = true }
     precondition(rejectedActive)
+    // Momonga's filter goes with 雾凇's schema unless 万象's file, which stays, lists it too.
+    let iceFilter = root.appendingPathComponent(MomongaFilter.path)
+    try FileManager.default.createDirectory(at: iceFilter.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(MomongaFilter.source.utf8).write(to: iceFilter)
+    let filterListed = MomongaFilter.listed(in: (try? String(contentsOf: schema, encoding: .utf8)) ?? "")
     try WanxiangInstall.removeInactiveScheme(.ice, at: root)
     precondition(!FileManager.default.fileExists(atPath: iceSchema.path))
+    precondition(FileManager.default.fileExists(atPath: iceFilter.path) == filterListed, "filter with 雾凇 removed")
     precondition(FileManager.default.fileExists(atPath: iceCustom.path))
 
     // Removing inactive Wanxiang preserves custom_phrase.dict.yaml, wanxiang.custom.yaml, predict.userdb.txt, and Custom_* files.
@@ -1408,18 +1414,47 @@ unrelated:
       precondition(kept == own)
     }
 
-    // A 万象 installed before this fix gets the patch once, at launch, and deploys it.
+    // V2-E1-2: 万象's line for the filter that puts capitals first goes in once. Taking the
+    // line out again gives back the file as it was. A filter list or engine of the user's own
+    // stays as it is.
+    let line = "  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga\n"
+    let plain = "patch:\n  switches/@3/reset: 0\n"
+    let capitals = try RimeDefaults.listingFilter(in: plain)
+    precondition(capitals == "patch:\n" + line + "  switches/@3/reset: 0\n")
+    let twice = try RimeDefaults.listingFilter(in: capitals)
+    let empty = try RimeDefaults.listingFilter(in: "")
+    precondition(twice == capitals && capitals.replacingOccurrences(of: line, with: "") == plain && empty == "patch:\n" + line)
+    for own in ["patch:\n  engine/filters: [uniquifier]\n", "patch:\n  'engine/filters/@before 0': simplifier\n",
+                "patch:\n  engine:\n    filters: []\n", "patch:\n  \"engine/filters/@next\": uniquifier\n"] {
+      let kept = try RimeDefaults.listingFilter(in: own)
+      precondition(kept == own)
+    }
+
+    // A 万象 installed before these fixes gets the patch once, at launch, and deploys it.
     let earlier = try folder("shift-space")
     let custom = earlier.rime.appendingPathComponent("wanxiang.custom.yaml")
     try Data(schema().utf8).write(to: earlier.rime.appendingPathComponent("wanxiang.schema.yaml"))
     try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: custom)
     let asked = OSAllocatedUnfairLock(initialState: 0)
     let repair = RimeConfigManager(home: earlier.home, request: { asked.withLock { $0 += 1 }; return true })
-    let first = await repair.freeShiftSpace()
-    let second = await repair.freeShiftSpace()
+    let first = await repair.repairWanxiangPatch()
+    let second = await repair.repairWanxiangPatch()
     precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
-    precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
-    print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
+    precondition(text(custom) == "patch:\n" + line + "  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
+    // V2-E1-3: the filter that line lists goes into the Rime folder in the same write: a listed
+    // filter librime-lua can't find empties every menu, in Squirrel too. Launch brings it up to
+    // date without deploying.
+    let filter = earlier.rime.appendingPathComponent(MomongaFilter.path)
+    precondition(text(filter) == MomongaFilter.source && MomongaFilter.update(at: earlier.rime) == nil)
+    let current = await repair.repairFilter()
+    try Data("-- an earlier release\n".utf8).write(to: filter)
+    let updated = await repair.repairFilter()
+    precondition(current == nil && updated == .applied && text(filter) == MomongaFilter.source && asked.withLock { $0 } == 1)
+    let unlisted = try folder("no-filter")
+    try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: unlisted.rime.appendingPathComponent("wanxiang.custom.yaml"))
+    let none = await RimeConfigManager(home: unlisted.home, request: { true }).repairFilter()
+    precondition(none == nil && !FileManager.default.fileExists(atPath: unlisted.rime.appendingPathComponent(MomongaFilter.path).path))
+    print("New installs: same settings in every scheme, kept choices, reset, Shift+space, capitals and launch repair passed")
   }
 
   // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 拼音容错, off by

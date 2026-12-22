@@ -967,6 +967,20 @@ enum UninstallChecks {
     precondition(!shared(other))
     try app(system, "Squirrel 1.0.app", id: "im.rime.inputmethod.Squirrel")
     precondition(shared(other), "Squirrel in the system folder was missed")
+    // V2-E1-3: Momonga's filter in the typing folder stays while 万象's file, which stays,
+    // lists it, and goes with Momonga's files otherwise.
+    let filterRime = root.appendingPathComponent("filter/Library/Rime")
+    try fm.createDirectory(at: filterRime.appendingPathComponent("lua"), withIntermediateDirectories: true)
+    try Data(MomongaFilter.source.utf8).write(to: filterRime.appendingPathComponent(MomongaFilter.path))
+    func removed() -> Bool {
+      Uninstaller(home: root.appendingPathComponent("filter"), app: root, temporary: root,
+                  system: Recorder().system(trashTo: root), systemLibrary: system)
+        .rimeItems(.ownFiles).map(\.path).contains(filterRime.appendingPathComponent(MomongaFilter.path).path)
+    }
+    precondition(removed(), "The filter stayed without the line")
+    try Data("patch:\n  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga\n".utf8)
+      .write(to: filterRime.appendingPathComponent("wanxiang.custom.yaml"))
+    precondition(!removed(), "The filter went while 万象's file lists it")
     print("Uninstall: 1.3.9 and 1.4.1 installs removed; Squirrel, iCloud and other apps left alone")
   }
 
