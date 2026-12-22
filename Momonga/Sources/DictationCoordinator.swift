@@ -270,6 +270,8 @@ final class DictationCoordinator: ObservableObject {
     let prep: IMKPrepareResult
     let recordID: UUID
     let alreadyCopied: Bool
+    // The input source the dictation started from; `prep` may be the automatic retry's.
+    var startedFrom = ""
   }
   // Only the current draft card can own a retry. Error cards never can.
   var fallback: (id: UUID, retry: Draft?)?
@@ -1151,7 +1153,10 @@ final class DictationCoordinator: ObservableObject {
         self.didDeliver(text, receipt: res.reason)
       } else {
         self.recordFallback(res.reason, retry: true)
-        self.presentDraft(ctx, reason: res.reason)
+        // The replacement card judges the failure the same way as the first one.
+        self.presentDraft(ctx, reason: res.reason,
+                          retryHint: self.borrowedSourceHint(reason: res.reason, detail: res.reasonDetail,
+                                                             startedFrom: ctx.startedFrom))
       }
     }
   }
@@ -1234,10 +1239,10 @@ final class DictationCoordinator: ObservableObject {
       )
       : nil
 
-    let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
+    let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied,
+                      startedFrom: startedFrom.isEmpty ? prep.previousInputSource : startedFrom)
     presentDraft(draft, reason: reason, hint: fnHint,
-                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail,
-                                               startedFrom: startedFrom.isEmpty ? prep.previousInputSource : startedFrom),
+                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail, startedFrom: draft.startedFrom),
                  retriesRecognition: recording != nil)
   }
 
