@@ -159,8 +159,8 @@ final class WanxiangUpdateManager: ObservableObject {
     .appendingPathComponent("SchemeDownloads", isDirectory: true))
   private lazy var packages: PinyinPackageDownloads = {
     let loader = PinyinPackageDownloads(cache: archiveCache, assets: { try await Self.schemeAssets($0) }, fetch: { asset, file, progress in
-      try await Self.transfer(from: asset.downloadURL, to: file, expectedSize: asset.sizeBytes,
-                              digest: asset.digest, progress: progress)
+      try await Self.transfer(from: Mirror.sources(for: asset.downloadURL, digest: asset.digest), to: file,
+                              expectedSize: asset.sizeBytes, digest: asset.digest, progress: progress)
     })
     loader.onChange = { [weak self] scheme, state in self?.packageStates[scheme] = state }
     return loader
@@ -1032,7 +1032,8 @@ final class WanxiangUpdateManager: ObservableObject {
       let restored = cached == nil ? false : try await archiveCache.materialize(kind, asset: asset, at: dest)
       if !restored {
         try await downloading {
-          try await downloadFile(from: asset.downloadURL, to: dest, expectedSize: asset.sizeBytes, digest: asset.digest)
+          try await downloadFile(from: Mirror.sources(for: asset.downloadURL, digest: asset.digest), to: dest,
+                                 expectedSize: asset.sizeBytes, digest: asset.digest)
         }
       }
       try checkRun(runID)
@@ -1220,7 +1221,7 @@ final class WanxiangUpdateManager: ObservableObject {
     active?.task.cancel()
   }
 
-  private func downloadFile(from url: URL, to dest: URL, expectedSize: Int64, digest: String?) async throws {
+  private func downloadFile(from sources: [URL], to dest: URL, expectedSize: Int64, digest: String?) async throws {
     guard let id = active?.id else { throw CancellationError() }
     let transfer = UUID()
     active?.transfer = transfer
@@ -1234,16 +1235,16 @@ final class WanxiangUpdateManager: ObservableObject {
     #if MOMONGA_TESTS
     if let offline { return try await offline.download(progress) }
     #endif
-    try await Self.transfer(from: url, to: dest, expectedSize: expectedSize, digest: digest, progress: progress)
+    try await Self.transfer(from: sources, to: dest, expectedSize: expectedSize, digest: digest, progress: progress)
     try checkRun(id)
   }
 
-  private nonisolated static func transfer(from url: URL, to dest: URL, expectedSize: Int64, digest: String?,
+  /// From ModelScope first when it holds the file, then from GitHub (`Download.file`).
+  private nonisolated static func transfer(from sources: [URL], to dest: URL, expectedSize: Int64, digest: String?,
                                           progress: @escaping PinyinPackageDownloads.Progress) async throws {
     guard expectedSize > 0, expectedSize <= 1024 * 1024 * 1024, let digest,
           digest.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil,
-          url.scheme == "https", url.host == "github.com", url.path.contains("/releases/download/"),
-          url.user == nil, url.password == nil, url.port == nil else {
+          !sources.isEmpty, sources.allSatisfy(Mirror.isSource) else {
       throw Self.makeError(L("下载地址、文件大小或校验信息无效", "Invalid download URL, file size, or checksum"))
     }
     try Task.checkCancellation()
@@ -1255,49 +1256,11 @@ final class WanxiangUpdateManager: ObservableObject {
       }.value
       return await progress(expectedSize, expectedSize)
     }
-    final class CancelBox: @unchecked Sendable {
-      let lock = NSLock()
-      var task: URLSessionDownloadTask?
-      var cancelled = false
-    }
-    let cancelBox = CancelBox()
-    try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-        let delegate = UpdateDownloadDelegate(destURL: dest, fallbackTotal: expectedSize,
-          onProgress: { written, total in
-            Task { @MainActor in progress(written, total) }
-          }, onComplete: { cont.resume(with: $0) })
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 1800
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        var req = URLRequest(url: url)
-        req.setValue("Momonga", forHTTPHeaderField: "User-Agent")
-        let task = session.downloadTask(with: req)
-        let shouldCancel: Bool = cancelBox.lock.withLock {
-          cancelBox.task = task
-          return cancelBox.cancelled
-        }
-        if shouldCancel {
-          task.cancel()
-        } else {
-          task.resume()
-        }
-      }
-    } onCancel: {
-      let taskToCancel: URLSessionDownloadTask? = cancelBox.lock.withLock {
-        cancelBox.cancelled = true
-        return cancelBox.task
-      }
-      taskToCancel?.cancel()
+    try await Download.file(from: sources, to: dest, size: expectedSize, digest: digest,
+                            fetch: Download.stream { Mirror.trusted($0) }) { written, total in
+      Task { @MainActor in progress(written, total) }
     }
     try Task.checkCancellation()
-    try await Self.verifyFile(dest, size: expectedSize, digest: digest)
-    try Task.checkCancellation()
-  }
-
-  private nonisolated static func verifyFile(_ file: URL, size: Int64, digest: String) async throws {
-    try UpdateArchive.verify(file, size: size, digest: digest)
   }
 
   // MARK: - GitHub API Helpers
@@ -1428,99 +1391,5 @@ final class WanxiangUpdateManager: ObservableObject {
       try JSONEncoder().encode(meta).write(to: metaURL, options: .atomic)
       return true
     } catch { return false }
-  }
-}
-
-private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-  private let destURL: URL
-  private let fallbackTotal: Int64
-  private let onProgress: @Sendable (Int64, Int64) -> Void
-  private let onComplete: @Sendable (Result<Void, Error>) -> Void
-  private let lock = NSLock()
-  private var finished = false
-
-  init(
-    destURL: URL,
-    fallbackTotal: Int64,
-    onProgress: @escaping @Sendable (Int64, Int64) -> Void,
-    onComplete: @escaping @Sendable (Result<Void, Error>) -> Void
-  ) {
-    self.destURL = destURL
-    self.fallbackTotal = fallbackTotal
-    self.onProgress = onProgress
-    self.onComplete = onComplete
-  }
-
-  private func finish(_ result: Result<Void, Error>, session: URLSession) {
-    let shouldCall: Bool = lock.withLock {
-      if finished { return false }
-      finished = true
-      return true
-    }
-    session.finishTasksAndInvalidate()
-    if shouldCall { onComplete(result) }
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    downloadTask: URLSessionDownloadTask,
-    didWriteData bytesWritten: Int64,
-    totalBytesWritten: Int64,
-    totalBytesExpectedToWrite: Int64
-  ) {
-    if let error = UpdateArchive.downloadError(
-      status: (downloadTask.response as? HTTPURLResponse)?.statusCode, received: totalBytesWritten,
-      total: totalBytesExpectedToWrite, limit: fallbackTotal, domain: "MomongaUpdater",
-      oversized: UpdateArchive.error(L("下载超出预期大小", "Download too large"))
-    ) {
-      downloadTask.cancel()
-      finish(.failure(error), session: session)
-      return
-    }
-    onProgress(totalBytesWritten, fallbackTotal)
-  }
-
-  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                  newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-    let hosts = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
-    guard let url = request.url, url.scheme == "https", let host = url.host, hosts.contains(host) else {
-      completionHandler(nil)
-      return
-    }
-    completionHandler(request)
-  }
-
-  func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-    if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-      if [502, 503, 504].contains(http.statusCode) {
-        finish(.failure(URLError(.resourceUnavailable)), session: session)
-        return
-      }
-      finish(.failure(NSError(
-        domain: "MomongaUpdater",
-        code: http.statusCode,
-        userInfo: [NSLocalizedDescriptionKey: L("下载失败（\(http.statusCode)）", "Download failed (\(http.statusCode))")]
-      )), session: session)
-      return
-    }
-    do {
-      try? FileManager.default.removeItem(at: destURL)
-      try FileManager.default.moveItem(at: location, to: destURL)
-      finish(.success(()), session: session)
-    } catch {
-      finish(.failure(error), session: session)
-    }
-  }
-
-  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if let error {
-      if (error as NSError).code == NSURLErrorCancelled {
-        finish(.failure(CancellationError()), session: session)
-      } else {
-        finish(.failure(error), session: session)
-      }
-    } else {
-      finish(.failure(UpdateArchive.error(L("下载未完成", "Download did not complete"))), session: session)
-    }
   }
 }
