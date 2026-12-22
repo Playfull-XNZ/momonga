@@ -36,6 +36,13 @@ enum MomongaFilter {
 -- person uses, and the word moves to second place. Picking it learns it again, and then it
 -- leaves the list.
 --
+-- 长句增强's language model (lm_rerank_filter, the filter before this one) puts a sentence in
+-- front of librime's and names it in the property _lm_rerank_front: "<start> <end> <text>".
+-- Then the candidate that would be first without the model is the one checked, and a deleted
+-- one goes behind the next as before, with the model's sentence still in front of them. A deleted
+-- sentence of the model's own waits behind the next candidate, after a deleted one held there.
+-- Without the property (no model, another 词库, or Squirrel reading this folder) nothing changes.
+--
 -- The companion's list of learned words asks through a session of the input method's own,
 -- never one in use. Setting the property momonga_learned to a letter puts the entries of the
 -- user dictionary whose code starts with it into momonga_learned_result, one per line: text,
@@ -185,10 +192,17 @@ local function filter(input, env)
   end
   if typed:match("^%u%u+$") then return capitals(input, segment, typed, out) end
   local first, held = next(forgotten) ~= nil, nil
+  -- The language model's sentence, when it put one in front (above).
+  local from, to, front
+  if first then from, to, front = context:get_property("_lm_rerank_front"):match("^(%d+) (%d+) (.+)$") end
+  local later, none = nil, true
   for candidate in input:iter() do
-    local key = first and hash(candidate.text)
+    local model = front ~= nil and candidate.text == front and candidate.start == tonumber(from)
+      and candidate._end == tonumber(to)
+    if model then front = nil end
+    local key = (first or model and none) and hash(candidate.text)
     if key and forgotten[key] and candidate:get_genuine().type ~= "user_phrase" then
-      held = candidate
+      if model then later = candidate else held = candidate end
     else
       if key and forgotten[key] then
         -- Picked and learned again.
@@ -196,14 +210,22 @@ local function filter(input, env)
         save()
       end
       out(candidate)
-      if held then
-        out(held)
-        held = nil
+      none = false
+      if not model then
+        if held then
+          out(held)
+          held = nil
+        end
+        if later then
+          out(later)
+          later = nil
+        end
       end
     end
-    first = false
+    if not model then first = false end
   end
   if held then out(held) end
+  if later then out(later) end
 end
 
 return { init = init, func = filter, fini = fini }

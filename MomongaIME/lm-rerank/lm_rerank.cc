@@ -29,7 +29,11 @@
 //   - Scoring that takes more than 50 ms means a busy or slow Mac: for the next second the model
 //     sits out, so typing keeps up.
 //   - When the model prefers another sentence, it goes in front of librime's, and the same text
-//     further down goes away. Otherwise the menu stays as it is.
+//     further down goes away. Otherwise the menu stays as it is. The session property
+//     _lm_rerank_front names it for the filters behind this one: "<start> <end> <text>", empty on
+//     every menu where the model put nothing in front. Momonga's filter keeps a word the person
+//     deleted off first place with it, as without the model. The underscore makes librime clear it
+//     when a schema is (re)applied, so it never outlives the filter.
 //   - When a word for the whole input follows librime's sentence, such as 你好 guessed for "nihap",
 //     the menu stays as it is too: a sentence in front would push the word down.
 //   - A word of two or more characters that the person picked before, or that is in their 个人词典
@@ -135,6 +139,7 @@ using Clock = std::chrono::steady_clock;
 using Terms = std::unordered_set<string>;
 
 constexpr char kProperty[] = "lm_rerank_context";
+constexpr char kFront[] = "_lm_rerank_front";  // what the model put in front, for Momonga's filter
 constexpr size_t kContextChars = 50;  // more reads worse with this model (N2's long-context rows)
 constexpr size_t kMinChars = 3;
 constexpr int kSentences = 15;        // what the second translator makes (N2's choice)
@@ -738,6 +743,8 @@ class LmRerankFilter : public rime::Filter {
   }
 
   bool AppliesToSegment(rime::Segment* segment) override {
+    // Every new menu starts without the model's sentence, also where this filter sits out.
+    SetFront(string());
     start_ = segment->start;
     end_ = segment->end;
     tags_ = segment->tags;
@@ -771,6 +778,7 @@ class LmRerankFilter : public rime::Filter {
       head->Append(pulled[i]);
     }
     if (!chosen) return head + translation;
+    SetFront(std::to_string(start_) + " " + std::to_string(end_) + " " + chosen->text());
     return head + rime::New<Without>(translation, chosen->text());
   }
 
@@ -834,6 +842,12 @@ class LmRerankFilter : public rime::Filter {
       if (segment.end <= start_ && segment.status >= rime::Segment::kSelected)
         if (auto c = segment.GetSelectedCandidate()) text += rime::Candidate::GetGenuineCandidate(c)->text();
     return text;
+  }
+
+  // Only a change, since every change of a property notifies the input method.
+  void SetFront(const string& value) {
+    auto* ctx = engine_->context();
+    if (ctx->get_property(kFront) != value) ctx->set_property(kFront, value);
   }
 
   void TakeContext(rime::Context* ctx) {

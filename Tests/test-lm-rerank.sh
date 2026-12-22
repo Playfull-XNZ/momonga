@@ -256,6 +256,25 @@ expect "Before deleting" "$(sed -n 1p <<< "$momonga" | cut -f2)" "$(menu "$lm" j
 expect "Deleted" "$(sed -n 2p <<< "$momonga" | cut -f2)" "$(menu "$lm" jintiantianqihenhao | awk '{t = $1; $1 = $2; $2 = t; print}')"
 [[ "$(sed -n 2p <<< "$momonga" | cut -f3)" == *" moved=1 "* ]] || { echo "The model didn't put it first" >&2; exit 1; }
 echo "Behind the model, Momonga's filter keeps a deleted 今天天气很好 second, which the model puts first"
+# V2-N3-20: Control-Shift-Delete on librime's sentence behind the model's. Without the model the next
+# candidate comes first and the deleted one second; with it the model's sentence stays in front of
+# them, and the rest is the menu without the model. Momonga's filter checked only the model's
+# sentence and left the deleted 金田田七很好 second, and with the model's deleted too it came first.
+# The model names its sentence for the filter in _lm_rerank_front, empty where it put none in front.
+root front "$model"
+momonga_filter front
+root front-plain
+momonga_filter front-plain
+front="$(probe front jintiantianqihenhao '%_lm_rerank_front' 'jintiantianqihenhao-1' jintiantianqihenhao \
+  'jintiantianqihenhao-0' jintiantianqihenhao tushuguan '%_lm_rerank_front')"
+without="$(probe front-plain 'jintiantianqihenhao-0' jintiantianqihenhao | sed -n 2p | cut -f2)"
+shown() { sed -n "$1p" <<< "$front" | cut -f2; }
+expect "librime's deleted" "$(shown 4)" "今天天气很好 $without"
+expect "Both deleted" "$(shown 6)" "$(cut -d ' ' -f1-2 <<< "$without") 今天天气很好 $(cut -d ' ' -f3- <<< "$without")"
+[[ "$(sed -n 6p <<< "$front" | cut -f3)" == *" moved=1 "* ]] || { echo "The model didn't put it first" >&2; exit 1; }
+expect "Named" "$(shown 2)" "0 19 今天天气很好"
+expect "None in front" "$(shown 8)" ""
+echo "Deleted behind the model's sentence: $(shown 4 | cut -d ' ' -f1-3), both deleted: $(shown 6 | cut -d ' ' -f1-3)"
 
 # V2-N3-10: the model's sentences come from a second translator that hears no keys or commits, so
 # the user dictionary learns as without the model. The model's 今天天气很好, picked, counts once;
@@ -312,7 +331,6 @@ unwritten="$(LM_RERANK_BUDGET_MS=100000 probe unwritten jintiantianqihenhao)"
 expect "Without the table" "$(menu "$unwritten" jintiantianqihenhao)" "$first_today"
 [[ "$(report "$unwritten" jintiantianqihenhao)" == *" unscored" ]] || { echo "Written without the table" >&2; exit 1; }
 echo "Written: 今天天气很好 before 金田田七很好; nothing where librime's is better, without characters or without the table"
-
 # V2-N3-21: a written sentence with the text of a candidate already above librime's, here the
 # person's own phrase, moves nothing. It went in front of librime's too, and the menu had the text twice.
 written written-phrase

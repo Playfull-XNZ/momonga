@@ -24,6 +24,7 @@
 //   =           prints the menu as it is, after picking part of the input; =#1 (or =#text) then
 //               picks from it
 //   @text       sets the text before the cursor (property lm_rerank_context)
+//   %name       prints the session property name: "%name<TAB>value", such as _lm_rerank_front
 //   ~100        waits 100 ms
 //   ^           closes the session and opens a new one, as when an app quits and another starts
 //   *           redeploys as the input method does: librime stops and starts with a full check
@@ -102,6 +103,14 @@ static int learned(const char *letter) {
   return 1;
 }
 
+static int property(const char *name) {
+  char value[1024] = "";
+  api->get_property(session, name, value, sizeof value - 1);
+  printf("%%%s\t%s\n", name, value);
+  fflush(stdout);
+  return 1;
+}
+
 static int redeploy(const char *schema) {
   api->destroy_session(session);
   api->finalize();
@@ -131,6 +140,7 @@ int main(int argc, char **argv) {
     else if (argv[i][0] == '*') ok = redeploy(argv[1]);
     else if (argv[i][0] == '<') api->process_key(session, 0xff08, 0);  // XK_BackSpace, unhandled after a commit
     else if (argv[i][0] == '?') ok = learned(argv[i] + 1);
+    else if (argv[i][0] == '%') ok = property(argv[i] + 1);
     else ok = show(argv[i]);
   }
   if (!ok) fprintf(stderr, "Rerank probe failed in %s\n", argv[1]);
