@@ -1,0 +1,40 @@
+# What test-schemes.sh types into 万象 with and without 长句增强's language model (V2-N3-10), each
+# input set at once. Lines starting with # are left out.
+# Words, single syllables and letters.
+nihao xiexie zaijian women nimen tamen shenme zenme weishenme keyi meiyou zhidao xihuan gongzuo
+xuexi pengyou jintian mingtian zuotian xianzai yihou yiqian shijian difang dongxi wenti banfa yisi haode
+duibuqi meiguanxi zhongguo beijing shanghai diannao shouji dianhua youxiang wangluo ruanjian shurufa
+pinyin hanzi yingwen zhongwen fanyi wenzhang xinwen tianqi kafei chifan shuijiao shangban xiaban kaihui
+chuchai lvxing feiji huoche ditu yinyue dianying a e o wo ni ta de shi zai you
+# Sentences.
+jintiantianqihenhao womenquxuexiao mingtianxiawukaihui woxiangchiyidianfan zhegewentiwomenyijingjiejuele
+qingbawenjianfadaowodeyouxiang tamenzaigongsijiaban nikanguozhebudianyingma zhezhoumowomenquguangjie
+xiawuyouyigehuiyi wozhengzaixiedaima zhegeshurufayongqilaizenmeyang qingnishaodengyixia womenmingtianjian
+tazuotianmeilaishangban zhejianshiqingbijiaofuza nikeyibangwokanyixiama wobuzhidaogaizenmeban
+zhegexiangmudejindubijiaoman jintianwanshangchishenme woxianzaimashangguolai dajiadoudaoleme
+zhegefanganwomenzaitaolunyixia qingzaiwuyiqianhuifuwo tamendegongsizaibeijing womenxuyaogengduodeshijian
+zhejiacanguandecaihenhaochi ninhaoqingwennishina wojuedezhegezhuyibucuo mingtiankenenghuixiayu
+zhegeruanjianyouyigewenti qingbabangongshidemenguanhao woyijingbaxiaoxifageita womenyiqiquchifanba
+zhebenshuwokanwanle tadeyijianhenzhongyao zhegeshujukenengyouwu qingzixidukanzhefenwendang
+womenyaoanshiwanchengrenwu jintiandelukouhendu wohuizaijiadengni nideshoujihaomashiduoshao
+zhegeyuedeshouruzengjiale womendechanpinxuyaogaijin tashuotamingtianhuilai wangluolianjiebutaiwending
+qingbangwodingyizhangjipiao zheshiyigehenhaodejihui womenyinggaigengjiazhuyianquan kaichedeshihouyaozhuanxin
+haizimenzaigongyuanliwan zhegechengshidejiaotonghenfangbian woxihuanzaizaoshangpaobu zuijingongzuohenmang
+xiexienidebangzhu qingduoduozhijiao zhuninshengrikuaile xinniankuailewanshiruyi womenzaihuiyishitaolun
+zhegewentixuyaozixisikao tamenzhengzaizhunbeibisai wodediannaotaimanle zheshiwodiyicilaizheli
+qingnimanmanshuo nimenjidianxiaban zhefengyoujianhenzhongyao womenxiacizaitan jintianwanshangyoukongma
+zhejiandongxitaiguile woyaoqumaidongxi
+# Typed with a neighbouring key.
+nihap xiexiw shenmeshihpu kanduan zhonggup jintiantianqihenhap womenquxuexiap mingtianjiab
+woxiangchiyidianfab zaijiab pengyoi gongzup xuexu dianbao shoujo diannap tianqo shijiab wentu banfs
+youxiamg wangluk ruanjiam pinyim hanzu zhongwem fanyu xinweb kafeu chifam shuijiap shangbam xiabam kaihuu
+feiju huochr yinyur dianyimg jintiab mingtiab
+# Halfway through a syllable or a sentence.
+zhongg jintiantianq womenqux mingtianx woxiangc zhegewen qingbaw tamenz nikang xiawuy wozhengz
+zhegeshur qingnis womenming tazuot zhejians nikeyib wobuzh zhegexiang jintianw woxianz dajiad zhegefang
+qingzai tamende womenxu zhejiac ninhaoq wojue mingtiank
+# Capitals, codes and abbreviations.
+EA HR VR AI CEO jiaogeiEA womendeAPI U4E00 Ea zgr
+# With the words test-schemes.sh picks first: 实施, 看点, 圆桌 and 誓言 once, 在 30 times.
+shishizhengce zhengceshishi shishihenzhongyao kandianhenduo zhegekandian yuanzhuohuiyi
+womenzaiyuanzhuopang shiyanhenzhongyao tadeshiyan shishi kandian yuanzhuo

@@ -126,6 +126,37 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
     return patch.text
   }
 
+  /// The key of the language model's filter line. librime applies a patch's keys in sorted order and
+  /// reads the index as a number, so this line goes in after Momonga's own filter's `@before 0`
+  /// (`RimeDefaults.filter`) and puts the language model in front of it. Neither line names the other.
+  static let languageModelFilter = "engine/filters/@before 00"
+
+  /// 长句增强's language model on 万象, only while the grammar, the model and the plugin are all
+  /// there. The plugin's filter comes first, so it sees librime's menu before anything else changes
+  /// it, and makes the other sentences itself: librime's menu stays as it is, and so does Squirrel's
+  /// or an older Momonga's, which read this file too and skip a filter they don't have. Momonga's
+  /// own filter comes right after it and has the last word: a deleted word stays off first place,
+  /// capitals stay first. The developer edition also turns on the filter's report, which its typing
+  /// record keeps.
+  static func configuringLanguageModel(in source: String, installed: Bool,
+                                       report: Bool = Edition.current == .developer) throws -> String {
+    let wanted = installed
+      ? ["'\(languageModelFilter)': lm_rerank_filter", "lm_rerank/model: \(WanxiangInstall.modelName)"]
+        + (report ? ["lm_rerank/report: true"] : [])
+      : []
+    // Test builds asked librime itself for the sentences (the translator lines); those go too.
+    let keys: Set = [languageModelFilter, "lm_rerank/model", "lm_rerank/report",
+                     "translator/max_sentences", "translator/sentence_cutoff_threshold"]
+    var patch = try Patch(source)
+    let ours = patch.entries.filter { keys.contains(patch.key($0)) }
+    guard ours.map({ patch.content($0) }) != wanted else { return source }
+    if !ours.isEmpty { patch.remove(Set(ours)) }
+    guard installed else { return patch.text }
+    var added = try Patch(patch.text)
+    for line in wanted.reversed() { added.insert(line + "  # Momonga") }
+    return added.text
+  }
+
   // Index direct children of the patch map. A similarly named key in a different
   // map, or in a nested customization, does not belong to the scheme selector.
   private struct Patch {

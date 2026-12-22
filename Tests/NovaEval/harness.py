@@ -8,7 +8,9 @@
       nova-eval's scorer), O/times.tsv (id<TAB>seconds since the previous answer<TAB>1 for a
       process's first answer, which includes its start) and O/meta.json. With --sample, only every
       Nth sentence of D, counted over all of D as timing counts. With --splits, only those values of
-      D's split column, added to the answers O already has.
+      D's split column, added to the answers O already has. The answers don't depend on how busy
+      the Mac is: unless LM_RERANK_BUDGET_MS or LM_RERANK_SLOW_MS is set, the language model gets
+      no time limit here (LM_RERANK_SYNC alone keeps it); timing keeps the input method's.
   harness.py timing --bin T --user U --shared S --schema X --keys K --data D --out O --work W
                     --every N [--splits "eval0 ..."] [--context-prop P]
       Types every Nth sentence of D (counted over all of D) that O/out.tsv has an answer for, of
@@ -98,6 +100,12 @@ def replay(a):
         for line in proc.stdout:
             sink.append((time.monotonic(), line.rstrip("\n")))
 
+    # V2-N3-12: the language model's time limit (its budget per key, and sitting out after slow
+    # scoring) is for typing. On a busy Mac it would leave librime's sentences in place and the
+    # scores would depend on the load, so the replays lift it unless the caller sets it; timing keeps it.
+    env = dict(os.environ)
+    for name in ("LM_RERANK_BUDGET_MS", "LM_RERANK_SLOW_MS"):
+        env.setdefault(name, "100000")
     started = time.time()
     load = os.getloadavg()[0]
     running = []
@@ -107,7 +115,8 @@ def replay(a):
         stderr = open(os.path.join(folder, "stderr.log"), "w")
         sink = []
         begin = time.monotonic()
-        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, text=True, encoding="utf-8")
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, text=True, encoding="utf-8",
+                                env=env)
         reader = threading.Thread(target=read, args=(proc, sink))
         reader.start()
         running.append((proc, reader, sink, begin, stderr))
@@ -163,7 +172,8 @@ def replay(a):
         merge_lines(order, os.path.join(a.out, name), new, keep=earlier is not None)
     part = {"splits": a.splits or "all", "sample": max(a.sample, 1), "sentences": len(ids), "jobs": jobs, "note": a.note,
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
-            "wall_seconds": round(wall, 1), "load": [round(load, 1), round(os.getloadavg()[0], 1)]}
+            "wall_seconds": round(wall, 1), "load": [round(load, 1), round(os.getloadavg()[0], 1)],
+            "lm_limits_ms": {"budget": env["LM_RERANK_BUDGET_MS"], "slow": env["LM_RERANK_SLOW_MS"]}}
     parts = (earlier.get("parts", []) if earlier else []) + [part]
     with open(os.path.join(a.out, "out.tsv"), encoding="utf-8") as f:
         typed = sum(1 for line in f if line.strip())

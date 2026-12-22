@@ -497,7 +497,8 @@ for refused in ["https://www.modelscope.cn/models/someone/else/resolve/master/x.
 }
 // V2-DL-9: pinned files come from ModelScope first, under their digest; anything else only from GitHub.
 let files = "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/files/"
-for (pinned, folder) in [(WanxiangInstall.baseURL, "505f97a4cf66fc53"), (WanxiangInstall.grammarURL, "8faf066988a00fdd"), (IcePinyin.url, "675d23b070be00e1")] {
+for (pinned, folder) in [(WanxiangInstall.baseURL, "505f97a4cf66fc53"), (WanxiangInstall.grammarURL, "8faf066988a00fdd"),
+                         (WanxiangInstall.modelURL, "b72e0c8728e05454"), (IcePinyin.url, "675d23b070be00e1")] {
   let entry = Mirror.pinned.first { $0.url == pinned }!
   precondition(Mirror.sources(for: pinned, digest: entry.digest) == [URL(string: files + folder + "/" + pinned.lastPathComponent)!, pinned])
   precondition(Mirror.sources(for: pinned, digest: nil) == [pinned])
@@ -514,6 +515,48 @@ try Data("gram".utf8).write(to: gram)
 try grammarBatch.prepare(.wanxiangGrammar, download: gram, asset: RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil,
   downloadURL: WanxiangInstall.grammarURL, sizeBytes: WanxiangInstall.grammarSize, releasePageURL: nil, digest: WanxiangInstall.grammarDigest))
 precondition(grammarBatch.grammarDate != nil && grammarBatch.files[WanxiangInstall.grammarName] == gram)
+// V2-N3-11: 长句增强's language model is pinned like the grammar. ModelScope's copy is asked first and
+// GitHub when that fails; what arrived stays, and the next try continues it.
+let model = file("gpt2.gguf")
+nonisolated(unsafe) var askedFor: [String] = []
+nonisolated(unsafe) var partSizes: [Int64] = []
+let failing: Download.Fetch = { url, destination, _, _, _ in
+  askedFor.append(url.absoluteString)
+  let part = destination.appendingPathExtension("part")
+  partSizes.append(((try? FileManager.default.attributesOfItem(atPath: part.path))?[.size] as? Int64) ?? 0)
+  if partSizes.count == 1 { try Data("half".utf8).write(to: part) }
+  throw URLError(.cannotConnectToHost)
+}
+for _ in 0..<2 {
+  do {
+    try await WanxiangUpdateManager.keptFile(WanxiangInstall.modelURL, at: model, size: WanxiangInstall.modelSize,
+                                             digest: WanxiangInstall.modelDigest, fetch: failing)
+    fatalError("A model no source delivered was installed")
+  } catch let error as URLError {
+    precondition(error.code == .cannotConnectToHost)
+  }
+}
+let modelCopy = files + "b72e0c8728e05454/gpt2.gguf"
+precondition(askedFor == [modelCopy, WanxiangInstall.modelURL.absoluteString, modelCopy, WanxiangInstall.modelURL.absoluteString], "\(askedFor)")
+precondition(partSizes == [0, 4, 4, 4], "\(partSizes)")
+// The same two sources: GitHub delivers when ModelScope fails (a small stand-in for the model).
+let standIn = Data("model".utf8), standInFile = file("stand-in.gguf")
+try standIn.write(to: standInFile)
+let standInDigest = try UpdateArchive.sha256(standInFile)
+try FileManager.default.removeItem(at: standInFile)
+askedFor = []
+let delivered = try await Download.file(from: Mirror.sources(for: WanxiangInstall.modelURL, digest: WanxiangInstall.modelDigest),
+                                        to: standInFile, size: 5, digest: standInDigest) { url, destination, _, _, _ in
+  askedFor.append(url.host ?? "")
+  guard url.host == "github.com" else { throw URLError(.cannotConnectToHost) }
+  try standIn.write(to: destination)
+}
+precondition(delivered == 1 && askedFor == ["www.modelscope.cn", "github.com"] && (try? Data(contentsOf: standInFile)) == standIn,
+             "\(askedFor)")
+// A whole file already there isn't fetched again.
+try await WanxiangUpdateManager.keptFile(WanxiangInstall.modelURL, at: standInFile, size: 5, digest: standInDigest) { _, _, _, _, _ in
+  fatalError("A whole file was fetched again")
+}
 print("ModelScope release lists, hostile lists, the newer of two lists, download hosts and pinned sources passed")
 
 let unpacked = file("unpacked")

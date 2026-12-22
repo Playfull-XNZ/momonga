@@ -192,6 +192,9 @@ struct TypingEvent: Encodable {
     var rank: Int?
     var seen: [String]
     var wait: Int?
+    /// 长句增强's language model for the menu it came from: "ms=… items=… done=… moved=…", or why
+    /// it didn't choose. Only where the schema turns the report on.
+    var lm: String?
   }
 
   var k: String

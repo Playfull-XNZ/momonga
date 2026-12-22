@@ -423,7 +423,9 @@ enum SetupProperties {
       precondition(restored.pendingGrammar == !cancel)
       offline.download = { _ in downloads += 1 }
       await restored.resumeSetup()?.value
-      precondition(downloads == (cancel ? 1 : 2) && !restored.pendingGrammar)
+      // On Apple silicon, 长句增强 is the grammar and the language model.
+      let files = WanxiangInstall.languageModel ? 2 : 1
+      precondition(downloads == (cancel ? 1 : 1 + files) && !restored.pendingGrammar)
       precondition(!WanxiangUpdateManager(root: root, offline: offline).pendingGrammar)
     }
     print("Setup: cancellation failures visible, grammar retry independent of the scheme")

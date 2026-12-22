@@ -92,6 +92,9 @@ if destination="$(plutil -extract MomongaDiagnosticsURL raw -o - "$studio/Conten
 else
   [[ -z "${MOMONGA_DIAGNOSTICS_URL:-}" ]]
 fi
+# The app writes 长句增强's language model patch on Apple silicon only, where the filter always ships.
+plugin="$ime/Contents/Frameworks/rime-plugins/librime-lm-rerank.dylib"
+if [[ "$arch" == arm64 ]]; then [[ -f "$plugin" ]]; else [[ ! -e "$plugin" ]]; fi
 for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
   [[ "$(lipo -archs "$component")" == "$arch" ]]
   check_runtime "$component"

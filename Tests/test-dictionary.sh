@@ -6,6 +6,10 @@ trap 'rm -rf "$work"' EXIT
 frameworks="${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks"
 [[ -f "$frameworks/librime.1.dylib" ]] || { echo "Build the input method first." >&2; exit 1; }
 frameworks="$(cd "$frameworks" && pwd)"
+# MOMONGA_TEST_LM=1: 长句增强's language model filter goes in front, with the model the schemes
+# suite caches when it runs with MOMONGA_TEST_LM=1.
+lm="${MOMONGA_TEST_LM:+${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}/gpt2.gguf}"
+[[ -z "$lm" || -f "$lm" ]] || { echo "No cached language model: run the schemes suite with MOMONGA_TEST_LM=1." >&2; exit 1; }
 mkdir -p "$work"/{shared,user/dicts,prebuilt,build,log,tmp,home}
 clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/probe.c \
   "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/probe"
@@ -56,6 +60,9 @@ translator:
   enable_sentence: false
   enable_completion: false
 YAML
+if [[ -n "$lm" ]]; then
+  printf 'patch:\n  engine/filters: [lm_rerank_filter]\n  lm_rerank/model: "%s"\n' "$lm" > user/wanxiang.custom.yaml
+fi
 printf '%s\n' '---' 'name: zi' 'version: "1"' 'sort: by_weight' '...' > user/dicts/zi.dict.yaml
 printf '兰亭测试\tlan ting ce shi\t100\n' >> user/dicts/zi.dict.yaml
 printf '小飞书\txiao fei shu\t100\nMomongaTest\tmomonga\t100\n' >> user/dicts/zi.dict.yaml
@@ -75,3 +82,8 @@ check restart present
 cp removed user/personal.dict.yaml
 check deploy absent
 check restart absent
+if [[ -n "$lm" ]]; then
+  # librime logs an error when it can't create a component.
+  if grep -rs lm_rerank_filter log; then echo "The filter didn't load" >&2; exit 1; fi
+  echo "With 长句增强's language model filter"
+fi

@@ -10,6 +10,23 @@ struct WanxiangInstall: Sendable {
   static let schemaDigest = "sha256:505f97a4cf66fc53a309c94107e76cec276492d0539b81f5ae189421d842b6de"
   static let grammarDigest = "sha256:8faf066988a00fdd31e0d80f231e0b8db8ea78f3412b3214c700fd3ebb53af0e"
   static let grammarName = "wanxiang-lts-zh-hans.gram"
+  /// 长句增强's language model on Apple silicon: Nova's GPT-2 from nova-model's release v1 (GPL-3.0),
+  /// which the input method's lm_rerank plugin runs on 万象's whole sentences. It comes and goes
+  /// with the grammar. The plugin checks the same size and digest. It stays memory-mapped while in
+  /// use, so it is only ever replaced by renaming a checked copy over it, and removed with unlink.
+  static let modelName = "lm_rerank/gpt2.gguf"
+  static let modelSize: Int64 = 116_198_144
+  static let modelDigest = "sha256:b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3"
+  /// Its original address. Mirror.pinned has it, so ModelScope's copy is asked first.
+  static let modelURL = URL(string: "https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf")!
+  /// The plugin is only built for Apple silicon. On Intel, 长句增强 is the grammar alone.
+  static var languageModel: Bool {
+    #if arch(arm64)
+    true
+    #else
+    false
+    #endif
+  }
   /// The grammar is pinned like the base: GitHub's LTS release has since replaced this file, and
   /// ModelScope keeps these exact bytes.
   static let grammarURL = URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(grammarName)")!
@@ -249,8 +266,9 @@ struct WanxiangInstall: Sendable {
       }
       try edit("default.custom.yaml", transform: selection.selecting)
     }
-    if hasSchema || grammarDate != nil || selection == .wanxiang {
+    if hasSchema || grammarDate != nil || files[Self.modelName] != nil || selection == .wanxiang {
       let installed = exists(Self.grammarName)
+      let model = installed && Self.languageModel && exists(Self.modelName)
       let schemaURL = root.appendingPathComponent("wanxiang.schema.yaml")
       let schema = (try? String(contentsOf: entries["wanxiang.schema.yaml"] ?? schemaURL, encoding: .utf8)) ?? ""
       let algebraURL = root.appendingPathComponent(WanxiangAlgebra.fileName)
@@ -259,6 +277,7 @@ struct WanxiangInstall: Sendable {
       let firstInstall = hasSchema && !fm.fileExists(atPath: schemaURL.path)
       try edit("wanxiang.custom.yaml") { text in
         var text = try PinyinScheme.configuringGrammar(in: text, installed: installed)
+        text = try PinyinScheme.configuringLanguageModel(in: text, installed: model)
         if firstInstall { text = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: schema), into: text) }
         text = try RimeDefaults.listingFilter(in: RimeDefaults.freeingShiftSpace(in: text, schema: schema))
         // Spelling rules follow the release's own, which can move them, and keep the choices made.
@@ -346,7 +365,8 @@ struct WanxiangInstall: Sendable {
     }
   }
 
-  /// Removes only files owned by the optional Wanxiang grammar model and patches `wanxiang.custom.yaml`.
+  /// Removes only files owned by 长句增强 (the grammar and the language model) and patches
+  /// `wanxiang.custom.yaml`.
   static func removeGrammar(at root: URL) throws {
     try RimeDirectoryLock.withLock(at: root) {
       let fm = FileManager.default
@@ -362,15 +382,18 @@ struct WanxiangInstall: Sendable {
       }
 
       let gram = root.appendingPathComponent(grammarName)
+      let model = root.appendingPathComponent(modelName)
       let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
       try ensureRegularOrMissing(gram)
+      try ensureRegularOrMissing(model)
       try ensureRegularOrMissing(customURL)
 
       // Patch wanxiang.custom.yaml BEFORE removing the grammar file so a YAML error never leaves a broken state.
       if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
         let existed = fm.fileExists(atPath: customURL.path)
         let before = existed ? try String(contentsOf: customURL, encoding: .utf8) : ""
-        let after = try PinyinScheme.configuringGrammar(in: before, installed: false)
+        let after = try PinyinScheme.configuringLanguageModel(
+          in: PinyinScheme.configuringGrammar(in: before, installed: false), installed: false)
         if before != after {
           let previousMtime = existed
             ? ((try? fm.attributesOfItem(atPath: customURL.path)[.modificationDate]) as? Date)
@@ -386,6 +409,9 @@ struct WanxiangInstall: Sendable {
       if fm.fileExists(atPath: gram.path) {
         try fm.removeItem(at: gram)
       }
+      // unlink: the input method may still have the model mapped, and keeps it until it lets go.
+      if unlink(model.path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+      _ = rmdir(model.deletingLastPathComponent().path)
     }
   }
 
@@ -436,6 +462,7 @@ struct WanxiangInstall: Sendable {
       case .wanxiang:
         try removeFilter(unlessListedIn: ["momonga_ice.schema.yaml", "luna_pinyin_simp.custom.yaml"])
         try removeFile(grammarName)
+        try removeFile(modelName)
         try removeFile(versionFile)
         try removeFile(wordsFile)
         for path in coreFiles { try removeFile(path) }
@@ -459,7 +486,7 @@ struct WanxiangInstall: Sendable {
       // rmdir never removes a file, symlink or nonempty directory. Leave custom files intact.
       let dirs = scheme == .ice
         ? ["momonga_ice/cn_dicts", "momonga_ice/en_dicts", "momonga_ice", "opencc"]
-        : ["dicts", "lua/wanxiang", "lua/data", "lua", "opencc/wanxiang", "opencc"]
+        : ["dicts", "lua/wanxiang", "lua/data", "lua", "opencc/wanxiang", "opencc", "lm_rerank"]
       for dir in dirs {
         let url = root.appendingPathComponent(dir)
         if regularDirectory(url.deletingLastPathComponent()) { _ = rmdir(url.path) }

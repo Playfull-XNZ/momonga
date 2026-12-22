@@ -7,6 +7,7 @@ extension Mirror {
   static let pinned: [(url: URL, size: Int64, digest: String)] = [
     (WanxiangInstall.baseURL, WanxiangInstall.baseSize, WanxiangInstall.schemaDigest),
     (WanxiangInstall.grammarURL, WanxiangInstall.grammarSize, WanxiangInstall.grammarDigest),
+    (WanxiangInstall.modelURL, WanxiangInstall.modelSize, WanxiangInstall.modelDigest),
     (IcePinyin.url, IcePinyin.size, IcePinyin.digest),
   ]
 

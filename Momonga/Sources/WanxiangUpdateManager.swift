@@ -52,6 +52,8 @@ final class WanxiangUpdateManager: ObservableObject {
   @Published private(set) var localSchemaVersion: String = ""
   @Published private(set) var localDictsDate: Date?
   @Published private(set) var localGrammarDate: Date?
+  /// 长句增强's language model is in place (Apple silicon only).
+  @Published private(set) var localModel = false
   @Published private(set) var localAppVersion: String = ""
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
@@ -258,6 +260,8 @@ final class WanxiangUpdateManager: ObservableObject {
     } else {
       localGrammarDate = nil
     }
+    let model = try? rimeDir.appendingPathComponent(WanxiangInstall.modelName).resourceValues(forKeys: [.fileSizeKey])
+    localModel = WanxiangInstall.languageModel && model?.fileSize.map(Int64.init) == WanxiangInstall.modelSize
 
     localAppVersion = AppUpdate.localVersion
   }
@@ -285,6 +289,15 @@ final class WanxiangUpdateManager: ObservableObject {
     return remoteDate.timeIntervalSince(localDate) > 3600
   }
 
+  /// 长句增强 from before the language model: updating 长句增强 brings the model, after a click or
+  /// with the other updates, never in the background.
+  var missingModel: Bool { WanxiangInstall.languageModel && localGrammarDate != nil && !localModel }
+
+  /// What updating 长句增强 downloads: the grammar when it is newer, the model when it is missing.
+  var grammarUpdateBytes: Int64 {
+    (hasGrammarUpdate ? remoteGrammar?.sizeBytes ?? 0 : 0) + (missingModel ? WanxiangInstall.modelSize : 0)
+  }
+
   var hasMomongaAppUpdate: Bool { AppUpdate.isNewer(remoteMomongaRelease, than: localAppVersion) }
 
   var availableUpdateKinds: [CloudUpdateKind] {
@@ -292,7 +305,7 @@ final class WanxiangUpdateManager: ObservableObject {
     if wanxiangInstalled && (activeScheme == .wanxiang || activeScheme == nil) {
       if hasSchemaUpdate { list.append(.wanxiangSchema) }
       if hasDictsUpdate { list.append(.wanxiangDicts) }
-      if localGrammarDate != nil && hasGrammarUpdate { list.append(.wanxiangGrammar) }
+      if localGrammarDate != nil && (hasGrammarUpdate || missingModel) { list.append(.wanxiangGrammar) }
     }
     if hasMomongaAppUpdate { list.append(.momongaApp) }
     return list
@@ -686,6 +699,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func cancelPendingGrammar() {
     guard pendingScheme == nil, pendingGrammar, !isCommitting else { return }
     if activeUpdateKind == .wanxiangGrammar { active?.task.cancel() }
+    try? FileManager.default.removeItem(at: grammarDownloads)
     if storeSetup(PendingSetup()) { lastSchemeFeedback = nil }
   }
 
@@ -905,6 +919,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func uninstallGrammar() async {
     await uninstall(requiresDeploy: { $0 == .wanxiang }, remove: { try WanxiangInstall.removeGrammar(at: $0) }) { deployed in
       meta.grammarAssetUpdatedAt = nil
+      try? FileManager.default.removeItem(at: grammarDownloads)
       saveMeta()
       return deployed
         ? L("长句增强已移除。", "Long Sentence Boost removed.")
@@ -916,6 +931,7 @@ final class WanxiangUpdateManager: ObservableObject {
     await uninstall(requiresDeploy: { $0 != nil }, remove: { try WanxiangInstall.removeInactiveScheme(scheme, at: $0) }) { deployed in
       if scheme == .wanxiang {
         meta.dictAssetUpdatedAt = nil
+        try? FileManager.default.removeItem(at: grammarDownloads)
         meta.tableDigests = nil
         meta.grammarAssetUpdatedAt = nil
         meta.remoteDicts = nil
@@ -1021,13 +1037,8 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         remoteSchema = asset
       case .wanxiangGrammar:
-        asset = try await downloading { try await grammarAsset() }
-        try checkRun(runID)
-        guard asset.digest == WanxiangInstall.grammarDigest else {
-          throw Self.makeError(L("这个版本的长句增强没能通过检查，请稍后再试。",
-                                 "This version of Long Sentence Boost didn’t pass Momonga’s check. Try again later."))
-        }
-        remoteGrammar = asset
+        try await addGrammar(&pending, runID: runID)
+        continue
       case .icePinyin:
         asset = Self.iceAsset
       case .momongaApp, .switchScheme: continue
@@ -1104,8 +1115,92 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.tableDigests = hashes
     }
     if let date = install.grammarDate { meta.grammarAssetUpdatedAt = date }
+    if install.grammarDate != nil || install.files[WanxiangInstall.modelName] != nil {
+      try? FileManager.default.removeItem(at: grammarDownloads)
+    }
     saveMeta()
     refreshLocalInfo()
+  }
+
+  /// 长句增强: the grammar when it is missing or newer, and on Apple silicon the language model when it
+  /// isn't there yet, with one progress for both.
+  private func addGrammar(_ pending: inout WanxiangInstall, runID: UUID) async throws {
+    let model = WanxiangInstall.languageModel && !localModel
+    var grammar: RemoteAssetInfo?
+    if localGrammarDate == nil || hasGrammarUpdate || !model {
+      let asset = try await downloading { try await grammarAsset() }
+      try checkRun(runID)
+      guard asset.digest == WanxiangInstall.grammarDigest else {
+        throw Self.makeError(L("这个版本的长句增强没能通过检查，请稍后再试。",
+                               "This version of Long Sentence Boost didn’t pass Momonga’s check. Try again later."))
+      }
+      remoteGrammar = asset
+      grammar = asset
+    }
+    let total = (grammar?.sizeBytes ?? 0) + (model ? WanxiangInstall.modelSize : 0)
+    if let grammar {
+      let file = try await downloading {
+        try await keptDownload(WanxiangInstall.grammarURL, size: grammar.sizeBytes, digest: WanxiangInstall.grammarDigest,
+                               before: 0, total: total)
+      }
+      try checkRun(runID)
+      #if MOMONGA_TESTS
+      if let offline { await offline.prepare() } else {
+        pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: grammar)
+      }
+      #else
+      pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: grammar)
+      #endif
+    }
+    if model {
+      let file = try await downloading {
+        try await keptDownload(WanxiangInstall.modelURL, size: WanxiangInstall.modelSize, digest: WanxiangInstall.modelDigest,
+                               before: grammar?.sizeBytes ?? 0, total: total)
+      }
+      try checkRun(runID)
+      pending.files[WanxiangInstall.modelName] = file
+    }
+    active?.progress = nil
+  }
+
+  /// 长句增强's files download into a folder that outlives the run, so a dropped connection, a retry or
+  /// a relaunch continues where the download stopped. Removed once installed, or when 长句增强 is
+  /// turned off.
+  private var grammarDownloads: URL {
+    metaURL.deletingLastPathComponent().appendingPathComponent("GrammarDownloads", isDirectory: true)
+  }
+
+  /// One of 长句增强's files in `grammarDownloads`, with one progress for both (`keptFile`).
+  private func keptDownload(_ url: URL, size: Int64, digest: String, before: Int64, total: Int64) async throws -> URL {
+    guard let id = active?.id else { throw CancellationError() }
+    let progress: @Sendable (Int64, Int64) -> Void = { [weak self] written, _ in
+      Task { @MainActor in
+        guard let self, self.active?.id == id, !self.isCommitting, self.active?.task.isCancelled == false else { return }
+        self.active?.progress = min(0.99, Double(before + written) / Double(total))
+        self.active?.phase = L("正在下载", "Downloading")
+          + " · \(Self.formatBytes(before + written)) / \(Self.formatBytes(total))"
+      }
+    }
+    let file = grammarDownloads.appendingPathComponent(url.lastPathComponent)
+    #if MOMONGA_TESTS
+    if let offline { try await offline.download { progress($0, $1) }; return file }
+    #endif
+    try FileManager.default.createDirectory(at: grammarDownloads, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+    try await Self.keptFile(url, at: file, size: size, digest: digest, onProgress: progress)
+    return file
+  }
+
+  /// A pinned file at `file`. One already there whole isn't fetched again. Otherwise ModelScope's
+  /// copy first and the original address second (`Download.file`); a cut download stays for the
+  /// next try, which continues it.
+  nonisolated static func keptFile(_ url: URL, at file: URL, size: Int64, digest: String,
+                                   fetch: Download.Fetch = Download.stream { Mirror.trusted($0) },
+                                   onProgress: @escaping Download.Progress = { _, _ in }) async throws {
+    if (try? await Task.detached { try UpdateArchive.verify(file, size: size, digest: digest) }.value) != nil { return }
+    try? FileManager.default.removeItem(at: file)
+    try await Download.file(from: Mirror.sources(for: url, digest: digest), to: file, size: size, digest: digest,
+                            keep: true, fetch: fetch, onProgress: onProgress)
   }
 
   private func beginCommit(silent: Bool, runID: UUID) async throws {

@@ -639,6 +639,27 @@ enum CoreTests {
     precondition(!FileManager.default.fileExists(atPath: gram.path))
     let afterGrammarRemove = try String(contentsOf: schema, encoding: .utf8)
     precondition(afterGrammarRemove.contains("grammar/language: null"))
+    // 长句增强's language model: installing the grammar and the model writes its patch, and removing
+    // 长句增强 takes out the patch, both files and the model's folder.
+    let modelStage = home.appendingPathComponent("model-stage")
+    try FileManager.default.createDirectory(at: modelStage, withIntermediateDirectories: true)
+    var withModel = WanxiangInstall(root: root, stage: modelStage)
+    for (path, value) in [(WanxiangInstall.grammarName, "grammar"), (WanxiangInstall.modelName, "model")] {
+      let source = modelStage.appendingPathComponent(UUID().uuidString)
+      try Data(value.utf8).write(to: source)
+      withModel.files[path] = source
+    }
+    withModel.grammarDate = Date()
+    var modelUndo = WanxiangInstall.Rollback()
+    _ = try withModel.commit(&modelUndo, manager: manager)
+    let model = root.appendingPathComponent(WanxiangInstall.modelName)
+    let patched = try String(contentsOf: schema, encoding: .utf8)
+    precondition(FileManager.default.fileExists(atPath: model.path) && !patched.contains("grammar/language: null"))
+    precondition(patched.contains("'engine/filters/@before 00': lm_rerank_filter") == WanxiangInstall.languageModel)
+    try WanxiangInstall.removeGrammar(at: root)
+    let unpatched = try String(contentsOf: schema, encoding: .utf8)
+    precondition(!FileManager.default.fileExists(atPath: model.deletingLastPathComponent().path))
+    precondition(unpatched.contains("grammar/language: null") && !unpatched.contains("lm_rerank"), unpatched)
     // Re-enabling grammar semantically strips edited null patches while preserving custom grammar models.
     let editedNull = "patch:\n  grammar/language: null   # user note\n"
     let strippedNull = try PinyinScheme.configuringGrammar(in: editedNull, installed: true)
@@ -1503,6 +1524,25 @@ unrelated:
       let kept = try RimeDefaults.listingFilter(in: own)
       precondition(kept == own)
     }
+    // V2-N3-9: 长句增强's language model line (@before 00) and this one (@before 0) go in side by side,
+    // whichever comes first: neither takes, blocks or changes the other's line, and turning the
+    // model off gives back the file with this line alone.
+    let model = try PinyinScheme.configuringLanguageModel(in: plain, installed: true, report: false)
+    for start in [model, capitals] {
+      let both = try PinyinScheme.configuringLanguageModel(in: RimeDefaults.listingFilter(in: start), installed: true, report: false)
+      let listed = try RimeDefaults.listingFilter(in: both)
+      let rewritten = try PinyinScheme.configuringLanguageModel(in: both, installed: true, report: false)
+      let off = try PinyinScheme.configuringLanguageModel(in: both, installed: false)
+      precondition(both.contains(line) && both.contains("  'engine/filters/@before 00': lm_rerank_filter  # Momonga\n"), both)
+      precondition(listed == both && rewritten == both && off == capitals, off)
+    }
+    // V2-N3-10: the model's patch leaves librime's sentences alone, which Squirrel and older
+    // versions read too. The translator lines test builds wrote go with the next write, on or off.
+    let leftover = "patch:\n  translator/max_sentences: 15  # Momonga\n"
+      + "  translator/sentence_cutoff_threshold: 100  # Momonga\n  switches/@3/reset: 0\n"
+    let cleaned = try PinyinScheme.configuringLanguageModel(in: leftover, installed: true, report: false)
+    let cleanedOff = try PinyinScheme.configuringLanguageModel(in: leftover, installed: false)
+    precondition(!model.contains("translator/") && cleaned == model && cleanedOff == plain, cleaned)
 
     // A 万象 installed before these fixes gets the patch once, at launch, and deploys it.
     let earlier = try folder("shift-space")

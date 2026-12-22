@@ -15,10 +15,17 @@
 //   !jintian    sets the whole input at once, as a second request for the same letters does
 //   jintian#1   types, prints, and picks candidate 1 (or the one with the text after #), which
 //               the user dictionary learns
+//   jintian-0   types, prints, and deletes candidate 0 as Control-Shift-Delete does
+//               (LearnedWords.forget): property momonga_forget, then librime's deletion
+//   <           presses Backspace, as right after a commit
+//   ?j          prints the learned words whose codes start with j, as the companion's list reads
+//               them through Momonga's filter: "text:times picked", separated by spaces. Reading
+//               them adds a listener of commits to the session, as the list's own session has.
 //   =           prints the menu as it is, after picking part of the input
 //   @text       sets the text before the cursor (property lm_rerank_context)
 //   ~100        waits 100 ms
 //   ^           closes the session and opens a new one, as when an app quits and another starts
+//   *           redeploys as the input method does: librime stops and starts with a full check
 static RimeApi *api;
 static RimeSessionId session;
 
@@ -32,9 +39,10 @@ static int open_session(const char *schema) {
 static int show(const char *argument) {
   char input[128];
   const char *pick = strchr(argument, '#');
+  const char *forget = strchr(argument, '-');
   int at_once = argument[0] == '!', as_is = !strcmp(argument, "=");
   if (at_once) argument++;
-  size_t length = pick ? (size_t)(pick - argument) : strlen(argument);
+  size_t length = pick ? (size_t)(pick - argument) : forget ? (size_t)(forget - argument) : strlen(argument);
   if (!length || length >= sizeof input) return 0;
   snprintf(input, sizeof input, "%.*s", (int)length, argument);
   if (at_once) {
@@ -53,7 +61,7 @@ static int show(const char *argument) {
   }
   api->free_context(&context);
   char report[256] = "";
-  api->get_property(session, "lm_rerank", report, sizeof report);
+  api->get_property(session, "lm_rerank", report, sizeof report - 1);
   api->set_property(session, "lm_rerank", "");
   task_vm_info_data_t vm;
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -62,8 +70,43 @@ static int show(const char *argument) {
   printf("\t%s\t%ld\n", report, footprint);
   fflush(stdout);
   if (pick) return picked >= 0 && api->select_candidate_on_current_page(session, (size_t)picked);
+  int deleted = 1;
+  if (forget) {
+    api->set_property(session, "momonga_forget", forget + 1);
+    deleted = api->delete_candidate(session, (size_t)atoi(forget + 1));
+    api->set_property(session, "momonga_forget", "");
+  }
   api->clear_composition(session);
+  return deleted;
+}
+
+static int learned(const char *letter) {
+  static char result[1 << 16];
+  result[0] = 0;
+  api->set_property(session, "momonga_learned", letter);
+  api->get_property(session, "momonga_learned_result", result, sizeof result - 1);
+  printf("?%s\t", letter);
+  // Lines of text, text as shown, code, times picked and weight; the last one ends with a break too.
+  int count = 0;
+  for (char *line = result, *end; (end = strchr(line, '\n')); line = end + 1) {
+    *end = 0;
+    char *field[5] = {line};
+    int n = 1;
+    for (char *c = line; *c && n < 5; ++c)
+      if (*c == '\t') { *c = 0; field[n++] = c + 1; }
+    if (n == 5) printf("%s%s:%s", count++ ? " " : "", field[0], field[3]);
+  }
+  printf("\n");
+  fflush(stdout);
   return 1;
+}
+
+static int redeploy(const char *schema) {
+  api->destroy_session(session);
+  api->finalize();
+  api->initialize(NULL);
+  if (api->start_maintenance(True)) api->join_maintenance_thread();
+  return open_session(schema);
 }
 
 int main(int argc, char **argv) {
@@ -84,6 +127,9 @@ int main(int argc, char **argv) {
     if (argv[i][0] == '@') api->set_property(session, "lm_rerank_context", argv[i] + 1);
     else if (argv[i][0] == '~') usleep((useconds_t)atoi(argv[i] + 1) * 1000);
     else if (argv[i][0] == '^') ok = api->destroy_session(session) && open_session(argv[1]);
+    else if (argv[i][0] == '*') ok = redeploy(argv[1]);
+    else if (argv[i][0] == '<') api->process_key(session, 0xff08, 0);  // XK_BackSpace, unhandled after a commit
+    else if (argv[i][0] == '?') ok = learned(argv[i] + 1);
     else ok = show(argv[i]);
   }
   if (!ok) fprintf(stderr, "Rerank probe failed in %s\n", argv[1]);

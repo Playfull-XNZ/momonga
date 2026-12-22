@@ -67,7 +67,9 @@ struct InputMethodPage: View {
         }
       }
     } message: {
-      Text(L("下载的 384 MB 文件会被删除，需要时可以再次下载。", "The 384 MB download is deleted. You can download it again anytime."))
+      Text(updater.localModel
+        ? L("下载的约 500 MB 文件会被删除，需要时可以再次下载。", "The ~500 MB download is deleted. You can download it again anytime.")
+        : L("下载的 384 MB 文件会被删除，需要时可以再次下载。", "The 384 MB download is deleted. You can download it again anytime."))
     }
   }
 
@@ -376,7 +378,11 @@ struct InputMethodPage: View {
       if updater.pendingGrammar { return L("等待下载…", "Waiting to download…") }
       return updater.localGrammarDate == nil ? nil : grammarError
     }()
-    return SettingRow(title: L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)"), detail: detail) {
+    // The grammar, and on Apple silicon the language model with it: 500,122,412 bytes together.
+    let title = WanxiangInstall.languageModel
+      ? L("长句增强（下载约 500 MB）", "Long Sentence Boost (~500 MB download)")
+      : L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)")
+    return SettingRow(title: title, detail: detail) {
       if failed {
         Button(L("重试", "Retry")) { updater.retrySetup() }
           .controlSize(.small)
