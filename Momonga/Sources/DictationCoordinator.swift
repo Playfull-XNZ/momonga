@@ -724,14 +724,18 @@ final class DictationCoordinator: ObservableObject {
     mutate(&next)
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
-    // The dictionary and the text before the cursor go to the same services: a new one needs fresh consent.
+    // A grant covers the services shown when it was given: none left, or a new one, takes it back.
     let recipients = next.dictionaryRecipients
-    if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
-      if settings.allowCloudVocabulary { next.allowCloudVocabulary = false }
-      if settings.allowCursorContext { next.allowCursorContext = false }
+    if settings.allowCloudVocabulary, recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
+      next.allowCloudVocabulary = false
     }
     // Sharing the learned words again needs its own consent again.
     if !next.allowCloudVocabulary { next.allowCloudLearnedWords = false }
+    // The text before the cursor has its own services: Doubao takes it only without shared words.
+    let readers = next.cursorContextRecipients
+    if settings.allowCursorContext, readers.isEmpty || !readers.isSubset(of: settings.cursorContextRecipients) {
+      next.allowCursorContext = false
+    }
     let disabled = oldEnabled && !next.dictationEnabled
     requestConsent.revoke(
       vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms
