@@ -41,7 +41,7 @@ struct QwenModelOption: Identifiable, Hashable, Sendable {
         family: .qwen3ASR,
         badge: L("推荐", "Recommended"),
         spec: L("中英混输 · 精度与速度均衡", "Bilingual ZH/EN · Balanced accuracy & speed"),
-        estimatedSize: L("约 1.6 GB", "~1.6 GB")
+        estimatedSize: L("约 1.7 GB", "~1.7 GB")
       ),
       QwenModelOption(
         id: "mlx-community/Qwen3-ASR-0.6B-4bit",
@@ -65,7 +65,7 @@ struct QwenModelOption: Identifiable, Hashable, Sendable {
         family: .mlxWhisper,
         badge: L("英文强", "Best for EN"),
         spec: L("英文与多语种主力", "Best for English & multilingual"),
-        estimatedSize: L("约 1.6 GB", "~1.6 GB")
+        estimatedSize: L("约 1.7 GB", "~1.7 GB")
       ),
     ]
   }

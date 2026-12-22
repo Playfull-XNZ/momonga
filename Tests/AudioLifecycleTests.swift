@@ -818,7 +818,7 @@ enum AudioLifecycleTests {
       owner.settings.audioInputPreference = preference
       owner.testStartCapture = { standIn }
       let prepared = owner.testPrepared
-      owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)])
+      owner.testShortcut([.press(.controlOptionD, ProcessInfo.processInfo.systemUptime)])
       for _ in 0..<100 where owner.testPrepared == prepared { try? await Task.sleep(for: .milliseconds(2)) }
       precondition(owner.testPrepared == prepared + 1 && owner.isRecording && vm.isPresented)
       notices.append(vm.notice)
@@ -845,7 +845,7 @@ enum AudioLifecycleTests {
     let vm = owner.testHUDOffscreen()
     var opened: [StudioLink] = []
     owner.onRequestOpen = { opened.append($0) }
-    func press() { owner.testShortcut([.press(.defaultSpec, ProcessInfo.processInfo.systemUptime)]) }
+    func press() { owner.testShortcut([.press(.controlOptionD, ProcessInfo.processInfo.systemUptime)]) }
     owner.testSecureInput.withLock { $0 = true }
     press()
     guard case .fallback(let secure, let text, _, nil, true, _, _) = vm.state, vm.clickableError == nil else {

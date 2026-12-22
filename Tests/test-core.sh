@@ -62,9 +62,15 @@ if grep -rnE '"[^"]*(拼音方案|方案列表|该方案|现有方案|原有配�
   echo "Say 词库 / dictionary and 长句增强 / Long Sentence Boost in what users read" >&2
   exit 1
 fi
-# V2-W18-3: the guide's last step is only for trying to type. Sync is set up on 通用.
-if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/OnboardingView.swift; then
-  echo "The guide's 试一试 step must not offer sync; it stays on 通用" >&2
+# V2-W18-3: the guide never offers sync. Sync is set up on 通用.
+if grep -nE 'VocabularySyncRow|设置同步|Set Up Sync' Momonga/Sources/UI/Pages/Onboarding*.swift; then
+  echo "The guide must not offer sync; it stays on 通用" >&2
+  exit 1
+fi
+# V2-203-GUIDE: the guide sets up voice input instead of a typing test, and never tells people to
+# restart or log out.
+if grep -nE 'TextField|重启|重新启动|注销|重新登录|[Rr]estart|[Ll]og (out|in)' Momonga/Sources/UI/Pages/Onboarding*.swift; then
+  echo "The guide has no typing test and never mentions restarting or logging out" >&2
   exit 1
 fi
 # V2-W18-4: 长句增强 has one name in each language, and only 输入 › 高级 removes it.

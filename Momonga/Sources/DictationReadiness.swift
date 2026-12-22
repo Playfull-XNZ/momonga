@@ -88,4 +88,14 @@ extension DictationCoordinator {
     return .evaluate(settings, engine: engine, local: local, hasKey: { !KeychainStore.get($0).isEmpty },
                      signedIn: OpenAIOAuthManager.shared.isSignedIn)
   }
+
+  /// Starts the download readiness asks for: the chosen local model, or Apple's language for the
+  /// language chosen there. The settings page and the guide both start it here.
+  func downloadEngine() {
+    if effectiveEngine == .qwenMLX {
+      QwenLocalModelManager.shared.install(modelID: settings.qwenModelID)
+    } else {
+      AppleSpeechModelManager.shared.install(localeID: settings.appleSpeechLocale)
+    }
+  }
 }

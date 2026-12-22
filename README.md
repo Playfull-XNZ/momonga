@@ -8,7 +8,7 @@
   <a href="docs/guide.md">使用指南</a>　·　
   <a href="docs/guide.md#构建与测试">从源码构建</a>
 </p>
-<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 14 MB　·　已通过 Apple 公证</sub></p>
+<p align="center"><sub>macOS 15+　·　Apple 芯片与 Intel　·　约 42 MB　·　已通过 Apple 公证</sub></p>
 
 <p align="center">
   <picture>
@@ -46,7 +46,7 @@
 
 ## 强大
 
-基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，一键下载、随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选、全角字符都只是一个开关。[了解两套词库](docs/guide.md#输入)
+基于 [Rime](https://rime.im) 引擎，直接提供[万象拼音](https://github.com/amzxyz/rime-wanxiang)与[雾凇拼音](https://github.com/iDvel/rime-ice)两套顶级词库，万象随应用附带，雾凇一键下载，随时离线切换，万象词库每日更新。长句增强按需下载、随时可卸，既强又不臃肿。全拼和七种双拼任选，Shift 切换中英文、模糊拼音、拼音容错（默认关闭）、繁体字、Emoji 候选、全角字符都只是一个开关。[了解两套词库](docs/guide.md#输入)
 
 <p align="center">
   <picture>
@@ -98,7 +98,7 @@
 
 ## 易用
 
-按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)，解压后把小飞鼠拖到“应用程序”并打开。向导只有三步：启用小飞鼠、选择词库、试一试。词库在后台下载，下载完成前先用内置拼音。应用与词库都可以在设置里更新。
+按芯片选择 [Apple 芯片版或 Intel 版](https://github.com/Playfull-XNZ/momonga/releases/latest)，解压后把小飞鼠拖到“应用程序”并打开。跟着向导启用小飞鼠、选择词库、设置语音输入。万象词库随应用附带，雾凇在后台下载。应用与词库都可以在设置里更新。
 
 [安装与回退](docs/guide.md#安装与更新) · [听写与识别引擎](docs/guide.md#听写) · [问题排查](docs/guide.md#问题排查) · [安全与隐私](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
 
