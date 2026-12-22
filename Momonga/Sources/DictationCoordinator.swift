@@ -1241,10 +1241,11 @@ final class DictationCoordinator: ObservableObject {
                  retriesRecognition: recording != nil)
   }
 
-  /// macOS often hands 小飞鼠 the field only after a click when dictation switched to it from
-  /// another input source. A retry prepares again and writes into the field focused then, in the
-  /// same app, so say how to get there. `startedFrom` is the input source of the dictation's own
-  /// prepare: the automatic retry prepares again on 小飞鼠 and would hide where it started.
+  /// When dictation switched to 小飞鼠 from another input source, macOS sometimes never leaves it
+  /// the field. A click in the same app doesn't hand it over (measured 0/12); leaving the window or
+  /// app and returning does (12/12). A retry writes into the field 小飞鼠 holds then. `startedFrom`
+  /// is the input source of the dictation's own prepare: the automatic retry prepares again on
+  /// 小飞鼠 and would hide where it started.
   private func borrowedSourceHint(reason: String, detail: String?, startedFrom source: String) -> String? {
     let noField = reason == "no_client"
       || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
