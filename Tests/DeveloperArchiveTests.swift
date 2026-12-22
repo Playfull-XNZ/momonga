@@ -30,7 +30,8 @@ enum DeveloperArchiveTests {
     try await brokenDiskChangesNothing(home)
     try logStaysQuietWhenOff(home)
     try nonFiniteNumbers(home)
-    print("Developer edition: public edition silent, notice, every outcome, secure input, crash, keys, deletion and disk failures passed")
+    try await exporting(home)
+    print("Developer edition: public edition silent, notice, every outcome, secure input, crash, keys, deletion, disk failures and export passed")
   }
 
   private static func fresh(_ home: URL, _ name: String, edition: Edition = .developer,
@@ -262,6 +263,66 @@ enum DeveloperArchiveTests {
       precondition(data.range(of: Data(fakeKey.utf8)) == nil, "A key reached a developer file")
       precondition(data.range(of: Data("Bearer".utf8)) == nil, "An Authorization header reached a developer file")
     }
+    // Doubao also names its model and the connection in headers. They stay readable.
+    var doubao = URLRequest(url: URL(string: "wss://example.com/asr")!)
+    doubao.setValue(fakeKey + "-doubao", forHTTPHeaderField: "X-Api-Key")
+    doubao.setValue("volc.seedasr.sauc.duration", forHTTPHeaderField: "X-Api-Resource-Id")
+    doubao.setValue("7b0f6a52-connect", forHTTPHeaderField: "X-Api-Connect-Id")
+    archive.noteSecrets(of: doubao)
+    precondition(archive.redact("volc.seedasr.sauc.duration 7b0f6a52-connect \(fakeKey)-doubao")
+                 == "volc.seedasr.sauc.duration 7b0f6a52-connect •••")
+  }
+
+  /// The zip holds the chosen days, 小飞鼠's own crash reports, the typing figures and this Mac's
+  /// facts. A cancelled export leaves no file.
+  @MainActor private static func exporting(_ home: URL) async throws {
+    let archive = fresh(home, "export")
+    _ = await dictate(home)
+    try FileManager.default.createDirectory(at: archive.typing, withIntermediateDirectories: true)
+    let line = #"{"k":"commit","input":"nihao","text":"你好","how":"space","ms":400,"slowest":3,"picks":[{"input":"nihao","text":"你好","rank":0,"seen":["你好"]}]}"#
+    for daysAgo in [0, 5, 30] {
+      let day = DeveloperArchive.day.string(from: Date().addingTimeInterval(-Double(daysAgo) * 86_400))
+      try Data((line + "\n").utf8).write(to: archive.typing.appendingPathComponent(day + ".jsonl"))
+    }
+    let folder = home.appendingPathComponent("developer-export/out", isDirectory: true)
+    let crashes = folder.appendingPathComponent("crashes", isDirectory: true)
+    try FileManager.default.createDirectory(at: crashes, withIntermediateDirectories: true)
+    for name in ["MomongaIME-2026-12-22-070000.ips", "Safari-2026-12-22-070000.ips"] {
+      try Data("crash".utf8).write(to: crashes.appendingPathComponent(name))
+    }
+    func export(_ range: DeveloperExport.Range, cancelled: Bool = false) async -> (URL, Result<Void, Error>) {
+      let job = DeveloperExport(archive: archive, range: range, environment: ["edition": "developer"])
+      job.crashReports = crashes
+      job.rimeLogs = folder.appendingPathComponent("none")
+      if cancelled { job.cancel() }
+      let zip = folder.appendingPathComponent("\(range.rawValue)-\(cancelled).zip")
+      return (zip, await withCheckedContinuation { done in
+        job.run(to: zip, progress: { _ in }) { done.resume(returning: $0) }
+      })
+    }
+    for (range, days) in [(DeveloperExport.Range.day, 1), (.week, 2), (.all, 3)] {
+      let (zip, result) = await export(range)
+      try result.get()
+      let out = folder.appendingPathComponent(range.rawValue, isDirectory: true)
+      let unzip = Process()
+      unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+      unzip.arguments = ["-x", "-k", zip.path, out.path]
+      try unzip.run()
+      unzip.waitUntilExit()
+      let names = files(under: out).map { $0.path.components(separatedBy: "/Momonga-Developer/").last! }
+      precondition(names.filter { $0.hasPrefix("Typing/") }.count == days, "\(range): \(names)")
+      precondition(names.filter { $0.hasPrefix("CrashReports/") } == ["CrashReports/MomongaIME-2026-12-22-070000.ips"])
+      for suffix in ["environment.json", "/audio.wav", "/dictation.json", ".log"] {
+        precondition(names.contains { $0.hasSuffix(suffix) }, "\(range): no \(suffix)")
+      }
+      let figures = out.appendingPathComponent("Momonga-Developer/typing-stats.json")
+      let stats = try JSONDecoder().decode(TypingStats.self, from: Data(contentsOf: figures))
+      precondition(stats.commits == days && stats.first == days && stats.characters == 2 * days)
+      precondition(DeveloperModel.typingText(stats).contains("100%"))
+    }
+    let (zip, result) = await export(.all, cancelled: true)
+    precondition((try? result.get()) == nil && !FileManager.default.fileExists(atPath: zip.path))
+    precondition(DeveloperModel.typingText(TypingStats()) == L("还没有记录", "Nothing yet"))
   }
 
   /// V2-W21-8: deleting an entry deletes what was kept of it; clearing the history deletes all.

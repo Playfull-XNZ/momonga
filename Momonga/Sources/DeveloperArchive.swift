@@ -292,7 +292,8 @@ final class DeveloperArchive: @unchecked Sendable {
 
   /// Headers that never carry a secret; every other header value is treated as one.
   static let plainHeaders: Set<String> = ["accept", "content-type", "content-length", "user-agent", "x-title",
-                                          "accept-language", "accept-encoding", "connection"]
+                                          "accept-language", "accept-encoding", "connection",
+                                          "x-api-resource-id", "x-api-connect-id"]
 
   /// Remembers the secret values a request carries, before anything about it is written.
   func noteSecrets(of request: URLRequest) {

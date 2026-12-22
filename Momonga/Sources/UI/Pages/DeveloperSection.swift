@@ -9,6 +9,8 @@ final class DeveloperModel: ObservableObject {
 
   @Published private(set) var switches = DeveloperArchive.Switches()
   @Published private(set) var summary: DeveloperArchive.Summary?
+  /// The last seven days of typing.
+  @Published private(set) var typing: TypingStats?
   @Published private(set) var failure: String?
   @Published var showNotice = false
   @Published private(set) var exportProgress: Double?
@@ -44,8 +46,11 @@ final class DeveloperModel: ObservableObject {
   func refresh() {
     let archive = archive
     archive.queue.async {
-      let summary = archive.summary()
-      DispatchQueue.main.async { self.summary = summary }
+      let summary = archive.summary(), typing = TypingStats.load(from: archive.typing, days: 7)
+      DispatchQueue.main.async {
+        self.summary = summary
+        self.typing = typing
+      }
     }
   }
 
@@ -87,6 +92,15 @@ final class DeveloperModel: ObservableObject {
   static func sizeText(_ summary: DeveloperArchive.Summary) -> String {
     let size = ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file)
     return L("\(summary.dictations) 次听写 · \(size)", "\(summary.dictations) dictations · \(size)")
+  }
+
+  /// How much was typed, how often the first candidate was right, and how often it was changed afterwards.
+  static func typingText(_ stats: TypingStats) -> String {
+    guard stats.picks > 0 else { return L("还没有记录", "Nothing yet") }
+    func percent(_ part: Int, _ whole: Int) -> Int { Int((Double(part) / Double(whole) * 100).rounded()) }
+    let first = percent(stats.first, stats.picks), edited = percent(stats.edited, stats.commits)
+    let characters = stats.characters.formatted(.number.locale(Locale(identifier: "en_US")))
+    return L("\(characters) 字 · 首选命中 \(first)% · 改动 \(edited)%", "\(characters) chars · \(first)% first pick · \(edited)% edited")
   }
 }
 
@@ -176,6 +190,15 @@ struct DeveloperSection: View {
         }
       }
       Card {
+        if let typing = model.typing {
+          SettingRow(title: L("近 7 天打字", "Typing, 7 Days"), icon: "chart.bar") {
+            Text(DeveloperModel.typingText(typing))
+              .font(.rowTitle)
+              .foregroundStyle(.secondary)
+              .monospacedDigit()
+          }
+          RowDivider(leading: 54)
+        }
         LinkRow(title: L("打开文件夹", "Open Folder"), value: model.summary.map(DeveloperModel.sizeText), icon: "folder") {
           model.openFolder()
         }

@@ -2,8 +2,9 @@ import Foundation
 import os
 
 /// One zip of the developer edition's records for the person to hand over: dictations, typing and
-/// logs of the chosen days, crash reports of the last 30 days, the input method's warnings and
-/// environment.json. Copies off the main thread, reports progress and stops when cancelled.
+/// logs of the chosen days, crash reports of the last 30 days, the input method's warnings,
+/// environment.json and the typing figures. Copies off the main thread, reports progress and
+/// stops when cancelled.
 final class DeveloperExport: @unchecked Sendable {
   enum Range: String, CaseIterable, Identifiable {
     case day, week, all
@@ -15,13 +16,17 @@ final class DeveloperExport: @unchecked Sendable {
       case .all: L("全部", "All")
       }
     }
+    /// The days included, counting today and the day the period began.
+    var days: Int {
+      switch self {
+      case .day: 2
+      case .week: 8
+      case .all: 36_500
+      }
+    }
     /// The first day included, as folder and file names start with it.
     func oldestDay(now: Date) -> String {
-      switch self {
-      case .day: DeveloperArchive.day.string(from: now.addingTimeInterval(-86_400))
-      case .week: DeveloperArchive.day.string(from: now.addingTimeInterval(-7 * 86_400))
-      case .all: ""
-      }
+      self == .all ? "" : DeveloperArchive.day.string(from: now.addingTimeInterval(-Double(days - 1) * 86_400))
     }
   }
 
@@ -95,6 +100,10 @@ final class DeveloperExport: @unchecked Sendable {
       let result = Result<Void, Error> {
         try fm.createDirectory(at: top, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try DeveloperArchive.encode(self.environment).write(to: top.appendingPathComponent("environment.json"))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(TypingStats.load(from: self.archive.typing, days: self.range.days))
+          .write(to: top.appendingPathComponent("typing-stats.json"))
         let files = self.files()
         for (index, (source, path)) in files.enumerated() {
           guard !self.cancelled else { throw CocoaError(.userCancelled) }

@@ -653,6 +653,14 @@ final class Renderer {
     DeveloperArchive.shared = DeveloperArchive(edition: .developer, root: root, defaults: TestDefaults.make().defaults)
     DeveloperArchive.shared.set(.init(dictations: true, typing: true))
     DeveloperArchive.shared.queue.sync {}
+    // 1,200 characters: 188 of 200 words were the first candidate, 6 were changed right away.
+    let typing = DeveloperArchive.shared.typing
+    try FileManager.default.createDirectory(at: typing, withIntermediateDirectories: true)
+    let lines = (0..<200).map { n in
+      #"{"k":"commit","input":"jintianxiawukaihui","text":"今天下午开会","how":"space","ms":1800,"slowest":9,"picks":[{"input":"jintianxiawukaihui","text":"今天下午开会","rank":\#(n < 12 ? 1 : 0),"seen":["今天下午开会"]}]}"#
+    } + Array(repeating: #"{"k":"edit","deleted":"会","input":"jintianxiawukaihui","source":"typing"}"#, count: 6)
+    try Data(lines.joined(separator: "\n").utf8)
+      .write(to: typing.appendingPathComponent(DeveloperArchive.day.string(from: Date()) + ".jsonl"))
     DeveloperModel.shared.observe()
     AudioRecorder.testAuthorization = .authorized
 
