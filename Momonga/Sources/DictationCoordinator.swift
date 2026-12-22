@@ -290,6 +290,8 @@ final class DictationCoordinator: ObservableObject {
   lazy var testPasteboard = NSPasteboard.withUniqueName()
   var testRejectCopy = false
   var testPrepareRetry: (() -> IMKPrepareResult)?
+  /// The prepare of the automatic retry after a failed commit; set, the target counts as in front.
+  var testAutomaticRetry: (() -> IMKPrepareResult)?
   var testInputSource: String?
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
   let testSecureInput = OSAllocatedUnfairLock(initialState: false)
@@ -1194,7 +1196,8 @@ final class DictationCoordinator: ObservableObject {
     durationMs: Int,
     audioDurationMs: Int,
     triggeredByFn: Bool = false,
-    recording: Data? = nil
+    recording: Data? = nil,
+    startedFrom: String = ""
   ) {
     if let failure {
       // An interruption is not an insertion fault.
@@ -1233,17 +1236,18 @@ final class DictationCoordinator: ObservableObject {
 
     let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
     presentDraft(draft, reason: reason, hint: fnHint,
-                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail, prep: prep),
+                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail,
+                                               startedFrom: startedFrom.isEmpty ? prep.previousInputSource : startedFrom),
                  retriesRecognition: recording != nil)
   }
 
   /// macOS often hands 小飞鼠 the field only after a click when dictation switched to it from
   /// another input source. A retry prepares again and writes into the field focused then, in the
-  /// same app, so say how to get there.
-  private func borrowedSourceHint(reason: String, detail: String?, prep: IMKPrepareResult) -> String? {
+  /// same app, so say how to get there. `startedFrom` is the input source of the dictation's own
+  /// prepare: the automatic retry prepares again on 小飞鼠 and would hide where it started.
+  private func borrowedSourceHint(reason: String, detail: String?, startedFrom source: String) -> String? {
     let noField = reason == "no_client"
       || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
-    let source = prep.previousInputSource
     guard noField, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) else { return nil }
     #if MOMONGA_TESTS
     let current = testInputSource
@@ -1404,7 +1408,14 @@ final class DictationCoordinator: ObservableObject {
       wake: { await self.wakeIMEViaTISIfColdBoot(expectedPID: expectedPID) },
       wait: { try? await Task.sleep(for: .milliseconds(120)) },
       prepare: {
-        await self.imkBridge.prepare(switchNow: switchNow, switchBack: self.settings.switchBackAfterDictation,
+        #if MOMONGA_TESTS
+        if let automatic = self.testAutomaticRetry {
+          let prep = automatic()
+          if prep.ok { self.imkBridge.setTestSession(prep) }
+          return prep
+        }
+        #endif
+        return await self.imkBridge.prepare(switchNow: switchNow, switchBack: self.settings.switchBackAfterDictation,
                                      expectedPID: expectedPID, fallbackPreviousSource: $0,
                                      recordingStarted: self.sessionStartUptime)
       },
@@ -1547,6 +1558,9 @@ final class DictationCoordinator: ObservableObject {
     let prep = text.prep, finalText = text.final, hadInlineMarked = text.hadInlineMarked
     let targetPID = text.targetPID, targetBundle = text.targetBundle
     @MainActor func canRetry() -> Bool {
+      #if MOMONGA_TESTS
+      if self.testAutomaticRetry != nil { return self.sessionToken == gen && !self.sessionWorkspaceSwitched }
+      #endif
       guard self.sessionToken == gen, !self.sessionWorkspaceSwitched,
             targetPID > 0, !targetBundle.isEmpty, !self.audioGate.blockIfSecure(),
             let front = NSWorkspace.shared.frontmostApplication else { return false }
@@ -1559,7 +1573,8 @@ final class DictationCoordinator: ObservableObject {
         raw: text.raw, final: finalText, prep: effectiveCommitPrep, failure: failure,
         polishError: text.polishError, provider: text.provider,
         polishMode: text.polishMode, durationMs: text.durationMs,
-        audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn)
+        audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn,
+        startedFrom: prep.previousInputSource)
     }
 
     if self.interruptedToken == gen {
