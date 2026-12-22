@@ -415,19 +415,22 @@ struct WanxiangInstall: Sendable {
         try fm.removeItem(at: url)
       }
 
+      // Momonga's filter goes with the last 词库 that lists it. The files named stay; 万象's
+      // only counts while 万象 does.
+      func removeFilter(unlessListedIn paths: [String]) throws {
+        let listing = paths.contains {
+          MomongaFilter.listed(in: (try? String(contentsOf: root.appendingPathComponent($0), encoding: .utf8)) ?? "")
+        }
+        if !listing, MomongaFilter.update(at: root) == nil { try removeFile(MomongaFilter.path) }
+      }
+
       switch scheme {
       case .ice:
         for path in IcePinyin.ownedPaths { try removeFile(path) }
-        // Momonga's filter goes with the last file that lists it. 万象's and the built-in
-        // pinyin's own files stay.
-        let listing = ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"].contains {
-          MomongaFilter.listed(in: (try? String(contentsOf: root.appendingPathComponent($0), encoding: .utf8)) ?? "")
-        }
-        if !listing, MomongaFilter.update(at: root) == nil {
-          try removeFile(MomongaFilter.path)
-          if regularDirectory(root.appendingPathComponent("lua")) { _ = rmdir(root.appendingPathComponent("lua").path) }
-        }
+        try removeFilter(unlessListedIn: ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"])
+        if regularDirectory(root.appendingPathComponent("lua")) { _ = rmdir(root.appendingPathComponent("lua").path) }
       case .wanxiang:
+        try removeFilter(unlessListedIn: ["momonga_ice.schema.yaml", "luna_pinyin_simp.custom.yaml"])
         try removeFile(grammarName)
         try removeFile(versionFile)
         try removeFile(wordsFile)

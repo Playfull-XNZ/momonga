@@ -203,6 +203,8 @@ final class DictationCoordinator: ObservableObject {
   var reportedPartial = false
   var reportedPreview = false
   var fragments: OSAllocatedUnfairLock<(sequence: UInt64, draft: String)>?
+  /// The loudest level of this recording so far, for checking live results off the main actor.
+  let loudestLevel = OSAllocatedUnfairLock(initialState: Float(0))
   var lastInlineMarkedText: String = ""
   var inlineMarkedActive = false
   enum InlinePreview { case atCursor, deferred, unavailable }
@@ -302,7 +304,7 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     let (vm, preview) = testBeginPreview(nil, inline: !prep.deferred)
     for persist in retention.dropFirst() { updateSettings { $0.persistHistoryToDisk = persist } }
-    observePartials(asr, recording: sessionToken, inline: !prep.deferred)
+    observePartials(asr, recording: sessionToken, inline: !prep.deferred, sent: settings.speechContext(prep.context))
     if !partial.isEmpty { asr.onPartialText?(partial) }
     sessionTargetPID = changedTarget ? prep.pid + 1 : prep.pid
     sessionTargetBundle = changedTarget ? "original" : prep.frontApp
@@ -724,14 +726,18 @@ final class DictationCoordinator: ObservableObject {
     mutate(&next)
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
-    // The dictionary and the text before the cursor go to the same services: a new one needs fresh consent.
+    // A grant covers the services shown when it was given: none left, or a new one, takes it back.
     let recipients = next.dictionaryRecipients
-    if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
-      if settings.allowCloudVocabulary { next.allowCloudVocabulary = false }
-      if settings.allowCursorContext { next.allowCursorContext = false }
+    if settings.allowCloudVocabulary, recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
+      next.allowCloudVocabulary = false
     }
     // Sharing the learned words again needs its own consent again.
     if !next.allowCloudVocabulary { next.allowCloudLearnedWords = false }
+    // The text before the cursor has its own services: Doubao takes it only without shared words.
+    let readers = next.cursorContextRecipients
+    if settings.allowCursorContext, readers.isEmpty || !readers.isSubset(of: settings.cursorContextRecipients) {
+      next.allowCursorContext = false
+    }
     let disabled = oldEnabled && !next.dictationEnabled
     requestConsent.revoke(
       vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms

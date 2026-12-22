@@ -51,6 +51,7 @@ enum DeveloperArchiveTests {
   @MainActor private static func dictate(_ home: URL, text: @escaping () throws -> String = { "开发者版测试" },
                                          secure: Bool = false, polish: PolishMode = .raw, context: String? = nil,
                                          engine: ASRProviderKind = .appleSpeech, peak: Float = 0.3, ms: Int = 200,
+                                         partial: String = "",
                                          configure: (DictationCoordinator) -> Void = { _ in }) async -> DictationCoordinator {
     let store = home.appendingPathComponent("store-\(UUID().uuidString)")
     let manager = RimeConfigManager(home: store, request: { preconditionFailure() })
@@ -61,7 +62,7 @@ enum DeveloperArchiveTests {
     owner.testAudioResult = AudioStopResult(remainingPCM: pcm, totalPCMBytes: pcm.count, audioDurationMs: ms, peakRMS: peak,
                                             containsSignal: true, activeVoiceFrames: 8, pauseCount: 0, pauseDurationMs: 0)
     _ = await owner.testFinishRecording(.fixture(ok: true, previous: nil, context: context), asr: Speech(text), activations: [],
-                                         secure: secure, initialPolish: polish, engine: engine)
+                                         secure: secure, partial: partial, initialPolish: polish, engine: engine)
     DeveloperArchive.shared.queue.sync {}
     return owner
   }
@@ -449,8 +450,13 @@ enum DeveloperArchiveTests {
   @MainActor private static func cursorContextNeverReturns(_ home: URL) async throws {
     let context = "下周和青隼科技的林砚开会，"
     let archive = fresh(home, "context")
-    func dictate(_ heard: String, consent: Bool = true, peak: Float = 0.3, ms: Int = 200) async -> DictationCoordinator {
-      await Self.dictate(home, text: { heard }, context: context, engine: .doubao, peak: peak, ms: ms) {
+    func dictate(_ heard: String, consent: Bool = true, peak: Float = 0.3, ms: Int = 200,
+                 partial: String = "", reply: String? = nil) async -> DictationCoordinator {
+      let text = { () -> String in
+        if let reply { DeveloperArchive.shared.current?.reply(reply) }
+        return heard
+      }
+      return await Self.dictate(home, text: text, context: context, engine: .doubao, peak: peak, ms: ms, partial: partial) {
         $0.settings.allowCursorContext = consent
       }
     }
@@ -460,6 +466,15 @@ enum DeveloperArchiveTests {
     precondition(silent.history.isEmpty)
     let name = await dictate("林砚说好")
     precondition(name.history.first?.finalText == "林砚说好")
+    // V2-REV-1: live results go through the same check. A silent repeat leaves no draft to keep,
+    // and once one was removed, the engine's raw messages are not kept either.
+    let silentLive = await dictate(context, peak: 0, partial: context)
+    precondition(silentLive.history.isEmpty, "A live repeat was kept as the draft")
+    let liveOnly = await dictate("地点在三楼。", partial: context, reply: #"{"text":"\#(context)"}"#)
+    precondition(liveOnly.history.first?.finalText == "地点在三楼。")
+    precondition(CursorContext.trimmingEchoPartial("下周和青隼", context: context, spoke: false, seconds: 1).isEmpty,
+                 "The start of a repeat shows")
+    precondition(CursorContext.trimmingEchoPartial("林砚说好", context: context, spoke: false, seconds: 1) == "林砚说好")
     archive.queue.sync {}
     let written = files(under: archive.root).compactMap { try? String(contentsOf: $0, encoding: .utf8) }
     precondition(!written.isEmpty && !written.contains { $0.contains("青隼科技") }, "The developer log kept the text before the cursor")

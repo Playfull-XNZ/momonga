@@ -293,9 +293,11 @@ extension AppSettings {
 
   // A dictionary grant covers the services shown when the user enabled sharing.
   // Removing a service leaves the other grant intact. Adding a destination needs fresh consent.
-  var dictionaryRecipients: Set<String> {
+  var dictionaryRecipients: Set<String> { recipients(speech: cloudASRSupportsVocabulary) }
+
+  private func recipients(speech: Bool) -> Set<String> {
     var recipients = Set<String>()
-    if cloudASRSupportsVocabulary {
+    if speech {
       let service = asrProvider == .openAICompatible ? "openai_compat:\(openAIASRPreset.rawValue)" : asrProvider.rawValue
       recipients.insert("\(service):\(audioDestination)")
     }
@@ -336,10 +338,19 @@ extension AppSettings {
   /// Doubao's `corpus.context` is documented as words or earlier text, not both. Shared words win.
   private var doubaoSendsWords: Bool { asrProvider == .doubao && !cloudTerms.isEmpty }
 
-  /// The engine counts only when it would take the text, AI 整理 whenever it is in the cloud.
-  private var cursorContextNames: [String] {
-    cloudRecipientNames(speech: cloudASRSupportsVocabulary && !doubaoSendsWords)
+  /// Whether the engine may take the text. Only shared hand-made words keep it from Doubao for
+  /// sure: they change only through `updateSettings`, where the grant is checked. Learned words
+  /// come and go without that, so while they alone are shared the card names Doubao too.
+  private var speechMayTakeContext: Bool {
+    cloudASRSupportsVocabulary && !(asrProvider == .doubao && allowCloudVocabulary && !dictationTerms().isEmpty)
   }
+
+  /// The engine counts only when it may take the text, AI 整理 whenever it is in the cloud.
+  private var cursorContextNames: [String] { cloudRecipientNames(speech: speechMayTakeContext) }
+
+  /// The services the card names, for the same rule as the dictionary's grant: a service the
+  /// card didn't name when the person turned it on, or none at all, takes it back.
+  var cursorContextRecipients: Set<String> { recipients(speech: speechMayTakeContext) }
 
   var hasCursorContextConsumer: Bool { !cursorContextNames.isEmpty }
 

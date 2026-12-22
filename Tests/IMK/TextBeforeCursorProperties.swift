@@ -195,6 +195,30 @@ extension SquirrelInputController {
     precondition(c.kept == "你好")
     sharedRimeAPI.set_option(c.session, "ascii_mode", false)
 
+    // V2-REV-3: a line typed only with plain keys, as a password at a prompt that shows nothing,
+    // goes at Return, that line only. Committed lines stay with their line breaks.
+    (d, c) = field("", readable: false)
+    c.commitWord(d)
+    sharedRimeAPI.set_option(c.session, "ascii_mode", true)
+    precondition(!c.press(d, "\r", code: kVK_Return) && c.kept == "一\n")
+    // Capitals reach the app in the test scheme, as above.
+    for l in "PW" { precondition(!c.press(d, String(l))) }
+    precondition(c.kept == "一\nPW")
+    precondition(!c.press(d, "\r", code: kVK_Return) && c.kept == "一\n", "kept \(c.kept.debugDescription)")
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    c.commitWord(d)
+    precondition(c.kept == "一\n一")
+    // Where the app answers, Return reads again: a chat that took the sent message away.
+    (d, c) = field("你好")
+    settle()
+    c.commitWord(d)
+    sharedRimeAPI.set_option(c.session, "ascii_mode", true)
+    precondition(!c.press(d, "\r", code: kVK_Return))
+    d.left = ""; d.sync()
+    settle()
+    precondition(c.kept.isEmpty && context.source == .none, "kept \(c.kept.debugDescription) after the field emptied")
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+
     // Every other way the cursor or text can change forgets.
     let forgetting: [(String, NSEvent.ModifierFlags, Int)] = [
       ("\u{7f}", .option, kVK_Delete), ("\u{7f}", .command, kVK_Delete), ("z", .command, 0), ("v", .command, 0),
@@ -313,6 +337,20 @@ extension SquirrelInputController {
     print("Text before cursor: real text, unreadable and lying apps, following, forgetting, secure input, cap and two controllers passed")
   }
 
+  /// Whether `kept` is the end of `field`, where whole lines typed with plain keys may be left
+  /// out (V2-REV-3): its last line ends the field and its other lines are field lines in order,
+  /// the first maybe cut at its start.
+  private static func trueEnd(_ kept: String, of field: String) -> Bool {
+    if kept.isEmpty || field.hasSuffix(kept) { return true }
+    var mine = kept.components(separatedBy: "\n"), theirs = field.components(separatedBy: "\n")
+    guard theirs.removeLast().hasSuffix(mine.removeLast()) else { return false }
+    while let line = mine.popLast() {
+      guard let at = theirs.lastIndex(where: { mine.isEmpty ? $0.hasSuffix(line) : $0 == line }) else { return false }
+      theirs.removeSubrange(at...)
+    }
+    return true
+  }
+
   /// Any sequence of keys, clicks, commits, dictation, pauses and field changes: what is kept is
   /// always the end of what stands before the cursor in the field, or nothing.
   static func checkTextBeforeCursorRandom(_ panel: SquirrelPanel) {
@@ -361,7 +399,7 @@ extension SquirrelInputController {
           if !c.hasActiveComposition { sharedRimeAPI.set_option(c.session, "ascii_mode", true); c.press(d, "e\u{301}", code: kVK_ISO_Section) }
         }
         let kept = c.kept
-        precondition(kept.isEmpty || d.left.hasSuffix(kept), "kept \(kept.debugDescription) but the field has \(d.left.debugDescription)")
+        precondition(trueEnd(kept, of: d.left), "kept \(kept.debugDescription) but the field has \(d.left.debugDescription)")
         precondition(kept.count <= TextBeforeCursor.limit)
         if !kept.isEmpty { if context.source == .real { real += 1 } else { own += 1 } }
         checks += 1
@@ -469,11 +507,12 @@ extension SquirrelInputController {
     }
     let heard = "明天早上我们一起去公丁散步"
     let fixed = [piece("丁", "园", "一起去公", "散步")]
-    /// Select 丁 with the mouse and type 园 over it.
+    /// Select 丁 with the mouse and type 园 over it, then pause, long enough for a read.
     func selectAndRetype(_ d: FakeDocument, _ c: SquirrelInputController, at index: Int = 11, start: Int = 0) {
       d.select(1, endingAt: start + index)
       context.clicked()
       c.typeWord(d, "yuan")
+      settle()
     }
 
     // Select and retype, then leave the field.
@@ -513,11 +552,12 @@ extension SquirrelInputController {
     // Rewriting: more than a third changed, or more than three places.
     (d, c) = field()
     c.dictate(heard); settle()
-    d.select(6, endingAt: 12); context.clicked(); c.typeWord(d, "yuan")
+    d.select(6, endingAt: 12); context.clicked(); c.typeWord(d, "yuan"); settle()
     precondition(c.takeDictationCorrections().isEmpty)
     (d, c) = field()
     c.dictate("丁明丁天丁早丁上丁我们一起去公园散步然后回家吃饭"); settle()
     for i in [1, 3, 5, 7] { d.select(1, endingAt: i); context.clicked(); c.typeWord(d, "xu") }
+    settle()
     precondition(c.takeDictationCorrections().isEmpty)
 
     // Pasted text, undo, another dictation and an edit the app made itself never count.
@@ -551,6 +591,21 @@ extension SquirrelInputController {
     c.dictate(heard); settle()
     selectAndRetype(d, c)
     precondition(c.takeDictationCorrections().isEmpty)
+
+    // V2-REV-5: leaving the field, the next dictation and the two minutes ask the app nothing;
+    // they use the last read. A change after it leaves our own memory, here nothing.
+    for late in [false, true] {
+      (d, c) = field()
+      c.dictate(heard); settle()
+      selectAndRetype(d, c)
+      if late { c.typeWord(d, "xu") }
+      var asked = 0
+      d.field.hook = { if $0 == "readback" || $0 == "length" { asked += 1 } }
+      c.deactivateServer(d.field)
+      precondition(asked == 0, "asked the app \(asked) times after it was left")
+      precondition(c.takeDictationCorrections() == (late ? [] : fixed), "late \(late)")
+      d.field.hook = nil
+    }
 
     // Two minutes: what happens later isn't followed.
     (d, c) = field()

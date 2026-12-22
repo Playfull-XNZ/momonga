@@ -1052,8 +1052,9 @@ enum ProviderTests {
     let session = DoubaoASRSession(settings: captured, consent: consent, context: context, credential: { _ in "" })
     let first = try session.buildFullClientRequestFrame()
     precondition(first.range(of: Data("林砚".utf8)) != nil)
-    // A retry sends the same request again.
-    precondition(try! session.buildFullClientRequestFrame() == first)
+    // A retry sends the same request again. Two builds may order the JSON keys differently.
+    func request(_ frame: Data) -> NSDictionary { try! JSONSerialization.jsonObject(with: frame.dropFirst(8)) as! NSDictionary }
+    precondition(request(try! session.buildFullClientRequestFrame()) == request(first))
     owner.isRecording = true
     owner.updateSettings { $0.doubaoEndpoint = "wss://asr.example.test/v1" }
     precondition(!owner.settings.allowCursorContext && !owner.requestConsent.applying(to: owner.settings).allowCursorContext)
@@ -1068,6 +1069,20 @@ enum ProviderTests {
     owner.updateSettings { $0.allowCursorContext = true }
     owner.updateSettings { $0.polishMode = .raw; $0.asrProvider = .appleSpeech }
     precondition(!owner.settings.hasCursorContextConsumer && !owner.settings.allowCursorContext)
+    // V2-REV-2: given while Doubao got the shared words, the card named only AI 整理. Doubao
+    // would get the text once the words stop, so that takes the grant back.
+    owner.updateSettings {
+      $0.asrProvider = .doubao; $0.allowCloudVocabulary = true; $0.personalTerms = ["小飞鼠"]
+      $0.polishMode = .smart; $0.llmProvider = .deepseek; $0.llmBaseURL = LLMProviderPreset.deepseek.defaultBaseURL
+    }
+    owner.updateSettings { $0.allowCursorContext = true }
+    precondition(owner.settings.allowCloudVocabulary && owner.settings.allowCursorContext
+      && !owner.settings.cursorContextDestination.contains(owner.settings.audioDestinationDisplay))
+    owner.updateSettings { $0.allowCloudVocabulary = false }
+    precondition(!owner.settings.allowCursorContext, "Doubao gets the text without having been named")
+    owner.updateSettings { $0.allowCursorContext = true }
+    owner.updateSettings { $0.personalTerms = ["小飞鼠", "林砚"] }
+    precondition(owner.settings.allowCursorContext, "Named services alone keep the grant")
 
     // AI 整理: on this Mac without asking, a cloud one only with consent, never when off or built in.
     var p = AppSettings()
