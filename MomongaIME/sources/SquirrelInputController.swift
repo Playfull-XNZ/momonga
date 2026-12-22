@@ -67,6 +67,11 @@ final class SquirrelInputController: IMKInputController {
   private var chord: [(keycode: UInt32, modifiers: UInt32)] = []
   private var chordTimer: Timer?
   private var currentApp: String = ""
+  /// The app being typed in, for the typing record. nil while the client can't say.
+  var appName: String? {
+    if !currentApp.isEmpty { return currentApp }
+    return cachedClientBundleID?.isEmpty == false ? cachedClientBundleID : nil
+  }
   private var appliedAppOptionKeys: Set<String> = []
   private var appASCIIRule: Bool?
   private var syncedASCII: Bool?
@@ -278,7 +283,7 @@ final class SquirrelInputController: IMKInputController {
       lastModifiers = modifiers
       let asciiChanged = rimeAPI.get_option(session, "ascii_mode") != wasAscii
       if asciiChanged {
-        TypingRecorder.shared?.mode(ascii: !wasAscii, by: trackedChanges.contains(.capsLock) ? "caps lock" : "shift")
+        TypingRecorder.shared?.mode(self, ascii: !wasAscii, by: trackedChanges.contains(.capsLock) ? "caps lock" : "shift")
       }
       let panel = NSApp.squirrelAppDelegate.panel
       if anyHandled || !preedit.isEmpty || hasNonEmptyRimeInput || (panel?.hasPendingStatusMessage == true) || asciiChanged {
@@ -503,7 +508,7 @@ final class SquirrelInputController: IMKInputController {
     guard gen == updateGeneration, let activeClient = self.client, activeClient === nextClient else {
       return
     }
-    TypingRecorder.shared?.activated(self, app: currentApp)
+    TypingRecorder.shared?.activated(self)
     TextBeforeCursor.shared?.activated(self)
     NSApp.squirrelAppDelegate.dictationBridge?.controllerDidActivate(self, client: activeClient)
   }
@@ -797,7 +802,7 @@ private extension SquirrelInputController {
     syncedASCII = desired
     if current != desired {
       rimeAPI.set_option(session, "ascii_mode", desired)
-      TypingRecorder.shared?.mode(ascii: desired, by: appASCIIRule != nil ? "app rule" : "last used")
+      TypingRecorder.shared?.mode(self, ascii: desired, by: appASCIIRule != nil ? "app rule" : "last used")
     }
   }
 
@@ -1790,7 +1795,7 @@ private extension SquirrelInputController {
 
     let wasAscii = rimeAPI.get_option(session, "ascii_mode")
     announcingModeSwitch { rimeAPI.set_option(session, "ascii_mode", enableASCII) }
-    if wasAscii != enableASCII { TypingRecorder.shared?.mode(ascii: enableASCII, by: "menu") }
+    if wasAscii != enableASCII { TypingRecorder.shared?.mode(self, ascii: enableASCII, by: "menu") }
     rimeUpdate()
   }
 
