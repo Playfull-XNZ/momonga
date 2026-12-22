@@ -9,6 +9,8 @@ final class SquirrelInputController {
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
   var inserted: [String] = []
   var textBeforeCursor: String?
+  var corrections: [IMKCorrection] = []
+  func takeDictationCorrections() -> [IMKCorrection] { defer { corrections = [] }; return corrections }
   var preview = ""
   var rangeBefore = NSRange(location: 0, length: 0)
   var dictationMarkedRange: NSRange {
@@ -145,6 +147,7 @@ struct BridgeTests {
     let server = SquirrelDictationBridge()
     let controller = SquirrelInputController()
     controller.textBeforeCursor = "前面的字"
+    controller.corrections = [IMKCorrection(heard: "后", typed: "候", before: "这个", after: "选")]
     let recycled = SquirrelInputController()
     // Named steps the client requests by file. Each runs once on the main queue.
     var steps: [String: () -> Void] = [:]
@@ -871,6 +874,8 @@ struct BridgeTests {
       precondition(result.ok, "prepare failed for \(scenario): \(result)")
       // The field's text before the cursor comes with the prepare reply.
       precondition(scenario != "normal" || result.boundedContext == "前面的字", "context: \(result)")
+      // So do the corrections made after earlier dictations, once.
+      precondition(scenario != "normal" || result.boundedCorrections.map(\.typed) == ["候"], "corrections: \(result)")
       if scenario.hasPrefix("manual-abc-") {
         selectABCManually()
         if scenario == "manual-abc-before-restore" {

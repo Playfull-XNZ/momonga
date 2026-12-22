@@ -222,6 +222,15 @@ final class SquirrelDictationBridge {
     return controller.textBeforeCursor
   }
 
+  /// Corrections made after earlier dictations, whichever field they were in. Nothing while secure input is on.
+  private func corrections(_ controller: SquirrelInputController?, _ s: Session) -> [IMKCorrection]? {
+    guard let controller, !isSecureInput(for: s) else { return nil }
+    let pieces = controller.takeDictationCorrections()
+    // How many, never the words.
+    if !pieces.isEmpty { DeveloperLog.log("dictation", "corrections \(pieces.count)") }
+    return pieces.isEmpty ? nil : pieces
+  }
+
   // macOS never lets an input method serve a secure field. A flag that was
   // already on while this input method serves the target belongs to another
   // app. Without a served client, or after any change, the flag decides.
@@ -725,7 +734,8 @@ final class SquirrelDictationBridge {
           }
         }
         s.prepared = true
-        reply(IMKReply(previousInputSource: s.previousSource, context: context(of: s.history == .established ? activeController : nil, s)))
+        reply(IMKReply(previousInputSource: s.previousSource, context: context(of: s.history == .established ? activeController : nil, s),
+                       corrections: corrections(activeController, s)))
         return
       }
       acquire(s, request: req, socket: socket, reply: reply)
@@ -1090,7 +1100,8 @@ final class SquirrelDictationBridge {
     }
     if request.operation == .prepare {
       s.prepared = true
-      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource, context: context(of: controller, s)), reply: reply)
+      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource, context: context(of: controller, s),
+                                         corrections: corrections(controller, s)), reply: reply)
       return
     }
 
