@@ -19,6 +19,14 @@ LIBRIME_COMMIT=33e78140250125871856cdc5b42ddc6a5fcd3cd4  # librime 1.17.0, as th
 LIBRIME_SHA=d3f48c2c58f718402229031d8d95fde9cac07ababa8fecf7d18b91946f27fee6
 BOOST_VERSION=1.89.0  # what librime 1.17.0 is built with: signals2 objects cross into the plugin
 BOOST_SHA=875cc413afa6b86922b6df3b2ad23dec4511c8a741753e57c1129e7fa753d700
+# The plugin uses librime's classes beyond its public API and a stand-in for marisa.h, both checked
+# against this commit only (MomongaIME/lm-rerank/README.md). A new pin stops here until they are
+# checked again.
+LIBRIME_CHECKED=33e78140250125871856cdc5b42ddc6a5fcd3cd4
+[[ "$LIBRIME_COMMIT" == "$LIBRIME_CHECKED" ]] || {
+  echo "librime's pin changed: check MomongaIME/lm-rerank/README.md's list and marisa.h's stand-in, then LIBRIME_CHECKED" >&2
+  exit 1
+}
 
 fetch() {  # URL SHA256 NAME
   local file="$CACHE/$3"
@@ -48,7 +56,12 @@ printf '#pragma once\n#define GGML_VERSION "1.3.0"\n#define GGML_COMMIT "%s"\n#d
 printf '#ifndef RIME_BUILD_CONFIG_H_\n#define RIME_BUILD_CONFIG_H_\n#endif\n' > "$work/gen/rime/build_config.h"
 # The written sentence reads librime's dictionary (rime/dict/dictionary.h). Its headers include
 # darts.h, which the librime archive has, and marisa.h for the string table of a compiled table,
-# which the plugin never touches: these names are all it needs.
+# which the plugin never touches: these names are all it needs. That holds while marisa's types
+# appear only in rime/dict/string_table.h, inside StringTable and StringTableBuilder, and other
+# types hold those only through the<>, a pointer: then no type the plugin uses has them inside.
+(cd "$work/librime-$LIBRIME_COMMIT/src" && [[ "$(grep -rl --include='*.h' marisa rime)" == rime/dict/string_table.h ]] &&
+  ! grep -r --include='*.h' StringTable rime | grep -v -e '^rime/dict/string_table\.h:' -e 'the<StringTable\(Builder\)\{0,1\}> ') ||
+  { echo "librime's headers use marisa's types elsewhere: the stand-in for marisa.h no longer fits" >&2; exit 1; }
 printf '#pragma once\nnamespace marisa {\nclass Trie {};\nclass Keyset {};\nclass Agent {};\n}  // namespace marisa\n' \
   > "$work/gen/marisa.h"
 
