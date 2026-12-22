@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon
 import ImageIO
 import SwiftUI
@@ -347,23 +348,52 @@ final class Renderer {
   }
 
   private func renderGuide(_ language: Language, _ scheme: Scheme) async throws {
-    // Each step as a first launch reaches it: Momonga is not on yet when the guide opens, and on
-    // after the first step. "-on" shows the welcome step once it is, with the switching shortcut.
-    let states: [(GuideStep, String, RimeConfigManager.IMKInstallState)] = [
-      (.welcome, "", .installedDisabled), (.welcome, "on", .ready), (.scheme, "", .ready), (.practice, "", .ready),
+    // Each step as a first launch reaches it. The first step before it starts, waiting for the
+    // system prompt, turned on but not in the input menu yet, and ready. The voice step with
+    // everything off, on without the microphone, on with Apple's speech missing its language (so
+    // the local model is what's missing), and ready while Apple's speech stands in for the model.
+    struct State {
+      var step: GuideStep
+      var variant = ""
+      var install = RimeConfigManager.IMKInstallState.ready
+      var enable: GuideEnableState? = nil
+      var dictation = false
+      var microphone = AVAuthorizationStatus.notDetermined
+      var languagePack = true
+    }
+    let states = [
+      State(step: .enable, install: .installedDisabled),
+      State(step: .enable, variant: "waiting", install: .installedDisabled, enable: .awaiting),
+      State(step: .enable, variant: "not-listed", enable: .notListed),
+      State(step: .enable, variant: "on"),
+      State(step: .scheme),
+      State(step: .voice, variant: "off"),
+      State(step: .voice, variant: "partly", dictation: true),
+      State(step: .voice, variant: "no-pack", dictation: true, microphone: .authorized, languagePack: false),
+      State(step: .voice, variant: "ready", dictation: true, microphone: .authorized),
     ]
-    defer { RimeConfigManager.testInstallState = .ready }
-    AudioRecorder.testAuthorization = .notDetermined
-    for (step, variant, install) in states {
-      let file = name("guide", "\(step.rawValue)-\(step)", language, scheme, variant)
+    defer {
+      RimeConfigManager.testInstallState = .ready
+      OnboardingView.testEnableState = nil
+      Fixture.pinLanguages()
+    }
+    for state in states {
+      let file = name("guide", "\(state.step.rawValue)-\(state.step)", language, scheme, state.variant)
       guard wanted(file) else { continue }
-      RimeConfigManager.testInstallState = install
-      let coordinator = Fixture.coordinator(Fixture.firstRunSettings(), history: [])
+      RimeConfigManager.testInstallState = state.install
+      OnboardingView.testEnableState = state.enable
+      AudioRecorder.testAuthorization = state.microphone
+      AppleSpeechModelManager.testLocales = (installed: state.languagePack ? ["zh_cn"] : [],
+                                             supported: ["zh_cn", "en_us", "zh_tw", "zh_hk"])
+      AppleSpeechModelManager.shared.refresh()
+      var settings = Fixture.firstRunSettings()
+      settings.dictationEnabled = state.dictation
+      let coordinator = Fixture.coordinator(settings, history: [])
       let nav = NavigationModel()
-      nav.onboardingStep = step.rawValue
+      nav.onboardingStep = state.step.rawValue
       nav.showOnboarding = true
       let root = OnboardingView(coordinator: coordinator, nav: nav, onStart: {})
-      try await shoot(file, area: "guide", title: step.title, scheme: scheme,
+      try await shoot(file, area: "guide", title: state.step.title, scheme: scheme,
                       size: OnboardingView.size, fit: .report, expand: false, sidebar: false, root: root)
     }
   }
