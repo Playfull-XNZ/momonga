@@ -960,8 +960,14 @@ final class WanxiangUpdateManager: ObservableObject {
       return asset
     }
     #endif
-    return try await Self.fetchGitHubAsset(
-      apiURL: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS", assetName: WanxiangInstall.grammarName)
+    return Self.grammarPinned
+  }
+
+  /// Only these exact bytes install, so there is nothing newer to ask GitHub for. Without a date,
+  /// no update is ever offered for it.
+  private nonisolated static var grammarPinned: RemoteAssetInfo {
+    RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil, downloadURL: WanxiangInstall.grammarURL,
+                    sizeBytes: WanxiangInstall.grammarSize, releasePageURL: nil, digest: WanxiangInstall.grammarDigest)
   }
 
   private func dictionaryAsset() async throws -> RemoteAssetInfo {
