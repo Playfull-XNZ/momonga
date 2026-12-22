@@ -861,6 +861,14 @@ private extension SquirrelInputController {
     return true
   }
 
+  /// A session property, such as what 长句增强's language model did for this menu (`lm_rerank`).
+  /// librime copies with strncpy: a value that fills the buffer has no NUL at its end, so the last
+  /// byte stays out of reach and stays 0.
+  private func property(_ name: String) -> String {
+    var value = [CChar](repeating: 0, count: 256)
+    return rimeAPI.get_property(session, name, &value, value.count - 1) ? String(cString: value) : ""
+  }
+
   func rimeUpdate() {
     if dictationMarkedTextActive {
       if !hasNonEmptyRimeInput {
@@ -927,7 +935,7 @@ private extension SquirrelInputController {
     let rawInput = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
     _ = rimeAPI.free_context(&ctx)
     TypingRecorder.shared?.update(self, input: rawInput, preedit: rawPreedit, selectionStart: compSelStart,
-                                  schema: schemaId, page: inlinePreedit ? nil : candidates)
+                                  schema: schemaId, page: inlinePreedit ? nil : candidates, lm: property("lm_rerank"))
 
     // Leave activation, the first paint and short compositions alone.
     if pendingReadAhead && rawInput.utf8.count >= 4 {

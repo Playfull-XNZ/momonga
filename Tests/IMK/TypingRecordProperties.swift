@@ -97,6 +97,26 @@ extension SquirrelInputController {
     var p = picks(e[0])
     precondition(p.count == 2 && p[0]["text"] as? String == "明" && p[0]["input"] as? String == "ming")
     precondition(p[1]["text"] as? String == "天" && p[1]["input"] as? String == "tian" && p[1]["rank"] as? Int == 0)
+    precondition(p.allSatisfy { $0["lm"] == nil })
+
+    // What 长句增强's language model did for a menu (the property lm_rerank) stays with the pick from it.
+    rec = Recording("lm")
+    (f, c) = field()
+    let report = "ms=1.20 items=3 done=3 moved=1 new=4 nodes=12 ctx=1 picked=0 guesses=0"
+    sharedRimeAPI.set_property(c.session, "lm_rerank", report)
+    type(c, "xu")
+    precondition(c.key(" ", code: space))
+    e = rec.events()
+    precondition(e.count == 1 && picks(e[0]).count == 1 && picks(e[0])[0]["lm"] as? String == report)
+    // A report that fills the buffer has no NUL from librime, which made reading it trap.
+    rec = Recording("lm-long")
+    (f, c) = field()
+    let long = String(repeating: "x", count: 300)
+    sharedRimeAPI.set_property(c.session, "lm_rerank", long)
+    type(c, "xu")
+    precondition(c.key(" ", code: space))
+    e = rec.events()
+    precondition(e.count == 1 && picks(e[0])[0]["lm"] as? String == String(long.prefix(255)))
 
     // A pick from the expanded grid, past the first ten.
     rec = Recording("grid")
