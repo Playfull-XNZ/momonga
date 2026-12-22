@@ -44,11 +44,12 @@ def _clear_mlx_cache():
             pass
 
 # MLX keeps the GPU buffers it frees for reuse, by default until they fill 95% of the GPU's working set
-# (11.25 GiB on a 16 GB Mac). Qwen3-ASR's decoder makes a new, slightly larger buffer for every token
-# and never reuses the old ones, so the cache grows through each reading until the request is done:
-# 3.6 GiB for 38 seconds of English with 1.7B 4-bit, up to that ceiling for denser speech or a loop.
-# Without the cache the worker stays at the model's own size (2.9 GiB for 1.7B 4-bit), the text is the
-# same, and long readings take 2-5% longer. Whisper keeps MLX's default: it wasn't measured.
+# (11.25 GiB on a 16 GB Mac). Qwen3-ASR's decoder makes a new, slightly larger buffer for every token,
+# and the old ones are too small to be used again, so the cache grows through each reading until the
+# request is done. Measured with 1.7B 4-bit on a 16 GB Mac, the worker reached 5.3 GiB on English read
+# aloud, 6.2 GiB on 41.5 seconds of fast Chinese and 11.4 GiB on a piece whose reading looped. Without
+# the cache it stayed at 2.8-2.9 GiB in all three, with the same text. Readings took from 6% less to 6%
+# more time, and the piece that looped 20-36% less. Whisper keeps MLX's default: it wasn't measured.
 MLX_CACHE_LIMIT = 0
 
 def _limit_mlx_cache():
