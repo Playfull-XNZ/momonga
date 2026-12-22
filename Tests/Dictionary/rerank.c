@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <limits.h>
 #include <mach/mach.h>
 #include <rime_api.h>
@@ -12,7 +13,9 @@
 // Arguments after the schema:
 //   jintian     types the letters one by one, prints, and clears the input
 //   !jintian    sets the whole input at once, as a second request for the same letters does
-//   jintian#1   types, prints, and picks candidate 1, which the user dictionary learns
+//   jintian#1   types, prints, and picks candidate 1 (or the one with the text after #), which
+//               the user dictionary learns
+//   =           prints the menu as it is, after picking part of the input
 //   @text       sets the text before the cursor (property lm_rerank_context)
 //   ~100        waits 100 ms
 //   ^           closes the session and opens a new one, as when an app quits and another starts
@@ -29,22 +32,25 @@ static int open_session(const char *schema) {
 static int show(const char *argument) {
   char input[128];
   const char *pick = strchr(argument, '#');
-  int at_once = argument[0] == '!';
+  int at_once = argument[0] == '!', as_is = !strcmp(argument, "=");
   if (at_once) argument++;
   size_t length = pick ? (size_t)(pick - argument) : strlen(argument);
   if (!length || length >= sizeof input) return 0;
   snprintf(input, sizeof input, "%.*s", (int)length, argument);
   if (at_once) {
     if (!api->set_input(session, input)) return 0;
-  } else {
+  } else if (!as_is) {
     for (const char *p = input; *p; ++p)
       if (!api->process_key(session, *p, 0)) return 0;
   }
   RIME_STRUCT(RimeContext, context);
   if (!api->get_context(session, &context)) return 0;
   printf("%s\t", input);
-  for (int i = 0; i < context.menu.num_candidates; ++i)
+  int picked = pick && isdigit((unsigned char)pick[1]) ? atoi(pick + 1) : -1;
+  for (int i = 0; i < context.menu.num_candidates; ++i) {
     printf("%s%s", i ? " " : "", context.menu.candidates[i].text);
+    if (pick && !strcmp(context.menu.candidates[i].text, pick + 1)) picked = i;
+  }
   api->free_context(&context);
   char report[256] = "";
   api->get_property(session, "lm_rerank", report, sizeof report);
@@ -55,7 +61,7 @@ static int show(const char *argument) {
                        ? (long)(vm.phys_footprint >> 20) : -1;
   printf("\t%s\t%ld\n", report, footprint);
   fflush(stdout);
-  if (pick) return api->select_candidate_on_current_page(session, (size_t)atoi(pick + 1));
+  if (pick) return picked >= 0 && api->select_candidate_on_current_page(session, (size_t)picked);
   api->clear_composition(session);
   return 1;
 }

@@ -18,7 +18,9 @@
 //
 // Context: the session property lm_rerank_context, the text before the cursor ("-" or nothing:
 // none), of which the model reads the last 50 characters. A new value runs on a background thread
-// as soon as it is set, before the first letter when the input method sets it early enough.
+// as soon as it is set, before the first letter when the input method sets it early enough. What was
+// already picked in this composition (its last 50 characters) starts every sentence, so a pick needs
+// no new context.
 //
 // Schema options: lm_rerank/model, the model file (relative paths are in the user folder; default
 // lm_rerank/gpt2.gguf), and lm_rerank/report, which puts what the filter did for the last key into
@@ -382,6 +384,15 @@ class LmRerankFilter : public rime::Filter {
     return state().model;
   }
 
+  // What was already picked in this composition, before this segment.
+  string Picked() const {
+    string text;
+    for (const auto& segment : engine_->context()->composition())
+      if (segment.end <= start_ && segment.status >= rime::Segment::kSelected)
+        if (auto c = segment.GetSelectedCandidate()) text += c->text();
+    return text;
+  }
+
   void TakeContext(rime::Context* ctx) {
     std::shared_ptr<Model> m;
     {
@@ -414,16 +425,18 @@ class LmRerankFilter : public rime::Filter {
         return Report("failed", t0), first;
       }
     }
+    vector<int> picked = context_tokens(*m, Picked());
+    picked.erase(picked.begin());  // [CLS]
     vector<Item> items;
     for (size_t k = 0; k < sentences.size(); k++) {
-      Item item{sentences[k], corrected[k], {}};
+      Item item{sentences[k], corrected[k], picked};
       u32string text = decode(pulled[item.index]->text());
       for (char32_t c : text) {
         auto it = m->vocab.find(c);
         if (!is_han(c) || it == m->vocab.end()) break;
         item.tokens.push_back(it->second);
       }
-      if (text.size() < kMinChars || item.tokens.size() != text.size()) {
+      if (text.size() < kMinChars || item.tokens.size() != picked.size() + text.size()) {
         if (k == 0) return Report("unscored", t0), first;  // nothing to compare with
         continue;
       }
@@ -447,9 +460,9 @@ class LmRerankFilter : public rime::Filter {
     if (report_) {
       char line[160];
       std::snprintf(line, sizeof line,
-                    "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu guesses=%zu",
+                    "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu guesses=%zu",
                     ms_since(t0), items.size(), done, best->index != first, new_nodes_, m->lm.size(),
-                    m->context.size(), guesses);
+                    m->context.size(), picked.size(), guesses);
       engine_->context()->set_property("lm_rerank", line);
     }
     return best->index;

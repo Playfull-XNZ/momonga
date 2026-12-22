@@ -33,13 +33,16 @@ clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/rerank.c \
 
 # Each word's weight decides librime's own order. 金田 and 田七 outweigh 今天 and 天气, so librime puts
 # 金田田七很好 first; GPT-2 prefers 今天天气很好. "jing tian" reads 经天; the correction rule lets
-# "jing" stand for "jin" too, as 拼音容错 does, which makes 金田 and 今天 guesses there.
+# "jing" stand for "jin" too, as 拼音容错 does, which makes 金田 and 今天 guesses there. For "shi shi"
+# the text before decides: 实施 after 政策, 时事 after 新闻.
 dictionary() {
   printf '%s\n' '---' 'name: lmtest' 'version: "1"' 'sort: by_weight' '...'
   printf '%s\t%s\t%s\n' 今天 'jin tian' 100 金田 'jin tian' 1000 天气 'tian qi' 100 田七 'tian qi' 1000 \
     很好 'hen hao' 1000 经天 'jing tian' 1000 今 jin 10 金 jin 10 经 jing 10 天 tian 10 田 tian 10 \
     气 qi 10 七 qi 10 很 hen 10 好 hao 10 我们 'wo men' 1000 去 qu 1000 学校 'xue xiao' 1000 握 wo 10 \
-    门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000
+    门 men 10 区 qu 10 图书馆 'tu shu guan' 1000 图书 'tu shu' 100 A股 'a gu' 1000 事实 'shi shi' 1000 \
+    实施 'shi shi' 100 时事 'shi shi' 10 重要 'zhong yao' 1000 中药 'zhong yao' 100 政策 'zheng ce' 1000 \
+    事 shi 10 实 shi 10 是 shi 10 中 zhong 10 要 yao 10 药 yao 10
 }
 # A fresh Rime folder: NAME [MODEL [RULE]]. With a model, 长句增强's patch as the app writes it, with
 # its report on. max_homophones as 万象 has it; a custom phrase for "jintiantianqi", as the person adds them.
@@ -163,7 +166,7 @@ echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the t
 
 # A phrase the person picked is never pushed down: 金田田七很好, picked once, comes first.
 root picked "$model"
-picked="$(probe picked 'jintiantianqihenhao#1' jintiantianqihenhao)"
+picked="$(probe picked 'jintiantianqihenhao#金田田七很好' jintiantianqihenhao)"
 expect "Picked" "$(tail -1 <<< "$picked" | cut -f2 | cut -d ' ' -f1)" 金田田七很好
 echo "Picked phrases stay first"
 
@@ -172,7 +175,20 @@ root context "$model"
 long="$(printf '天%.0s' {1..80})"
 context="$(probe context jintiantianqihenhao "@$long" jintiantianqihenhao @- jintiantianqihenhao)"
 expect "Contexts" "$(sed -n 's/.* ctx=\([0-9]*\) .*/\1/p' <<< "$context" | tr '\n' ' ')" "1 51 1 "
-echo "Context: none, the last 50 characters, none"
+# What was picked earlier in the same input counts as text before too: "shi shi hen zhong yao"
+# reads 实施很重要 after 政策, whether 政策 is before the cursor or picked first. The picked text
+# starts every sentence instead of changing the context, so the menu right after the pick has the
+# model's choice, not one that comes only with the next key.
+root picking "$model"
+picking="$(LM_RERANK_BUDGET_MS=100000 probe picking shishihenzhongyao @政策 shishihenzhongyao @- \
+  'zhengceshishihenzhongyao#政策' =)"
+first() { sed -n "$1p" <<< "$picking" | cut -f2 | cut -d ' ' -f1; }
+alone="$(first 1)"
+expect "After 政策 before the cursor" "$(first 2)" 实施很重要
+expect "After picking 政策" "$(first 4)" 实施很重要
+[[ "$(sed -n 4p <<< "$picking" | cut -f3)" == *" ctx=1 picked=2 "* && "$alone" != 实施很重要 ]] ||
+  { printf 'The picked text made no difference:\n%s\n' "$picking" >&2; exit 1; }
+echo "Context: none, the last 50 characters, none; 实施很重要 after a picked 政策, $alone alone"
 
 # In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
 # then the model's choice comes. A new session finds the model still there.
