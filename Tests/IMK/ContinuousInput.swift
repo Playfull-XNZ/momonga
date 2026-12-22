@@ -368,5 +368,6 @@ extension SquirrelInputController {
       print("Input \(scheme) \(event) n=\(values.count) p50=\(us(50)) p95=\(us(95)) max=\(us(100)) us")
     }
     measureTypingRecord(panel, scheme: scheme)
+    measureTextBeforeCursor(panel, scheme: scheme)
   }
 }

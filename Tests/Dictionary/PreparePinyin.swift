@@ -90,10 +90,10 @@ enum PreparePinyin {
 
   static func prepare() throws {
     let wanted = Set(roots)
-    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base", "new-lm"]) ? nil
+    let base = wanted.isDisjoint(with: ["base", "with-model", "new-base", "new-with-model", "new-lm"]) ? nil
       : try asset(WanxiangInstall.baseURL, version: WanxiangInstall.version, size: WanxiangInstall.baseSize,
                   digest: WanxiangInstall.schemaDigest)
-    let model = wanted.isDisjoint(with: ["with-model", "new-lm"]) ? nil
+    let model = wanted.isDisjoint(with: ["with-model", "new-with-model", "new-lm"]) ? nil
       : try asset(URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/\(WanxiangInstall.grammarName)")!,
                   version: "LTS", size: 383_924_268, digest: WanxiangInstall.grammarDigest)
     let lm = !wanted.contains("new-lm") || !WanxiangInstall.languageModel ? nil
@@ -104,7 +104,8 @@ enum PreparePinyin {
     for name in roots {
       switch name {
       case "base", "new-base": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!)])
-      case "with-model": try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
+      case "with-model", "new-with-model":
+        try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)])
       case "new-lm":
         try install(name, scheme: .wanxiang, files: [(.wanxiangSchema, base!), (.wanxiangGrammar, model!)], languageModel: lm)
       case "momonga_ice", "new-ice": try install(name, scheme: .ice, files: [(.icePinyin, ice!)])

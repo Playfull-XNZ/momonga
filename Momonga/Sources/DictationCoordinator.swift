@@ -11,9 +11,13 @@ final class DictationCoordinator: ObservableObject {
   lazy var profileSync = ProfileSyncService(owner: self, manager: rimeConfig)
   @Published var settings: AppSettings {
     didSet {
-      if oldValue.personalTerms != settings.personalTerms { profileSync.localChange() }
+      if oldValue.personalTerms != settings.personalTerms {
+        profileSync.localChange()
+        learnedTerms.handMadeChanged(settings.personalTerms)
+      }
     }
   }
+  let learnedTerms = LearnedTermsModel()
   @Published var history: [DictationRecord]
   @Published private(set) var hasHistoryCopies = false
   @Published var rimeSnapshot: RimeSettingsSnapshot {
@@ -64,6 +68,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   let store: SettingsStore
+  private(set) var correctedWords: CorrectedWords!
   @Published private var volatileHistory = Set<UUID>()
   var settingsAtStart: AppSettings?
   private(set) var requestConsent = DictationConsent()
@@ -100,6 +105,20 @@ final class DictationCoordinator: ObservableObject {
     let records = history.filter { !volatileHistory.contains($0.id) }
     if !store.saveHistory(records) {
       storageError = L("无法保存听写记录", "Could not save history")
+    }
+  }
+
+  /// What the person corrects after a dictation becomes a hint for later ones. Kept beside the
+  /// history and, like it, only in memory while history is.
+  private func startCorrectedWords() {
+    let rime = rimeConfig
+    correctedWords = CorrectedWords(
+      file: store.appSupportDir.appendingPathComponent("corrected-words.json"),
+      keepsFile: { [weak self] in self?.settings.persistHistoryToDisk ?? false },
+      lookup: { rime.phraseReadings($0) })
+    imkBridge.onCorrections = { [weak self] pieces in
+      guard let words = self?.correctedWords else { return }
+      Task { await words.learn(pieces) }
     }
   }
 
@@ -272,10 +291,11 @@ final class DictationCoordinator: ObservableObject {
                            partial: String = "", deviceFailure: Bool = false, changedTarget: Bool = false,
                            stopTimer: TimerLimit? = nil, initialPolish: PolishMode = .raw,
                            retention: [Bool] = [false], previewBeforeActivation: String? = nil,
-                           interruption: NSNotification.Name? = nil) async -> HUDViewModel {
+                           interruption: NSNotification.Name? = nil,
+                           engine: ASRProviderKind = .appleSpeech) async -> HUDViewModel {
     settings.persistHistoryToDisk = retention.first ?? false
     settings.soundFeedbackEnabled = false
-    settings.asrProvider = .appleSpeech
+    settings.asrProvider = engine
     settings.polishMode = initialPolish
     settingsAtStart = settings
     consentAtStart = requestConsent
@@ -337,6 +357,7 @@ final class DictationCoordinator: ObservableObject {
     hud.applyAppearance(snap.appearance)
     observeSleep(testCenter)
     observePreviewLoss()
+    startCorrectedWords()
     diagnostics?.context = { [weak self] in self?.diagnosticContext(scheme: nil) ?? .init() }
   }
 
@@ -394,8 +415,10 @@ final class DictationCoordinator: ObservableObject {
     setupCallbacks()
     observeSleep(NSWorkspace.shared.notificationCenter)
     observePreviewLoss()
+    startCorrectedWords()
     registerConfiguredHotKey()
     profileSync.start()
+    learnedTerms.keepCurrent { [weak self] in self?.settings.personalTerms ?? [] }
     diagnostics?.context = { [weak self] in
       self?.diagnosticContext(scheme: WanxiangUpdateManager.shared.activeScheme) ?? .init()
     }
@@ -550,6 +573,17 @@ final class DictationCoordinator: ObservableObject {
   /// time the input method starts, or not saved (the settings show what is in effect).
   enum InputSaveStatus: Equatable { case saving, applied, deferred, failed }
   @Published private(set) var inputSaveStatus: InputSaveStatus?
+
+  /// A save made elsewhere, such as settings synced from another Mac, shown on 输入 as its own.
+  func showInputSave(_ outcome: RimeConfigManager.SaveOutcome) {
+    switch outcome {
+    case .applied: inputSaveStatus = .applied
+    case .deferred: inputSaveStatus = .deferred
+    case .failed:
+      diagnostics?.capture(.deploymentFailed)
+      inputSaveStatus = .failed
+    }
+  }
   private var inputSaver: Task<Void, Never>?
   private var inputSaveDelay: Task<Void, Never>?
 
@@ -656,7 +690,7 @@ final class DictationCoordinator: ObservableObject {
     }
     L10n.shared.apply(preference: loaded.appLanguage)
     cancelActiveSession()
-    requestConsent.revoke(vocabulary: true, polish: true)
+    requestConsent.revoke(vocabulary: true, polish: true, context: true)
     termSync = nil
     settings = loaded
     // Typing gets the loaded words too. A file that already has them is left as it is.
@@ -690,17 +724,21 @@ final class DictationCoordinator: ObservableObject {
     mutate(&next)
     next.normalizeProviders()
     guard Self.canApplySettings(next, replacing: settings, busy: isRecording || isProcessing) else { return }
-    if settings.allowCloudVocabulary && next.allowCloudVocabulary {
-      let recipients = next.dictionaryRecipients
-      if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
-        next.allowCloudVocabulary = false
-      }
+    // The dictionary and the text before the cursor go to the same services: a new one needs fresh consent.
+    let recipients = next.dictionaryRecipients
+    if recipients.isEmpty || !recipients.isSubset(of: settings.dictionaryRecipients) {
+      if settings.allowCloudVocabulary { next.allowCloudVocabulary = false }
+      if settings.allowCursorContext { next.allowCursorContext = false }
     }
+    // Sharing the learned words again needs its own consent again.
+    if !next.allowCloudVocabulary { next.allowCloudLearnedWords = false }
     let disabled = oldEnabled && !next.dictationEnabled
     requestConsent.revoke(
-      vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms)),
+      vocabulary: disabled || (settings.allowCloudVocabulary && (!next.allowCloudVocabulary || oldTerms != next.personalTerms
+        || (settings.allowCloudLearnedWords && !next.allowCloudLearnedWords))),
       polish: disabled || next.polishMode != settings.polishMode || next.llmProvider != settings.llmProvider ||
-        next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode
+        next.effectiveLLMBaseURL != settings.effectiveLLMBaseURL || next.openAIAuthMode != settings.openAIAuthMode,
+      context: disabled || (settings.allowCursorContext && !next.allowCursorContext)
     )
     if oldEnabled && !next.dictationEnabled { cancelActiveSession() }
     next.saveCurrentPolishModeProfile()
@@ -739,6 +777,7 @@ final class DictationCoordinator: ObservableObject {
       // A recording that saw memory-only mode stays out of the file.
       settingsAtStart?.persistHistoryToDisk = false
     }
+    if !oldPersist && settings.persistHistoryToDisk { correctedWords.save() }
   }
 
   @discardableResult
@@ -790,6 +829,7 @@ final class DictationCoordinator: ObservableObject {
     DeveloperArchive.shared.deleteDictations()
     history.removeAll()
     volatileHistory.removeAll()
+    correctedWords.clear()
     clearHistoryFile()
   }
 
@@ -800,6 +840,7 @@ final class DictationCoordinator: ObservableObject {
   func deleteSavedHistory() {
     DeveloperArchive.shared.deleteDictations()
     volatileHistory.formUnion(history.map(\.id))
+    correctedWords.deleteFile()
     clearHistoryFile()
   }
 
@@ -1513,11 +1554,12 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  func makeASRSession(for settings: AppSettings) -> ASRSession {
+  /// `context` is the text before the cursor; the session sends it only where `speechContext` allows.
+  func makeASRSession(for settings: AppSettings, context: String? = nil) -> ASRSession {
     switch settings.asrProvider {
-    case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart)
+    case .doubao: return DoubaoASRSession(settings: settings, consent: consentAtStart, context: context)
     case .dashscopeRealtime: return DashScopeRealtimeASRSession(settings: settings)
-    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consentAtStart)
+    case .openAICompatible: return OpenAICompatibleASRSession(settings: settings, consent: consentAtStart, context: context)
     case .qwenMLX: return QwenLocalASRSession(settings: settings)
     case .appleSpeech: return AppleLocalASRSession(settings: settings)
     }

@@ -172,6 +172,9 @@ final class SquirrelDictationBridge {
   }
 
   var maintenanceBlocked: () -> Bool = { false }
+  /// Lists or deletes the words the user dictionary learned (`LearnedWords`). The app delegate
+  /// sets it; requests the delegate can't answer fail.
+  var learnedWords: (IMKRequest, @escaping (IMKReply) -> Void) -> Void = { _, reply in reply(.failure("input_busy")) }
 
   var hasPendingInput: Bool {
     hasActiveSession || pendingRestore != nil || isTransitioningInputSource
@@ -213,6 +216,22 @@ final class SquirrelDictationBridge {
     #else
     return IsSecureEventInputEnabled()
     #endif
+  }
+
+  /// The text before the cursor in the field a dictation goes to. Nothing while secure input is
+  /// on, unless it belongs to another app.
+  private func context(of controller: SquirrelInputController?, _ s: Session) -> String? {
+    guard let controller, !isSecureInput(for: s) else { return nil }
+    return controller.textBeforeCursor
+  }
+
+  /// Corrections made after earlier dictations, whichever field they were in. Nothing while secure input is on.
+  private func corrections(_ controller: SquirrelInputController?, _ s: Session) -> [IMKCorrection]? {
+    guard let controller, !isSecureInput(for: s) else { return nil }
+    let pieces = controller.takeDictationCorrections()
+    // How many, never the words.
+    if !pieces.isEmpty { DeveloperLog.log("dictation", "corrections \(pieces.count)") }
+    return pieces.isEmpty ? nil : pieces
   }
 
   // macOS never lets an input method serve a secure field. A flag that was
@@ -609,6 +628,10 @@ final class SquirrelDictationBridge {
       reply(maintenanceBlocked() || hasPendingInput ? .failure("input_busy") : IMKReply())
       return
     }
+    if req.operation == .learnedWords || req.operation == .forgetLearned {
+      learnedWords(req, reply)
+      return
+    }
     if req.operation == .claimMenuToggle {
       guard let action = menuToggle, action.id == req.session,
             ProcessInfo.processInfo.systemUptime < action.deadline else {
@@ -718,7 +741,8 @@ final class SquirrelDictationBridge {
           }
         }
         s.prepared = true
-        reply(IMKReply(previousInputSource: s.previousSource))
+        reply(IMKReply(previousInputSource: s.previousSource, context: context(of: s.history == .established ? activeController : nil, s),
+                       corrections: corrections(activeController, s)))
         return
       }
       acquire(s, request: req, socket: socket, reply: reply)
@@ -1083,7 +1107,8 @@ final class SquirrelDictationBridge {
     }
     if request.operation == .prepare {
       s.prepared = true
-      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource), reply: reply)
+      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource, context: context(of: controller, s),
+                                         corrections: corrections(controller, s)), reply: reply)
       return
     }
 

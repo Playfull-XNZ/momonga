@@ -10,6 +10,8 @@ enum InputMethodActivation {
 
   enum Outcome {
     case enabled, cancelled, pending, notRegistered, rejected
+    /// Enabled, but only a new process sees it there (`InputMethodProbe`).
+    case outdated
   }
 
   private static func flag(_ source: TISInputSource, _ key: CFString) -> Bool? {

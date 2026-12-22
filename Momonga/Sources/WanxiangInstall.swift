@@ -264,10 +264,21 @@ struct WanxiangInstall: Sendable {
         var text = try PinyinScheme.configuringGrammar(in: text, installed: installed)
         text = try PinyinScheme.configuringLanguageModel(in: text, installed: model)
         if firstInstall { text = try RimeDefaults.seeding(RimeDefaults.wanxiang(schema: schema), into: text) }
-        text = try RimeDefaults.freeingShiftSpace(in: text, schema: schema)
+        text = try RimeDefaults.listingFilter(in: RimeDefaults.freeingShiftSpace(in: text, schema: schema))
         // Spelling rules follow the release's own, which can move them, and keep the choices made.
         return try PinyinSpelling.recomposingWanxiang(text, algebra: algebra)
       }
+    }
+    // A file that lists Momonga's filter goes with the filter, or librime-lua empties every menu.
+    let listing = ["wanxiang.custom.yaml", "momonga_ice.schema.yaml"].contains { path in
+      (try? String(contentsOf: entries[path] ?? root.appendingPathComponent(path), encoding: .utf8)).map(MomongaFilter.listed) == true
+    }
+    if listing, let data = MomongaFilter.update(at: root) {
+      try validateDestination(MomongaFilter.path)
+      let staged = stage.appendingPathComponent(MomongaFilter.path)
+      try fm.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try data.write(to: staged, options: .atomic)
+      entries[MomongaFilter.path] = staged
     }
   }
 
@@ -422,6 +433,15 @@ struct WanxiangInstall: Sendable {
       switch scheme {
       case .ice:
         for path in IcePinyin.ownedPaths { try removeFile(path) }
+        // Momonga's filter goes with the last file that lists it. 万象's and the built-in
+        // pinyin's own files stay.
+        let listing = ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"].contains {
+          MomongaFilter.listed(in: (try? String(contentsOf: root.appendingPathComponent($0), encoding: .utf8)) ?? "")
+        }
+        if !listing, MomongaFilter.update(at: root) == nil {
+          try removeFile(MomongaFilter.path)
+          if regularDirectory(root.appendingPathComponent("lua")) { _ = rmdir(root.appendingPathComponent("lua").path) }
+        }
       case .wanxiang:
         try removeFile(grammarName)
         try removeFile(modelName)

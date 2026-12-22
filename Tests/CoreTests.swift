@@ -47,6 +47,7 @@ enum CoreTests {
     verifyRestoreDefault()
     print("Multiple shortcut registration, migration, conflicts and overlapping presses passed")
     try await ProviderTests.run()
+    try await LearnedTermsTests.run()
     print("Provider, credential, final result and shortcut tests passed")
     verifyAudio()
     print("Audio ordering, early release and overflow tests passed")
@@ -61,6 +62,7 @@ enum CoreTests {
     try await DiagnosticsTests.run(home: home)
     try await DeveloperArchiveTests.run(home: home)
     try TypingStatsTests.run(home: home)
+    try await CorrectedWordsTests.run(home: home)
     try await DeploymentProperties.run(home: home)
     try await InputMethodStartupProperties.run()
     try await SchemeArchiveCacheProperties.run(home: home)
@@ -530,6 +532,7 @@ enum CoreTests {
     precondition(!reloadedIce.emojiEnabled)
     await verifyTypingGuide(home)
     try await verifyInputAutoSave(home)
+    try await verifySyncedSaveFailure(home)
     try await verifyNewInstall(home)
     try await verifyCorrection(home)
     try await verifyPinyinLayout(home)
@@ -663,8 +666,14 @@ enum CoreTests {
     var rejectedActive = false
     do { try WanxiangInstall.removeInactiveScheme(.wanxiang, at: root) } catch { rejectedActive = true }
     precondition(rejectedActive)
+    // Momonga's filter goes with 雾凇's schema unless 万象's file, which stays, lists it too.
+    let iceFilter = root.appendingPathComponent(MomongaFilter.path)
+    try FileManager.default.createDirectory(at: iceFilter.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(MomongaFilter.source.utf8).write(to: iceFilter)
+    let filterListed = MomongaFilter.listed(in: (try? String(contentsOf: schema, encoding: .utf8)) ?? "")
     try WanxiangInstall.removeInactiveScheme(.ice, at: root)
     precondition(!FileManager.default.fileExists(atPath: iceSchema.path))
+    precondition(FileManager.default.fileExists(atPath: iceFilter.path) == filterListed, "filter with 雾凇 removed")
     precondition(FileManager.default.fileExists(atPath: iceCustom.path))
 
     // Removing inactive Wanxiang preserves custom_phrase.dict.yaml, wanxiang.custom.yaml, predict.userdb.txt, and Custom_* files.
@@ -1055,6 +1064,7 @@ unrelated:
     var imported = AppSettings()
     imported.dictationEnabled = true
     imported.allowCloudVocabulary = true
+    imported.allowCursorContext = true
     imported.asrProvider = .appleSpeech
     imported.polishMode = .light
     imported.llmProvider = .openai
@@ -1098,6 +1108,8 @@ unrelated:
     precondition(result.restoredAppSettings)
     let restored = store.loadSettings()
     precondition(!restored.dictationEnabled && !restored.allowCloudVocabulary && restored.polishMode == .light)
+    // V2-D4-3: a backup never carries consent to send the text before the cursor.
+    precondition(!restored.allowCursorContext)
     precondition(!restored.persistHistoryToDisk)
     precondition(!restored.keepTranscriptAfterSwitch)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
@@ -1288,6 +1300,38 @@ unrelated:
     precondition(restored)
   }
 
+  // V2-L1-8: settings from another Mac that this Mac can't save were retried every 15 seconds,
+  // and with 拼音方式 or 繁体字 each try rebuilt the 词库. Now the save's failure ends the sync
+  // as an error: the sync page says so and backs off from 30 seconds, doubling.
+  @MainActor private static func verifySyncedSaveFailure(_ home: URL) async throws {
+    let fm = FileManager.default
+    let base = home.appendingPathComponent("synced-save-failure")
+    let folder = base.appendingPathComponent("shared"), other = base.appendingPathComponent("other")
+    let mine = base.appendingPathComponent("mine")
+    for url in [folder, other, mine] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+    let config = RimeConfigManager(home: home, request: { false })
+    let refused = DictationCoordinator(testRimeConfig: config)
+    let original = refused.rimeSnapshot
+    var changed = original
+    changed.traditional.toggle()
+    let defaults = config.inputDefaults(for: original.target)
+    let terms = refused.settings.personalTerms
+    let theirs = try ProfileSync.exchange(root: other, folder: folder, snapshot: changed, defaults: defaults, terms: terms)
+    try ProfileSync.acknowledge(theirs, root: other, folder: folder)
+    let plan = try ProfileSync.exchange(root: mine, folder: folder, snapshot: original, defaults: defaults, terms: terms)
+    precondition(plan.snapshot.traditional == changed.traditional)
+    var thrown: Error?
+    do { _ = try await refused.applyProfile(plan, original: original, terms: terms, state: config.syncState()) }
+    catch { thrown = error }
+    guard case DictationCoordinator.ProfileApplyFailure.notSaved? = thrown else { preconditionFailure("not an error: \(String(describing: thrown))") }
+    precondition(config.loadSnapshot() == original && refused.inputSaveStatus == .failed)
+    let (message, next) = ProfileSyncService.explain(thrown!)
+    precondition(message == L("其他 Mac 上改的输入设置没能存到这台 Mac", "Typing settings from another Mac couldn’t be saved on this Mac"))
+    precondition(next == L("小飞鼠会自动重试。", "Momonga retries automatically."))
+    precondition(ProfileSyncService.delay(after: 1) == 30 && ProfileSyncService.delay(after: 2) == 60 && ProfileSyncService.delay(after: 9) == 1800)
+    try? fm.removeItem(at: base)
+  }
+
   // Input settings apply as soon as they change. Quick edits share one deployment,
   // edits made during a save follow it, and a refused change puts the setting in
   // effect back on screen.
@@ -1367,6 +1411,9 @@ unrelated:
     precondition(seeded["ascii_composer/switch_key/Caps_Lock"] == "commit_code")
     seeded = values(bundled)
     precondition(seeded["'punctuator/half_shape/`'"] == "'·'" && seeded["recognizer/patterns/reverse_lookup"] == "\"\"")
+    // V2-L1-1: the built-in pinyin lists Momonga's filter, which the list of learned words reads
+    // through, and the filter is there next to it.
+    precondition(MomongaFilter.listed(in: text(bundled)) && text(fresh.rime.appendingPathComponent(MomongaFilter.path)) == MomongaFilter.source)
     let once = text(keys) + text(bundled)
     manager.seedNewInstall()
     let snapshot = manager.loadSnapshot()
@@ -1402,6 +1449,18 @@ unrelated:
     let dot = values(used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml"))
     let page = values(used.rime.appendingPathComponent("default.custom.yaml"))
     precondition(reset == .applied && dot["'punctuator/full_shape/`'"] == "'·'" && page["menu/page_size"] == "9")
+    // V2-L1-1: a folder set up before gets the filter's line in the built-in pinyin's file at
+    // launch, together with the filter, once. A folder without that file gets nothing.
+    let usedBundled = used.rime.appendingPathComponent("luna_pinyin_simp.custom.yaml")
+    precondition(!MomongaFilter.listed(in: text(usedBundled)))
+    let listedNow = await usedManager.repairBundledPatch()
+    let listedAgain = await usedManager.repairBundledPatch()
+    precondition(listedNow == .applied && listedAgain == nil && MomongaFilter.listed(in: text(usedBundled))
+      && text(used.rime.appendingPathComponent(MomongaFilter.path)) == MomongaFilter.source)
+    let bare = try folder("no-bundled")
+    let nothing = await RimeConfigManager(home: bare.home, request: { true }).repairBundledPatch()
+    let bareFiles = try fm.contentsOfDirectory(atPath: bare.rime.path).filter { $0 != RimeDirectoryLock.lockFilename }
+    precondition(nothing == nil && bareFiles.isEmpty)
 
     // The binding is found in the schema's own list, whatever its style. The patch
     // follows the schema when an update moves it and leaves the user's own keys alone.
@@ -1429,18 +1488,47 @@ unrelated:
       precondition(kept == own)
     }
 
-    // A 万象 installed before this fix gets the patch once, at launch, and deploys it.
+    // V2-E1-2: 万象's line for the filter that puts capitals first goes in once. Taking the
+    // line out again gives back the file as it was. A filter list or engine of the user's own
+    // stays as it is.
+    let line = "  'engine/filters/@before 0': lua_filter@*momonga_filter  # Momonga\n"
+    let plain = "patch:\n  switches/@3/reset: 0\n"
+    let capitals = try RimeDefaults.listingFilter(in: plain)
+    precondition(capitals == "patch:\n" + line + "  switches/@3/reset: 0\n")
+    let twice = try RimeDefaults.listingFilter(in: capitals)
+    let empty = try RimeDefaults.listingFilter(in: "")
+    precondition(twice == capitals && capitals.replacingOccurrences(of: line, with: "") == plain && empty == "patch:\n" + line)
+    for own in ["patch:\n  engine/filters: [uniquifier]\n", "patch:\n  'engine/filters/@before 0': simplifier\n",
+                "patch:\n  engine:\n    filters: []\n", "patch:\n  \"engine/filters/@next\": uniquifier\n"] {
+      let kept = try RimeDefaults.listingFilter(in: own)
+      precondition(kept == own)
+    }
+
+    // A 万象 installed before these fixes gets the patch once, at launch, and deploys it.
     let earlier = try folder("shift-space")
     let custom = earlier.rime.appendingPathComponent("wanxiang.custom.yaml")
     try Data(schema().utf8).write(to: earlier.rime.appendingPathComponent("wanxiang.schema.yaml"))
     try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: custom)
     let asked = OSAllocatedUnfairLock(initialState: 0)
     let repair = RimeConfigManager(home: earlier.home, request: { asked.withLock { $0 += 1 }; return true })
-    let first = await repair.freeShiftSpace()
-    let second = await repair.freeShiftSpace()
+    let first = await repair.repairWanxiangPatch()
+    let second = await repair.repairWanxiangPatch()
     precondition(first == .applied && second == nil && asked.withLock { $0 } == 1)
-    precondition(text(custom) == "patch:\n  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
-    print("New installs: same settings in every scheme, kept choices, reset, Shift+space and launch repair passed")
+    precondition(text(custom) == "patch:\n" + line + "  key_binder/bindings/@2/when: never  # Momonga\n  switches/@3/reset: 0\n")
+    // V2-E1-3: the filter that line lists goes into the Rime folder in the same write: a listed
+    // filter librime-lua can't find empties every menu, in Squirrel too. Launch brings it up to
+    // date without deploying.
+    let filter = earlier.rime.appendingPathComponent(MomongaFilter.path)
+    precondition(text(filter) == MomongaFilter.source && MomongaFilter.update(at: earlier.rime) == nil)
+    let current = await repair.repairFilter()
+    try Data("-- an earlier release\n".utf8).write(to: filter)
+    let updated = await repair.repairFilter()
+    precondition(current == nil && updated == .applied && text(filter) == MomongaFilter.source && asked.withLock { $0 } == 1)
+    let unlisted = try folder("no-filter")
+    try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: unlisted.rime.appendingPathComponent("wanxiang.custom.yaml"))
+    let none = await RimeConfigManager(home: unlisted.home, request: { true }).repairFilter()
+    precondition(none == nil && !FileManager.default.fileExists(atPath: unlisted.rime.appendingPathComponent(MomongaFilter.path).path))
+    print("New installs: same settings in every scheme, kept choices, reset, Shift+space, capitals and launch repair passed")
   }
 
   // V2-W4-1: 雾凇's typo rules read 「sih 似乎」 as 「shi 是」, so they became 拼音容错, off by

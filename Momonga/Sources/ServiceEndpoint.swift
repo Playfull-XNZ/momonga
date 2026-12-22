@@ -305,9 +305,10 @@ extension AppSettings {
     return recipients
   }
 
-  var vocabularyDestination: String {
+  /// The cloud services, by name, that would get the dictionary or the text before the cursor.
+  private func cloudRecipientNames(speech: Bool) -> [String] {
     var targets = [String]()
-    if cloudASRSupportsVocabulary {
+    if speech {
       let dest = audioDestinationDisplay
       if dest != localDestination && dest != invalidDestination {
         targets.append(dest)
@@ -319,6 +320,11 @@ extension AppSettings {
         targets.append(dest)
       }
     }
+    return targets
+  }
+
+  var vocabularyDestination: String {
+    let targets = cloudRecipientNames(speech: cloudASRSupportsVocabulary)
     if targets.isEmpty {
       return L("当前配置不发送个人词典", "This configuration does not send your dictionary")
     }
@@ -326,14 +332,46 @@ extension AppSettings {
       ? L("随请求发送至\(targets.joined(separator: "、"))", "Shared with \(targets.joined(separator: ", "))")
       : L("开启后发送至\(targets.joined(separator: "、"))", "If enabled, shared with \(targets.joined(separator: ", "))")
   }
+
+  /// Doubao's `corpus.context` is documented as words or earlier text, not both. Shared words win.
+  private var doubaoSendsWords: Bool { asrProvider == .doubao && !cloudTerms.isEmpty }
+
+  /// The engine counts only when it would take the text, AI 整理 whenever it is in the cloud.
+  private var cursorContextNames: [String] {
+    cloudRecipientNames(speech: cloudASRSupportsVocabulary && !doubaoSendsWords)
+  }
+
+  var hasCursorContextConsumer: Bool { !cursorContextNames.isEmpty }
+
+  var cursorContextDestination: String {
+    let targets = cursorContextNames
+    return L("听写时把光标前最多 150 个字发给\(targets.joined(separator: "、"))，人名和语气更准",
+             "Sends up to 150 characters before the cursor to \(targets.joined(separator: ", ")) when you dictate, for better names and tone")
+  }
+
+  /// A cloud engine gets the text before the cursor only with consent. Engines on this Mac never do.
+  var speechTakesContext: Bool { allowCursorContext && cloudASRSupportsVocabulary && !doubaoSendsWords }
+
+  func speechContext(_ context: String?) -> String? {
+    guard speechTakesContext, let context, !context.isEmpty else { return nil }
+    return context
+  }
+
+  /// AI 整理 on this Mac always gets the text before the cursor, a cloud one only with consent.
+  func polishContext(_ context: String?) -> String? {
+    guard polishMode != .raw, llmProvider != .asrBuiltIn, isLocalPolish || allowCursorContext,
+          let context, !context.isEmpty else { return nil }
+    return context
+  }
 }
 
 /// Captured with each recording or history action. Copies share revocations, never new grants.
 struct DictationConsent: Sendable {
   private var vocabulary = OSAllocatedUnfairLock(initialState: true)
   private var polish = OSAllocatedUnfairLock(initialState: true)
+  private var context = OSAllocatedUnfairLock(initialState: true)
 
-  mutating func revoke(vocabulary revokeWords: Bool, polish revokePolish: Bool) {
+  mutating func revoke(vocabulary revokeWords: Bool, polish revokePolish: Bool, context revokeContext: Bool = false) {
     if revokeWords {
       vocabulary.withLock { $0 = false }
       vocabulary = OSAllocatedUnfairLock(initialState: true)
@@ -342,15 +380,21 @@ struct DictationConsent: Sendable {
       polish.withLock { $0 = false }
       polish = OSAllocatedUnfairLock(initialState: true)
     }
+    if revokeContext {
+      context.withLock { $0 = false }
+      context = OSAllocatedUnfairLock(initialState: true)
+    }
   }
 
   var allowsVocabulary: Bool { vocabulary.withLock { $0 } }
   var allowsPolish: Bool { polish.withLock { $0 } }
+  var allowsContext: Bool { context.withLock { $0 } }
 
   func applying(to snapshot: AppSettings) -> AppSettings {
     var result = snapshot
     if !allowsVocabulary { result.allowCloudVocabulary = false }
     if !allowsPolish { result.polishMode = .raw }
+    if !allowsContext { result.allowCursorContext = false }
     return result
   }
 }

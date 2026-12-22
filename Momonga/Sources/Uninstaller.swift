@@ -77,8 +77,13 @@ struct Uninstaller: Sendable {
     case .keep: return []
     case .everything: return [rimeFolder]
     case .ownFiles:
+      // Momonga's filter stays while 万象's or the built-in pinyin's file, which stay, lists it.
+      let listing = ["wanxiang.custom.yaml", "luna_pinyin_simp.custom.yaml"].contains {
+        MomongaFilter.listed(in: (try? String(contentsOf: rimeFolder.appendingPathComponent($0), encoding: .utf8)) ?? "")
+      }
+      let filter = listing ? [] : [rimeFolder.appendingPathComponent(MomongaFilter.path)]
       return Self.children(of: rimeFolder, prefix: "momonga") + Self.children(of: rimeFolder, prefix: ".momonga")
-        + Self.children(of: rimeFolder.appendingPathComponent("build"), prefix: "momonga")
+        + Self.children(of: rimeFolder.appendingPathComponent("build"), prefix: "momonga") + filter
     }
   }
 

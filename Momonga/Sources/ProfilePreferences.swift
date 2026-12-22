@@ -24,7 +24,7 @@ struct ProfilePreferences {
   static var keys: [String] { Array(fields.keys) }
 
   /// Settings that 1.x shared and this version no longer has. They stay in the
-  /// folder for Macs still on 1.x and are not reported as unsupported here.
+  /// folder and are not reported as unsupported here.
   static let retired = Set(["keys.pageSize", "wanxiang.userDictGuardMinCommits"]
     + ["wanxiang", "ice", "bundled"].map { $0 + ".pagingKeyPreset" })
 
@@ -56,22 +56,23 @@ struct ProfilePreferences {
   private struct Field: Sendable {
     let title: Title
     let target: Snapshot.Target?
-    let fuzzy: Bool
+    /// Only while Momonga writes the 词库's spelling rules: rules of the user's own stay.
+    let spelling: Bool
     let read: @Sendable (Snapshot) -> String
     let write: @Sendable (String, inout Snapshot) -> Void
     let format: @Sendable (String) -> String?
 
     func applies(to snapshot: Snapshot) -> Bool {
-      (target == nil || target == snapshot.target) && (!fuzzy || snapshot.canEditFuzzyPinyin)
+      (target == nil || target == snapshot.target) && (!spelling || snapshot.canEditFuzzyPinyin)
     }
 
     init<T>(_ path: WritableKeyPath<Snapshot, T> & Sendable, _ title: Title,
-            target: Snapshot.Target? = nil, fuzzy: Bool = false,
+            target: Snapshot.Target? = nil, spelling: Bool = false,
             encode: @escaping @Sendable (T) -> String, decode: @escaping @Sendable (String) -> T?,
             display: @escaping @Sendable (T) -> String?) {
       self.title = title
       self.target = target
-      self.fuzzy = fuzzy
+      self.spelling = spelling
       read = { encode($0[keyPath: path]) }
       write = { raw, snapshot in
         if let value = decode(raw) { snapshot[keyPath: path] = value }
@@ -83,8 +84,8 @@ struct ProfilePreferences {
     }
 
     static func toggle(_ path: WritableKeyPath<Snapshot, Bool> & Sendable, _ title: Title,
-                       target: Snapshot.Target? = nil, fuzzy: Bool = false, inverted: Bool = false) -> Field {
-      Field(path, title, target: target, fuzzy: fuzzy, encode: { String($0) }, decode: { Bool($0) }) {
+                       target: Snapshot.Target? = nil, spelling: Bool = false, inverted: Bool = false) -> Field {
+      Field(path, title, target: target, spelling: spelling, encode: { String($0) }, decode: { Bool($0) }) {
         $0 != inverted ? L("开启", "On") : L("关闭", "Off")
       }
     }
@@ -167,18 +168,23 @@ struct ProfilePreferences {
       "wanxiang.enableCorrection": .toggle(\.enableCorrection, ("拼音容错", "Typo Tolerance"), target: wanxiang),
       "wanxiang.contextualSuggestions": .toggle(\.contextualSuggestions, ("联想建议", "Predictive Suggestions"), target: wanxiang),
       "wanxiang.contextReorderEnabled": .toggle(\.contextReorderEnabled, ("上下文调序", "Contextual Ranking"), target: wanxiang),
+      "ice.enableCorrection": .toggle(\.enableCorrection, ("拼音容错", "Typo Tolerance"), target: .scheme(.ice)),
+      // One setting each for both 词库, as on 输入. A Mac using the built-in pinyin keeps them in
+      // the 词库 files for later; spelling rules of the user's own (自定义) stay.
+      "pinyin.layout": Field(\.pinyinLayout, ("拼音方式", "Pinyin Layout"), spelling: true,
+                             encode: { $0?.rawValue ?? "" }, decode: { PinyinLayout(rawValue: $0).map(Optional.some) },
+                             display: { $0?.title }),
+      "pinyin.traditional": .toggle(\.traditional, ("繁体字", "Traditional Characters")),
     ]
-    // 雾凇's 拼音容错 and 模糊拼音 r ↔ l stay on this Mac: a Mac still on 1.x stops syncing
-    // when it finds a key it doesn't know. Backups carry both. So do 拼音方式, 繁体字 and
-    // 全角字符, which stay on this Mac for the same reason and live in the 词库 files a backup holds.
     let pairs: [(String, FuzzyPinyinPair)] = [
-      ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("an", .an), ("en", .en), ("inIng", .inIng),
+      ("z", .z), ("c", .c), ("s", .s), ("n", .n), ("f", .f), ("r", .r), ("an", .an), ("en", .en), ("inIng", .inIng),
     ]
     for (prefix, target) in [("wanxiang", wanxiang), ("ice", .scheme(.ice)), ("bundled", .bundled)] {
       fields[prefix + ".asciiPunctuation"] = .toggle(\.asciiPunctuation, ("英文标点", "English Punctuation"), target: target)
+      fields[prefix + ".fullShape"] = .toggle(\.fullShape, ("全角字符", "Full-Width Characters"), target: target)
       for (id, pair) in pairs {
         fields[prefix + ".fuzzy." + id] = .toggle(\.[fuzzy: pair], ("模糊拼音 " + pair.rawValue, "Fuzzy " + pair.rawValue),
-                                                  target: target, fuzzy: true)
+                                                  target: target, spelling: true)
       }
       if target != .bundled {
         fields[prefix + ".emojiEnabled"] = .toggle(\.emojiEnabled, ("Emoji 候选", "Emoji Candidates"), target: target)

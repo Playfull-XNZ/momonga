@@ -43,6 +43,7 @@ awk '{ if ($0 == "  - schema: luna_pinyin") print "  - schema: luna_pinyin_simp"
   "$APP/Contents/SharedSupport/default.yaml" > "$APP/Contents/SharedSupport/default.yaml.tmp" \
   && mv "$APP/Contents/SharedSupport/default.yaml.tmp" "$APP/Contents/SharedSupport/default.yaml"
 cp "$SEED/Frameworks/librime.1.dylib" "$APP/Contents/Frameworks/"
+bash "$ROOT/scripts/patch-librime.sh" "$APP/Contents/Frameworks/librime.1.dylib"
 cp "$SEED/MacOS/rime_deployer" "$SEED/MacOS/rime_dict_manager" "$APP/Contents/MacOS/"
 cp "$ROOT/MomongaIME/data/squirrel.yaml" "$APP/Contents/SharedSupport/"
 install_notices

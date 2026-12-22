@@ -105,7 +105,8 @@ enum AIPolishService {
     frontAppBundleID: String? = nil,
     fromDictationASR: Bool = false,
     oauthGeneration: UUID? = nil,
-    consent: DictationConsent = .init()
+    consent: DictationConsent = .init(),
+    context: String? = nil
   ) async -> PolishResult {
     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     let activeMode = consent.applying(to: settings).polishMode
@@ -139,12 +140,16 @@ enum AIPolishService {
       return PolishResult(text: trimmed, usedLLM: false, error: nil)
     }
 
+    // Only `polishContext` decides whether the text before the cursor goes along.
+    let context = consent.applying(to: settings).polishContext(context)
+
     if settings.llmProvider == .appleIntelligence {
       return await polishWithAppleIntelligence(
         trimmed: trimmed,
         settings: settings,
         activeMode: activeMode,
-        frontAppBundleID: frontAppBundleID
+        frontAppBundleID: frontAppBundleID,
+        context: context
       )
     }
 
@@ -158,7 +163,8 @@ enum AIPolishService {
         activeMode: activeMode,
         frontAppBundleID: frontAppBundleID,
         generation: generation,
-        consent: consent
+        consent: consent,
+        context: context
       )
     }
 
@@ -198,13 +204,14 @@ enum AIPolishService {
     let authorized = consent.applying(to: settings)
     let systemPrompt = authorized.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
     guard let req = completionRequest(endpoint: serviceEndpoint, settings: settings, model: model,
-                                      systemPrompt: systemPrompt, text: trimmed, apiKey: apiKey) else {
+                                      systemPrompt: withContext(systemPrompt, context), text: trimmed, apiKey: apiKey) else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"))
     }
 
     do {
       try Task.checkCancellation()
-      guard consent.allowsPolish, !authorized.allowCloudVocabulary || consent.allowsVocabulary else {
+      guard consent.allowsPolish, !authorized.allowCloudVocabulary || consent.allowsVocabulary,
+            context == nil || settings.isLocalPolish || consent.allowsContext else {
         throw CancellationError()
       }
       let transport = session(for: serviceEndpoint, seconds: req.timeoutInterval, waitingUpTo: req.timeoutInterval)
@@ -212,7 +219,8 @@ enum AIPolishService {
       let started = Date()
       let record = fromDictationASR ? DeveloperArchive.shared.current : nil
       record?.merge("polish", ["mode": activeMode.rawValue, "service": settings.llmProvider.rawValue, "model": model,
-                               "host": req.url?.host ?? "", "prompt": systemPrompt, "input": trimmed])
+                               "host": req.url?.host ?? "", "prompt": systemPrompt, "input": trimmed,
+                               "context_chars": context?.count ?? 0])
       let data: Data, resp: URLResponse
       do {
         (data, resp) = try await transport.session.data(for: req)
@@ -326,7 +334,8 @@ enum AIPolishService {
     activeMode: PolishMode,
     frontAppBundleID: String?,
     generation: UUID,
-    consent: DictationConsent
+    consent: DictationConsent,
+    context: String?
   ) async -> PolishResult {
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
@@ -342,7 +351,7 @@ enum AIPolishService {
 
     // Refreshing the token can suspend. Check consent on each actual attempt.
     @Sendable func buildRequest(token: String) throws -> URLRequest {
-      guard consent.allowsPolish else { throw CancellationError() }
+      guard consent.allowsPolish, context == nil || consent.allowsContext else { throw CancellationError() }
       var req = URLRequest(url: endpoint)
       req.httpMethod = "POST"
       req.timeoutInterval = 30.0
@@ -351,7 +360,7 @@ enum AIPolishService {
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
       req.httpBody = try JSONSerialization.data(withJSONObject: [
         "model": effectiveModel,
-        "instructions": prompt(),
+        "instructions": withContext(prompt(), context),
         "input": [["role": "user", "content": trimmed]],
         "store": false,
         "stream": true
@@ -367,7 +376,8 @@ enum AIPolishService {
     let started = Date()
     let record = DeveloperArchive.shared.current
     record?.merge("polish", ["mode": activeMode.rawValue, "service": "openai-oauth", "model": effectiveModel,
-                             "host": endpoint.host ?? "", "prompt": prompt(), "input": trimmed])
+                             "host": endpoint.host ?? "", "prompt": prompt(), "input": trimmed,
+                             "context_chars": context?.count ?? 0])
     do {
       let outcome = try await AsyncTimeout.run(seconds: seconds) { () async throws -> OAuthStreamOutcome in
         let (bytes, resp) = try await OpenAIOAuthManager.shared.sendAuthorized(generation: generation) { token in
@@ -420,6 +430,12 @@ enum AIPolishService {
     } catch {
       return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
     }
+  }
+
+  /// The prompt that is sent. Logs keep the prompt without the text before the cursor.
+  static func withContext(_ prompt: String, _ context: String?) -> String {
+    guard let context else { return prompt }
+    return prompt + "\n\n" + CursorContext.polishNote(context)
   }
 
   static func incompleteResult(_ original: String) -> PolishResult {
@@ -568,7 +584,8 @@ enum AIPolishService {
     trimmed: String,
     settings: AppSettings,
     activeMode: PolishMode,
-    frontAppBundleID: String?
+    frontAppBundleID: String?,
+    context: String?
   ) async -> PolishResult {
     #if canImport(FoundationModels)
     if #available(macOS 26.0, *) {
@@ -581,11 +598,11 @@ enum AIPolishService {
         )
       }
 
-      let instructions = buildCompactAppleIntelligenceInstructions(
+      let instructions = withContext(buildCompactAppleIntelligenceInstructions(
         settings: settings,
         activeMode: activeMode,
         frontAppBundleID: frontAppBundleID
-      )
+      ), context)
       do {
         let content = try await AsyncTimeout.run(seconds: timeout(base: 20, for: trimmed)) {
           let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
@@ -663,7 +680,7 @@ enum AIPolishService {
     }
 
     // Keep context concise for the 4K-token on-device model
-    let terms = settings.dictationTerms(limit: 30)
+    let terms = settings.hintTerms(limit: 30)
     if !terms.isEmpty {
       parts.append("专有名词拼写参考：" + terms.joined(separator: ", "))
     }

@@ -7,6 +7,7 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
 
   private let settings: AppSettings
   private let consent: DictationConsent
+  private let context: String?
   private let apiKey: String
   private let lock = NSLock()
   private var collectedPCM = Data()
@@ -14,9 +15,11 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   private var activeTask: URLSessionDataTask?
   private var activeSession: URLSession?
 
-  init(settings: AppSettings, consent: DictationConsent = .init(), credential: (KeychainAccount) -> String = KeychainStore.get) {
+  init(settings: AppSettings, consent: DictationConsent = .init(), context: String? = nil,
+       credential: (KeychainAccount) -> String = KeychainStore.get) {
     self.settings = settings
     self.consent = consent
+    self.context = context
     self.apiKey = credential(settings.compatibleASRAccount)
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
@@ -231,10 +234,15 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
       .prefix(40)
-    if !terms.isEmpty {
+    // Qwen3-ASR reads its system message as background text, not as instructions.
+    var background = terms.isEmpty ? [] : [terms.joined(separator: ", ")]
+    if let context = consent.applying(to: settings).speechContext(context) {
+      background.append("前文：" + context)
+    }
+    if !background.isEmpty {
       messages.append([
         "role": "system",
-        "content": [["type": "text", "text": terms.joined(separator: ", ")]]
+        "content": [["type": "text", "text": background.joined(separator: "\n")]]
       ])
     }
     let dataURI = "data:audio/wav;base64,\(wavData.base64EncodedString())"
@@ -327,14 +335,20 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
       appendField(name: "language", value: language)
     }
 
-    // 5. Optional prompt hotwords (capped at 40 terms)
+    // 5. Optional prompt: hotwords (capped at 40 terms), then the text before the cursor, which the
+    // model reads as what was said just before. Whisper keeps only the end of a long prompt.
     if settings.openAIASRPreset.supportsPromptHotwords {
-      let terms = consent.applying(to: settings).cloudTerms
+      let authorized = consent.applying(to: settings)
+      let terms = authorized.cloudTerms
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
         .prefix(40)
-      if !terms.isEmpty {
-        appendField(name: "prompt", value: terms.joined(separator: ", "))
+      var prompt = terms.isEmpty ? [] : [terms.joined(separator: ", ")]
+      if let context = authorized.speechContext(context) {
+        prompt.append(lowerModel.contains("whisper") ? String(context.suffix(CursorContext.whisperLimit)) : context)
+      }
+      if !prompt.isEmpty {
+        appendField(name: "prompt", value: prompt.joined(separator: "\n"))
       }
     }
 

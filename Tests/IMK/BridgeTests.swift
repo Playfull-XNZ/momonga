@@ -8,6 +8,9 @@ final class SquirrelInputController {
   var cachedClientBundleID: String? { activeClientBundleID }
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
   var inserted: [String] = []
+  var textBeforeCursor: String?
+  var corrections: [IMKCorrection] = []
+  func takeDictationCorrections() -> [IMKCorrection] { defer { corrections = [] }; return corrections }
   var preview = ""
   var rangeBefore = NSRange(location: 0, length: 0)
   var dictationMarkedRange: NSRange {
@@ -141,8 +144,12 @@ struct BridgeTests {
       withExtendedLifetime((listener, check)) { dispatchMain() }
     }
 
+    if scenario.hasPrefix("learned-") { runLearnedServer(scenario) }
+
     let server = SquirrelDictationBridge()
     let controller = SquirrelInputController()
+    controller.textBeforeCursor = "前面的字"
+    controller.corrections = [IMKCorrection(heard: "后", typed: "候", before: "这个", after: "选")]
     let recycled = SquirrelInputController()
     // Named steps the client requests by file. Each runs once on the main queue.
     var steps: [String: () -> Void] = [:]
@@ -652,6 +659,68 @@ struct BridgeTests {
     withExtendedLifetime(check) { dispatchMain() }
   }
 
+  // V2-L1-2: the companion's list of learned words through the bridge: listed and deleted, a
+  // list too large for one frame keeps the most used words, an input method too slow to answer
+  // and a peer without the companion's signature get nothing.
+  static func learnedEntries(_ count: Int) -> [LearnedEntry] {
+    (0..<count).map { LearnedEntry(text: "词\($0)", shown: "词\($0)", code: "ci \($0)", commits: 2, weight: -Double($0)) }
+  }
+
+  private static func runLearnedServer(_ scenario: String) -> Never {
+    let server = SquirrelDictationBridge()
+    var forgotten: [LearnedEntry]?
+    server.learnedWords = { request, reply in
+      precondition(scenario != "learned-untrusted", "A peer without the companion's signature was answered")
+      switch (scenario, request.operation) {
+      case ("learned-words", .learnedWords): reply(.listing(learnedEntries(3)))
+      case ("learned-words", .forgetLearned):
+        forgotten = request.learned
+        reply(IMKReply())
+      case ("learned-large", .learnedWords): reply(.listing(learnedEntries(40_000)))
+      case ("learned-slow", .learnedWords):
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { reply(.listing(learnedEntries(3))) }
+      default: fatalError("Unexpected \(request.operation) in \(scenario)")
+      }
+    }
+    server.start()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 12) { exit(2) }
+    let check = DispatchSource.makeTimerSource(queue: .main)
+    check.schedule(deadline: .now(), repeating: .milliseconds(10))
+    check.setEventHandler {
+      guard FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/done") else { return }
+      if scenario == "learned-words" { precondition(forgotten == Array(learnedEntries(3).prefix(1)), "forgot \(String(describing: forgotten))") }
+      exit(0)
+    }
+    check.resume()
+    withExtendedLifetime(check) { dispatchMain() }
+  }
+
+  private static func runLearnedClient(_ scenario: String) throws {
+    let list = IMKRequest(operation: .learnedWords, session: UUID())
+    switch scenario {
+    case "learned-words":
+      let reply = try IMKSocket().exchange(list)
+      precondition(reply.ok && reply.learned == learnedEntries(3), "listed \(reply)")
+      var forget = IMKRequest(operation: .forgetLearned, session: UUID())
+      forget.learned = Array(learnedEntries(3).prefix(1))
+      let forgot = try IMKSocket().exchange(forget)
+      precondition(forgot.ok, "forget: \(forgot)")
+    case "learned-large":
+      let reply = try IMKSocket().exchange(list)
+      let kept = reply.learned ?? []
+      precondition(reply.ok && kept.count > 1000 && kept.count < 40_000, "kept \(kept.count)")
+      precondition(kept == Array(learnedEntries(kept.count)), "kept other words than the most used")
+    case "learned-slow":
+      do {
+        _ = try IMKSocket().exchange(list)
+        fatalError("An answer after the deadline arrived")
+      } catch IMKSocket.Failure.readTimeout {}
+    case "learned-untrusted":
+      precondition((try? IMKSocket().exchange(list)) == nil)
+    default: fatalError("Unknown scenario \(scenario)")
+    }
+  }
+
   private static func step(_ name: String) {
     IMKTestEnvironment.signal(name)
     IMKTestEnvironment.consume(name + "-ready")
@@ -699,6 +768,8 @@ struct BridgeTests {
     case "secure-held-elsewhere":
       let prepared = try prepare(id)
       precondition(prepared.ok, "prepare while another app holds Secure Input: \(prepared)")
+      // Secure Input held by another app hides nothing; without a served client it would block.
+      precondition(prepared.context == "前面的字", "context while another app holds Secure Input: \(prepared)")
       let reply = try commit(id, "final")
       precondition(reply.ok && reply.reason == "inserted", "commit while another app holds Secure Input: \(reply)")
       // Without a client served by the input method, the system flag decides.
@@ -717,6 +788,7 @@ struct BridgeTests {
         IMKTestEnvironment.signal("manual-abc")
         IMKTestEnvironment.consume("manual-abc-ready")
       }
+      if scenario.hasPrefix("learned-") { return try runLearnedClient(scenario) }
       if scenario == "socket-wait-over-3s" {
         let reply = try IMKSocket().exchange(IMKRequest(operation: .commit, session: UUID(), text: "slow"))
         precondition(reply.ok && reply.reason == "waited_over_3s", "unexpected reply: \(reply)")
@@ -865,6 +937,10 @@ struct BridgeTests {
       }
       let result = try IMKSocket().exchange(prep)
       precondition(result.ok, "prepare failed for \(scenario): \(result)")
+      // The field's text before the cursor comes with the prepare reply.
+      precondition(scenario != "normal" || result.boundedContext == "前面的字", "context: \(result)")
+      // So do the corrections made after earlier dictations, once.
+      precondition(scenario != "normal" || result.boundedCorrections.map(\.typed) == ["候"], "corrections: \(result)")
       if scenario.hasPrefix("manual-abc-") {
         selectABCManually()
         if scenario == "manual-abc-before-restore" {

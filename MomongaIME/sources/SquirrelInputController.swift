@@ -146,6 +146,8 @@ final class SquirrelInputController: IMKInputController {
   private var cachedSchemaID = ""
   private var cachedConfigID: ObjectIdentifier?
   private var pendingReadAhead = false
+  /// The `TextBeforeCursor` version last handed to Rime in this session.
+  private var appliedContext: UInt64?
   private var cachedPagingBindings: [CapsulePagingKey: CapsulePagingBinding] = [:]
   private var cachedRecognizerPatterns: [NSRegularExpression] = []
   private var observerTokens: [NSObjectProtocol] = []
@@ -284,10 +286,14 @@ final class SquirrelInputController: IMKInputController {
       }
 
     case .keyDown:
-      let recorder = TypingRecorder.shared
+      let recorder = TypingRecorder.shared, context = TextBeforeCursor.shared
       recorder?.keyBegan(self, event: event, ascii: rimeAPI.get_option(session, "ascii_mode"),
                          composing: hasActiveComposition || hasRimeMenu)
-      defer { recorder?.keyEnded(handled: handled, composing: hasActiveComposition) }
+      context?.keyBegan()
+      defer {
+        recorder?.keyEnded(handled: handled, composing: hasActiveComposition)
+        context?.keyEnded(self, event: event, handled: handled)
+      }
       if dictationMarkedTextActive {
         let bridge = NSApp.squirrelAppDelegate.dictationBridge
         bridge?.controllerDidInterruptDictation(self)
@@ -315,6 +321,7 @@ final class SquirrelInputController: IMKInputController {
         rimeKeycode = rimeKeycode - UInt32(XK_KP_0) + UInt32(XK_0)
       }
       if rimeKeycode != 0 {
+        applyTextBeforeCursor()
         if handleDynamicCapsuleKey(rimeKeycode: rimeKeycode, modifiers: modifiers) {
           handled = true
         } else if rimeKeycode == UInt32(XK_BackSpace) && !hasActiveComposition && !hasRimeMenu {
@@ -497,6 +504,7 @@ final class SquirrelInputController: IMKInputController {
       return
     }
     TypingRecorder.shared?.activated(self, app: currentApp)
+    TextBeforeCursor.shared?.activated(self)
     NSApp.squirrelAppDelegate.dictationBridge?.controllerDidActivate(self, client: activeClient)
   }
 
@@ -549,6 +557,7 @@ final class SquirrelInputController: IMKInputController {
       commitComposition(sender)
     }
     TypingRecorder.shared?.deactivated(self)
+    TextBeforeCursor.shared?.deactivated(self)
     if isDeactivating && self.client === deactivatingClient {
       self.client = nil
       self.cachedClientBundleID = nil
@@ -745,6 +754,7 @@ private extension SquirrelInputController {
     cachedSchemaID = ""
     cachedConfigID = nil
     pendingReadAhead = false
+    appliedContext = nil
     cachedPagingBindings.removeAll()
     cachedRecognizerPatterns.removeAll()
 
@@ -847,6 +857,22 @@ private extension SquirrelInputController {
     return handled
   }
 
+  /// Hand Rime the text before the cursor before the first letter of a composition reaches it,
+  /// from the value at hand, never asking the client. Only Wanxiang's reranker reads it.
+  func applyTextBeforeCursor() {
+    guard let context = TextBeforeCursor.shared, session != 0 else { return }
+    let (version, text) = context.current(for: self)
+    guard version != appliedContext, !hasNonEmptyRimeInput else { return }
+    appliedContext = version
+    DeveloperLog.log("context", "\(context.source.rawValue), \(text.count) characters")
+    var schema = schemaId
+    if schema.isEmpty {
+      var buffer = [CChar](repeating: 0, count: 128)
+      if rimeAPI.get_current_schema(session, &buffer, buffer.count) { schema = String(cString: buffer) }
+    }
+    if schema == "wanxiang" { rimeAPI.set_property(session, "lm_rerank_context", text) }
+  }
+
   @discardableResult
   func rimeConsumeCommittedText() -> Bool {
     var commitText = RimeCommit.rimeStructInit()
@@ -894,6 +920,7 @@ private extension SquirrelInputController {
       _ = rimeAPI.free_status(&status)
       if let nextSchemaId, schemaId.isEmpty || schemaId != nextSchemaId {
         schemaId = nextSchemaId
+        appliedContext = nil
         syncInlineOptions()
       }
     }
@@ -1022,7 +1049,9 @@ private extension SquirrelInputController {
 
     resetPreedit()
     client.insertText(string, replacementRange: .empty)
-    guard gen == updateGeneration, self.client === client else { return false }
+    let intact = gen == updateGeneration && self.client === client
+    TextBeforeCursor.shared?.inserted(self, text: string, intact: intact)
+    guard intact else { return false }
     hidePalettes()
     return true
   }
@@ -1484,7 +1513,7 @@ private extension SquirrelInputController {
       guard let highlightedIndex else { return false }
       let word = gridItems.first { $0.globalIndex == highlightedIndex }?.text ?? ""
       let typed = rimeAPI.get_input(session).map { String(cString: $0) } ?? ""
-      guard rimeAPI.delete_candidate(session, highlightedIndex) else { return false }
+      guard LearnedWords.forget(session: session, index: highlightedIndex) else { return false }
       TypingRecorder.shared?.forgot(input: typed, text: word)
       resetDynamicGrid()
       rimeUpdate()
@@ -1647,6 +1676,7 @@ private extension SquirrelInputController {
       client = incoming
       cachedClientBundleID = nil
       clearChord()
+      TextBeforeCursor.shared?.activated(self)
     }
     let needsSession = session == 0 || !rimeAPI.find_session(session)
     if changed || needsSession {
@@ -1823,6 +1853,40 @@ extension SquirrelInputController {
     let value = client.attributedSubstring(from: span)
     guard self.client === client, generation == updateGeneration else { return nil }
     return value?.string
+  }
+
+  /// What the app reports before the cursor, up to `limit` UTF-16 units, with the bridge's
+  /// read-back guards: never while composing, and nothing if the client or generation changed.
+  func readTextBeforeCursor(limit: Int) -> TextBeforeCursor.Reading {
+    guard let client, !hasActiveComposition else { return .busy }
+    let generation = updateGeneration, started = ProcessInfo.processInfo.systemUptime
+    func current() -> Bool { self.client === client && generation == updateGeneration }
+    let selection = client.selectedRange()
+    guard current() else { return .busy }
+    guard selection.location != NSNotFound, selection.location >= 0, selection.length >= 0,
+          selection.length != NSNotFound, selection.location < Int(Int32.max) else { return .unreadable }
+    let span = NSRange(location: max(0, selection.location - limit), length: min(limit, selection.location))
+    var text = ""
+    if span.length > 0 {
+      let value = client.attributedSubstring(from: span)?.string
+      guard current() else { return .busy }
+      guard let value, value.utf16.count == span.length else { return .unreadable }
+      text = value
+    }
+    return .text(text, partial: span.location > 0, seconds: ProcessInfo.processInfo.systemUptime - started)
+  }
+
+  /// The text before the cursor for dictation, or nil when there is none for this field.
+  var textBeforeCursor: String? {
+    guard let context = TextBeforeCursor.shared else { return nil }
+    let text = context.current(for: self).text
+    DeveloperLog.log("context", "dictation \(context.source.rawValue), \(text.count) characters")
+    return text.isEmpty ? nil : text
+  }
+
+  /// What the person corrected after earlier dictations, for the next prepare reply.
+  func takeDictationCorrections() -> [IMKCorrection] {
+    TextBeforeCursor.shared?.corrections.take() ?? []
   }
 
   // Used only when a source switch did not produce an activation. Both
@@ -2080,7 +2144,13 @@ extension SquirrelInputController {
     updateGeneration &+= 1
     let gen = updateGeneration
     client.insertText(text, replacementRange: .empty)
-    if gen == updateGeneration && self.client === client {
+    let intact = gen == updateGeneration && self.client === client
+    if case .selection(let start) = anchor {
+      TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: start))
+    } else {
+      TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: nil))
+    }
+    if intact {
       hidePalettes()
     }
     if let recorder = TypingRecorder.shared, case .selection(let start) = anchor {
