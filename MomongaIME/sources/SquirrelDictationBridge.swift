@@ -215,6 +215,12 @@ final class SquirrelDictationBridge {
     #endif
   }
 
+  /// The text before the cursor in the field a dictation goes to. Nothing while secure input is on.
+  private func context(of controller: SquirrelInputController?) -> String? {
+    guard let controller, !isSecureInput() else { return nil }
+    return controller.textBeforeCursor
+  }
+
   // macOS never lets an input method serve a secure field. A flag that was
   // already on while this input method serves the target belongs to another
   // app. Without a served client, or after any change, the flag decides.
@@ -718,7 +724,7 @@ final class SquirrelDictationBridge {
           }
         }
         s.prepared = true
-        reply(IMKReply(previousInputSource: s.previousSource))
+        reply(IMKReply(previousInputSource: s.previousSource, context: context(of: s.history == .established ? activeController : nil)))
         return
       }
       acquire(s, request: req, socket: socket, reply: reply)
@@ -1083,7 +1089,7 @@ final class SquirrelDictationBridge {
     }
     if request.operation == .prepare {
       s.prepared = true
-      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource), reply: reply)
+      sendPendingReply(s, IMKReply(previousInputSource: s.previousSource, context: context(of: controller)), reply: reply)
       return
     }
 

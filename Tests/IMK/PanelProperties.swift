@@ -116,6 +116,8 @@ extension SquirrelApp {
     SquirrelInputController.checkHandoffs(app, panel)
     SquirrelInputController.checkTypingRecord(panel)
     SquirrelInputController.checkTypingRecordRandom(panel)
+    SquirrelInputController.checkTextBeforeCursor(panel)
+    SquirrelInputController.checkTextBeforeCursorRandom(panel)
     app.checkMaintenance(panel)
     app.checkStartup()
     panel.hide()

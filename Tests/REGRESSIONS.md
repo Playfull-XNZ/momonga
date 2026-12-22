@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 119 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 125 行以 `V2-` 开头的 2.0 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -261,6 +261,12 @@
 | `V2-W21-7` 开发者版：带已知假密钥的整理请求，所有写下的文件里都没有这个密钥，也没有 Authorization 头；网络日志只记主机、路径、状态和大小 | `core` 的 `DeveloperArchiveTests.fakeKeyNeverWritten` | 无 |
 | `V2-W21-8` 开发者版：删除一条听写记录同时删除它的录音和 dictation.json；清空记录删除全部；「删除全部」也删日志和打字记录 | `core` 的 `DeveloperArchiveTests.deleting` | 无 |
 | `V2-W21-9` 开发者版：文件夹只读（或磁盘已满）时听写照常填入，失败只报告一次 | `core` 的 `DeveloperArchiveTests.brokenDiskChangesNothing` | 无 |
+| `V2-C1-1` 光标前的文字：应用读得到时用应用的文字；读不到、长度不对、没有光标、答得太慢或读回里没有刚上屏的字时，这个输入框不再去读，改用自己记的，并先清空 | `controller` 的 `checkTextBeforeCursor` | 真机见 [光标前的文字](INVARIANTS.md#21光标前的文字) |
+| `V2-C1-2` 光标前的文字：自己记的只跟上屏、听写、退格、回车、英文字符和单步 ← →；⌘ ⌥ ⌃ 组合键、↑ ↓ Home End、Tab、Esc、点击、换输入框、离开和一分钟不打字都清空；随机键序下留着的永远是输入框里光标前真有的末尾一段 | `controller` 的 `checkTextBeforeCursor`、`checkTextBeforeCursorRandom` | 同上 |
+| `V2-C1-3` 光标前的文字：安全输入开着时不读、不记、已记的立刻清空，听写准备的回复里也不带 | `controller` 的 `checkTextBeforeCursor`，`imk-bridge` 的 `secure-held-elsewhere` | 同上 |
+| `V2-C1-4` 光标前的文字最多 150 个字，截断不切开表情或组合字符；读回从半个字开始时丢掉那半个 | `controller` 的 `checkTextBeforeCursor` | 无 |
+| `V2-C1-5` 光标前的文字：处理按键时从不询问客户端；跟随的开销每键中位数小于 0.05 毫秒；万象在下一段的第一个字母之前拿到它，雾凇不设 | `continuous-input` 的 `measureTextBeforeCursor` | 无 |
+| `V2-C1-6` 听写准备的回复带可选的 `context`；旧回复没有它也能解析，超过 150 个字的值伴侣应用丢弃 | `imk-bridge` 的 `checkContextField` 和 `normal` | 无 |
 
 ## 输入源恢复的反例与局部证明
 

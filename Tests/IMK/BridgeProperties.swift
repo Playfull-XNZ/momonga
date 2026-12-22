@@ -93,8 +93,23 @@ enum BridgeProperties {
     precondition(info.st_uid == getuid() && info.st_mode & 0o022 == 0, "Another account can write to \(parent)")
   }
 
+  // The prepare reply's text before the cursor: absent from older replies, kept up to the
+  // limit, dropped when longer, and far below the frame limit at its largest.
+  private static func checkContextField() throws {
+    let old = try JSONDecoder().decode(IMKReply.self, from: Data(#"{"ok":true,"reason":"","previousInputSource":"x"}"#.utf8))
+    precondition(old.context == nil && old.boundedContext == nil && old.previousInputSource == "x")
+    let widest = String(repeating: "👨‍👩‍👧", count: IMKReply.contextLimit)
+    for (text, kept) in [("前文", true), ("", false), (widest, true), (widest + "字", false), (String(repeating: "\"", count: 150), true)] {
+      let data = try JSONEncoder().encode(IMKReply(previousInputSource: "x", context: text))
+      precondition(data.count < 8 * 1024)
+      let reply = try JSONDecoder().decode(IMKReply.self, from: data)
+      precondition(reply.context == text && reply.boundedContext == (kept ? text : nil))
+    }
+  }
+
   static func run() throws {
     checkSocketLocation()
+    try checkContextField()
     try checkReadDeadline()
     try checkSendBackpressure()
     var fds: [Int32] = [0, 0]
