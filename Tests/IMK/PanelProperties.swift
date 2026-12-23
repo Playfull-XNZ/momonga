@@ -597,13 +597,13 @@ extension SquirrelPanel {
       precondition(statusTimer === timer && isVisible)
       acceptingStatus { updateStatus(long: "ABC", short: "A") }
       hide()
-      precondition(!hasPendingStatusMessage && !timer.isValid && !isShowingStatusToast && !isVisible && ignoresMouseEvents)
+      precondition(!hasPendingStatusMessage && !timer.isValid && !isShowingStatusToast && !isVisible)
     }
     enum Action: CaseIterable { case message, candidates, expanded, dismiss }
     for first in Action.allCases {
       for second in Action.allCases {
         for action in [first, second, .candidates, .dismiss] {
-          let old = statusTimer
+          let old = statusTimer, ignoredBefore = ignoresMouseEvents
           switch action {
           case .message:
             acceptingStatus { updateStatus(long: "中文", short: "中") }
@@ -615,7 +615,13 @@ extension SquirrelPanel {
           case .dismiss: hide()
           }
           precondition(old?.isValid != true && isShowingStatusToast == (action == .message))
-          precondition(isVisible == (action != .dismiss) && ignoresMouseEvents == (action == .message || action == .dismiss))
+          precondition(isVisible == (action != .dismiss))
+          // V2.1-KEY-2: hiding changes nothing here, so the next word doesn't wait for the window server.
+          switch action {
+          case .message: precondition(ignoresMouseEvents)
+          case .candidates, .expanded: precondition(!ignoresMouseEvents)
+          case .dismiss: precondition(ignoresMouseEvents == ignoredBefore)
+          }
           precondition(!isKeyWindow && !isMainWindow && !NSApp.isActive)
           precondition(collectionBehavior.isSuperset(of: [.fullScreenAuxiliary, .canJoinAllSpaces, .transient, .ignoresCycle]))
           if isVisible { precondition(!NSApp.isHidden && NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid()) }

@@ -78,7 +78,7 @@ final class SquirrelPanel: NSPanel {
     self.hasShadow = true
     self.isOpaque = false
     self.backgroundColor = .clear
-    self.ignoresMouseEvents = true
+    self.ignoresMouseEvents = false
     capsuleView.autoresizingMask = [.width, .height]
     surface.addSubview(capsuleView)
     surface.addSubview(preeditLine)
@@ -212,7 +212,6 @@ final class SquirrelPanel: NSPanel {
     wasCapsuleExpanded = false
     page = nil
     preeditLine.clear()
-    ignoresMouseEvents = true
     if isVisible { orderOut(nil) }
   }
 
@@ -290,7 +289,14 @@ final class SquirrelPanel: NSPanel {
     statusTimer?.invalidate()
     statusTimer = nil
     pressedTarget = nil
-    ignoresMouseEvents = false
+    setIgnoresMouse(false)
+  }
+
+  /// Only the 中/英 hint lets clicks through. Each change waits for the window server, up to
+  /// 0.25 s when it is busy, so the bar keeps its setting between words: a hidden window gets no
+  /// clicks anyway.
+  private func setIgnoresMouse(_ ignores: Bool) {
+    if ignoresMouseEvents != ignores { ignoresMouseEvents = ignores }
   }
 
   /// Lets a switch made while `body` runs show its hint. Rime reports options
@@ -316,7 +322,7 @@ final class SquirrelPanel: NSPanel {
       if statusTimer == nil { hide() }
       return
     }
-    ignoresMouseEvents = true
+    setIgnoresMouse(true)
     page = nil
     pressedTarget = nil
     preeditLine.clear()
