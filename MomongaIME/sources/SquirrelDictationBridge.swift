@@ -345,7 +345,22 @@ final class SquirrelDictationBridge {
     startListener(attempt: 0)
   }
 
+  // Counted from the session's latest request, so live text keeps a long recording's session
+  // while one the companion forgot still ends. Recordings may run 30 minutes.
+  #if IMK_BRIDGE_TESTS
+  static var sessionLifetime: TimeInterval = 600
+  #else
   private static let sessionLifetime: TimeInterval = 600
+  #endif
+
+  private func scheduleExpiry(_ s: Session) {
+    s.expiry?.cancel()
+    let expiry = DispatchWorkItem { [weak self, weak s] in
+      if let s { self?.end(s) }
+    }
+    s.expiry = expiry
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.sessionLifetime, execute: expiry)
+  }
 
   // A notification queued before prepare can arrive after the session starts.
   // The user may come back to the same field before the text is ready.
@@ -722,11 +737,7 @@ final class SquirrelDictationBridge {
       if inheritedSource != nil { s.ownedSource = currentSource }
       s.secureBeforeStart = isSecureInput()
       session = s
-      let expiry = DispatchWorkItem { [weak self, weak s] in
-        if let s { self?.end(s) }
-      }
-      s.expiry = expiry
-      DispatchQueue.main.asyncAfter(deadline: .now() + Self.sessionLifetime, execute: expiry)
+      scheduleExpiry(s)
       if let failure = focusFailureWithDetail(s) {
         end(s)
         reply(.failure(failure.reason, detail: failure.detail))
@@ -798,6 +809,7 @@ final class SquirrelDictationBridge {
       reply(.failure("focus_changed", detail: "session_mismatch"))
       return
     }
+    scheduleExpiry(s)
     if req.operation == .restore {
       end(s)
       reply(IMKReply())

@@ -314,6 +314,33 @@ enum BridgeProperties {
         checked += 1
       }
     }
+    // A session lives from its latest request: live text keeps a long recording's session up,
+    // and a session nobody uses any more still ends. Here the 10 minutes are 0.3 s.
+    IMKTestEnvironment.secure = false
+    IMKTestEnvironment.target = (101, "example.first")
+    IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+    SquirrelDictationBridge.sessionLifetime = 0.3
+    defer { SquirrelDictationBridge.sessionLifetime = 600 }
+    func wait(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    let field = SquirrelInputController()
+    server.controllerDidActivate(field, client: nil)
+    let id = UUID()
+    precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: "example.first", switchNow: true)).ok)
+    for n in 0..<5 {
+      wait(0.15)
+      precondition(send(IMKRequest(operation: .preview, session: id, text: "p\(n)")).ok, "expired while previewing")
+    }
+    precondition(send(IMKRequest(operation: .commit, session: id, text: "长句")).ok, "a long live session expired")
+    precondition(field.inserted == ["长句"])
+    for switchNow in [true, false] {
+      precondition(send(IMKRequest(operation: .prepare, session: UUID(), pid: 101, bundle: "example.first",
+                                   switchNow: switchNow)).ok)
+      wait(0.15)
+      precondition(server.hasActiveSession)
+      wait(0.3)
+      precondition(!server.hasActiveSession, "a forgotten session never ended")
+    }
+    checked += 1
     print("IMK: \(checked) bounded request/controller histories passed")
   }
 }
