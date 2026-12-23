@@ -67,6 +67,13 @@ struct LoginItem: Sendable {
     return system.status()
   }
 
+  /// What launch at login follows now, or nil to wait. Turned on in the guide, dictation waits until
+  /// the guide closes: macOS announces a new login item, and that notice came with the microphone
+  /// question. Off applies at once, and so does on anywhere else.
+  static func target(dictation: Bool, guideOpen: Bool) -> Bool? {
+    dictation && guideOpen ? nil : dictation
+  }
+
   /// Remove the login item for good, for example when 小飞鼠 is uninstalled.
   func remove() throws {
     if system.status() != .off { try system.unregister() }

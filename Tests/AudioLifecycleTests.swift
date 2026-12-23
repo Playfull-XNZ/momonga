@@ -1166,11 +1166,18 @@ enum AudioLifecycleTests {
             precondition(owner.history.first?.delivered == true && !vm.isPresented)
             continue
           }
-          guard case .fallback(_, "测试草稿", _, let hint, false, true, _) = vm.state else {
+          guard case .fallback(let id, "测试草稿", _, let hint, false, true, _) = vm.state else {
             preconditionFailure("from \(source), back \(switchBack): \(vm.state)")
           }
           let expected = source == hans ? nil : (!switchBack && current == hans ? stays : first)
           precondition(hint == expected, "from \(source), back \(switchBack): \(hint ?? "none")")
+          // 重新填入 that fails the same way shows the same hint on the replacement card.
+          vm.onFallbackAction?(.retry, id)
+          await owner.testRetryTask?.value
+          guard commits == 3, case .fallback(_, "测试草稿", _, let again, false, true, _) = vm.state else {
+            preconditionFailure("重新填入 from \(source), back \(switchBack): \(commits) \(vm.state)")
+          }
+          precondition(again == expected, "重新填入 from \(source), back \(switchBack): \(again ?? "none")")
         }
       }
     }

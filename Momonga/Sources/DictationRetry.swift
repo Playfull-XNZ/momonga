@@ -181,7 +181,8 @@ extension DictationCoordinator {
       guard self.bubbleRetry == id else { return }
       self.bubbleRetry = nil
       if let prep = target {
-        self.insertAgain(Draft(text: polished.text, prep: prep, recordID: id, alreadyCopied: false),
+        self.insertAgain(Draft(text: polished.text, prep: prep, recordID: id, alreadyCopied: false,
+                               startedFrom: prep.previousInputSource),
                          label: L("正在填入…", "Inserting…"))
       } else {
         let card = self.hud.showFallback(text: polished.text, title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),

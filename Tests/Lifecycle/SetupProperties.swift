@@ -14,6 +14,7 @@ enum SetupProperties {
     await resetSequence()
     print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
+    await dictionaryWhileAsking()
     await leftoverRecord()
     await switchLine()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
@@ -146,10 +147,10 @@ enum SetupProperties {
     let prepare: InputMethodSetup.Prepare = { files.withLock { $0 += 1 }; return url }
     var dictionaries = 0
     let first = setup.start(state: state, prepare: prepare, dictionary: { path in
-      precondition(path == url && setup.phase == .preparing, "The dictionary comes before the input method can start")
+      precondition(path == url, "The dictionary is built for the prepared input method")
       dictionaries += 1
     }, enable: { path, sent in
-      precondition(path == url && setup.phase == .registering && dictionaries == 1)
+      precondition(path == url && setup.phase == .registering)
       sent()
       requests += 1
       precondition(setup.phase == .awaiting && !setup.phase.canRetry)
@@ -271,6 +272,120 @@ enum SetupProperties {
   // V2-W9-1: once a request from the guide or the 输入 page makes 小飞鼠 ready, both teach this
   // Mac's switching shortcut right away. 2.0.0 said instead that a restart adds 小飞鼠 to the input
   // menu and ⌃Space on macOS 27, which was never shown to be true on a new install.
+  /// FI-1: the first dictionary is built while macOS asks, not before, so the prompt comes about
+  /// 10 s sooner. 小飞鼠 becomes the current source, and so starts, only once it is built.
+  private static func dictionaryWhileAsking() async {
+    let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
+    /// A dictionary that finishes when the test says so.
+    final class Gate {
+      var started = 0, finished = 0
+      var open = false
+      func build() async {
+        started += 1
+        while !open { try? await Task.sleep(for: .milliseconds(1)) }
+        finished += 1
+      }
+    }
+    func settle(_ until: @MainActor () -> Bool) async {
+      for _ in 0..<2000 where !until() { try? await Task.sleep(for: .milliseconds(1)) }
+    }
+
+    // Allowed before the dictionary is done: still "enabling", nothing selected, 继续 not offered.
+    var selections = 0, resumed = 0, enabled = false
+    let gate = Gate()
+    let setup = InputMethodSetup(select: { selections += 1 })
+    let state: @MainActor () -> InputMethodSetup.State = { enabled ? .ready : .installedDisabled }
+    let allowed = setup.start(state: state, prepare: { url }, dictionary: { _ in await gate.build() }, enable: { _, sent in
+      sent()
+      precondition(gate.finished == 0, "The request doesn't wait for the dictionary")
+      enabled = true
+      return .enabled
+    }, resume: { resumed += 1 })
+    await settle { setup.phase == .preparing && enabled }
+    precondition(setup.phase == .preparing && setup.busy && selections == 0 && resumed == 0)
+    precondition(GuideEnableState.current(setup.phase, enabled: false) == .working, "继续 waits for the dictionary")
+    setup.refresh(state: state)
+    precondition(setup.reconcile(state: state) == nil && setup.phase == .preparing && selections == 0,
+                 "A system notification doesn't select 小飞鼠 early")
+    gate.open = true
+    await allowed?.value
+    precondition(setup.phase == .ready && selections == 1 && resumed == 1 && gate.started == 1 && gate.finished == 1)
+
+    // Refused or not answered in time: the dictionary goes on; a late 允许 selects only after it.
+    for outcome in [InputMethodActivation.Outcome.rejected, .pending] {
+      var picked = 0
+      enabled = false
+      let slow = Gate()
+      let later = InputMethodSetup(select: { picked += 1 })
+      await later.start(state: state, prepare: { url }, dictionary: { _ in await slow.build() },
+                        enable: { _, sent in sent(); return outcome }, resume: {})?.value
+      // This stand-in answers at once, so the dictionary's task may only be about to begin.
+      await settle { slow.started == 1 }
+      precondition(later.phase == (outcome == .rejected ? .rejected : .pending) && slow.started == 1 && slow.finished == 0)
+      enabled = true
+      later.refresh(state: state)
+      precondition(later.phase == .preparing && picked == 0, "\(outcome): allowed late, still building")
+      slow.open = true
+      await settle { later.phase == .ready }
+      precondition(later.phase == .ready && picked == 1 && slow.started == 1 && slow.finished == 1, "\(outcome)")
+    }
+
+    // A failed dictionary doesn't hold up 小飞鼠: it starts with what is there, the 词库 step goes on.
+    var failedPicks = 0
+    enabled = false
+    let failed = InputMethodSetup(select: { failedPicks += 1 })
+    await failed.start(state: state, prepare: { url }, dictionary: { _ in }, enable: { _, sent in
+      sent(); enabled = true; return .enabled
+    }, resume: {})?.value
+    precondition(failed.phase == .ready && failedPicks == 1)
+
+    // A retry (or a closed guide) doesn't cut the dictionary off or start a second one.
+    var retryPicks = 0
+    enabled = false
+    let kept = Gate()
+    let retried = InputMethodSetup(select: { retryPicks += 1 })
+    await retried.start(state: state, prepare: { url }, dictionary: { _ in await kept.build() },
+                        enable: { _, sent in sent(); return .pending }, resume: {})?.value
+    let again = retried.start(retry: true, state: state, prepare: { url }, dictionary: { _ in await kept.build() },
+                              enable: { _, sent in sent(); enabled = true; return .enabled }, resume: {})
+    await settle { retried.phase == .preparing && enabled && kept.started == 1 }
+    precondition(retried.phase == .preparing && retryPicks == 0 && kept.started == 1)
+    kept.open = true
+    await again?.value
+    precondition(retried.phase == .ready && retryPicks == 1 && kept.started == 1 && kept.finished == 1)
+
+    // Reopening quits the app: it waits for the dictionary first.
+    enabled = false
+    let cut = Gate()
+    let reopening = InputMethodSetup()
+    var reopenedAfter: Int?
+    let reopen = reopening.start(state: state, prepare: { url }, dictionary: { _ in await cut.build() },
+                                 enable: { _, _ in .outdated }, reopen: { reopenedAfter = cut.finished }, resume: {})
+    await settle { reopening.phase == .reopening }
+    precondition(reopenedAfter == nil)
+    cut.open = true
+    await reopen?.value
+    precondition(reopenedAfter == 1)
+    // If macOS starts 小飞鼠 meanwhile, it reads whole files only: each one is replaced in one step.
+    let fm = FileManager.default
+    let work = fm.temporaryDirectory.appendingPathComponent("move-build-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: work) }
+    let built = work.appendingPathComponent("deployed/build"), live = work.appendingPathComponent("Rime/build")
+    try! fm.createDirectory(at: built.appendingPathComponent("opencc"), withIntermediateDirectories: true)
+    try! fm.createDirectory(at: live, withIntermediateDirectories: true)
+    try! Data("new table".utf8).write(to: built.appendingPathComponent("wanxiang.table.bin"))
+    try! Data("new map".utf8).write(to: built.appendingPathComponent("opencc/map.ocd2"))
+    try! Data("old table".utf8).write(to: live.appendingPathComponent("wanxiang.table.bin"))
+    let reader = try! FileHandle(forReadingFrom: live.appendingPathComponent("wanxiang.table.bin"))
+    try! WanxiangUpdateManager.moveBuild(built, into: live)
+    precondition(reader.readDataToEndOfFile() == Data("old table".utf8), "A reader keeps the whole old file")
+    try? reader.close()
+    precondition((try? Data(contentsOf: live.appendingPathComponent("wanxiang.table.bin"))) == Data("new table".utf8))
+    precondition((try? Data(contentsOf: live.appendingPathComponent("opencc/map.ocd2"))) == Data("new map".utf8))
+    precondition(!fm.fileExists(atPath: built.appendingPathComponent("wanxiang.table.bin").path))
+    print("Setup: the first dictionary builds while macOS asks; 小飞鼠 is selected only once it is built passed")
+  }
+
   private static func switchLine() async {
     let lifecycle = AppLifecycle.shared
     let setup = InputMethodSetup.shared
@@ -448,7 +563,7 @@ enum SetupProperties {
       watched = setup
       let state: @MainActor () -> InputMethodSetup.State = { !installed ? .notInstalled : on ? .ready : .installedDisabled }
       let begin: @MainActor (InputMethodSetup) -> Task<Void, Never>? = { setup in
-        setup.start(retry: true, state: state, prepare: { url }, dictionary: { _ in installed = true }, enable: { _, sent in
+        setup.start(retry: true, state: state, prepare: { installed = true; return url }, dictionary: { _ in }, enable: { _, sent in
           visible = true
           if on { return .enabled }
           sent()

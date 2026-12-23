@@ -763,6 +763,23 @@ enum LoginItemChecks {
     service.status = .on
     precondition(item.follow(dictation: false) == .on && service.calls == ["register", "register", "unregister"])
 
+    // FI-2: turned on in the guide, it waits for the guide to close, so macOS's 登录项已添加 notice
+    // doesn't come with the microphone question. Off, and on outside the guide, apply at once.
+    func targets(_ states: [(dictation: Bool, guideOpen: Bool)]) -> [Bool] {
+      var applied: [Bool] = []
+      for state in states {
+        if let target = LoginItem.target(dictation: state.dictation, guideOpen: state.guideOpen), target != applied.last {
+          applied.append(target)
+        }
+      }
+      return applied
+    }
+    precondition(targets([(false, true), (true, true), (true, true), (true, false)]) == [false, true], "Registered at 完成")
+    precondition(targets([(false, true), (true, true)]) == [false], "Not while the guide asks for the microphone")
+    precondition(targets([(true, true), (false, true)]) == [false], "Off applies in the guide too")
+    precondition(targets([(false, false), (true, false)]) == [false, true], "On in the settings applies at once")
+    precondition(targets([(true, false)]) == [true], "A launch with dictation on follows it")
+
     // A failed registration is retried at the next launch.
     let failing = FakeService()
     failing.failRegister = true

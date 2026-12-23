@@ -270,6 +270,8 @@ final class DictationCoordinator: ObservableObject {
     let prep: IMKPrepareResult
     let recordID: UUID
     let alreadyCopied: Bool
+    // The input source the dictation started from; `prep` may be the automatic retry's.
+    var startedFrom = ""
   }
   // Only the current draft card can own a retry. Error cards never can.
   var fallback: (id: UUID, retry: Draft?)?
@@ -1151,7 +1153,10 @@ final class DictationCoordinator: ObservableObject {
         self.didDeliver(text, receipt: res.reason)
       } else {
         self.recordFallback(res.reason, retry: true)
-        self.presentDraft(ctx, reason: res.reason)
+        // The replacement card judges the failure the same way as the first one.
+        self.presentDraft(ctx, reason: res.reason,
+                          retryHint: self.borrowedSourceHint(reason: res.reason, detail: res.reasonDetail,
+                                                             startedFrom: ctx.startedFrom))
       }
     }
   }
@@ -1234,17 +1239,18 @@ final class DictationCoordinator: ObservableObject {
       )
       : nil
 
-    let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
+    let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied,
+                      startedFrom: startedFrom.isEmpty ? prep.previousInputSource : startedFrom)
     presentDraft(draft, reason: reason, hint: fnHint,
-                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail,
-                                               startedFrom: startedFrom.isEmpty ? prep.previousInputSource : startedFrom),
+                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail, startedFrom: draft.startedFrom),
                  retriesRecognition: recording != nil)
   }
 
-  /// macOS often hands 小飞鼠 the field only after a click when dictation switched to it from
-  /// another input source. A retry prepares again and writes into the field focused then, in the
-  /// same app, so say how to get there. `startedFrom` is the input source of the dictation's own
-  /// prepare: the automatic retry prepares again on 小飞鼠 and would hide where it started.
+  /// When dictation switched to 小飞鼠 from another input source, macOS sometimes never leaves it
+  /// the field. A click in the same app doesn't hand it over (measured 0/12); leaving the window or
+  /// app and returning does (12/12). A retry writes into the field 小飞鼠 holds then. `startedFrom`
+  /// is the input source of the dictation's own prepare: the automatic retry prepares again on
+  /// 小飞鼠 and would hide where it started.
   private func borrowedSourceHint(reason: String, detail: String?, startedFrom source: String) -> String? {
     let noField = reason == "no_client"
       || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
