@@ -1103,7 +1103,7 @@ unrelated:
     var current = AppSettings()
     current.persistHistoryToDisk = false
     current.keepUnconfirmedTranscript = true
-    current.switchBackAfterDictation = true
+    current.switchBackAfterDictation = false
     precondition(store.saveSettings(current))
     let preview = try manager.previewBackup(from: archive, current: current)
     precondition(preview.hasAppSettings)
@@ -1130,11 +1130,11 @@ unrelated:
     // V2-D4-3: a backup never carries consent to send the text before the cursor.
     precondition(!restored.allowCursorContext)
     precondition(!restored.persistHistoryToDisk)
-    // Both stay as set on this Mac; a missing value reads as the default, off.
-    precondition(restored.keepUnconfirmedTranscript && restored.switchBackAfterDictation)
+    // Both stay as set on this Mac, also against the default; a missing value reads as the default.
+    precondition(restored.keepUnconfirmedTranscript && !restored.switchBackAfterDictation)
     let migrated = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
     precondition(!migrated.keepUnconfirmedTranscript && !AppSettings().keepUnconfirmedTranscript)
-    precondition(!migrated.switchBackAfterDictation && !AppSettings().switchBackAfterDictation)
+    precondition(migrated.switchBackAfterDictation && AppSettings().switchBackAfterDictation)
     precondition(restored.doubaoEndpoint == imported.doubaoEndpoint && (try? Data(contentsOf: identity)) == device)
     let legacy = home.appendingPathComponent("legacy.zip")
     let oldIdentity = check.appendingPathComponent("rime/installation.yaml")

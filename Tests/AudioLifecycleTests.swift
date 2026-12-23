@@ -1075,7 +1075,7 @@ enum AudioLifecycleTests {
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
     let abc = "com.apple.keylayout.ABC", hans = "app.momonga.inputmethod.Momonga.Hans"
-    precondition(!AppSettings().switchBackAfterDictation)
+    precondition(AppSettings().switchBackAfterDictation)
     let menuHint = DictationCoordinator.noClientHint
     // One line on the card in Chinese, so the button's name isn't broken.
     precondition(menuHint == L("在菜单栏再选一次小飞鼠，点回输入框，按「重新填入」。",

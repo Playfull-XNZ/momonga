@@ -371,8 +371,8 @@ struct AppSettings: Codable, Equatable {
   /// Shows the text for a moment after an insertion the editor didn't confirm. Replaces
   /// keepTranscriptAfterSwitch, which also kept it after dictating from another input source.
   var keepUnconfirmedTranscript: Bool = false
-  /// Off: 小飞鼠 stays selected after dictating from another input source.
-  var switchBackAfterDictation: Bool = false
+  /// On by default: the borrowed source goes back after dictating. Off: 小飞鼠 stays selected.
+  var switchBackAfterDictation: Bool = true
   var hudScreenPlacement: HUDScreenPlacement = .mouseScreen
 
   // ASR Settings
