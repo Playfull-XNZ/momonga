@@ -610,7 +610,9 @@ extension SquirrelInputController {
     defer { TextBeforeCursor.shared = saved }
     TextBeforeCursor.shared = TextBeforeCursor()
     /// The filter's time on the last key it chose on (not sitting out), by its own clock: any key,
-    /// also before the text is read. A key slower than `slow` ms makes the model sit out.
+    /// also before the text is read, but not one where the menu had nothing to choose from (a word
+    /// for the whole input, no sentence), which never reaches the model. A key slower than `slow` ms
+    /// makes the model sit out.
     var last = 0.0, slow = 50.0
     /// The filter's report on this key, split at its spaces; empty when the filter didn't choose.
     func type(_ c: SquirrelInputController, _ letter: Character) -> [String: String] {
@@ -625,7 +627,7 @@ extension SquirrelInputController {
       }
       if fields["resting"] != nil {
         precondition(last > slow, "The model sat out after a key that took it \(last) ms")
-      } else if let ms = fields["ms"].flatMap(Double.init) {
+      } else if fields["word"] == nil, fields["choice"] == nil, let ms = fields["ms"].flatMap(Double.init) {
         last = ms
       }
       return fields
