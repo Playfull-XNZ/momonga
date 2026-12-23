@@ -31,6 +31,11 @@ final class TextBeforeCursor {
   /// Counted across instances, so a replaced instance never repeats a version.
   private(set) var version: UInt64 = 0
   nonisolated(unsafe) private static var versions: UInt64 = 0
+  /// The text as 长句增强's language model reads it, with 繁体 in 简体 (SimplifiedText), made after
+  /// each change instead of on the key path. `of` is the version of `text` it was made from. A copy
+  /// that differs has a version of its own, so it reaches Rime even after the text as it was did.
+  private var model: (of: UInt64, version: UInt64, text: String) = (0, 0, "")
+  private var simplifying = false
   private weak var owner: SquirrelInputController?
   /// Cleared for the rest of the field's time when the app gives no answer, a wrong one or a slow one.
   private var readable = true
@@ -202,6 +207,13 @@ final class TextBeforeCursor {
     return (version, text)
   }
 
+  /// The same for 长句增强's language model: with 繁体 in 简体 once that copy is made, and the text
+  /// as it is until then. Nothing is converted here, since the controller asks inside a key.
+  func forModel(for owner: SquirrelInputController) -> (version: UInt64, text: String) {
+    let (version, text) = current(for: owner)
+    return version != 0 && model.of == version ? (model.version, model.text) : (version, text)
+  }
+
   // MARK: Internals
 
   /// Our own memory goes stale after a minute without typing. Text the app gave is read again instead.
@@ -233,6 +245,22 @@ final class TextBeforeCursor {
   private func bump() {
     Self.versions &+= 1
     version = Self.versions
+    // The model's copy waits until this key, commit or read is over.
+    guard !simplifying else { return }
+    simplifying = true
+    DispatchQueue.main.async { [weak self] in self?.simplify() }
+  }
+
+  private func simplify() {
+    simplifying = false
+    guard model.of != version else { return }
+    let simple = SimplifiedText.of(text)
+    var own = version
+    if simple != text {
+      Self.versions &+= 1
+      own = Self.versions
+    }
+    model = (version, own, simple)
   }
 
   private func forget() {

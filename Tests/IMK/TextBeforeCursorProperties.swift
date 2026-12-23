@@ -408,6 +408,71 @@ extension SquirrelInputController {
     precondition(real > 50 && own > 50, "real \(real) own \(own)")
     print("Text before cursor random: \(checks) checks, \(real) real and \(own) own, always a true end of the field")
   }
+
+  /// The language model reads the text before the cursor with 繁体 in 简体. Every text without
+  /// 繁体 stays exactly as it is, and nothing is converted inside a key (V2-N3-22).
+  static func checkSimplifiedContext() {
+    func same(_ text: String) {
+      let simple = SimplifiedText.of(text)
+      precondition(Array(simple.utf16) == Array(text.utf16), "\(text.debugDescription) became \(simple.debugDescription)")
+    }
+    func changes(_ text: String, to expected: String) {
+      let simple = SimplifiedText.of(text)
+      precondition(simple == expected, "\(text.debugDescription) became \(simple.debugDescription), not \(expected.debugDescription)")
+    }
+    // 简体, also where the system's Hant-Hans alone changes what 简体 writes too.
+    same("这个问题我们明天再谈。")
+    same("俱乐部在大阪，显著，乾隆，慰藉，瞭望，宫商角徵羽，姊妹，摔跤，於先生")
+    same("Hello, world 123")
+    same("")
+    changes("這個問題我們明天再談。", to: "这个问题我们明天再谈。")
+    changes("他說要先瞭解，別找藉口。", to: "他说要先了解，别找借口。")
+    // Mixed: the 繁体 in 简体, the rest as it is, 俱乐部 too. 乾 changes only beside other 繁体.
+    changes("他說：我在臺灣参加了俱乐部，乾淨。OK", to: "他说：我在台湾参加了俱乐部，干净。OK")
+    // Japanese and Korean keep their kanji and hanja. The middle dot of 繁体 names is no kana.
+    same("日本語を話します。東京の電車")
+    same("ｶﾀｶﾅで會話")
+    same("한국어와 漢字")
+    changes("約翰・史密斯說", to: "约翰・史密斯说")
+    // Emoji stay whole, alone and between 繁体.
+    same("👩‍👩‍👧 🇨🇳 ☺️ 👍🏽 好的")
+    changes("👩‍👩‍👧說🇨🇳☺️話👍🏽", to: "👩‍👩‍👧说🇨🇳☺️话👍🏽")
+    // Half characters where the text was cut stay as they are, also half a surrogate pair.
+    changes("\u{301}說話", to: "\u{301}说话")
+    changes("🇳說", to: "🇳说")
+    changes("\u{200D}👧說", to: "\u{200D}👧说")
+    changes("說👩\u{200D}", to: "说👩\u{200D}")
+    precondition(SimplifiedText.of(String(utf16CodeUnits: [0xDC00, 0x8AAA, 0x8A71], count: 3)).hasSuffix("说话"))
+    same(String(utf16CodeUnits: [0xDC00, 0x8BF4, 0x8BDD], count: 3))
+
+    let saved = TextBeforeCursor.shared
+    defer { TextBeforeCursor.shared = saved }
+    TextBeforeCursor.shared = TextBeforeCursor()
+    context.quiet = 0.01
+    let d = FakeDocument("", readable: false)
+    let c = open(d)
+    defer { c.deactivateServer(d.field) }
+    settle()
+    // 简体 keeps its version, so Rime gets nothing new once the copy is made.
+    context.inserted(c, text: "好的", intact: true)
+    let simple = context.forModel(for: c)
+    settle()
+    precondition(context.forModel(for: c) == simple && simple.text == "好的")
+    // Inside the next key the model gets the text as it is. Once the copy is made, it has a
+    // version of its own, and dictation and the app still have the 繁体.
+    context.inserted(c, text: "後來他說", intact: true)
+    let plain = context.forModel(for: c)
+    precondition(plain.text == "好的後來他說" && plain.version == context.current(for: c).version)
+    settle()
+    let copy = context.forModel(for: c)
+    precondition(copy.text == "好的后来他说" && copy.version != plain.version)
+    precondition(c.kept == "好的後來他說" && c.textBeforeCursor == "好的後來他說")
+    // At the limit the copy is as long as the text.
+    context.inserted(c, text: String(repeating: "後來", count: 100), intact: true)
+    settle()
+    precondition(c.kept.count == TextBeforeCursor.limit && context.forModel(for: c).text == String(repeating: "后来", count: 75))
+    print("Text before cursor in 简体 for the language model: 繁体 converted after the key, everything else as it is")
+  }
 }
 
 extension SquirrelInputController {
@@ -502,6 +567,49 @@ extension SquirrelInputController {
     let none = tokens(after: ""), some = tokens(after: "我们说好了明天")
     print("Language model through the input method: \(some) tokens of context after 我们说好了明天, \(none) without")
     precondition(none == 1 && some == 8)
+  }
+
+  /// With Wanxiang: Rime gets the text before the cursor with 繁体 in 简体 before the first letter,
+  /// while dictation and the app keep the 繁体. 简体 and Japanese go as they are (V2-N3-22).
+  @MainActor static func checkTraditionalContext(_ panel: SquirrelPanel) {
+    let saved = TextBeforeCursor.shared
+    defer { TextBeforeCursor.shared = saved }
+    TextBeforeCursor.shared = TextBeforeCursor()
+    let context = TextBeforeCursor.shared!
+    let doc = FakeDocument("他說：這個問題我們明天再談，")
+    let c = make(doc.field)
+    defer { c.deactivateServer(doc.field) }
+    c.activateServer(doc.field)
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    func property() -> String {
+      var buffer = [CChar](repeating: 0, count: 2048)
+      return sharedRimeAPI.get_property(c.session, "lm_rerank_context", &buffer, buffer.count) ? String(cString: buffer) : ""
+    }
+    func firstLetter(_ expected: String) {
+      precondition(c.key("n"))
+      precondition(property() == expected, "Rime has \(property()) instead of \(expected)")
+      precondition(c.key("\u{1b}", code: UInt16(kVK_Escape)) && !c.hasActiveComposition)
+    }
+    func pause() { RunLoop.main.run(until: Date().addingTimeInterval(0.07)) }
+    pause()
+    firstLetter("他说：这个问题我们明天再谈，")
+    precondition(c.schemaId == "wanxiang")
+    precondition(context.current(for: c).text == "他說：這個問題我們明天再談，" && c.textBeforeCursor == "他說：這個問題我們明天再談，")
+    for text in ["这个问题我们明天再谈，俱乐部在大阪，", "日本語を話します。"] {
+      doc.left = text; doc.sync(); context.clicked()
+      pause()
+      firstLetter(text)
+    }
+    // A key right after a commit gets the text as it is, since nothing converts inside a key.
+    // The next composition gets the copy.
+    doc.left = "好的"; doc.sync(); context.clicked()
+    pause()
+    doc.left += "後來"; doc.sync()
+    context.inserted(c, text: "後來", intact: true)
+    firstLetter("好的後來")
+    pause()
+    firstLetter("好的后来")
+    print("Text before cursor for Wanxiang: 繁体 reaches Rime in 简体, dictation keeps it")
   }
 }
 

@@ -369,6 +369,7 @@ extension SquirrelInputController {
     }
     measureTypingRecord(panel, scheme: scheme)
     measureTextBeforeCursor(panel, scheme: scheme)
+    if scheme != "momonga_ice" { checkTraditionalContext(panel) }
     if scheme == "with-model", FileManager.default.fileExists(atPath: SquirrelApp.userDir.appendingPathComponent("lm_rerank/gpt2.gguf").path) {
       checkLanguageModelContext(panel)
     }

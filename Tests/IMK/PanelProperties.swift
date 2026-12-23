@@ -118,6 +118,7 @@ extension SquirrelApp {
     SquirrelInputController.checkTypingRecordRandom(panel)
     SquirrelInputController.checkTextBeforeCursor(panel)
     SquirrelInputController.checkTextBeforeCursorRandom(panel)
+    SquirrelInputController.checkSimplifiedContext()
     SquirrelInputController.checkDictationCorrections(panel)
     app.checkMaintenance(panel)
     app.checkStartup()

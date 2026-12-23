@@ -863,10 +863,11 @@ private extension SquirrelInputController {
   }
 
   /// Hand Rime the text before the cursor before the first letter of a composition reaches it,
-  /// from the value at hand, never asking the client. Only Wanxiang's reranker reads it.
+  /// from the value at hand, never asking the client, with 繁体 in 简体 for the language model
+  /// (SimplifiedText). Only Wanxiang's reranker reads it.
   func applyTextBeforeCursor() {
     guard let context = TextBeforeCursor.shared, session != 0 else { return }
-    let (version, text) = context.current(for: self)
+    let (version, text) = context.forModel(for: self)
     guard version != appliedContext, !hasNonEmptyRimeInput else { return }
     appliedContext = version
     DeveloperLog.log("context", "\(context.source.rawValue), \(text.count) characters")
