@@ -69,6 +69,7 @@ The following source snapshots contain the original schemes, configuration and d
 - Luna Pinyin and Terra Pinyin credit [CC-CEDICT](https://cc-cedict.org/wiki/), maintained by its contributors and published by MDBG. The Terra dictionary names [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) for that reference. Luna also credits Android Pinyin, Chewing, 三拼簡繁詞庫, OpenCC and 萌典.
 - The Stroke dictionary credits the [CNS11643 database](https://www.cns11643.gov.tw/), 北大中文論壇 and 超級筆畫. The distributed file retains the contributors' attribution.
 - All 28 conversion files in `SharedSupport/opencc` match the Rime dependency archive byte for byte. [OpenCC source data](https://github.com/BYVoid/OpenCC/tree/556ed22496d650bd0b13b6c163be9814637970ae/data) and its [Apache-2.0 license](licenses/OpenCC.txt) accompany the source references above.
+- [SimplifiedText.swift](MomongaIME/sources/SimplifiedText.swift) holds a 繁→简 character table taken from OpenCC 1.1.9's `TSCharacters` and `STCharacters` as librime ships them: the characters that are never 简体, each with the first 简体 character `TSCharacters` gives. Apache-2.0, as above.
 
 ## Optional downloads
 

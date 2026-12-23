@@ -420,15 +420,19 @@ extension SquirrelInputController {
       let simple = SimplifiedText.of(text)
       precondition(simple == expected, "\(text.debugDescription) became \(simple.debugDescription), not \(expected.debugDescription)")
     }
-    // 简体, also where the system's Hant-Hans alone changes what 简体 writes too.
+    // 简体, also where the system's Hant-Hans or OpenCC's tables would change what 简体 writes too.
     same("这个问题我们明天再谈。")
     same("俱乐部在大阪，显著，乾隆，慰藉，瞭望，宫商角徵羽，姊妹，摔跤，於先生")
+    same("哪吒闹海，巡察，份子，砂金，像片，沈沈，毕昇，剃发，束脩，赵孟頫，雨濛濛")
     same("Hello, world 123")
     same("")
     changes("這個問題我們明天再談。", to: "这个问题我们明天再谈。")
-    changes("他說要先瞭解，別找藉口。", to: "他说要先了解，别找借口。")
-    // Mixed: the 繁体 in 简体, the rest as it is, 俱乐部 too. 乾 changes only beside other 繁体.
-    changes("他說：我在臺灣参加了俱乐部，乾淨。OK", to: "他说：我在台湾参加了俱乐部，干净。OK")
+    // Mixed: only the characters that are never 简体 change; 俱乐部, 瞭, 藉 and 乾 stay, also beside 繁体.
+    changes("他說要先瞭解，別找藉口。", to: "他说要先瞭解，别找藉口。")
+    changes("他說：我在臺灣参加了俱乐部，乾淨。OK", to: "他说：我在台湾参加了俱乐部，乾净。OK")
+    // 万象 writes 車 and 東 in descriptions of character shapes: alone they stay, beside 繁体 they change.
+    same("两个車，東京")
+    changes("我們的車在東京", to: "我们的车在东京")
     // Japanese and Korean keep their kanji and hanja. The middle dot of 繁体 names is no kana.
     same("日本語を話します。東京の電車")
     same("ｶﾀｶﾅで會話")
@@ -472,6 +476,22 @@ extension SquirrelInputController {
     settle()
     precondition(c.kept.count == TextBeforeCursor.limit && context.forModel(for: c).text == String(repeating: "后来", count: 75))
     print("Text before cursor in 简体 for the language model: 繁体 converted after the key, everything else as it is")
+  }
+
+  /// With Wanxiang: every word of its dictionary jichu is 简体, so the model's copy of the text before
+  /// the cursor keeps each as it is (V2-N3-22).
+  static func checkSimplifiedDictionary() {
+    let file = SquirrelApp.userDir.appendingPathComponent("dicts/jichu.dict.yaml")
+    guard let text = try? String(contentsOf: file, encoding: .utf8) else { preconditionFailure("No \(file.path)") }
+    var words = 0, changed: [String] = [], body = false
+    for line in text.split(separator: "\n") {
+      if !body { body = line.hasPrefix("..."); continue }
+      guard !line.hasPrefix("#"), let word = line.split(separator: "\t", maxSplits: 1).first else { continue }
+      words += 1
+      if SimplifiedText.of(String(word)) != word { changed.append(String(word)) }
+    }
+    precondition(words > 1_000_000 && changed.isEmpty, "\(changed.count) of \(words) words of jichu change: \(changed.prefix(20))")
+    print("Text before cursor in 简体: none of \(words) words of Wanxiang's jichu changes")
   }
 }
 
