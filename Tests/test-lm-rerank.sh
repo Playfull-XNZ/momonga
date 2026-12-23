@@ -199,7 +199,7 @@ expect "After picking 政策" "$(first 4)" 实施很重要
 [[ "$(sed -n 4p <<< "$picking" | cut -f3)" == *" ctx=1 picked=2 "* && "$alone" != 实施很重要 ]] ||
   { printf 'The picked text made no difference:\n%s\n' "$picking" >&2; exit 1; }
 echo "Context: none, the last 50 characters, none; 实施很重要 after a picked 政策, $alone alone"
-# V2-N3-13: the model reads what was picked as the dictionary gave it, before 繁体字 changes it. In
+# V2-N3-13: the model reads what was picked with 繁体字's conversion undone, as 简体. In
 # 通繁 the menu shows 新聞時事很重要 for "xin wen shi shi hen zhong yao". With 新聞 picked, 時事很重要
 # stays first, as after a simplified 新闻; read as 新聞, the rest went back to 事實很重要.
 root traditional "$model"
@@ -215,6 +215,24 @@ expect "通繁, after picking 新聞" "$(sed -n 2p <<< "$traditional" | cut -f2 
 [[ "$(sed -n 2p <<< "$traditional" | cut -f3)" == *" picked=2 "* ]] ||
   { printf 'Nothing picked:\n%s\n' "$traditional" >&2; exit 1; }
 echo "通繁: 時事很重要 after a picked 新聞, as in the whole sentence"
+# Only 繁体字's conversion is undone: an emoji, which librime's simplifier also puts in a shadow of
+# the word, is read as it was committed. 📰 for 新闻 is one character, not two.
+root emoji "$model"
+mkdir -p "$work/emoji/user/opencc"
+printf '新闻\t新闻 📰\n' > "$work/emoji/user/opencc/emoji.txt"
+cat > "$work/emoji/user/opencc/emoji.json" <<'JSON'
+{"name": "emoji", "segmentation": {"type": "mmseg", "dict": {"type": "text", "file": "emoji.txt"}},
+ "conversion_chain": [{"dict": {"type": "text", "file": "emoji.txt"}}]}
+JSON
+cat >> "$work/emoji/user/lmtest.custom.yaml" <<'YAML'
+  switches/@next: {name: emoji, reset: 1}
+  engine/filters/@next: simplifier@emoji
+  emoji: {opencc_config: emoji.json, option_name: emoji}
+YAML
+emoji="$(LM_RERANK_BUDGET_MS=100000 probe emoji 'xinwenshishihenzhongyao#📰' =)"
+[[ "$(sed -n 2p <<< "$emoji" | cut -f3)" == *" picked=1 "* ]] ||
+  { printf 'The emoji was read as another text:\n%s\n' "$emoji" >&2; exit 1; }
+echo "Emoji: a picked 📰 is read as 📰, not as the 新闻 under it"
 
 # In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
 # then the model's choice comes. A new session finds the model still there.

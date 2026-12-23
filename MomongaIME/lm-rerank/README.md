@@ -18,7 +18,7 @@ librime's public API is `rime_api.h`. Like librime's own plugins, this one is co
 | `ScriptSyllabifier::IsCorrection`, declared only in `script_translator.cc` (the plugin declares it again), and the class names `rime::Sentence` and `rime::ScriptSyllabifier`, compared with `typeid` | whether librime's sentence is a guess of 拼音容错 | another name: the model never moves anything; another signature: the plugin doesn't load |
 | `Dictionary`, `Prism`, `SyllableGraph`, `Syllabifier` (`rime/dict/dictionary.h`, `rime/algo/syllabifier.h`) | the syllables of librime's sentence (`Decode`) and the dictionary's words over the typed keys (`BuildSyllableGraph`, `Lookup`) | written sentences spelled otherwise or not at all |
 | `Projection` (`rime/algo/algebra.h`) | the written sentence's comment, as `script_translator` formats it | another comment |
-| `Candidate::GetGenuineCandidate` | the picked text before 繁体字 and other filters change it | the model reads converted text |
+| `ShadowCandidate`, `UniquifiedCandidate` (`rime/candidate.h`) | the picked text before 繁体字 converts it: librime's simplifier puts Han characters in place of Han characters in a shadow of the candidate | the model reads converted text |
 
 `rime/dict/dictionary.h` includes `string_table.h`, which includes `marisa.h`. The build writes a stand-in that only names marisa's three classes: they appear only in `string_table.h`, as members of `StringTable` and `StringTableBuilder`, and other librime types hold those only through `the<>`, a pointer, so no type the plugin uses has marisa's inside; the plugin has no symbol of either class, and stand-ins of other sizes and kinds give the same bytes. The build script checks the first part again on every build.
 

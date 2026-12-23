@@ -65,8 +65,8 @@
 // Context: the session property lm_rerank_context, the text before the cursor ("-" or nothing:
 // none), of which the model reads the last 50 characters. A new value runs on a background thread
 // as soon as it is set, before the first letter when the input method sets it early enough. What was
-// already picked in this composition (its last 50 characters, as the dictionary gave them, before
-// 繁体字 changes them) starts every sentence, so a pick needs no new context.
+// already picked in this composition (its last 50 characters, as committed but with 繁体字's
+// conversion undone; an emoji stays) starts every sentence, so a pick needs no new context.
 //
 // Schema options: lm_rerank/model, the model file (relative paths are in the user folder; default
 // lm_rerank/gpt2.gguf); lm_rerank/sentences, how many the second translator makes (default 15; 0:
@@ -862,14 +862,29 @@ class LmRerankFilter : public rime::Filter {
     return state().model;
   }
 
-  // What was already picked in this composition, before this segment, as the dictionary gave it:
-  // the filters after this one (繁体字 and others) don't change what the model reads.
+  // What was already picked in this composition, before this segment, as it was committed but in
+  // 简体: 繁体字's conversion is undone, other filters' changes (an emoji, a replacement) stay.
   string Picked() const {
     string text;
     for (const auto& segment : engine_->context()->composition())
       if (segment.end <= start_ && segment.status >= rime::Segment::kSelected)
-        if (auto c = segment.GetSelectedCandidate()) text += rime::Candidate::GetGenuineCandidate(c)->text();
+        if (auto c = segment.GetSelectedCandidate()) text += Unconverted(c)->text();
     return text;
+  }
+
+  // The candidate under librime's simplifier as it converts to 繁体: it puts its text in a shadow of
+  // the candidate it converts, with Han characters in the place of Han characters. Its other uses
+  // (emoji) and other filters' shadows change more, and stay.
+  static rime::an<rime::Candidate> Unconverted(rime::an<rime::Candidate> c) {
+    if (auto unique = rime::As<rime::UniquifiedCandidate>(c)) c = unique->items().front();
+    while (auto shadow = rime::As<rime::ShadowCandidate>(c)) {
+      u32string text = decode(shadow->text()), inner = decode(shadow->item()->text());
+      if (text.size() != inner.size()) break;
+      for (size_t i = 0; i < text.size(); i++)
+        if (text[i] != inner[i] && !(is_han(text[i]) && is_han(inner[i]))) return c;
+      c = shadow->item();
+    }
+    return c;
   }
 
   // Only a change, since every change of a property notifies the input method.
