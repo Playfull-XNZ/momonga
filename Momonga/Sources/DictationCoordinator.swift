@@ -1151,7 +1151,7 @@ final class DictationCoordinator: ObservableObject {
       } else {
         self.recordFallback(res.reason, retry: true)
         // The replacement card judges the failure the same way as the first one.
-        self.presentDraft(ctx, reason: res.reason,
+        self.presentDraft(ctx, reason: res.reason, detail: res.reasonDetail,
                           retryHint: Self.noClientHint(reason: res.reason, detail: res.reasonDetail))
       }
     }
@@ -1235,7 +1235,7 @@ final class DictationCoordinator: ObservableObject {
       : nil
 
     let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
-    presentDraft(draft, reason: reason, hint: fnHint,
+    presentDraft(draft, reason: reason, detail: failure?.detail, hint: fnHint,
                  retryHint: Self.noClientHint(reason: reason, detail: failure?.detail),
                  retriesRecognition: recording != nil)
   }
@@ -1256,14 +1256,14 @@ final class DictationCoordinator: ObservableObject {
   }
 
   /// `retryHint` points to 重新填入, so it shows only with that button.
-  private func presentDraft(_ draft: Draft, reason: String, hint: String? = nil, retryHint: String? = nil,
+  private func presentDraft(_ draft: Draft, reason: String, detail: String?, hint: String? = nil, retryHint: String? = nil,
                             retriesRecognition: Bool = false) {
     let prep = draft.prep
     let canRetry = prep.pid == sessionTargetPID && prep.frontApp == sessionTargetBundle
       && canRetryInsert(reason: reason, bundleID: prep.frontApp, pid: prep.pid)
     let id = hud.showFallback(
       text: draft.text,
-      title: Self.draftTitle(reason: reason, copied: draft.alreadyCopied),
+      title: Self.draftTitle(reason: reason, detail: detail, copied: draft.alreadyCopied),
       hint: hint ?? (canRetry && !retriesRecognition ? retryHint : nil),
       canRetryInsert: canRetry && !retriesRecognition,
       retriesRecognition: retriesRecognition,
@@ -1543,6 +1543,8 @@ final class DictationCoordinator: ObservableObject {
     let final: String
     let prep: IMKPrepareResult
     let polishError: String?
+    /// The line that says why polish failed, when it did.
+    var notPolished: String? = nil
     let provider: String
     let polishMode: PolishMode
     let durationMs: Int
@@ -1609,7 +1611,10 @@ final class DictationCoordinator: ObservableObject {
       // An editor can commit a prefix on resign. A best-effort restore
       // does not establish that the original field is now empty.
       let lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
-      finish(switched ? (lostTarget, "workspace_switched")
+      // A field that answered from another app shows for certain that the person moved on.
+      let otherApp = effectiveCommitPrep.ok
+        && (effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle)
+      finish(switched ? (lostTarget, otherApp ? "app_switched" : "workspace_switched")
                       : (effectiveCommitPrep.reason, effectiveCommitPrep.reasonDetail))
       return
     }
@@ -1646,16 +1651,10 @@ final class DictationCoordinator: ObservableObject {
 
     guard !self.abortIfSecure(reason: commitRes.reason) else { return }
     finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-    if commitRes.ok { self.didDeliver(finalText, receipt: commitRes.reason, notPolished: Self.polishFailed(text.polishError)) }
+    if commitRes.ok { self.didDeliver(finalText, receipt: commitRes.reason, notPolished: text.notPolished) }
   }
 
-  /// 智能整理 was wanted and did not happen, so the text that went in is what was recognized.
-  /// A polish stopped on purpose is not a failure.
-  static func polishFailed(_ error: String?) -> Bool {
-    error != nil && error != AIPolishService.cancelled
-  }
-
-  private func didDeliver(_ text: String, receipt: String, notPolished: Bool = false) {
+  private func didDeliver(_ text: String, receipt: String, notPolished: String? = nil) {
     diagnostics?.record(.voiceInserted)
     // The editor did not say whether the text arrived. Nothing shows it is
     // missing, so keep the text one tap away instead of warning.
@@ -1667,7 +1666,7 @@ final class DictationCoordinator: ObservableObject {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
       // Raw text after a failed polish could pass for polished text: one line says so.
-      if notPolished { hud.showNotice(Self.notPolished, seconds: 4, outlasting: true) }
+      if let notPolished { hud.showNotice(notPolished, seconds: 4, outlasting: true) }
       // Why a recording stopped by itself stays for a moment after the text has gone in.
       hud.hide(keepingNotice: true)
     }
@@ -1720,13 +1719,37 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  private static func draftTitle(reason: String, copied: Bool) -> String {
-    switch reason {
-    case "insert_unconfirmed": return L("请先检查输入框，未填入再复制", "Check the field before copying")
-    case "incomplete": return L("识别中断，可复制草稿", "Recognition stopped · Copy draft")
-    case "interrupted": return L("听写被打断，可复制下方文字", "Dictation interrupted · Copy the text below")
-    default: return copied ? L("未能填入，已复制", "Couldn't insert · Copied")
-                           : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
+  /// The card's title names the cause only where the reason makes it certain; a wrong cause is
+  /// worse than none, so anything else keeps the neutral title.
+  static func draftTitle(reason: String, detail: String?, copied: Bool) -> String {
+    switch (reason, detail) {
+    case ("insert_unconfirmed", _):
+      return L("无法确认是否已填入，请检查输入框", "Couldn't confirm the text was inserted. Check the field.")
+    // Sleep, a lock, a closed lid, display sleep or a user switch.
+    case ("interrupted", _):
+      return L("听写因锁屏或睡眠中断，文字未填入", "Dictation stopped for sleep or lock. Text not inserted.")
+    case ("incomplete", "device_disconnected"):
+      return L("麦克风已断开，识别未完成", "Microphone disconnected. Recognition incomplete.")
+    case ("incomplete", "network_lost"):
+      return L("网络中断，识别未完成", "Network connection lost. Recognition incomplete.")
+    case ("incomplete", _):
+      return L("识别中断，可复制草稿", "Recognition stopped · Copy draft")
+    case ("focus_changed", "front_pid_mismatch"), ("focus_changed", "front_bundle_mismatch"),
+         ("focus_changed", "left_app"), ("focus_changed", "expected_pid_mismatch"), ("focus_changed", "app_switched"):
+      return L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")
+    case ("focus_changed", "input_source_changed"):
+      return L("输入法已切换，文字未填入", "The input source changed. Text not inserted.")
+    case ("focus_changed", "focus_lost_key_interrupt"):
+      return L("听写被按键中断，文字未填入", "A key press interrupted dictation. Text not inserted.")
+    case ("non_editable", "no_editable_range"):
+      return L("当前位置无法输入，文字未填入", "This place doesn't take text. Text not inserted.")
+    case ("no_client", _), (_, "activation_timeout"):
+      return L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted.")
+    case ("bridge_timeout", "read_timeout"), ("bridge_timeout", "connect_enoent"), ("bridge_timeout", "connect_econnrefused"):
+      return L("输入法未响应，文字未填入", "The input method didn't respond. Text not inserted.")
+    default:
+      return copied ? L("未能填入，已复制", "Couldn't insert · Copied")
+                    : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
     }
   }
 }

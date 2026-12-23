@@ -62,6 +62,7 @@ enum AudioLifecycleTests {
     secureInputElsewhere()
     await unverifiedDelivery()
     await notPolishedNotice()
+    await draftTitles()
     try await workspaceWithDraft()
     await liveTextFailures()
     await uninterruptedDelivery()
@@ -698,7 +699,7 @@ enum AudioLifecycleTests {
       }
       switch kind {
       case .failed:
-        precondition(vm.state == .notice && vm.notice == DictationCoordinator.notPolished && vm.isPresented,
+        precondition(vm.state == .notice && vm.notice == PolishFailure.noKey.line(service: "OpenAI") && vm.isPresented,
                      "\(vm.state) \(vm.notice ?? "-")")
         // The next dictation takes its place at once.
         let (next, _) = owner.testBeginPreview(nil, inline: false)
@@ -710,10 +711,54 @@ enum AudioLifecycleTests {
         precondition(vm.notice == nil && vm.state != .notice, "\(kind): \(vm.state) \(vm.notice ?? "-")")
       }
     }
-    // What stopped on purpose is not a failure.
-    precondition(DictationCoordinator.polishFailed("请求失败（404）") && !DictationCoordinator.polishFailed(nil)
-                 && !DictationCoordinator.polishFailed(AIPolishService.cancelled))
     print("Voice: raw text after a failed polish says so once, and only then")
+  }
+
+  /// V2.1-PN-3: the card names why the text didn't go in only where the reason makes it certain.
+  @MainActor private static func draftTitles() async {
+    let neutral = L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
+    let expected: [(String, String?, String)] = [
+      ("focus_changed", "app_switched", L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")),
+      ("focus_changed", "front_pid_mismatch", L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")),
+      ("focus_changed", "front_bundle_mismatch", L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")),
+      ("focus_changed", "left_app", L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")),
+      ("focus_changed", "expected_pid_mismatch", L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")),
+      ("focus_changed", "input_source_changed", L("输入法已切换，文字未填入", "The input source changed. Text not inserted.")),
+      ("focus_changed", "focus_lost_key_interrupt", L("听写被按键中断，文字未填入", "A key press interrupted dictation. Text not inserted.")),
+      ("non_editable", "no_editable_range", L("当前位置无法输入，文字未填入", "This place doesn't take text. Text not inserted.")),
+      ("no_client", nil, L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted.")),
+      ("no_client", "no_frontmost_app", L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted.")),
+      ("focus_changed", "activation_timeout", L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted.")),
+      ("bridge_timeout", "read_timeout", L("输入法未响应，文字未填入", "The input method didn't respond. Text not inserted.")),
+      ("bridge_timeout", "connect_enoent", L("输入法未响应，文字未填入", "The input method didn't respond. Text not inserted.")),
+      ("insert_unconfirmed", "workspace_switched", L("无法确认是否已填入，请检查输入框", "Couldn't confirm the text was inserted. Check the field.")),
+      ("interrupted", nil, L("听写因锁屏或睡眠中断，文字未填入", "Dictation stopped for sleep or lock. Text not inserted.")),
+      ("incomplete", "device_disconnected", L("麦克风已断开，识别未完成", "Microphone disconnected. Recognition incomplete.")),
+      ("incomplete", "network_lost", L("网络中断，识别未完成", "Network connection lost. Recognition incomplete.")),
+      ("incomplete", "stream_interrupted", L("识别中断，可复制草稿", "Recognition stopped · Copy draft")),
+      // Not certain: the neutral title.
+      ("focus_changed", "workspace_switched", neutral), ("focus_changed", "session_ended", neutral),
+      ("focus_changed", "client_changed", neutral), ("focus_changed", "web_mark_changed", neutral),
+      ("non_editable", "activation_deadline", neutral), ("bridge_timeout", "socket_init_error", neutral),
+      ("input_busy", nil, neutral), ("invalid_action", "menu_toggle_invalid", neutral),
+    ]
+    for (reason, detail, title) in expected {
+      let got = DictationCoordinator.draftTitle(reason: reason, detail: detail, copied: false)
+      precondition(got == title, "\(reason) \(detail ?? "-"): \(got)")
+    }
+    precondition(DictationCoordinator.draftTitle(reason: "input_busy", detail: nil, copied: true) == L("未能填入，已复制", "Couldn't insert · Copied"))
+    // Another app answering at commit time is a certain switch.
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
+    let prep = IMKPrepareResult.fixture(ok: true, previous: "app.momonga.inputmethod.Momonga.Hans")
+    let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false, changedTarget: true)
+    guard case .fallback(_, _, let title, _, _, _, _) = vm.state,
+          title == L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.") else {
+      preconditionFailure("\(vm.state) \(owner.history.first?.failDetail ?? "-")")
+    }
+    print("Voice: the card names a certain cause and keeps the neutral title otherwise")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {
@@ -791,7 +836,7 @@ enum AudioLifecycleTests {
         preconditionFailure("\(c): \(vm.state)")
       }
       if c.expected == "insert_unconfirmed" {
-        precondition(title == L("请先检查输入框，未填入再复制", "Check the field before copying") && !canRetry, "\(c)")
+        precondition(title == L("无法确认是否已填入，请检查输入框", "Couldn't confirm the text was inserted. Check the field.") && !canRetry, "\(c)")
       } else {
         precondition(canRetry, "\(c): 重新填入 is missing")
       }
@@ -1209,9 +1254,10 @@ enum AudioLifecycleTests {
               let expected = noField && canRetry ? menuHint : nil
               precondition(hint == expected, "\(reason) \(detail ?? "") from \(source), back \(switchBack), retry \(canRetry): \(hint ?? "none")")
               precondition(!retry || reason == "insert_unconfirmed" || canRetry)
-              if reason != "insert_unconfirmed" {
-                precondition(title == L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"))
-              }
+              // A missing field says so; a changed client is not a certain cause.
+              precondition(title == (noField ? L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted.")
+                : reason == "insert_unconfirmed" ? L("无法确认是否已填入，请检查输入框", "Couldn't confirm the text was inserted. Check the field.")
+                : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")), "\(reason) \(detail ?? ""): \(title)")
               guard noField, canRetry, source == abc, !switchBack else { continue }
               // Clicking into a field of the same app, or a source change, leaves the card and its button.
               owner.applicationActivated(prep.pid, active: true)
@@ -1301,7 +1347,7 @@ enum AudioLifecycleTests {
       coordinator.testRejectCopy = true
       let vm = await coordinator.testFinishRecording(prep, asr: Transcript(), activations: [prep.pid], secure: false)
       guard case .fallback(let id, "测试草稿", let title, _, false, _, false) = vm.state else { preconditionFailure() }
-      precondition(title == L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"), "Same-window timeout: \(title)")
+      precondition(title == L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted."), "Same-window timeout: \(title)")
       precondition(vm.isPresented && coordinator.history.first?.failDetail == "activation_timeout")
       precondition(!vm.copyFallback(id: id))
       try? await Task.sleep(for: .milliseconds(350))
@@ -1386,7 +1432,7 @@ enum AudioLifecycleTests {
           guard case .fallback(let id, let draft, let title, _, false, false, false) = vm.state else {
             preconditionFailure("Expected a copyable draft without retry or automatic copy")
           }
-          precondition(title == L("请先检查输入框，未填入再复制", "Check the field before copying"))
+          precondition(title == L("无法确认是否已填入，请检查输入框", "Couldn't confirm the text was inserted. Check the field."))
           precondition(vm.isPresented && draft == text && coordinator.history.count == 1)
           let record = coordinator.history[0]
           precondition(!record.delivered && record.finalText == text && record.failReason == "insert_unconfirmed")

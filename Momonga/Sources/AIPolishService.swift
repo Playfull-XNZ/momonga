@@ -9,12 +9,17 @@ struct AppleIntelligenceStatus: Equatable {
   let summary: String
   let detail: String
   let supportsChinese: Bool
+  /// Why polish cannot use it, when it is unavailable.
+  var failure: PolishFailure? = nil
 }
 
 struct PolishResult {
   let text: String
   let usedLLM: Bool
+  /// The full message the history keeps.
   let error: String?
+  /// Why it failed; nil when it worked, was not wanted, or stopped on purpose.
+  var failure: PolishFailure? = nil
 }
 
 enum AIPolishService {
@@ -147,21 +152,24 @@ enum AIPolishService {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("豆包内置仅支持轻度模式，请切换至其他整理模型。", "Doubao Built-in only supports Light Polish. Choose another Polish model.")
+          error: L("豆包内置仅支持轻度模式，请切换至其他整理模型。", "Doubao Built-in only supports Light Polish. Choose another Polish model."),
+          failure: .doubaoLightOnly
         )
       }
       guard settings.asrProvider == .doubao else {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("当前识别引擎不是豆包语音，无法使用豆包内置整理。", "Doubao Built-in requires Doubao Speech as the Recognition engine.")
+          error: L("当前识别引擎不是豆包语音，无法使用豆包内置整理。", "Doubao Built-in requires Doubao Speech as the Recognition engine."),
+          failure: .doubaoNeedsSpeech
         )
       }
       if !fromDictationASR {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("豆包内置仅在语音转写时生效；重新整理请选择其他模型。", "Doubao Built-in only applies during live dictation. Choose another model to repolish.")
+          error: L("豆包内置仅在语音转写时生效；重新整理请选择其他模型。", "Doubao Built-in only applies during live dictation. Choose another model to repolish."),
+          failure: .doubaoLiveOnly
         )
       }
       // Doubao ASR already applied `enable_ddc: true` during streaming — zero extra latency/cost!
@@ -205,7 +213,8 @@ enum AIPolishService {
         error: L(
           "请先在“设置 › 听写 › AI 整理”中填写 \(settings.llmProvider.displayName) API Key。",
           "Enter your \(settings.llmProvider.displayName) API Key in Settings › Dictation › AI Polish first."
-        )
+        ),
+        failure: .noKey
       )
     }
 
@@ -217,7 +226,8 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在“设置 › 听写 › AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL in Settings › Dictation › AI Polish first.")
+        error: L("请先在“设置 › 听写 › AI 整理”中填写有效的接口地址。", "Enter a valid endpoint URL in Settings › Dictation › AI Polish first."),
+        failure: .noEndpoint
       )
     }
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +235,8 @@ enum AIPolishService {
       return PolishResult(
         text: trimmed,
         usedLLM: false,
-        error: L("请先在“设置 › 听写 › AI 整理”中填写模型名称。", "Enter a model name in Settings › Dictation › AI Polish first.")
+        error: L("请先在“设置 › 听写 › AI 整理”中填写模型名称。", "Enter a model name in Settings › Dictation › AI Polish first."),
+        failure: .noModelName
       )
     }
 
@@ -233,7 +244,7 @@ enum AIPolishService {
     let systemPrompt = authorized.effectiveSystemPrompt(mode: activeMode, frontAppBundleID: frontAppBundleID)
     guard let req = completionRequest(endpoint: serviceEndpoint, settings: settings, model: model,
                                       systemPrompt: withContext(systemPrompt, context), text: trimmed, apiKey: apiKey) else {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"))
+      return PolishResult(text: trimmed, usedLLM: false, error: L("请求编码失败", "Failed to encode request"), failure: .other(nil))
     }
 
     do {
@@ -262,20 +273,22 @@ enum AIPolishService {
       record?.merge("polish", ["ms": Int(Date().timeIntervalSince(started) * 1000), "http_status": status ?? 0,
                                "reply": String(decoding: data.prefix(DeveloperArchive.maxReplyBytes), as: UTF8.self)])
       guard let http = resp as? HTTPURLResponse else {
-        return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"))
+        return PolishResult(text: trimmed, usedLLM: false, error: L("服务响应异常", "Invalid server response"), failure: .other(nil))
       }
       guard (200...299).contains(http.statusCode) else {
         if let detail = extractAPIErrorMessage(from: data) {
           return PolishResult(
             text: trimmed,
             usedLLM: false,
-            error: L("请求失败（\(http.statusCode)）：\(detail)", "Request failed (\(http.statusCode)): \(detail)")
+            error: L("请求失败（\(http.statusCode)）：\(detail)", "Request failed (\(http.statusCode)): \(detail)"),
+            failure: .http(http.statusCode, body: data)
           )
         }
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("请求失败（\(http.statusCode)）", "Request failed (\(http.statusCode))")
+          error: L("请求失败（\(http.statusCode)）", "Request failed (\(http.statusCode))"),
+          failure: .http(http.statusCode, body: data)
         )
       }
       guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -287,7 +300,7 @@ enum AIPolishService {
     } catch is CancellationError {
       return PolishResult(text: trimmed, usedLLM: false, error: cancelled)
     } catch {
-      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
+      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription, failure: .transport(error))
     }
   }
 
@@ -352,7 +365,7 @@ enum AIPolishService {
 
   private enum OAuthStreamOutcome: Sendable {
     case completed(text: String)
-    case failed(message: String)
+    case failed(message: String, failure: PolishFailure)
     case incomplete
   }
 
@@ -370,7 +383,7 @@ enum AIPolishService {
     let turnsThinkingOff = !thinkingOff(provider: .openai, model: effectiveModel).isEmpty
 
     guard let service = ServiceEndpoint("https://api.openai.com/v1/responses") else {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"))
+      return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"), failure: .other(nil))
     }
     let endpoint = service.url
 
@@ -416,7 +429,7 @@ enum AIPolishService {
           try await transport.session.bytes(for: buildRequest(token: token))
         }
         guard let http = resp as? HTTPURLResponse else {
-          return .failed(message: L("无效响应", "Invalid response"))
+          return .failed(message: L("无效响应", "Invalid response"), failure: .other(nil))
         }
         guard (200...299).contains(http.statusCode) else {
           var errData = Data()
@@ -425,10 +438,12 @@ enum AIPolishService {
             errData.append(byte)
             if errData.count >= 4096 { break }
           }
+          // A 401 that remains after the token was renewed means the sign-in no longer works.
+          let failure: PolishFailure = http.statusCode == 401 ? .signIn : .http(http.statusCode, body: errData)
           if let detail = extractAPIErrorMessage(from: errData) {
-            return .failed(message: L("ChatGPT 请求失败（\(http.statusCode)）：\(detail)", "ChatGPT request failed (\(http.statusCode)): \(detail)"))
+            return .failed(message: L("ChatGPT 请求失败（\(http.statusCode)）：\(detail)", "ChatGPT request failed (\(http.statusCode)): \(detail)"), failure: failure)
           }
-          return .failed(message: L("ChatGPT 请求失败（\(http.statusCode)）", "ChatGPT request failed (\(http.statusCode))"))
+          return .failed(message: L("ChatGPT 请求失败（\(http.statusCode)）", "ChatGPT request failed (\(http.statusCode))"), failure: failure)
         }
 
         var stream = ResponseStream()
@@ -439,7 +454,7 @@ enum AIPolishService {
         }
         guard let rawOut = stream.completedText else {
           if let errMsg = stream.errorMessage, !errMsg.isEmpty {
-            return .failed(message: L("ChatGPT 整理失败：\(errMsg)", "ChatGPT polish failed: \(errMsg)"))
+            return .failed(message: L("ChatGPT 整理失败：\(errMsg)", "ChatGPT polish failed: \(errMsg)"), failure: .other(nil))
           }
           return .incomplete
         }
@@ -450,8 +465,8 @@ enum AIPolishService {
       record?.merge("polish", ["ms": Int(Date().timeIntervalSince(started) * 1000), "reply": "\(outcome)"])
       guard await OpenAIOAuthManager.shared.sessionGeneration == generation else { throw CancellationError() }
       switch outcome {
-      case .failed(let message):
-        return PolishResult(text: trimmed, usedLLM: false, error: message)
+      case .failed(let message, let failure):
+        return PolishResult(text: trimmed, usedLLM: false, error: message, failure: failure)
       case .incomplete:
         return incompleteResult(trimmed)
       case .completed(let rawOut):
@@ -460,7 +475,8 @@ enum AIPolishService {
     } catch is CancellationError {
       return PolishResult(text: trimmed, usedLLM: false, error: cancelled)
     } catch {
-      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
+      return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription,
+                          failure: (error as NSError).domain == "OpenAIOAuth" ? .signIn : .transport(error))
     }
   }
 
@@ -471,7 +487,8 @@ enum AIPolishService {
   }
 
   static func incompleteResult(_ original: String) -> PolishResult {
-    PolishResult(text: original, usedLLM: false, error: L("整理未完成，已保留识别原文。", "Polish was incomplete. Kept the original transcript."))
+    PolishResult(text: original, usedLLM: false, error: L("整理未完成，已保留识别原文。", "Polish was incomplete. Kept the original transcript."),
+                 failure: .incomplete)
   }
 
   static func completedChatText(_ object: [String: Any]) -> String? {
@@ -574,7 +591,8 @@ enum AIPolishService {
           canOpenSettings: true,
           summary: L("未开启", "Not Enabled"),
           detail: L("请在“系统设置”›“Apple 智能与 Siri”中启用。", "Enable in System Settings › Apple Intelligence & Siri."),
-          supportsChinese: supportsZh
+          supportsChinese: supportsZh,
+          failure: .appleOff
         )
       case .unavailable(.modelNotReady):
         return AppleIntelligenceStatus(
@@ -582,7 +600,8 @@ enum AIPolishService {
           canOpenSettings: true,
           summary: L("准备中", "Preparing"),
           detail: L("系统正在准备本机模型，请稍后再试", "macOS is preparing the on-device model. Try again shortly."),
-          supportsChinese: supportsZh
+          supportsChinese: supportsZh,
+          failure: .applePreparing
         )
       case .unavailable(.deviceNotEligible):
         return AppleIntelligenceStatus(
@@ -590,7 +609,8 @@ enum AIPolishService {
           canOpenSettings: false,
           summary: L("当前设备不支持", "Not Supported"),
           detail: L("当前系统暂未向第三方应用开放本机调用，请改选其他整理模型", "On-device access isn't available on this Mac. Choose another Polish model."),
-          supportsChinese: supportsZh
+          supportsChinese: supportsZh,
+          failure: .appleUnsupported
         )
       @unknown default:
         return AppleIntelligenceStatus(
@@ -598,7 +618,8 @@ enum AIPolishService {
           canOpenSettings: true,
           summary: L("暂不可用", "Unavailable"),
           detail: L("当前无法使用 Apple 智能，请在系统设置中查看状态", "Apple Intelligence is unavailable. Check System Settings."),
-          supportsChinese: supportsZh
+          supportsChinese: supportsZh,
+          failure: .other(nil)
         )
       }
     }
@@ -608,7 +629,8 @@ enum AIPolishService {
       canOpenSettings: false,
       summary: L("需 macOS 26 及以上", "Requires macOS 26+"),
       detail: L("需要 macOS 26 及以上版本", "Requires macOS 26 or later."),
-      supportsChinese: false
+      supportsChinese: false,
+      failure: .appleNeedsMacOS26
     )
   }
 
@@ -626,7 +648,8 @@ enum AIPolishService {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("Apple 智能不可用：\(status.summary)", "Apple Intelligence unavailable: \(status.summary)")
+          error: L("Apple 智能不可用：\(status.summary)", "Apple Intelligence unavailable: \(status.summary)"),
+          failure: status.failure ?? .other(nil)
         )
       }
 
@@ -648,24 +671,32 @@ enum AIPolishService {
         return PolishResult(text: cleaned, usedLLM: true, error: nil)
       } catch let genErr as LanguageModelSession.GenerationError {
         let detail: String
+        let failure: PolishFailure
         switch genErr {
         case .exceededContextWindowSize:
           detail = L("文本过长，超出本机模型上限", "Text exceeds the on-device model limit")
+          failure = .appleTooLong
         case .guardrailViolation:
           detail = L("本机内容安全限制拒绝处理该段文本", "Blocked by on-device content guardrails")
+          failure = .appleRefused
         case .assetsUnavailable:
           detail = L("本机模型尚未就绪，请稍后重试", "On-device model assets are not ready yet")
+          failure = .applePreparing
         case .rateLimited:
           detail = L("请求过于频繁，请稍后重试", "Rate limited. Try again shortly")
+          failure = .rateLimited
         case .unsupportedLanguageOrLocale:
           detail = L("当前系统语言包不支持该段文本", "Language is not supported by on-device model")
+          failure = .appleLanguage
         default:
           detail = genErr.localizedDescription
+          failure = .other(nil)
         }
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("Apple 智能整理失败：\(detail)", "Apple Intelligence failed: \(detail)")
+          error: L("Apple 智能整理失败：\(detail)", "Apple Intelligence failed: \(detail)"),
+          failure: failure
         )
       } catch is CancellationError {
         return PolishResult(text: trimmed, usedLLM: false, error: cancelled)
@@ -673,7 +704,8 @@ enum AIPolishService {
         return PolishResult(
           text: trimmed,
           usedLLM: false,
-          error: L("Apple 智能整理失败：\(error.localizedDescription)", "Apple Intelligence failed: \(error.localizedDescription)")
+          error: L("Apple 智能整理失败：\(error.localizedDescription)", "Apple Intelligence failed: \(error.localizedDescription)"),
+          failure: (error as? URLError)?.code == .timedOut ? .timeout : .other(nil)
         )
       }
     }
@@ -681,7 +713,8 @@ enum AIPolishService {
     return PolishResult(
       text: trimmed,
       usedLLM: false,
-      error: L("当前系统不支持 Apple 智能（需要 macOS 26 及以上）", "Apple Intelligence requires macOS 26 or later.")
+      error: L("当前系统不支持 Apple 智能（需要 macOS 26 及以上）", "Apple Intelligence requires macOS 26 or later."),
+      failure: .appleNeedsMacOS26
     )
   }
 
