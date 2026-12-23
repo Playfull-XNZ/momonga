@@ -1282,6 +1282,17 @@ final class DictationCoordinator: ObservableObject {
     detail == "connect_enoent" || detail == "connect_econnrefused"
   }
 
+  /// After live text at the cursor, a field that stopped answering or a focus change we did not
+  /// cause can have kept that text: editors commit a composition when their focus moves, and
+  /// moving focus inside a web page tells the input method nothing. The person checks the field
+  /// first, and 重新填入 is not offered, so the text is never put in twice. When a key ended the
+  /// dictation, the input method itself took the live text away, so nothing is there.
+  static func afterLiveText(_ failure: DeliveryFailure?, hadInlineMarked: Bool) -> DeliveryFailure? {
+    guard hadInlineMarked, let failure, failure.reason == "non_editable" || failure.reason == "focus_changed",
+          failure.detail != "focus_lost_key_interrupt" else { return failure }
+    return ("insert_unconfirmed", failure.detail)
+  }
+
   private static func isGuaranteedNonInsertedTransient(reason: String, detail: String?) -> Bool {
     if reason == "no_client" { return true }
     if reason == "bridge_timeout", isSocketConnectFailure(detail) { return true }
@@ -1561,7 +1572,8 @@ final class DictationCoordinator: ObservableObject {
     var effectiveCommitPrep = prep
     @MainActor func finish(_ failure: DeliveryFailure?) {
       self.saveTranscript(
-        raw: text.raw, final: finalText, prep: effectiveCommitPrep, failure: failure,
+        raw: text.raw, final: finalText, prep: effectiveCommitPrep,
+        failure: Self.afterLiveText(failure, hadInlineMarked: hadInlineMarked),
         polishError: text.polishError, provider: text.provider,
         polishMode: text.polishMode, durationMs: text.durationMs,
         audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn)

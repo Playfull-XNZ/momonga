@@ -62,6 +62,7 @@ enum AudioLifecycleTests {
     secureInputElsewhere()
     await unverifiedDelivery()
     try await workspaceWithDraft()
+    await liveTextFailures()
     await uninterruptedDelivery()
     await switchedTranscript()
     await noClientHint()
@@ -703,6 +704,48 @@ enum AudioLifecycleTests {
       }
     }
     print("Voice: interrupted drafts preserve the clipboard and suppress whole-sentence retries")
+  }
+
+  /// V2.1-LT-2: after live text at the cursor, a field that stops answering, or a focus change the
+  /// input method did not cause, may have kept that text. The card asks to check the field and
+  /// offers no 重新填入. When a key ended the dictation, the live text was taken away, so 重新填入 stays.
+  @MainActor private static func liveTextFailures() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    let cases: [(reason: String, detail: String, live: Bool, expected: String)] = [
+      ("non_editable", "no_editable_range", true, "insert_unconfirmed"),
+      ("focus_changed", "session_ended", true, "insert_unconfirmed"),
+      ("focus_changed", "focus_lost_key_interrupt", true, "focus_changed"),
+      ("non_editable", "no_editable_range", false, "non_editable"),
+      ("focus_changed", "session_ended", false, "focus_changed"),
+    ]
+    for c in cases {
+      let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: !c.live)
+      var commits = 0
+      let bridge = IMKBridgeClient(testExchange: { request in
+        guard request.operation == .commit else { return IMKReply() }
+        commits += 1
+        return .failure(c.reason, detail: c.detail)
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      owner.testPrepareRetry = { .fixture(ok: true, previous: nil) }
+      let board = owner.testPasteboard
+      defer { board.releaseGlobally() }
+      let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false,
+                                               previewBeforeActivation: c.live ? "测试" : nil)
+      let entry = owner.history.first
+      precondition(entry?.failReason == c.expected && entry?.failDetail == c.detail, "\(c): \(String(describing: entry?.failReason))")
+      guard case .fallback(_, "测试草稿", let title, _, false, let canRetry, _) = vm.state else {
+        preconditionFailure("\(c): \(vm.state)")
+      }
+      if c.expected == "insert_unconfirmed" {
+        precondition(title == L("请先检查输入框，未填入再复制", "Check the field before copying") && !canRetry, "\(c)")
+      } else {
+        precondition(canRetry, "\(c): 重新填入 is missing")
+      }
+    }
+    print("Voice: a failure after live text the field may have kept asks to check the field, without 重新填入")
   }
 
   @MainActor private static func uninterruptedDelivery() async {
