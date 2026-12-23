@@ -301,6 +301,20 @@ final class SquirrelInputController: IMKInputController {
       }
       if dictationMarkedTextActive {
         let bridge = NSApp.squirrelAppDelegate.dictationBridge
+        let key = LiveTextKey(event)
+        // A key that neither types nor edits leaves the live text alone.
+        if key == .function {
+          bridge?.logLiveTextKey(self, key, "passed")
+          return false
+        }
+        // Return and the navigation keys belong to the live text, as they do to any composition,
+        // while its dictation is still being worked on. The final text then arrives as usual.
+        if key == .return || key == .navigation, bridge?.holdsLiveText(self) == true {
+          bridge?.logLiveTextKey(self, key, "kept")
+          handled = true
+          return true
+        }
+        bridge?.logLiveTextKey(self, key, "interrupted")
         bridge?.controllerDidInterruptDictation(self)
         guard clearDictationMarkedText(), bridge == nil || bridge?.activeController === self else { return false }
       }
@@ -2060,6 +2074,22 @@ extension SquirrelInputController {
     return publish && dictationMarkedTextActive && self.client === client && preedit == text
   }
 
+  /// For the developer log only: what the field says about our live text, as classes and lengths.
+  /// Never text. Asks the field again, so it is called only when the developer log is on.
+  func liveTextReport() -> String {
+    guard let client else { return "client none" }
+    let generation = updateGeneration
+    let marked = client.markedRange(), selected = client.selectedRange()
+    var rect = NSRect.zero
+    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+    func describe(_ range: NSRange) -> String {
+      range.location == NSNotFound || range.length == NSNotFound ? "none" : "length \(range.length)"
+    }
+    let caret = rect.validCaretGeometry && (rect.width > 0 || rect.height > 0) ? "valid" : "invalid"
+    let changed = generation == updateGeneration ? "" : ", changed while asked"
+    return "marked \(describe(marked)), selected \(describe(selected)), caret \(caret), own mark \(dictationMarkedTextActive)\(changed)"
+  }
+
   @discardableResult
   func clearDictationMarkedText() -> Bool {
     guard dictationMarkedTextActive else { return true }
@@ -2178,4 +2208,37 @@ extension SquirrelInputController {
     return .sent(anchor)
   }
 
+}
+
+extension LiveTextKey {
+  private static let navigationKeys: Set<Int> = [
+    kVK_Tab, kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown,
+  ]
+  private static let functionKeys: Set<Int> = [
+    kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+    kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+    kVK_Function, kVK_Help, kVK_VolumeUp, kVK_VolumeDown, kVK_Mute,
+    179,  // 🌐 on recent Apple keyboards
+  ]
+
+  init(_ event: NSEvent) {
+    let code = Int(event.keyCode)
+    if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+      self = .command
+    } else if code == kVK_Return || code == kVK_ANSI_KeypadEnter {
+      self = .return
+    } else if Self.navigationKeys.contains(code) {
+      self = .navigation
+    } else if code == kVK_Escape {
+      self = .escape
+    } else if code == kVK_Delete || code == kVK_ForwardDelete {
+      self = .edit
+    } else if Self.functionKeys.contains(code) {
+      self = .function
+    } else {
+      // A key without a character, or only AppKit's private function-key characters, types nothing.
+      let scalars = (event.charactersIgnoringModifiers ?? "").unicodeScalars
+      self = scalars.allSatisfy({ (0xF700...0xF8FF).contains($0.value) }) ? .function : .type
+    }
+  }
 }

@@ -1382,6 +1382,111 @@ extension SquirrelDictationBridge {
       precondition(current.lostPreviewIDs == [token])
     }
 
+    // V2.1-LT-1: keys while live text shows. Keys that type nothing pass and leave it; Return and
+    // the navigation keys belong to it while its dictation runs; every other key ends it as before.
+    func ltKey(_ code: Int, _ characters: String, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+      NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
+        context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
+        keyCode: UInt16(code))!
+    }
+    let ltFunctionKeys = [ltKey(kVK_F5, "\u{F708}"), ltKey(kVK_F12, "\u{F70F}"), ltKey(179, ""),
+                        ltKey(kVK_VolumeUp, ""), ltKey(kVK_Help, "\u{F746}"), ltKey(kVK_JIS_Eisu, "")]
+    let ltKept = [ltKey(kVK_Return, "\r"), ltKey(kVK_ANSI_KeypadEnter, "\u{3}"), ltKey(kVK_Tab, "\t"),
+                ltKey(kVK_Return, "\r", .shift), ltKey(kVK_LeftArrow, "\u{F702}"), ltKey(kVK_RightArrow, "\u{F703}"),
+                ltKey(kVK_UpArrow, "\u{F700}"), ltKey(kVK_DownArrow, "\u{F701}"), ltKey(kVK_Home, "\u{F729}"),
+                ltKey(kVK_End, "\u{F72B}"), ltKey(kVK_PageUp, "\u{F72C}"), ltKey(kVK_PageDown, "\u{F72D}")]
+    let ltInterrupting = [ltKey(kVK_ANSI_A, "a"), ltKey(kVK_ANSI_1, "1"), ltKey(kVK_ANSI_Period, "."), ltKey(kVK_Space, " "),
+                        ltKey(kVK_Delete, "\u{7F}"), ltKey(kVK_ForwardDelete, "\u{F728}"), ltKey(kVK_Escape, "\u{1B}"),
+                        ltKey(kVK_Return, "\r", .option), ltKey(kVK_Return, "\r", .control), ltKey(kVK_LeftArrow, "\u{F702}", .option)]
+    // Every key is checked before the run fails, so a failure lists all the keys that break.
+    var ltBroken: [String] = []
+    for (events, outcome) in [(ltFunctionKeys, "pass"), (ltKept, "keep"), (ltInterrupting, "interrupt")] {
+      for event in events {
+        reset()
+        original.activateServer(a)
+        a.marks = []
+        a.inserts = []
+        let id = UUID()
+        precondition(prepare(id).ok)
+        preview(id)
+        let current = bridge.session!
+        let handled = original.handle(event, client: a)
+        let label = "\(outcome) key \(event.keyCode) flags \(event.modifierFlags.rawValue)"
+        switch outcome {
+        case "pass": if handled { ltBroken.append("\(label): taken from the app") }
+        case "keep": if !handled { ltBroken.append("\(label): reached the app") }
+        default: if !a.marks.contains("") { ltBroken.append("\(label): live text left") }
+        }
+        if outcome == "interrupt" {
+          if current.focusLostDetail != "focus_lost_key_interrupt" || commit(id).ok { ltBroken.append("\(label): not ended") }
+        } else if a.marks != ["初稿"] || current.focusLost {
+          ltBroken.append("\(label): live text cleared")
+        } else if !commit(id).ok || a.inserts != ["完成"] {
+          // Nothing cleared the live text, and the final text arrives once.
+          ltBroken.append("\(label): final text \(a.inserts)")
+        }
+        // A letter starts a composition; leaving the field ends it before the next round.
+        original.deactivateServer(a)
+      }
+    }
+    precondition(ltBroken.isEmpty, "Keys during live text: \(ltBroken)")
+    // Once the session has ended, Return reaches the app.
+    reset()
+    original.activateServer(a)
+    let ltEnded = UUID()
+    precondition(prepare(ltEnded).ok)
+    preview(ltEnded)
+    bridge.end(bridge.session!)
+    precondition(!original.handle(ltKey(kVK_Return, "\r"), client: a), "Return taken after the session ended")
+    // A recognition that is stuck keeps no key: after a minute without a request Return ends the live text.
+    reset()
+    original.activateServer(a)
+    let ltStuck = UUID()
+    precondition(prepare(ltStuck).ok)
+    preview(ltStuck)
+    let ltHold = Self.liveTextHold
+    Self.liveTextHold = 0
+    precondition(!original.handle(ltKey(kVK_Return, "\r"), client: a) && a.marks.last == "", "Stuck live text kept Return")
+    Self.liveTextHold = ltHold
+    precondition(bridge.session?.focusLostDetail == "focus_lost_key_interrupt" && !commit(ltStuck).ok)
+
+    // Stand-ins for the two web-editor cases after live text (no change to the insert path).
+    // 1. Focus moves inside the page: the editor finished the composition itself, reports no
+    //    mark, no selection and no caret, and nothing deactivates the input method.
+    //    Today: non_editable / no_editable_range after the wait; nothing is written.
+    reset()
+    let ltPage = IMKTextInput()
+    let ltPageController = SquirrelInputController(server: nil, delegate: nil, client: ltPage)!
+    ltPageController.activateServer(ltPage)
+    let ltMoved = UUID()
+    precondition(prepare(ltMoved).ok)
+    preview(ltMoved)
+    ltPage.selection = NSRange(location: NSNotFound, length: 0)
+    ltPage.rect = .zero
+    let ltLost = exchange(IMKRequest(operation: .commit, session: ltMoved, text: "完成")) {
+      bridge.activationTimer?.perform()
+    }
+    precondition(!ltLost.ok && ltLost.reason == "non_editable" && ltLost.reasonDetail == "no_editable_range", "\(ltLost)")
+    precondition(ltPage.inserts.isEmpty && ltPage.marks.first == "初稿")
+    ltPageController.deactivateServer(ltPage)
+    // 2. The editor finished the composition, then the caret came back after it: the mark is
+    //    gone, the selection is valid. Today the final text goes in at the caret with no
+    //    replacement range, so an editor that kept the live text now holds both (pinned, V2.1-LT-4).
+    reset()
+    let ltBack = IMKTextInput()
+    ltBack.advanceOnInsert = true
+    let ltBackController = SquirrelInputController(server: nil, delegate: nil, client: ltBack)!
+    ltBackController.activateServer(ltBack)
+    let ltReturned = UUID()
+    precondition(prepare(ltReturned).ok)
+    preview(ltReturned)
+    ltBack.selection = NSRange(location: 1 + "初稿".utf16.count, length: 0)
+    var finalRange: NSRange?
+    ltBack.onInsert = { _, range in finalRange = range }
+    precondition(commit(ltReturned).ok && ltBack.inserts == ["完成"])
+    precondition(finalRange?.location == NSNotFound, "The final text replaced a range: \(String(describing: finalRange))")
+    ltBackController.deactivateServer(ltBack)
+
     // TIS can change without a deactivation. Switching back must not revive
     // the old preview or take ownership of the user's new source.
     for source in [Self.abcID, Self.momongaIDs[1], "test.user"] {

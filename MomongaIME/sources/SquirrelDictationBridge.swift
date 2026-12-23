@@ -51,6 +51,8 @@ final class SquirrelDictationBridge {
     // The deactivation wrote the text; the ordinary path stops without answering.
     var insertedAtDeactivation = false
     var lastPreview: TimeInterval = 0
+    /// When the companion last asked anything about this session.
+    var lastRequest = ProcessInfo.processInfo.systemUptime
     var visiblePreviewID: IMKRequest.PreviewID?
     #if IMK_BRIDGE_TESTS
     var lostPreviewIDs: [IMKRequest.PreviewID] = []
@@ -354,6 +356,7 @@ final class SquirrelDictationBridge {
   #endif
 
   private func scheduleExpiry(_ s: Session) {
+    s.lastRequest = ProcessInfo.processInfo.systemUptime
     s.expiry?.cancel()
     let expiry = DispatchWorkItem { [weak self, weak s] in
       if let s { self?.end(s) }
@@ -493,6 +496,32 @@ final class SquirrelDictationBridge {
       }
     }
     if activeController === controller { activeController = nil }
+  }
+
+  /// Return and the navigation keys belong to live text only while its dictation is still being
+  /// worked on: the session holds the preview, nothing took the field, and the companion asked
+  /// something within the last minute. A stuck recognition so keeps no key for longer.
+  #if IMK_BRIDGE_TESTS
+  static var liveTextHold: TimeInterval = 60
+  #else
+  private static let liveTextHold: TimeInterval = 60
+  #endif
+
+  func holdsLiveText(_ controller: SquirrelInputController) -> Bool {
+    guard let s = session, s.controller === controller, s.visiblePreviewID != nil, !s.focusLost,
+          controller.dictationClientIdentity == s.clientID else { return false }
+    return ProcessInfo.processInfo.systemUptime - s.lastRequest < Self.liveTextHold
+  }
+
+  /// Developer log only: a key while live text shows, by class, and what the field reports.
+  func logLiveTextKey(_ controller: SquirrelInputController, _ key: LiveTextKey, _ outcome: String) {
+    guard DeveloperLog.enabled else { return }
+    DeveloperLog.log("bridge", "live text key \(key.rawValue) \(outcome): \(liveTextState(controller))")
+  }
+
+  private func liveTextState(_ controller: SquirrelInputController) -> String {
+    let changed = session.map { $0.clientID != nil && controller.dictationClientIdentity != $0.clientID } ?? false
+    return controller.liveTextReport() + ", client \(changed ? "changed" : "same")"
   }
 
   func controllerDidInterruptDictation(_ controller: SquirrelInputController, detail: String = "focus_lost_key_interrupt") {
@@ -1263,6 +1292,9 @@ final class SquirrelDictationBridge {
     case .interrupted:
       recoverLostController(s, request, socket, reply)
     case .notEditable:
+      if DeveloperLog.enabled {
+        DeveloperLog.log("bridge", "not editable, round \(s.checkedEditability ? 2 : 1): \(liveTextState(controller))")
+      }
       guard canContinue(s, request, socket, reply) else { return }
       if s.checkedEditability {
         failAcquire(s, reason: "non_editable", detail: "no_editable_range", reply: reply)

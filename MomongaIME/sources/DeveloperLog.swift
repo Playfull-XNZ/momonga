@@ -178,6 +178,9 @@ final class DeveloperFiles {
 
 /// One line of the input method's log: area and message, never typed or dictated text.
 enum DeveloperLog {
+  /// Whether lines are written, so a caller can skip the work of making one.
+  static var enabled: Bool { DeveloperFiles.shared?.logs == true }
+
   static func log(_ area: String, _ message: @autoclosure () -> String) {
     guard let files = DeveloperFiles.shared, files.logs else { return }
     files.log(area, message())

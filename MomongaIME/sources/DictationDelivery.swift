@@ -15,6 +15,24 @@ enum DictationHostPolicy {
   }
 }
 
+/// What a key pressed while dictated live text shows does, for the developer log too.
+/// Only the class is ever recorded, never the key or its character.
+enum LiveTextKey: String {
+  /// Letters, digits, punctuation and Space.
+  case type
+  /// Backspace and Forward Delete.
+  case edit
+  /// Return and keypad Enter.
+  case `return`
+  /// Tab, the arrows, Home, End, Page Up and Page Down.
+  case navigation
+  /// Keys that neither type nor edit: F1 to F20, 🌐, volume, Help and any key without a character.
+  case function
+  /// A key with Command, Control or Option.
+  case command
+  case escape
+}
+
 /// A sent write can only be acknowledged or recovered by the user. Only the
 /// first two cases permit finding another client before calling insertText.
 enum DictationWrite: Equatable {
