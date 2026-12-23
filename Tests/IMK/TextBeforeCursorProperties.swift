@@ -582,7 +582,7 @@ extension SquirrelInputController {
       let doc = FakeDocument(text)
       let c = open(doc)
       defer { c.deactivateServer(doc.field) }
-      RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+      awaitRead(c, doc)
       // The model loads and reads the context in the background, as in the app; until then the
       // filter reports why it didn't choose.
       for _ in 0..<100 {
@@ -598,6 +598,18 @@ extension SquirrelInputController {
     let none = tokens(after: ""), some = tokens(after: "我们说好了明天")
     print("Language model through the input method: \(some) tokens of context after 我们说好了明天, \(none) without")
     precondition(none == 1 && some == 8)
+  }
+
+  /// After a field opens, until the app has been asked for the text before the cursor (at most
+  /// 5 s): it is asked once things are quiet, and a key that comes first drops that read until the
+  /// next commit. On a busy Mac the read's timer came after the first key of a fixed 0.07 s wait,
+  /// so the model never had the text and never chose after it.
+  @MainActor static func awaitRead(_ c: SquirrelInputController, _ doc: FakeDocument) {
+    let deadline = Date().addingTimeInterval(5)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+    while !doc.left.isEmpty, TextBeforeCursor.shared?.current(for: c).text.isEmpty != false, Date() < deadline {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
   }
 
   /// With 长句增强's language model, the time it promises on keys with text before the cursor, by its
@@ -639,7 +651,7 @@ extension SquirrelInputController {
     /// A controller after the text, once the model has read it in the background, as in the app.
     func ready(_ doc: FakeDocument) -> SquirrelInputController {
       let c = open(doc)
-      RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+      awaitRead(c, doc)
       for _ in 0..<100 {
         var read = false
         for letter in "jintiantianqihenhao" { if context(type(c, letter)) > 1 { read = true } }
