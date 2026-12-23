@@ -10,6 +10,7 @@ enum ProviderTests {
     try await verifyCloudConsent()
     await verifyChoicesStayPut()
     try await verifyAuditFixes()
+    try verifyModelNames()
     verifyCatalog()
     try await verifyDashScope()
     verifyReadiness()
@@ -74,6 +75,106 @@ enum ProviderTests {
     precondition(owner.settings.effectiveOpenAIASRBaseURL == OpenAIASRPreset.groq.defaultBaseURL)
     owner.updateSettings { $0.selectCompatibleASRPreset(.custom) }
     precondition(owner.settings.openAIASRBaseURL == "https://asr.example.test/v1")
+  }
+
+  /// V2.1-MN-1: every default model name, the page it was checked on and when. A name a
+  /// service retired makes a new person's polish or speech fail out of the box, so check these
+  /// pages again before each release and update the date.
+  static let modelNames: [(service: String, name: String, checked: String, page: String)] = [
+    ("openai polish", "gpt-6-luna", "2026-12-24", "https://developers.openai.com/api/docs/deprecations"),
+    ("deepseek", "deepseek-flash", "2026-12-24", "https://api-docs.deepseek.com/quick_start/pricing"),
+    ("dashscope polish", "qwen3.8-flash", "2026-12-24", "https://help.aliyun.com/zh/model-studio/models"),
+    ("gemini", "gemini-3.5-flash-lite", "2026-12-24", "https://ai.google.dev/gemini-api/docs/deprecations"),
+    ("volc-ark", "doubao-seed-2-0-mini-260428", "2026-12-24", "https://docs.volcengine.com/docs/82379/1350667"),
+    ("openrouter", "google/gemini-3.5-flash-lite", "2026-12-24", "https://openrouter.ai/api/v1/models"),
+    ("openai speech", "gpt-transcribe", "2026-12-24", "https://developers.openai.com/api/docs/models/gpt-transcribe"),
+    ("groq", "whisper-large-v3-turbo", "2026-12-24", "https://console.groq.com/docs/deprecations"),
+    // Ends 2027-03-01; its successor qwen-audio-3.1-asr-flash needs another request format.
+    ("dashscope speech", "qwen3-asr-flash", "2026-12-24", "https://help.aliyun.com/zh/model-studio/product-updates/"),
+    // Not checked: the pages need JavaScript and the model list needs a key.
+    ("siliconflow", "FunAudioLLM/SenseVoiceSmall", "unchecked", "https://docs.siliconflow.cn/cn/api-reference/audio/create-audio-transcriptions"),
+  ]
+
+  static func verifyModelNames() throws {
+    let defaults: [String: String] = [
+      "openai polish": LLMProviderPreset.openai.defaultModel, "deepseek": LLMProviderPreset.deepseek.defaultModel,
+      "dashscope polish": LLMProviderPreset.dashscope.defaultModel, "gemini": LLMProviderPreset.gemini.defaultModel,
+      "volc-ark": LLMProviderPreset.volcArk.defaultModel, "openrouter": LLMProviderPreset.openrouter.defaultModel,
+      "openai speech": OpenAIASRPreset.openai.defaultModel, "groq": OpenAIASRPreset.groq.defaultModel,
+      "dashscope speech": OpenAIASRPreset.dashscope.defaultModel, "siliconflow": OpenAIASRPreset.siliconflow.defaultModel,
+    ]
+    precondition(Set(defaults.keys) == Set(modelNames.map(\.service)))
+    for entry in modelNames {
+      precondition(defaults[entry.service] == entry.name, "\(entry.service): the default is not the checked name")
+    }
+    precondition(AppSettings().llmModel == "gpt-6-luna")
+    // Retired or retiring names are no longer offered.
+    let offered = LLMProviderPreset.allCases.flatMap(\.recommendedModels) + OpenAIASRPreset.openai.recommendedModels
+    for gone in ["deepseek-chat", "qwen-turbo", "qwen-flash", "qwen-plus", "gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini",
+                 "gemini-2.5-flash-lite", "gemini-2.5-flash", "doubao-seed-1-6-flash", "doubao-1-5-lite-32k-250115",
+                 "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"] {
+      precondition(!offered.contains { $0 == gone || $0.hasSuffix("/" + gone) }, gone)
+    }
+
+    // The request body for each service's defaults: thinking off where the service documents how,
+    // no temperature for OpenAI's reasoning models, and nothing extra for a name typed in.
+    let chat = ServiceEndpoint("https://example.test/v1/chat/completions")!
+    func body(_ provider: LLMProviderPreset, _ model: String) throws -> (body: [String: Any], timeout: TimeInterval) {
+      var s = AppSettings()
+      s.llmProvider = provider
+      let request = AIPolishService.completionRequest(endpoint: chat, settings: s, model: model, systemPrompt: "s", text: "t", apiKey: "")!
+      return (try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any], request.timeoutInterval)
+    }
+    func extra(_ b: [String: Any]) -> String {
+      let fields = b.filter { !["model", "messages", "temperature"].contains($0.key) }
+      let data = try! JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+      return String(decoding: data, as: UTF8.self)
+    }
+    let expected: [(LLMProviderPreset, String, temperature: Bool, extra: String)] = [
+      (.openai, "gpt-6-luna", false, #"{"reasoning_effort":"none"}"#),
+      (.deepseek, "deepseek-flash", true, #"{"thinking":{"type":"disabled"}}"#),
+      // A saved name from before: no longer documented, served by deepseek-flash.
+      (.deepseek, "deepseek-chat", true, #"{"thinking":{"type":"disabled"}}"#),
+      (.dashscope, "qwen3.8-flash", true, #"{"enable_thinking":false}"#),
+      (.gemini, "gemini-3.5-flash-lite", true, "{}"),
+      (.volcArk, "doubao-seed-2-0-mini-260428", true, #"{"thinking":{"type":"disabled"}}"#),
+      (.openrouter, "google/gemini-3.5-flash-lite", true, "{}"),
+      (.openrouter, "openai/gpt-6-luna", false, #"{"reasoning":{"effort":"none"}}"#),
+      (.openrouter, "deepseek/deepseek-v4.1-flash", true, #"{"reasoning":{"effort":"none"}}"#),
+      // Typed in under another service: nothing it could reject.
+      (.custom, "gpt-6-luna", false, "{}"),
+      (.custom, "deepseek-flash", true, "{}"),
+      (.custom, "qwen3.8-flash", true, "{}"),
+      (.openai, "gpt-6-luna-pro", false, "{}"),
+    ]
+    for (provider, model, temperature, fields) in expected {
+      let (b, _) = try body(provider, model)
+      precondition((b["temperature"] != nil) == temperature, "\(provider) \(model): temperature")
+      precondition(extra(b) == fields, "\(provider) \(model): \(extra(b))")
+    }
+    for preset in LLMProviderPreset.allCases where ![.asrBuiltIn, .appleIntelligence, .ollama, .custom].contains(preset) {
+      for model in preset.recommendedModels {
+        precondition(expected.contains { $0.0 == preset && $0.1 == model }, "\(preset) \(model) has no expected body")
+      }
+    }
+    // With thinking off a default waits as long as any quick model; the same name thinking waits longer.
+    for (provider, model) in [(LLMProviderPreset.openai, "gpt-6-luna"), (.deepseek, "deepseek-flash")] {
+      let off = try body(provider, model).timeout, custom = try body(.custom, model).timeout
+      precondition(off < custom, "\(provider) \(model): timeout \(off) vs \(custom)")
+    }
+
+    // GPT-Transcribe takes its language hint as a list and rejects the single field.
+    var speech = AppSettings()
+    speech.asrProvider = .openAICompatible
+    speech.openAIASRPreset = .openai
+    speech.openAIASRLanguage = "zh"
+    for (model, field) in [("gpt-transcribe", "languages[]"), ("whisper-1", "language")] {
+      let batch = OpenAICompatibleASRSession(settings: speech, credential: { _ in "mock" })
+      let text = String(decoding: batch.buildMultipartBody(wavData: Data([0, 1]), model: model, boundary: "B"), as: UTF8.self)
+      precondition(text.contains("name=\"\(field)\"\r\n\r\nzh\r\n"), model)
+      precondition(text.components(separatedBy: "name=\"language").count == 2, "\(model): both language fields")
+      precondition(text.contains("name=\"response_format\"\r\n\r\n\(model == "whisper-1" ? "verbose_json" : "json")\r\n"))
+    }
   }
 
   /// Requests reach the service in a form it accepts, local network services included.
@@ -510,7 +611,7 @@ enum ProviderTests {
       precondition(limit(.openAICompatible, preset: preset) == 10 * 60, preset.rawValue)
     }
     precondition(limit(.openAICompatible, preset: .openai, model: "whisper-1") == 10 * 60)
-    for model in ["gpt-4o-transcribe", "gpt-4o-mini-transcribe", " GPT-4o-Mini-Transcribe "] {
+    for model in ["gpt-transcribe", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", " GPT-4o-Mini-Transcribe "] {
       precondition(limit(.openAICompatible, preset: .openai, model: model) == 5 * 60, model)
       precondition(limit(.openAICompatible, preset: .custom, model: model) == 5 * 60, "custom " + model)
     }

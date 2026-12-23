@@ -22,8 +22,8 @@ enum RecordingLimit {
       let model = settings.openAIASRModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       // Qwen3-ASR takes about three minutes of audio, and 百炼 receives it inside the request.
       if settings.compatibleASRUsesChatAudio || model.contains("qwen3-asr") { return 3 * 60 }
-      // OpenAI's GPT-4o transcription models take less audio than Whisper.
-      if model.contains("gpt-4o") && model.contains("transcribe") { return 5 * 60 }
+      // OpenAI's GPT transcription models stay at the GPT-4o limit: GPT-Transcribe documents no length of its own.
+      if model.hasPrefix("gpt-") && model.contains("transcribe") { return 5 * 60 }
       // Whisper-style services take files up to 25 MB, about 13 minutes of this audio.
       return 10 * 60
     }

@@ -48,22 +48,49 @@ enum AIPolishService {
     return (URLSession(configuration: configuration, delegate: ServiceTransport(), delegateQueue: nil), true)
   }
 
+  /// What turns thinking off for a model whose service documents how, so polish answers in about
+  /// a second. Only names checked on the service's own pages get anything: a model a person typed
+  /// in gets no field it could reject. Gemini 3.5 Flash-Lite already thinks at its lowest level.
+  static func thinkingOff(provider: LLMProviderPreset, model: String) -> [String: Any] {
+    let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch provider {
+    case .openai where name == "gpt-6-luna":
+      return ["reasoning_effort": "none"]
+    // deepseek-chat is no longer documented, but a saved one is served by deepseek-flash.
+    case .deepseek where ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat"].contains(name):
+      return ["thinking": ["type": "disabled"]]
+    case .dashscope where name == "qwen3.8-flash":
+      return ["enable_thinking": false]
+    case .volcArk where name.contains("seed-1-6") || [
+      "doubao-seed-2-0-mini-260428", "doubao-seed-2-0-lite-260428", "doubao-seed-2-0-pro-260215",
+      "doubao-seed-2-1-lite-260915", "doubao-seed-2-1-pro-260628", "doubao-seed-2-1-turbo-260628",
+    ].contains(name):
+      return ["thinking": ["type": "disabled"]]
+    case .openrouter where name == "openai/gpt-6-luna" || name == "deepseek/deepseek-v4.1-flash":
+      return ["reasoning": ["effort": "none"]]
+    default:
+      return [:]
+    }
+  }
+
   static func completionRequest(endpoint serviceEndpoint: ServiceEndpoint, settings: AppSettings, model: String,
                                 systemPrompt: String, text trimmed: String, apiKey: String) -> URLRequest? {
     let lowerModel = model.lowercased()
     // These models reject a custom temperature on any service that relays them, e.g. "openai/gpt-5-mini".
     let baseModel = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
-    let isOpenAIReasoning = ["o1", "o3", "o4", "gpt-5"].contains { baseModel.hasPrefix($0) }
-    let disableVolcArkThinking = settings.llmProvider == .volcArk && lowerModel.contains("seed-1-6")
-    let isReasoningModel = isOpenAIReasoning
+    let isOpenAIReasoning = ["o1", "o3", "o4", "gpt-5", "gpt-6"].contains { baseModel.hasPrefix($0) }
+    let thinkingOff = Self.thinkingOff(provider: settings.llmProvider, model: model)
+    let isReasoningModel = thinkingOff.isEmpty && (isOpenAIReasoning
       || lowerModel.contains("deepseek-r1")
       || lowerModel.contains("deepseek-reasoner")
       || lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4")
       || lowerModel.contains("/o1") || lowerModel.contains("/o3") || lowerModel.contains("/o4")
       || lowerModel.contains("qwq")
       || lowerModel.contains("thinking")
-      || (lowerModel.contains("seed-1-6") && !disableVolcArkThinking)
-      || (lowerModel.contains("gemini-2.5") && !lowerModel.contains("lite"))
+      || lowerModel.contains("seed-1-6") || lowerModel.contains("seed-2-")
+      // Hybrid models that think unless told not to.
+      || ["deepseek-flash", "deepseek-v4", "qwen3.8-", "qwen3.6-", "qwen3.5-"].contains { baseModel.hasPrefix($0) }
+      || (lowerModel.contains("gemini-2.5") && !lowerModel.contains("lite")))
     var body: [String: Any] = [
       "model": model,
       "messages": [
@@ -77,9 +104,7 @@ enum AIPolishService {
     if settings.llmProvider == .ollama && lowerModel.contains("qwen3") {
       body["reasoning_effort"] = "none"
     }
-    if disableVolcArkThinking {
-      body["thinking"] = ["type": "disabled"]
-    }
+    body.merge(thinkingOff) { _, new in new }
 
     guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
 
@@ -339,6 +364,7 @@ enum AIPolishService {
   ) async -> PolishResult {
     let model = settings.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectiveModel = model.isEmpty ? LLMProviderPreset.openai.defaultModel : model
+    let turnsThinkingOff = !thinkingOff(provider: .openai, model: effectiveModel).isEmpty
 
     guard let service = ServiceEndpoint("https://api.openai.com/v1/responses") else {
       return PolishResult(text: trimmed, usedLLM: false, error: L("服务地址无效", "Invalid service URL"))
@@ -358,13 +384,16 @@ enum AIPolishService {
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-      req.httpBody = try JSONSerialization.data(withJSONObject: [
+      var request: [String: Any] = [
         "model": effectiveModel,
         "instructions": withContext(prompt(), context),
         "input": [["role": "user", "content": trimmed]],
         "store": false,
         "stream": true
-      ])
+      ]
+      // The Responses API takes the same switch as an object.
+      if turnsThinkingOff { request["reasoning"] = ["effort": "none"] }
+      req.httpBody = try JSONSerialization.data(withJSONObject: request)
       DeveloperArchive.shared.noteSecrets(of: req)
       return req
     }

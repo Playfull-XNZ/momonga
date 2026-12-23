@@ -1,7 +1,7 @@
 import Foundation
 
 // OpenAI-compatible /audio/transcriptions multipart/form-data ASR client.
-// Supports Groq, OpenAI (whisper-1 / gpt-4o-*-transcribe), SiliconFlow, DashScope compatible-mode, and custom endpoints.
+// Supports Groq, OpenAI (gpt-transcribe, and whisper-1 / gpt-4o-*-transcribe until 2027-02-26), SiliconFlow, DashScope compatible-mode, and custom endpoints.
 final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
   var onPartialText: ((String) -> Void)?
 
@@ -323,16 +323,16 @@ final class OpenAICompatibleASRSession: ASRSession, @unchecked Sendable {
     appendField(name: "model", value: model)
 
     // 3. Response format: verbose_json for Groq & OpenAI whisper-1 (to extract duration);
-    // json for gpt-4o-*-transcribe, SiliconFlow, DashScope, and custom endpoints.
+    // json for gpt-transcribe, gpt-4o-*-transcribe, SiliconFlow, DashScope, and custom endpoints.
     let lowerModel = model.lowercased()
     let useVerboseJSON = (settings.openAIASRPreset == .groq)
       || (settings.openAIASRPreset == .openai && lowerModel == "whisper-1")
     appendField(name: "response_format", value: useVerboseJSON ? "verbose_json" : "json")
 
-    // 4. Optional language hint
+    // 4. Optional language hint. GPT-Transcribe takes a list instead and rejects both together.
     let language = settings.openAIASRLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !language.isEmpty {
-      appendField(name: "language", value: language)
+      appendField(name: lowerModel.hasPrefix("gpt-transcribe") ? "languages[]" : "language", value: language)
     }
 
     // 5. Optional prompt: hotwords (capped at 40 terms), then the text before the cursor, which the

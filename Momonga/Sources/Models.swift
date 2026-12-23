@@ -90,7 +90,7 @@ enum OpenAIASRPreset: String, Codable, CaseIterable, Identifiable {
   var recommendedModels: [String] {
     switch self {
     case .groq: return ["whisper-large-v3-turbo", "whisper-large-v3"]
-    case .openai: return ["gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1"]
+    case .openai: return ["gpt-transcribe"]
     case .siliconflow: return ["FunAudioLLM/SenseVoiceSmall", "TeleAI/TeleSpeechASR"]
     case .dashscope: return ["qwen3-asr-flash"]
     case .custom: return ["whisper-1"]
@@ -178,12 +178,14 @@ enum LLMProviderPreset: String, Codable, CaseIterable, Identifiable {
     switch self {
     case .asrBuiltIn: return ["doubao-ddc"]
     case .appleIntelligence: return ["apple-intelligence-ondevice"]
-    case .openai: return ["gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini"]
-    case .deepseek: return ["deepseek-chat"]
-    case .dashscope: return ["qwen-turbo", "qwen-flash", "qwen-plus"]
-    case .gemini: return ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
-    case .volcArk: return ["doubao-seed-1-6-flash", "doubao-1-5-lite-32k-250115"]
-    case .openrouter: return ["google/gemini-2.5-flash-lite", "openai/gpt-4.1-mini", "deepseek/deepseek-chat"]
+    // Fast, cheap models each service serves now, checked on its own pages (ModelNames in
+    // Tests/ProviderTests.swift lists the page and date). Polish runs with thinking off or lowest.
+    case .openai: return ["gpt-6-luna"]
+    case .deepseek: return ["deepseek-flash"]
+    case .dashscope: return ["qwen3.8-flash"]
+    case .gemini: return ["gemini-3.5-flash-lite"]
+    case .volcArk: return ["doubao-seed-2-0-mini-260428"]
+    case .openrouter: return ["google/gemini-3.5-flash-lite", "openai/gpt-6-luna", "deepseek/deepseek-v4.1-flash"]
     case .ollama: return ["qwen2.5:7b", "qwen3:4b", "llama3.2:3b"]
     case .custom: return []
     }
@@ -412,7 +414,7 @@ struct AppSettings: Codable, Equatable {
   var llmProvider: LLMProviderPreset = .openai
   var openAIAuthMode: OpenAIAuthMode = .apiKey
   var llmBaseURL: String = "https://api.openai.com/v1"
-  var llmModel: String = "gpt-4.1-mini"
+  var llmModel: String = LLMProviderPreset.openai.defaultModel
   var llmProviderModels: [String: String] = [:]
   var llmProviderBaseURLs: [String: String] = [:]
   var contextAwarePolish: Bool = false
