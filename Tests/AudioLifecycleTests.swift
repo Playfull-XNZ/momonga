@@ -1077,7 +1077,9 @@ enum AudioLifecycleTests {
     let abc = "com.apple.keylayout.ABC", hans = "app.momonga.inputmethod.Momonga.Hans"
     precondition(!AppSettings().switchBackAfterDictation)
     let menuHint = DictationCoordinator.noClientHint
-    precondition(menuHint.contains(L("再选一次小飞鼠", "Choose Momonga again")) && menuHint.contains(L("重新填入", "Retry Insert")))
+    // One line on the card in Chinese, so the button's name isn't broken.
+    precondition(menuHint == L("在菜单栏再选一次小飞鼠，点回输入框，按「重新填入」。",
+                               "Choose Momonga again in the menu-bar input menu, click the text field, then Retry Insert."))
     let failures: [(String, String?, Bool)] = [
       ("no_client", "activation_timeout", true), ("no_client", nil, true),
       ("focus_changed", "activation_timeout", true), ("non_editable", "activation_timeout", true),

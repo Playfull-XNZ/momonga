@@ -1251,7 +1251,7 @@ final class DictationCoordinator: ObservableObject {
   }
 
   static var noClientHint: String {
-    L("在菜单栏的输入法里再选一次小飞鼠，点回输入框，再按「重新填入」。",
+    L("在菜单栏再选一次小飞鼠，点回输入框，按「重新填入」。",
       "Choose Momonga again in the menu-bar input menu, click the text field, then Retry Insert.")
   }
 
