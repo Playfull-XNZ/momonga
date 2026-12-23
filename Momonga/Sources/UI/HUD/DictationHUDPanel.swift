@@ -441,8 +441,9 @@ final class DictationHUDPanel {
   /// card takes clicks about 0.3 s sooner than after the spring fully settles.
   private func settle(_ animation: Animation, _ body: () -> Void) {
     settling += 1
+    let animated = window
     withAnimation(animation, completionCriteria: .logicallyComplete, body) { [weak self] in
-      guard let self else { return }
+      guard let self, self.window === animated else { return }
       self.settling -= 1
       self.fitWindow(shrink: self.settling == 0)
     }
@@ -490,6 +491,8 @@ final class DictationHUDPanel {
     window.contentView = content
     canvasFrame = window.frame
     self.host = host
+    // An animation cut off with the previous window must not keep this one from taking clicks.
+    settling = 0
     window.appearance = viewModel.appearance.nsAppearance
     window.ignoresMouseEvents = true
     // Lay out the current state now, so the entrance animation starts from it.
