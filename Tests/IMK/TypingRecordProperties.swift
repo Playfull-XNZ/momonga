@@ -219,6 +219,24 @@ extension SquirrelInputController {
     e = rec.events().filter { $0["k"] as? String == "dictation-edit" }
     precondition(e.count == 1 && e[0]["before"] as? String == "你好" && e[0]["now"] as? String == "你们好", "\(e)")
 
+    // V2.1-RM15-1: the person leaves the field while the app is asked for its length.
+    rec = Recording("dictation-left")
+    (f, c) = field()
+    f.documentLength = 3
+    guard case .sent = c.insertDictationText("你好", policy: .standard, beginWrite: { _ in true }, allowed: { true }) else {
+      preconditionFailure("dictation not sent")
+    }
+    let (left, leaving) = (f, c)
+    var nested = 0
+    f.hook = {
+      guard $0 == "length", nested == 0 else { return }
+      nested += 1
+      leaving.deactivateServer(left)
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    f.hook = nil
+    precondition(nested == 1 && rec.events().map { $0["k"] as? String } == ["dictation"])
+
     // V2-RM8-3: the app a line names. One that can't say at activation, only with the first key,
     // one that never says, and one the next field is already active after.
     rec = Recording("app-names")

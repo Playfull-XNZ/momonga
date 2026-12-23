@@ -640,6 +640,24 @@ extension SquirrelInputController {
       d.field.hook = nil
     }
 
+    // V2.1-RM15-1: asking for the length runs the event loop, and the person leaves the field or
+    // starts the next dictation inside it.
+    for again in [false, true] {
+      (d, c) = field()
+      c.dictate(heard)
+      let (document, controller) = (d, c)
+      var nested = 0
+      d.field.hook = {
+        guard $0 == "length", nested == 0 else { return }
+        nested += 1
+        controller.deactivateServer(document.field)
+        if again { controller.activateServer(document.field); controller.dictate("第二句") }
+      }
+      settle()
+      d.field.hook = nil
+      precondition(nested == 1 && c.takeDictationCorrections().isEmpty, "again \(again)")
+    }
+
     // Two minutes: what happens later isn't followed.
     (d, c) = field()
     context.corrections.window = 0.05

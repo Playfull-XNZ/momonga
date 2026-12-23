@@ -347,7 +347,11 @@ final class TypingRecorder {
       dictation = Dictation(owner: owner, app: app, text: text, start: start, length: NSNotFound)
       DispatchQueue.main.async { [weak self] in
         guard let self, self.dictation?.text == text, let o = self.dictation?.owner, !o.hasActiveComposition else { return }
-        self.dictation?.length = o.dictationDocumentLength
+        // Read before writing: the call runs the event loop, and a deactivation inside it uses
+        // `dictation` too. Assigning it directly holds that access during the call and crashes.
+        let length = o.dictationDocumentLength
+        guard self.dictation?.text == text, self.dictation?.owner === o else { return }
+        self.dictation?.length = length
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + dictationWindow) { [weak self] in
         guard let self, let d = self.dictation, d.text == text, d.owner?.hasActiveComposition == false else { return }
