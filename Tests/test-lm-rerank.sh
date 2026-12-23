@@ -251,6 +251,27 @@ expect "Meanwhile" "$before" "$first_today"
 expect "Then" "$after" "$(menu "$lm" jintiantianqihenhao)"
 echo "In the background: $(grep -c 'no model' <<< "$async") requests before the model, then its choice"
 
+# V2-N3-26: a batch's workers run at the QoS class of the thread that runs the batch with them: a
+# key's at the class of the input method's main thread, user-interactive; those of the threads that
+# load the model and read the text before the cursor at theirs, the default. ggml made them without
+# the attribute, which starts every worker at the default class, below the key waiting for them;
+# with all cores busy a batch took about 1.5 times as long. A helper loaded into the probe runs its
+# main thread at user-interactive, as an app's is, and notes the threads the plugin makes and joins
+# (ggml's workers; the plugin's own threads are detached).
+clang -Wall -Wextra -Werror -dynamiclib Tests/Dictionary/qos-spy.c -o "$work/qos-spy.dylib"
+root qos "$model"
+DYLD_INSERT_LIBRARIES="$work/qos-spy.dylib" QOS_SPY="$work/qos/workers.tsv" LM_RERANK_BUDGET_MS=100000 ASYNC=1 \
+  probe qos jintiantianqihenhao "${waits[@]}" @政策 '~500' '!shishihenzhongyao' > /dev/null
+[[ -f "$work/qos/workers.tsv" ]] || { echo "The QoS helper didn't load" >&2; exit 1; }
+workers() { grep -c "$1" "$work/qos/workers.tsv" || true; }
+keys="$(workers $'^main\t21\t21$')" background="$(workers $'^other\t15\t15$')"
+if (( keys < 3 || background < 3 || keys + background != $(workers .) )); then
+  echo "Workers by maker, the maker's QoS class and their own:" >&2
+  sort "$work/qos/workers.tsv" | uniq -c >&2
+  exit 1
+fi
+echo "QoS: $keys workers of keys at user-interactive, $background of the background threads at the default class"
+
 # V2-N3-5: a busy Mac. After slow scoring (here any) the model sits out for a second, with librime's
 # first sentence meanwhile, and then chooses again.
 root brake "$model"
