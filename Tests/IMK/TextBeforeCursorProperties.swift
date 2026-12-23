@@ -680,7 +680,8 @@ extension SquirrelInputController {
         if f["probe"] == "1" { probes += 1 }
         if done < items || f["beam"] == "time" || f["more"] == "0" {
           stopped += 1
-          precondition(next > 15, "Work left after \(ms) ms (\(done) of \(items) sentences) though the next was expected to end at \(next) ms")
+          // Over 15 ms, which the report rounds to hundredths: just over it reads 15.00.
+          precondition(next >= 15, "Work left after \(ms) ms (\(done) of \(items) sentences) though the next was expected to end at \(next) ms")
         }
       }
       escape(c)
