@@ -42,6 +42,7 @@ enum UIProperties {
     deferredCloseSequences()
     print("UI: dictation panel")
     hudEvents()
+    hudClickWindow()
     routes()
     secretEdits()
     endpoints()
@@ -2040,19 +2041,102 @@ enum UIProperties {
     sub.cancel()
   }
 
+  /// The SwiftUI canvas of a bubble window, directly its content or inside it.
+  @MainActor private static func canvasView(_ window: NSWindow) -> NSView {
+    let content = window.contentView!
+    return content is NSHostingView<DictationHUDView> ? content : content.subviews[0]
+  }
+
+  /// V2.1-HUD-1: a window that takes clicks takes them on its transparent pixels too, so a view
+  /// that declines them (hitTest nil) doesn't let them through. For every state and card size,
+  /// the bubble's window either ignores the mouse or covers no more than the visible card or
+  /// pill, the notice above a pill, and their shadows; the canvas stays where it was.
+  @MainActor private static func hudClickWindow() {
+    let panel = DictationHUDPanel()
+    panel.testOffscreen = true
+    let vm = panel.viewModel
+    // How far the shadows reach: the card's (radius 10, 4 down), the pill's (radius 14, 6 down).
+    let card = (top: 6.0, side: 10.0, bottom: 14.0), pill = (top: 8.0, side: 14.0, bottom: 20.0)
+    var checked = 0
+    func check(_ label: String, visible: CGRect?, pillShadow: Bool) {
+      guard let window = panel.window else { preconditionFailure("\(label): no window") }
+      let host = canvasView(window)
+      // Where the canvas is on screen: the window's origin plus the canvas's offset in it.
+      let canvas = NSPoint(x: window.frame.minX + host.frame.minX, y: window.frame.minY + host.frame.minY)
+      precondition(host.frame.size == HUDMetrics.canvas, label)
+      guard !window.ignoresMouseEvents else { checked += 1; return }
+      guard let visible else { preconditionFailure("\(label): takes clicks with nothing to click") }
+      let m = pillShadow ? pill : card
+      let allowed = CGRect(x: canvas.x + visible.minX - m.side, y: canvas.y + visible.minY - m.bottom,
+                           width: visible.width + 2 * m.side, height: visible.height + m.top + m.bottom).integral
+      precondition(allowed.contains(window.frame),
+                   "\(label): the window \(window.frame) takes clicks beyond the card \(allowed)")
+      checked += 1
+    }
+    let canvasW = HUDMetrics.canvas.width
+    func centred(_ size: CGSize, y: CGFloat = HUDMetrics.bottomInset) -> CGRect {
+      CGRect(x: (canvasW - size.width) / 2, y: y, width: size.width, height: size.height)
+    }
+    for height in [84.0, 120, 168, 246] {
+      let size = CGSize(width: HUDMetrics.cardWidth, height: height)
+      let cards: [(String, () -> Void)] = [
+        ("draft", { panel.showFallback(text: "草稿", canRetryInsert: true) }),
+        ("clickable failure", { panel.showFallback(text: "失败", isError: true, clickable: true) }),
+        ("kept", { panel.showFallback(text: "没能识别", isError: true, retriesRecognition: true) }),
+        ("failure", { panel.showFallback(text: "失败", isError: true) }),
+      ]
+      for (name, show) in cards {
+        show()
+        // As shown: the card's own size if SwiftUI measured it, else the size taken before that.
+        let shown = vm.fallbackCardSize.width > 0 ? vm.fallbackCardSize : CGSize(width: HUDMetrics.cardWidth, height: 120)
+        check("\(name) as shown", visible: centred(shown), pillShadow: false)
+        vm.fallbackCardSize = size
+        check("\(name) \(Int(height))", visible: centred(size), pillShadow: false)
+      }
+    }
+    for width in [HUDMetrics.idleWidth, 200, HUDMetrics.maxPillWidth] {
+      for notice in [nil, "已录满 30 分钟"] as [String?] {
+        panel.hide()  // Clears the last notice.
+        panel.showDelivered("结果", placement: .mainScreen)
+        if let notice { panel.showNotice(notice, seconds: 60) }
+        let size = CGSize(width: width, height: HUDMetrics.pillHeight)
+        vm.fallbackCardSize = size
+        var visible = centred(size)
+        if notice != nil {
+          let line = CGSize(width: 150, height: 22)
+          vm.noticeSize = line
+          visible = visible.union(centred(line, y: visible.maxY + 8))
+        }
+        check("pill \(Int(width)) notice \(notice != nil)", visible: visible, pillShadow: true)
+      }
+    }
+    panel.showRecording(partialText: "说到一半")
+    check("recording", visible: nil, pillShadow: true)
+    panel.showPolishing()
+    check("polishing", visible: nil, pillShadow: true)
+    panel.showDelivered("结果", placement: .mainScreen)
+    panel.showNotice("已录满 30 分钟", seconds: 60, outlasting: true)
+    panel.hide(keepingNotice: true)
+    check("notice", visible: nil, pillShadow: true)
+    panel.hide()
+    print("Bubble window: \(checked) states and sizes take clicks only on the card, the pill and their shadows")
+  }
+
   @MainActor private static func hudEvents() {
     let panel = DictationHUDPanel()
     panel.testOffscreen = true
     let vm = panel.viewModel
     precondition(panel.window == nil)
     // Each bubble gets a new window, closed once the bubble is hidden.
-    var host: NSView { panel.window!.contentView! }
+    var host: NSView { canvasView(panel.window!) }
+    // Points in the canvas, whatever part of it the window covers.
+    func hit(_ p: NSPoint) -> NSView? { host.hitTest(NSPoint(x: p.x + host.frame.minX, y: p.y + host.frame.minY)) }
     let points = stride(from: 0, through: 520, by: 26).flatMap { x in
       stride(from: 0, through: 270, by: 15).map { y in NSPoint(x: x, y: y) }
     }
     func checkTransparent() {
       precondition(panel.ignoresMouseEvents && !panel.isVisible)
-      precondition(panel.window == nil || points.allSatisfy { host.hitTest($0) == nil })
+      precondition(panel.window == nil || points.allSatisfy { hit($0) == nil })
     }
     func checkAppearanceChanges() {
       let state = vm.state, level = vm.wave.inputLevel
@@ -2090,9 +2174,9 @@ enum UIProperties {
       vm.fallbackCardSize = CGSize(width: HUDMetrics.cardWidth, height: 120)
       checkAppearanceChanges()
       for point in points where point.x < 68 || point.x >= 452 || point.y < 24 || point.y >= 144 {
-        precondition(host.hitTest(point) == nil)
+        precondition(hit(point) == nil)
       }
-      precondition(host.hitTest(NSPoint(x: 69, y: 25)) == nil)
+      precondition(hit(NSPoint(x: 69, y: 25)) == nil)
       var copy = FallbackCopyAction(alreadyCopied: copied)
       precondition(copy.copied == copied)
       copy.trigger { false }
@@ -2602,8 +2686,10 @@ enum UIProperties {
     window.alphaValue = 0
     window.orderBack(nil)
     defer { window.orderOut(nil) }
-    let host = window.contentView!
+    let host = canvasView(window)
     precondition(!window.canBecomeKey && !window.canBecomeMain && host.acceptsFirstMouse(for: nil))
+    // Canvas points to window points: the window can cover only part of the canvas.
+    func inWindow(_ p: NSPoint) -> NSPoint { NSPoint(x: p.x + host.frame.minX, y: p.y + host.frame.minY) }
     var copies: [String] = []
     var reject = false
     vm.onCopyDelivered = { copies.append($0); return !reject }
@@ -2630,14 +2716,15 @@ enum UIProperties {
         let expected = CGSize(width: width, height: HUDMetrics.pillHeight)
         precondition(vm.fallbackCardSize == expected, "Missing hit area for a repeated result")
         let target = NSPoint(x: middle.x + offset, y: middle.y)
-        precondition(!panel.ignoresMouseEvents && host.hitTest(target) != nil)
-        precondition(host.hitTest(NSPoint(x: middle.x - width / 2 - 1, y: middle.y)) == nil)
-        precondition(host.hitTest(NSPoint(x: middle.x, y: HUDMetrics.bottomInset - 1)) == nil)
+        precondition(!panel.ignoresMouseEvents && !window.ignoresMouseEvents, "The pill takes no clicks")
+        precondition(host.hitTest(inWindow(target)) != nil, "The pill's hit area is missing")
+        precondition(host.hitTest(inWindow(NSPoint(x: middle.x - width / 2 - 1, y: middle.y))) == nil)
+        precondition(host.hitTest(inWindow(NSPoint(x: middle.x, y: HUDMetrics.bottomInset - 1))) == nil)
         precondition(copies.isEmpty)
         // In the middle, reject the first write, retry it, then copy again.
         for fail in offset == 0 ? [true, false, false] : [false] {
           reject = fail
-          clickPanel(window, at: target)
+          clickPanel(window, at: inWindow(target))
           try? await Task.sleep(for: .milliseconds(60))
           precondition(copies == [text], "The click didn't copy within 60 ms (copies: \(copies.count))")
           precondition(!window.isKeyWindow, "The click made the result window key")
@@ -2662,7 +2749,7 @@ enum UIProperties {
     panel.showRecording(partialText: "next")
     let recording = vm.state
     guard let previous else { preconditionFailure() }
-    precondition(!vm.copyDelivered(id: previous) && host.hitTest(middle) == nil)
+    precondition(!vm.copyDelivered(id: previous) && host.hitTest(inWindow(middle)) == nil)
     try? await Task.sleep(until: start + .seconds(4), clock: .continuous)
     // macOS may run this check, or the five-second expiry, late. Only a check that runs before the expiry can see the result.
     if ContinuousClock.now - start < .milliseconds(4900) {
@@ -2730,7 +2817,10 @@ enum UIProperties {
     hud.updateRecording(partialText: "sample")
     hud.showPolishing(placement: .mainScreen)
     hud.showDelivered("sample", placement: .mainScreen)
-    precondition(!first.ignoresMouseEvents)
+    // The window takes clicks only once it fits the measured pill.
+    precondition(!hud.ignoresMouseEvents)
+    await wait(500)
+    precondition(!first.ignoresMouseEvents && first.frame.width < HUDMetrics.canvas.width)
     hud.showFallback(text: "sample", isError: true, placement: .mainScreen)
     precondition(first.ignoresMouseEvents && made.count == 1 && hud.window === first)
     // A recording that starts while a result shows takes over its window.
@@ -2756,8 +2846,9 @@ enum UIProperties {
     hud.applyAppearance(CandidateAppearance(mode: .dark, accent: .yellow, shape: .rounded, glass: .clear))
     hud.showDelivered("sample", placement: .mainScreen)
     guard made.count == 2, let second = hud.window, second === made[1], second !== first else { preconditionFailure() }
-    precondition(second.isVisible && !second.ignoresMouseEvents && second.appearance?.name == .darkAqua)
-    precondition(second.frame.size == HUDMetrics.canvas && second.contentView != nil)
+    // A new window starts as the whole canvas and lets clicks through until it fits the pill.
+    precondition(second.isVisible && !hud.ignoresMouseEvents && second.appearance?.name == .darkAqua)
+    precondition(second.frame.size == HUDMetrics.canvas && second.ignoresMouseEvents && second.contentView != nil)
     hud.applyAppearance(CandidateAppearance(mode: .light, accent: .system))
     precondition(second.appearance?.name == .aqua)
 

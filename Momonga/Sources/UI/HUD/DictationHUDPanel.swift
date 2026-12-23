@@ -39,6 +39,10 @@ enum HUDMetrics {
   static var maxTextWidth: CGFloat { maxPillWidth - waveWidth - textGap - textPadding * 2 }
 
   static let cardWidth: CGFloat = 384
+  /// How far the shadow reaches past a card (radius 10, 4 down) and past the pill (radius 14,
+  /// 6 down). While the bubble takes clicks its window covers only this much around them.
+  static let cardShadow = NSEdgeInsets(top: 6, left: 10, bottom: 14, right: 10)
+  static let pillShadow = NSEdgeInsets(top: 8, left: 14, bottom: 20, right: 14)
   // Keep the edges of a multiline card clear of its controls.
   static func cardRadius(_ appearance: CandidateAppearance) -> CGFloat {
     appearance.cornerRadius(for: 40)
@@ -55,7 +59,14 @@ final class HUDViewModel: ObservableObject {
   /// When the recording began counting against its limit, and when it reaches it. The line above
   /// the pill counts down the last minute.
   @Published var recordingWindow: DateInterval?
-  var fallbackCardSize: CGSize = .zero
+  var fallbackCardSize: CGSize = .zero {
+    didSet { if fallbackCardSize != oldValue { onLayoutChange?() } }
+  }
+  /// The notice line's size while it shows above the delivered pill.
+  var noticeSize: CGSize = .zero {
+    didSet { if noticeSize != oldValue { onLayoutChange?() } }
+  }
+  var onLayoutChange: (() -> Void)?
   let wave = WaveformModel()
 
   var onCopyDelivered: ((String) -> Bool)?
@@ -79,6 +90,49 @@ final class HUDViewModel: ObservableObject {
   var onErrorClick: ((UUID) -> Void)?
   /// The card whose recording was kept, with 「再试一次」.
   @Published var retriesRecognition: UUID?
+}
+
+extension HUDViewModel {
+  /// The card or pill that takes clicks, in the bubble's canvas (origin at the bottom left), and
+  /// its corner radius. Nil while every click goes through. Before a card is measured, a guess.
+  func clickableCard(in bounds: CGSize) -> (rect: CGRect, radius: CGFloat)? {
+    let measured = fallbackCardSize
+    let cardW, cardH, radius: CGFloat
+    switch state {
+    case .delivered:
+      guard measured.width > 0 else { return nil }
+      cardW = min(measured.width, HUDMetrics.maxPillWidth)
+      cardH = HUDMetrics.pillHeight
+      radius = appearance.cornerRadius(for: cardH)
+    case .fallback(let id, _, _, _, let isError, _, _)
+      where !isError || id == clickableError || id == retriesRecognition:
+      cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
+      let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
+      cardH = measured.height > 0 ? min(measured.height, maxH) : 120
+      radius = HUDMetrics.cardRadius(appearance)
+    default: return nil
+    }
+    let rect = CGRect(x: (bounds.width - cardW) * 0.5, y: HUDMetrics.bottomInset, width: cardW, height: cardH)
+    return (rect, radius)
+  }
+
+  /// What the window must cover while the bubble takes clicks: the measured card or pill, a
+  /// notice above the pill, and their shadows. Nil until measured, or when nothing takes clicks.
+  func clickWindow(in bounds: CGSize) -> CGRect? {
+    guard fallbackCardSize.width > 0, let card = clickableCard(in: bounds)?.rect else { return nil }
+    let isPill = if case .delivered = state { true } else { false }
+    var visible = card
+    if isPill, notice != nil, noticeSize.width > 0 {
+      // The notice sits 8 pt above the pill, centred.
+      visible = visible.union(CGRect(x: (bounds.width - noticeSize.width) * 0.5, y: card.maxY + 8,
+                                     width: noticeSize.width, height: noticeSize.height))
+    }
+    let shadow = isPill ? HUDMetrics.pillShadow : HUDMetrics.cardShadow
+    let area = CGRect(x: visible.minX - shadow.left, y: visible.minY - shadow.bottom,
+                      width: visible.width + shadow.left + shadow.right,
+                      height: visible.height + shadow.top + shadow.bottom)
+    return area.intersection(CGRect(origin: .zero, size: bounds)).integral
+  }
 }
 
 // MARK: - Waveform model (display-synced, frame-rate independent smoothing)
@@ -131,10 +185,18 @@ final class DictationHUDPanel {
   let viewModel = HUDViewModel()
   /// The window of the bubble now showing, or nil between bubbles.
   private(set) var window: NSPanel?
-  /// Whether clicks go through the bubble to the app underneath. A new window starts with it.
+  /// Whether clicks go through the bubble to the app underneath. Its window takes clicks only
+  /// while this is false and the window covers no more than the card (`fitWindow`).
   private(set) var ignoresMouseEvents = true {
-    didSet { window?.ignoresMouseEvents = ignoresMouseEvents }
+    didSet { fitWindow(shrink: false) }
   }
+  /// Where the bubble's 520 x 270 canvas is on screen. Transparent pixels of a window that takes
+  /// clicks still take them, so while the bubble does, its window covers only the card and its
+  /// shadow, and the canvas is drawn at the same place inside it.
+  private var canvasFrame = NSRect(origin: .zero, size: HUDMetrics.canvas)
+  private weak var host: NSView?
+  /// State animations under way; the window shrinks to the card only once they have ended.
+  private var settling = 0
   var isVisible: Bool { shownWindow != nil }
 
   private let newWindow: @MainActor () -> NSPanel
@@ -146,6 +208,10 @@ final class DictationHUDPanel {
   /// `newWindow` makes an empty bubble window. Tests pass one that keeps it transparent.
   init(newWindow: @escaping @MainActor () -> NSPanel = DictationHUDPanel.makeWindow) {
     self.newWindow = newWindow
+    viewModel.onLayoutChange = { [weak self] in
+      guard let self else { return }
+      self.fitWindow(shrink: self.settling == 0)
+    }
   }
 
   /// An empty bubble window: borderless, over every Space and full-screen app, never key or main.
@@ -329,6 +395,7 @@ final class DictationHUDPanel {
       viewModel.state = state
       viewModel.isPresented = true
       if shownWindow == nil { openWindow() }
+      fitWindow(shrink: true)
       return
     }
     #endif
@@ -337,10 +404,9 @@ final class DictationHUDPanel {
     if isVisible && viewModel.isPresented && state.reusesScreen {
       if reduceMotion {
         viewModel.state = state
+        fitWindow(shrink: true)
       } else {
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-          viewModel.state = state
-        }
+        settle(.spring(response: 0.36, dampingFraction: 0.84)) { self.viewModel.state = state }
       }
       return
     }
@@ -358,14 +424,50 @@ final class DictationHUDPanel {
       return
     }
     window.orderFrontRegardless()
-    guard !reduceMotion else { return }
+    guard !reduceMotion else {
+      fitWindow(shrink: true)
+      return
+    }
     let token = generation
     DispatchQueue.main.async { [weak self] in
       guard let self, self.generation == token else { return }
-      withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-        self.viewModel.isPresented = true
-      }
+      self.settle(.spring(response: 0.32, dampingFraction: 0.78)) { self.viewModel.isPresented = true }
     }
+  }
+
+  /// Runs a state animation. While it runs the window may grow but not shrink, so nothing that
+  /// is still moving or fading is cut off. It shrinks once the animation is logically complete:
+  /// what is left of a spring then is well under a point, inside the shadow margin, and the
+  /// card takes clicks about 0.3 s sooner than after the spring fully settles.
+  private func settle(_ animation: Animation, _ body: () -> Void) {
+    settling += 1
+    withAnimation(animation, completionCriteria: .logicallyComplete, body) { [weak self] in
+      guard let self else { return }
+      self.settling -= 1
+      self.fitWindow(shrink: self.settling == 0)
+    }
+  }
+
+  /// Keeps the window to the card while the bubble takes clicks, and to the canvas otherwise.
+  /// Without `shrink` it only grows. The canvas stays where it is on screen either way.
+  private func fitWindow(shrink: Bool) {
+    guard let window else { return }
+    var wanted = canvasFrame
+    var clickable = false
+    if !ignoresMouseEvents, viewModel.isPresented, let area = viewModel.clickWindow(in: HUDMetrics.canvas) {
+      wanted = area.offsetBy(dx: canvasFrame.minX, dy: canvasFrame.minY)
+      clickable = true
+    }
+    let target = shrink ? wanted : window.frame.union(wanted)
+    if target != window.frame { place(window, frame: target) }
+    // Before the card is measured, and while it still moves, clicks go through.
+    let ignores = !(clickable && window.frame == wanted)
+    if window.ignoresMouseEvents != ignores { window.ignoresMouseEvents = ignores }
+  }
+
+  private func place(_ window: NSWindow, frame: NSRect) {
+    host?.setFrameOrigin(NSPoint(x: canvasFrame.minX - frame.minX, y: canvasFrame.minY - frame.minY))
+    window.setFrame(frame, display: true)
   }
 
   /// The window while it is ordered in, including during the fade after `hide`.
@@ -382,9 +484,14 @@ final class DictationHUDPanel {
     let host = HUDHostingView(rootView: DictationHUDView(vm: viewModel), viewModel: viewModel)
     host.sizingOptions = []
     host.frame = NSRect(origin: .zero, size: HUDMetrics.canvas)
-    window.contentView = host
+    // The canvas sits in a plain view, so the window can cover only part of it.
+    let content = NSView(frame: NSRect(origin: .zero, size: HUDMetrics.canvas))
+    content.addSubview(host)
+    window.contentView = content
+    canvasFrame = window.frame
+    self.host = host
     window.appearance = viewModel.appearance.nsAppearance
-    window.ignoresMouseEvents = ignoresMouseEvents
+    window.ignoresMouseEvents = true
     // Lay out the current state now, so the entrance animation starts from it.
     host.layoutSubtreeIfNeeded()
     self.window = window
@@ -416,7 +523,9 @@ final class DictationHUDPanel {
       x: round(vf.midX - HUDMetrics.canvas.width / 2),
       y: round(vf.minY + HUDMetrics.screenGap - HUDMetrics.bottomInset)
     )
-    window.setFrame(NSRect(origin: origin, size: HUDMetrics.canvas), display: false)
+    canvasFrame = NSRect(origin: origin, size: HUDMetrics.canvas)
+    host?.setFrameOrigin(.zero)
+    window.setFrame(canvasFrame, display: false)
     return true
   }
 }
@@ -448,8 +557,10 @@ private final class HUDWindow: NSPanel {
   }
 }
 
-/// Lets the fallback card's buttons respond to the first click without activating the app,
-/// while passing clicks outside the visible card straight through to apps underneath.
+/// Lets the card's buttons respond to the first click without activating the app. Outside the
+/// card no view of ours takes the click, but that alone doesn't hand it to the app underneath:
+/// the window server gives every click inside a window that takes clicks to that window. The
+/// panel keeps the window to the card and its shadow for that (`fitWindow`).
 private final class HUDHostingView<Content: View>: NSHostingView<Content> {
   private weak var viewModel: HUDViewModel?
 
@@ -472,26 +583,11 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
   override var mouseDownCanMoveWindow: Bool { false }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
-    guard let vm = viewModel, vm.isPresented else { return nil }
-    let measured = vm.fallbackCardSize
-    let cardW, cardH, radius: CGFloat
-    switch vm.state {
-    case .delivered:
-      guard measured.width > 0 else { return nil }
-      cardW = min(measured.width, HUDMetrics.maxPillWidth)
-      cardH = HUDMetrics.pillHeight
-      radius = vm.appearance.cornerRadius(for: cardH)
-    case .fallback(let id, _, _, _, let isError, _, _)
-      where !isError || id == vm.clickableError || id == vm.retriesRecognition:
-      cardW = measured.width > 0 ? min(measured.width, HUDMetrics.cardWidth) : HUDMetrics.cardWidth
-      let maxH = max(84, bounds.height - HUDMetrics.bottomInset)
-      cardH = measured.height > 0 ? min(measured.height, maxH) : 120
-      radius = HUDMetrics.cardRadius(vm.appearance)
-    default: return nil
-    }
-    let originX = (bounds.width - cardW) * 0.5
-    let cardRect = NSRect(x: originX, y: HUDMetrics.bottomInset, width: cardW, height: cardH)
-    guard NSBezierPath(roundedRect: cardRect, xRadius: radius, yRadius: radius).contains(point) else {
+    guard let vm = viewModel, vm.isPresented, let card = vm.clickableCard(in: bounds.size) else { return nil }
+    // `point` is in the superview's coordinates, and the canvas can sit offset in the window.
+    // The card is in unflipped canvas points, so only the offset is removed (this view is flipped).
+    let local = NSPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    guard NSBezierPath(roundedRect: card.rect, xRadius: card.radius, yRadius: card.radius).contains(local) else {
       return nil
     }
     return super.hitTest(point)

@@ -606,8 +606,25 @@ final class Renderer {
       .environment(\.locale, L10n.shared.locale)
       try await shoot(file, area: "hud", title: title, scheme: scheme, size: HUDMetrics.canvas,
                           fit: .none, expand: false, sidebar: false, root: root)
+      // The same card cut to the window that takes its clicks (V2.1-HUD-1): it must look the same.
+      guard Self.windowed.contains(title), let area = vm.clickWindow(in: HUDMetrics.canvas) else { continue }
+      let cut = ZStack {
+        HUDBackdrop()
+        DictationHUDView(vm: vm)
+          .mask(alignment: .topLeading) {
+            Rectangle()
+              .frame(width: area.width, height: area.height)
+              .offset(x: area.minX, y: HUDMetrics.canvas.height - area.maxY)
+          }
+      }
+      .environment(\.locale, L10n.shared.locale)
+      try await shoot(name("hud", title + "-window", language, scheme), area: "hud", title: title + " (window)",
+                      scheme: scheme, size: HUDMetrics.canvas, fit: .none, expand: false, sidebar: false, root: cut)
     }
   }
+
+  /// The largest and smallest things that take clicks, shot again cut to their window.
+  private static let windowed: Set<String> = ["draft-long", "kept", "delivered-short"]
 
   /// The HUD states a dictation goes through, with the copy the app shows for them: the line
   /// above the pill, and when the recording reaches its limit.
@@ -655,6 +672,12 @@ final class Renderer {
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
                    hint: DictationCoordinator.noClientHint,
                    isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-no-client", nil, nil),
+      // The largest card: five lines, the hint and both buttons. The smallest: a one-word result.
+      ({ .fallback(id: UUID(), text: String(repeating: partial + L("，", ", "), count: 6),
+                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
+                   hint: DictationCoordinator.noClientHint,
+                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-long", nil, nil),
+      ({ .delivered(id: UUID(), text: L("好", "OK")) }, "delivered-short", nil, nil),
       // Nothing recognized, as 2.1 shows it ("before") and as proposed ("after"). Proposal only.
       ({ .fallback(id: UUID(), text: L("未识别到文字，请重试。", "No speech recognized. Please try again."),
                    title: L("听写未完成", "Dictation Failed"), hint: nil,

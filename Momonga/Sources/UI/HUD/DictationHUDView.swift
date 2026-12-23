@@ -87,6 +87,7 @@ struct DictationHUDView: View {
   @ViewBuilder private func noticeLine(_ text: String?) -> some View {
     if let text {
       HUDNotice(text: text, appearance: vm.appearance)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { vm.noticeSize = $0 }
         .padding(.bottom, 8)
         .opacity(vm.isPresented ? 1 : 0)
         .transition(.opacity)
