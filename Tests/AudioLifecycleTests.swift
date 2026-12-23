@@ -64,8 +64,8 @@ enum AudioLifecycleTests {
     try await workspaceWithDraft()
     await uninterruptedDelivery()
     await switchedTranscript()
-    await borrowedSourceHint()
-    await borrowedSourceAfterAutomaticRetry()
+    await noClientHint()
+    await noClientHintAfterAutomaticRetry()
     await failedInsertion()
     await interruptedDrafts()
     await interruptionDiagnostics()
@@ -1068,15 +1068,16 @@ enum AudioLifecycleTests {
 
   /// When dictation switched to 小飞鼠 from another input source and no field took the text, the
   /// card says how to use 重新填入: click the field, on 小飞鼠, then press it. Never to dictate again.
-  @MainActor private static func borrowedSourceHint() async {
+  /// Every ending where macOS gave 小飞鼠 no usable field points to the input menu and 重新填入,
+  /// whichever source the dictation started from. Other failures keep their own card.
+  @MainActor private static func noClientHint() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
     let abc = "com.apple.keylayout.ABC", hans = "app.momonga.inputmethod.Momonga.Hans"
     precondition(!AppSettings().switchBackAfterDictation)
-    let stays = DictationCoordinator.borrowedSourceHint(staysOnMomonga: true)
-    let first = DictationCoordinator.borrowedSourceHint(staysOnMomonga: false)
-    precondition(stays != first && [stays, first].allSatisfy { $0.contains(L("重新填入", "Retry Insert")) })
+    let menuHint = DictationCoordinator.noClientHint
+    precondition(menuHint.contains(L("再选一次小飞鼠", "Choose Momonga again")) && menuHint.contains(L("重新填入", "Retry Insert")))
     let failures: [(String, String?, Bool)] = [
       ("no_client", "activation_timeout", true), ("no_client", nil, true),
       ("focus_changed", "activation_timeout", true), ("non_editable", "activation_timeout", true),
@@ -1086,7 +1087,7 @@ enum AudioLifecycleTests {
     for (reason, detail, noField) in failures {
       for source in [abc, "test.other.ime", hans, ""] {
         for switchBack in [false, true] {
-          for current in [hans, abc] {
+          do {
             for retry in [false, true] {
               var commits = 0
               let bridge = IMKBridgeClient(testExchange: { request in
@@ -1097,7 +1098,6 @@ enum AudioLifecycleTests {
               })
               let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
               owner.settings.switchBackAfterDictation = switchBack
-              owner.testInputSource = current
               // The retry prepares again: the field focused then, in the same app.
               if retry { owner.testPrepareRetry = { .fixture(ok: true, previous: hans) } }
               let prep = IMKPrepareResult.fixture(ok: true, previous: source)
@@ -1105,15 +1105,14 @@ enum AudioLifecycleTests {
               guard case .fallback(let id, "测试草稿", let title, let hint, false, let canRetry, _) = vm.state else {
                 preconditionFailure("\(reason): \(vm.state)")
               }
-              let borrowed = noField && (source == abc || source == "test.other.ime")
-              // Points to 重新填入 only when the card has it, and says 小飞鼠 is selected only when it is.
-              let expected = borrowed && canRetry ? (!switchBack && current == hans ? stays : first) : nil
-              precondition(hint == expected, "\(reason) \(detail ?? "") from \(source), back \(switchBack), on \(current), retry \(canRetry): \(hint ?? "none")")
+              // Points to 重新填入 only when the card has it.
+              let expected = noField && canRetry ? menuHint : nil
+              precondition(hint == expected, "\(reason) \(detail ?? "") from \(source), back \(switchBack), retry \(canRetry): \(hint ?? "none")")
               precondition(!retry || reason == "insert_unconfirmed" || canRetry)
               if reason != "insert_unconfirmed" {
                 precondition(title == L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"))
               }
-              guard borrowed, canRetry, source == abc, current == hans else { continue }
+              guard noField, canRetry, source == abc, !switchBack else { continue }
               // Clicking into a field of the same app, or a source change, leaves the card and its button.
               owner.applicationActivated(prep.pid, active: true)
               try? await Task.sleep(for: .milliseconds(300))
@@ -1128,18 +1127,17 @@ enum AudioLifecycleTests {
         }
       }
     }
-    print("Voice: a failure after switching from another input source points to Retry Insert, which still works")
+    print("Voice: a failure without a usable field points to the input menu and Retry Insert, which still works")
   }
 
-  /// The automatic retry after a failed commit prepares again while 小飞鼠 is selected. The
-  /// card still judges the dictation by the input source it started from.
-  @MainActor private static func borrowedSourceAfterAutomaticRetry() async {
+  /// The automatic retry after a failed commit prepares again while 小飞鼠 is selected, and
+  /// 重新填入 can fail the same way. Both cards show the same hint, from any source.
+  @MainActor private static func noClientHintAfterAutomaticRetry() async {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
     let abc = "com.apple.keylayout.ABC", hans = "app.momonga.inputmethod.Momonga.Hans"
-    let stays = DictationCoordinator.borrowedSourceHint(staysOnMomonga: true)
-    let first = DictationCoordinator.borrowedSourceHint(staysOnMomonga: false)
+    let menuHint = DictationCoordinator.noClientHint
     for source in [abc, "test.other.ime", hans] {
       for switchBack in [false, true] {
         for secondInserts in [false, true] {
@@ -1156,7 +1154,6 @@ enum AudioLifecycleTests {
           owner.settings.switchBackAfterDictation = switchBack
           // Off, 小飞鼠 stays selected after the failure; on, the input method went back first.
           let current = switchBack && source != hans ? source : hans
-          owner.testInputSource = current
           owner.testAutomaticRetry = { prepares += 1; return .fixture(ok: true, previous: current) }
           owner.testPrepareRetry = { .fixture(ok: true, previous: current) }
           let prep = IMKPrepareResult.fixture(ok: true, previous: source)
@@ -1169,7 +1166,7 @@ enum AudioLifecycleTests {
           guard case .fallback(let id, "测试草稿", _, let hint, false, true, _) = vm.state else {
             preconditionFailure("from \(source), back \(switchBack): \(vm.state)")
           }
-          let expected = source == hans ? nil : (!switchBack && current == hans ? stays : first)
+          let expected: String? = menuHint
           precondition(hint == expected, "from \(source), back \(switchBack): \(hint ?? "none")")
           // 重新填入 that fails the same way shows the same hint on the replacement card.
           vm.onFallbackAction?(.retry, id)
@@ -1181,7 +1178,7 @@ enum AudioLifecycleTests {
         }
       }
     }
-    print("Voice: the card judges a failed dictation by the input source it started from, also after the automatic retry")
+    print("Voice: the same hint after the automatic retry and when Retry Insert fails again, from any source")
   }
 
   @MainActor private static func failedInsertion() async {

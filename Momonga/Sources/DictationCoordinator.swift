@@ -270,8 +270,6 @@ final class DictationCoordinator: ObservableObject {
     let prep: IMKPrepareResult
     let recordID: UUID
     let alreadyCopied: Bool
-    // The input source the dictation started from; `prep` may be the automatic retry's.
-    var startedFrom = ""
   }
   // Only the current draft card can own a retry. Error cards never can.
   var fallback: (id: UUID, retry: Draft?)?
@@ -294,7 +292,6 @@ final class DictationCoordinator: ObservableObject {
   var testPrepareRetry: (() -> IMKPrepareResult)?
   /// The prepare of the automatic retry after a failed commit; set, the target counts as in front.
   var testAutomaticRetry: (() -> IMKPrepareResult)?
-  var testInputSource: String?
   var testRetryTask: Task<Void, Never>? { retryCommitTask }
   let testSecureInput = OSAllocatedUnfairLock(initialState: false)
   func testEnterSecureInput() { _ = audioGate.blockIfSecure(reason: "secure_input") }
@@ -1155,8 +1152,7 @@ final class DictationCoordinator: ObservableObject {
         self.recordFallback(res.reason, retry: true)
         // The replacement card judges the failure the same way as the first one.
         self.presentDraft(ctx, reason: res.reason,
-                          retryHint: self.borrowedSourceHint(reason: res.reason, detail: res.reasonDetail,
-                                                             startedFrom: ctx.startedFrom))
+                          retryHint: Self.noClientHint(reason: res.reason, detail: res.reasonDetail))
       }
     }
   }
@@ -1201,8 +1197,7 @@ final class DictationCoordinator: ObservableObject {
     durationMs: Int,
     audioDurationMs: Int,
     triggeredByFn: Bool = false,
-    recording: Data? = nil,
-    startedFrom: String = ""
+    recording: Data? = nil
   ) {
     if let failure {
       // An interruption is not an insertion fault.
@@ -1239,35 +1234,25 @@ final class DictationCoordinator: ObservableObject {
       )
       : nil
 
-    let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied,
-                      startedFrom: startedFrom.isEmpty ? prep.previousInputSource : startedFrom)
+    let draft = Draft(text: final, prep: prep, recordID: record.id, alreadyCopied: copied)
     presentDraft(draft, reason: reason, hint: fnHint,
-                 retryHint: borrowedSourceHint(reason: reason, detail: failure?.detail, startedFrom: draft.startedFrom),
+                 retryHint: Self.noClientHint(reason: reason, detail: failure?.detail),
                  retriesRecognition: recording != nil)
   }
 
-  /// When dictation switched to 小飞鼠 from another input source, macOS sometimes never leaves it
-  /// the field. A click in the same app doesn't hand it over (measured 0/12); leaving the window or
-  /// app and returning does (12/12). A retry writes into the field 小飞鼠 holds then. `startedFrom`
-  /// is the input source of the dictation's own prepare: the automatic retry prepares again on
-  /// 小飞鼠 and would hide where it started.
-  private func borrowedSourceHint(reason: String, detail: String?, startedFrom source: String) -> String? {
+  /// macOS gave 小飞鼠 no usable field, whichever source the dictation started from. Sometimes the
+  /// system keeps the field on another source while 小飞鼠 is reported selected, and no program can
+  /// see it. Choosing 小飞鼠 in the input menu again ends that (measured 30/30); a click alone
+  /// doesn't. Another app in front, a secure field or leaving keep their own endings.
+  static func noClientHint(reason: String, detail: String?) -> String? {
     let noField = reason == "no_client"
       || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
-    guard noField, !source.isEmpty, !source.hasPrefix(Self.momongaInputSourcePrefix) else { return nil }
-    #if MOMONGA_TESTS
-    let current = testInputSource
-    #else
-    let current = Self.currentTISInputSourceID()
-    #endif
-    let stays = !settings.switchBackAfterDictation && current?.hasPrefix(Self.momongaInputSourcePrefix) == true
-    return Self.borrowedSourceHint(staysOnMomonga: stays)
+    return noField ? noClientHint : nil
   }
 
-  static func borrowedSourceHint(staysOnMomonga: Bool) -> String {
-    staysOnMomonga
-      ? L("已切换到小飞鼠。点一下输入框，再按「重新填入」。", "Switched to Momonga. Click the text field, then Retry Insert.")
-      : L("先切换到小飞鼠，点一下输入框，再按「重新填入」。", "Switch to Momonga, click the text field, then Retry Insert.")
+  static var noClientHint: String {
+    L("在菜单栏的输入法里再选一次小飞鼠，点回输入框，再按「重新填入」。",
+      "Choose Momonga again in the menu-bar input menu, click the text field, then Retry Insert.")
   }
 
   /// `retryHint` points to 重新填入, so it shows only with that button.
@@ -1579,8 +1564,7 @@ final class DictationCoordinator: ObservableObject {
         raw: text.raw, final: finalText, prep: effectiveCommitPrep, failure: failure,
         polishError: text.polishError, provider: text.provider,
         polishMode: text.polishMode, durationMs: text.durationMs,
-        audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn,
-        startedFrom: prep.previousInputSource)
+        audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn)
     }
 
     if self.interruptedToken == gen {

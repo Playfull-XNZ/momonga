@@ -650,15 +650,11 @@ final class Renderer {
                    title: L("识别中断，可复制草稿", "Recognition stopped · Copy draft"),
                    hint: nil, isError: false, canRetryInsert: false, alreadyCopied: false) }, "kept-draft", nil, nil),
       ({ .polishing(label: DictationCoordinator.retryLabel(0.35)) }, "retrying", nil, nil),
-      // Dictation started from ABC and no field took the text.
+      // macOS gave 小飞鼠 no usable field: the card points to the input menu and 重新填入.
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
-                   hint: DictationCoordinator.borrowedSourceHint(staysOnMomonga: true),
-                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-borrowed-stays", nil, nil),
-      ({ .fallback(id: UUID(), text: partial + L("。", "."),
-                   title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
-                   hint: DictationCoordinator.borrowedSourceHint(staysOnMomonga: false),
-                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-borrowed-switch-back", nil, nil),
+                   hint: DictationCoordinator.noClientHint,
+                   isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-no-client", nil, nil),
     ]
   }
 
