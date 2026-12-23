@@ -1382,8 +1382,8 @@ extension SquirrelDictationBridge {
       precondition(current.lostPreviewIDs == [token])
     }
 
-    // V2.1-LT-1: keys while live text shows. Keys that type nothing pass and leave it; Return and
-    // the navigation keys belong to it while its dictation runs; every other key ends it as before.
+    // V2.1-LT-1: keys while live text shows. Return, the navigation and the
+    // function keys belong to it while its dictation runs; every other key ends it as before.
     func ltKey(_ code: Int, _ characters: String, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
       NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
         context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
@@ -1400,7 +1400,7 @@ extension SquirrelDictationBridge {
                         ltKey(kVK_Return, "\r", .option), ltKey(kVK_Return, "\r", .control), ltKey(kVK_LeftArrow, "\u{F702}", .option)]
     // Every key is checked before the run fails, so a failure lists all the keys that break.
     var ltBroken: [String] = []
-    for (events, outcome) in [(ltFunctionKeys, "pass"), (ltKept, "keep"), (ltInterrupting, "interrupt")] {
+    for (events, outcome) in [(ltFunctionKeys, "keep"), (ltKept, "keep"), (ltInterrupting, "interrupt")] {
       for event in events {
         reset()
         original.activateServer(a)
@@ -1413,7 +1413,6 @@ extension SquirrelDictationBridge {
         let handled = original.handle(event, client: a)
         let label = "\(outcome) key \(event.keyCode) flags \(event.modifierFlags.rawValue)"
         switch outcome {
-        case "pass": if handled { ltBroken.append("\(label): taken from the app") }
         case "keep": if !handled { ltBroken.append("\(label): reached the app") }
         default: if !a.marks.contains("") { ltBroken.append("\(label): live text left") }
         }

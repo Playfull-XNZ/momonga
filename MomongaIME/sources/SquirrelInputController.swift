@@ -302,14 +302,11 @@ final class SquirrelInputController: IMKInputController {
       if dictationMarkedTextActive {
         let bridge = NSApp.squirrelAppDelegate.dictationBridge
         let key = LiveTextKey(event)
-        // A key that neither types nor edits leaves the live text alone.
-        if key == .function {
-          bridge?.logLiveTextKey(self, key, "passed")
-          return false
-        }
-        // Return and the navigation keys belong to the live text, as they do to any composition,
-        // while its dictation is still being worked on. The final text then arrives as usual.
-        if key == .return || key == .navigation, bridge?.holdsLiveText(self) == true {
+        // Return, the navigation and the function keys belong to the live text, as they do to any
+        // composition, while its dictation is still being worked on. The final text then arrives as
+        // usual. Function keys must not pass either: over marked text TextEdit answers F5 by
+        // inserting a control character (U+0010).
+        if [.return, .navigation, .function].contains(key), bridge?.holdsLiveText(self) == true {
           bridge?.logLiveTextKey(self, key, "kept")
           handled = true
           return true

@@ -498,7 +498,7 @@ final class SquirrelDictationBridge {
     if activeController === controller { activeController = nil }
   }
 
-  /// Return and the navigation keys belong to live text only while its dictation is still being
+  /// Return, the navigation and the function keys belong to live text only while its dictation is still being
   /// worked on: the session holds the preview, nothing took the field, and the companion asked
   /// something within the last minute. A stuck recognition so keeps no key for longer.
   #if IMK_BRIDGE_TESTS
