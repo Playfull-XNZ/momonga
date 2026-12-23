@@ -54,6 +54,8 @@ final class TypingRecorder {
   // The key being handled. nil outside `handle`, so a pick then came from a click.
   private var key: Key?
   private var keyStart: TimeInterval = 0
+  /// Where the current key's time went, for the slow key line.
+  private var parts: [(name: String, seconds: TimeInterval)] = []
   private var english = 0
 
   // Text that just went in, and what has been deleted from its end since.
@@ -116,6 +118,7 @@ final class TypingRecorder {
     take(owner)
     let now = Self.now
     keyStart = now
+    parts.removeAll(keepingCapacity: true)
     if recentAt > 0, now - recentAt > editWindow { finishEdit() }
     let modifiers = event.modifierFlags.intersection([.command, .option, .control])
     let char = event.charactersIgnoringModifiers?.unicodeScalars.first
@@ -161,7 +164,7 @@ final class TypingRecorder {
     let active = isActive()
     key = nil
     let ms = Self.now - keyStart
-    if ms > 0.05 { DeveloperLog.log("key", "slow key \(Int(ms * 1000)) ms") }
+    if ms > 0.05 { DeveloperLog.log("key", Self.slowKey(ms, parts, first: startedAt >= keyStart)) }
     if active || composing { slowest = max(slowest, ms) }
     guard !handled, !active else { return }
     if kind == .backspace, !recent.isEmpty {
@@ -170,6 +173,21 @@ final class TypingRecorder {
       // Any other key that reaches the app ends what we can follow.
       finishEdit()
     }
+  }
+
+  /// Measures one step of the key being handled. The app answers some calls only
+  /// when it has finished laying out its page, and the total alone cannot show that.
+  static func timed<T>(_ name: String, _ body: () -> T) -> T {
+    guard let recorder = shared, recorder.key != nil else { return body() }
+    let start = now
+    defer { recorder.parts.append((name, now - start)) }
+    return body()
+  }
+
+  static func slowKey(_ total: TimeInterval, _ parts: [(name: String, seconds: TimeInterval)], first: Bool) -> String {
+    func ms(_ seconds: TimeInterval) -> Int { Int(seconds * 1000) }
+    let steps = parts.filter { $0.seconds >= 0.001 }.map { "\($0.name) \(ms($0.seconds))" }
+    return "slow key \(ms(total)) ms" + (first ? ", first" : "") + (steps.isEmpty ? "" : ": " + steps.joined(separator: ", "))
   }
 
   /// The candidates the bar fetched for the current composition, in the order shown.

@@ -337,7 +337,7 @@ final class SquirrelInputController: IMKInputController {
         } else {
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
           let wasAscii = rimeAPI.get_option(session, "ascii_mode")
-          handled = processKey(rimeKeycode, modifiers: rimeModifiers)
+          handled = TypingRecorder.timed("rime") { processKey(rimeKeycode, modifiers: rimeModifiers) }
           let asciiChanged = rimeAPI.get_option(session, "ascii_mode") != wasAscii
           let hasActiveInput = hasNonEmptyRimeInput
           // Typing can start before the first speech preview, or with streaming off.
@@ -867,7 +867,7 @@ private extension SquirrelInputController {
   /// (SimplifiedText). Only Wanxiang's reranker reads it.
   func applyTextBeforeCursor() {
     guard let context = TextBeforeCursor.shared, session != 0 else { return }
-    let (version, text) = context.forModel(for: self)
+    let (version, text) = TypingRecorder.timed("context") { context.forModel(for: self) }
     guard version != appliedContext, !hasNonEmptyRimeInput else { return }
     appliedContext = version
     DeveloperLog.log("context", "\(context.source.rawValue), \(text.count) characters")
@@ -1098,7 +1098,9 @@ private extension SquirrelInputController {
         attrString.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: remainingRange)
       }
     }
-    client.setMarkedText(attrString, selectionRange: NSRange(location: safeCaret, length: 0), replacementRange: .empty)
+    TypingRecorder.timed("mark") {
+      client.setMarkedText(attrString, selectionRange: NSRange(location: safeCaret, length: 0), replacementRange: .empty)
+    }
   }
 
   private var hasMoreDynamicCandidates: Bool {
@@ -1225,7 +1227,7 @@ private extension SquirrelInputController {
     panel.endPosition = endPos
     panel.clientBundleID = bundleID
     panel.inputController = self
-    drawCandidateRows(in: panel, animated: animated)
+    TypingRecorder.timed("draw") { drawCandidateRows(in: panel, animated: animated) }
   }
 
   private func drawCandidateRows(in panel: SquirrelPanel, animated: Bool) {
@@ -1717,7 +1719,7 @@ private extension SquirrelInputController {
     needEndPosition: Bool = true
   ) -> (start: NSRect, end: NSRect) {
     var startRect = NSRect.zero
-    let startAttrs = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &startRect)
+    let startAttrs = TypingRecorder.timed("caret") { client.attributes(forCharacterIndex: 0, lineHeightRectangle: &startRect) }
     guard startRect.validCaretGeometry else { return (.zero, .zero) }
     guard needEndPosition else {
       return (startRect, startRect)
@@ -1748,7 +1750,7 @@ private extension SquirrelInputController {
       lastRect = startRect
       lastAttrs = startAttrs
     } else {
-      lastAttrs = client.attributes(forCharacterIndex: lastIndex, lineHeightRectangle: &lastRect)
+      lastAttrs = TypingRecorder.timed("end") { client.attributes(forCharacterIndex: lastIndex, lineHeightRectangle: &lastRect) }
       if !lastRect.validCaretGeometry { lastRect = .zero }
     }
 

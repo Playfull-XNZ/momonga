@@ -318,6 +318,19 @@ extension SquirrelInputController {
     let day = try! FileManager.default.contentsOfDirectory(atPath: rec.root.appending(component: "Typing").path)[0]
     precondition(stat(rec.root.appending(components: "Typing", day).path, &info) == 0 && info.st_mode & 0o777 == 0o600)
 
+    // V2.1-KEY-1: a slow key says which step took the time, and whether it opened the composition.
+    rec = Recording("slow-key")
+    (f, c) = field()
+    f.hook = { if $0 == "preview" { usleep(60_000) } }
+    type(c, "x")
+    f.hook = { if $0 == "rect" { usleep(60_000) } }
+    type(c, "u")
+    f.hook = nil
+    let slow = rec.logText().split(separator: "\n").filter { $0.contains("slow key") }
+    precondition(slow.count == 2, "\(slow)")
+    precondition(slow[0].contains(" ms, first: ") && slow[0].range(of: #"mark [6-9]\d"#, options: .regularExpression) != nil, "\(slow)")
+    precondition(!slow[1].contains("first") && slow[1].range(of: #"caret [6-9]\d"#, options: .regularExpression) != nil, "\(slow)")
+
     // The public build: a switch that says yes changes nothing.
     rec = Recording("public")
     DeveloperFiles.shared = nil
