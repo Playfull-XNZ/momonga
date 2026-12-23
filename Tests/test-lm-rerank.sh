@@ -393,24 +393,34 @@ guessed="$(LM_RERANK_BUDGET_MS=100000 probe written-guess jingtiantianqihenhao)"
 echo "Over a guess: nothing written"
 
 # V2-N3-18: when the written sentences need more of the tree than is free, the old prefixes go and
-# the kept nodes move down with their cells, so a quarter of the cells gives the same menus, with
-# drops on the way. An eighth can't hold the written sentences: they stop ("full") and librime's
-# stands.
+# the kept nodes move down with their cells. So 256 cells, with drops on the way, give the same menus
+# and the same scores (of the chosen sentence and the written one, to float precision) as a tree
+# with room for everything (2048 cells, no drops), and as the app's 1024, which drops once. An
+# eighth can't hold the written sentences: they stop ("full") and librime's stands.
 a=jintiantianqihenhao c=shishihenzhongyao
 long=("!$a$c" "!$c$a" "!$a$c$a" "!$c$a$c" "!$a$a$c" "!$c$c$a" "!$a$c$c$a")
-written cells
-whole="$(LM_RERANK_BUDGET_MS=100000 probe cells "${long[@]}")"
-written cells-256
-quarter="$(LM_RERANK_CELLS=256 LM_RERANK_BUDGET_MS=100000 probe cells-256 "${long[@]}")"
-expect "A quarter of the cells" "$(cut -f2 <<< "$quarter")" "$(cut -f2 <<< "$whole")"
-drops="$(grep -c ' drop=[1-9]' <<< "$quarter")"
+written cells-2048
+room="$(LM_RERANK_CELLS=2048 LM_RERANK_BUDGET_MS=100000 probe cells-2048 "${long[@]}")"
+(( $(grep -c ' drop=0 ' <<< "$room") == ${#long[@]} )) || { echo "2048 cells dropped nodes: $room" >&2; exit 1; }
+scores() { sed -n 's/.* best=\([-0-9.]*\) top=\([-0-9.]*\).*/\1 \2/p' <<< "$1"; }
+[[ "$(scores "$room" | wc -l)" -eq ${#long[@]} && "$(scores "$room" | grep -c ' 0.0000$')" -eq 0 ]] ||
+  { echo "Scores missing: $room" >&2; exit 1; }
+for cells in 1024 256; do
+  written cells-$cells
+  tree="$(LM_RERANK_CELLS=$cells LM_RERANK_BUDGET_MS=100000 probe cells-$cells "${long[@]}")"
+  expect "$cells cells" "$(cut -f2 <<< "$tree")" "$(cut -f2 <<< "$room")"
+  paste -d ' ' <(scores "$room") <(scores "$tree") |
+    awk 'function d(x, y) { return x > y ? x - y : y - x } NF != 4 || d($1, $3) > 0.001 || d($2, $4) > 0.001 { exit 1 }' ||
+    { printf 'Scores differ with %s cells:\n%s\n' $cells "$(paste <(scores "$room") <(scores "$tree"))" >&2; exit 1; }
+done
+drops="$(grep -c ' drop=[1-9]' <<< "$tree")"
 (( drops >= 3 )) || { echo "Only $drops drops with 256 cells" >&2; exit 1; }
 written cells-128
 eighth="$(LM_RERANK_CELLS=128 LM_RERANK_BUDGET_MS=100000 probe cells-128 "${long[@]}")"
 [[ "$(tail -1 <<< "$eighth" | cut -f3)" == *" beam=full "* &&
    "$(tail -1 <<< "$eighth" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
   { echo "128 cells: $(tail -1 <<< "$eighth")" >&2; exit 1; }
-echo "Tree: 256 cells as 1024 with $drops of ${#long[@]} inputs dropping; 128 cells full, librime's stands"
+echo "Tree: 1024 and 256 cells as 2048, menus and scores, with $drops of ${#long[@]} inputs dropping at 256; 128 cells full, librime's stands"
 
 # V2-N3-19: a word in the 个人词典 keeps its place where librime's sentence has it, as a picked word
 # does, among the other sentences and in the written one. The app writes the words into
