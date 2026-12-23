@@ -19,15 +19,17 @@
 //     拼音容错; its syllables stay done for the next key, which redoes only those whose reading
 //     changed.
 //   - A batch of nodes starts only when it is expected to end within the key's time budget, 15 ms
-//     from the filter's start: by the time a node takes now, from the recent batches, each counting
-//     half as much as the one after it. So a key runs what fits, maybe a smaller batch or none; the
-//     sentences done so far count, and the tree keeps the rest of the work for the next key. When
-//     the time runs out before the written sentence is done, the chosen one stands. The second
-//     translator's sentences, too, are made only when they are expected to end within the budget,
-//     by the time a letter of input took in its recent runs; without them the model only writes.
-//     When no batch has run for a second, as after a busy moment, the first sentence (or written
-//     one) that needs nodes runs even when it isn't expected to fit, as a probe, so that the measure
-//     follows the Mac again; so does the second translator.
+//     from the filter's start. A batch takes a fixed time plus a time per node, read off the line
+//     through the recent batches' nodes and times, each batch counting half as much as the one
+//     after it. So a key runs what fits, maybe a smaller batch or none; the sentences done so far
+//     count, and the tree keeps the rest of the work for the next key. When the time runs out
+//     before the written sentence is done, the chosen one stands. The second translator's
+//     sentences, too, are made only when they are expected to end within the budget, by the time a
+//     letter of input took in its recent runs; without them the model only writes. When no batch
+//     has run for a second, as after a busy moment, the first sentence (or written one) that needs
+//     nodes runs even when it isn't expected to fit, as a probe, and its time takes the place of
+//     the old measure: the line is scaled to go through it. So does the second translator, whose
+//     time per letter is then the probe's.
 //   - The tree has room for 1024 nodes. When it is full, the prefixes of earlier keys go; the
 //     context, this key's sentences and the written sentence's last syllable stay, moved down with
 //     their cells, so they score as before. Only when that leaves too little room does every prefix
@@ -78,7 +80,8 @@
 // drop=<nodes the full tree dropped for this key> … more=<0 when the second translator's sentences
 // weren't expected to fit> end=<the latest end, in ms after the key began, that a batch or the
 // second translator was expected to have> next=<the expected end of the one it didn't start; 0:
-// none> probe=<1 when one ran as a probe> per=<the time a node takes now, in ms> best=<the chosen
+// none> probe=<1 when one ran as a probe> fixed=<a batch's fixed time now, in ms> per=<the time a
+// node takes now, in ms> best=<the chosen
 // sentence's log p; 0: none scored> top=<the written sentence's best score; 0: not written>", or
 // "ms=<time> <why the model didn't choose>" (time: the second translator's sentences didn't fit,
 // and there was nothing else to do).
@@ -307,9 +310,10 @@ struct Model {
   std::unordered_map<uint64_t, int> prefixes;  // (parent node, token) -> node
   uint64_t generation = 0;                      // new whenever nodes are dropped or moved
   // The recent batches of sentence nodes (not the context's), each counting half as much as the
-  // one after it: their time and their nodes, for the time a node takes now; and when the last
-  // one ended.
-  double batch_ms = 0, batch_nodes = 0;
+  // one after it: the sums of the line through their nodes and times (weights, nodes, nodes²,
+  // times, nodes × times), for a batch's fixed time and the time a node takes now; and when the
+  // last one ended.
+  double fit_w = 0, fit_n = 0, fit_nn = 0, fit_t = 0, fit_nt = 0;
   Clock::time_point batch_end;
 };
 
@@ -556,15 +560,41 @@ static void run_context(Model& m, const vector<int>& want) {
   m.context = want;
 }
 
+// A batch's fixed time and the time a node takes now, in ms: the weighted least squares line
+// through the recent batches' nodes and times. While their sizes are all alike, or where the line
+// would give a negative time, it goes through 0 instead (a node takes their time over their nodes),
+// or stays flat (every batch takes their mean time). 0 and 0 before the first batch.
+static std::pair<double, double> batch_cost(const Model& m) {
+  if (m.fit_n <= 0) return {0, 0};
+  double spread = m.fit_w * m.fit_nn - m.fit_n * m.fit_n;
+  if (spread > 1e-6 * m.fit_w * m.fit_nn) {
+    double per = (m.fit_w * m.fit_nt - m.fit_n * m.fit_t) / spread;
+    double fixed = (m.fit_t - per * m.fit_n) / m.fit_w;
+    if (per < 0) return {m.fit_t / m.fit_w, 0};
+    if (fixed >= 0) return {fixed, per};
+  }
+  return {0, m.fit_t / m.fit_n};
+}
+
 // Under m.tree: runs the sentence nodes added since the last run, `nodes` of them, and keeps the
-// time they took.
-static void run_batch(Model& m, int nodes) {
+// time they took. A probe's time takes the place of the old measure: the line is scaled to go
+// through it, keeping its shape.
+static void run_batch(Model& m, int nodes, bool probe) {
   auto start = Clock::now();
   m.lm.flush();
   if (nodes <= 0) return;
   m.batch_end = Clock::now();
-  m.batch_ms = m.batch_ms / 2 + std::chrono::duration<double, std::milli>(m.batch_end - start).count();
-  m.batch_nodes = m.batch_nodes / 2 + nodes;
+  double ms = std::chrono::duration<double, std::milli>(m.batch_end - start).count();
+  auto [fixed, per] = batch_cost(m);
+  if (double was = fixed + per * nodes; probe && was > 0) {
+    m.fit_t *= ms / was;
+    m.fit_nt *= ms / was;
+  }
+  m.fit_w = m.fit_w / 2 + 1;
+  m.fit_n = m.fit_n / 2 + nodes;
+  m.fit_nn = m.fit_nn / 2 + (double)nodes * nodes;
+  m.fit_t = m.fit_t / 2 + ms;
+  m.fit_nt = m.fit_nt / 2 + nodes * ms;
 }
 
 // Under m.tree: every prefix goes, the context stays.
@@ -946,7 +976,7 @@ class LmRerankFilter : public rime::Filter {
     beam_steps_ = beam_new_ = 0;
     dropped_ = 0;
     end_ms_ = next_ms_ = 0;
-    probe_ = false;
+    probe_ = probing_ = false;
     // A Mac this busy or slow needs the time for typing: after a key that took the filter more than
     // slow_ms_, the second translator's sentences included, the model sits out for a while.
     auto brake = [&]() {
@@ -1003,14 +1033,15 @@ class LmRerankFilter : public rime::Filter {
       }
     }
     if (report_) {
+      auto cost = batch_cost(*m);
       char line[320];
       std::snprintf(line, sizeof line,
                     "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu learned=%zu beam=%s "
-                    "steps=%zu bnew=%zu drop=%d guesses=%zu more=%d end=%.2f next=%.2f probe=%d per=%.3f "
-                    "best=%.4f top=%.4f",
+                    "steps=%zu bnew=%zu drop=%d guesses=%zu more=%d end=%.2f next=%.2f probe=%d fixed=%.2f "
+                    "per=%.3f best=%.4f top=%.4f",
                     ms_since(t0), items.size(), done, shown != nullptr, new_nodes_, m->lm.size(),
                     m->context.size(), picked.size(), kept.size(), written, beam_steps_, beam_new_, dropped_,
-                    guesses, !skipped, end_ms_, next_ms_, probe_, PerNode(*m), done ? best->score : 0.0,
+                    guesses, !skipped, end_ms_, next_ms_, probe_, cost.first, cost.second, done ? best->score : 0.0,
                     written_score);
       engine_->context()->set_property("lm_rerank", line);
     }
@@ -1021,17 +1052,18 @@ class LmRerankFilter : public rime::Filter {
   // the texts already in `pulled`. Like a batch, they are made only when they are expected to end
   // within the budget, by the time a letter of input took in the recent runs, each counting half as
   // much as the one after it; otherwise *skipped is set and there are none, unless the translator
-  // hasn't run for kRest: then it runs as a probe.
+  // hasn't run for kRest: then it runs as a probe, whose time per letter replaces the measure.
   vector<std::pair<rime::an<rime::Candidate>, bool>> More(const vector<rime::an<rime::Candidate>>& pulled,
                                                           Clock::time_point t0, bool* skipped) {
     vector<std::pair<rime::an<rime::Candidate>, bool>> more;
     if (!sentences_) return more;
     double letters = (double)(end_ - start_);
     double end = ms_since(t0) + (more_letters_ > 0 ? letters * more_ms_ / more_letters_ : 0);
+    bool probe = false;
     if (end <= budget_ms_) {
       end_ms_ = std::max(end_ms_, end);
     } else if (Clock::now() - more_end_ >= kRest) {
-      probe_ = true;
+      probe_ = probe = true;
     } else {
       next_ms_ = end;
       *skipped = true;
@@ -1050,8 +1082,9 @@ class LmRerankFilter : public rime::Filter {
         more.emplace_back(c, guess);
     }
     more_end_ = Clock::now();
-    more_ms_ = more_ms_ / 2 + std::chrono::duration<double, std::milli>(more_end_ - start).count();
-    more_letters_ = more_letters_ / 2 + letters;
+    double ms = std::chrono::duration<double, std::milli>(more_end_ - start).count();
+    more_ms_ = probe ? ms : more_ms_ / 2 + ms;  // a probe's time takes the old measure's place
+    more_letters_ = probe ? letters : more_letters_ / 2 + letters;
     return more;
   }
 
@@ -1072,21 +1105,19 @@ class LmRerankFilter : public rime::Filter {
     return id;
   }
 
-  // The time a node takes now, by the recent batches; 0 before the first. Under m.tree.
-  static double PerNode(const Model& m) { return m.batch_nodes > 0 ? m.batch_ms / m.batch_nodes : 0; }
-
   // Whether `need` more nodes may go into the batch that has `pending`: when the whole batch is
-  // expected to end within the budget, by the time a node takes now. Otherwise only as a probe: a
-  // batch's first nodes when no batch has run for kRest, so that a measure from a busy moment
-  // doesn't keep the model out. Under m.tree.
+  // expected to end within the budget, by a batch's fixed time and the time a node takes now.
+  // Otherwise only as a probe: a batch's first nodes when no batch has run for kRest, so that a
+  // measure from a busy moment doesn't keep the model out. Under m.tree.
   bool Fits(const Model& m, Clock::time_point t0, int pending, int need) {
     if (need <= 0) return true;
-    double end = ms_since(t0) + (pending + need) * PerNode(m);
+    auto [fixed, per] = batch_cost(m);
+    double end = ms_since(t0) + fixed + (pending + need) * per;
     if (end <= budget_ms_) {
       end_ms_ = std::max(end_ms_, end);
       return true;
     }
-    if (pending == 0 && Clock::now() - m.batch_end >= kRest) return probe_ = true;
+    if (pending == 0 && Clock::now() - m.batch_end >= kRest) return probing_ = probe_ = true;
     next_ms_ = end;
     return false;
   }
@@ -1121,7 +1152,8 @@ class LmRerankFilter : public rime::Filter {
     size_t done = 0, added = 0;  // items scored, items whose nodes are in the tree
     int pending = 0;             // their nodes that haven't run yet
     auto flush = [&]() {
-      run_batch(m, pending);
+      run_batch(m, pending, probing_);
+      probing_ = false;
       pending = 0;
       for (; done < added; done++) score(items[done]);
     };
@@ -1272,7 +1304,8 @@ class LmRerankFilter : public rime::Filter {
     beam_.pins.resize(keep);
     auto run = [&]() {
       if (!added) return;
-      run_batch(m, (int)added);
+      run_batch(m, (int)added, probing_);
+      probing_ = false;
       beam_new_ += added;
       added = 0;
     };
@@ -1474,6 +1507,7 @@ class LmRerankFilter : public rime::Filter {
   // probe.
   double end_ms_ = 0, next_ms_ = 0;
   bool probe_ = false;
+  bool probing_ = false;  // the batch being filled started as a probe
   // The second translator's recent runs, each counting half as much as the one after it: their
   // time and the letters they read; and when the last one ended. See More.
   double more_ms_ = 0, more_letters_ = 0;
