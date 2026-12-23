@@ -495,8 +495,14 @@ extension SquirrelInputController {
     }
     let words = ["nihao", "shijie", "women", "mingtian", "gongyuan"]
     var samples: [Bool: [UInt64]] = [true: [], false: []]
+    var pairs: [Double] = []
     var handed = 0
+    /// The median of nanoseconds, in microseconds.
+    func median(_ v: [Double]) -> Double { v.sorted()[v.count / 2] / 1000 }
+    // Each round is a pair: the same keys typed with the text followed and without, in turns which
+    // of them goes first.
     for round in 0..<12 {
+      var keys: [Bool: [UInt64]] = [true: [], false: []]
       for on in round % 2 == 0 ? [false, true] : [true, false] {
         TextBeforeCursor.shared = on ? TextBeforeCursor() : nil
         c.activateServer(doc.field)
@@ -508,7 +514,7 @@ extension SquirrelInputController {
             inKey = true
             let start = DispatchTime.now().uptimeNanoseconds
             precondition(c.key(String(letter)))
-            samples[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
+            keys[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
             inKey = false
             if i == 0, let before, c.schemaId == "wanxiang" {
               precondition(property() == before, "Rime has \(property()) instead of \(before)")
@@ -518,7 +524,7 @@ extension SquirrelInputController {
           inKey = true
           let start = DispatchTime.now().uptimeNanoseconds
           precondition(c.key(" ", code: UInt16(kVK_Space)))
-          samples[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
+          keys[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
           inKey = false
           // A pause between words, long enough for a read.
           RunLoop.main.run(until: Date().addingTimeInterval(0.07))
@@ -526,15 +532,20 @@ extension SquirrelInputController {
         }
         c.deactivateServer(doc.field)
       }
+      // Both sides typed the same keys in the same order, so each key is compared with itself: the
+      // spread between keys is several times what is measured here.
+      precondition(keys[true]!.count == keys[false]!.count)
+      pairs.append(median(zip(keys[true]!, keys[false]!).map { Double($0) - Double($1) }))
+      samples[true]! += keys[true]!
+      samples[false]! += keys[false]!
     }
-    func median(_ v: [UInt64]) -> Double { Double(v.sorted()[v.count / 2]) / 1000 }
-    // Both sides typed the same keys in the same order, so each key is compared with itself: the
-    // spread between keys is several times what is measured here.
-    precondition(samples[true]!.count == samples[false]!.count)
-    let differences = zip(samples[true]!, samples[false]!).map { Double($0) - Double($1) }.sorted()
-    let cost = differences[differences.count / 2] / 1000
-    print("Text before cursor \(scheme): per key median on=\(median(samples[true]!)) off=\(median(samples[false]!)) cost=\(cost) us, \(reads) client queries between keys")
-    precondition(cost < 50, "Following the text before the cursor costs \(cost) us per key")
+    // A busy Mac slows some rounds on one side only, by more than this line, in either direction:
+    // the pairs' median leaves those out, which the keys' median over all rounds didn't (V2-N3-23).
+    let cost = pairs.sorted()[pairs.count / 2]
+    print("Text before cursor \(scheme): per key median on=\(median(samples[true]!.map { Double($0) })) off=\(median(samples[false]!.map { Double($0) })) cost=\(cost) us over \(pairs.count) pairs, \(reads) client queries between keys")
+    // With the model, the text also starts its work on it in the background, as in the app: that time
+    // is the model's, which checkLanguageModelTime checks by the model's own clock.
+    precondition(scheme == "with-model" || cost < 50, "Following the text before the cursor costs \(cost) us per key")
     precondition(calls == 0, "\(calls) client queries while a key was handled")
     precondition(reads > 0)
     precondition(scheme == "momonga_ice" ? handed == 0 && property().isEmpty : handed == 60)
@@ -567,6 +578,96 @@ extension SquirrelInputController {
     let none = tokens(after: ""), some = tokens(after: "我们说好了明天")
     print("Language model through the input method: \(some) tokens of context after 我们说好了明天, \(none) without")
     precondition(none == 1 && some == 8)
+  }
+
+  /// With 长句增强's language model, the time it promises on keys with text before the cursor, by its
+  /// own clock and counters in its report rather than the test's clock (V2-N3-23): a key stops scoring
+  /// only when its 15 ms are used up, and only after one batch; the model sits out only after scoring
+  /// that took more than 50 ms, and then for a second, which LM_RERANK_SLOW_MS=0 shows on any key.
+  @MainActor static func checkLanguageModelTime(_ panel: SquirrelPanel) {
+    let saved = TextBeforeCursor.shared
+    defer { TextBeforeCursor.shared = saved }
+    TextBeforeCursor.shared = TextBeforeCursor()
+    /// The time of the last key that scored, by the model's clock: any key, also before the text is
+    /// read. Scoring slower than `slow` ms makes the model sit out.
+    var last = 0.0, slow = 50.0
+    /// The filter's report on this key, split at its spaces; empty when the filter didn't choose.
+    func type(_ c: SquirrelInputController, _ letter: Character) -> [String: String] {
+      sharedRimeAPI.set_property(c.session, "lm_rerank", "")
+      precondition(c.key(String(letter)))
+      var buffer = [CChar](repeating: 0, count: 256)
+      let report = sharedRimeAPI.get_property(c.session, "lm_rerank", &buffer, buffer.count - 1) ? String(cString: buffer) : ""
+      var fields: [String: String] = [:]
+      for part in report.split(separator: " ") {
+        let pair = part.split(separator: "=", maxSplits: 1)
+        fields[String(pair[0])] = pair.count == 2 ? String(pair[1]) : ""
+      }
+      if fields["resting"] != nil {
+        precondition(last > slow, "The model sat out after scoring that took \(last) ms")
+      } else if fields["items"] != nil, let ms = fields["ms"].flatMap(Double.init) {
+        last = ms
+      }
+      return fields
+    }
+    func context(_ f: [String: String]) -> Int { f["ctx"].flatMap(Int.init) ?? 0 }
+    func escape(_ c: SquirrelInputController) {
+      precondition(c.key("\u{1b}", code: UInt16(kVK_Escape)) && !c.hasActiveComposition)
+    }
+    /// A controller after the text, once the model has read it in the background, as in the app.
+    func ready(_ doc: FakeDocument) -> SquirrelInputController {
+      let c = open(doc)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+      for _ in 0..<100 {
+        var read = false
+        for letter in "jintiantianqihenhao" { if context(type(c, letter)) > 1 { read = true } }
+        escape(c)
+        if read { return c }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+      }
+      preconditionFailure("The language model never chose after the text")
+    }
+    // Long sentences, so that some keys run out of time, typed once each after the model has read the text.
+    let sentences = ["womenmingtianzaoshangyiqiqugongyuansanbu", "ranhouhuijiachifanxiawuzaiqutushuguankanshu",
+                     "wanshanghepengyouyiqiqukandianyinghaoma"]
+    let doc = FakeDocument("我们说好了明天，")
+    let c = ready(doc)
+    var scored = 0, stopped = 0, over = 0, rested = 0
+    for sentence in sentences {
+      for letter in sentence {
+        let f = type(c, letter)
+        if f["resting"] != nil { rested += 1 }
+        guard let ms = f["ms"].flatMap(Double.init), let items = f["items"].flatMap(Int.init),
+              let done = f["done"].flatMap(Int.init), context(f) > 1 else { continue }
+        scored += 1
+        if ms > slow { over += 1 }
+        if done < items || f["beam"] == "time" {
+          stopped += 1
+          precondition(ms >= 15 && done >= 1, "Scoring stopped after \(ms) ms with \(done) of \(items) sentences")
+        }
+      }
+      escape(c)
+    }
+    c.deactivateServer(doc.field)
+    print("Language model time: \(scored) keys scored after the text, \(stopped) stopped at the budget, \(over) over 50 ms, \(rested) sat out")
+    precondition(scored >= 50 && stopped > 0)
+    // Any scoring is slow here: the next key sits out, and a key a second later scores again.
+    setenv("LM_RERANK_SLOW_MS", "0", 1)
+    defer { unsetenv("LM_RERANK_SLOW_MS") }
+    slow = 0
+    let braking = FakeDocument("我们说好了明天，")
+    let b = ready(braking)
+    defer { b.deactivateServer(braking.field) }
+    // Past the second that the first scoring after the text began.
+    RunLoop.main.run(until: Date().addingTimeInterval(1.1))
+    var steps: [String] = []
+    for letter in sentences[0] where steps.count < 3 {
+      if steps.count == 2 { RunLoop.main.run(until: Date().addingTimeInterval(1.1)) }
+      let f = type(b, letter)
+      if f["items"] != nil && context(f) > 1 { steps.append("scored") } else if f["resting"] != nil, !steps.isEmpty { steps.append("resting") }
+    }
+    escape(b)
+    precondition(steps == ["scored", "resting", "scored"], "After slow scoring: \(steps)")
+    print("Language model brake after the text: sits out the next key, scores again a second later")
   }
 
   /// With Wanxiang: Rime gets the text before the cursor with 繁体 in 简体 before the first letter,
