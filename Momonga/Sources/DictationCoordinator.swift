@@ -1724,29 +1724,29 @@ final class DictationCoordinator: ObservableObject {
   static func draftTitle(reason: String, detail: String?, copied: Bool) -> String {
     switch (reason, detail) {
     case ("insert_unconfirmed", _):
-      return L("无法确认是否已填入，请检查输入框", "Couldn't confirm the text was inserted. Check the field.")
+      return L("无法确认是否已填入，请检查输入框", "Can't confirm insertion. Check the field.")
     // Sleep, a lock, a closed lid, display sleep or a user switch.
     case ("interrupted", _):
-      return L("听写因锁屏或睡眠中断，文字未填入", "Dictation stopped for sleep or lock. Text not inserted.")
+      return L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")
     case ("incomplete", "device_disconnected"):
-      return L("麦克风已断开，识别未完成", "Microphone disconnected. Recognition incomplete.")
+      return L("麦克风已断开，识别未完成", "Microphone disconnected. Incomplete.")
     case ("incomplete", "network_lost"):
-      return L("网络中断，识别未完成", "Network connection lost. Recognition incomplete.")
+      return L("网络中断，识别未完成", "Network lost. Recognition incomplete.")
     case ("incomplete", _):
       return L("识别中断，可复制草稿", "Recognition stopped · Copy draft")
     case ("focus_changed", "front_pid_mismatch"), ("focus_changed", "front_bundle_mismatch"),
          ("focus_changed", "left_app"), ("focus_changed", "expected_pid_mismatch"), ("focus_changed", "app_switched"):
-      return L("当前应用已切换，文字未填入", "The active app changed. Text not inserted.")
+      return L("当前应用已切换，文字未填入", "Active app changed. Text not inserted.")
     case ("focus_changed", "input_source_changed"):
-      return L("输入法已切换，文字未填入", "The input source changed. Text not inserted.")
+      return L("输入法已切换，文字未填入", "Input source changed. Text not inserted.")
     case ("focus_changed", "focus_lost_key_interrupt"):
-      return L("听写被按键中断，文字未填入", "A key press interrupted dictation. Text not inserted.")
+      return L("听写被按键中断，文字未填入", "Key press interrupted. Text not inserted.")
     case ("non_editable", "no_editable_range"):
-      return L("当前位置无法输入，文字未填入", "This place doesn't take text. Text not inserted.")
+      return L("当前位置无法输入，文字未填入", "Can't enter text here. Text not inserted.")
     case ("no_client", _), (_, "activation_timeout"):
-      return L("未能连接输入框，文字未填入", "Couldn't reach the text field. Text not inserted.")
+      return L("未能连接输入框，文字未填入", "Field not reachable. Text not inserted.")
     case ("bridge_timeout", "read_timeout"), ("bridge_timeout", "connect_enoent"), ("bridge_timeout", "connect_econnrefused"):
-      return L("输入法未响应，文字未填入", "The input method didn't respond. Text not inserted.")
+      return L("输入法未响应，文字未填入", "Input method didn't reply. Not inserted.")
     default:
       return copied ? L("未能填入，已复制", "Couldn't insert · Copied")
                     : L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")

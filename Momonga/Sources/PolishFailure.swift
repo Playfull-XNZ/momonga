@@ -14,19 +14,21 @@ enum PolishFailure: Equatable {
   /// The line after the original text went in. `service` is the chosen service's display name.
   func line(service: String) -> String {
     let s = service
+    // In Chinese a space stands only between the name's Latin letters and the Chinese words.
+    let before = (s.first?.isASCII == true ? " " : "") + s, after = s + (s.last?.isASCII == true ? " " : "")
     let cause: (String, String)
     switch self {
-    case .noKey: cause = ("未设置 \(s) API Key", "\(s) API key is not set.")
+    case .noKey: cause = ("未设置\(before) API Key", "\(s) API key is not set.")
     case .invalidKey: cause = ("\(s) API Key 无效", "\(s) API key is invalid.")
-    case .noBalance: cause = ("\(s) 账户余额或额度不足", "Insufficient \(s) balance or quota.")
-    case .rateLimited: cause = ("\(s) 请求过于频繁", "Too many requests to \(s).")
+    case .noBalance: cause = ("\(after)账户余额或额度不足", "Insufficient \(s) balance or quota.")
+    case .rateLimited: cause = ("\(after)请求过于频繁", "Too many requests to \(s).")
     case .noModel: cause = ("所选模型不可用", "The selected model is unavailable.")
     case .forbidden: cause = ("无权使用所选模型或接口", "No access to the selected model or endpoint.")
-    case .serverError: cause = ("\(s) 服务异常", "\(s) service error.")
+    case .serverError: cause = ("\(after)服务异常", "\(s) service error.")
     case .offline: cause = ("网络未连接", "No network connection.")
-    case .cannotConnect: cause = ("无法连接 \(s)", "Can't connect to \(s).")
-    case .timeout: cause = ("\(s) 响应超时", "\(s) timed out.")
-    case .incomplete: cause = ("\(s) 返回内容不完整", "\(s) response was incomplete.")
+    case .cannotConnect: cause = ("无法连接\(before)", "Can't connect to \(s).")
+    case .timeout: cause = ("\(after)响应超时", "\(s) timed out.")
+    case .incomplete: cause = ("\(after)返回内容不完整", "\(s) response was incomplete.")
     case .noEndpoint: cause = ("未设置接口地址", "Endpoint URL is not set.")
     case .noModelName: cause = ("未设置模型名称", "Model name is not set.")
     case .signIn: cause = ("ChatGPT 登录已失效", "ChatGPT sign-in has expired.")

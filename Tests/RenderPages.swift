@@ -688,6 +688,10 @@ final class Renderer {
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: DictationCoordinator.draftTitle(reason: "focus_changed", detail: "app_switched", copied: false),
                    hint: nil, isError: false, canRetryInsert: true, alreadyCopied: false) }, "card-app-switched", nil, nil),
+      // With 自动复制 on, the button says the text was copied; the title still names the cause.
+      ({ .fallback(id: UUID(), text: partial + L("。", "."),
+                   title: DictationCoordinator.draftTitle(reason: "focus_changed", detail: "app_switched", copied: true),
+                   hint: nil, isError: false, canRetryInsert: true, alreadyCopied: true) }, "card-app-switched-copied", nil, nil),
       ({ .fallback(id: UUID(), text: partial + L("。", "."),
                    title: DictationCoordinator.draftTitle(reason: "no_client", detail: nil, copied: false),
                    hint: DictationCoordinator.noClientHint,

@@ -181,9 +181,17 @@ enum ProviderTests {
         precondition(PolishFailure.width(line) <= HUDMetrics.maxPillWidth - 24, "Too wide: \(line) \(PolishFailure.width(line))")
         precondition(!line.contains("sk-") && !line.contains("http") && !line.contains("Secret"), line)
         precondition(line.hasSuffix(L("，已填入原文", " Original text inserted.")), line)
+        // No space between Chinese words, nor doubled.
+        precondition(!line.contains("  ") && line.range(of: #"\p{Han} \p{Han}"#, options: .regularExpression) == nil, line)
       }
     }
     L10n.shared.apply(preference: .system)
+    precondition(PolishFailure.rateLimited.line(service: "Apple 智能") == L("Apple 智能请求过于频繁，已填入原文",
+                                                                            "Too many requests to Apple 智能. Original text inserted."))
+    precondition(PolishFailure.noKey.line(service: "通义千问") == L("未设置通义千问 API Key，已填入原文",
+                                                                 "通义千问 API key is not set. Original text inserted."))
+    precondition(PolishFailure.cannotConnect.line(service: "DeepSeek") == L("无法连接 DeepSeek，已填入原文",
+                                                                         "Can't connect to DeepSeek. Original text inserted."))
     precondition(PolishFailure.noBalance.line(service: "DeepSeek") == L("DeepSeek 账户余额或额度不足，已填入原文",
                                                                          "Insufficient DeepSeek balance or quota. Original text inserted."))
   }
