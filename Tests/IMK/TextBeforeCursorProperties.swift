@@ -581,15 +581,16 @@ extension SquirrelInputController {
   }
 
   /// With 长句增强's language model, the time it promises on keys with text before the cursor, by its
-  /// own clock and counters in its report rather than the test's clock (V2-N3-23): a key stops scoring
-  /// only when its 15 ms are used up, and only after one batch; the model sits out only after scoring
-  /// that took more than 50 ms, and then for a second, which LM_RERANK_SLOW_MS=0 shows on any key.
+  /// own clock and counters in its report rather than the test's clock (V2-N3-23, V2-N3-24): a key
+  /// leaves work for later only when the next batch, or the second translator's sentences, were
+  /// expected to end after its 15 ms; the model sits out only after a key that took it more than
+  /// 50 ms, and then for a second, which LM_RERANK_SLOW_MS=0 shows on any key.
   @MainActor static func checkLanguageModelTime(_ panel: SquirrelPanel) {
     let saved = TextBeforeCursor.shared
     defer { TextBeforeCursor.shared = saved }
     TextBeforeCursor.shared = TextBeforeCursor()
-    /// The time of the last key that scored, by the model's clock: any key, also before the text is
-    /// read. Scoring slower than `slow` ms makes the model sit out.
+    /// The filter's time on the last key it chose on (not sitting out), by its own clock: any key,
+    /// also before the text is read. A key slower than `slow` ms makes the model sit out.
     var last = 0.0, slow = 50.0
     /// The filter's report on this key, split at its spaces; empty when the filter didn't choose.
     func type(_ c: SquirrelInputController, _ letter: Character) -> [String: String] {
@@ -603,8 +604,8 @@ extension SquirrelInputController {
         fields[String(pair[0])] = pair.count == 2 ? String(pair[1]) : ""
       }
       if fields["resting"] != nil {
-        precondition(last > slow, "The model sat out after scoring that took \(last) ms")
-      } else if fields["items"] != nil, let ms = fields["ms"].flatMap(Double.init) {
+        precondition(last > slow, "The model sat out after a key that took it \(last) ms")
+      } else if let ms = fields["ms"].flatMap(Double.init) {
         last = ms
       }
       return fields
@@ -631,24 +632,27 @@ extension SquirrelInputController {
                      "wanshanghepengyouyiqiqukandianyinghaoma"]
     let doc = FakeDocument("我们说好了明天，")
     let c = ready(doc)
-    var scored = 0, stopped = 0, over = 0, rested = 0
+    var scored = 0, stopped = 0, probes = 0, over = 0, rested = 0, longest = 0.0
     for sentence in sentences {
       for letter in sentence {
         let f = type(c, letter)
         if f["resting"] != nil { rested += 1 }
         guard let ms = f["ms"].flatMap(Double.init), let items = f["items"].flatMap(Int.init),
-              let done = f["done"].flatMap(Int.init), context(f) > 1 else { continue }
+              let done = f["done"].flatMap(Int.init), let next = f["next"].flatMap(Double.init),
+              context(f) > 1 else { continue }
         scored += 1
+        longest = max(longest, ms)
         if ms > slow { over += 1 }
-        if done < items || f["beam"] == "time" {
+        if f["probe"] == "1" { probes += 1 }
+        if done < items || f["beam"] == "time" || f["more"] == "0" {
           stopped += 1
-          precondition(ms >= 15 && done >= 1, "Scoring stopped after \(ms) ms with \(done) of \(items) sentences")
+          precondition(next > 15, "Work left after \(ms) ms (\(done) of \(items) sentences) though the next was expected to end at \(next) ms")
         }
       }
       escape(c)
     }
     c.deactivateServer(doc.field)
-    print("Language model time: \(scored) keys scored after the text, \(stopped) stopped at the budget, \(over) over 50 ms, \(rested) sat out")
+    print("Language model time: \(scored) keys scored after the text, \(stopped) left work that wouldn't end within the budget, \(probes) probes, \(over) over 50 ms (longest \(longest) ms), \(rested) sat out")
     precondition(scored >= 50 && stopped > 0)
     // Any scoring is slow here: the next key sits out, and a key a second later scores again.
     setenv("LM_RERANK_SLOW_MS", "0", 1)

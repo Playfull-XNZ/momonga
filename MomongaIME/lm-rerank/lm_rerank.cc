@@ -18,16 +18,23 @@
 //     the sentences are scored and time is left, and not when librime's sentence is a guess of
 //     拼音容错; its syllables stay done for the next key, which redoes only those whose reading
 //     changed.
-//   - Scoring stops when the key's time budget is used up, after at least one batch. The sentences
-//     done so far count; the tree keeps the rest of the work for the next key. When the time runs
-//     out before the written sentence is done, the chosen one stands.
+//   - A batch of nodes starts only when it is expected to end within the key's time budget, 15 ms
+//     from the filter's start: by the time a node takes now, from the recent batches, each counting
+//     half as much as the one after it. So a key runs what fits, maybe a smaller batch or none; the
+//     sentences done so far count, and the tree keeps the rest of the work for the next key. When
+//     the time runs out before the written sentence is done, the chosen one stands. The second
+//     translator's sentences, too, are made only when they are expected to end within the budget,
+//     by the time a letter of input took in its recent runs; without them the model only writes.
+//     When no batch has run for a second, as after a busy moment, the first sentence (or written
+//     one) that needs nodes runs even when it isn't expected to fit, as a probe, so that the measure
+//     follows the Mac again; so does the second translator.
 //   - The tree has room for 1024 nodes. When it is full, the prefixes of earlier keys go; the
 //     context, this key's sentences and the written sentence's last syllable stay, moved down with
 //     their cells, so they score as before. Only when that leaves too little room does every prefix
 //     go. Whatever has to run again then runs a batch at a time within the budget, over the next
 //     keys.
-//   - Scoring that takes more than 50 ms means a busy or slow Mac: for the next second the model
-//     sits out, so typing keeps up.
+//   - A key that takes the filter more than 50 ms, the second translator's sentences included,
+//     means a busy or slow Mac: for the next second the model sits out, so typing keeps up.
 //   - When the model prefers another sentence, it goes in front of librime's, and the same text
 //     further down goes away. Otherwise the menu stays as it is. The session property
 //     _lm_rerank_front names it for the filters behind this one: "<start> <end> <text>", empty on
@@ -68,8 +75,13 @@
 // another sentence first> … learned=<the person's words in librime's sentence> beam=<the written
 // sentence: off, time, full (the tree had to start over), none (a syllable without characters),
 // lost, won or unlisted (won, but not spelled by the dictionary)> steps=<its syllables done for this key> bnew=<nodes it ran>
-// drop=<nodes the full tree dropped for this key> …", or
-// "ms=<time> <why the model didn't choose>".
+// drop=<nodes the full tree dropped for this key> … more=<0 when the second translator's sentences
+// weren't expected to fit> end=<the latest end, in ms after the key began, that a batch or the
+// second translator was expected to have> next=<the expected end of the one it didn't start; 0:
+// none> probe=<1 when one ran as a probe> per=<the time a node takes now, in ms> best=<the chosen
+// sentence's log p; 0: none scored> top=<the written sentence's best score; 0: not written>", or
+// "ms=<time> <why the model didn't choose>" (time: the second translator's sentences didn't fit,
+// and there was nothing else to do).
 // For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path,
 // LM_RERANK_BUDGET_MS sets the budget, LM_RERANK_SLOW_MS the time after which the model sits out and
 // LM_RERANK_CELLS the tree's size (at least 64).
@@ -294,6 +306,11 @@ struct Model {
   vector<int> context;                          // empty until a context runs
   std::unordered_map<uint64_t, int> prefixes;  // (parent node, token) -> node
   uint64_t generation = 0;                      // new whenever nodes are dropped or moved
+  // The recent batches of sentence nodes (not the context's), each counting half as much as the
+  // one after it: their time and their nodes, for the time a node takes now; and when the last
+  // one ended.
+  double batch_ms = 0, batch_nodes = 0;
+  Clock::time_point batch_end;
 };
 
 // One model per process, shared by every session: loaded with the first filter, kept until a
@@ -537,6 +554,17 @@ static void run_context(Model& m, const vector<int>& want) {
   for (int t : want) parent = m.lm.add(parent, t);
   m.lm.flush(true);
   m.context = want;
+}
+
+// Under m.tree: runs the sentence nodes added since the last run, `nodes` of them, and keeps the
+// time they took.
+static void run_batch(Model& m, int nodes) {
+  auto start = Clock::now();
+  m.lm.flush();
+  if (nodes <= 0) return;
+  m.batch_end = Clock::now();
+  m.batch_ms = m.batch_ms / 2 + std::chrono::duration<double, std::milli>(m.batch_end - start).count();
+  m.batch_nodes = m.batch_nodes / 2 + nodes;
 }
 
 // Under m.tree: every prefix goes, the context stays.
@@ -900,10 +928,20 @@ class LmRerankFilter : public rime::Filter {
     };
     add(pulled.back(), corrected);
     if (items.empty()) return Report("unscored", t0), nullptr;  // nothing to compare with
+    beam_steps_ = beam_new_ = 0;
+    dropped_ = 0;
+    end_ms_ = next_ms_ = 0;
+    probe_ = false;
+    // A Mac this busy or slow needs the time for typing: after a key that took the filter more than
+    // slow_ms_, the second translator's sentences included, the model sits out for a while.
+    auto brake = [&]() {
+      if (ms_since(t0) > slow_ms_) resting_until_ = Clock::now() + kRest;
+    };
     // The others need the person's own words in librime's, where librime has them.
     auto kept = words(*pulled.back(), terms_.get());
     size_t left_out = 0;
-    for (auto& [sentence, guess] : More(pulled)) {
+    bool skipped = false;
+    for (auto& [sentence, guess] : More(pulled, t0, &skipped)) {
       auto own = kept.empty() ? vector<Word>() : words(*sentence, nullptr);
       auto has = [&](const Word& w) { return std::find(own.begin(), own.end(), w) != own.end(); };
       if (std::all_of(kept.begin(), kept.end(), has)) add(sentence, guess); else left_out++;
@@ -911,12 +949,10 @@ class LmRerankFilter : public rime::Filter {
     // The written sentence goes over librime's syllables, so not over a guess of 拼音容错.
     Plan plan;
     bool beam = !corrected && MakePlan(*m, *pulled.back(), &plan);
-    if (items.size() < 2 && !beam) return Report(left_out ? "learned" : "unscored", t0), nullptr;
+    if (items.size() < 2 && !beam)
+      return brake(), Report(skipped ? "time" : left_out ? "learned" : "unscored", t0), nullptr;
     size_t done = 0;
     BeamEnd end = BeamEnd::kTime;
-    beam_steps_ = beam_new_ = 0;
-    dropped_ = 0;
-    auto scoring = Clock::now();
     try {
       done = Score(*m, items, beam ? (int)Valid(plan) - 1 : -1, t0);
       if (beam && done == items.size()) end = RunBeam(*m, plan, items, t0);
@@ -924,8 +960,7 @@ class LmRerankFilter : public rime::Filter {
       m->context.clear();
       return Report("failed", t0), nullptr;
     }
-    // A Mac this busy or slow needs the time for typing: the model sits out for a while.
-    if (ms_since(scoring) > slow_ms_) resting_until_ = Clock::now() + kRest;
+    brake();
     // librime's competes even as a guess; the other guesses never move up.
     const Item* best = &items[0];
     size_t guesses = items[0].corrected;
@@ -939,35 +974,55 @@ class LmRerankFilter : public rime::Filter {
                           : end == BeamEnd::kFull ? "full"
                           : end == BeamEnd::kNone ? "none"
                                                   : "lost";
+    double written_score = 0;
     if (beam && end == BeamEnd::kDone) {
       const auto& last = beam_.steps.back();
       const Hyp& top = *std::max_element(last.begin(), last.end(), [](const Hyp& x, const Hyp& y) {
         return x.lm + kReadingWeight * x.reading < y.lm + kReadingWeight * y.reading;
       });
-      if (top.lm + kReadingWeight * top.reading > best->score + kBeamMargin) {
+      written_score = top.lm + kReadingWeight * top.reading;
+      if (written_score > best->score + kBeamMargin) {
         auto own = Written(pulled, top.text, items);
         written = own ? "won" : "unlisted";
         if (own) shown = std::find(pulled.begin(), pulled.end(), own) == pulled.end() ? own : nullptr;
       }
     }
     if (report_) {
-      char line[256];
+      char line[320];
       std::snprintf(line, sizeof line,
                     "ms=%.2f items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu learned=%zu beam=%s "
-                    "steps=%zu bnew=%zu drop=%d guesses=%zu",
+                    "steps=%zu bnew=%zu drop=%d guesses=%zu more=%d end=%.2f next=%.2f probe=%d per=%.3f "
+                    "best=%.4f top=%.4f",
                     ms_since(t0), items.size(), done, shown != nullptr, new_nodes_, m->lm.size(),
                     m->context.size(), picked.size(), kept.size(), written, beam_steps_, beam_new_, dropped_,
-                    guesses);
+                    guesses, !skipped, end_ms_, next_ms_, probe_, PerNode(*m), done ? best->score : 0.0,
+                    written_score);
       engine_->context()->set_property("lm_rerank", line);
     }
     return shown;
   }
 
   // The second translator's sentences for this segment, each with whether it has a guess, without
-  // the texts already in `pulled`.
-  vector<std::pair<rime::an<rime::Candidate>, bool>> More(const vector<rime::an<rime::Candidate>>& pulled) {
+  // the texts already in `pulled`. Like a batch, they are made only when they are expected to end
+  // within the budget, by the time a letter of input took in the recent runs, each counting half as
+  // much as the one after it; otherwise *skipped is set and there are none, unless the translator
+  // hasn't run for kRest: then it runs as a probe.
+  vector<std::pair<rime::an<rime::Candidate>, bool>> More(const vector<rime::an<rime::Candidate>>& pulled,
+                                                          Clock::time_point t0, bool* skipped) {
     vector<std::pair<rime::an<rime::Candidate>, bool>> more;
     if (!sentences_) return more;
+    double letters = (double)(end_ - start_);
+    double end = ms_since(t0) + (more_letters_ > 0 ? letters * more_ms_ / more_letters_ : 0);
+    if (end <= budget_ms_) {
+      end_ms_ = std::max(end_ms_, end);
+    } else if (Clock::now() - more_end_ >= kRest) {
+      probe_ = true;
+    } else {
+      next_ms_ = end;
+      *skipped = true;
+      return more;
+    }
+    auto start = Clock::now();
     const string& input = engine_->context()->input();
     quiet_->context()->set_input(input);  // where the translator reads the input's length
     rime::Segment segment((int)start_, (int)end_);
@@ -979,6 +1034,9 @@ class LmRerankFilter : public rime::Filter {
       if (std::none_of(pulled.begin(), pulled.end(), [&](const auto& p) { return p->text() == c->text(); }))
         more.emplace_back(c, guess);
     }
+    more_end_ = Clock::now();
+    more_ms_ = more_ms_ / 2 + std::chrono::duration<double, std::milli>(more_end_ - start).count();
+    more_letters_ = more_letters_ / 2 + letters;
     return more;
   }
 
@@ -999,7 +1057,26 @@ class LmRerankFilter : public rime::Filter {
     return id;
   }
 
-  // Scores the items in order, a batch of new nodes at a time, until the budget is used up.
+  // The time a node takes now, by the recent batches; 0 before the first. Under m.tree.
+  static double PerNode(const Model& m) { return m.batch_nodes > 0 ? m.batch_ms / m.batch_nodes : 0; }
+
+  // Whether `need` more nodes may go into the batch that has `pending`: when the whole batch is
+  // expected to end within the budget, by the time a node takes now. Otherwise only as a probe: a
+  // batch's first nodes when no batch has run for kRest, so that a measure from a busy moment
+  // doesn't keep the model out. Under m.tree.
+  bool Fits(const Model& m, Clock::time_point t0, int pending, int need) {
+    if (need <= 0) return true;
+    double end = ms_since(t0) + (pending + need) * PerNode(m);
+    if (end <= budget_ms_) {
+      end_ms_ = std::max(end_ms_, end);
+      return true;
+    }
+    if (pending == 0 && Clock::now() - m.batch_end >= kRest) return probe_ = true;
+    next_ms_ = end;
+    return false;
+  }
+
+  // Scores the items in order, a batch of new nodes at a time, while the batches fit in the budget.
   // Returns how many are done. When the tree is full, the old prefixes go, but not the beam's
   // sentences at step `frontier`. Under m.tree.
   size_t Score(Model& m, vector<Item>& items, int frontier, Clock::time_point t0) {
@@ -1027,23 +1104,21 @@ class LmRerankFilter : public rime::Filter {
       item.score = std::isfinite(s) ? s : -INFINITY;
     };
     size_t done = 0, added = 0;  // items scored, items whose nodes are in the tree
+    int pending = 0;             // their nodes that haven't run yet
     auto flush = [&]() {
-      m.lm.flush();
+      run_batch(m, pending);
+      pending = 0;
       for (; done < added; done++) score(items[done]);
     };
-    for (int pending = 0; added < items.size(); added++) {
+    for (; added < items.size(); added++) {
       int need = missing(items[added]);
       if (m.lm.size() + need > m.cells) {  // full: the old prefixes go
         flush();
-        pending = 0;
         MakeRoom(m, items, frontier, need);
         need = missing(items[added]);
       }
-      if (pending > 0 && pending + need > kBatch) {
-        flush();
-        pending = 0;
-        if (ms_since(t0) >= budget_ms_) break;
-      }
+      if (pending > 0 && pending + need > kBatch) flush();
+      if (!Fits(m, t0, pending, need)) break;  // the rest waits for the next key
       add(items[added]);
       pending += need;
     }
@@ -1172,8 +1247,8 @@ class LmRerankFilter : public rime::Filter {
 
   // The character beam over the plan's syllables, after the picked characters, from the earlier
   // keys' steps that still hold; the best of the last syllable are then in beam_.steps.back().
-  // Stops when the budget is used up (before a syllable or between batches of nodes) or when the
-  // tree has to start over: the next key goes on from there. Under m.tree.
+  // Stops when the budget is used up before a syllable, when the next nodes don't fit in it, or
+  // when the tree has to start over: the next key goes on from there. Under m.tree.
   BeamEnd RunBeam(Model& m, const Plan& plan, const vector<Item>& items, Clock::time_point t0) {
     const int tail = (int)m.context.size() - 1;
     size_t keep = Valid(plan), added = 0;
@@ -1182,7 +1257,7 @@ class LmRerankFilter : public rime::Filter {
     beam_.pins.resize(keep);
     auto run = [&]() {
       if (!added) return;
-      m.lm.flush();
+      run_batch(m, (int)added);
       beam_new_ += added;
       added = 0;
     };
@@ -1193,7 +1268,8 @@ class LmRerankFilter : public rime::Filter {
       run();
       return MakeRoom(m, items, frontier, need);
     };
-    // The empty sentence: after the picked text, whose nodes are the items' first ones.
+    // The empty sentence: after the picked text, whose nodes are the items' first ones (so they
+    // are in the tree already: every item is scored before the beam runs).
     if (!room((int)keep - 1, (int)beam_.picked.size())) return BeamEnd::kFull;
     int start = tail;
     for (int t : beam_.picked) start = Child(m, start, t, &added);
@@ -1208,7 +1284,7 @@ class LmRerankFilter : public rime::Filter {
     }
     beam_.root[0].node = start;
     for (size_t i = keep; i < plan.syllables.size(); i++) {
-      if (ms_since(t0) >= budget_ms_) return BeamEnd::kTime;
+      if (double ms = ms_since(t0); ms > budget_ms_) return next_ms_ = ms, BeamEnd::kTime;
       vector<Reading> pinned;
       const vector<Reading>* readings = &pinned;
       if (plan.pins[i] >= 0) {
@@ -1225,11 +1301,9 @@ class LmRerankFilter : public rime::Filter {
         int need = Missing(last, j);
         if (need == 0) continue;
         if (!room(last, need)) return BeamEnd::kFull;
+        if (!Fits(m, t0, (int)added, need)) return run(), BeamEnd::kTime;
         if (Ensure(m, last, j, &added) < 0) return run(), BeamEnd::kFull;
-        if (added >= (size_t)kBatch) {
-          run();
-          if (ms_since(t0) >= budget_ms_) return BeamEnd::kTime;
-        }
+        if (added >= (size_t)kBatch) run();
       }
       run();
       const vector<Hyp>& from = Step(last);
@@ -1380,6 +1454,15 @@ class LmRerankFilter : public rime::Filter {
   int new_nodes_ = 0;  // for the report
   size_t beam_steps_ = 0, beam_new_ = 0;
   int dropped_ = 0;  // nodes the tree dropped for this key
+  // For the report too: the latest end, in ms after the key began, that a batch of this key was
+  // expected to have; the expected end of the one it didn't start (0: none); whether one ran as a
+  // probe.
+  double end_ms_ = 0, next_ms_ = 0;
+  bool probe_ = false;
+  // The second translator's recent runs, each counting half as much as the one after it: their
+  // time and the letters they read; and when the last one ended. See More.
+  double more_ms_ = 0, more_letters_ = 0;
+  Clock::time_point more_end_;
   size_t start_ = 0, end_ = 0;
   std::set<string> tags_;  // the segment's
   std::unique_ptr<QuietEngine> quiet_;

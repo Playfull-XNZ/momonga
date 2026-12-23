@@ -132,21 +132,26 @@ echo "Unchanged: a custom phrase, the model agreeing, a word for the whole input
 # model picks among what was typed. The same rule without the correction tag makes them readings
 # like any other, and then 今天天气很好 goes first.
 guess="$(menu "$lm" jingtiantianqihenhao)"
-[[ "$guess" == 经天* && "$(report "$lm" jingtiantianqihenhao)" == *" guesses=16" ]] ||
+[[ "$guess" == 经天* && "$(report "$lm" jingtiantianqihenhao)" == *" guesses=16 "* ]] ||
   { echo "A guessed reading moved up: $guess ($(report "$lm" jingtiantianqihenhao))" >&2; exit 1; }
 root plain "$model" 'derive/^jin$/jing/'
 plain="$(probe plain jingtiantianqihenhao)"
 expect "Without the tag" "$(menu "$plain" jingtiantianqihenhao | cut -d ' ' -f1)" 今天天气很好
 echo "Guessed readings stay down: $(cut -d ' ' -f1-2 <<< "$guess")"
 
-# The budget: with none left, a key scores one batch and the next request goes on from there. Its
-# sentences keep librime's order meanwhile, and in the end the choice is the one without a budget.
+# The budget: a batch starts only when it is expected to end within it, and so do the second
+# translator's sentences. With none, nothing fits, so only probes run, when nothing has run for a
+# second (as before the first request): the second translator, and the first sentence that needs
+# nodes, on its own. The next request at once runs neither and keeps librime's order; a second later
+# the next sentence runs, and the tree still has the first.
 root budget "$model"
-budget="$(LM_RERANK_BUDGET_MS=0 probe budget '!jintiantianqihenhao' '!jintiantianqihenhao' '!jintiantianqihenhao')"
-done_counts="$(sed -n 's/.* done=\([0-9]*\) .*/\1/p' <<< "$budget" | tr '\n' ' ')"
-expect "Sentences done per request" "$done_counts" "9 16 16 "
-expect "Caught up" "$(tail -1 <<< "$budget" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
-echo "Budget: ${done_counts% } of 16 sentences, then the same choice"
+budget="$(LM_RERANK_BUDGET_MS=0 probe budget '!jintiantianqihenhao' '!jintiantianqihenhao' '~1100' '!jintiantianqihenhao')"
+steps="$(cut -f3 <<< "$budget" | sed -E 's/^ms=[0-9.]+ //' |
+  sed -E 's/^items=([0-9]+) done=([0-9]+) .* more=([01]) end=[0-9.]+ next=([0-9.]+) probe=([01]) .*/\2 of \1, more \3, next \4, probe \5/' |
+  sed -E 's/next 0\.00,/next none,/; s/next [0-9.]+,/next later,/' | tr '\n' ';')"
+expect "Per request" "$steps" "1 of 16, more 1, next later, probe 1;time;2 of 16, more 1, next later, probe 1;"
+expect "Meanwhile" "$(sed -n 2p <<< "$budget" | cut -f2)" "$first_today"
+echo "Budget: only probes, at most one a second, one sentence each: 1 of 16 sentences, nothing, then 2"
 
 # V2-N3-1: memory stays put. The prefix tree has a fixed number of cells (36 MB when all are used);
 # when it is full the old prefixes go (V2-N3-18), and the model runs at most a batch at a time. The prototype ran
@@ -383,7 +388,7 @@ characters written-guess
 sed -i '' '/^经/d' "$work/written-guess/user/lmtest.dict.yaml"
 guessed="$(LM_RERANK_BUDGET_MS=100000 probe written-guess jingtiantianqihenhao)"
 [[ "$(menu "$guessed" jingtiantianqihenhao)" == 金田田七很好\ * &&
-   "$(report "$guessed" jingtiantianqihenhao)" == *" moved=0 "*" beam=off "*" guesses=16" ]] ||
+   "$(report "$guessed" jingtiantianqihenhao)" == *" moved=0 "*" beam=off "*" guesses=16 "* ]] ||
   { echo "Written over a guess: $guessed" >&2; exit 1; }
 echo "Over a guess: nothing written"
 
