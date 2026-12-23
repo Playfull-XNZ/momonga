@@ -492,8 +492,17 @@ extension DictationCoordinator {
   }
 
   static var incompleteRecording: String {
-    L("连接响应超时，录音未完整接收，请重试。", "Connection timed out and the recording was incomplete. Please try again.")
+    L("连接响应超时，录音没有完整送到。", "The connection timed out before the whole recording arrived.")
   }
+
+  /// A recording shorter than this with no words is not kept: 1 s of 16 kHz 16-bit audio.
+  static let shortestKept = 32_000
+
+  /// The cards never ask to say it again: a kept recording has 「再试一次」, and otherwise there is
+  /// nothing to try again.
+  static var nothingHeard: String { L("没有听到说话", "Didn't hear any speech") }
+  static var nothingRecognized: String { L("没有认出文字。", "No words recognized.") }
+  static var recognitionStopped: String { L("识别中断了。", "Recognition stopped.") }
 
   func observePreviewLoss() {
     let observer = distributedCenter.addObserver(forName: IMKRequest.previewLost, object: nil, queue: .main) { [weak self] note in
@@ -581,8 +590,8 @@ extension DictationCoordinator {
     return true
   }
 
-  private static var microphoneNotReady: String {
-    L("麦克风还没准备好，请重新开始听写。", "The microphone wasn't ready. Start dictation again.")
+  static var microphoneNotReady: String {
+    L("麦克风还没准备好，这次没有录到声音。", "The microphone wasn't ready, so nothing was recorded.")
   }
 
   func stopAndCommitSession() {
@@ -767,7 +776,7 @@ extension DictationCoordinator {
                                     recording: heard ? recording : nil)
         } else {
           let cancelled = error is CancellationError
-          self.failKeeping(cancelled ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription,
+          self.failKeeping(cancelled ? Self.recognitionStopped : error.localizedDescription,
                            title: L("语音识别失败", "Recognition Failed"), fix: cancelled ? nil : .recognition,
                            prep: prep, recording: recording, heard: heard)
         }
@@ -792,9 +801,13 @@ extension DictationCoordinator {
           return
         }
         self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
-        if draft.isEmpty {
-          self.failKeeping(L("未识别到文字，请重试。", "No speech recognized. Please try again."), prep: prep,
-                           recording: recording, heard: heard)
+        if draft.isEmpty, !heard || recording.count < Self.shortestKept {
+          // Too little to try again, such as a press by mistake: one line, nothing kept.
+          self.devFinish("no_speech")
+          self.hud.showNotice(Self.nothingHeard, seconds: 4, outlasting: true)
+          self.hud.hide(keepingNotice: true)
+        } else if draft.isEmpty {
+          self.failKeeping(Self.nothingRecognized, prep: prep, recording: recording, heard: heard)
         } else {
           self.saveInterruptedDraft(draft, prep: prep, detail: "empty_result", audioDurationMs: stopRes.audioDurationMs,
                                     recording: heard ? recording : nil)

@@ -25,6 +25,7 @@ enum KeptRecordingTests {
     try await failures()
     try startup()
     try await retries()
+    await shortPress()
     print("V2-KR: kept recordings, their files, 「再试一次」 from the bubble and the list, limits and Esc passed")
   }
 
@@ -39,6 +40,29 @@ enum KeptRecordingTests {
     owner.settings.dictationEnabled = true
     owner.settings.soundFeedbackEnabled = false
     return owner
+  }
+
+  /// A press by mistake, with a key click loud enough to count as voice: no words and under a
+  /// second of audio keeps nothing and says so in one line. A second of speech is kept.
+  @MainActor private static func shortPress() async {
+    let prep = IMKPrepareResult.fixture(ok: true, previous: "com.apple.keylayout.ABC")
+    for (seconds, kept) in [(0.4, false), (0.99, false), (1.0, true)] {
+      let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: home) }
+      let owner = owner(home)
+      let vm = await owner.testFinishRecording(prep, asr: Transcript { "" }, activations: [], secure: false,
+                                               retention: [true], speech: speech(seconds: seconds))
+      if kept {
+        precondition(owner.history.count == 1 && owner.keptIDs.count == 1, "\(seconds) s: \(owner.history)")
+        guard case .fallback(_, DictationCoordinator.nothingRecognized, _, _, true, false, false) = vm.state else {
+          preconditionFailure("\(seconds) s: \(vm.state)")
+        }
+      } else {
+        precondition(owner.history.isEmpty && owner.keptIDs.isEmpty, "\(seconds) s kept an entry: \(owner.history)")
+        precondition(vm.state == .notice && vm.notice == DictationCoordinator.nothingHeard && vm.isPresented,
+                     "\(seconds) s: \(vm.state) \(vm.notice ?? "-")")
+      }
+    }
   }
 
   private static func mode(_ url: URL) -> mode_t {

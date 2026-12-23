@@ -474,7 +474,11 @@ enum AudioLifecycleTests {
       if commits != (mode == "final" ? ["终稿"] : []) { failures.append(mode + "-commit") }
       if mode == "device", owner.history.first?.audioDurationMs != 1350 { failures.append("device-duration") }
       switch mode {
-      case "empty", "secureDevice":
+      case "empty":
+        // Nothing heard and no words: one line, nothing kept.
+        if vm.state == .notice, vm.notice == DictationCoordinator.nothingHeard, owner.history.isEmpty, vm.isPresented { break }
+        failures.append(mode)
+      case "secureDevice":
         if case .fallback(_, _, _, _, true, false, false) = vm.state, owner.history.isEmpty, vm.isPresented { break }
         failures.append(mode)
       case "cancel":

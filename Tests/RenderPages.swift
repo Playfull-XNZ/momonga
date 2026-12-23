@@ -243,7 +243,7 @@ enum Fixture {
                    seconds: 64),
       unrecognized(45, L("请求超时。", "The request timed out."), seconds: 1500),
       draft,
-      unrecognized(30, L("未识别到文字，请重试。", "No speech recognized. Please try again."), seconds: 9),
+      unrecognized(30, DictationCoordinator.nothingRecognized, seconds: 9),
     ] + history().prefix(6)
   }
 
@@ -655,6 +655,23 @@ final class Renderer {
                    title: L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below"),
                    hint: DictationCoordinator.noClientHint,
                    isError: false, canRetryInsert: true, alreadyCopied: false) }, "draft-no-client", nil, nil),
+      // Nothing recognized, as 2.1 shows it ("before") and as proposed ("after"). Proposal only.
+      ({ .fallback(id: UUID(), text: L("未识别到文字，请重试。", "No speech recognized. Please try again."),
+                   title: L("听写未完成", "Dictation Failed"), hint: nil,
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "nothing-before-failure", nil, nil),
+      ({ .fallback(id: Self.keptCard, text: L("未识别到文字，请重试。", "No speech recognized. Please try again."),
+                   title: L("没能识别，录音已保留", "Couldn't Recognize · Recording Kept"),
+                   hint: nil, isError: true, canRetryInsert: false, alreadyCopied: false) }, "nothing-before-kept", nil, nil),
+      ({ .fallback(id: UUID(), text: L("麦克风还没准备好，请重新开始听写。", "The microphone wasn't ready. Start dictation again."),
+                   title: L("听写未完成", "Dictation Failed"), hint: nil,
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "nothing-before-mic", nil, nil),
+      ({ .notice }, "nothing-after-notice", DictationCoordinator.nothingHeard, nil),
+      ({ .fallback(id: Self.keptCard, text: DictationCoordinator.nothingRecognized,
+                   title: L("没能识别，录音已保留", "Couldn't Recognize · Recording Kept"),
+                   hint: nil, isError: true, canRetryInsert: false, alreadyCopied: false) }, "nothing-after-kept", nil, nil),
+      ({ .fallback(id: UUID(), text: DictationCoordinator.microphoneNotReady,
+                   title: L("听写未完成", "Dictation Failed"), hint: nil,
+                   isError: true, canRetryInsert: false, alreadyCopied: false) }, "nothing-after-mic", nil, nil),
     ]
   }
 

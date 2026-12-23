@@ -156,8 +156,8 @@ extension DictationCoordinator {
         let message: String
         switch heard {
         case .failure(let error):
-          message = error is CancellationError ? L("识别中断，请重试。", "Recognition stopped. Please try again.") : error.localizedDescription
-        case .success: message = L("未识别到文字，请重试。", "No speech recognized. Please try again.")
+          message = error is CancellationError ? Self.recognitionStopped : error.localizedDescription
+        case .success: message = Self.nothingRecognized
         }
         DeveloperArchive.shared.amend(id: id, action: "recognized_again", ["engine": s.asrProvider.rawValue, "error": message])
         self.retryNotes[id] = message
