@@ -275,6 +275,20 @@ struct InputMethodInstaller: Sendable {
     return removed
   }
 
+  /// Asks once for the input method to start and waits until it runs, at most `limit`. Never
+  /// waits on the request itself, which may not return.
+  @MainActor static func startInBackground(running: () -> Bool, open: () -> Void, limit: Duration = .seconds(2),
+                                           poll: Duration = .milliseconds(50)) async -> Bool {
+    if running() { return true }
+    open()
+    let clock = ContinuousClock(), deadline = clock.now + limit
+    while clock.now < deadline {
+      try? await Task.sleep(for: min(poll, deadline - clock.now))
+      if running() { return true }
+    }
+    return running()
+  }
+
   static func onMain<T>(_ work: () -> T) -> T {
     if Thread.isMainThread { return work() }
     return DispatchQueue.main.sync(execute: work)

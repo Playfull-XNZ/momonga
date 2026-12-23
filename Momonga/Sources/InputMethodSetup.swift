@@ -30,12 +30,21 @@ struct InputMethodLeftover {
 /// A single installation may outlive the guide and finish on the settings page.
 @MainActor
 final class InputMethodSetup: ObservableObject {
-  static let shared = InputMethodSetup(leftover: sharedLeftover, select: {
+  static let shared = InputMethodSetup(leftover: sharedLeftover, launch: sharedLaunch, select: {
     // Test builds drive this flow with fake states and must never touch the real catalog.
     #if !MOMONGA_TESTS
-    InputMethodActivation.selectAfterEnabling()
+    let wasCurrent = InputMethodActivation.modeSelected
+    let selected = InputMethodActivation.selectAfterEnabling()
+    devLog("setup", "select: \(wasCurrent ? "already current" : selected ? "selected" : "not selected")")
     #endif
   })
+  private static var sharedLaunch: Launch? {
+    #if MOMONGA_TESTS
+    nil
+    #else
+    .live
+    #endif
+  }
   private static var sharedLeftover: InputMethodLeftover {
     #if MOMONGA_TESTS
     .none
@@ -94,12 +103,24 @@ final class InputMethodSetup: ObservableObject {
   private var attempt: Task<Void, Never>?
   private var followup: Task<Void, Never>?
   private let leftover: InputMethodLeftover
+  private let launch: Launch?
   private let select: @MainActor () -> Void
+
+  /// Starts the installed input method in the background before it is selected. Selected
+  /// while someone types elsewhere, macOS may otherwise fail to start it and keys come out
+  /// as plain letters until another app is brought forward.
+  struct Launch {
+    var running: @MainActor () -> Bool
+    /// Starts it without activating it and waits a bounded time. True once it runs.
+    var start: @MainActor () async -> Bool
+  }
 
   /// `select` runs once each time the user's own request makes 小飞鼠 ready. Its result
   /// is ignored: a failed selection, or a system prompt about it, never blocks setup.
-  init(leftover: InputMethodLeftover? = nil, select: @escaping @MainActor () -> Void = {}) {
+  /// With `launch`, 小飞鼠 is started first; if it doesn't come up in time it is selected anyway.
+  init(leftover: InputMethodLeftover? = nil, launch: Launch? = nil, select: @escaping @MainActor () -> Void = {}) {
     self.leftover = leftover ?? .none
+    self.launch = launch
     self.select = select
   }
 
@@ -107,22 +128,34 @@ final class InputMethodSetup: ObservableObject {
   /// also when macOS already had it on. Found ready by a mere refresh, it is left as it is.
   private func becomeReady(asked: Bool = false) {
     let requested = asked || busy || phase.waitingForApproval
-    // 小飞鼠 starts once it is the current source, so it never starts before its dictionary is built.
-    if let building = firstDictionary {
-      phase = .preparing
-      let wait = UUID()
-      readyAfterDictionary = wait
-      Task {
-        await building.task.value
-        guard readyAfterDictionary == wait, phase == .preparing else { return }
-        readyAfterDictionary = nil
-        phase = .ready
-        if requested { select() }
-      }
+    // 小飞鼠 is started and selected only once its dictionary is built.
+    let building = firstDictionary?.task
+    let starting = requested && launch.map { !$0.running() } == true
+    guard building != nil || starting else {
+      phase = .ready
+      if requested { select() }
       return
     }
-    phase = .ready
-    if requested { select() }
+    phase = .preparing
+    let wait = UUID()
+    readyAfterDictionary = wait
+    Task {
+      await building?.value
+      guard readyAfterDictionary == wait, phase == .preparing else { return }
+      if requested, let launch { await startInBackground(launch) }
+      guard readyAfterDictionary == wait, phase == .preparing else { return }
+      readyAfterDictionary = nil
+      phase = .ready
+      if requested { select() }
+    }
+  }
+
+  private func startInBackground(_ launch: Launch) async {
+    guard !launch.running() else { return devLog("setup", "start: already running") }
+    let clock = ContinuousClock(), begun = clock.now
+    let started = await launch.start()
+    let ms = Int((clock.now - begun) / .milliseconds(1))
+    devLog("setup", started ? "start: running after \(ms) ms" : "start: not running after \(ms) ms, selecting anyway")
   }
 
   /// The dictionary being built for the first time, while macOS asks the user. Nothing selects
@@ -135,6 +168,7 @@ final class InputMethodSetup: ObservableObject {
     let id = UUID()
     let task = Task { @MainActor in
       await build()
+      devLog("setup", "dictionary step finished")
       if firstDictionary?.id == id { firstDictionary = nil }
     }
     firstDictionary = (id, task)
@@ -222,6 +256,7 @@ final class InputMethodSetup: ObservableObject {
     }
     // Nothing installed yet: whatever macOS has on is from an earlier copy.
     if state() == .notInstalled { leftover.note(true) }
+    devLog("setup", "enable clicked")
     phase = .preparing
     let task = Task {
       // An explicit retry must not overlap an observer from the previous attempt.
@@ -255,12 +290,14 @@ final class InputMethodSetup: ObservableObject {
           outcome = await enable(ime) {
             // The user's answer to this is a real change, so the input menu follows it.
             leftover.note(false)
+            devLog("setup", "request sent")
             phase = .awaiting
             reminder = Task {
               do { try await Task.sleep(for: hintDelay) } catch { return }
               if !Task.isCancelled && phase == .awaiting { phase = .delayed }
             }
           }
+          devLog("setup", "answer: \(outcome)")
           try Task.checkCancellation()
           // Enabled without a request: the earlier copy's record only showed up now.
         } while leftover.noted() && (outcome == .enabled || outcome == .outdated)

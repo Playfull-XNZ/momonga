@@ -102,3 +102,22 @@ extension InputMethodInstaller {
     return false
   }
 }
+
+extension InputMethodSetup.Launch {
+  /// The copy installed in ~/Library/Input Methods, started without activating it.
+  static let live = Self(
+    running: { !InputMethodInstaller.running(at: InputMethodInstaller().imeURL).isEmpty },
+    start: {
+      let ime = InputMethodInstaller().imeURL
+      guard ime.resolvingSymlinksInPath().path == ime.standardizedFileURL.path,
+            FileManager.default.isExecutableFile(atPath: ime.appendingPathComponent("Contents/MacOS/MomongaIME").path)
+      else { return false }
+      return await InputMethodInstaller.startInBackground(running: { !InputMethodInstaller.running(at: ime).isEmpty }, open: {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        NSWorkspace.shared.openApplication(at: ime, configuration: configuration) { _, _ in }
+      })
+    })
+}

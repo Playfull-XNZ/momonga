@@ -15,6 +15,7 @@ enum SetupProperties {
     print("Setup: defer/resume, per-scheme defaults, save failures, busy/cancel, partial checks and icon reset passed")
     try await systemApproval(home)
     await dictionaryWhileAsking()
+    await startsBeforeSelecting()
     await leftoverRecord()
     await switchLine()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
@@ -274,6 +275,125 @@ enum SetupProperties {
   // menu and ⌃Space on macOS 27, which was never shown to be true on a new install.
   /// FI-1: the first dictionary is built while macOS asks, not before, so the prompt comes about
   /// 10 s sooner. 小飞鼠 becomes the current source, and so starts, only once it is built.
+  /// After 允许 and the dictionary: 小飞鼠 is started in the background, then selected, so macOS
+  /// never has to start it in the middle of someone's typing elsewhere.
+  private static func startsBeforeSelecting() async {
+    let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
+    func settle(_ until: @MainActor () -> Bool) async {
+      for _ in 0..<3000 where !until() { try? await Task.sleep(for: .milliseconds(1)) }
+    }
+    /// The input method as the setup sees it; `hold` keeps a start waiting until the test lets go.
+    final class IME {
+      var running = false, hold = false, comesUp = true
+      var events: [String] = []
+      var launch: InputMethodSetup.Launch {
+        .init(running: { self.running }, start: {
+          self.events.append("start")
+          while self.hold { try? await Task.sleep(for: .milliseconds(1)) }
+          if self.comesUp { self.running = true }
+          return self.running
+        })
+      }
+    }
+    var enabled = false
+    let state: @MainActor () -> InputMethodSetup.State = { enabled ? .ready : .installedDisabled }
+
+    // Order: dictionary built, started, selected. Still "enabling" while it starts.
+    let ime = IME()
+    ime.hold = true
+    var building = true
+    let setup = InputMethodSetup(launch: ime.launch, select: { ime.events.append("select") })
+    let allowed = setup.start(state: state, prepare: { url }, dictionary: { _ in
+      while building { try? await Task.sleep(for: .milliseconds(1)) }
+      ime.events.append("built")
+    }, enable: { _, sent in sent(); enabled = true; return .enabled }, resume: {})
+    await settle { setup.phase == .preparing && enabled }
+    precondition(ime.events.isEmpty, "Nothing starts before the dictionary is built")
+    building = false
+    await allowed?.value
+    await settle { ime.events == ["built", "start"] }
+    precondition(ime.events == ["built", "start"] && setup.phase == .preparing && setup.busy)
+    precondition(GuideEnableState.current(setup.phase, enabled: false) == .working, "继续 waits for the start")
+    // Meanwhile the settings page, a system notification or a closed guide changes nothing, and
+    // there is nothing to retry.
+    setup.refresh(state: state)
+    precondition(setup.reconcile(state: state) == nil && setup.phase == .preparing)
+    precondition(setup.start(retry: true, state: state, prepare: { url }, enable: { _, _ in .enabled }) == nil)
+    precondition(setup.startOver() == nil && ime.events == ["built", "start"])
+    ime.hold = false
+    await settle { setup.phase == .ready }
+    precondition(ime.events == ["built", "start", "select"] && ime.running, "\(ime.events)")
+
+    // Asked again later while it runs: selected at once, nothing started.
+    precondition(setup.start(state: state, prepare: { url }) == nil)
+    precondition(setup.phase == .ready && ime.events == ["built", "start", "select", "select"])
+
+    // A start that fails, or doesn't come up in time, still ends in a selection as before.
+    let failing = IME()
+    failing.comesUp = false
+    enabled = false
+    let failed = InputMethodSetup(launch: failing.launch, select: { failing.events.append("select") })
+    await failed.start(state: state, prepare: { url }, dictionary: { _ in }, enable: { _, sent in
+      sent(); enabled = true; return .enabled
+    }, resume: {})?.value
+    await settle { failed.phase == .ready }
+    precondition(failed.phase == .ready && failing.events == ["start", "select"] && !failing.running)
+
+    // Already running when allowed: no start, selected as before.
+    let up = IME()
+    up.running = true
+    enabled = false
+    let running = InputMethodSetup(launch: up.launch, select: { up.events.append("select") })
+    await running.start(state: state, prepare: { url }, dictionary: { _ in }, enable: { _, sent in
+      sent(); enabled = true; return .enabled
+    }, resume: {})?.value
+    precondition(running.phase == .ready && up.events == ["select"])
+
+    // Allowed late, after a refusal: started, then selected.
+    let late = IME()
+    enabled = false
+    let refused = InputMethodSetup(launch: late.launch, select: { late.events.append("select") })
+    await refused.start(state: state, prepare: { url }, dictionary: { _ in }, enable: { _, sent in
+      sent(); return .rejected
+    }, resume: {})?.value
+    await settle { refused.phase == .rejected }
+    enabled = true
+    refused.refresh(state: state)
+    await settle { refused.phase == .ready }
+    precondition(late.events == ["start", "select"], "\(late.events)")
+
+    // The person picks another source while it starts: today's selection still follows, as it
+    // did right after the dictionary (selectAfterEnabling keeps only a mode of 小飞鼠 already chosen).
+    let chosen = IME()
+    chosen.hold = true
+    var current = "ABC"
+    enabled = false
+    let switched = InputMethodSetup(launch: chosen.launch, select: { chosen.events.append("select"); current = "小飞鼠" })
+    let task = switched.start(state: state, prepare: { url }, dictionary: { _ in }, enable: { _, sent in
+      sent(); enabled = true; return .enabled
+    }, resume: {})
+    await task?.value
+    await settle { chosen.events == ["start"] }
+    current = "Pinyin"
+    chosen.hold = false
+    await settle { switched.phase == .ready }
+    precondition(chosen.events == ["start", "select"] && current == "小飞鼠")
+
+    // The bounded wait: a request that never brings it up gives up after the limit.
+    let clock = ContinuousClock()
+    var opened = 0
+    var begun = clock.now
+    let never = await InputMethodInstaller.startInBackground(running: { false }, open: { opened += 1 }, limit: .milliseconds(200))
+    let waited = clock.now - begun
+    precondition(!never && opened == 1 && waited >= .milliseconds(200) && waited < .seconds(2), "\(waited)")
+    var polls = 0
+    let came = await InputMethodInstaller.startInBackground(running: { polls += 1; return polls > 3 }, open: { opened += 1 })
+    precondition(came && opened == 2)
+    begun = clock.now
+    let already = await InputMethodInstaller.startInBackground(running: { true }, open: { opened += 1 })
+    precondition(already && opened == 2 && clock.now - begun < .milliseconds(50), "Already running: nothing is asked")
+  }
+
   private static func dictionaryWhileAsking() async {
     let url = URL(fileURLWithPath: "/nonexistent/Momonga.app")
     /// A dictionary that finishes when the test says so.
