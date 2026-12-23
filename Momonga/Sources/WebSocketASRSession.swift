@@ -297,7 +297,10 @@ class WebSocketASRSession: ServiceTransport, URLSessionWebSocketDelegate, @unche
   }
 
   private func closed(_ error: Error, finalError: Error? = nil) {
-    devLog("network", "WebSocket \(provider.rawValue) closed after \(Int(Date().timeIntervalSince(devOpened) * 1000))ms: \(error.localizedDescription)")
+    // Every connection ends here twice, also after a complete result. Only a close before that is news.
+    if !lock.withLock({ isFinished }) {
+      devLog("network", "WebSocket \(provider.rawValue) closed after \(Int(Date().timeIntervalSince(devOpened) * 1000))ms: \(error.localizedDescription)")
+    }
     resolveOpen(.failure(error))
     startupFailed(error)
     // A final frame may still be buffered when the server closes the connection.
