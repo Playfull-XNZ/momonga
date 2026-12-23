@@ -27,7 +27,8 @@
 //   %name       prints the session property name: "%name<TAB>value", such as _lm_rerank_front
 //   ~100        waits 100 ms
 //   ^           closes the session and opens a new one, as when an app quits and another starts
-//   *           redeploys as the input method does: librime stops and starts with a full check
+//   *           redeploys as the input method does: librime stops and starts with a full check;
+//               *name then opens the session in the schema name instead
 static RimeApi *api;
 static RimeSessionId session;
 
@@ -137,7 +138,7 @@ int main(int argc, char **argv) {
     if (argv[i][0] == '@') api->set_property(session, "lm_rerank_context", argv[i] + 1);
     else if (argv[i][0] == '~') usleep((useconds_t)atoi(argv[i] + 1) * 1000);
     else if (argv[i][0] == '^') ok = api->destroy_session(session) && open_session(argv[1]);
-    else if (argv[i][0] == '*') ok = redeploy(argv[1]);
+    else if (argv[i][0] == '*') ok = redeploy(argv[i][1] ? argv[i] + 1 : argv[1]);
     else if (argv[i][0] == '<') api->process_key(session, 0xff08, 0);  // XK_BackSpace, unhandled after a commit
     else if (argv[i][0] == '?') ok = learned(argv[i] + 1);
     else if (argv[i][0] == '%') ok = property(argv[i] + 1);

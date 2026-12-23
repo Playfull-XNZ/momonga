@@ -2,7 +2,8 @@
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
 # the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
-# filter behind it, the sentence the model writes itself, the 个人词典, and a missing or damaged model.
+# filter behind it, the sentence the model writes itself, the 个人词典, the model's memory a minute
+# after the filter, and a missing or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -173,6 +174,23 @@ most="$(printf '%s\n' "${footprints[@]}" | sort -n | tail -1)"
 (( footprints[${#footprints[@]} - 1] - footprints[restart] <= 2 )) ||
   { echo "Memory grew after the tree started over: ${footprints[*]}" >&2; exit 1; }
 echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the tree full after $restart inputs"
+
+# V2-N3-28: the model goes a minute after the last filter, not at a redeploy that keeps 长句增强
+# (the redeploy replaces every session). The minute starts when the redeploy closes the sessions,
+# before librime's check; libdispatch may add up to 6 s. Redeployed into a schema without the
+# filter, the probe still has the model 50 s later and not 70 s later.
+root release "$model"
+sed 's/schema_id: lmtest, name: lmtest,/schema_id: lmtest_off, name: lmtest_off,/' "$work/release/user/lmtest.schema.yaml" \
+  > "$work/release/user/lmtest_off.schema.yaml"
+printf 'config_version: "1"\nschema_list: [{schema: lmtest}, {schema: lmtest_off}]\n' > "$work/release/shared/default.yaml"
+release="$(probe release '!jintiantianqihenhao' '*lmtest_off' '~50000' '!jintian' '~20000' '!jintian')"
+after=($(cut -f4 <<< "$release"))
+[[ ${#after[@]} -eq 3 && "$(sed -n 1p <<< "$release" | cut -f3)" == ms=* &&
+   -z "$(sed -n 2,3p <<< "$release" | cut -f3 | tr -d '\n')" ]] ||
+  { printf 'The release probe:\n%s\n' "$release" >&2; exit 1; }
+(( after[1] - after[0] <= 5 && after[0] - after[1] <= 5 && after[1] - after[2] >= 100 )) ||
+  { echo "Memory with the model, 50 s and 70 s after the redeploy: ${after[*]} MB" >&2; exit 1; }
+echo "Release: ${after[0]} MB with the model, ${after[1]} MB 50 s after the redeploy without it, ${after[2]} MB at 70 s"
 
 # A phrase the person picked is never pushed down: 金田田七很好, picked once, comes first.
 root picked "$model"
