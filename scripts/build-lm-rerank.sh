@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds librime-lm-rerank.dylib, 长句增强's language model filter (MomongaIME/lm-rerank), for
 # Apple silicon with the Command Line Tools alone. Nova's scorer is in the repository; ggml and the
-# headers of librime and Boost come from pinned archives, checked and kept in a cache.
+# headers of librime and Boost come from pinned archives, checked and kept in a cache. ggml gets one
+# change, MomongaIME/lm-rerank/ggml-worker-qos.patch (see the README there).
 #
 #   bash scripts/build-lm-rerank.sh LIBRIME_DYLIB OUTPUT
 #
@@ -49,6 +50,10 @@ tar -xzf "$ggml_tar" -C "$work"
 tar -xzf "$rime_tar" -C "$work" "librime-$LIBRIME_COMMIT/src" "librime-$LIBRIME_COMMIT/include/darts.h"
 tar -xJf "$boost_tar" -C "$work" "boost-$BOOST_VERSION/boost"
 ggml="$work/ggml-$GGML_COMMIT"
+# A batch's workers get the QoS class of the thread that runs the batch with them.
+patch -s -t -N -F 0 -p1 -d "$ggml" -i "$ROOT/MomongaIME/lm-rerank/ggml-worker-qos.patch"
+grep -q 'pthread_attr_set_qos_class_np(&qos_attr' "$ggml/src/ggml-cpu/ggml-cpu.c" ||
+  { echo "ggml-worker-qos.patch didn't apply" >&2; exit 1; }
 mkdir -p "$work/gen/rime" "$work/obj"
 # What CMake would generate. librime's logging stays off: LOG() compiles to nothing.
 printf '#pragma once\n#define GGML_VERSION "1.3.0"\n#define GGML_COMMIT "%s"\n#define GGML_VERSION_MAJOR (1)\n#define GGML_VERSION_MINOR (3)\n#define GGML_VERSION_PATCH (0)\n' \
