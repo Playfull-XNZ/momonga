@@ -58,6 +58,11 @@ enum InputMethodActivation {
     return catalog.parentEnabled == true && catalog.hasEnabledMode
   }
 
+  /// One of 小飞鼠's modes is the current input source.
+  static var modeSelected: Bool {
+    Catalog(includeDisabled: false).modes.contains { flag($0, kTISPropertyInputSourceIsSelected) == true }
+  }
+
   /// Right after the user enabled 小飞鼠, make it the current input source so they can type
   /// at once. A mode that is already selected stays, so the user's own choice of script is
   /// kept. Nothing is selected while the parent is off. Returns whether a mode is current.
