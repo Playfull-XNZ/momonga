@@ -18,6 +18,9 @@ struct PolishResult {
 }
 
 enum AIPolishService {
+  /// The error when the polish stopped on purpose: the dictation ended, or what it may send changed.
+  static var cancelled: String { L("已取消", "Cancelled") }
+
   /// Low, so the polished text stays close to what was said. Every service uses it.
   static let temperature = 0.2
 
@@ -282,7 +285,7 @@ enum AIPolishService {
 
       return PolishResult(text: finalText, usedLLM: true, error: nil)
     } catch is CancellationError {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"))
+      return PolishResult(text: trimmed, usedLLM: false, error: cancelled)
     } catch {
       return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
     }
@@ -455,7 +458,7 @@ enum AIPolishService {
         return PolishResult(text: rawOut, usedLLM: true, error: nil)
       }
     } catch is CancellationError {
-      return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"))
+      return PolishResult(text: trimmed, usedLLM: false, error: cancelled)
     } catch {
       return PolishResult(text: trimmed, usedLLM: false, error: error.localizedDescription)
     }
@@ -665,7 +668,7 @@ enum AIPolishService {
           error: L("Apple 智能整理失败：\(detail)", "Apple Intelligence failed: \(detail)")
         )
       } catch is CancellationError {
-        return PolishResult(text: trimmed, usedLLM: false, error: L("已取消", "Cancelled"))
+        return PolishResult(text: trimmed, usedLLM: false, error: cancelled)
       } catch {
         return PolishResult(
           text: trimmed,

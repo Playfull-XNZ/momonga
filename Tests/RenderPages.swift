@@ -644,6 +644,7 @@ final class Renderer {
       ({ .polishing(label: nil) }, "limit", RecordingLimit.reached(limit), nil),
       ({ .polishing(label: nil) }, "silence", RecordingLimit.silenced, nil),
       ({ .notice }, "limit-after", RecordingLimit.reached(10 * 60), nil),
+      ({ .notice }, "not-polished", DictationCoordinator.notPolished, nil),
       ({ .delivered(id: UUID(), text: L("今天下午三点开会，记得带上周的报告。", "Meeting at three this afternoon. Bring last week's report.")) }, "delivered", nil, nil),
       ({ .fallback(id: UUID(),
                    text: L("请在“系统设置”›“隐私与安全性”›“麦克风”中允许小飞鼠访问。",

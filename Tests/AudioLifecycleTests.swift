@@ -61,6 +61,7 @@ enum AudioLifecycleTests {
     try await workspaceRoundTrip()
     secureInputElsewhere()
     await unverifiedDelivery()
+    await notPolishedNotice()
     try await workspaceWithDraft()
     await liveTextFailures()
     await uninterruptedDelivery()
@@ -663,6 +664,56 @@ enum AudioLifecycleTests {
       }
     }
     print("Voice: an editor without read-back gets no warning and keeps the text one tap away")
+  }
+
+  /// V2.1-PN-1: raw text that went in because 智能整理 failed says so in one line, once; nothing
+  /// else does. The line stays after the pill and goes when the next dictation starts.
+  @MainActor private static func notPolishedNotice() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = RimeConfigManager(home: home, request: { preconditionFailure() })
+    KeychainStore.testRead = { _ in .notFound }
+    defer { KeychainStore.testRead = nil }
+    enum Case: CaseIterable { case failed, off, worked, cancelled, notInserted }
+    for kind in Case.allCases {
+      var commits: [String] = []
+      weak var weakOwner: DictationCoordinator?
+      let bridge = IMKBridgeClient(testExchange: { request in
+        guard request.operation == .commit else { return IMKReply() }
+        commits.append(request.text)
+        if kind == .cancelled { weakOwner?.cancelActiveSession() }
+        return kind == .notInserted ? .failure("insert_failed") : IMKReply(reason: "inserted")
+      })
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge)
+      weakOwner = owner
+      // OpenAI without a key fails at once; Doubao's own polish works without a request.
+      owner.settings.llmProvider = kind == .worked ? .asrBuiltIn : .openai
+      let prep = IMKPrepareResult.fixture(ok: true, previous: "app.momonga.inputmethod.Momonga.Hans")
+      let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [], secure: false,
+                                               initialPolish: kind == .off ? .raw : .light,
+                                               engine: kind == .worked ? .doubao : .appleSpeech)
+      precondition(commits == ["测试草稿"], "\(kind): \(commits)")
+      if [.failed, .notInserted].contains(kind) {
+        precondition(owner.history.first?.polishError != nil, "\(kind): the history lost its line")
+      }
+      switch kind {
+      case .failed:
+        precondition(vm.state == .notice && vm.notice == DictationCoordinator.notPolished && vm.isPresented,
+                     "\(vm.state) \(vm.notice ?? "-")")
+        // The next dictation takes its place at once.
+        let (next, _) = owner.testBeginPreview(nil, inline: false)
+        precondition(next.notice == nil, "The line stayed on the next dictation")
+        owner.cancelActiveSession()
+      case .notInserted:
+        guard case .fallback = vm.state, vm.notice == nil else { preconditionFailure("\(vm.state) \(vm.notice ?? "-")") }
+      case .off, .worked, .cancelled:
+        precondition(vm.notice == nil && vm.state != .notice, "\(kind): \(vm.state) \(vm.notice ?? "-")")
+      }
+    }
+    // What stopped on purpose is not a failure.
+    precondition(DictationCoordinator.polishFailed("请求失败（404）") && !DictationCoordinator.polishFailed(nil)
+                 && !DictationCoordinator.polishFailed(AIPolishService.cancelled))
+    print("Voice: raw text after a failed polish says so once, and only then")
   }
 
   @MainActor private static func workspaceWithDraft() async throws {

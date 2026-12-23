@@ -1646,10 +1646,16 @@ final class DictationCoordinator: ObservableObject {
 
     guard !self.abortIfSecure(reason: commitRes.reason) else { return }
     finish(commitRes.ok ? nil : (commitRes.reason, commitRes.reasonDetail))
-    if commitRes.ok { self.didDeliver(finalText, receipt: commitRes.reason) }
+    if commitRes.ok { self.didDeliver(finalText, receipt: commitRes.reason, notPolished: Self.polishFailed(text.polishError)) }
   }
 
-  private func didDeliver(_ text: String, receipt: String) {
+  /// 智能整理 was wanted and did not happen, so the text that went in is what was recognized.
+  /// A polish stopped on purpose is not a failure.
+  static func polishFailed(_ error: String?) -> Bool {
+    error != nil && error != AIPolishService.cancelled
+  }
+
+  private func didDeliver(_ text: String, receipt: String, notPolished: Bool = false) {
     diagnostics?.record(.voiceInserted)
     // The editor did not say whether the text arrived. Nothing shows it is
     // missing, so keep the text one tap away instead of warning.
@@ -1660,6 +1666,8 @@ final class DictationCoordinator: ObservableObject {
     if settings.keepUnconfirmedTranscript, unverified {
       hud.showDelivered(text, placement: settings.hudScreenPlacement)
     } else {
+      // Raw text after a failed polish could pass for polished text: one line says so.
+      if notPolished { hud.showNotice(Self.notPolished, seconds: 4, outlasting: true) }
       // Why a recording stopped by itself stays for a moment after the text has gone in.
       hud.hide(keepingNotice: true)
     }

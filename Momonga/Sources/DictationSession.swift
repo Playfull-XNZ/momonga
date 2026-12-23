@@ -501,6 +501,8 @@ extension DictationCoordinator {
   /// The cards never ask to say it again: a kept recording has 「再试一次」, and otherwise there is
   /// nothing to try again.
   static var nothingHeard: String { L("没有听到说话", "Didn't hear any speech") }
+  /// Shown after the raw text went in because 智能整理 was wanted and failed.
+  static var notPolished: String { L("没有整理，已填入原文", "Not polished. Original text inserted.") }
   static var nothingRecognized: String { L("没有认出文字。", "No words recognized.") }
   static var recognitionStopped: String { L("识别中断了。", "Recognition stopped.") }
 
