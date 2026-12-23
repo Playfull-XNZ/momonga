@@ -135,6 +135,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ane_tree_lm.h"
 #include "tree_lm.h"
 
 namespace rime {
@@ -296,8 +297,38 @@ struct Reading {
   string text;    // the character
 };
 
+// The prefix tree on one of two backends with the same answers (within FP16): Momonga's ggml TreeLM
+// on the CPU, or Nova's AneTreeLM, Core ML on the Neural Engine (prototype: LM_RERANK_BACKEND=ane,
+// with gpt2_ane.mlmodelc and gpt2_ane_aux.bin from Nova's tools/gguf_to_coreml.py next to the gguf;
+// those files aren't checked yet).
+class Scorer {
+ public:
+  bool load_cpu(const string& path, int threads, int cells) {
+    cpu_ = std::make_unique<nova_lm::TreeLM>();
+    return cpu_->load(path, threads, cells);
+  }
+  bool load_ane(const string& path, int cells) {
+    ane_ = std::make_unique<nova_lm::AneTreeLM>();
+    return ane_->load(path, 0, cells);
+  }
+  bool is_ane() const { return ane_ != nullptr; }
+  const vector<string>& tokens() const { return ane_ ? ane_->tokens() : cpu_->tokens(); }
+  int size() const { return ane_ ? ane_->size() : cpu_->size(); }
+  void truncate(int keep) { ane_ ? ane_->truncate(keep) : cpu_->truncate(keep); }
+  int add(int parent, int token) { return ane_ ? ane_->add(parent, token) : cpu_->add(parent, token); }
+  // only_last: the context, whose inner nodes need no scores (the CPU skips their logits; Core ML
+  // runs whole buckets anyway).
+  void flush(bool only_last = false) { ane_ ? ane_->flush() : cpu_->flush(only_last); }
+  float logp(int node, int token) { return ane_ ? ane_->logp(node, token) : cpu_->logp(node, token); }
+  vector<int> compact(vector<char> keep) { return ane_ ? ane_->compact(std::move(keep)) : cpu_->compact(std::move(keep)); }
+
+ private:
+  std::unique_ptr<nova_lm::TreeLM> cpu_;
+  std::unique_ptr<nova_lm::AneTreeLM> ane_;
+};
+
 struct Model {
-  nova_lm::TreeLM lm;
+  Scorer lm;
   std::unordered_map<char32_t, int> vocab;
   int cls = -1, unk = -1;
   // Syllable without tones -> its characters in the table's order (by code point). Empty without
@@ -497,7 +528,13 @@ static void load(string path, string table, string file) {
   if (const char* e = getenv("LM_RERANK_CELLS")) m->cells = std::max(64, atoi(e));
   bool ok = false;
   try {
-    ok = verified(path) && m->lm.load(path, kThreads, m->cells);
+    const char* backend = getenv("LM_RERANK_BACKEND");
+    if (backend && !strcmp(backend, "ane")) {
+      size_t slash = path.rfind('/');
+      ok = m->lm.load_ane((slash == string::npos ? string(".") : path.substr(0, slash)) + "/gpt2_ane.mlmodelc", m->cells);
+    } else {
+      ok = verified(path) && m->lm.load_cpu(path, kThreads, m->cells);
+    }
   } catch (...) {
     ok = false;
   }

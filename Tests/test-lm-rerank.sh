@@ -276,6 +276,8 @@ echo "In the background: $(grep -c 'no model' <<< "$async") requests before the 
 # with all cores busy a batch took about 1.5 times as long. A helper loaded into the probe runs its
 # main thread at user-interactive, as an app's is, and notes the threads the plugin makes and joins
 # (ggml's workers; the plugin's own threads are detached).
+# The Neural Engine backend (prototype, LM_RERANK_BACKEND=ane) makes no ggml workers.
+if [[ "${LM_RERANK_BACKEND:-}" != ane ]]; then
 clang -Wall -Wextra -Werror -dynamiclib Tests/Dictionary/qos-spy.c -o "$work/qos-spy.dylib"
 root qos "$model"
 DYLD_INSERT_LIBRARIES="$work/qos-spy.dylib" QOS_SPY="$work/qos/workers.tsv" LM_RERANK_BUDGET_MS=100000 ASYNC=1 \
@@ -289,6 +291,7 @@ if (( keys < 3 || background < 3 || keys + background != $(workers .) )); then
   exit 1
 fi
 echo "QoS: $keys workers of keys at user-interactive, $background of the background threads at the default class"
+fi
 
 # V2-N3-5: a busy Mac. After slow scoring (here any) the model sits out for a second, with librime's
 # first sentence meanwhile, and then chooses again.
