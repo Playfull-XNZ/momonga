@@ -1052,8 +1052,16 @@ enum ProviderTests {
     let session = DoubaoASRSession(settings: captured, consent: consent, context: context, credential: { _ in "" })
     let first = try session.buildFullClientRequestFrame()
     precondition(first.range(of: Data("林砚".utf8)) != nil)
-    // A retry sends the same request again. Two builds may order the JSON keys differently.
-    func request(_ frame: Data) -> NSDictionary { try! JSONSerialization.jsonObject(with: frame.dropFirst(8)) as! NSDictionary }
+    // A retry sends the same request again. Two builds may order the JSON keys differently, also
+    // in `corpus.context`, which is JSON inside a string.
+    func request(_ frame: Data) -> NSDictionary {
+      var whole = try! JSONSerialization.jsonObject(with: frame.dropFirst(8)) as! [String: Any]
+      var request = whole["request"] as! [String: Any], corpus = request["corpus"] as! [String: Any]
+      corpus["context"] = try! JSONSerialization.jsonObject(with: Data((corpus["context"] as! String).utf8))
+      request["corpus"] = corpus
+      whole["request"] = request
+      return whole as NSDictionary
+    }
     precondition(request(try! session.buildFullClientRequestFrame()) == request(first))
     owner.isRecording = true
     owner.updateSettings { $0.doubaoEndpoint = "wss://asr.example.test/v1" }
