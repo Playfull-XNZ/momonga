@@ -614,9 +614,11 @@ extension SquirrelInputController {
 
   /// With 长句增强's language model, the time it promises on keys with text before the cursor, by its
   /// own clock and counters in its report rather than the test's clock (V2-N3-23, V2-N3-24): a key
-  /// leaves work for later only when the next batch, or the second translator's sentences, were
-  /// expected to end after its 15 ms; the model sits out only after a key that took it more than
-  /// 50 ms, and then for a second, which LM_RERANK_SLOW_MS=0 shows on any key.
+  /// leaves work for later for time only when the next batch, or the second translator's sentences,
+  /// were expected to end after its 15 ms, and otherwise only sentences its call had no room for
+  /// (12 nodes on the CPU, a sentence's all or none) after nodes ran; the model sits out only after
+  /// a key that took it more than 50 ms, and then for a second, which LM_RERANK_SLOW_MS=0 shows on
+  /// any key.
   @MainActor static func checkLanguageModelTime(_ panel: SquirrelPanel) {
     let saved = TextBeforeCursor.shared
     defer { TextBeforeCursor.shared = saved }
@@ -661,12 +663,12 @@ extension SquirrelInputController {
       }
       preconditionFailure("The language model never chose after the text")
     }
-    // Long sentences, so that some keys run out of time, typed once each after the model has read the text.
+    // Long sentences, so that some keys leave work for the next, typed once each after the model has read the text.
     let sentences = ["womenmingtianzaoshangyiqiqugongyuansanbu", "ranhouhuijiachifanxiawuzaiqutushuguankanshu",
                      "wanshanghepengyouyiqiqukandianyinghaoma"]
     let doc = FakeDocument("我们说好了明天，")
     let c = ready(doc)
-    var scored = 0, stopped = 0, probes = 0, over = 0, rested = 0, longest = 0.0
+    var scored = 0, stopped = 0, full = 0, probes = 0, over = 0, rested = 0, longest = 0.0
     for sentence in sentences {
       for letter in sentence {
         let f = type(c, letter)
@@ -678,17 +680,25 @@ extension SquirrelInputController {
         longest = max(longest, ms)
         if ms > slow { over += 1 }
         if f["probe"] == "1" { probes += 1 }
-        if done < items || f["beam"] == "time" || f["more"] == "0" {
+        // Work waits for the next key for time when a batch, or the second translator's sentences
+        // (more=0), weren't expected to end within the 15 ms: next is when they would have.
+        // Otherwise only sentences wait, for room in the call after nodes of others ran. beam=time
+        // alone is the written sentence at its pace of one syllable a key.
+        if next > 0 || f["more"] == "0" {
           stopped += 1
           // Over 15 ms, which the report rounds to hundredths: just over it reads 15.00.
-          precondition(next >= 15, "Work left after \(ms) ms (\(done) of \(items) sentences) though the next was expected to end at \(next) ms")
+          precondition(next >= 15, "Work left after \(ms) ms though the next was expected to end at \(next) ms")
+        } else if done < items {
+          full += 1
+          let nodes = (f["new"].flatMap(Int.init) ?? 0) + (f["bnew"].flatMap(Int.init) ?? 0)
+          precondition(nodes > 0, "\(items - done) of \(items) sentences left after \(ms) ms though nothing was out of time and the call ran no nodes")
         }
       }
       escape(c)
     }
     c.deactivateServer(doc.field)
-    print("Language model time: \(scored) keys scored after the text, \(stopped) left work that wouldn't end within the budget, \(probes) probes, \(over) over 50 ms (longest \(longest) ms), \(rested) sat out")
-    precondition(scored >= 50 && stopped > 0)
+    print("Language model time: \(scored) keys scored after the text, \(stopped) left work that wouldn't end within the budget, \(full) left sentences the call had no room for, \(probes) probes, \(over) over 50 ms (longest \(longest) ms), \(rested) sat out")
+    precondition(scored >= 50 && stopped + full > 0)
     // Any scoring is slow here: the next key sits out, and a key a second later scores again.
     setenv("LM_RERANK_SLOW_MS", "0", 1)
     defer { unsetenv("LM_RERANK_SLOW_MS") }

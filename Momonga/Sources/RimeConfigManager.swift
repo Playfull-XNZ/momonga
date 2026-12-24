@@ -659,9 +659,11 @@ final class RimeConfigManager: Sendable {
                                                 alphabet: RimeDefaults.wanxiangAlphabet(custom: wxValues, schema: schema))
       }
       wxText = try RimePatchText.applying(edits, to: wxText)
-      if resetAllSchemes && !fm.fileExists(atPath: rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path) {
+      if resetAllSchemes {
+        // No grammar; 长句增强's patch stays while its model's files are here.
+        let model = LanguageModel.available && !LanguageModel.installed(at: rimeDir).isEmpty
         if let patched = try? PinyinScheme.configuringLanguageModel(
-          in: PinyinScheme.configuringGrammar(in: wxText, installed: false), installed: false) {
+          in: PinyinScheme.configuringGrammar(in: wxText, installed: false), installed: model) {
           wxText = patched
         }
       }

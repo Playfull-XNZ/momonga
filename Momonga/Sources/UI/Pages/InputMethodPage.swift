@@ -44,8 +44,12 @@ struct InputMethodPage: View {
     .onChange(of: nav.showOnboarding) { _, shown in
       if !shown { refresh() }
     }
-    // Enabling or removing 小飞鼠 in System Settings, and coming back from there.
-    .onReceive(Self.systemChanges) { _ in refreshInstallState() }
+    // Enabling or removing 小飞鼠 in System Settings, and coming back from there. The plugin may
+    // have said something about 长句增强's model meanwhile.
+    .onReceive(Self.systemChanges) { _ in
+      refreshInstallState()
+      updater.refreshLanguageModel()
+    }
     .sheet(isPresented: $showingApps) {
       AsciiAppsSheet(apps: $coordinator.rimeDraft.asciiModeApps)
     }
@@ -67,9 +71,7 @@ struct InputMethodPage: View {
         }
       }
     } message: {
-      Text(updater.localModel
-        ? L("下载的约 500 MB 文件会被删除，需要时可以再次下载。", "The ~500 MB download is deleted. You can download it again anytime.")
-        : L("下载的 384 MB 文件会被删除，需要时可以再次下载。", "The 384 MB download is deleted. You can download it again anytime."))
+      Text(Self.removeBoostMessage(installed: updater.modelForms))
     }
   }
 
@@ -321,8 +323,6 @@ struct InputMethodPage: View {
           ToggleRow(title: L("上下文调序", "Context-Aware Order"), isOn: $coordinator.rimeDraft.contextReorderEnabled)
           RowDivider()
           grammarRow
-          RowDivider()
-          suggestionsRow
         }
         .disabled(settingsLocked)
       }
@@ -362,51 +362,125 @@ struct InputMethodPage: View {
     }
   }
 
-  /// 长句增强, 万象's grammar model: on while it is installed, waiting or downloading. Off cancels
-  /// a download, or removes the installed files after asking. This is the only place it is removed,
-  /// like the local dictation model in its own row; 管理组件 on 通用 lists only the unused 词库.
+  /// 长句增强, 万象's language model: on while its files are here, while it waits for the model an
+  /// update needs, and while it downloads. Off cancels a download that waits (while one runs, every
+  /// setting is locked), or removes the files after asking. This is the only place it is removed, like the local dictation model in its own row;
+  /// 管理组件 on 通用 lists only the unused 词库. Where it isn't available it stays off and says why.
+  /// 联想建议 had its row below: it ranked with 2.0's grammar, which is gone, so it did nothing.
   private var grammarRow: some View {
+    let available = LanguageModel.available
     let downloading = updater.activeUpdateKind == .wanxiangGrammar
-    let on = updater.localGrammarDate != nil || updater.pendingGrammar || downloading
+    let on = available && (updater.boostOn || updater.pendingGrammar || downloading)
     let failed = !downloading && updater.pendingGrammar && updater.lastSchemeFeedback?.ok == false
+    let notice = Self.boostNotice(available: available, installed: updater.modelForms, update: updater.modelUpdate,
+                                  unsupported: updater.neuralEngineUnsupported)
+    let busy = downloading || failed || updater.pendingGrammar || grammarError != nil
     let detail: String? = {
       if downloading {
         return updater.activeProgress.map { L("正在下载 \(Int($0 * 100))%", "Downloading \(Int($0 * 100))%") }
           ?? L("正在下载…", "Downloading…")
       }
-      if failed { return L("下载失败", "Download failed") }
+      // The failure names its cause (`WanxiangUpdateManager.failureMessage`).
+      if failed { return updater.lastSchemeFeedback?.text ?? L("下载失败", "Download failed") }
       if updater.pendingGrammar { return L("等待下载…", "Waiting to download…") }
-      return updater.localGrammarDate == nil ? nil : grammarError
+      return grammarError ?? notice?.text
     }()
-    // The grammar, and on Apple silicon the language model with it: 500,122,412 bytes together.
-    let title = WanxiangInstall.languageModel
-      ? L("长句增强（下载约 500 MB）", "Long Sentence Boost (~500 MB download)")
-      : L("长句增强（下载约 384 MB）", "Long Sentence Boost (~384 MB download)")
-    return SettingRow(title: title, detail: detail) {
+    return SettingRow(title: Self.boostTitle(available: available, wanted: updater.wantedForm, on: on), detail: detail) {
       if failed {
         Button(L("重试", "Retry")) { updater.retrySetup() }
           .controlSize(.small)
+      } else if !busy, let notice, let label = notice.button {
+        Button(label) { act(notice) }
+          .controlSize(.small)
+          .disabled(updater.isCommitting || removingGrammar)
       }
       Toggle(L("长句增强", "Long Sentence Boost"), isOn: Binding(get: { on }, set: setGrammar))
         .toggleStyle(.switch)
         .controlSize(.small)
         .labelsHidden()
-        .disabled(updater.isCommitting || removingGrammar)
+        .disabled(!available || updater.isCommitting || removingGrammar)
     }
   }
 
-  /// 联想建议 ranks candidates by what was typed before, with 长句增强's data. Without it the
-  /// switch does nothing, so it shows off and can't be changed until 长句增强 is installed.
-  /// The saved choice stays.
-  private var suggestionsRow: some View {
-    let reason = Self.suggestionsReason(grammarInstalled: updater.localGrammarDate != nil)
-    return ToggleRow(title: L("联想建议", "Predictive Suggestions"), detail: reason,
-                     isOn: reason == nil ? $coordinator.rimeDraft.contextualSuggestions : .constant(false))
-      .disabled(reason != nil)
+  /// What the 长句增强 row says when it can't work as it is, cause first, and its button.
+  enum BoostNotice: Equatable {
+    /// An Intel Mac: the plugin is only built for Apple silicon.
+    case intel
+    /// From 2.0 or 2.1: the grammar is gone, and the model this Mac wants isn't here yet.
+    case newModel(bytes: Int64)
+    /// The plugin found the files damaged.
+    case damaged(bytes: Int64)
+    /// The plugin said the Neural Engine can't run Core ML's form; the CPU's can.
+    case cpuInstead(bytes: Int64)
+
+    var text: String {
+      switch self {
+      case .intel:
+        return L("这台 Mac 使用 Intel 处理器，长句增强只能在搭载 Apple 芯片的 Mac 上使用。",
+                 "This Mac has an Intel processor. Long Sentence Boost needs a Mac with Apple silicon.")
+      case .newModel(let bytes):
+        let size = InputMethodPage.megabytes(bytes)
+        return L("长句增强已改用新的语言模型，旧版的文件已删除。下载约 \(size) MB 后即可使用。",
+                 "Long Sentence Boost now uses a new language model, and the old files were deleted. Download it (~\(size) MB) to use it.")
+      case .damaged(let bytes):
+        let size = InputMethodPage.megabytes(bytes)
+        return L("语言模型的文件已损坏，长句增强暂时不起作用。需要重新下载（约 \(size) MB）。",
+                 "The language model’s files are damaged, so Long Sentence Boost isn’t working. Download them again (~\(size) MB).")
+      case .cpuInstead(let bytes):
+        let size = InputMethodPage.megabytes(bytes)
+        return L("这台 Mac 的神经网络引擎运行不了语言模型，长句增强暂时不起作用。可以改用 CPU 版本（下载约 \(size) MB）。",
+                 "This Mac’s Neural Engine can’t run the language model, so Long Sentence Boost isn’t working. You can use the CPU version instead (~\(size) MB download).")
+      }
+    }
+
+    var button: String? {
+      switch self {
+      case .intel: return nil
+      case .newModel: return L("下载", "Download")
+      case .damaged: return L("重新下载", "Download Again")
+      case .cpuInstead: return L("下载 CPU 版本", "Download CPU Version")
+      }
+    }
   }
 
-  static func suggestionsReason(grammarInstalled: Bool) -> String? {
-    grammarInstalled ? nil : L("需要先打开长句增强", "Turn on Long Sentence Boost first")
+  /// `update` is what 长句增强 still needs (`WanxiangUpdateManager.modelUpdate`), `unsupported` the
+  /// plugin's word that the Neural Engine can't run the model (`neuralEngineUnsupported`).
+  static func boostNotice(available: Bool, installed: [LanguageModel.Form], update: LanguageModel.Form?,
+                          unsupported: Bool) -> BoostNotice? {
+    guard available else { return .intel }
+    if unsupported { return .cpuInstead(bytes: LanguageModel.downloadSize(.cpu)) }
+    guard let update else { return nil }
+    let bytes = LanguageModel.downloadSize(update)
+    if installed.contains(update) { return .damaged(bytes: bytes) }
+    // The CPU's form was asked for and its download didn't finish.
+    if update == .cpu && installed.contains(.neuralEngine) { return .cpuInstead(bytes: bytes) }
+    return .newModel(bytes: bytes)
+  }
+
+  /// The row's title: while it is off, with what turning it on downloads on this Mac. When it is on,
+  /// nothing is left to download, or the size is in the detail and on its button.
+  static func boostTitle(available: Bool, wanted: LanguageModel.Form?, on: Bool) -> String {
+    guard available, !on, let wanted else { return L("长句增强", "Long Sentence Boost") }
+    let size = megabytes(LanguageModel.downloadSize(wanted))
+    return L("长句增强（下载约 \(size) MB）", "Long Sentence Boost (~\(size) MB download)")
+  }
+
+  static func removeBoostMessage(installed: [LanguageModel.Form]) -> String {
+    let size = megabytes(LanguageModel.downloadSize(installed.contains(.neuralEngine) ? .neuralEngine : .cpu))
+    return L("下载的约 \(size) MB 文件会被删除，需要时可以再次下载。",
+             "The ~\(size) MB download is deleted. You can download it again anytime.")
+  }
+
+  /// Megabytes as the sizes on this page count them: millions of bytes, rounded.
+  static func megabytes(_ bytes: Int64) -> Int64 { (bytes + 500_000) / 1_000_000 }
+
+  private func act(_ notice: BoostNotice) {
+    grammarError = nil
+    switch notice {
+    case .intel: break
+    case .newModel, .damaged: updater.useScheme(.wanxiang, includeGrammar: true)
+    case .cpuInstead: updater.useCPUModel()
+    }
   }
 
   private func setGrammar(_ on: Bool) {
@@ -417,8 +491,12 @@ struct InputMethodPage: View {
       updater.cancelSetup(.wanxiang)
     } else if updater.pendingGrammar {
       updater.cancelPendingGrammar()
-    } else if updater.localGrammarDate != nil {
+      // Only waiting for a model: off is off.
+      if updater.modelForms.isEmpty { updater.forgetBoost() }
+    } else if !updater.modelForms.isEmpty {
       confirmRemoveGrammar = true
+    } else if updater.boostWanted {
+      updater.forgetBoost()
     }
   }
 

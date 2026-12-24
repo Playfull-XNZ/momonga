@@ -128,6 +128,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       }
       .store(in: &cancellables)
     updater.resumeSetup()
+    // 2.0's 长句增强 grammar: off and deleted, once (`retireOldGrammar`).
+    Task { await updater.retireOldGrammar() }
     // The update swapper installs both bundles itself and may still roll back.
     let transaction = TrustedUpdate.transactionID(args)
     if transaction == nil { Self.repairInputMethod() }

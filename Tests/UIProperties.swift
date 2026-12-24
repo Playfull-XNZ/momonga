@@ -1824,9 +1824,41 @@ enum UIProperties {
         precondition(Set(list).count == list.count)
       }
     }
-    // 联想建议 ranks with 长句增强's data, so it waits for it (V2-W18-5).
-    precondition(InputMethodPage.suggestionsReason(grammarInstalled: true) == nil)
-    precondition(InputMethodPage.suggestionsReason(grammarInstalled: false)?.contains(L("长句增强", "Long Sentence Boost")) == true)
+    // 长句增强's row: while it is off, what turning it on downloads on this Mac, and when it can't work
+    // as it is, the cause first, with what to do (V2-W18-5 had 联想建议 here, which ranked with 2.0's
+    // grammar).
+    let ane = LanguageModel.downloadSize(.neuralEngine), gguf = LanguageModel.downloadSize(.cpu)
+    precondition(InputMethodPage.boostTitle(available: false, wanted: nil, on: false) == L("长句增强", "Long Sentence Boost"))
+    precondition(InputMethodPage.boostTitle(available: true, wanted: .neuralEngine, on: false).contains("132 MB"))
+    precondition(InputMethodPage.boostTitle(available: true, wanted: .cpu, on: false).contains("116 MB"))
+    for wanted: LanguageModel.Form in [.neuralEngine, .cpu] {
+      precondition(InputMethodPage.boostTitle(available: true, wanted: wanted, on: true) == L("长句增强", "Long Sentence Boost"))
+    }
+    precondition(InputMethodPage.removeBoostMessage(installed: [.neuralEngine]).contains("132 MB"))
+    precondition(InputMethodPage.removeBoostMessage(installed: [.cpu]).contains("116 MB"))
+    let notices: [([LanguageModel.Form], LanguageModel.Form?, Bool, InputMethodPage.BoostNotice?)] = [
+      ([], nil, false, nil), ([.neuralEngine], nil, false, nil), ([.cpu], nil, false, nil),
+      ([], .neuralEngine, false, .newModel(bytes: ane)), ([], .cpu, false, .newModel(bytes: gguf)),
+      ([.cpu], .neuralEngine, false, .newModel(bytes: ane)),
+      ([.neuralEngine], .neuralEngine, false, .damaged(bytes: ane)), ([.cpu], .cpu, false, .damaged(bytes: gguf)),
+      ([.neuralEngine], nil, true, .cpuInstead(bytes: gguf)), ([.neuralEngine], .cpu, false, .cpuInstead(bytes: gguf)),
+    ]
+    for (installed, update, unsupported, expected) in notices {
+      let notice = InputMethodPage.boostNotice(available: true, installed: installed, update: update, unsupported: unsupported)
+      precondition(notice == expected, "\(installed) \(String(describing: update)) \(unsupported)")
+      precondition(InputMethodPage.boostNotice(available: false, installed: installed, update: update, unsupported: unsupported) == .intel)
+    }
+    let causes: [(InputMethodPage.BoostNotice, String)] = [
+      (.intel, L("Intel", "Intel")), (.newModel(bytes: ane), L("新的语言模型", "new language model")),
+      (.damaged(bytes: ane), L("已损坏", "damaged")), (.cpuInstead(bytes: gguf), L("神经网络引擎", "Neural Engine")),
+    ]
+    for (notice, cause) in causes {
+      // The cause comes first, then what to do with its size; only Intel has nothing to do.
+      precondition(notice.text.range(of: cause) != nil, notice.text)
+      precondition(notice.text.range(of: cause)!.lowerBound < (notice.text.range(of: "MB")?.lowerBound ?? notice.text.endIndex))
+      precondition((notice.button == nil) == (notice == .intel))
+      if case .intel = notice {} else { precondition(notice.text.contains(notice == .cpuInstead(bytes: gguf) ? "116 MB" : "132 MB")) }
+    }
     for scheme in PinyinScheme.allCases {
       for grammar in [false, true] {
         let message = GeneralPage.uninstallMessage(scheme, grammar: grammar)

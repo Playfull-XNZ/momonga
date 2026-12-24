@@ -6,8 +6,7 @@ extension Mirror {
   /// The files ModelScope holds, by their original address. Another one is one more line.
   static let pinned: [(url: URL, size: Int64, digest: String)] = [
     (WanxiangInstall.baseURL, WanxiangInstall.baseSize, WanxiangInstall.schemaDigest),
-    (WanxiangInstall.grammarURL, WanxiangInstall.grammarSize, WanxiangInstall.grammarDigest),
-    (WanxiangInstall.modelURL, WanxiangInstall.modelSize, WanxiangInstall.modelDigest),
+    (LanguageModel.ggufURL, LanguageModel.gguf.size, LanguageModel.gguf.digest),
     (IcePinyin.url, IcePinyin.size, IcePinyin.digest),
   ]
 

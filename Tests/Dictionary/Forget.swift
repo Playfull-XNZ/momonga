@@ -1,10 +1,10 @@
 import Foundation
 
 // V2-E1-3: deleting a learned word with LearnedWords.forget, as ⌃⇧⌫ does, in a real 词库.
-//   forget SCHEMA [model] [traditional]   run in a folder with shared, user and log
+//   forget SCHEMA [traditional]   run in a folder with shared, user and log
 // The word is learned the way a person types it, in pieces, so librime also learns pieces such
-// as 「异轨征」. With `model` (长句增强) a plain deletion leaves the word first, put together
-// again from them; after forget it isn't first until it is picked again, and the pieces stay.
+// as 「异轨征」. 2.0's 长句增强, 万象's grammar, put the word together again from them after a plain
+// deletion. After forget it isn't first until it is picked again, and the pieces stay.
 // Deleting one word leaves the word that comes first after it. With `traditional` the words
 // are deleted while 繁体字 shows them, and stay off first place in both forms. The list of
 // deleted words holds hashes, never the words.
@@ -53,7 +53,7 @@ enum Forget {
 
   static func main() {
     let options = CommandLine.arguments.dropFirst()
-    let schema = options.first!, model = options.contains("model"), traditional = options.contains("traditional")
+    let schema = options.first!, traditional = options.contains("traditional")
     let folder = FileManager.default.currentDirectoryPath
     var traits = RimeTraits.rimeStructInit()
     traits.setCString(folder + "/shared", to: \.shared_data_dir)
@@ -91,12 +91,6 @@ enum Forget {
     }
     pick(keys, [word])
     precondition(page(keys).first == word && (!wanxiang || page("yiguizheng").first == "异轨征"), "learned: \(page(keys))")
-    if model {
-      // What ⌃⇧⌫ did before: librime deletes the word, and its pieces put it first again.
-      _ = page(keys)
-      precondition(api.delete_candidate(session, 0))
-      precondition(page(keys).first == word, "a plain deletion moved it: \(page(keys))")
-    }
     traditionalShown(traditional)
     let shown = page(keys).first!
     precondition(traditional == (shown != word), "shown as \(shown)")

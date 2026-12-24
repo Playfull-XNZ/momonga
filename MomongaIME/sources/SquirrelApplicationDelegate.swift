@@ -15,7 +15,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   var config: SquirrelConfig?
-  var wanxiangReadAhead = WanxiangReadAhead()
   var panel: SquirrelPanel?
   var enableNotifications = false
   private var isStartingDeployment = false
@@ -481,7 +480,6 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func loadSettings() {
     config?.close()
-    wanxiangReadAhead = WanxiangReadAhead()
     let next = SquirrelConfig()
     _ = next.openBaseConfig()
     config = next

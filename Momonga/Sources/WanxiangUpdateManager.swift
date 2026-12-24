@@ -51,9 +51,15 @@ final class WanxiangUpdateManager: ObservableObject {
   // Local installed state
   @Published private(set) var localSchemaVersion: String = ""
   @Published private(set) var localDictsDate: Date?
-  @Published private(set) var localGrammarDate: Date?
-  /// 长句增强's language model is in place (Apple silicon only).
-  @Published private(set) var localModel = false
+  /// 长句增强's language model: the forms whose files are all here (`LanguageModel.installed`), and
+  /// what the plugin last said about it.
+  @Published private(set) var modelForms: [LanguageModel.Form] = []
+  @Published private(set) var modelStatus: LanguageModel.Status?
+  /// 长句增强 was on before an update that needs a new model: 2.0's grammar is gone, and the row
+  /// asks for the model until it is here or the person turns 长句增强 off.
+  @Published private(set) var boostWanted = false
+  /// The person chose the CPU's form after the plugin said Core ML's can't run on this Mac.
+  @Published private(set) var cpuChosen = false
   @Published private(set) var localAppVersion: String = ""
   @Published private(set) var activeScheme: PinyinScheme?
   @Published private(set) var wanxiangInstalled = false
@@ -65,7 +71,6 @@ final class WanxiangUpdateManager: ObservableObject {
   // Remote cloud metadata
   @Published private(set) var remoteDicts: RemoteAssetInfo?
   @Published private(set) var remoteSchema: RemoteAssetInfo?
-  @Published private(set) var remoteGrammar: RemoteAssetInfo?
   @Published private(set) var remoteMomongaRelease: CoreReleaseInfo?
 
   // Progress & status
@@ -123,6 +128,8 @@ final class WanxiangUpdateManager: ObservableObject {
 
   private let rimeDir: URL
   private let metaURL: URL
+  /// Whether Core ML can use a Neural Engine here, which decides the form of 长句增强's model.
+  private let hasNeuralEngine: Bool
 
   private struct PendingSetup: Codable, Equatable {
     var scheme: PinyinScheme?
@@ -135,10 +142,12 @@ final class WanxiangUpdateManager: ObservableObject {
     var failedChecks: [String]?
     var dictAssetUpdatedAt: Date?
     var tableDigests: [String: String]?
+    /// Set when Momonga installed 2.0's grammar, which makes it Momonga's to delete.
     var grammarAssetUpdatedAt: Date?
+    var boostWanted: Bool?
+    var cpuModel: Bool?
     var remoteDicts: RemoteAssetInfo?
     var remoteSchema: RemoteAssetInfo?
-    var remoteGrammar: RemoteAssetInfo?
     var remoteMomongaRelease: CoreReleaseInfo?
   }
 
@@ -185,6 +194,9 @@ final class WanxiangUpdateManager: ObservableObject {
     var prepare: () async -> Void = {}
     var deploy: () async throws -> Void = {}
     var pause: () async -> Void = {}
+    /// The Mac has a Neural Engine, and the names of 长句增强's files asked for (`keptDownload`).
+    var neuralEngine = true
+    var kept: [String] = []
   }
 
   private var offline: OfflineUpdates?
@@ -193,10 +205,23 @@ final class WanxiangUpdateManager: ObservableObject {
   func testSchedule() { scheduleSilentDictUpdateIfReady(fallbackSettings: offline!.settings) }
   func testBatch() { run([.wanxiangDicts, .icePinyin], silent: false) }
 
+  /// For the renders of 长句增强's row: whether it waits for a model an update needs, and its model
+  /// downloading at `progress` as turning it on does. Only what the page shows changes: nothing is
+  /// written, run or downloaded, and the files and the plugin's status are read again.
+  func testShowBoost(wanted: Bool, downloading progress: Double? = nil) {
+    boostWanted = wanted
+    setup = progress == nil ? PendingSetup() : PendingSetup(grammar: true)
+    active = progress.map {
+      UpdateRun(id: UUID(), task: Task {}, selection: nil, count: 1, silent: false, kind: .wanxiangGrammar, progress: $0)
+    }
+    refreshLanguageModel()
+  }
+
   init(root: URL, offline: OfflineUpdates) {
     self.offline = offline
     rimeDir = root
     metaURL = root.appendingPathComponent("meta.json")
+    hasNeuralEngine = offline.neuralEngine
     wanxiangInstalled = offline.startsWithWanxiang
     activeScheme = offline.startsWithWanxiang ? .wanxiang : nil
     squirrelApp = offline.squirrelApp
@@ -221,6 +246,7 @@ final class WanxiangUpdateManager: ObservableObject {
   private init() {
     rimeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Rime", isDirectory: true)
     metaURL = SettingsStore.shared.appSupportDir.appendingPathComponent("update_state.json")
+    hasNeuralEngine = LanguageModel.hasNeuralEngine
     loadMeta()
     refreshLocalInfo()
   }
@@ -253,17 +279,15 @@ final class WanxiangUpdateManager: ObservableObject {
       localDictsDate = nil
     }
 
-    // 3. Local wanxiang-lts-zh-hans.gram
-    let gramURL = rimeDir.appendingPathComponent("wanxiang-lts-zh-hans.gram")
-    if let vals = try? gramURL.resourceValues(forKeys: [.contentModificationDateKey]) {
-      localGrammarDate = meta.grammarAssetUpdatedAt ?? vals.contentModificationDate
-    } else {
-      localGrammarDate = nil
-    }
-    let model = try? rimeDir.appendingPathComponent(WanxiangInstall.modelName).resourceValues(forKeys: [.fileSizeKey])
-    localModel = WanxiangInstall.languageModel && model?.fileSize.map(Int64.init) == WanxiangInstall.modelSize
-
+    refreshLanguageModel()
     localAppVersion = AppUpdate.localVersion
+  }
+
+  /// 长句增强's files and the plugin's status: the page asks again when it appears, and when the
+  /// person comes back to the app.
+  func refreshLanguageModel() {
+    modelForms = LanguageModel.available ? LanguageModel.installed(at: rimeDir) : []
+    modelStatus = LanguageModel.available ? LanguageModel.status(at: rimeDir) : nil
   }
 
   // MARK: - Update Availability Checks
@@ -283,19 +307,31 @@ final class WanxiangUpdateManager: ObservableObject {
     return Self.compareSemver(remoteClean, localClean) > 0
   }
 
-  var hasGrammarUpdate: Bool {
-    guard let remote = remoteGrammar, let remoteDate = remote.updatedAt else { return false }
-    guard let localDate = localGrammarDate else { return true }
-    return remoteDate.timeIntervalSince(localDate) > 3600
+  /// The form of 长句增强's model this Mac downloads. nil where 长句增强 isn't available.
+  var wantedForm: LanguageModel.Form? { LanguageModel.wanted(neuralEngine: hasNeuralEngine, cpuChosen: cpuChosen) }
+
+  /// 长句增强 is on: a form of its model is here, or it was on before an update that needs a new one.
+  var boostOn: Bool { LanguageModel.available && (!modelForms.isEmpty || boostWanted) }
+
+  /// What turning 长句增强 on still downloads: the form this Mac wants, when it isn't here whole or
+  /// the plugin found it damaged.
+  var modelToDownload: LanguageModel.Form? {
+    guard let wanted = wantedForm else { return nil }
+    if !modelForms.contains(wanted) { return wanted }
+    if let status = modelStatus, status.reason == .damaged, status.form == wanted { return wanted }
+    return nil
   }
 
-  /// 长句增强 from before the language model: updating 长句增强 brings the model, after a click or
-  /// with the other updates, never in the background.
-  var missingModel: Bool { WanxiangInstall.languageModel && localGrammarDate != nil && !localModel }
+  /// 长句增强 is on and needs that download: from 2.0 or 2.1, or its files are damaged. It comes after a
+  /// click or with the other updates, never in the background.
+  var modelUpdate: LanguageModel.Form? { boostOn ? modelToDownload : nil }
 
-  /// What updating 长句增强 downloads: the grammar when it is newer, the model when it is missing.
-  var grammarUpdateBytes: Int64 {
-    (hasGrammarUpdate ? remoteGrammar?.sizeBytes ?? 0 : 0) + (missingModel ? WanxiangInstall.modelSize : 0)
+  var modelUpdateBytes: Int64 { modelUpdate.map(LanguageModel.downloadSize) ?? 0 }
+
+  /// The plugin said Core ML's form can't run on this Mac, and the CPU's would: the row offers it.
+  var neuralEngineUnsupported: Bool {
+    guard let status = modelStatus, !cpuChosen, modelForms.contains(.neuralEngine) else { return false }
+    return status.form == .neuralEngine && status.reason == .unsupported
   }
 
   var hasMomongaAppUpdate: Bool { AppUpdate.isNewer(remoteMomongaRelease, than: localAppVersion) }
@@ -305,7 +341,7 @@ final class WanxiangUpdateManager: ObservableObject {
     if wanxiangInstalled && (activeScheme == .wanxiang || activeScheme == nil) {
       if hasSchemaUpdate { list.append(.wanxiangSchema) }
       if hasDictsUpdate { list.append(.wanxiangDicts) }
-      if localGrammarDate != nil && (hasGrammarUpdate || missingModel) { list.append(.wanxiangGrammar) }
+      if modelUpdate != nil { list.append(.wanxiangGrammar) }
     }
     if hasMomongaAppUpdate { list.append(.momongaApp) }
     return list
@@ -336,7 +372,7 @@ final class WanxiangUpdateManager: ObservableObject {
   func runAutoCheckIfNeeded(settings: AppSettings) {
     guard settings.autoCheckUpdates else { return }
     let needsMomongaCheck = remoteMomongaRelease == nil
-    let hasCachedRemote = (!wanxiangInstalled || (remoteDicts != nil && remoteSchema != nil && remoteGrammar != nil)) && !needsMomongaCheck
+    let hasCachedRemote = (!wanxiangInstalled || (remoteDicts != nil && remoteSchema != nil)) && !needsMomongaCheck
     if hasCachedRemote, failedChecks.isEmpty, let last = lastCheckedAt, Date().timeIntervalSince(last) < 24 * 3600 {
       if settings.autoUpdateWanxiangDicts, wanxiangInstalled, activeScheme == .wanxiang, hasDictsUpdate {
         scheduleSilentDictUpdateIfReady(fallbackSettings: settings)
@@ -420,9 +456,8 @@ final class WanxiangUpdateManager: ObservableObject {
         return .asset(try await Download.within(15) { try await Self.nightlyAsset() })
       case .wanxiangSchema:
         return .asset(Self.wanxiangBase)
-      case .wanxiangGrammar:
-        return .asset(try await grammarAsset())
-      case .icePinyin, .switchScheme: return .failed
+      // 长句增强's files are pinned: there is nothing newer to ask for.
+      case .wanxiangGrammar, .icePinyin, .switchScheme: return .failed
       }
     } catch { return .failed }
   }
@@ -442,7 +477,7 @@ final class WanxiangUpdateManager: ObservableObject {
     let checkWanxiang = wanxiangInstalled
     async let intact = Self.matchesTables(at: rimeDir, expected: hashes)
     var targets: [CloudUpdateKind] = [.momongaApp]
-    if checkWanxiang { targets += [.wanxiangDicts, .wanxiangSchema, .wanxiangGrammar] }
+    if checkWanxiang { targets += [.wanxiangDicts, .wanxiangSchema] }
     let results = await withTaskGroup(of: (CloudUpdateKind, CheckResult).self) { group in
       for kind in targets {
         group.addTask { (kind, await self.check(kind)) }
@@ -479,12 +514,10 @@ final class WanxiangUpdateManager: ObservableObject {
     else { remoteMomongaRelease = nil }
     remoteDicts = asset(.wanxiangDicts)
     remoteSchema = asset(.wanxiangSchema)
-    remoteGrammar = asset(.wanxiangGrammar)
     meta.lastSuccess = dates
     meta.failedChecks = failedChecks.map(\.rawValue)
     meta.remoteDicts = remoteDicts
     meta.remoteSchema = remoteSchema
-    meta.remoteGrammar = remoteGrammar
     meta.remoteMomongaRelease = remoteMomongaRelease
     saveMeta()
   }
@@ -774,14 +807,14 @@ final class WanxiangUpdateManager: ObservableObject {
           packageStates[scheme] = nil
           let cache = archiveCache
           Task { for (kind, asset) in files { await cache.remove(kind, asset: asset) } }
-          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && localGrammarDate == nil)) else { return }
+          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && modelToDownload != nil)) else { return }
           didApplySetup()
         }
         if pendingGrammar, pendingScheme == nil {
-          if activeScheme == .wanxiang && localGrammarDate == nil {
+          if activeScheme == .wanxiang && modelToDownload != nil {
             try await waitUntilReady(waitForCheck: true)
             guard pendingGrammar, pendingScheme == nil, activeScheme == .wanxiang else { return }
-            if localGrammarDate == nil {
+            if modelToDownload != nil {
               run([.wanxiangGrammar], silent: false)
               await active?.task.value
               try Task.checkCancellation()
@@ -940,9 +973,13 @@ final class WanxiangUpdateManager: ObservableObject {
     }
   }
 
+  /// Turns 长句增强 off and removes its files: the language model, and 2.0's grammar if Momonga installed
+  /// it and it is still there.
   func uninstallGrammar() async {
-    await uninstall(requiresDeploy: { $0 == .wanxiang }, remove: { try WanxiangInstall.removeGrammar(at: $0) }) { deployed in
+    let grammar = meta.grammarAssetUpdatedAt != nil
+    await uninstall(requiresDeploy: { $0 == .wanxiang }, remove: { try WanxiangInstall.removeBoost(at: $0, grammar: grammar) }) { deployed in
       meta.grammarAssetUpdatedAt = nil
+      forgetBoost()
       try? FileManager.default.removeItem(at: grammarDownloads)
       saveMeta()
       return deployed
@@ -957,13 +994,11 @@ final class WanxiangUpdateManager: ObservableObject {
         meta.dictAssetUpdatedAt = nil
         try? FileManager.default.removeItem(at: grammarDownloads)
         meta.tableDigests = nil
-        meta.grammarAssetUpdatedAt = nil
+        forgetBoost()
         meta.remoteDicts = nil
         meta.remoteSchema = nil
-        meta.remoteGrammar = nil
         remoteDicts = nil
         remoteSchema = nil
-        remoteGrammar = nil
         saveMeta()
       }
       return deployed
@@ -996,22 +1031,44 @@ final class WanxiangUpdateManager: ObservableObject {
     }
   }
 
-  private func grammarAsset() async throws -> RemoteAssetInfo {
-    #if MOMONGA_TESTS
-    if let offline {
-      var asset = offline.asset
-      asset.digest = WanxiangInstall.grammarDigest
-      return asset
-    }
-    #endif
-    return Self.grammarPinned
+  /// 长句增强 was on only to wait for its model, and the person turned it off. Also forgets the
+  /// choice of the CPU's form, so turning it on again tries Core ML's first.
+  func forgetBoost() {
+    meta.boostWanted = nil
+    meta.cpuModel = nil
+    boostWanted = false
+    cpuChosen = false
+    saveMeta()
   }
 
-  /// Only these exact bytes install, so there is nothing newer to ask GitHub for. Without a date,
-  /// no update is ever offered for it.
-  private nonisolated static var grammarPinned: RemoteAssetInfo {
-    RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil, downloadURL: WanxiangInstall.grammarURL,
-                    sizeBytes: WanxiangInstall.grammarSize, releasePageURL: nil, digest: WanxiangInstall.grammarDigest)
+  /// The plugin said Core ML's form can't run on this Mac, and the person asked for the CPU's: it
+  /// downloads like turning 长句增强 on, and Core ML's files go once it is in place.
+  @discardableResult
+  func useCPUModel() -> Task<Void, Never>? {
+    meta.cpuModel = true
+    cpuChosen = true
+    saveMeta()
+    return useScheme(.wanxiang, includeGrammar: true)
+  }
+
+  /// 2.0's 长句增强 was 万象's grammar for librime's octagram plugin, which this version has neither of.
+  /// At its first start the grammar goes off in 万象's patch and its file goes, where Momonga
+  /// installed it. 长句增强 stays on and the row asks for the language model: nothing downloads
+  /// until the person asks.
+  func retireOldGrammar() async {
+    guard meta.grammarAssetUpdatedAt != nil else { return }
+    let root = rimeDir
+    let retired = await RimeMutations.shared.run {
+      (try? await Task.detached { try WanxiangInstall.retireGrammar(at: root) }.value) != nil
+    }
+    guard retired else { return }
+    meta.grammarAssetUpdatedAt = nil
+    refreshLanguageModel()
+    if LanguageModel.available && modelForms.isEmpty {
+      meta.boostWanted = true
+      boostWanted = true
+    }
+    saveMeta()
   }
 
   private func dictionaryAsset() async throws -> RemoteAssetInfo {
@@ -1061,7 +1118,7 @@ final class WanxiangUpdateManager: ObservableObject {
         }
         remoteSchema = asset
       case .wanxiangGrammar:
-        try await addGrammar(&pending, runID: runID)
+        try await addLanguageModel(&pending, runID: runID)
         continue
       case .icePinyin:
         asset = Self.iceAsset
@@ -1111,6 +1168,11 @@ final class WanxiangUpdateManager: ObservableObject {
           throw Self.makeError(L("没能换用\(selection.title)，已恢复原来的设置。",
                                  "Couldn’t switch to \(selection.title). Your previous settings are back."))
         }
+        // The new form of 长句增强's model is in place: the other one goes (a gguf from 2.1 on a Mac
+        // with a Neural Engine, or Core ML's files once the CPU's replaced them).
+        if let form = install.modelForm {
+          try? await Task.detached { try WanxiangInstall.removeModel(except: form, at: install.root) }.value
+        }
         return hashes
       } catch {
         do {
@@ -1138,53 +1200,38 @@ final class WanxiangUpdateManager: ObservableObject {
       meta.dictAssetUpdatedAt = date
       meta.tableDigests = hashes
     }
-    if let date = install.grammarDate { meta.grammarAssetUpdatedAt = date }
-    if install.grammarDate != nil || install.files[WanxiangInstall.modelName] != nil {
+    if install.modelForm != nil {
       try? FileManager.default.removeItem(at: grammarDownloads)
+      meta.boostWanted = nil
+      boostWanted = false
     }
     saveMeta()
     refreshLocalInfo()
   }
 
-  /// 长句增强: the grammar when it is missing or newer, and on Apple silicon the language model when it
-  /// isn't there yet, with one progress for both.
-  private func addGrammar(_ pending: inout WanxiangInstall, runID: UUID) async throws {
-    let model = WanxiangInstall.languageModel && !localModel
-    var grammar: RemoteAssetInfo?
-    if localGrammarDate == nil || hasGrammarUpdate || !model {
-      let asset = try await downloading { try await grammarAsset() }
-      try checkRun(runID)
-      guard asset.digest == WanxiangInstall.grammarDigest else {
-        throw Self.makeError(L("这个版本的长句增强没能通过检查，请稍后再试。",
-                               "This version of Long Sentence Boost didn’t pass Momonga’s check. Try again later."))
-      }
-      remoteGrammar = asset
-      grammar = asset
+  /// 长句增强: the form of its language model this Mac wants, Core ML's in one archive or the gguf.
+  private func addLanguageModel(_ pending: inout WanxiangInstall, runID: UUID) async throws {
+    guard let form = modelToDownload ?? wantedForm else { return }
+    let asset = form == .cpu
+      ? RemoteAssetInfo(versionLabel: "v1", updatedAt: nil, downloadURL: LanguageModel.ggufURL,
+                        sizeBytes: LanguageModel.gguf.size, releasePageURL: nil, digest: LanguageModel.gguf.digest)
+      : RemoteAssetInfo(versionLabel: "v1", updatedAt: nil, downloadURL: LanguageModel.archiveURL,
+                        sizeBytes: LanguageModel.archiveSize, releasePageURL: nil, digest: LanguageModel.archiveDigest)
+    let file = try await downloading {
+      try await keptDownload(asset.downloadURL, size: asset.sizeBytes, digest: asset.digest!, before: 0, total: asset.sizeBytes)
     }
-    let total = (grammar?.sizeBytes ?? 0) + (model ? WanxiangInstall.modelSize : 0)
-    if let grammar {
-      let file = try await downloading {
-        try await keptDownload(WanxiangInstall.grammarURL, size: grammar.sizeBytes, digest: WanxiangInstall.grammarDigest,
-                               before: 0, total: total)
-      }
-      try checkRun(runID)
-      #if MOMONGA_TESTS
-      if let offline { await offline.prepare() } else {
-        pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: grammar)
-      }
-      #else
-      pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: grammar)
-      #endif
-    }
-    if model {
-      let file = try await downloading {
-        try await keptDownload(WanxiangInstall.modelURL, size: WanxiangInstall.modelSize, digest: WanxiangInstall.modelDigest,
-                               before: grammar?.sizeBytes ?? 0, total: total)
-      }
-      try checkRun(runID)
-      pending.files[WanxiangInstall.modelName] = file
-    }
+    try checkRun(runID)
     active?.progress = nil
+    active?.phase = L("正在验证更新文件…", "Verifying update files…")
+    #if MOMONGA_TESTS
+    if let offline {
+      await offline.prepare()
+      pending.modelForm = form
+      return
+    }
+    #endif
+    pending = try await Self.prepare(pending, kind: .wanxiangGrammar, source: file, asset: asset)
+    try checkRun(runID)
   }
 
   /// 长句增强's files download into a folder that outlives the run, so a dropped connection, a retry or
@@ -1207,7 +1254,11 @@ final class WanxiangUpdateManager: ObservableObject {
     }
     let file = grammarDownloads.appendingPathComponent(url.lastPathComponent)
     #if MOMONGA_TESTS
-    if let offline { try await offline.download { progress($0, $1) }; return file }
+    if let offline {
+      offline.kept.append(url.lastPathComponent)
+      try await offline.download { progress($0, $1) }
+      return file
+    }
     #endif
     try FileManager.default.createDirectory(at: grammarDownloads, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
@@ -1503,8 +1554,9 @@ final class WanxiangUpdateManager: ObservableObject {
     failedChecks = decoded.failedChecks?.compactMap(CloudUpdateKind.init(rawValue:)) ?? []
     remoteDicts = decoded.remoteDicts
     remoteSchema = decoded.remoteSchema
-    remoteGrammar = decoded.remoteGrammar
     remoteMomongaRelease = decoded.remoteMomongaRelease
+    boostWanted = decoded.boostWanted == true
+    cpuChosen = decoded.cpuModel == true
   }
 
   @discardableResult

@@ -131,17 +131,17 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
   /// (`RimeDefaults.filter`) and puts the language model in front of it. Neither line names the other.
   static let languageModelFilter = "engine/filters/@before 00"
 
-  /// 长句增强's language model on 万象, only while the grammar, the model and the plugin are all
-  /// there. The plugin's filter comes first, so it sees librime's menu before anything else changes
-  /// it, and makes the other sentences itself: librime's menu stays as it is, and so does Squirrel's
-  /// or an older Momonga's, which read this file too and skip a filter they don't have. Momonga's
-  /// own filter comes right after it and has the last word: a deleted word stays off first place,
-  /// capitals stay first. The developer edition also turns on the filter's report, which its typing
-  /// record keeps.
+  /// 长句增强's language model on 万象, only while a form of the model and the plugin are there. The
+  /// plugin finds either form next to `lm_rerank/model` (`LanguageModel`). Its filter comes first,
+  /// so it sees librime's menu before anything else changes it, and makes the other sentences
+  /// itself: librime's menu stays as it is, and so does Squirrel's or an older Momonga's, which read
+  /// this file too and skip a filter they don't have. Momonga's own filter comes right after it and
+  /// has the last word: a deleted word stays off first place, capitals stay first. The developer
+  /// edition also turns on the filter's report, which its typing record keeps.
   static func configuringLanguageModel(in source: String, installed: Bool,
                                        report: Bool = Edition.current == .developer) throws -> String {
     let wanted = installed
-      ? ["'\(languageModelFilter)': lm_rerank_filter", "lm_rerank/model: \(WanxiangInstall.modelName)"]
+      ? ["'\(languageModelFilter)': lm_rerank_filter", "lm_rerank/model: \(LanguageModel.configPath)"]
         + (report ? ["lm_rerank/report: true"] : [])
       : []
     // Test builds asked librime itself for the sentences (the translator lines); those go too.

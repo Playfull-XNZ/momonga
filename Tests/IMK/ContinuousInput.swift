@@ -91,10 +91,6 @@ extension SquirrelInputController {
         }
         prefix.append(letter)
         check(prefix)
-        if parts == 4 {
-          let requested = NSApp.squirrelAppDelegate.wanxiangReadAhead.requested
-          precondition(requested == (scheme == "with-model" && prefix.count >= 4))
-        }
       }
       let edits = delay > 0 ? 0 : 3
       for _ in 0..<edits {

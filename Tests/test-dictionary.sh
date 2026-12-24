@@ -7,9 +7,9 @@ frameworks="${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks"
 [[ -f "$frameworks/librime.1.dylib" ]] || { echo "Build the input method first." >&2; exit 1; }
 frameworks="$(cd "$frameworks" && pwd)"
 # MOMONGA_TEST_LM=1: 长句增强's language model filter goes in front, with the model the schemes
-# suite caches when it runs with MOMONGA_TEST_LM=1.
+# suite caches.
 lm="${MOMONGA_TEST_LM:+${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}/gpt2.gguf}"
-[[ -z "$lm" || -f "$lm" ]] || { echo "No cached language model: run the schemes suite with MOMONGA_TEST_LM=1." >&2; exit 1; }
+[[ -z "$lm" || -f "$lm" ]] || { echo "No cached language model: run the schemes suite first." >&2; exit 1; }
 mkdir -p "$work"/{shared,user/dicts,prebuilt,build,log,tmp,home}
 clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/probe.c \
   "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/probe"

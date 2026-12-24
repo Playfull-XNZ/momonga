@@ -33,8 +33,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resourc
 for dir in SharedSupport Frameworks/rime-plugins; do
   ditto "$SEED/$dir" "$APP/Contents/$dir"
 done
-# The fallback schemas load grammar:/hant? only when the optional models
-# are installed. Wanxiang uses its own separately installed language model.
+# No schema here has a grammar: 长句增强 is a language model of its own (lm_rerank, below). The
+# runtime's grammar plugin and the optional models the fallback schemas would read stay out.
+rm "$APP/Contents/Frameworks/rime-plugins/librime-octagram.dylib"
 rm "$APP/Contents/SharedSupport/"{grammar.yaml,zh-hant-t-essay-bgc.gram,zh-hant-t-essay-bgw.gram}
 # The pinned runtime lists Quick5 but does not ship its schema.
 sed -i '' 's/^  - schema: quick5$/  # Momonga (2026-12-18): quick5 is not bundled./' "$APP/Contents/SharedSupport/default.yaml"
@@ -229,7 +230,7 @@ cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" << IME_EN
 "NSHumanReadableCopyright" = "Momonga";
 IME_EN
 
-# 长句增强's language model filter runs on Apple silicon only. On Intel, 长句增强 stays the grammar alone.
+# 长句增强's language model filter runs on Apple silicon only (LanguageModel.available).
 if [[ "$MOMONGA_ARCH" == arm64 ]]; then
   echo "==> Building the language model filter..."
   bash "$ROOT/scripts/build-lm-rerank.sh" "$FW/librime.1.dylib" "$FW/rime-plugins/librime-lm-rerank.dylib"

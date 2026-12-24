@@ -79,6 +79,11 @@ if grep -rnE '"[^"]*(语法模型|Better Long Sentences|Grammar Model|Grammar mo
   echo "Call it 长句增强 / Long Sentence Boost, and remove it only in 输入 › 高级" >&2
   exit 1
 fi
+# V2-W18-5: 联想建议 ranks with a grammar, which 长句增强 no longer has, so 输入 › 高级 doesn't show it.
+if grep -nE '"[^"]*(联想建议|Predictive Suggestions)' Momonga/Sources/UI/Pages/InputMethodPage.swift; then
+  echo "联想建议 needs a grammar, and 长句增强 has none" >&2
+  exit 1
+fi
 # V2-W18-6: the setting is 模糊拼音 in Chinese, as in other input methods.
 if grep -rn '模糊音' Momonga/Sources MomongaIME/sources; then
   echo "Call it 模糊拼音" >&2

@@ -297,10 +297,9 @@ extension RimeConfigManager {
             if name == "default.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
               files[self.rimeDir.appendingPathComponent(name)] = Data(self.sanitizeBackupDefaultCustom(raw).utf8)
             } else if name == "wanxiang.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
-              let hasGrammar = fm.fileExists(atPath: self.rimeDir.appendingPathComponent(WanxiangInstall.grammarName).path)
-              var reconciled = (try? PinyinScheme.configuringGrammar(in: raw, installed: hasGrammar)) ?? raw
-              let hasModel = hasGrammar && WanxiangInstall.languageModel
-                && fm.fileExists(atPath: self.rimeDir.appendingPathComponent(WanxiangInstall.modelName).path)
+              // No grammar any more; 长句增强's patch follows the model's files on this Mac.
+              var reconciled = (try? PinyinScheme.configuringGrammar(in: raw, installed: false)) ?? raw
+              let hasModel = LanguageModel.available && !LanguageModel.installed(at: self.rimeDir).isEmpty
               reconciled = (try? PinyinScheme.configuringLanguageModel(in: reconciled, installed: hasModel)) ?? reconciled
               // Spelling rules saved with another 万象 release follow the one installed here.
               reconciled = (try? PinyinSpelling.recomposingWanxiang(reconciled, algebra: self.wanxiangAlgebra())) ?? reconciled

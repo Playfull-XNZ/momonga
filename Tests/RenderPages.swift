@@ -121,6 +121,38 @@ enum Fixture {
     WanxiangUpdateManager.shared.refreshLocalInfo()
   }
 
+  static let boostVariants = ["boost-off", "boost-downloading", "boost-on", "boost-new-model", "boost-damaged",
+                              "boost-unsupported", "boost-intel"]
+
+  /// 长句增强 on the 输入 page for a "boost-" variant: off; its model downloading; on with Core ML's
+  /// form; on from an update that needs the model, which isn't here; its files damaged; Core ML's
+  /// form unable to run on this Mac; an Intel Mac. The files are stand-ins of their sizes, which is
+  /// what the app checks, and the status is the plugin's. nil puts back the fixture's state: off.
+  static func boost(_ variant: String?) throws {
+    let rime = home.appendingPathComponent("Library/Rime", isDirectory: true)
+    try? FileManager.default.removeItem(at: rime.appendingPathComponent(LanguageModel.folder, isDirectory: true))
+    LanguageModel.testAvailable = variant == "boost-intel" ? false : nil
+    let status: String? = switch variant ?? "" {
+    case "boost-on": "running neural-engine\n"
+    case "boost-damaged": "failed neural-engine damaged\ngpt2_ane_aux.bin has another SHA-256.\n"
+    case "boost-unsupported": "failed neural-engine unsupported\nCore ML can't load gpt2_ane.mlmodelc.\n"
+    default: nil
+    }
+    if let status {
+      for file in LanguageModel.neuralEngineFiles {
+        let url = rime.appendingPathComponent(file.path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(file.size))
+        try handle.close()
+      }
+      try Data(status.utf8).write(to: rime.appendingPathComponent(LanguageModel.statusPath))
+    }
+    WanxiangUpdateManager.shared.testShowBoost(wanted: variant == "boost-new-model",
+                                               downloading: variant == "boost-downloading" ? 0.42 : nil)
+  }
+
   /// The files that make the 万象 scheme count as installed and deployed.
   private static func installWanxiang() throws {
     let rime = home.appendingPathComponent("Library/Rime", isDirectory: true)
@@ -348,7 +380,9 @@ final class Renderer {
       // in use, so 管理组件 has a row. 听写 also at the smallest window: as first seen, with a local
       // model chosen that isn't downloaded, with Apple's speech missing its language, and scrolled
       // to the end of 高级, and with 参考光标前的文字 naming both a cloud engine and a cloud AI 整理.
+      // 输入 also with 长句增强 in each of its states (`Fixture.boost`).
       for variant in ["", "full", "narrow"]
+                     + (page == .input ? Fixture.boostVariants : [])
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
                      + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow", "learned-many"] : [])
@@ -359,6 +393,9 @@ final class Renderer {
         if unusedIce { try Fixture.unusedIce(true) }
         defer { if unusedIce { try? Fixture.unusedIce(false) } }
         try Fixture.switchKeys(off: variant == "keys-off")
+        let boost = variant.hasPrefix("boost-")
+        if boost { try Fixture.boost(variant) }
+        defer { if boost { try? Fixture.boost(nil) } }
         SidebarNotice.testPinned = Self.notice(variant)
         var settings = Fixture.settings()
         if variant == "min-qwen" { settings.chooseEngine(ServiceChoice.recommendedModelID) }
@@ -398,15 +435,16 @@ final class Renderer {
         let width = variant.hasSuffix("narrow") ? Self.narrowWidth : smallest ? Metrics.minWindowSize.width : Self.window.width
         let height = smallest ? Metrics.minWindowSize.height : Self.window.height
         // Sections open and the window grown to the whole page, except where the variant is a state
-        // of the window as first seen. At the smallest size the window keeps its size.
+        // of the window as first seen. At the smallest size the window keeps its size, and so it does
+        // for 长句增强's states, scrolled to its row at the end of 高级.
         let open = !["", "battle", "gold", "min", "min-qwen", "min-pack"].contains(variant)
           && !variant.hasPrefix("notice-")
         let root = StudioRootView(coordinator: coordinator, nav: nav)
           .safeAreaPadding(.top, titlebar)
         try await shoot(file, area: "page", title: page.label, scheme: scheme,
                         size: NSSize(width: width, height: height),
-                        fit: open && !smallest ? .grow : .report, expand: open, sidebar: true, root: root,
-                        scrollToEnd: variant == "min-end")
+                        fit: open && !smallest && !boost ? .grow : .report, expand: open, sidebar: true, root: root,
+                        scrollToEnd: variant == "min-end" || boost)
         try Fixture.switchKeys(off: false)
         SidebarNotice.testPinned = nil
       }

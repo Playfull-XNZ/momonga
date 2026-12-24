@@ -1,11 +1,17 @@
-"""Loopback file server for the model downloader tests. It never reaches the network."""
+"""Loopback file server for the model downloader tests. It never reaches the network.
+
+Usage: RangeServer.py [FILE]. It prints its port and stops when its input closes. FILE, if given,
+is served at /file: half of it at first, then the rest on request.
+"""
 import http.server
+import os
 import sys
 import threading
 import time
 
 BODY = bytes(range(256)) * 4096
 HALF = len(BODY) // 2
+FILE = sys.argv[1] if len(sys.argv) > 1 else None
 seen = {}
 lock = threading.Lock()
 
@@ -37,6 +43,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             first = seen[scenario] == 1
         if scenario.startswith("src-"):
             return self.source(scenario[4:], ranged, start)
+        if scenario == "file" and FILE:
+            return self.file(ranged, start, first)
         if scenario == "missing":
             return self.send(404, b"")
         if scenario == "dead":
@@ -65,6 +73,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, BODY)
         return self.send(206, BODY[start:], start=start)
 
+
+    def file(self, ranged, start, first):
+        """FILE: the first answer promises all of it, delivers half and is gone; later ones continue."""
+        size = os.path.getsize(FILE)
+        end = max(start, size // 2) if first else size
+        self.send_response(206 if ranged else 200)
+        self.send_header("Content-Length", str(size - start))
+        if ranged:
+            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+        self.end_headers()
+        with open(FILE, "rb") as data:
+            data.seek(start)
+            offset = start
+            while offset < end:
+                chunk = data.read(min(1 << 20, end - offset))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                offset += len(chunk)
+        self.wfile.flush()
+        if first:
+            time.sleep(0.5)
+            return self.drop()
 
     def source(self, kind, ranged, start):
         """One source among several: each answers the same way every time."""

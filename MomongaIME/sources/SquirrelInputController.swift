@@ -161,7 +161,6 @@ final class SquirrelInputController: IMKInputController {
   private var lastRimePageNo = 0
   private var cachedSchemaID = ""
   private var cachedConfigID: ObjectIdentifier?
-  private var pendingReadAhead = false
   /// The `TextBeforeCursor` version last handed to Rime in this session.
   private var appliedContext: UInt64?
   private var cachedPagingBindings: [CapsulePagingKey: CapsulePagingBinding] = [:]
@@ -804,7 +803,6 @@ private extension SquirrelInputController {
     schemaId = ""
     cachedSchemaID = ""
     cachedConfigID = nil
-    pendingReadAhead = false
     appliedContext = nil
     cachedPagingBindings.removeAll()
     cachedRecognizerPatterns.removeAll()
@@ -1015,12 +1013,6 @@ private extension SquirrelInputController {
     _ = rimeAPI.free_context(&ctx)
     TypingRecorder.shared?.update(self, input: rawInput, preedit: rawPreedit, selectionStart: compSelStart,
                                   schema: schemaId, page: inlinePreedit ? nil : candidates, lm: property("lm_rerank"))
-
-    // Leave activation, the first paint and short compositions alone.
-    if pendingReadAhead && rawInput.utf8.count >= 4 {
-      pendingReadAhead = false
-      NSApp.squirrelAppDelegate.wanxiangReadAhead.schedule(in: SquirrelApp.userDir)
-    }
 
     func safeUTF8Index(in text: String, offset: Int32) -> String.Index {
       let clamped = max(0, Int(offset))
@@ -1340,7 +1332,6 @@ private extension SquirrelInputController {
     cachedConfigID = currentConfigID
     cachedPagingBindings = [:]
     cachedRecognizerPatterns = []
-    pendingReadAhead = false
     guard !schemaId.isEmpty, schemaId.first != ".",
           let schemaOpen = rimeAPI.schema_open, let configClose = rimeAPI.config_close else { return }
     var config = RimeConfig()
@@ -1348,10 +1339,6 @@ private extension SquirrelInputController {
     defer { _ = configClose(&config) }
     cachedRecognizerPatterns = parseRecognizerPatterns(from: &config)
 
-    if schemaId == "wanxiang", let getCString = rimeAPI.config_get_cstring,
-       let language = getCString(&config, "grammar/language") {
-      pendingReadAhead = String(cString: language) == WanxiangReadAhead.language
-    }
     var bindings = parseCapsulePagingBindings(from: &config)
     if bindings.isEmpty,
        let getCString = rimeAPI.config_get_cstring,

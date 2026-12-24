@@ -136,7 +136,7 @@ struct GeneralPage: View {
       Button(L("取消", "Cancel"), role: .cancel) { confirmUninstallScheme = nil }
     } message: {
       if let scheme = confirmUninstallScheme {
-        Text(Self.uninstallMessage(scheme, grammar: updater.localGrammarDate != nil))
+        Text(Self.uninstallMessage(scheme, grammar: updater.boostOn))
       }
     }
     .alert(L("恢复默认设置？", "Reset All Settings?"), isPresented: $confirmReset) {
@@ -360,10 +360,9 @@ struct GeneralPage: View {
       label = Self.version(updater.remoteSchema?.versionLabel ?? "")
       bytes = updater.remoteSchema?.sizeBytes
     case .wanxiangGrammar:
-      // 长句增强 from before the language model gets the model: no new grammar date then.
-      label = updater.hasGrammarUpdate ? WanxiangUpdateManager.formatDate(updater.remoteGrammar?.updatedAt)
-        : L("语言模型", "Language model")
-      bytes = updater.grammarUpdateBytes
+      // 长句增强 gets the model this Mac wants: from 2.0 or 2.1, or after its files were damaged.
+      label = L("语言模型", "Language model")
+      bytes = updater.modelUpdateBytes
     case .icePinyin:
       label = IcePinyin.version
     case .switchScheme:

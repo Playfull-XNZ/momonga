@@ -95,6 +95,9 @@ fi
 # The app writes 长句增强's language model patch on Apple silicon only, where the filter always ships.
 plugin="$ime/Contents/Frameworks/rime-plugins/librime-lm-rerank.dylib"
 if [[ "$arch" == arm64 ]]; then [[ -f "$plugin" ]]; else [[ ! -e "$plugin" ]]; fi
+# No grammar: the runtime's octagram plugin stays out, and so do its models.
+[[ ! -e "$ime/Contents/Frameworks/rime-plugins/librime-octagram.dylib" ]]
+[[ -z "$(find "$ime" -name '*.gram')" ]]
 for component in "$ime"/Contents/Frameworks/*.dylib "$ime"/Contents/Frameworks/rime-plugins/*.dylib "$ime"/Contents/MacOS/rime_*; do
   [[ "$(lipo -archs "$component")" == "$arch" ]]
   check_runtime "$component"

@@ -8,9 +8,9 @@ mkdir -p "$work"/{shared,user,log,home,tmp}
 # New installs with the real pinned schemes, set up by Momonga's own code from the
 # cached assets the continuous-input suite uses.
 assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
-# MOMONGA_TEST_LM=1: 长句增强 brings its language model on Apple silicon, as the app installs it
-# there, and both 万象 folders have it on, so every 万象 check below runs with the model. Only the
-# record of a new install then differs, by those files.
+# 长句增强 is its language model on Apple silicon, as the app installs it there. MOMONGA_TEST_LM=1:
+# the new 万象 install has it on too, so every 万象 check below runs with the model, not only those
+# with 长句增强. Only the record of a new install then differs, by those files.
 lm="${MOMONGA_TEST_LM:-}"
 export MOMONGA_PREPARE_TOOL="$work/prepare"
 roots=(new-base new-ice new-bundled with-model first-start)
@@ -385,8 +385,9 @@ spell() {
 # V2-E1-1: with 拼音容错 on, a reading guessed from a neighbouring key counted for too much.
 # One pick of 看点 was enough for kanduan to give 看点 instead of 砍断, zgr gave zgrep, and
 # with 长句增强 jitituchenghongse gave 具体日程红色. The bundled librime's penalty for a
-# guessed key is 100 times stricter. Picking a word teaches the user dictionary, so these run
-# in copies.
+# guessed key is 100 times stricter. 长句增强's language model picks among the typed readings
+# only (V2-N3-2), so the guess stays off the page. Picking a word teaches the user dictionary,
+# so these run in copies.
 (
   cd "$work/new"
   cp -Rp new-base-run correction-run
@@ -399,7 +400,7 @@ spell() {
   done
   (cd correction-run && spell "万象, 拼音容错 on, 看点 picked three times" wanxiang 'kanduan^砍断+看点' \
     'kandian>看点' 'kandian>看点' 'kandian>看点' 'kanduan^砍断+看点' nihap+你好 'zgr^中国人')
-  (cd with-model-run && spell "万象 with 长句增强, 拼音容错 on" wanxiang 'jitituchenghongse^集体涂成红色' 'zgr^中国人')
+  (cd with-model-run && spell "万象 with 长句增强, 拼音容错 on" wanxiang 'jitituchenghongse-具体日程红色' 'zgr^中国人')
 )
 
 # V2-E1-2: two or more capitals gave English words that start with them: EA offered EAR, EAT
@@ -437,8 +438,8 @@ spell() {
   }
   forget "万象, delete a learned word" new-base-run wanxiang
   forget "万象 with 繁体字, delete a learned word" new-base-run wanxiang traditional
-  forget "万象 with 长句增强, delete a learned word" with-model-run wanxiang model
-  forget "万象 with 长句增强 and 繁体字, delete a learned word" with-model-run wanxiang model traditional
+  forget "万象 with 长句增强, delete a learned word" with-model-run wanxiang
+  forget "万象 with 长句增强 and 繁体字, delete a learned word" with-model-run wanxiang traditional
   forget "雾凇, delete a learned word" new-ice-run momonga_ice
   forget "雾凇 with 繁体字, delete a learned word" new-ice-run momonga_ice traditional
   rm -rf forget-run

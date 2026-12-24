@@ -58,6 +58,25 @@ chmod 700 "$TMP/restrictive/"{小飞鼠,Momonga}.app{,/Contents,/Contents/MacOS,
 (cd "$TMP/restrictive" && /usr/bin/zip -q -X -y -r 小飞鼠.app/Contents/Resources/MomongaIME.zip Momonga.app)
 chmod 600 "$TMP/restrictive/小飞鼠.app/Contents/Resources/MomongaIME.zip"
 make_release_fixture restrictive-release "$TMP/restrictive" 小飞鼠.app
+# 长句增强's Neural Engine form in small, packed by the script that packs the real one, and the same
+# with a stray file and with one missing. The real archive is checked too when the test assets
+# have it.
+ane="$TMP/ane"
+mkdir -p "$ane/gpt2_ane.mlmodelc/analytics" "$ane/gpt2_ane.mlmodelc/weights"
+printf 'analytics' > "$ane/gpt2_ane.mlmodelc/analytics/coremldata.bin"
+printf 'coremldata' > "$ane/gpt2_ane.mlmodelc/coremldata.bin"
+printf 'program' > "$ane/gpt2_ane.mlmodelc/model.mil"
+head -c 300000 /dev/zero | tr '\0' w > "$ane/gpt2_ane.mlmodelc/weights/weight.bin"
+printf 'tables' > "$ane/gpt2_ane_aux.bin"
+cp -R "$ane" "$TMP/ane-extra"
+printf 'stray' > "$TMP/ane-extra/gpt2_ane.mlmodelc/extra.bin"
+cp -R "$ane" "$TMP/ane-missing"
+rm "$TMP/ane-missing/gpt2_ane.mlmodelc/model.mil"
+for name in ane ane-extra ane-missing; do
+  /usr/bin/python3 -I scripts/pack-language-model.py "$TMP/$name" "$TMP/$name.zip" > /dev/null
+done
+neural_engine="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}/gpt2-ane-v1.zip"
+[[ -f "$neural_engine" ]] || neural_engine=""
 cat > "$TMP/main.swift" <<'SWIFT'
 import CryptoKit
 import Darwin
@@ -512,8 +531,8 @@ for refused in ["https://www.modelscope.cn/models/someone/else/resolve/master/x.
 }
 // V2-DL-9: pinned files come from ModelScope first, under their digest; anything else only from GitHub.
 let files = "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/files/"
-for (pinned, folder) in [(WanxiangInstall.baseURL, "505f97a4cf66fc53"), (WanxiangInstall.grammarURL, "8faf066988a00fdd"),
-                         (WanxiangInstall.modelURL, "b72e0c8728e05454"), (IcePinyin.url, "675d23b070be00e1")] {
+for (pinned, folder) in [(WanxiangInstall.baseURL, "505f97a4cf66fc53"), (LanguageModel.ggufURL, "b72e0c8728e05454"),
+                         (IcePinyin.url, "675d23b070be00e1")] {
   let entry = Mirror.pinned.first { $0.url == pinned }!
   precondition(Mirror.sources(for: pinned, digest: entry.digest) == [URL(string: files + folder + "/" + pinned.lastPathComponent)!, pinned])
   precondition(Mirror.sources(for: pinned, digest: nil) == [pinned])
@@ -522,16 +541,22 @@ let nightlyURL = URL(string: "https://github.com/amzxyz/rime-wanxiang/releases/d
 precondition(Mirror.sources(for: nightlyURL, digest: "sha256:" + String(repeating: "c", count: 64)) == [nightlyURL])
 // A newer asset with a pinned file's digest is that file: it comes from ModelScope too.
 precondition(Mirror.sources(for: nightlyURL, digest: WanxiangInstall.schemaDigest) == [URL(string: files + "505f97a4cf66fc53/rime-wanxiang-base.zip")!, nightlyURL])
-// V2-DL-11: 长句增强's grammar is pinned. GitHub's LTS release replaced the file, so its list has
-// nothing to offer; the pinned entry installs without a date from GitHub.
-var grammarBatch = WanxiangInstall(root: root, stage: file(UUID().uuidString))
-let gram = file("pinned.gram")
-try Data("gram".utf8).write(to: gram)
-try grammarBatch.prepare(.wanxiangGrammar, download: gram, asset: RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil,
-  downloadURL: WanxiangInstall.grammarURL, sizeBytes: WanxiangInstall.grammarSize, releasePageURL: nil, digest: WanxiangInstall.grammarDigest))
-precondition(grammarBatch.grammarDate != nil && grammarBatch.files[WanxiangInstall.grammarName] == gram)
-// V2-N3-11: 长句增强's language model is pinned like the grammar. ModelScope's copy is asked first and
-// GitHub when that fails; what arrived stays, and the next try continues it.
+// V2-DL-11: 长句增强 installs from its pinned entries, without a date from GitHub: either form of
+// its language model, and nothing else (2.0's grammar least of all).
+var modelBatch = WanxiangInstall(root: root, stage: file(UUID().uuidString))
+let pinnedModel = file("pinned.gguf")
+try Data("gguf".utf8).write(to: pinnedModel)
+try modelBatch.prepare(.wanxiangGrammar, download: pinnedModel, asset: RemoteAssetInfo(versionLabel: "v1", updatedAt: nil,
+  downloadURL: LanguageModel.ggufURL, sizeBytes: LanguageModel.gguf.size, releasePageURL: nil, digest: LanguageModel.gguf.digest))
+precondition(modelBatch.modelForm == .cpu && modelBatch.files == [LanguageModel.gguf.path: pinnedModel])
+rejects {
+  var grammar = WanxiangInstall(root: root, stage: file(UUID().uuidString))
+  try grammar.prepare(.wanxiangGrammar, download: pinnedModel, asset: RemoteAssetInfo(versionLabel: "LTS", updatedAt: nil,
+    downloadURL: URL(string: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/" + WanxiangInstall.grammarName)!,
+    sizeBytes: 383_924_268, releasePageURL: nil, digest: "sha256:8faf066988a00fdd" + String(repeating: "0", count: 48)))
+}
+// V2-N3-11: 长句增强's CPU form is pinned. ModelScope's copy is asked first and GitHub when that
+// fails; what arrived stays, and the next try continues it.
 let model = file("gpt2.gguf")
 nonisolated(unsafe) var askedFor: [String] = []
 nonisolated(unsafe) var partSizes: [Int64] = []
@@ -544,15 +569,15 @@ let failing: Download.Fetch = { url, destination, _, _, _ in
 }
 for _ in 0..<2 {
   do {
-    try await WanxiangUpdateManager.keptFile(WanxiangInstall.modelURL, at: model, size: WanxiangInstall.modelSize,
-                                             digest: WanxiangInstall.modelDigest, fetch: failing)
+    try await WanxiangUpdateManager.keptFile(LanguageModel.ggufURL, at: model, size: LanguageModel.gguf.size,
+                                             digest: LanguageModel.gguf.digest, fetch: failing)
     fatalError("A model no source delivered was installed")
   } catch let error as URLError {
     precondition(error.code == .cannotConnectToHost)
   }
 }
 let modelCopy = files + "b72e0c8728e05454/gpt2.gguf"
-precondition(askedFor == [modelCopy, WanxiangInstall.modelURL.absoluteString, modelCopy, WanxiangInstall.modelURL.absoluteString], "\(askedFor)")
+precondition(askedFor == [modelCopy, LanguageModel.ggufURL.absoluteString, modelCopy, LanguageModel.ggufURL.absoluteString], "\(askedFor)")
 precondition(partSizes == [0, 4, 4, 4], "\(partSizes)")
 // The same two sources: GitHub delivers when ModelScope fails (a small stand-in for the model).
 let standIn = Data("model".utf8), standInFile = file("stand-in.gguf")
@@ -560,7 +585,7 @@ try standIn.write(to: standInFile)
 let standInDigest = try UpdateArchive.sha256(standInFile)
 try FileManager.default.removeItem(at: standInFile)
 askedFor = []
-let delivered = try await Download.file(from: Mirror.sources(for: WanxiangInstall.modelURL, digest: WanxiangInstall.modelDigest),
+let delivered = try await Download.file(from: Mirror.sources(for: LanguageModel.ggufURL, digest: LanguageModel.gguf.digest),
                                         to: standInFile, size: 5, digest: standInDigest) { url, destination, _, _, _ in
   askedFor.append(url.host ?? "")
   guard url.host == "github.com" else { throw URLError(.cannotConnectToHost) }
@@ -569,10 +594,85 @@ let delivered = try await Download.file(from: Mirror.sources(for: WanxiangInstal
 precondition(delivered == 1 && askedFor == ["www.modelscope.cn", "github.com"] && (try? Data(contentsOf: standInFile)) == standIn,
              "\(askedFor)")
 // A whole file already there isn't fetched again.
-try await WanxiangUpdateManager.keptFile(WanxiangInstall.modelURL, at: standInFile, size: 5, digest: standInDigest) { _, _, _, _, _ in
+try await WanxiangUpdateManager.keptFile(LanguageModel.ggufURL, at: standInFile, size: 5, digest: standInDigest) { _, _, _, _, _ in
   fatalError("A whole file was fetched again")
 }
 print("ModelScope release lists, hostile lists, the newer of two lists, download hosts and pinned sources passed")
+
+// 长句增强's Neural Engine form comes in one zip, made by scripts/pack-language-model.py and unpacked
+// by macOS's libarchive. Only the pinned files come out, each checked; a stray file, a missing one
+// or other bytes stop the install, and the error names the file. Its address is a placeholder
+// until it is uploaded: ModelScope's folder for its digest, with no other source.
+precondition(LanguageModel.archiveURL.absoluteString == files + "adcb84230a1ce950/gpt2-ane-v1.zip")
+precondition(Mirror.isSource(LanguageModel.archiveURL)
+             && Mirror.sources(for: LanguageModel.archiveURL, digest: LanguageModel.archiveDigest) == [LanguageModel.archiveURL])
+precondition(LanguageModel.downloadSize(.neuralEngine) == LanguageModel.archiveSize && LanguageModel.downloadSize(.cpu) == LanguageModel.gguf.size)
+let neuralEngineNames = LanguageModel.neuralEngineFiles.map { String($0.path.dropFirst(LanguageModel.folder.count + 1)) }
+let small = try neuralEngineNames.map { name in
+  let url = file("ane/" + name)
+  return LanguageModel.File(path: LanguageModel.folder + "/" + name, size: Int64(try Data(contentsOf: url).count),
+                            digest: try UpdateArchive.sha256(url))
+}
+let smallUnpacked = try LanguageModel.unpack(file("ane.zip"), into: file("ane-unpacked"), expected: small)
+precondition(smallUnpacked.count == small.count)
+for (name, pinned) in zip(neuralEngineNames, small) {
+  let unpackedBytes = try Data(contentsOf: smallUnpacked[pinned.path]!), packedBytes = try Data(contentsOf: file("ane/" + name))
+  precondition(unpackedBytes == packedBytes, name)
+}
+func unpackFailure(_ archive: String, _ expected: [LanguageModel.File]) -> String {
+  do {
+    _ = try LanguageModel.unpack(file(archive), into: file(UUID().uuidString), expected: expected)
+    fatalError("\(archive) was unpacked")
+  } catch {
+    return error.localizedDescription
+  }
+}
+var unpackError = unpackFailure("ane-extra.zip", small)
+precondition(unpackError == "The language model archive contains an unexpected file: gpt2_ane.mlmodelc/extra.bin. Try again later.", unpackError)
+unpackError = unpackFailure("ane-missing.zip", small)
+precondition(unpackError == "The language model archive is missing gpt2_ane.mlmodelc/model.mil. Try again later.", unpackError)
+var otherBytes = small
+otherBytes[small.count - 1] = LanguageModel.File(path: small[small.count - 1].path, size: small[small.count - 1].size,
+                                                 digest: "sha256:" + String(repeating: "0", count: 64))
+unpackError = unpackFailure("ane.zip", otherBytes)
+precondition(unpackError == "The language model’s gpt2_ane_aux.bin isn’t what Momonga expects. Try again later.", unpackError)
+// The real archive, from a loopback stand-in for its address that cuts the first answer halfway,
+// fetched as 长句增强 fetches it, then installed with the 词库 on a new Mac with a Neural Engine.
+if CommandLine.arguments.count > 2, !CommandLine.arguments[2].isEmpty {
+  let server = Process(), output = Pipe(), input = Pipe()
+  server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+  server.arguments = ["-I", "-u", "Tests/RangeServer.py", CommandLine.arguments[2]]
+  server.standardOutput = output
+  server.standardInput = input
+  try server.run()
+  defer { server.terminate() }
+  guard let port = String(data: output.fileHandleForReading.availableData, encoding: .utf8)
+    .flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { fatalError("Range server did not start") }
+  let kept = file("GrammarDownloads/gpt2-ane-v1.zip")
+  try FileManager.default.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try await WanxiangUpdateManager.keptFile(URL(string: "http://127.0.0.1:\(port)/file")!, at: kept, size: LanguageModel.archiveSize,
+                                           digest: LanguageModel.archiveDigest,
+                                           fetch: Download.stream { $0?.scheme == "http" && $0?.host == "127.0.0.1" })
+  let modelRoot = file("rime-model")
+  var newInstall = WanxiangInstall(root: modelRoot, stage: file(UUID().uuidString))
+  try newInstall.prepare(.wanxiangSchema, download: base.downloadURL, asset: base)
+  try newInstall.prepare(.wanxiangGrammar, download: kept, asset: RemoteAssetInfo(versionLabel: "v1", updatedAt: nil,
+    downloadURL: LanguageModel.archiveURL, sizeBytes: LanguageModel.archiveSize, releasePageURL: nil, digest: LanguageModel.archiveDigest))
+  precondition(newInstall.modelForm == .neuralEngine)
+  var newUndo = WanxiangInstall.Rollback()
+  _ = try newInstall.commit(&newUndo)
+  precondition(LanguageModel.installed(at: modelRoot) == [.neuralEngine])
+  for pinned in LanguageModel.neuralEngineFiles {
+    try UpdateArchive.verify(modelRoot.appendingPathComponent(pinned.path), size: pinned.size, digest: pinned.digest)
+  }
+  let modelPatch = (try? String(contentsOf: modelRoot.appendingPathComponent("wanxiang.custom.yaml"), encoding: .utf8)) ?? ""
+  precondition(modelPatch.contains("\n  lm_rerank/model: lm_rerank/gpt2.gguf  # Momonga\n")
+               && modelPatch.contains("\n  grammar/language: null  # Momonga\n"), modelPatch)
+  print("长句增强's Neural Engine archive downloaded from a loopback stand-in, continued after a cut, unpacked and installed")
+} else {
+  print("No gpt2-ane-v1.zip in the test assets: the real archive was not downloaded or installed")
+}
+print("长句增强's archive: only its pinned files, each checked, and errors that name the file passed")
 
 let unpacked = file("unpacked")
 func unpack(_ input: URL, _ sig: Data) throws {
@@ -670,9 +770,9 @@ print("Backups, dictionaries, GitHub assets, signed tarball extraction, mode nor
 SWIFT
 swiftc -larchive -D UPDATE_ICON_FIXTURES Tests/IMK/IconVariants.swift \
   Momonga/Sources/{ReleaseVerifier,TrustedUpdate,UpdateArchive,AppUpdateManager,Download,Mirror,PinnedFiles,IcePinyin,PinyinScheme,SchemeArchiveCache,PinyinPackageDownloads}.swift \
-  Momonga/Sources/{WanxiangInstall,PersonalDictionary,WanxiangUpdateManager,RimeDeployment,RimeDefaults,MomongaFilter,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
+  Momonga/Sources/{WanxiangInstall,LanguageModel,PersonalDictionary,WanxiangUpdateManager,RimeDeployment,RimeDefaults,MomongaFilter,RimePatchText,FuzzyPinyin,PinyinLayout,IcePinyinLayouts,RimeSyncConfiguration}.swift \
   "$TMP/main.swift" -o "$TMP/check"
-"$TMP/check" "$TMP"
+"$TMP/check" "$TMP" "$neural_engine"
 
 # Replace LaunchServices (`open` and `lsregister`) with local stubs.
 # No GUI or system input method process is involved.

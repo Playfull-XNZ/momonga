@@ -592,9 +592,12 @@ enum Properties {
                   "lua/data/extra.bin", "lua/wanxiang/extra.lua", "opencc/wanxiang/extra.txt",
                   "opencc/wanxiang_extra.json", "build/" + target.id + "_extra.schema.yaml",
                   "build/" + other.id + ".schema.yaml", other.id + ".schema.yaml"]
+        // 2.0's grammar is only deleted where Momonga knows it installed it (`retireGrammar`).
+        + (target == .wanxiang ? [WanxiangInstall.grammarName] : [])
       let managed = [target.id + ".schema.yaml", target.id + ".dict.yaml", "build/" + target.id + ".schema.yaml",
                      "build/" + target.id + ".table.bin"]
-        + (target == .wanxiang ? ["dicts/zi.dict.yaml", WanxiangInstall.grammarName, WanxiangInstall.modelName]
+        + (target == .wanxiang ? ["dicts/zi.dict.yaml", LanguageModel.statusPath]
+                                   + LanguageModel.Form.allCases.flatMap(LanguageModel.files).map(\.path)
                                : ["build/momonga_ice_en.table.bin"])
       for name in kept + managed {
         let file = dir.appendingPathComponent(name)

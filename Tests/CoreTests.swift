@@ -629,37 +629,93 @@ enum CoreTests {
     precondition(iceDeleted == .saved(included: 0, skipped: 0, hasScheme: true) && (try? Data(contentsOf: dict)) == empty)
     precondition(!FileManager.default.fileExists(atPath: main.path))
 
-    // Verify grammar removal and inactive scheme uninstall preserve personal.dict.yaml and user customizations.
+    // Verify 长句增强's removal and inactive scheme uninstall preserve personal.dict.yaml and user customizations.
     try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: root.appendingPathComponent("wanxiang.schema.yaml"))
     try Data("schema_list:\n  - schema: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("default.yaml"))
     try Data("schema:\n  schema_id: wanxiang\n".utf8).write(to: buildDir.appendingPathComponent("wanxiang.schema.yaml"))
+    let fm = FileManager.default
+    // 2.0's grammar goes once, off in the patch first; removing 长句增强 takes it only when Momonga installed it.
     let gram = root.appendingPathComponent(WanxiangInstall.grammarName)
     try Data("stub".utf8).write(to: gram)
-    try WanxiangInstall.removeGrammar(at: root)
-    precondition(!FileManager.default.fileExists(atPath: gram.path))
+    try WanxiangInstall.retireGrammar(at: root)
+    precondition(!fm.fileExists(atPath: gram.path))
     let afterGrammarRemove = try String(contentsOf: schema, encoding: .utf8)
     precondition(afterGrammarRemove.contains("grammar/language: null"))
-    // 长句增强's language model: installing the grammar and the model writes its patch, and removing
-    // 长句增强 takes out the patch, both files and the model's folder.
-    let modelStage = home.appendingPathComponent("model-stage")
-    try FileManager.default.createDirectory(at: modelStage, withIntermediateDirectories: true)
-    var withModel = WanxiangInstall(root: root, stage: modelStage)
-    for (path, value) in [(WanxiangInstall.grammarName, "grammar"), (WanxiangInstall.modelName, "model")] {
-      let source = modelStage.appendingPathComponent(UUID().uuidString)
-      try Data(value.utf8).write(to: source)
-      withModel.files[path] = source
+    try Data("stub".utf8).write(to: gram)
+    try WanxiangInstall.removeBoost(at: root)
+    precondition(fm.fileExists(atPath: gram.path))
+    try WanxiangInstall.removeBoost(at: root, grammar: true)
+    precondition(!fm.fileExists(atPath: gram.path))
+    // 长句增强's language model, each form: installing it writes its patch and clears the plugin's
+    // status; files of their sizes (sparse here) count as installed. A gguf from 2.1 goes once
+    // Core ML's form is in, and the status stays then. Removing 长句增强 takes out the patch, every
+    // file of both forms, the status and the folders, and nothing through a linked folder.
+    func sparse(_ url: URL, _ size: Int64) throws {
+      try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      precondition(fm.createFile(atPath: url.path, contents: nil))
+      let handle = try FileHandle(forWritingTo: url)
+      try handle.truncate(atOffset: UInt64(size))
+      try handle.close()
     }
-    withModel.grammarDate = Date()
-    var modelUndo = WanxiangInstall.Rollback()
-    _ = try withModel.commit(&modelUndo, manager: manager)
-    let model = root.appendingPathComponent(WanxiangInstall.modelName)
-    let patched = try String(contentsOf: schema, encoding: .utf8)
-    precondition(FileManager.default.fileExists(atPath: model.path) && !patched.contains("grammar/language: null"))
-    precondition(patched.contains("'engine/filters/@before 00': lm_rerank_filter") == WanxiangInstall.languageModel)
-    try WanxiangInstall.removeGrammar(at: root)
-    let unpatched = try String(contentsOf: schema, encoding: .utf8)
-    precondition(!FileManager.default.fileExists(atPath: model.deletingLastPathComponent().path))
-    precondition(unpatched.contains("grammar/language: null") && !unpatched.contains("lm_rerank"), unpatched)
+    let status = root.appendingPathComponent(LanguageModel.statusPath)
+    for form in LanguageModel.Form.allCases {
+      let modelStage = home.appendingPathComponent("model-stage-" + form.rawValue)
+      try fm.createDirectory(at: modelStage, withIntermediateDirectories: true)
+      try sparse(status, 20)
+      var withModel = WanxiangInstall(root: root, stage: modelStage)
+      for file in LanguageModel.files(form) {
+        let source = modelStage.appendingPathComponent(UUID().uuidString)
+        try sparse(source, file.size)
+        withModel.files[file.path] = source
+      }
+      withModel.modelForm = form
+      var modelUndo = WanxiangInstall.Rollback()
+      _ = try withModel.commit(&modelUndo, manager: manager)
+      let patched = try String(contentsOf: schema, encoding: .utf8)
+      precondition(LanguageModel.installed(at: root) == [form] && !fm.fileExists(atPath: status.path))
+      precondition(patched.contains("grammar/language: null"))
+      precondition(patched.contains("'engine/filters/@before 00': lm_rerank_filter") == LanguageModel.available)
+      precondition(patched.contains("lm_rerank/model: lm_rerank/gpt2.gguf") == LanguageModel.available)
+      if form == .neuralEngine {
+        try sparse(root.appendingPathComponent(LanguageModel.gguf.path), LanguageModel.gguf.size)
+        try sparse(status, 20)
+        precondition(LanguageModel.installed(at: root) == [.neuralEngine, .cpu])
+        try WanxiangInstall.removeModel(except: .neuralEngine, at: root)
+        precondition(LanguageModel.installed(at: root) == [.neuralEngine] && fm.fileExists(atPath: status.path))
+      }
+      try sparse(status, 20)
+      try WanxiangInstall.removeBoost(at: root)
+      let unpatched = try String(contentsOf: schema, encoding: .utf8)
+      precondition(LanguageModel.installed(at: root).isEmpty && !fm.fileExists(atPath: root.appendingPathComponent("lm_rerank").path))
+      precondition(unpatched.contains("grammar/language: null") && !unpatched.contains("lm_rerank"), unpatched)
+    }
+    let elsewhere = home.appendingPathComponent("model-elsewhere")
+    try sparse(elsewhere.appendingPathComponent("gpt2.gguf"), 4)
+    try fm.createSymbolicLink(at: root.appendingPathComponent("lm_rerank"), withDestinationURL: elsewhere)
+    try WanxiangInstall.removeBoost(at: root)
+    precondition(fm.fileExists(atPath: elsewhere.appendingPathComponent("gpt2.gguf").path))
+    try fm.removeItem(at: root.appendingPathComponent("lm_rerank"))
+    // What the plugin says about the model: these lines and nothing else.
+    let statuses: [(String, LanguageModel.Status?)] = [
+      ("running neural-engine\n", LanguageModel.Status(form: .neuralEngine, reason: nil, detail: "")),
+      ("running cpu", LanguageModel.Status(form: .cpu, reason: nil, detail: "")),
+      ("failed neural-engine unsupported\nCore ML: no Neural Engine\n", LanguageModel.Status(form: .neuralEngine, reason: .unsupported, detail: "Core ML: no Neural Engine")),
+      ("failed neural-engine damaged\n", LanguageModel.Status(form: .neuralEngine, reason: .damaged, detail: "")),
+      ("failed cpu damaged", LanguageModel.Status(form: .cpu, reason: .damaged, detail: "")),
+      ("failed none missing", LanguageModel.Status(form: nil, reason: .missing, detail: "")),
+      ("failed cpu unsupported", nil), ("failed none damaged", nil), ("failed cpu missing", nil),
+      ("running gpu", nil), ("running", nil), ("", nil), ("ok cpu", nil), ("running cpu now", nil),
+    ]
+    for (text, expected) in statuses { precondition(LanguageModel.Status.parse(text) == expected, text) }
+    precondition(LanguageModel.Status.parse("running cpu")!.running && !LanguageModel.Status.parse("failed cpu damaged")!.running)
+    // The download plan: Core ML's form where there is a Neural Engine, unless the CPU's was asked for.
+    for engine in [false, true] {
+      for cpu in [false, true] {
+        let form = LanguageModel.wanted(neuralEngine: engine, cpuChosen: cpu)
+        precondition(form == (!LanguageModel.available ? nil : engine && !cpu ? .neuralEngine : .cpu))
+      }
+    }
+    precondition(LanguageModel.downloadSize(.neuralEngine) == 132_437_208 && LanguageModel.downloadSize(.cpu) == 116_198_144)
     // Re-enabling grammar semantically strips edited null patches while preserving custom grammar models.
     let editedNull = "patch:\n  grammar/language: null   # user note\n"
     let strippedNull = try PinyinScheme.configuringGrammar(in: editedNull, installed: true)

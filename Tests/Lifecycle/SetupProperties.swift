@@ -643,6 +643,8 @@ enum SetupProperties {
       let root = home.appendingPathComponent("grammar-after-typing-\(cancel)")
       let offline = WanxiangUpdateManager.OfflineUpdates()
       offline.enabled = false
+      // One form of the model: Core ML's archive with a Neural Engine, the gguf without one.
+      offline.neuralEngine = !cancel
       let manager = WanxiangUpdateManager(root: root, offline: offline)
       await manager.useScheme(.wanxiang, includeGrammar: true)?.value
       var downloads = 0
@@ -658,13 +660,88 @@ enum SetupProperties {
       precondition(restored.pendingGrammar == !cancel)
       offline.download = { _ in downloads += 1 }
       await restored.resumeSetup()?.value
-      // On Apple silicon, 长句增强 is the grammar and the language model.
-      let files = WanxiangInstall.languageModel ? 2 : 1
+      // 长句增强 is one file, on Apple silicon only.
+      let files = LanguageModel.available ? 1 : 0
       precondition(downloads == (cancel ? 1 : 1 + files) && !restored.pendingGrammar)
       precondition(!WanxiangUpdateManager(root: root, offline: offline).pendingGrammar)
+      precondition(Set(offline.kept) == (LanguageModel.available ? [cancel ? "gpt2.gguf" : "gpt2-ane-v1.zip"] : []), "\(offline.kept)")
     }
+    try await boostAfterUpdate(home)
     print("Setup: cancellation failures visible, grammar retry independent of the scheme")
   }
+  /// From 2.0: the grammar Momonga installed goes at the first start, off in 万象's patch first, and
+  /// 长句增强 stays on asking for the model this Mac wants, in its row and the update list, without
+  /// downloading by itself. A grammar Momonga didn't install stays. Then the plugin's word decides
+  /// what the row offers, and the CPU's form downloads only when asked for.
+  private static func boostAfterUpdate(_ home: URL) async throws {
+    let fm = FileManager.default
+    func sparse(_ url: URL, _ size: Int64) throws {
+      try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      precondition(fm.createFile(atPath: url.path, contents: nil))
+      let handle = try FileHandle(forWritingTo: url)
+      try handle.truncate(atOffset: UInt64(size))
+      try handle.close()
+    }
+    for engine in [true, false] {
+      let root = home.appendingPathComponent("boost-after-update-\(engine)")
+      try fm.createDirectory(at: root, withIntermediateDirectories: true)
+      let gram = root.appendingPathComponent(WanxiangInstall.grammarName)
+      let custom = root.appendingPathComponent("wanxiang.custom.yaml")
+      try Data("grammar".utf8).write(to: gram)
+      try Data("patch:\n  switches/@3/reset: 0\n".utf8).write(to: custom)
+      // As 2.0 left it: Momonga installed the grammar.
+      try Data(#"{"grammarAssetUpdatedAt": 0}"#.utf8).write(to: root.appendingPathComponent("meta.json"))
+      let offline = WanxiangUpdateManager.OfflineUpdates()
+      offline.neuralEngine = engine
+      var downloads = 0
+      offline.download = { _ in downloads += 1 }
+      let manager = WanxiangUpdateManager(root: root, offline: offline)
+      precondition(!manager.boostOn && !manager.availableUpdateKinds.contains(.wanxiangGrammar))
+      await manager.retireOldGrammar()
+      let patch = try String(contentsOf: custom, encoding: .utf8)
+      precondition(!fm.fileExists(atPath: gram.path) && patch.contains("grammar/language: null") && patch.contains("switches/@3/reset: 0"))
+      let wanted: LanguageModel.Form? = LanguageModel.available ? engine ? .neuralEngine : .cpu : nil
+      for state in [manager, WanxiangUpdateManager(root: root, offline: offline)] {
+        precondition(state.boostOn == LanguageModel.available && state.boostWanted == LanguageModel.available)
+        precondition(state.wantedForm == wanted && state.modelUpdate == wanted)
+        precondition(state.availableUpdateKinds.contains(.wanxiangGrammar) == LanguageModel.available)
+        precondition(state.modelUpdateBytes == wanted.map(LanguageModel.downloadSize) ?? 0)
+      }
+      // Once only: a grammar there now isn't one Momonga knows it installed.
+      try Data("grammar".utf8).write(to: gram)
+      await WanxiangUpdateManager(root: root, offline: offline).retireOldGrammar()
+      precondition(fm.fileExists(atPath: gram.path) && downloads == 0 && offline.kept.isEmpty)
+      manager.forgetBoost()
+      precondition(!manager.boostOn && manager.modelUpdate == nil && !manager.availableUpdateKinds.contains(.wanxiangGrammar))
+      precondition(!WanxiangUpdateManager(root: root, offline: offline).boostWanted)
+    }
+    guard LanguageModel.available else { return }
+    let root = home.appendingPathComponent("boost-status")
+    for file in LanguageModel.neuralEngineFiles { try sparse(root.appendingPathComponent(file.path), file.size) }
+    let offline = WanxiangUpdateManager.OfflineUpdates()
+    let manager = WanxiangUpdateManager(root: root, offline: offline)
+    manager.refreshLanguageModel()
+    precondition(manager.modelForms == [.neuralEngine] && manager.boostOn && manager.modelUpdate == nil && !manager.neuralEngineUnsupported)
+    let status = root.appendingPathComponent(LanguageModel.statusPath)
+    try Data("running neural-engine\n".utf8).write(to: status)
+    manager.refreshLanguageModel()
+    precondition(manager.modelStatus?.running == true && manager.modelUpdate == nil)
+    // Damaged: the same form again, in the row and the update list.
+    try Data("failed neural-engine damaged\n".utf8).write(to: status)
+    manager.refreshLanguageModel()
+    precondition(manager.modelUpdate == .neuralEngine && manager.availableUpdateKinds.contains(.wanxiangGrammar))
+    // Can't run on the Neural Engine: the CPU's form is offered, never fetched by itself.
+    try Data("failed neural-engine unsupported\nno Neural Engine in Core ML's devices\n".utf8).write(to: status)
+    manager.refreshLanguageModel()
+    precondition(manager.neuralEngineUnsupported && manager.modelUpdate == nil && offline.kept.isEmpty)
+    await manager.useCPUModel()?.value
+    precondition(offline.kept == ["gpt2.gguf"] && manager.wantedForm == .cpu && !manager.neuralEngineUnsupported)
+    precondition(WanxiangUpdateManager(root: root, offline: offline).cpuChosen)
+    manager.forgetBoost()
+    precondition(manager.wantedForm == .neuralEngine && !WanxiangUpdateManager(root: root, offline: offline).cpuChosen)
+    print("长句增强: 2.0's grammar retired once, one form of the model, the plugin's status")
+  }
+
   /// V2-203-2: deleted and installed again, 小飞鼠 was "enabled" by macOS's old record and missing
   /// from the input menu. Setup now waits until the user removed that record, then asks macOS.
   private static func leftoverRecord() async {
@@ -799,12 +876,14 @@ enum SetupProperties {
   private static func componentChecks(_ home: URL) async throws {
     let root = home.appendingPathComponent("partial-checks")
     // V2-T6-2: the app release is always checked. A cleared custom source used to skip it.
-    let sources: [CloudUpdateKind] = [.momongaApp, .wanxiangSchema, .wanxiangDicts, .wanxiangGrammar]
+    // 长句增强's files are pinned, so there's nothing to check for them.
+    let sources: [CloudUpdateKind] = [.momongaApp, .wanxiangSchema, .wanxiangDicts]
     let events = WanxiangUpdateManager.OfflineUpdates()
     let manager = WanxiangUpdateManager(root: root, offline: events)
     await manager.checkAll()
     precondition(manager.lastCheckedAt != nil && manager.checkError == nil && manager.remoteMomongaRelease != nil)
-    for mask in 1..<16 {
+    precondition(manager.lastSuccess(for: .wanxiangGrammar) == nil)
+    for mask in 1..<8 {
       let previous = manager.lastCheckedAt
       let dates = sources.map(manager.lastSuccess)
       events.failedChecks = Set(sources.enumerated().compactMap { (mask & (1 << $0.offset)) != 0 ? $0.element : nil })
