@@ -11,6 +11,7 @@ enum ProviderTests {
     await verifyChoicesStayPut()
     try await verifyAuditFixes()
     try verifyModelNames()
+    verifyPolishFailures()
     verifyCatalog()
     try await verifyDashScope()
     verifyReadiness()
@@ -94,6 +95,106 @@ enum ProviderTests {
     // Not checked: the pages need JavaScript and the model list needs a key.
     ("siliconflow", "FunAudioLLM/SenseVoiceSmall", "unchecked", "https://docs.siliconflow.cn/cn/api-reference/audio/create-audio-transcriptions"),
   ]
+
+  /// V2.1-PN-2: a failed polish names its cause from the reply's status and code, never from the
+  /// service's text. Codes from each service's error reference, read 2026-12-24:
+  /// OpenAI platform.openai.com/docs/guides/error-codes; DeepSeek api-docs.deepseek.com/quick_start/error_codes;
+  /// 阿里云百炼 help.aliyun.com/zh/model-studio/error-code; 火山方舟 volcengine.com/docs/82379/1299023;
+  /// Gemini ai.google.dev/gemini-api/docs/api-errors and /troubleshooting; OpenRouter openrouter.ai/docs/api-reference/errors.
+  static func verifyPolishFailures() {
+    func error(_ fields: String) -> String { #"{"error":{"message":"Secret sk-abc123 https://x.test/very/long","# + fields + "}}" }
+    let cases: [(String, Int, String, PolishFailure)] = [
+      // DeepSeek: the status alone.
+      ("deepseek", 401, error(#""type":"authentication_error","code":"invalid_request_error""#), .invalidKey),
+      ("deepseek", 402, error(#""type":"unknown_error","code":"invalid_request_error""#), .noBalance),
+      ("deepseek", 429, error(#""type":"rate_limit_error""#), .rateLimited),
+      ("deepseek", 503, error(#""type":"server_error""#), .serverError),
+      ("deepseek", 400, error(#""type":"invalid_request_error""#), .other(400)),
+      ("deepseek", 422, error(#""type":"invalid_request_error""#), .other(422)),
+      // OpenAI: billing codes come with 429.
+      ("openai", 401, error(#""type":"invalid_request_error","code":"invalid_api_key""#), .invalidKey),
+      ("openai", 429, error(#""type":"insufficient_quota","code":"credit_balance_exhausted""#), .noBalance),
+      ("openai", 429, error(#""type":"insufficient_quota","code":"project_spend_limit_exceeded""#), .noBalance),
+      ("openai", 429, error(#""type":"rate_limit_error","code":"slow_down""#), .rateLimited),
+      ("openai", 404, error(#""type":"invalid_request_error","code":"model_not_found""#), .noModel),
+      ("openai", 403, error(#""type":"request_forbidden","code":"unsupported_country_region_territory""#), .forbidden),
+      ("openai", 500, error(#""type":"server_error""#), .serverError),
+      // 阿里云百炼: arrears come as 400, the free tier as 403.
+      ("dashscope", 401, error(#""type":"invalid_request_error","code":"invalid_api_key""#), .invalidKey),
+      ("dashscope", 401, #"{"code":"InvalidApiKey","message":"Invalid API-key provided."}"#, .invalidKey),
+      ("dashscope", 400, error(#""type":"Arrearage","code":"Arrearage""#), .noBalance),
+      ("dashscope", 403, #"{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted."}"#, .noBalance),
+      ("dashscope", 429, error(#""type":"insufficient_quota","code":"insufficient_quota""#), .noBalance),
+      ("dashscope", 429, #"{"code":"Throttling.AllocationQuota","message":"Allocated quota exceeded"}"#, .noBalance),
+      ("dashscope", 429, #"{"code":"Throttling.RateQuota","message":"Requests rate limit exceeded"}"#, .rateLimited),
+      ("dashscope", 404, error(#""type":"invalid_request_error","code":"model_not_found""#), .noModel),
+      ("dashscope", 403, error(#""type":"AccessDenied","code":"AccessDenied""#), .forbidden),
+      // 火山方舟: arrears as 403, usage limits and free trials as 429, overload is not the person's rate.
+      ("volc_ark", 401, error(#""type":"Unauthorized","code":"AuthenticationError""#), .invalidKey),
+      ("volc_ark", 401, error(#""type":"Unauthorized","code":"InvalidAccountStatus""#), .forbidden),
+      ("volc_ark", 403, error(#""type":"Forbidden","code":"AccountOverdueError""#), .noBalance),
+      ("volc_ark", 429, error(#""type":"TooManyRequests","code":"SetLimitExceeded""#), .noBalance),
+      ("volc_ark", 429, error(#""type":"TooManyRequests","code":"QuotaExceeded""#), .noBalance),
+      ("volc_ark", 429, error(#""type":"TooManyRequests","code":"AccountQuotaExceeded""#), .noBalance),
+      ("volc_ark", 429, error(#""type":"TooManyRequests","code":"RateLimitExceeded.EndpointRPMExceeded""#), .rateLimited),
+      ("volc_ark", 429, error(#""type":"TooManyRequests","code":"ServerOverloaded""#), .serverError),
+      ("volc_ark", 404, error(#""type":"NotFound","code":"ModelNotOpen""#), .noModel),
+      ("volc_ark", 404, error(#""type":"NotFound","code":"InvalidEndpointOrModel.NotFound""#), .noModel),
+      ("volc_ark", 404, error(#""type":"NotFound","code":"PathNotFound""#), .other(404)),
+      ("volc_ark", 403, error(#""type":"Forbidden","code":"AccessDenied""#), .forbidden),
+      // Gemini wraps the error in a list and puts the number in `code`.
+      ("gemini", 429, #"[{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}]"#, .rateLimited),
+      ("gemini", 403, #"[{"error":{"code":403,"message":"Your project has been denied access","status":"PERMISSION_DENIED"}}]"#, .forbidden),
+      ("gemini", 404, #"[{"error":{"code":404,"message":"models/x is not found","status":"NOT_FOUND"}}]"#, .noModel),
+      ("gemini", 402, error(#""code":"payment_required""#), .noBalance),
+      ("gemini", 429, error(#""code":"quota_exceeded""#), .noBalance),
+      // OpenRouter
+      ("openrouter", 401, error(#""code":401"#), .invalidKey),
+      ("openrouter", 402, error(#""code":402"#), .noBalance),
+      ("openrouter", 403, error(#""code":403,"metadata":{"error_type":"content_policy_violation"}"#), .forbidden),
+      ("openrouter", 429, error(#""code":429"#), .rateLimited),
+      ("openrouter", 502, error(#""code":502"#), .serverError),
+      ("openrouter", 503, error(#""code":503,"metadata":{"error_type":"provider_overloaded"}"#), .serverError),
+      // A wrong address answers with a web page.
+      ("custom", 404, "<html><body>Not Found</body></html>", .other(404)),
+      ("custom", 405, "", .other(405)),
+    ]
+    for (service, status, body, expected) in cases {
+      let got = PolishFailure.http(status, body: Data(body.utf8))
+      precondition(got == expected, "\(service) \(status) \(body): \(got)")
+    }
+    let transport: [(Error, PolishFailure)] = [
+      (URLError(.notConnectedToInternet), .offline), (URLError(.dataNotAllowed), .offline),
+      (URLError(.cannotFindHost), .cannotConnect), (URLError(.cannotConnectToHost), .cannotConnect),
+      (URLError(.secureConnectionFailed), .cannotConnect), (URLError(.serverCertificateUntrusted), .cannotConnect),
+      (URLError(.timedOut), .timeout), (URLError(.networkConnectionLost), .other(nil)),
+      (NSError(domain: "x", code: 1), .other(nil)),
+    ]
+    for (error, expected) in transport {
+      precondition(PolishFailure.transport(error) == expected, "\(error): \(PolishFailure.transport(error))")
+    }
+    // Every line, with every service's name, fits one row of the notice pill, and nothing the
+    // service sent can reach it.
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      for line in PolishFailure.everyLine {
+        precondition(PolishFailure.width(line) <= HUDMetrics.maxPillWidth - 24, "Too wide: \(line) \(PolishFailure.width(line))")
+        precondition(!line.contains("sk-") && !line.contains("http") && !line.contains("Secret"), line)
+        precondition(line.hasSuffix(L("，已填入原文", " Original text inserted.")), line)
+        // No space between Chinese words, nor doubled.
+        precondition(!line.contains("  ") && line.range(of: #"\p{Han} \p{Han}"#, options: .regularExpression) == nil, line)
+      }
+    }
+    L10n.shared.apply(preference: .system)
+    precondition(PolishFailure.rateLimited.line(service: "Apple 智能") == L("Apple 智能请求过于频繁，已填入原文",
+                                                                            "Too many requests to Apple 智能. Original text inserted."))
+    precondition(PolishFailure.noKey.line(service: "通义千问") == L("未设置通义千问 API Key，已填入原文",
+                                                                 "通义千问 API key is not set. Original text inserted."))
+    precondition(PolishFailure.cannotConnect.line(service: "DeepSeek") == L("无法连接 DeepSeek，已填入原文",
+                                                                         "Can't connect to DeepSeek. Original text inserted."))
+    precondition(PolishFailure.noBalance.line(service: "DeepSeek") == L("DeepSeek 账户余额或额度不足，已填入原文",
+                                                                         "Insufficient DeepSeek balance or quota. Original text inserted."))
+  }
 
   static func verifyModelNames() throws {
     let defaults: [String: String] = [
