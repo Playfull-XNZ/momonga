@@ -368,7 +368,7 @@ enum Properties {
     let backup = home.appendingPathComponent("legacy.zip")
     try fm.createDirectory(at: fixture.appendingPathComponent("app"), withIntermediateDirectories: true)
     try legacy.write(to: fixture.appendingPathComponent("app/CandidateAppearance.json"))
-    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", fixture.path, backup.path])
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", fixture.path, backup.path])
 
     var next = original
     for mode in CandidateAppearance.Mode.allCases {
