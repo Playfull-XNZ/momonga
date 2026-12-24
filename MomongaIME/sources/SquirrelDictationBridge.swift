@@ -9,6 +9,24 @@ final class SquirrelDictationBridge {
   private static let listenerRetryDelays: [TimeInterval] = [0.1, 0.25, 0.5, 1.0, 2.0]
   private typealias Reply = (IMKReply) -> Void
 
+  /// Reaching the field after selecting 小飞鼠 from another input source. macOS either activates
+  /// us within milliseconds or not at all for that selection (measured on macOS 27: median 3.6 ms,
+  /// 95% within 6.7 ms, the longest 159 ms, the first after an app restart; nothing came later), so
+  /// several short tries replace one long wait: without an activation the person's source is
+  /// selected again and, after a short gap, 小飞鼠. Four tries take at most 4 × 250 + 3 × 40 ms,
+  /// less than the two 700 ms waits they replace.
+  enum SelectionTries {
+    static let wait: TimeInterval = 0.25
+    static let gap: TimeInterval = 0.04
+    static let shipped = 4
+    #if IMK_BRIDGE_TESTS
+    // Most tests force the single timer; tries tests set `shipped`.
+    static var count = 1
+    #else
+    static let count = shipped
+    #endif
+  }
+
   /// The main queue owns the previous input source and bound client identity.
   private final class Session {
     let request: IMKRequest
@@ -61,6 +79,11 @@ final class SquirrelDictationBridge {
     var focusLost: Bool { focusLostDetail != nil }
     var expectedSource: String { ownedSource ?? initialSource }
     var expiry: DispatchWorkItem?
+    /// The selection try under way (0 before any) and whether its gap, with the person's source
+    /// selected again, is running.
+    var selectionTry = 0
+    var selectionGap = false
+    var selectionStarted: TimeInterval = 0
     var pendingReply: Reply?
     var deferredCommit: (() -> Void)?
 
@@ -1004,6 +1027,15 @@ final class SquirrelDictationBridge {
     }
 
     // Selecting a source is necessary only when starting from another IME.
+    s.selectionTry = 0
+    selectionTry(s, request, socket, reply)
+  }
+
+  /// One try: select 小飞鼠 and wait up to `SelectionTries.wait` for its activation.
+  private func selectionTry(_ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply) {
+    s.selectionTry += 1
+    s.selectionGap = false
+    s.selectionStarted = ProcessInfo.processInfo.systemUptime
     // Register the wait first: TIS can deliver activateServer synchronously.
     s.clearBinding()
     waitForClient(s, request, socket, reply, reason: .selecting)
@@ -1012,6 +1044,29 @@ final class SquirrelDictationBridge {
     if selectBestMomongaInputSource(preferred: s.previousSource, borrowingFor: s) != noErr,
        session === s {
       s.ownedSource = nil
+      s.selectionTry = SelectionTries.count
+      completeActivation(nil)
+    }
+  }
+
+  /// Between tries the person's source is selected again for `SelectionTries.gap`. An activation
+  /// that still comes, then, is taken like any other and ends the tries.
+  private func selectionGap(_ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply) {
+    guard let owned = s.ownedSource, currentInputSourceID() == owned,
+          !s.previousSource.isEmpty, !s.previousSource.hasPrefix(Self.momongaPrefix),
+          s.previousSource == s.initialSource else {
+      s.selectionTry = SelectionTries.count
+      completeActivation(nil)
+      return
+    }
+    s.selectionGap = true
+    waitForClient(s, request, socket, reply, reason: .selecting, duration: SelectionTries.gap)
+    guard session === s, activationCallback != nil else { return }
+    // The person's source is expected now, so its change notification is ours.
+    s.ownedSource = nil
+    extendTransitionGrace()
+    if selectInputSource(id: s.previousSource) != noErr, session === s {
+      s.selectionTry = SelectionTries.count
       completeActivation(nil)
     }
   }
@@ -1101,12 +1156,13 @@ final class SquirrelDictationBridge {
   private enum WaitReason { case selecting, missing, editable }
 
   private func waitForClient(
-    _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply, reason: WaitReason
+    _ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply, reason: WaitReason,
+    duration wanted: TimeInterval? = nil
   ) {
     guard canContinue(s, request, socket, reply) else { return }
     let rejected = reason == .editable ? s.clientID : nil
     let remaining = request.deadline - ProcessInfo.processInfo.systemUptime
-    let duration = min(reason == .selecting ? 0.70 : 0.18, remaining - 0.05)
+    let duration = min(wanted ?? (reason == .selecting ? SelectionTries.wait : 0.18), remaining - 0.05)
     guard duration > 0 else {
       failAcquire(s, reason: "non_editable", detail: "activation_deadline", reply: reply)
       return
@@ -1134,9 +1190,11 @@ final class SquirrelDictationBridge {
         return
       }
       var live = activated
+      // Only the last selection try may end without an activation of its own.
+      let lastTry = reason != .selecting || (!s.selectionGap && s.selectionTry >= SelectionTries.count)
       // An app can keep its current editor across a layout switch. Never
       // revive a deactivated proxy or infer focus from a cached range.
-      if live == nil, let existing, let existingID, s.ownedSource == source,
+      if live == nil, lastTry, let existing, let existingID, s.ownedSource == source,
          existing === self.activeController, existing.dictationClientIdentity == existingID,
          self.lastActivationUptime == activation, s.history == .none,
          s.isTargetEditor(existing.cachedClientBundleID ?? ""),
@@ -1154,6 +1212,16 @@ final class SquirrelDictationBridge {
       }
       if live == nil && reason == .editable { live = self.activeController }
       guard self.canContinue(s, request, socket, reply) else { return }
+      if reason == .selecting, s.selectionTry > 0 {
+        let ms = String(format: "%.1f ms", (ProcessInfo.processInfo.systemUptime - s.selectionStarted) * 1000)
+        DeveloperLog.log("bridge", "selection try \(s.selectionTry)\(s.selectionGap ? " gap" : ""): "
+                         + (live == nil ? "no activation" : "activation within \(ms)"))
+      }
+      if live == nil, !lastTry {
+        if s.selectionGap { self.selectionTry(s, request, socket, reply) }
+        else { self.selectionGap(s, request, socket, reply) }
+        return
+      }
       guard let live else {
         // Preparation owns the source, not an editor. Until an editor arrives
         // the HUD owns the preview. Only a confirmed commit reports delivery.
@@ -1166,7 +1234,9 @@ final class SquirrelDictationBridge {
         // Another client holding this input method is a change of target, not a missing editor.
         let lost = s.history == .established || self.activeController?.hasActiveClient == true
         let failure = reason == .editable ? "non_editable" : lost ? "focus_changed" : "no_client"
-        self.failAcquire(s, reason: failure, detail: "activation_timeout", reply: reply)
+        // After several tries the companion does not try again itself.
+        let detail = reason == .selecting && s.selectionTry > 1 ? "activation_tries" : "activation_timeout"
+        self.failAcquire(s, reason: failure, detail: detail, reply: reply)
         return
       }
       self.finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)

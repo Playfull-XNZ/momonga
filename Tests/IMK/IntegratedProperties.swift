@@ -1117,6 +1117,166 @@ extension SquirrelDictationBridge {
     // Starting from ABC with switching back off, 小飞鼠 stays selected however the
     // session ends: inserted, no field, cancelled or too short, timed out. The
     // person's own switch wins either way. The next dictation starts on 小飞鼠.
+    // From another input source macOS activates 小飞鼠 within milliseconds of the selection or not
+    // at all, so the bridge tries several times, with the shipped numbers: 小飞鼠, the person's source
+    // again for a short gap, 小飞鼠 again. One insert at most, into the field of the dictation, and the
+    // person's source is right afterwards whatever happened.
+    do {
+      SelectionTries.count = SelectionTries.shipped
+      defer { SelectionTries.count = 1 }
+      enum Arrival: Equatable {
+        case onTry(Int, TimeInterval), never, inGap(TimeInterval), held
+      }
+      enum Break: CaseIterable { case sourceChanged, leftApp, secure, cancelled, newer }
+      let wetype = "com.tencent.inputmethod.wetype.pinyin", scim = "com.apple.inputmethod.SCIM.ITABC"
+      var arrivals: [Arrival] = [.never, .held, .onTry(1, 0.159)]
+      for k in 1...4 { arrivals.append(.onTry(k, 0.005)) }
+      for offset in [0, 0.005, 0.039] { arrivals.append(.inGap(offset)) }
+      // 300 ms is after the first try: its late activation must not write a second time.
+      arrivals.append(.onTry(1, 0.300))
+      var cases: [(Arrival?, (Break, Bool)?)] = arrivals.map { ($0, nil) }
+      for b in Break.allCases { cases += [(nil, (b, true)), (nil, (b, false))] }
+      for from in [Self.abcID, wetype, scim] {
+        for back in [false, true] {
+          for (arrival, interruption) in cases {
+            if from != Self.abcID, arrival != .never, arrival != .onTry(3, 0.005),
+               interruption?.0 != .sourceChanged { continue }
+            reset()
+            let host = "test.editor"
+            let label = "\(from) back \(back) \(String(describing: arrival)) \(String(describing: interruption))"
+            IMKTestEnvironment.target = (101, host)
+            IMKTestEnvironment.currentSource = from
+            let field = IMKTextInput()
+            field.bundle = host
+            field.selection = NSRange(location: 4, length: 0)
+            field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+            field.advanceOnInsert = true
+            let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+            defer { ctrl.deactivateServer(field) }
+            // Under another source no controller of ours holds a client, except for the old-client
+            // ending: an editor that kept its client across the layout switch.
+            bridge.activeController?.deactivateServer(nil)
+            if arrival == .held { ctrl.activateServer(field) }
+            let id = UUID()
+            let prep = send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchBack: back))
+            precondition(prep.ok && IMKTestEnvironment.currentSource == from, label)
+            var switches = [String](), selections = 0, returns = 0
+            var newer = [IMKReply]()
+            func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+              if delay == 0 { work(); return }
+              RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in work() }, forMode: .common)
+            }
+            func interrupt(_ b: Break) {
+              switch b {
+              case .sourceChanged:
+                IMKTestEnvironment.currentSource = "test.user"
+                bridge.inputSourceDidChange()
+              case .leftApp:
+                IMKTestEnvironment.target = (102, "test.other")
+                bridge.testAppDidActivate(pid: 102, bundle: "test.other")
+              case .secure: IMKTestEnvironment.secure = true
+              case .cancelled: _ = send(IMKRequest(operation: .restore, session: id))
+              case .newer:
+                bridge.testInjectRequest(IMKRequest(operation: .prepare, session: UUID(), pid: 101, bundle: host,
+                                                    switchBack: back), socket: socket) { newer.append($0) }
+              }
+            }
+            IMKTestEnvironment.onSelectSource = { source in
+              switches.append(source)
+              if source.hasPrefix(Self.momongaPrefix) {
+                selections += 1
+                if case .onTry(selections, let delay)? = arrival { later(delay) { ctrl.activateServer(field) } }
+                if case let (b, false)? = interruption, selections == 2 { later(0.010) { interrupt(b) } }
+              } else if source == from {
+                returns += 1
+                guard returns == 1 else { return }
+                if case .inGap(let offset)? = arrival { later(offset) { ctrl.activateServer(field) } }
+                if case let (b, true)? = interruption { later(0.010) { interrupt(b) } }
+              }
+            }
+            defer { IMKTestEnvironment.onSelectSource = nil }
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            // A late activation still gets its chance to write a second time.
+            let settle = Date().addingTimeInterval(0.4)
+            while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            precondition(bridge.session == nil || interruption?.0 == .newer, label)
+            let m = Self.squirrelHansID
+            let writes = arrival != nil && arrival != .never
+            precondition(field.inserts == (writes ? ["固定短句"] : []), "\(label): \(field.inserts) \(result)")
+            precondition(result.ok == writes, "\(label): \(result)")
+            // The tries before the one that wrote, each followed by the person's source again.
+            let tries: Int
+            switch arrival {
+            case .onTry(let k, let delay)?: tries = delay < SelectionTries.wait ? k : 2
+            case .inGap?: tries = 1
+            case .held?, .never?: tries = SelectionTries.shipped
+            case nil: tries = 2
+            }
+            var expected = Array(repeating: [m, from], count: tries - 1).flatMap { $0 } + [m]
+            if case .inGap? = arrival { expected.append(from) }
+            if case (_, true)? = interruption { expected = [m, from] }
+            // Ended on 小飞鼠: the person's source returns only with 切回 on, as after one try.
+            if expected.last == m, back, interruption?.0 != .sourceChanged, interruption?.0 != .newer {
+              expected.append(from)
+            }
+            // 1 ms before the gap ends, the activation and the end of the gap race: it is taken in the
+            // gap, or by the next try right after. Written once either way.
+            if case .inGap(let offset)? = arrival, offset > SelectionTries.gap - 0.005, switches != expected {
+              expected = [m, from, m] + (back ? [from] : [])
+            }
+            precondition(switches == expected, "\(label): \(switches)")
+            let finalSource = interruption?.0 == .sourceChanged ? "test.user" : expected.last!
+            precondition(IMKTestEnvironment.currentSource == finalSource,
+                         "\(label): ended on \(IMKTestEnvironment.currentSource)")
+            precondition(result.ok || interruption != nil || result.previousInputSource == from, "\(label): \(result)")
+            if arrival == .never {
+              precondition(result.reason == "no_client" && result.reasonDetail == "activation_tries", "\(label): \(result)")
+              // Four 250 ms tries and three 40 ms gaps, less than the two 700 ms waits before.
+              precondition(elapsed > 1.0 && elapsed < 1.4, "\(label): \(elapsed) s")
+            }
+            if let b = interruption?.0 {
+              precondition(!result.ok && result.reasonDetail != "activation_tries", "\(label): \(result)")
+              if b == .newer { precondition(newer.count <= 1) }
+            }
+            if let s = bridge.session { bridge.end(s) }
+          }
+        }
+      }
+      // Live text first: its tries end without an editor and the prepare reports the source. The
+      // final text comes after them (the companion waits for the prepare) and, with 小飞鼠 selected,
+      // waits for the field as before: never a second series beside the first.
+      for back in [false, true] {
+        reset()
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.abcID
+        let field = IMKTextInput()
+        field.bundle = host
+        field.selection = NSRange(location: 4, length: 0)
+        field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+        field.advanceOnInsert = true
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        defer { ctrl.deactivateServer(field) }
+        var switches = [String]()
+        IMKTestEnvironment.onSelectSource = { switches.append($0) }
+        defer { IMKTestEnvironment.onSelectSource = nil }
+        let id = UUID()
+        let prep = exchange(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host,
+                                       switchNow: true, switchBack: back)) {}
+        let m = Self.squirrelHansID
+        let series = Array(repeating: [m, Self.abcID], count: 3).flatMap { $0 } + [m]
+        precondition(prep.ok && prep.previousInputSource == Self.abcID, "\(prep)")
+        precondition(switches == series && IMKTestEnvironment.currentSource == m, "\(switches)")
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {
+          ctrl.activateServer(field)
+        }
+        precondition(result.ok && field.inserts == ["固定短句"], "\(result)")
+        precondition(switches == series + (back ? [Self.abcID] : []), "live text, back \(back): \(switches)")
+        precondition(IMKTestEnvironment.currentSource == (back ? Self.abcID : m))
+      }
+    }
     enum Finish: CaseIterable { case inserted, noField, cancelled, expired, manual }
     for back in [false, true] {
       for finish in Finish.allCases {

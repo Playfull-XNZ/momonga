@@ -1246,7 +1246,8 @@ final class DictationCoordinator: ObservableObject {
   /// doesn't. Another app in front, a secure field or leaving keep their own endings.
   static func noClientHint(reason: String, detail: String?) -> String? {
     let noField = reason == "no_client"
-      || (detail == "activation_timeout" && (reason == "non_editable" || reason == "focus_changed"))
+      || ((detail == "activation_timeout" || detail == "activation_tries")
+          && (reason == "non_editable" || reason == "focus_changed"))
     return noField ? noClientHint : nil
   }
 
@@ -1294,7 +1295,8 @@ final class DictationCoordinator: ObservableObject {
   }
 
   private static func isGuaranteedNonInsertedTransient(reason: String, detail: String?) -> Bool {
-    if reason == "no_client" { return true }
+    // The input method already tried several times; one more series would only double the wait.
+    if reason == "no_client" { return detail != "activation_tries" }
     if reason == "bridge_timeout", isSocketConnectFailure(detail) { return true }
     if reason == "focus_changed", detail == "session_unknown" { return true }
     return false
@@ -1439,7 +1441,8 @@ final class DictationCoordinator: ObservableObject {
     let cold = reason == "bridge_timeout" && isSocketConnectFailure(detail)
     switch phase {
     case .coldOnly: guard cold else { return nil }
-    case .beforeCommit: guard reason == "no_client" || reason == "bridge_timeout" else { return nil }
+    case .beforeCommit:
+      guard (reason == "no_client" && detail != "activation_tries") || reason == "bridge_timeout" else { return nil }
     case .afterCommit, .afterInlineCommit:
       // A lost preview can invalidate its session. A fresh prepare might target another field.
       if phase == .afterInlineCommit && reason == "focus_changed" { return nil }

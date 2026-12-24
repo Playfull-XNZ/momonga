@@ -1128,7 +1128,8 @@ enum AudioLifecycleTests {
     precondition(menuHint == L("在菜单栏再选一次小飞鼠，点回输入框，按「重新填入」。",
                                "Choose Momonga again in the menu-bar input menu, click the text field, then Retry Insert."))
     let failures: [(String, String?, Bool)] = [
-      ("no_client", "activation_timeout", true), ("no_client", nil, true),
+      ("no_client", "activation_timeout", true), ("no_client", nil, true), ("no_client", "activation_tries", true),
+      ("focus_changed", "activation_tries", true), ("non_editable", "activation_tries", true),
       ("focus_changed", "activation_timeout", true), ("non_editable", "activation_timeout", true),
       ("focus_changed", "client_changed", false), ("non_editable", "activation_deadline", false),
       ("insert_unconfirmed", "session_ended_after_write", false),
@@ -1725,7 +1726,9 @@ enum AudioLifecycleTests {
       ("focus_changed", "session_unknown", [.afterCommit]),
       ("focus_changed", "client_changed", []),
       ("insert_unconfirmed", "no_commit_evidence", []),
-      ("secure_input", nil, []), ("no_client", nil, [.beforeCommit, .afterCommit, .afterInlineCommit]), ("incomplete", nil, [])
+      ("secure_input", nil, []), ("no_client", nil, [.beforeCommit, .afterCommit, .afterInlineCommit]), ("incomplete", nil, []),
+      // The input method already made several tries.
+      ("no_client", "activation_tries", [])
     ]
     for phase in [Phase.coldOnly, .beforeCommit, .afterCommit, .afterInlineCommit] {
       for (reason, detail, allowed) in failures {
