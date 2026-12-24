@@ -10,6 +10,13 @@
 # MOMONGA_LM_CACHE: where the checked archives stay (default ~/Library/Caches/app.momonga.build).
 set -euo pipefail
 [[ $# -eq 2 ]] || { echo "Usage: $0 LIBRIME_DYLIB OUTPUT" >&2; exit 2; }
+# The SDK's headers go into the machine code: the macOS 27 SDK gives other bytes than 26.5, with
+# which the filter that ships was built and measured. So it is this SDK whatever SDKROOT says, and
+# no build without it. The same bytes also take the same compiler: the Command Line Tools' Apple
+# clang 21.0.0 (clang-2100.4.1.1).
+SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+[[ -d "$SDK" ]] || { echo "No macOS 26.5 SDK at $SDK: the language model filter is built with it only" >&2; exit 1; }
+export SDKROOT="$SDK"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE="${MOMONGA_LM_CACHE:-$HOME/Library/Caches/app.momonga.build}"
 mkdir -p "$CACHE"

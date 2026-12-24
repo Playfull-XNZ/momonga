@@ -275,8 +275,9 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
     # Memory: the second translator shares librime's dictionaries, so it adds little; 20 redeploys
     # after the long inputs add nothing. A process's footprint after its first long input is one of
     # two values about 17 MB apart (malloc's small blocks), with or without the second translator,
-    # and having malloc return its free pages first doesn't change that: each side is the lowest of
-    # five fresh processes, taken in turn.
+    # and having malloc return its free pages first doesn't change that. Five fresh processes a side,
+    # taken in turn: the check fails only when both the lowest and the highest are more than 10 MB
+    # up, since either alone also fails when one side's five all land on the other value.
     longs=()
     for input in "${inputs[@]}"; do (( ${#input} < 15 )) || longs+=("!$input"); done
     nones=() ones=()
@@ -289,16 +290,22 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
       ones+=("$(cut -f4 memory.txt)")
     done
     lowest() { printf '%s\n' "$@" | sort -n | head -1; }
+    highest() { printf '%s\n' "$@" | sort -n | tail -1; }
     none="$(lowest "${nones[@]}")" one="$(lowest "${ones[@]}")"
+    none_top="$(highest "${nones[@]}")" one_top="$(highest "${ones[@]}")"
     redeploys=()
     for _ in {1..20}; do redeploys+=('*' '!jintiantianqihenhao'); done
     copy memory with off
     rerank memory "$work/rerank" "${longs[@]}" "${redeploys[@]}" > memory.txt
     after=($(tail -20 memory.txt | cut -f4))
-    (( one - none <= 10 )) || { echo "The second translator took $none → $one MB (${nones[*]} / ${ones[*]})" >&2; exit 1; }
+    (( one - none <= 10 || one_top - none_top <= 10 )) || {
+      echo "The second translator took $none → $one MB at the lowest, $none_top → $one_top MB at the highest" \
+        "(${nones[*]} / ${ones[*]})" >&2
+      exit 1
+    }
     (( after[19] - after[0] <= 2 )) || { echo "Memory grew with redeploys: ${after[*]}" >&2; exit 1; }
-    echo "Memory: $none MB without the second translator, $one MB with it (lowest of ${nones[*]} / ${ones[*]});" \
-      "${after[0]} → ${after[19]} MB over 20 redeploys"
+    echo "Memory: ${none}–${none_top} MB without the second translator, ${one}–${one_top} MB with it" \
+      "(${nones[*]} / ${ones[*]}); ${after[0]} → ${after[19]} MB over 20 redeploys"
     for name in {model,plain}-{off,on} bare learning-{model,plain} own memory{,-none}; do rm -rf "$name-run" "$name.txt"; done
     rm moved-{off,on}.txt bare-off.txt
   )
