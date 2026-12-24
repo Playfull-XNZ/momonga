@@ -56,6 +56,11 @@ final class TypingRecorder {
   private var keyStart: TimeInterval = 0
   /// Where the current key's time went, for the slow key line.
   private var parts: [(name: String, seconds: TimeInterval)] = []
+  /// The candidate bar follows after the key has returned. From the first key it has not shown yet
+  /// until it is drawn, for the slow bar line.
+  private var barKeyStart: TimeInterval?
+  private var barParts: [(name: String, seconds: TimeInterval)] = []
+  private var drawingBar = false
   private var english = 0
 
   // Text that just went in, and what has been deleted from its end since.
@@ -175,13 +180,48 @@ final class TypingRecorder {
     }
   }
 
-  /// Measures one step of the key being handled. The app answers some calls only
-  /// when it has finished laying out its page, and the total alone cannot show that.
+  /// Measures one step of the key being handled, or of the bar drawn after it. The app answers
+  /// some calls only when it has finished laying out its page, and the total alone cannot show that.
   static func timed<T>(_ name: String, _ body: () -> T) -> T {
-    guard let recorder = shared, recorder.key != nil else { return body() }
+    guard let recorder = shared, recorder.key != nil || recorder.drawingBar else { return body() }
     let start = now
-    defer { recorder.parts.append((name, now - start)) }
+    defer { note(name, since: start) }
     return body()
+  }
+
+  static func note(_ name: String, since start: TimeInterval) {
+    guard let recorder = shared else { return }
+    if recorder.key != nil {
+      recorder.parts.append((name, now - start))
+    } else if recorder.drawingBar {
+      recorder.barParts.append((name, now - start))
+    }
+  }
+
+  func barRequested() {
+    if key != nil && barKeyStart == nil { barKeyStart = keyStart }
+  }
+
+  static func drawingBar(_ body: () -> Void) {
+    guard let recorder = shared, !recorder.drawingBar else { return body() }
+    recorder.drawingBar = true
+    recorder.barParts.removeAll(keepingCapacity: true)
+    body()
+    recorder.drawingBar = false
+    guard let start = recorder.barKeyStart else { return }
+    recorder.barKeyStart = nil
+    let total = now - start
+    if total > 0.05 { DeveloperLog.log("key", slowBar(total, recorder.barParts)) }
+  }
+
+  static func slowBar(_ total: TimeInterval, _ parts: [(name: String, seconds: TimeInterval)]) -> String {
+    func ms(_ seconds: TimeInterval) -> Int { Int(seconds * 1000) }
+    var sums: [(String, TimeInterval)] = []
+    for (name, seconds) in parts {
+      if let i = sums.firstIndex(where: { $0.0 == name }) { sums[i].1 += seconds } else { sums.append((name, seconds)) }
+    }
+    let steps = sums.filter { $0.1 >= 0.001 }.map { "\($0.0) \(ms($0.1))" }
+    return "slow bar \(ms(total)) ms" + (steps.isEmpty ? "" : ": " + steps.joined(separator: ", "))
   }
 
   static func slowKey(_ total: TimeInterval, _ parts: [(name: String, seconds: TimeInterval)], first: Bool) -> String {

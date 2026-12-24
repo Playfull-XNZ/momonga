@@ -59,11 +59,11 @@ extension SquirrelInputController {
       precondition(!c.preedit.isEmpty && field.marks.last == c.preedit)
     }
     func commit(_ event: String) {
-      precondition(panel.isVisible)
+      precondition(panel.shown)
       let picked = c.gridRows[c.gridActiveRow].items[c.gridActiveCol].text
       precondition(!picked.isEmpty)
       key(" ", kVK_Space, event: event)
-      precondition(received > 0 && field.inserts == [picked] && !c.hasActiveComposition && !panel.isVisible)
+      precondition(received > 0 && field.inserts == [picked] && !c.hasActiveComposition && !panel.shown)
       verifyComposition()
     }
     func run(_ parts: Int, delay: Double) {
@@ -85,7 +85,7 @@ extension SquirrelInputController {
           precondition(c.preedit.contains("已超最大输入长度") && segments.joined() == prefix)
           check(prefix)
           key("\u{1b}", kVK_Escape, event: "cancel")
-          precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
+          precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.shown)
           verifyComposition()
           return
         }
@@ -180,7 +180,7 @@ extension SquirrelInputController {
       }
     }
     precondition(c.key(" ", code: UInt16(kVK_Space)))
-    precondition(field.inserts == ["passenger"] && !c.hasActiveComposition && !panel.isVisible)
+    precondition(field.inserts == ["passenger"] && !c.hasActiveComposition && !panel.shown)
     checkEditor("passenger")
     verifyComposition()
 
@@ -191,7 +191,7 @@ extension SquirrelInputController {
       field.marks.removeAll()
       let handled = c.key(value, flags: value == "~" ? .shift : [], code: UInt16(code))
       print("Punctuation: \(scheme) \(value) handled=\(handled) inserts=\(field.inserts)")
-      precondition(handled && field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible)
+      precondition(handled && field.inserts == [expected] && !c.hasActiveComposition && !panel.shown)
       checkEditor(expected)
       clientResults.append([field.marks, field.inserts])
     }
@@ -209,7 +209,7 @@ extension SquirrelInputController {
       precondition(c.key(number == 1 ? " " : String(number), code: UInt16(code)))
       precondition(field.inserts.count == 1 && field.inserts[0].utf8.elementsEqual(expected.utf8))
       checkEditor(expected)
-      precondition(!c.hasActiveComposition && !panel.isVisible)
+      precondition(!c.hasActiveComposition && !panel.shown)
       verifyComposition()
     }
     // Account for both ways a text client receives plain ASCII. The host
@@ -222,7 +222,7 @@ extension SquirrelInputController {
       if !c.key(String(letter), flags: letter.isUppercase ? .shift : []) {
         field.insertText(String(letter), replacementRange: .empty)
       }
-      precondition(!c.hasActiveComposition && !panel.isVisible)
+      precondition(!c.hasActiveComposition && !panel.shown)
     }
     precondition(field.inserts.joined() == "Mac2026")
     checkEditor("Mac2026")
@@ -248,7 +248,7 @@ extension SquirrelInputController {
         for letter in word { precondition(c.key(String(letter))) }
         precondition(raw() == word && field.inserts.isEmpty)
         precondition(c.key("\r", code: UInt16(kVK_Return)))
-        precondition(field.inserts == [word] && !c.hasActiveComposition && !panel.isVisible)
+        precondition(field.inserts == [word] && !c.hasActiveComposition && !panel.shown)
         checkEditor(word)
         verifyComposition()
       }
@@ -265,7 +265,7 @@ extension SquirrelInputController {
       field.marks.removeAll()
       for (index, letter) in typed.enumerated() {
         press(String(letter), 0, letter.isUppercase || letter == "+" ? .shift : [])
-        if index == 0 { precondition(panel.isVisible && !c.gridRows.isEmpty, "no candidates for \(letter)") }
+        if index == 0 { precondition(panel.shown && !c.gridRows.isEmpty, "no candidates for \(letter)") }
       }
     }
     func keypad(_ digit: Int) {
@@ -277,12 +277,12 @@ extension SquirrelInputController {
       print("Rime keys: \(scheme) \(typed) → \(raw()) \(c.gridRows.first?.items.prefix(3).map(\.text) ?? [])")
       precondition(raw() == typed && field.inserts.isEmpty && !c.gridExpanded)
       press("\u{1b}", kVK_Escape)
-      precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.isVisible)
+      precondition(field.inserts.isEmpty && !c.hasActiveComposition && !panel.shown)
       checkEditor("")
       verifyComposition()
     }
     func committed(_ expected: String) {
-      precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible, "\(field.inserts)")
+      precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.shown, "\(field.inserts)")
       checkEditor(expected)
       verifyComposition()
     }
@@ -321,7 +321,7 @@ extension SquirrelInputController {
     field.inserts.removeAll()
     field.marks.removeAll()
     press("+", 0, .shift)
-    precondition(field.inserts == ["+"] && !c.hasActiveComposition && !panel.isVisible)
+    precondition(field.inserts == ["+"] && !c.hasActiveComposition && !panel.shown)
     checkEditor("+")
     clientResults.append([field.marks, field.inserts])
     begin("nihao")

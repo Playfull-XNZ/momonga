@@ -170,7 +170,7 @@ private func forwardModeReports(_ context: UnsafeMutableRawPointer?, _ session: 
 }
 
 extension SquirrelPanel {
-  var shownStatus: String { visibleStatus }
+  var shownStatus: String { runPendingBar(); return visibleStatus }
 }
 #endif
 

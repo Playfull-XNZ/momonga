@@ -4,9 +4,14 @@ import Carbon
 // Keep the actual window lifecycle, counting calls into AppKit.
 class NSPanel: AppKit.NSPanel {
   var frontCalls = 0, frameCalls = 0, shadowCalls = 0
-  override func orderFrontRegardless() { frontCalls += 1; super.orderFrontRegardless() }
+  /// A window server busy with another app, as for ControlCenter every ~30 s.
+  var windowDelay: TimeInterval = 0
+  private func wait() { if windowDelay > 0 { usleep(useconds_t(windowDelay * 1_000_000)) } }
+  override func orderFrontRegardless() { frontCalls += 1; wait(); super.orderFrontRegardless() }
+  override func orderOut(_ sender: Any?) { wait(); super.orderOut(sender) }
   override func setFrame(_ rect: NSRect, display flag: Bool) {
     frameCalls += 1
+    wait()
     super.setFrame(rect, display: flag)
   }
   override func invalidateShadow() { shadowCalls += 1; super.invalidateShadow() }
@@ -112,6 +117,9 @@ extension SquirrelApp {
     try SquirrelInputController.checkPaging(panel)
     SquirrelInputController.checkRimeOwnedKeys(panel)
     SquirrelInputController.checkSentence(panel)
+    SquirrelInputController.checkDrawAfterKey(panel)
+    SquirrelInputController.checkKeysFromRunLoop(panel)
+    SquirrelInputController.measureBar(panel)
     SquirrelInputController.checkBackspaceWithoutComposition()
     SquirrelInputController.checkHandoffs(app, panel)
     SquirrelInputController.checkTypingRecord(panel)
@@ -192,7 +200,7 @@ extension SquirrelInputController {
         precondition(c.key(String(letter)))
         checkPrefix()
       }
-      precondition(panel.isVisible && c.gridRows.first?.items.first?.text == expected)
+      precondition(panel.shown && c.gridRows.first?.items.first?.text == expected)
       for _ in 0..<3 {
         prefix.removeLast()
         precondition(c.key("\u{7f}", code: UInt16(kVK_Delete)))
@@ -204,7 +212,7 @@ extension SquirrelInputController {
         checkPrefix()
       }
       precondition(c.key(" ", code: UInt16(kVK_Space)))
-      precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.isVisible)
+      precondition(field.inserts == [expected] && !c.hasActiveComposition && !panel.shown)
       print("Sentence: \(raw.count) letters, \(expected.count) characters, edit and single commit passed")
     }
   }
@@ -223,7 +231,7 @@ extension SquirrelInputController {
     func start() {
       events.removeAll()
       precondition(c.key("x") && c.key("u"))
-      precondition(c.gridItems.count >= 16 && !c.gridExpanded && panel.isVisible && panel.windowNumber >= 0)
+      precondition(c.gridItems.count >= 16 && !c.gridExpanded && panel.shown && panel.windowNumber >= 0)
       precondition(!panel.isKeyWindow && !panel.isMainWindow && !NSApp.isActive)
       precondition((1...2).contains(events.filter { $0 == "rect" }.count), events.description)
       events.removeAll()
@@ -347,7 +355,7 @@ extension SquirrelInputController {
     let expected = c.gridRows[1].items[1].text
     precondition(pad(2) && a.inserts == [expected] && !c.hasActiveComposition)
     // V2-T1-1: the digit continues the recognized "fan1", not a pick of 饭.
-    precondition(c.key("f") && c.key("a") && c.key("n") && panel.isVisible && !c.gridRows.isEmpty)
+    precondition(c.key("f") && c.key("a") && c.key("n") && panel.shown && !c.gridRows.isEmpty)
     precondition(c.key("1") && raw() == "fan1" && a.inserts == [expected])
     c.commitComposition(a)
     precondition(a.inserts == [expected, "fan1"] && !c.hasActiveComposition)
@@ -652,6 +660,7 @@ extension SquirrelPanel {
   }
 
   func checkOrdinaryPage() throws {
+    runPendingBar()
     precondition(isVisible && page?.number == 0 && page?.items.count == 9)
     precondition(preeditLine.text.string == "xu" && preeditLine.caret == 2)
     let initial = activeTheme.appearance
@@ -665,17 +674,23 @@ extension SquirrelPanel {
     try reload(initial)
     precondition(wasCapsuleExpanded)
     click(preeditLine.convert(.init(x: 13, y: 12), to: nil))
+    runPendingBar()
     precondition(preeditLine.caret == 1)
     click(preeditLine.convert(.init(x: preeditLine.bounds.maxX - 5, y: 12), to: nil))
+    runPendingBar()
     precondition(preeditLine.caret == 2)
     scroll(down: true)
+    runPendingBar()
     precondition(page?.number == 1 && page?.items.first?.globalIndex == 0)
     scroll(down: false)
+    runPendingBar()
     precondition(page?.number == 0 && page?.items == items)
   }
 
   func clickOrdinaryCandidate() -> String {
+    runPendingBar()
     scroll(down: true)
+    runPendingBar()
     precondition(page?.number == 1)
     let first = page!.items[0]
     let point = capsuleView.convert(.init(x: 17, y: 17), to: nil)
@@ -695,6 +710,7 @@ extension SquirrelPanel {
   }
 
   func checkDynamicClick(index: Int, restoredAppearance: CandidateAppearance) throws {
+    runPendingBar()
     let point = capsuleView.convert(.init(x: 17, y: 50), to: nil)
     precondition(target(at: point) == .capsule(.candidate(row: 1, col: 0, globalIndex: index)))
     mouse(.leftMouseDown, at: point)
@@ -850,7 +866,7 @@ extension SquirrelInputController {
       }
       precondition(c.key("x") && c.key("u"))
       let clicked = panel.clickOrdinaryCandidate()
-      precondition(a.inserts.last == clicked && !c.hasActiveComposition && !panel.isVisible)
+      precondition(a.inserts.last == clicked && !c.hasActiveComposition && !panel.shown)
       panel.checkTextLayout(c)
       c.deactivateServer(a)
     }
@@ -902,11 +918,13 @@ extension SquirrelInputController {
           precondition(y.key("x") && y.key("u"))
         }
         _ = x.key("u")
+        // The caret is asked once the key has returned: the handoff then arrives inside the bar.
+        if step == "rect" { panel.runPendingBar() }
         precondition(a.hook == nil && !x.hasActiveClient && !x.hasActiveComposition)
         precondition(a.inserts == ["xu"] && b.inserts.isEmpty)
-        precondition(panel.inputController === y && panel.isVisible && y.preedit == "xu")
+        precondition(panel.inputController === y && panel.shown && y.preedit == "xu")
         x.deactivateServer(a)
-        precondition(panel.inputController === y && panel.isVisible && y.preedit == "xu")
+        precondition(panel.inputController === y && panel.shown && y.preedit == "xu")
         let z = make(a)
         z.activateServer(a)
         precondition(z.updateDictationMarkedText("marked") { true })
@@ -916,7 +934,7 @@ extension SquirrelInputController {
         precondition(y.hasActiveComposition && z.hasActiveComposition)
         if maintenance { app.prepareForRimeMaintenance() }
         else { app.finalizeStrandedComposition { "com.apple.keylayout.ABC" } }
-        precondition(!panel.isVisible && panel.inputController == nil)
+        precondition(!panel.shown && panel.inputController == nil)
         precondition(!y.hasActiveComposition && !z.hasActiveComposition && b.inserts == ["xu"])
         precondition(a.marks.count == old + 1 && a.marks.last == "")
         precondition(y.hasActiveClient == maintenance && z.hasActiveClient == maintenance)
@@ -1010,7 +1028,7 @@ extension SquirrelApplicationDelegate {
     isStartingDeployment = false
     precondition(delayed.isCancelled && deferredRetryWork == nil && deferredDeployment == nil)
     delayed.perform()
-    precondition(replacement?.isOpen == false && config == nil && !panel.isVisible)
+    precondition(replacement?.isOpen == false && config == nil && !panel.shown)
   }
 }
 
@@ -1027,7 +1045,7 @@ extension SquirrelApplicationDelegate {
       // The fixture binds no switch key, so the 中/英 item, on by default, stays hidden.
       precondition(config?.isOpen == true && !switchKeysWork && !showStatusIcon)
       createCandidatePanel()
-      precondition(!NSApp.isHidden && !NSApp.isActive && panel?.isVisible == false)
+      precondition(!NSApp.isHidden && !NSApp.isActive && panel?.shown == false)
       precondition(panel?.activeTheme.capsuleWidth == 267)
       let session = rimeAPI.create_session()
       precondition(session != 0 && rimeAPI.find_session(session))

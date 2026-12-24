@@ -39,6 +39,15 @@ final class SquirrelPanel: NSPanel {
   // Rime reports every option change, including those made on activation, by
   // app rules and by loading a schema. Only a switch the person makes shows.
   private var acceptsStatus = false
+  // Moving, showing or hiding a window waits for the window server, sometimes for a third of a
+  // second. A key changes what the bar should show; the window follows once the key has gone back
+  // to the app. InputMethodKit hands each key to the main run loop as a block in its own modes and
+  // sends the key's answer when that block ends. The bar is a block in the common modes, so it runs
+  // in the next pass: after the answer, before the run loop sleeps, never inside a reply wait, and
+  // after any keys already waiting, with the newest state.
+  private enum PendingBar { case draw, hide }
+  private var pendingBar: PendingBar?
+  private var barScheduled = false
 
   // The same browser can have two windows at the same line height.
   // Use the stable start of the preedit, not its growing right edge.
@@ -108,6 +117,46 @@ final class SquirrelPanel: NSPanel {
   }
 
   var hasPendingStatusMessage: Bool { !statusMessage.isEmpty }
+  var hasPendingUpdate: Bool { pendingBar != nil }
+  /// On screen, or about to be.
+  var showsBar: Bool { pendingBar == .draw || (pendingBar == nil && isVisible) }
+
+  /// The controller draws what it holds when the update runs. It owns the bar from now on, so a
+  /// late hide from the previous owner leaves it alone.
+  func requestDraw(by controller: SquirrelInputController) {
+    inputController = controller
+    pendingBar = .draw
+    scheduleBar()
+  }
+
+  /// A hint not shown yet goes with the bar, as when it hid at once.
+  func requestHide() {
+    statusMessage = ""
+    pendingBar = .hide
+    scheduleBar()
+  }
+
+  private func scheduleBar() {
+    TypingRecorder.shared?.barRequested()
+    guard !barScheduled else { return }
+    barScheduled = true
+    let loop = CFRunLoopGetMain()
+    CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { [weak self] in self?.runPendingBar() }
+    CFRunLoopWakeUp(loop)
+  }
+
+  func runPendingBar() {
+    barScheduled = false
+    guard let pending = pendingBar else { return }
+    pendingBar = nil
+    TypingRecorder.drawingBar {
+      if pending == .draw, let inputController {
+        inputController.drawBar(in: self)
+      } else {
+        hideNow()
+      }
+    }
+  }
   var isShowingStatusToast: Bool { statusTimer != nil }
 
   private func target(at point: NSPoint) -> Target? {
@@ -120,6 +169,8 @@ final class SquirrelPanel: NSPanel {
   }
 
   private func activate(_ target: Target) {
+    // The list on screen is about to change.
+    guard pendingBar == nil else { return }
     switch target {
     case .preedit(let index):
       if index != preeditLine.caret {
@@ -193,6 +244,7 @@ final class SquirrelPanel: NSPanel {
   }
 
   private func scroll(down: Bool) {
+    guard pendingBar == nil else { return }
     guard let page else {
       inputController?.scrollCapsuleGrid(down: down)
       return
@@ -202,7 +254,13 @@ final class SquirrelPanel: NSPanel {
     }
   }
 
+  /// Hides at once and drops a pending update.
   func hide() {
+    pendingBar = nil
+    hideNow()
+  }
+
+  private func hideNow() {
     statusTimer?.invalidate()
     statusTimer = nil
     statusMessage = ""
@@ -212,7 +270,7 @@ final class SquirrelPanel: NSPanel {
     wasCapsuleExpanded = false
     page = nil
     preeditLine.clear()
-    if isVisible { orderOut(nil) }
+    if isVisible { TypingRecorder.timed("order") { orderOut(nil) } }
   }
 
   func needsEndPosition(for bundleID: String, startPos: NSRect, expanded: Bool) -> Bool {
@@ -240,11 +298,13 @@ final class SquirrelPanel: NSPanel {
     page = nil
     preeditLine.clear()
     capsuleView.isHidden = false
-    capsuleView.configureDynamic(
-      theme: activeTheme, rows: rows, expanded: expanded,
-      activeRow: activeRow, activeCol: activeCol, scrollTopRow: scrollTopRow,
-      hasMoreCandidates: hasMoreCandidates, chevronPointsUp: false, animated: animated
-    )
+    TypingRecorder.timed("layout") {
+      capsuleView.configureDynamic(
+        theme: activeTheme, rows: rows, expanded: expanded,
+        activeRow: activeRow, activeCol: activeCol, scrollTopRow: scrollTopRow,
+        hasMoreCandidates: hasMoreCandidates, chevronPointsUp: false, animated: animated
+      )
+    }
     showCapsule(expanded: expanded, animated: animated)
   }
 
@@ -263,6 +323,7 @@ final class SquirrelPanel: NSPanel {
 
   private func layoutPage(_ page: Page) {
     self.page = page
+    let started = ProcessInfo.processInfo.systemUptime
     var rows = SquirrelCapsuleView.packRows(items: page.items, theme: activeTheme, expanded: false)
     let expanded = (rows.first?.items.count ?? 0) < page.items.count
     if expanded {
@@ -280,6 +341,7 @@ final class SquirrelPanel: NSPanel {
         hasMoreCandidates: !page.last, chevronPointsUp: false, expandedRowLimit: rows.count
       )
     }
+    TypingRecorder.note("layout", since: started)
     showCapsule(expanded: expanded)
   }
 
@@ -319,7 +381,7 @@ final class SquirrelPanel: NSPanel {
 
   private func showPendingStatusOrHide() {
     guard !statusMessage.isEmpty else {
-      if statusTimer == nil { hide() }
+      if statusTimer == nil { hideNow() }
       return
     }
     setIgnoresMouse(true)
@@ -333,7 +395,7 @@ final class SquirrelPanel: NSPanel {
     showCapsule()
     statusTimer?.invalidate()
     statusTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
-      self?.hide()
+      self?.hideNow()
     }
   }
 }
@@ -438,6 +500,7 @@ private extension SquirrelPanel {
   }
 
   func showCapsule(expanded: Bool = false, animated: Bool = false) {
+    let started = ProcessInfo.processInfo.systemUptime
     currentScreen()
     guard screenRect.width > 0, screenRect.height > 0, let contentView else { return }
     let wasVisible = isVisible
@@ -506,6 +569,8 @@ private extension SquirrelPanel {
 
     let panelRect = NSRect(origin: panelOrigin, size: panelSize)
     let frameChanged = self.frame != panelRect
+    TypingRecorder.note("layout", since: started)
+    let framing = ProcessInfo.processInfo.systemUptime
     if animated && wasVisible && expandToggled && page == nil {
       NSAnimationContext.runAnimationGroup { ctx in
         ctx.duration = 0.16
@@ -530,8 +595,9 @@ private extension SquirrelPanel {
     if !wasVisible || frameChanged || expandToggled || radiusChanged {
       invalidateShadow()
     }
+    TypingRecorder.note("frame", since: framing)
     if !isVisible {
-      orderFrontRegardless()
+      TypingRecorder.timed("order") { orderFrontRegardless() }
     }
   }
 

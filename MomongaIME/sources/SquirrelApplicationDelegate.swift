@@ -799,7 +799,7 @@ private extension SquirrelApplicationDelegate {
       controllers.append(bridgeCtrl)
     }
     for controller in controllers {
-      let ownsVisiblePanel = (panel?.inputController === controller && panel?.isVisible == true)
+      let ownsVisiblePanel = (panel?.inputController === controller && panel?.showsBar == true)
       if ownsVisiblePanel || controller.hasActiveComposition {
         controller.deactivateServer(nil)
       }

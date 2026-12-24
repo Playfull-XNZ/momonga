@@ -60,6 +60,17 @@ final class SquirrelInputController: IMKInputController {
   private var caretPos: Int = 0
   private var updateGeneration: UInt64 = 0
   private var cachedCaretContext: CachedCaretContext?
+  /// What the bar shows once the key has returned (see `SquirrelPanel.requestDraw`).
+  private struct PageBar {
+    let preedit: String, selRange: NSRange, caretPos: Int
+    let candidates: [String], labels: [String]
+    let highlighted: Int, page: Int, lastPage: Bool
+  }
+  private enum BarContent {
+    case grid(animated: Bool, reuseCaretPosition: Bool)
+    case page(PageBar)
+  }
+  private var barRequest: (content: BarContent, client: IMKTextInput)?
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
@@ -357,7 +368,7 @@ final class SquirrelInputController: IMKInputController {
             NSApp.squirrelAppDelegate.dictationBridge?.controllerDidInterruptDictation(self)
           }
           let panel = NSApp.squirrelAppDelegate.panel
-          let panelNeedsUpdate = (panel?.isVisible == true && panel?.isShowingStatusToast != true) || (panel?.hasPendingStatusMessage == true)
+          let panelNeedsUpdate = (panel?.showsBar == true && panel?.isShowingStatusToast != true) || (panel?.hasPendingStatusMessage == true)
           if handled || !preedit.isEmpty || dictationMarkedTextActive || hasActiveInput || panelNeedsUpdate || asciiChanged {
             rimeUpdate()
           }
@@ -583,9 +594,10 @@ final class SquirrelInputController: IMKInputController {
   override func hidePalettes() {
     updateGeneration &+= 1
     resetDynamicGrid()
+    barRequest = nil
     if let panel = NSApp.squirrelAppDelegate.panel,
        panel.inputController == nil || panel.inputController === self {
-      panel.hide()
+      panel.requestHide()
     }
     super.hidePalettes()
   }
@@ -713,6 +725,23 @@ final class SquirrelInputController: IMKInputController {
     }
     cachedCaretContext = nil
     drawCandidateRows(in: panel, animated: false)
+  }
+
+  /// Runs once the key has returned, with what the controller holds by then.
+  func drawBar(in panel: SquirrelPanel) {
+    let request = barRequest
+    barRequest = nil
+    // A client that has gone, or been replaced, is never asked for its caret.
+    guard let request, let client, request.client === client else {
+      panel.hide()
+      return
+    }
+    switch request.content {
+    case .grid(let animated, let reuse):
+      drawDynamicPanel(client, panel, animated: animated, reuseCaretPosition: reuse)
+    case .page(let bar):
+      drawPage(client, panel, bar)
+    }
   }
 
   func refreshCandidates(for sessionId: RimeSessionId) {
@@ -1133,8 +1162,9 @@ private extension SquirrelInputController {
     if !createdNewSession && session != 0 && rimeAPI.find_session(session) {
       rimeAPI.clear_composition(session)
     }
+    barRequest = nil
     if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
-      panel.hide()
+      panel.requestHide()
     }
   }
 
@@ -1204,6 +1234,15 @@ private extension SquirrelInputController {
 
   private func refreshDynamicPanel(animated: Bool = false, reuseCaretPosition: Bool = false) {
     guard let client = client, let panel = NSApp.squirrelAppDelegate.panel else { return }
+    var reuse = reuseCaretPosition
+    if let barRequest, barRequest.client === client, case .grid(_, let reused) = barRequest.content {
+      reuse = reuse && reused
+    }
+    barRequest = (.grid(animated: animated, reuseCaretPosition: reuse), client)
+    panel.requestDraw(by: self)
+  }
+
+  private func drawDynamicPanel(_ client: IMKTextInput, _ panel: SquirrelPanel, animated: Bool, reuseCaretPosition: Bool) {
     let gen = updateGeneration
     let bundleID: String
     let startPos: NSRect
@@ -1237,8 +1276,7 @@ private extension SquirrelInputController {
     panel.position = startPos
     panel.endPosition = endPos
     panel.clientBundleID = bundleID
-    panel.inputController = self
-    TypingRecorder.timed("draw") { drawCandidateRows(in: panel, animated: animated) }
+    drawCandidateRows(in: panel, animated: animated)
   }
 
   private func drawCandidateRows(in panel: SquirrelPanel, animated: Bool) {
@@ -1791,8 +1829,16 @@ private extension SquirrelInputController {
   // swiftlint:disable:next function_parameter_count
   func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
     guard let client = client, let panel = NSApp.squirrelAppDelegate.panel else { return }
-    if preedit.isEmpty && candidates.isEmpty && !panel.hasPendingStatusMessage {
-      if panel.inputController === self && panel.isVisible && !panel.isShowingStatusToast {
+    // Nothing to show hides only this controller's own bar.
+    if preedit.isEmpty && candidates.isEmpty && !panel.hasPendingStatusMessage && panel.inputController !== self { return }
+    barRequest = (.page(PageBar(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates,
+                                labels: labels, highlighted: highlighted, page: page, lastPage: lastPage)), client)
+    panel.requestDraw(by: self)
+  }
+
+  private func drawPage(_ client: IMKTextInput, _ panel: SquirrelPanel, _ bar: PageBar) {
+    if bar.preedit.isEmpty && bar.candidates.isEmpty && !panel.hasPendingStatusMessage {
+      if panel.isVisible && !panel.isShowingStatusToast {
         panel.hide()
       }
       return
@@ -1804,9 +1850,8 @@ private extension SquirrelInputController {
     panel.position = startPos
     panel.endPosition = endPos
     panel.clientBundleID = bundleID
-    panel.inputController = self
-    panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, labels: labels,
-                 highlighted: highlighted, page: page, lastPage: lastPage)
+    panel.update(preedit: bar.preedit, selRange: bar.selRange, caretPos: bar.caretPos, candidates: bar.candidates,
+                 labels: bar.labels, highlighted: bar.highlighted, page: bar.page, lastPage: bar.lastPage)
   }
 
   private func handleASCIIModeToggle(_ notification: Notification) {

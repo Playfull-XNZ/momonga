@@ -323,13 +323,22 @@ extension SquirrelInputController {
     (f, c) = field()
     f.hook = { if $0 == "preview" { usleep(60_000) } }
     type(c, "x")
+    panel.runPendingBar()
+    panel.hide()
     f.hook = { if $0 == "rect" { usleep(60_000) } }
     type(c, "u")
+    // V2.1-KEY-3: the caret is asked once the key has returned. The key stays fast, and the bar
+    // has its own line from the key to the bar drawn.
+    panel.windowDelay = 0.03
+    panel.runPendingBar()
+    panel.windowDelay = 0
     f.hook = nil
-    let slow = rec.logText().split(separator: "\n").filter { $0.contains("slow key") }
-    precondition(slow.count == 2, "\(slow)")
+    let lines = rec.logText().split(separator: "\n")
+    let slow = lines.filter { $0.contains("slow key") }, bar = lines.filter { $0.contains("slow bar") }
+    precondition(slow.count == 1, "\(slow)")
     precondition(slow[0].contains(" ms, first: ") && slow[0].range(of: #"mark [6-9]\d"#, options: .regularExpression) != nil, "\(slow)")
-    precondition(!slow[1].contains("first") && slow[1].range(of: #"caret [6-9]\d"#, options: .regularExpression) != nil, "\(slow)")
+    precondition(bar.last?.range(of: #"caret [6-9]\d"#, options: .regularExpression) != nil, "\(bar)")
+    precondition(bar.last?.range(of: #"(frame|order) [2-9]\d"#, options: .regularExpression) != nil, "\(bar)")
 
     // The public build: a switch that says yes changes nothing.
     rec = Recording("public")
