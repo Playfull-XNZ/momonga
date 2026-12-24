@@ -2,7 +2,8 @@
 # 长句增强's language model filter (MomongaIME/lm-rerank) with the real model, on a small dictionary
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
 # the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
-# filter behind it, the sentence the model writes itself, the 个人词典, and a missing or damaged model.
+# filter behind it, the sentence the model writes itself, the 个人词典, the model's memory a minute
+# after the filter, and a missing or damaged model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -73,7 +74,7 @@ YAML
   dictionary > "$dir/user/lmtest.dict.yaml"
   printf '好天气\tjintiantianqi\t1\n' > "$dir/user/custom_phrase.txt"
   [[ -n "${2:-}" ]] || return 0
-  # The plugin makes 15 sentences of its own for the app; 30 here give it more to choose from on a
+  # The plugin makes 5 sentences of its own for the app; 30 here give it more to choose from on a
   # small dictionary.
   cat > "$dir/user/lmtest.custom.yaml" <<YAML
 patch:
@@ -82,6 +83,17 @@ patch:
   lm_rerank/sentences: 30
   lm_rerank/report: true
 YAML
+}
+# 万象's character table, here a small one, for the folder NAME: the characters of the sentence the
+# model writes (C15), and how often each is read so, which a short input of one character counts too.
+characters() {
+  mkdir -p "$work/$1/user/dicts"
+  {
+    printf '%s\n' '---' 'name: zi' 'version: "1"' 'sort: by_weight' '...'
+    printf '%s\t%s\t%s\n' 今 jīn 100 金 jīn 100 经 jīng 100 天 tiān 100 田 tián 100 气 qì 100 七 qī 100 \
+      很 hěn 100 好 hǎo 100 好 hào 10 事 shì 100 实 shí 100 是 shì 100 时 shí 100 施 shī 100 \
+      中 zhōng 100 中 zhòng 10 重 zhòng 100 要 yào 100 要 yāo 10 药 yào 100
+  } > "$work/$1/user/dicts/zi.dict.yaml"
 }
 # The probe's lines for these arguments, in the folder NAME. The model loads and reads the
 # context on the key path, unless ASYNC is set. It sits out after slow scoring only where a
@@ -113,17 +125,16 @@ first_today="$(menu "$today" jintiantianqihenhao)"
 expect "Whole sentences" "$(menu "$lm" jintiantianqihenhao)" "今天天气很好 $first_today"
 echo "Moves: 今天天气很好 before 金田田七很好"
 # What never moves: the person's own phrase before the sentences, the sentence when the model
-# agrees, a word for the whole input (librime then makes no sentences), and sentences of two
-# characters or with other characters than Han ones.
+# agrees, a word for the whole input (librime then makes no sentences), sentences with other
+# characters than Han ones, and a short input (two characters here) with no text before it.
 expect "Custom phrase" "$(menu "$lm" jintiantianqi)" "$(menu "$today" jintiantianqi | sed 's/^好天气 /好天气 今天天气 /')"
 [[ "$(menu "$today" jintiantianqi)" == 好天气\ 金田田七\ * ]] || { echo "No custom phrase first" >&2; exit 1; }
 for input in womenquxuexiao tushuguan qiqi agutianqi; do
   expect "Unchanged: $input" "$(menu "$lm" "$input")" "$(menu "$today" "$input")"
 done
 [[ "$(report "$lm" womenquxuexiao)" == *" items=4 "* ]] || { echo "Not scored: womenquxuexiao" >&2; exit 1; }
-for input in qiqi agutianqi; do
-  [[ "$(report "$lm" "$input")" == *" unscored" ]] || { echo "Scored: $input" >&2; exit 1; }
-done
+[[ "$(report "$lm" agutianqi)" == *" unscored" ]] || { echo "Scored: agutianqi" >&2; exit 1; }
+[[ "$(report "$lm" qiqi)" == *" short no context" ]] || { echo "Scored: qiqi" >&2; exit 1; }
 # Every key leaves its own report, so the developer edition never records an older one.
 [[ "$(report "$lm" tushuguan)" == *" no choice" ]] || { echo "No report for tushuguan" >&2; exit 1; }
 echo "Unchanged: a custom phrase, the model agreeing, a word for the whole input, 气气, A股田七"
@@ -154,13 +165,13 @@ expect "Meanwhile" "$(sed -n 2p <<< "$budget" | cut -f2)" "$first_today"
 echo "Budget: only probes, at most one a second, one sentence each: 1 of 16 sentences, nothing, then 2"
 
 # V2-N3-1: memory stays put. The prefix tree has a fixed number of cells (36 MB when all are used);
-# when it is full the old prefixes go (V2-N3-18), and the model runs at most a batch at a time. The prototype ran
-# a full tree at once and grew by 90 MB. Long inputs without a budget fill the tree once.
+# when it is full the old prefixes go (V2-N3-18), and the model runs one batch a key. The prototype ran
+# a full tree at once and grew by 90 MB. Long inputs typed without a budget fill the tree.
 root memory "$model"
 a=jintiantianqihenhao b=womenquxuexiao
 fill=()
 for input in $a $a$b $b$a $a$a $a$b$a $b$a$b $a$a$a $b$b$a $a$b$b $b$a$a $a$a$b $b$b$b$a $a$a$a$b; do
-  fill+=("!$input")
+  fill+=("$input")
 done
 memory="$(LM_RERANK_BUDGET_MS=100000 probe memory "${fill[@]}")"
 nodes=($(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$memory"))
@@ -173,6 +184,31 @@ most="$(printf '%s\n' "${footprints[@]}" | sort -n | tail -1)"
 (( footprints[${#footprints[@]} - 1] - footprints[restart] <= 2 )) ||
   { echo "Memory grew after the tree started over: ${footprints[*]}" >&2; exit 1; }
 echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the tree full after $restart inputs"
+# The Neural Engine's first load in a new home compiles the model, which Core ML keeps in
+# ~/Library/Caches. That leaves about 100 MB more in the process until macOS needs memory; the loads
+# after it, as above, don't. Only noted.
+[[ ${LM_RERANK_BACKEND:-} != ane ]] ||
+  echo "First load, while Core ML compiles the model: $(sed -n 1p <<< "$lm" | cut -f4) MB"
+
+# V2-N3-28: the model goes a minute after the last filter, not at a redeploy that keeps 长句增强
+# (the redeploy replaces every session). The minute starts when the redeploy closes the sessions,
+# before librime's check; libdispatch may add up to 6 s. Redeployed into a schema without the
+# filter, the probe still has the model 50 s later and not 70 s later.
+root release "$model"
+sed 's/schema_id: lmtest, name: lmtest,/schema_id: lmtest_off, name: lmtest_off,/' "$work/release/user/lmtest.schema.yaml" \
+  > "$work/release/user/lmtest_off.schema.yaml"
+printf 'config_version: "1"\nschema_list: [{schema: lmtest}, {schema: lmtest_off}]\n' > "$work/release/shared/default.yaml"
+release="$(probe release '!jintiantianqihenhao' '*lmtest_off' '~50000' '!jintian' '~20000' '!jintian')"
+after=($(cut -f4 <<< "$release"))
+[[ ${#after[@]} -eq 3 && "$(sed -n 1p <<< "$release" | cut -f3)" == ms=* &&
+   -z "$(sed -n 2,3p <<< "$release" | cut -f3 | tr -d '\n')" ]] ||
+  { printf 'The release probe:\n%s\n' "$release" >&2; exit 1; }
+# The model on the CPU frees about 100 MB; on the Neural Engine, which holds its weights, about 85.
+freed=100
+[[ ${LM_RERANK_BACKEND:-} != ane ]] || freed=80
+(( after[1] - after[0] <= 5 && after[0] - after[1] <= 5 && after[1] - after[2] >= freed )) ||
+  { echo "Memory with the model, 50 s and 70 s after the redeploy: ${after[*]} MB" >&2; exit 1; }
+echo "Release: ${after[0]} MB with the model, ${after[1]} MB 50 s after the redeploy without it, ${after[2]} MB at 70 s"
 
 # A phrase the person picked is never pushed down: 金田田七很好, picked once, comes first.
 root picked "$model"
@@ -199,6 +235,68 @@ expect "After picking 政策" "$(first 4)" 实施很重要
 [[ "$(sed -n 4p <<< "$picking" | cut -f3)" == *" ctx=1 picked=2 "* && "$alone" != 实施很重要 ]] ||
   { printf 'The picked text made no difference:\n%s\n' "$picking" >&2; exit 1; }
 echo "Context: none, the last 50 characters, none; 实施很重要 after a picked 政策, $alone alone"
+# A short input reads the text before it too: when librime's first candidate is a word of one or two
+# characters, its words of as many characters are compared after that text in the key's one call, and
+# the model's choice goes first, the rest in librime's order. "shi shi" reads 实施 after 政策 and
+# "shi" reads 是 after 这 (a word of one character needs no call: the context's last node has its
+# score); with nothing before, the menus stay librime's. A word picked before stays first, and a
+# guessed reading never moves up: after 我们, "jing tian" stays 经天, not 今天 (a guess of 拼音容错 here).
+# A word of one character comes from the first 60 candidates and counts how often the character is
+# read so. Four syllables have 万象's characters here, in its order up to 说 (11th for "yue"), 省
+# (13th for "xing"), 校 (25th for "jiao") and 室 (27th for "shi"), and the character table has their
+# readings' shares in 万象's: 说 is "yue" in under 0.5% of its use, 省 "xing" in 5%, 校 "jiao" in 15%,
+# 室 "shi" in all. With a table that has no other readings, 说 comes first after "，" and 校 after 入;
+# with the shares 说 never moves up, 省 doesn't come first after "。" nor 校 after 入, and 室 still
+# does after 录音.
+homophones() {  # NAME [shares|single]: the words, and in the table with those shares or no other readings
+  local dir="$work/$1" table="${2:-}" line syllable w c
+  for line in 'yue 月 越 约 乐 阅 跃 悦 岳 粤 曰 说' 'xing 行 性 姓 型 星 形 兴 幸 醒 刑 杏 腥 省' \
+      'jiao 叫 交 教 较 角 脚 焦 矫 徼 椒 嚼 胶 缴 觉 敫 饺 搅 娇 轿 郊 蕉 浇 酵 骄 校' \
+      'shi 时 十 拾 使 市 式 视 饰 史 诗 世 师 食 试 适 示 始 识 士 势 失 施 石 室'; do
+    set -- $line
+    syllable=$1
+    shift
+    w=$#
+    for c; do
+      printf '%s\t%s\t%s\n' "$c" "$syllable" $((w--)) >> "$dir/user/lmtest.dict.yaml"
+      [[ -z "$table" ]] || printf '%s\t%s\t100\n' "$c" "$syllable" >> "$dir/user/dicts/zi.dict.yaml"
+    done
+  done
+  [[ "$table" != shares ]] || printf '%s\t%s\t%s\n' 说 shuō 99600 说 shuì 300 乐 lè 9900 行 háng 18 \
+    省 shěng 1900 校 xiào 567 角 jué 11 觉 jué 1011 >> "$dir/user/dicts/zi.dict.yaml"
+}
+root short "$model"
+characters short
+homophones short shares
+root short-plain
+homophones short-plain
+root short-single "$model"
+characters short-single
+homophones short-single single
+short="$(probe short shishi shi @政策 shishi @这 shi @我们 jingtian @- 'shishi#事实' @政策 shishi \
+  @， yue @。 xing @入 jiao @录音 shi)"
+plain="$(probe short-plain shishi shi jingtian)"
+single="$(probe short-single @， yue @入 jiao)"
+line() { sed -n "$1p" <<< "$short" | cut -f"$2"; }
+librime() { sed -n "$1p" <<< "$plain" | cut -f2; }
+expect "Short, nothing before" "$(line 1 2)|$(line 2 2)" "$(librime 1)|$(librime 2)"
+expect "Short, after 政策" "$(line 3 2 | cut -d ' ' -f1-2)" "实施 $(librime 1 | cut -d ' ' -f1)"
+expect "Short, after 这" "$(line 4 2 | cut -d ' ' -f1)" 是
+[[ "$(librime 1)" != 实施\ * && "$(librime 2)" != 是\ * && "$(line 3 3)" == *" short items="*" moved=1 "* &&
+   "$(line 4 3)" == *" moved=1 "*" calls=0" ]] || { printf 'Short inputs:\n%s\n%s\n' "$short" "$plain" >&2; exit 1; }
+expect "Short, a guess" "$(line 5 2)" "$(librime 3)"
+[[ "$(librime 3)" == 经天\ * && "$(line 5 3)" == *" moved=0 "*" guesses=2 "* ]] ||
+  { printf 'Short guesses:\n%s\n' "$short" >&2; exit 1; }
+expect "Short, picked before" "$(line 7 2 | cut -d ' ' -f1)" 事实
+[[ "$(line 7 3)" == *" short learned" ]] || { printf 'Short, picked:\n%s\n' "$short" >&2; exit 1; }
+echo "Short inputs: 实施 after 政策, 是 after 这 (no call), librime's alone; a picked 事实 and the guessed 今天 stay"
+[[ "$(sed -n 1p <<< "$single" | cut -f2)" == 说\ * && "$(sed -n 2p <<< "$single" | cut -f2)" == 校\ * ]] ||
+  { printf 'No other readings:\n%s\n' "$single" >&2; exit 1; }
+yue="$(line 8 2 | cut -d ' ' -f1)" xing="$(line 9 2 | cut -d ' ' -f1)" jiao="$(line 10 2 | cut -d ' ' -f1)"
+[[ $yue != 说 && "$(line 8 3)" == *" rare=1 "* && $xing != 省 && $jiao != 校 ]] ||
+  { printf 'Rare readings:\n%s\n' "$short" >&2; exit 1; }
+expect "Short, 室 after 录音" "$(line 11 2 | cut -d ' ' -f1)" 室
+echo "Short, one character: $yue, $xing and $jiao, not 说, 省 and 校 (说 and 校 without the other readings); 室, the 27th, after 录音"
 # V2-N3-13: the model reads what was picked with 繁体字's conversion undone, as 简体. In
 # 通繁 the menu shows 新聞時事很重要 for "xin wen shi shi hen zhong yao". With 新聞 picked, 時事很重要
 # stays first, as after a simplified 新闻; read as 新聞, the rest went back to 事實很重要.
@@ -235,7 +333,9 @@ emoji="$(LM_RERANK_BUDGET_MS=100000 probe emoji 'xinwenshishihenzhongyao#📰' =
 echo "Emoji: a picked 📰 is read as 📰, not as the 新闻 under it"
 
 # In the background, the model loads and then reads the context. Meanwhile 万象 stays as it is;
-# then the model's choice comes. A new session finds the model still there.
+# then the model's choice comes. Its one call a request may not have scored every sentence yet, so
+# for a request or two librime's may stay first or another of them come first; behind it the menu
+# stays librime's. A new session finds the model still there.
 root async "$model"
 waits=()
 for _ in {1..50}; do waits+=('~100' '!jintiantianqihenhao'); done
@@ -246,9 +346,12 @@ expect "Before the model" "$(head -1 <<< "$async" | cut -f2)" "$first_today"
 steps="$(cut -f3 <<< "$async" | sed 's/^ms=[0-9.]* //; s/^items=.*/scored/' | grep -v busy | uniq | tr '\n' ' ')"
 expect "Steps in the background" "$steps" "no model context scored "
 before="$(awk -F '\t' '$3 !~ /items=/ { print $2 }' <<< "$async" | sort -u)"
-after="$(awk -F '\t' '$3 ~ /items=/ { print $2 }' <<< "$async" | sort -u)"
+after="$(awk -F '\t' '$3 ~ /items=/ { print $2 }' <<< "$async" | tail -1)"
+odd="$(awk -F '\t' -v today="$(menu "$today" jintiantianqihenhao)" -v rest="$(menu "$lm" jintiantianqihenhao | cut -d ' ' -f2-)" \
+  '$3 ~ /items=/ { r = $2; sub(/^[^ ]* /, "", r); if ($2 != today && r != rest) print $2 }' <<< "$async")"
 expect "Meanwhile" "$before" "$first_today"
 expect "Then" "$after" "$(menu "$lm" jintiantianqihenhao)"
+expect "Behind the model's" "$odd" ""
 echo "In the background: $(grep -c 'no model' <<< "$async") requests before the model, then its choice"
 
 # V2-N3-26: a batch's workers run at the QoS class of the thread that runs the batch with them: a
@@ -258,6 +361,8 @@ echo "In the background: $(grep -c 'no model' <<< "$async") requests before the 
 # with all cores busy a batch took about 1.5 times as long. A helper loaded into the probe runs its
 # main thread at user-interactive, as an app's is, and notes the threads the plugin makes and joins
 # (ggml's workers; the plugin's own threads are detached).
+# The Neural Engine backend (prototype, LM_RERANK_BACKEND=ane) makes no ggml workers.
+if [[ "${LM_RERANK_BACKEND:-}" != ane ]]; then
 clang -Wall -Wextra -Werror -dynamiclib Tests/Dictionary/qos-spy.c -o "$work/qos-spy.dylib"
 root qos "$model"
 DYLD_INSERT_LIBRARIES="$work/qos-spy.dylib" QOS_SPY="$work/qos/workers.tsv" LM_RERANK_BUDGET_MS=100000 ASYNC=1 \
@@ -271,15 +376,19 @@ if (( keys < 3 || background < 3 || keys + background != $(workers .) )); then
   exit 1
 fi
 echo "QoS: $keys workers of keys at user-interactive, $background of the background threads at the default class"
+fi
 
 # V2-N3-5: a busy Mac. After slow scoring (here any) the model sits out for a second, with librime's
-# first sentence meanwhile, and then chooses again.
+# first sentence meanwhile, and then chooses again: a sentence in front of librime's, from those its
+# two calls have scored by then.
 root brake "$model"
 brake="$(LM_RERANK_SLOW_MS=0 probe brake '!jintiantianqihenhao' '!jintiantianqihenhao' '~1100' '!jintiantianqihenhao')"
 steps="$(cut -f3 <<< "$brake" | sed 's/^ms=[0-9.]* //; s/^items=.*/scored/' | tr '\n' ' ')"
 expect "After slow scoring" "$steps" "scored resting scored "
 expect "Sitting out" "$(sed -n 2p <<< "$brake" | cut -f2)" "$first_today"
-expect "Back" "$(sed -n 3p <<< "$brake" | cut -f2)" "$(menu "$lm" jintiantianqihenhao)"
+back="$(sed -n 3p <<< "$brake" | cut -f2)"
+[[ "${back%% *}" != "$first_today" && "${back#* }" == "$(menu "$lm" jintiantianqihenhao | cut -d ' ' -f2-)" ]] ||
+  { printf 'Back: %s\n  wanted a sentence in front of %s\n' "$back" "$(menu "$today" jintiantianqihenhao)" >&2; exit 1; }
 echo "Brake: after slow scoring, a second of librime's first, then the model's choice"
 
 # Momonga's own filter in the folder NAME, listed as the app lists it for 万象.
@@ -337,19 +446,10 @@ expect "Learned without the model" "${plain//金田田七很好/今天天气很�
 expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|经天:1"
 echo "Learning with the model: the model's sentence counts once, Backspace forgets it, deleting keeps the rest"
 
-# The written sentence (C15): with 万象's character table, here a small one, the model also writes a
-# sentence of its own, a character at a time over the syllables of librime's sentence, and puts it
-# first when it beats the best of the others by more than 1 nat. Without the time limit here, so that
-# it always finishes. The table for the folder NAME:
-characters() {
-  mkdir -p "$work/$1/user/dicts"
-  {
-    printf '%s\n' '---' 'name: zi' 'version: "1"' 'sort: by_weight' '...'
-    printf '%s\t%s\t%s\n' 今 jīn 100 金 jīn 100 经 jīng 100 天 tiān 100 田 tián 100 气 qì 100 七 qī 100 \
-      很 hěn 100 好 hǎo 100 好 hào 10 事 shì 100 实 shí 100 是 shì 100 时 shí 100 施 shī 100 \
-      中 zhōng 100 中 zhòng 10 重 zhòng 100 要 yào 100 要 yāo 10 药 yào 100
-  } > "$work/$1/user/dicts/zi.dict.yaml"
-}
+# The written sentence (C15): with 万象's character table, here a small one (characters), the model
+# also writes a sentence of its own, a character at a time over the syllables of librime's sentence,
+# and puts it first when it beats the best of the others by more than 1 nat. Without the time limit
+# here, so that it always finishes.
 # A folder NAME with the table and without the second translator, so that only the written
 # sentence can move.
 written() {
@@ -433,33 +533,51 @@ echo "Over a guess: nothing written"
 
 # V2-N3-18: when the written sentences need more of the tree than is free, the old prefixes go and
 # the kept nodes move down with their cells. So 256 cells, with drops on the way, give the same menus
-# and the same scores (of the chosen sentence and the written one, to float precision) as a tree
-# with room for everything (2048 cells, no drops), and as the app's 1024, which drops once. An
-# eighth can't hold the written sentences: they stop ("full") and librime's stands.
+# and the same scores (of the chosen sentence and the written one, to float precision: 0.001 on the
+# CPU; 0.1 on the Neural Engine, which computes in float16 and whose results change a little with the
+# nodes that share a batch) as a tree with room for everything (2048 cells, no drops), and as the
+# CPU's 1024. Typed, as the model runs once a key and writes a syllable a key; so 128 cells still hold
+# the longest written sentence, but the fewest, 64, don't: it starts over ("full") and librime's
+# stands. The Neural Engine's tree has at most its model's largest function's 1024 cells, and the
+# plugin takes that limit from it: asked for 2048, it drops prefixes for the last input, which needs
+# more, and scores it. There the measure for 256 cells is 1024, on the first six inputs, which fit.
 a=jintiantianqihenhao c=shishihenzhongyao
-long=("!$a$c" "!$c$a" "!$a$c$a" "!$c$a$c" "!$a$a$c" "!$c$c$a" "!$a$c$c$a")
-written cells-2048
-room="$(LM_RERANK_CELLS=2048 LM_RERANK_BUDGET_MS=100000 probe cells-2048 "${long[@]}")"
-(( $(grep -c ' drop=0 ' <<< "$room") == ${#long[@]} )) || { echo "2048 cells dropped nodes: $room" >&2; exit 1; }
+long=("$a$c" "$c$a" "$a$c$a" "$c$a$c" "$a$a$c" "$c$c$a" "$a$c$c$a")
 scores() { sed -n 's/.* best=\([-0-9.]*\) top=\([-0-9.]*\).*/\1 \2/p' <<< "$1"; }
-[[ "$(scores "$room" | wc -l)" -eq ${#long[@]} && "$(scores "$room" | grep -c ' 0.0000$')" -eq 0 ]] ||
+typed=("${long[@]}") roomy=2048 sizes=(1024 256) near=0.001
+if [[ ${LM_RERANK_BACKEND:-} == ane ]]; then
+  written cells-asked
+  asked="$(LM_RERANK_CELLS=2048 LM_RERANK_BUDGET_MS=100000 probe cells-asked "${long[@]}")"
+  held=($(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$asked"))
+  peak="$(printf '%s\n' "${held[@]}" | sort -n | tail -1)"
+  [[ "$(scores "$asked" | wc -l)" -eq ${#long[@]} && "$(scores "$asked" | grep -c ' 0.0000$')" -eq 0 ]] &&
+    (( ${#held[@]} == ${#long[@]} && peak <= 1024 && held[6] < held[5] )) ||
+    { echo "2048 cells asked on the Neural Engine: $asked" >&2; exit 1; }
+  typed=("${long[@]:0:6}") roomy=1024 sizes=(256) near=0.1
+fi
+written cells-$roomy
+room="$(LM_RERANK_CELLS=$roomy LM_RERANK_BUDGET_MS=100000 probe cells-$roomy "${typed[@]}")"
+(( $(grep -c ' drop=0 ' <<< "$room") == ${#typed[@]} )) || { echo "$roomy cells dropped nodes: $room" >&2; exit 1; }
+[[ "$(scores "$room" | wc -l)" -eq ${#typed[@]} && "$(scores "$room" | grep -c ' 0.0000$')" -eq 0 ]] ||
   { echo "Scores missing: $room" >&2; exit 1; }
-for cells in 1024 256; do
+for cells in "${sizes[@]}"; do
   written cells-$cells
-  tree="$(LM_RERANK_CELLS=$cells LM_RERANK_BUDGET_MS=100000 probe cells-$cells "${long[@]}")"
+  tree="$(LM_RERANK_CELLS=$cells LM_RERANK_BUDGET_MS=100000 probe cells-$cells "${typed[@]}")"
   expect "$cells cells" "$(cut -f2 <<< "$tree")" "$(cut -f2 <<< "$room")"
   paste -d ' ' <(scores "$room") <(scores "$tree") |
-    awk 'function d(x, y) { return x > y ? x - y : y - x } NF != 4 || d($1, $3) > 0.001 || d($2, $4) > 0.001 { exit 1 }' ||
+    awk -v near=$near 'function d(x, y) { return x > y ? x - y : y - x } NF != 4 || d($1, $3) > near || d($2, $4) > near { exit 1 }' ||
     { printf 'Scores differ with %s cells:\n%s\n' $cells "$(paste <(scores "$room") <(scores "$tree"))" >&2; exit 1; }
 done
-drops="$(grep -c ' drop=[1-9]' <<< "$tree")"
-(( drops >= 3 )) || { echo "Only $drops drops with 256 cells" >&2; exit 1; }
-written cells-128
-eighth="$(LM_RERANK_CELLS=128 LM_RERANK_BUDGET_MS=100000 probe cells-128 "${long[@]}")"
-[[ "$(tail -1 <<< "$eighth" | cut -f3)" == *" beam=full "* &&
-   "$(tail -1 <<< "$eighth" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
-  { echo "128 cells: $(tail -1 <<< "$eighth")" >&2; exit 1; }
-echo "Tree: 1024 and 256 cells as 2048, menus and scores, with $drops of ${#long[@]} inputs dropping at 256; 128 cells full, librime's stands"
+most="$(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$room" | sort -n | tail -1)"
+(( most > 256 )) || { echo "The written sentences never needed more than 256 cells: $most" >&2; exit 1; }
+written cells-64
+fewest="$(LM_RERANK_CELLS=64 LM_RERANK_BUDGET_MS=100000 probe cells-64 "${long[@]}")"
+[[ "$(tail -1 <<< "$fewest" | cut -f3)" == *" beam=full "* &&
+   "$(tail -1 <<< "$fewest" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
+  { echo "64 cells: $(tail -1 <<< "$fewest")" >&2; exit 1; }
+tree="Tree: $(sed 's/ / and /' <<< "${sizes[*]}") cells as $roomy (which grew to $most nodes), menus and scores"
+[[ ${LM_RERANK_BACKEND:-} != ane ]] || tree+="; 2048 asked, at most $peak nodes"
+echo "$tree; 64 cells full, librime's stands"
 
 # V2-N3-19: a word in the 个人词典 keeps its place where librime's sentence has it, as a picked word
 # does, among the other sentences and in the written one. The app writes the words into
