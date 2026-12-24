@@ -33,13 +33,14 @@
 //     reading changed; when librime's sentence reads a syllable another way for one key and back at
 //     the next (说 "shuo" or 生活 "s'huo"), the syllables cut off come back.
 //   - The model runs once a key: one batch of at most 64 nodes on the Neural Engine, whose call
-//     takes about as long for one node, or 12 on the CPU, where nodes cost time. Its nodes are, while
-//     they fit: librime's sentence's prefixes, the written sentence's next syllable (all its
-//     sentences' nodes or none), then the other sentences' prefixes. What doesn't fit waits for the
-//     next key, and the tree keeps what ran. So the written sentence goes on one syllable a key (more
-//     where the tree has the nodes already), which keeps up with typing, as a syllable takes more
-//     than one key; the sentences done so far count, and when the written one is behind at a key,
-//     the chosen one stands.
+//     takes about as long for one node, or 12 on the CPU, where nodes cost time. Its nodes are,
+//     while they fit: librime's sentence's prefixes, the written sentence's next syllable (all its
+//     sentences' nodes or none), then the other sentences' prefixes. A sentence without room for
+//     all of its nodes puts in those that fit, in order, so one longer than a call runs over
+//     several keys. What doesn't fit waits for the next key, and the tree keeps what ran. So the
+//     written sentence goes on one syllable a key (more where the tree has the nodes already),
+//     which keeps up with typing, as a syllable takes more than one key; the sentences done so far
+//     count, and when the written one is behind at a key, the chosen one stands.
 //   - The batch takes only nodes expected to end within the key's time budget, 15 ms from the
 //     filter's start. A batch takes a fixed time plus a time per node, read off the line through the
 //     recent batches' nodes and times, each batch counting half as much as the one after it. The
@@ -80,6 +81,15 @@
 //   - The second translator makes sentences of what was typed only. librime's may have a corrected
 //     reading (拼音容错); then one of what was typed may still go before it. A reading that the
 //     spelling rules mark as a correction never moves up either.
+//   - The model comes in two forms, and the files that are there decide which one runs: Core ML's
+//     (gpt2_ane.mlmodelc and gpt2_ane_aux.bin) on the Neural Engine where Core ML lists one, or else
+//     the gguf, which ggml runs on the CPU. Every file of the form is checked first, by its size and
+//     SHA-256. A damaged file of Core ML's form doesn't make way for the gguf: the app downloads it
+//     again, and brings the gguf only where Core ML's form can't run. What loaded, or why nothing
+//     did, goes into the file status next to the model, for the app: one of "running neural-engine",
+//     "running cpu", "failed neural-engine unsupported" (no Neural Engine, or Core ML can't load the
+//     model), "failed neural-engine damaged", "failed cpu damaged" and "failed none missing", and on
+//     a second line the cause.
 //   - Until the model is loaded, while it runs the context or sits out, or if it is missing or
 //     damaged, the menu stays as it is.
 //
@@ -89,14 +99,14 @@
 // already picked in this composition (its last 50 characters, as committed but with 繁体字's
 // conversion undone; an emoji stays) starts every sentence, so a pick needs no new context.
 //
-// Schema options: lm_rerank/model, the model file (relative paths are in the user folder; default
-// lm_rerank/gpt2.gguf); lm_rerank/sentences, how many the second translator makes (default 5; 0:
-// no second translator); and lm_rerank/report, which puts what the filter did for the last key into
-// the property lm_rerank: "ms=<time> items=<sentences> done=<scored> moved=<1 when the model put
-// another sentence first> … learned=<the person's words in librime's sentence> beam=<the written
-// sentence: off, time (behind), full (the tree had to start over), none (a syllable without
-// characters), lost, won or unlisted (won, but not spelled by the dictionary)> steps=<its syllables
-// done for this key> bnew=<nodes it ran>
+// Schema options: lm_rerank/model, the gguf, next to which Core ML's form goes too (relative paths
+// are in the user folder; default lm_rerank/gpt2.gguf); lm_rerank/sentences, how many the second
+// translator makes (default 5; 0: no second translator); and lm_rerank/report, which puts what the
+// filter did for the last key into the property lm_rerank: "ms=<time> items=<sentences>
+// done=<scored> moved=<1 when the model put another sentence first> … learned=<the person's words
+// in librime's sentence> beam=<the written sentence: off, time (behind), full (the tree had to
+// start over), none (a syllable without characters), lost, won or unlisted (won, but not spelled by
+// the dictionary)> steps=<its syllables done for this key> bnew=<nodes it ran>
 // drop=<nodes the full tree dropped for this key> … more=<0 when the second translator's sentences
 // weren't expected to fit> end=<the latest end, in ms after the key began, that a batch or the
 // second translator was expected to have> next=<the expected end of the one it didn't start; 0:
@@ -108,9 +118,10 @@
 // "ms=<time> <why the model didn't choose>" (time: the second translator's sentences didn't fit,
 // and there was nothing else to do).
 // For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path,
-// LM_RERANK_BUDGET_MS sets the budget, LM_RERANK_SLOW_MS the time after which the model sits out and
+// LM_RERANK_BUDGET_MS sets the budget, LM_RERANK_SLOW_MS the time after which the model sits out,
 // LM_RERANK_CELLS the tree's size (at least 64; on the Neural Engine at most its model's largest
-// function's).
+// function's), and LM_RERANK_NO_NEURAL_ENGINE=1 takes Core ML's list as one without a Neural Engine,
+// as in a virtual machine.
 
 #include <rime/algo/algebra.h>
 #include <rime/algo/syllabifier.h>
@@ -140,6 +151,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -215,6 +227,20 @@ constexpr size_t kTermsBytes = 1 << 20;               // of it read at most
 // nova-model release v1, gpt2.gguf.
 constexpr off_t kModelSize = 116198144;
 constexpr char kModelSha256[] = "b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3";
+// Core ML's form of the same model, next to the gguf: converted by tools/gguf_to_coreml.py and
+// compiled, and the tables the backend reads itself. The app installs these exact files.
+struct PinnedFile {
+  const char* name;
+  off_t size;
+  const char* sha256;
+};
+constexpr PinnedFile kAneFiles[] = {
+    {"gpt2_ane.mlmodelc/analytics/coremldata.bin", 243, "820f89a251bb654ac84d1447b2d73d81f1c86cc368257cb4fc70231db7e0cd21"},
+    {"gpt2_ane.mlmodelc/coremldata.bin", 632, "ff2407070975a5403bc363f0e0b5dca9994d52c868d25fde740a4e55433cf748"},
+    {"gpt2_ane.mlmodelc/model.mil", 413102, "20806682d9f925f550b6ebae13ac7f157e7da1fb4db98121278a1610d2bbed46"},
+    {"gpt2_ane.mlmodelc/weights/weight.bin", 118681744, "24ad2d028fac78cb4b7b3112935d58479a7a9c03d67db800a36d5e52858560b1"},
+    {"gpt2_ane_aux.bin", 37315264, "a221231284976f175725a9f4919daf06f2a5ad17bbc0f244406b8a298dbdab16"},
+};
 
 static double ms_since(Clock::time_point t) {
   return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
@@ -334,9 +360,8 @@ struct Reading {
 };
 
 // The prefix tree on one of two backends with the same answers (within FP16): Momonga's ggml TreeLM
-// on the CPU, or Nova's AneTreeLM, Core ML on the Neural Engine (prototype: LM_RERANK_BACKEND=ane,
-// with gpt2_ane.mlmodelc and gpt2_ane_aux.bin from Nova's tools/gguf_to_coreml.py next to the gguf;
-// those files aren't checked yet).
+// on the CPU, or Nova's AneTreeLM, Core ML on the Neural Engine, with gpt2_ane.mlmodelc and
+// gpt2_ane_aux.bin from Nova's tools/gguf_to_coreml.py.
 class Scorer {
  public:
   bool load_cpu(const string& path, int threads, int cells) {
@@ -497,27 +522,60 @@ static std::shared_ptr<const Terms> personal_terms(const string& path) {
   return *terms;
 }
 
-// The pinned model only: a damaged file would crash ggml, which trusts the sizes inside it. The
-// model stays memory-mapped while in use, so the app never writes into the file: it downloads to
-// another name, checks, renames, and removes with unlink.
-static bool verified(const string& path) {
+// The pinned files only: a damaged file would crash ggml, which trusts the sizes inside it, and
+// Core ML's form is checked as strictly. The model stays memory-mapped while in use, so the app
+// never writes into its files: it downloads to another name, checks, renames, and removes with
+// unlink. Empty when the file (NAME, in the model's folder) is the one pinned; otherwise the cause.
+static string checked(const string& path, const string& name, off_t size, const char* sha256) {
   int fd = open(path.c_str(), O_RDONLY);
-  if (fd < 0) return false;
+  if (fd < 0) return name + (errno == ENOENT ? " is missing." : " can't be opened.");
   struct stat st;
-  bool ok = fstat(fd, &st) == 0 && st.st_size == kModelSize;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return close(fd), name + " isn't a file.";
+  if (st.st_size != size) return close(fd), name + " has another size.";
   CC_SHA256_CTX sha;
   CC_SHA256_Init(&sha);
   vector<char> buf(1 << 20);
-  for (ssize_t n; ok && (n = read(fd, buf.data(), buf.size())) != 0;) {
-    if (n < 0) ok = false;
-    else CC_SHA256_Update(&sha, buf.data(), (CC_LONG)n);
+  bool read_all = true;
+  for (ssize_t n; (n = read(fd, buf.data(), buf.size())) != 0;) {
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) {
+      read_all = false;
+      break;
+    }
+    CC_SHA256_Update(&sha, buf.data(), (CC_LONG)n);
   }
   close(fd);
+  if (!read_all) return name + " can't be read.";
   unsigned char digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256_Final(digest, &sha);
   char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
   for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
-  return ok && !strcmp(hex, kModelSha256);
+  return strcmp(hex, sha256) ? name + " has another SHA-256." : string();
+}
+
+static bool exists(const string& path) {
+  struct stat st;
+  return stat(path.c_str(), &st) == 0;
+}
+
+// Whether Core ML lists a Neural Engine on this Mac (a virtual machine has none).
+static bool neural_engine() {
+  return !getenv("LM_RERANK_NO_NEURAL_ENGINE") && nova_lm::AneTreeLM::neural_engine();
+}
+
+// status in the model's folder, for the app (its LanguageModel.Status): STATUS, and the cause on a
+// second line. Written under another name and renamed over the old one, only into a folder that is
+// there.
+static void write_status(const string& dir, const string& status, const string& cause) {
+  struct stat st;
+  if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+  string temporary = dir + "/.status-" + std::to_string(getpid());
+  string text = status + "\n" + (cause.empty() ? "" : cause + "\n");
+  int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return;
+  bool ok = write(fd, text.data(), text.size()) == (ssize_t)text.size();
+  ok = close(fd) == 0 && ok;
+  if (!ok || rename(temporary.c_str(), (dir + "/status").c_str()) != 0) unlink(temporary.c_str());
 }
 
 // 万象's character table: for every character, each reading as the keys type it and its share of the
@@ -567,19 +625,15 @@ static void read_readings(Model& m, const string& path) {
   }
 }
 
-static void load(string path, string table, string file) {
+// The model on one backend, or nullptr when it doesn't load: Core ML's form (gpt2_ane.mlmodelc)
+// on the Neural Engine, or the gguf on the CPU.
+static std::shared_ptr<Model> loaded(const string& path, bool ane, const string& table) {
   auto m = std::make_shared<Model>();
-  const char* backend = getenv("LM_RERANK_BACKEND");
-  if (backend && !strcmp(backend, "ane")) m->cells = kAneCells, m->batch = kAneBatch, m->beam_width = kAneBeamWidth;
+  if (ane) m->cells = kAneCells, m->batch = kAneBatch, m->beam_width = kAneBeamWidth;
   if (const char* e = getenv("LM_RERANK_CELLS")) m->cells = std::max(64, atoi(e));
   bool ok = false;
   try {
-    if (backend && !strcmp(backend, "ane")) {
-      size_t slash = path.rfind('/');
-      ok = m->lm.load_ane((slash == string::npos ? string(".") : path.substr(0, slash)) + "/gpt2_ane.mlmodelc", m->cells);
-    } else {
-      ok = verified(path) && m->lm.load_cpu(path, kThreads, m->cells);
-    }
+    ok = ane ? m->lm.load_ane(path, m->cells) : m->lm.load_cpu(path, kThreads, m->cells);
   } catch (...) {
     ok = false;
   }
@@ -589,20 +643,53 @@ static void load(string path, string table, string file) {
     else if (tokens[i] == "[UNK]") m->unk = i;
     else if (u32string t = decode(tokens[i]); t.size() == 1) m->vocab.emplace(t[0], i);
   }
-  ok = ok && m->cls >= 0 && m->unk >= 0;
-  if (ok) {
-    m->cells = m->lm.cap();  // fewer than asked when the Neural Engine's model has no function so large
-    try {
-      read_readings(*m, table);
-    } catch (...) {
-      m->readings.clear();
-    }
+  if (!ok || m->cls < 0 || m->unk < 0) return nullptr;
+  m->cells = m->lm.cap();  // fewer than asked when the Neural Engine's model has no function so large
+  try {
+    read_readings(*m, table);
+  } catch (...) {
+    m->readings.clear();
   }
-  std::lock_guard<std::mutex> lock(state().lock);
-  if (state().file != file) return;  // another file came meanwhile
-  state().loading = false;
-  if (!ok) state().failed = true;
-  else if (state().filters > 0) state().model = m;
+  return m;
+}
+
+// The form whose files are in the model's folder: Core ML's where Core ML lists a Neural Engine,
+// the gguf where Core ML's isn't there or can't run. A damaged file of Core ML's form stops it, and
+// the gguf doesn't take its place: the app downloads Core ML's again.
+static void load(string path, string table, string file) {
+  const string dir = path.substr(0, path.rfind('/')), gguf = path.substr(path.rfind('/') + 1);
+  const bool ane = exists(dir + "/gpt2_ane.mlmodelc") || exists(dir + "/gpt2_ane_aux.bin");
+  std::shared_ptr<Model> m;
+  string status = "failed none missing", cause = "Neither gpt2_ane.mlmodelc nor " + gguf + " is there.";
+  if (ane && !neural_engine()) {
+    status = "failed neural-engine unsupported", cause = "Core ML lists no Neural Engine on this Mac.";
+  } else if (ane) {
+    string bad;
+    for (const auto& f : kAneFiles)
+      if (bad.empty()) bad = checked(dir + "/" + f.name, f.name, f.size, f.sha256);
+    if (!bad.empty())
+      status = "failed neural-engine damaged", cause = bad;
+    else if ((m = loaded(dir + "/gpt2_ane.mlmodelc", true, table)))
+      status = "running neural-engine", cause = "";
+    else
+      status = "failed neural-engine unsupported", cause = "Core ML can't load gpt2_ane.mlmodelc.";
+  }
+  if (!m && exists(path) && (!ane || status == "failed neural-engine unsupported")) {
+    if (string bad = checked(path, gguf, kModelSize, kModelSha256); !bad.empty())
+      status = "failed cpu damaged", cause = bad;
+    else if ((m = loaded(path, false, table)))
+      status = "running cpu", cause = "";
+    else
+      status = "failed cpu damaged", cause = "ggml can't load " + gguf + ".";
+  }
+  {
+    std::lock_guard<std::mutex> lock(state().lock);
+    if (state().file != file) return;  // another file came meanwhile
+    state().loading = false;
+    if (!m) state().failed = true;
+    else if (state().filters > 0) state().model = m;
+  }
+  write_status(dir, status, cause);
 }
 
 // [CLS] and the last characters of the text before the cursor, white space as one space.
@@ -869,8 +956,13 @@ class LmRerankFilter : public rime::Filter {
                  ? path + "\n" + std::to_string(st.st_size) + "\n" + std::to_string(st.st_mtimespec.tv_sec)
                  : string();
     };
-    string file = signature(path_);
-    if (!file.empty()) file += "\n" + signature(table_);  // a new character table loads both again
+    // Either form's files, whichever are there: new ones load the model again, and so does a new
+    // character table. Without any, every new filter looks again, and the load says what's missing.
+    const string dir = path_.substr(0, path_.rfind('/'));
+    string file;
+    for (const string& p : {path_, dir + "/gpt2_ane_aux.bin", dir + "/gpt2_ane.mlmodelc/weights/weight.bin"})
+      if (string id = signature(p); !id.empty()) file += id + "\n";
+    if (!file.empty()) file += signature(table_);
     {
       std::lock_guard<std::mutex> lock(state().lock);
       ++state().filters;
@@ -878,7 +970,7 @@ class LmRerankFilter : public rime::Filter {
         state().file = file;
         state().model.reset();
         state().loading = false;
-        state().failed = file.empty();
+        state().failed = false;
       }
     }
     Acquire();
@@ -1371,11 +1463,12 @@ class LmRerankFilter : public rime::Filter {
   // This key's one call of the model. The nodes it needs go into one batch of at most m.batch, in
   // this order while they fit, and fit the budget: librime's sentence's prefixes, the written
   // sentence's next syllable (the nodes of the sentences it extends, all or none), then the other
-  // sentences' prefixes. What doesn't fit waits for the next key; the tree keeps what ran. After the
-  // call the items whose nodes are there are scored, in order, and the written sentence goes on over
-  // every syllable whose nodes are there: one a key when it keeps up, more where the tree had the
-  // nodes already. Returns how many items are scored; *end is kDone only when the written sentence
-  // covers every syllable. Under m.tree.
+  // sentences' prefixes; a sentence without room for all of its nodes puts in those that fit, in
+  // order. What doesn't fit waits for the next key; the tree keeps what ran. After the call the
+  // items whose nodes are there are scored, in order, and the written sentence goes on over every
+  // syllable whose nodes are there: one a key when it keeps up, more where the tree had the nodes
+  // already. Returns how many items are scored; *end is kDone only when the written sentence covers
+  // every syllable. Under m.tree.
   size_t OneCall(Model& m, vector<Item>& items, const Plan* plan, Clock::time_point t0, BeamEnd* end) {
     const int tail = (int)m.context.size() - 1;
     new_nodes_ = 0;
@@ -1415,11 +1508,23 @@ class LmRerankFilter : public rime::Filter {
         if ((parent = Child(m, parent, item.tokens[k], &added)) < 0) return false;
       return true;
     };
+    // An item without room in the call for all its nodes, time aside, gets the room there is: its
+    // first missing nodes, in order, when a batch of that many fits the budget. The rest wait for the
+    // next keys and the tree keeps these, so a sentence that needs more than a call still runs.
+    auto part = [&](const Item& item, int need) {
+      int room = std::min(m.batch - (int)added, m.cells - m.lm.size());
+      if (room <= 0 || room >= need || !Fits(m, t0, (int)added, room)) return;
+      const size_t upto = added + room;
+      for (int k = 0, parent = tail; added < upto && k + 1 < (int)item.tokens.size(); k++)
+        if ((parent = Child(m, parent, item.tokens[k], &added)) < 0) return;
+    };
     vector<char> in(items.size(), 0);  // the items whose nodes are there after the call
     size_t next = 0;
     auto take = [&](size_t upto) {
       for (; next < upto; next++) {
-        if (!fits(missing(items[next])) || !add(items[next])) return false;
+        int need = missing(items[next]);
+        if (!fits(need)) return part(items[next], need), false;
+        if (!add(items[next])) return false;
         in[next] = 1;
       }
       return true;

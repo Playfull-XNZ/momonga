@@ -98,7 +98,8 @@ clang++ -std=c++17 "${target[@]}" -DACCELERATE_NEW_LAPACK -Wno-deprecated-declar
   -I "$work/gen" -I "$work/librime-$LIBRIME_COMMIT/src" -I "$work/librime-$LIBRIME_COMMIT/include" \
   -I "$work/boost-$BOOST_VERSION" -I "$ggml/include" \
   -c "$ROOT/MomongaIME/lm-rerank/lm_rerank.cc" -o "$work/lm_rerank.o"
-# Nova's Core ML backend (prototype: the plugin uses it with LM_RERANK_BACKEND=ane).
+# Nova's Core ML backend, which the plugin uses where Core ML's form of the model is there and Core ML
+# lists a Neural Engine.
 clang++ -std=c++17 -fobjc-arc "${target[@]}" -c "$ROOT/MomongaIME/lm-rerank/ane_tree_lm.mm" -o "$work/ane_tree_lm.o"
 mkdir -p "$(dirname "$2")"
 clang++ -dynamiclib "${target[@]}" -Wl,-dead_strip -install_name @rpath/librime-lm-rerank.dylib \
