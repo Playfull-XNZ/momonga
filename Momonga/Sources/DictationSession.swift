@@ -772,7 +772,11 @@ extension DictationCoordinator {
         guard !self.abortIfSecure() else { return }
         self.diagnostics?.capture(.recognitionFailed, target: targetBundle)
         if !draft.isEmpty {
-          self.saveInterruptedDraft(draft, prep: prep, detail: "stream_interrupted", audioDurationMs: stopRes.audioDurationMs,
+          // The system says so when the network went away; any other end is not named.
+          let code = (error as? URLError)?.code
+          let lost = code == .notConnectedToInternet || code == .networkConnectionLost
+          self.saveInterruptedDraft(draft, prep: prep, detail: lost ? "network_lost" : "stream_interrupted",
+                                    audioDurationMs: stopRes.audioDurationMs,
                                     recording: heard ? recording : nil)
         } else {
           let cancelled = error is CancellationError
@@ -860,7 +864,8 @@ extension DictationCoordinator {
       if polished.usedLLM { UsageStats.shared.recordPolish(service: polishSettings.polishServiceChoice.id) }
 
       await self.deliver(FinalText(
-        raw: rawText, final: finalText, prep: prep, polishError: polished.error, provider: providerDisplay,
+        raw: rawText, final: finalText, prep: prep, polishError: polished.error,
+        notPolished: polished.failure?.line(service: PolishFailure.serviceName(polishSettings)), provider: providerDisplay,
         polishMode: finalMode, durationMs: elapsedMs, audioDurationMs: stopRes.audioDurationMs,
         triggeredByFn: triggeredByFn, targetPID: targetPID, targetBundle: targetBundle,
         hadInlineMarked: hadInlineMarked), session: gen)
