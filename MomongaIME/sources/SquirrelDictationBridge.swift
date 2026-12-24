@@ -647,8 +647,11 @@ final class SquirrelDictationBridge {
     guard session == nil, let pending = pendingRestore else { return }
     pendingRestore = nil
     guard let owned = pending.ownedSource else { return }
-    // With switching back off, 小飞鼠 stays selected, so the next dictation finds the field.
-    guard pending.switchBack || pending.previousSource.hasPrefix(Self.momongaPrefix) else { return }
+    // With switching back off, 小飞鼠 stays selected, so the next dictation finds the field. Not
+    // when macOS took the field away again: 小飞鼠 would be shown, but every key would come out as
+    // a plain letter (test Mac 15 of 15). The source the field really uses is shown instead.
+    guard pending.switchBack || pending.insertedAtDeactivation
+      || pending.previousSource.hasPrefix(Self.momongaPrefix) else { return }
     performRestore(to: pending.previousSource, from: owned)
   }
 

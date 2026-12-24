@@ -1489,7 +1489,9 @@ extension SquirrelDictationBridge {
           let expected = hand == .held ? ["inserted"]
             : duringInsert ? ["inserted", "inserted_unverified", "insert_unconfirmed"] : ["inserted_unverified"]
           precondition(expected.contains(replies[0].reason), "\(hand), back \(back): \(replies[0])")
-          precondition(IMKTestEnvironment.currentSource == (back ? Self.abcID : Self.squirrelHansID),
+          // V2.1-ST-3: with 切回 off it stays on 小飞鼠 only while 小飞鼠 has the field.
+          let returned = back || hand != .held && !duringInsert
+          precondition(IMKTestEnvironment.currentSource == (returned ? Self.abcID : Self.squirrelHansID),
                        "\(hand), back \(back): ended on \(IMKTestEnvironment.currentSource)")
         }
         if hand == .secure { precondition(replies[0].reason == "secure_input") }
