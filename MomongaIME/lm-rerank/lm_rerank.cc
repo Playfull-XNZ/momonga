@@ -33,13 +33,14 @@
 //     reading changed; when librime's sentence reads a syllable another way for one key and back at
 //     the next (说 "shuo" or 生活 "s'huo"), the syllables cut off come back.
 //   - The model runs once a key: one batch of at most 64 nodes on the Neural Engine, whose call
-//     takes about as long for one node, or 12 on the CPU, where nodes cost time. Its nodes are, while
-//     they fit: librime's sentence's prefixes, the written sentence's next syllable (all its
-//     sentences' nodes or none), then the other sentences' prefixes. What doesn't fit waits for the
-//     next key, and the tree keeps what ran. So the written sentence goes on one syllable a key (more
-//     where the tree has the nodes already), which keeps up with typing, as a syllable takes more
-//     than one key; the sentences done so far count, and when the written one is behind at a key,
-//     the chosen one stands.
+//     takes about as long for one node, or 12 on the CPU, where nodes cost time. Its nodes are,
+//     while they fit: librime's sentence's prefixes, the written sentence's next syllable (all its
+//     sentences' nodes or none), then the other sentences' prefixes. A sentence without room for
+//     all of its nodes puts in those that fit, in order, so one longer than a call runs over
+//     several keys. What doesn't fit waits for the next key, and the tree keeps what ran. So the
+//     written sentence goes on one syllable a key (more where the tree has the nodes already),
+//     which keeps up with typing, as a syllable takes more than one key; the sentences done so far
+//     count, and when the written one is behind at a key, the chosen one stands.
 //   - The batch takes only nodes expected to end within the key's time budget, 15 ms from the
 //     filter's start. A batch takes a fixed time plus a time per node, read off the line through the
 //     recent batches' nodes and times, each batch counting half as much as the one after it. The
@@ -1371,11 +1372,12 @@ class LmRerankFilter : public rime::Filter {
   // This key's one call of the model. The nodes it needs go into one batch of at most m.batch, in
   // this order while they fit, and fit the budget: librime's sentence's prefixes, the written
   // sentence's next syllable (the nodes of the sentences it extends, all or none), then the other
-  // sentences' prefixes. What doesn't fit waits for the next key; the tree keeps what ran. After the
-  // call the items whose nodes are there are scored, in order, and the written sentence goes on over
-  // every syllable whose nodes are there: one a key when it keeps up, more where the tree had the
-  // nodes already. Returns how many items are scored; *end is kDone only when the written sentence
-  // covers every syllable. Under m.tree.
+  // sentences' prefixes; a sentence without room for all of its nodes puts in those that fit, in
+  // order. What doesn't fit waits for the next key; the tree keeps what ran. After the call the
+  // items whose nodes are there are scored, in order, and the written sentence goes on over every
+  // syllable whose nodes are there: one a key when it keeps up, more where the tree had the nodes
+  // already. Returns how many items are scored; *end is kDone only when the written sentence covers
+  // every syllable. Under m.tree.
   size_t OneCall(Model& m, vector<Item>& items, const Plan* plan, Clock::time_point t0, BeamEnd* end) {
     const int tail = (int)m.context.size() - 1;
     new_nodes_ = 0;
@@ -1415,11 +1417,23 @@ class LmRerankFilter : public rime::Filter {
         if ((parent = Child(m, parent, item.tokens[k], &added)) < 0) return false;
       return true;
     };
+    // An item without room in the call for all its nodes, time aside, gets the room there is: its
+    // first missing nodes, in order, when a batch of that many fits the budget. The rest wait for the
+    // next keys and the tree keeps these, so a sentence that needs more than a call still runs.
+    auto part = [&](const Item& item, int need) {
+      int room = std::min(m.batch - (int)added, m.cells - m.lm.size());
+      if (room <= 0 || room >= need || !Fits(m, t0, (int)added, room)) return;
+      const size_t upto = added + room;
+      for (int k = 0, parent = tail; added < upto && k + 1 < (int)item.tokens.size(); k++)
+        if ((parent = Child(m, parent, item.tokens[k], &added)) < 0) return;
+    };
     vector<char> in(items.size(), 0);  // the items whose nodes are there after the call
     size_t next = 0;
     auto take = [&](size_t upto) {
       for (; next < upto; next++) {
-        if (!fits(missing(items[next])) || !add(items[next])) return false;
+        int need = missing(items[next]);
+        if (!fits(need)) return part(items[next], need), false;
+        if (!add(items[next])) return false;
         in[next] = 1;
       }
       return true;

@@ -579,6 +579,72 @@ tree="Tree: $(sed 's/ / and /' <<< "${sizes[*]}") cells as $roomy (which grew to
 [[ ${LM_RERANK_BACKEND:-} != ane ]] || tree+="; 2048 asked, at most $peak nodes"
 echo "$tree; 64 cells full, librime's stands"
 
+# V2-N3-30: a sentence whose nodes don't all fit the key's one call (12 on the CPU, 64 on the Neural
+# Engine) puts in as many as fit, in order, and the rest go in on the next keys; the tree keeps them.
+# A sentence used to go in whole or not at all, so one that needed more than a call never ran, nor
+# did the sentences after it: after a long input that came at once (here 16 characters), an early
+# edit in a long input, or a model more than a call behind (where only probes run, on a busy Mac),
+# librime's order stood to the end of the input. Each key still makes at most one call of at most
+# those nodes, and a sentence that has left the list takes no room from the live ones: the next
+# input runs as in a new tree. On the Neural Engine the input is 66 characters.
+calls() {  # NAME: a Rime folder as the app sets one up, with the character table and 5 sentences
+  root "$1" "$model"
+  characters "$1"
+  sed -i '' 's/sentences: 30/sentences: 5/' "$work/$1/user/lmtest.custom.yaml"
+}
+field() { sed -n "${1}p" <<< "$3" | cut -f3 | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }  # LINE FIELD LINES
+within() {  # LINES: one call a key at most, of at most $most nodes
+  awk -F '\t' -v most=$most '{ s = " " $3; n = 0; c = 0
+      if (match(s, / new=[0-9]+/)) n += substr(s, RSTART + 5, RLENGTH - 5)
+      if (match(s, / bnew=[0-9]+/)) n += substr(s, RSTART + 6, RLENGTH - 6)
+      if (match(s, / calls=[0-9]+/)) c = substr(s, RSTART + 7, RLENGTH - 7) + 0
+      if (n > most || c > 1) exit 1 }' <<< "$1" || { printf 'More than one call of %s nodes:\n%s\n' $most "$1" >&2; exit 1; }
+}
+a=jintiantianqihenhao b=womenquxuexiao c=shishihenzhongyao
+most=12 chars=16 long="$a$c$b"
+[[ ${LM_RERANK_BACKEND:-} != ane ]] || most=64 chars=66 long="$a$a$a$a$a$a$a$a$a$a$a"
+calls at-once
+once="$(LM_RERANK_BUDGET_MS=100000 probe at-once "!$long" "!$long")"
+within "$once"
+[[ "$(field 1 done "$once") $(field 1 new "$once")" == "0 $most" && "$(field 2 done "$once")" -ge 1 ]] ||
+  { echo "A long input at once: $once" >&2; exit 1; }
+calls departed
+departed="$(LM_RERANK_BUDGET_MS=100000 probe departed "!$long" "!$c")"
+calls fresh
+fresh="$(LM_RERANK_BUDGET_MS=100000 probe fresh "!$c")"
+within "$departed"
+for f in done items new bnew; do
+  expect "After a sentence that left the list ($f)" "$(field 2 $f "$departed")" "$(field 1 $f "$fresh")"
+done
+expect "After a sentence that left the list" "$(sed -n 2p <<< "$departed" | cut -f2)" "$(cut -f2 <<< "$fresh")"
+summary="A long input at once ($chars characters): $most of its nodes, then scored; the next input as in a new tree"
+if [[ ${LM_RERANK_BACKEND:-} != ane ]]; then
+  # An early edit: the first word of the typed input becomes another.
+  edit="women${long#jintian}"
+  calls edited
+  edited="$(LM_RERANK_BUDGET_MS=100000 probe edited "$long" "!$edit" "!$edit")"
+  within "$edited"
+  [[ "$(field 1 done "$edited")" -ge 1 && "$(field 2 done "$edited") $(field 2 new "$edited")" == "0 12" &&
+     "$(field 3 done "$edited")" -ge 1 ]] || { echo "An early edit: $edited" >&2; exit 1; }
+  # Behind: with no time only probes run, at most one a second, so the tree is far behind the 27
+  # characters typed. Each probe puts in 12 of the sentence's nodes, and by the third it is scored.
+  longer="$a$c$b$a$c"
+  calls behind
+  behind="$(LM_RERANK_BUDGET_MS=0 probe behind "$longer" '~1100' "!$longer" '~1100' "!$longer" '~1100' "!$longer")"
+  within "$behind"
+  [[ "$(field 2 done "$behind") $(field 2 new "$behind") $(field 2 probe "$behind")" == "0 12 1" &&
+     "$(field 4 done "$behind")" -ge 1 ]] || { echo "Behind: $behind" >&2; exit 1; }
+  # Only part of a sentence's nodes on every key, and still it finishes: of its 26 nodes, 12 and
+  # 12, then the rest.
+  calls parts
+  parts="$(LM_RERANK_BUDGET_MS=100000 probe parts "!$longer" "!$longer" "!$longer")"
+  within "$parts"
+  [[ "$(field 1 done "$parts")/$(field 1 new "$parts") $(field 2 done "$parts")/$(field 2 new "$parts")" == "0/12 0/12" &&
+     "$(field 3 done "$parts")" -ge 1 ]] || { echo "Part by part: $parts" >&2; exit 1; }
+  summary+="; after an early edit, behind by more than a call, and over three calls"
+fi
+echo "$summary"
+
 # V2-N3-19: a word in the 个人词典 keeps its place where librime's sentence has it, as a picked word
 # does, among the other sentences and in the written one. The app writes the words into
 # personal.dict.yaml and imports it into the dictionary. With the name 金田 there, librime's
