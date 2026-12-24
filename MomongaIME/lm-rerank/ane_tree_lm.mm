@@ -1,7 +1,7 @@
 // From Nova 星语 (github.com/nova-ime/nova-macos, commit 4848d272d36acd88a088b41a121bdd535b5a9aa9,
 // nova-lm/ane_tree_lm.mm), GPL-3.0. Modified for Momonga on 2026-12-24: compact() added, the functions
-// are read from the model (see bucket()), only those the cells need are loaded, and a deleted model gives
-// its memory back (see Pages). Nothing else changed.
+// are read from the model (see bucket()), only those the cells need are loaded, a deleted model gives
+// its memory back (see Pages), and neural_engine() added. Nothing else changed.
 #import "ane_tree_lm.h"
 
 #define ACCELERATE_NEW_LAPACK 1
@@ -723,6 +723,14 @@ bool AneTreeLM::load(const std::string &path, int threads, int cap, const std::s
     if (!next->load(path, cap, want_ent, want_seg)) return false;
     impl_ = std::move(next);
     return true;
+  }
+}
+
+bool AneTreeLM::neural_engine() {
+  @autoreleasepool {
+    for (id<MLComputeDeviceProtocol> device in MLModel.availableComputeDevices)
+      if ([(NSObject *)device isKindOfClass:[MLNeuralEngineComputeDevice class]]) return true;
+    return false;
   }
 }
 

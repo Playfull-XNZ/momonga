@@ -28,6 +28,9 @@ class AneTreeLM : public ITreeLM {
   bool load(const std::string &path, int threads, int cap, const std::string &backend_dir = "",
             bool want_ent = false, bool want_seg = false) override;
 
+  // Momonga: whether Core ML lists a Neural Engine on this Mac (a virtual machine has none).
+  static bool neural_engine();
+
   const std::vector<std::string> &tokens() const;
   const std::vector<std::string> &vocab() const override;
   bool has_ent() const override;

@@ -3,7 +3,8 @@
 # whose sentences are known: what may move, what never moves, guessed readings, the time budget,
 # the text before the cursor, loading in the background, sitting out on a busy Mac, Momonga's own
 # filter behind it, the sentence the model writes itself, the 个人词典, the model's memory a minute
-# after the filter, and a missing or damaged model.
+# after the filter, which form of the model runs, and a missing or damaged model. On the CPU's form;
+# MOMONGA_TEST_NEURAL_ENGINE=1 runs the checks on Core ML's, which needs it in the test assets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 frameworks="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -P)"
@@ -32,6 +33,24 @@ mkdir -p "$work"/{home,tmp,models}
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
 clang -Wall -Wextra -Werror -I MomongaIME/include Tests/Dictionary/rerank.c \
   "$frameworks/librime.1.dylib" -Xlinker -rpath -Xlinker "$frameworks" -o "$work/rerank"
+# The model's two forms, each in a folder of its own as the app keeps one: the gguf, and Core ML's
+# (gpt2_ane.mlmodelc and gpt2_ane_aux.bin) from the test assets, unpacked or in the app's archive.
+# Copies, as the plugin writes its status next to the model; the plugin checks every file.
+cp -c "$model" "$work/models/cpu.gguf" 2>/dev/null || cp "$model" "$work/models/cpu.gguf"
+mkdir -p "$work/models/cpu" "$work/models/ane"
+mv "$work/models/cpu.gguf" "$work/models/cpu/gpt2.gguf"
+if [[ -d "$assets/gpt2_ane.mlmodelc" && -f "$assets/gpt2_ane_aux.bin" ]]; then
+  cp -cR "$assets/gpt2_ane.mlmodelc" "$assets/gpt2_ane_aux.bin" "$work/models/ane/" 2>/dev/null ||
+    cp -R "$assets/gpt2_ane.mlmodelc" "$assets/gpt2_ane_aux.bin" "$work/models/ane/"
+elif [[ -f "$assets/gpt2-ane-v1.zip" ]]; then
+  tar -xf "$assets/gpt2-ane-v1.zip" -C "$work/models/ane"
+fi
+neural=""
+[[ ! -f "$work/models/ane/gpt2_ane_aux.bin" ]] || neural=1
+ane="${MOMONGA_TEST_NEURAL_ENGINE:+1}"
+[[ -z "$ane" || -n "$neural" ]] || { echo "No gpt2_ane.mlmodelc and gpt2_ane_aux.bin in $assets" >&2; exit 1; }
+model="$work/models/cpu/gpt2.gguf"
+[[ -z "$ane" ]] || model="$work/models/ane/gpt2.gguf"
 
 # Each word's weight decides librime's own order. 金田 and 田七 outweigh 今天 and 天气, so librime puts
 # 金田田七很好 first; GPT-2 prefers 今天天气很好. "jing tian" reads 经天; the correction rule lets
@@ -187,7 +206,7 @@ echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the t
 # The Neural Engine's first load in a new home compiles the model, which Core ML keeps in
 # ~/Library/Caches. That leaves about 100 MB more in the process until macOS needs memory; the loads
 # after it, as above, don't. Only noted.
-[[ ${LM_RERANK_BACKEND:-} != ane ]] ||
+[[ -z "$ane" ]] ||
   echo "First load, while Core ML compiles the model: $(sed -n 1p <<< "$lm" | cut -f4) MB"
 
 # V2-N3-28: the model goes a minute after the last filter, not at a redeploy that keeps 长句增强
@@ -205,7 +224,7 @@ after=($(cut -f4 <<< "$release"))
   { printf 'The release probe:\n%s\n' "$release" >&2; exit 1; }
 # The model on the CPU frees about 100 MB; on the Neural Engine, which holds its weights, about 85.
 freed=100
-[[ ${LM_RERANK_BACKEND:-} != ane ]] || freed=80
+[[ -z "$ane" ]] || freed=80
 (( after[1] - after[0] <= 5 && after[0] - after[1] <= 5 && after[1] - after[2] >= freed )) ||
   { echo "Memory with the model, 50 s and 70 s after the redeploy: ${after[*]} MB" >&2; exit 1; }
 echo "Release: ${after[0]} MB with the model, ${after[1]} MB 50 s after the redeploy without it, ${after[2]} MB at 70 s"
@@ -361,8 +380,8 @@ echo "In the background: $(grep -c 'no model' <<< "$async") requests before the 
 # with all cores busy a batch took about 1.5 times as long. A helper loaded into the probe runs its
 # main thread at user-interactive, as an app's is, and notes the threads the plugin makes and joins
 # (ggml's workers; the plugin's own threads are detached).
-# The Neural Engine backend (prototype, LM_RERANK_BACKEND=ane) makes no ggml workers.
-if [[ "${LM_RERANK_BACKEND:-}" != ane ]]; then
+# Core ML's form on the Neural Engine makes no ggml workers.
+if [[ -z "$ane" ]]; then
 clang -Wall -Wextra -Werror -dynamiclib Tests/Dictionary/qos-spy.c -o "$work/qos-spy.dylib"
 root qos "$model"
 DYLD_INSERT_LIBRARIES="$work/qos-spy.dylib" QOS_SPY="$work/qos/workers.tsv" LM_RERANK_BUDGET_MS=100000 ASYNC=1 \
@@ -545,7 +564,7 @@ a=jintiantianqihenhao c=shishihenzhongyao
 long=("$a$c" "$c$a" "$a$c$a" "$c$a$c" "$a$a$c" "$c$c$a" "$a$c$c$a")
 scores() { sed -n 's/.* best=\([-0-9.]*\) top=\([-0-9.]*\).*/\1 \2/p' <<< "$1"; }
 typed=("${long[@]}") roomy=2048 sizes=(1024 256) near=0.001
-if [[ ${LM_RERANK_BACKEND:-} == ane ]]; then
+if [[ -n "$ane" ]]; then
   written cells-asked
   asked="$(LM_RERANK_CELLS=2048 LM_RERANK_BUDGET_MS=100000 probe cells-asked "${long[@]}")"
   held=($(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$asked"))
@@ -576,7 +595,7 @@ fewest="$(LM_RERANK_CELLS=64 LM_RERANK_BUDGET_MS=100000 probe cells-64 "${long[@
    "$(tail -1 <<< "$fewest" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
   { echo "64 cells: $(tail -1 <<< "$fewest")" >&2; exit 1; }
 tree="Tree: $(sed 's/ / and /' <<< "${sizes[*]}") cells as $roomy (which grew to $most nodes), menus and scores"
-[[ ${LM_RERANK_BACKEND:-} != ane ]] || tree+="; 2048 asked, at most $peak nodes"
+[[ -z "$ane" ]] || tree+="; 2048 asked, at most $peak nodes"
 echo "$tree; 64 cells full, librime's stands"
 
 # V2-N3-30: a sentence whose nodes don't all fit the key's one call (12 on the CPU, 64 on the Neural
@@ -602,7 +621,7 @@ within() {  # LINES: one call a key at most, of at most $most nodes
 }
 a=jintiantianqihenhao b=womenquxuexiao c=shishihenzhongyao
 most=12 chars=16 long="$a$c$b"
-[[ ${LM_RERANK_BACKEND:-} != ane ]] || most=64 chars=66 long="$a$a$a$a$a$a$a$a$a$a$a"
+[[ -z "$ane" ]] || most=64 chars=66 long="$a$a$a$a$a$a$a$a$a$a$a"
 calls at-once
 once="$(LM_RERANK_BUDGET_MS=100000 probe at-once "!$long" "!$long")"
 within "$once"
@@ -618,7 +637,7 @@ for f in done items new bnew; do
 done
 expect "After a sentence that left the list" "$(sed -n 2p <<< "$departed" | cut -f2)" "$(cut -f2 <<< "$fresh")"
 summary="A long input at once ($chars characters): $most of its nodes, then scored; the next input as in a new tree"
-if [[ ${LM_RERANK_BACKEND:-} != ane ]]; then
+if [[ -z "$ane" ]]; then
   # An early edit: the first word of the typed input becomes another.
   edit="women${long#jintian}"
   calls edited
@@ -708,20 +727,82 @@ expect "个人词典 over 1 MB, after it" "$({ header; echo '...'; filler; echo 
   "今天天气很好 learned=0"
 echo "个人词典: 金田天气很好 instead of 今天天气很好, not after picking 今天 or taking it out; broken and huge files"
 
-# A missing or damaged model: 万象 as without the model, no delay and no message.
-head -c 1048576 "$model" > "$work/models/truncated.gguf"
-cp "$model" "$work/models/flipped.gguf"
+# A missing or damaged model: 万象 as without the model, no delay and no message; the status next to
+# the model says why.
+head -c 1048576 "$work/models/cpu/gpt2.gguf" > "$work/models/truncated.gguf"
+cp "$work/models/cpu/gpt2.gguf" "$work/models/flipped.gguf"
 printf 'X' | dd of="$work/models/flipped.gguf" bs=1 seek=60000000 conv=notrunc 2>/dev/null
-for broken in "$work/models/missing.gguf" "$work/models/truncated.gguf" "$work/models/flipped.gguf"; do
-  name="$(basename "$broken" .gguf)"
-  root "$name" "$broken"
+status() { tr '\n' '|' < "$1/status"; }
+for broken in "missing:failed none missing|Neither gpt2_ane.mlmodelc nor missing.gguf is there.|" \
+              "truncated:failed cpu damaged|truncated.gguf has another size.|" \
+              "flipped:failed cpu damaged|flipped.gguf has another SHA-256.|"; do
+  name="${broken%%:*}"
+  root "$name" "$work/models/$name.gguf"
   result="$(probe "$name" "${inputs[@]}")"
   for input in "${inputs[@]}"; do
     expect "$name model: $input" "$(menu "$result" "$input")" "$(menu "$today" "$input")"
   done
   [[ "$(report "$result" jintiantianqihenhao)" == *" no model" ]] || { echo "Scored with a $name model" >&2; exit 1; }
+  expect "Status with a $name model" "$(status "$work/models")" "${broken#*:}"
   echo "Model $name: as without the model"
 done
+
+# The files decide the form, and the plugin says in status which one runs or why none does: Core
+# ML's where Core ML lists a Neural Engine (LM_RERANK_NO_NEURAL_ENGINE=1 takes its list as a virtual
+# machine's), the gguf where Core ML's isn't there or can't run. A damaged file of Core ML's form stops
+# it although a gguf is there: the app downloads it again. Into a folder that isn't there nothing is
+# written.
+forms() {  # NAME [gguf] [ane]: a folder with these forms, and a Rime folder NAME with its model
+  local dir="$work/forms/$1" name=$1 form
+  shift
+  mkdir -p "$dir"
+  for form; do
+    if [[ $form == gguf ]]; then cp -c "$work/models/cpu/gpt2.gguf" "$dir/"; fi
+    if [[ $form == ane ]]; then cp -cR "$work/models/ane/gpt2_ane.mlmodelc" "$work/models/ane/gpt2_ane_aux.bin" "$dir/"; fi
+  done
+  root "$name" "$dir/gpt2.gguf"
+}
+form() {  # NAME STATUS [ENV...]: the status after a key, and the key scored only while a form runs
+  local name=$1 want=$2 result
+  shift 2
+  result="$(export LM_RERANK_BUDGET_MS=100000 "$@"; probe "$name" jintiantianqihenhao)"
+  expect "Status ($name)" "$(status "$work/forms/$name")" "$want"
+  if [[ $want == running* ]]; then
+    [[ "$(cut -f3 <<< "$result")" == *" items="* ]] || { echo "Not scored ($name): $result" >&2; exit 1; }
+  else
+    [[ "$(cut -f3 <<< "$result")" == *" no model" && "$(cut -f2 <<< "$result")" == "$first_today" ]] ||
+      { echo "Scored without a model ($name): $result" >&2; exit 1; }
+  fi
+}
+forms gguf gguf
+form gguf "running cpu|"
+mkdir -p "$work/forms/none"
+root none "$work/forms/none/gpt2.gguf"
+form none "failed none missing|Neither gpt2_ane.mlmodelc nor gpt2.gguf is there.|"
+root absent "$work/forms/absent/gpt2.gguf"
+probe absent jintiantianqihenhao > /dev/null
+[[ ! -e "$work/forms/absent" ]] || { echo "A status where no folder was" >&2; exit 1; }
+seen=("gguf: running cpu" "none: failed none missing" "no folder: no status")
+if [[ -n "$neural" ]]; then
+  forms ane ane
+  form ane "running neural-engine|"
+  forms both ane gguf
+  form both "running neural-engine|"
+  forms vm ane
+  form vm "failed neural-engine unsupported|Core ML lists no Neural Engine on this Mac.|" LM_RERANK_NO_NEURAL_ENGINE=1
+  forms vm-gguf ane gguf
+  form vm-gguf "running cpu|" LM_RERANK_NO_NEURAL_ENGINE=1
+  forms ane-flipped ane gguf
+  printf 'X' | dd of="$work/forms/ane-flipped/gpt2_ane_aux.bin" bs=1 seek=20000000 conv=notrunc 2>/dev/null
+  form ane-flipped "failed neural-engine damaged|gpt2_ane_aux.bin has another SHA-256.|"
+  forms ane-short ane
+  rm "$work/forms/ane-short/gpt2_ane.mlmodelc/weights/weight.bin"
+  form ane-short "failed neural-engine damaged|gpt2_ane.mlmodelc/weights/weight.bin is missing.|"
+  seen+=("Core ML's: on the Neural Engine, also before a gguf; without one unsupported, or the gguf; damaged")
+else
+  seen+=("Core ML's form isn't in the test assets: unchecked")
+fi
+echo "Forms: $(printf '%s; ' "${seen[@]}" | sed 's/; $//')"
 
 # V2-N3-12: nova-eval's replays only score answers, so harness.py lifts the time limit unless the
 # caller sets it. A stand-in for rime_replay answers each sentence with the limits it was given.
