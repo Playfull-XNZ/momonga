@@ -174,6 +174,11 @@ most="$(printf '%s\n' "${footprints[@]}" | sort -n | tail -1)"
 (( footprints[${#footprints[@]} - 1] - footprints[restart] <= 2 )) ||
   { echo "Memory grew after the tree started over: ${footprints[*]}" >&2; exit 1; }
 echo "Memory: ${footprints[0]} MB after the first input, at most $most MB, the tree full after $restart inputs"
+# The Neural Engine's first load in a new home compiles the model, which Core ML keeps in
+# ~/Library/Caches. That leaves about 100 MB more in the process until macOS needs memory; the loads
+# after it, as above, don't. Only noted.
+[[ ${LM_RERANK_BACKEND:-} != ane ]] ||
+  echo "First load, while Core ML compiles the model: $(sed -n 1p <<< "$lm" | cut -f4) MB"
 
 # V2-N3-28: the model goes a minute after the last filter, not at a redeploy that keeps 长句增强
 # (the redeploy replaces every session). The minute starts when the redeploy closes the sessions,
@@ -188,7 +193,10 @@ after=($(cut -f4 <<< "$release"))
 [[ ${#after[@]} -eq 3 && "$(sed -n 1p <<< "$release" | cut -f3)" == ms=* &&
    -z "$(sed -n 2,3p <<< "$release" | cut -f3 | tr -d '\n')" ]] ||
   { printf 'The release probe:\n%s\n' "$release" >&2; exit 1; }
-(( after[1] - after[0] <= 5 && after[0] - after[1] <= 5 && after[1] - after[2] >= 100 )) ||
+# The model on the CPU frees about 100 MB; on the Neural Engine, which holds its weights, about 85.
+freed=100
+[[ ${LM_RERANK_BACKEND:-} != ane ]] || freed=80
+(( after[1] - after[0] <= 5 && after[0] - after[1] <= 5 && after[1] - after[2] >= freed )) ||
   { echo "Memory with the model, 50 s and 70 s after the redeploy: ${after[*]} MB" >&2; exit 1; }
 echo "Release: ${after[0]} MB with the model, ${after[1]} MB 50 s after the redeploy without it, ${after[2]} MB at 70 s"
 

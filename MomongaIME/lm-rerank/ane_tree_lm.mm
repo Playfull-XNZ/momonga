@@ -1,12 +1,15 @@
 // From Nova 星语 (github.com/nova-ime/nova-macos, commit 4848d272d36acd88a088b41a121bdd535b5a9aa9,
-// nova-lm/ane_tree_lm.mm), GPL-3.0. Modified for Momonga on 2026-12-24: compact() added, and the functions
-// are read from the model (see bucket()). Nothing else changed.
+// nova-lm/ane_tree_lm.mm), GPL-3.0. Modified for Momonga on 2026-12-24: compact() added, the functions
+// are read from the model (see bucket()), only those the cells need are loaded, and a deleted model gives
+// its memory back (see Pages). Nothing else changed.
 #import "ane_tree_lm.h"
 
 #define ACCELERATE_NEW_LAPACK 1
 #import <Accelerate/Accelerate.h>
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
+
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <array>
@@ -42,12 +45,62 @@ static const char *ErrorText(NSError *error) {
   return text ? text : "unknown error";
 }
 
+// Momonga: zeroed memory straight from the system, which goes back to it when freed. macOS keeps freed
+// large malloc blocks in the process, where they still count as its memory, so a model held in them
+// would stay in Activity Monitor long after it is deleted.
+class Pages {
+ public:
+  Pages() = default;
+  Pages(const Pages &) = delete;
+  Pages &operator=(const Pages &) = delete;
+  ~Pages() { reset(); }
+
+  bool allocate(size_t bytes) {
+    reset();
+    if (bytes == 0) return true;
+    void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return false;
+    data_ = p;
+    bytes_ = bytes;
+    return true;
+  }
+  void reset() {
+    if (data_) munmap(data_, bytes_);
+    data_ = nullptr;
+    bytes_ = 0;
+  }
+  void *data() const { return data_; }
+
+ private:
+  void *data_ = nullptr;
+  size_t bytes_ = 0;
+};
+
+// Momonga: in zeroed pages of its own, as Pages, given back with the array.
 static MLMultiArray *MakeArray(std::initializer_list<NSInteger> dims, MLMultiArrayDataType type) {
   NSMutableArray<NSNumber *> *shape = [NSMutableArray arrayWithCapacity:dims.size()];
+  NSMutableArray<NSNumber *> *strides = [NSMutableArray arrayWithCapacity:dims.size()];
+  size_t count = 1;
   for (NSInteger d : dims) [shape addObject:@(d)];
+  for (auto d = std::rbegin(dims); d != std::rend(dims); ++d) {
+    [strides insertObject:@(count) atIndex:0];
+    count *= (size_t)*d;
+  }
+  const size_t bytes = count * (type == MLMultiArrayDataTypeFloat16 ? 2 : type == MLMultiArrayDataTypeDouble ? 8 : 4);
+  void *data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (data == MAP_FAILED) {
+    fprintf(stderr, "AneTreeLM: MLMultiArray allocation failed: no memory for %zu bytes\n", bytes);
+    return nil;
+  }
   NSError *error = nil;
-  MLMultiArray *array = [[MLMultiArray alloc] initWithShape:shape dataType:type error:&error];
+  MLMultiArray *array = [[MLMultiArray alloc] initWithDataPointer:data
+                                                            shape:shape
+                                                         dataType:type
+                                                          strides:strides
+                                                      deallocator:^(void *p) { munmap(p, bytes); }
+                                                            error:&error];
   if (!array) {
+    munmap(data, bytes);
     fprintf(stderr, "AneTreeLM: MLMultiArray allocation failed: %s\n", ErrorText(error));
   }
   return array;
@@ -130,12 +183,13 @@ class AuxReader {
     fseek(f, 0, SEEK_END);
     long length = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (length < 0 || (unsigned long)length > std::numeric_limits<size_t>::max()) {
+    if (length < 0 || (unsigned long)length > std::numeric_limits<size_t>::max() ||
+        !pages_.allocate((size_t)length)) {
       fclose(f);
       return false;
     }
-    data_.resize((size_t)length);
-    bool ok = length == 0 || fread(data_.data(), 1, data_.size(), f) == data_.size();
+    size_ = (size_t)length;
+    bool ok = length == 0 || fread(pages_.data(), 1, size_, f) == size_;
     fclose(f);
     return ok;
   }
@@ -161,18 +215,18 @@ class AuxReader {
     return true;
   }
 
-  bool done() const { return offset_ == data_.size(); }
+  bool done() const { return offset_ == size_; }
 
  private:
   const uint8_t *take(size_t n) {
-    if (n > data_.size() - std::min(offset_, data_.size())) return nullptr;
-    const uint8_t *p = data_.data() + offset_;
+    if (n > size_ - std::min(offset_, size_)) return nullptr;
+    const uint8_t *p = (const uint8_t *)pages_.data() + offset_;
     offset_ += n;
     return p;
   }
 
-  std::vector<uint8_t> data_;
-  size_t offset_ = 0;
+  Pages pages_;  // Momonga: the whole file, given back after loading
+  size_t size_ = 0, offset_ = 0;
 };
 
 static bool Product(size_t a, size_t b, size_t *out) {
@@ -263,14 +317,16 @@ struct AneTreeLM::Impl {
     }
 
     size_t count = 0;
-    if (!Product((size_t)V_, (size_t)D_, &count)) return false;
-    wte_.resize(count);
+    if (!Product((size_t)V_, (size_t)D_, &count) || count > std::numeric_limits<size_t>::max() / sizeof(float) ||
+        !wte_.allocate(count * sizeof(float)))
+      return false;
+    float *table = wte();
     for (size_t i = 0; i < count; i++) {
       uint16_t bits = 0;
       if (!reader.u16(&bits)) return false;
       F16 value;
       memcpy(&value, &bits, sizeof(value));
-      wte_[i] = (float)value;
+      table[i] = (float)value;
     }
 
     auto read_floats = [&](size_t n, std::vector<float> *out) {
@@ -300,7 +356,7 @@ struct AneTreeLM::Impl {
     return true;
   }
 
-  bool loadModel(const std::string &path) {
+  bool loadModel(const std::string &path, int cap) {
     if (@available(macOS 15.0, *)) {
       NSError *error = nil;
       NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()] isDirectory:YES];
@@ -325,10 +381,22 @@ struct AneTreeLM::Impl {
           dispatch_semaphore_signal(done);
         }];
       if (asset) dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+      // Momonga: only the functions the cells need, each of which takes time and memory to load: those
+      // with at most the fewest cells that hold `cap`, or all if none holds it.
+      int need = 0, most = 0;
+      for (NSString *name in found) {
+        int index = 0, n = 0, kv = 0;
+        if (sscanf(name.UTF8String, "b%d_n%d_kv%d", &index, &n, &kv) != 3 || n <= 0 || kv <= 0) continue;
+        most = std::max(most, kv);
+        if (kv >= cap && (need == 0 || kv < need)) need = kv;
+      }
+      if (need == 0) need = most;
       NSMutableArray<NSString *> *names = [NSMutableArray array];
       for (NSString *name in [found sortedArrayUsingSelector:@selector(compare:)]) {
         int index = 0, n = 0, kv = 0;
-        if (sscanf(name.UTF8String, "b%d_n%d_kv%d", &index, &n, &kv) != 3 || n <= 0 || kv <= 0 || names.count >= kBuckets) continue;
+        if (sscanf(name.UTF8String, "b%d_n%d_kv%d", &index, &n, &kv) != 3 || n <= 0 || kv <= 0 || kv > need ||
+            names.count >= kBuckets)
+          continue;
         batch_[names.count] = n;
         kv_[names.count] = kv;
         max_kv_ = std::max(max_kv_, kv);
@@ -356,7 +424,8 @@ struct AneTreeLM::Impl {
   }
 
   // Momonga: one cache of the largest function's cells (Nova's k512_/v512_), strided views of it for
-  // the functions with fewer cells, except 256, which keeps Nova's own contiguous copy.
+  // the functions with fewer cells, except 256, which keeps Nova's own contiguous copy. MakeArray's
+  // pages start zeroed, which the caches need.
   bool allocateBuffers() {
     has_short_ = max_kv_ > kShortKV && std::find(kv_, kv_ + buckets_, kShortKV) != kv_ + buckets_;
     k512_ = MakeArray({kLayers, kHeads, max_kv_, kHeadDim}, MLMultiArrayDataTypeFloat16);
@@ -367,8 +436,6 @@ struct AneTreeLM::Impl {
       v256_ = MakeArray({kLayers, kHeads, kShortKV, kHeadDim}, MLMultiArrayDataTypeFloat16);
       if (!k256_ || !v256_) return false;
     }
-    for (MLMultiArray *array : {k256_, v256_, k512_, v512_})
-      if (array) memset(array.dataPointer, 0, (size_t)array.count * sizeof(F16));
 
     for (int i = 0; i < buckets_; i++) {
       const int n = batch_[i], kv = kv_[i];
@@ -399,7 +466,7 @@ struct AneTreeLM::Impl {
   bool load(const std::string &path, int cap, bool want_ent, bool want_seg) {
     if (cap <= 0) return false;
     std::filesystem::path aux_path = std::filesystem::path(path).parent_path() / "gpt2_ane_aux.bin";
-    if (!loadAux(aux_path.string(), want_ent, want_seg) || !loadModel(path) || !allocateBuffers()) return false;
+    if (!loadAux(aux_path.string(), want_ent, want_seg) || !loadModel(path, cap) || !allocateBuffers()) return false;
     cap_ = std::min(cap, max_kv_);
     nodes_.reserve((size_t)cap_);
     openTrace();
@@ -621,7 +688,8 @@ struct AneTreeLM::Impl {
   int L_ = 0, D_ = 0, NH_ = 0, V_ = 0, npos_ = 0, cap_ = 0, done_ = 0;
   int e_layer_ = 0;
   Head ent_, seg_;
-  std::vector<float> wte_;
+  Pages wte_;  // Momonga: V_ x D_ floats, in Pages
+  float *wte() const { return (float *)wte_.data(); }
   std::vector<std::string> tokens_;
   std::vector<Node> nodes_;
 
@@ -638,16 +706,24 @@ struct AneTreeLM::Impl {
 };
 
 AneTreeLM::AneTreeLM() : impl_(new Impl) {}
-AneTreeLM::~AneTreeLM() = default;
+// Momonga: loading and deleting in pools of their own. Core ML leaves objects that hold the model in the
+// caller's pool, and a thread without one, as a test's, keeps them until it ends.
+AneTreeLM::~AneTreeLM() {
+  @autoreleasepool {
+    impl_.reset();
+  }
+}
 
 bool AneTreeLM::load(const std::string &path, int threads, int cap, const std::string &backend_dir, bool want_ent,
                      bool want_seg) {
   (void)threads;
   (void)backend_dir;
-  auto next = std::unique_ptr<Impl>(new Impl);
-  if (!next->load(path, cap, want_ent, want_seg)) return false;
-  impl_ = std::move(next);
-  return true;
+  @autoreleasepool {
+    auto next = std::unique_ptr<Impl>(new Impl);
+    if (!next->load(path, cap, want_ent, want_seg)) return false;
+    impl_ = std::move(next);
+    return true;
+  }
 }
 
 const std::vector<std::string> &AneTreeLM::tokens() const { return impl_->tokens_; }
@@ -693,7 +769,7 @@ float AneTreeLM::logp(int node, int tok) const {
     throw std::out_of_range("logp node/token");
   }
   float score = 0.0f;
-  vDSP_dotpr(impl_->wte_.data() + (size_t)tok * impl_->D_, 1, parent.h.data(), 1, &score, impl_->D_);
+  vDSP_dotpr(impl_->wte() + (size_t)tok * impl_->D_, 1, parent.h.data(), 1, &score, impl_->D_);
   return score - parent.lse;
 }
 
