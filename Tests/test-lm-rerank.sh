@@ -533,24 +533,39 @@ echo "Over a guess: nothing written"
 
 # V2-N3-18: when the written sentences need more of the tree than is free, the old prefixes go and
 # the kept nodes move down with their cells. So 256 cells, with drops on the way, give the same menus
-# and the same scores (of the chosen sentence and the written one, to float precision) as a tree
-# with room for everything (2048 cells, no drops), and as the CPU's 1024. Typed, as the model runs
-# once a key and writes a syllable a key; so 128 cells still hold the longest written sentence, but
-# the fewest, 64, don't: it starts over ("full") and librime's stands.
+# and the same scores (of the chosen sentence and the written one, to float precision: 0.001 on the
+# CPU; 0.1 on the Neural Engine, which computes in float16 and whose results change a little with the
+# nodes that share a batch) as a tree with room for everything (2048 cells, no drops), and as the
+# CPU's 1024. Typed, as the model runs once a key and writes a syllable a key; so 128 cells still hold
+# the longest written sentence, but the fewest, 64, don't: it starts over ("full") and librime's
+# stands. The Neural Engine's tree has at most its model's largest function's 1024 cells, and the
+# plugin takes that limit from it: asked for 2048, it drops prefixes for the last input, which needs
+# more, and scores it. There the measure for 256 cells is 1024, on the first six inputs, which fit.
 a=jintiantianqihenhao c=shishihenzhongyao
 long=("$a$c" "$c$a" "$a$c$a" "$c$a$c" "$a$a$c" "$c$c$a" "$a$c$c$a")
-written cells-2048
-room="$(LM_RERANK_CELLS=2048 LM_RERANK_BUDGET_MS=100000 probe cells-2048 "${long[@]}")"
-(( $(grep -c ' drop=0 ' <<< "$room") == ${#long[@]} )) || { echo "2048 cells dropped nodes: $room" >&2; exit 1; }
 scores() { sed -n 's/.* best=\([-0-9.]*\) top=\([-0-9.]*\).*/\1 \2/p' <<< "$1"; }
-[[ "$(scores "$room" | wc -l)" -eq ${#long[@]} && "$(scores "$room" | grep -c ' 0.0000$')" -eq 0 ]] ||
+typed=("${long[@]}") roomy=2048 sizes=(1024 256) near=0.001
+if [[ ${LM_RERANK_BACKEND:-} == ane ]]; then
+  written cells-asked
+  asked="$(LM_RERANK_CELLS=2048 LM_RERANK_BUDGET_MS=100000 probe cells-asked "${long[@]}")"
+  held=($(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$asked"))
+  peak="$(printf '%s\n' "${held[@]}" | sort -n | tail -1)"
+  [[ "$(scores "$asked" | wc -l)" -eq ${#long[@]} && "$(scores "$asked" | grep -c ' 0.0000$')" -eq 0 ]] &&
+    (( ${#held[@]} == ${#long[@]} && peak <= 1024 && held[6] < held[5] )) ||
+    { echo "2048 cells asked on the Neural Engine: $asked" >&2; exit 1; }
+  typed=("${long[@]:0:6}") roomy=1024 sizes=(256) near=0.1
+fi
+written cells-$roomy
+room="$(LM_RERANK_CELLS=$roomy LM_RERANK_BUDGET_MS=100000 probe cells-$roomy "${typed[@]}")"
+(( $(grep -c ' drop=0 ' <<< "$room") == ${#typed[@]} )) || { echo "$roomy cells dropped nodes: $room" >&2; exit 1; }
+[[ "$(scores "$room" | wc -l)" -eq ${#typed[@]} && "$(scores "$room" | grep -c ' 0.0000$')" -eq 0 ]] ||
   { echo "Scores missing: $room" >&2; exit 1; }
-for cells in 1024 256; do
+for cells in "${sizes[@]}"; do
   written cells-$cells
-  tree="$(LM_RERANK_CELLS=$cells LM_RERANK_BUDGET_MS=100000 probe cells-$cells "${long[@]}")"
+  tree="$(LM_RERANK_CELLS=$cells LM_RERANK_BUDGET_MS=100000 probe cells-$cells "${typed[@]}")"
   expect "$cells cells" "$(cut -f2 <<< "$tree")" "$(cut -f2 <<< "$room")"
   paste -d ' ' <(scores "$room") <(scores "$tree") |
-    awk 'function d(x, y) { return x > y ? x - y : y - x } NF != 4 || d($1, $3) > 0.001 || d($2, $4) > 0.001 { exit 1 }' ||
+    awk -v near=$near 'function d(x, y) { return x > y ? x - y : y - x } NF != 4 || d($1, $3) > near || d($2, $4) > near { exit 1 }' ||
     { printf 'Scores differ with %s cells:\n%s\n' $cells "$(paste <(scores "$room") <(scores "$tree"))" >&2; exit 1; }
 done
 most="$(sed -n 's/.* nodes=\([0-9]*\) .*/\1/p' <<< "$room" | sort -n | tail -1)"
@@ -560,7 +575,9 @@ fewest="$(LM_RERANK_CELLS=64 LM_RERANK_BUDGET_MS=100000 probe cells-64 "${long[@
 [[ "$(tail -1 <<< "$fewest" | cut -f3)" == *" beam=full "* &&
    "$(tail -1 <<< "$fewest" | cut -f2 | cut -d ' ' -f1)" == 金田田七很好事实很重要事实很重要金田田七很好 ]] ||
   { echo "64 cells: $(tail -1 <<< "$fewest")" >&2; exit 1; }
-echo "Tree: 1024 and 256 cells as 2048 (which grew to $most nodes), menus and scores; 64 cells full, librime's stands"
+tree="Tree: $(sed 's/ / and /' <<< "${sizes[*]}") cells as $roomy (which grew to $most nodes), menus and scores"
+[[ ${LM_RERANK_BACKEND:-} != ane ]] || tree+="; 2048 asked, at most $peak nodes"
+echo "$tree; 64 cells full, librime's stands"
 
 # V2-N3-19: a word in the 个人词典 keeps its place where librime's sentence has it, as a picked word
 # does, among the other sentences and in the written one. The app writes the words into

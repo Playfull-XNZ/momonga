@@ -109,7 +109,8 @@
 // and there was nothing else to do).
 // For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path,
 // LM_RERANK_BUDGET_MS sets the budget, LM_RERANK_SLOW_MS the time after which the model sits out and
-// LM_RERANK_CELLS the tree's size (at least 64).
+// LM_RERANK_CELLS the tree's size (at least 64; on the Neural Engine at most its model's largest
+// function's).
 
 #include <rime/algo/algebra.h>
 #include <rime/algo/syllabifier.h>
@@ -340,6 +341,7 @@ class Scorer {
  public:
   bool load_cpu(const string& path, int threads, int cells) {
     cpu_ = std::make_unique<nova_lm::TreeLM>();
+    cpu_cells_ = cells;
     return cpu_->load(path, threads, cells);
   }
   bool load_ane(const string& path, int cells) {
@@ -347,6 +349,9 @@ class Scorer {
     return ane_->load(path, 0, cells);
   }
   bool is_ane() const { return ane_ != nullptr; }
+  // The most nodes the tree holds: the cells asked for, or on the Neural Engine at most its model's
+  // largest function's.
+  int cap() const { return ane_ ? ane_->cap() : cpu_cells_; }
   const vector<string>& tokens() const { return ane_ ? ane_->tokens() : cpu_->tokens(); }
   int size() const { return ane_ ? ane_->size() : cpu_->size(); }
   void truncate(int keep) { ane_ ? ane_->truncate(keep) : cpu_->truncate(keep); }
@@ -360,6 +365,7 @@ class Scorer {
  private:
   std::unique_ptr<nova_lm::TreeLM> cpu_;
   std::unique_ptr<nova_lm::AneTreeLM> ane_;
+  int cpu_cells_ = 0;
 };
 
 struct Model {
@@ -369,8 +375,8 @@ struct Model {
   // Syllable without tones -> its characters in the table's order (by code point). Empty without
   // 万象's character table: then the model only picks.
   std::unordered_map<string, vector<Reading>> readings;
-  // By the backend: the tree's size (LM_RERANK_CELLS for tests), the most nodes of a call and the
-  // written sentence's width.
+  // By the backend: the tree's size (LM_RERANK_CELLS for tests; at most what the backend holds), the
+  // most nodes of a call and the written sentence's width.
   int cells = kCells, batch = kBatch;
   size_t beam_width = kBeamWidth;
   // `tree` guards the rest: [CLS] and the context in cells 0.., then the sentence prefixes.
@@ -585,6 +591,7 @@ static void load(string path, string table, string file) {
   }
   ok = ok && m->cls >= 0 && m->unk >= 0;
   if (ok) {
+    m->cells = m->lm.cap();  // fewer than asked when the Neural Engine's model has no function so large
     try {
       read_readings(*m, table);
     } catch (...) {
