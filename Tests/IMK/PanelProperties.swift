@@ -905,6 +905,8 @@ extension SquirrelInputController {
     for step in ["preview", "rect"] {
       for maintenance in [true, false] {
         let a = IMKTextInput(), b = IMKTextInput()
+        a.reportsMarked = true
+        b.reportsMarked = true
         let x = make(a), y = make(b)
         x.activateServer(a)
         sharedRimeAPI.set_option(x.session, "ascii_mode", false)

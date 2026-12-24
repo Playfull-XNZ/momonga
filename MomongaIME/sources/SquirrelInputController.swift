@@ -46,6 +46,8 @@ final class SquirrelInputController: IMKInputController {
   }
   private let rimeAPI: RimeApi_stdbool = sharedRimeAPI
   private var preedit: String = ""
+  /// The caret offset sent with the last marked text, in UTF-16 units after clamping.
+  private var sentMarkedCaret = 0
   // nil outside WebKit, .empty while a web editor has never echoed the draft.
   private var webDraft: NSRange?
   private var dictationMarkedTextActive = false {
@@ -581,7 +583,7 @@ final class SquirrelInputController: IMKInputController {
     }
     let deactivatingClient = self.client ?? outgoing
     if hasActiveComposition {
-      commitComposition(sender)
+      leaveComposition(sender)
     }
     TypingRecorder.shared?.deactivated(self)
     TextBeforeCursor.shared?.deactivated(self)
@@ -589,6 +591,69 @@ final class SquirrelInputController: IMKInputController {
       self.client = nil
       self.cachedClientBundleID = nil
     }
+  }
+
+  /// Whether the client still holds the marked text we last sent, judged from its marked range: same
+  /// UTF-16 length, nothing else. No answer from the client comes back as an empty range: not ours.
+  static func holdsOurMarkedText(_ range: NSRange, sentLength: Int) -> Bool {
+    sentLength > 0 && range.location != NSNotFound && range.length == sentLength
+  }
+
+  enum LeaveCaret: String { case ours = "at our caret", elsewhere, none }
+
+  /// Where the client's selection is, against the caret we left in our marked text. No selection is no
+  /// evidence either way.
+  static func leaveCaret(_ selection: NSRange, marked: NSRange, sentCaret: Int) -> LeaveCaret {
+    guard selection.location != NSNotFound else { return .none }
+    return selection.location == marked.location + sentCaret && selection.length == 0 ? .ours : .elsewhere
+  }
+
+  /// Leaving a field with letters still open. The letters go in, in place of our marked text, as a commit
+  /// would put them, while the client still holds that text and its caret is where we left it. Otherwise
+  /// the app already ended the marked text, or moved on in the same editor (Notes puts the next note
+  /// there and keeps reporting our range, with the caret elsewhere): nothing is written, only our own
+  /// composition ends.
+  private func leaveComposition(_ sender: Any!) {
+    // Dictation's live text and a client that left before activation keep their own endings.
+    guard !dictationMarkedTextActive, let client = self.client else {
+      commitComposition(sender)
+      return
+    }
+    let sent = preedit.utf16.count, caret = sentMarkedCaret
+    let gen = updateGeneration
+    let asked = ProcessInfo.processInfo.systemUptime
+    // Synchronous questions to an app that may be busy or quitting: each answer is kept in a local, and
+    // a newer activation or key delivered while the app answers owns the state from then on.
+    func newer() -> Bool { gen != updateGeneration || !isDeactivating || self.client !== client }
+    let range = client.markedRange()
+    guard !newer() else {
+      DeveloperLog.log("input", "leave with letters: answered after a newer event")
+      return
+    }
+    let kind = range.location == NSNotFound ? "none" : range.length == 0 ? "empty" : range.length == sent ? "same length" : "other length"
+    var place = "not asked"
+    var write = Self.holdsOurMarkedText(range, sentLength: sent)
+    if write {
+      let selection = client.selectedRange()
+      guard !newer() else {
+        DeveloperLog.log("input", "leave with letters: answered after a newer event")
+        return
+      }
+      let found = Self.leaveCaret(selection, marked: range, sentCaret: caret)
+      place = found.rawValue
+      write = found != .elsewhere
+    }
+    let ms = Int((ProcessInfo.processInfo.systemUptime - asked) * 1000)
+    DeveloperLog.log("input", "leave with letters: marked range \(kind), selection \(place), "
+                     + "\(write ? "written" : "left to the app"), \(cachedClientBundleID ?? "unknown app"), \(ms) ms")
+    if write {
+      commitComposition(sender)
+      return
+    }
+    updateGeneration &+= 1
+    resetDynamicGrid()
+    if session != 0, rimeAPI.find_session(session) { rimeAPI.clear_composition(session) }
+    resetPreedit()
   }
 
   override func hidePalettes() {
@@ -1138,6 +1203,7 @@ private extension SquirrelInputController {
         attrString.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: remainingRange)
       }
     }
+    sentMarkedCaret = safeCaret
     TypingRecorder.timed("mark") {
       client.setMarkedText(attrString, selectionRange: NSRange(location: safeCaret, length: 0), replacementRange: .empty)
     }

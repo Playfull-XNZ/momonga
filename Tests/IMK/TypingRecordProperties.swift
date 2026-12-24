@@ -55,6 +55,7 @@ extension SquirrelInputController {
       let f = IMKTextInput()
       f.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
       f.bundle = app
+      f.reportsMarked = true
       let c = make(f)
       c.activateServer(f)
       sharedRimeAPI.set_option(c.session, "ascii_mode", false)
@@ -163,6 +164,14 @@ extension SquirrelInputController {
     let log = rec.logText()
     precondition(log.contains(" focus activate com.example.editor\n") && log.contains(" focus deactivate com.example.editor\n"))
     precondition(!log.contains("xu"))
+    // The app ended the marked text itself before we left (Notes' next note): nothing went in.
+    rec = Recording("left")
+    (f, c) = field()
+    type(c, "xu")
+    f.marked = NSRange(location: NSNotFound, length: 0)
+    c.deactivateServer(f)
+    e = rec.events()
+    precondition(f.inserts.isEmpty && e.count == 1 && e[0]["k"] as? String == "cancel" && e[0]["by"] as? String == "blur", "\(e)")
 
     // Delete and retype, part of a word deleted, ⌘Z.
     rec = Recording("edits")
