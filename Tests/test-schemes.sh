@@ -250,21 +250,26 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
     [[ "$errors" == "2 error creating filter: 'lm_rerank_filter'" ]] || { echo "librime's errors: $errors" >&2; exit 1; }
     echo "Without the filter (Squirrel, earlier versions): the menus without the model, librime's error once per schema"
 
-    # Learning as without the model, in the companion's list of learned words: a pick, a pick and
-    # Backspace, two picks, and Control-Shift-Delete. Backspace forgets nothing here, with or without
-    # the model: 万象's auto_phrase ends librime's transaction at every commit (test-lm-rerank.sh
-    # checks Backspace without 万象). The model's own sentence, picked, counts once.
-    steps=('^' '?t' 'tashuotamingtianhuilai#他说他明天会来' '^' '?t' 'tamenzaigongsijiaban#他们在公司加班' '<'
+    # Learning as without the model, in the companion's list of learned words: a pick of librime's
+    # sentence behind the one the model put in front, a pick and Backspace, two picks, and
+    # Control-Shift-Delete. Backspace forgets nothing here, with or without the model: 万象's
+    # auto_phrase ends librime's transaction at every commit (test-lm-rerank.sh checks Backspace
+    # without 万象). The model's own sentence, picked, counts once. Both have 7 syllables, the most
+    # 万象 learns as one word (translator/max_word_length).
+    steps=('^' '?t' 'tamenyiqikandianying#她们一起看电影' '^' '?t' 'tamenzaigongsijiaban#他们在公司加班' '<'
       tianqi '^' '?t' 'tianqi#天气' 'tianqi#天气' '^' '?t' 'tianqi-0' tianqi '^' '?t')
     copy learning-model with off
     copy learning-plain without off
     rerank learning-model "$work/rerank" "${steps[@]}" > learning-model.txt
     rerank learning-plain "$work/rerank" "${steps[@]}" > learning-plain.txt
+    [[ "$(menu learning-model.txt tamenyiqikandianying)" == "他们一起看电影 她们一起看电影 "* &&
+       "$(first learning-plain.txt tamenyiqikandianying)" == 她们一起看电影 ]] ||
+      { echo "Not the model's sentence in front: $(menu learning-model.txt tamenyiqikandianying)" >&2; exit 1; }
     diff <(grep '^?' learning-plain.txt) <(grep '^?' learning-model.txt) >&2 || { echo "Learned otherwise" >&2; exit 1; }
     (( $(wc -l < learning-model-run/user/momonga_forgotten.list) == 1 ))
     copy own with off
-    rerank own "$work/rerank" 'tashuotamingtianhuilai#他说他明天回来' '^' '?t' > own.txt
-    [[ " $(grep '^?' own.txt | cut -f2) " == *" 他说他明天回来:1 "* ]] || { echo "The model's own: $(cat own.txt)" >&2; exit 1; }
+    rerank own "$work/rerank" 'tamenyiqikandianying#他们一起看电影' '^' '?t' > own.txt
+    [[ " $(grep '^?' own.txt | cut -f2) " == *" 他们一起看电影:1 "* ]] || { echo "The model's own: $(cat own.txt)" >&2; exit 1; }
     echo "Learning with the model: $(grep '^?' learning-model.txt | tail -1 | cut -f2), as without it; its own sentence counts once"
 
     # Memory: the second translator shares librime's dictionaries, so it adds little; 20 redeploys
