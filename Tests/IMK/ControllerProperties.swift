@@ -23,6 +23,9 @@ final class IMKTextInput: NSObject {
   var selection = NSRange(location: 1, length: 0)
   var marked = NSRange(location: NSNotFound, length: 0)
   var advanceOnInsert = false
+  /// Report the marked text this stand-in was given and the caret inside it, as AppKit's text views do;
+  /// an insert replaces it.
+  var reportsMarked = false
   var documentLength: Int?
   var readback: ((NSRange) -> String?)?
   var rect = NSRect.zero
@@ -47,14 +50,25 @@ final class IMKTextInput: NSObject {
     let value = (text as? NSAttributedString)?.string ?? (text as! String)
     precondition((0...value.utf16.count).contains(selectionRange.location))
     marks.append(value)
+    if reportsMarked {
+      let start = marked.location != NSNotFound ? marked.location : selection.location == NSNotFound ? 0 : selection.location
+      marked = value.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: start, length: value.utf16.count)
+      selection = NSRange(location: start + (value.isEmpty ? 0 : selectionRange.location), length: 0)
+    }
     onMark?(text, selectionRange, replacementRange)
     hook?("preview")
   }
   func insertText(_ text: Any, replacementRange: NSRange) {
     let value = text as! String
     inserts.append(value)
+    var replaced = false
+    if reportsMarked, marked.location != NSNotFound {
+      selection = NSRange(location: marked.location + value.utf16.count, length: 0)
+      replaced = true
+    }
+    if reportsMarked { marked = NSRange(location: NSNotFound, length: 0) }
     onInsert?(text, replacementRange)
-    if advanceOnInsert && selection.location != NSNotFound {
+    if advanceOnInsert && !replaced && selection.location != NSNotFound {
       selection = NSRange(location: selection.location + value.utf16.count, length: 0)
     }
     hook?("insert")
@@ -476,7 +490,10 @@ extension SquirrelInputController {
     // Each synchronous callback can start a new composition before the older call returns.
     for step in ["commit", "interrupt", "rebind", "prepare", "cancel", "bundle", "deactivate"] {
       for sameClient in [false, true] {
-        let a = IMKTextInput(), b = IMKTextInput(), c = start(a)
+        let a = IMKTextInput(), b = IMKTextInput()
+        a.reportsMarked = true
+        b.reportsMarked = true
+        let c = start(a)
         let newer = sameClient ? a : b
         let inserts = step == "prepare" || step == "deactivate"
         if inserts {
@@ -506,6 +523,132 @@ extension SquirrelInputController {
         c.deactivateServer(newer)
       }
     }
+    checkLeaveComposition(start)
+  }
+
+  /// Leaving a field with letters open: they go in only while the client still holds the marked text
+  /// we last sent and its caret is where we left it. An app that already ended the marked text, or moved
+  /// on in the same editor (Notes' next note), gets nothing. The rows follow what real apps reported.
+  private static func checkLeaveComposition(_ start: (IMKTextInput) -> SquirrelInputController) {
+    enum Leave: CaseIterable {
+      // TextEdit and Safari, leaving in any way; Terminal with our placeholder; Notes, a click on another note.
+      case stillMarked, placeholder, otherNote
+      // Notes ⌘N: letters first in the note, the caret at 0; text before the letters, no selection.
+      case nextNoteLettersFirst, nextNoteTextBefore
+      // Known and open: Notes ⌘N with the caret moved to the very start of the pinyin looks like our caret.
+      case caretAtStart
+      case caretInMiddle, converted, endedByApp, otherLength, noAnswer, selectionNoAnswer
+      case newerDuringMarked, newerDuringSelection, neverReports, imkCommitFirst
+      // Electron apps and 飞书 on ⌘Tab: our marked range, no selection. Safari: no text, document length 0.
+      case noSelection, noTextNoLength
+      // ⌃Space: the caret one short (5+0 for "ni hao"), answered while a newer event came; and alone.
+      case oneShortDuringNewer, oneShort
+    }
+    for leave in Leave.allCases {
+      for bundle in ["test.app", "com.apple.Notes", "com.apple.WebKit.WebContent", "com.apple.Terminal"] {
+        let a = IMKTextInput(), b = IMKTextInput()
+        a.bundle = bundle
+        a.reportsMarked = leave != .neverReports
+        b.reportsMarked = true
+        // Notes' rows start at the beginning of the note.
+        if [.otherNote, .nextNoteLettersFirst, .caretAtStart].contains(leave) { a.selection = NSRange(location: 0, length: 0) }
+        let c = start(a)
+        // Terminals get the full-width placeholder from their app options; any app can.
+        if leave == .placeholder { sharedRimeAPI.set_option(c.session, "no_inline", true) }
+        let typed = [.converted, .oneShortDuringNewer, .oneShort].contains(leave) ? "nihao"
+          : leave == .caretInMiddle || leave == .caretAtStart ? "xiaofei" : "xu"
+        for key in typed { precondition(c.key(String(key))) }
+        if leave == .caretInMiddle { precondition(c.key("\u{F702}", code: UInt16(kVK_LeftArrow))) }
+        if leave == .caretAtStart { precondition(c.key("\u{F729}", code: UInt16(kVK_Home))) }
+        let sent = c.preedit, placeholder = sent == "　"
+        precondition(!sent.isEmpty && a.marks.last == sent, "\(leave): \(a.marks)")
+        if leave == .placeholder { precondition(placeholder, "\(bundle): \(sent)") }
+        // The caret compared is the one sent, not one counted again from the letters.
+        if leave == .caretInMiddle && !placeholder {
+          precondition(c.sentMarkedCaret > 0 && c.sentMarkedCaret < sent.utf16.count, "\(c.sentMarkedCaret) in \(sent)")
+        }
+        if leave == .caretAtStart { precondition(c.sentMarkedCaret == 0) }
+        if placeholder { precondition(c.sentMarkedCaret == 0) }
+        if leave != .neverReports {
+          precondition(a.marked.length == sent.utf16.count && a.selection == NSRange(location: a.marked.location + c.sentMarkedCaret, length: 0))
+        }
+        // With the placeholder our caret is already at 0: the next note's caret can't be told apart.
+        if leave == .nextNoteLettersFirst && placeholder { c.deactivateServer(a); c.destroySession(); continue }
+        var asked = [String]()
+        a.hook = { event in
+          guard event == "marked" || event == "selected" else { return }
+          asked.append(event)
+          let second = event == "selected" && asked.contains("marked")
+          if second && (leave == .oneShortDuringNewer || leave == .oneShort) && a.marked.location != NSNotFound {
+            a.selection = NSRange(location: a.marked.location + c.sentMarkedCaret - 1, length: 0)
+          }
+          let newer = (leave == .newerDuringMarked && event == "marked")
+            || ((leave == .newerDuringSelection || leave == .oneShortDuringNewer) && second)
+          guard newer else { return }
+          a.hook = nil
+          c.activateServer(b)
+          precondition(c.key("x"))
+        }
+        switch leave {
+        case .nextNoteLettersFirst: a.selection = NSRange(location: 0, length: 0)
+        case .nextNoteTextBefore:
+          a.marked.location = 12
+          a.selection = NSRange(location: NSNotFound, length: 0)
+        case .endedByApp: a.marked = NSRange(location: NSNotFound, length: 0)
+        case .otherLength: a.marked.length += 1
+        case .noAnswer: a.marked = NSRange(location: 0, length: 0)
+        case .selectionNoAnswer: a.selection = NSRange(location: 0, length: 0)
+        case .noSelection: a.selection = NSRange(location: NSNotFound, length: 0)
+        case .noTextNoLength:
+          a.documentLength = 0
+          a.readback = { _ in nil }
+        default: break
+        }
+        let marks = a.marks
+        if leave == .imkCommitFirst {
+          // A click into the text: IMK asks for the commit itself, before anything else.
+          a.marked = NSRange(location: NSNotFound, length: 0)
+          c.commitComposition(a)
+        }
+        asked.removeAll()
+        c.deactivateServer(a)
+        a.hook = nil
+        let writes = [.stillMarked, .placeholder, .otherNote, .nextNoteTextBefore, .caretAtStart, .caretInMiddle,
+                      .converted, .imkCommitFirst, .noSelection, .noTextNoLength].contains(leave)
+        precondition(a.inserts == (writes ? [typed] : []), "\(leave) \(bundle): \(a.inserts)")
+        if !writes {
+          // Nothing else is sent to that client either: no empty marked text into the next note.
+          precondition(a.marks == marks, "\(leave) \(bundle): \(a.marks)")
+        }
+        // The selection is asked only after the marked range turned out to be ours.
+        let ours = ![.endedByApp, .otherLength, .noAnswer, .neverReports, .newerDuringMarked, .imkCommitFirst].contains(leave)
+        if leave != .imkCommitFirst {
+          precondition(asked.first == "marked" && (asked.count > 1 && asked[1] == "selected") == ours, "\(leave) \(bundle): \(asked)")
+        }
+        if [.newerDuringMarked, .newerDuringSelection, .oneShortDuringNewer].contains(leave) {
+          // The newer field keeps its own letters.
+          precondition(c.client === b && c.preedit == "x" && c.hasNonEmptyRimeInput && b.inserts.isEmpty)
+          c.deactivateServer(b)
+          precondition(b.inserts == ["x"])
+        }
+        precondition(!c.hasActiveComposition && c.preedit.isEmpty, "\(leave) \(bundle)")
+        // The next field starts clean.
+        c.activateServer(b)
+        precondition(c.key("x") && c.hasNonEmptyRimeInput && b.marks.last == c.preedit, "\(leave) \(bundle): \(b.marks)")
+        c.deactivateServer(b)
+        c.destroySession()
+      }
+    }
+    for (selection, marked, caret, expected) in [
+      (NSRange(location: 2, length: 0), NSRange(location: 0, length: 2), 2, SquirrelInputController.LeaveCaret.ours),
+      (NSRange(location: 0, length: 0), NSRange(location: 0, length: 2), 2, .elsewhere),
+      (NSRange(location: 5, length: 0), NSRange(location: 5, length: 1), 0, .ours),
+      (NSRange(location: 2, length: 1), NSRange(location: 0, length: 2), 2, .elsewhere),
+      (NSRange(location: NSNotFound, length: 0), NSRange(location: 7, length: 2), 2, .none),
+    ] {
+      precondition(SquirrelInputController.leaveCaret(selection, marked: marked, sentCaret: caret) == expected)
+    }
+    print("Leaving a field: letters go in only while the client holds our marked text and caret")
   }
   #endif
 
