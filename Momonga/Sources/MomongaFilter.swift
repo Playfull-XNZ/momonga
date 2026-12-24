@@ -1,6 +1,6 @@
 import Foundation
 
-/// Momonga's Lua filter for 万象, 雾凇 and the built-in pinyin: two or more capitals come first
+/// Momonga's Lua filter for 万象, 雾凇 and the built-in pinyin: letters with capitals come first
 /// as typed, a deleted learned word stays off first place until it is picked again (the input
 /// method's `LearnedWords.forget`), and the companion's list of learned words reads the user
 /// dictionary through it. It lives in the Rime folder, at `path`, next to the line that lists
@@ -27,8 +27,10 @@ enum MomongaFilter {
 -- Two or more capital letters come first as typed, the 词库's own candidates follow. 万象 and
 -- 雾凇 read capitals as the start of an English word, so `EA` offered EAR, EAT and EACH but
 -- not EA, and Space committed "EAR". A first candidate that is already the typed text, such
--- as AI, stays. Lower case, a single capital, `Ea` and input with digits such as `U4E00`
--- don't change.
+-- as AI, stays. Letters with any capital among them, such as `iPhone`, `iOS` or `Vision`, also
+-- come first when the 词库 would start with a longer word or other capitals (iPhone Duo, iOS版,
+-- vision). When it starts with something else, such as 你 for `niA`, nothing changes, and neither
+-- do lower case, a single letter and input with digits such as `U4E00`.
 --
 -- A word deleted from the user dictionary doesn't come first again until it is picked again.
 -- librime also learns pieces of a word, such as 「异轨征」 for 「异轨征途」, and the sentence
@@ -105,6 +107,25 @@ local function capitals(input, segment, typed, out)
     first = false
   end
   if first then out(Candidate("raw", segment.start, segment._end, typed, "")) end
+end
+
+-- Whether `text` is what was typed with more behind it, or with other capitals.
+local function completes(text, typed)
+  return trimmed(text):sub(1, #typed):lower() == typed:lower()
+end
+
+-- `input` from its start, after its first candidate was looked at.
+local function restarted(first, step, state, control)
+  return { iter = function()
+    return function()
+      if first then
+        local candidate = first
+        first = nil
+        return candidate
+      end
+      return step(state, control)
+    end
+  end }
 end
 
 local function length(text)
@@ -191,6 +212,12 @@ local function filter(input, env)
     return
   end
   if typed:match("^%u%u+$") then return capitals(input, segment, typed, out) end
+  if #typed > 1 and typed:match("^%a+$") and typed:match("%u") then
+    local step, state, control = input:iter()
+    local candidate = step(state, control)
+    input = restarted(candidate, step, state, control)
+    if candidate and completes(candidate.text, typed) then return capitals(input, segment, typed, out) end
+  end
   local first, held = next(forgotten) ~= nil, nil
   -- The language model's sentence, when it put one in front (above).
   local from, to, front

@@ -357,7 +357,13 @@ final class SquirrelInputController: IMKInputController {
           // stops swallowing the key.
           handled = false
         } else {
-          let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
+          var rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
+          // Rime reads Caps Lock+Space as another key than Space and leaves it to the app, with
+          // the letters still open in Rime: the app then replaces them with a space, and the next
+          // letter brings them all back. For letters, Caps Lock is already in the key code.
+          if modifiers.contains(.capsLock), keyChars?.first?.isLetter != true, hasNonEmptyRimeInput || hasRimeMenu {
+            rimeModifiers &= ~kLockMask.rawValue
+          }
           let wasAscii = rimeAPI.get_option(session, "ascii_mode")
           handled = TypingRecorder.timed("rime") { processKey(rimeKeycode, modifiers: rimeModifiers) }
           let asciiChanged = rimeAPI.get_option(session, "ascii_mode") != wasAscii

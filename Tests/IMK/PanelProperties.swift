@@ -121,6 +121,7 @@ extension SquirrelApp {
     SquirrelInputController.checkKeysFromRunLoop(panel)
     SquirrelInputController.measureBar(panel)
     SquirrelInputController.checkBackspaceWithoutComposition()
+    SquirrelInputController.checkCapsLockEndsComposition()
     SquirrelInputController.checkHandoffs(app, panel)
     SquirrelInputController.checkTypingRecord(panel)
     SquirrelInputController.checkTypingRecordRandom(panel)
@@ -154,6 +155,37 @@ extension SquirrelInputController {
     let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1, windowNumber: 0,
         context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: code)!
     return handle(e, client: client)
+  }
+
+  // V2.1-KEY-4: with Caps Lock on, Space, Return, Backspace and Esc went to the app while Rime
+  // kept the letters. The app put a space over them and the next letter brought them all back.
+  static func checkCapsLockEndsComposition() {
+    let field = IMKTextInput()
+    field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
+    let c = make(field)
+    c.activateServer(field)
+    defer { c.deactivateServer(field) }
+    sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+    func input() -> String { sharedRimeAPI.get_input(c.session).map { String(cString: $0) } ?? "" }
+    let keys: [(String, Int)] = [(" ", kVK_Space), ("\r", kVK_Return),
+      ("\u{1b}", kVK_Escape), ("\u{8}", kVK_Delete), ("1", kVK_ANSI_1)]
+    for (value, code) in keys {
+      var seen = [[String]]()
+      for lock: NSEvent.ModifierFlags in [[], .capsLock] {
+        field.inserts.removeAll()
+        precondition(c.key("x") && c.key("u") && input() == "xu")
+        precondition(c.key(value, flags: lock, code: UInt16(code)), "key \(code) went to the app")
+        precondition(input() == (code == kVK_Delete ? "x" : ""), "key \(code) \(lock) left \(input())")
+        if c.hasActiveComposition { precondition(c.key("\u{1b}", code: UInt16(kVK_Escape))) }
+        precondition(!c.hasActiveComposition)
+        seen.append(field.inserts)
+      }
+      precondition(seen[0] == seen[1], "key \(code): \(seen)")
+    }
+    // With nothing typed, the keys are the app's, as without Caps Lock.
+    for (value, code) in keys.dropLast() {
+      precondition(!c.key(value, flags: .capsLock, code: UInt16(code)))
+    }
   }
 
   // Production fault: in Safari, Backspace stopped deleting until a modifier was

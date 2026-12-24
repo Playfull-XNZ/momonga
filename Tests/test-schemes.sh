@@ -404,15 +404,18 @@ spell() {
 
 # V2-E1-2: two or more capitals gave English words that start with them: EA offered EAR, EAT
 # and EACH but not EA, Space committed EAR, and jiaogeiEA could give 交给ear. What was typed
-# now comes first, once; lower case, a single capital and Unicode codes stay as they were.
+# now comes first, once; lower case and Unicode codes stay as they were.
+# V2.1-EN-1: so do letters with any capital, where a longer word or other capitals came first:
+# iPhone gave iPhone Duo and not iPhone, iOS gave iOS版, Vision gave vision.
 # The built-in pinyin commits capitals as typed by itself. 万象 puts a space between English
 # words committed one after another, so the sentence goes first.
 (
   cd "$work/new"
   (cd new-base-run && spell "万象, capitals" wanxiang 'jiaogeiEA~交给EA' 'EA^EA~EA' 'HR^HR' 'VR^VR' \
-    'AI^AI#AI' 'CEO^CEO#CEO' 'ea^鄂A' 'Ea^Ear' 'U4E00^一')
+    'AI^AI#AI' 'CEO^CEO#CEO' 'ea^鄂A' 'Ea^Ea' 'U4E00^一' \
+    'iPhone^iPhone~iPhone' 'iPad^iPad' 'iOS^iOS' 'macOS^macOS' 'Vision^Vision' 'iphone^iPhone' 'niA-niA')
   (cd new-ice-run && spell "雾凇, capitals" momonga_ice 'jiaogeiEA~交给EA' 'EA^EA~EA' 'HR^HR#HR' 'VR^VR' \
-    'AI^AI#AI' 'CEO^CEO#CEO' 'ea^ear' 'Ea^ear')
+    'AI^AI#AI' 'CEO^CEO#CEO' 'ea^ear' 'Ea^Ea' 'iPhone^iPhone~iPhone' 'iOS^iOS' 'Vision^Vision')
   (cd new-bundled-run && spell "Built-in pinyin, capitals" luna_pinyin_simp 'jiaogeiEA~交给EA' 'EA~EA' 'AI~AI' 'ea^额啊')
 )
 
