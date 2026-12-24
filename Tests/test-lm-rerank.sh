@@ -114,17 +114,16 @@ first_today="$(menu "$today" jintiantianqihenhao)"
 expect "Whole sentences" "$(menu "$lm" jintiantianqihenhao)" "今天天气很好 $first_today"
 echo "Moves: 今天天气很好 before 金田田七很好"
 # What never moves: the person's own phrase before the sentences, the sentence when the model
-# agrees, a word for the whole input (librime then makes no sentences), and sentences of two
-# characters or with other characters than Han ones.
+# agrees, a word for the whole input (librime then makes no sentences), sentences with other
+# characters than Han ones, and a short input (two characters here) with no text before it.
 expect "Custom phrase" "$(menu "$lm" jintiantianqi)" "$(menu "$today" jintiantianqi | sed 's/^好天气 /好天气 今天天气 /')"
 [[ "$(menu "$today" jintiantianqi)" == 好天气\ 金田田七\ * ]] || { echo "No custom phrase first" >&2; exit 1; }
 for input in womenquxuexiao tushuguan qiqi agutianqi; do
   expect "Unchanged: $input" "$(menu "$lm" "$input")" "$(menu "$today" "$input")"
 done
 [[ "$(report "$lm" womenquxuexiao)" == *" items=4 "* ]] || { echo "Not scored: womenquxuexiao" >&2; exit 1; }
-for input in qiqi agutianqi; do
-  [[ "$(report "$lm" "$input")" == *" unscored" ]] || { echo "Scored: $input" >&2; exit 1; }
-done
+[[ "$(report "$lm" agutianqi)" == *" unscored" ]] || { echo "Scored: agutianqi" >&2; exit 1; }
+[[ "$(report "$lm" qiqi)" == *" short no context" ]] || { echo "Scored: qiqi" >&2; exit 1; }
 # Every key leaves its own report, so the developer edition never records an older one.
 [[ "$(report "$lm" tushuguan)" == *" no choice" ]] || { echo "No report for tushuguan" >&2; exit 1; }
 echo "Unchanged: a custom phrase, the model agreeing, a word for the whole input, 气气, A股田七"
@@ -225,6 +224,28 @@ expect "After picking 政策" "$(first 4)" 实施很重要
 [[ "$(sed -n 4p <<< "$picking" | cut -f3)" == *" ctx=1 picked=2 "* && "$alone" != 实施很重要 ]] ||
   { printf 'The picked text made no difference:\n%s\n' "$picking" >&2; exit 1; }
 echo "Context: none, the last 50 characters, none; 实施很重要 after a picked 政策, $alone alone"
+# A short input reads the text before it too: when librime's first candidate is a word of one or two
+# characters, its words of as many characters are compared after that text in the key's one call, and
+# the model's choice goes first, the rest in librime's order. "shi shi" reads 实施 after 政策 and
+# "shi" reads 是 after 这 (a word of one character needs no call: the context's last node has its
+# score); with nothing before, the menus stay librime's. A word picked before stays first, and a
+# guessed reading never moves up: after 我们, "jing tian" stays 经天, not 今天 (a guess of 拼音容错 here).
+root short "$model"
+short="$(probe short shishi shi @政策 shishi @这 shi @我们 jingtian @- 'shishi#事实' @政策 shishi)"
+plain="$(probe today shishi shi jingtian)"
+line() { sed -n "$1p" <<< "$short" | cut -f"$2"; }
+librime() { sed -n "$1p" <<< "$plain" | cut -f2; }
+expect "Short, nothing before" "$(line 1 2)|$(line 2 2)" "$(librime 1)|$(librime 2)"
+expect "Short, after 政策" "$(line 3 2 | cut -d ' ' -f1-2)" "实施 $(librime 1 | cut -d ' ' -f1)"
+expect "Short, after 这" "$(line 4 2 | cut -d ' ' -f1)" 是
+[[ "$(librime 1)" != 实施\ * && "$(librime 2)" != 是\ * && "$(line 3 3)" == *" short items="*" moved=1 "* &&
+   "$(line 4 3)" == *" moved=1 "*" calls=0" ]] || { printf 'Short inputs:\n%s\n%s\n' "$short" "$plain" >&2; exit 1; }
+expect "Short, a guess" "$(line 5 2)" "$(librime 3)"
+[[ "$(librime 3)" == 经天\ * && "$(line 5 3)" == *" moved=0 "*" guesses=2 "* ]] ||
+  { printf 'Short guesses:\n%s\n' "$short" >&2; exit 1; }
+expect "Short, picked before" "$(line 7 2 | cut -d ' ' -f1)" 事实
+[[ "$(line 7 3)" == *" short learned" ]] || { printf 'Short, picked:\n%s\n' "$short" >&2; exit 1; }
+echo "Short inputs: 实施 after 政策, 是 after 这 (no call), librime's alone; a picked 事实 and the guessed 今天 stay"
 # V2-N3-13: the model reads what was picked with 繁体字's conversion undone, as 简体. In
 # 通繁 the menu shows 新聞時事很重要 for "xin wen shi shi hen zhong yao". With 新聞 picked, 時事很重要
 # stays first, as after a simplified 新闻; read as 新聞, the rest went back to 事實很重要.

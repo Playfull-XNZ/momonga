@@ -1,8 +1,16 @@
 // lm_rerank_filter: 长句增强's language model. Nova's GPT-2 (nova-model v1) picks a sentence for the
-// whole input, or writes one; the menu is librime's own, with the model's sentence in front of
-// librime's.
+// whole input, or writes one, or picks a short input's word; the menu is librime's own, with the
+// model's choice in front of librime's.
 //
 // Per key:
+//   - A short input first: when librime's first candidate for the whole input is a word (or sentence)
+//     of one or two characters, its words of as many characters among the first 20 candidates are
+//     scored after the text before the cursor and what was picked: log p(word | them), in the key's
+//     one call. A word of one character needs no node, as the context's last one has its scores; for
+//     two the call runs their first characters. The best goes first and the rest stay in librime's
+//     order. Without text before and nothing picked, or when librime's first is a word the person
+//     picked before or keeps in the 个人词典, the menu stays as it is; a guessed reading (拼音容错)
+//     never moves up. The budget, the tree, the brake and _lm_rerank_front below hold for it too.
 //   - librime's sentence for the whole input comes among the first candidates. When it has at least
 //     3 characters, all of them Han characters the model knows, a second script_translator of the
 //     schema, which only makes sentences and hears no keys or commits, makes up to 5 for the same
@@ -167,6 +175,10 @@ constexpr char kProperty[] = "lm_rerank_context";
 constexpr char kFront[] = "_lm_rerank_front";  // what the model put in front, for Momonga's filter
 constexpr size_t kContextChars = 50;  // more reads worse with this model (N2's long-context rows)
 constexpr size_t kMinChars = 3;
+// A short input: librime's first candidate a word of at most this many characters, compared with its
+// words of as many characters among the first kShortPull candidates.
+constexpr size_t kShortChars = 2;
+constexpr size_t kShortPull = 20;
 constexpr int kSentences = 5;         // what the second translator makes
 // KV cells for the context and the prefixes, and the most nodes of one call (one call per key): on
 // the CPU 1024 cells of 36 KB and 12 nodes, as a node costs time there; on the Neural Engine the
@@ -711,6 +723,22 @@ static bool librime_sentence(const rime::Candidate& c, bool* corrected) {
   return true;
 }
 
+// A word or sentence of script_translator's for exactly the typed syllables (no completion), of Han
+// characters only: their number in `chars`, and in `corrected` whether a syllable is a guess of 拼音容错.
+static bool script_word(const rime::Candidate& c, bool* corrected, size_t* chars) {
+  const char* name = typeid(c).name();
+  if (strcmp(name, "N4rime6PhraseE") && strcmp(name, "N4rime8SentenceE")) return false;
+  const auto& p = static_cast<const rime::Phrase&>(c);
+  auto* syllabifier = PhraseAccess::of(p).get();
+  if (!syllabifier || strcmp(typeid(*syllabifier).name(), "N4rime17ScriptSyllabifierE") || !p.is_exact_match())
+    return false;
+  u32string text = decode(p.text());
+  if (text.empty() || !std::all_of(text.begin(), text.end(), is_han)) return false;
+  *corrected = static_cast<rime::ScriptSyllabifier*>(syllabifier)->IsCorrection(p.code(), p.end() - p.start());
+  *chars = text.size();
+  return true;
+}
+
 // Whether a word of librime's sentence is the person's own: of two or more characters, picked at
 // least once or in the 个人词典.
 static bool own_word(const rime::DictEntry& e, const Terms& terms) {
@@ -869,6 +897,7 @@ class LmRerankFilter : public rime::Filter {
   rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation,
                                     rime::CandidateList* candidates) override {
     if (!translation) return translation;
+    if (auto shown = ApplyShort(translation)) return shown;
     // Whole-input candidates up to librime's sentence, which comes after at most a few others.
     vector<rime::an<rime::Candidate>> pulled;
     bool found = false, corrected = false;
@@ -1114,6 +1143,114 @@ class LmRerankFilter : public rime::Filter {
       engine_->context()->set_property("lm_rerank", line);
     }
     return shown;
+  }
+
+  // A short input: librime's first candidate for the whole input is its word, or sentence, of 1 to
+  // kShortChars characters. Its first kShortPull candidates for the whole input come out of the
+  // translation, and the model's choice among those words of as many characters goes in front (see
+  // ChooseShort); the others follow in librime's order. nullptr for any other input, and then
+  // nothing was taken from the translation.
+  rime::an<rime::Translation> ApplyShort(const rime::an<rime::Translation>& translation) {
+    auto first = translation->Peek();
+    bool corrected = false;
+    size_t chars = 0;
+    if (!first || first->start() != start_ || first->end() != end_ || !script_word(*first, &corrected, &chars) ||
+        chars > kShortChars)
+      return nullptr;
+    vector<rime::an<rime::Candidate>> pulled;
+    while (pulled.size() < kShortPull && !translation->exhausted()) {
+      auto c = translation->Peek();
+      if (!c || c->start() != start_ || c->end() != end_) break;
+      pulled.push_back(c);
+      translation->Next();
+    }
+    size_t chosen = ChooseShort(pulled, chars);
+    auto head = rime::New<rime::FifoTranslation>();
+    head->Append(pulled[chosen]);
+    for (size_t i = 0; i < pulled.size(); i++)
+      if (i != chosen) head->Append(pulled[i]);
+    if (chosen > 0) SetFront(std::to_string(start_) + " " + std::to_string(end_) + " " + pulled[chosen]->text());
+    return head + translation;
+  }
+
+  // The place in `pulled` of the word to put first, 0 (librime's first) to leave the menu as it is:
+  // the best of its words of `chars` characters that the model knows by log p(word | text before the
+  // cursor, what was picked), from this key's one call. A word of one character needs no node, as
+  // the context's last one has its scores; for two, the call runs the first characters. librime's
+  // first competes even as a guess; other guesses never move up. Nothing moves without text before
+  // and nothing picked, or when librime's first is the person's own word.
+  size_t ChooseShort(const vector<rime::an<rime::Candidate>>& pulled, size_t chars) {
+    auto t0 = Clock::now();
+    if (t0 < resting_until_) return Report("resting", t0), 0;
+    auto m = Acquire();
+    if (!m) return Report("no model", t0), 0;
+    std::unique_lock<std::mutex> tree(m->tree, std::try_to_lock);
+    if (!tree) return Report("busy", t0), 0;
+    auto want = context_tokens(*m, engine_->context()->get_property(kProperty));
+    if (m->context != want) {
+      if (!sync_) {
+        tree.unlock();
+        want_context(m, std::move(want));
+        return Report("context", t0), 0;
+      }
+      try {
+        run_context(*m, want);
+      } catch (...) {
+        m->context.clear();
+        return Report("failed", t0), 0;
+      }
+    }
+    vector<int> picked = context_tokens(*m, Picked());
+    picked.erase(picked.begin());  // [CLS]
+    if (m->context.size() <= 1 && picked.empty()) return Report("short no context", t0), 0;
+    vector<Item> items;
+    vector<size_t> at;  // each item's place in `pulled`
+    for (size_t i = 0; i < pulled.size(); i++) {
+      bool guess = false;
+      size_t n = 0;
+      if (!script_word(*pulled[i], &guess, &n) || n != chars) continue;
+      Item item{pulled[i], guess, picked};
+      for (char32_t c : decode(pulled[i]->text())) {
+        auto it = m->vocab.find(c);
+        if (it == m->vocab.end()) break;
+        item.tokens.push_back(it->second);
+      }
+      if (item.tokens.size() != picked.size() + chars) continue;
+      items.push_back(std::move(item));
+      at.push_back(i);
+    }
+    if (items.size() < 2 || at[0] != 0) return Report("short unscored", t0), 0;
+    if (own_word(static_cast<const rime::Phrase&>(*pulled[0]).entry(), *terms_))
+      return Report("short learned", t0), 0;
+    beam_steps_ = beam_new_ = 0;
+    dropped_ = 0;
+    end_ms_ = next_ms_ = 0;
+    probe_ = probing_ = false;
+    size_t done = 0;
+    BeamEnd end = BeamEnd::kTime;
+    try {
+      done = OneCall(*m, items, nullptr, t0, &end);
+    } catch (...) {
+      m->context.clear();
+      return Report("failed", t0), 0;
+    }
+    if (ms_since(t0) > slow_ms_) resting_until_ = Clock::now() + kRest;
+    size_t best = 0, guesses = items[0].corrected;
+    for (size_t k = 1; k < done; k++) {
+      guesses += items[k].corrected;
+      if (!items[k].corrected && items[k].score > items[best].score) best = k;
+    }
+    if (report_) {
+      char line[256];
+      std::snprintf(line, sizeof line,
+                    "ms=%.2f short items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu guesses=%zu "
+                    "probe=%d best=%.4f first=%.4f calls=%d",
+                    ms_since(t0), items.size(), done, best > 0, new_nodes_, m->lm.size(), m->context.size(),
+                    picked.size(), guesses, probe_, done ? items[best].score : 0.0, done ? items[0].score : 0.0,
+                    calls_);
+      engine_->context()->set_property("lm_rerank", line);
+    }
+    return at[best];
   }
 
   // The second translator's sentences for this segment, each with whether it has a guess, without
