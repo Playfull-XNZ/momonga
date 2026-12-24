@@ -33,11 +33,16 @@ final class InputMethodSetup: ObservableObject {
   static let shared = InputMethodSetup(leftover: sharedLeftover, launch: sharedLaunch, select: {
     // Test builds drive this flow with fake states and must never touch the real catalog.
     #if !MOMONGA_TESTS
+    selection.request()
+    #endif
+  })
+  #if !MOMONGA_TESTS
+  private static let selection = InputMethodSelection(companion: Bundle.main.bundleIdentifier ?? "", system: .live {
     let wasCurrent = InputMethodActivation.modeSelected
     let selected = InputMethodActivation.selectAfterEnabling()
     devLog("setup", "select: \(wasCurrent ? "already current" : selected ? "selected" : "not selected")")
-    #endif
   })
+  #endif
   private static var sharedLaunch: Launch? {
     #if MOMONGA_TESTS
     nil
@@ -116,7 +121,8 @@ final class InputMethodSetup: ObservableObject {
   }
 
   /// `select` runs once each time the user's own request makes 小飞鼠 ready. Its result
-  /// is ignored: a failed selection, or a system prompt about it, never blocks setup.
+  /// is ignored: a failed selection, one that waits for the guide to be in front again
+  /// (`InputMethodSelection`), or a system prompt about it never blocks setup.
   /// With `launch`, 小飞鼠 is started first; if it doesn't come up in time it is selected anyway.
   init(leftover: InputMethodLeftover? = nil, launch: Launch? = nil, select: @escaping @MainActor () -> Void = {}) {
     self.leftover = leftover ?? .none

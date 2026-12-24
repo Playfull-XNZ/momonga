@@ -1648,6 +1648,7 @@ enum AudioLifecycleTests {
             running: { outcome == "already_running" || (outcome != "never" && ms >= 300) },
             socketReady: { ms >= 300 && (outcome != "lost" || ms < 320) },
             current: { outcome == "unknown" ? nil : selected },
+            launch: { precondition(original == abc, "Already current: only selecting starts it"); return false },
             select: { value in
               selects += 1
               precondition(value == original)
@@ -1679,6 +1680,26 @@ enum AudioLifecycleTests {
         }
       }
     }
+    // V2.1-ST-2: from another source 小飞鼠 is started in the background. Nothing is selected, so
+    // there is nothing to restore either.
+    for outcome in ["ready", "no_socket", "left", "switched", "left_starting"] {
+      var ms = 0, launches = 0, current = abc
+      var up = false
+      let result = await DictationCoordinator.wakeInputMethod(
+        valid: { !(outcome == "left" && ms >= 100) && !(outcome == "left_starting" && up) }, installed: { true },
+        running: { up }, socketReady: { up && outcome != "no_socket" && ms >= 150 },
+        current: { current }, launch: { launches += 1; up = true; return true },
+        select: { _ in preconditionFailure("Started without selecting") },
+        alternate: { _ in preconditionFailure("Started without selecting") },
+        restore: { _ in preconditionFailure("Nothing was borrowed") }, now: { Double(ms) / 1000 },
+        wait: { ms += $0; if outcome == "switched" { current = "com.apple.keylayout.US" }; precondition(ms <= 1600) })
+      precondition(launches == 1)
+      switch outcome {
+      case "ready": precondition(result == .ready(previous: abc, selected: abc) && ms == 150)
+      case "switched": precondition(result == .interrupted)
+      default: precondition(result == nil)
+      }
+    }
     // A manual selection during startup belongs to the user, including the 60 ms
     // interval on a borrowed keyboard and the final socket settle interval.
     let us = "com.apple.keylayout.US"
@@ -1688,7 +1709,7 @@ enum AudioLifecycleTests {
         var changed = false
         let result = await DictationCoordinator.wakeInputMethod(
           valid: { true }, installed: { true }, running: { ms >= 300 }, socketReady: { true },
-          current: { current }, select: { _ in current = hans; return current },
+          current: { current }, launch: { false }, select: { _ in current = hans; return current },
           alternate: { _ in current = alternative; return current },
           restore: { current = $0 }, now: { Double(ms) / 1000 },
           wait: { interval in
@@ -1704,7 +1725,7 @@ enum AudioLifecycleTests {
         var ms = 0, current = hans
         let result = await DictationCoordinator.wakeInputMethod(
           valid: { true }, installed: { true }, running: { false }, socketReady: { false },
-          current: { current }, select: { current = $0; return current },
+          current: { current }, launch: { false }, select: { current = $0; return current },
           alternate: { _ in current = abc; return current },
           restore: { current = $0 }, now: { Double(ms) / 1000 },
           wait: { interval in

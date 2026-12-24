@@ -16,6 +16,7 @@ enum SetupProperties {
     try await systemApproval(home)
     await dictionaryWhileAsking()
     await startsBeforeSelecting()
+    selectsOnlyInFront()
     await leftoverRecord()
     await switchLine()
     for active: PinyinScheme? in [nil, .wanxiang, .ice] {
@@ -392,6 +393,57 @@ enum SetupProperties {
     begun = clock.now
     let already = await InputMethodInstaller.startInBackground(running: { true }, open: { opened += 1 })
     precondition(already && opened == 2 && clock.now - begun < .milliseconds(50), "Already running: nothing is asked")
+  }
+
+  /// V2.1-SEL-1: 小飞鼠 is never selected while another app is in front.
+  private static func selectsOnlyInFront() {
+    let guide = "app.momonga.test", settings = "com.apple.systempreferences", editor = "com.apple.TextEdit"
+    @MainActor final class Mac {
+      var front: String?, current = "ABC", selects = 0
+      var watchers: [Int: @MainActor (String?) -> Void] = [:], next = 0
+      func bring(_ app: String?) { front = app; for watcher in watchers.values { watcher(app) } }
+    }
+    func make(_ front: String?) -> (Mac, InputMethodSelection) {
+      let mac = Mac()
+      mac.front = front
+      return (mac, InputMethodSelection(companion: guide, system: .init(
+        front: { mac.front }, current: { mac.current },
+        watch: { activated in
+          mac.next += 1
+          let id = mac.next
+          mac.watchers[id] = activated
+          return { mac.watchers[id] = nil }
+        }, select: { mac.selects += 1; mac.current = "小飞鼠" })))
+    }
+    for app in [guide, settings] {
+      let (mac, selection) = make(app)
+      selection.request()
+      precondition(mac.selects == 1 && mac.watchers.isEmpty, "In front: selected at once")
+    }
+    for back in [guide, settings] {
+      for front in [editor, nil] {
+        let (mac, selection) = make(front)
+        selection.request()
+        mac.bring("com.apple.Safari"); mac.bring(nil); mac.bring(editor)
+        precondition(mac.selects == 0 && mac.current == "ABC", "Never selected while another app is in front")
+        // Asked again meanwhile: still one selection.
+        selection.request()
+        precondition(mac.watchers.count == 1)
+        mac.bring(back)
+        precondition(mac.selects == 1 && mac.watchers.isEmpty)
+        mac.current = "ABC"
+        mac.bring(editor); mac.bring(back)
+        precondition(mac.selects == 1, "Only once for each request")
+      }
+    }
+    // A source chosen while waiting stays, also after coming back.
+    let (mac, selection) = make(editor)
+    selection.request()
+    mac.current = "Pinyin"
+    mac.bring(guide)
+    mac.current = "ABC"
+    mac.bring(editor); mac.bring(guide)
+    precondition(mac.selects == 0 && mac.watchers.isEmpty)
   }
 
   private static func dictionaryWhileAsking() async {

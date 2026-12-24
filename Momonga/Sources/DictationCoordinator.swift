@@ -1485,9 +1485,11 @@ final class DictationCoordinator: ObservableObject {
     return result
   }
 
-  /// Wakes a cold-booted `MomongaIME` strictly via `TISSelectInputSource` (letting `imklaunchagent`
-  /// spawn the input method without `open -g`), waits up to 1.5s for the IPC socket, and returns the
-  /// original and borrowed IDs so `prepare(...)` can transfer ownership to the session.
+  /// Starts an input method that isn't running, and waits up to 1.5s for its IPC socket. From
+  /// another source it is started in the background and the source stays as it is: selected by
+  /// code, macOS switches the menu but doesn't start it (0 of 5). When 小飞鼠 is already current,
+  /// or can't be started that way, selecting it makes `imklaunchagent` start it, and the original
+  /// and borrowed IDs are returned so `prepare(...)` can transfer ownership to the session.
   private func wakeIMEViaTISIfColdBoot(expectedPID: pid_t) async -> ColdWake? {
     await Self.wakeInputMethod(
       valid: { expectedPID > 0 && !self.imkBridge.secureInput.isActive &&
@@ -1495,18 +1497,37 @@ final class DictationCoordinator: ObservableObject {
       installed: { RimeConfigManager.shared.imkInstallState() == .ready },
       running: { RimeConfigManager.shared.inputMethodPID() != nil },
       socketReady: Self.isIMKSocketPresent, current: Self.currentTISInputSourceID,
+      launch: Self.launchInputMethod,
       select: Self.selectEnabledMomongaInputSource, alternate: Self.selectAlternateInputSource,
       restore: { self.restoreBorrowedSource($0) }, now: { ProcessInfo.processInfo.systemUptime },
       wait: { try? await Task.sleep(for: .milliseconds($0)) })
   }
 
+  /// Test builds never start the installed input method.
+  private static func launchInputMethod() async -> Bool {
+    #if MOMONGA_TESTS
+    false
+    #else
+    await InputMethodSetup.Launch.live.start()
+    #endif
+  }
+
   static func wakeInputMethod(
     valid: () -> Bool, installed: () -> Bool, running: () -> Bool, socketReady: () -> Bool,
-    current: () -> String?, select: (String) -> String?, alternate: (String) -> String?, restore: (String) -> Void,
+    current: () -> String?, launch: @MainActor () async -> Bool, select: (String) -> String?, alternate: (String) -> String?, restore: (String) -> Void,
     now: () -> TimeInterval, wait: @MainActor (Int) async -> Void
   ) async -> ColdWake? {
     guard !Task.isCancelled, valid(), !running(), installed() else { return nil }
-    guard let previous = current(), !previous.isEmpty, var selected = select(previous) else { return nil }
+    guard let previous = current(), !previous.isEmpty else { return nil }
+    if !previous.hasPrefix(Self.momongaInputSourcePrefix), await launch() {
+      let launched = now()
+      while !Task.isCancelled, valid(), !socketReady(), now() - launched < 1.5 { await wait(50) }
+      guard current() == previous else { return .interrupted }
+      return !Task.isCancelled && valid() && running() && socketReady() ? .ready(previous: previous, selected: previous) : nil
+    }
+    guard !Task.isCancelled, valid() else { return nil }
+    guard current() == previous else { return .interrupted }
+    guard var selected = select(previous) else { return nil }
     let start = now()
     var nudged = false
     while !Task.isCancelled && valid() {
