@@ -1140,7 +1140,7 @@ unrelated:
     let oldIdentity = check.appendingPathComponent("rime/installation.yaml")
     try Data("installation_id: other-device\nsync_dir: /other/machine\n".utf8).write(to: oldIdentity)
     func makeArchive() throws {
-      try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", check.path, legacy.path])
+      try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", check.path, legacy.path])
     }
     try Data("bad".utf8).write(to: backedUpLook)
     try makeArchive()
@@ -1178,7 +1178,7 @@ unrelated:
     try FileManager.default.createDirectory(at: schemeStage.appendingPathComponent("rime"), withIntermediateDirectories: true)
     try Data("patch:\n  schema_list:\n    - schema: momonga_ice\n".utf8)
       .write(to: schemeStage.appendingPathComponent("rime/default.custom.yaml"))
-    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", schemeStage.path, schemeZip.path])
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", schemeStage.path, schemeZip.path])
     let schemePreview = try manager.previewBackup(from: schemeZip, current: current)
     precondition(!schemePreview.hasAppSettings)
     precondition(manager.saveAppearance(currentLook))
@@ -1958,7 +1958,7 @@ unrelated:
     try fm.createDirectory(at: stage.appendingPathComponent("app"), withIntermediateDirectories: true)
     try JSONEncoder().encode(saved).write(to: stage.appendingPathComponent("app/settings.json"))
     let archive = local.appendingPathComponent("backup.zip")
-    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", stage.path, archive.path])
+    try ReleaseVerifier.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", stage.path, archive.path])
     let preview = try config.previewBackup(from: archive, current: coordinator.settings)
     guard case .success = await coordinator.importConfiguration(preview) else { preconditionFailure("Import failed") }
     await coordinator.termWriter?.value

@@ -15,8 +15,13 @@ for name in abbrev cuoyin diming duoyin en jichu mingren mixed t9_abbrev yiren z
   printf 'nightly' > "$TMP/nightly/$name.dict.yaml"
   printf 'base' > "$TMP/schema/dicts/$name.dict.yaml"
 done
-for dir in backup schema nightly; do
-  ditto -c -k "$TMP/$dir" "$TMP/$dir.zip"
+# The backup as the app packs it (ProfileBackup): a file's extended attributes, which macOS can add
+# to any new file (com.apple.provenance), go to __MACOSX, which restoring skips. One is always there.
+# 万象's archives come without any.
+xattr -w app.momonga.test 1 "$TMP/backup/app/settings.json"
+ditto -c -k --sequesterRsrc "$TMP/backup" "$TMP/backup.zip"
+for dir in schema nightly; do
+  ditto -c -k --norsrc --noextattr "$TMP/$dir" "$TMP/$dir.zip"
 done
 mkdir -p "$TMP/小飞鼠.app/Contents/MacOS" "$TMP/Momonga.app/Contents/MacOS"
 for executable in 小飞鼠.app/Contents/MacOS/Momonga Momonga.app/Contents/MacOS/MomongaIME; do
