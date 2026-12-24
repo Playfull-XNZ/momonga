@@ -4,13 +4,18 @@
 //
 // Per key:
 //   - A short input first: when librime's first candidate for the whole input is a word (or sentence)
-//     of one or two characters, its words of as many characters among the first 20 candidates are
-//     scored after the text before the cursor and what was picked: log p(word | them), in the key's
-//     one call. A word of one character needs no node, as the context's last one has its scores; for
-//     two the call runs their first characters. The best goes first and the rest stay in librime's
-//     order. Without text before and nothing picked, or when librime's first is a word the person
-//     picked before or keeps in the 个人词典, the menu stays as it is; a guessed reading (拼音容错)
-//     never moves up. The budget, the tree, the brake and _lm_rerank_front below hold for it too.
+//     of one or two characters, its words of as many characters among the first candidates (60 for
+//     one character, which has many homophones and needs no node, 20 for two) are scored after the
+//     text before the cursor and what was picked: log p(word | them), in the key's one call. A word
+//     of one character adds ln P(reading | character) from the character table, the plain
+//     probability of the reading typed, so that a character seldom read so (校 for "jiao") doesn't
+//     come first after a text that makes it likely; one whose reading is under 0.5% there (说 for
+//     "yue") never moves up. A word of one character needs no node, as the context's last one has
+//     its scores; for two the call runs their first characters. The best goes first and the rest stay
+//     in librime's order. Without text before and nothing picked, for one character without the
+//     character table, or when librime's first is a word the person picked before or keeps in the
+//     个人词典, the menu stays as it is; a guessed reading (拼音容错) never moves up. The budget, the
+//     tree, the brake and _lm_rerank_front below hold for it too.
 //   - librime's sentence for the whole input comes among the first candidates. When it has at least
 //     3 characters, all of them Han characters the model knows, a second script_translator of the
 //     schema, which only makes sentences and hears no keys or commits, makes up to 5 for the same
@@ -176,9 +181,11 @@ constexpr char kFront[] = "_lm_rerank_front";  // what the model put in front, f
 constexpr size_t kContextChars = 50;  // more reads worse with this model (N2's long-context rows)
 constexpr size_t kMinChars = 3;
 // A short input: librime's first candidate a word of at most this many characters, compared with its
-// words of as many characters among the first kShortPull candidates.
+// words of as many characters among the first kShortPullOne candidates for one character (many
+// homophones, and no node needed) or kShortPull for two.
 constexpr size_t kShortChars = 2;
 constexpr size_t kShortPull = 20;
+constexpr size_t kShortPullOne = 60;
 constexpr int kSentences = 5;         // what the second translator makes
 // KV cells for the context and the prefixes, and the most nodes of one call (one call per key): on
 // the CPU 1024 cells of 36 KB and 12 nodes, as a node costs time there; on the Neural Engine the
@@ -1146,10 +1153,10 @@ class LmRerankFilter : public rime::Filter {
   }
 
   // A short input: librime's first candidate for the whole input is its word, or sentence, of 1 to
-  // kShortChars characters. Its first kShortPull candidates for the whole input come out of the
-  // translation, and the model's choice among those words of as many characters goes in front (see
-  // ChooseShort); the others follow in librime's order. nullptr for any other input, and then
-  // nothing was taken from the translation.
+  // kShortChars characters. Its first kShortPull candidates for the whole input (kShortPullOne for
+  // one character) come out of the translation, and the model's choice among those words of as many
+  // characters goes in front (see ChooseShort); the others follow in librime's order. nullptr for
+  // any other input, and then nothing was taken from the translation.
   rime::an<rime::Translation> ApplyShort(const rime::an<rime::Translation>& translation) {
     auto first = translation->Peek();
     bool corrected = false;
@@ -1157,8 +1164,9 @@ class LmRerankFilter : public rime::Filter {
     if (!first || first->start() != start_ || first->end() != end_ || !script_word(*first, &corrected, &chars) ||
         chars > kShortChars)
       return nullptr;
+    const size_t pull = chars == 1 ? kShortPullOne : kShortPull;
     vector<rime::an<rime::Candidate>> pulled;
-    while (pulled.size() < kShortPull && !translation->exhausted()) {
+    while (pulled.size() < pull && !translation->exhausted()) {
       auto c = translation->Peek();
       if (!c || c->start() != start_ || c->end() != end_) break;
       pulled.push_back(c);
@@ -1175,10 +1183,13 @@ class LmRerankFilter : public rime::Filter {
 
   // The place in `pulled` of the word to put first, 0 (librime's first) to leave the menu as it is:
   // the best of its words of `chars` characters that the model knows by log p(word | text before the
-  // cursor, what was picked), from this key's one call. A word of one character needs no node, as
+  // cursor, what was picked), from this key's one call; for one character plus ln P(reading |
+  // character) from the character table (ReadingShare). A word of one character needs no node, as
   // the context's last one has its scores; for two, the call runs the first characters. librime's
-  // first competes even as a guess; other guesses never move up. Nothing moves without text before
-  // and nothing picked, or when librime's first is the person's own word.
+  // first competes even as a guess, and with no share when the table hasn't its reading; other
+  // guesses, and other characters without their reading there, never move up. Nothing moves without
+  // text before and nothing picked, for one character without the table, or when librime's first is
+  // the person's own word.
   size_t ChooseShort(const vector<rime::an<rime::Candidate>>& pulled, size_t chars) {
     auto t0 = Clock::now();
     if (t0 < resting_until_) return Report("resting", t0), 0;
@@ -1203,8 +1214,11 @@ class LmRerankFilter : public rime::Filter {
     vector<int> picked = context_tokens(*m, Picked());
     picked.erase(picked.begin());  // [CLS]
     if (m->context.size() <= 1 && picked.empty()) return Report("short no context", t0), 0;
+    if (chars == 1 && (m->readings.empty() || !dict_)) return Report("short no table", t0), 0;
     vector<Item> items;
-    vector<size_t> at;  // each item's place in `pulled`
+    vector<size_t> at;      // each item's place in `pulled`
+    vector<double> shares;  // each item's ln P(reading | character); 0 for two characters
+    size_t rare = 0;        // characters left out for their reading
     for (size_t i = 0; i < pulled.size(); i++) {
       bool guess = false;
       size_t n = 0;
@@ -1216,8 +1230,14 @@ class LmRerankFilter : public rime::Filter {
         item.tokens.push_back(it->second);
       }
       if (item.tokens.size() != picked.size() + chars) continue;
+      double share = 0;
+      if (chars == 1 && !ReadingShare(*m, *pulled[i], item.tokens.back(), &share) && i > 0) {
+        rare++;
+        continue;
+      }
       items.push_back(std::move(item));
       at.push_back(i);
+      shares.push_back(share);
     }
     if (items.size() < 2 || at[0] != 0) return Report("short unscored", t0), 0;
     if (own_word(static_cast<const rime::Phrase&>(*pulled[0]).entry(), *terms_))
@@ -1235,6 +1255,7 @@ class LmRerankFilter : public rime::Filter {
       return Report("failed", t0), 0;
     }
     if (ms_since(t0) > slow_ms_) resting_until_ = Clock::now() + kRest;
+    for (size_t k = 0; k < done; k++) items[k].score += shares[k];
     size_t best = 0, guesses = items[0].corrected;
     for (size_t k = 1; k < done; k++) {
       guesses += items[k].corrected;
@@ -1244,13 +1265,26 @@ class LmRerankFilter : public rime::Filter {
       char line[256];
       std::snprintf(line, sizeof line,
                     "ms=%.2f short items=%zu done=%zu moved=%d new=%d nodes=%d ctx=%zu picked=%zu guesses=%zu "
-                    "probe=%d best=%.4f first=%.4f calls=%d",
+                    "rare=%zu probe=%d best=%.4f first=%.4f calls=%d",
                     ms_since(t0), items.size(), done, best > 0, new_nodes_, m->lm.size(), m->context.size(),
-                    picked.size(), guesses, probe_, done ? items[best].score : 0.0, done ? items[0].score : 0.0,
-                    calls_);
+                    picked.size(), guesses, rare, probe_, done ? items[best].score : 0.0,
+                    done ? items[0].score : 0.0, calls_);
       engine_->context()->set_property("lm_rerank", line);
     }
     return at[best];
+  }
+
+  // ln P(reading | character) of a word of one character, from the character table: the share of
+  // the character's use that its reading in the dictionary (the typed one, or 拼音容错's guess) has
+  // there. False when the table hasn't that reading, as when it's under 0.5% of the character's use.
+  bool ReadingShare(const Model& m, const rime::Candidate& word, int token, double* lshare) {
+    vector<string> raw;
+    if (!dict_->Decode(static_cast<const rime::Phrase&>(word).code(), &raw) || raw.size() != 1) return false;
+    auto found = m.readings.find(toneless(raw[0]));
+    if (found == m.readings.end()) return false;
+    for (const auto& r : found->second)
+      if (r.token == token) return *lshare = r.lshare, true;
+    return false;
   }
 
   // The second translator's sentences for this segment, each with whether it has a guess, without

@@ -84,6 +84,17 @@ patch:
   lm_rerank/report: true
 YAML
 }
+# 万象's character table, here a small one, for the folder NAME: the characters of the sentence the
+# model writes (C15), and how often each is read so, which a short input of one character counts too.
+characters() {
+  mkdir -p "$work/$1/user/dicts"
+  {
+    printf '%s\n' '---' 'name: zi' 'version: "1"' 'sort: by_weight' '...'
+    printf '%s\t%s\t%s\n' 今 jīn 100 金 jīn 100 经 jīng 100 天 tiān 100 田 tián 100 气 qì 100 七 qī 100 \
+      很 hěn 100 好 hǎo 100 好 hào 10 事 shì 100 实 shí 100 是 shì 100 时 shí 100 施 shī 100 \
+      中 zhōng 100 中 zhòng 10 重 zhòng 100 要 yào 100 要 yāo 10 药 yào 100
+  } > "$work/$1/user/dicts/zi.dict.yaml"
+}
 # The probe's lines for these arguments, in the folder NAME. The model loads and reads the
 # context on the key path, unless ASYNC is set. It sits out after slow scoring only where a
 # check sets LM_RERANK_SLOW_MS: this Mac may be busy.
@@ -230,9 +241,42 @@ echo "Context: none, the last 50 characters, none; 实施很重要 after a picke
 # "shi" reads 是 after 这 (a word of one character needs no call: the context's last node has its
 # score); with nothing before, the menus stay librime's. A word picked before stays first, and a
 # guessed reading never moves up: after 我们, "jing tian" stays 经天, not 今天 (a guess of 拼音容错 here).
+# A word of one character comes from the first 60 candidates and counts how often the character is
+# read so. Four syllables have 万象's characters here, in its order up to 说 (11th for "yue"), 省
+# (13th for "xing"), 校 (25th for "jiao") and 室 (27th for "shi"), and the character table has their
+# readings' shares in 万象's: 说 is "yue" in under 0.5% of its use, 省 "xing" in 5%, 校 "jiao" in 15%,
+# 室 "shi" in all. With a table that has no other readings, 说 comes first after "，" and 校 after 入;
+# with the shares 说 never moves up, 省 doesn't come first after "。" nor 校 after 入, and 室 still
+# does after 录音.
+homophones() {  # NAME [shares|single]: the words, and in the table with those shares or no other readings
+  local dir="$work/$1" table="${2:-}" line syllable w c
+  for line in 'yue 月 越 约 乐 阅 跃 悦 岳 粤 曰 说' 'xing 行 性 姓 型 星 形 兴 幸 醒 刑 杏 腥 省' \
+      'jiao 叫 交 教 较 角 脚 焦 矫 徼 椒 嚼 胶 缴 觉 敫 饺 搅 娇 轿 郊 蕉 浇 酵 骄 校' \
+      'shi 时 十 拾 使 市 式 视 饰 史 诗 世 师 食 试 适 示 始 识 士 势 失 施 石 室'; do
+    set -- $line
+    syllable=$1
+    shift
+    w=$#
+    for c; do
+      printf '%s\t%s\t%s\n' "$c" "$syllable" $((w--)) >> "$dir/user/lmtest.dict.yaml"
+      [[ -z "$table" ]] || printf '%s\t%s\t100\n' "$c" "$syllable" >> "$dir/user/dicts/zi.dict.yaml"
+    done
+  done
+  [[ "$table" != shares ]] || printf '%s\t%s\t%s\n' 说 shuō 99600 说 shuì 300 乐 lè 9900 行 háng 18 \
+    省 shěng 1900 校 xiào 567 角 jué 11 觉 jué 1011 >> "$dir/user/dicts/zi.dict.yaml"
+}
 root short "$model"
-short="$(probe short shishi shi @政策 shishi @这 shi @我们 jingtian @- 'shishi#事实' @政策 shishi)"
-plain="$(probe today shishi shi jingtian)"
+characters short
+homophones short shares
+root short-plain
+homophones short-plain
+root short-single "$model"
+characters short-single
+homophones short-single single
+short="$(probe short shishi shi @政策 shishi @这 shi @我们 jingtian @- 'shishi#事实' @政策 shishi \
+  @， yue @。 xing @入 jiao @录音 shi)"
+plain="$(probe short-plain shishi shi jingtian)"
+single="$(probe short-single @， yue @入 jiao)"
 line() { sed -n "$1p" <<< "$short" | cut -f"$2"; }
 librime() { sed -n "$1p" <<< "$plain" | cut -f2; }
 expect "Short, nothing before" "$(line 1 2)|$(line 2 2)" "$(librime 1)|$(librime 2)"
@@ -246,6 +290,13 @@ expect "Short, a guess" "$(line 5 2)" "$(librime 3)"
 expect "Short, picked before" "$(line 7 2 | cut -d ' ' -f1)" 事实
 [[ "$(line 7 3)" == *" short learned" ]] || { printf 'Short, picked:\n%s\n' "$short" >&2; exit 1; }
 echo "Short inputs: 实施 after 政策, 是 after 这 (no call), librime's alone; a picked 事实 and the guessed 今天 stay"
+[[ "$(sed -n 1p <<< "$single" | cut -f2)" == 说\ * && "$(sed -n 2p <<< "$single" | cut -f2)" == 校\ * ]] ||
+  { printf 'No other readings:\n%s\n' "$single" >&2; exit 1; }
+yue="$(line 8 2 | cut -d ' ' -f1)" xing="$(line 9 2 | cut -d ' ' -f1)" jiao="$(line 10 2 | cut -d ' ' -f1)"
+[[ $yue != 说 && "$(line 8 3)" == *" rare=1 "* && $xing != 省 && $jiao != 校 ]] ||
+  { printf 'Rare readings:\n%s\n' "$short" >&2; exit 1; }
+expect "Short, 室 after 录音" "$(line 11 2 | cut -d ' ' -f1)" 室
+echo "Short, one character: $yue, $xing and $jiao, not 说, 省 and 校 (说 and 校 without the other readings); 室, the 27th, after 录音"
 # V2-N3-13: the model reads what was picked with 繁体字's conversion undone, as 简体. In
 # 通繁 the menu shows 新聞時事很重要 for "xin wen shi shi hen zhong yao". With 新聞 picked, 時事很重要
 # stays first, as after a simplified 新闻; read as 新聞, the rest went back to 事實很重要.
@@ -395,19 +446,10 @@ expect "Learned without the model" "${plain//金田田七很好/今天天气很�
 expect "Learned" "$(cut -d '|' -f1,2,4 <<< "$learning")" "|今天天气很好:1|经天:1"
 echo "Learning with the model: the model's sentence counts once, Backspace forgets it, deleting keeps the rest"
 
-# The written sentence (C15): with 万象's character table, here a small one, the model also writes a
-# sentence of its own, a character at a time over the syllables of librime's sentence, and puts it
-# first when it beats the best of the others by more than 1 nat. Without the time limit here, so that
-# it always finishes. The table for the folder NAME:
-characters() {
-  mkdir -p "$work/$1/user/dicts"
-  {
-    printf '%s\n' '---' 'name: zi' 'version: "1"' 'sort: by_weight' '...'
-    printf '%s\t%s\t%s\n' 今 jīn 100 金 jīn 100 经 jīng 100 天 tiān 100 田 tián 100 气 qì 100 七 qī 100 \
-      很 hěn 100 好 hǎo 100 好 hào 10 事 shì 100 实 shí 100 是 shì 100 时 shí 100 施 shī 100 \
-      中 zhōng 100 中 zhòng 10 重 zhòng 100 要 yào 100 要 yāo 10 药 yào 100
-  } > "$work/$1/user/dicts/zi.dict.yaml"
-}
+# The written sentence (C15): with 万象's character table, here a small one (characters), the model
+# also writes a sentence of its own, a character at a time over the syllables of librime's sentence,
+# and puts it first when it beats the best of the others by more than 1 nat. Without the time limit
+# here, so that it always finishes.
 # A folder NAME with the table and without the second translator, so that only the written
 # sentence can move.
 written() {
