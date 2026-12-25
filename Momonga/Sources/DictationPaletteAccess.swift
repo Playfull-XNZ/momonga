@@ -34,16 +34,18 @@ enum DictationPaletteAccess {
   }
 
   /// The input source catalog, scoped to the palette's own identifier. Tests replace it.
+  /// Every closure runs on the main thread: HIToolbox's input source calls trap anywhere else
+  /// (V2.1-PAL-17, 2.0.26 crashed opening 听写 › 高级).
   struct Catalog {
     /// Whether the palette bundle is in Input Methods.
-    var installed: () -> Bool
+    var installed: @MainActor () -> Bool
     /// Nil when macOS does not list the palette. The live catalog asks a new process when this one
     /// sees it off (`InputMethodProbe`): this process's copy of the list can be out of date.
-    var enabled: () async -> Bool?
-    var register: () -> Int32
+    var enabled: @MainActor () async -> Bool?
+    var register: @MainActor () -> Int32
     /// Asks macOS to turn it on. macOS shows its own sheet once and returns at once; it sends
     /// nothing when the person clicks Don't Allow or closes the sheet.
-    var requestEnable: () -> Int32
+    var requestEnable: @MainActor () -> Int32
   }
 
   /// What a click on the button did.
@@ -53,7 +55,7 @@ enum DictationPaletteAccess {
     case asked
   }
 
-  static func state(_ catalog: Catalog) async -> State {
+  @MainActor static func state(_ catalog: Catalog) async -> State {
     guard catalog.installed() else { return .notInstalled }
     return await catalog.enabled() == true ? .on : .off
   }
@@ -61,7 +63,7 @@ enum DictationPaletteAccess {
   /// Registers the palette if macOS does not list it, then asks once to turn it on. Returns as
   /// soon as macOS has the request: a declined sheet can't be told apart from one not answered
   /// yet, so the row never waits for it.
-  static func enable(_ catalog: Catalog, listing: Duration = .seconds(2), poll: Duration = .milliseconds(100),
+  @MainActor static func enable(_ catalog: Catalog, listing: Duration = .seconds(2), poll: Duration = .milliseconds(100),
                      sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) }) async throws -> Outcome {
     guard catalog.installed() else { throw Failure.notInstalled }
     var enabled = await catalog.enabled()

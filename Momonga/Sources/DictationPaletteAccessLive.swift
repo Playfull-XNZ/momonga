@@ -24,11 +24,15 @@ extension DictationPaletteAccess.Catalog {
     },
     enabled: {
       // On here is on. Off or unlisted may be this process's stale copy: a new process knows.
+      // Only the wait for that process leaves the main thread.
       let here = enabledHere()
       if here == true { return true }
       return await InputMethodProbe.askPalette(fallback: here)
     },
-    register: { TISRegisterInputSource(InputMethodInstaller().paletteURL as CFURL) },
+    register: {
+      dispatchPrecondition(condition: .onQueue(.main))
+      return TISRegisterInputSource(InputMethodInstaller().paletteURL as CFURL)
+    },
     requestEnable: {
       guard let source = palette() else { return Int32(paramErr) }
       return TISEnableInputSource(source)
@@ -43,6 +47,8 @@ extension DictationPaletteAccess.Catalog {
   }
 
   private static func palette() -> TISInputSource? {
+    // HIToolbox asserts the main queue; this names the caller instead (V2.1-PAL-17).
+    dispatchPrecondition(condition: .onQueue(.main))
     let query = [kTISPropertyBundleID as String: ReleaseVerifier.paletteID] as CFDictionary
     guard let list = TISCreateInputSourceList(query, true)?.takeRetainedValue() as? [TISInputSource],
           list.count == 1, let source = list.first,

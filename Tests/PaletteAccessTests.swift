@@ -15,16 +15,20 @@ func L(_ zh: String, _ en: String) -> String { en }
     var allows = true
     var calls: [String] = []
     var reads = 0
+    /// V2.1-PAL-17: the live catalog calls HIToolbox, which traps off the main thread. Each fake
+    /// closure traps the same way, so a path that leaves the main actor fails here.
     var catalog: DictationPaletteAccess.Catalog {
       DictationPaletteAccess.Catalog(
-        installed: { self.installed },
-        enabled: { self.reads += 1; return self.listed ? self.enabled : nil },
+        installed: { dispatchPrecondition(condition: .onQueue(.main)); return self.installed },
+        enabled: { dispatchPrecondition(condition: .onQueue(.main)); self.reads += 1; return self.listed ? self.enabled : nil },
         register: {
+          dispatchPrecondition(condition: .onQueue(.main))
           self.calls.append("register")
           if self.registerStatus == 0 { self.listed = true }
           return self.registerStatus
         },
         requestEnable: {
+          dispatchPrecondition(condition: .onQueue(.main))
           self.calls.append("enable")
           if self.enableStatus == 0 && self.allows { self.enabled = true }
           return self.enableStatus
@@ -71,6 +75,17 @@ func L(_ zh: String, _ en: String) -> String { en }
       let start = ContinuousClock.now
       let outcome = try await DictationPaletteAccess.enable(never, listing: .milliseconds(50), poll: .milliseconds(5))
       precondition(outcome == .asked && unlisted.calls == ["register", "enable"] && ContinuousClock.now - start < .seconds(2))
+    }
+
+    // V2.1-PAL-17: called from outside the main actor, as from a detached task, the catalog is
+    // still read on the main thread.
+    let detached = Fake()
+    detached.listed = true
+    do {
+      let catalog = detached.catalog
+      let state = await Task.detached { await DictationPaletteAccess.state(catalog) }.value
+      let outcome = try await Task.detached { try await DictationPaletteAccess.enable(catalog) }.value
+      precondition(state == .off && outcome == .asked && detached.calls == ["enable"])
     }
 
     // Each failure names its cause.
