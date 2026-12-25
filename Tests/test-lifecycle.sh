@@ -18,3 +18,9 @@ if nm -u "$work/test" | grep -E '_TIS[A-Za-z]*InputSource|_SecItemDelete|SMAppSe
   exit 1
 fi
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/" "$work/test" "$work"
+# Both deliberate quits go through AppQuit, which lifts an open sheet's hold first (V2.1-PAL-11).
+for f in finishUninstall reopen; do
+  body="$(awk "/private func $f\\(/,/^  }$/" Momonga/Sources/UI/App/AppDelegate.swift)"
+  grep -q 'AppQuit.now()' <<<"$body" || { echo "$f must quit through AppQuit" >&2; exit 1; }
+  ! grep -q 'NSApp.terminate' <<<"$body" || { echo "$f calls NSApp.terminate directly" >&2; exit 1; }
+done

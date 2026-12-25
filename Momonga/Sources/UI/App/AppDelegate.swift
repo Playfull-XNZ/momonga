@@ -322,8 +322,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     do { try AppReopen.afterQuit(page: (nav.selection ?? .input).rawValue) } catch { return }
     devLog("setup", "reopening to see the enabled input method")
     // The guide is a sheet, and macOS doesn't quit an app with an open sheet.
-    for window in NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
-    NSApp.terminate(nil)
+    AppQuit.now()
   }
 
   /// Stop everything that could write files while they are being removed.
@@ -348,7 +347,8 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
       alert.addButton(withTitle: L("退出", "Quit"))
       alert.runModal()
     }
-    NSApp.terminate(nil)
+    // The uninstall confirmation sheet is still open.
+    AppQuit.now()
   }
 
   /// macOS marks the launch event of an app it opens as a login item.

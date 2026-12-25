@@ -1,4 +1,16 @@
+import AppKit
 import Foundation
+
+/// Quitting on purpose. macOS doesn't quit while a sheet or modal window is open that keeps it
+/// from terminating (`preventsApplicationTerminationWhenModal`, on by default): `NSApp.terminate`
+/// just returns and ⌘Q does nothing. The uninstall confirmation is such a sheet, still open when
+/// the uninstall ends, so that is lifted first.
+enum AppQuit {
+  @MainActor static func now(_ windows: [NSWindow]? = nil, terminate: () -> Void = { NSApp.terminate(nil) }) {
+    for window in windows ?? NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
+    terminate()
+  }
+}
 
 /// What the settings window shows about the app's own lifecycle: the result of the last
 /// update, the login item, how this Mac switches input methods, and uninstalling. Views

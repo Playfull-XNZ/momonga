@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -1040,6 +1041,18 @@ enum UninstallChecks {
     precondition(finished?.trashedApp == true && recorder.calls.filter { $0 == "trash" }.count == 1)
     precondition(exists(install.home.appendingPathComponent("Library/Rime/momonga_ice.schema.yaml")))
     print("Uninstall: the model refuses while busy, runs once and hands the report back")
+
+    // V2.1-PAL-11: after the report the app quits although the confirmation sheet is still open.
+    // A window that prevents termination while modal makes NSApp.terminate return without quitting.
+    _ = NSApplication.shared
+    let windows = (0..<2).map { _ in
+      NSWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: .titled, backing: .buffered, defer: true)
+    }
+    precondition(windows.allSatisfy(\.preventsApplicationTerminationWhenModal))
+    var quits = 0
+    AppQuit.now(windows) { quits += 1 }
+    precondition(quits == 1 && !windows.contains(where: \.preventsApplicationTerminationWhenModal))
+    print("Uninstall: quitting lifts the open sheet's hold on termination first")
   }
 }
 
