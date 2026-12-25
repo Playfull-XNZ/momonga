@@ -727,6 +727,54 @@ expect "个人词典 over 1 MB, after it" "$({ header; echo '...'; filler; echo 
   "今天天气很好 learned=0"
 echo "个人词典: 金田天气很好 instead of 今天天气很好, not after picking 今天 or taking it out; broken and huge files"
 
+# V2.1-SP-1 (rule S): a reading that splits the letters of a complete syllable into an initial and
+# the next syllable goes behind one that reads them as whole syllables, also while the model is
+# missing. librime keeps initials (简拼) while the input ends in one, and puts a word picked before
+# first: after 东欧需要 was picked once, "douxuy" showed it, read "d'ou'xu'y", before 都需要 (and the
+# shorter 东欧 before 都, both over "dou", so the report counts two moved up). A typed
+# apostrophe is the person's own split; a word of the 个人词典 never moves; a guessed reading
+# (拼音容错, here 多需要 by "dou" for "duo") never moves up while 都需要 does, but one by a fuzzy rule
+# (模糊拼音) does, and makes "dou" complete; the menu is the same when the input comes at once.
+# Without the filter librime alone shows the split first, which the first check needs.
+abbreviated() {  # NAME MODEL RULE WORD...: a folder with initials, the apostrophe, RULE and the words
+  local name=$1 patch="$work/$1/user/lmtest.custom.yaml" rule=$3
+  root "$name" "$2"
+  shift 3
+  [[ -f "$patch" ]] || echo 'patch:' > "$patch"
+  printf '  speller/algebra: ["abbrev/^([a-z]).+$/$1/", "%s"]\n' "$rule" >> "$patch"
+  echo "  speller/delimiter: \" '\"" >> "$patch"
+  { printf '%s\n' '---' 'name: lmtest' 'version: "1"' 'sort: by_weight' '...'
+    printf '%s\n' "$@"; } > "$work/$name/user/lmtest.dict.yaml"
+}
+guessed='derive/^duo$/dou/correction'
+words=($'东欧\tdong ou\t1000' $'需要\txu yao\t1000' $'东\tdong\t100' $'欧\tou\t100' $'需\txu\t100'
+  $'要\tyao\t100')
+whole=($'都需要\tdou xu yao\t1000' $'都\tdou\t100' "${words[@]}")
+duo=($'多需要\tduo xu yao\t1000' $'多\tduo\t100' "${words[@]}")
+two() { cut -d ' ' -f1,2 <<< "$1"; }
+abbreviated split "$model" "$guessed" "${whole[@]}"
+split="$(probe split 'dongouxuyao#东欧需要' douxuy '!douxuy' "d'ouxuy")"
+expect "Split reading behind the whole one" "$(two "$(menu "$split" douxuy)")" "都需要 东欧需要"
+expect "Shorter readings too" "$(menu "$split" douxuy)" "都需要 东欧需要 都 东欧 东"
+[[ "$(report "$split" douxuy)" == *" split=2" ]] || { echo "Not reported: $split" >&2; exit 1; }
+expect "The same at once" "$(sed -n 3p <<< "$split" | cut -f2)" "$(menu "$split" douxuy)"
+expect "Typed apostrophe" "$(menu "$split" "d'ouxuy" | cut -d ' ' -f1)" 东欧需要
+picked() { two "$(probe "$1" 'dongouxuyao#东欧需要' douxuy | sed -n 2p | cut -f2)"; }
+abbreviated split-plain "" "$guessed" "${whole[@]}"
+expect "librime alone" "$(picked split-plain)" "东欧需要 都需要"
+abbreviated split-missing "$work/split-missing/none/gpt2.gguf" "$guessed" "${whole[@]}"
+expect "Without a model" "$(picked split-missing)" "都需要 东欧需要"
+abbreviated split-terms "$model" "$guessed" "${whole[@]}"
+terms split-terms $'东欧需要\tdong ou xu yao\t1'
+expect "个人词典" "$(picked split-terms | cut -d ' ' -f1)" 东欧需要
+abbreviated split-guess "$model" "$guessed" $'多需要\tduo xu yao\t1000' $'多\tduo\t100' "${whole[@]}"
+order() { tr ' ' '\n' <<< "$1" | grep -x -e 东欧需要 -e 多需要 -e 都需要 | tr '\n' ' '; }
+expect "Guess" "$(order "$(probe split-guess 'dongouxuyao#东欧需要' douxuy | sed -n 2p | cut -f2)")" \
+  "都需要 东欧需要 多需要 "
+abbreviated split-fuzzy "$model" 'fuzz/^duo$/dou/' "${duo[@]}"
+expect "Fuzzy" "$(picked split-fuzzy)" "多需要 东欧需要"
+echo "Rule S: 都需要 before the picked 东欧需要 for douxuy, at once and without a model too; d'ouxuy, the 个人词典 and a guess unmoved; fuzzy moves"
+
 # A missing or damaged model: 万象 as without the model, no delay and no message; the status next to
 # the model says why.
 head -c 1048576 "$work/models/cpu/gpt2.gguf" > "$work/models/truncated.gguf"
