@@ -22,9 +22,39 @@ enum InputMethodProbe {
     return enabled() ? yes : 1
   }
 
+  /// The same question about the 小飞鼠听写 palette, which can also be unlisted.
+  static let paletteArgument = "--dictation-palette-enabled"
+  static let paletteOff: Int32 = 11
+  static let paletteUnlisted: Int32 = 12
+
+  /// The exit status if this process was started to answer about the palette.
+  static func paletteAnswer(_ arguments: [String], enabled: () -> Bool?) -> Int32? {
+    guard arguments.count == 2, arguments[1] == paletteArgument else { return nil }
+    switch enabled() {
+    case true?: return yes
+    case false?: return paletteOff
+    case nil: return paletteUnlisted
+    }
+  }
+
+  /// Nil when unlisted. Without an answer, `fallback` (this process's view) stands.
+  static func askPalette(_ binary: URL? = Bundle.main.executableURL, limit: TimeInterval = 5,
+                         fallback: Bool?) async -> Bool? {
+    switch await status(binary, paletteArgument, limit: limit) {
+    case yes?: return true
+    case paletteOff?: return false
+    case paletteUnlisted?: return nil
+    default: return fallback
+    }
+  }
+
   /// No if the process cannot be started or takes longer than `limit` seconds.
   static func ask(_ binary: URL? = Bundle.main.executableURL, limit: TimeInterval = 5) async -> Bool {
-    guard let binary else { return false }
+    await status(binary, argument, limit: limit) == yes
+  }
+
+  private static func status(_ binary: URL?, _ argument: String, limit: TimeInterval) async -> Int32? {
+    guard let binary else { return nil }
     let process = Process()
     process.executableURL = binary
     process.arguments = [argument]
@@ -33,13 +63,13 @@ enum InputMethodProbe {
     process.standardError = FileHandle.nullDevice
     return await withCheckedContinuation { reply in
       process.terminationHandler = {
-        reply.resume(returning: $0.terminationReason == .exit && $0.terminationStatus == yes)
+        reply.resume(returning: $0.terminationReason == .exit ? $0.terminationStatus : nil)
       }
       do {
         try process.run()
       } catch {
         process.terminationHandler = nil
-        reply.resume(returning: false)
+        reply.resume(returning: nil)
         return
       }
       DispatchQueue.global().asyncAfter(deadline: .now() + limit) {

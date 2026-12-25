@@ -247,6 +247,27 @@ let kTISNotifyEnabledKeyboardInputSourcesChanged = "test.momonga.activation" as 
     let slow = await Probe.ask(try binary("slow", "exec sleep 30"), limit: 0.2)
     precondition(!missing && !unknown && !slow && Date().timeIntervalSince(start) < 5)
     print("Question to a new process: only its own exit status counts, a missing or slow one is a no")
+
+    // V2.1-PAL-10: the same question about the 小飞鼠听写 palette. This process's list can be
+    // out of date (an approval left from an earlier copy), so a new process answers; without an
+    // answer this process's own view stands.
+    for (state, status) in [(true as Bool?, Probe.yes), (false, Probe.paletteOff), (nil, Probe.paletteUnlisted)] {
+      precondition(Probe.paletteAnswer(["小飞鼠", Probe.paletteArgument], enabled: { state }) == status)
+    }
+    precondition(Probe.paletteAnswer(["小飞鼠", Probe.argument], enabled: { preconditionFailure() }) == nil)
+    precondition(Probe.answer(["小飞鼠", Probe.paletteArgument]) == nil)
+    let palette = "[ $# = 1 ] && [ \"$1\" = \(Probe.paletteArgument) ] && exit"
+    let on = await Probe.askPalette(try binary("palette-on", "\(palette) \(Probe.yes); exit 1"), fallback: false)
+    let off = await Probe.askPalette(try binary("palette-off", "\(palette) \(Probe.paletteOff); exit 1"), fallback: true)
+    let unlisted = await Probe.askPalette(try binary("palette-unlisted", "\(palette) \(Probe.paletteUnlisted); exit 1"), fallback: true)
+    precondition(on == true && off == false && unlisted == nil)
+    for (name, script) in [("palette-handed-over", "exit 0"), ("palette-crashed", "kill -10 $$")] {
+      for fallback in [true as Bool?, false, nil] {
+        let answer = await Probe.askPalette(try binary(name, script), fallback: fallback)
+        precondition(answer == fallback, "\(name) must leave this process's view")
+      }
+    }
+    print("Palette question: a new process answers on, off or unlisted; no answer keeps this process's view")
   }
 
   static func testDelayedModes() {

@@ -117,17 +117,21 @@ struct PaletteRow: View {
         }
       }
     }
-    .onAppear { coordinator.refreshPalette() }
+    .task { await coordinator.refreshPalette(.appeared) }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      coordinator.refreshPalette()
+      Task { await coordinator.refreshPalette(.activated) }
+    }
+    .onReceive(DictationPaletteAccess.sourcesChanged) { _ in
+      Task { await coordinator.refreshPalette(.sourcesChanged) }
     }
   }
 
   private var detail: String {
     if let error = coordinator.paletteError { return error }
-    if coordinator.enablingPalette {
+    if coordinator.paletteAsked {
       return L("请在“系统设置”中点按“允许”。", "Click Allow in System Settings.")
     }
+    if let note = coordinator.paletteNote { return note }
     if coordinator.paletteState == .on {
       return L("使用其他输入法时，听写经“小飞鼠听写”填入，不切换输入法。",
                "While another input source is selected, dictation inserts through “小飞鼠听写” without switching input sources.")

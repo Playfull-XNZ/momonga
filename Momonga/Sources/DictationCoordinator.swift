@@ -71,9 +71,12 @@ final class DictationCoordinator: ObservableObject {
     settings.hotKeys.first { !hotKeyConflicts.contains($0) } ?? settings.hotKey
   }
   @Published var micAuthStatus: AVAuthorizationStatus
-  /// The 小飞鼠听写 palette (`DictationPaletteAccess`), its request under way and why the last one failed.
+  /// The 小飞鼠听写 palette (`DictationPaletteAccess`): its state, a registration or request being
+  /// sent (a moment), whether macOS was asked and its sheet decides, and what the row says.
   @Published private(set) var paletteState = DictationPaletteAccess.State.off
   @Published private(set) var enablingPalette = false
+  @Published private(set) var paletteAsked = false
+  @Published private(set) var paletteNote: String?
   @Published var paletteError: String?
   #if MOMONGA_TESTS
   var paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { false },
@@ -108,6 +111,10 @@ final class DictationCoordinator: ObservableObject {
   var sessionToken = UUID()
   // The utterance that sleep, a lock or a user switch interrupted. It ends as a draft.
   var interruptedToken: UUID?
+  #if MOMONGA_TESTS
+  /// Nil: the input method is running with its socket. False: neither, as on a cold start.
+  var testIMESocketPresent: Bool?
+  #endif
   // The stand-in microphone the HUD last named.
   var announcedStandIn: String?
   // The failure card on screen that opens its fix when clicked.
@@ -261,6 +268,8 @@ final class DictationCoordinator: ObservableObject {
   var sessionTargetBundle: String = ""
   var sessionTargetName = ""
   var sessionWorkspaceSwitched = false
+  /// Another app was activated during this dictation (not just a manual input source switch).
+  var sessionOtherAppActivated = false
   var sessionTriggeredByFn = false
   var preparedContext: IMKPrepareResult?
   var latestPartialText: String = ""
@@ -272,6 +281,8 @@ final class DictationCoordinator: ObservableObject {
   let loudestLevel = OSAllocatedUnfairLock(initialState: Float(0))
   var lastInlineMarkedText: String = ""
   var inlineMarkedActive = false
+  /// Live text went to the field at some point in this dictation, so some may still be there.
+  var liveTextShown = false
   enum InlinePreview { case atCursor, deferred, unavailable }
   var inlinePreview: InlinePreview = .atCursor
 
@@ -591,24 +602,51 @@ final class DictationCoordinator: ObservableObject {
     }
   }
 
-  func refreshPalette() {
+  /// Why the row looks again: the page appeared, 小飞鼠 became active, or macOS reported a
+  /// change to the enabled input sources.
+  enum PaletteRefresh { case appeared, activated, sourcesChanged }
+
+  /// Reads the real state. Coming back to 小飞鼠 with the palette still off after a request means
+  /// the sheet was declined, closed or left open; macOS doesn't say which, so the row says so.
+  func refreshPalette(_ reason: PaletteRefresh = .appeared) async {
     guard !enablingPalette else { return }
-    paletteState = DictationPaletteAccess.state(paletteCatalog)
+    let state = await DictationPaletteAccess.state(paletteCatalog)
+    guard !enablingPalette else { return }
+    paletteState = state
+    if state == .on {
+      paletteAsked = false
+      paletteNote = nil
+      paletteError = nil
+    } else if paletteAsked && reason == .activated {
+      paletteAsked = false
+      paletteNote = DictationPaletteAccess.notAllowed
+    }
   }
 
-  /// Only the settings button calls this, never a dictation: macOS shows its sheet once.
+  /// Only the settings button calls this, never a dictation: macOS shows its sheet once. The row is
+  /// busy only while the request is sent; the answer comes through `refreshPalette`.
   func enablePalette() async {
     guard !enablingPalette, !isRecording, !isProcessing else { return }
     paletteError = nil
+    paletteNote = nil
     enablingPalette = true
     defer { enablingPalette = false }
     do {
-      paletteState = try await DictationPaletteAccess.enable(paletteCatalog)
+      switch try await DictationPaletteAccess.enable(paletteCatalog) {
+      case .on:
+        paletteState = .on
+        paletteAsked = false
+      case .asked:
+        paletteState = .off
+        paletteAsked = true
+      }
     } catch let failure as DictationPaletteAccess.Failure {
+      paletteAsked = false
       paletteError = failure.message
-      paletteState = DictationPaletteAccess.state(paletteCatalog)
+      paletteState = await DictationPaletteAccess.state(paletteCatalog)
     } catch {
-      paletteState = DictationPaletteAccess.state(paletteCatalog)
+      paletteAsked = false
+      paletteState = await DictationPaletteAccess.state(paletteCatalog)
     }
   }
 
@@ -1325,6 +1363,14 @@ final class DictationCoordinator: ObservableObject {
     return ("insert_unconfirmed", failure.detail)
   }
 
+  /// What the card says after an app switch with live text: the palette's answer to the restore
+  /// names it. Any other answer (the ordinary path's) leaves `otherwise`.
+  static func afterRestore(_ reply: IMKReply, otherwise: String) -> String {
+    if reply.ok && reply.reason == "draft_cleared" { return "focus_changed" }
+    if reply.reason == "draft_left" { return "draft_left" }
+    return otherwise
+  }
+
   private static func isGuaranteedNonInsertedTransient(reason: String, detail: String?) -> Bool {
     // The input method already tried several times; one more series would only double the wait.
     if reason == "no_client" { return detail != "activation_tries" }
@@ -1414,6 +1460,25 @@ final class DictationCoordinator: ObservableObject {
     return nil
   }
 
+  static func wakesFirst(socketPresent: Bool, running: Bool) -> Bool { !socketPresent && !running }
+
+  private func imeSocketPresent() -> Bool {
+    #if MOMONGA_TESTS
+    if let present = testIMESocketPresent { return present }
+    return true
+    #else
+    return Self.isIMKSocketPresent()
+    #endif
+  }
+
+  private func imeRunning() -> Bool {
+    #if MOMONGA_TESTS
+    return testIMESocketPresent != nil ? false : true
+    #else
+    return RimeConfigManager.shared.inputMethodPID() != nil
+    #endif
+  }
+
   private static func isIMKSocketPresent() -> Bool {
     var st = stat()
     return lstat(IMKEndpoint.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK
@@ -1428,6 +1493,14 @@ final class DictationCoordinator: ObservableObject {
   func prepareWithColdBoot(
     switchNow: Bool, expectedPID: pid_t, valid: @MainActor () -> Bool
   ) async -> IMKPrepareResult {
+    // Not running and no socket: a prepare would spend its 600 ms connect budget on a socket
+    // nothing is about to create (VM, 2.0.25: connect_enoent 601-611 ms, then the wake). Wake first.
+    if Self.wakesFirst(socketPresent: imeSocketPresent(), running: imeRunning()),
+       let woken = await retryPrepare(.coldOnly, reason: "bridge_timeout", detail: "connect_enoent",
+                                      expectedPID: expectedPID, switchNow: switchNow, valid: valid) {
+      devLog("imk", "woke the input method before the first prepare")
+      return woken
+    }
     let first = await imkBridge.prepare(switchNow: switchNow, switchBack: settings.switchBackAfterDictation,
                                         expectedPID: expectedPID, recordingStarted: sessionStartUptime)
     guard !first.ok else { return first }
@@ -1627,10 +1700,12 @@ final class DictationCoordinator: ObservableObject {
     }
 
     var effectiveCommitPrep = prep
+    // The palette said no live text is left in the field.
+    var liveTextGone = false
     @MainActor func finish(_ failure: DeliveryFailure?) {
       self.saveTranscript(
         raw: text.raw, final: finalText, prep: effectiveCommitPrep,
-        failure: Self.afterLiveText(failure, hadInlineMarked: hadInlineMarked),
+        failure: Self.afterLiveText(failure, hadInlineMarked: hadInlineMarked && !liveTextGone),
         polishError: text.polishError, provider: text.provider,
         polishMode: text.polishMode, durationMs: text.durationMs,
         audioDurationMs: text.audioDurationMs, triggeredByFn: text.triggeredByFn)
@@ -1662,13 +1737,23 @@ final class DictationCoordinator: ObservableObject {
     let switched = effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
       || (self.sessionWorkspaceSwitched && (hadInlineMarked || !effectiveCommitPrep.ok))
     guard effectiveCommitPrep.ok, !switched else {
-      if effectiveCommitPrep.ok { self.imkBridge.restore(effectiveCommitPrep) }
-      // An editor can commit a prefix on resign. A best-effort restore
-      // does not establish that the original field is now empty.
-      let lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
+      var lostTarget = hadInlineMarked ? "insert_unconfirmed" : "focus_changed"
+      if effectiveCommitPrep.ok && hadInlineMarked {
+        // The palette takes its live text back when it loses the field and says whether it could.
+        let restored = await self.imkBridge.restoreReporting(effectiveCommitPrep)
+        guard !Task.isCancelled, self.sessionToken == gen else { return }
+        lostTarget = Self.afterRestore(restored, otherwise: lostTarget)
+        liveTextGone = lostTarget == "focus_changed"
+      } else if effectiveCommitPrep.ok {
+        self.imkBridge.restore(effectiveCommitPrep)
+      }
+      // An editor can commit a prefix on resign. Without the palette's answer a best-effort
+      // restore does not establish that the original field is now empty.
       // A field that answered from another app shows for certain that the person moved on.
+      // So does the palette's answer after another app was activated: it lost that client.
       let otherApp = effectiveCommitPrep.ok
-        && (effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle)
+        && (effectiveCommitPrep.pid != targetPID || effectiveCommitPrep.frontApp != targetBundle
+            || (lostTarget != "insert_unconfirmed" && hadInlineMarked && self.sessionOtherAppActivated))
       finish(switched ? (lostTarget, otherApp ? "app_switched" : "workspace_switched")
                       : (effectiveCommitPrep.reason, effectiveCommitPrep.reasonDetail))
       return
@@ -1780,6 +1865,11 @@ final class DictationCoordinator: ObservableObject {
     switch (reason, detail) {
     case ("insert_unconfirmed", _):
       return L("无法确认是否已填入，请检查输入框", "Can't confirm insertion. Check the field.")
+    // The palette could not take its live text back from the first field.
+    case ("draft_left", "app_switched"):
+      return L("应用已切换，原输入框可能留有部分文字", "App changed. Some text may remain.")
+    case ("draft_left", _):
+      return L("未填入，原输入框可能留有部分文字", "Not inserted. Some text may remain.")
     // Sleep, a lock, a closed lid, display sleep or a user switch. `locked_screen`: the palette
     // was activated for the lock screen or screen saver, which never gets the text.
     case ("interrupted", _), ("focus_changed", "locked_screen"):

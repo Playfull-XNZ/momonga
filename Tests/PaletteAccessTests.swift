@@ -14,10 +14,11 @@ func L(_ zh: String, _ en: String) -> String { en }
     /// Whether the person clicks Allow when macOS asks.
     var allows = true
     var calls: [String] = []
+    var reads = 0
     var catalog: DictationPaletteAccess.Catalog {
       DictationPaletteAccess.Catalog(
         installed: { self.installed },
-        enabled: { self.listed ? self.enabled : nil },
+        enabled: { self.reads += 1; return self.listed ? self.enabled : nil },
         register: {
           self.calls.append("register")
           if self.registerStatus == 0 { self.listed = true }
@@ -33,34 +34,49 @@ func L(_ zh: String, _ en: String) -> String { en }
 
   @MainActor static func main() async throws {
     let instant: (Duration) async -> Void = { _ in await Task.yield() }
-    func enable(_ fake: Fake, limit: Duration = .seconds(5)) async throws -> DictationPaletteAccess.State {
-      try await DictationPaletteAccess.enable(fake.catalog, limit: limit, poll: .milliseconds(1), sleep: instant)
+    func enable(_ fake: Fake) async throws -> DictationPaletteAccess.Outcome {
+      try await DictationPaletteAccess.enable(fake.catalog, poll: .milliseconds(1), sleep: instant)
     }
 
-    // V2.1-PAL-7: one request, registering first when macOS does not list it yet.
+    // V2.1-PAL-7: one request, registering first when macOS does not list it yet. It returns as
+    // soon as macOS has the request: nothing waits for the sheet (V2.1-PAL-10).
     let fresh = Fake()
-    precondition(DictationPaletteAccess.state(fresh.catalog) == .off)
-    do { let state = try await enable(fresh); precondition(state == .on && fresh.calls == ["register", "enable"]) }
-    precondition(DictationPaletteAccess.state(fresh.catalog) == .on)
+    fresh.allows = false
+    do { let state = await DictationPaletteAccess.state(fresh.catalog); precondition(state == .off) }
+    do { let outcome = try await enable(fresh); precondition(outcome == .asked && fresh.calls == ["register", "enable"]) }
+    do { let state = await DictationPaletteAccess.state(fresh.catalog); precondition(state == .off) }
+    fresh.enabled = true
+    do { let state = await DictationPaletteAccess.state(fresh.catalog); precondition(state == .on) }
 
     // Already on: macOS is not asked again, so no sheet appears.
-    do { let state = try await enable(fresh); precondition(state == .on && fresh.calls == ["register", "enable"]) }
+    do { let outcome = try await enable(fresh); precondition(outcome == .on && fresh.calls == ["register", "enable"]) }
 
     // Listed but off: only the request.
     let listed = Fake()
     listed.listed = true
-    do { let state = try await enable(listed); precondition(state == .on && listed.calls == ["enable"]) }
+    do { let outcome = try await enable(listed); precondition(outcome == .asked && listed.calls == ["enable"]) }
 
-    // An unanswered sheet leaves it off after the wait, asked once.
-    let unanswered = Fake()
-    unanswered.listed = true
-    unanswered.allows = false
-    do { let state = try await enable(unanswered, limit: .milliseconds(30)); precondition(state == .off && unanswered.calls == ["enable"]) }
+    // A registration that turns out to be on already (an approval left from an earlier copy) asks nothing.
+    let leftover = Fake()
+    leftover.registerStatus = 0
+    leftover.enabled = true
+    do { let outcome = try await enable(leftover); precondition(outcome == .on && leftover.calls == ["register"]) }
+
+    // A registration macOS never lists still asks once, after a bounded wait.
+    let unlisted = Fake()
+    var never = unlisted.catalog
+    never.register = { unlisted.calls.append("register"); return 0 }
+    never.requestEnable = { unlisted.calls.append("enable"); return 0 }
+    do {
+      let start = ContinuousClock.now
+      let outcome = try await DictationPaletteAccess.enable(never, listing: .milliseconds(50), poll: .milliseconds(5))
+      precondition(outcome == .asked && unlisted.calls == ["register", "enable"] && ContinuousClock.now - start < .seconds(2))
+    }
 
     // Each failure names its cause.
     let missing = Fake()
     missing.installed = false
-    precondition(DictationPaletteAccess.state(missing.catalog) == .notInstalled)
+    do { let state = await DictationPaletteAccess.state(missing.catalog); precondition(state == .notInstalled) }
     do { _ = try await enable(missing); fatalError("Enabled a palette that is not installed") }
     catch let failure as DictationPaletteAccess.Failure { precondition(failure == .notInstalled && missing.calls.isEmpty) }
     let refused = Fake()
@@ -79,6 +95,7 @@ func L(_ zh: String, _ en: String) -> String { en }
     for failure in [DictationPaletteAccess.Failure.notInstalled, .register(-50), .enable(-50)] {
       precondition(failure.message.contains("小飞鼠听写"), "The message must name the component")
     }
-    print("Palette access: one request from the settings row, registration first, causes named")
+    precondition(DictationPaletteAccess.notAllowed.contains("Turn On"))
+    print("Palette access: one request from the settings row, registration first, no wait for the sheet, causes named")
   }
 }

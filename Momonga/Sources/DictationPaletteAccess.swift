@@ -37,39 +37,52 @@ enum DictationPaletteAccess {
   struct Catalog {
     /// Whether the palette bundle is in Input Methods.
     var installed: () -> Bool
-    /// Nil when macOS does not list the palette yet.
-    var enabled: () -> Bool?
+    /// Nil when macOS does not list the palette. The live catalog asks a new process when this one
+    /// sees it off (`InputMethodProbe`): this process's copy of the list can be out of date.
+    var enabled: () async -> Bool?
     var register: () -> Int32
-    /// Asks macOS to turn it on. macOS shows its own sheet once.
+    /// Asks macOS to turn it on. macOS shows its own sheet once and returns at once; it sends
+    /// nothing when the person clicks Don't Allow or closes the sheet.
     var requestEnable: () -> Int32
   }
 
-  static func state(_ catalog: Catalog) -> State {
-    guard catalog.installed() else { return .notInstalled }
-    return catalog.enabled() == true ? .on : .off
+  /// What a click on the button did.
+  enum Outcome: Equatable {
+    case on
+    /// macOS was asked; its sheet decides. Nothing waits for the answer.
+    case asked
   }
 
-  /// Registers the palette if macOS does not list it, asks once to turn it on and waits for the
-  /// person's answer up to `limit`. Returns the state at the end; an unanswered sheet leaves it off.
-  @MainActor
-  static func enable(_ catalog: Catalog, limit: Duration = .seconds(120), poll: Duration = .milliseconds(500),
-                     sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) }) async throws -> State {
+  static func state(_ catalog: Catalog) async -> State {
+    guard catalog.installed() else { return .notInstalled }
+    return await catalog.enabled() == true ? .on : .off
+  }
+
+  /// Registers the palette if macOS does not list it, then asks once to turn it on. Returns as
+  /// soon as macOS has the request: a declined sheet can't be told apart from one not answered
+  /// yet, so the row never waits for it.
+  static func enable(_ catalog: Catalog, listing: Duration = .seconds(2), poll: Duration = .milliseconds(100),
+                     sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) }) async throws -> Outcome {
     guard catalog.installed() else { throw Failure.notInstalled }
-    if catalog.enabled() == true { return .on }
-    if catalog.enabled() == nil {
+    var enabled = await catalog.enabled()
+    if enabled == true { return .on }
+    if enabled == nil {
       let status = catalog.register()
       guard status == 0 else { throw Failure.register(status) }
       // The catalog lists a fresh registration a little later.
-      for _ in 0..<20 where catalog.enabled() == nil { await sleep(.milliseconds(100)) }
+      let clock = ContinuousClock(), deadline = clock.now + listing
+      while enabled == nil && clock.now < deadline && !Task.isCancelled {
+        await sleep(poll)
+        enabled = await catalog.enabled()
+      }
+      if enabled == true { return .on }
     }
-    if catalog.enabled() != true {
-      let status = catalog.requestEnable()
-      guard status == 0 else { throw Failure.enable(status) }
-    }
-    let clock = ContinuousClock(), deadline = clock.now + limit
-    while catalog.enabled() != true && clock.now < deadline && !Task.isCancelled {
-      await sleep(poll)
-    }
-    return state(catalog)
+    let status = catalog.requestEnable()
+    guard status == 0 else { throw Failure.enable(status) }
+    return .asked
   }
+
+  /// Shown when the person comes back to 小飞鼠 after the request and macOS still has it off.
+  static let notAllowed = L("“小飞鼠听写”未启用。如在系统设置中点了“不允许”或关闭了提示，可再次点按“启用”。",
+                            "“小飞鼠听写” is not on. If you clicked Don’t Allow or closed the prompt in System Settings, click Turn On to try again.")
 }

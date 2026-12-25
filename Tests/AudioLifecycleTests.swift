@@ -721,10 +721,10 @@ enum AudioLifecycleTests {
     defer { try? FileManager.default.removeItem(at: home) }
     let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
                                      testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
-    var enabled = false, requests = 0
+    var enabled = false, requests = 0, allows = true
     owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { enabled }, register: { 0 },
-                                                          requestEnable: { requests += 1; enabled = true; return 0 })
-    owner.refreshPalette()
+                                                          requestEnable: { requests += 1; return 0 })
+    await owner.refreshPalette()
     precondition(owner.paletteState == .off)
     for busy in [\DictationCoordinator.isRecording, \.isProcessing] {
       owner[keyPath: busy] = true
@@ -732,14 +732,92 @@ enum AudioLifecycleTests {
       owner[keyPath: busy] = false
       precondition(requests == 0 && owner.paletteState == .off, "Asked macOS during a dictation")
     }
+    // V2.1-PAL-10: the row is busy only while the request is sent, then says to click Allow.
     await owner.enablePalette()
-    precondition(requests == 1 && owner.paletteState == .on && owner.paletteError == nil && !owner.enablingPalette)
+    precondition(requests == 1 && owner.paletteAsked && !owner.enablingPalette && owner.paletteState == .off)
+    // Allowed: macOS's notice (or the page appearing) shows it on.
+    enabled = allows
+    await owner.refreshPalette(.sourcesChanged)
+    precondition(owner.paletteState == .on && !owner.paletteAsked && owner.paletteNote == nil && owner.paletteError == nil)
     await owner.enablePalette()
     precondition(requests == 1, "Asked again although it is on")
+
+    // Declined or closed: back in 小飞鼠 the row is off at once and says why it may be off.
+    enabled = false
+    await owner.refreshPalette(.appeared)
+    precondition(owner.paletteState == .off && owner.paletteNote == nil)
+    await owner.enablePalette()
+    precondition(requests == 2 && owner.paletteAsked)
+    await owner.refreshPalette(.sourcesChanged)
+    precondition(owner.paletteAsked, "Another source's change is no answer")
+    await owner.refreshPalette(.activated)
+    precondition(owner.paletteState == .off && !owner.paletteAsked && owner.paletteNote == DictationPaletteAccess.notAllowed)
+    // The person may try again; the note gives way to the request.
+    await owner.enablePalette()
+    precondition(requests == 3 && owner.paletteAsked && owner.paletteNote == nil)
+
+    // An approval left from an earlier copy shows as on whenever the page appears.
+    let leftover = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                        testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
+    leftover.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { true }, register: { preconditionFailure() },
+                                                             requestEnable: { preconditionFailure() })
+    await leftover.refreshPalette(.appeared)
+    precondition(leftover.paletteState == .on)
+
     owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { false }, enabled: { nil }, register: { 0 },
                                                           requestEnable: { preconditionFailure() })
     await owner.enablePalette()
-    precondition(owner.paletteState == .notInstalled && owner.paletteError == DictationPaletteAccess.Failure.notInstalled.message)
+    precondition(owner.paletteState == .notInstalled && owner.paletteError == DictationPaletteAccess.Failure.notInstalled.message
+                 && !owner.paletteAsked)
+  }
+
+  /// V2.1-PAL-12: after an app switch with live text, the palette's answer to the restore names the
+  /// card. VM, 2.0.25, G2: the card said it couldn't confirm the insert and TextEdit kept the draft.
+  @MainActor private static func paletteLiveText() async {
+    typealias C = DictationCoordinator
+    precondition(C.afterRestore(IMKReply(reason: "draft_cleared"), otherwise: "insert_unconfirmed") == "focus_changed")
+    precondition(C.afterRestore(.failure("draft_left", detail: "palette_draft_left"), otherwise: "insert_unconfirmed") == "draft_left")
+    // The ordinary path's restore answers neither: unchanged.
+    for reply in [IMKReply(), .failure("focus_changed", detail: "focus_lost_workspace"), .failure("secure_input")] {
+      precondition(C.afterRestore(reply, otherwise: "insert_unconfirmed") == "insert_unconfirmed")
+    }
+    for (answer, title) in [
+      (IMKReply(reason: "draft_cleared"), L("当前应用已切换，文字未填入", "Active app changed. Text not inserted.")),
+      (.failure("draft_left", detail: "palette_draft_left"),
+       L("应用已切换，原输入框可能留有部分文字", "App changed. Some text may remain.")),
+      (IMKReply(), L("无法确认是否已填入，请检查输入框", "Can't confirm insertion. Check the field.")),
+    ] {
+      let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: home) }
+      var restores = 0
+      let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                       testBridge: IMKBridgeClient(testExchange: { request in
+                                         if request.operation == .restore { restores += 1; return answer }
+                                         precondition(request.operation != .commit, "Inserted after the switch")
+                                         return IMKReply()
+                                       }))
+      let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+      let vm = await owner.testFinishRecording(prep, asr: Transcript(), activations: [prep.pid + 7, prep.pid], secure: false,
+                                               previewBeforeActivation: "今天天气")
+      guard case .fallback(_, _, let shown, _, _, _, _) = vm.state, shown == title, restores >= 1 else {
+        preconditionFailure("After \(answer): \(vm.state)")
+      }
+    }
+
+    // V2.1-PAL-13: with live text shown, a password field taking the focus may leave part of it:
+    // the message says so and doesn't ask to try again.
+    let left = DictationCoordinator.secureInputMessage(liveTextShown: true)
+    precondition(left == L("当前位于密码框等受保护区域，已停止听写。上一个输入框中可能留有部分文字。",
+                           "Dictation stopped in a password or other secure field. Part of the text may be left in the previous field."))
+    precondition(DictationCoordinator.secureInputMessage(liveTextShown: false)
+                 == L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again."))
+
+    // V2.1-PAL-16: not running and no socket: wake before the first prepare instead of spending
+    // its 600 ms connect budget on a socket nobody creates.
+    precondition(C.wakesFirst(socketPresent: false, running: false))
+    for (socket, running) in [(true, false), (false, true), (true, true)] {
+      precondition(!C.wakesFirst(socketPresent: socket, running: running))
+    }
   }
 
   /// V2.1-PN-3: the card names why the text didn't go in only where the reason makes it certain.
@@ -761,6 +839,9 @@ enum AudioLifecycleTests {
       ("bridge_timeout", "read_timeout", L("输入法未响应，文字未填入", "Input method didn't reply. Not inserted.")),
       ("bridge_timeout", "connect_enoent", L("输入法未响应，文字未填入", "Input method didn't reply. Not inserted.")),
       ("insert_unconfirmed", "workspace_switched", L("无法确认是否已填入，请检查输入框", "Can't confirm insertion. Check the field.")),
+      // V2.1-PAL-12: the palette could not take its live text back.
+      ("draft_left", "app_switched", L("应用已切换，原输入框可能留有部分文字", "App changed. Some text may remain.")),
+      ("draft_left", "workspace_switched", L("未填入，原输入框可能留有部分文字", "Not inserted. Some text may remain.")),
       ("interrupted", nil, L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
       // V2.1-PAL-3: the palette refused the lock screen or screen saver.
       ("focus_changed", "locked_screen", L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
@@ -779,6 +860,7 @@ enum AudioLifecycleTests {
     }
     precondition(DictationCoordinator.draftTitle(reason: "input_busy", detail: nil, copied: true) == L("未能填入，已复制", "Couldn't insert · Copied"))
     await paletteSettings()
+    await paletteLiveText()
     // Each title fits the card's title row in both languages, with room to spare.
     for language in [AppLanguage.zhHans, .en] {
       L10n.shared.apply(preference: language)
@@ -1094,7 +1176,9 @@ enum AudioLifecycleTests {
     let names = [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                  NSWorkspace.sessionDidResignActiveNotification, Notification.Name("com.apple.screenIsLocked")]
     for name in names {
-      for processing in [false, true] {
+      // V2.1-PAL-13: the lock screen turns secure input on. VM, 2.0.25, G6: the secure-input message
+      // showed instead of the interruption's, because the secure check after recognition came first.
+      for (processing, secureToo) in [(false, false), (true, false), (false, true), (true, true)] {
         var commits = 0
         let bridge = IMKBridgeClient(testExchange: { request in
           if request.operation == .commit { commits += 1 }
@@ -1108,6 +1192,11 @@ enum AudioLifecycleTests {
         defer { board.releaseGlobally() }
         board.setString("original", forType: .string)
         let text = "锁屏前说完的话"
+        // After the app's own observer, as secure input follows the lock.
+        let secureOn = center.addObserver(forName: name, object: nil, queue: nil) { _ in
+          if secureToo { owner.testSecureInput.withLock { $0 = true } }
+        }
+        defer { center.removeObserver(secureOn) }
         let asr = Transcript {
           if processing { center.post(name: name, object: nil) }
           return text
@@ -1115,10 +1204,11 @@ enum AudioLifecycleTests {
         let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil), asr: asr, activations: [],
                                                  secure: false, interruption: processing ? nil : name)
         precondition(commits == 0, "Typed into an unattended Mac after \(name.rawValue)")
-        guard case .fallback(_, text, _, _, false, false, false) = vm.state, vm.isPresented,
+        guard case .fallback(_, text, let title, _, false, false, false) = vm.state, vm.isPresented,
+              title == L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted."),
               let record = owner.history.first, record.finalText == text, !record.delivered,
               board.string(forType: .string) == "original", !owner.isProcessing else {
-          preconditionFailure("Lost the draft after \(name.rawValue)")
+          preconditionFailure("Lost the draft after \(name.rawValue), secure input \(secureToo): \(vm.state)")
         }
       }
     }

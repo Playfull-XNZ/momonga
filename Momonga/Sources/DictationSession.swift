@@ -142,6 +142,7 @@ extension DictationCoordinator {
       devRecord?.event("app_switched")
     }
     sessionWorkspaceSwitched = true
+    sessionOtherAppActivated = true
     if isRecordingSessionActive, inlineMarkedActive, !abortIfSecure() {
       showOverlayPreview(.unavailable)
     }
@@ -230,6 +231,7 @@ extension DictationCoordinator {
     diagnostics?.record(.voiceStart, target: originalBundle)
     diagnostics?.record(settings.usesLocalRecognition ? .localSpeech : .cloudSpeech)
     sessionWorkspaceSwitched = false
+    sessionOtherAppActivated = false
     sessionTriggeredByFn = triggeredByFn
     sessionToken = UUID()
     let id = sessionToken
@@ -450,6 +452,7 @@ extension DictationCoordinator {
     reportedPreview = false
     lastInlineMarkedText = ""
     inlineMarkedActive = false
+    liveTextShown = false
     inlinePreview = .atCursor
     loudestLevel.withLock { $0 = 0 }
     audioRecorder.onLevel = { [weak self] level in
@@ -565,19 +568,33 @@ extension DictationCoordinator {
         self.showOverlayPreview(reply.ok ? .deferred : .unavailable)
       }
     }
-    if queued { inlineMarkedActive = true }
+    if queued {
+      inlineMarkedActive = true
+      liveTextShown = true
+    }
     else { showOverlayPreview(.unavailable) }
   }
 
   func abortIfSecure(reason: String? = nil) -> Bool {
+    // The lock screen and sleep turn secure input on. A dictation they interrupted ends as an
+    // interruption (`interruptSession`), with its own message, not as a password field.
+    if let interrupted = interruptedToken, interrupted == sessionToken { return false }
     imkBridge.secureInput.refresh()
     guard audioGate.blockIfSecure(reason: reason) else { return false }
     devDiscard()
     latestPartialText = ""
-    abortWithError(
-      L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again."),
-      title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
+    abortWithError(Self.secureInputMessage(liveTextShown: liveTextShown),
+                   title: L("安全输入保护", "Secure Input Active"), autoDismissSeconds: 3.5)
     return true
+  }
+
+  /// Live text already in a field may stay there: macOS doesn't let the palette or the input
+  /// method be sure it is gone once a password field has the focus.
+  static func secureInputMessage(liveTextShown: Bool) -> String {
+    liveTextShown
+      ? L("当前位于密码框等受保护区域，已停止听写。上一个输入框中可能留有部分文字。",
+          "Dictation stopped in a password or other secure field. Part of the text may be left in the previous field.")
+      : L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again.")
   }
 
   /// Ends the recording. Escape keeps cancelling while the text is recognized and polished, under a

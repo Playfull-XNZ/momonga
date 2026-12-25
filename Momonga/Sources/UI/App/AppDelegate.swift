@@ -35,6 +35,7 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     let args = CommandLine.arguments
     // Started by a running 小飞鼠 to look at the input sources, before anything else begins.
     if let status = InputMethodProbe.answer(args) { exit(status) }
+    if let status = InputMethodProbe.paletteAnswer(args, enabled: DictationPaletteAccess.Catalog.enabledHere) { exit(status) }
 
     // Single instance: serialize startup with an atomic non-blocking POSIX flock
     // so concurrent launches never mutually exit or register duplicate hotkeys.

@@ -1,5 +1,18 @@
 import Carbon
+import Combine
 import Foundation
+
+extension DictationPaletteAccess {
+  /// macOS's notice that the enabled input sources changed. The SDK has no notice for palette
+  /// sources, and none was seen in the VM when the palette was turned on, so the row also looks
+  /// again whenever the page appears and whenever 小飞鼠 becomes active.
+  static var sourcesChanged: AnyPublisher<Notification, Never> {
+    DistributedNotificationCenter.default()
+      .publisher(for: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String))
+      .receive(on: DispatchQueue.main)
+      .eraseToAnyPublisher()
+  }
+}
 
 extension DictationPaletteAccess.Catalog {
   /// The palette installed in ~/Library/Input Methods. Only `requestEnable` can make macOS
@@ -10,9 +23,10 @@ extension DictationPaletteAccess.Catalog {
       return FileManager.default.isExecutableFile(atPath: palette.appendingPathComponent("Contents/MacOS/MomongaDictation").path)
     },
     enabled: {
-      guard let source = palette() else { return nil }
-      guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else { return false }
-      return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
+      // On here is on. Off or unlisted may be this process's stale copy: a new process knows.
+      let here = enabledHere()
+      if here == true { return true }
+      return await InputMethodProbe.askPalette(fallback: here)
     },
     register: { TISRegisterInputSource(InputMethodInstaller().paletteURL as CFURL) },
     requestEnable: {
@@ -20,6 +34,13 @@ extension DictationPaletteAccess.Catalog {
       return TISEnableInputSource(source)
     }
   )
+
+  /// This process's view. Nil when the palette is not listed. Also the probe's answer.
+  static func enabledHere() -> Bool? {
+    guard let source = palette() else { return nil }
+    guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else { return false }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
+  }
 
   private static func palette() -> TISInputSource? {
     let query = [kTISPropertyBundleID as String: ReleaseVerifier.paletteID] as CFDictionary

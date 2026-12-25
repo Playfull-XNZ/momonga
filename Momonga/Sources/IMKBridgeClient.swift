@@ -288,6 +288,18 @@ final class IMKBridgeClient {
     Task { [send] in _ = await send(request) }
   }
 
+  /// A restore whose answer says what became of the live text: `draft_cleared` when none is left
+  /// in the field (the palette took it back or never showed it), `draft_left` when the palette
+  /// could not take it back. The ordinary path answers neither.
+  func restoreReporting(_ prep: IMKPrepareResult) async -> IMKReply {
+    if currentSession == prep.session {
+      cancelPendingPreview()
+      currentSession = nil
+    }
+    guard prep.ok || prep.reason == "bridge_timeout" else { return IMKReply() }
+    return await send(IMKRequest(operation: .restore, session: prep.session))
+  }
+
   /// Synchronous best-effort restore used during app termination so the previous input source
   /// is restored before the process exits.
   func restoreSyncBestEffort(_ prep: IMKPrepareResult) {
