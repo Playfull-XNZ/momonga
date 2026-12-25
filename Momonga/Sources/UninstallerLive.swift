@@ -47,7 +47,7 @@ private enum UninstallInputSources {
          let fallback = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
         _ = TISSelectInputSource(fallback)
       }
-      // The old palette is put away first, as 1.4.1 did when it was turned off.
+      // The palette is put away first, as turning it off does.
       for entry in sources where entry.id == ReleaseVerifier.paletteID && flag(entry.source, kTISPropertyInputSourceIsSelected) {
         _ = TISDeselectInputSource(entry.source)
       }

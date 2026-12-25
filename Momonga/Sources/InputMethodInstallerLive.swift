@@ -24,8 +24,9 @@ extension InputMethodInstaller.System {
     launch: { try? ReleaseVerifier.run("/usr/bin/open", ["-g", $0.path]) },
     isRegistered: { InputMethodInstaller.onMain { InputMethodActivation.isRegistered } },
     register: { LSRegisterURL($0 as CFURL, true) == noErr },
-    disablePalette: { InputMethodInstaller.leavePalette() },
-    stopPalette: { InputMethodInstaller.stopRunning(at: $0, bundleID: ReleaseVerifier.paletteID) }
+    verifyPalette: { try ReleaseVerifier.verifyPalette($0, allowDevelopment: $1, assess: false) },
+    isPaletteRunning: { !InputMethodInstaller.running(at: $0, bundleID: ReleaseVerifier.paletteID).isEmpty },
+    stopPalette: { InputMethodInstaller.stopRunning(at: $0, bundleID: ReleaseVerifier.paletteID, force: false) }
   )
 }
 
@@ -58,8 +59,9 @@ extension InputMethodInstaller {
     }
   }
 
-  /// Ask politely first, then send SIGTERM like the update swapper does.
-  static func stopRunning(at target: URL, bundleID: String = ReleaseVerifier.imeID) -> Bool {
+  /// Ask politely first, then send SIGTERM like the update swapper does. Without `force` only
+  /// the request to quit is sent.
+  static func stopRunning(at target: URL, bundleID: String = ReleaseVerifier.imeID, force: Bool = true) -> Bool {
     func wait(_ seconds: TimeInterval) -> Bool {
       let deadline = ProcessInfo.processInfo.systemUptime + seconds
       while ProcessInfo.processInfo.systemUptime < deadline {
@@ -72,34 +74,9 @@ extension InputMethodInstaller {
     if apps.isEmpty { return true }
     onMain { for app in apps { _ = app.terminate() } }
     if wait(3) { return true }
+    guard force else { return false }
     for app in running(at: target, bundleID: bundleID) where app.processIdentifier > 1 { kill(app.processIdentifier, SIGTERM) }
     return wait(2)
-  }
-
-  /// Deselect and disable the old palette the way 1.4.1 turned it off. The catalog read is
-  /// scoped to the palette's own identifier.
-  static func leavePalette() -> Bool {
-    func palettes() -> [TISInputSource] {
-      let query = [kTISPropertyBundleID as String: ReleaseVerifier.paletteID] as CFDictionary
-      return TISCreateInputSourceList(query, true)?.takeRetainedValue() as? [TISInputSource] ?? []
-    }
-    func flag(_ source: TISInputSource, _ key: CFString) -> Bool {
-      guard let raw = TISGetInputSourceProperty(source, key) else { return false }
-      return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
-    }
-    let found = onMain { () -> Bool in
-      let sources = palettes()
-      for source in sources where flag(source, kTISPropertyInputSourceIsSelected) { _ = TISDeselectInputSource(source) }
-      for source in sources where flag(source, kTISPropertyInputSourceIsEnabled) { _ = TISDisableInputSource(source) }
-      return !sources.isEmpty
-    }
-    guard found else { return true }
-    // The catalog may confirm a little later.
-    for _ in 0..<20 {
-      if onMain({ !palettes().contains { flag($0, kTISPropertyInputSourceIsEnabled) } }) { return true }
-      usleep(100_000)
-    }
-    return false
   }
 }
 

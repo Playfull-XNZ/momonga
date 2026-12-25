@@ -37,16 +37,16 @@ if [[ "$INCLUDE_ICON_VARIANT" == 1 ]]; then
     done
   fi
 fi
-# Updaters in 1.3.9 to 1.4.1 require this inert bundle. Nothing installs or runs it.
+# The 小飞鼠听写 palette, installed next to the input method.
 [[ -d "$PANEL" && ! -L "$STAGE/dictation" && ! -L "$PANEL" && -z "$(find "$PANEL" -type l -print -quit)" ]] || {
-  echo "Missing or unsafe update stub. Run build-and-deploy.sh in a fresh stage." >&2; exit 1
+  echo "Missing or unsafe dictation palette. Run build-and-deploy.sh in a fresh stage." >&2; exit 1
 }
 codesign --verify --strict --deep -R='identifier "app.momonga.inputmethod.DictationPalette"' "$PANEL"
 [[ "$(lipo -archs "$PANEL/Contents/MacOS/MomongaDictation")" == "$MOMONGA_ARCH" &&
    "$(plutil -extract CFBundleShortVersionString raw "$PANEL/Contents/Info.plist")" == "$MOMONGA_VERSION" &&
    "$(plutil -extract CFBundleVersion raw "$PANEL/Contents/Info.plist")" == "$MOMONGA_BUILD" &&
    "$(codesign -dvv "$PANEL" 2>&1 | grep '^TeamIdentifier=')" == "$(codesign -dvv "$IME_APP" 2>&1 | grep '^TeamIdentifier=')" ]] || {
-  echo "Update stub architecture, version or signer mismatch." >&2; exit 1
+  echo "Dictation palette architecture, version or signer mismatch." >&2; exit 1
 }
 codesign --verify --strict --deep "$IME_APP"
 [[ "$(lipo -archs "$IME_APP/Contents/MacOS/MomongaIME")" == "$MOMONGA_ARCH" ]] || {

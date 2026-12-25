@@ -81,8 +81,7 @@ enum ReleaseVerifier {
                allowDevelopment: allowDevelopment, assess: assess, architecture: architecture)
   }
 
-  /// The inert bundle that updaters in 1.3.9 to 1.4.1 require in every release.
-  /// Builds check it with their rules. This version's updater ignores it.
+  /// The 小飞鼠听写 palette that every release carries and the installer puts next to the input method.
   static func verifyPalette(_ app: URL, allowDevelopment: Bool = false, assess: Bool = true,
                             architecture: Architecture = .current) throws -> Identity {
     try verify(app, expectedID: paletteID, binary: "MomongaDictation",
@@ -223,6 +222,10 @@ enum ReleaseVerifier {
                             normalizePermissions: Bool = true) throws -> (identity: Identity, ime: URL) {
     let app = folder.appendingPathComponent("小飞鼠.app")
     let identity = try verify(app, ime: false, architecture: architecture)
+    let palette = app.appendingPathComponent("Contents/Resources/MomongaDictation.app")
+    guard try verifyPalette(palette, architecture: architecture) == identity else {
+      throw rejected(L("听写组件与应用签名版本不一致", "Dictation palette does not match the companion app"))
+    }
     _ = try readIconFiles(in: app, development: false)
     let ime = try extractIME(from: app, identity: identity, to: destination,
                              normalizePermissions: normalizePermissions)

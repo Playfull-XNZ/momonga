@@ -115,9 +115,9 @@ func sign() throws {
     throw ReleaseVerifier.rejected("Archive name does not match the release version and edition")
   }
   let palette = unpackedStudio.appendingPathComponent("Contents/Resources/MomongaDictation.app")
-  // Updaters in 1.3.9 to 1.4.1 reject a release unless this inert bundle passes their checks.
+  // The installer puts this palette next to the input method.
   guard try ReleaseVerifier.verifyPalette(palette, architecture: arch) == identity else {
-    throw ReleaseVerifier.rejected("The update stub does not match the companion app")
+    throw ReleaseVerifier.rejected("The dictation palette does not match the companion app")
   }
   let stagedIME = URL(fileURLWithPath: args[6])
   try ReleaseVerifier.run("/usr/bin/diff", ["-qr", stagedIME.path, embeddedIME.path])

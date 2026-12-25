@@ -76,10 +76,14 @@ if plutil -extract ComponentInputModeDict xml1 -o - "$panel/Contents/Info.plist"
   echo "The panel must not declare keyboard modes or a diagnostics endpoint" >&2
   exit 1
 fi
-if nm "$panel/Contents/MacOS/MomongaDictation" | grep -F '_OBJC_CLASS_$_' >/dev/null; then
-  echo "The update stub must contain no code" >&2
-  exit 1
-fi
+# The 小飞鼠听写 palette that dictation uses from other input sources.
+nm "$panel/Contents/MacOS/MomongaDictation" | grep -F '_OBJC_CLASS_$_MomongaPaletteController' >/dev/null
+[[ "$(plutil -extract InputMethodConnectionName raw "$panel/Contents/Info.plist")" == MomongaDictationPalette_Connection ]]
+[[ "$(plutil -extract LSBackgroundOnly raw "$panel/Contents/Info.plist")" == true ]]
+[[ "$(plutil -extract CFBundleShortVersionString raw "$panel/Contents/Info.plist")" == \
+   "$(plutil -extract CFBundleShortVersionString raw "$ime/Contents/Info.plist")" ]]
+[[ "$(plutil -extract MomongaEdition raw "$panel/Contents/Info.plist" 2>/dev/null || echo standard)" == \
+   "$(plutil -extract MomongaEdition raw "$ime/Contents/Info.plist" 2>/dev/null || echo standard)" ]]
 if [[ -e "$stage/dictation" ]]; then
   diff -qr "$stage/dictation/MomongaDictation.app" "$panel"
 fi
@@ -129,7 +133,10 @@ for app in "$studio" "$ime" "$panel"; do
   fi
   res="$app/Contents/Resources"
   cmp LICENSE "$res/LICENSE.txt"
-  [[ "$app" != "$panel" ]] || continue
+  if [[ "$app" == "$panel" ]]; then
+    cmp MomongaIME/resources/rime-momonga.pdf "$res/rime-momonga.pdf"
+    continue
+  fi
   cmp Momonga/Resources/Momonga.icns "$res/Momonga.icns"
   cmp THIRD_PARTY_NOTICES.md "$res/THIRD_PARTY_NOTICES.md"
   diff -qr licenses "$res/licenses"
@@ -265,4 +272,4 @@ SWIFT
   swiftc "$work/main.swift" Momonga/Sources/ReleaseVerifier.swift -o "$work/verify"
   "$work/verify" "$stage" "$arch" "$work"
 fi
-echo "Bundle signatures, resources, versions, embedded input method and update stub passed"
+echo "Bundle signatures, resources, versions, embedded input method and dictation palette passed"
