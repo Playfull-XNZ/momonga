@@ -178,7 +178,12 @@ enum PaletteEndpointTests {
             while peer.connected && ProcessInfo.processInfo.systemUptime < limit { usleep(1_000) }
           }
         }
-        session.handle(req, current: { peer.connected ? nil : PaletteFailure(reason: "cancelled") }) { response in
+        if req.operation == .restore && scenario.hasPrefix("takenback") {
+          // V2.1-PAL-18: macOS deactivates the palette in the first field before the restore
+          // arrives, so the binding is already gone; the palette's own routing must still answer.
+          session.deactivate(editor)
+        }
+        session.dispatch(req, secure: false, current: { _, _ in peer.connected ? nil : PaletteFailure(reason: "cancelled") }) { response in
           reply(response)
           if req.operation == .commit { signal("handled") }
         }

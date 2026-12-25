@@ -85,7 +85,9 @@ private final class Fixture {
 
   func send(_ request: IMKRequest, pending: (() -> Void)? = nil) -> IMKReply {
     var result: IMKReply?
-    session.handle(request, current: { self.cause ?? self.unsafe.map { PaletteFailure(reason: $0) } }) { reply in
+    // Through the palette's own routing, as Main.swift calls it (V2.1-PAL-18).
+    session.dispatch(request, secure: self.unsafe == "secure_input",
+                     current: { _, _ in self.cause ?? self.unsafe.map { PaletteFailure(reason: $0) } }) { reply in
       precondition(Thread.isMainThread && result == nil, "Expected one main-thread reply")
       result = reply
     }
@@ -529,8 +531,24 @@ private final class Fixture {
     f.session.activate(Editor("com.apple.Notes"))
     precondition(f.editor.document as String == "前📝后" && f.session.draftFate(f.id) == .removed)
     let restored = f.send(f.request(.restore))
-    precondition(restored.ok && restored.reason == "draft_cleared")
+    precondition(restored.ok && restored.reason == "draft_cleared", "\(restored)")
     precondition(!f.commit() && f.editor.inserts.isEmpty)
+
+    // V2.1-PAL-18: VM, 2.0.26, G2: the field kept the mark at deactivation, so the binding was gone
+    // when the restore came, and the palette answered palette_session. It now answers draft_left.
+    let kept = Fixture()
+    kept.prepare()
+    precondition(kept.send(kept.request(.preview, "今天天气")).ok)
+    kept.editor.dropPreview = true  // the field ignores the removal
+    kept.session.deactivate(kept.editor)
+    precondition(kept.session.draftFate(kept.id) == .left)
+    let keptReply = kept.send(kept.request(.restore))
+    precondition(!keptReply.ok && keptReply.reason == "draft_left", "\(keptReply)")
+    // A restore for a dictation the palette never accepted still gets the plain loss.
+    let stranger = Fixture()
+    stranger.prepare()
+    let unknown = stranger.send(IMKRequest(operation: .restore, session: UUID(), text: ""))
+    precondition(!unknown.ok && unknown.reason == "focus_changed" && unknown.reasonDetail == "palette_session", "\(unknown)")
 
     // Lock: the lock screen activates first, with secure input on.
     let g = Fixture()

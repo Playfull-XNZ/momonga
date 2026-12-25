@@ -143,6 +143,11 @@ final class PaletteSession {
     return range.length == 0 ? "caret" : "selection \(range.length)"
   }
 
+  /// Location and length only, never text: enough to tell a removed mark from one the field kept.
+  static func position(_ range: NSRange) -> String {
+    range.location == NSNotFound ? "none" : "\(range.location)+\(range.length)"
+  }
+
   func deactivate(_ editor: PaletteEditor) {
     activeEditors.removeAll { $0.editor == nil || $0.editor === editor }
     // The field may lose the palette while a later activation is already the active one.
@@ -176,7 +181,7 @@ final class PaletteSession {
       b.writing = false
       let mark = b.editor.mark
       removed = (mark.location == NSNotFound || mark.length == 0) && b.editor.selection == NSRange(location: b.start, length: 0)
-      log("live text \(b.draft.utf16.count) taken back: \(removed ? "removed" : "not confirmed")")
+      log("live text \(b.draft.utf16.count) at \(b.start) taken back: \(removed ? "removed" : "not confirmed"), mark \(Self.position(mark)), selection \(Self.position(b.editor.selection))")
     } else {
       log("live text \(b.draft.utf16.count): the field no longer holds it as ours, left")
     }
@@ -216,6 +221,23 @@ final class PaletteSession {
       if Self.isField(position) { return editor }
     }
     return latest
+  }
+
+  /// Routes a request from the input method: a prepare, a call for the bound dictation, or a
+  /// restore for a dictation whose field was already lost. That last one has no binding any more,
+  /// only the record of its live text (V2.1-PAL-18: 2.0.26 answered it `palette_session`).
+  func dispatch(_ req: IMKRequest, secure: @autoclosure () -> Bool,
+                current: @escaping (_ target: IMKRequest, _ expected: String) -> PaletteFailure?,
+                reply: @escaping (IMKReply) -> Void) {
+    if req.operation == .restore, req.valid, binding?.request.session != req.session, accepted[req.session] != nil {
+      handle(req, current: { nil }, reply: reply)
+      return
+    }
+    let target = req.operation == .prepare ? req : prepared
+    guard let target, target.session == req.session, let expected = target.paletteSource else {
+      reply(lostReply(req, reason: secure() ? PaletteFailure(reason: "secure_input") : nil)); return
+    }
+    handle(req, current: { current(target, expected) }, reply: reply)
   }
 
   func handle(_ req: IMKRequest, current: @escaping () -> PaletteFailure?, reply: @escaping (IMKReply) -> Void) {

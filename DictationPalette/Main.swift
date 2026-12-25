@@ -106,11 +106,8 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
   }
 
   private static func handle(_ req: IMKRequest, _ socket: IMKSocket, _ reply: @escaping (IMKReply) -> Void) {
-    let target = req.operation == .prepare ? req : session.prepared
-    guard let target, target.session == req.session, let expected = target.paletteSource else {
-      reply(session.lostReply(req, reason: IsSecureEventInputEnabled() ? PaletteFailure(reason: "secure_input") : nil)); return
-    }
-    session.handle(req, current: { failure(target, expected, req, socket) }, reply: reply)
+    session.dispatch(req, secure: IsSecureEventInputEnabled(),
+                     current: { target, expected in failure(target, expected, req, socket) }, reply: reply)
   }
 
   /// Checked before every call to the client: macOS lets a palette write into a password

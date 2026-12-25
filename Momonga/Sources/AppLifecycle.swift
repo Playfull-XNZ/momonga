@@ -6,7 +6,7 @@ import Foundation
 /// just returns and ⌘Q does nothing. The uninstall confirmation is such a sheet, still open when
 /// the uninstall ends, so that is lifted first.
 enum AppQuit {
-  @MainActor static func now(_ windows: [NSWindow]? = nil, terminate: () -> Void = { NSApp.terminate(nil) }) {
+  @MainActor static func now(_ windows: [NSWindow]? = nil, terminate: @MainActor () -> Void = { NSApp.terminate(nil) }) {
     for window in windows ?? NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
     terminate()
   }

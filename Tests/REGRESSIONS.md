@@ -4,7 +4,7 @@
 
 全量入口为 [run.sh](run.sh)。构建后可用 `bash Tests/test-controller.sh` 或 `bash Tests/test-imk-bridge.sh` 单独复现输入问题。表中列出测试组和主要断言所在函数。真实桌面、外设和跨应用验收见 [INVARIANTS.md](INVARIANTS.md)。
 
-下面 64 行历史记录按行为分组，按原始记录计数；表中另有 207 行以 `V2-` 开头的 2.0 回归点和 53 行以 `V2.1-` 开头的 2.1 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
+下面 64 行历史记录按行为分组，按原始记录计数；表中另有 207 行以 `V2-` 开头的 2.0 回归点和 54 行以 `V2.1-` 开头的 2.1 回归点，不计入这些统计。每个反引号内的编号算一条，包含斜线、逗号或范围的合并编号也只算一条。每条只归入一类。同一行保留了固定复现用例与性质测试时，按性质计。表后列举的后续变更单独追踪。
 
 | 证据 | 原始记录数 | 判定方式 |
 | --- | ---: | --- |
@@ -417,6 +417,7 @@
 | `V2.1-PAL-15` 选中了文字时，小飞鼠自己的路径用听写替换选区（实时文字和终稿都用 `insertText`/`setMarkedText` 盖住选中范围）。面板路径却拒绝（G0 地址栏选中网址、G5），卡片只写“未能填入”。现在面板同样替换选区，用同样的方式核对结果；准备后、写入前选区被人改了就不算这次听写的 | `palette` 的 `PaletteTests.selection`（有无实时文字都替换、选区被改时不写入）、`savePanel`、`PaletteAppKit`（NSTextView 里选区被替换） | 真机：Safari 地址栏网址全选时从 ABC 听写，网址被替换；文本编辑选中一段后听写，被替换一次 |
 | `V2.1-PAL-16` 虚拟机 2.0.25：冷启动第一次听写到出字 1.8–2.2 s（平时约 0.7 s）。应用日志：第一次准备花 601–611 ms 连一个还不存在的套接字（`connect_enoent`），失败后才唤醒输入法（输入法日志 `app start` 在其后），再准备成功。现在输入法没在运行且套接字不存在时直接先唤醒，再准备，省掉这 600 ms；唤醒失败时仍按原来的顺序。按键到第一次准备之间的约 0.9 s 不在任何日志里，没有动 | `core` 的 `AudioLifecycleTests.paletteLiveText`（只有不运行且无套接字时先唤醒） | 真机：重启后第一次从 ABC 听写，到出字的时间 |
 | `V2.1-PAL-17` 虚拟机 2.0.26（5ebaa75）：打开“听写 › 高级”应用就崩溃（3/3）。崩溃报告：`TISCreateInputSourceList` 在协作线程池里触发 HIToolbox 的主队列断言（`_dispatch_assert_queue_fail`），调用链是 `refreshPalette` → `DictationPaletteAccess.state` → 实时目录的 `enabled` → `enabledHere` → `palette()`。原因：上一版把 `state`、`enable` 和目录的闭包改成了不限线程的 async，输入源调用就离开了主线程；登记和请求启用同样会崩。现在目录的四个闭包和 `state`、`enable` 都限定在主线程（`@MainActor`），实时目录调用输入源前先 `dispatchPrecondition` 检查主队列；只有等新进程回答的那一步离开主线程 | `palette` 的 `PaletteAccessTests`（假目录的每个闭包都断言主队列；从脱离主线程的任务调用 `state` 和 `enable` 仍在主线程读目录；用 5ebaa75 的代码这条测试会崩） | 真机：打开“听写 › 高级”不崩溃，「从其他输入法听写」一行显示真实状态；点「启用」不崩溃 |
+| `V2.1-PAL-18` 虚拟机 2.0.26，G2（文本编辑说话时切到备忘录，1 次）：卡片仍是「无法确认是否已填入，请检查输入框」，不是「应用已切换，原输入框可能留有部分文字」。输入法日志：恢复回答 `focus_changed`/`palette_session`。原因：面板在文本编辑失去输入框时已结束这次听写的绑定（收回实时文字未能确认），恢复请求到面板时 `Main.swift` 只认仍绑定的听写，直接回答 `palette_session`，没走到面板记下的实时文字结果；单元测试直接调用 `handle`，绕过了这一层。现在路由在 `PaletteSession.dispatch` 里：已失去输入框的听写的恢复也交给面板，回答 `draft_left` 或 `draft_cleared`；`Main.swift` 和测试都经这一层。收回时的日志加上标记和光标的位置与长度（不记文字），用来查文本编辑为何没有确认收回 | `palette` 的 `PaletteTests.takenBack`（失去输入框且未能收回后恢复回答 `draft_left`；未接受过的听写仍回答 `palette_session`；全部请求经 `dispatch`）；`imk-bridge` 的 `palette takenback-app`、`takenback-secure`（恢复前先停用面板） | 真机：文本编辑里从 ABC 听写，说话时 ⌘Tab 到备忘录，卡片写应用已切换；看文本编辑是否仍留字 |
 
 ## 输入源恢复的反例与局部证明
 
