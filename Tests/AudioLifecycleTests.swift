@@ -714,6 +714,34 @@ enum AudioLifecycleTests {
     print("Voice: raw text after a failed polish says so once, and only then")
   }
 
+  /// V2.1-PAL-7: the 小飞鼠听写 palette is turned on only from the settings row, never while a
+  /// dictation is recording or being finished, and the row shows its state.
+  @MainActor private static func paletteSettings() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
+    var enabled = false, requests = 0
+    owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { enabled }, register: { 0 },
+                                                          requestEnable: { requests += 1; enabled = true; return 0 })
+    owner.refreshPalette()
+    precondition(owner.paletteState == .off)
+    for busy in [\DictationCoordinator.isRecording, \.isProcessing] {
+      owner[keyPath: busy] = true
+      await owner.enablePalette()
+      owner[keyPath: busy] = false
+      precondition(requests == 0 && owner.paletteState == .off, "Asked macOS during a dictation")
+    }
+    await owner.enablePalette()
+    precondition(requests == 1 && owner.paletteState == .on && owner.paletteError == nil && !owner.enablingPalette)
+    await owner.enablePalette()
+    precondition(requests == 1, "Asked again although it is on")
+    owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { false }, enabled: { nil }, register: { 0 },
+                                                          requestEnable: { preconditionFailure() })
+    await owner.enablePalette()
+    precondition(owner.paletteState == .notInstalled && owner.paletteError == DictationPaletteAccess.Failure.notInstalled.message)
+  }
+
   /// V2.1-PN-3: the card names why the text didn't go in only where the reason makes it certain.
   @MainActor private static func draftTitles() async {
     let neutral = L("未能填入，可复制下方文字", "Couldn't insert · Copy the text below")
@@ -734,6 +762,8 @@ enum AudioLifecycleTests {
       ("bridge_timeout", "connect_enoent", L("输入法未响应，文字未填入", "Input method didn't reply. Not inserted.")),
       ("insert_unconfirmed", "workspace_switched", L("无法确认是否已填入，请检查输入框", "Can't confirm insertion. Check the field.")),
       ("interrupted", nil, L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
+      // V2.1-PAL-3: the palette refused the lock screen or screen saver.
+      ("focus_changed", "locked_screen", L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
       ("incomplete", "device_disconnected", L("麦克风已断开，识别未完成", "Microphone disconnected. Incomplete.")),
       ("incomplete", "network_lost", L("网络中断，识别未完成", "Network lost. Recognition incomplete.")),
       ("incomplete", "stream_interrupted", L("识别中断，可复制草稿", "Recognition stopped · Copy draft")),
@@ -748,6 +778,7 @@ enum AudioLifecycleTests {
       precondition(got == title, "\(reason) \(detail ?? "-"): \(got)")
     }
     precondition(DictationCoordinator.draftTitle(reason: "input_busy", detail: nil, copied: true) == L("未能填入，已复制", "Couldn't insert · Copied"))
+    await paletteSettings()
     // Each title fits the card's title row in both languages, with room to spare.
     for language in [AppLanguage.zhHans, .en] {
       L10n.shared.apply(preference: language)

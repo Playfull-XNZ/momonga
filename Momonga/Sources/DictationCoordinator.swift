@@ -71,6 +71,16 @@ final class DictationCoordinator: ObservableObject {
     settings.hotKeys.first { !hotKeyConflicts.contains($0) } ?? settings.hotKey
   }
   @Published var micAuthStatus: AVAuthorizationStatus
+  /// The 小飞鼠听写 palette (`DictationPaletteAccess`), its request under way and why the last one failed.
+  @Published private(set) var paletteState = DictationPaletteAccess.State.off
+  @Published private(set) var enablingPalette = false
+  @Published var paletteError: String?
+  #if MOMONGA_TESTS
+  var paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { false },
+                                                      register: { 0 }, requestEnable: { 0 })
+  #else
+  let paletteCatalog = DictationPaletteAccess.Catalog.live
+  #endif
 
   var onRequestOpen: ((StudioLink) -> Void)?
 
@@ -578,6 +588,27 @@ final class DictationCoordinator: ObservableObject {
         && cur.enableCorrection == def.enableCorrection
     case .bundled, nil:
       return true
+    }
+  }
+
+  func refreshPalette() {
+    guard !enablingPalette else { return }
+    paletteState = DictationPaletteAccess.state(paletteCatalog)
+  }
+
+  /// Only the settings button calls this, never a dictation: macOS shows its sheet once.
+  func enablePalette() async {
+    guard !enablingPalette, !isRecording, !isProcessing else { return }
+    paletteError = nil
+    enablingPalette = true
+    defer { enablingPalette = false }
+    do {
+      paletteState = try await DictationPaletteAccess.enable(paletteCatalog)
+    } catch let failure as DictationPaletteAccess.Failure {
+      paletteError = failure.message
+      paletteState = DictationPaletteAccess.state(paletteCatalog)
+    } catch {
+      paletteState = DictationPaletteAccess.state(paletteCatalog)
     }
   }
 
@@ -1749,8 +1780,9 @@ final class DictationCoordinator: ObservableObject {
     switch (reason, detail) {
     case ("insert_unconfirmed", _):
       return L("无法确认是否已填入，请检查输入框", "Can't confirm insertion. Check the field.")
-    // Sleep, a lock, a closed lid, display sleep or a user switch.
-    case ("interrupted", _):
+    // Sleep, a lock, a closed lid, display sleep or a user switch. `locked_screen`: the palette
+    // was activated for the lock screen or screen saver, which never gets the text.
+    case ("interrupted", _), ("focus_changed", "locked_screen"):
       return L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")
     case ("incomplete", "device_disconnected"):
       return L("麦克风已断开，识别未完成", "Microphone disconnected. Incomplete.")

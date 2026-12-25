@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// 高级 on the dictation page: how text is inserted, the result overlay, engine options,
@@ -53,6 +54,8 @@ private struct InsertOptions: View {
                             "Keeps the text for 5 seconds only when the app doesn't confirm it went in. Click to copy."),
                   isOn: coordinator.binding(\.keepUnconfirmedTranscript))
         RowDivider()
+        PaletteRow(coordinator: coordinator)
+        RowDivider()
         ToggleRow(title: L("听写后切回原来的输入法", "Switch Back After Dictation"),
                   detail: L("关闭时停在小飞鼠，下一次听写更容易填入",
                             "Off: stays on Momonga, so the next dictation goes in more reliably"),
@@ -85,6 +88,52 @@ private struct InsertOptions: View {
         }
       }
     }
+  }
+}
+
+/// 从其他输入法听写: the 小飞鼠听写 palette, turned on once here. macOS asks to allow it in System
+/// Settings; a dictation never asks.
+struct PaletteRow: View {
+  @ObservedObject var coordinator: DictationCoordinator
+
+  var body: some View {
+    SettingRow(title: L("从其他输入法听写", "Dictation from Other Input Sources"), detail: detail) {
+      HStack(spacing: 8) {
+        if coordinator.enablingPalette {
+          ProgressView().controlSize(.small)
+        }
+        switch coordinator.paletteState {
+        case .on:
+          Text(L("已启用", "On"))
+            .font(.rowTitle)
+            .foregroundStyle(.secondary)
+        case .off, .notInstalled:
+          Text(L("未启用", "Off"))
+            .font(.rowTitle)
+            .foregroundStyle(.secondary)
+          Button(L("启用", "Turn On")) { Task { await coordinator.enablePalette() } }
+            .controlSize(.small)
+            .disabled(coordinator.enablingPalette || coordinator.isRecording || coordinator.isProcessing)
+        }
+      }
+    }
+    .onAppear { coordinator.refreshPalette() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      coordinator.refreshPalette()
+    }
+  }
+
+  private var detail: String {
+    if let error = coordinator.paletteError { return error }
+    if coordinator.enablingPalette {
+      return L("请在“系统设置”中点按“允许”。", "Click Allow in System Settings.")
+    }
+    if coordinator.paletteState == .on {
+      return L("使用其他输入法时，听写经“小飞鼠听写”填入，不切换输入法。",
+               "While another input source is selected, dictation inserts through “小飞鼠听写” without switching input sources.")
+    }
+    return L("使用其他输入法时听写也能填入，且不切换输入法。启用时 macOS 会询问一次。",
+             "Lets dictation insert while another input source is selected, without switching input sources. macOS asks once when you turn it on.")
   }
 }
 
