@@ -150,6 +150,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     startDictationBridgeIfNeeded()
   }
 
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    DeveloperLog.log("app", "launched")
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
     DeveloperLog.log("app", "stop")
     DeveloperFiles.shared?.flush(wait: true)
