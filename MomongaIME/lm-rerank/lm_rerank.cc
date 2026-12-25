@@ -1,6 +1,7 @@
 // lm_rerank_filter: 长句增强's language model. Nova's GPT-2 (nova-model v1) picks a sentence for the
 // whole input, or writes one, or picks a short input's word; the menu is librime's own, with the
-// model's choice in front of librime's.
+// model's choice in front of librime's and, on the first page, readings that split a syllable behind
+// whole ones (rule S, the last point below).
 //
 // Per key:
 //   - A short input first: when librime's first candidate for the whole input is a word (or sentence)
@@ -92,6 +93,23 @@
 //     a second line the cause.
 //   - Until the model is loaded, while it runs the context or sits out, or if it is missing or
 //     damaged, the menu stays as it is.
+//   - Last, also while the model is loading, missing or damaged (rule S): on the menu's first page
+//     (the schema's menu/page_size), a candidate that reads the letters of a complete syllable as an
+//     initial and the next syllable never stands before one that reads the same letters, over the
+//     same input, as whole syllables: for "douxuy", 东欧需要 read "d'ou'xu'y" goes behind 都需要
+//     "dou'xu'y". The whole readings move up in their order, the split one comes right behind them,
+//     and nothing goes away. librime drops such readings itself only while all of the input spells
+//     complete syllables, so with a bare initial at the end a word picked once came first.
+//     Complete is the schema's own spelling, read off the syllable graph of the segment's input: a
+//     syllable in full or by a fuzzy rule (模糊拼音), in 全拼 as in 双拼; an initial is its
+//     abbreviation. A guessed reading (拼音容错) never moves up, and a typed apostrophe is kept:
+//     "d'ouxuy" spells no "dou". A word of the 个人词典 and a candidate that isn't
+//     script_translator's (a custom phrase, a date, a symbol, English) never move, and nothing moves
+//     across them; a whole reading goes in front of a sentence with words of the 个人词典 only with
+//     those words over the same letters, as the model's sentences do. The page is taken once, when
+//     the menu is made, so it doesn't depend on when it is shown; later pages are as they were, and
+//     filters after this one may still add candidates (an emoji behind its word).
+//     Where the points above say the menu stays as it is, that is before this rule.
 //
 // Context: the session property lm_rerank_context, the text before the cursor ("-" or nothing:
 // none), of which the model reads the last 50 characters. A new value runs on a background thread
@@ -116,7 +134,8 @@
 // calls=<model calls for this key: 0 or 1> behind=<the syllables the written sentence is behind>
 // alt=<1 when syllables cut off came back>", or
 // "ms=<time> <why the model didn't choose>" (time: the second translator's sentences didn't fit,
-// and there was nothing else to do).
+// and there was nothing else to do); either ends in " split=<whole readings rule S moved up>" when
+// it moved any.
 // For tests: LM_RERANK_SYNC=1 loads the model and runs the context on the key path,
 // LM_RERANK_BUDGET_MS sets the budget, LM_RERANK_SLOW_MS the time after which the model sits out,
 // LM_RERANK_CELLS the tree's size (at least 64; on the Neural Engine at most its model's largest
@@ -1003,6 +1022,12 @@ class LmRerankFilter : public rime::Filter {
   rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation,
                                     rime::CandidateList* candidates) override {
     if (!translation) return translation;
+    return Unsplit(Rerank(translation));
+  }
+
+ private:
+  // The model's step: its choice in front of librime's, or the menu as it is.
+  rime::an<rime::Translation> Rerank(const rime::an<rime::Translation>& translation) {
     if (auto shown = ApplyShort(translation)) return shown;
     // Whole-input candidates up to librime's sentence, which comes after at most a few others.
     vector<rime::an<rime::Candidate>> pulled;
@@ -1032,7 +1057,155 @@ class LmRerankFilter : public rime::Filter {
     return head + rime::New<Without>(translation, chosen->text());
   }
 
- private:
+  // Rule S (see the top): the first page, with split readings behind whole ones of the same letters.
+  rime::an<rime::Translation> Unsplit(rime::an<rime::Translation> translation) {
+    if (!dict_ || !translation || translation->exhausted()) return translation;
+    const size_t size = std::max(engine_->schema()->page_size(), 1);  // the menu's, as librime pages it
+    vector<rime::an<rime::Candidate>> page;
+    while (page.size() < size && !translation->exhausted()) {
+      auto c = translation->Peek();
+      if (!c) break;
+      page.push_back(c);
+      translation->Next();
+    }
+    const string& input = engine_->context()->input();
+    rime::SyllableGraph graph;
+    if (start_ < end_ && end_ <= input.size())
+      rime::Syllabifier(delimiters_, completion_, strict_)
+          .BuildSyllableGraph(input.substr(start_, end_ - start_), *dict_->prism(), &graph);
+    vector<Cut> cuts;
+    for (const auto& c : page) cuts.push_back(CutOf(c, graph));
+    size_t moved = 0;
+    for (size_t i = 0; i < page.size(); i++) {
+      if (!cuts[i].script || cuts[i].pinned || cuts[i].splits.empty()) continue;
+      // The whole readings of the same letters after it, up to a candidate that never moves. One goes
+      // in front only with the 个人词典's words of those it passes, over the same letters.
+      vector<size_t> whole;
+      vector<Word> keep = cuts[i].own;
+      for (size_t j = i + 1; j < page.size() && cuts[j].script && !cuts[j].pinned; j++) {
+        if (page[j]->start() == page[i]->start() && page[j]->end() == page[i]->end() && cuts[j].splits.empty() &&
+            !cuts[j].guess && ReadsWhole(cuts[j], cuts[i]) && Keeps(cuts[j], keep))
+          whole.push_back(j);
+        else
+          keep.insert(keep.end(), cuts[j].own.begin(), cuts[j].own.end());
+      }
+      if (whole.empty()) continue;
+      vector<rime::an<rime::Candidate>> order(page.begin(), page.begin() + i);
+      vector<Cut> order_cuts(cuts.begin(), cuts.begin() + i);
+      for (size_t j : whole) order.push_back(page[j]), order_cuts.push_back(cuts[j]);
+      for (size_t j = i; j < page.size(); j++)
+        if (std::find(whole.begin(), whole.end(), j) == whole.end()) order.push_back(page[j]), order_cuts.push_back(cuts[j]);
+      page.swap(order);
+      cuts.swap(order_cuts);
+      moved += whole.size();
+      i += whole.size();  // to the split reading, now behind them
+    }
+    if (moved) {
+      auto* ctx = engine_->context();
+      // The model's sentence, when it named one, is no longer in front.
+      const string front = ctx->get_property(kFront);
+      if (!front.empty() && front != std::to_string(start_) + " " + std::to_string(end_) + " " + page[0]->text())
+        SetFront(string());
+      if (report_) ctx->set_property("lm_rerank", ctx->get_property("lm_rerank") + " split=" + std::to_string(moved));
+    }
+    auto head = rime::New<rime::FifoTranslation>();
+    for (const auto& c : page) head->Append(c);
+    if (translation->exhausted()) return head;
+    return head + translation;
+  }
+
+  // A candidate's syllables as rule S reads them.
+  struct Cut {
+    bool script = false;  // script_translator's word or sentence, with its syllables
+    bool pinned = false;  // a word of the 个人词典: never moves
+    bool guess = false;   // a syllable that the schema's spelling has only as a correction, or not as typed
+    vector<size_t> at;    // where its syllables start and end in the segment's input
+    vector<rime::SpellingType> types;
+    // Letters of a complete syllable that it reads as an initial and the next syllable: from, to.
+    vector<std::pair<size_t, size_t>> splits;
+    vector<Word> parts;  // its words (a sentence's, or itself), where they are in the segment's input
+    vector<Word> own;    // those of two or more characters in the 个人词典
+  };
+
+  Cut CutOf(const rime::an<rime::Candidate>& c, const rime::SyllableGraph& graph) {
+    Cut cut;
+    cut.pinned = terms_ && terms_->count(c->text());
+    auto phrase = rime::As<rime::Phrase>(rime::Candidate::GetGenuineCandidate(c));
+    if (!phrase) return cut;
+    auto* syllabifier = PhraseAccess::of(*phrase).get();
+    if (!syllabifier || strcmp(typeid(*syllabifier).name(), "N4rime17ScriptSyllabifierE")) return cut;
+    const rime::Spans spans = phrase->spans();
+    const rime::Code& code = phrase->code();
+    if (code.empty() || spans.Count() != code.size() || spans.start() < start_) return cut;
+    for (size_t v = spans.start();;) {
+      cut.at.push_back(v - start_);
+      size_t next = spans.NextStop(v);
+      if (next == v) break;
+      v = next;
+    }
+    if (cut.at.size() != code.size() + 1) return cut;
+    for (size_t k = 0; k < code.size(); k++) {
+      const rime::EdgeProperties* e = Edge(graph, cut.at[k], cut.at[k + 1], code[k]);
+      if (!e || e->is_correction) cut.guess = true;
+      cut.types.push_back(e ? e->type : rime::kInvalidSpelling);
+    }
+    for (size_t k = 0; k + 1 < code.size(); k++)
+      if (cut.types[k] == rime::kAbbreviation && Complete(graph, cut.at[k], cut.at[k + 2]))
+        cut.splits.emplace_back(cut.at[k], cut.at[k + 2]);
+    const size_t from = phrase->start() - start_;
+    const rime::Phrase& p = *phrase;
+    if (!strcmp(typeid(p).name(), "N4rime8SentenceE")) {
+      for (auto& w : words(p, nullptr)) cut.parts.push_back({from + w.start, from + w.end, w.text, w.code});
+    } else {
+      cut.parts.push_back({from, phrase->end() - start_, phrase->text(), code});
+    }
+    if (terms_)
+      for (const auto& w : cut.parts)
+        if (decode(w.text).size() >= 2 && terms_->count(w.text)) cut.own.push_back(w);
+    cut.script = true;
+    return cut;
+  }
+
+  // Whether `cut` has each of these words over the same letters.
+  static bool Keeps(const Cut& cut, const vector<Word>& own) {
+    for (const auto& w : own)
+      if (std::find(cut.parts.begin(), cut.parts.end(), w) == cut.parts.end()) return false;
+    return true;
+  }
+
+  static const rime::EdgeProperties* Edge(const rime::SyllableGraph& graph, size_t from, size_t to,
+                                          rime::SyllableId id) {
+    auto ends = graph.edges.find(from);
+    if (ends == graph.edges.end()) return nullptr;
+    auto spellings = ends->second.find(to);
+    if (spellings == ends->second.end()) return nullptr;
+    auto e = spellings->second.find(id);
+    return e == spellings->second.end() ? nullptr : &e->second;
+  }
+
+  // Whether the letters from..to spell one complete syllable: in full, or by a fuzzy rule (模糊拼音),
+  // as the schema spells it, and not only as a correction.
+  static bool Complete(const rime::SyllableGraph& graph, size_t from, size_t to) {
+    auto ends = graph.edges.find(from);
+    if (ends == graph.edges.end()) return false;
+    auto spellings = ends->second.find(to);
+    if (spellings == ends->second.end()) return false;
+    for (const auto& [id, e] : spellings->second)
+      if (e.type <= rime::kFuzzySpelling && !e.is_correction) return true;
+    return false;
+  }
+
+  // Whether `whole` reads the letters of each of `split`'s splits as whole syllables of its own.
+  static bool ReadsWhole(const Cut& whole, const Cut& split) {
+    for (const auto& [from, to] : split.splits) {
+      auto a = std::find(whole.at.begin(), whole.at.end(), from), c = std::find(whole.at.begin(), whole.at.end(), to);
+      if (a == whole.at.end() || c == whole.at.end()) return false;
+      for (auto k = a - whole.at.begin(); k < c - whole.at.begin(); k++)
+        if (whole.types[k] > rime::kFuzzySpelling) return false;
+    }
+    return true;
+  }
+
   struct Item {
     rime::an<rime::Candidate> sentence;
     bool corrected;
