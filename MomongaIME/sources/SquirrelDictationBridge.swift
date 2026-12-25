@@ -59,6 +59,8 @@ final class SquirrelDictationBridge {
     var boundFromFreshActivation = false
     var checkedEditability = false
     var preInsertRebinds = 0
+    /// Set when this dictation goes through the 小飞鼠听写 palette (`PaletteRelay`).
+    var palette: PaletteRelay?
     var prepared = false
     var controllerPrepared = false
     var previewing = false
@@ -172,6 +174,8 @@ final class SquirrelDictationBridge {
   private var listenerRetryWork: DispatchWorkItem?
   private var activationObserver: NSObjectProtocol?
   private var latestPrepare: TimeInterval = 0
+  // Palette dictations by session: one prepare each, and a lost receipt stays uncertain.
+  private var paletteSessions: [UUID: (expires: TimeInterval, receipt: PaletteRelay.Receipt)] = [:]
   private var session: Session?
   // A lost editor must remain distinguishable from a cold helper restart:
   // the companion may automatically retry an unknown session.
@@ -437,6 +441,7 @@ final class SquirrelDictationBridge {
     guard controller.hasActiveClient else { return false }
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
+    if session?.palette != nil { return activeController === controller }
     if let s = session, !s.inserting, focusFailure(s) == nil,
        let id = controller.dictationClientIdentity,
        accepts(controller, for: s, freshActivation: true),
@@ -459,6 +464,7 @@ final class SquirrelDictationBridge {
     activeController = controller
     lastActivationUptime = ProcessInfo.processInfo.systemUptime
 
+    if session?.palette != nil { return }
     if let s = session {
       let replaced = s.clientID != nil && !s.isBound(to: controller)
       if s.inserting {
@@ -618,6 +624,7 @@ final class SquirrelDictationBridge {
     guard session === s else { return }
     if s.focusLost { lastLostSession = s.request.session }
     session = nil
+    s.palette?.cancel(s.request.session)
     if handover?.session === s { handover = nil }
     // A reply or setMarkedText can synchronously prepare another session.
     // Publish the return source before either callback can take ownership.
@@ -722,11 +729,92 @@ final class SquirrelDictationBridge {
   }
 
 
+  // A stale commit can arrive after an earlier focus failure retired the
+  // session. Preserve uncertainty across that boundary without retaining text.
+  private func paletteReply(_ request: IMKRequest, _ reply: @escaping Reply) -> Reply {
+    guard request.operation == .commit, let record = paletteSessions[request.session] else { return reply }
+    return { [weak self] result in
+      if !result.ok && (result.reason == "secure_input" || self?.isSecureInput() == true) {
+        reply(.failure("secure_input", detail: "secure_input_os"))
+      } else if !result.ok && result.reason != "insert_unconfirmed" && record.receipt.needsConfirmation {
+        reply(.failure("insert_unconfirmed", detail: "palette_draft_interrupted"))
+      } else {
+        reply(result)
+      }
+    }
+  }
+
+  // Select the writer once. A connection loss after a possible write
+  // cannot be recovered by switching keyboards and trying again.
+  private func relay(_ req: IMKRequest, for s: Session, socket: IMKSocket, reply: @escaping Reply) {
+    if req.operation == .restore && s.inserting {
+      // The matching session still owns the in-flight hop. Shut it down
+      // before acknowledging cancellation, even while the palette is busy.
+      end(s)
+      reply(IMKReply())
+      return
+    }
+    guard let palette = s.palette, session === s, !s.committing,
+          s.prepared || req.operation == .prepare || req.operation == .restore else {
+      reply(.failure("focus_changed", detail: "palette_session"))
+      return
+    }
+    if let failure = focusFailureWithDetail(s) {
+      end(s)
+      reply(.failure(failure.reason, detail: failure.detail))
+      return
+    }
+    guard currentInputSourceID() == s.initialSource else {
+      end(s)
+      reply(.failure("focus_changed", detail: "input_source_changed"))
+      return
+    }
+    var forwarded = req
+    forwarded.paletteSource = s.initialSource
+    if req.operation == .commit || req.operation == .restore {
+      s.committing = true
+      s.inserting = req.operation == .commit
+    }
+    palette.forward(forwarded, caller: socket) { [weak self] response in
+      guard let self else { return }
+      let commit = req.operation == .commit
+      guard self.session === s, self.focusFailure(s) == nil, self.currentInputSourceID() == s.initialSource,
+            req.valid, socket.connected else {
+        // The companion cancels outstanding preview reads when it submits
+        // the final. That cancellation must not terminate the new commit.
+        if req.operation != .preview && req.operation != .refreshPreview { self.end(s) }
+        let secure = self.isSecureInput()
+        let reason = secure ? "secure_input" : (commit ? "insert_unconfirmed" : "focus_changed")
+        reply(.failure(reason, detail: secure ? "secure_input_os" : "palette_target_changed"))
+        return
+      }
+      if req.operation == .prepare {
+        guard response.ok, response.previousInputSource == s.initialSource else {
+          self.end(s)
+          reply(response.ok ? .failure("focus_changed", detail: "palette_source") : response)
+          return
+        }
+        s.prepared = true
+      } else if commit || req.operation == .restore {
+        if response.ok || response.reason == "insert_unconfirmed" {
+          s.palette = nil
+          palette.close()
+        }
+        self.end(s)
+        if commit && response.ok && response.reason != "inserted" {
+          reply(.failure("insert_unconfirmed", detail: "palette_receipt"))
+          return
+        }
+      }
+      reply(response)
+    }
+  }
+
   private func handle(_ req: IMKRequest, socket: IMKSocket, reply respond: @escaping Reply) {
     guard listener != nil, req.valid, socket.connected else { return }
     // The developer edition logs every request with its result and time, never its text.
     let started = ProcessInfo.processInfo.systemUptime
-    let reply: Reply = { result in
+    var reply: Reply = { result in
       #if IMK_BRIDGE_TESTS
       dispatchPrecondition(condition: .onQueue(.main))
       #endif
@@ -754,6 +842,11 @@ final class SquirrelDictationBridge {
       return
     }
     if req.operation == .prepare {
+      paletteSessions = paletteSessions.filter { $0.value.expires > ProcessInfo.processInfo.systemUptime }
+      guard paletteSessions[req.session] == nil else {
+        reply(.failure("focus_changed", detail: "palette_session_used"))
+        return
+      }
       guard req.issued > latestPrepare else {
         reply(.failure("focus_changed", detail: "prepare_stale"))
         return
@@ -796,6 +889,21 @@ final class SquirrelDictationBridge {
       if let failure = focusFailureWithDetail(s) {
         end(s)
         reply(.failure(failure.reason, detail: failure.detail))
+        return
+      }
+      // From another input source the dictation goes through the palette when it is enabled.
+      // The person's keyboard source stays selected throughout.
+      // A palette macOS refuses to select leaves the ordinary path.
+      if s.ownedSource == nil, let palette = PaletteRelay.open(for: currentSource),
+         palette.ready || { palette.close(); return false }() {
+        guard session === s else {
+          palette.close()
+          if req.valid && socket.connected { reply(.failure("focus_changed", detail: "session_replaced")) }
+          return
+        }
+        paletteSessions[req.session] = (req.issued + Self.sessionLifetime + 5, palette.receipt)
+        s.palette = palette
+        relay(req, for: s, socket: socket, reply: reply)
         return
       }
       // Spotlight, Raycast, sheets and other panels leave another app frontmost.
@@ -856,7 +964,12 @@ final class SquirrelDictationBridge {
       return
     }
 
+    reply = paletteReply(req, reply)
     guard let s = session else {
+      if paletteSessions[req.session] != nil {
+        reply(.failure("focus_changed", detail: "palette_session_used"))
+        return
+      }
       reply(.failure("focus_changed", detail: lastLostSession == req.session ? "target_retired" : "session_unknown"))
       return
     }
@@ -865,6 +978,10 @@ final class SquirrelDictationBridge {
       return
     }
     scheduleExpiry(s)
+    if s.palette != nil {
+      relay(req, for: s, socket: socket, reply: reply)
+      return
+    }
     if req.operation == .restore {
       end(s)
       reply(IMKReply())

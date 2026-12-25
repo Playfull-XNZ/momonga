@@ -97,7 +97,11 @@ struct BridgeTests {
 
   static func main() {
     let scenario = CommandLine.arguments[3]
-    if CommandLine.arguments[2] == "wrong-server" {
+    if scenario == "endpoints" && CommandLine.arguments[2] != "wrong-server" {
+      try! PaletteEndpointTests.run(CommandLine.arguments[2])
+    } else if scenario == "relay" {
+      try! PaletteEndpointTests.runRelay(CommandLine.arguments[2])
+    } else if CommandLine.arguments[2] == "wrong-server" {
       runWrongServer()
     } else if scenario == "properties" {
       try! BridgeProperties.run()
