@@ -198,6 +198,12 @@ struct SquirrelApp {
       app.setActivationPolicy(.accessory)
       DeveloperFiles.start()
       let server = IMKServer(name: connectionName, bundleIdentifier: main.bundleIdentifier!)
+      // InputMethodKit tells macOS where to reach this process from a timer that fires 10 ms
+      // later. If the app is still launching, it waits for didFinishLaunching. A timer that first
+      // fires just after that notification, while NSRunningApplication still says "launching",
+      // waits for good: the process runs, but no key ever reaches it (V2.1-IK-1). Let the timer
+      // fire here, before launching can end.
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
 
       // Start the dictation bridge socket early before heavy Rime maintenance so v2.sock is
       // listening within ~20ms of launch.
