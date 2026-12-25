@@ -16,7 +16,7 @@ cp "$ROOT/MomongaIME/resources/rime-momonga.pdf" "$APP/Contents/Resources/"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
 swiftc -parse-as-library -Osize -module-name MomongaDictation \
   -target "$MOMONGA_ARCH-apple-macos15.0" -enable-bare-slash-regex \
-  "$ROOT/MomongaIME/sources/IMKTransport.swift" "$ROOT"/DictationPalette/*.swift \
+  "$ROOT/MomongaIME/sources/IMKTransport.swift" "$ROOT/MomongaIME/sources/DeveloperLog.swift" "$ROOT"/DictationPalette/*.swift \
   -o "$APP/Contents/MacOS/MomongaDictation"
 nm "$APP/Contents/MacOS/MomongaDictation" | grep -F '_OBJC_CLASS_$_MomongaPaletteController' >/dev/null
 sign_code "$APP"

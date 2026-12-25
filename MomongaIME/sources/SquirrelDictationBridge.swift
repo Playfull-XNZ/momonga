@@ -759,6 +759,20 @@ final class SquirrelDictationBridge {
       reply(.failure("focus_changed", detail: "palette_session"))
       return
     }
+    // A restore only takes the palette's own live text back, wherever focus went and even under
+    // secure input: the palette writes nothing but the removal of its verified draft.
+    if req.operation == .restore {
+      s.committing = true
+      s.palette = nil
+      var forwarded = req
+      forwarded.paletteSource = s.initialSource
+      palette.forward(forwarded, caller: socket) { [weak self] response in
+        palette.close()
+        self?.end(s)
+        if req.valid && socket.connected { reply(response) }
+      }
+      return
+    }
     if let failure = focusFailureWithDetail(s) {
       end(s)
       reply(.failure(failure.reason, detail: failure.detail))
@@ -771,9 +785,9 @@ final class SquirrelDictationBridge {
     }
     var forwarded = req
     forwarded.paletteSource = s.initialSource
-    if req.operation == .commit || req.operation == .restore {
+    if req.operation == .commit {
       s.committing = true
-      s.inserting = req.operation == .commit
+      s.inserting = true
     }
     palette.forward(forwarded, caller: socket) { [weak self] response in
       guard let self else { return }
@@ -795,7 +809,7 @@ final class SquirrelDictationBridge {
           return
         }
         s.prepared = true
-      } else if commit || req.operation == .restore {
+      } else if commit {
         if response.ok || response.reason == "insert_unconfirmed" {
           s.palette = nil
           palette.close()
@@ -967,6 +981,11 @@ final class SquirrelDictationBridge {
     reply = paletteReply(req, reply)
     guard let s = session else {
       if paletteSessions[req.session] != nil {
+        // The palette remembers whether it took its live text back from the field.
+        if req.operation == .restore {
+          PaletteRelay.askAfterEnd(req) { result in if req.valid && socket.connected { reply(result) } }
+          return
+        }
         reply(.failure("focus_changed", detail: "palette_session_used"))
         return
       }

@@ -148,8 +148,8 @@ enum PaletteEndpointTests {
       bridge.maintenanceBlocked = {
         switch scenario {
         case "source": IMKTestEnvironment.currentSource = hans
-        case "secure": IMKTestEnvironment.secure = true
-        case "app", "retired", "untouched", "cleared": IMKTestEnvironment.target = (102, "example.other")
+        case "secure", "takenback-secure": IMKTestEnvironment.secure = true
+        case "app", "retired", "untouched", "cleared", "takenback-app": IMKTestEnvironment.target = (102, "example.other")
         default: break
         }
         return false
@@ -185,6 +185,7 @@ enum PaletteEndpointTests {
       }
       finish = {
         precondition(editor.writes.isEmpty, "The cancelled second hop still inserted text")
+        if scenario.hasPrefix("takenback") { precondition(editor.draft.isEmpty, "Live text left in the field") }
         listener.cancel()
       }
     case "risk-studio":
@@ -208,6 +209,13 @@ enum PaletteEndpointTests {
         signal("resume")
         wait("handled")
         wait("returned")
+      } else if scenario.hasPrefix("takenback") {
+        // V2.1-PAL-12: focus left the app or secure input came on after live text. The restore
+        // still reaches the palette, which takes its own mark back and says so.
+        precondition(send(.preview, "草稿").ok)
+        _ = send(.canInterrupt)
+        let restored = send(.restore)
+        precondition(restored.ok && restored.reason == "draft_cleared", "\(scenario): \(restored)")
       } else {
         if scenario != "untouched" { precondition(send(.preview, "草稿").ok) }
         if scenario == "cleared" { precondition(send(.preview, "").ok) }

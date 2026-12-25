@@ -7,6 +7,7 @@ import InputMethodKit
 final class MomongaPaletteController: IMKInputController, PaletteEditor {
   private static let session = PaletteSession()
   private static let awaiting = ActivationWait()
+  private static var lastActivation: TimeInterval = 0
   private var target: IMKTextInput?
   private static let missing = NSRange(location: NSNotFound, length: 0)
 
@@ -17,12 +18,15 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
     if target !== current { Self.session.deactivate(self) }
     target = current
     if current != nil {
+      Self.lastActivation = ProcessInfo.processInfo.systemUptime
       Self.session.activate(self)
       Self.awaiting.activated()
     }
   }
 
+  // The field still holds the palette here, so the session can take its live text back.
   override func deactivateServer(_ sender: Any!) {
+    Self.session.log("deactivate \(bundle)")
     Self.session.deactivate(self)
     target = nil
   }
@@ -33,7 +37,9 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
     super.inputControllerWillClose()
   }
 
+  // The field asks to finish the composition: the live text is taken back, not committed.
   override func commitComposition(_ sender: Any!) {
+    Self.session.log("commitComposition \(bundle)")
     Self.session.compositionEnded(self)
   }
 
@@ -59,6 +65,7 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
   }
 
   static func serve() throws -> DispatchSourceRead {
+    session.log = { line in DeveloperLog.log("palette", line) }
     session.onLoss = { id in
       let token = id.lossToken
       DispatchQueue.global(qos: .userInitiated).async {
@@ -81,9 +88,19 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
     return try IMKSocket.listenForRequests(endpoint: .palette) { req, socket, reply in
       // The input method selects the palette just before it asks. Wait for the activation
       // itself, within the request's deadline.
-      let wait = min(ActivationWait.limit, req.deadline - ProcessInfo.processInfo.systemUptime - 0.2)
-      if req.operation == .prepare, !session.hasEditor, wait > 0,
-         awaiting.begin(timeout: wait, { handle(req, socket, reply) }) { return }
+      let now = ProcessInfo.processInfo.systemUptime
+      let wait = min(ActivationWait.limit, req.deadline - now - 0.2)
+      if req.operation == .prepare { DeveloperFiles.shared?.refresh() }
+      if req.operation == .prepare, wait > 0 {
+        // No activation yet: wait for it. Activations still arriving (a panel's second one): let
+        // them settle, so the prepare sees every client.
+        let settling = session.hasEditor && now - lastActivation < ActivationWait.settle
+        if !session.hasEditor, awaiting.begin(timeout: wait, { handle(req, socket, reply) }) { return }
+        if settling, awaiting.begin(timeout: wait, { handle(req, socket, reply) }) {
+          awaiting.activated()
+          return
+        }
+      }
       handle(req, socket, reply)
     }
   }
@@ -128,6 +145,11 @@ enum MomongaDictation {
           let name = Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String,
           let server = IMKServer(name: name, bundleIdentifier: endpoint.identifier),
           let listener = try? MomongaPaletteController.serve() else { return }
+    // The developer edition logs the palette's decisions in the input method's log, never text.
+    if DeveloperFiles.isDeveloperEdition {
+      DeveloperFiles.shared = DeveloperFiles(root: FileManager.default.homeDirectoryForCurrentUser
+        .appending(components: "Library", "Application Support", "Momonga", "Developer"))
+    }
     withExtendedLifetime((server, listener)) { app.run() }
     listener.cancel()
   }

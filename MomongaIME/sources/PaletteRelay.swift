@@ -111,6 +111,15 @@ final class PaletteRelay {
     }
   }
 
+  /// After the session ended, the palette still answers whether it took its live text back.
+  static func askAfterEnd(_ request: IMKRequest, _ reply: @escaping (IMKReply) -> Void) {
+    queue.async {
+      let result = (try? IMKSocket().exchange(request, endpoint: .palette, timeout: 0.5))
+        ?? .failure("focus_changed", detail: "palette_unavailable")
+      DispatchQueue.main.async { reply(result) }
+    }
+  }
+
   func cancel(_ id: UUID) {
     defer { close() }
     guard ready else { return }

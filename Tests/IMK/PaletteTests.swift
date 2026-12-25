@@ -131,8 +131,12 @@ private final class Fixture {
     noField()
     latestActivation()
     activationWait()
+    takenBack()
+    savePanel()
+    selection()
     print("Palette sessions passed: ownership, UTF-16 drafts, loss, reentry, verified single delivery, "
-          + "secure input, lock screen, focus, no field, latest activation and the activation wait")
+          + "secure input, lock screen, focus, no field, latest activation, the activation wait, "
+          + "live text taken back, save panels and selections")
   }
 
   static func delivery() {
@@ -196,7 +200,7 @@ private final class Fixture {
       precondition(!f.send(f.request(.prepare)).ok && !f.commit() && f.editor.inserts.isEmpty)
     }
     enum Invalid: CaseIterable {
-      case noSource, noPID, expired, missingCaret, selection, foreignMark, secure, inactive
+      case noSource, noPID, expired, missingCaret, foreignMark, secure, inactive
     }
     for mutation in Invalid.allCases {
       let f = Fixture()
@@ -206,7 +210,6 @@ private final class Fixture {
       case .noPID: req.pid = 0
       case .expired: req.issued -= 10
       case .missingCaret: f.editor.selection = noMark
-      case .selection: f.editor.selection.length = 1
       case .foreignMark: f.editor.mark = NSRange(location: 2, length: 1)
       case .secure: f.unsafe = "secure_input"
       case .inactive: f.session.deactivate(f.editor)
@@ -255,13 +258,19 @@ private final class Fixture {
       case .userEdit: e.document.replaceCharacters(in: e.mark, with: "手改")
       case .secure_input, .focus_changed, .cancelled: f.unsafe = String(describing: loss)
       }
-      let snapshot = e.document as String
+      // V2.1-PAL-12: losing the field takes the live text back while the mark is verifiably
+      // ours, even under secure input. A mark moved or edited by the person stays untouched.
+      let ours = ![.foreignMark, .userEdit].contains(loss)
+      let untouched = e.document as String
       precondition(!f.commit(), "Stale binding after \(loss)")
       f.unsafe = nil
       _ = f.send(f.request(.preview, "迟到"))
-      _ = f.send(f.request(.restore))
+      let restored = f.send(f.request(.restore))
+      precondition(ours ? restored.ok && restored.reason == "draft_cleared" : !restored.ok && restored.reason == "draft_left",
+                   "Restore after \(loss): \(restored)")
       precondition(!f.commit() && e.inserts.isEmpty && other.inserts.isEmpty)
-      precondition(e.document as String == snapshot && e.previews == ["测试"] && other.previews.isEmpty)
+      precondition(e.document as String == (ours ? "前📝后" : untouched), "Live text after \(loss): \(e.document)")
+      precondition(e.previews == (ours ? ["测试", ""] : ["测试"]) && other.previews.isEmpty, "\(loss): \(e.previews)")
       precondition(f.lost == [preview.previewID], "Lost preview notification for \(loss)")
       f.id = UUID()
       f.session.activate(other)
@@ -504,6 +513,99 @@ private final class Fixture {
       g.session.activate(locked)
       precondition(!g.commit() && g.editor.inserts.isEmpty && locked.inserts.isEmpty)
     }
+  }
+
+  // V2.1-PAL-12: VM, 2.0.25. An app switch (G2) and a lock (G6) deactivated the palette in the
+  // first field with live text there, and the palette wrote nothing, so TextEdit kept it as text
+  // or as a mark the next key lost. A password field taking the focus (G1b) stopped every write,
+  // the removal too. Now the live text is taken back while the field still holds the palette,
+  // and the restore says whether it could be.
+  static func takenBack() {
+    // App switch: deactivated in the first field, then another app activates.
+    let f = Fixture()
+    f.prepare()
+    precondition(f.send(f.request(.preview, "今天天气")).ok)
+    f.session.deactivate(f.editor)
+    f.session.activate(Editor("com.apple.Notes"))
+    precondition(f.editor.document as String == "前📝后" && f.session.draftFate(f.id) == .removed)
+    let restored = f.send(f.request(.restore))
+    precondition(restored.ok && restored.reason == "draft_cleared")
+    precondition(!f.commit() && f.editor.inserts.isEmpty)
+
+    // Lock: the lock screen activates first, with secure input on.
+    let g = Fixture()
+    g.prepare()
+    precondition(g.send(g.request(.preview, "今天")).ok)
+    g.unsafe = "secure_input"
+    g.session.activate(Editor("com.apple.loginwindow"))
+    precondition(g.editor.document as String == "前📝后" && g.editor.mark == noMark, "A mark was left behind the lock")
+
+    // Focus moved to a password field in the same client: the mark there is not ours, nothing is
+    // written, and the restore says the live text may be left.
+    let h = Fixture()
+    h.prepare()
+    precondition(h.send(h.request(.preview, "我们下")).ok)
+    h.unsafe = "secure_input"
+    h.editor.document.replaceCharacters(in: h.editor.mark, with: "我们下")  // the editor kept it as text
+    h.editor.mark = noMark
+    let refused = h.send(h.request(.preview, "我们下午"))
+    precondition(refused.reason == "secure_input")
+    let left = h.send(h.request(.restore))
+    precondition(!left.ok && left.reason == "draft_left" && h.editor.previews == ["我们下"], "\(left) \(h.editor.previews)")
+
+    // A commit in flight is never undone by a restore.
+    let k = Fixture()
+    k.prepare()
+    precondition(k.send(k.request(.preview, "草稿")).ok && k.commit())
+    precondition(k.send(k.request(.restore)).ok && k.editor.document as String == "前📝" + finalText + "后")
+  }
+
+  // V2.1-PAL-14: VM, 2.0.25, G4: 0 of 3. With a save panel open, the app (pid 400) and the panel
+  // service (pid 599) activated the palette 3 ms apart, in either order. The palette took the
+  // latest: the service was refused for its bundle (palette_client), TextEdit behind the sheet
+  // has no field (no_editable_range). The client with a field wins, the service is accepted.
+  static func savePanel() {
+    for serviceLast in [true, false] {
+      let document = Editor("test.editor")
+      document.selection = noMark
+      let panel = Editor(PaletteSession.panelService)
+      panel.selection = NSRange(location: 0, length: 3)  // the file name is selected
+      let f = Fixture(serviceLast ? document : panel)
+      f.session.activate(serviceLast ? panel : document)
+      let prepared = f.send(f.request(.prepare))
+      precondition(prepared.ok, "Save panel, service last \(serviceLast): \(prepared)")
+      precondition(f.send(f.request(.preview, "报告")).ok && f.commit())
+      precondition(panel.inserts == [finalText] && document.inserts.isEmpty && document.previews.isEmpty)
+      precondition(panel.document as String == finalText + "后", "The selected name is replaced: \(panel.document)")
+    }
+    // Only AppKit's panel service: another app's client stays refused.
+    let other = Fixture(Editor("example.other"))
+    precondition(other.send(other.request(.prepare)).reasonDetail == "palette_client")
+    for never in PaletteSession.neverClients {
+      let f = Fixture(Editor(never))
+      precondition(!f.send(f.request(.prepare)).ok)
+    }
+  }
+
+  // V2.1-PAL-15: with 小飞鼠 selected a dictation replaces the selection (insertText over the
+  // selected range, live text too). From another input source it was refused (G0 URL in the
+  // address bar, G5) with the neutral card. The palette now replaces it the same way and
+  // verifies the result the same way.
+  static func selection() {
+    for live in [true, false] {
+      let f = Fixture()
+      f.editor.selection = NSRange(location: 0, length: 3)  // "前📝" selected
+      f.prepare(live: live)
+      if live { precondition(f.send(f.request(.preview, "草稿")).ok) }
+      precondition(f.commit() && f.editor.inserts == [finalText])
+      precondition(f.editor.document as String == finalText + "后", "\(f.editor.document)")
+    }
+    // A selection changed by the person before anything was written is not the dictation's.
+    let g = Fixture()
+    g.editor.selection = NSRange(location: 0, length: 3)
+    g.prepare(live: false)
+    g.editor.selection = NSRange(location: 0, length: 1)
+    precondition(!g.commit() && g.editor.inserts.isEmpty)
   }
 
   // V2.1-PAL-4: focus moved to another app between activation and insert, and the text landed

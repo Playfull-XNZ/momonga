@@ -69,5 +69,27 @@ private final class AppKitEditor: PaletteEditor {
       precondition(!window.isVisible && !window.isKeyWindow && !NSApp.isActive)
     }
     print("Palette: 12 consecutive offscreen NSTextView rounds, marked updates, cancellation and single delivery passed")
+
+    // V2.1-PAL-12: losing the field (deactivateServer) takes the live text back from AppKit's own
+    // text view: no mark, no text left.
+    id = UUID()
+    field.string = prefix + suffix
+    field.setSelectedRange(NSRange(location: prefix.utf16.count, length: 0))
+    precondition(send(.prepare).ok && send(.preview, "今天天气").ok && field.hasMarkedText())
+    session.deactivate(editor)
+    precondition(!field.hasMarkedText() && field.string == prefix + suffix, "Left behind: \(field.string)")
+    precondition(session.draftFate(id) == .removed)
+    session.activate(editor)
+
+    // V2.1-PAL-15: a selection is replaced, by the live text and by the final, as with 小飞鼠.
+    for live in [true, false] {
+      id = UUID()
+      field.string = prefix + suffix
+      field.setSelectedRange(NSRange(location: 0, length: prefix.utf16.count))
+      precondition(send(.prepare, live: live).ok)
+      if live { precondition(send(.preview, "今天").ok && field.string == "今天" + suffix) }
+      precondition(send(.commit, final).reason == "inserted" && field.string == final + suffix, field.string)
+    }
+    print("Palette: NSTextView loses the live text with the palette, and a selection is replaced")
   }
 }

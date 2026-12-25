@@ -23,11 +23,20 @@ final class PaletteSession {
   static let systemClients: Set<String> = [
     "com.apple.loginwindow", "com.apple.ScreenSaver.Engine", "com.apple.screensaver"
   ]
+  /// AppKit's open and save panels run in this service (its own process). With a panel open,
+  /// macOS activates the palette for the app and for the panel within milliseconds, in either
+  /// order (VM, 2.0.25: TextEdit pid 400 and the service pid 599).
+  static let panelService = "com.apple.appkit.xpc.openAndSavePanelService"
+  /// Clients the ordinary path never binds either.
+  static let neverClients: Set<String> = ["com.apple.UserNotificationCenter", "com.apple.controlcenter"]
 
   private final class Binding {
     let request: IMKRequest
     let editor: PaletteEditor
     let start: Int
+    /// The length of the selection the dictation replaces, as the ordinary path does. Zero once
+    /// live text has replaced it.
+    var selected: Int
     /// The editor's bundle when the dictation was bound. Checked again before the insert.
     let bundle: String
     var lastPreview: TimeInterval
@@ -37,10 +46,11 @@ final class PaletteSession {
     var writing = false
     var submitted = false
 
-    init(_ request: IMKRequest, _ editor: PaletteEditor, _ start: Int, bundle: String) {
+    init(_ request: IMKRequest, _ editor: PaletteEditor, _ start: Int, selected: Int = 0, bundle: String) {
       self.request = request
       self.editor = editor
       self.start = start
+      self.selected = selected
       self.bundle = bundle
       lastPreview = request.issued
     }
@@ -48,12 +58,21 @@ final class PaletteSession {
 
   private weak var active: PaletteEditor?
   var hasEditor: Bool { active != nil }
+  /// Editors activated and not deactivated, oldest first. A prepare picks among them.
+  private var activeEditors: [WeakEditor] = []
+  private struct WeakEditor { weak var editor: PaletteEditor? }
+  /// One line per decision for the developer edition's log. Never text: lengths and bundles.
+  var log: (String) -> Void = { _ in }
+  /// What became of a dictation's live text when the palette lost its field.
+  enum DraftFate: Equatable { case removed, left }
   // A resigning editor may retain its composition as ordinary text. Never
   // offer to append the complete sentence blindly on top of that prefix.
   private struct Recording {
     let expires: TimeInterval
     var mayHaveDraft = false
+    var draft: DraftFate?
   }
+  func draftFate(_ session: UUID) -> DraftFate? { accepted[session]?.draft }
   func lostReply(_ request: IMKRequest, reason: PaletteFailure? = nil) -> IMKReply {
     if reason?.reason == "secure_input" { return .failure("secure_input", detail: "secure_input_os") }
     if request.operation == .commit && accepted[request.session]?.mayHaveDraft == true {
@@ -74,6 +93,9 @@ final class PaletteSession {
   /// service). A dictation that has not written anything yet follows it, once the new client
   /// shows the same app and an empty caret; anything else ends the dictation.
   func activate(_ editor: PaletteEditor) {
+    activeEditors.removeAll { $0.editor == nil || $0.editor === editor }
+    activeEditors.append(WeakEditor(editor: editor))
+    log("activate \(editor.bundle.isEmpty ? "no bundle" : editor.bundle)")
     guard active !== editor else { return }
     if let b = binding, b.draft.isEmpty, b.visible == nil, !b.processing, !b.writing, !b.submitted {
       active = editor
@@ -85,13 +107,14 @@ final class PaletteSession {
         let position = editor.selection
         let mark = editor.mark
         guard self.binding === b, self.active === editor, self.activation == epoch,
-              Self.accepts(client: editor.bundle, for: b.request),
-              position.length == 0, position.location >= 0, position.location < NSNotFound,
+              Self.accepts(client: editor.bundle, for: b.request), Self.isField(position),
               mark.location == NSNotFound || mark.length == 0 else {
+          self.log("activation ended the dictation: \(editor.bundle), \(Self.describe(position))")
           if self.binding === b { self.invalidate() }
           return
         }
-        let next = Binding(b.request, editor, position.location, bundle: editor.bundle)
+        self.log("followed the latest activation: \(editor.bundle), \(Self.describe(position))")
+        let next = Binding(b.request, editor, position.location, selected: position.length, bundle: editor.bundle)
         next.lastPreview = b.lastPreview
         self.binding = next
       }
@@ -104,22 +127,62 @@ final class PaletteSession {
   /// The client may serve the app the dictation started in (Safari's pages report WebKit), and
   /// never the lock screen or screen saver.
   static func accepts(client: String, for request: IMKRequest) -> Bool {
-    guard !systemClients.contains(client), !systemClients.contains(request.bundle) else { return false }
-    return client == request.bundle || (client == "com.apple.WebKit.WebContent"
+    guard !systemClients.contains(client), !systemClients.contains(request.bundle),
+          !neverClients.contains(client) else { return false }
+    return client == request.bundle || client == panelService || (client == "com.apple.WebKit.WebContent"
       && ["com.apple.Safari", "com.apple.SafariTechnologyPreview"].contains(request.bundle))
   }
 
-  func deactivate(_ editor: PaletteEditor) {
-    guard active === editor else { return }
-    invalidate()
-    active = nil
+  /// A caret or a selection the dictation can replace. A window without a field reports none.
+  static func isField(_ range: NSRange) -> Bool {
+    range.location >= 0 && range.location < NSNotFound && range.length >= 0 && range.length < NSNotFound - range.location
   }
 
+  static func describe(_ range: NSRange) -> String {
+    guard range.location != NSNotFound else { return "no location" }
+    return range.length == 0 ? "caret" : "selection \(range.length)"
+  }
+
+  func deactivate(_ editor: PaletteEditor) {
+    activeEditors.removeAll { $0.editor == nil || $0.editor === editor }
+    // The field may lose the palette while a later activation is already the active one.
+    if binding?.editor === editor || active === editor { invalidate() }
+    if active === editor { active = nil }
+  }
+
+  /// Ends the dictation's hold on its field. Live text still in the field is taken back first,
+  /// while the field still holds the palette (deactivateServer, commitComposition): left there,
+  /// an editor keeps it as typed text or as a mark the next key loses.
   func invalidate() {
     activation &+= 1
-    let lost = binding?.visible
+    let b = binding
     binding = nil
-    if let lost { onLoss(lost) }
+    if let b { takeBack(b) }
+    if let lost = b?.visible { onLoss(lost) }
+  }
+
+  /// Removes this dictation's live text, and only a mark that is verifiably that text, so nothing
+  /// else in any field is touched. It writes no text, so secure input doesn't stop it: a
+  /// password field never holds this mark. Records whether the field shows it gone.
+  private func takeBack(_ b: Binding) {
+    guard !b.draft.isEmpty, !b.submitted else { return }
+    let span = NSRange(location: b.start, length: b.draft.utf16.count)
+    var removed = false
+    if b.writing {
+      log("live text: field went away inside a write, left")
+    } else if b.editor.mark == span, b.editor.matches(b.draft, at: span) {
+      b.writing = true
+      b.editor.preview("")
+      b.writing = false
+      let mark = b.editor.mark
+      removed = (mark.location == NSNotFound || mark.length == 0) && b.editor.selection == NSRange(location: b.start, length: 0)
+      log("live text \(b.draft.utf16.count) taken back: \(removed ? "removed" : "not confirmed")")
+    } else {
+      log("live text \(b.draft.utf16.count): the field no longer holds it as ours, left")
+    }
+    b.draft = ""
+    accepted[b.request.session]?.draft = removed ? .removed : .left
+    if removed { accepted[b.request.session]?.mayHaveDraft = false }
   }
 
   // The system can end a composition without withdrawing the connection.
@@ -136,12 +199,23 @@ final class PaletteSession {
     guard valid() else { return false }
     if b.draft.isEmpty {
       return (mark.location == NSNotFound || mark.length == 0)
-        && selection == NSRange(location: b.start, length: 0)
+        && selection == NSRange(location: b.start, length: b.selected)
     }
     let span = NSRange(location: b.start, length: b.draft.utf16.count)
     guard mark == span,
           selection == span || selection == NSRange(location: NSMaxRange(span), length: 0) else { return false }
     return b.editor.matches(b.draft, at: span) && valid()
+  }
+
+  private func choose(_ latest: PaletteEditor, for req: IMKRequest) -> PaletteEditor {
+    let editors = activeEditors.compactMap(\.editor)
+    guard editors.count > 1 else { return latest }
+    for editor in editors.reversed() where Self.accepts(client: editor.bundle, for: req) {
+      let position = editor.selection
+      log("candidate \(editor.bundle), \(Self.describe(position))")
+      if Self.isField(position) { return editor }
+    }
+    return latest
   }
 
   func handle(_ req: IMKRequest, current: @escaping () -> PaletteFailure?, reply: @escaping (IMKReply) -> Void) {
@@ -168,10 +242,15 @@ final class PaletteSession {
         reply(.failure("focus_changed", detail: "locked_screen")); return
       }
       // macOS activated nothing within the wait (`ActivationWait`).
-      guard let editor = active else {
+      guard let latest = active else {
+        log("prepare: no activation")
         reply(current().map { _ in failure("palette_inactive") } ?? .failure("no_client", detail: "activation_tries"))
         return
       }
+      // With a panel open, the app and the panel both activate the palette, in either order.
+      // The client with a field is the one the person sees; the latest wins a tie.
+      let editor = choose(latest, for: req)
+      if editor !== latest { active = editor }
       let epoch = activation
       let bundle = editor.bundle
       guard !Self.systemClients.contains(bundle) else {
@@ -185,16 +264,17 @@ final class PaletteSession {
         reply(failure("palette_selection")); return
       }
       // A page or window without a text field reports no location.
-      guard position.location >= 0, position.location < NSNotFound else {
+      guard Self.isField(position) else {
+        log("prepare: \(bundle) has no field")
         reply(.failure("non_editable", detail: "no_editable_range")); return
       }
-      guard position.length == 0 else { reply(failure("palette_selection")); return }
       let mark = editor.mark
       guard mark.location == NSNotFound || mark.length == 0,
             epoch == activation, active === editor, req.valid, req.issued == lastPrepare, current() == nil else {
         reply(failure("palette_busy")); return
       }
-      let next = Binding(req, editor, position.location, bundle: bundle)
+      let next = Binding(req, editor, position.location, selected: position.length, bundle: bundle)
+      log("prepare: \(bundle), \(Self.describe(position))")
       accepted[req.session] = Recording(expires: req.issued + 605)
       binding = next
       DispatchQueue.main.asyncAfter(deadline: .now() + 600) { [weak self, weak next] in
@@ -204,12 +284,27 @@ final class PaletteSession {
       return
     }
 
+    // A restore takes the live text back wherever focus went, then says what became of it.
+    if req.operation == .restore {
+      if let b = binding, req.session == b.request.session {
+        guard !b.processing, !b.submitted else { reply(lostReply(req, reason: current())); return }
+        activation &+= 1
+        binding = nil
+        takeBack(b)
+      }
+      switch accepted[req.session]?.draft {
+      case .left?: reply(.failure("draft_left", detail: "palette_draft_left"))
+      default: reply(IMKReply(reason: "draft_cleared"))
+      }
+      log("restore: \(accepted[req.session]?.draft == .left ? "live text left" : "no live text left")")
+      return
+    }
     guard let b = binding, req.session == b.request.session, req.issued > b.request.issued,
           !b.processing, !b.submitted else { reply(lostReply(req, reason: current())); return }
     let valid = { [weak self] in
       self?.binding === b && self?.active === b.editor && req.valid && current() == nil
     }
-    guard [.preview, .refreshPreview, .restore, .commit].contains(req.operation) else {
+    guard [.preview, .refreshPreview, .commit].contains(req.operation) else {
       reply(.failure("invalid_action")); return
     }
     guard b.start < NSNotFound - req.text.utf16.count else { reply(failure("palette_offset")); return }
@@ -225,14 +320,6 @@ final class PaletteSession {
       reply(lostReply(req, reason: current())); return
     }
     switch req.operation {
-    case .restore:
-      if !b.draft.isEmpty {
-        setPreview("")
-        b.draft = ""
-        if owns(b, valid: valid) { accepted[req.session]?.mayHaveDraft = false }
-      }
-      if binding === b { binding = nil }
-      reply(IMKReply())
     case .preview, .refreshPreview:
       guard b.request.switchNow, req.issued > b.lastPreview else {
         reply(IMKReply(reason: "preview_skipped")); return
@@ -248,6 +335,8 @@ final class PaletteSession {
         if previous.isEmpty { accepted[req.session]?.mayHaveDraft = true }
         setPreview(req.text)
         guard valid() else {
+          // The write was issued: take back what the field may now show.
+          b.draft = req.text
           if binding === b { invalidate() }
           reply(failure("palette_preview_changed")); return
         }
@@ -267,6 +356,8 @@ final class PaletteSession {
           return
         }
         if b.draft.isEmpty { accepted[req.session]?.mayHaveDraft = false }
+        // Verified live text replaced the selection, as the ordinary path's does.
+        b.selected = 0
       }
       guard !b.draft.isEmpty else { b.visible = nil; reply(IMKReply()); return }
       b.visible = req.previewID
