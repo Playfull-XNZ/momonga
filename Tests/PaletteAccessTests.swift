@@ -110,7 +110,9 @@ func L(_ zh: String, _ en: String) -> String { en }
     for failure in [DictationPaletteAccess.Failure.notInstalled, .register(-50), .enable(-50)] {
       precondition(failure.message.contains("小飞鼠听写"), "The message must name the component")
     }
-    precondition(DictationPaletteAccess.notAllowed.contains("Turn On"))
+    // V2.1-PAL-19: another request while System Settings is still open shows no prompt; the note
+    // names quitting it first.
+    precondition(DictationPaletteAccess.notAllowed.contains("quit System Settings first, then click Turn On"))
     print("Palette access: one request from the settings row, registration first, no wait for the sheet, causes named")
   }
 }

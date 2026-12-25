@@ -85,6 +85,10 @@ enum DictationPaletteAccess {
   }
 
   /// Shown when the person comes back to 小飞鼠 after the request and macOS still has it off.
-  static let notAllowed = L("“小飞鼠听写”未启用。如在系统设置中点了“不允许”或关闭了提示，可再次点按“启用”。",
-                            "“小飞鼠听写” is not on. If you clicked Don’t Allow or closed the prompt in System Settings, click Turn On to try again.")
+  /// While System Settings stays open after Don't Allow, another request only brings it forward
+  /// without the prompt (VM, 2.0.27, 3 of 3); once it is quit the prompt appears again (3 of 3).
+  /// No call asks for the prompt, and 小飞鼠 never quits System Settings, so the note says the step
+  /// (V2.1-PAL-19).
+  static let notAllowed = L("“小飞鼠听写”未启用。如在系统设置中点了“不允许”或关闭了提示，请先退出“系统设置”，再点按“启用”。",
+                            "“小飞鼠听写” is not on. If you clicked Don’t Allow or closed the prompt, quit System Settings first, then click Turn On.")
 }
