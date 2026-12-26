@@ -139,14 +139,13 @@ struct Uninstaller: Sendable {
     return report
   }
 
-  /// The alert after an uninstall: failures say what is left; a note alone is not presented as a
-  /// failure. Nil when there is nothing to say.
-  static func alert(_ report: Report) -> (title: String, text: String)? {
+  /// The alert after an uninstall, always shown: failures say what is left; a note alone is not
+  /// presented as a failure; a clean uninstall says just that, with no text (V2.1-PAL-32).
+  static func alert(_ report: Report) -> (title: String, text: String) {
     if !report.failures.isEmpty {
       return (L("小飞鼠已卸载，还有几项没能删除", "Momonga is uninstalled, but a few items are left"),
               (report.failures + report.notes).joined(separator: "\n"))
     }
-    guard !report.notes.isEmpty else { return nil }
     return (L("小飞鼠已卸载", "Momonga is uninstalled"), report.notes.joined(separator: "\n"))
   }
 

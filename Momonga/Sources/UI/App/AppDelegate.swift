@@ -343,13 +343,13 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
   }
 
   private func finishUninstall(_ report: Uninstaller.Report) {
-    if let alert = Uninstaller.alert(report) {
-      let panel = NSAlert()
-      panel.messageText = alert.title
-      panel.informativeText = alert.text
-      panel.addButton(withTitle: L("退出", "Quit"))
-      panel.runModal()
-    }
+    // Always confirmed: a clean uninstall used to end with the app just vanishing (V2.1-PAL-32).
+    let alert = Uninstaller.alert(report)
+    let panel = NSAlert()
+    panel.messageText = alert.title
+    panel.informativeText = alert.text
+    panel.addButton(withTitle: L("退出", "Quit"))
+    panel.runModal()
     // The uninstall confirmation sheet is still open.
     AppQuit.now()
   }

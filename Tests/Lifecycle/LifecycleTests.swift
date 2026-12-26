@@ -944,7 +944,9 @@ enum UninstallChecks {
                                       "defaults app.momonga.studio,app.momonga.inputmethod.Momonga,app.momonga.inputmethod.DictationPalette"]
                    + (rime == .everything ? ["trash"] : []) + ["listed", "trash"], "\(name): \(recorder.calls)")
       // V2.1-PAL-29: a new process sees both gone, so the alert is the plain one.
-      precondition(report.notes.isEmpty && Uninstaller.alert(report) == nil, "\(name): \(report.notes)")
+      // V2.1-PAL-32: and the alert is just the title, with no text.
+      let alert = Uninstaller.alert(report)
+      precondition(report.notes.isEmpty && alert.title == "Momonga is uninstalled" && alert.text.isEmpty, "\(name): \(report.notes)")
       precondition(recorder.login.status == .off && recorder.login.applied == nil)
       precondition(exists(install.trash.appendingPathComponent("小飞鼠.app")) && !exists(install.app))
       for path in owned where !(rime == .keep && path.hasPrefix("home/Library/Rime/")) {
@@ -1042,10 +1044,11 @@ enum UninstallChecks {
     precondition(Uninstaller.inputSourceNote.contains("Edit…") && !Uninstaller.paletteSourceNote.contains("Edit…"))
     precondition(!Uninstaller.inputSourceNote.contains("log out") && !Uninstaller.paletteSourceNote.contains("log out"))
     let both = Uninstaller.alert(report)
-    precondition(both?.title == "Momonga is uninstalled, but a few items are left" && both!.text == report.failures.joined(separator: "\n"))
+    precondition(both.title == "Momonga is uninstalled, but a few items are left" && both.text == report.failures.joined(separator: "\n"))
     let noteOnly = Uninstaller.alert(Uninstaller.Report(notes: [Uninstaller.inputSourceNote], trashedApp: true))
-    precondition(noteOnly?.title == "Momonga is uninstalled" && noteOnly?.text == Uninstaller.inputSourceNote)
-    precondition(Uninstaller.alert(Uninstaller.Report(trashedApp: true)) == nil)
+    precondition(noteOnly.title == "Momonga is uninstalled" && noteOnly.text == Uninstaller.inputSourceNote)
+    let clean = Uninstaller.alert(Uninstaller.Report(trashedApp: true))
+    precondition(clean.title == "Momonga is uninstalled" && clean.text.isEmpty)
     if locked {
       precondition(report.failures.contains { $0.contains("~/Library/Caches/app.momonga.studio") })
     }
