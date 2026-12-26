@@ -33,9 +33,11 @@ private final class Editor: PaletteEditor {
     return matched
   }
 
-  /// TextEdit with a selection and no named range: the first mark goes after the selection
-  /// instead of over it (VM, 2.0.27, G5 5/5).
+  /// TextEdit with a selection: the first mark goes after the selection instead of over it, named
+  /// range or not (VM, 2.0.27 and 2.0.28, G5 5/5); a plain insert without a range too.
   var appendsOverSelection = false
+  /// Marks land this many characters away from where they belong.
+  var markOffset = 0
   var named: [NSRange?] = []
 
   func text(at range: NSRange) -> String? {
@@ -45,9 +47,10 @@ private final class Editor: PaletteEditor {
 
   private func replace(_ text: String, marked: Bool, replacing range: NSRange? = nil) {
     var target = range ?? (mark.location == NSNotFound ? selection : mark)
-    if range == nil, mark.location == NSNotFound, appendsOverSelection, selection.length > 0 {
+    if mark.location == NSNotFound, appendsOverSelection, selection.length > 0, marked || range == nil {
       target = NSRange(location: NSMaxRange(selection), length: 0)
     }
+    if marked && markOffset != 0 { target = NSRange(location: target.location + markOffset, length: 0) }
     document.replaceCharacters(in: target, with: text)
     let span = NSRange(location: target.location, length: text.utf16.count)
     mark = marked && !text.isEmpty ? span : noMark
@@ -551,6 +554,21 @@ private final class Fixture {
     precondition(restored.ok && restored.reason == "draft_cleared", "\(restored)")
     precondition(!f.commit() && f.editor.inserts.isEmpty)
 
+    // V2.1-PAL-24: the mark is exactly at our span but its text can't be read (secure input, a
+    // field going away): still ours, removed. A read with other text is not ours: left.
+    let unreadable = Fixture()
+    unreadable.prepare()
+    precondition(unreadable.send(unreadable.request(.preview, "今天天气")).ok)
+    unreadable.editor.readable = false
+    unreadable.session.deactivate(unreadable.editor)
+    precondition(unreadable.session.draftFate(unreadable.id) == .removed && unreadable.editor.document as String == "前📝后")
+    let other = Fixture()
+    other.prepare()
+    precondition(other.send(other.request(.preview, "今天天气")).ok)
+    other.editor.document.replaceCharacters(in: other.editor.mark, with: "明天天气")
+    other.session.deactivate(other.editor)
+    precondition(other.session.draftFate(other.id) == .left && other.editor.document as String == "前📝明天天气后")
+
     // V2.1-PAL-18: VM, 2.0.26, G2: the field kept the mark at deactivation, so the binding was gone
     // when the restore came, and the palette answered palette_session. It now answers draft_left.
     let kept = Fixture()
@@ -610,7 +628,7 @@ private final class Fixture {
       let prepared = f.send(f.request(.prepare))
       precondition(prepared.ok, "Save panel, service last \(serviceLast): \(prepared)")
       precondition(f.send(f.request(.preview, "报告")).ok && f.commit())
-      precondition(panel.inserts == [finalText] && document.inserts.isEmpty && document.previews.isEmpty)
+      precondition(panel.inserts == ["", finalText] && document.inserts.isEmpty && document.previews.isEmpty, "\(panel.inserts)")
       precondition(panel.document as String == finalText + "后", "The selected name is replaced: \(panel.document)")
     }
     // Only AppKit's panel service: another app's client stays refused.
@@ -639,11 +657,30 @@ private final class Fixture {
         precondition(f.send(f.request(.preview, "草稿")).ok)
         precondition(f.send(f.request(.preview, "草稿二")).ok)
       }
-      precondition(f.commit() && f.editor.inserts == [finalText])
+      // V2.1-PAL-26: the selection is removed through the client first, then the text goes at the caret.
+      precondition(f.commit() && f.editor.inserts == ["", finalText], "\(f.editor.inserts)")
       precondition(f.editor.document as String == finalText + "后", "\(f.editor.document)")
       precondition(f.editor.named.first == NSRange(location: 0, length: 3), "\(f.editor.named)")
       precondition(f.editor.named.dropFirst().allSatisfy { $0 == nil }, "\(f.editor.named)")
     }
+    // A selection the client doesn't remove: nothing is written over it, and the restore says
+    // the field may not be as it was.
+    let stuck = Fixture()
+    stuck.editor.selection = NSRange(location: 0, length: 3)
+    stuck.prepare()
+    stuck.editor.dropInsert = true
+    precondition(!stuck.send(stuck.request(.preview, "草稿")).ok && stuck.editor.previews.isEmpty)
+    let stuckReply = stuck.send(stuck.request(.restore))
+    precondition(!stuckReply.ok && stuckReply.reason == "draft_left", "\(stuckReply)")
+    // V2.1-PAL-25: VM, 2.0.28, app switch over a TextEdit selection: the first mark landed
+    // elsewhere, the loss was never looked at and the card said nothing was inserted. Now the
+    // unverified write is judged on loss: draft_left.
+    let astray = Fixture()
+    astray.prepare()
+    astray.editor.markOffset = -1
+    precondition(!astray.send(astray.request(.preview, "草稿")).ok)
+    let astrayReply = astray.send(astray.request(.restore))
+    precondition(!astrayReply.ok && astrayReply.reason == "draft_left", "\(astrayReply)")
     // Without a selection nothing is named.
     let caret = Fixture()
     caret.editor.appendsOverSelection = true

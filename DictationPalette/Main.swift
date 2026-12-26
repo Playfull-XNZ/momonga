@@ -50,9 +50,9 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
     guard let value = target?.attributedSubstring(from: range) else { return false }
     return value.length == range.length && value.string == text
   }
+  /// Nil only when the client refuses the read; a shorter or longer answer is returned as is.
   func text(at range: NSRange) -> String? {
-    guard let value = target?.attributedSubstring(from: range), value.length == range.length else { return nil }
-    return value.string
+    target?.attributedSubstring(from: range)?.string
   }
   func preview(_ text: String, replacing range: NSRange?) {
     target?.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0),
