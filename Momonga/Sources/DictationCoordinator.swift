@@ -1358,10 +1358,11 @@ final class DictationCoordinator: ObservableObject {
   /// cause can have kept that text: editors commit a composition when their focus moves, and
   /// moving focus inside a web page tells the input method nothing. The person checks the field
   /// first, and 重新填入 is not offered, so the text is never put in twice. When a key ended the
-  /// dictation, the input method itself took the live text away, so nothing is there.
+  /// dictation, the input method itself took the live text away, so nothing is there; so did the
+  /// palette when it confirms it removed its live text after other input (V2.1-PAL-34).
   static func afterLiveText(_ failure: DeliveryFailure?, hadInlineMarked: Bool) -> DeliveryFailure? {
     guard hadInlineMarked, let failure, failure.reason == "non_editable" || failure.reason == "focus_changed",
-          failure.detail != "focus_lost_key_interrupt" else { return failure }
+          failure.detail != "focus_lost_key_interrupt", failure.detail != "palette_other_input" else { return failure }
     return ("insert_unconfirmed", failure.detail)
   }
 
@@ -1900,6 +1901,8 @@ final class DictationCoordinator: ObservableObject {
       return L("输入法已切换，文字未填入", "Input source changed. Text not inserted.")
     case ("focus_changed", "focus_lost_key_interrupt"):
       return L("听写被按键中断，文字未填入", "Key press interrupted. Text not inserted.")
+    case ("focus_changed", "palette_other_input"):
+      return L("听写期间输入框有其他输入，文字未填入", "Other input arrived. Not inserted.")
     case ("non_editable", "no_editable_range"):
       return L("当前位置无法输入，文字未填入", "Can't enter text here. Text not inserted.")
     case ("no_client", _), (_, "activation_timeout"), (_, "activation_tries"):

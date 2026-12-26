@@ -65,7 +65,7 @@ for scenario in endpoints relay; do
   server=""
 done
 "$ime" "$root" palette-wrong-server endpoints
-for risk in source app panel retired secure untouched cleared cancelled disconnected restored takenback-app takenback-secure; do
+for risk in source app panel retired secure untouched cleared cancelled disconnected restored takenback-app takenback-secure other-input; do
   echo "IMK palette $risk"
   "$ime" "$root" risk-keyboard endpoints "$risk" &
   server=$!

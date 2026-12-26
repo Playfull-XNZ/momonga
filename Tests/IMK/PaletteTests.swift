@@ -156,9 +156,10 @@ private final class Fixture {
     savePanel()
     selection()
     cancelOverSelection()
+    otherInput()
     print("Palette sessions passed: ownership, UTF-16 drafts, loss, reentry, verified single delivery, "
           + "secure input, lock screen, focus, no field, latest activation, the activation wait, "
-          + "live text taken back, save panels and selections")
+          + "live text taken back, save panels, selections and other input")
   }
 
   static func delivery() {
@@ -284,7 +285,11 @@ private final class Fixture {
       // ours, even under secure input. A mark moved or edited by the person stays untouched.
       let ours = ![.foreignMark, .userEdit].contains(loss)
       let untouched = e.document as String
-      precondition(!f.commit(), "Stale binding after \(loss)")
+      let stale = f.send(f.request(.commit, finalText))
+      precondition(!stale.ok, "Stale binding after \(loss)")
+      // V2.1-PAL-34: only a field that stopped answering for our live text while it was still
+      // ours, and a confirmed removal, say that other input took it.
+      precondition((stale.reasonDetail == PaletteSession.otherInputDetail) == (loss == .caret), "\(loss): \(stale)")
       f.unsafe = nil
       _ = f.send(f.request(.preview, "迟到"))
       let restored = f.send(f.request(.restore))
@@ -301,6 +306,41 @@ private final class Fixture {
       f.session.deactivate(e)
       f.prepare()
       precondition(f.commit() && other.inserts == [finalText])
+    }
+  }
+
+  /// V2.1-PAL-34: Apple Pinyin composing during a palette dictation (VM 2.0.32, 3/3): the field
+  /// refuses to read our mark back. The palette removes it and says other input took the field;
+  /// the final text is not inserted. A removal that doesn't take, or a cause the palette's
+  /// process knows (another app), keeps its own answer.
+  static func otherInput() {
+    enum Case: CaseIterable { case confirmed, unconfirmed, otherApp }
+    for c in Case.allCases {
+      let f = Fixture()
+      let e = f.editor
+      f.prepare()
+      precondition(f.send(f.request(.preview, "测试")).ok)
+      e.readable = false
+      if c == .unconfirmed { e.dropPreview = true }
+      if c == .otherApp { f.cause = PaletteFailure(reason: "focus_changed", detail: "app_switched") }
+      let late = f.send(f.request(.preview, "测试中"))
+      let result = f.send(f.request(.commit, finalText))
+      precondition(e.inserts.isEmpty, "\(c): inserted")
+      switch c {
+      case .confirmed:
+        precondition(!late.ok && late.reason == "focus_changed" && late.reasonDetail == PaletteSession.otherInputDetail, "\(c): \(late)")
+        precondition(!result.ok && result.reason == "focus_changed" && result.reasonDetail == PaletteSession.otherInputDetail, "\(c): \(result)")
+        precondition(e.document as String == "前📝后" && e.mark == noMark, "\(c): \(e.document)")
+      case .unconfirmed:
+        precondition(late.reasonDetail != PaletteSession.otherInputDetail, "\(c): \(late)")
+        precondition(!result.ok && result.reason == "insert_unconfirmed" && result.reasonDetail == "palette_draft_interrupted", "\(c): \(result)")
+      case .otherApp:
+        precondition(!late.ok && late.reasonDetail == "app_switched", "\(c): \(late)")
+        precondition(!result.ok && result.reason == "focus_changed" && result.reasonDetail != PaletteSession.otherInputDetail, "\(c): \(result)")
+      }
+      f.cause = nil
+      let restored = f.send(f.request(.restore))
+      precondition((c == .unconfirmed) == (restored.reason == "draft_left"), "\(c): \(restored)")
     }
   }
 

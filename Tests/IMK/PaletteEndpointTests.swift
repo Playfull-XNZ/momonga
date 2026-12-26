@@ -120,13 +120,15 @@ enum PaletteEndpointTests {
     let bundle = "com.apple.WebKit.WebContent"
     var writes: [String] = []
     var draft = ""
+    /// Another input source composing: the field no longer reads our mark back (V2.1-PAL-34).
+    var refuses = false
     var selection: NSRange { NSRange(location: (writes.joined() + draft).utf16.count, length: 0) }
     var mark: NSRange {
       NSRange(location: draft.isEmpty ? NSNotFound : writes.joined().utf16.count, length: draft.utf16.count)
     }
     func matches(_ text: String, at range: NSRange) -> Bool {
       let document = (writes.joined() + draft) as NSString
-      return NSMaxRange(range) <= document.length && document.substring(with: range) == text
+      return !refuses && NSMaxRange(range) <= document.length && document.substring(with: range) == text
     }
     func text(at range: NSRange) -> String? { nil }
     func preview(_ text: String, replacing range: NSRange?) { draft = text }
@@ -166,7 +168,7 @@ enum PaletteEndpointTests {
       session.secureInput = { scenario == "takenback-secure" }  // secure input came on in the keyboard process
       session.activate(editor)
       let listener = try IMKSocket.listenForRequests(endpoint: .palette) { req, peer, reply in
-        if req.operation == .commit {
+        if req.operation == .commit && scenario != "other-input" {
           if scenario == "panel" {
             // A replacement panel has no memory of its predecessor's draft.
             reply(.failure("focus_changed", detail: "palette_session"))
@@ -180,6 +182,7 @@ enum PaletteEndpointTests {
             while peer.connected && ProcessInfo.processInfo.systemUptime < limit { usleep(1_000) }
           }
         }
+        if scenario == "other-input" && req.operation == .preview && req.text == "草稿续" { editor.refuses = true }
         if req.operation == .restore && scenario.hasPrefix("takenback") {
           // V2.1-PAL-18: macOS deactivates the palette in the first field before the restore
           // arrives, so the binding is already gone; the palette's own routing must still answer.
@@ -192,7 +195,7 @@ enum PaletteEndpointTests {
       }
       finish = {
         precondition(editor.writes.isEmpty, "The cancelled second hop still inserted text")
-        if scenario.hasPrefix("takenback") { precondition(editor.draft.isEmpty, "Live text left in the field") }
+        if scenario.hasPrefix("takenback") || scenario == "other-input" { precondition(editor.draft.isEmpty, "Live text left in the field") }
         listener.cancel()
       }
     case "risk-studio":
@@ -228,6 +231,15 @@ enum PaletteEndpointTests {
         } else {
           precondition(restored.ok && restored.reason == "draft_cleared", "\(scenario): \(restored)")
         }
+      } else if scenario == "other-input" {
+        // V2.1-PAL-34: the palette confirmed it removed its live text after other input. The relay
+        // trusts that over its own receipt, so the commit is not "can't confirm".
+        precondition(send(.preview, "草稿").ok)
+        let late = send(.preview, "草稿续")
+        precondition(!late.ok && late.reasonDetail == "palette_other_input", "\(scenario): \(late)")
+        let result = send(.commit, "草稿结束")
+        precondition(!result.ok && result.reason == "focus_changed" && result.reasonDetail == "palette_other_input",
+                     "\(scenario): \(result)")
       } else {
         if scenario != "untouched" { precondition(send(.preview, "草稿").ok) }
         if scenario == "cleared" { precondition(send(.preview, "").ok) }

@@ -8,6 +8,8 @@ import os
 /// from that same broadcast, and the person's keyboard source never changes. This never
 /// registers or enables a source: a palette that is not enabled is not used.
 final class PaletteRelay {
+  /// Same string as `PaletteSession.otherInputDetail`, which lives in the palette's process.
+  static let otherInputDetail = "palette_other_input"
   private var dismiss: (() -> Void)?
   private(set) var ready = true
   #if IMK_BRIDGE_TESTS
@@ -104,6 +106,8 @@ final class PaletteRelay {
                   (preview && result.reason == "preview_skipped") {
         receipt.needsConfirmation = prior
       }
+      // The palette confirmed it took its live text back and wrote nothing since (V2.1-PAL-34).
+      if !result.ok && result.reasonDetail == PaletteRelay.otherInputDetail { receipt.needsConfirmation = false }
       return result
     } catch {
       let ambiguous = sent && request.operation == .commit

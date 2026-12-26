@@ -877,6 +877,7 @@ enum AudioLifecycleTests {
       ("focus_changed", "expected_pid_mismatch", L("当前应用已切换，文字未填入", "Active app changed. Text not inserted.")),
       ("focus_changed", "input_source_changed", L("输入法已切换，文字未填入", "Input source changed. Text not inserted.")),
       ("focus_changed", "focus_lost_key_interrupt", L("听写被按键中断，文字未填入", "Key press interrupted. Text not inserted.")),
+      ("focus_changed", "palette_other_input", L("听写期间输入框有其他输入，文字未填入", "Other input arrived. Not inserted.")),
       ("non_editable", "no_editable_range", L("当前位置无法输入，文字未填入", "Can't enter text here. Text not inserted.")),
       ("no_client", nil, L("未能连接输入框，文字未填入", "Field not reachable. Text not inserted.")),
       ("no_client", "no_frontmost_app", L("未能连接输入框，文字未填入", "Field not reachable. Text not inserted.")),
@@ -991,6 +992,8 @@ enum AudioLifecycleTests {
       ("non_editable", "no_editable_range", true, "insert_unconfirmed"),
       ("focus_changed", "session_ended", true, "insert_unconfirmed"),
       ("focus_changed", "focus_lost_key_interrupt", true, "focus_changed"),
+      // V2.1-PAL-34: the palette confirmed it removed its live text after other input.
+      ("focus_changed", "palette_other_input", true, "focus_changed"),
       ("non_editable", "no_editable_range", false, "non_editable"),
       ("focus_changed", "session_ended", false, "focus_changed"),
     ]

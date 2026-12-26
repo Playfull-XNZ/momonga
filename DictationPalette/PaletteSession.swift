@@ -89,10 +89,19 @@ final class PaletteSession {
     let expires: TimeInterval
     var mayHaveDraft = false
     var draft: DraftFate?
+    /// The field stopped answering for our live text while it was still the palette's field, and
+    /// the live text was then verifiably removed (V2.1-PAL-34).
+    var otherInput = false
   }
+  /// The reply detail for that case. The input method's relay and the app trust it: nothing of
+  /// this dictation is in the field.
+  static let otherInputDetail = "palette_other_input"
   func draftFate(_ session: UUID) -> DraftFate? { accepted[session]?.draft }
   func lostReply(_ request: IMKRequest, reason: PaletteFailure? = nil) -> IMKReply {
     if reason?.reason == "secure_input" { return .failure("secure_input", detail: "secure_input_os") }
+    if reason == nil, let record = accepted[request.session], record.otherInput, record.draft == .removed {
+      return .failure("focus_changed", detail: Self.otherInputDetail)
+    }
     if request.operation == .commit && accepted[request.session]?.mayHaveDraft == true {
       return .failure("insert_unconfirmed", detail: "palette_draft_interrupted")
     }
@@ -420,7 +429,11 @@ final class PaletteSession {
       b.editor.preview(text, replacing: b.replacing)
     }
     guard owns(b, valid: valid) else {
+      // Still the palette's field, but no longer answering for our live text: other input took it
+      // (Apple Pinyin composing, VM 2.0.32, 3/3). Only a confirmed removal says so.
+      let stillOurs = valid()
       if binding === b { invalidate() }
+      if stillOurs, accepted[req.session]?.draft == .removed { accepted[req.session]?.otherInput = true }
       reply(lostReply(req, reason: current())); return
     }
     switch req.operation {
