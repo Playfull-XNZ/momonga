@@ -1714,8 +1714,17 @@ final class DictationCoordinator: ObservableObject {
     }
 
     if self.interruptedToken == gen {
-      self.imkBridge.restore(prep)
-      finish(("interrupted", nil))
+      guard hadInlineMarked else {
+        self.imkBridge.restore(prep)
+        finish(("interrupted", nil))
+        return
+      }
+      // V2.1-PAL-27: after live text the palette says whether it could take it back; the card
+      // says so when it couldn't (VM, 2.0.28, G6: left 2 of 9 under the plain lock card).
+      let restored = await self.imkBridge.restoreReporting(prep)
+      guard !Task.isCancelled, self.sessionToken == gen else { return }
+      liveTextGone = restored.ok && restored.reason == "draft_cleared"
+      finish(("interrupted", restored.reason == "draft_left" ? "draft_left" : nil))
       return
     }
 
@@ -1874,6 +1883,8 @@ final class DictationCoordinator: ObservableObject {
       return L("未填入，原输入框可能留有部分文字", "Not inserted. Some text may remain.")
     // Sleep, a lock, a closed lid, display sleep or a user switch. `locked_screen`: the palette
     // was activated for the lock screen or screen saver, which never gets the text.
+    case ("interrupted", "draft_left"):
+      return L("因锁屏或睡眠中断，原输入框可能留有文字", "Sleep or lock. Some text may remain.")
     case ("interrupted", _), ("focus_changed", "locked_screen"):
       return L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")
     case ("incomplete", "device_disconnected"):

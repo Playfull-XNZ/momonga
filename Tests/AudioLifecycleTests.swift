@@ -889,6 +889,7 @@ enum AudioLifecycleTests {
       ("draft_left", "app_switched", L("应用已切换，原输入框可能留有部分文字", "App changed. Some text may remain.")),
       ("draft_left", "workspace_switched", L("未填入，原输入框可能留有部分文字", "Not inserted. Some text may remain.")),
       ("interrupted", nil, L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
+      ("interrupted", "draft_left", L("因锁屏或睡眠中断，原输入框可能留有文字", "Sleep or lock. Some text may remain.")),
       // V2.1-PAL-3: the palette refused the lock screen or screen saver.
       ("focus_changed", "locked_screen", L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
       ("incomplete", "device_disconnected", L("麦克风已断开，识别未完成", "Microphone disconnected. Incomplete.")),
@@ -1263,6 +1264,29 @@ enum AudioLifecycleTests {
               board.string(forType: .string) == "original", !owner.isProcessing else {
           preconditionFailure("Lost the draft after \(name.rawValue), secure input \(secureToo): \(vm.state)")
         }
+      }
+    }
+    // V2.1-PAL-27: VM, 2.0.28, G6: live text was left behind the lock under the plain lock card.
+    // After live text the restore's answer decides: draft_left says text may remain.
+    for (answer, title) in [
+      (IMKReply.failure("draft_left", detail: "palette_draft_left"), L("因锁屏或睡眠中断，原输入框可能留有文字", "Sleep or lock. Some text may remain.")),
+      (IMKReply(reason: "draft_cleared"), L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
+      (IMKReply(), L("听写因锁屏或睡眠中断，文字未填入", "Stopped by sleep or lock. Not inserted.")),
+    ] {
+      var restores = 0
+      let bridge = IMKBridgeClient(testExchange: { request in
+        precondition(request.operation != .commit)
+        if request.operation == .restore { restores += 1; return answer }
+        return IMKReply()
+      })
+      let center = NotificationCenter()
+      let owner = DictationCoordinator(testRimeConfig: manager, testBridge: bridge, testCenter: center,
+                                       testStore: SettingsStore(base: home))
+      let vm = await owner.testFinishRecording(.fixture(ok: true, previous: nil, deferred: false), asr: Transcript { "锁屏前" },
+                                               activations: [], secure: false, previewBeforeActivation: "锁屏",
+                                               interruption: Notification.Name("com.apple.screenIsLocked"))
+      guard case .fallback(_, _, let shown, _, _, _, _) = vm.state, shown == title, restores >= 1 else {
+        preconditionFailure("Lock after live text, \(answer): \(vm.state)")
       }
     }
     print("Interruptions: sleep, lock, display sleep and user switch keep a copyable draft and type nothing")
