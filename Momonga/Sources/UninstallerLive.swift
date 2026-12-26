@@ -14,6 +14,7 @@ extension Uninstaller {
 extension Uninstaller.System {
   static let live = Uninstaller.System(
     leaveInputSources: { UninstallInputSources.leave() },
+    listedInputSources: { InputMethodProbe.listedNow() },
     stopProcesses: { UninstallProcesses.stop([ReleaseVerifier.imeID, ReleaseVerifier.paletteID]) },
     loginItem: .live,
     deleteKeychainItems: {

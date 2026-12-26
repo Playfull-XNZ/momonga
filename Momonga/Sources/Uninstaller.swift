@@ -29,6 +29,8 @@ struct Uninstaller: Sendable {
   struct System: Sendable {
     /// Switch away from Momonga's input sources and turn them off. True when none stays on.
     var leaveInputSources: @Sendable () -> Bool
+    /// Whether a new process still sees 小飞鼠 and 小飞鼠听写 turned on; nil without an answer.
+    var listedInputSources: @Sendable () -> (ime: Bool?, palette: Bool?)
     /// Quit the input method and the palette. True when neither still runs.
     var stopProcesses: @Sendable () -> Bool
     var loginItem: LoginItem.System
@@ -95,10 +97,9 @@ struct Uninstaller: Sendable {
     var report = Report()
     func left(_ zh: String, _ en: String) { report.failures.append(L(zh, en)) }
 
-    // macOS 27 refuses an app's write to the input source list (com.apple.inputsources):
-    // TISDisableInputSource returns noErr and the source stays on (VM, 2.0.24 and 2.0.27, 3/3).
-    // Nothing else may turn it off, so this is what macOS keeps, said as such.
-    if !system.leaveInputSources() { report.notes.append(Self.inputSourceNote) }
+    // This process's list of input sources is stale: on macOS 27 it goes on showing 小飞鼠 on
+    // while it has left the input menu (test Mac, 2.0.28). A new process decides, at the end.
+    let leftOn = !system.leaveInputSources()
     if !system.stopProcesses() {
       left("输入法仍在运行，注销并重新登录后会退出。", "The input method is still running. It quits when you log out and back in.")
     }
@@ -124,6 +125,10 @@ struct Uninstaller: Sendable {
       left("这些文件没能删除，可以手动移到废纸篓：\(stuck.joined(separator: "、"))",
            "These could not be deleted. Move them to the Trash yourself: \(stuck.joined(separator: ", "))")
     }
+    // Asked with the app's own binary, so before it goes to the Trash (V2.1-PAL-29).
+    let listed = system.listedInputSources()
+    if listed.ime ?? leftOn { report.notes.append(Self.inputSourceNote) }
+    if listed.palette == true { report.notes.append(Self.paletteSourceNote) }
     do {
       try system.trash(app)
       report.trashedApp = true
@@ -145,9 +150,15 @@ struct Uninstaller: Sendable {
     return (L("小飞鼠已卸载", "Momonga is uninstalled"), report.notes.joined(separator: "\n"))
   }
 
+  /// Only when a new process still sees 小飞鼠 on; otherwise the alert says nothing more.
   static var inputSourceNote: String { L(
-    "macOS 不允许其他应用停用输入法，输入法菜单中可能仍显示小飞鼠，注销并重新登录后会消失。也可在“系统设置”>“键盘”>“文字输入”中点按“编辑…”将其移除。",
-    "macOS doesn’t let apps turn off input methods, so Momonga may stay in the input menu until you log out and back in. You can also remove it in System Settings > Keyboard > Text Input by clicking Edit….") }
+    "macOS 仍把小飞鼠列为输入法。可在“系统设置”>“键盘”>“文字输入”中点按“编辑…”将其移除。",
+    "macOS still lists Momonga as an input method. Remove it in System Settings > Keyboard > Text Input by clicking Edit….") }
+
+  /// 小飞鼠听写 is not in that list, so there is nothing to click; its files are gone.
+  static var paletteSourceNote: String { L(
+    "macOS 仍把小飞鼠听写列为输入法。它的文件已删除，不会再打开。",
+    "macOS still lists “小飞鼠听写” as an input method. Its files are deleted, so it won’t open again.") }
 
   /// Whether Squirrel is installed, under any name, and may still use ~/Library/Rime.
   var squirrelInstalled: Bool { Self.installedSquirrel(home: home, systemLibrary: systemLibrary) != nil }

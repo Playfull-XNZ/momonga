@@ -53,6 +53,36 @@ enum InputMethodProbe {
     await status(binary, argument, limit: limit) == yes
   }
 
+  /// After an uninstall: whether a new process still sees 小飞鼠 and 小飞鼠听写 turned on. This
+  /// process's own list is stale. Nil where the process gave no answer (V2.1-PAL-29).
+  static func listedNow(_ binary: URL? = Bundle.main.executableURL,
+                        limit: TimeInterval = 5) -> (ime: Bool?, palette: Bool?) {
+    let ime = statusNow(binary, argument, limit: limit)
+    let palette = statusNow(binary, paletteArgument, limit: limit)
+    return (ime == yes ? true : ime == 1 ? false : nil,
+            palette == yes ? true : palette == paletteOff || palette == paletteUnlisted ? false : nil)
+  }
+
+  /// Off the main thread only: waits for the process.
+  private static func statusNow(_ binary: URL?, _ argument: String, limit: TimeInterval) -> Int32? {
+    guard let binary else { return nil }
+    let process = Process()
+    process.executableURL = binary
+    process.arguments = [argument]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return nil }
+    let deadline = Date().addingTimeInterval(limit)
+    while process.isRunning && Date() < deadline { usleep(20_000) }
+    if process.isRunning {
+      process.terminate()
+      process.waitUntilExit()
+      return nil
+    }
+    return process.terminationReason == .exit ? process.terminationStatus : nil
+  }
+
   private static func status(_ binary: URL?, _ argument: String, limit: TimeInterval) async -> Int32? {
     guard let binary else { return nil }
     let process = Process()

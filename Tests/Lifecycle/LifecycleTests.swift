@@ -830,6 +830,8 @@ enum UninstallChecks {
   final class Recorder: @unchecked Sendable {
     var calls: [String] = []
     var fail = false
+    /// What a new process sees after the uninstall; nil answers fall back to `leaveInputSources`.
+    var listed: (ime: Bool?, palette: Bool?) = (false, false)
     let login = LoginItemChecks.FakeService()
 
     func system(trashTo trash: URL) -> Uninstaller.System {
@@ -837,6 +839,7 @@ enum UninstallChecks {
       login.applied = true
       return Uninstaller.System(
         leaveInputSources: { self.calls.append("sources"); return !self.fail },
+        listedInputSources: { self.calls.append("listed"); return self.listed },
         stopProcesses: { self.calls.append("stop"); return !self.fail },
         loginItem: LoginItem.System(
           status: { self.login.status },
@@ -939,7 +942,9 @@ enum UninstallChecks {
       // The whole typing folder goes to the Trash before the app.
       precondition(recorder.calls == ["sources", "stop", "login", "keychain",
                                       "defaults app.momonga.studio,app.momonga.inputmethod.Momonga,app.momonga.inputmethod.DictationPalette"]
-                   + (rime == .everything ? ["trash"] : []) + ["trash"], "\(name): \(recorder.calls)")
+                   + (rime == .everything ? ["trash"] : []) + ["listed", "trash"], "\(name): \(recorder.calls)")
+      // V2.1-PAL-29: a new process sees both gone, so the alert is the plain one.
+      precondition(report.notes.isEmpty && Uninstaller.alert(report) == nil, "\(name): \(report.notes)")
       precondition(recorder.login.status == .off && recorder.login.applied == nil)
       precondition(exists(install.trash.appendingPathComponent("小飞鼠.app")) && !exists(install.app))
       for path in owned where !(rime == .keep && path.hasPrefix("home/Library/Rime/")) {
@@ -1012,15 +1017,32 @@ enum UninstallChecks {
     if locked { try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: caches.path) }
     let report = install.uninstaller(recorder).run(rime: .ownFiles)
     if locked { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: caches.path) }
-    precondition(recorder.calls.count == 6 && !report.trashedApp)
+    precondition(recorder.calls.count == 7 && !report.trashedApp)
     precondition(report.failures.count == (locked ? 5 : 4), "\(report.failures)")
     precondition(Set(report.failures).count == report.failures.count)
     precondition(report.failures.last!.contains("Trash"))
-    // V2.1-PAL-22: input sources macOS keeps on are a note, not a failure of ours.
-    precondition(report.notes == [Uninstaller.inputSourceNote] && !report.failures.contains { $0.contains("turned off") || $0.contains("turn off") })
-    precondition(Uninstaller.inputSourceNote.contains("macOS doesn’t let apps turn off input methods"))
+    // V2.1-PAL-29: this process said the sources stay on, but a new process sees them gone: no note.
+    precondition(report.notes.isEmpty && !report.failures.contains { $0.contains("turned off") || $0.contains("turn off") })
+    // V2.1-PAL-22, V2.1-PAL-29: what a new process still sees is a note, not a failure, and only
+    // 小飞鼠's note names the Edit… list.
+    let cases: [((ime: Bool?, palette: Bool?), [String])] = [
+                            ((true, false), [Uninstaller.inputSourceNote]),
+                            ((true, true), [Uninstaller.inputSourceNote, Uninstaller.paletteSourceNote]),
+                            ((false, true), [Uninstaller.paletteSourceNote]),
+                            ((nil, nil), [Uninstaller.inputSourceNote])]
+    for (index, (listed, notes)) in cases.enumerated() {
+      let again = try Install.make(root.appendingPathComponent("listed-\(index)"), palette: true,
+                                   legacyAgent: LoginItemChecks.legacyAgent()).0
+      let probe = Recorder()
+      probe.fail = listed.ime == nil
+      probe.listed = listed
+      let seen = again.uninstaller(probe).run(rime: .ownFiles)
+      precondition(seen.notes == notes, "\(listed): \(seen.notes)")
+    }
+    precondition(Uninstaller.inputSourceNote.contains("Edit…") && !Uninstaller.paletteSourceNote.contains("Edit…"))
+    precondition(!Uninstaller.inputSourceNote.contains("log out") && !Uninstaller.paletteSourceNote.contains("log out"))
     let both = Uninstaller.alert(report)
-    precondition(both?.title == "Momonga is uninstalled, but a few items are left" && both!.text.hasSuffix(Uninstaller.inputSourceNote))
+    precondition(both?.title == "Momonga is uninstalled, but a few items are left" && both!.text == report.failures.joined(separator: "\n"))
     let noteOnly = Uninstaller.alert(Uninstaller.Report(notes: [Uninstaller.inputSourceNote], trashedApp: true))
     precondition(noteOnly?.title == "Momonga is uninstalled" && noteOnly?.text == Uninstaller.inputSourceNote)
     precondition(Uninstaller.alert(Uninstaller.Report(trashedApp: true)) == nil)
