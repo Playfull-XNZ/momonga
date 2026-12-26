@@ -337,16 +337,18 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     coordinator.prepareForTermination()
     QwenLocalModelManager.shared.cancelInstall()
     QwenMLXWorkerManager.shared.unloadSynchronously()
+    // Nothing may write the developer log into the folder the uninstall removes (V2.1-PAL-22).
+    DeveloperArchive.shared.stopForUninstall()
     return nil
   }
 
   private func finishUninstall(_ report: Uninstaller.Report) {
-    if !report.failures.isEmpty {
-      let alert = NSAlert()
-      alert.messageText = L("小飞鼠已卸载，还有几项没能删除", "Momonga is uninstalled, but a few items are left")
-      alert.informativeText = report.failures.joined(separator: "\n")
-      alert.addButton(withTitle: L("退出", "Quit"))
-      alert.runModal()
+    if let alert = Uninstaller.alert(report) {
+      let panel = NSAlert()
+      panel.messageText = alert.title
+      panel.informativeText = alert.text
+      panel.addButton(withTitle: L("退出", "Quit"))
+      panel.runModal()
     }
     // The uninstall confirmation sheet is still open.
     AppQuit.now()

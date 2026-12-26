@@ -67,6 +67,13 @@ final class DeveloperArchive: @unchecked Sendable {
     queue.async { self.pruneLogs(now: Date()) }
   }
 
+  /// Before an uninstall removes the folder: stop writing, without changing the saved switches,
+  /// and let queued writes finish, so nothing creates the folder again (V2.1-PAL-22).
+  func stopForUninstall() {
+    on.withLock { $0 = Switches() }
+    queue.sync {}
+  }
+
   /// The notice's buttons and the two switches.
   func set(_ next: Switches) {
     guard edition == .developer else { return }

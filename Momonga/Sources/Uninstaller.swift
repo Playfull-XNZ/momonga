@@ -21,6 +21,8 @@ struct Uninstaller: Sendable {
   struct Report: Equatable, Sendable {
     /// One line per thing that is left, each saying what to do about it.
     var failures: [String] = []
+    /// What macOS keeps by its own rules, not a failure of the uninstall (V2.1-PAL-22).
+    var notes: [String] = []
     var trashedApp = false
   }
 
@@ -93,10 +95,10 @@ struct Uninstaller: Sendable {
     var report = Report()
     func left(_ zh: String, _ en: String) { report.failures.append(L(zh, en)) }
 
-    if !system.leaveInputSources() {
-      left("小飞鼠输入法没能停用，注销并重新登录后它会消失。",
-           "The Momonga input method could not be turned off. It disappears after you log out and back in.")
-    }
+    // macOS 27 refuses an app's write to the input source list (com.apple.inputsources):
+    // TISDisableInputSource returns noErr and the source stays on (VM, 2.0.24 and 2.0.27, 3/3).
+    // Nothing else may turn it off, so this is what macOS keeps, said as such.
+    if !system.leaveInputSources() { report.notes.append(Self.inputSourceNote) }
     if !system.stopProcesses() {
       left("输入法仍在运行，注销并重新登录后会退出。", "The input method is still running. It quits when you log out and back in.")
     }
@@ -131,6 +133,21 @@ struct Uninstaller: Sendable {
     }
     return report
   }
+
+  /// The alert after an uninstall: failures say what is left; a note alone is not presented as a
+  /// failure. Nil when there is nothing to say.
+  static func alert(_ report: Report) -> (title: String, text: String)? {
+    if !report.failures.isEmpty {
+      return (L("小飞鼠已卸载，还有几项没能删除", "Momonga is uninstalled, but a few items are left"),
+              (report.failures + report.notes).joined(separator: "\n"))
+    }
+    guard !report.notes.isEmpty else { return nil }
+    return (L("小飞鼠已卸载", "Momonga is uninstalled"), report.notes.joined(separator: "\n"))
+  }
+
+  static let inputSourceNote = L(
+    "macOS 不允许其他应用停用输入法，输入法菜单中可能仍显示小飞鼠，注销并重新登录后会消失。也可在“系统设置”>“键盘”>“文字输入”中点按“编辑…”将其移除。",
+    "macOS doesn’t let apps turn off input methods, so Momonga may stay in the input menu until you log out and back in. You can also remove it in System Settings > Keyboard > Text Input by clicking Edit….")
 
   /// Whether Squirrel is installed, under any name, and may still use ~/Library/Rime.
   var squirrelInstalled: Bool { Self.installedSquirrel(home: home, systemLibrary: systemLibrary) != nil }

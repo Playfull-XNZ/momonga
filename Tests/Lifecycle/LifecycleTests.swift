@@ -1013,9 +1013,17 @@ enum UninstallChecks {
     let report = install.uninstaller(recorder).run(rime: .ownFiles)
     if locked { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: caches.path) }
     precondition(recorder.calls.count == 6 && !report.trashedApp)
-    precondition(report.failures.count == (locked ? 6 : 5), "\(report.failures)")
+    precondition(report.failures.count == (locked ? 5 : 4), "\(report.failures)")
     precondition(Set(report.failures).count == report.failures.count)
-    precondition(report.failures.last!.contains("Trash") && report.failures.contains { $0.contains("log out") })
+    precondition(report.failures.last!.contains("Trash"))
+    // V2.1-PAL-22: input sources macOS keeps on are a note, not a failure of ours.
+    precondition(report.notes == [Uninstaller.inputSourceNote] && !report.failures.contains { $0.contains("turned off") || $0.contains("turn off") })
+    precondition(Uninstaller.inputSourceNote.contains("macOS doesn’t let apps turn off input methods"))
+    let both = Uninstaller.alert(report)
+    precondition(both?.title == "Momonga is uninstalled, but a few items are left" && both!.text.hasSuffix(Uninstaller.inputSourceNote))
+    let noteOnly = Uninstaller.alert(Uninstaller.Report(notes: [Uninstaller.inputSourceNote], trashedApp: true))
+    precondition(noteOnly?.title == "Momonga is uninstalled" && noteOnly?.text == Uninstaller.inputSourceNote)
+    precondition(Uninstaller.alert(Uninstaller.Report(trashedApp: true)) == nil)
     if locked {
       precondition(report.failures.contains { $0.contains("~/Library/Caches/app.momonga.studio") })
     }

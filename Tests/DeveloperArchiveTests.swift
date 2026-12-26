@@ -30,6 +30,7 @@ enum DeveloperArchiveTests {
     try await cursorContextNeverReturns(home)
     try await brokenDiskChangesNothing(home)
     try logStaysQuietWhenOff(home)
+    try uninstallLeavesNoFolder(home)
     try nonFiniteNumbers(home)
     try await exporting(home)
     print("Developer edition: public edition silent, notice, every outcome, secure input, crash, keys, deletion, disk failures and export passed")
@@ -349,6 +350,19 @@ enum DeveloperArchiveTests {
     archive.queue.sync {}
     precondition(records(archive).isEmpty && files(under: archive.logs).isEmpty)
     precondition(archive.summary().dictations == 0)
+  }
+
+  /// V2.1-PAL-22: VM, 2.0.27: an empty Developer/Logs came back after the uninstall 3/3. The app's
+  /// log is the only writer that recreates the folder; the uninstall stops it first.
+  private static func uninstallLeavesNoFolder(_ home: URL) throws {
+    let archive = fresh(home, "uninstall")
+    archive.log("test", "before")
+    archive.stopForUninstall()
+    try FileManager.default.removeItem(at: archive.root)
+    archive.log("test", "after")
+    archive.queue.sync {}
+    precondition(!FileManager.default.fileExists(atPath: archive.root.path), "The log recreated the removed folder")
+    precondition(archive.edition == .developer)
   }
 
   /// V2-W21-9: a read-only folder doesn't disturb dictation, and is reported once.
