@@ -98,9 +98,18 @@ extension SquirrelDictationBridge {
         precondition(switches == 0)
       }
       let web = host == "com.apple.Safari"
-      precondition(frameCounts.values == [frames.count, web ? 2 * frames.count : 0, 0, 0, 0, 0, 0, 0])
-      precondition(repeatCounts.values == [0, web ? repeated.count : 0, 0, 0, 0, 0, 0, 0])
-      precondition(commitCounts.values == [0, 2 * commit.count, commit.count, 0, 0, 0, commit.count, web ? commit.count : 0])
+      // V2.1-PAL-28: the first live text of each dictation notes a selection first (one selected
+      // and one marked range read, nothing written), so a cancel can put it back.
+      let budgets = [
+        ("frame", frameCounts.values, [frames.count, (web ? 2 * frames.count : 0) + commit.count, commit.count, 0, 0, 0, 0, 0]),
+        ("refresh", repeatCounts.values, [0, web ? repeated.count : 0, 0, 0, 0, 0, 0, 0]),
+        ("commit", commitCounts.values, [0, 2 * commit.count, commit.count, 0, 0, 0, commit.count, web ? commit.count : 0]),
+      ]
+      for (name, measured, budget) in budgets where measured != budget {
+        // -Osize drops precondition messages: say which budget failed before trapping.
+        print("\(host) \(name) calls \(measured), budget \(budget)")
+        preconditionFailure()
+      }
       print("\(host) preview \(summary(frames)) calls/frame \(counts(frameCounts.values, frames.count))")
       print("\(host) refresh \(summary(repeated)) calls/frame \(counts(repeatCounts.values, repeated.count))")
       print("\(host) commit->insert \(summary(commit)) calls/commit \(counts(commitCounts.values, commit.count))")
