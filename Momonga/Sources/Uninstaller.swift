@@ -99,7 +99,7 @@ struct Uninstaller: Sendable {
 
     // This process's list of input sources is stale: on macOS 27 it goes on showing 小飞鼠 on
     // while it has left the input menu (test Mac, 2.0.28). A new process decides, at the end.
-    let leftOn = !system.leaveInputSources()
+    _ = system.leaveInputSources()
     if !system.stopProcesses() {
       left("输入法仍在运行，注销并重新登录后会退出。", "The input method is still running. It quits when you log out and back in.")
     }
@@ -127,7 +127,8 @@ struct Uninstaller: Sendable {
     }
     // Asked with the app's own binary, so before it goes to the Trash (V2.1-PAL-29).
     let listed = system.listedInputSources()
-    if listed.ime ?? leftOn { report.notes.append(Self.inputSourceNote) }
+    // Without an answer there is no note: this process's own view is the stale one (V2.1-PAL-33).
+    if listed.ime == true { report.notes.append(Self.inputSourceNote) }
     if listed.palette == true { report.notes.append(Self.paletteSourceNote) }
     do {
       try system.trash(app)

@@ -1031,7 +1031,9 @@ enum UninstallChecks {
                             ((true, false), [Uninstaller.inputSourceNote]),
                             ((true, true), [Uninstaller.inputSourceNote, Uninstaller.paletteSourceNote]),
                             ((false, true), [Uninstaller.paletteSourceNote]),
-                            ((nil, nil), [Uninstaller.inputSourceNote])]
+                            // V2.1-PAL-33: no answer from the new process, while this process
+                            // says the sources stay on: no note.
+                            ((nil, nil), [])]
     for (index, (listed, notes)) in cases.enumerated() {
       let again = try Install.make(root.appendingPathComponent("listed-\(index)"), palette: true,
                                    legacyAgent: LoginItemChecks.legacyAgent()).0
