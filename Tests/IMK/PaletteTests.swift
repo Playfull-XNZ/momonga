@@ -157,9 +157,10 @@ private final class Fixture {
     selection()
     cancelOverSelection()
     otherInput()
+    refusedRead()
     print("Palette sessions passed: ownership, UTF-16 drafts, loss, reentry, verified single delivery, "
           + "secure input, lock screen, focus, no field, latest activation, the activation wait, "
-          + "live text taken back, save panels, selections and other input")
+          + "live text taken back, save panels, selections, other input and refused reads")
   }
 
   static func delivery() {
@@ -341,6 +342,45 @@ private final class Fixture {
       f.cause = nil
       let restored = f.send(f.request(.restore))
       precondition((c == .unconfirmed) == (restored.reason == "draft_left"), "\(c): \(restored)")
+    }
+  }
+
+  /// V2.1-PAL-35: TextEdit after a key typed with the held dictation key (VM 2.0.30-2.0.32): it
+  /// refuses to read our mark back, answers 0+0 for the mark after our removal and a caret one too
+  /// far. The mark proves the removal unless the caret is where kept text would leave it; no
+  /// answer, secure input or an allowed read keep the old rule.
+  static func refusedRead() {
+    enum After: CaseIterable { case skewedCaret, keptCaret, noAnswer, secure, readable }
+    for c in After.allCases {
+      let f = Fixture()
+      let e = f.editor
+      f.prepare()
+      precondition(f.send(f.request(.preview, "测试")).ok)
+      let start = 3
+      e.readable = c == .readable
+      e.onWrite = { [weak e] in
+        guard let e, e.previews.last == "" else { return }
+        switch c {
+        case .noAnswer:
+          e.mark = noMark
+          e.caret = noMark
+        case .keptCaret:
+          e.mark = NSRange(location: start, length: 0)
+          e.caret = NSRange(location: start + 2, length: 0)
+        default:
+          e.mark = NSRange(location: start, length: 0)
+          e.caret = NSRange(location: start + 1, length: 0)
+        }
+      }
+      if c == .secure { f.unsafe = "secure_input" }
+      let restored = f.send(f.request(.restore))
+      f.unsafe = nil
+      precondition(e.previews == ["测试", ""], "\(c): \(e.previews)")
+      if c == .skewedCaret {
+        precondition(restored.ok && restored.reason == "draft_cleared", "\(c): \(restored)")
+      } else {
+        precondition(!restored.ok && restored.reason == "draft_left", "\(c): \(restored)")
+      }
     }
   }
 

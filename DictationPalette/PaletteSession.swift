@@ -269,8 +269,20 @@ final class PaletteSession {
           // A selection that couldn't be read can't be put back: the field is not as it was.
           removed = !secure && (after.location == NSNotFound || after.length == 0) && selection == NSRange(location: b.start, length: 0)
             && b.selectedAtStart == 0
+          // V2.1-PAL-35: TextEdit refuses the read and answers a caret one too far (1+0 in an empty
+          // field, VM 2.0.30-2.0.32, 20 of 20 with no live text left). With the read refused, our
+          // mark exactly at our span before the removal and an empty mark at its start right after
+          // it prove the removal, unless the caret sits where a field that kept our text would put
+          // it. No answer at all (none) proves nothing: TextEdit kept the text then (p229, p230).
+          var byMark = false
+          if !removed, read == nil, !secure, b.selectedAtStart == 0, after == NSRange(location: b.start, length: 0),
+             selection.location != NSNotFound, selection.location != NSMaxRange(span) {
+            removed = true
+            byMark = true
+          }
           log("live text \(b.draft.utf16.count) at \(b.start) taken back: \(removed ? "removed" : "not confirmed"), "
               + "mark \(Self.position(after)), selection \(Self.position(selection))"
+              + (byMark ? ", read refused, confirmed by the mark" : "")
               + (b.selectedAtStart > 0 ? ", replaced selection unreadable" : "") + (secure ? ", secure input" : ""))
         }
       }
