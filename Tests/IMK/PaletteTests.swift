@@ -33,8 +33,21 @@ private final class Editor: PaletteEditor {
     return matched
   }
 
-  private func replace(_ text: String, marked: Bool) {
-    let target = mark.location == NSNotFound ? selection : mark
+  /// TextEdit with a selection and no named range: the first mark goes after the selection
+  /// instead of over it (VM, 2.0.27, G5 5/5).
+  var appendsOverSelection = false
+  var named: [NSRange?] = []
+
+  func text(at range: NSRange) -> String? {
+    guard readable, range.location >= 0, NSMaxRange(range) <= document.length else { return nil }
+    return document.substring(with: range)
+  }
+
+  private func replace(_ text: String, marked: Bool, replacing range: NSRange? = nil) {
+    var target = range ?? (mark.location == NSNotFound ? selection : mark)
+    if range == nil, mark.location == NSNotFound, appendsOverSelection, selection.length > 0 {
+      target = NSRange(location: NSMaxRange(selection), length: 0)
+    }
     document.replaceCharacters(in: target, with: text)
     let span = NSRange(location: target.location, length: text.utf16.count)
     mark = marked && !text.isEmpty ? span : noMark
@@ -42,14 +55,16 @@ private final class Editor: PaletteEditor {
     onWrite?()
   }
 
-  func preview(_ text: String) {
+  func preview(_ text: String, replacing range: NSRange?) {
     previews.append(text)
-    if !dropPreview { replace(text, marked: true) }
+    named.append(range)
+    if !dropPreview { replace(text, marked: true, replacing: range) }
   }
 
-  func insert(_ text: String) {
+  func insert(_ text: String, replacing range: NSRange?) {
     inserts.append(text)
-    if !dropInsert { replace(text, marked: false) }
+    named.append(range)
+    if !dropInsert { replace(text, marked: false, replacing: range) }
   }
 }
 
@@ -69,6 +84,7 @@ private final class Fixture {
     self.host = host
     session.activate(editor)
     session.onLoss = { [weak self] in self?.lost.append($0) }
+    session.secureInput = { [weak self] in self?.unsafe == "secure_input" }
   }
 
   func request(_ operation: IMKRequest.Operation, _ text: String = "") -> IMKRequest {
@@ -136,6 +152,7 @@ private final class Fixture {
     takenBack()
     savePanel()
     selection()
+    cancelOverSelection()
     print("Palette sessions passed: ownership, UTF-16 drafts, loss, reentry, verified single delivery, "
           + "secure input, lock screen, focus, no field, latest activation, the activation wait, "
           + "live text taken back, save panels and selections")
@@ -610,20 +627,76 @@ private final class Fixture {
   // address bar, G5) with the neutral card. The palette now replaces it the same way and
   // verifies the result the same way.
   static func selection() {
-    for live in [true, false] {
+    // V2.1-PAL-20: VM, 2.0.27, G5 TextEdit 5/5: 「selected-text-here今天」. The first write left the
+    // range to the field, and TextEdit put the mark after the selection. It now names the selection;
+    // later writes replace the mark as before.
+    for (live, appends) in [(true, false), (false, false), (true, true), (false, true)] {
       let f = Fixture()
+      f.editor.appendsOverSelection = appends
       f.editor.selection = NSRange(location: 0, length: 3)  // "前📝" selected
       f.prepare(live: live)
-      if live { precondition(f.send(f.request(.preview, "草稿")).ok) }
+      if live {
+        precondition(f.send(f.request(.preview, "草稿")).ok)
+        precondition(f.send(f.request(.preview, "草稿二")).ok)
+      }
       precondition(f.commit() && f.editor.inserts == [finalText])
       precondition(f.editor.document as String == finalText + "后", "\(f.editor.document)")
+      precondition(f.editor.named.first == NSRange(location: 0, length: 3), "\(f.editor.named)")
+      precondition(f.editor.named.dropFirst().allSatisfy { $0 == nil }, "\(f.editor.named)")
     }
+    // Without a selection nothing is named.
+    let caret = Fixture()
+    caret.editor.appendsOverSelection = true
+    caret.prepare()
+    precondition(caret.send(caret.request(.preview, "草稿")).ok && caret.commit())
+    precondition(caret.editor.named.allSatisfy { $0 == nil })
     // A selection changed by the person before anything was written is not the dictation's.
     let g = Fixture()
     g.editor.selection = NSRange(location: 0, length: 3)
     g.prepare(live: false)
     g.editor.selection = NSRange(location: 0, length: 1)
     precondition(!g.commit() && g.editor.inserts.isEmpty)
+  }
+
+  // V2.1-PAL-21: VM, 2.0.27, Esc over a selection in Safari 5/5: the live text was taken back and
+  // the selected text was gone. The palette keeps the selection in memory and puts it back where
+  // it can verify the result; otherwise the restore says the field may not be as it was.
+  static func cancelOverSelection() {
+    for lose in [false, true] {
+      let f = Fixture()
+      f.editor.selection = NSRange(location: 0, length: 3)  // "前📝" selected
+      f.prepare()
+      precondition(f.send(f.request(.preview, "草稿")).ok && f.editor.document as String == "草稿后")
+      if lose { f.session.deactivate(f.editor) }  // the field went away instead of Esc
+      let restored = f.send(f.request(.restore))
+      precondition(restored.ok && restored.reason == "draft_cleared", "\(restored)")
+      precondition(f.editor.document as String == "前📝后" && f.editor.mark == noMark, "\(f.editor.document)")
+    }
+    // Secure input: no text is written, so the live text stays and the restore says so.
+    let g = Fixture()
+    g.editor.selection = NSRange(location: 0, length: 3)
+    g.prepare()
+    precondition(g.send(g.request(.preview, "草稿")).ok)
+    g.unsafe = "secure_input"
+    let secure = g.send(g.request(.restore))
+    precondition(!secure.ok && secure.reason == "draft_left" && g.editor.document as String == "草稿后", "\(secure)")
+    // A selection that couldn't be read at prepare can't be put back.
+    let h = Fixture()
+    h.editor.selection = NSRange(location: 0, length: 3)
+    h.editor.readable = false
+    h.prepare()
+    h.editor.readable = true
+    precondition(h.send(h.request(.preview, "草稿")).ok)
+    let unreadable = h.send(h.request(.restore))
+    precondition(!unreadable.ok && unreadable.reason == "draft_left", "\(unreadable)")
+    // The field put back something else: not confirmed, left.
+    let k = Fixture()
+    k.editor.selection = NSRange(location: 0, length: 3)
+    k.prepare()
+    precondition(k.send(k.request(.preview, "草稿")).ok)
+    k.editor.dropInsert = true
+    let dropped = k.send(k.request(.restore))
+    precondition(!dropped.ok && dropped.reason == "draft_left", "\(dropped)")
   }
 
   // V2.1-PAL-4: focus moved to another app between activation and insert, and the text landed

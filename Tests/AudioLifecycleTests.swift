@@ -812,6 +812,52 @@ enum AudioLifecycleTests {
     precondition(DictationCoordinator.secureInputMessage(liveTextShown: false)
                  == L("当前位于密码框等受保护区域，已停止听写。离开后再试。", "Dictation stopped in a password or other secure field. Leave it and try again."))
 
+    // V2.1-PAL-21: Esc after live text. The palette says whether the field is back as it was; only
+    // its draft_left shows a card. The ordinary path's answer shows nothing, as before.
+    for (answer, card) in [(IMKReply.failure("draft_left", detail: "palette_draft_left"), true),
+                           (IMKReply(reason: "draft_cleared"), false), (IMKReply(), false)] {
+      let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: home) }
+      var restores = 0
+      let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                       testBridge: IMKBridgeClient(testExchange: { request in
+                                         if request.operation == .restore { restores += 1; return answer }
+                                         return IMKReply()
+                                       }))
+      owner.settings.soundFeedbackEnabled = false
+      let (vm, _) = owner.testBeginPreview(nil, inline: true)
+      let prep = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+      owner.preparedContext = prep
+      owner.liveTextShown = true
+      owner.isRecording = true
+      owner.cancelActiveSession()
+      for _ in 0..<200 where restores == 0 || (card && vm.state.fallbackTitle == nil) {
+        try? await Task.sleep(for: .milliseconds(5))
+      }
+      try? await Task.sleep(for: .milliseconds(20))
+      precondition(restores == 1, "restores \(restores)")
+      precondition((vm.state.fallbackTitle == L("听写已取消，请检查输入框", "Dictation cancelled. Check the field.")) == card,
+                   "\(answer): \(vm.state)")
+    }
+    // Without live text, the cancel restores as before and shows nothing.
+    do {
+      let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: home) }
+      var restores = 0
+      let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                       testBridge: IMKBridgeClient(testExchange: { request in
+                                         if request.operation == .restore { restores += 1; return .failure("draft_left") }
+                                         return IMKReply()
+                                       }))
+      owner.settings.soundFeedbackEnabled = false
+      let (vm, _) = owner.testBeginPreview(nil, inline: true)
+      owner.preparedContext = IMKPrepareResult.fixture(ok: true, previous: nil, deferred: false)
+      owner.isRecording = true
+      owner.cancelActiveSession()
+      for _ in 0..<100 where restores == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+      precondition(restores == 1 && vm.state.fallbackTitle == nil, "\(vm.state)")
+    }
+
     // V2.1-PAL-16: not running and no socket: wake before the first prepare instead of spending
     // its 600 ms connect budget on a socket nobody creates.
     precondition(C.wakesFirst(socketPresent: false, running: false))
@@ -2308,5 +2354,12 @@ enum AudioLifecycleTests {
         precondition(replay.text == result.text && replay.serverAudioDurationMs == result.serverAudioDurationMs)
       }
     }
+  }
+}
+
+private extension HUDVisualState {
+  var fallbackTitle: String? {
+    if case .fallback(_, _, let title, _, _, _, _) = self { return title }
+    return nil
   }
 }

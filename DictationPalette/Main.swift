@@ -50,12 +50,16 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
     guard let value = target?.attributedSubstring(from: range) else { return false }
     return value.length == range.length && value.string == text
   }
-  func preview(_ text: String) {
-    target?.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0),
-                          replacementRange: Self.missing)
+  func text(at range: NSRange) -> String? {
+    guard let value = target?.attributedSubstring(from: range), value.length == range.length else { return nil }
+    return value.string
   }
-  func insert(_ text: String) {
-    target?.insertText(text, replacementRange: Self.missing)
+  func preview(_ text: String, replacing range: NSRange?) {
+    target?.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0),
+                          replacementRange: range ?? Self.missing)
+  }
+  func insert(_ text: String, replacing range: NSRange?) {
+    target?.insertText(text, replacementRange: range ?? Self.missing)
   }
 
   static func source() -> String? {
@@ -66,6 +70,7 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
 
   static func serve() throws -> DispatchSourceRead {
     session.log = { line in DeveloperLog.log("palette", line) }
+    session.secureInput = { IsSecureEventInputEnabled() }
     session.onLoss = { id in
       let token = id.lossToken
       DispatchQueue.global(qos: .userInitiated).async {

@@ -14,10 +14,15 @@ private final class AppKitEditor: PaletteEditor {
     let value = field.attributedSubstring(forProposedRange: range, actualRange: &actual)
     return actual == range && value?.string == text
   }
-  func preview(_ text: String) {
-    field.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0), replacementRange: none)
+  func text(at range: NSRange) -> String? {
+    var actual = none
+    let value = field.attributedSubstring(forProposedRange: range, actualRange: &actual)
+    return actual == range ? value?.string : nil
   }
-  func insert(_ text: String) { field.insertText(text, replacementRange: none) }
+  func preview(_ text: String, replacing range: NSRange?) {
+    field.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range ?? none)
+  }
+  func insert(_ text: String, replacing range: NSRange?) { field.insertText(text, replacementRange: range ?? none) }
 }
 
 @main enum PaletteAppKit {
@@ -36,7 +41,7 @@ private final class AppKitEditor: PaletteEditor {
       let req = IMKRequest(operation: op, session: id, pid: 101, bundle: editor.bundle, switchNow: live,
                            text: text, paletteSource: "com.apple.keylayout.ABC")
       var reply: IMKReply?
-      session.handle(req, current: { nil }) { precondition(reply == nil); reply = $0 }
+      session.dispatch(req, secure: false, current: { _, _ in nil }) { precondition(reply == nil); reply = $0 }
       let deadline = Date().addingTimeInterval(2)
       while reply == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
       guard let reply else { fatalError("Missing AppKit reply") }
@@ -90,6 +95,12 @@ private final class AppKitEditor: PaletteEditor {
       if live { precondition(send(.preview, "今天").ok && field.string == "今天" + suffix) }
       precondition(send(.commit, final).reason == "inserted" && field.string == final + suffix, field.string)
     }
-    print("Palette: NSTextView loses the live text with the palette, and a selection is replaced")
+    // V2.1-PAL-21: a cancelled dictation over a selection puts the selected text back.
+    id = UUID()
+    field.string = prefix + suffix
+    field.setSelectedRange(NSRange(location: 0, length: prefix.utf16.count))
+    precondition(send(.prepare).ok && send(.preview, "今天").ok && field.string == "今天" + suffix)
+    precondition(send(.restore).reason == "draft_cleared" && !field.hasMarkedText() && field.string == prefix + suffix, field.string)
+    print("Palette: NSTextView loses the live text with the palette, a selection is replaced and put back on cancel")
   }
 }

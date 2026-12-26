@@ -892,14 +892,33 @@ extension DictationCoordinator {
   /// Esc, quitting or turning dictation off. A lost device keeps its record for the draft it saves.
   func cancelActiveSession(keepingRecord: Bool = false) {
     if isRecordingSessionActive || isProcessing { diagnostics?.record(.voiceCancel) }
-    invalidateSession()
+    // After live text, the palette says whether the field is back as it was (V2.1-PAL-21).
+    let liveText = liveTextShown ? (preparedContext ?? inFlightPrep) : nil
+    invalidateSession(restore: liveText == nil)
     if !keepingRecord { devFinish("cancelled") }
     hud.hide()
+    if let liveText { reportCancelledLiveText(liveText) }
   }
+
+  /// Only the palette answers `draft_left`; the ordinary path's restore answers neither, so it
+  /// shows nothing, as before.
+  private func reportCancelledLiveText(_ prep: IMKPrepareResult) {
+    let token = sessionToken
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let reply = await self.imkBridge.restoreReporting(prep)
+      guard reply.reason == "draft_left", self.sessionToken == token, !self.isRecording, !self.isProcessing else { return }
+      devLog("dictation", "cancelled; live text may be left")
+      self.showFailure(Self.cancelledDraftLeft, title: L("听写已取消，请检查输入框", "Dictation cancelled. Check the field."))
+    }
+  }
+
+  static let cancelledDraftLeft = L("输入框中可能留有部分听写文字，或选中的文字未能恢复。",
+                                    "Some dictated text may remain in the field, or the selected text may not be back.")
 
   // Invalidate ownership before stopping providers. Cancellation and errors
   // must make exactly the same late callbacks inert, regardless of HUD state.
-  func invalidateSession() {
+  func invalidateSession(restore: Bool = true) {
     recordingTape.discard()
     if let id = bubbleRetry {
       bubbleRetry = nil
@@ -927,7 +946,7 @@ extension DictationCoordinator {
     activeASR = nil
     inFlightProcessingASR?.cancel()
     inFlightProcessingASR = nil
-    if let prep = preparedContext ?? inFlightPrep {
+    if restore, let prep = preparedContext ?? inFlightPrep {
       imkBridge.restore(prep)
     }
     preparedContext = nil

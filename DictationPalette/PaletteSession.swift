@@ -6,8 +6,18 @@ protocol PaletteEditor: AnyObject {
   var selection: NSRange { get }
   var mark: NSRange { get }
   func matches(_ text: String, at range: NSRange) -> Bool
-  func preview(_ text: String)
-  func insert(_ text: String)
+  /// The field's text in `range`, or nil when it can't be read.
+  func text(at range: NSRange) -> String?
+  /// `replacing` nil: the field's own choice (its mark, else its selection). TextEdit then puts
+  /// the first mark after a selection instead of over it (VM, 2.0.27, G5 5/5), so the first write
+  /// over a selection names it (V2.1-PAL-20).
+  func preview(_ text: String, replacing range: NSRange?)
+  func insert(_ text: String, replacing range: NSRange?)
+}
+
+extension PaletteEditor {
+  func preview(_ text: String) { preview(text, replacing: nil) }
+  func insert(_ text: String) { insert(text, replacing: nil) }
 }
 
 /// Why the palette may not touch the editor now: secure input, another app in front, another
@@ -37,6 +47,13 @@ final class PaletteSession {
     /// The length of the selection the dictation replaces, as the ordinary path does. Zero once
     /// live text has replaced it.
     var selected: Int
+    /// The selected text the dictation replaces, kept in memory only (never logged) so a cancelled
+    /// dictation can put it back (V2.1-PAL-21). Nil without a selection or when it can't be read.
+    var original: String?
+    /// The range the next write replaces when the field still shows the selection, else nil.
+    var replacing: NSRange? { draft.isEmpty && selected > 0 ? NSRange(location: start, length: selected) : nil }
+    /// The selection's length at prepare, kept after live text replaced it.
+    let selectedAtStart: Int
     /// The editor's bundle when the dictation was bound. Checked again before the insert.
     let bundle: String
     var lastPreview: TimeInterval
@@ -51,6 +68,7 @@ final class PaletteSession {
       self.editor = editor
       self.start = start
       self.selected = selected
+      self.selectedAtStart = selected
       self.bundle = bundle
       lastPreview = request.issued
     }
@@ -88,6 +106,8 @@ final class PaletteSession {
   private var lastPrepare: TimeInterval = 0
   private var activation: UInt64 = 0
   var onLoss: (IMKRequest.PreviewID) -> Void = { _ in }
+  /// Secure input: the palette writes no text then, so a replaced selection is not put back.
+  var secureInput: () -> Bool = { false }
 
   /// The latest activation is the client: a save panel activates twice (the app, then its panel
   /// service). A dictation that has not written anything yet follows it, once the new client
@@ -116,6 +136,7 @@ final class PaletteSession {
         self.log("followed the latest activation: \(editor.bundle), \(Self.describe(position))")
         let next = Binding(b.request, editor, position.location, selected: position.length, bundle: editor.bundle)
         next.lastPreview = b.lastPreview
+        next.original = position.length > 0 ? editor.text(at: position) : nil
         self.binding = next
       }
       return
@@ -167,23 +188,51 @@ final class PaletteSession {
   }
 
   /// Removes this dictation's live text, and only a mark that is verifiably that text, so nothing
-  /// else in any field is touched. It writes no text, so secure input doesn't stop it: a
-  /// password field never holds this mark. Records whether the field shows it gone.
+  /// else in any field is touched. Without a replaced selection it writes no text, so secure input
+  /// doesn't stop it: a password field never holds this mark. Over a selection, the selected text
+  /// is put back in its place (V2.1-PAL-21); that is a write, so not under secure input. Records
+  /// whether the field shows it as it was. The log has positions and lengths only, never text.
   private func takeBack(_ b: Binding) {
     guard !b.draft.isEmpty, !b.submitted else { return }
     let span = NSRange(location: b.start, length: b.draft.utf16.count)
     var removed = false
     if b.writing {
       log("live text: field went away inside a write, left")
-    } else if b.editor.mark == span, b.editor.matches(b.draft, at: span) {
-      b.writing = true
-      b.editor.preview("")
-      b.writing = false
-      let mark = b.editor.mark
-      removed = (mark.location == NSNotFound || mark.length == 0) && b.editor.selection == NSRange(location: b.start, length: 0)
-      log("live text \(b.draft.utf16.count) at \(b.start) taken back: \(removed ? "removed" : "not confirmed"), mark \(Self.position(mark)), selection \(Self.position(b.editor.selection))")
     } else {
-      log("live text \(b.draft.utf16.count): the field no longer holds it as ours, left")
+      let mark = b.editor.mark
+      let ours = mark == span
+      let same = ours && b.editor.matches(b.draft, at: span)
+      if !same {
+        // V2.1-PAL-18/4: which comparison failed, from one trial.
+        log("live text \(b.draft.utf16.count) expected at \(Self.position(span)): the field no longer holds it as ours, left; "
+            + "mark \(Self.position(mark)), selection \(Self.position(b.editor.selection)), "
+            + (ours ? "mark in place but its text differs" : "mark not at the expected span"))
+      } else if let original = b.original, !original.isEmpty {
+        if secureInput() {
+          log("live text \(b.draft.utf16.count) at \(b.start) over a selection of \(original.utf16.count): secure input, left")
+        } else {
+          b.writing = true
+          b.editor.insert(original, replacing: span)
+          b.writing = false
+          let after = b.editor.mark
+          let back = NSRange(location: b.start, length: original.utf16.count)
+          removed = (after.location == NSNotFound || after.length == 0) && b.editor.matches(original, at: back)
+          log("live text \(b.draft.utf16.count) at \(b.start) replaced by the selection of \(original.utf16.count): "
+              + "\(removed ? "put back" : "not confirmed"), mark \(Self.position(after)), selection \(Self.position(b.editor.selection))")
+        }
+      } else {
+        b.writing = true
+        b.editor.preview("")
+        b.writing = false
+        let after = b.editor.mark
+        let selection = b.editor.selection
+        // A selection that couldn't be read can't be put back: the field is not as it was.
+        removed = (after.location == NSNotFound || after.length == 0) && selection == NSRange(location: b.start, length: 0)
+          && b.selectedAtStart == 0
+        log("live text \(b.draft.utf16.count) at \(b.start) taken back: \(removed ? "removed" : "not confirmed"), "
+            + "mark \(Self.position(after)), selection \(Self.position(selection))"
+            + (b.selectedAtStart > 0 ? ", replaced selection unreadable" : ""))
+      }
     }
     b.draft = ""
     accepted[b.request.session]?.draft = removed ? .removed : .left
@@ -296,6 +345,7 @@ final class PaletteSession {
         reply(failure("palette_busy")); return
       }
       let next = Binding(req, editor, position.location, selected: position.length, bundle: bundle)
+      if position.length > 0 { next.original = editor.text(at: position) }
       log("prepare: \(bundle), \(Self.describe(position))")
       accepted[req.session] = Recording(expires: req.issued + 605)
       binding = next
@@ -335,7 +385,7 @@ final class PaletteSession {
     func setPreview(_ text: String) {
       b.writing = true
       defer { b.writing = false }
-      b.editor.preview(text)
+      b.editor.preview(text, replacing: b.replacing)
     }
     guard owns(b, valid: valid) else {
       if binding === b { invalidate() }
@@ -394,7 +444,7 @@ final class PaletteSession {
       }
       b.submitted = true
       b.visible = nil
-      b.editor.insert(req.text)
+      b.editor.insert(req.text, replacing: b.replacing)
       // Dispatch has consumed the only write. Even a disconnect here is
       // ambiguous and cannot authorize another insertion.
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [self] in

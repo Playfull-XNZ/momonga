@@ -128,8 +128,9 @@ enum PaletteEndpointTests {
       let document = (writes.joined() + draft) as NSString
       return NSMaxRange(range) <= document.length && document.substring(with: range) == text
     }
-    func preview(_ text: String) { draft = text }
-    func insert(_ text: String) { draft = ""; writes.append(text) }
+    func text(at range: NSRange) -> String? { nil }
+    func preview(_ text: String, replacing range: NSRange?) { draft = text }
+    func insert(_ text: String, replacing range: NSRange?) { draft = ""; writes.append(text) }
   }
 
   // A new process for each loss sequence keeps the old editor and any
