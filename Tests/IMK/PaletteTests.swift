@@ -628,7 +628,7 @@ private final class Fixture {
       let prepared = f.send(f.request(.prepare))
       precondition(prepared.ok, "Save panel, service last \(serviceLast): \(prepared)")
       precondition(f.send(f.request(.preview, "报告")).ok && f.commit())
-      precondition(panel.inserts == ["", finalText] && document.inserts.isEmpty && document.previews.isEmpty, "\(panel.inserts)")
+      precondition(panel.inserts == [finalText] && document.inserts.isEmpty && document.previews.isEmpty, "\(panel.inserts)")
       precondition(panel.document as String == finalText + "后", "The selected name is replaced: \(panel.document)")
     }
     // Only AppKit's panel service: another app's client stays refused.
@@ -648,7 +648,9 @@ private final class Fixture {
     // V2.1-PAL-20: VM, 2.0.27, G5 TextEdit 5/5: 「selected-text-here今天」. The first write left the
     // range to the field, and TextEdit put the mark after the selection. It now names the selection;
     // later writes replace the mark as before.
-    for (live, appends) in [(true, false), (false, false), (true, true), (false, true)] {
+    // Fields that honour the named range (Safari), and TextEdit's final text without live text
+    // (not measured: the stand-in honours a named insert).
+    for (live, appends) in [(true, false), (false, false), (false, true)] {
       let f = Fixture()
       f.editor.appendsOverSelection = appends
       f.editor.selection = NSRange(location: 0, length: 3)  // "前📝" selected
@@ -657,21 +659,35 @@ private final class Fixture {
         precondition(f.send(f.request(.preview, "草稿")).ok)
         precondition(f.send(f.request(.preview, "草稿二")).ok)
       }
-      // V2.1-PAL-26: the selection is removed through the client first, then the text goes at the caret.
-      precondition(f.commit() && f.editor.inserts == ["", finalText], "\(f.editor.inserts)")
+      precondition(f.commit() && f.editor.inserts == [finalText], "\(f.editor.inserts)")
       precondition(f.editor.document as String == finalText + "后", "\(f.editor.document)")
       precondition(f.editor.named.first == NSRange(location: 0, length: 3), "\(f.editor.named)")
       precondition(f.editor.named.dropFirst().allSatisfy { $0 == nil }, "\(f.editor.named)")
     }
-    // A selection the client doesn't remove: nothing is written over it, and the restore says
-    // the field may not be as it was.
-    let stuck = Fixture()
-    stuck.editor.selection = NSRange(location: 0, length: 3)
-    stuck.prepare()
-    stuck.editor.dropInsert = true
-    precondition(!stuck.send(stuck.request(.preview, "草稿")).ok && stuck.editor.previews.isEmpty)
-    let stuckReply = stuck.send(stuck.request(.restore))
-    precondition(!stuckReply.ok && stuckReply.reason == "draft_left", "\(stuckReply)")
+    // V2.1-PAL-30, open: TextEdit puts the first mark after the selection whatever range is named
+    // (VM, 2.0.28 and 2.0.29). The live text fails its check; only our mark is taken away and the
+    // selected text stays as it was, so the cancel that follows finds the field as it was.
+    let beside = Fixture()
+    beside.editor.appendsOverSelection = true
+    beside.editor.selection = NSRange(location: 0, length: 3)
+    beside.prepare()
+    let shown = beside.send(beside.request(.preview, "草稿"))
+    precondition(!shown.ok && beside.editor.previews == ["草稿", ""], "\(shown) \(beside.editor.previews)")
+    precondition(beside.editor.document as String == "前📝后" && beside.editor.inserts.isEmpty, "\(beside.editor.document)")
+    precondition(beside.session.draftFate(beside.id) == .removed)
+    let besideReply = beside.send(beside.request(.restore))
+    precondition(besideReply.ok && besideReply.reason == "draft_cleared", "\(besideReply)")
+    // The same mark with the selected text changed in front of it is not provably ours: left.
+    let changed = Fixture()
+    changed.editor.appendsOverSelection = true
+    changed.editor.selection = NSRange(location: 0, length: 3)
+    changed.prepare()
+    changed.editor.onWrite = {
+      changed.editor.onWrite = nil
+      changed.editor.document.replaceCharacters(in: NSRange(location: 0, length: 1), with: "改")
+    }
+    precondition(!changed.send(changed.request(.preview, "草稿")).ok)
+    precondition(changed.session.draftFate(changed.id) == .left && changed.editor.document as String == "改📝草稿后")
     // V2.1-PAL-25: VM, 2.0.28, app switch over a TextEdit selection: the first mark landed
     // elsewhere, the loss was never looked at and the card said nothing was inserted. Now the
     // unverified write is judged on loss: draft_left.

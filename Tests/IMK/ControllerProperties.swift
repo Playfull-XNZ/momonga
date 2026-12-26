@@ -36,10 +36,9 @@ final class IMKTextInput: NSObject {
   /// A text view's contents, when set: marks and inserts edit it, reads come from it.
   var document: String?
   /// TextEdit on macOS 27: with a selection, marked text and a plain insert land after it
-  /// whatever range is named. An insert over a named range with no marked text is honoured, the
-  /// assumption the selection removal rests on (V2.1-PAL-26).
+  /// whatever range is named (VM, 2.0.28 and 2.0.29, V2.1-PAL-30).
   var appendsAfterSelection = false
-  var refusesRead = false, ignoresEmptyInsert = false
+  var refusesRead = false
   private func edit(_ value: String, _ target: NSRange) {
     let text = document! as NSString
     document = text.replacingCharacters(in: target, with: value)
@@ -85,13 +84,10 @@ final class IMKTextInput: NSObject {
     let value = text as! String
     inserts.append(value)
     if document != nil {
-      if !(ignoresEmptyInsert && value.isEmpty) {
-        let target = marked.location != NSNotFound ? marked
-          : replacementRange.location != NSNotFound ? replacementRange : selectionTarget()
-        edit(value, target)
-        marked = NSRange(location: NSNotFound, length: 0)
-        selection = NSRange(location: target.location + value.utf16.count, length: 0)
-      }
+      let target = marked.location != NSNotFound ? marked : selectionTarget()
+      edit(value, target)
+      marked = NSRange(location: NSNotFound, length: 0)
+      selection = NSRange(location: target.location + value.utf16.count, length: 0)
       onInsert?(text, replacementRange)
       hook?("insert")
       return
@@ -855,94 +851,84 @@ extension SquirrelInputController {
       windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0), client: nil))
   }
 
-  /// TextEdit with a selection: the selection is removed first, the dictation lands in its place,
-  /// and Esc puts the selected text back, verified (V2.1-PAL-26, V2.1-PAL-28).
+  /// Esc after live text over a selection puts it back, verified, in fields that replace it, and
+  /// in TextEdit, which keeps the selection and writes after it, removes only our mark
+  /// (V2.1-PAL-28, V2.1-PAL-30).
   static func checkDictationSelection() {
-    func field(_ selected: Bool = true) -> (IMKTextInput, SquirrelInputController) {
+    func field(textEdit: Bool, selected: Bool = true) -> (IMKTextInput, SquirrelInputController) {
       let a = IMKTextInput()
       a.document = "abcXYZdef"
       a.selection = NSRange(location: 3, length: selected ? 3 : 0)
-      a.appendsAfterSelection = true
+      a.appendsAfterSelection = textEdit
       a.rect = .init(x: 12, y: 20, width: 1, height: 18)
-      let c = make(a)
-      return (a, c)
+      return (a, make(a))
     }
-    // The live text and the final text replace the selection.
+    // Nothing is written before the live text.
     do {
-      let (a, c) = field()
+      let (a, c) = field(textEdit: false)
       precondition(c.updateDictationMarkedText("你好") { true })
-      precondition(a.document == "abc你好def" && a.marked == NSRange(location: 3, length: 2), "\(a.document!)")
+      precondition(a.inserts.isEmpty && a.document == "abc你好def" && a.marked == NSRange(location: 3, length: 2), "\(a.document!)")
       let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
       precondition(result == .sent(.selection(start: 3)) && a.document == "abc终稿def", "\(a.document!) \(result)")
-      precondition(a.inserts == ["", "终稿"] && !c.takeDictationSelectionLeft())
+      precondition(c.clearDictationMarkedText() && !c.takeDictationSelectionLeft())
     }
-    // Without live text, too.
+    // V2.1-PAL-30, open: TextEdit writes after the selection, as in 2.0.28.
     do {
-      let (a, c) = field()
-      let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
-      precondition(result == .sent(.selection(start: 3)) && a.document == "abc终稿def", "\(a.document!) \(result)")
-    }
-    // No selection: nothing removed.
-    do {
-      let (a, c) = field(false)
+      let (a, c) = field(textEdit: true)
       precondition(c.updateDictationMarkedText("你好") { true })
-      precondition(a.document == "abc你好XYZdef" && a.inserts.isEmpty)
+      precondition(a.inserts.isEmpty && a.document == "abcXYZ你好def" && a.marked == NSRange(location: 6, length: 2), "\(a.document!)")
+      _ = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
+      precondition(a.document == "abcXYZ终稿def" && !c.takeDictationSelectionLeft(), "\(a.document!)")
+    }
+    // No selection: nothing kept, nothing reported.
+    do {
+      let (a, c) = field(textEdit: true, selected: false)
+      precondition(c.updateDictationMarkedText("你好") { true })
       precondition(c.clearDictationMarkedText() && a.document == "abcXYZdef" && !c.takeDictationSelectionLeft())
     }
-    // Esc puts the selected text back, verified.
-    do {
-      let (a, c) = field()
-      precondition(c.updateDictationMarkedText("你好") { true } && c.updateDictationMarkedText("你好呀") { true })
-      precondition(c.clearDictationMarkedText())
-      precondition(a.document == "abcXYZdef" && a.marked.location == NSNotFound, "\(a.document!)")
-      precondition(!c.takeDictationSelectionLeft())
-    }
-    // Put back but not readable: the app is told it may be gone, once.
-    do {
-      let (a, c) = field()
-      precondition(c.updateDictationMarkedText("你好") { true })
-      a.refusesRead = true
-      precondition(c.clearDictationMarkedText() && a.document == "abcXYZdef")
-      precondition(c.takeDictationSelectionLeft() && !c.takeDictationSelectionLeft())
-    }
-    // The mark is not where ours was: only our mark is cleared, and the app is told.
-    do {
-      let (a, c) = field()
-      precondition(c.updateDictationMarkedText("你好") { true })
-      a.marked = NSRange(location: 4, length: 2)
-      precondition(c.clearDictationMarkedText() && !a.document!.contains("XYZ"))
-      precondition(c.takeDictationSelectionLeft())
-    }
-    // The selected text cannot be read: removed and replaced, but Esc cannot bring it back.
-    do {
-      let (a, c) = field()
-      a.refusesRead = true
-      precondition(c.updateDictationMarkedText("你好") { true } && a.document == "abc你好def")
-      precondition(c.clearDictationMarkedText() && a.document == "abcdef" && c.takeDictationSelectionLeft())
-    }
-    // The field keeps the selection: no live text is written over or after it.
-    do {
-      let (a, c) = field()
-      a.ignoresEmptyInsert = true
-      precondition(!c.updateDictationMarkedText("你好") { true })
-      precondition(a.document == "abcXYZdef" && a.marks.isEmpty && c.takeDictationSelectionLeft())
-      let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
-      precondition(result == .notEditable && a.document == "abcXYZdef", "\(result)")
-    }
-    // Under secure input nothing is written back: our mark goes, and the app is told.
-    do {
-      let (a, c) = field()
-      precondition(c.updateDictationMarkedText("你好") { true })
-      IMKTestEnvironment.secure = true
-      defer { IMKTestEnvironment.secure = false }
-      precondition(c.clearDictationMarkedText() && a.document == "abcdef" && c.takeDictationSelectionLeft())
-    }
-    // A commit after live text forgets the selection: nothing is reported or put back.
-    do {
-      let (a, c) = field()
-      precondition(c.updateDictationMarkedText("你好") { true })
-      _ = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
-      precondition(c.clearDictationMarkedText() && a.document == "abc终稿def" && !c.takeDictationSelectionLeft())
+    for textEdit in [false, true] {
+      // Esc: the selected text is back, verified, and only our mark is gone.
+      do {
+        let (a, c) = field(textEdit: textEdit)
+        precondition(c.updateDictationMarkedText("你好") { true } && c.updateDictationMarkedText("你好呀") { true })
+        precondition(c.clearDictationMarkedText())
+        precondition(a.document == "abcXYZdef" && a.marked.location == NSNotFound, "\(textEdit): \(a.document!)")
+        precondition(!c.takeDictationSelectionLeft())
+        precondition(a.inserts == (textEdit ? [] : ["XYZ"]), "\(textEdit): \(a.inserts)")
+      }
+      // Not readable afterwards: the app is told it may be gone, once.
+      do {
+        let (a, c) = field(textEdit: textEdit)
+        precondition(c.updateDictationMarkedText("你好") { true })
+        a.refusesRead = true
+        precondition(c.clearDictationMarkedText() && a.document == "abcXYZdef")
+        precondition(c.takeDictationSelectionLeft() && !c.takeDictationSelectionLeft())
+      }
+      // The mark is not where ours was: only the field's mark is cleared, and the app is told.
+      do {
+        let (a, c) = field(textEdit: textEdit)
+        precondition(c.updateDictationMarkedText("你好") { true })
+        a.marked = NSRange(location: 4, length: 2)
+        precondition(c.clearDictationMarkedText() && c.takeDictationSelectionLeft())
+      }
+      // The selected text could not be read at the start: never reported as back.
+      do {
+        let (a, c) = field(textEdit: textEdit)
+        a.refusesRead = true
+        precondition(c.updateDictationMarkedText("你好") { true })
+        precondition(c.clearDictationMarkedText() && c.takeDictationSelectionLeft())
+        precondition(a.document == (textEdit ? "abcXYZdef" : "abcdef"), "\(textEdit): \(a.document!)")
+      }
+      // Under secure input nothing is written back; beside the selection only our mark goes.
+      do {
+        let (a, c) = field(textEdit: textEdit)
+        precondition(c.updateDictationMarkedText("你好") { true })
+        IMKTestEnvironment.secure = true
+        defer { IMKTestEnvironment.secure = false }
+        precondition(c.clearDictationMarkedText() && a.inserts.isEmpty)
+        precondition(a.document == (textEdit ? "abcXYZdef" : "abcdef"), "\(textEdit): \(a.document!)")
+        precondition(c.takeDictationSelectionLeft() == !textEdit)
+      }
     }
   }
 

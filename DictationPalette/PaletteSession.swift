@@ -52,8 +52,6 @@ final class PaletteSession {
     var original: String?
     /// The range the next write replaces when the field still shows the selection, else nil.
     var replacing: NSRange? { draft.isEmpty && selected > 0 ? NSRange(location: start, length: selected) : nil }
-    /// The selection was removed through the client before the first write (V2.1-PAL-26).
-    var selectionCleared = false
     /// The selection's length at prepare, kept after live text replaced it.
     let selectedAtStart: Int
     /// The editor's bundle when the dictation was bound. Checked again before the insert.
@@ -195,21 +193,25 @@ final class PaletteSession {
   /// is put back in its place (V2.1-PAL-21); that is a write, so not under secure input. Records
   /// whether the field shows it as it was. The log has positions and lengths only, never text.
   private func takeBack(_ b: Binding) {
-    guard !b.draft.isEmpty || b.selectionCleared, !b.submitted else { return }
+    guard !b.draft.isEmpty, !b.submitted else { return }
     let span = NSRange(location: b.start, length: b.draft.utf16.count)
     var removed = false
     if b.writing {
       log("live text: field went away inside a write, left")
     } else {
       let mark = b.editor.mark
-      let noMark = mark.location == NSNotFound || mark.length == 0
-      // With no live text left (the selection was removed, then the live text emptied), ours is a
-      // caret at the start. Otherwise our mark, exactly at the expected span.
-      let placed = b.draft.isEmpty ? noMark && b.editor.selection == span : mark == span
+      // V2.1-PAL-30: TextEdit puts the first mark after a selection it keeps (VM, 2.0.28 and
+      // 2.0.29). Our mark there, with the selected text still in front of it, is ours too.
+      let selectedSpan = NSRange(location: b.start, length: b.selectedAtStart)
+      let beside = b.selectedAtStart > 0 && b.original != nil
+        && mark == NSRange(location: NSMaxRange(selectedSpan), length: span.length)
+        && b.editor.text(at: selectedSpan) == b.original
+      let placed = mark == span || beside
+      let at = beside ? mark : span
       // V2.1-PAL-24: a refused read (nil) of a mark exactly at our span is still ours: marked
       // text is the uncommitted composition of the active input source, and that is the palette.
       // A read that answers with other text or another length is not.
-      let read = placed && !b.draft.isEmpty ? b.editor.text(at: span) : nil
+      let read = placed ? b.editor.text(at: at) : nil
       let ours = placed && (read == nil || read == b.draft)
       if !ours {
         let why = !placed ? "mark not at the expected span"
@@ -218,10 +220,19 @@ final class PaletteSession {
         log("live text \(b.draft.utf16.count) expected at \(Self.position(span)): the field no longer holds it as ours, left; "
             + "mark \(Self.position(mark)), selection \(Self.position(b.editor.selection)), \(why)")
       } else {
-        if placed && !b.draft.isEmpty && read == nil {
-          log("live text \(b.draft.utf16.count) at \(Self.position(span)): text read refused, mark exactly at our span, treated as ours")
+        if read == nil {
+          log("live text \(b.draft.utf16.count) at \(Self.position(at)): text read refused, mark exactly at our span, treated as ours")
         }
-        if let original = b.original, !original.isEmpty {
+        if beside {
+          // Only our mark goes; the selected text was never replaced.
+          b.writing = true
+          b.editor.preview("")
+          b.writing = false
+          let after = b.editor.mark
+          removed = (after.location == NSNotFound || after.length == 0) && b.editor.text(at: selectedSpan) == b.original
+          log("live text \(b.draft.utf16.count) at \(Self.position(at)) beside the selection of \(b.selectedAtStart) it didn't replace: "
+              + "\(removed ? "removed, selection intact" : "not confirmed"), mark \(Self.position(after)), selection \(Self.position(b.editor.selection))")
+        } else if let original = b.original, !original.isEmpty {
           if secureInput() {
             log("live text \(b.draft.utf16.count) at \(b.start) over a selection of \(original.utf16.count): secure input, left")
           } else {
@@ -234,8 +245,6 @@ final class PaletteSession {
             log("live text \(b.draft.utf16.count) at \(b.start) replaced by the selection of \(original.utf16.count): "
                 + "\(removed ? "put back" : "not confirmed"), mark \(Self.position(after)), selection \(Self.position(b.editor.selection))")
           }
-        } else if b.draft.isEmpty {
-          log("selection of \(b.selectedAtStart) removed and unreadable: left")
         } else {
           b.writing = true
           b.editor.preview("")
@@ -252,7 +261,6 @@ final class PaletteSession {
       }
     }
     b.draft = ""
-    b.selectionCleared = false
     accepted[b.request.session]?.draft = removed ? .removed : .left
     if removed { accepted[b.request.session]?.mayHaveDraft = false }
   }
@@ -405,22 +413,6 @@ final class PaletteSession {
       defer { b.writing = false }
       b.editor.preview(text, replacing: b.replacing)
     }
-    /// V2.1-PAL-26: TextEdit ignores a named replacement range for the first mark over a selection
-    /// (VM, 2.0.28, 5/5). The selection is removed through the client first and verified; the
-    /// live text then goes at the caret. The selected text stays in memory for a cancel.
-    func clearSelection() -> Bool {
-      guard let range = b.replacing else { return true }
-      b.writing = true
-      b.editor.insert("", replacing: range)
-      b.writing = false
-      b.selectionCleared = true
-      let mark = b.editor.mark, selection = b.editor.selection
-      let ok = valid() && (mark.location == NSNotFound || mark.length == 0) && selection == NSRange(location: b.start, length: 0)
-      log("selection of \(range.length) at \(b.start) removed before the first write: \(ok ? "verified" : "not confirmed"), "
-          + "mark \(Self.position(mark)), selection \(Self.position(selection))")
-      if ok { b.selected = 0 }
-      return ok
-    }
     guard owns(b, valid: valid) else {
       if binding === b { invalidate() }
       reply(lostReply(req, reason: current())); return
@@ -439,13 +431,9 @@ final class PaletteSession {
         // The editor may keep plain text and synchronously deactivate us
         // inside setMarkedText, before it returns a verifiable mark.
         if previous.isEmpty { accepted[req.session]?.mayHaveDraft = true }
-        guard clearSelection() else {
-          if binding === b { invalidate() }
-          reply(failure("palette_selection_changed")); return
-        }
         setPreview(req.text)
         if previous.isEmpty {
-          // V2.1-PAL-26: where the first mark landed, from one trial. Positions only.
+          // V2.1-PAL-30: where the first mark landed, from one trial. Positions only.
           log("first live text \(req.text.utf16.count) expected at \(Self.position(NSRange(location: b.start, length: req.text.utf16.count))): "
               + "mark \(Self.position(b.editor.mark)), selection \(Self.position(b.editor.selection))")
         }
@@ -487,11 +475,6 @@ final class PaletteSession {
       guard b.editor.bundle == b.bundle, valid() else {
         if binding === b { invalidate() }
         reply(lostReply(req, reason: current() ?? PaletteFailure(reason: "focus_changed", detail: "app_switched")))
-        return
-      }
-      guard clearSelection() else {
-        if binding === b { invalidate() }
-        reply(lostReply(req, reason: current() ?? PaletteFailure(reason: "focus_changed", detail: "palette_selection_changed")))
         return
       }
       b.submitted = true

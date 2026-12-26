@@ -64,8 +64,9 @@ final class SquirrelInputController: IMKInputController {
       }
     }
   }
-  /// The text a dictation's first live text replaced, to put back when it is cancelled (V2.1-PAL-28).
-  private var dictationSelection: (start: Int, text: String)?
+  /// The selection under a dictation's first live text, to put back when it is cancelled
+  /// (V2.1-PAL-28). Text nil when the field wouldn't read it.
+  private var dictationSelection: (start: Int, length: Int, text: String?)?
   /// A cancelled dictation could not verify that the selected text is back.
   private var dictationSelectionLeft = false
   private var selRange: NSRange = NSRange(location: 0, length: 0)
@@ -2137,11 +2138,8 @@ extension SquirrelInputController {
     let first = !dictationMarkedTextActive
     if first {
       dictationSelectionLeft = false
-      switch clearDictationSelection(client, keep: true) {
-      case nil: break
-      case true?: guard allowed(), self.client === client else { return false }
-      case false?: return false
-      }
+      noteDictationSelection(client)
+      guard self.client === client else { return false }
     }
     updateGeneration &+= 1
     let gen = updateGeneration
@@ -2226,35 +2224,19 @@ extension SquirrelInputController {
     range.location == NSNotFound || range.length == NSNotFound ? "none" : "\(range.location)+\(range.length)"
   }
 
-  /// Removes a selection before a dictation's first write. On macOS 27 TextEdit writes the first
-  /// live text or text after a selection instead of over it, whatever range is named, so the
-  /// selection goes first and the text is written at the caret (V2.1-PAL-26). Nil when there is
-  /// no selection to remove, false when the field does not confirm the removal.
-  private func clearDictationSelection(_ client: IMKTextInput, keep: Bool) -> Bool? {
+  /// Before a dictation's first live text: what is selected, kept in memory for a cancel. Nothing
+  /// is written; the live text goes where the field puts it (V2.1-PAL-30: TextEdit keeps the
+  /// selection and puts it after, whatever range is named).
+  private func noteDictationSelection(_ client: IMKTextInput) {
     let generation = updateGeneration
     let selection = client.selectedRange(), mark = client.markedRange()
-    guard generation == updateGeneration, self.client === client else { return false }
-    guard selection.location != NSNotFound, selection.length > 0, selection.length != NSNotFound,
-          mark.location == NSNotFound || mark.length == 0 else { return nil }
-    var original: String?
-    if keep {
-      original = client.attributedSubstring(from: selection)?.string
-      guard generation == updateGeneration, self.client === client else { return false }
-      if original?.utf16.count != selection.length { original = nil }
-    }
-    client.insertText("", replacementRange: selection)
-    guard generation == updateGeneration, self.client === client else { return false }
-    let after = client.selectedRange(), markAfter = client.markedRange()
-    guard generation == updateGeneration, self.client === client else { return false }
-    let verified = after.location == selection.location && after.length == 0
-      && (markAfter.location == NSNotFound || markAfter.length == 0)
-    DeveloperLog.log("dictation", "selection of \(selection.length) at \(selection.location) removed before the first write: "
-      + "\(verified ? "verified" : "not confirmed"), mark \(Self.position(markAfter)), selection \(Self.position(after))"
-      + (keep && original == nil ? ", selected text not readable" : ""))
-    if keep {
-      if verified, let original { dictationSelection = (selection.location, original) } else { dictationSelectionLeft = true }
-    }
-    return verified
+    guard generation == updateGeneration, self.client === client,
+          selection.location != NSNotFound, selection.length > 0, selection.length != NSNotFound,
+          mark.location == NSNotFound || mark.length == 0 else { return }
+    var text = client.attributedSubstring(from: selection)?.string
+    guard generation == updateGeneration, self.client === client else { return }
+    if text?.utf16.count != selection.length { text = nil }
+    dictationSelection = (selection.location, selection.length, text)
   }
 
   /// Whether a cancelled dictation left the selected text gone or unverified; asked once.
@@ -2279,28 +2261,38 @@ extension SquirrelInputController {
         return true
       }
     }
-    // Esc after live text over a selection: put the selected text back in place of our own
-    // live text, only where the mark is still exactly ours and never under secure input.
-    if let selection, let targetClient, !Self.secureInput {
+    // Esc after live text over a selection: where the live text replaced it, put the selected
+    // text back in place of our mark, only where the mark is still exactly ours and never under
+    // secure input. Where the live text went beside a selection the field kept (TextEdit), only
+    // our mark goes. Either is checked by reading back.
+    if let selection, let targetClient {
       let mark = targetClient.markedRange()
       guard gen == updateGeneration, self.client === targetClient else { return false }
-      if mark.location == selection.start && mark.length == shown {
+      let replaced = mark == NSRange(location: selection.start, length: shown)
+      let beside = mark == NSRange(location: selection.start + selection.length, length: shown)
+      if replaced || beside {
         dictationSelection = nil
         dictationMarkedTextActive = false
         resetPreedit()
-        targetClient.insertText(selection.text, replacementRange: mark)
+        let back = NSRange(location: selection.start, length: selection.length)
+        if replaced, let text = selection.text, !Self.secureInput {
+          targetClient.insertText(text, replacementRange: mark)
+        } else {
+          targetClient.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+        }
         guard gen == updateGeneration, self.client === targetClient else { return false }
-        let back = NSRange(location: selection.start, length: selection.text.utf16.count)
         let read = targetClient.attributedSubstring(from: back)?.string
         let markAfter = targetClient.markedRange()
         guard gen == updateGeneration, self.client === targetClient else { return false }
-        let verified = read == selection.text && (markAfter.location == NSNotFound || markAfter.length == 0)
+        let verified = selection.text != nil && read == selection.text && (markAfter.location == NSNotFound || markAfter.length == 0)
         if !verified { dictationSelectionLeft = true }
-        DeveloperLog.log("dictation", "selected text of \(back.length) put back at \(back.location): "
-          + (verified ? "verified" : read == nil ? "read refused" : "read back differs") + ", mark \(Self.position(markAfter))")
+        DeveloperLog.log("dictation", "live text \(shown) at \(mark.location) \(replaced ? "over" : "beside") a selection of \(back.length) at \(back.location): "
+          + (verified ? (replaced ? "selected text put back" : "mark removed, selection intact")
+             : selection.text == nil ? "selected text unreadable" : read == nil ? "read refused" : "read back differs")
+          + ", mark \(Self.position(markAfter))")
         return true
       }
-      DeveloperLog.log("dictation", "selected text not put back: mark \(Self.position(mark)), expected \(selection.start)+\(shown)")
+      DeveloperLog.log("dictation", "selected text not put back: mark \(Self.position(mark)), expected \(selection.start)+\(shown) or \(selection.start + selection.length)+\(shown)")
     }
     dictationMarkedTextActive = false
     resetPreedit()
@@ -2345,14 +2337,6 @@ extension SquirrelInputController {
     if hasMark {
       range = mark
     } else {
-      // The same TextEdit write after a selection as with live text (V2.1-PAL-26).
-      if !wasMarked {
-        switch clearDictationSelection(client, keep: false) {
-        case nil: break
-        case true?: guard allowed(), self.client === client else { return .interrupted }
-        case false?: return self.client === client ? .notEditable : .interrupted
-        }
-      }
       range = client.selectedRange()
       guard current() else { return .interrupted }
     }
@@ -2391,7 +2375,7 @@ extension SquirrelInputController {
       }
       return .interrupted
     }
-    // The final text replaces the selection the live text took (V2.1-PAL-28).
+    // The final text replaces our mark; nothing to put back (V2.1-PAL-28).
     dictationSelection = nil
     dictationMarkedTextActive = false
     resetPreedit()
