@@ -131,7 +131,7 @@ struct PaletteRow: View {
     if coordinator.paletteAsked {
       return L("请在“系统设置”中点按“允许”。", "Click Allow in System Settings.")
     }
-    if let note = coordinator.paletteNote { return note }
+    if coordinator.paletteNotAllowed { return DictationPaletteAccess.notAllowed }
     if coordinator.paletteState == .on {
       return L("使用其他输入法时，听写经“小飞鼠听写”填入，不切换输入法。",
                "While another input source is selected, dictation inserts through “小飞鼠听写” without switching input sources.")

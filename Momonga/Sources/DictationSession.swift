@@ -913,8 +913,8 @@ extension DictationCoordinator {
     }
   }
 
-  static let cancelledDraftLeft = L("输入框中可能留有部分听写文字，或选中的文字未能恢复。",
-                                    "Some dictated text may remain in the field, or the selected text may not be back.")
+  static var cancelledDraftLeft: String { L("输入框中可能留有部分听写文字，或选中的文字未能恢复。",
+                                    "Some dictated text may remain in the field, or the selected text may not be back.") }
 
   // Invalidate ownership before stopping providers. Cancellation and errors
   // must make exactly the same late callbacks inert, regardless of HUD state.

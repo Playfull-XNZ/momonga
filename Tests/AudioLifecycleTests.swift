@@ -738,23 +738,23 @@ enum AudioLifecycleTests {
     // Allowed: macOS's notice (or the page appearing) shows it on.
     enabled = allows
     await owner.refreshPalette(.sourcesChanged)
-    precondition(owner.paletteState == .on && !owner.paletteAsked && owner.paletteNote == nil && owner.paletteError == nil)
+    precondition(owner.paletteState == .on && !owner.paletteAsked && !owner.paletteNotAllowed && owner.paletteError == nil)
     await owner.enablePalette()
     precondition(requests == 1, "Asked again although it is on")
 
     // Declined or closed: back in 小飞鼠 the row is off at once and says why it may be off.
     enabled = false
     await owner.refreshPalette(.appeared)
-    precondition(owner.paletteState == .off && owner.paletteNote == nil)
+    precondition(owner.paletteState == .off && !owner.paletteNotAllowed)
     await owner.enablePalette()
     precondition(requests == 2 && owner.paletteAsked)
     await owner.refreshPalette(.sourcesChanged)
     precondition(owner.paletteAsked, "Another source's change is no answer")
     await owner.refreshPalette(.activated)
-    precondition(owner.paletteState == .off && !owner.paletteAsked && owner.paletteNote == DictationPaletteAccess.notAllowed)
+    precondition(owner.paletteState == .off && !owner.paletteAsked && owner.paletteNotAllowed)
     // The person may try again; the note gives way to the request.
     await owner.enablePalette()
-    precondition(requests == 3 && owner.paletteAsked && owner.paletteNote == nil)
+    precondition(requests == 3 && owner.paletteAsked && !owner.paletteNotAllowed)
 
     // An approval left from an earlier copy shows as on whenever the page appears.
     let leftover = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
@@ -907,6 +907,13 @@ enum AudioLifecycleTests {
     precondition(DictationCoordinator.draftTitle(reason: "input_busy", detail: nil, copied: true) == L("未能填入，已复制", "Couldn't insert · Copied"))
     await paletteSettings()
     await paletteLiveText()
+    // V2.1-PAL-23: the new texts follow a language switch made while the app runs.
+    for (language, word) in [(AppLanguage.zhHans, "退出“系统设置”"), (.en, "quit System Settings"), (.zhHans, "退出“系统设置”")] {
+      L10n.shared.apply(preference: language)
+      precondition(DictationPaletteAccess.notAllowed.contains(word), "\(language): \(DictationPaletteAccess.notAllowed)")
+      precondition(DictationCoordinator.cancelledDraftLeft.contains(language == .en ? "selected text" : "选中的文字"))
+    }
+    L10n.shared.apply(preference: .system)
     // Each title fits the card's title row in both languages, with room to spare.
     for language in [AppLanguage.zhHans, .en] {
       L10n.shared.apply(preference: language)

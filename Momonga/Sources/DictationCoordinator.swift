@@ -76,8 +76,10 @@ final class DictationCoordinator: ObservableObject {
   @Published private(set) var paletteState = DictationPaletteAccess.State.off
   @Published private(set) var enablingPalette = false
   @Published private(set) var paletteAsked = false
-  @Published private(set) var paletteNote: String?
-  @Published var paletteError: String?
+  /// Not the text: the row words it when it is drawn, so a language switch applies (V2.1-PAL-23).
+  @Published private(set) var paletteNotAllowed = false
+  @Published private(set) var paletteFailure: DictationPaletteAccess.Failure?
+  var paletteError: String? { paletteFailure?.message }
   #if MOMONGA_TESTS
   var paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { false },
                                                       register: { 0 }, requestEnable: { 0 })
@@ -615,11 +617,11 @@ final class DictationCoordinator: ObservableObject {
     paletteState = state
     if state == .on {
       paletteAsked = false
-      paletteNote = nil
-      paletteError = nil
+      paletteNotAllowed = false
+      paletteFailure = nil
     } else if paletteAsked && reason == .activated {
       paletteAsked = false
-      paletteNote = DictationPaletteAccess.notAllowed
+      paletteNotAllowed = true
     }
   }
 
@@ -627,8 +629,8 @@ final class DictationCoordinator: ObservableObject {
   /// busy only while the request is sent; the answer comes through `refreshPalette`.
   func enablePalette() async {
     guard !enablingPalette, !isRecording, !isProcessing else { return }
-    paletteError = nil
-    paletteNote = nil
+    paletteFailure = nil
+    paletteNotAllowed = false
     enablingPalette = true
     defer { enablingPalette = false }
     do {
@@ -642,7 +644,7 @@ final class DictationCoordinator: ObservableObject {
       }
     } catch let failure as DictationPaletteAccess.Failure {
       paletteAsked = false
-      paletteError = failure.message
+      paletteFailure = failure
       paletteState = await DictationPaletteAccess.state(paletteCatalog)
     } catch {
       paletteAsked = false

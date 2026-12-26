@@ -145,9 +145,9 @@ struct Uninstaller: Sendable {
     return (L("小飞鼠已卸载", "Momonga is uninstalled"), report.notes.joined(separator: "\n"))
   }
 
-  static let inputSourceNote = L(
+  static var inputSourceNote: String { L(
     "macOS 不允许其他应用停用输入法，输入法菜单中可能仍显示小飞鼠，注销并重新登录后会消失。也可在“系统设置”>“键盘”>“文字输入”中点按“编辑…”将其移除。",
-    "macOS doesn’t let apps turn off input methods, so Momonga may stay in the input menu until you log out and back in. You can also remove it in System Settings > Keyboard > Text Input by clicking Edit….")
+    "macOS doesn’t let apps turn off input methods, so Momonga may stay in the input menu until you log out and back in. You can also remove it in System Settings > Keyboard > Text Input by clicking Edit….") }
 
   /// Whether Squirrel is installed, under any name, and may still use ~/Library/Rime.
   var squirrelInstalled: Bool { Self.installedSquirrel(home: home, systemLibrary: systemLibrary) != nil }
