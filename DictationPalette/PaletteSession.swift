@@ -229,9 +229,11 @@ final class PaletteSession {
           b.editor.preview("")
           b.writing = false
           let after = b.editor.mark
-          removed = (after.location == NSNotFound || after.length == 0) && b.editor.text(at: selectedSpan) == b.original
+          let secure = secureInput()
+          removed = !secure && (after.location == NSNotFound || after.length == 0) && b.editor.text(at: selectedSpan) == b.original
           log("live text \(b.draft.utf16.count) at \(Self.position(at)) beside the selection of \(b.selectedAtStart) it didn't replace: "
-              + "\(removed ? "removed, selection intact" : "not confirmed"), mark \(Self.position(after)), selection \(Self.position(b.editor.selection))")
+              + "\(removed ? "removed, selection intact" : "not confirmed"), mark \(Self.position(after)), selection \(Self.position(b.editor.selection))"
+              + (secure ? ", secure input" : ""))
         } else if let original = b.original, !original.isEmpty {
           if secureInput() {
             log("live text \(b.draft.utf16.count) at \(b.start) over a selection of \(original.utf16.count): secure input, left")
@@ -251,12 +253,16 @@ final class PaletteSession {
           b.writing = false
           let after = b.editor.mark
           let selection = b.editor.selection
+          // V2.1-PAL-31: under secure input the removal is still issued (it writes no text), but what
+          // the field answers is no evidence: Safari, focus in a password field, answered mark 0+0
+          // and selection 0+0 while our text stayed (VM, 2.0.29, G1b 5/5). Not confirmed.
+          let secure = secureInput()
           // A selection that couldn't be read can't be put back: the field is not as it was.
-          removed = (after.location == NSNotFound || after.length == 0) && selection == NSRange(location: b.start, length: 0)
+          removed = !secure && (after.location == NSNotFound || after.length == 0) && selection == NSRange(location: b.start, length: 0)
             && b.selectedAtStart == 0
           log("live text \(b.draft.utf16.count) at \(b.start) taken back: \(removed ? "removed" : "not confirmed"), "
               + "mark \(Self.position(after)), selection \(Self.position(selection))"
-              + (b.selectedAtStart > 0 ? ", replaced selection unreadable" : ""))
+              + (b.selectedAtStart > 0 ? ", replaced selection unreadable" : "") + (secure ? ", secure input" : ""))
         }
       }
     }

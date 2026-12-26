@@ -288,7 +288,9 @@ private final class Fixture {
       f.unsafe = nil
       _ = f.send(f.request(.preview, "迟到"))
       let restored = f.send(f.request(.restore))
-      precondition(ours ? restored.ok && restored.reason == "draft_cleared" : !restored.ok && restored.reason == "draft_left",
+      // V2.1-PAL-31: under secure input the mark is still taken away, but not confirmed.
+      let confirmed = ours && loss != .secure_input
+      precondition(confirmed ? restored.ok && restored.reason == "draft_cleared" : !restored.ok && restored.reason == "draft_left",
                    "Restore after \(loss): \(restored)")
       precondition(!f.commit() && e.inserts.isEmpty && other.inserts.isEmpty)
       precondition(e.document as String == (ours ? "前📝后" : untouched), "Live text after \(loss): \(e.document)")
@@ -592,6 +594,11 @@ private final class Fixture {
     g.unsafe = "secure_input"
     g.session.activate(Editor("com.apple.loginwindow"))
     precondition(g.editor.document as String == "前📝后" && g.editor.mark == noMark, "A mark was left behind the lock")
+    // V2.1-PAL-31: under secure input the removal is issued but not taken as confirmed: what a
+    // field answers then is no evidence (Safari, password field: 0+0 while our text stayed).
+    precondition(g.session.draftFate(g.id) == .left)
+    let gReply = g.send(g.request(.restore))
+    precondition(!gReply.ok && gReply.reason == "draft_left", "\(gReply)")
 
     // Focus moved to a password field in the same client: the mark there is not ours, nothing is
     // written, and the restore says the live text may be left.

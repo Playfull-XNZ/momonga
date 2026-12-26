@@ -163,6 +163,7 @@ enum PaletteEndpointTests {
     case "risk-palette":
       let editor = RelayEditor()
       let session = PaletteSession()
+      session.secureInput = { scenario == "takenback-secure" }  // secure input came on in the keyboard process
       session.activate(editor)
       let listener = try IMKSocket.listenForRequests(endpoint: .palette) { req, peer, reply in
         if req.operation == .commit {
@@ -217,11 +218,16 @@ enum PaletteEndpointTests {
         wait("returned")
       } else if scenario.hasPrefix("takenback") {
         // V2.1-PAL-12: focus left the app or secure input came on after live text. The restore
-        // still reaches the palette, which takes its own mark back and says so.
+        // still reaches the palette, which takes its own mark back and says so. V2.1-PAL-31: under
+        // secure input the removal is issued but not confirmed: draft_left.
         precondition(send(.preview, "草稿").ok)
         _ = send(.canInterrupt)
         let restored = send(.restore)
-        precondition(restored.ok && restored.reason == "draft_cleared", "\(scenario): \(restored)")
+        if scenario == "takenback-secure" {
+          precondition(!restored.ok && restored.reason == "draft_left", "\(scenario): \(restored)")
+        } else {
+          precondition(restored.ok && restored.reason == "draft_cleared", "\(scenario): \(restored)")
+        }
       } else {
         if scenario != "untouched" { precondition(send(.preview, "草稿").ok) }
         if scenario == "cleared" { precondition(send(.preview, "").ok) }
