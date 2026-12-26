@@ -900,8 +900,8 @@ extension DictationCoordinator {
     if let liveText { reportCancelledLiveText(liveText) }
   }
 
-  /// Only the palette answers `draft_left`; the ordinary path's restore answers neither, so it
-  /// shows nothing, as before.
+  /// `draft_left`: the palette could not take its live text back or put the selection back, or the
+  /// input method could not confirm the selected text is back (V2.1-PAL-28).
   private func reportCancelledLiveText(_ prep: IMKPrepareResult) {
     let token = sessionToken
     Task { @MainActor [weak self] in

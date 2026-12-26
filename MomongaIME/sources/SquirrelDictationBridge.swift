@@ -1002,8 +1002,16 @@ final class SquirrelDictationBridge {
       return
     }
     if req.operation == .restore {
+      // Esc after live text over a selection puts the selected text back; when the field could
+      // not confirm that, the app says it may be gone (V2.1-PAL-28).
+      let controller = s.controller ?? activeController
       end(s)
-      reply(IMKReply())
+      if controller?.takeDictationSelectionLeft() == true {
+        DeveloperLog.log("bridge", "restore: the selected text may not be back")
+        reply(.failure("draft_left", detail: "selection_left"))
+      } else {
+        reply(IMKReply())
+      }
       return
     }
     guard s.prepared else {

@@ -45,6 +45,11 @@ final class SquirrelInputController {
     prepareCount += 1
     onPrepareForDictation?()
   }
+  var selectionLeft = CommandLine.arguments.count > 3 && CommandLine.arguments[3] == "selection-left"
+  func takeDictationSelectionLeft() -> Bool {
+    defer { selectionLeft = false }
+    return selectionLeft
+  }
   func clearDictationMarkedText() {
     guard !preview.isEmpty else { return }
     preview = ""
@@ -170,7 +175,7 @@ struct BridgeTests {
 
     switch scenario {
     case "same-app-recycle", "same-app-recycle-switch-first", "commit-with-lost-client",
-         "lost-focus-after-prepare", "manual-abc-before-commit":
+         "lost-focus-after-prepare", "manual-abc-before-commit", "selection-left":
       IMKTestEnvironment.currentSource = hans
       server.controllerDidActivate(controller, client: nil)
     case "manual-abc-before-restore":
@@ -960,6 +965,14 @@ struct BridgeTests {
           precondition(restored.ok)
           return
         }
+      }
+      if scenario == "selection-left" {
+        // The field could not confirm that Esc put the selected text back (V2.1-PAL-28).
+        let restored = try IMKSocket().exchange(IMKRequest(operation: .restore, session: id))
+        precondition(!restored.ok && restored.reason == "draft_left" && restored.reasonDetail == "selection_left", "\(restored)")
+        let again = try IMKSocket().exchange(IMKRequest(operation: .restore, session: id))
+        precondition(again.reasonDetail != "selection_left", "asked twice: \(again)")
+        return
       }
       if scenario == "lost-focus-after-prepare" {
         IMKTestEnvironment.signal("deactivate")

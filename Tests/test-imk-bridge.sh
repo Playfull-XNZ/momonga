@@ -98,6 +98,7 @@ for scenario in \
   same-app-recycle-switch-first \
   back-to-back-restore \
   manual-abc-before-restore \
+  selection-left \
   manual-abc-before-commit \
   async-not-found-caret \
   non-editable-handoff \

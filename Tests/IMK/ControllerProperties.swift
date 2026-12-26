@@ -33,12 +33,30 @@ final class IMKTextInput: NSObject {
   var hook: ((String) -> Void)?
   var onMark: ((Any, NSRange, NSRange) -> Void)?
   var onInsert: ((Any, NSRange) -> Void)?
+  /// A text view's contents, when set: marks and inserts edit it, reads come from it.
+  var document: String?
+  /// TextEdit on macOS 27: with a selection, marked text and a plain insert land after it
+  /// whatever range is named. An insert over a named range with no marked text is honoured, the
+  /// assumption the selection removal rests on (V2.1-PAL-26).
+  var appendsAfterSelection = false
+  var refusesRead = false, ignoresEmptyInsert = false
+  private func edit(_ value: String, _ target: NSRange) {
+    let text = document! as NSString
+    document = text.replacingCharacters(in: target, with: value)
+  }
+  private func selectionTarget() -> NSRange {
+    appendsAfterSelection && selection.length > 0 ? NSRange(location: NSMaxRange(selection), length: 0) : selection
+  }
   func bundleIdentifier() -> String? { queries += 1; hook?("bundle"); return bundle }
   func selectedRange() -> NSRange { hook?("selected"); return selection }
   func markedRange() -> NSRange { hook?("marked"); return marked }
   func length() -> Int { hook?("length"); return documentLength ?? inserts.joined().utf16.count }
   func attributedSubstring(from range: NSRange) -> NSAttributedString? {
     hook?("readback")
+    if let document {
+      guard !refusesRead, NSMaxRange(range) <= document.utf16.count else { return nil }
+      return NSAttributedString(string: (document as NSString).substring(with: range))
+    }
     let text = readback == nil ? inserts.last : readback?(range)
     return text.map { NSAttributedString(string: $0) }
   }
@@ -50,7 +68,12 @@ final class IMKTextInput: NSObject {
     let value = (text as? NSAttributedString)?.string ?? (text as! String)
     precondition((0...value.utf16.count).contains(selectionRange.location))
     marks.append(value)
-    if reportsMarked {
+    if document != nil {
+      let target = marked.location != NSNotFound ? marked : selectionTarget()
+      edit(value, target)
+      marked = value.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: target.location, length: value.utf16.count)
+      selection = NSRange(location: target.location + (value.isEmpty ? 0 : selectionRange.location), length: 0)
+    } else if reportsMarked {
       let start = marked.location != NSNotFound ? marked.location : selection.location == NSNotFound ? 0 : selection.location
       marked = value.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: start, length: value.utf16.count)
       selection = NSRange(location: start + (value.isEmpty ? 0 : selectionRange.location), length: 0)
@@ -61,6 +84,18 @@ final class IMKTextInput: NSObject {
   func insertText(_ text: Any, replacementRange: NSRange) {
     let value = text as! String
     inserts.append(value)
+    if document != nil {
+      if !(ignoresEmptyInsert && value.isEmpty) {
+        let target = marked.location != NSNotFound ? marked
+          : replacementRange.location != NSNotFound ? replacementRange : selectionTarget()
+        edit(value, target)
+        marked = NSRange(location: NSNotFound, length: 0)
+        selection = NSRange(location: target.location + value.utf16.count, length: 0)
+      }
+      onInsert?(text, replacementRange)
+      hook?("insert")
+      return
+    }
     var replaced = false
     if reportsMarked, marked.location != NSNotFound {
       selection = NSRange(location: marked.location + value.utf16.count, length: 0)
@@ -120,6 +155,7 @@ final class IMKTextInput: NSObject {
       try SquirrelInputController.checkMenu()
       SquirrelInputController.checkInput()
       SquirrelInputController.checkReentry()
+      SquirrelInputController.checkDictationSelection()
       #if PANEL_TESTS
       SquirrelInputController.checkCompositionOwnership(delegate)
       SquirrelInputController.checkLateSequences(delegate)
@@ -817,6 +853,97 @@ extension SquirrelInputController {
     c.proxy = nil
     precondition(!c.handle(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 3,
       windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0), client: nil))
+  }
+
+  /// TextEdit with a selection: the selection is removed first, the dictation lands in its place,
+  /// and Esc puts the selected text back, verified (V2.1-PAL-26, V2.1-PAL-28).
+  static func checkDictationSelection() {
+    func field(_ selected: Bool = true) -> (IMKTextInput, SquirrelInputController) {
+      let a = IMKTextInput()
+      a.document = "abcXYZdef"
+      a.selection = NSRange(location: 3, length: selected ? 3 : 0)
+      a.appendsAfterSelection = true
+      a.rect = .init(x: 12, y: 20, width: 1, height: 18)
+      let c = make(a)
+      return (a, c)
+    }
+    // The live text and the final text replace the selection.
+    do {
+      let (a, c) = field()
+      precondition(c.updateDictationMarkedText("你好") { true })
+      precondition(a.document == "abc你好def" && a.marked == NSRange(location: 3, length: 2), "\(a.document!)")
+      let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
+      precondition(result == .sent(.selection(start: 3)) && a.document == "abc终稿def", "\(a.document!) \(result)")
+      precondition(a.inserts == ["", "终稿"] && !c.takeDictationSelectionLeft())
+    }
+    // Without live text, too.
+    do {
+      let (a, c) = field()
+      let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
+      precondition(result == .sent(.selection(start: 3)) && a.document == "abc终稿def", "\(a.document!) \(result)")
+    }
+    // No selection: nothing removed.
+    do {
+      let (a, c) = field(false)
+      precondition(c.updateDictationMarkedText("你好") { true })
+      precondition(a.document == "abc你好XYZdef" && a.inserts.isEmpty)
+      precondition(c.clearDictationMarkedText() && a.document == "abcXYZdef" && !c.takeDictationSelectionLeft())
+    }
+    // Esc puts the selected text back, verified.
+    do {
+      let (a, c) = field()
+      precondition(c.updateDictationMarkedText("你好") { true } && c.updateDictationMarkedText("你好呀") { true })
+      precondition(c.clearDictationMarkedText())
+      precondition(a.document == "abcXYZdef" && a.marked.location == NSNotFound, "\(a.document!)")
+      precondition(!c.takeDictationSelectionLeft())
+    }
+    // Put back but not readable: the app is told it may be gone, once.
+    do {
+      let (a, c) = field()
+      precondition(c.updateDictationMarkedText("你好") { true })
+      a.refusesRead = true
+      precondition(c.clearDictationMarkedText() && a.document == "abcXYZdef")
+      precondition(c.takeDictationSelectionLeft() && !c.takeDictationSelectionLeft())
+    }
+    // The mark is not where ours was: only our mark is cleared, and the app is told.
+    do {
+      let (a, c) = field()
+      precondition(c.updateDictationMarkedText("你好") { true })
+      a.marked = NSRange(location: 4, length: 2)
+      precondition(c.clearDictationMarkedText() && !a.document!.contains("XYZ"))
+      precondition(c.takeDictationSelectionLeft())
+    }
+    // The selected text cannot be read: removed and replaced, but Esc cannot bring it back.
+    do {
+      let (a, c) = field()
+      a.refusesRead = true
+      precondition(c.updateDictationMarkedText("你好") { true } && a.document == "abc你好def")
+      precondition(c.clearDictationMarkedText() && a.document == "abcdef" && c.takeDictationSelectionLeft())
+    }
+    // The field keeps the selection: no live text is written over or after it.
+    do {
+      let (a, c) = field()
+      a.ignoresEmptyInsert = true
+      precondition(!c.updateDictationMarkedText("你好") { true })
+      precondition(a.document == "abcXYZdef" && a.marks.isEmpty && c.takeDictationSelectionLeft())
+      let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
+      precondition(result == .notEditable && a.document == "abcXYZdef", "\(result)")
+    }
+    // Under secure input nothing is written back: our mark goes, and the app is told.
+    do {
+      let (a, c) = field()
+      precondition(c.updateDictationMarkedText("你好") { true })
+      IMKTestEnvironment.secure = true
+      defer { IMKTestEnvironment.secure = false }
+      precondition(c.clearDictationMarkedText() && a.document == "abcdef" && c.takeDictationSelectionLeft())
+    }
+    // A commit after live text forgets the selection: nothing is reported or put back.
+    do {
+      let (a, c) = field()
+      precondition(c.updateDictationMarkedText("你好") { true })
+      _ = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
+      precondition(c.clearDictationMarkedText() && a.document == "abc终稿def" && !c.takeDictationSelectionLeft())
+    }
   }
 
   static func checkReentry() {
