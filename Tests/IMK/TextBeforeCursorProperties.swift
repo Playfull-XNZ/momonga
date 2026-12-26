@@ -514,61 +514,81 @@ extension SquirrelInputController {
       return sharedRimeAPI.get_property(c.session, "lm_rerank_context", &buffer, buffer.count) ? String(cString: buffer) : ""
     }
     let words = ["nihao", "shijie", "women", "mingtian", "gongyuan"]
-    var samples: [Bool: [UInt64]] = [true: [], false: []]
-    var pairs: [Double] = []
-    var handed = 0
     /// The median of nanoseconds, in microseconds.
     func median(_ v: [Double]) -> Double { v.sorted()[v.count / 2] / 1000 }
-    // Each round is a pair: the same keys typed with the text followed and without, in turns which
-    // of them goes first.
-    for round in 0..<12 {
-      var keys: [Bool: [UInt64]] = [true: [], false: []]
-      for on in round % 2 == 0 ? [false, true] : [true, false] {
-        TextBeforeCursor.shared = on ? TextBeforeCursor() : nil
-        c.activateServer(doc.field)
-        sharedRimeAPI.set_option(c.session, "ascii_mode", false)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.07))
-        for word in words {
-          let before = TextBeforeCursor.shared?.current(for: c).text
-          for (i, letter) in word.enumerated() {
+    /// One measurement: 12 pairs, each the same keys typed with the text followed and without, in
+    /// turns which of them goes first. Both sides typed the same keys in the same order, so each key
+    /// is compared with itself, and a pair's cost is the median of those differences; the
+    /// measurement is the pairs' median (V2-N3-23: it leaves out rounds a busy Mac slowed on one
+    /// side only).
+    func measure() -> (cost: Double, on: Double, off: Double, handed: Int) {
+      var samples: [Bool: [UInt64]] = [true: [], false: []]
+      var pairs: [Double] = []
+      var handed = 0
+      for round in 0..<12 {
+        var keys: [Bool: [UInt64]] = [true: [], false: []]
+        for on in round % 2 == 0 ? [false, true] : [true, false] {
+          TextBeforeCursor.shared = on ? TextBeforeCursor() : nil
+          c.activateServer(doc.field)
+          sharedRimeAPI.set_option(c.session, "ascii_mode", false)
+          RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+          for word in words {
+            let before = TextBeforeCursor.shared?.current(for: c).text
+            for (i, letter) in word.enumerated() {
+              inKey = true
+              let start = DispatchTime.now().uptimeNanoseconds
+              precondition(c.key(String(letter)))
+              keys[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
+              inKey = false
+              if i == 0, let before, c.schemaId == "wanxiang" {
+                precondition(property() == before, "Rime has \(property()) instead of \(before)")
+                handed += 1
+              }
+            }
             inKey = true
             let start = DispatchTime.now().uptimeNanoseconds
-            precondition(c.key(String(letter)))
+            precondition(c.key(" ", code: UInt16(kVK_Space)))
             keys[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
             inKey = false
-            if i == 0, let before, c.schemaId == "wanxiang" {
-              precondition(property() == before, "Rime has \(property()) instead of \(before)")
-              handed += 1
-            }
+            // A pause between words, long enough for a read.
+            RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+            if let kept = TextBeforeCursor.shared?.current(for: c).text { precondition(kept == String(doc.left.suffix(150))) }
           }
-          inKey = true
-          let start = DispatchTime.now().uptimeNanoseconds
-          precondition(c.key(" ", code: UInt16(kVK_Space)))
-          keys[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
-          inKey = false
-          // A pause between words, long enough for a read.
-          RunLoop.main.run(until: Date().addingTimeInterval(0.07))
-          if let kept = TextBeforeCursor.shared?.current(for: c).text { precondition(kept == String(doc.left.suffix(150))) }
+          c.deactivateServer(doc.field)
         }
-        c.deactivateServer(doc.field)
+        precondition(keys[true]!.count == keys[false]!.count)
+        pairs.append(median(zip(keys[true]!, keys[false]!).map { Double($0) - Double($1) }))
+        samples[true]! += keys[true]!
+        samples[false]! += keys[false]!
       }
-      // Both sides typed the same keys in the same order, so each key is compared with itself: the
-      // spread between keys is several times what is measured here.
-      precondition(keys[true]!.count == keys[false]!.count)
-      pairs.append(median(zip(keys[true]!, keys[false]!).map { Double($0) - Double($1) }))
-      samples[true]! += keys[true]!
-      samples[false]! += keys[false]!
+      return (pairs.sorted()[pairs.count / 2], median(samples[true]!.map { Double($0) }),
+              median(samples[false]!.map { Double($0) }), handed)
     }
-    // A busy Mac slows some rounds on one side only, by more than this line, in either direction:
-    // the pairs' median leaves those out, which the keys' median over all rounds didn't (V2-N3-23).
-    let cost = pairs.sorted()[pairs.count / 2]
-    print("Text before cursor \(scheme): per key median on=\(median(samples[true]!.map { Double($0) })) off=\(median(samples[false]!.map { Double($0) })) cost=\(cost) us over \(pairs.count) pairs, \(reads) client queries between keys")
     // With the model, the text also starts its work on it in the background, as in the app: that time
     // is the model's, which checkLanguageModelTime checks by the model's own clock.
-    precondition(scheme == "with-model" || cost < 50, "Following the text before the cursor costs \(cost) us per key")
+    let limit = 50.0
+    // The keys run at the priority an app's main thread has, as the input method's do. At a command
+    // line tool's default, a busy Mac can put one side of a pair on the efficiency cores, and the pair
+    // then measures that, not the code.
+    let qos = qos_class_self()
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+    defer { pthread_set_qos_class_self_np(qos, 0) }
+    // Up to three independent measurements: the cost is over the limit only when two of them say so,
+    // so one burst of load doesn't decide (2026-12-27, a busy Mac: single measurements of the same
+    // build gave -11 to 150 us).
+    var costs: [Double] = []
+    while costs.filter({ $0 >= limit }).count < 2 && costs.filter({ $0 < limit }).count < 2 {
+      let m = measure()
+      costs.append(m.cost)
+      print("Text before cursor \(scheme): per key median on=\(m.on) off=\(m.off) cost=\(m.cost) us (median of 12 pairs), \(reads) client queries between keys")
+      precondition(scheme == "momonga_ice" ? m.handed == 0 && property().isEmpty : m.handed == 60)
+      if scheme == "with-model" { break }
+    }
+    let over = scheme != "with-model" && costs.filter({ $0 >= limit }).count >= 2
+    if over { print("Following the text before the cursor costs \(costs) us per key, limit \(limit) us") }
+    precondition(!over)
     precondition(calls == 0, "\(calls) client queries while a key was handled")
     precondition(reads > 0)
-    precondition(scheme == "momonga_ice" ? handed == 0 && property().isEmpty : handed == 60)
   }
 
   /// With 长句增强's language model, its report on as in the developer edition: the text before the
