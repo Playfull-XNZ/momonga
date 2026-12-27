@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Turning on the 小飞鼠听写 palette, which lets a dictation started while another input source
@@ -121,4 +122,38 @@ enum DictationPaletteAccess {
   /// (V2.1-PAL-19).
   static var notAllowed: String { L("“小飞鼠听写”未启用。如在系统设置中点了“不允许”或关闭了提示，请先退出“系统设置”，再点按“启用”。",
                             "“小飞鼠听写” is not on. If you clicked Don’t Allow or closed the prompt, quit System Settings first, then click Turn On.") }
+
+  /// A distributed notice, observed with `.deliverImmediately` so it arrives while 小飞鼠 is in
+  /// the background (System Settings in front, its 允许 just clicked) instead of being held until
+  /// 小飞鼠 is active again. Every receipt is one line of the developer edition's log
+  /// (V2.1-PAL-42). The observer lives as long as the subscription.
+  static func notices(named name: Notification.Name, center: DistributedNotificationCenter = .default(),
+                      log: @escaping (String) -> Void) -> AnyPublisher<Notification, Never> {
+    Deferred { () -> AnyPublisher<Notification, Never> in
+      let observer = NoticeObserver(name: name, center: center, log: log)
+      return observer.received.handleEvents(receiveCancel: { observer.stop() }).eraseToAnyPublisher()
+    }.eraseToAnyPublisher()
+  }
+
+  final class NoticeObserver: NSObject {
+    let received = PassthroughSubject<Notification, Never>()
+    private let center: DistributedNotificationCenter
+    private let log: (String) -> Void
+
+    init(name: Notification.Name, center: DistributedNotificationCenter, log: @escaping (String) -> Void) {
+      self.center = center
+      self.log = log
+      super.init()
+      center.addObserver(self, selector: #selector(receive(_:)), name: name, object: nil,
+                         suspensionBehavior: .deliverImmediately)
+    }
+
+    @objc private func receive(_ notice: Notification) {
+      log("notice received: \(notice.name.rawValue)")
+      received.send(notice)
+    }
+
+    func stop() { center.removeObserver(self) }
+    deinit { center.removeObserver(self) }
+  }
 }

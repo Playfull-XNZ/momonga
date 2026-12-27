@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 func L(_ zh: String, _ en: String) -> String { en }
@@ -145,6 +146,50 @@ func L(_ zh: String, _ en: String) -> String { en }
     // V2.1-PAL-19: another request while System Settings is still open shows no prompt; the note
     // names quitting it first.
     precondition(DictationPaletteAccess.notAllowed.contains("quit System Settings first, then click Turn On"))
+    // V2.1-PAL-42: the row observes the enabled-sources notice with .deliverImmediately, so macOS
+    // does not hold it while 小飞鼠 is in the background. (A test process cannot be suspended, so
+    // the center records what the subscription asks for and forwards to the real one.) One log
+    // line per receipt, and nothing after the row stops listening.
+    do {
+      final class Recording: DistributedNotificationCenter, @unchecked Sendable {
+        var behaviors: [DistributedNotificationCenter.SuspensionBehavior] = []
+        var removed = 0
+        override func addObserver(_ observer: Any, selector: Selector, name: NSNotification.Name?, object: String?,
+                                  suspensionBehavior: DistributedNotificationCenter.SuspensionBehavior) {
+          behaviors.append(suspensionBehavior)
+          DistributedNotificationCenter.default().addObserver(observer, selector: selector, name: name, object: object,
+                                                              suspensionBehavior: suspensionBehavior)
+        }
+        override func removeObserver(_ observer: Any) {
+          removed += 1
+          DistributedNotificationCenter.default().removeObserver(observer)
+        }
+      }
+      let center = Recording(), real = DistributedNotificationCenter.default()
+      let name = Notification.Name("test.momonga.palette-notice.\(UUID().uuidString)")
+      var lines: [String] = [], received = 0, ordinary = 0
+      let notices = DictationPaletteAccess.notices(named: name, center: center) { lines.append($0) }
+      precondition(center.behaviors.isEmpty, "Observing before anyone subscribed")
+      let subscription = notices.sink { _ in received += 1 }
+      precondition(center.behaviors == [.deliverImmediately], "\(center.behaviors.map(\.rawValue))")
+      let control = real.publisher(for: name).sink { _ in ordinary += 1 }
+      func spin(until done: () -> Bool) async {
+        let end = Date().addingTimeInterval(3)
+        while !done() && Date() < end { try? await Task.sleep(for: .milliseconds(20)) }
+      }
+      for count in 1...2 {
+        real.postNotificationName(name, object: nil, userInfo: nil, deliverImmediately: false)
+        await spin { received == count && ordinary == count }
+        precondition(received == count && ordinary == count, "received \(received) ordinary \(ordinary) of \(count)")
+      }
+      precondition(lines == Array(repeating: "notice received: \(name.rawValue)", count: 2), "\(lines)")
+      subscription.cancel()
+      precondition(center.removed >= 1, "Still observing after the row stopped")
+      real.postNotificationName(name, object: nil, userInfo: nil, deliverImmediately: false)
+      await spin { ordinary == 3 }
+      precondition(ordinary == 3 && received == 2 && lines.count == 2, "Still listening after the row stopped")
+      control.cancel()
+    }
     print("Palette access: one request from the settings row, registration first, no wait for the sheet, causes named")
   }
 }
