@@ -78,7 +78,12 @@ if plutil -extract ComponentInputModeDict xml1 -o - "$panel/Contents/Info.plist"
 fi
 # The 小飞鼠听写 palette that dictation uses from other input sources.
 nm "$panel/Contents/MacOS/MomongaDictation" | grep -F '_OBJC_CLASS_$_MomongaPaletteController' >/dev/null
-[[ "$(plutil -extract InputMethodConnectionName raw "$panel/Contents/Info.plist")" == MomongaDictationPalette_Connection ]]
+# V2.1-PAL-38: the palette's key equals the name macOS 27 derives, "<bundle id>.Connection", which is
+# also the name its IMKServer registers under.
+[[ "$(plutil -extract InputMethodConnectionName raw "$panel/Contents/Info.plist")" == \
+   "$(plutil -extract CFBundleIdentifier raw "$panel/Contents/Info.plist").Connection" ]]
+grep -F 'IMKServer(name: connectionName(for: endpoint.identifier)' DictationPalette/Main.swift >/dev/null
+grep -F 'bundleIdentifier + ".Connection"' DictationPalette/Main.swift >/dev/null
 [[ "$(plutil -extract LSBackgroundOnly raw "$panel/Contents/Info.plist")" == true ]]
 [[ "$(plutil -extract CFBundleShortVersionString raw "$panel/Contents/Info.plist")" == \
    "$(plutil -extract CFBundleShortVersionString raw "$ime/Contents/Info.plist")" ]]

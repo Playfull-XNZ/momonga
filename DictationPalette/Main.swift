@@ -135,6 +135,12 @@ final class MomongaPaletteController: IMKInputController, PaletteEditor {
 
 @main
 enum MomongaDictation {
+  /// The name macOS 27 derives for a third-party input method, "<bundle id>.Connection": it
+  /// refuses any InputMethodConnectionName that isn't Apple's own (InputMethodKit's
+  /// `+[IMKServer connectionNameFor:]`, read from 27.2). Info.plist carries the same string, so a
+  /// macOS that honours the key ends at the same name (V2.1-PAL-38).
+  static func connectionName(for bundleIdentifier: String) -> String { bundleIdentifier + ".Connection" }
+
   static func main() {
     let app = NSApplication.shared
     let endpoint = IMKEndpoint.palette
@@ -144,8 +150,7 @@ enum MomongaDictation {
     guard case .acquired = lock else { return }
     defer { lock.release() }
     guard Bundle.main.bundleIdentifier == endpoint.identifier,
-          let name = Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String,
-          let server = IMKServer(name: name, bundleIdentifier: endpoint.identifier),
+          let server = IMKServer(name: connectionName(for: endpoint.identifier), bundleIdentifier: endpoint.identifier),
           let listener = try? MomongaPaletteController.serve() else { return }
     // The developer edition logs the palette's decisions in the input method's log, never text.
     if DeveloperFiles.isDeveloperEdition {

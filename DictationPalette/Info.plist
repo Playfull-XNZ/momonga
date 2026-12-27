@@ -11,7 +11,7 @@
   <key>LSBackgroundOnly</key><true/>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>InputMethodConnectionName</key><string>MomongaDictationPalette_Connection</string>
+  <key>InputMethodConnectionName</key><string>app.momonga.inputmethod.DictationPalette.Connection</string>
   <key>InputMethodServerControllerClass</key><string>MomongaPaletteController</string>
   <key>InputMethodType</key><string>palette</string>
   <key>tsInputMethodIconFileKey</key><string>rime-momonga.pdf</string>
