@@ -99,7 +99,7 @@ struct GeneralPage: View {
     .onAppear { updater.refreshLocalInfo() }
     .onChange(of: l10n.revision) { _, _ in updater.refreshLocalInfo() }
     .onChange(of: nav.showOnboarding) { _, shown in if !shown { updater.refreshLocalInfo() } }
-    .sheet(isPresented: $showUninstall) { UninstallSheet(lifecycle: lifecycle, shared: lifecycle.rimeIsShared) }
+    .modifier(UninstallConfirmation(isPresented: $showUninstall, lifecycle: lifecycle))
     .alert(L("导入备份？", "Import Backup?"), isPresented: Binding(
       get: { pendingImport != nil },
       set: { if !$0 { pendingImport = nil } }
@@ -488,6 +488,21 @@ struct UpdateListState {
     if available > 0 { return L("\(available) 个更新", available == 1 ? "1 update" : "\(available) updates") }
     if failed || !checked { return nil }
     return L("已是最新", "Up to date")
+  }
+}
+
+/// The uninstall confirmation as a sheet. When the uninstall has run it closes; the closing alert
+/// waits until AppKit has ended it (`AppLifecycle.uninstall`, V2.1-PAL-40).
+struct UninstallConfirmation: ViewModifier {
+  @Binding var isPresented: Bool
+  @ObservedObject var lifecycle: AppLifecycle
+
+  func body(content: Content) -> some View {
+    content
+      .sheet(isPresented: $isPresented) { UninstallSheet(lifecycle: lifecycle, shared: lifecycle.rimeIsShared) }
+      .onChange(of: lifecycle.uninstallFinished) { _, finished in
+        if finished { isPresented = false }
+      }
   }
 }
 

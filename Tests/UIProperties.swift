@@ -449,6 +449,65 @@ enum UIProperties {
     }
   }
 
+  /// V2.1-PAL-40: after the uninstall the closing alert stood on the confirmation sheet, which still
+  /// said 「正在卸载…」 (VM, 27.3.1, builds 52 and 53). Here with the real SwiftUI sheet from 通用 in a
+  /// window: when the report reaches the app delegate no sheet may be attached any more.
+  @MainActor private static func uninstallConfirmation() async {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("uninstall-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let system = Uninstaller.System(
+      leaveInputSources: { true }, listedInputSources: { (ime: false, palette: false) }, stopProcesses: { true },
+      loginItem: LoginItem.System(status: { .off }, register: {}, unregister: {}, applied: { nil }, remember: { _ in }),
+      deleteKeychainItems: { true }, removeDefaults: { _ in },
+      trash: { _ in Thread.sleep(forTimeInterval: 0.3) })
+    func window(_ lifecycle: AppLifecycle) -> NSWindow {
+      struct Host: View {
+        @ObservedObject var lifecycle: AppLifecycle
+        @State var presented = true
+        var body: some View {
+          Color.clear.frame(width: 600, height: 500)
+            .modifier(UninstallConfirmation(isPresented: $presented, lifecycle: lifecycle))
+        }
+      }
+      let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 500), styleMask: [.titled],
+                            backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = NSHostingView(rootView: Host(lifecycle: lifecycle))
+      window.orderFrontRegardless()
+      return window
+    }
+    func spin(until done: () -> Bool, _ what: String) async {
+      for _ in 0..<300 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
+      precondition(done(), what)
+    }
+    let lifecycle = AppLifecycle()
+    lifecycle.uninstaller = Uninstaller(home: root, app: root.appendingPathComponent("小飞鼠.app"), temporary: root, system: system)
+    lifecycle.prepareUninstall = { nil }
+    let host = window(lifecycle)
+    defer { host.orderOut(nil) }
+    await spin(until: { host.attachedSheet != nil }, "The confirmation must be attached for this check")
+    var sheetAtAlert: NSWindow?? = .none
+    lifecycle.finishUninstall = { _ in sheetAtAlert = .some(host.attachedSheet) }
+    precondition(lifecycle.uninstall(rime: .keep) == nil && lifecycle.uninstalling)
+    await spin(until: { sheetAtAlert != nil }, "No report")
+    precondition(sheetAtAlert! == nil, "The closing alert came while the confirmation was attached")
+    try? await Task.sleep(for: .milliseconds(300))
+    precondition(host.attachedSheet == nil, "The confirmation came back")
+
+    // What builds 52 and 53 did: end the attached sheet from AppKit while SwiftUI still presents it.
+    let probe = AppLifecycle()
+    let other = window(probe)
+    defer { other.orderOut(nil) }
+    await spin(until: { other.attachedSheet != nil }, "The probe's confirmation must be attached")
+    if let sheet = other.attachedSheet { other.endSheet(sheet) }
+    let rightAfter = other.attachedSheet
+    try? await Task.sleep(for: .milliseconds(300))
+    print("Uninstall confirmation: right after endSheet the sheet is \(rightAfter == nil ? "gone" : "still attached"), "
+          + "300 ms later \(other.attachedSheet == nil ? "gone" : "still attached")")
+    print("Uninstall confirmation: closes before the closing alert")
+  }
+
   // Run the SwiftUI settings hierarchy under AppKit's normal event loop.
   @MainActor static func runPreview() {
     let app = NSApplication.shared
@@ -461,6 +520,7 @@ enum UIProperties {
       await historyCopy()
       await deliveredPill()
       await hudWindows()
+      await uninstallConfirmation()
       precondition(!app.isActive)
       exit(0)
     }

@@ -1090,17 +1090,29 @@ enum UninstallChecks {
     print("Uninstall: quitting lifts the open sheet's hold on termination first")
 
     // V2.1-PAL-40: the alert after the uninstall stood on the confirmation sheet, which still said
-    // 「正在卸载…」 with its spinner (VM, 27.3.1, 2.1.0 (52)). The sheet ends first.
+    // 「正在卸载…」 with its spinner (VM, 27.3.1, builds 52 and 53). With a sheet attached the report
+    // waits until AppKit has ended it; without one it is handed back at once, as above.
+    let (confirmed, _, _) = try Install.make(root.appendingPathComponent("confirmed"), palette: true,
+                                             legacyAgent: LoginItemChecks.legacyAgent())
+    let shown = AppLifecycle()
+    shown.uninstaller = confirmed.uninstaller(Recorder())
     let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: .titled, backing: .buffered, defer: false)
     let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: .titled, backing: .buffered, defer: false)
-    var ended: NSApplication.ModalResponse?
-    parent.beginSheet(sheet) { ended = $0 }
+    parent.beginSheet(sheet) { _ in }
     for _ in 0..<100 where parent.attachedSheet == nil { try await Task.sleep(for: .milliseconds(10)) }
     precondition(parent.attachedSheet === sheet, "The sheet must be attached for this check")
-    AppQuit.closeSheets([parent, sheet])
-    for _ in 0..<100 where ended == nil { try await Task.sleep(for: .milliseconds(10)) }
-    precondition(parent.attachedSheet == nil && ended != nil && !sheet.isVisible)
-    print("Uninstall: the confirmation sheet ends before the closing alert")
+    shown.windows = { [parent] }
+    var reports: [Uninstaller.Report] = []
+    shown.prepareUninstall = { nil }
+    shown.finishUninstall = { reports.append($0) }
+    precondition(shown.uninstall(rime: .keep) == nil)
+    for _ in 0..<500 where !shown.uninstallFinished { try await Task.sleep(for: .milliseconds(10)) }
+    try await Task.sleep(for: .milliseconds(100))
+    precondition(shown.uninstallFinished && reports.isEmpty, "The alert must wait for the sheet to end")
+    parent.endSheet(sheet)
+    for _ in 0..<200 where reports.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(reports.count == 1 && reports[0].trashedApp && parent.attachedSheet == nil)
+    print("Uninstall: the closing alert waits until the confirmation has gone")
   }
 }
 

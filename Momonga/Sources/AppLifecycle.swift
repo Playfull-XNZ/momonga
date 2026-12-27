@@ -10,14 +10,6 @@ enum AppQuit {
     for window in windows ?? NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
     terminate()
   }
-
-  /// Ends the sheets still attached, such as the uninstall confirmation with its 「正在卸载…」 line,
-  /// so the alert shown before quitting doesn't stand on top of one (V2.1-PAL-40).
-  @MainActor static func closeSheets(_ windows: [NSWindow]? = nil) {
-    for window in windows ?? NSApp.windows {
-      if let sheet = window.attachedSheet { window.endSheet(sheet) }
-    }
-  }
 }
 
 /// What the settings window shows about the app's own lifecycle: the result of the last
@@ -60,6 +52,11 @@ enum AppQuit {
   /// Set by the app delegate. Shows what is left, if anything, then quits.
   var finishUninstall: (Uninstaller.Report) -> Void = { _ in }
 
+  /// Set once the uninstall has run; the confirmation sheet closes on it (`UninstallConfirmation`).
+  @Published private(set) var uninstallFinished = false
+  /// The app's windows, for the sheet the closing alert waits for. Tests replace it.
+  var windows: () -> [NSWindow] = { NSApp?.windows ?? [] }
+
   /// Whether Squirrel may still use ~/Library/Rime, so the UI can word the choice.
   var rimeIsShared: Bool { uninstaller?.squirrelInstalled ?? false }
 
@@ -72,6 +69,16 @@ enum AppQuit {
     uninstalling = true
     Task {
       let report = await Task.detached(priority: .userInitiated) { uninstaller.run(rime: rime) }.value
+      // V2.1-PAL-40: the closing alert waits until AppKit has ended the confirmation sheet. Ending
+      // it from AppKit doesn't hold: SwiftUI, still presenting it, puts it back (builds 52 and 53).
+      // So SwiftUI closes it, and AppKit's end comes after its closing animation, some 260 ms after
+      // SwiftUI's own onDismiss.
+      let parent = windows().first { $0.attachedSheet != nil }
+      let ended = parent.map { NotificationCenter.default.notifications(named: NSWindow.didEndSheetNotification, object: $0) }
+      uninstallFinished = true
+      if let ended, parent?.attachedSheet != nil {
+        for await _ in ended { break }
+      }
       finishUninstall(report)
     }
     return nil
