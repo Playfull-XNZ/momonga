@@ -794,6 +794,10 @@ extension SquirrelDictationBridge {
           }
         }
         editor.readback = { range in
+          // The span ending where the write starts, read before the write (V2.1-PAL-49).
+          if NSMaxRange(range) == expected.utf16.count, range.location >= 0, range.length > 0 {
+            return (document as NSString).substring(with: range)
+          }
           precondition(range.location == expected.utf16.count)
           // The span read before the write runs past the end of this document (V2.1-PAL-48).
           if NSMaxRange(range) > document.utf16.count { return nil }
@@ -1681,7 +1685,7 @@ extension SquirrelDictationBridge {
               if variant == "late" || variant == "consumed" { IMKTestEnvironment.currentSource = source }
             }
             later(0.006) { ctrl.activateServer(field) }
-            // The dictation's own field may be read.
+            // Not even the dictation's own field while its commit waits (V2.1-PAL-50).
             if variant == "late" { later(0.010) { gapReads.append(bridge.allowsContextRead(ctrl)) } }
           } else if source == Self.abcID, variant == "consumed" {
             // The gap's notice in the gap, where it is expected.
@@ -1692,7 +1696,7 @@ extension SquirrelDictationBridge {
         let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
         let settle = Date().addingTimeInterval(0.3)
         while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-        precondition(gapReads == (variant == "late" ? [false, true] : [false]), "\(variant): context reads \(gapReads)")
+        precondition(gapReads == (variant == "late" ? [false, false] : [false]), "\(variant): context reads \(gapReads)")
         let logged = logText().components(separatedBy: late).count - before
         if variant == "late" {
           precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
@@ -1704,6 +1708,31 @@ extension SquirrelDictationBridge {
         }
         precondition(selections == 2 && bridge.session == nil, "\(variant): \(selections) selections")
         precondition(bridge.allowsContextRead(pane), "\(variant): no read after the dictation")
+      }
+      // V2.1-PAL-50: while recording, the dictation's own field may be read; from the commit until its
+      // answer no field is, so the write never waits behind an optional read; afterwards it may again.
+      do {
+        reset()
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.squirrelHansID
+        let field = IMKTextInput()
+        field.bundle = host
+        field.selection = NSRange(location: 4, length: 0)
+        field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+        field.advanceOnInsert = true
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        ctrl.activateServer(field)
+        defer { field.hook = nil; ctrl.deactivateServer(field) }
+        let id = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host)).ok)
+        precondition(bridge.allowsContextRead(ctrl), "recording: the dictation's own field not readable")
+        var during: [Bool] = []
+        field.hook = { op in if op == "insert" { during.append(bridge.allowsContextRead(ctrl)) } }
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
+        field.hook = nil
+        precondition(result.ok && result.reason == "inserted" && during == [false], "PAL-50: \(result) \(during)")
+        precondition(bridge.session == nil && bridge.allowsContextRead(ctrl), "PAL-50: no read after the commit")
       }
     }
 

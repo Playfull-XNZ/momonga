@@ -197,6 +197,8 @@ final class SquirrelDictationBridge {
   private var activationCallback: ((SquirrelInputController?) -> Void)?
   // What completed the latest activation wait, for the developer log.
   private var activationVia = ""
+  /// Developer log: when the wait was completed, for the delay before its callback ran.
+  private var activationCompleted: TimeInterval = 0
   private var activationTimer: DispatchWorkItem?
   private var activationSettleWork: DispatchWorkItem?
   private weak var pendingSettledController: SquirrelInputController?
@@ -470,8 +472,14 @@ final class SquirrelDictationBridge {
   /// such as System Settings' Keyboard pane in the background (27.0.1: 0.34 s, once ~1.5 s), held
   /// up the main queue and the tries' timers with it. Judged by the bundle already known, never by
   /// asking the client again.
+  ///
+  /// V2.1-PAL-50: from the commit on, no field is read until the commit has its answer. The write waits
+  /// for its field on the main queue, and a read of the field macOS is handing over can hold that queue
+  /// until macOS takes the field back (test MacBook, 2.1.0 (58), trial 141: the 28 ms settle fired 50 ms
+  /// late, the field was gone before the write). The read is optional; the write schedules a new one.
   func allowsContextRead(_ controller: SquirrelInputController) -> Bool {
     guard let s = session, s.palette == nil else { return true }
+    if s.committing { return false }
     guard let bundle = controller.cachedClientBundleID, !bundle.isEmpty else { return false }
     return matchesClient(bundle, for: s, freshActivation: false)
   }
@@ -603,9 +611,14 @@ final class SquirrelDictationBridge {
     }
     activationSettleWork?.cancel()
     let delay = activationSettleDelay
+    let due = ProcessInfo.processInfo.systemUptime + delay
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.activationCallback != nil else { return }
       self.activationSettleWork = nil
+      if DeveloperLog.enabled {
+        DeveloperLog.log("bridge", String(format: "settle wait of %.1f ms ran %.1f ms late", delay * 1000,
+                                          (ProcessInfo.processInfo.systemUptime - due) * 1000))
+      }
       if let ctrl = self.pendingSettledController,
          ctrl.hasActiveClient,
          ctrl === self.activeController {
@@ -624,6 +637,7 @@ final class SquirrelDictationBridge {
   private func completeActivation(_ controller: SquirrelInputController?, via: String = "selection_failed") {
     guard let callback = activationCallback else { return }
     clearActivationWait()
+    activationCompleted = ProcessInfo.processInfo.systemUptime
     DispatchQueue.main.async { [weak self] in
       self?.activationVia = via
       callback(controller)
@@ -1349,8 +1363,13 @@ final class SquirrelDictationBridge {
     let existingID = existing?.dictationClientIdentity
     let activation = lastActivationUptime
     activationCallback = { [weak self, weak existing] activated in
-      guard let self, self.canContinue(s, request, socket, reply) else { return }
-      guard let source = self.currentInputSourceID(), source == s.expectedSource else {
+      guard let self else { return }
+      let entered = ProcessInfo.processInfo.systemUptime
+      guard self.canContinue(s, request, socket, reply) else { return }
+      let checking = ProcessInfo.processInfo.systemUptime
+      let currentSource = self.currentInputSourceID()
+      let checked = ProcessInfo.processInfo.systemUptime
+      guard let source = currentSource, source == s.expectedSource else {
         self.failAcquire(s, reason: "focus_changed", detail: "input_source_changed", reply: reply)
         return
       }
@@ -1387,7 +1406,10 @@ final class SquirrelDictationBridge {
         let ms = String(format: "%.1f ms", (ProcessInfo.processInfo.systemUptime - s.selectionStarted) * 1000)
         DeveloperLog.log("bridge", "selection try \(s.selectionTry)\(s.selectionGap ? " gap" : ""): "
                          + (live == nil ? "no activation" : "activation within \(ms)")
-                         + " (via \(via), client \(live?.cachedClientBundleID ?? "-"))")
+                         + " (via \(via), client \(live?.cachedClientBundleID ?? "-"))"
+                         + String(format: "; callback %.1f ms after the wait ended, focus check %.1f ms, source check %.1f ms",
+                                  (entered - self.activationCompleted) * 1000, (checking - entered) * 1000,
+                                  (checked - checking) * 1000))
       }
       if live == nil, !lastTry {
         if s.selectionGap { self.selectionTry(s, request, socket, reply) }

@@ -768,9 +768,17 @@ private extension SquirrelApplicationDelegate {
 
   @objc func inputSourceChanged(_: Notification) {
     DispatchQueue.main.async { [weak self] in
+      // Developer log: how long this holds the main queue, which a dictation's settle wait shares (V2.1-PAL-50).
+      let started = ProcessInfo.processInfo.systemUptime
       self?.updateStatusItemVisibility()
+      let icon = ProcessInfo.processInfo.systemUptime
       self?.dictationBridge?.inputSourceDidChange()
       self?.finalizeStrandedComposition()
+      if DeveloperLog.enabled {
+        let end = ProcessInfo.processInfo.systemUptime
+        DeveloperLog.log("bridge", String(format: "input source change handled in %.1f ms (menu bar icon %.1f ms)",
+                                          (end - started) * 1000, (icon - started) * 1000))
+      }
     }
   }
 

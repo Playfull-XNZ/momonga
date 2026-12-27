@@ -24,7 +24,8 @@ final class TextBeforeCursor {
   var quiet: TimeInterval = 0.05
   var slowRead: TimeInterval = 0.2
   /// Whether this field may be asked now: not while a dictation looks for another app's field
-  /// (V2.1-PAL-44). Set by the application delegate from the dictation bridge.
+  /// (V2.1-PAL-44), nor while a dictation's commit waits for its answer (V2.1-PAL-50). Set by the
+  /// application delegate from the dictation bridge.
   var mayRead: (SquirrelInputController) -> Bool = { _ in true }
 
   private(set) var text = ""
@@ -291,7 +292,7 @@ final class TextBeforeCursor {
   private func read(_ mark: UInt64) {
     guard mark == events, !inKey, readable, let owner, !secure else { return }
     guard mayRead(owner) else {
-      DeveloperLog.log("context", "not read: a dictation is looking for another app's field")
+      DeveloperLog.log("context", "not read: a dictation is looking for its field or committing")
       return
     }
     switch owner.readTextBeforeCursor(limit: Self.limit * 2) {

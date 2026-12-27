@@ -890,6 +890,54 @@ extension SquirrelInputController {
         }
       }
     }
+    // V2.1-PAL-49: the text ending at the reported caret, against what the same range held before the
+    // write. phantom: 飞书's empty composer reports one unit and a start after it; the character lands
+    // before that unit and the caret stays (test MacBook, 2.1.0 (58), 8 of 10). short: the caret one unit
+    // short of the end. A range that already held the dictation, or that can't be read, shows nothing,
+    // and the caret's own answer stands: the card at an unchanged caret, "unverified" elsewhere.
+    enum Shape: CaseIterable {
+      case phantom, phantomDropped, precedingSame, precedingSameWritten, short, shortDropped, shortSame, shortUnreadable
+    }
+    for policy in [DictationHostPolicy.standard, .webKit] {
+      for text in ["的", "好", "小飞鼠", "👋🏾"] {
+        let size = text.utf16.count
+        for shape in Shape.allCases {
+          let short = [.short, .shortDropped, .shortSame, .shortUnreadable].contains(shape)
+          if short && size < 2 { continue }
+          let a = IMKTextInput(), c = make(a)
+          let head: String, tail: String, start: Int
+          switch shape {
+          case .phantom, .phantomDropped: (head, tail, start) = ("", "X", 1)
+          case .precedingSame, .precedingSameWritten: (head, tail, start) = ("ab" + text, "defghijk", 2 + size)
+          case .shortSame: (head, tail, start) = ("abc", text + "defghijk", 3)
+          default: (head, tail, start) = ("abc", "defghijk", 3)
+          }
+          a.document = head + tail
+          a.selection = NSRange(location: start, length: 0)
+          let original = a.document!
+          a.onInsert = { _, _ in
+            switch shape {
+            case .phantom: a.document = text + "X"
+            case .phantomDropped, .precedingSame, .shortDropped, .shortSame: a.document = original
+            case .shortUnreadable: a.refusesRead = true
+            default: break
+            }
+            a.selection = NSRange(location: short ? start + size - 1 : start, length: 0)
+          }
+          let result = c.insertDictationText(text, policy: policy, beginWrite: { _ in true }) { true }
+          guard case .sent(let anchor) = result else { preconditionFailure("\(shape) \(text): \(result)") }
+          let receipt = anchor.receipt(by: c, text: text, policy: policy) { true }
+          let expected: DictationWrite.Receipt
+          switch shape {
+          case .phantom: expected = size <= 1 ? .arrived : .missing("caret_unchanged")
+          case .precedingSameWritten, .short: expected = .arrived
+          case .phantomDropped, .precedingSame: expected = .missing("caret_unchanged")
+          case .shortDropped, .shortSame, .shortUnreadable: expected = .unverified
+          }
+          precondition(receipt == expected, "\(policy) \(shape) \(text): \(receipt)")
+        }
+      }
+    }
   }
 
   static func checkDictationSelection() {
@@ -907,7 +955,7 @@ extension SquirrelInputController {
       precondition(c.updateDictationMarkedText("你好") { true })
       precondition(a.inserts.isEmpty && a.document == "abc你好def" && a.marked == NSRange(location: 3, length: 2), "\(a.document!)")
       let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
-      precondition(result == .sent(.selection(start: 3, before: "你好")) && a.document == "abc终稿def", "\(a.document!) \(result)")
+      precondition(result == .sent(.selection(start: 3, following: "你好", preceding: "bc")) && a.document == "abc终稿def", "\(a.document!) \(result)")
       precondition(c.clearDictationMarkedText() && !c.takeDictationSelectionLeft())
     }
     // V2.1-PAL-30, open: TextEdit writes after the selection, as in 2.0.28.
