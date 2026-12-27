@@ -721,9 +721,9 @@ enum AudioLifecycleTests {
     defer { try? FileManager.default.removeItem(at: home) }
     let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
                                      testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
-    var enabled = false, requests = 0, allows = true
+    var enabled = false, requests = 0, allows = true, lines: [String] = []
     owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { enabled }, register: { 0 },
-                                                          requestEnable: { requests += 1; return 0 })
+                                                          requestEnable: { requests += 1; return 0 }, log: { lines.append($0) })
     await owner.refreshPalette()
     precondition(owner.paletteState == .off)
     for busy in [\DictationCoordinator.isRecording, \.isProcessing] {
@@ -750,8 +750,11 @@ enum AudioLifecycleTests {
     precondition(requests == 2 && owner.paletteAsked)
     await owner.refreshPalette(.sourcesChanged)
     precondition(owner.paletteAsked, "Another source's change is no answer")
+    lines = []
     await owner.refreshPalette(.activated)
     precondition(owner.paletteState == .off && !owner.paletteAsked && owner.paletteNotAllowed)
+    // V2.1-PAL-37: the developer edition's log has the re-check when 小飞鼠 is active again.
+    precondition(lines == ["re-check (activated): off, asked true"], "\(lines)")
     // The person may try again; the note gives way to the request.
     await owner.enablePalette()
     precondition(requests == 3 && owner.paletteAsked && !owner.paletteNotAllowed)

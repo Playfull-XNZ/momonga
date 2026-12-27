@@ -26,18 +26,33 @@ extension DictationPaletteAccess.Catalog {
       // On here is on. Off or unlisted may be this process's stale copy: a new process knows.
       // Only the wait for that process leaves the main thread.
       let here = enabledHere()
+      devLog("palette", "this process: \(DictationPaletteAccess.describe(here))")
       if here == true { return true }
-      return await InputMethodProbe.askPalette(fallback: here)
+      return await InputMethodProbe.askPalette(fallback: here) { devLog("palette", "probe exit \($0.map(String.init) ?? "none")") }
     },
     register: {
       dispatchPrecondition(condition: .onQueue(.main))
       return TISRegisterInputSource(InputMethodInstaller().paletteURL as CFURL)
     },
     requestEnable: {
+      devLog("palette", "sources for the bundle id: \(sourcesFound())")
       guard let source = palette() else { return Int32(paramErr) }
       return TISEnableInputSource(source)
-    }
+    },
+    log: { devLog("palette", $0) }
   )
+
+  /// How many sources macOS lists for the palette's bundle id, and their categories.
+  static func sourcesFound() -> String {
+    dispatchPrecondition(condition: .onQueue(.main))
+    let query = [kTISPropertyBundleID as String: ReleaseVerifier.paletteID] as CFDictionary
+    let list = TISCreateInputSourceList(query, true)?.takeRetainedValue() as? [TISInputSource] ?? []
+    let categories = list.map { source -> String in
+      guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceCategory) else { return "none" }
+      return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+    return "\(list.count) [\(categories.joined(separator: ", "))]"
+  }
 
   /// This process's view. Nil when the palette is not listed. Also the probe's answer.
   static func enabledHere() -> Bool? {

@@ -39,8 +39,10 @@ enum InputMethodProbe {
 
   /// Nil when unlisted. Without an answer, `fallback` (this process's view) stands.
   static func askPalette(_ binary: URL? = Bundle.main.executableURL, limit: TimeInterval = 5,
-                         fallback: Bool?) async -> Bool? {
-    switch await status(binary, paletteArgument, limit: limit) {
+                         fallback: Bool?, report: (Int32?) -> Void = { _ in }) async -> Bool? {
+    let code = await status(binary, paletteArgument, limit: limit)
+    report(code)
+    switch code {
     case yes?: return true
     case paletteOff?: return false
     case paletteUnlisted?: return nil

@@ -14,6 +14,7 @@ func L(_ zh: String, _ en: String) -> String { en }
     /// Whether the person clicks Allow when macOS asks.
     var allows = true
     var calls: [String] = []
+    var lines: [String] = []
     var reads = 0
     /// V2.1-PAL-17: the live catalog calls HIToolbox, which traps off the main thread. Each fake
     /// closure traps the same way, so a path that leaves the main actor fails here.
@@ -32,7 +33,8 @@ func L(_ zh: String, _ en: String) -> String { en }
           self.calls.append("enable")
           if self.enableStatus == 0 && self.allows { self.enabled = true }
           return self.enableStatus
-        })
+        },
+        log: { self.lines.append($0) })
     }
   }
 
@@ -107,6 +109,15 @@ func L(_ zh: String, _ en: String) -> String { en }
     catch let failure as DictationPaletteAccess.Failure {
       precondition(failure == .enable(-50) && failure.message.contains("-50") && denied.calls == ["enable"])
     }
+    // V2.1-PAL-37: each step of a click is one line of the developer edition's log, codes only.
+    let logged = Fake()
+    do { _ = try await enable(logged) }
+    precondition(logged.lines == ["enable: installed true", "enable: state unlisted", "enable: register status 0",
+                                  "enable: after registering off", "enable: TISEnableInputSource status 0"], "\(logged.lines)")
+    precondition(missing.lines == ["enable: installed false"], "\(missing.lines)")
+    precondition(refused.lines.last == "enable: register status -50", "\(refused.lines)")
+    precondition(denied.lines == ["enable: installed true", "enable: state off", "enable: TISEnableInputSource status -50"], "\(denied.lines)")
+    precondition(fresh.lines.suffix(2) == ["enable: installed true", "enable: state on"], "\(fresh.lines)")
     for failure in [DictationPaletteAccess.Failure.notInstalled, .register(-50), .enable(-50)] {
       precondition(failure.message.contains("小飞鼠听写"), "The message must name the component")
     }

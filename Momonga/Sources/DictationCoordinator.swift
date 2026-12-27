@@ -614,6 +614,9 @@ final class DictationCoordinator: ObservableObject {
     guard !enablingPalette else { return }
     let state = await DictationPaletteAccess.state(paletteCatalog)
     guard !enablingPalette else { return }
+    if reason == .activated || paletteAsked {
+      paletteCatalog.log("re-check (\(reason)): \(state), asked \(paletteAsked)")
+    }
     paletteState = state
     if state == .on {
       paletteAsked = false

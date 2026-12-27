@@ -46,6 +46,14 @@ enum DictationPaletteAccess {
     /// Asks macOS to turn it on. macOS shows its own sheet once and returns at once; it sends
     /// nothing when the person clicks Don't Allow or closes the sheet.
     var requestEnable: @MainActor () -> Int32
+    /// One line per step for the developer edition's log, area "palette": states, status codes and
+    /// counts only. The live catalog writes them to `devLog`.
+    var log: @MainActor (String) -> Void = { _ in }
+  }
+
+  /// A state read, in a log line's words.
+  static func describe(_ enabled: Bool?) -> String {
+    switch enabled { case true?: return "on"; case false?: return "off"; case nil: return "unlisted" }
   }
 
   /// What a click on the button did.
@@ -65,11 +73,15 @@ enum DictationPaletteAccess {
   /// yet, so the row never waits for it.
   @MainActor static func enable(_ catalog: Catalog, listing: Duration = .seconds(2), poll: Duration = .milliseconds(100),
                      sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) }) async throws -> Outcome {
-    guard catalog.installed() else { throw Failure.notInstalled }
+    let installed = catalog.installed()
+    catalog.log("enable: installed \(installed)")
+    guard installed else { throw Failure.notInstalled }
     var enabled = await catalog.enabled()
+    catalog.log("enable: state \(describe(enabled))")
     if enabled == true { return .on }
     if enabled == nil {
       let status = catalog.register()
+      catalog.log("enable: register status \(status)")
       guard status == 0 else { throw Failure.register(status) }
       // The catalog lists a fresh registration a little later.
       let clock = ContinuousClock(), deadline = clock.now + listing
@@ -77,9 +89,11 @@ enum DictationPaletteAccess {
         await sleep(poll)
         enabled = await catalog.enabled()
       }
+      catalog.log("enable: after registering \(describe(enabled))")
       if enabled == true { return .on }
     }
     let status = catalog.requestEnable()
+    catalog.log("enable: TISEnableInputSource status \(status)")
     guard status == 0 else { throw Failure.enable(status) }
     return .asked
   }
