@@ -764,10 +764,14 @@ struct BridgeTests {
       precondition(first.ok, "panel prepare: \(first)")
       let inserted = try commit(id, "panel")
       precondition(inserted.ok && inserted.reason == "inserted", "panel: \(inserted)")
-      // A client that predates the frontmost app's activation is stale.
+      // A client that predates the frontmost app's activation is stale: never bound. The dictation
+      // waits for its own field (V2.1-PAL-47) and, with none held, fails without writing.
       step("front-app-activated")
-      let stale = try prepare(UUID(), started: ProcessInfo.processInfo.systemUptime)
-      precondition(!stale.ok && stale.reason == "focus_changed", "stale panel: \(stale)")
+      let staleID = UUID()
+      let stale = try prepare(staleID, started: ProcessInfo.processInfo.systemUptime)
+      precondition(stale.ok, "stale panel: \(stale)")
+      let staleCommit = try commit(staleID, "stale")
+      precondition(!staleCommit.ok && staleCommit.reason == "focus_changed", "stale panel: \(staleCommit)")
       step("panel-reactivated")
       let next = UUID()
       let again = try prepare(next, started: ProcessInfo.processInfo.systemUptime)
@@ -913,13 +917,16 @@ struct BridgeTests {
         precondition(!commit1.ok && commit1.reason == "focus_changed",
                      "an unexpected panel must not allow automatic retry, got \(commit1)")
 
-        // Even an active panel cannot claim a recording without a start timestamp.
+        // Even an active panel cannot claim a recording without a start timestamp. The dictation
+        // waits for Safari's field instead (V2.1-PAL-47) and, with none held, fails: no write.
         IMKTestEnvironment.signal("activate-spotlight")
         IMKTestEnvironment.waitFor("spotlight-active")
-        let old = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: UUID(), pid: 101,
+        let oldID = UUID()
+        let old = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: oldID, pid: 101,
                                                      bundle: "com.apple.Safari"))
-        precondition(!old.ok && old.reason == "focus_changed" && old.reasonDetail == "other_client_active(com.apple.Spotlight)",
-                     "\(old)")
+        precondition(old.ok, "\(old)")
+        let oldCommit = try IMKSocket().exchange(IMKRequest(operation: .commit, session: oldID, text: "blocked"))
+        precondition(!oldCommit.ok && oldCommit.reason == "focus_changed", "\(oldCommit)")
         // Keep the Spotlight client if it was active when recording began.
         let id2 = UUID()
         let prep2 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id2, pid: 101,

@@ -948,18 +948,26 @@ final class SquirrelDictationBridge {
          let ctrl = activeController, ctrl.hasActiveClient,
          case let bundle = ctrl.activeClientBundleID, !bundle.isEmpty,
          !matchesClient(bundle, for: s, freshActivation: false) {
-        guard let start = req.recordingStarted, start <= req.issued, lastActivationUptime <= start,
-              lastActivationUptime >= lastAppActivationUptime,
-              let activatedClientID, ctrl.dictationClientIdentity == activatedClientID else {
+        if let start = req.recordingStarted, start <= req.issued, lastActivationUptime <= start,
+           lastActivationUptime >= lastAppActivationUptime,
+           let activatedClientID, ctrl.dictationClientIdentity == activatedClientID {
+          s.initialPanelBundle = bundle
+          s.bind(ctrl)
+        } else if req.switchNow {
+          // Live text needs the field now; with another client active there is none to show it in.
           end(s)
-          // Names the client, so a card's cause can say which one (V2.1-PAL-45): with System
-          // Settings › 键盘 open behind, its pane is often the one active.
           DeveloperLog.log("bridge", "prepare: another client is active: \(bundle)")
           reply(.failure("focus_changed", detail: "other_client_active(\(bundle))"))
           return
+        } else {
+          // V2.1-PAL-47: any other client, a panel opened later or System Settings › 键盘 behind,
+          // whose pane takes an activation at every source selection and refused 26 of 30 first
+          // 重新填入 (test MacBook, 2.1.0 (57)). It is never bound. The dictation waits for its own
+          // field as a commit from another source does: only a held field of the target gets the
+          // text, and after this client a write nothing confirms is not delivered (V2.1-PAL-45).
+          s.otherClient = bundle
+          DeveloperLog.log("bridge", "prepare: another client is active: \(bundle); waiting for the target's field")
         }
-        s.initialPanelBundle = bundle
-        s.bind(ctrl)
       }
       if !req.switchNow {
         if s.previousSource.hasPrefix(Self.momongaPrefix),

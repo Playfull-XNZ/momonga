@@ -1836,6 +1836,61 @@ extension SquirrelDictationBridge {
       }
     }
 
+    // V2.1-PAL-47: 重新填入 with 小飞鼠 selected while another client took the last activation after the
+    // recording began (test MacBook, 2.1.0 (57): System Settings › 键盘 behind refused 26 of 30 first
+    // retries). That client is never bound; the dictation waits for its own field. pane: the field
+    // comes back and holds: one verified insert. spotlight: it never comes back: a failure, nothing
+    // written anywhere. sheet / sheetElsewhere: the field comes back behind a sheet and the text shows
+    // nowhere: the card (missing, or can't confirm), never delivered.
+    for variant in ["pane", "spotlight", "sheet", "sheetElsewhere"] {
+      reset()
+      let host = "test.editor"
+      IMKTestEnvironment.target = (101, host)
+      IMKTestEnvironment.currentSource = Self.squirrelHansID
+      let field = IMKTextInput()
+      field.bundle = host
+      field.selection = NSRange(location: 4, length: 0)
+      field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+      field.advanceOnInsert = variant == "pane"
+      if variant == "sheetElsewhere" {
+        field.onInsert = { [unowned field] _, _ in field.selection = NSRange(location: 0, length: 0) }
+      }
+      let otherField = IMKTextInput()
+      otherField.bundle = variant == "pane" ? "com.apple.Keyboard-Settings.extension"
+        : variant == "spotlight" ? "com.apple.Spotlight" : "com.apple.appkit.xpc.openAndSavePanelService"
+      otherField.advanceOnInsert = true
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+      let other = SquirrelInputController(server: nil, delegate: nil, client: otherField)!
+      defer { ctrl.deactivateServer(field); other.deactivateServer(otherField) }
+      ctrl.activateServer(field)
+      let started = ProcessInfo.processInfo.systemUptime
+      RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      // The pane activates while the field is active; a panel or sheet takes the field first.
+      if variant != "pane" { ctrl.deactivateServer(field) }
+      other.activateServer(otherField)
+      let id = UUID()
+      let prep = send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, recordingStarted: started))
+      precondition(prep.ok, "\(variant): \(prep)")
+      let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {
+        if variant != "spotlight" { ctrl.activateServer(field) }
+      }
+      precondition(otherField.inserts.isEmpty, "\(variant): written into \(otherField.bundle)")
+      switch variant {
+      case "pane":
+        precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+      case "spotlight":
+        precondition(!result.ok && result.reason == "focus_changed" && field.inserts.isEmpty, "\(variant): \(result) \(field.inserts)")
+      case "sheet":
+        precondition(!result.ok && result.reason == "insert_unconfirmed" && result.reasonDetail == "caret_unchanged"
+                     && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+      default:
+        precondition(!result.ok && result.reason == "insert_unconfirmed"
+                     && result.reasonDetail == "other_client_unverified(com.apple.appkit.xpc.openAndSavePanelService)"
+                     && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+      }
+      precondition(bridge.session == nil, "\(variant): session left")
+    }
+
     // The checks below start from the shared editor.
     reset()
     original.activateServer(a)
