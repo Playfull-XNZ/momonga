@@ -12,6 +12,8 @@ final class PaletteRelay {
   static let otherInputDetail = "palette_other_input"
   private var dismiss: (() -> Void)?
   private(set) var ready = true
+  /// Whether this macOS offers the palette. Tests replace it.
+  static var supported: () -> Bool = { PaletteSupport.supported() }
   #if IMK_BRIDGE_TESTS
   static var testEnabled = false
   static var testSelected = false
@@ -22,6 +24,8 @@ final class PaletteRelay {
   /// dictation takes the ordinary path.
   static func open(for source: String) -> PaletteRelay? {
     guard !source.isEmpty, !source.hasPrefix("app.momonga.inputmethod.Momonga.") else { return nil }
+    // V2.1-PAL-39: below macOS 27.2 the ordinary path, also if the palette was somehow turned on.
+    guard supported() else { return nil }
     #if IMK_BRIDGE_TESTS
     guard testEnabled else { return nil }
     let relay = PaletteRelay()

@@ -34,7 +34,7 @@ fi
 [[ "$(plutil -extract InputMethodServerControllerClass raw -o - "$plist")" == MomongaPaletteController ]]
 [[ "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" == app.momonga.inputmethod.DictationPalette ]]
 swiftc -parse-as-library -target "$(uname -m)-apple-macos15.0" \
-  Momonga/Sources/DictationPaletteAccess.swift Tests/PaletteAccessTests.swift -o "$work/palette-access"
+  MomongaIME/sources/IMKTransport.swift Momonga/Sources/DictationPaletteAccess.swift Tests/PaletteAccessTests.swift -o "$work/palette-access"
 # The live catalog calls are in DictationPaletteAccessLive.swift and must stay out of this binary.
 if nm -u "$work/palette-access" | grep -E '_TIS[A-Za-z]*InputSource'; then
   echo "Refusing to run palette access tests linked against the input source catalog" >&2

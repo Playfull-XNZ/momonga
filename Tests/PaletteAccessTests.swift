@@ -6,6 +6,7 @@ func L(_ zh: String, _ en: String) -> String { en }
 /// input source catalog.
 @main enum PaletteAccessTests {
   final class Fake {
+    var supported = true
     var installed = true
     var listed = false
     var enabled = false
@@ -34,7 +35,8 @@ func L(_ zh: String, _ en: String) -> String { en }
           if self.enableStatus == 0 && self.allows { self.enabled = true }
           return self.enableStatus
         },
-        log: { self.lines.append($0) })
+        log: { self.lines.append($0) },
+        supported: { dispatchPrecondition(condition: .onQueue(.main)); return self.supported })
     }
   }
 
@@ -121,6 +123,25 @@ func L(_ zh: String, _ en: String) -> String { en }
     for failure in [DictationPaletteAccess.Failure.notInstalled, .register(-50), .enable(-50)] {
       precondition(failure.message.contains("小飞鼠听写"), "The message must name the component")
     }
+    // V2.1-PAL-39: below macOS 27.2 the row is off with a note and a click asks nothing of macOS.
+    func version(_ major: Int, _ minor: Int, _ patch: Int = 0) -> OperatingSystemVersion {
+      OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
+    }
+    for (v, expected) in [(version(27, 2), true), (version(27, 2, 1), true), (version(27, 3), true), (version(28, 0), true),
+                          (version(27, 1, 9), false), (version(27, 0, 1), false), (version(26, 9), false), (version(15, 5), false)] {
+      precondition(PaletteSupport.supported(v) == expected, "\(v)")
+    }
+    let old = Fake()
+    old.supported = false
+    old.listed = true
+    let oldState = await DictationPaletteAccess.state(old.catalog)
+    precondition(oldState == .unsupported && old.reads == 0)
+    do { _ = try await enable(old); preconditionFailure("Turned on below macOS 27.2") }
+    catch let failure as DictationPaletteAccess.Failure {
+      precondition(failure == .unsupported && old.calls.isEmpty && old.reads == 0 && !old.enabled)
+      precondition(failure.message == "Requires macOS 27.2 or later." && failure.message == DictationPaletteAccess.unsupportedNote)
+    }
+    precondition(old.lines == ["enable: unsupported on this macOS"], "\(old.lines)")
     // V2.1-PAL-19: another request while System Settings is still open shows no prompt; the note
     // names quitting it first.
     precondition(DictationPaletteAccess.notAllowed.contains("quit System Settings first, then click Turn On"))

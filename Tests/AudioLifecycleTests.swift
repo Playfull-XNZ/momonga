@@ -723,7 +723,8 @@ enum AudioLifecycleTests {
                                      testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
     var enabled = false, requests = 0, allows = true, lines: [String] = []
     owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { enabled }, register: { 0 },
-                                                          requestEnable: { requests += 1; return 0 }, log: { lines.append($0) })
+                                                          requestEnable: { requests += 1; return 0 }, log: { lines.append($0) },
+                                                          supported: { true })
     await owner.refreshPalette()
     precondition(owner.paletteState == .off)
     for busy in [\DictationCoordinator.isRecording, \.isProcessing] {
@@ -763,15 +764,29 @@ enum AudioLifecycleTests {
     let leftover = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
                                         testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
     leftover.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { true }, register: { preconditionFailure() },
-                                                             requestEnable: { preconditionFailure() })
+                                                             requestEnable: { preconditionFailure() }, supported: { true })
     await leftover.refreshPalette(.appeared)
     precondition(leftover.paletteState == .on)
 
     owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { false }, enabled: { nil }, register: { 0 },
-                                                          requestEnable: { preconditionFailure() })
+                                                          requestEnable: { preconditionFailure() }, supported: { true })
     await owner.enablePalette()
     precondition(owner.paletteState == .notInstalled && owner.paletteError == DictationPaletteAccess.Failure.notInstalled.message
                  && !owner.paletteAsked)
+
+    // V2.1-PAL-39: below macOS 27.2 the row stays off and a click asks nothing of macOS, also
+    // when an earlier macOS had it on.
+    let old = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                   testBridge: IMKBridgeClient(testExchange: { _ in IMKReply() }))
+    old.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { true }, register: { preconditionFailure() },
+                                                        requestEnable: { preconditionFailure() }, supported: { false })
+    for reason in [DictationCoordinator.PaletteRefresh.appeared, .activated, .sourcesChanged] {
+      await old.refreshPalette(reason)
+      precondition(old.paletteState == .unsupported)
+    }
+    await old.enablePalette()
+    precondition(old.paletteState == .unsupported && !old.paletteAsked && !old.paletteNotAllowed && !old.enablingPalette
+                 && old.paletteError == nil)
   }
 
   /// V2.1-PAL-12: after an app switch with live text, the palette's answer to the restore names the

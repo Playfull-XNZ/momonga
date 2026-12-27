@@ -10,6 +10,8 @@ enum DictationPaletteAccess {
     case notInstalled
     case off
     case on
+    /// macOS older than 27.2: the palette is not offered and never requested (V2.1-PAL-39).
+    case unsupported
   }
 
   /// Why turning it on failed, named for the person.
@@ -17,6 +19,7 @@ enum DictationPaletteAccess {
     case notInstalled
     case register(Int32)
     case enable(Int32)
+    case unsupported
 
     var message: String {
       switch self {
@@ -29,6 +32,8 @@ enum DictationPaletteAccess {
       case .enable(let status):
         return L("macOS 未能启用“小飞鼠听写”（错误 \(status)）。",
                  "macOS could not turn on “小飞鼠听写” (error \(status)).")
+      case .unsupported:
+        return DictationPaletteAccess.unsupportedNote
       }
     }
   }
@@ -49,7 +54,12 @@ enum DictationPaletteAccess {
     /// One line per step for the developer edition's log, area "palette": states, status codes and
     /// counts only. The live catalog writes them to `devLog`.
     var log: @MainActor (String) -> Void = { _ in }
+    /// Whether this macOS offers the palette (`PaletteSupport`). Tests replace it.
+    var supported: @MainActor () -> Bool = { PaletteSupport.supported() }
   }
+
+  /// The row's note below macOS 27.2.
+  static var unsupportedNote: String { L("需要 macOS 27.2 或更高版本。", "Requires macOS 27.2 or later.") }
 
   /// A state read, in a log line's words.
   static func describe(_ enabled: Bool?) -> String {
@@ -64,6 +74,7 @@ enum DictationPaletteAccess {
   }
 
   @MainActor static func state(_ catalog: Catalog) async -> State {
+    guard catalog.supported() else { return .unsupported }
     guard catalog.installed() else { return .notInstalled }
     return await catalog.enabled() == true ? .on : .off
   }
@@ -73,6 +84,11 @@ enum DictationPaletteAccess {
   /// yet, so the row never waits for it.
   @MainActor static func enable(_ catalog: Catalog, listing: Duration = .seconds(2), poll: Duration = .milliseconds(100),
                      sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) }) async throws -> Outcome {
+    // V2.1-PAL-39: nothing is asked of macOS where turning it on doesn't work.
+    guard catalog.supported() else {
+      catalog.log("enable: unsupported on this macOS")
+      throw Failure.unsupported
+    }
     let installed = catalog.installed()
     catalog.log("enable: installed \(installed)")
     guard installed else { throw Failure.notInstalled }

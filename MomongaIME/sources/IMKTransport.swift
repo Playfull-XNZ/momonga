@@ -37,6 +37,19 @@ struct IMETraceEvent {
   static var now: TimeInterval { Double(mach_continuous_time()) * secondsPerTick }
 }
 
+/// Where the 小飞鼠听写 palette is offered: macOS 27.2 or later, the versions where turning it on
+/// was verified. On 27.0.1 macOS takes the request, opens System Settings and never asks (VM and
+/// test MacBook, V2.1-PAL-39); 27.1 and macOS 26 or earlier were never tried. The app, the
+/// settings row and the input method all ask here.
+enum PaletteSupport {
+  static let minimum = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+
+  static func supported(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> Bool {
+    (version.majorVersion, version.minorVersion, version.patchVersion)
+      >= (minimum.majorVersion, minimum.minorVersion, minimum.patchVersion)
+  }
+}
+
 /// One request per mutually authenticated local connection. All deadlines use
 /// the host's monotonic clock, which is shared across the two processes.
 struct IMKRequest: Codable {

@@ -107,13 +107,14 @@ struct PaletteRow: View {
           Text(L("已启用", "On"))
             .font(.rowTitle)
             .foregroundStyle(.secondary)
-        case .off, .notInstalled:
+        case .off, .notInstalled, .unsupported:
           Text(L("未启用", "Off"))
             .font(.rowTitle)
             .foregroundStyle(.secondary)
           Button(L("启用", "Turn On")) { Task { await coordinator.enablePalette() } }
             .controlSize(.small)
-            .disabled(coordinator.enablingPalette || coordinator.isRecording || coordinator.isProcessing)
+            .disabled(coordinator.paletteState == .unsupported || coordinator.enablingPalette
+                      || coordinator.isRecording || coordinator.isProcessing)
         }
       }
     }
@@ -127,6 +128,7 @@ struct PaletteRow: View {
   }
 
   private var detail: String {
+    if coordinator.paletteState == .unsupported { return DictationPaletteAccess.unsupportedNote }
     if let error = coordinator.paletteError { return error }
     if coordinator.paletteAsked {
       return L("请在“系统设置”中点按“允许”。", "Click Allow in System Settings.")

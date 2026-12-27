@@ -82,7 +82,7 @@ final class DictationCoordinator: ObservableObject {
   var paletteError: String? { paletteFailure?.message }
   #if MOMONGA_TESTS
   var paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { false },
-                                                      register: { 0 }, requestEnable: { 0 })
+                                                      register: { 0 }, requestEnable: { 0 }, supported: { true })
   #else
   let paletteCatalog = DictationPaletteAccess.Catalog.live
   #endif
@@ -631,7 +631,7 @@ final class DictationCoordinator: ObservableObject {
   /// Only the settings button calls this, never a dictation: macOS shows its sheet once. The row is
   /// busy only while the request is sent; the answer comes through `refreshPalette`.
   func enablePalette() async {
-    guard !enablingPalette, !isRecording, !isProcessing else { return }
+    guard !enablingPalette, !isRecording, !isProcessing, paletteState != .unsupported else { return }
     paletteFailure = nil
     paletteNotAllowed = false
     enablingPalette = true

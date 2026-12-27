@@ -145,6 +145,7 @@ enum PaletteEndpointTests {
     switch role {
     case "risk-keyboard":
       PaletteRelay.testEnabled = true
+      PaletteRelay.supported = { true }
       IMKTestEnvironment.target = target
       IMKTestEnvironment.onSelectSource = { _ in fatalError("Switched keyboards after losing the editor") }
       let bridge = SquirrelDictationBridge()
@@ -278,6 +279,13 @@ enum PaletteEndpointTests {
       return
     case "keyboard":
       precondition(!PaletteRelay.testEnabled && !PaletteRelay.testSelected && PaletteRelay.testSelections.isEmpty)
+      // V2.1-PAL-39: below macOS 27.2 the palette is never opened, also when macOS lists it on, so
+      // the dictation takes the ordinary path checked below while it is off.
+      PaletteRelay.testEnabled = true
+      PaletteRelay.supported = { false }
+      precondition(PaletteRelay.open(for: abc) == nil && !PaletteRelay.testSelected && PaletteRelay.testSelections.isEmpty)
+      PaletteRelay.supported = { true }
+      PaletteRelay.testEnabled = false
       IMKTestEnvironment.currentSource = abc
       IMKTestEnvironment.target = target
       IMKTestEnvironment.onSelectSource = { _ in fatalError("Relay switched keyboards") }

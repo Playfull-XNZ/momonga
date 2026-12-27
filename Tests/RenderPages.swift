@@ -379,14 +379,15 @@ final class Renderer {
       // the characters reach furthest left, and the gold logo. 通用 also with 雾凇 installed but not
       // in use, so 管理组件 has a row. 听写 also at the smallest window: as first seen, with a local
       // model chosen that isn't downloaded, with Apple's speech missing its language, and scrolled
-      // to the end of 高级, and with 参考光标前的文字 naming both a cloud engine and a cloud AI 整理.
+      // to the end of 高级, with 参考光标前的文字 naming both a cloud engine and a cloud AI 整理, and
+      // on a macOS without the 小飞鼠听写 palette.
       // 输入 also with 长句增强 in each of its states (`Fixture.boost`).
       for variant in ["", "full", "narrow"]
                      + (page == .input ? Fixture.boostVariants : [])
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
                      + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow", "learned-many"] : [])
-                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow"] : []) {
+                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow", "palette-unsupported"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         let unusedIce = variant == "manage-narrow"
@@ -417,6 +418,11 @@ final class Renderer {
         try Fixture.corrected(correctedFile, on: variant.hasPrefix("learned") && variant != "learned-one")
         defer { try? Fixture.corrected(correctedFile, on: false) }
         let coordinator = Fixture.coordinator(settings, history: Fixture.history())
+        // V2.1-PAL-39: below macOS 27.2 the 小飞鼠听写 row is off, its button disabled, with the note.
+        if variant == "palette-unsupported" {
+          coordinator.paletteCatalog.supported = { false }
+          await coordinator.refreshPalette()
+        }
         // 词典 with learned words: some (also searched, and narrow), one, or more than it shows at first.
         let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1))
           : variant == "learned-many" ? Fixture.manyLearned() : variant.hasPrefix("learned") ? Fixture.learned() : []
