@@ -349,8 +349,9 @@ final class MomongaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     panel.messageText = alert.title
     panel.informativeText = alert.text
     panel.addButton(withTitle: L("退出", "Quit"))
+    // The confirmation sheet would still say 「正在卸载…」 under the alert (V2.1-PAL-40).
+    AppQuit.closeSheets()
     panel.runModal()
-    // The uninstall confirmation sheet is still open.
     AppQuit.now()
   }
 

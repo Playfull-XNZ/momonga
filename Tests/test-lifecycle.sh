@@ -24,6 +24,9 @@ for f in finishUninstall reopen; do
   grep -q 'AppQuit.now()' <<<"$body" || { echo "$f must quit through AppQuit" >&2; exit 1; }
   ! grep -q 'NSApp.terminate' <<<"$body" || { echo "$f calls NSApp.terminate directly" >&2; exit 1; }
 done
+# The confirmation sheet ends before the closing alert (V2.1-PAL-40).
+body="$(awk '/private func finishUninstall\(/,/^  }$/' Momonga/Sources/UI/App/AppDelegate.swift)"
+grep -B100 'runModal()' <<<"$body" | grep -q 'AppQuit.closeSheets()' || { echo "finishUninstall must end the sheet before its alert" >&2; exit 1; }
 # A stored L() keeps the language of its first read; the app switches language while running
 # (V2.1-PAL-23: the palette note stayed Chinese in English).
 if grep -rnE 'static let [A-Za-z_]+(: *String)? *= *L\(' Momonga/Sources; then

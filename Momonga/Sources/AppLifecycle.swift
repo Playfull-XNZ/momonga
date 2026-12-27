@@ -10,6 +10,14 @@ enum AppQuit {
     for window in windows ?? NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
     terminate()
   }
+
+  /// Ends the sheets still attached, such as the uninstall confirmation with its 「正在卸载…」 line,
+  /// so the alert shown before quitting doesn't stand on top of one (V2.1-PAL-40).
+  @MainActor static func closeSheets(_ windows: [NSWindow]? = nil) {
+    for window in windows ?? NSApp.windows {
+      if let sheet = window.attachedSheet { window.endSheet(sheet) }
+    }
+  }
 }
 
 /// What the settings window shows about the app's own lifecycle: the result of the last

@@ -1088,6 +1088,19 @@ enum UninstallChecks {
     AppQuit.now(windows) { quits += 1 }
     precondition(quits == 1 && !windows.contains(where: \.preventsApplicationTerminationWhenModal))
     print("Uninstall: quitting lifts the open sheet's hold on termination first")
+
+    // V2.1-PAL-40: the alert after the uninstall stood on the confirmation sheet, which still said
+    // 「正在卸载…」 with its spinner (VM, 27.3.1, 2.1.0 (52)). The sheet ends first.
+    let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: .titled, backing: .buffered, defer: false)
+    let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: .titled, backing: .buffered, defer: false)
+    var ended: NSApplication.ModalResponse?
+    parent.beginSheet(sheet) { ended = $0 }
+    for _ in 0..<100 where parent.attachedSheet == nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(parent.attachedSheet === sheet, "The sheet must be attached for this check")
+    AppQuit.closeSheets([parent, sheet])
+    for _ in 0..<100 where ended == nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(parent.attachedSheet == nil && ended != nil && !sheet.isVisible)
+    print("Uninstall: the confirmation sheet ends before the closing alert")
   }
 }
 
