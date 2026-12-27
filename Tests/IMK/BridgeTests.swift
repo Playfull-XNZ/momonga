@@ -919,7 +919,8 @@ struct BridgeTests {
         IMKTestEnvironment.waitFor("spotlight-active")
         let old = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: UUID(), pid: 101,
                                                      bundle: "com.apple.Safari"))
-        precondition(!old.ok && old.reason == "focus_changed" && old.reasonDetail == "panel_changed")
+        precondition(!old.ok && old.reason == "focus_changed" && old.reasonDetail == "other_client_active(com.apple.Spotlight)",
+                     "\(old)")
         // Keep the Spotlight client if it was active when recording began.
         let id2 = UUID()
         let prep2 = try IMKSocket().exchange(IMKRequest(operation: .prepare, session: id2, pid: 101,

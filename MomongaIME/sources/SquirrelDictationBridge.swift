@@ -70,6 +70,10 @@ final class SquirrelDictationBridge {
     var insertCalled = false
     // The deactivation wrote the text; the ordinary path stops without answering.
     var insertedAtDeactivation = false
+    /// The commit has selected 小飞鼠 at least once (V2.1-PAL-45).
+    var commitSelected = false
+    /// The first client other than the dictation's target that got an activation since then.
+    var otherClient: String?
     var lastPreview: TimeInterval = 0
     /// When the companion last asked anything about this session.
     var lastRequest = ProcessInfo.processInfo.systemUptime
@@ -85,6 +89,11 @@ final class SquirrelDictationBridge {
     /// selected again, is running.
     var selectionTry = 0
     var selectionGap = false
+    /// The person's source as a gap selected it, and that selection's place among this bridge's
+    /// selections; cleared once its change notice has come (V2.1-PAL-44).
+    var gapSelection: (source: String, order: Int)?
+    /// The place of the current try's selection of 小飞鼠 among this bridge's selections.
+    var trySelectionOrder = 0
     var selectionStarted: TimeInterval = 0
     var pendingReply: Reply?
     var deferredCommit: (() -> Void)?
@@ -188,6 +197,8 @@ final class SquirrelDictationBridge {
   private var transitionGraceUntil: TimeInterval = 0
   private var lastActivationUptime: TimeInterval = 0
   private var activationCallback: ((SquirrelInputController?) -> Void)?
+  // What completed the latest activation wait, for the developer log.
+  private var activationVia = ""
   private var activationTimer: DispatchWorkItem?
   private var activationSettleWork: DispatchWorkItem?
   private weak var pendingSettledController: SquirrelInputController?
@@ -459,6 +470,17 @@ final class SquirrelDictationBridge {
     return activeController === controller
   }
 
+  /// V2.1-PAL-44: while a dictation looks for its field, the text before the cursor is read only
+  /// from that field's app. Reading asks the client synchronously; a client that doesn't answer,
+  /// such as System Settings' Keyboard pane in the background (27.0.1: 0.34 s, once ~1.5 s), held
+  /// up the main queue and the tries' timers with it. Judged by the bundle already known, never by
+  /// asking the client again.
+  func allowsContextRead(_ controller: SquirrelInputController) -> Bool {
+    guard let s = session, s.palette == nil else { return true }
+    guard let bundle = controller.cachedClientBundleID, !bundle.isEmpty else { return false }
+    return matchesClient(bundle, for: s, freshActivation: false)
+  }
+
   func controllerDidActivate(_ controller: SquirrelInputController, client: IMKTextInput?) {
     guard controller.hasActiveClient else { return }
     activeController = controller
@@ -466,6 +488,12 @@ final class SquirrelDictationBridge {
 
     if session?.palette != nil { return }
     if let s = session {
+      // V2.1-PAL-45: from here on this commit writes only where a receipt can confirm it.
+      if s.commitSelected, s.otherClient == nil, case let bundle = controller.activeClientBundleID,
+         !matchesClient(bundle, for: s, freshActivation: true) {
+        s.otherClient = bundle.isEmpty ? "unknown" : bundle
+        DeveloperLog.log("bridge", "another client activated during the commit: \(s.otherClient ?? "")")
+      }
       let replaced = s.clientID != nil && !s.isBound(to: controller)
       if s.inserting {
         if replaced { s.focusLostDetail = "focus_lost_inserting" }
@@ -485,7 +513,7 @@ final class SquirrelDictationBridge {
       guard session === s else { return }
       if activationCallback != nil {
         if focusFailure(s) != nil {
-          completeActivation(nil)
+          completeActivation(nil, via: "focus_failure")
         } else if accepts(controller, for: s, freshActivation: true) {
           scheduleSettledActivation(controller, for: s)
         }
@@ -571,7 +599,7 @@ final class SquirrelDictationBridge {
     if let rejected = settleRejectedClientID, controller.dictationClientIdentity == rejected,
        ProcessInfo.processInfo.systemUptime < settleAllowSameAfterUptime { return }
     if activationSettleDelay <= 0 {
-      completeActivation(controller)
+      completeActivation(controller, via: "activation")
       return
     }
     pendingSettledController = controller
@@ -591,7 +619,7 @@ final class SquirrelDictationBridge {
          ctrl.hasActiveClient,
          ctrl === self.activeController {
         self.handoverStep("settled")
-        self.completeActivation(ctrl)
+        self.completeActivation(ctrl, via: "settled")
       } else {
         self.pendingSettledController = nil
       }
@@ -602,10 +630,13 @@ final class SquirrelDictationBridge {
 
   /// Never invokes `activationCallback` synchronously on `activateServer(_:)`'s call stack;
   /// always hops to the next main-queue turn so remote IMK XPC cannot re-enter activation.
-  private func completeActivation(_ controller: SquirrelInputController?) {
+  private func completeActivation(_ controller: SquirrelInputController?, via: String = "selection_failed") {
     guard let callback = activationCallback else { return }
     clearActivationWait()
-    DispatchQueue.main.async { callback(controller) }
+    DispatchQueue.main.async { [weak self] in
+      self?.activationVia = via
+      callback(controller)
+    }
   }
 
   private func clearActivationWait() {
@@ -931,7 +962,10 @@ final class SquirrelDictationBridge {
               lastActivationUptime >= lastAppActivationUptime,
               let activatedClientID, ctrl.dictationClientIdentity == activatedClientID else {
           end(s)
-          reply(.failure("focus_changed", detail: "panel_changed"))
+          // Names the client, so a card's cause can say which one (V2.1-PAL-45): with System
+          // Settings › 键盘 open behind, its pane is often the one active.
+          DeveloperLog.log("bridge", "prepare: another client is active: \(bundle)")
+          reply(.failure("focus_changed", detail: "other_client_active(\(bundle))"))
           return
         }
         s.initialPanelBundle = bundle
@@ -1137,12 +1171,26 @@ final class SquirrelDictationBridge {
 
   // A manual switch may bypass deactivateServer. Observe changes without
   // polling TIS for every partial, and check once at the write boundary.
+  /// Counts this bridge's own selections, to order a gap's selection against the next try's.
+  private var selections = 0
+
   func inputSourceDidChange() {
     guard session != nil || pendingRestore != nil || returningSource != nil,
           let source = currentInputSourceID() else { return }
     if pendingRestore?.ownedSource != source { pendingRestore = nil }
     if returningSource?.borrowed != source { returningSource = nil }
-    guard let s = session, source != s.expectedSource else { return }
+    guard let s = session else { return }
+    // V2.1-PAL-44: the notice of a gap's own selection, in the gap where it is expected.
+    if s.selectionGap, let gap = s.gapSelection, source == gap.source { s.gapSelection = nil }
+    guard source != s.expectedSource else { return }
+    // The same notice delivered only after the next try selected 小飞鼠 again (the main queue was
+    // held up), while the switch to 小飞鼠 hasn't shown yet: ours, not the person's. Taken once;
+    // every write still checks the current source against the expected one before it happens.
+    if !s.selectionGap, let gap = s.gapSelection, source == gap.source, s.trySelectionOrder > gap.order {
+      s.gapSelection = nil
+      DeveloperLog.log("bridge", "selection try \(s.selectionTry): the gap's own selection notice came late")
+      return
+    }
     s.ownedSource = nil
     guard !s.focusLost else { return }
     s.focusLostDetail = "input_source_changed"
@@ -1183,6 +1231,9 @@ final class SquirrelDictationBridge {
     s.selectionTry += 1
     s.selectionGap = false
     s.selectionStarted = ProcessInfo.processInfo.systemUptime
+    if request.operation == .commit { s.commitSelected = true }
+    selections += 1
+    s.trySelectionOrder = selections
     // Register the wait first: TIS can deliver activateServer synchronously.
     s.clearBinding()
     waitForClient(s, request, socket, reply, reason: .selecting)
@@ -1211,6 +1262,8 @@ final class SquirrelDictationBridge {
     guard session === s, activationCallback != nil else { return }
     // The person's source is expected now, so its change notification is ours.
     s.ownedSource = nil
+    selections += 1
+    s.gapSelection = (s.previousSource, selections)
     extendTransitionGrace()
     if selectInputSource(id: s.previousSource) != noErr, session === s {
       s.selectionTry = SelectionTries.count
@@ -1237,6 +1290,11 @@ final class SquirrelDictationBridge {
     // is a late one macOS is already ending for that source. Safari dropped the text written into it
     // (VM, 27.3.1, 2.1.0 (52)), with no way to tell. The tries go on; the next one writes or fails.
     guard !s.selectionGap else { return refused("selection_gap") }
+    // V2.1-PAL-45: once another client got an activation during the commit, the target app may be
+    // showing a sheet or panel. TextEdit with its save sheet open (VM, 27.3.1, 2.1.0 (55), p261) took
+    // this write into a client of its own and showed it nowhere. Nothing confirms a write here, so
+    // the tries go on; the ordinary path writes with its read-back, or the commit fails with the card.
+    if let other = s.otherClient { return refused("other_client(\(other))") }
     guard h.request.valid, h.socket.connected else { return refused("request_gone") }
     guard controller.hasActiveClient, controller.dictationClientIdentity == (s.clientID ?? h.clientID) else {
       return refused("client_changed")
@@ -1342,6 +1400,7 @@ final class SquirrelDictationBridge {
         return
       }
       var live = activated
+      var via = activated == nil ? "none" : self.activationVia
       // Only the last selection try may end without an activation of its own.
       let lastTry = reason != .selecting || (!s.selectionGap && s.selectionTry >= SelectionTries.count)
       // An app can keep its current editor across a layout switch. Never
@@ -1355,19 +1414,25 @@ final class SquirrelDictationBridge {
              && request.valid && socket.connected && self.currentInputSourceID() == source
          }) {
         live = existing
+        via = "existing"
       }
       // Activation may arrive after the timer or reenter either caret query.
       // Only the fresh binding can supersede a discarded query result.
       if live == nil, let bound = s.controller, s.boundFromFreshActivation,
          self.focusFailure(s, bound) == nil, self.currentInputSourceID() == source {
         live = bound
+        via = "bound"
       }
-      if live == nil && reason == .editable { live = self.activeController }
+      if live == nil && reason == .editable {
+        live = self.activeController
+        via = "active"
+      }
       guard self.canContinue(s, request, socket, reply) else { return }
       if reason == .selecting, s.selectionTry > 0 {
         let ms = String(format: "%.1f ms", (ProcessInfo.processInfo.systemUptime - s.selectionStarted) * 1000)
         DeveloperLog.log("bridge", "selection try \(s.selectionTry)\(s.selectionGap ? " gap" : ""): "
-                         + (live == nil ? "no activation" : "activation within \(ms)"))
+                         + (live == nil ? "no activation" : "activation within \(ms)")
+                         + " (via \(via), client \(live?.cachedClientBundleID ?? "-"))")
       }
       if live == nil, !lastTry {
         if s.selectionGap { self.selectionTry(s, request, socket, reply) }
@@ -1395,7 +1460,7 @@ final class SquirrelDictationBridge {
     }
     let timer = DispatchWorkItem { [weak self] in
       guard let self, self.session === s else { return }
-      self.completeActivation(self.pendingSettledController)
+      self.completeActivation(self.pendingSettledController, via: "timer")
     }
     activationTimer = timer
     DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: timer)
@@ -1568,6 +1633,13 @@ final class SquirrelDictationBridge {
     }
     // Only an answer that shows the text is missing warns the user.
     let secure = isSecureInput(for: s)
+    // V2.1-PAL-45: after another client's activation during this commit, a write nothing confirms may
+    // have gone into a sheet's or panel's client; the card says it can't confirm and keeps the text.
+    if !secure, receipt == .unverified, let other = s.otherClient {
+      completeCommitReply(s, ok: false, reason: "insert_unconfirmed",
+                          reasonDetail: "other_client_unverified(\(other))", reply: reply)
+      return
+    }
     let ok = !secure && (receipt == .arrived || receipt == .unverified)
     completeCommitReply(s, ok: ok,
       reason: secure ? "secure_input" : receipt == .arrived ? "inserted" : ok ? "inserted_unverified" : "insert_unconfirmed",

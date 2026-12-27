@@ -123,6 +123,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
         }
       }
       dictationBridge = bridge
+      // V2.1-PAL-44: no synchronous read of another app's field while a dictation looks for its own.
+      TextBeforeCursor.shared?.mayRead = { [weak bridge] in bridge?.allowsContextRead($0) ?? true }
     }
     dictationBridge?.start()
   }

@@ -1612,6 +1612,232 @@ extension SquirrelDictationBridge {
       }
     }
 
+    // V2.1-PAL-44: a gap's own selection of the person's source whose notice comes only after the
+    // next try selected 小飞鼠 again (MacBook 27.0.1, 2.1.0 (55), System Settings › 键盘 behind: the
+    // main queue was held up) is ours, not the person's: the try goes on and writes once. Taken
+    // once and only for that source; the person's real changes still end the dictation, and a
+    // source that really stayed on the person's never gets a write.
+    do {
+      SelectionTries.count = SelectionTries.shipped
+      defer { SelectionTries.count = 1 }
+      let logs = SquirrelApp.userDir.appending(components: "developer-late", "Developer")
+      try? FileManager.default.removeItem(at: logs.deletingLastPathComponent())
+      try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+      try Data("{\"logs\": true}".utf8).write(to: logs.appending(component: "recording.json"))
+      DeveloperFiles.shared = DeveloperFiles(root: logs)
+      defer { DeveloperFiles.shared = nil; try? FileManager.default.removeItem(at: logs.deletingLastPathComponent()) }
+      func logText() -> String {
+        DeveloperFiles.shared?.flush(wait: true)
+        let folder = logs.appending(component: "Logs")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.map { (try? String(contentsOf: folder.appending(component: $0), encoding: .utf8)) ?? "" }.joined()
+      }
+      let late = "the gap's own selection notice came late"
+      let pinyin = "com.apple.inputmethod.SCIM.ITABC"
+      // late: the gap's notice comes in try 2, reading ABC before 小飞鼠 shows.
+      // consumed: it came in the gap; a second ABC notice in try 2 is the person's.
+      // stayed: in try 2 the source really is ABC: nothing written.
+      // person: in try 2 the person picks another source.
+      for variant in ["late", "consumed", "stayed", "person"] {
+        reset()
+        let before = logText().components(separatedBy: late).count
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.abcID
+        let field = IMKTextInput()
+        field.bundle = host
+        field.selection = NSRange(location: 4, length: 0)
+        field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+        field.advanceOnInsert = true
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        defer { ctrl.deactivateServer(field) }
+        // Another app's field the input method serves in the background, as System Settings'
+        // Keyboard pane did. Without a dictation looking for its field it may be read.
+        let paneField = IMKTextInput()
+        paneField.bundle = "com.apple.Keyboard-Settings.extension"
+        let pane = SquirrelInputController(server: nil, delegate: nil, client: paneField)!
+        pane.activateServer(paneField)
+        defer { pane.deactivateServer(paneField) }
+        precondition(bridge.allowsContextRead(pane), "\(variant): no dictation, no read")
+        let id = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchBack: true)).ok)
+        var selections = 0, gapReads: [Bool] = []
+        func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+          RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in work() }, forMode: .common)
+        }
+        IMKTestEnvironment.onSelectSource = { source in
+          if source.hasPrefix(Self.momongaPrefix) {
+            selections += 1
+            // While the dictation looks for its field, another app's field is not read.
+            if selections == 1 { gapReads.append(bridge.allowsContextRead(pane)) }
+            guard selections == 2 else { return }
+            later(0.001) {
+              switch variant {
+              case "person": IMKTestEnvironment.currentSource = pinyin
+              default: IMKTestEnvironment.currentSource = Self.abcID
+              }
+              bridge.inputSourceDidChange()
+              if variant == "late" || variant == "consumed" { IMKTestEnvironment.currentSource = source }
+            }
+            later(0.006) { ctrl.activateServer(field) }
+            // The dictation's own field may be read.
+            if variant == "late" { later(0.010) { gapReads.append(bridge.allowsContextRead(ctrl)) } }
+          } else if source == Self.abcID, variant == "consumed" {
+            // The gap's notice in the gap, where it is expected.
+            later(0.001) { bridge.inputSourceDidChange() }
+          }
+        }
+        defer { IMKTestEnvironment.onSelectSource = nil }
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
+        let settle = Date().addingTimeInterval(0.3)
+        while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(gapReads == (variant == "late" ? [false, true] : [false]), "\(variant): context reads \(gapReads)")
+        let logged = logText().components(separatedBy: late).count - before
+        if variant == "late" {
+          precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+          precondition(logged == 1, "\(variant): no log line")
+        } else {
+          precondition(!result.ok && result.reasonDetail == "input_source_changed" && field.inserts.isEmpty,
+                       "\(variant): \(result) \(field.inserts)")
+          precondition(logged == (variant == "stayed" ? 1 : 0), "\(variant): \(logged) log lines")
+        }
+        precondition(selections == 2 && bridge.session == nil, "\(variant): \(selections) selections")
+        precondition(bridge.allowsContextRead(pane), "\(variant): no read after the dictation")
+      }
+    }
+
+    // V2.1-PAL-45: once a client other than the dictation's target got an activation during the
+    // commit, nothing is written at a deactivation: TextEdit with its save sheet open took such a
+    // write into a client of its own and showed it nowhere (VM, 27.3.1, 2.1.0 (55), p261, 3 of 4),
+    // reported as delivered. The tries go on; the ordinary path writes with its read-back, or the
+    // commit fails, which shows the card with the text. Before the commit's first selection another
+    // client's activation changes nothing, and without one the write at deactivation stays.
+    do {
+      SelectionTries.count = SelectionTries.shipped
+      defer { SelectionTries.count = 1 }
+      let logs = SquirrelApp.userDir.appending(components: "developer-other", "Developer")
+      try? FileManager.default.removeItem(at: logs.deletingLastPathComponent())
+      try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+      try Data("{\"logs\": true}".utf8).write(to: logs.appending(component: "recording.json"))
+      DeveloperFiles.shared = DeveloperFiles(root: logs)
+      defer { DeveloperFiles.shared = nil; try? FileManager.default.removeItem(at: logs.deletingLastPathComponent()) }
+      func logText() -> String {
+        DeveloperFiles.shared?.flush(wait: true)
+        let folder = logs.appending(component: "Logs")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.map { (try? String(contentsOf: folder.appending(component: $0), encoding: .utf8)) ?? "" }.joined()
+      }
+      let refusal = "no insert at deactivation: other_client("
+      // sheet: p261 t2's order. The field activates, the sheet's service activates with no
+      //   deactivation of the field between, try 1 ends, the gap's activation is refused, and
+      //   try 2's field is activated and taken back after 4 ms.
+      // settles: the same, then try 3's field stays, takes the insert and shows it nowhere.
+      // unconfirmed: the same, but try 3's field gives no usable answer to the read-back.
+      // pane: 55/126's shape. The field activates, the Keyboard pane right after, the field is
+      //   taken back while it settles; try 2's field stays and gets the ordinary insert.
+      // before: the pane activates during the recording, before the commit selects anything;
+      //   then the field is activated and taken back at once, as in the 231 good writes.
+      // control: that last shape alone.
+      for variant in ["sheet", "settles", "unconfirmed", "pane", "before", "control"] {
+        reset()
+        let before = logText().components(separatedBy: refusal).count
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.abcID
+        let field = IMKTextInput()
+        field.bundle = host
+        field.selection = NSRange(location: 4, length: 0)
+        field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+        field.advanceOnInsert = true
+        // A client of the app that takes text and shows it nowhere.
+        // settles: the caret stays where it was. unconfirmed: it goes somewhere that says nothing.
+        if variant == "settles" || variant == "unconfirmed" { field.advanceOnInsert = false }
+        if variant == "unconfirmed" { field.onInsert = { [unowned field] _, _ in field.selection = NSRange(location: 0, length: 0) } }
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        let otherField = IMKTextInput()
+        otherField.bundle = variant == "pane" || variant == "before"
+          ? "com.apple.Keyboard-Settings.extension" : "com.apple.appkit.xpc.openAndSavePanelService"
+        otherField.advanceOnInsert = true
+        let other = SquirrelInputController(server: nil, delegate: nil, client: otherField)!
+        defer { ctrl.deactivateServer(field); other.deactivateServer(otherField) }
+        func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+          RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in work() }, forMode: .common)
+        }
+        let id = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchBack: true)).ok)
+        if variant == "before" {
+          other.activateServer(otherField)
+          other.deactivateServer(otherField)
+        }
+        var selections = 0, returns = 0
+        IMKTestEnvironment.onSelectSource = { source in
+          if source.hasPrefix(Self.momongaPrefix) {
+            selections += 1
+            switch (variant, selections) {
+            case ("sheet", 1), ("settles", 1), ("unconfirmed", 1):
+              later(0.001) { ctrl.activateServer(field) }
+              later(0.017) { other.activateServer(otherField) }
+            case ("sheet", 2), ("settles", 2), ("unconfirmed", 2):
+              later(0.003) { ctrl.activateServer(field) }
+              later(0.007) { ctrl.deactivateServer(field) }
+            case ("settles", 3), ("unconfirmed", 3):
+              later(0.003) { ctrl.activateServer(field) }
+            case ("pane", 1):
+              later(0.001) { ctrl.activateServer(field) }
+              later(0.003) { other.activateServer(otherField) }
+              later(0.008) { ctrl.deactivateServer(field) }
+            case ("pane", 2):
+              later(0.003) { ctrl.activateServer(field) }
+            case ("before", 1), ("control", 1):
+              later(0.003) { ctrl.activateServer(field) }
+              later(0.005) { ctrl.deactivateServer(field) }
+            default: break
+            }
+          } else if source == Self.abcID, ["sheet", "settles", "unconfirmed"].contains(variant) {
+            returns += 1
+            guard returns == 1 else { return }
+            later(0.004) {
+              other.deactivateServer(otherField)
+              ctrl.activateServer(field)
+              ctrl.deactivateServer(field)
+            }
+          }
+        }
+        defer { IMKTestEnvironment.onSelectSource = nil }
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
+        let settle = Date().addingTimeInterval(0.3)
+        while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        let refused = logText().components(separatedBy: refusal).count - before
+        precondition(otherField.inserts.isEmpty, "\(variant): written into the other client")
+        switch variant {
+        case "sheet":
+          // Every try ends without a field: never ok, nothing written, the card shows the text.
+          precondition(!result.ok && result.reasonDetail == "activation_tries" && field.inserts.isEmpty,
+                       "\(variant): \(result) \(field.inserts)")
+          precondition(refused == 1, "\(variant): \(refused) refusals")
+        case "settles":
+          // The ordinary path writes, and its read-back finds nothing: never ok.
+          precondition(!result.ok && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+          precondition(refused == 1, "\(variant): \(refused) refusals")
+        case "unconfirmed":
+          // Nothing confirms the write: the card that can't confirm, with the text; never ok.
+          precondition(!result.ok && result.reason == "insert_unconfirmed"
+                       && result.reasonDetail == "other_client_unverified(com.apple.appkit.xpc.openAndSavePanelService)"
+                       && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+          precondition(refused == 1, "\(variant): \(refused) refusals")
+        case "pane":
+          precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"],
+                       "\(variant): \(result) \(field.inserts)")
+          precondition(refused == 1 && selections == 2, "\(variant): \(refused) refusals, \(selections) selections")
+        default:
+          precondition(result.ok && result.reason == "inserted_unverified" && field.inserts == ["固定短句"],
+                       "\(variant): \(result) \(field.inserts)")
+          precondition(refused == 0 && selections == 1, "\(variant): \(refused) refusals, \(selections) selections")
+        }
+        precondition(bridge.session == nil, "\(variant): session left")
+      }
+    }
+
     // The checks below start from the shared editor.
     reset()
     original.activateServer(a)

@@ -122,6 +122,26 @@ extension SquirrelInputController {
       return (d, c)
     }
 
+    // V2.1-PAL-44: while a dictation looks for another app's field the reader doesn't ask this
+    // one at all (a client that doesn't answer held the main queue up); afterwards it reads again.
+    do {
+      var (d, c) = field("今天天气很好，")
+      c.deactivateServer(d.field)
+      fresh()
+      var asked = 0
+      d = FakeDocument("今天天气很好，")
+      d.field.hook = { if $0 == "selected" { asked += 1 } }
+      context.mayRead = { _ in false }
+      c = Self.open(d)
+      open = [(d, c)]
+      settle()
+      precondition(asked == 0 && c.kept.isEmpty, "Asked a field while a dictation looks for another: \(asked)")
+      context.mayRead = { _ in true }
+      c.deactivateServer(d.field)
+      c.activateServer(d.field)
+      settle()
+      precondition(asked > 0 && c.kept == "今天天气很好，", "Did not read again: \(asked) \(c.kept)")
+    }
     // Real text wins, and follows our own commits until the next read confirms them.
     var (d, c) = field("今天天气很好，")
     precondition(c.kept.isEmpty)
