@@ -153,10 +153,12 @@ func L(_ zh: String, _ en: String) -> String { en }
     do {
       final class Recording: DistributedNotificationCenter, @unchecked Sendable {
         var behaviors: [DistributedNotificationCenter.SuspensionBehavior] = []
+        var names: [String] = []
         var removed = 0
         override func addObserver(_ observer: Any, selector: Selector, name: NSNotification.Name?, object: String?,
                                   suspensionBehavior: DistributedNotificationCenter.SuspensionBehavior) {
           behaviors.append(suspensionBehavior)
+          names.append(name?.rawValue ?? "")
           DistributedNotificationCenter.default().addObserver(observer, selector: selector, name: name, object: object,
                                                               suspensionBehavior: suspensionBehavior)
         }
@@ -189,6 +191,14 @@ func L(_ zh: String, _ en: String) -> String { en }
       await spin { ordinary == 3 }
       precondition(ordinary == 3 && received == 2 && lines.count == 2, "Still listening after the row stopped")
       control.cancel()
+      // The row listens to the notice macOS posts on 允许 (seen on 27.3.1): the non-keyboard one,
+      // not the keyboard one. Checked by name only: posting it here would reach every app.
+      let palette = Recording()
+      let row = DictationPaletteAccess.sourcesChanged(center: palette) { _ in }.sink { _ in }
+      precondition(palette.names == ["com.apple.Carbon.TISNotifyEnabledNonKeyboardInputSourcesChanged"]
+                   && palette.behaviors == [.deliverImmediately], "\(palette.names)")
+      row.cancel()
+      precondition(palette.removed >= 1)
     }
     print("Palette access: one request from the settings row, registration first, no wait for the sheet, causes named")
   }

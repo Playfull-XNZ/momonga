@@ -123,6 +123,20 @@ enum DictationPaletteAccess {
   static var notAllowed: String { L("“小飞鼠听写”未启用。如在系统设置中点了“不允许”或关闭了提示，请先退出“系统设置”，再点按“启用”。",
                             "“小飞鼠听写” is not on. If you clicked Don’t Allow or closed the prompt, quit System Settings first, then click Turn On.") }
 
+  /// What macOS posts when 允许 turns the palette on: the palette is a non-keyboard source
+  /// (kTISCategoryPaletteInputSource). HIToolbox exports kTISNotifyEnabledNonKeyboardInputSourcesChanged
+  /// but no SDK header (26.5 to 27.2) declares it, so the name is written out. Seen on macOS
+  /// 27.3.1 (VM, 2.1.0 (54), 2 of 2), where the keyboard notice did not come at all. If a macOS
+  /// never posts it, the row still looks again when the page appears and when 小飞鼠 becomes
+  /// active (V2.1-PAL-42).
+  static let paletteSourcesChanged = Notification.Name("com.apple.Carbon.TISNotifyEnabledNonKeyboardInputSourcesChanged")
+
+  /// The notice the settings row listens to, each receipt logged.
+  static func sourcesChanged(center: DistributedNotificationCenter = .default(),
+                             log: @escaping (String) -> Void) -> AnyPublisher<Notification, Never> {
+    notices(named: paletteSourcesChanged, center: center, log: log)
+  }
+
   /// A distributed notice, observed with `.deliverImmediately` so it arrives while 小飞鼠 is in
   /// the background (System Settings in front, its 允许 just clicked) instead of being held until
   /// 小飞鼠 is active again. Every receipt is one line of the developer edition's log

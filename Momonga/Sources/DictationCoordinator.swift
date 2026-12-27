@@ -611,12 +611,19 @@ final class DictationCoordinator: ObservableObject {
   /// Reads the real state. Coming back to 小飞鼠 with the palette still off after a request means
   /// the sheet was declined, closed or left open; macOS doesn't say which, so the row says so.
   func refreshPalette(_ reason: PaletteRefresh = .appeared) async {
-    guard !enablingPalette else { return }
-    let state = await DictationPaletteAccess.state(paletteCatalog)
-    guard !enablingPalette else { return }
-    if reason == .activated || paletteAsked {
-      paletteCatalog.log("re-check (\(reason)): \(state), asked \(paletteAsked)")
+    // The developer edition's log says what each re-check did; the page appearing only while a
+    // request is open (V2.1-PAL-37, V2.1-PAL-42).
+    let logs = reason != .appeared || paletteAsked
+    guard !enablingPalette else {
+      if logs { paletteCatalog.log("re-check (\(reason)): skipped, the request is being sent") }
+      return
     }
+    let state = await DictationPaletteAccess.state(paletteCatalog)
+    guard !enablingPalette else {
+      if logs { paletteCatalog.log("re-check (\(reason)): \(state), skipped, the request is being sent") }
+      return
+    }
+    let before = paletteState, asked = paletteAsked
     paletteState = state
     if state == .on {
       paletteAsked = false
@@ -625,6 +632,10 @@ final class DictationCoordinator: ObservableObject {
     } else if paletteAsked && reason == .activated {
       paletteAsked = false
       paletteNotAllowed = true
+    }
+    if logs {
+      let note = paletteNotAllowed ? ", not-allowed note" : paletteAsked ? ", still waiting for Allow" : ""
+      paletteCatalog.log("re-check (\(reason)): \(state), asked \(asked); row \(before) → \(state)\(note)")
     }
   }
 

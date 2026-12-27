@@ -3,12 +3,11 @@ import Combine
 import Foundation
 
 extension DictationPaletteAccess {
-  /// macOS's notice that the enabled input sources changed. The SDK has no notice for palette
-  /// sources, and none was seen in the VM when the palette was turned on, so the row also looks
-  /// again whenever the page appears and whenever 小飞鼠 becomes active. Observed so that it
-  /// arrives while 小飞鼠 is in the background, each receipt logged (V2.1-PAL-42).
+  /// macOS's notice that the enabled palette changed (`paletteSourcesChanged`), observed so that
+  /// it arrives while 小飞鼠 is in the background. The row also looks again whenever the page
+  /// appears and whenever 小飞鼠 becomes active.
   static var sourcesChanged: AnyPublisher<Notification, Never> {
-    notices(named: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String)) { devLog("palette", $0) }
+    sourcesChanged { devLog("palette", $0) }
       .receive(on: DispatchQueue.main)
       .eraseToAnyPublisher()
   }

@@ -738,8 +738,11 @@ enum AudioLifecycleTests {
     precondition(requests == 1 && owner.paletteAsked && !owner.enablingPalette && owner.paletteState == .off)
     // Allowed: macOS's notice (or the page appearing) shows it on.
     enabled = allows
+    lines = []
     await owner.refreshPalette(.sourcesChanged)
     precondition(owner.paletteState == .on && !owner.paletteAsked && !owner.paletteNotAllowed && owner.paletteError == nil)
+    // V2.1-PAL-42: the log says what the re-check after macOS's notice did.
+    precondition(lines.last == "re-check (sourcesChanged): on, asked true; row off → on", "\(lines)")
     await owner.enablePalette()
     precondition(requests == 1, "Asked again although it is on")
 
@@ -749,13 +752,15 @@ enum AudioLifecycleTests {
     precondition(owner.paletteState == .off && !owner.paletteNotAllowed)
     await owner.enablePalette()
     precondition(requests == 2 && owner.paletteAsked)
+    lines = []
     await owner.refreshPalette(.sourcesChanged)
     precondition(owner.paletteAsked, "Another source's change is no answer")
+    precondition(lines.last == "re-check (sourcesChanged): off, asked true; row off → off, still waiting for Allow", "\(lines)")
     lines = []
     await owner.refreshPalette(.activated)
     precondition(owner.paletteState == .off && !owner.paletteAsked && owner.paletteNotAllowed)
     // V2.1-PAL-37: the developer edition's log has the re-check when 小飞鼠 is active again.
-    precondition(lines == ["re-check (activated): off, asked true"], "\(lines)")
+    precondition(lines == ["re-check (activated): off, asked true; row off → off, not-allowed note"], "\(lines)")
     // The person may try again; the note gives way to the request.
     await owner.enablePalette()
     precondition(requests == 3 && owner.paletteAsked && !owner.paletteNotAllowed)
