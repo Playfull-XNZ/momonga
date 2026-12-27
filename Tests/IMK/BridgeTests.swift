@@ -7,7 +7,6 @@ final class SquirrelInputController {
   var activeClientBundleID = "example.first"
   var cachedClientBundleID: String? { activeClientBundleID }
   var dictationClientIdentity: ObjectIdentifier? { hasActiveClient ? ObjectIdentifier(self) : nil }
-  func insertAtDeactivation(_ text: String) { inserted.append(text) }
   func liveTextReport() -> String { "stand-in" }
   var inserted: [String] = []
   var textBeforeCursor: String?

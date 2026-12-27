@@ -2300,15 +2300,6 @@ extension SquirrelInputController {
     return gen == updateGeneration && client === targetClient
   }
 
-  /// The final text of a dictation whose field macOS took back right after handing it over,
-  /// written while deactivateServer still holds the client, as commitComposition does.
-  func insertAtDeactivation(_ text: String) {
-    guard let client, !text.isEmpty else { return }
-    dictationMarkedTextActive = false
-    updateGeneration &+= 1
-    client.insertText(text, replacementRange: .empty)
-  }
-
   func insertDictationText(
     _ text: String,
     policy: DictationHostPolicy,
