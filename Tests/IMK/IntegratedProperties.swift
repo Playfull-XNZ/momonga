@@ -576,20 +576,19 @@ extension SquirrelDictationBridge {
             bridge.activationTimer?.perform()
           }
           let delivered = event == .same || event == .replacement
-          // A commit's field activated and taken back before any insert gets nothing (V2.1-PAL-46).
-          let atDeactivation = false
           precondition(result.ok == (!inline || delivered))
           if result.ok {
             result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) {
               bridge.activationTimer?.perform()
             }
           }
-          let expected = atDeactivation ? "inserted_unverified" : delivered ? "inserted"
+          // A commit's field activated and taken back before any insert gets nothing (V2.1-PAL-46).
+          let expected = delivered ? "inserted"
             : event == .secure ? "secure_input" : "focus_changed"
           precondition(field.hook == nil && bridge.session == nil && !commit(id).ok)
           precondition(field.marks.isEmpty && other.marks.isEmpty)
-          if result.ok != (delivered || atDeactivation) || result.reason != expected ||
-             field.inserts != (event == .same || atDeactivation ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
+          if result.ok != delivered || result.reason != expected ||
+             field.inserts != (event == .same ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
             caretFailures.append("\(host) \(query) inline=\(inline) \(event) \(result.reason) \(result.reasonDetail ?? "-")")
           }
           let manual = event == .switched || event == .beforeNotification

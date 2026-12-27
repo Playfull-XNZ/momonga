@@ -103,11 +103,13 @@ extension SquirrelDictationBridge {
       let budgets = [
         ("frame", frameCounts.values, [frames.count, (web ? 2 * frames.count : 0) + commit.count, commit.count, 0, 0, 0, 0, 0]),
         ("refresh", repeatCounts.values, [0, web ? repeated.count : 0, 0, 0, 0, 0, 0, 0]),
-        ("commit", commitCounts.values, [0, 2 * commit.count, commit.count, 0, 0, 0, commit.count, web ? commit.count : 0]),
+        // V2.1-PAL-48: one span read before each write; WebKit also reads the written span back.
+        ("commit", commitCounts.values, [0, 2 * commit.count, commit.count, 0, 0, 0, commit.count, (web ? 2 : 1) * commit.count]),
       ]
       for (name, measured, budget) in budgets where measured != budget {
         // -Osize drops precondition messages: say which budget failed before trapping.
         print("\(host) \(name) calls \(measured), budget \(budget)")
+        fflush(stdout)
         preconditionFailure()
       }
       print("\(host) preview \(summary(frames)) calls/frame \(counts(frameCounts.values, frames.count))")
