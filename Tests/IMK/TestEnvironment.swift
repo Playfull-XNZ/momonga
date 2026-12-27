@@ -8,6 +8,8 @@ enum IMKTestEnvironment {
     "app.momonga.inputmethod.Momonga.Hans", "app.momonga.inputmethod.Momonga.Hant",
   ]
   static var secure = false
+  /// Enabled keyboard layouts other than 小飞鼠, in TIS order (V2.1-PAL-51).
+  static var enabledLayouts: [String] = ["com.apple.keylayout.ABC"]
 
   static var momongaOnly = false
   static var activate: (() -> Void)?

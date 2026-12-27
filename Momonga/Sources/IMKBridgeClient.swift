@@ -31,6 +31,8 @@ struct IMKCommitResult {
   let ok: Bool
   let reason: String
   let reasonDetail: String?
+  /// The input method's other client at a failure, by bundle ID, for the developer log and history (V2.1-PAL-51).
+  var otherClient: String? = nil
 }
 
 /// Secure Input is one switch for the whole Mac, and another app can leave it
@@ -192,7 +194,8 @@ final class IMKBridgeClient {
     return result(reply)
   }
 
-  func commit(text: String, prep: IMKPrepareResult) async -> IMKCommitResult {
+  /// `explicitRetry`: the person asked for this insert with 「重新填入」 (V2.1-PAL-51).
+  func commit(text: String, prep: IMKPrepareResult, explicitRetry: Bool = false) async -> IMKCommitResult {
     guard prep.ok, currentSession == prep.session else {
       return IMKCommitResult(
         ok: false,
@@ -204,13 +207,14 @@ final class IMKBridgeClient {
     // second commit or revive marked text while the first reply is pending.
     currentSession = nil
     cancelPendingPreview()
-    let request = IMKRequest(operation: .commit, session: prep.session, text: text)
+    var request = IMKRequest(operation: .commit, session: prep.session, text: text)
+    if explicitRetry { request.explicitRetry = true }
     var reply = await send(request)
     if !reply.ok && (reply.reason == "bridge_timeout" || reply.reason == "commit_reply_lost") {
       restore(prep)
       if reply.reason == "commit_reply_lost" { reply.reason = "insert_unconfirmed" }
     }
-    return IMKCommitResult(ok: reply.ok, reason: reply.reason, reasonDetail: reply.reasonDetail)
+    return IMKCommitResult(ok: reply.ok, reason: reply.reason, reasonDetail: reply.reasonDetail, otherClient: reply.otherClient)
   }
 
   /// Coalesces and serializes live preview updates so at most one preview IPC is in flight at a
@@ -335,7 +339,8 @@ final class IMKBridgeClient {
     let started = Date()
     let reply = await transmit(request)
     devLog("imk", "\(request.operation) ok=\(reply.ok) reason=\(reply.reason) detail=\(reply.reasonDetail ?? "")"
-      + " \(Int(Date().timeIntervalSince(started) * 1000))ms chars=\(request.text.count)")
+      + " \(Int(Date().timeIntervalSince(started) * 1000))ms chars=\(request.text.count)"
+      + (reply.otherClient.map { " other_client=\($0)" } ?? ""))
     return reply
   }
 

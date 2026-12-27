@@ -1208,7 +1208,7 @@ final class DictationCoordinator: ObservableObject {
       guard !self.abortIfSecure(reason: prep.reason) else { return }
       let res: IMKCommitResult
       if prep.ok && !bundleID.isEmpty && prep.frontApp == bundleID && prep.pid == expectedPID {
-        res = await self.imkBridge.commit(text: text, prep: prep)
+        res = await self.imkBridge.commit(text: text, prep: prep, explicitRetry: true)
       } else {
         self.imkBridge.restore(prep)
         res = IMKCommitResult(
@@ -1222,7 +1222,9 @@ final class DictationCoordinator: ObservableObject {
         return
       }
       guard !self.abortIfSecure(reason: res.reason) else { return }
-      DeveloperArchive.shared.amend(id: recordID, action: "inserted_again", ["ok": res.ok, "reason": res.reason])
+      var outcome: [String: Any] = ["ok": res.ok, "reason": res.reason]
+      if let other = res.otherClient { outcome["otherClient"] = other }
+      DeveloperArchive.shared.amend(id: recordID, action: "inserted_again", outcome)
       // A lost retry acknowledgement supersedes the earlier known non-insertion.
       if let idx = self.history.firstIndex(where: { $0.id == recordID }) {
         let old = self.history[idx]
@@ -1802,7 +1804,8 @@ final class DictationCoordinator: ObservableObject {
 
     self.devRecord?.event("insert_start")
     var commitRes = await self.imkBridge.commit(text: finalText, prep: effectiveCommitPrep)
-    self.devRecord?.event("insert_end", ["ok": commitRes.ok, "reason": commitRes.reason, "detail": commitRes.reasonDetail ?? ""])
+    self.devRecord?.event("insert_end", ["ok": commitRes.ok, "reason": commitRes.reason, "detail": commitRes.reasonDetail ?? "",
+                                             "otherClient": commitRes.otherClient ?? ""])
     guard !Task.isCancelled, self.sessionToken == gen else { return }
 
     guard !self.abortIfSecure(reason: commitRes.reason) else { return }
@@ -1825,7 +1828,8 @@ final class DictationCoordinator: ObservableObject {
         effectiveCommitPrep = retry
         self.devRecord?.event("insert_retry")
         commitRes = await self.imkBridge.commit(text: finalText, prep: retry)
-        self.devRecord?.event("insert_end", ["ok": commitRes.ok, "reason": commitRes.reason, "detail": commitRes.reasonDetail ?? ""])
+        self.devRecord?.event("insert_end", ["ok": commitRes.ok, "reason": commitRes.reason, "detail": commitRes.reasonDetail ?? "",
+                                             "otherClient": commitRes.otherClient ?? ""])
         guard !Task.isCancelled, self.sessionToken == gen else { return }
       }
     }
