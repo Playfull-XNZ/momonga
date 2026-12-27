@@ -178,6 +178,10 @@ struct BridgeTests {
          "lost-focus-after-prepare", "manual-abc-before-commit", "selection-left":
       IMKTestEnvironment.currentSource = hans
       server.controllerDidActivate(controller, client: nil)
+    case "palette-off":
+      // V2.1-PAL-43: macOS has the palette on, the person's switch is off.
+      PaletteRelay.testEnabled = true
+      PaletteRelay.supported = { true }
     case "manual-abc-before-restore":
       IMKTestEnvironment.currentSource = "test.previous"
     case "pre-insert-xpc-same-app-recycle":
@@ -593,7 +597,7 @@ struct BridgeTests {
       }
 
       guard FileManager.default.fileExists(atPath: IMKTestEnvironment.root + "/done") else { return }
-      if (scenario == "normal" || scenario == "async-not-found-caret"), IMKTestEnvironment.currentSource != abc { return }
+      if ["normal", "async-not-found-caret", "palette-off"].contains(scenario), IMKTestEnvironment.currentSource != abc { return }
       precondition(controller.preview.isEmpty || scenario == "same-app-recycle-switch-first")
       precondition(recycled.preview.isEmpty)
       server.stop()
@@ -602,7 +606,7 @@ struct BridgeTests {
       let expectedSources: [String]
       switch scenario {
       case "normal", "async-not-found-caret", "same-app-recycle-switch-first",
-           "activation-masks-secure", "different-app", "new-process", "secure", "reentrant", "cancel":
+           "activation-masks-secure", "different-app", "new-process", "secure", "reentrant", "cancel", "palette-off":
         expectedSources = [hans, abc]
       case "spotlight-overlay-rejected": expectedSources = [hans, abc, hans, abc]
       case "back-to-back-restore": expectedSources = [hans, abc, hant]
@@ -652,8 +656,11 @@ struct BridgeTests {
         precondition(controller.inserted == ["first", "second", "hant-preserved", "handoff"],
                      "unexpected back-to-back inserts: \(controller.inserted)")
       case "normal", "async-not-found-caret", "withdrawn-then-reactivated", "same-proxy-becomes-editable",
-           "return-same-field", "return-same-field-switch-first", "secure-held-elsewhere":
+           "return-same-field", "return-same-field-switch-first", "secure-held-elsewhere", "palette-off":
         precondition(controller.inserted == ["final"] && recycled.inserted.isEmpty, "expected one insert for \(scenario)")
+        // The ordinary path borrowed 小飞鼠 and went back; the palette was never selected.
+        precondition(scenario != "palette-off" || PaletteRelay.testSelections.isEmpty,
+                     "Used the palette although the switch is off: \(PaletteRelay.testSelections)")
       case "panel-client":
         precondition(controller.inserted == ["panel", "panel-again"] && recycled.inserted.isEmpty,
                      "expected two panel inserts, got ctrl=\(controller.inserted) recycled=\(recycled.inserted)")
@@ -944,8 +951,9 @@ struct BridgeTests {
           || scenario == "lost-focus-after-prepare"
           || scenario.hasPrefix("manual-abc-")
       )
-      let prep = IMKRequest(operation: .prepare, session: id, pid: 101,
+      var prep = IMKRequest(operation: .prepare, session: id, pid: 101,
                             bundle: "example.first", switchNow: switchNow)
+      if scenario == "palette-off" { prep.usePalette = false }
       if scenario == "untrusted" {
         let response = try? IMKSocket().exchange(prep)
         precondition(response == nil)
@@ -1043,7 +1051,7 @@ struct BridgeTests {
       case "normal", "same-app-recycle", "same-app-recycle-switch-first",
            "async-not-found-caret", "non-editable-handoff", "same-proxy-becomes-editable",
            "commit-with-lost-client", "pre-insert-xpc-same-app-recycle",
-           "no-double-insert-on-unverified-outer":
+           "no-double-insert-on-unverified-outer", "palette-off":
         expected = "inserted"
       case "withdrawn-then-reactivated":
         expected = "no_client"

@@ -330,6 +330,7 @@ extension RimeConfigManager {
           imported.autoCopyOnFallback = current.autoCopyOnFallback
           imported.keepUnconfirmedTranscript = current.keepUnconfirmedTranscript
           imported.switchBackAfterDictation = current.switchBackAfterDictation
+          imported.useDictationPalette = current.useDictationPalette
           imported.autoCheckUpdates = current.autoCheckUpdates
           imported.autoUpdateWanxiangDicts = current.autoUpdateWanxiangDicts
           imported.persistHistoryToDisk = current.persistHistoryToDisk

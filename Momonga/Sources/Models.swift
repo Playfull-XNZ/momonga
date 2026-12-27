@@ -375,6 +375,10 @@ struct AppSettings: Codable, Equatable {
   var keepUnconfirmedTranscript: Bool = false
   /// On by default: the borrowed source goes back after dictating. Off: 小飞鼠 stays selected.
   var switchBackAfterDictation: Bool = true
+  /// 从其他输入法听写: whether dictations from another input source use the 小飞鼠听写 palette
+  /// while macOS has it on. macOS 27 can't turn the palette off again, so this switch is the way
+  /// back to the ordinary path (V2.1-PAL-43).
+  var useDictationPalette: Bool = true
   var hudScreenPlacement: HUDScreenPlacement = .mouseScreen
 
   // ASR Settings
@@ -464,6 +468,7 @@ struct AppSettings: Codable, Equatable {
     autoCopyOnFallback = read(.autoCopyOnFallback, autoCopyOnFallback)
     keepUnconfirmedTranscript = read(.keepUnconfirmedTranscript, keepUnconfirmedTranscript)
     switchBackAfterDictation = read(.switchBackAfterDictation, switchBackAfterDictation)
+    useDictationPalette = read(.useDictationPalette, useDictationPalette)
     hudScreenPlacement = read(.hudScreenPlacement, hudScreenPlacement)
 
     asrProvider = read(.asrProvider, Self.defaultEngine)

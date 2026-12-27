@@ -905,10 +905,10 @@ final class SquirrelDictationBridge {
         reply(.failure(failure.reason, detail: failure.detail))
         return
       }
-      // From another input source the dictation goes through the palette when it is enabled.
-      // The person's keyboard source stays selected throughout.
+      // From another input source the dictation goes through the palette when it is enabled
+      // and the person's switch allows it (V2.1-PAL-43). The keyboard source stays selected.
       // A palette macOS refuses to select leaves the ordinary path.
-      if s.ownedSource == nil, let palette = PaletteRelay.open(for: currentSource),
+      if s.ownedSource == nil, req.usePalette ?? true, let palette = PaletteRelay.open(for: currentSource),
          palette.ready || { palette.close(); return false }() {
         guard session === s else {
           palette.close()

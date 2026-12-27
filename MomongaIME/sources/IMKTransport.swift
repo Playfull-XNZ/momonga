@@ -71,6 +71,9 @@ struct IMKRequest: Codable {
   // Whether the session returns to the input source it borrowed 小飞鼠 from.
   // Missing means an older app, which expects the source back.
   var switchBack: Bool? = nil
+  // Whether a dictation from another input source may go through the 小飞鼠听写 palette, the
+  // person's switch in the settings (V2.1-PAL-43). Missing means yes, as before the switch.
+  var usePalette: Bool? = nil
   // Unlike the individual request timestamp, this precedes microphone
   // startup and stays fixed across retry attempts.
   var recordingStarted: TimeInterval? = nil

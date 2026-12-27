@@ -380,14 +380,15 @@ final class Renderer {
       // in use, so 管理组件 has a row. 听写 also at the smallest window: as first seen, with a local
       // model chosen that isn't downloaded, with Apple's speech missing its language, and scrolled
       // to the end of 高级, with 参考光标前的文字 naming both a cloud engine and a cloud AI 整理, and
-      // on a macOS without the 小飞鼠听写 palette.
+      // on a macOS without the 小飞鼠听写 palette, and with it on (its switch on and off) and off.
       // 输入 also with 长句增强 in each of its states (`Fixture.boost`).
       for variant in ["", "full", "narrow"]
                      + (page == .input ? Fixture.boostVariants : [])
                      + (page == .appearance ? ["keys-off", "notice-download", "notice-unsupported", "battle", "gold"] : [])
                      + (page == .general ? ["manage-narrow"] : [])
                      + (page == .dictionary ? ["learned", "learned-one", "learned-search", "learned-narrow", "learned-many"] : [])
-                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow", "palette-unsupported"] : []) {
+                     + (page == .dictation ? ["min", "min-qwen", "min-pack", "min-end", "context", "context-narrow", "palette-unsupported",
+                                                  "palette-on", "palette-switch-off", "palette-macos-off"] : []) {
         let file = name("page", page.rawValue, language, scheme, variant)
         guard wanted(file) else { continue }
         let unusedIce = variant == "manage-narrow"
@@ -423,6 +424,13 @@ final class Renderer {
           coordinator.paletteCatalog.supported = { false }
           await coordinator.refreshPalette()
         }
+        // V2.1-PAL-43: while macOS has the palette on, the row is the person's switch.
+        if variant == "palette-on" || variant == "palette-switch-off" {
+          coordinator.paletteCatalog.enabled = { true }
+          if variant == "palette-switch-off" { coordinator.settings.useDictationPalette = false }
+          await coordinator.refreshPalette()
+        }
+        if variant == "palette-macos-off" { await coordinator.refreshPalette() }
         // 词典 with learned words: some (also searched, and narrow), one, or more than it shows at first.
         let learned = variant == "learned-one" ? Array(Fixture.learned().prefix(1))
           : variant == "learned-many" ? Fixture.manyLearned() : variant.hasPrefix("learned") ? Fixture.learned() : []

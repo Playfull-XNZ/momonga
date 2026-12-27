@@ -794,6 +794,73 @@ enum AudioLifecycleTests {
                  && old.paletteError == nil)
   }
 
+  /// V2.1-PAL-43: macOS 27 can't turn the palette off again, so while macOS has it on the row is
+  /// the person's switch. Default on, saved with the settings, on again after every successful
+  /// 允许; an "off" never changes what the row shows while macOS has it off or doesn't offer it.
+  /// The dictation's request carries the switch as it was when the dictation started.
+  @MainActor private static func paletteSwitch() async {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    precondition(AppSettings().useDictationPalette)
+    let empty = try! JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+    precondition(empty.useDictationPalette, "A missing value must read as on")
+    let store = SettingsStore(base: home)
+    var sent: [Bool?] = []
+    let owner = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: { preconditionFailure() }),
+                                     testBridge: IMKBridgeClient(testExchange: { request in
+                                       if request.operation == .prepare { sent.append(request.usePalette) }
+                                       return IMKReply()
+                                     }), testStore: store)
+    var enabled = true, supported = true, requests = 0
+    owner.paletteCatalog = DictationPaletteAccess.Catalog(installed: { true }, enabled: { enabled }, register: { 0 },
+                                                          requestEnable: { requests += 1; return 0 },
+                                                          supported: { supported })
+    await owner.refreshPalette(.appeared)
+    precondition(owner.paletteState == .on && owner.settings.useDictationPalette)
+    // Off: saved, and the re-checks keep it off while macOS still has the palette on.
+    owner.updateSettings { $0.useDictationPalette = false }
+    precondition(!store.loadSettings().useDictationPalette, "The switch was not saved")
+    for reason in [DictationCoordinator.PaletteRefresh.appeared, .activated, .sourcesChanged] {
+      await owner.refreshPalette(reason)
+      precondition(owner.paletteState == .on && !owner.settings.useDictationPalette, "\(reason) turned the switch on")
+    }
+    // A stored off doesn't touch the other states: macOS off shows Turn On, an old macOS the note.
+    enabled = false
+    await owner.refreshPalette(.appeared)
+    precondition(owner.paletteState == .off && !owner.paletteAsked && !owner.settings.useDictationPalette)
+    supported = false
+    await owner.refreshPalette(.appeared)
+    precondition(owner.paletteState == .unsupported && !owner.settings.useDictationPalette)
+    supported = true
+    await owner.refreshPalette(.appeared)
+    // Turned on again through 允许: the switch starts on.
+    await owner.enablePalette()
+    precondition(requests == 1 && owner.paletteAsked && !owner.settings.useDictationPalette)
+    enabled = true
+    await owner.refreshPalette(.sourcesChanged)
+    precondition(owner.paletteState == .on && owner.settings.useDictationPalette && store.loadSettings().useDictationPalette)
+    // Also when macOS answers at once (an earlier approval).
+    owner.updateSettings { $0.useDictationPalette = false }
+    enabled = false
+    await owner.refreshPalette(.appeared)
+    let at = DictationPaletteAccess.Catalog(installed: { true }, enabled: { true }, register: { 0 },
+                                            requestEnable: { preconditionFailure() }, supported: { true })
+    owner.paletteCatalog = at
+    await owner.enablePalette()
+    precondition(owner.paletteState == .on && owner.settings.useDictationPalette)
+
+    // The request: what the dictation started with, not a switch flipped meanwhile.
+    guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+    for (started, now) in [(false, true), (true, false)] {
+      owner.updateSettings { $0.useDictationPalette = started }
+      owner.sessionUsesPalette = owner.settings.useDictationPalette
+      owner.updateSettings { $0.useDictationPalette = now }
+      sent = []
+      _ = await owner.prepareWithColdBoot(switchNow: false, expectedPID: front, valid: { true })
+      precondition(sent == [started], "sent \(sent) for a dictation started with \(started)")
+    }
+  }
+
   /// V2.1-PAL-12: after an app switch with live text, the palette's answer to the restore names the
   /// card. VM, 2.0.25, G2: the card said it couldn't confirm the insert and TextEdit kept the draft.
   @MainActor private static func paletteLiveText() async {
@@ -931,6 +998,7 @@ enum AudioLifecycleTests {
     }
     precondition(DictationCoordinator.draftTitle(reason: "input_busy", detail: nil, copied: true) == L("未能填入，已复制", "Couldn't insert · Copied"))
     await paletteSettings()
+    await paletteSwitch()
     await paletteLiveText()
     // V2.1-PAL-23: the new texts follow a language switch made while the app runs.
     for (language, word) in [(AppLanguage.zhHans, "退出“系统设置”"), (.en, "quit System Settings"), (.zhHans, "退出“系统设置”")] {

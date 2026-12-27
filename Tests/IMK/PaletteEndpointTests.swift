@@ -366,9 +366,10 @@ enum PaletteEndpointTests {
       peer[key] = "14"
       precondition(!IMKEndpoint.matchesPanelVersion(peer, local))
     }
-    func begin(stream: Bool, source: String = abc) -> UUID {
+    func begin(stream: Bool, source: String = abc, usePalette: Bool? = nil) -> UUID {
       let id = UUID()
-      let req = IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1, switchNow: stream)
+      var req = IMKRequest(operation: .prepare, session: id, pid: target.0, bundle: target.1, switchNow: stream)
+      req.usePalette = usePalette
       let result = try! IMKSocket().exchange(req)
       precondition(result.ok && result.previousInputSource == source)
       precondition(send(id, .canInterrupt).reason == "input_busy")
@@ -385,7 +386,8 @@ enum PaletteEndpointTests {
       precondition(send(id, .restore).ok)
       precondition(send(id, .canInterrupt).ok)
     }
-    let normal = begin(stream: true)
+    // V2.1-PAL-43: the person's switch on (and missing, below) uses the palette as before.
+    let normal = begin(stream: true, usePalette: true)
     precondition(send(normal, .preview, "草稿").ok)
     precondition(send(normal, .refreshPreview, "草稿").ok)
     precondition(send(normal, .canInterrupt).reason == "input_busy")

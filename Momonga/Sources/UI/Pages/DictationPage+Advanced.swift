@@ -104,9 +104,12 @@ struct PaletteRow: View {
         }
         switch coordinator.paletteState {
         case .on:
-          Text(L("已启用", "On"))
-            .font(.rowTitle)
-            .foregroundStyle(.secondary)
+          // macOS can't turn the palette off again; this switch is the person's (V2.1-PAL-43).
+          Toggle(L("从其他输入法听写", "Dictation from Other Input Sources"),
+                 isOn: coordinator.binding(\.useDictationPalette))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
         case .off, .notInstalled, .unsupported:
           Text(L("未启用", "Off"))
             .font(.rowTitle)
@@ -134,6 +137,10 @@ struct PaletteRow: View {
       return L("请在“系统设置”中点按“允许”。", "Click Allow in System Settings.")
     }
     if coordinator.paletteNotAllowed { return DictationPaletteAccess.notAllowed }
+    if coordinator.paletteState == .on && !coordinator.settings.useDictationPalette {
+      return L("已关闭。使用其他输入法时，听写会临时切换到小飞鼠输入法再填入。",
+               "Off. While another input source is selected, dictation switches to Momonga to insert.")
+    }
     if coordinator.paletteState == .on {
       return L("使用其他输入法时，听写经“小飞鼠听写”填入，不切换输入法。",
                "While another input source is selected, dictation inserts through “小飞鼠听写” without switching input sources.")

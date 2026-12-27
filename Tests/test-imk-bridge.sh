@@ -125,6 +125,7 @@ for scenario in \
   return-other-field \
   away-at-commit \
   return-from-abc \
+  palette-off \
   secure-held-elsewhere \
   learned-words \
   learned-large \

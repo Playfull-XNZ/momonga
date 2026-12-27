@@ -140,6 +140,7 @@ final class IMKBridgeClient {
   func prepare(
     switchNow: Bool,
     switchBack: Bool,
+    usePalette: Bool = true,
     expectedPID: pid_t? = nil,
     fallbackPreviousSource: String? = nil,
     recordingStarted: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -171,6 +172,7 @@ final class IMKBridgeClient {
       switchNow: switchNow,
       fallbackPreviousSource: fallbackPreviousSource,
       switchBack: switchBack,
+      usePalette: usePalette,
       recordingStarted: recordingStarted
     )
     let reply = await send(request)

@@ -266,6 +266,9 @@ final class DictationCoordinator: ObservableObject {
 
   var sessionStartTime: Date = Date()
   var sessionStartUptime: TimeInterval = 0
+  /// The palette switch as it was when this dictation started: flipping it during a dictation
+  /// applies from the next one, also to a retried prepare (V2.1-PAL-43).
+  var sessionUsesPalette = true
   var sessionTargetPID: pid_t = 0
   var sessionTargetBundle: String = ""
   var sessionTargetName = ""
@@ -626,6 +629,8 @@ final class DictationCoordinator: ObservableObject {
     let before = paletteState, asked = paletteAsked
     paletteState = state
     if state == .on {
+      // 允许 after this row's request turns the switch on, also after an earlier "off".
+      if asked { paletteSwitchOn() }
       paletteAsked = false
       paletteNotAllowed = false
       paletteFailure = nil
@@ -637,6 +642,11 @@ final class DictationCoordinator: ObservableObject {
       let note = paletteNotAllowed ? ", not-allowed note" : paletteAsked ? ", still waiting for Allow" : ""
       paletteCatalog.log("re-check (\(reason)): \(state), asked \(asked); row \(before) → \(state)\(note)")
     }
+  }
+
+  /// The person's switch (V2.1-PAL-43) starts on whenever turning the palette on succeeds.
+  private func paletteSwitchOn() {
+    if !settings.useDictationPalette { updateSettings { $0.useDictationPalette = true } }
   }
 
   /// Only the settings button calls this, never a dictation: macOS shows its sheet once. The row is
@@ -652,6 +662,7 @@ final class DictationCoordinator: ObservableObject {
       case .on:
         paletteState = .on
         paletteAsked = false
+        paletteSwitchOn()
       case .asked:
         paletteState = .off
         paletteAsked = true
@@ -1145,6 +1156,8 @@ final class DictationCoordinator: ObservableObject {
     hud.showPolishing(label: label, placement: settings.hudScreenPlacement)
     retryCommitTask?.cancel()
     sessionToken = UUID()
+    // A new attempt: the palette switch as it is now.
+    sessionUsesPalette = settings.useDictationPalette
     let gen = sessionToken
     retryCommitTask = Task { [weak self] in
       defer {
@@ -1519,6 +1532,7 @@ final class DictationCoordinator: ObservableObject {
       return woken
     }
     let first = await imkBridge.prepare(switchNow: switchNow, switchBack: settings.switchBackAfterDictation,
+                                        usePalette: sessionUsesPalette,
                                         expectedPID: expectedPID, recordingStarted: sessionStartUptime)
     guard !first.ok else { return first }
     return await retryPrepare(.coldOnly, reason: first.reason, detail: first.reasonDetail,
@@ -1541,6 +1555,7 @@ final class DictationCoordinator: ObservableObject {
         }
         #endif
         return await self.imkBridge.prepare(switchNow: switchNow, switchBack: self.settings.switchBackAfterDictation,
+                                     usePalette: self.sessionUsesPalette,
                                      expectedPID: expectedPID, fallbackPreviousSource: $0,
                                      recordingStarted: self.sessionStartUptime)
       },

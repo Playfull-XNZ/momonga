@@ -197,6 +197,7 @@ extension DictationCoordinator {
     bubbleRetry = nil
     keptCard = nil
     sessionStartUptime = ProcessInfo.processInfo.systemUptime
+    sessionUsesPalette = settings.useDictationPalette
     SecretFieldFlusher.flushAll()
     retryCommitTask?.cancel()
     retryCommitTask = nil
