@@ -1518,6 +1518,99 @@ extension SquirrelDictationBridge {
         precondition(retried.ok && field.inserts == ["固定短句"], "重新填入: \(retried)")
       }
     }
+    // V2.1-PAL-41: an activation that arrives in a selection gap, while the person's source is being
+    // selected again, and is taken back at once gets no insert at its deactivation: Safari on 27.3.1
+    // dropped such a write unseen (VM, 2.1.0 (52), p255). The tries go on with the shipped numbers:
+    // after an early gap the next try writes once with the ordinary receipt; after the last gap the
+    // last try finds no field and the commit fails, which shows the card with the text.
+    do {
+      SelectionTries.count = SelectionTries.shipped
+      defer { SelectionTries.count = 1 }
+      let logs = SquirrelApp.userDir.appending(components: "developer-gap", "Developer")
+      try? FileManager.default.removeItem(at: logs.deletingLastPathComponent())
+      try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+      try Data("{\"logs\": true}".utf8).write(to: logs.appending(component: "recording.json"))
+      DeveloperFiles.shared = DeveloperFiles(root: logs)
+      defer { DeveloperFiles.shared = nil; try? FileManager.default.removeItem(at: logs.deletingLastPathComponent()) }
+      func logText() -> String {
+        DeveloperFiles.shared?.flush(wait: true)
+        let folder = logs.appending(component: "Logs")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.map { (try? String(contentsOf: folder.appending(component: $0), encoding: .utf8)) ?? "" }.joined()
+      }
+      let refusal = "no insert at deactivation: selection_gap"
+      // The gap after try 1, and the gap after try 3, the last one: try 4 follows it.
+      for gap in [1, SelectionTries.shipped - 1] {
+        for back in [false, true] {
+          reset()
+          let before = logText().components(separatedBy: refusal).count
+          let host = "test.editor", m = Self.squirrelHansID
+          let label = "gap \(gap), back \(back)"
+          IMKTestEnvironment.target = (101, host)
+          IMKTestEnvironment.currentSource = Self.abcID
+          let field = IMKTextInput()
+          field.bundle = host
+          field.selection = NSRange(location: 4, length: 0)
+          field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+          field.advanceOnInsert = true
+          let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+          defer { ctrl.deactivateServer(field) }
+          let id = UUID()
+          precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchBack: back)).ok)
+          var switches = [String](), selections = 0, returns = 0, insertsAtGap: [String]? = nil
+          func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+            RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in work() }, forMode: .common)
+          }
+          IMKTestEnvironment.onSelectSource = { source in
+            switches.append(source)
+            if source.hasPrefix(Self.momongaPrefix) {
+              selections += 1
+              // After the early gap the next try gets the field and keeps it.
+              if gap < SelectionTries.shipped - 1, selections == gap + 1 { later(0.005) { ctrl.activateServer(field) } }
+            } else if source == Self.abcID {
+              returns += 1
+              guard returns == gap else { return }
+              // Activated and taken back within a millisecond, 10 ms into the gap (p255: 11.5 ms).
+              later(0.010) {
+                ctrl.activateServer(field)
+                ctrl.deactivateServer(field)
+                insertsAtGap = field.inserts
+              }
+            }
+          }
+          defer { IMKTestEnvironment.onSelectSource = nil }
+          let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
+          let settle = Date().addingTimeInterval(0.3)
+          while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+          precondition(insertsAtGap == [], "\(label): written at the gap's deactivation \(String(describing: insertsAtGap))")
+          precondition(logText().components(separatedBy: refusal).count == before + 1, "\(label): no refusal line")
+          if gap < SelectionTries.shipped - 1 {
+            // The next try writes once, with the ordinary path's receipt.
+            precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"], "\(label): \(result) \(field.inserts)")
+            let expected = Array(repeating: [m, Self.abcID], count: gap).flatMap { $0 } + [m] + (back ? [Self.abcID] : [])
+            precondition(switches == expected, "\(label): \(switches)")
+          } else {
+            // The last try finds no field: a failure, never ok, nothing written. The app shows the
+            // card with the text for it (DictationCoordinator.draftTitle, activation_tries).
+            precondition(!result.ok && result.reasonDetail == "activation_tries" && field.inserts.isEmpty,
+                         "\(label): \(result) \(field.inserts)")
+            precondition(["no_client", "focus_changed"].contains(result.reason), "\(label): \(result)")
+            // As after any failed series of tries: back on the person's source only with 切回 on.
+            precondition(result.previousInputSource == Self.abcID
+                         && IMKTestEnvironment.currentSource == (back ? Self.abcID : m),
+                         "\(label): \(result) on \(IMKTestEnvironment.currentSource)")
+            let series = Array(repeating: [m, Self.abcID], count: SelectionTries.shipped - 1).flatMap { $0 } + [m]
+            precondition(switches == series + (back ? [Self.abcID] : []), "\(label): \(switches)")
+          }
+          precondition(bridge.session == nil, label)
+          // A later activation and deactivation never write either.
+          ctrl.activateServer(field)
+          ctrl.deactivateServer(field)
+          RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+          precondition(field.inserts.count == (gap < SelectionTries.shipped - 1 ? 1 : 0), label)
+        }
+      }
+    }
 
     // The checks below start from the shared editor.
     reset()

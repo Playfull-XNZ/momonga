@@ -1224,7 +1224,8 @@ final class SquirrelDictationBridge {
   /// composition on deactivation, the text goes into the client this activation gave, while
   /// deactivateServer still holds it, if every check of the ordinary path still holds. The window
   /// is the settle wait itself: once the activation settles the ordinary path owns it, and this
-  /// insert clears the wait. Nothing can confirm the result: the client is gone afterwards.
+  /// insert clears the wait. Nothing can confirm the result: the client is gone afterwards. Never in
+  /// a selection gap, where the activation is one macOS is ending for the person's source.
   private func insertAtDeactivation(_ h: Handover, _ controller: SquirrelInputController) {
     let s = h.session
     DeveloperLog.log("bridge", "deactivation \(h.ms(h.selected)) after selecting, held \(h.ms(h.activated)), \(h.step)")
@@ -1232,6 +1233,10 @@ final class SquirrelDictationBridge {
     guard session === s, s.committing, !s.insertCalled, !s.inserting, s.pendingReply != nil else {
       return refused("session_changed")
     }
+    // V2.1-PAL-41: in a selection gap the person's source is being selected again, so this activation
+    // is a late one macOS is already ending for that source. Safari dropped the text written into it
+    // (VM, 27.3.1, 2.1.0 (52)), with no way to tell. The tries go on; the next one writes or fails.
+    guard !s.selectionGap else { return refused("selection_gap") }
     guard h.request.valid, h.socket.connected else { return refused("request_gone") }
     guard controller.hasActiveClient, controller.dictationClientIdentity == (s.clientID ?? h.clientID) else {
       return refused("client_changed")
