@@ -61,7 +61,8 @@ enum DictationWrite: Equatable {
   }
 
   enum Anchor: Equatable {
-    case selection(start: Int)
+    /// `before` is the editor's text in [start, start + size) read just before the write, nil when it gave none.
+    case selection(start: Int, before: String? = nil)
     case document(length: Int)
 
     func receipt(
@@ -73,11 +74,13 @@ enum DictationWrite: Equatable {
       guard current() else { return .interrupted }
       if mark.location != NSNotFound && mark.length > 0 { return .missing("mark_remains") }
       switch self {
-      case .selection(let start):
+      case .selection(let start, let before):
         guard start >= 0, start < NSNotFound - size else { return .unverified }
         let caret = controller.dictationSelectedRange
         guard current() else { return .interrupted }
-        if caret == NSRange(location: start, length: 0) { return .missing("caret_unchanged") }
+        if caret == NSRange(location: start, length: 0) {
+          return Self.spanAtUnchangedCaret(by: controller, start: start, text: text, before: before, current: current)
+        }
         // Code editors and terminals may move the caret elsewhere or not report it.
         guard caret == NSRange(location: start + size, length: 0) else { return .unverified }
         // A discarded preedit can leave the caret at exactly the expected end.
@@ -93,6 +96,28 @@ enum DictationWrite: Equatable {
         guard current() else { return .interrupted }
         return length == before + size ? .arrived : .unverified
       }
+    }
+
+    /// V2.1-PAL-48: some editors (飞书) report the caret short of the end after a write, so a short
+    /// write reads as an unchanged caret. The text in [start, start + size) shows it arrived only when
+    /// it differs before the write and equals the text after; anything else keeps the card.
+    private static func spanAtUnchangedCaret(
+      by controller: SquirrelInputController, start: Int, text: String, before: String?, current: () -> Bool
+    ) -> Receipt {
+      let size = text.utf16.count
+      let started = DispatchTime.now().uptimeNanoseconds
+      let shown = controller.dictationText(in: NSRange(location: start, length: size))
+      let cost = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+      guard current() else { return .interrupted }
+      if DeveloperLog.enabled {
+        func describe(_ value: String?) -> String {
+          value.map { "\($0.utf16.count) units, \($0 == text ? "equal" : "different")" } ?? "unreadable"
+        }
+        DeveloperLog.log("bridge", String(format: "receipt: caret unchanged; span before: %@, after: %@ (expected %d units, read %.1f ms)",
+                                          describe(before), describe(shown), size, cost))
+      }
+      guard let before, before != text, shown == text else { return .missing("caret_unchanged") }
+      return .arrived
     }
   }
 }

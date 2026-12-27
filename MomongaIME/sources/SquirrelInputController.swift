@@ -2339,7 +2339,11 @@ extension SquirrelInputController {
     }
     let anchor: DictationWrite.Anchor
     if range.location != NSNotFound && range.location >= 0 {
-      anchor = .selection(start: range.location)
+      // The receipt compares this span after the write (V2.1-PAL-48); one read per dictation, never per key.
+      let before = range.location < NSNotFound - text.utf16.count
+        ? dictationText(in: NSRange(location: range.location, length: text.utf16.count)) : nil
+      guard current() else { return .interrupted }
+      anchor = .selection(start: range.location, before: before)
     } else {
       var rect = NSRect.zero
       _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
@@ -2374,7 +2378,7 @@ extension SquirrelInputController {
     let gen = updateGeneration
     client.insertText(text, replacementRange: .empty)
     let intact = gen == updateGeneration && self.client === client
-    if case .selection(let start) = anchor {
+    if case .selection(let start, _) = anchor {
       TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: start))
     } else {
       TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: nil))
@@ -2382,7 +2386,7 @@ extension SquirrelInputController {
     if intact {
       hidePalettes()
     }
-    if let recorder = TypingRecorder.shared, case .selection(let start) = anchor {
+    if let recorder = TypingRecorder.shared, case .selection(let start, _) = anchor {
       recorder.dictated(self, text: text, start: start)
     } else {
       TypingRecorder.shared?.dictated(self, text: text, start: nil)

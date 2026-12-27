@@ -152,6 +152,7 @@ final class IMKTextInput: NSObject {
       SquirrelInputController.checkInput()
       SquirrelInputController.checkReentry()
       SquirrelInputController.checkDictationSelection()
+      SquirrelInputController.checkSpanReceipt()
       #if PANEL_TESTS
       SquirrelInputController.checkCompositionOwnership(delegate)
       SquirrelInputController.checkLateSequences(delegate)
@@ -854,6 +855,43 @@ extension SquirrelInputController {
   /// Esc after live text over a selection puts it back, verified, in fields that replace it, and
   /// in TextEdit, which keeps the selection and writes after it, removes only our mark
   /// (V2.1-PAL-28, V2.1-PAL-30).
+  /// V2.1-PAL-48: when the caret reads as unchanged after a write (飞书 reports it short), the text at the
+  /// write position shows the write arrived only if it was different before and equals the dictation after.
+  /// Text that was already there, or a span that cannot be read before or after, keeps the card.
+  static func checkSpanReceipt() {
+    enum Field: CaseIterable {
+      case shortCaret, dropped, alreadyThere, alreadyThereWritten, unreadableBefore, unreadableAfter, substituted
+    }
+    for policy in [DictationHostPolicy.standard, .webKit] {
+      for text in ["的", "小飞鼠", "👋🏾"] {
+        for kind in Field.allCases {
+          let a = IMKTextInput(), c = make(a)
+          let same = kind == .alreadyThere || kind == .alreadyThereWritten
+          a.document = "abc" + (same ? text : "") + "defghijk"
+          a.selection = NSRange(location: 3, length: 0)
+          let original = a.document!
+          a.refusesRead = kind == .unreadableBefore
+          a.onInsert = { _, _ in
+            a.refusesRead = kind == .unreadableAfter
+            switch kind {
+            case .dropped, .alreadyThere: a.document = original
+            case .substituted: a.document = "abc" + String(repeating: "x", count: text.utf16.count) + "defghijk"
+            default: break
+            }
+            // The caret reads as where the write started.
+            a.selection = NSRange(location: 3, length: 0)
+          }
+          let result = c.insertDictationText(text, policy: policy, beginWrite: { _ in true }) { true }
+          guard case .sent(let anchor) = result else { preconditionFailure("\(kind) \(text): \(result)") }
+          precondition(a.inserts == [text])
+          let receipt = anchor.receipt(by: c, text: text, policy: policy) { true }
+          let expected: DictationWrite.Receipt = kind == .shortCaret ? .arrived : .missing("caret_unchanged")
+          precondition(receipt == expected, "\(policy) \(kind) \(text): \(receipt)")
+        }
+      }
+    }
+  }
+
   static func checkDictationSelection() {
     func field(textEdit: Bool, selected: Bool = true) -> (IMKTextInput, SquirrelInputController) {
       let a = IMKTextInput()
@@ -869,7 +907,7 @@ extension SquirrelInputController {
       precondition(c.updateDictationMarkedText("你好") { true })
       precondition(a.inserts.isEmpty && a.document == "abc你好def" && a.marked == NSRange(location: 3, length: 2), "\(a.document!)")
       let result = c.insertDictationText("终稿", policy: .standard, beginWrite: { _ in true }) { true }
-      precondition(result == .sent(.selection(start: 3)) && a.document == "abc终稿def", "\(a.document!) \(result)")
+      precondition(result == .sent(.selection(start: 3, before: "你好")) && a.document == "abc终稿def", "\(a.document!) \(result)")
       precondition(c.clearDictationMarkedText() && !c.takeDictationSelectionLeft())
     }
     // V2.1-PAL-30, open: TextEdit writes after the selection, as in 2.0.28.

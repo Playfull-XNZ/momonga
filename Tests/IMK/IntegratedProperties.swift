@@ -795,7 +795,10 @@ extension SquirrelDictationBridge {
           }
         }
         editor.readback = { range in
-          precondition(range.location == expected.utf16.count && NSMaxRange(range) == document.utf16.count)
+          precondition(range.location == expected.utf16.count)
+          // The span read before the write runs past the end of this document (V2.1-PAL-48).
+          if NSMaxRange(range) > document.utf16.count { return nil }
+          precondition(NSMaxRange(range) == document.utf16.count)
           return (document as NSString).substring(with: range)
         }
         for round in 1...10 {
@@ -838,12 +841,15 @@ extension SquirrelDictationBridge {
           let text = "测试👋🏾"
           let end = NSRange(location: offset + text.utf16.count, length: 0)
           var document = "", dispatches = 0
-          var reads = 0
+          var reads = 0, readsBefore = 0
           editor.readback = { range in
-            reads += 1
-            precondition(dispatches == 1 && !IMKTestEnvironment.secure)
+            precondition(!IMKTestEnvironment.secure)
             precondition(IMKTestEnvironment.currentSource == Self.squirrelHansID, "Read from a deselected input source")
             precondition(range == NSRange(location: offset, length: text.utf16.count))
+            // The span read before the write (V2.1-PAL-48) sees the field as it was.
+            if dispatches == 0 { readsBefore += 1; return document }
+            reads += 1
+            precondition(dispatches == 1)
             if outcome == .secureDuringRead { IMKTestEnvironment.secure = true }
             if outcome == .switchedDuringRead { IMKTestEnvironment.currentSource = Self.abcID }
             return outcome == .unreadable ? nil : document
@@ -919,7 +925,7 @@ extension SquirrelDictationBridge {
           let expected = outcome == .unreadable ? "inserted_unverified" : delivered ? "inserted"
             : protected ? "secure_input" : "insert_unconfirmed"
           precondition(replies[0].reason == expected, "Safari \(outcome), \(mode): \(replies[0])")
-          precondition(reads <= 1)
+          precondition(reads <= 1 && readsBefore <= 1)
           for (index, result) in previews.enumerated() {
             let visible = showsPreview || (mode == .recovers && index > 0)
             precondition(result.ok && result.reason == (visible ? "" : "preview_deferred"))
