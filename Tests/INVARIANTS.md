@@ -745,6 +745,14 @@ macOS 27 的安装向导直接请求系统设置展示确认框。`LSLaunchURLSp
 5. **断网**　关掉 Wi-Fi 后装雾凇、点检查更新。通过：几秒内各提示一次网络已断开，不会先等很久。
 6. **应用更新**　从带这项改动的版本（2.1 起）更新到下一版：检查更新并更新。通过：安装包从魔搭下载，更新后版本正确；屏蔽魔搭后重来一次，从 GitHub 下载，同样成功。
 
+## 2.1：本机模型不要开发者工具（V2.1-L1-1）
+
+`local-asr` 检查 uv 的 PATH 里找不到 xcode-select 的替身。下面只能在真机上看，用没装苹果命令行开发者工具的干净系统（终端里 `xcode-select -p` 报错），开发者版。
+
+1. **不弹窗**　引导页选「Qwen 本机模型（推荐）」，等运行环境和模型装完。通过：整个过程没有「安装命令行开发者工具」的窗口；`log show --last 30m --predicate 'subsystem == "com.apple.dt.CommandLineTools.installondemand"'` 里没有 installation request；装完能听写。
+2. **Whisper 也一样**　在听写页换成 Whisper 本机模型并下载。通过：同第 1 步。
+3. **装了命令行工具的 Mac**　在装了命令行工具的测试账户里重复第 1 步。通过：照常装完、能听写。
+
 ## 2.1：候选栏在按键之后画（V2.1-KEY-3）
 
 `controller` 的 `BarProperties` 用替身检查顺序和时间。下面只能在真机上看，用开发者版，最好在内建 ProMotion 屏的测试机上。

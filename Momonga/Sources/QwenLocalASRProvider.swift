@@ -657,11 +657,27 @@ final class QwenLocalModelManager: ObservableObject {
     var environment: [String: String]
   }
 
+  /// Where uv looks for programs: everything the system has, except /usr/bin. uv runs
+  /// `install_name_tool` by name after unpacking its Python, to rename the library inside it for
+  /// building native extensions, which we never do (`--no-build`). On a Mac without Apple's
+  /// command line tools, /usr/bin/install_name_tool only asks macOS to offer installing them, and
+  /// that dialog appears in front of the person. Not finding the tool, uv only warns and goes on,
+  /// with or without the tools installed. /usr/bin holds every one of these stand-ins, and uv
+  /// needs nothing else from it. PATH stays set: an empty one would mean /usr/bin:/bin again.
+  static let uvSearchPath = "/bin:/usr/sbin:/sbin"
+
+  static func uvEnvironment(_ environment: [String: String]) -> [String: String] {
+    var environment = environment
+    environment["PATH"] = uvSearchPath
+    return environment
+  }
+
   /// Python comes from Momonga's ModelScope copy first, python-build-standalone on GitHub second.
   /// uv checks its built-in checksum for either. The first attempt gives up after 15 s without an
   /// answer, so being offline costs one long wait, not two.
   static func venvAttempts(staging: URL, environment: [String: String]) -> (UVAttempt, UVAttempt) {
     let arguments = ["venv", "--no-config", "--managed-python", "--relocatable", "--python", LocalASRRuntime.python, staging.path]
+    let environment = uvEnvironment(environment)
     var first = environment
     first["UV_PYTHON_INSTALL_MIRROR"] = Mirror.base + "python"
     first["UV_HTTP_TIMEOUT"] = "15"
@@ -678,6 +694,7 @@ final class QwenLocalModelManager: ObservableObject {
       ["pip", "install", "--no-config", "--python", python.path, "--require-hashes",
        "--no-build", "--index-url", index, "-r", lock.path]
     }
+    let environment = uvEnvironment(environment)
     var first = environment
     first["UV_HTTP_TIMEOUT"] = "15"
     return (UVAttempt(arguments: arguments(pypiMirror), environment: first),

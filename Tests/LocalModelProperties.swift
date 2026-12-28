@@ -462,15 +462,17 @@ extension QwenLocalModelManager {
     let (venvFirst, venvSecond) = venvAttempts(staging: staging, environment: ["PATH": "/usr/bin:/bin"])
     precondition(venvFirst.arguments == venvSecond.arguments && venvFirst.arguments.contains(staging.path))
     precondition(venvFirst.environment["UV_PYTHON_INSTALL_MIRROR"] == "https://www.modelscope.cn/models/Playfull/momonga-downloads/resolve/master/python")
-    precondition(venvFirst.environment["UV_HTTP_TIMEOUT"] == "15" && venvFirst.environment["PATH"] == "/usr/bin:/bin")
-    precondition(venvSecond.environment == ["PATH": "/usr/bin:/bin"])
+    precondition(venvFirst.environment["UV_HTTP_TIMEOUT"] == "15" && venvFirst.environment["PATH"] == uvSearchPath)
+    precondition(venvSecond.environment == ["PATH": uvSearchPath])
     let (pipFirst, pipSecond) = pipAttempts(python: staging.appendingPathComponent("bin/python"), lock: lock, environment: [:])
     for (attempt, index) in [(pipFirst, "https://mirrors.aliyun.com/pypi/simple"), (pipSecond, "https://pypi.org/simple")] {
       let args = attempt.arguments
       precondition(args.contains("--require-hashes") && args.contains("--no-build") && args.last == lock.path)
       precondition(args[args.firstIndex(of: "--index-url")! + 1] == index && args.filter { $0.hasPrefix("http") }.count == 1)
     }
-    precondition(pipFirst.environment == ["UV_HTTP_TIMEOUT": "15"] && pipSecond.environment.isEmpty)
+    precondition(pipFirst.environment == ["UV_HTTP_TIMEOUT": "15", "PATH": uvSearchPath]
+                 && pipSecond.environment == ["PATH": uvSearchPath])
+    try checkUVFindsNoDeveloperTools(staging: staging, lock: lock)
 
     // A stand-in uv: logs each call, then fails or hangs as the scenario says.
     let uv = dir.appendingPathComponent("uv"), log = dir.appendingPathComponent("calls")
@@ -516,6 +518,36 @@ extension QwenLocalModelManager {
     }
     manager.activeInstallRunID = nil
     print("uv mirrors first, originals once more, cancelling stops passed")
+  }
+
+  /// V2.1-L1-1: on a Mac without Apple's command line tools, uv ran /usr/bin/install_name_tool after
+  /// unpacking Python, and macOS asked the person to install developer tools. Every uv command we
+  /// build must find none of the xcode-select stand-ins (the files in /usr/bin that share
+  /// install_name_tool's inode: git, cc, python3…, and xcrun) on its PATH, and must keep a PATH, since
+  /// without one programs search /usr/bin:/bin.
+  static func checkUVFindsNoDeveloperTools(staging: URL, lock: URL) throws {
+    let fm = FileManager.default
+    let stub = "/usr/bin/install_name_tool"
+    let inode = try fm.attributesOfItem(atPath: stub)[.systemFileNumber] as! UInt64
+    let linked = try fm.contentsOfDirectory(atPath: "/usr/bin").filter {
+      (try? fm.attributesOfItem(atPath: "/usr/bin/" + $0)[.systemFileNumber] as? UInt64) == inode
+    }
+    precondition(linked.contains("install_name_tool") && linked.contains("python3") && linked.contains("git"),
+                 "xcode-select stand-ins not found: \(linked)")
+    // xcrun is its own binary, and also offers to install the tools.
+    let stubs = linked + ["xcrun"]
+    let base = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+    let (venvFirst, venvSecond) = venvAttempts(staging: staging, environment: base)
+    let (pipFirst, pipSecond) = pipAttempts(python: staging.appendingPathComponent("bin/python"), lock: lock, environment: base)
+    for attempt in [venvFirst, venvSecond, pipFirst, pipSecond] {
+      let dirs = (attempt.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+      precondition(!dirs.isEmpty && dirs.allSatisfy { $0.hasPrefix("/") }, "uv PATH \(dirs)")
+      for name in stubs {
+        let found = dirs.map { $0 + "/" + name }.filter { fm.isExecutableFile(atPath: $0) }
+        precondition(found.isEmpty, "uv \(attempt.arguments.first ?? "") can run \(found)")
+      }
+    }
+    print("uv finds none of the \(stubs.count) developer-tool stand-ins passed")
   }
 }
 
