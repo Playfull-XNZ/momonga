@@ -1208,7 +1208,7 @@ final class DictationCoordinator: ObservableObject {
       guard !self.abortIfSecure(reason: prep.reason) else { return }
       let res: IMKCommitResult
       if prep.ok && !bundleID.isEmpty && prep.frontApp == bundleID && prep.pid == expectedPID {
-        res = await self.imkBridge.commit(text: text, prep: prep, explicitRetry: true)
+        res = await self.imkBridge.commit(text: text, prep: prep)
       } else {
         self.imkBridge.restore(prep)
         res = IMKCommitResult(

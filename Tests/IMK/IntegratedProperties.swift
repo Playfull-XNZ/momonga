@@ -1734,6 +1734,78 @@ extension SquirrelDictationBridge {
         precondition(result.ok && result.reason == "inserted" && during == [false], "PAL-50: \(result) \(during)")
         precondition(bridge.session == nil && bridge.allowsContextRead(ctrl), "PAL-50: no read after the commit")
       }
+      // V2.1-PAL-52, developer log only: a call into the app that takes over 20 ms gets one line with its
+      // name, the app and whether a commit waits; a step of an activation over 5 ms gets one; while a
+      // commit waits, a main thread held over 40 ms gets one. Fast calls and steps log nothing.
+      do {
+        reset()
+        let host = "test.editor"
+        IMKTestEnvironment.target = (101, host)
+        IMKTestEnvironment.currentSource = Self.squirrelHansID
+        let field = IMKTextInput()
+        field.bundle = host
+        field.selection = NSRange(location: 4, length: 0)
+        field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
+        field.advanceOnInsert = true
+        func count(_ needle: String) -> Int { logText().components(separatedBy: needle).count - 1 }
+        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+        let bundleSteps = count("prepare client: bundle took "), activations = count("activateServer took ")
+        let bundleCalls = count("client call bundleIdentifier ")
+        field.hook = { op in if op == "bundle" { usleep(30_000) } }
+        ctrl.activateServer(field)
+        field.hook = nil
+        defer { field.hook = nil; ctrl.deactivateServer(field) }
+        precondition(count("prepare client: bundle took ") == bundleSteps + 1 && count("activateServer took ") == activations + 1,
+                     "PAL-52: no step lines for a slow activation")
+        precondition(count("client call bundleIdentifier ") == bundleCalls + 1, "PAL-52: no client call line for the bundle")
+        let calls = count("client call selectedRange ")
+        _ = ctrl.dictationSelectedRange
+        precondition(count("client call selectedRange ") == calls, "PAL-52: a fast call logged")
+        field.hook = { op in if op == "selected" { usleep(30_000) } }
+        _ = ctrl.dictationSelectedRange
+        field.hook = nil
+        precondition(count("client call selectedRange ") == calls + 1 && count(", test.editor, during commit no") >= 1,
+                     "PAL-52: no line for a slow call outside a commit")
+        let id = UUID()
+        precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host)).ok)
+        let stalls = count("main thread stalled "), inCommit = count(", test.editor, during commit yes")
+        field.hook = { op in if op == "insert" { usleep(60_000) } }
+        let result = exchange(IMKRequest(operation: .commit, session: id, text: "固定短句")) {}
+        field.hook = nil
+        let settle = Date().addingTimeInterval(0.05)
+        while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"], "PAL-52: \(result)")
+        precondition(count(", test.editor, during commit yes") == inCommit + 1, "PAL-52: no line for the slow write")
+        precondition(count("main thread stalled ") >= stalls + 1, "PAL-52: no stall line during the commit")
+        precondition(count("main thread stalled ") == count("IMK entry returned"), "PAL-52: a stall line without its IMK entry")
+        let firsts = count("first IMK entry after the stall: recognizedEvents, ")
+        _ = ctrl.recognizedEvents(field)
+        _ = ctrl.recognizedEvents(field)
+        precondition(count("first IMK entry after the stall: recognizedEvents, ") == firsts + 1, "PAL-52: no first entry after the stall")
+        let idle = count("main thread stalled ")
+        usleep(60_000)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        precondition(count("main thread stalled ") == idle, "PAL-52: a stall line outside a commit")
+        // A slow key is timed only while a dictation is on.
+        func key(_ code: Int, _ characters: String) -> NSEvent {
+          NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1, windowNumber: 0, context: nil,
+                           characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
+                           keyCode: UInt16(code))!
+        }
+        func slowKeys() {
+          field.hook = { _ in usleep(6_000) }
+          _ = ctrl.handle(key(kVK_ANSI_A, "a"), client: field)
+          _ = ctrl.handle(key(kVK_Escape, "\u{1B}"), client: field)
+          field.hook = nil
+        }
+        let keys = count("handle took ")
+        slowKeys()
+        precondition(count("handle took ") == keys, "PAL-52: a key timed without a dictation")
+        precondition(send(IMKRequest(operation: .prepare, session: UUID(), pid: 101, bundle: host)).ok)
+        slowKeys()
+        precondition(count("handle took ") > keys, "PAL-52: a slow key during a dictation not timed")
+        reset()
+      }
     }
 
     // V2.1-PAL-46: nothing is written into a field macOS takes back before it settles. TextEdit with
@@ -1911,9 +1983,12 @@ extension SquirrelDictationBridge {
       precondition(otherField.inserts.isEmpty, "\(variant): written into \(otherField.bundle)")
       switch variant {
       case "pane":
-        precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
+        precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"] && result.otherClient == nil,
+                     "\(variant): \(result) \(field.inserts)")
       case "spotlight":
-        precondition(!result.ok && result.reason == "focus_changed" && field.inserts.isEmpty, "\(variant): \(result) \(field.inserts)")
+        // The failure names the other client for the developer log (V2.1-PAL-51).
+        precondition(!result.ok && result.reason == "focus_changed" && field.inserts.isEmpty
+                     && result.otherClient == "com.apple.Spotlight", "\(variant): \(result) \(field.inserts)")
       case "sheet":
         precondition(!result.ok && result.reason == "insert_unconfirmed" && result.reasonDetail == "caret_unchanged"
                      && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
@@ -1923,126 +1998,6 @@ extension SquirrelDictationBridge {
                      && field.inserts == ["固定短句"], "\(variant): \(result) \(field.inserts)")
       }
       precondition(bridge.session == nil, "\(variant): session left")
-    }
-
-    // V2.1-PAL-51 (provisional): an explicit 重新填入 that finds 小飞鼠 selected and no field (the field
-    // given back, as in RM40/141's retry, or System Settings' pane holding the activations) runs the
-    // selection tries, with the first enabled keyboard layout in the gaps. Every way out leaves 小飞鼠
-    // selected, unless the person picked a source. Only a settled target client gets the text, once,
-    // with its receipt. An ordinary commit in the same state, no other layout, or another app in
-    // front at the click: no selection at all. A failure names the other client in `otherClient`.
-    do {
-      SelectionTries.count = SelectionTries.shipped
-      defer {
-        SelectionTries.count = 1
-        IMKTestEnvironment.enabledLayouts = [Self.abcID]
-        IMKTestEnvironment.onSelectSource = nil
-        IMKTestEnvironment.secure = false
-      }
-      let pinyin = "com.apple.inputmethod.SCIM.ITABC"
-      enum Retry: CaseIterable {
-        case first, second, never, ordinary, noLayout, otherApp, secureInGap, leftInGap, deadline, spotlight, sheet, personPicks
-      }
-      for variant in Retry.allCases {
-        reset()
-        let host = "test.editor"
-        IMKTestEnvironment.target = (101, host)
-        IMKTestEnvironment.currentSource = Self.squirrelHansID
-        IMKTestEnvironment.enabledLayouts = variant == .noLayout ? [] : [Self.abcID]
-        let field = IMKTextInput()
-        field.bundle = host
-        field.selection = NSRange(location: 4, length: 0)
-        field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
-        field.advanceOnInsert = variant != .sheet
-        let otherField = IMKTextInput()
-        otherField.bundle = "com.apple.Spotlight"
-        otherField.advanceOnInsert = true
-        let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
-        let other = SquirrelInputController(server: nil, delegate: nil, client: otherField)!
-        defer { ctrl.deactivateServer(field); other.deactivateServer(otherField) }
-        // The field was taken back: no 小飞鼠 client holds it.
-        ctrl.activateServer(field)
-        ctrl.deactivateServer(field)
-        let started = ProcessInfo.processInfo.systemUptime
-        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-        if variant == .spotlight { other.activateServer(otherField) }
-        let id = UUID()
-        let prep = send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, recordingStarted: started))
-        precondition(prep.ok, "\(variant): \(prep)")
-        if variant == .otherApp { IMKTestEnvironment.target = (202, "test.other") }
-        var switches: [String] = [], tries = 0
-        func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
-          RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in work() }, forMode: .common)
-        }
-        IMKTestEnvironment.onSelectSource = { source in
-          switches.append(source)
-          if source.hasPrefix(Self.momongaPrefix) {
-            tries += 1
-            switch variant {
-            case .first, .sheet: if tries == 1 { later(0.003) { ctrl.activateServer(field) } }
-            case .second: if tries == 2 { later(0.003) { ctrl.activateServer(field) } }
-            case .spotlight: later(0.003) { other.deactivateServer(otherField); other.activateServer(otherField) }
-            default: break
-            }
-          } else {
-            switch variant {
-            case .secureInGap: IMKTestEnvironment.secure = true
-            case .leftInGap: IMKTestEnvironment.target = (202, "test.other")
-            case .personPicks:
-              later(0.005) {
-                IMKTestEnvironment.currentSource = pinyin
-                bridge.inputSourceDidChange()
-              }
-            default: break
-            }
-          }
-        }
-        var request = IMKRequest(operation: .commit, session: id, text: "固定短句")
-        if variant != .ordinary { request.explicitRetry = true }
-        // Enough left for two tries and their gaps, not for the third try.
-        if variant == .deadline { request.issued -= request.deadline - request.issued - 0.68 }
-        let result = exchange(request) {}
-        let settle = Date().addingTimeInterval(0.1)
-        while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-        IMKTestEnvironment.onSelectSource = nil
-        IMKTestEnvironment.secure = false
-        let label = "PAL-51 \(variant): \(result) \(switches) on \(IMKTestEnvironment.currentSource)"
-        precondition(otherField.inserts.isEmpty && bridge.session == nil, label)
-        let hans = Self.squirrelHansID, abc = Self.abcID
-        precondition(IMKTestEnvironment.currentSource == (variant == .personPicks ? pinyin : hans), label)
-        switch variant {
-        case .first:
-          precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"] && switches == [hans], label)
-        case .second:
-          precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"]
-                       && switches == [hans, abc, hans], label)
-        case .never:
-          precondition(!result.ok && result.reason == "no_client" && result.reasonDetail == "activation_tries"
-                       && field.inserts.isEmpty && switches == [hans, abc, hans, abc, hans, abc, hans], label)
-        case .ordinary, .noLayout:
-          precondition(!result.ok && result.reason == "no_client" && result.reasonDetail == "activation_timeout"
-                       && field.inserts.isEmpty && switches.isEmpty, label)
-        case .otherApp:
-          precondition(!result.ok && result.reasonDetail == "front_pid_mismatch" && field.inserts.isEmpty && switches.isEmpty, label)
-        case .secureInGap:
-          precondition(!result.ok && result.reason == "secure_input" && field.inserts.isEmpty && switches == [hans, abc, hans], label)
-        case .leftInGap:
-          precondition(!result.ok && result.reasonDetail == "front_pid_mismatch" && field.inserts.isEmpty
-                       && switches == [hans, abc, hans], label)
-        case .deadline:
-          precondition(!result.ok && result.reasonDetail == "activation_deadline" && field.inserts.isEmpty
-                       && switches.first == hans && switches.last == hans, label)
-        case .spotlight:
-          precondition(!result.ok && result.reasonDetail == "activation_tries" && result.otherClient == "com.apple.Spotlight"
-                       && field.inserts.isEmpty && switches == [hans, abc, hans, abc, hans, abc, hans], label)
-        case .sheet:
-          precondition(!result.ok && result.reason == "insert_unconfirmed" && result.reasonDetail == "caret_unchanged"
-                       && field.inserts == ["固定短句"] && switches == [hans], label)
-        case .personPicks:
-          precondition(!result.ok && result.reasonDetail == "input_source_changed" && field.inserts.isEmpty
-                       && switches == [hans, abc], label)
-        }
-      }
     }
 
     // The checks below start from the shared editor.

@@ -201,6 +201,9 @@ final class SquirrelInputController: IMKInputController {
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+    // Timed only while a dictation is on: the developer log stays on, and slow keys are in the typing record.
+    let started = DeveloperLog.entryStart("handle")
+    defer { DeveloperLog.entryEnd("handle", started, logged: NSApp.squirrelAppDelegate.dictationBridge?.hasSession == true) }
     guard let event = event else { return false }
     let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     let changes = lastModifiers.symmetricDifference(modifiers)
@@ -506,6 +509,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func recognizedEvents(_ sender: Any!) -> Int {
+    let started = DeveloperLog.entryStart("recognizedEvents")
+    defer { DeveloperLog.entryEnd("recognizedEvents", started) }
     return Int(NSEvent.EventTypeMask.Element(arrayLiteral: .keyDown, .flagsChanged).rawValue)
   }
 
@@ -520,9 +525,11 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func activateServer(_ sender: Any!) {
+    let started = DeveloperLog.entryStart("activateServer")
+    defer { DeveloperLog.entryEnd("activateServer", started) }
     updateGeneration &+= 1
     guard let nextClient = (sender as? IMKTextInput) ?? self.client() ?? self.client,
-          prepareClient(nextClient, activating: true) else { return }
+          DeveloperLog.step("activateServer: prepare client", { prepareClient(nextClient, activating: true) }) else { return }
     let gen = updateGeneration
     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
     if keyboardLayout == "last" || keyboardLayout == "" {
@@ -533,27 +540,35 @@ final class SquirrelInputController: IMKInputController {
       keyboardLayout = "com.apple.keylayout.\(keyboardLayout)"
     }
     if keyboardLayout != "" {
-      client?.overrideKeyboard(withKeyboardNamed: keyboardLayout)
+      clientCall("overrideKeyboard") { client?.overrideKeyboard(withKeyboardNamed: keyboardLayout) }
     }
     // Activation delivers no flagsChanged event, and NSEvent.modifierFlags
     // only reflects this process's own event stream, so lastModifiers may
     // disagree with the actual hardware state by now. Seed all tracked flags
     // from the session-wide hardware state so Cmd+Tab / Option+Click never
     // leave stale bits that later synthesize bogus modifier releases.
-    lastModifiers = Self.currentModifiers(CGEventSource.flagsState(.combinedSessionState))
-    if session != 0 && rimeAPI.find_session(session) {
-      NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: rimeAPI.get_option(session, "ascii_mode"))
+    lastModifiers = DeveloperLog.step("activateServer: modifier state") {
+      Self.currentModifiers(CGEventSource.flagsState(.combinedSessionState))
+    }
+    DeveloperLog.step("activateServer: status icon") {
+      if session != 0 && rimeAPI.find_session(session) {
+        NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: rimeAPI.get_option(session, "ascii_mode"))
+      }
     }
     // overrideKeyboard can re-enter IMK before the activation finishes.
     guard gen == updateGeneration, let activeClient = self.client, activeClient === nextClient else {
       return
     }
-    TypingRecorder.shared?.activated(self)
-    TextBeforeCursor.shared?.activated(self)
-    NSApp.squirrelAppDelegate.dictationBridge?.controllerDidActivate(self, client: activeClient)
+    DeveloperLog.step("activateServer: typing record") { TypingRecorder.shared?.activated(self) }
+    DeveloperLog.step("activateServer: text before cursor") { TextBeforeCursor.shared?.activated(self) }
+    DeveloperLog.step("activateServer: dictation bridge") {
+      NSApp.squirrelAppDelegate.dictationBridge?.controllerDidActivate(self, client: activeClient)
+    }
   }
 
   override init!(server: IMKServer!, delegate: Any!, client: Any!) {
+    let started = DeveloperLog.entryStart("init")
+    defer { DeveloperLog.entryEnd("init", started) }
     self.client = client as? IMKTextInput
     self.cachedClientBundleID = nil
     super.init(server: server, delegate: delegate, client: client)
@@ -577,6 +592,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
+    let started = DeveloperLog.entryStart("deactivateServer")
+    defer { DeveloperLog.entryEnd("deactivateServer", started) }
     let outgoing = sender as? IMKTextInput
     if let outgoing, let current = self.client, outgoing !== current {
       return
@@ -641,7 +658,7 @@ final class SquirrelInputController: IMKInputController {
     // Synchronous questions to an app that may be busy or quitting: each answer is kept in a local, and
     // a newer activation or key delivered while the app answers owns the state from then on.
     func newer() -> Bool { gen != updateGeneration || !isDeactivating || self.client !== client }
-    let range = client.markedRange()
+    let range = clientCall("markedRange") { client.markedRange() }
     guard !newer() else {
       DeveloperLog.log("input", "leave with letters: answered after a newer event")
       return
@@ -650,7 +667,7 @@ final class SquirrelInputController: IMKInputController {
     var place = "not asked"
     var write = Self.holdsOurMarkedText(range, sentLength: sent)
     if write {
-      let selection = client.selectedRange()
+      let selection = clientCall("selectedRange") { client.selectedRange() }
       guard !newer() else {
         DeveloperLog.log("input", "leave with letters: answered after a newer event")
         return
@@ -673,6 +690,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
+    let started = DeveloperLog.entryStart("hidePalettes")
+    defer { DeveloperLog.entryEnd("hidePalettes", started) }
     updateGeneration &+= 1
     resetDynamicGrid()
     barRequest = nil
@@ -684,6 +703,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func commitComposition(_ sender: Any!) {
+    let started = DeveloperLog.entryStart("commitComposition")
+    defer { DeveloperLog.entryEnd("commitComposition", started) }
     // A late commit for an old IMK client must leave the new composition intact.
     if let outgoing = sender as? IMKTextInput {
       if let current = client, outgoing !== current { return }
@@ -710,11 +731,13 @@ final class SquirrelInputController: IMKInputController {
       updateGeneration &+= 1
       let targetClient = client
       resetPreedit()
-      targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+      clientCall("setMarkedText") { targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty) }
     }
   }
 
   override func menu() -> NSMenu! {
+    let started = DeveloperLog.entryStart("menu")
+    defer { DeveloperLog.entryEnd("menu", started) }
     let app = NSApp.squirrelAppDelegate
     let state = app.readCompanionState()
     let lang = state.appLanguage
@@ -831,6 +854,8 @@ final class SquirrelInputController: IMKInputController {
   }
 
   deinit {
+    let started = DeveloperLog.entryStart("deinit")
+    defer { DeveloperLog.entryEnd("deinit", started) }
     for token in observerTokens {
       NotificationCenter.default.removeObserver(token)
     }
@@ -1159,16 +1184,16 @@ private extension SquirrelInputController {
     // one before accepting insertText.
     if forceMarkedText && preedit.isEmpty && !string.isEmpty {
       let markedText = NSMutableAttributedString(string: string)
-      client.setMarkedText(
+      clientCall("setMarkedText") { client.setMarkedText(
         markedText,
         selectionRange: NSRange(location: markedText.length, length: 0),
         replacementRange: .empty
-      )
+      ) }
       guard gen == updateGeneration, self.client === client else { return false }
     }
 
     resetPreedit()
-    client.insertText(string, replacementRange: .empty)
+    clientCall("insertText") { client.insertText(string, replacementRange: .empty) }
     let intact = gen == updateGeneration && self.client === client
     TextBeforeCursor.shared?.inserted(self, text: string, intact: intact)
     guard intact else { return false }
@@ -1214,7 +1239,7 @@ private extension SquirrelInputController {
     }
     sentMarkedCaret = safeCaret
     TypingRecorder.timed("mark") {
-      client.setMarkedText(attrString, selectionRange: NSRange(location: safeCaret, length: 0), replacementRange: .empty)
+      clientCall("setMarkedText") { client.setMarkedText(attrString, selectionRange: NSRange(location: safeCaret, length: 0), replacementRange: .empty) }
     }
   }
 
@@ -1799,34 +1824,36 @@ private extension SquirrelInputController {
     let changed = client !== incoming
     if changed {
       // Retire the previous client's preview while it still owns the marked range.
-      guard clearDictationMarkedText() else { return false }
+      guard DeveloperLog.step("prepare client: clear live text", { clearDictationMarkedText() }) else { return false }
       client = incoming
       cachedClientBundleID = nil
       clearChord()
-      TextBeforeCursor.shared?.activated(self)
+      DeveloperLog.step("prepare client: text before cursor") { TextBeforeCursor.shared?.activated(self) }
     }
     let needsSession = session == 0 || !rimeAPI.find_session(session)
     if changed || needsSession {
       updateGeneration &+= 1
-      resetClientState(createdNewSession: needsSession)
+      DeveloperLog.step("prepare client: reset state") { resetClientState(createdNewSession: needsSession) }
     } else if activating && !hasNonEmptyRimeInput && !dictationMarkedTextActive {
       resetPreedit()
     }
     // bundleIdentifier can synchronously deliver a newer activation or key.
     let gen = updateGeneration
-    let bundleID = activating || needsSession ? activeClientBundleID : keyboardBundleID
+    let bundleID = DeveloperLog.step("prepare client: bundle") { activating || needsSession ? activeClientBundleID : keyboardBundleID }
     guard gen == updateGeneration, client === incoming else { return false }
     // A replacement proxy may not report its bundle yet. Detach the
     // previous owner's rules immediately, then resolve on the next event.
     let changedApp = currentApp != bundleID
     if needsSession {
-      createSession(for: bundleID)
+      DeveloperLog.step("prepare client: rime session") { createSession(for: bundleID) }
       if session == 0 && !activating { return false }
     } else if changedApp {
       currentApp = bundleID
-      updateAppOptions()
+      DeveloperLog.step("prepare client: app options") { updateAppOptions() }
     }
-    if activating || needsSession || changed || changedApp { syncInputLanguage() }
+    if activating || needsSession || changed || changedApp {
+      DeveloperLog.step("prepare client: input language") { syncInputLanguage() }
+    }
     return true
   }
 
@@ -1838,7 +1865,7 @@ private extension SquirrelInputController {
     needEndPosition: Bool = true
   ) -> (start: NSRect, end: NSRect) {
     var startRect = NSRect.zero
-    let startAttrs = TypingRecorder.timed("caret") { client.attributes(forCharacterIndex: 0, lineHeightRectangle: &startRect) }
+    let startAttrs = TypingRecorder.timed("caret") { clientCall("attributes") { client.attributes(forCharacterIndex: 0, lineHeightRectangle: &startRect) } }
     guard startRect.validCaretGeometry else { return (.zero, .zero) }
     guard needEndPosition else {
       return (startRect, startRect)
@@ -1869,7 +1896,7 @@ private extension SquirrelInputController {
       lastRect = startRect
       lastAttrs = startAttrs
     } else {
-      lastAttrs = TypingRecorder.timed("end") { client.attributes(forCharacterIndex: lastIndex, lineHeightRectangle: &lastRect) }
+      lastAttrs = TypingRecorder.timed("end") { clientCall("attributes") { client.attributes(forCharacterIndex: lastIndex, lineHeightRectangle: &lastRect) } }
       if !lastRect.validCaretGeometry { lastRect = .zero }
     }
 
@@ -1976,15 +2003,30 @@ extension SquirrelInputController {
   }
 
   var dictationClientIdentity: ObjectIdentifier? { client.map { ObjectIdentifier($0) } }
-  var dictationMarkedRange: NSRange { client?.markedRange() ?? .empty }
-  var dictationSelectedRange: NSRange { client?.selectedRange() ?? .empty }
-  var dictationDocumentLength: Int { client?.length() ?? NSNotFound }
+
+  /// V2.1-PAL-52, developer log only: one synchronous call into the app that took over 20 ms gets one
+  /// line, so a stall of this process can be matched to the call that caused it.
+  func clientCall<T>(_ name: StaticString, _ body: () -> T) -> T {
+    guard let start = DeveloperLog.stepStart() else { return body() }
+    let value = body()
+    let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000
+    if ms > 20 {
+      let committing = NSApp.squirrelAppDelegate.dictationBridge?.isCommitting == true
+      DeveloperLog.log("client", String(format: "client call %@ %.1f ms, %@, during commit %@", "\(name)", ms,
+                                        cachedClientBundleID ?? "unknown app", committing ? "yes" : "no"))
+    }
+    return value
+  }
+
+  var dictationMarkedRange: NSRange { clientCall("markedRange") { client?.markedRange() } ?? .empty }
+  var dictationSelectedRange: NSRange { clientCall("selectedRange") { client?.selectedRange() } ?? .empty }
+  var dictationDocumentLength: Int { clientCall("length") { client?.length() } ?? NSNotFound }
 
   /// The editor's text in the span, or nil when the editor does not say.
   func dictationText(in span: NSRange) -> String? {
     guard let client else { return nil }
     let generation = updateGeneration
-    let value = client.attributedSubstring(from: span)
+    let value = clientCall("attributedSubstring") { client.attributedSubstring(from: span) }
     guard self.client === client, generation == updateGeneration else { return nil }
     return value?.string
   }
@@ -1995,14 +2037,14 @@ extension SquirrelInputController {
     guard let client, !hasActiveComposition else { return .busy }
     let generation = updateGeneration, started = ProcessInfo.processInfo.systemUptime
     func current() -> Bool { self.client === client && generation == updateGeneration }
-    let selection = client.selectedRange()
+    let selection = clientCall("selectedRange") { client.selectedRange() }
     guard current() else { return .busy }
     guard selection.location != NSNotFound, selection.location >= 0, selection.length >= 0,
           selection.length != NSNotFound, selection.location < Int(Int32.max) else { return .unreadable }
     let span = NSRange(location: max(0, selection.location - limit), length: min(limit, selection.location))
     var text = ""
     if span.length > 0 {
-      let value = client.attributedSubstring(from: span)?.string
+      let value = clientCall("attributedSubstring") { client.attributedSubstring(from: span) }?.string
       guard current() else { return .busy }
       guard let value, value.utf16.count == span.length else { return .unreadable }
       text = value
@@ -2028,12 +2070,12 @@ extension SquirrelInputController {
   func hasLiveDictationCaret(allowed: () -> Bool) -> Bool {
     guard let client, !hasActiveComposition else { return false }
     let generation = updateGeneration
-    let range = client.selectedRange()
+    let range = clientCall("selectedRange") { client.selectedRange() }
     guard range.location >= 0, range.location != NSNotFound, range.length == 0,
           generation == updateGeneration, self.client === client, allowed() else { return false }
     var rect = NSRect.zero
     // IMK uses inline-session offsets. Without a composition, zero means the current selection.
-    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+    _ = clientCall("attributes") { client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect) }
     return rect.validCaretGeometry && rect.height > 0 && generation == updateGeneration
       && self.client === client && allowed()
   }
@@ -2043,7 +2085,7 @@ extension SquirrelInputController {
     if let cached = cachedClientBundleID, !cached.isEmpty {
       return cached
     }
-    let bid = current.bundleIdentifier() ?? ""
+    let bid = clientCall("bundleIdentifier") { current.bundleIdentifier() } ?? ""
     if self.client === current {
       if !bid.isEmpty {
         cachedClientBundleID = bid
@@ -2054,7 +2096,7 @@ extension SquirrelInputController {
       return newCached
     }
     guard let latest = self.client else { return "" }
-    let latestBid = latest.bundleIdentifier() ?? ""
+    let latestBid = clientCall("bundleIdentifier") { latest.bundleIdentifier() } ?? ""
     if self.client === latest, !latestBid.isEmpty {
       cachedClientBundleID = latestBid
     }
@@ -2112,7 +2154,7 @@ extension SquirrelInputController {
     guard let client else { return false }
     if policy == .webKit, !text.isEmpty {
       let gen = updateGeneration
-      let mark = client.markedRange()
+      let mark = clientCall("markedRange") { client.markedRange() }
       guard gen == updateGeneration, self.client === client, allowed() else { return false }
       guard ownsWebMark(mark) else { abandonWebDraft(); return false }
       if dictationMarkedTextActive && preedit == text { return mark.location != NSNotFound && mark.length > 0 }
@@ -2149,13 +2191,13 @@ extension SquirrelInputController {
     selRange = NSRange(location: 0, length: attrString.length)
     caretPos = attrString.length
     cachedCaretContext = nil
-    client.setMarkedText(
+    clientCall("setMarkedText") { client.setMarkedText(
       attrString,
       selectionRange: NSRange(location: attrString.length, length: 0),
       replacementRange: .empty
-    )
+    ) }
     if first, DeveloperLog.enabled, gen == updateGeneration, self.client === client {
-      let mark = client.markedRange(), selection = client.selectedRange()
+      let mark = clientCall("markedRange") { client.markedRange() }, selection = clientCall("selectedRange") { client.selectedRange() }
       DeveloperLog.log("dictation", "first live text \(text.utf16.count) written: mark \(Self.position(mark)), selection \(Self.position(selection))")
     }
     // A commit can retire this request inside either WebKit call. Finish
@@ -2180,7 +2222,7 @@ extension SquirrelInputController {
     if policy == .webKit {
       guard dictationMarkedTextActive, self.client === client, preedit == text else { return false }
       let check = updateGeneration
-      let mark = client.markedRange()
+      let mark = clientCall("markedRange") { client.markedRange() }
       guard mayFinish(check) else { return false }
       if mark.location == NSNotFound || mark.length == 0 {
         if let webDraft, webDraft.location != NSNotFound { abandonWebDraft() }
@@ -2201,9 +2243,9 @@ extension SquirrelInputController {
   func liveTextReport() -> String {
     guard let client else { return "client none" }
     let generation = updateGeneration
-    let marked = client.markedRange(), selected = client.selectedRange()
+    let marked = clientCall("markedRange") { client.markedRange() }, selected = clientCall("selectedRange") { client.selectedRange() }
     var rect = NSRect.zero
-    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+    _ = clientCall("attributes") { client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect) }
     func describe(_ range: NSRange) -> String {
       range.location == NSNotFound || range.length == NSNotFound ? "none" : "length \(range.length)"
     }
@@ -2229,11 +2271,11 @@ extension SquirrelInputController {
   /// selection and puts it after, whatever range is named).
   private func noteDictationSelection(_ client: IMKTextInput) {
     let generation = updateGeneration
-    let selection = client.selectedRange(), mark = client.markedRange()
+    let selection = clientCall("selectedRange") { client.selectedRange() }, mark = clientCall("markedRange") { client.markedRange() }
     guard generation == updateGeneration, self.client === client,
           selection.location != NSNotFound, selection.length > 0, selection.length != NSNotFound,
           mark.location == NSNotFound || mark.length == 0 else { return }
-    var text = client.attributedSubstring(from: selection)?.string
+    var text = clientCall("attributedSubstring") { client.attributedSubstring(from: selection) }?.string
     guard generation == updateGeneration, self.client === client else { return }
     if text?.utf16.count != selection.length { text = nil }
     dictationSelection = (selection.location, selection.length, text)
@@ -2253,7 +2295,7 @@ extension SquirrelInputController {
     let targetClient = client
     let selection = dictationSelection, shown = preedit.utf16.count
     if let webDraft {
-      let mark = targetClient?.markedRange()
+      let mark = clientCall("markedRange") { targetClient?.markedRange() }
       guard gen == updateGeneration, self.client === targetClient else { return false }
       if webDraft.location == NSNotFound || mark != webDraft {
         dictationMarkedTextActive = false
@@ -2266,7 +2308,7 @@ extension SquirrelInputController {
     // secure input. Where the live text went beside a selection the field kept (TextEdit), only
     // our mark goes. Either is checked by reading back.
     if let selection, let targetClient {
-      let mark = targetClient.markedRange()
+      let mark = clientCall("markedRange") { targetClient.markedRange() }
       guard gen == updateGeneration, self.client === targetClient else { return false }
       let replaced = mark == NSRange(location: selection.start, length: shown)
       let beside = mark == NSRange(location: selection.start + selection.length, length: shown)
@@ -2276,13 +2318,13 @@ extension SquirrelInputController {
         resetPreedit()
         let back = NSRange(location: selection.start, length: selection.length)
         if replaced, let text = selection.text, !Self.secureInput {
-          targetClient.insertText(text, replacementRange: mark)
+          clientCall("insertText") { targetClient.insertText(text, replacementRange: mark) }
         } else {
-          targetClient.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+          clientCall("setMarkedText") { targetClient.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty) }
         }
         guard gen == updateGeneration, self.client === targetClient else { return false }
-        let read = targetClient.attributedSubstring(from: back)?.string
-        let markAfter = targetClient.markedRange()
+        let read = clientCall("attributedSubstring") { targetClient.attributedSubstring(from: back) }?.string
+        let markAfter = clientCall("markedRange") { targetClient.markedRange() }
         guard gen == updateGeneration, self.client === targetClient else { return false }
         let verified = selection.text != nil && read == selection.text && (markAfter.location == NSNotFound || markAfter.length == 0)
         if !verified { dictationSelectionLeft = true }
@@ -2296,7 +2338,7 @@ extension SquirrelInputController {
     }
     dictationMarkedTextActive = false
     resetPreedit()
-    targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+    clientCall("setMarkedText") { targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty) }
     return gen == updateGeneration && client === targetClient
   }
 
@@ -2313,7 +2355,7 @@ extension SquirrelInputController {
       allowed() && self.client === client && updateGeneration == generation
     }
     let wasMarked = dictationMarkedTextActive
-    let mark = wasMarked || policy == .webKit ? client.markedRange() : NSRange.empty
+    let mark = wasMarked || policy == .webKit ? clientCall("markedRange") { client.markedRange() } : NSRange.empty
     guard current() else { return .interrupted }
     if policy == .webKit, webDraft != nil, !ownsWebMark(mark) {
       abandonWebDraft()
@@ -2328,7 +2370,7 @@ extension SquirrelInputController {
     if hasMark {
       range = mark
     } else {
-      range = client.selectedRange()
+      range = clientCall("selectedRange") { client.selectedRange() }
       guard current() else { return .interrupted }
     }
     // WebKit requires a readable target span for the receipt. A rectangle
@@ -2351,10 +2393,10 @@ extension SquirrelInputController {
       anchor = .selection(start: range.location, following: following, preceding: preceding)
     } else {
       var rect = NSRect.zero
-      _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+      _ = clientCall("attributes") { client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect) }
       guard current() else { return .interrupted }
       guard rect.validCaretGeometry, rect.width > 0 || rect.height > 0 else { return .notEditable }
-      anchor = .document(length: client.length())
+      anchor = .document(length: clientCall("length") { client.length() })
       guard current() else { return .interrupted }
     }
     let forceMarkedText = !wasMarked && !text.isEmpty
@@ -2363,15 +2405,15 @@ extension SquirrelInputController {
     if forceMarkedText {
       guard beginWrite(.mark) else { return .interrupted }
       let markedText = NSMutableAttributedString(string: text)
-      client.setMarkedText(
+      clientCall("setMarkedText") { client.setMarkedText(
         markedText,
         selectionRange: NSRange(location: markedText.length, length: 0),
         replacementRange: .empty
-      )
+      ) }
     }
     guard (!forceMarkedText || current()), beginWrite(.insert) else {
       if forceMarkedText && self.client === client && updateGeneration == generation {
-        client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty)
+        clientCall("setMarkedText") { client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty) }
       }
       return .interrupted
     }
@@ -2381,7 +2423,7 @@ extension SquirrelInputController {
     resetPreedit()
     updateGeneration &+= 1
     let gen = updateGeneration
-    client.insertText(text, replacementRange: .empty)
+    clientCall("insertText") { client.insertText(text, replacementRange: .empty) }
     let intact = gen == updateGeneration && self.client === client
     if case .selection(let start, _, _) = anchor {
       TextBeforeCursor.shared?.inserted(self, text: text, intact: intact, as: .dictated(start: start))

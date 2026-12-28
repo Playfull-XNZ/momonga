@@ -27,15 +27,6 @@ final class SquirrelDictationBridge {
     #endif
   }
 
-  /// V2.1-PAL-51, provisional until the owner decides: an explicit 「重新填入」 that finds 小飞鼠 selected
-  /// and no field runs the selection tries, with a keyboard layout in the gaps. An ordinary commit in
-  /// that state still waits and shows the card. Remove this switch to take it out.
-  #if IMK_BRIDGE_TESTS
-  static var reselectsForExplicitRetry = true
-  #else
-  static let reselectsForExplicitRetry = true
-  #endif
-
   /// The main queue owns the previous input source and bound client identity.
   private final class Session {
     let request: IMKRequest
@@ -101,9 +92,6 @@ final class SquirrelDictationBridge {
     var gapSelection: (source: String, order: Int)?
     /// The place of the current try's selection of 小飞鼠 among this bridge's selections.
     var trySelectionOrder = 0
-    /// With 小飞鼠 already the person's source, the keyboard layout an explicit 重新填入's gaps
-    /// select instead of the person's source (V2.1-PAL-51).
-    var reselectGap: String?
     var selectionStarted: TimeInterval = 0
     var pendingReply: Reply?
     var deferredCommit: (() -> Void)?
@@ -496,6 +484,55 @@ final class SquirrelDictationBridge {
     return matchesClient(bundle, for: s, freshActivation: false)
   }
 
+  /// V2.1-PAL-52, developer log only: whether a dictation is committing, for the client-call lines.
+  var isCommitting: Bool { session?.committing == true }
+
+  /// V2.1-PAL-52, developer log only: whether a dictation is on, for the timing of keys.
+  var hasSession: Bool { session != nil }
+
+  /// V2.1-PAL-52, developer log only: from the commit until its session ends, a 10 ms beat on the main
+  /// thread. A gap over 40 ms means this process did not get back to its run loop, whatever held it. A
+  /// beat inside a nested run loop (an answer awaited from another process) is counted apart.
+  private var heartbeat: Timer?
+
+  private func startHeartbeat(for s: Session) {
+    guard DeveloperLog.enabled else { return }
+    heartbeat?.invalidate()
+    var last = ProcessInfo.processInfo.systemUptime
+    var nested: (mode: String, since: TimeInterval)?
+    let timer = Timer(timeInterval: 0.01, repeats: true) { [weak self] timer in
+      let now = ProcessInfo.processInfo.systemUptime
+      let gap = now - last
+      last = now
+      if gap > 0.04 {
+        DeveloperLog.log("bridge", String(format: "main thread stalled %.1f ms from %@; %@", gap * 1000,
+                                          DeveloperLog.wallTime(secondsAgo: gap),
+                                          DeveloperLog.stallEntries(began: now - gap, ended: now)))
+      }
+      let mode = RunLoop.current.currentMode.map { $0.rawValue } ?? ""
+      let inNested = mode != RunLoop.Mode.default.rawValue && mode != RunLoop.Mode.common.rawValue
+      if inNested, nested == nil { nested = (mode, now - min(gap, 0.01)) }
+      if !inNested || nested?.mode != mode, let n = nested {
+        let held = now - n.since
+        if held > 0.04 {
+          DeveloperLog.log("bridge", String(format: "main thread in run loop mode %@ for %.1f ms from %@; %@", n.mode,
+                                            held * 1000, DeveloperLog.wallTime(secondsAgo: held),
+                                            DeveloperLog.stallEntries(began: n.since, ended: now)))
+        }
+        nested = inNested ? (mode, now) : nil
+      }
+      guard let self, self.session === s else {
+        timer.invalidate()
+        if self?.heartbeat === timer { self?.heartbeat = nil }
+        return
+      }
+    }
+    timer.tolerance = 0
+    RunLoop.main.add(timer, forMode: .common)
+    RunLoop.main.add(timer, forMode: RunLoop.Mode("NSConnectionReplyMode"))
+    heartbeat = timer
+  }
+
   func controllerDidActivate(_ controller: SquirrelInputController, client: IMKTextInput?) {
     guard controller.hasActiveClient else { return }
     activeController = controller
@@ -837,6 +874,7 @@ final class SquirrelDictationBridge {
     if req.operation == .commit {
       s.committing = true
       s.inserting = true
+      startHeartbeat(for: s)
     }
     palette.forward(forwarded, caller: socket) { [weak self] response in
       guard let self else { return }
@@ -1100,6 +1138,7 @@ final class SquirrelDictationBridge {
 
     s.committing = true
     s.preInsertRebinds = 0
+    startHeartbeat(for: s)
     if s.previewing {
       s.pendingReply = reply
       s.deferredCommit = { [weak self] in
@@ -1241,14 +1280,6 @@ final class SquirrelDictationBridge {
     if source.hasPrefix(Self.momongaPrefix) {
       if returnTarget(from: source) == nil, let live = matchingClient(s) {
         finishAcquire(s, controller: live, request: request, socket: socket, reply: reply)
-      } else if Self.reselectsForExplicitRetry, request.operation == .commit, request.explicitRetry == true,
-                s.ownedSource == nil, s.palette == nil, let gap = firstEnabledKeyboardLayout() {
-        // V2.1-PAL-51: the person asked for this insert; the card told them to choose 小飞鼠 again by
-        // hand, and the tries do that for them, with a keyboard layout in the gaps.
-        DeveloperLog.log("bridge", "重新填入 with no field: reselecting 小飞鼠, gaps on \(gap)")
-        s.reselectGap = gap
-        s.selectionTry = 0
-        selectionTry(s, request, socket, reply)
       } else {
         waitForClient(s, request, socket, reply, reason: .missing)
       }
@@ -1285,24 +1316,21 @@ final class SquirrelDictationBridge {
   /// that still comes, then, is taken like any other and ends the tries.
   private func selectionGap(_ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply) {
     guard let owned = s.ownedSource, currentInputSourceID() == owned,
-          s.reselectGap != nil || (!s.previousSource.isEmpty && !s.previousSource.hasPrefix(Self.momongaPrefix)
-                                   && s.previousSource == s.initialSource) else {
+          !s.previousSource.isEmpty, !s.previousSource.hasPrefix(Self.momongaPrefix),
+          s.previousSource == s.initialSource else {
       s.selectionTry = SelectionTries.count
       completeActivation(nil)
       return
     }
-    let gapSource = s.reselectGap ?? s.previousSource
     s.selectionGap = true
     waitForClient(s, request, socket, reply, reason: .selecting, duration: SelectionTries.gap)
     guard session === s, activationCallback != nil else { return }
-    // The person's source is expected now, so its change notification is ours. A 重新填入's gap
-    // borrows a keyboard layout instead, and every way out selects 小飞鼠 again (V2.1-PAL-51).
-    s.ownedSource = s.reselectGap
+    // The person's source is expected now, so its change notification is ours.
+    s.ownedSource = nil
     selections += 1
-    s.gapSelection = (gapSource, selections)
+    s.gapSelection = (s.previousSource, selections)
     extendTransitionGrace()
-    if selectInputSource(id: gapSource) != noErr, session === s {
-      if s.reselectGap != nil { s.ownedSource = owned }
+    if selectInputSource(id: s.previousSource) != noErr, session === s {
       s.selectionTry = SelectionTries.count
       completeActivation(nil)
     }
@@ -1672,7 +1700,6 @@ final class SquirrelDictationBridge {
     appDidActivate(pid: pid, bundle: bundle, active: true)
   }
   private func currentInputSourceID() -> String? { IMKTestEnvironment.currentSource }
-  private func firstEnabledKeyboardLayout() -> String? { IMKTestEnvironment.enabledLayouts.first }
   private func selectEnabledSource(_ ids: [String], borrowingFor s: Session? = nil) -> OSStatus {
     guard let id = ids.first(where: {
       !$0.hasPrefix(Self.momongaPrefix) || IMKTestEnvironment.enabledMomongaSources.contains($0)
@@ -1705,23 +1732,6 @@ final class SquirrelDictationBridge {
   }
 
   // MARK: - Helpers
-
-  /// The first enabled, selectable keyboard layout that isn't 小飞鼠, for a 重新填入's gaps (V2.1-PAL-51).
-  private func firstEnabledKeyboardLayout() -> String? {
-    let filter: [String: Any] = [
-      kTISPropertyInputSourceIsSelectCapable as String: true,
-      kTISPropertyInputSourceType as String: kTISTypeKeyboardLayout as String,
-    ]
-    guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
-      return nil
-    }
-    for src in list {
-      guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
-      let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-      if !id.hasPrefix(Self.momongaPrefix) { return id }
-    }
-    return nil
-  }
 
   private func currentInputSourceID() -> String? {
     guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),

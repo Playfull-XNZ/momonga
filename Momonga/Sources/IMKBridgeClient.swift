@@ -31,7 +31,7 @@ struct IMKCommitResult {
   let ok: Bool
   let reason: String
   let reasonDetail: String?
-  /// The input method's other client at a failure, by bundle ID, for the developer log and history (V2.1-PAL-51).
+  /// The input method's other client at a failure, by bundle ID, for the developer log and history (V2.1-PAL-45).
   var otherClient: String? = nil
 }
 
@@ -194,8 +194,7 @@ final class IMKBridgeClient {
     return result(reply)
   }
 
-  /// `explicitRetry`: the person asked for this insert with 「重新填入」 (V2.1-PAL-51).
-  func commit(text: String, prep: IMKPrepareResult, explicitRetry: Bool = false) async -> IMKCommitResult {
+  func commit(text: String, prep: IMKPrepareResult) async -> IMKCommitResult {
     guard prep.ok, currentSession == prep.session else {
       return IMKCommitResult(
         ok: false,
@@ -207,8 +206,7 @@ final class IMKBridgeClient {
     // second commit or revive marked text while the first reply is pending.
     currentSession = nil
     cancelPendingPreview()
-    var request = IMKRequest(operation: .commit, session: prep.session, text: text)
-    if explicitRetry { request.explicitRetry = true }
+    let request = IMKRequest(operation: .commit, session: prep.session, text: text)
     var reply = await send(request)
     if !reply.ok && (reply.reason == "bridge_timeout" || reply.reason == "commit_reply_lost") {
       restore(prep)

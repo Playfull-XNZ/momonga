@@ -185,6 +185,72 @@ enum DeveloperLog {
     guard let files = DeveloperFiles.shared, files.logs else { return }
     files.log(area, message())
   }
+
+  /// V2.1-PAL-52, developer log only: when a step began, nil while no lines are written.
+  static func stepStart() -> TimeInterval? {
+    enabled ? ProcessInfo.processInfo.systemUptime : nil
+  }
+
+  /// V2.1-PAL-52, developer log only: one line "<name> took <ms> ms" when a step that began at
+  /// `start` took longer than `limit` milliseconds.
+  static func stepEnd(_ name: @autoclosure () -> String, _ start: TimeInterval?, over limit: Double = 5) {
+    guard let start else { return }
+    let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000
+    if ms > limit { log("timing", String(format: "%@ took %.1f ms", name(), ms)) }
+  }
+
+  /// V2.1-PAL-52, developer log only: `body`, timed as one step.
+  static func step<T>(_ name: @autoclosure () -> String, over limit: Double = 5, _ body: () throws -> T) rethrows -> T {
+    let start = stepStart()
+    defer { stepEnd(name(), start, over: limit) }
+    return try body()
+  }
+
+  /// V2.1-PAL-52, developer log only: the IMK entry points macOS calls on us, so a stall of the main
+  /// thread can name the one that returned last before it and the one entered first after it.
+  private static var lastEntry: (name: String, entered: TimeInterval, returned: TimeInterval)?
+  private static var stallEnded: TimeInterval?
+
+  /// An IMK entry point begins; nil while no lines are written.
+  static func entryStart(_ name: StaticString) -> TimeInterval? {
+    guard let start = stepStart() else { return nil }
+    if let ended = stallEnded {
+      stallEnded = nil
+      log("timing", String(format: "first IMK entry after the stall: %@, %.1f ms after it ended", "\(name)",
+                           (start - ended) * 1000))
+    }
+    return start
+  }
+
+  /// An IMK entry point returns: remembered for the stall lines, and "<name> took <ms> ms" over 5 ms
+  /// unless `logged` is false.
+  static func entryEnd(_ name: StaticString, _ start: TimeInterval?, logged: Bool = true) {
+    guard let start else { return }
+    lastEntry = ("\(name)", start, ProcessInfo.processInfo.systemUptime)
+    if logged { stepEnd("\(name)", start) }
+  }
+
+  /// For a stall from `began` to `ended` (uptime): which IMK entry returned last before it ended, and
+  /// remember to name the first one entered after it.
+  static func stallEntries(began: TimeInterval, ended: TimeInterval) -> String {
+    stallEnded = ended
+    guard let last = lastEntry else { return "no IMK entry returned before it" }
+    let entered = (last.entered - began) * 1000
+    return String(format: "last IMK entry returned: %@, entered %.1f ms %@ the stall began, returned %.1f ms before it ended",
+                  last.name, abs(entered), entered < 0 ? "before" : "after", (ended - last.returned) * 1000)
+  }
+
+  /// "HH:mm:ss.SSS" of a moment `secondsAgo` before now, for a line that reports a span after it ended.
+  static func wallTime(secondsAgo: TimeInterval) -> String {
+    wallFormatter.string(from: Date().addingTimeInterval(-secondsAgo))
+  }
+
+  private static let wallFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "HH:mm:ss.SSS"
+    return f
+  }()
 }
 
 /// One line of Typing/<day>.jsonl. Fields that don't apply stay nil and are left out.

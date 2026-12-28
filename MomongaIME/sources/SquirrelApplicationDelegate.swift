@@ -192,7 +192,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func updateStatusIcon(asciiMode: Bool) {
     DispatchQueue.main.async { [weak self] in
-      self?.applyStatusIcon(asciiMode: asciiMode)
+      DeveloperLog.step("status icon") { self?.applyStatusIcon(asciiMode: asciiMode) }
     }
   }
 

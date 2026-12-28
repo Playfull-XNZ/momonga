@@ -81,8 +81,6 @@ struct IMKRequest: Codable {
   // The keyboard source at preparation, set by the input method when it forwards a dictation
   // to the palette. The palette never infers it.
   var paletteSource: String? = nil
-  // A commit the person asked for with 「重新填入」. Missing means no (V2.1-PAL-51).
-  var explicitRetry: Bool? = nil
 
   // The bridge accepts strictly increasing preview timestamps per session.
   // Derive a one-use notification token only on loss, never exposing the session.
@@ -127,7 +125,7 @@ struct IMKReply: Codable {
   var reason = ""
   var reasonDetail: String? = nil
   /// A failed dictation's other client: the first one that took an activation while the dictation
-  /// looked for its field, by bundle ID (V2.1-PAL-51). For the developer log and history only.
+  /// looked for its field, by bundle ID (V2.1-PAL-45, V2.1-PAL-51). For the developer log and history only.
   var otherClient: String? = nil
   var previousInputSource = ""
   /// A prepare reply's text before the cursor, at most `contextLimit` characters, for the
