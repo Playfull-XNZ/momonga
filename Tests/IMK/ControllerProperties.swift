@@ -160,6 +160,7 @@ final class IMKTextInput: NSObject {
       try SquirrelDictationBridge.checkIntegrated(delegate)
       try SquirrelInputController.checkAppLanguage(delegate)
       try SquirrelInputController.checkModeItem(delegate)
+      try SquirrelInputController.checkWarmSession(delegate)
       #endif
     }
     if CommandLine.arguments.count == 2 {
@@ -1120,3 +1121,120 @@ extension SquirrelInputController {
     }
   }
 }
+
+#if PANEL_TESTS
+extension SquirrelInputController {
+  /// V2.1-PAL-55: one idle session keeps librime's shared resources loaded. Each controller keeps its
+  /// own session and nothing passes between them or to the idle one; quitting, a redeploy, a sync and
+  /// a schema switch all leave exactly one idle session; its notifications are ignored.
+  static func checkWarmSession(_ app: SquirrelApplicationDelegate) throws {
+    let api = sharedRimeAPI, root = SquirrelApp.userDir
+    var seen: [RimeSessionId] = []
+    /// Exactly one idle session of ours is open: the current one; every earlier one is closed.
+    func one(_ step: String) {
+      let w = app.warmSession
+      precondition(w != 0 && api.find_session(w), "\(step): no idle session")
+      if !seen.contains(w) { seen.append(w) }
+      for old in seen where old != w { precondition(!api.find_session(old), "\(step): idle session \(old) still open") }
+    }
+    func redeploy() {
+      app.shutdownRime()
+      if app.startRime(fullCheck: true) { api.join_maintenance_thread() }
+      app.loadSettings()
+    }
+    func input(_ s: RimeSessionId) -> String { api.get_input(s).map { String(cString: $0) } ?? "" }
+    func field(_ bundle: String) -> (IMKTextInput, SquirrelInputController) {
+      let f = IMKTextInput()
+      f.bundle = bundle
+      let c = make(f)
+      c.activateServer(f)
+      return (f, c)
+    }
+
+    // Nothing passes between two controllers, or to the idle session, while it is open.
+    var (f1, c1) = field("com.example.one")
+    one("first activation")
+    var (f2, c2) = field("com.example.two")
+    let warm = app.warmSession
+    precondition(![c1.session, c2.session].contains(warm) && c1.session != c2.session)
+    api.set_option(c1.session, "ascii_mode", true)
+    api.set_option(c2.session, "ascii_mode", false)
+    api.set_option(c1.session, "_app_option_one", true)
+    precondition(c2.key("x") && c2.key("u"))
+    precondition(api.get_option(c1.session, "ascii_mode") && !api.get_option(c2.session, "ascii_mode"))
+    precondition(api.get_option(c1.session, "_app_option_one") && !api.get_option(c2.session, "_app_option_one"))
+    precondition(input(c2.session) == "xu" && input(c1.session).isEmpty)
+    precondition(!api.get_option(warm, "ascii_mode") && !api.get_option(warm, "_app_option_one"))
+    // No keys, context or text before the cursor ever reach it.
+    var property = [CChar](repeating: 0, count: 64)
+    precondition(input(warm).isEmpty && !api.get_property(warm, "lm_rerank_context", &property, property.count - 1))
+    var context = RimeContext_stdbool.rimeStructInit()
+    precondition(api.get_context(warm, &context) && context.menu.num_candidates == 0 && context.composition.length == 0)
+    _ = api.free_context(&context)
+    c2.commitComposition(f2)
+    c1.deactivateServer(f1)
+    c2.deactivateServer(f2)
+    one("two controllers")
+
+    // Its notifications are ignored: opening it again doesn't change the 中/英 item.
+    let reports: @convention(c) (UnsafeMutableRawPointer?, RimeSessionId, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void = forwardModeReports
+    api.set_notification_handler(reports, Unmanaged.passUnretained(app).toOpaque())
+    // The activations above queued their own status-icon updates; let them land first.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    app.applyStatusIcon(asciiMode: true)
+    _ = api.destroy_session(app.warmSession)
+    app.keepRimeWarm()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    precondition(app.statusTitle == "英", "the idle session changed the 中/英 item")
+    api.set_notification_handler(nil, nil)
+    app.applyStatusIcon(asciiMode: false)
+    one("reopened")
+
+    // Quitting closes every session; a new controller opens the idle session again.
+    _ = app.applicationShouldTerminate(NSApp)
+    precondition(app.warmSession == 0 && !api.find_session(c1.session))
+    (f1, c1) = field("com.example.one")
+    one("after quitting")
+    c1.deactivateServer(f1)
+
+    // A redeploy (also every 拼音容错, 模糊拼音 and 长句增强 change, which take effect only through one).
+    redeploy()
+    one("redeploy")
+
+    // A sync of the user dictionary, finished as the deployment notice finishes it.
+    precondition(api.sync_user_data())
+    api.join_maintenance_thread()
+    app.loadSettings()
+    one("sync")
+
+    // A schema chosen in one session is where new sessions start: the idle one follows it.
+    let list = root.appendingPathComponent("shared/default.yaml")
+    let saved = try Data(contentsOf: list)
+    let probe = try String(contentsOf: root.appendingPathComponent("probe.schema.yaml"), encoding: .utf8)
+    try Data(probe.replacingOccurrences(of: "schema_id: probe,", with: "schema_id: probe2,").utf8)
+      .write(to: root.appendingPathComponent("probe2.schema.yaml"))
+    try Data("config_version: '2'\nschema_list: [{schema: probe}, {schema: probe2}]\n".utf8).write(to: list)
+    redeploy()
+    one("two schemas")
+    (f1, c1) = field("com.example.one")
+    precondition(SquirrelApplicationDelegate.schemaID(of: app.warmSession, api) == "probe")
+    precondition(api.select_schema(c1.session, "probe2"))
+    (f2, c2) = field("com.example.two")
+    precondition(SquirrelApplicationDelegate.schemaID(of: c2.session, api) == "probe2")
+    precondition(SquirrelApplicationDelegate.schemaID(of: app.warmSession, api) == "probe2")
+    one("schema switch")
+    precondition(api.select_schema(c2.session, "probe"))
+    c1.deactivateServer(f1)
+    c2.deactivateServer(f2)
+    try saved.write(to: list)
+    try FileManager.default.removeItem(at: root.appendingPathComponent("probe2.schema.yaml"))
+    redeploy()
+    (f1, c1) = field("com.example.one")
+    precondition(SquirrelApplicationDelegate.schemaID(of: c1.session, api) == "probe")
+    precondition(SquirrelApplicationDelegate.schemaID(of: app.warmSession, api) == "probe")
+    one("schema back")
+    c1.deactivateServer(f1)
+    print("Idle session: one at a time through quit, redeploy, sync and schema switch; nothing shared, no keys, no notices")
+  }
+}
+#endif

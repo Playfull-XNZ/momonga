@@ -17,6 +17,45 @@ extension SquirrelApp {
     bridge.start()
     defer { bridge.stop(); app.dictationBridge = nil }
     SquirrelInputController.continuousInput(panel, scheme: scheme)
+    SquirrelInputController.checkWarmActivation(app, scheme: scheme)
+  }
+}
+
+extension SquirrelInputController {
+  /// V2.1-PAL-55: macOS gives 小飞鼠 a new controller on every switch back to it. With the idle session
+  /// open, the new controller's activateServer takes a fraction of what a session costs with no
+  /// session open, which is what every switch cost before (test MacBook: about 118 ms). Both on this
+  /// run, so a loaded Mac slows both.
+  @MainActor static func checkWarmActivation(_ app: SquirrelApplicationDelegate, scheme: String) {
+    let api = sharedRimeAPI
+    func ms(_ work: () -> Void) -> Double {
+      let start = DispatchTime.now().uptimeNanoseconds
+      work()
+      return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+    }
+    var cold: [Double] = [], warm: [Double] = []
+    for _ in 0..<5 {
+      // No session open at all.
+      api.cleanup_all_sessions()
+      var s: RimeSessionId = 0
+      cold.append(ms { s = api.create_session() })
+      precondition(s != 0)
+      _ = api.destroy_session(s)
+      app.keepRimeWarm()
+      // The previous controller is gone, as after a switch away: a new one activates.
+      let f = IMKTextInput()
+      f.bundle = "com.example.switch"
+      autoreleasepool {
+        let c = make(f)
+        warm.append(ms { c.activateServer(f) })
+        precondition(c.session != 0 && c.session != app.warmSession)
+        c.deactivateServer(f)
+      }
+    }
+    let coldMedian = cold.sorted()[2], warmMedian = warm.sorted()[2]
+    print(String(format: "Switch back to 小飞鼠 %@: activateServer median %.1f ms with the idle session, a session with none open %.1f ms",
+                 scheme, warmMedian, coldMedian))
+    precondition(warmMedian * 5 < coldMedian, "activateServer \(warm) ms, a cold session \(cold) ms")
   }
 }
 

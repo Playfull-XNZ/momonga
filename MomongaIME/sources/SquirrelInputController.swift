@@ -1845,7 +1845,11 @@ private extension SquirrelInputController {
     // previous owner's rules immediately, then resolve on the next event.
     let changedApp = currentApp != bundleID
     if needsSession {
+      // Open first, so this session finds librime's shared resources loaded (V2.1-PAL-55).
+      let app = NSApp.squirrelAppDelegate
+      DeveloperLog.step("prepare client: warm session") { app.keepRimeWarm() }
       DeveloperLog.step("prepare client: rime session") { createSession(for: bundleID) }
+      if session != 0 { app.keepRimeWarm(schema: SquirrelApplicationDelegate.schemaID(of: session, rimeAPI)) }
       if session == 0 && !activating { return false }
     } else if changedApp {
       currentApp = bundleID

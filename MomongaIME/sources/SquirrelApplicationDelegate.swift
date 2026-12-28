@@ -491,6 +491,41 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     config = next
     switchKeysWork = readSwitchKeysWork()
     reloadAppearance()
+    // After every deployment and sync, which close all sessions (V2.1-PAL-55).
+    keepRimeWarm()
+  }
+
+  /// V2.1-PAL-55: one session that nobody types into, so that librime keeps what every session of the
+  /// schema shares loaded: 万象's Lua components, the user dictionary, the dictionaries. macOS releases
+  /// an input controller, and so its session, when the person switches to another input source, and
+  /// gives 小飞鼠 a new one on the way back. With no session left, librime had built all of that again
+  /// for the new one: about 118 ms inside activateServer on every switch (test MacBook, RM44), before
+  /// the first key and inside a dictation's wait for its field. With this session open, about 1 ms.
+  /// Every controller keeps its own session: nothing of one app's (中/英, options, composition, text
+  /// before the cursor) reaches another. With 长句增强 on, its model then stays loaded while the input
+  /// method runs. No keys, options or properties ever go to this session, and its notifications are
+  /// ignored.
+  private(set) var warmSession: RimeSessionId = 0
+  private(set) var openingWarmSession = false
+
+  /// Opens the session when there is none, also after a deployment or sync closed every session, or
+  /// opens it again in `schema` when a controller's new session started in another one (a schema
+  /// chosen last opens first). Not while librime is maintaining its files.
+  func keepRimeWarm(schema: String? = nil) {
+    if warmSession != 0, rimeAPI.find_session(warmSession) {
+      guard let schema, !schema.isEmpty, schema != Self.schemaID(of: warmSession, rimeAPI) else { return }
+      _ = rimeAPI.destroy_session(warmSession)
+    }
+    warmSession = 0
+    guard !rimeAPI.is_maintenance_mode() else { return }
+    openingWarmSession = true
+    defer { openingWarmSession = false }
+    warmSession = rimeAPI.create_session()
+  }
+
+  static func schemaID(of session: RimeSessionId, _ api: RimeApi_stdbool) -> String {
+    var buffer = [CChar](repeating: 0, count: 128)
+    return api.get_current_schema(session, &buffer, buffer.count) ? String(cString: buffer) : ""
   }
 
   /// Whether left Shift, right Shift or Caps Lock switches 中/英 for the schema new sessions start
@@ -605,6 +640,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     print("Momonga input method is quitting.")
     rimeAPI.cleanup_all_sessions()
+    warmSession = 0
     return .terminateNow
   }
 
@@ -677,6 +713,8 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
   // The session that lists or deletes learned words is no one's input. Other messages than
   // deployment's come on the main thread.
   if LearnedWords.sessions.contains(sessionId) { return }
+  // Nor is the session that keeps librime's shared resources loaded (V2.1-PAL-55).
+  if delegate.openingWarmSession || (sessionId != 0 && sessionId == delegate.warmSession) { return }
   if messageType == "option" {
     let state = messageValue?.first != "!"
     let optionName: String?
@@ -827,6 +865,7 @@ private extension SquirrelApplicationDelegate {
     config?.close()
     config = nil
     rimeAPI.finalize()
+    warmSession = 0
   }
 
   func workspaceWillPowerOff(_: Notification) {
