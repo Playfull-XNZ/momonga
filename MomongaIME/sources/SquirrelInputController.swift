@@ -203,7 +203,7 @@ final class SquirrelInputController: IMKInputController {
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
     // Timed only while a dictation is on: the developer log stays on, and slow keys are in the typing record.
     let started = DeveloperLog.entryStart("handle")
-    defer { DeveloperLog.entryEnd("handle", started, logged: NSApp.squirrelAppDelegate.dictationBridge?.hasSession == true) }
+    defer { DeveloperLog.entryEnd("handle", started, logged: NSApp.squirrelAppDelegate.dictationBridge?.hasActiveSession == true) }
     guard let event = event else { return false }
     let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     let changes = lastModifiers.symmetricDifference(modifiers)
@@ -2340,6 +2340,36 @@ extension SquirrelInputController {
     resetPreedit()
     clientCall("setMarkedText") { targetClient?.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: .empty) }
     return gen == updateGeneration && client === targetClient
+  }
+
+  /// V2.1-PAL-53: what a write at deactivation is checked against, read from the client macOS is taking
+  /// back: the caret and the spans around it, as the ordinary path reads them. Nil, and nothing is
+  /// written, when the caret can't be read or something else holds marked text there.
+  func deactivationAnchor(for text: String) -> DictationWrite.Anchor? {
+    guard let client, !text.isEmpty, !hasActiveComposition else { return nil }
+    let generation = updateGeneration, size = text.utf16.count
+    func current() -> Bool { self.client === client && updateGeneration == generation }
+    let mark = clientCall("markedRange") { client.markedRange() }
+    guard current(), mark.location == NSNotFound || mark.length == 0 else { return nil }
+    let caret = clientCall("selectedRange") { client.selectedRange() }
+    guard current(), caret.location != NSNotFound, caret.location >= 0, caret.length >= 0, caret.length != NSNotFound,
+          caret.location < NSNotFound - max(caret.length, size) else { return nil }
+    let following = dictationText(in: NSRange(location: caret.location, length: size))
+    guard current() else { return nil }
+    let preceding = caret.location >= size ? dictationText(in: NSRange(location: caret.location - size, length: size)) : nil
+    guard current() else { return nil }
+    return .selection(start: caret.location, following: following, preceding: preceding)
+  }
+
+  /// V2.1-PAL-53: the final text written into the client deactivateServer still holds, as commitComposition
+  /// does, and the ordinary path's receipt taken on that same client.
+  func writeAtDeactivation(_ text: String, anchor: DictationWrite.Anchor, policy: DictationHostPolicy) -> DictationWrite.Receipt {
+    guard let client, !text.isEmpty else { return .interrupted }
+    dictationSelection = nil
+    dictationMarkedTextActive = false
+    updateGeneration &+= 1
+    clientCall("insertText") { client.insertText(text, replacementRange: .empty) }
+    return anchor.receipt(by: self, text: text, policy: policy) { self.client === client }
   }
 
   func insertDictationText(

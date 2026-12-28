@@ -68,6 +68,13 @@ final class SquirrelDictationBridge {
     var inserting = false
     // A dictation calls insertText at most once, by whichever path gets there first.
     var insertCalled = false
+    // V2.1-PAL-53: the deactivation wrote the text; the ordinary path stops without answering.
+    var insertedAtDeactivation = false
+    // V2.1-PAL-53: the deactivation is reading the field before its write. Those reads can run nested
+    // events; meanwhile the ordinary path must not write into the field being let go.
+    var readingAtDeactivation = false
+    // The ordinary path reached its write meanwhile and stopped; the deactivation resumes it if it doesn't write.
+    var yieldedToDeactivation = false
     /// The commit has selected 小飞鼠 at least once (V2.1-PAL-45).
     var commitSelected = false
     /// The first client other than the dictation's target that got an activation since then.
@@ -209,8 +216,13 @@ final class SquirrelDictationBridge {
   /// A commit waiting for the field after selecting 小飞鼠, and the activation it is settling.
   private struct Handover {
     let session: Session
+    let request: IMKRequest
+    let socket: IMKSocket
+    let reply: Reply
     let selected = ProcessInfo.processInfo.systemUptime
     weak var controller: SquirrelInputController?
+    var clientID: ObjectIdentifier?
+    var bundle = ""
     var activated: TimeInterval = 0
     // Where the ordinary path is, for the developer log.
     var step = "settling"
@@ -487,9 +499,6 @@ final class SquirrelDictationBridge {
   /// V2.1-PAL-52, developer log only: whether a dictation is committing, for the client-call lines.
   var isCommitting: Bool { session?.committing == true }
 
-  /// V2.1-PAL-52, developer log only: whether a dictation is on, for the timing of keys.
-  var hasSession: Bool { session != nil }
-
   /// V2.1-PAL-52, developer log only: from the commit until its session ends, a 10 ms beat on the main
   /// thread. A gap over 40 ms means this process did not get back to its run loop, whatever held it. A
   /// beat inside a nested run loop (an answer awaited from another process) is counted apart.
@@ -582,7 +591,7 @@ final class SquirrelDictationBridge {
   }
 
   func controllerDidDeactivate(_ controller: SquirrelInputController) {
-    if let h = handover, isHandoverClient(h, controller) { logDeactivation(h) }
+    if let h = handover, isHandoverClient(h, controller) { insertAtDeactivation(h, controller) }
     if pendingSettledController === controller {
       pendingSettledController = nil
       activationSettleWork?.cancel()
@@ -655,6 +664,8 @@ final class SquirrelDictationBridge {
     pendingSettledController = controller
     if handover?.session === s {
       handover?.controller = controller
+      handover?.clientID = controller.dictationClientIdentity
+      handover?.bundle = controller.cachedClientBundleID ?? ""
       handover?.activated = ProcessInfo.processInfo.systemUptime
       if let h = handover { DeveloperLog.log("bridge", "activation \(h.ms(h.selected)) after selecting") }
     }
@@ -741,10 +752,11 @@ final class SquirrelDictationBridge {
     guard session == nil, let pending = pendingRestore else { return }
     pendingRestore = nil
     guard let owned = pending.ownedSource else { return }
-    // With switching back off, 小飞鼠 stays selected, so the next dictation finds the field. (V2.1-ST-3's
-    // case, a write at a deactivation after which the field used the person's source, can't happen
-    // since V2.1-PAL-46: every write is on a settled client.)
-    guard pending.switchBack || pending.previousSource.hasPrefix(Self.momongaPrefix) else { return }
+    // With switching back off, 小飞鼠 stays selected, so the next dictation finds the field. Not
+    // when macOS took the field away again: 小飞鼠 would be shown, but every key would come out as
+    // a plain letter (V2.1-ST-3, test Mac 15 of 15). The source the field really uses is shown instead.
+    guard pending.switchBack || pending.insertedAtDeactivation
+      || pending.previousSource.hasPrefix(Self.momongaPrefix) else { return }
     performRestore(to: pending.previousSource, from: owned)
   }
 
@@ -1337,12 +1349,76 @@ final class SquirrelDictationBridge {
   }
 
   /// After a switch from another input source, macOS often hands 小飞鼠 the field for a
-  /// millisecond and takes it back before the activation settles (V2.1-PAL-46). Nothing is written
-  /// then: no receipt can follow a write into a client that is already gone, and such writes went
-  /// nowhere while a sheet was open (TextEdit's save sheet: VM, 2.1.0 (55); test MacBook, 2.1.0 (57),
-  /// reported delivered). The tries go on; only a settled client gets the text, with the receipt.
-  private func logDeactivation(_ h: Handover) {
-    DeveloperLog.log("bridge", "deactivation \(h.ms(h.selected)) after selecting, held \(h.since(h.activated)), \(h.step), not written")
+  /// millisecond and takes it back before the activation settles (V2.1-PAL-53). While deactivateServer
+  /// still holds that client, the caret is read, the text written and the receipt taken on the same
+  /// client, as the ordinary path does on a settled one. Only a receipt that shows the text arrived
+  /// counts as delivered; any other answer ends the commit with the card that can't confirm and keeps
+  /// the text, and no later try writes again. Counting such a write delivered without a receipt was
+  /// what failed (TextEdit's save sheet: VM, 2.1.0 (55); test MacBook, 2.1.0 (57), trial 162). Never
+  /// in a selection gap, after another client's activation, under secure input, or when the caret
+  /// can't be read: then nothing is written and the tries go on.
+  private func insertAtDeactivation(_ h: Handover, _ controller: SquirrelInputController) {
+    let s = h.session
+    func refused(_ why: String) {
+      DeveloperLog.log("bridge", "deactivation \(h.ms(h.selected)) after selecting, held \(h.since(h.activated)), "
+                       + "\(h.step), not written: \(why)")
+    }
+    // Every check of the ordinary path, again after the reads, which call the app and may run nested events.
+    func refusal() -> String? {
+      guard session === s, s.committing, !s.insertCalled, !s.inserting, s.pendingReply != nil else { return "session_changed" }
+      // V2.1-PAL-41: in a selection gap the person's source is being selected again, so this activation
+      // is a late one macOS is already ending for that source; Safari dropped such a write unseen.
+      guard !s.selectionGap else { return "selection_gap" }
+      // V2.1-PAL-45: after another client's activation during the commit, the app may show a sheet or panel.
+      if let other = s.otherClient { return "other_client(\(other))" }
+      guard h.request.valid, h.socket.connected else { return "request_gone" }
+      guard controller.hasActiveClient, controller.dictationClientIdentity == (s.clientID ?? h.clientID) else {
+        return "client_changed"
+      }
+      // Secure Input, a lost session, and the app in front; leaving marks the session.
+      if let failure = localFocusFailure(s) { return failure.detail }
+      guard s.leftDetail == nil || s.isOrigin(controller) else { return "left_app" }
+      guard currentInputSourceID() == s.expectedSource else { return "input_source_changed" }
+      let bundle = controller.cachedClientBundleID.flatMap { $0.isEmpty ? nil : $0 } ?? h.bundle
+      guard matchesClient(bundle, for: s, freshActivation: true) else { return "client_bundle" }
+      guard !isSecureInput(for: s) else { return "secure_input_os" }
+      return nil
+    }
+    if let why = refusal() { return refused(why) }
+    s.readingAtDeactivation = true
+    let anchor = controller.deactivationAnchor(for: h.request.text)
+    s.readingAtDeactivation = false
+    // An ordinary path that stopped for these reads goes on, on the next turn, unless this writes.
+    func resumeOrdinary() {
+      guard s.yieldedToDeactivation else { return }
+      s.yieldedToDeactivation = false
+      DispatchQueue.main.async { [weak self] in self?.recoverLostController(s, h.request, h.socket, h.reply) }
+    }
+    guard let anchor else { resumeOrdinary(); return refused("caret_unreadable") }
+    if let why = refusal() { resumeOrdinary(); return refused(why) }
+    s.yieldedToDeactivation = false
+    // Claimed before the write: no try, deactivation or retry of this commit writes again.
+    s.insertCalled = true
+    s.insertedAtDeactivation = true
+    s.inserting = true
+    handover = nil
+    clearActivationWait()
+    let receipt = controller.writeAtDeactivation(h.request.text, anchor: anchor, policy: s.hostPolicy)
+    DeveloperLog.log("bridge", "written at deactivation \(h.ms(h.selected)) after selecting, held \(h.since(h.activated)), "
+                     + "\(h.step): receipt \(receipt)")
+    let reply = h.reply
+    // Answer on the next turn, off the IMK call stack. A session ended meanwhile answers
+    // insert_unconfirmed from `end`.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.session === s, s.pendingReply != nil else { return }
+      s.inserting = false
+      if receipt == .arrived {
+        self.completeCommitReply(s, ok: true, reason: "inserted", reasonDetail: nil, reply: reply)
+      } else {
+        self.completeCommitReply(s, ok: false, reason: "insert_unconfirmed",
+                                 reasonDetail: "deactivation_\(receipt.detail ?? "unverified")", reply: reply)
+      }
+    }
   }
 
   /// The activation being settled, or, once settled, the client the ordinary path works with.
@@ -1372,7 +1448,7 @@ final class SquirrelDictationBridge {
   /// The transport may go away while an IMK call runs the event loop. A stale
   /// callback must never end the replacement session or answer a second time.
   private func canContinue(_ s: Session, _ request: IMKRequest, _ socket: IMKSocket, _ reply: @escaping Reply) -> Bool {
-    guard session === s, s.pendingReply != nil else { return false }
+    guard session === s, s.pendingReply != nil, !s.insertedAtDeactivation else { return false }
     guard request.valid, socket.connected else {
       s.pendingReply = nil
       end(s)
@@ -1406,7 +1482,7 @@ final class SquirrelDictationBridge {
     // Only the final text can go in when macOS takes the field back before the insert. A later
     // wait of the same commit keeps it.
     if reason == .selecting && request.operation == .commit {
-      handover = Handover(session: s)
+      handover = Handover(session: s, request: request, socket: socket, reply: reply)
     } else if handover?.session !== s {
       handover = nil
     }
@@ -1588,6 +1664,11 @@ final class SquirrelDictationBridge {
       #if IMK_BRIDGE_TESTS
       if phase == .insert { self.testStep?("write") }
       #endif
+      // V2.1-PAL-53: the field is being let go and the deactivation decides about the write.
+      guard !s.readingAtDeactivation else {
+        s.yieldedToDeactivation = true
+        return false
+      }
       guard self.currentInputSourceID() == s.expectedSource else {
         s.focusLostDetail = "input_source_changed"
         s.ownedSource = nil
@@ -1605,7 +1686,9 @@ final class SquirrelDictationBridge {
     }) {
       self.focusFailure(s, controller) == nil && request.valid && socket.connected
     }
-    guard session === s else { return }
+    guard session === s, !s.insertedAtDeactivation else { return }
+    // Stopped for a deactivation that is reading the field: it writes, or resumes this path.
+    if case .interrupted = result, s.yieldedToDeactivation { return }
     switch result {
     case .interrupted:
       recoverLostController(s, request, socket, reply)

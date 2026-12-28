@@ -91,6 +91,13 @@ final class SquirrelInputController {
     return hasSelection ? .sent(.selection(start: 0)) : .sent(.document(length: 0))
   }
 
+  /// V2.1-PAL-53 stand-ins: the write at deactivation, with nothing to confirm it.
+  func deactivationAnchor(for text: String) -> DictationWrite.Anchor? { hasActiveClient ? .selection(start: 0) : nil }
+  func writeAtDeactivation(_ text: String, anchor: DictationWrite.Anchor, policy: DictationHostPolicy) -> DictationWrite.Receipt {
+    inserted.append(text)
+    return .unverified
+  }
+
 }
 
 @main

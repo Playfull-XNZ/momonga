@@ -488,8 +488,9 @@ extension SquirrelDictationBridge {
           if attempt == .manual { ctrl.deactivateServer(editor) }
           bridge.activationTimer?.perform()
         }
-        // An activation macOS takes back before it settles gets nothing (V2.1-PAL-46).
-        let delivered = attempt == .refocused
+        // An activation macOS takes back before it settles gets the text at its deactivation, delivered
+        // because its caret moved by exactly the text (V2.1-PAL-53).
+        let delivered = attempt == .refocused || attempt == .manual
         let reason = delivered ? "inserted" : "no_client"
         precondition(result.ok == delivered && result.reason == reason,
                      "Retry after disconnected editor: \(host) \(attempt) \(result)")
@@ -576,19 +577,21 @@ extension SquirrelDictationBridge {
             bridge.activationTimer?.perform()
           }
           let delivered = event == .same || event == .replacement
+          // A commit's field activated and taken back before any insert gets the text at the deactivation,
+          // delivered on its receipt: the caret moved by exactly the text (V2.1-PAL-53).
+          let atDeactivation = event == .withdrawn && !inline
           precondition(result.ok == (!inline || delivered))
           if result.ok {
             result = exchange(IMKRequest(operation: .commit, session: id, text: "完成")) {
               bridge.activationTimer?.perform()
             }
           }
-          // A commit's field activated and taken back before any insert gets nothing (V2.1-PAL-46).
-          let expected = delivered ? "inserted"
+          let expected = delivered || atDeactivation ? "inserted"
             : event == .secure ? "secure_input" : "focus_changed"
           precondition(field.hook == nil && bridge.session == nil && !commit(id).ok)
           precondition(field.marks.isEmpty && other.marks.isEmpty)
-          if result.ok != delivered || result.reason != expected ||
-             field.inserts != (event == .same ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
+          if result.ok != (delivered || atDeactivation) || result.reason != expected ||
+             field.inserts != (event == .same || atDeactivation ? ["完成"] : []) || other.inserts != (event == .replacement ? ["完成"] : []) {
             caretFailures.append("\(host) \(query) inline=\(inline) \(event) \(result.reason) \(result.reasonDetail ?? "-")")
           }
           let manual = event == .switched || event == .beforeNotification
@@ -1364,9 +1367,10 @@ extension SquirrelDictationBridge {
       }
     }
     // After a switch from another input source, macOS often hands 小飞鼠 the field for a moment
-    // (test MacBook: activate, 0–13 ms, deactivate). Nothing is written into such a field: no receipt
-    // can follow, and a sheet's client took such writes and showed them nowhere (V2.1-PAL-46). Only a
-    // settled client gets the text, with one insert call, never another client.
+    // (test MacBook: activate, 0–13 ms, deactivate). The text goes in at that deactivation, with one
+    // insert call, never into another client, when every check of the ordinary path holds; it counts as
+    // delivered only on the receipt taken on that same client (V2.1-PAL-53). These fields move their
+    // caret by exactly the text, so every such write is delivered.
     // Measured on 2.0.9: macOS sometimes holds the activation 35–51 ms, past the 28 ms settle wait,
     // while the ordinary path is still on its way to insertText. `late` takes the field back at
     // that time while the range read is slow; `during` takes it back at one step of the ordinary path.
@@ -1477,13 +1481,17 @@ extension SquirrelDictationBridge {
               Date() < deadline {
           RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
-        // Only the held field, and a field taken back at the ordinary write itself, get a write; the
-        // latter is answered honestly (never more than unverified).
-        let writes = hand == .held || hand == .during("insert") || hand == .during("write")
+        var atDeactivation = hand == .twoActivations
+        switch hand {
+        case .brief, .late: atDeactivation = true
+        case .during(let step): atDeactivation = step != "insert"
+        default: break
+        }
+        let writes = hand == .held || hand == .during("insert") || atDeactivation
         precondition(field.inserts == (writes ? ["固定短句"] : []) && outer.inserts.isEmpty,
                      "\(hand), back \(back): \(field.inserts) \(outer.inserts) \(replies)")
         // Taken back during the ordinary insertText: written once; the answer may only be honest.
-        let duringInsert = hand == .during("insert") || hand == .during("write")
+        let duringInsert = hand == .during("insert")
         if hand == .replyLost {
           precondition(replies.isEmpty && bridge.session == nil)
         } else {
@@ -1493,9 +1501,10 @@ extension SquirrelDictationBridge {
         if case .during = hand { precondition(fired, "\(hand): never taken back") }
         if case .late = hand { precondition(fired, "\(hand): never taken back") }
         if writes {
-          let expected = hand == .held ? ["inserted"] : ["inserted", "inserted_unverified", "insert_unconfirmed"]
+          let expected = duringInsert ? ["inserted", "inserted_unverified", "insert_unconfirmed"] : ["inserted"]
           precondition(expected.contains(replies[0].reason), "\(hand), back \(back): \(replies[0])")
-          let returned = back
+          // V2.1-ST-3: with 切回 off it stays on 小飞鼠 only while 小飞鼠 has the field.
+          let returned = back || atDeactivation
           precondition(IMKTestEnvironment.currentSource == (returned ? Self.abcID : Self.squirrelHansID),
                        "\(hand), back \(back): ended on \(IMKTestEnvironment.currentSource)")
         }
@@ -1507,8 +1516,8 @@ extension SquirrelDictationBridge {
         RunLoop.main.run(until: Date().addingTimeInterval(0.04))
         precondition(field.inserts.count == (writes ? 1 : 0))
         guard back, hand == .none else { continue }
-        // With switching back on, the failure returned to ABC; 重新填入 switches again, and the
-        // same brief moment gets nothing again: the card stays with the text.
+        // With switching back on, the failure returned to ABC; 重新填入 switches again and
+        // takes the same moment.
         precondition(IMKTestEnvironment.currentSource == Self.abcID)
         let again = UUID()
         precondition(send(IMKRequest(operation: .prepare, session: again, pid: 101, bundle: host, switchBack: back)).ok)
@@ -1520,7 +1529,7 @@ extension SquirrelDictationBridge {
         let retried = exchange(IMKRequest(operation: .commit, session: again, text: "固定短句")) {
           bridge.activationTimer?.perform()
         }
-        precondition(!retried.ok && field.inserts.isEmpty, "重新填入: \(retried)")
+        precondition(retried.ok && retried.reason == "inserted" && field.inserts == ["固定短句"], "重新填入: \(retried)")
       }
     }
     // V2.1-PAL-41: an activation that arrives in a selection gap, while the person's source is being
@@ -1543,7 +1552,7 @@ extension SquirrelDictationBridge {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         return names.map { (try? String(contentsOf: folder.appending(component: $0), encoding: .utf8)) ?? "" }.joined()
       }
-      let refusal = ", not written"
+      let refusal = "not written: selection_gap"
       // The gap after try 1, and the gap after try 3, the last one: try 4 follows it.
       for gap in [1, SelectionTries.shipped - 1] {
         for back in [false, true] {
@@ -1808,11 +1817,11 @@ extension SquirrelDictationBridge {
       }
     }
 
-    // V2.1-PAL-46: nothing is written into a field macOS takes back before it settles. TextEdit with
-    // its save sheet open took such writes into a client of its own and showed them nowhere (VM,
-    // 2.1.0 (55), 3 of 4; test MacBook, 2.1.0 (57), trial 162, where no other client had shown itself
-    // before the write), reported as delivered. The tries go on; only a settled field gets the text,
-    // with the receipt, or the commit fails and the card shows the text.
+    // V2.1-PAL-53 (replaces V2.1-PAL-46's "never write at a deactivation"): what failed in 2.1.0 (55)
+    // and (57) trial 162 was counting a write at a deactivation as delivered with nothing to confirm it.
+    // Now the field macOS takes back gets the text with the ordinary path's receipt, taken on that same
+    // client before it is let go: delivered only when the text arrived; otherwise the card that can't
+    // confirm, with the text, and no later try writes again. A caret that can't be read gets no write.
     // V2.1-PAL-45: after another client's activation during the commit, a write nothing confirms
     // answers insert_unconfirmed, the card that can't confirm; one shown absent fails. Activations
     // before the commit's first selection don't count.
@@ -1832,20 +1841,34 @@ extension SquirrelDictationBridge {
         return names.map { (try? String(contentsOf: folder.appending(component: $0), encoding: .utf8)) ?? "" }.joined()
       }
       let noticed = "another client activated during the commit: "
-      // brief: the field is activated and taken back at once, nothing else (the 231 VM writes).
+      // brief: the field is activated and taken back at once, nothing else (the 231 VM writes); its caret
+      //   moves by the text: delivered.
+      // trial162: the same, but the client takes the text and its caret stays where it was (162: the
+      //   sheet's service activated only after the write): the card, one write, no second.
+      // elsewhere: the same, but its caret goes somewhere that says nothing: the card, one write.
+      // unreadable: the same, but the client gives no caret: nothing written, the tries go on and fail.
+      // behind: r52's save sheet: the document behind the sheet is taken back at once, takes the text and
+      //   shows it; then the sheet's service activates: delivered, the text in the document once.
+      // nestedSettle: the field is taken back before it settles and its caret read runs nested events
+      //   in which the settle comes due: the deactivation writes once.
+      // nestedWrite: taken back before it settles; inside the caret read the settled activation's
+      //   callback runs, so the ordinary path reaches its write and stands aside: one write, at the deactivation.
+      // nestedResume: the same, but the caret then reads as nothing: no write there; the ordinary path
+      //   goes on as for any field lost before its write, finds none, and the commit fails with the card.
       // sheet: p261 t2's order. The field activates, the sheet's service activates with no
       //   deactivation of the field between, try 1 ends, the gap's field is taken back at once,
       //   and try 2's field is activated and taken back after 4 ms.
-      // after: 162's order. The field is taken back at once, and only then the sheet's service activates.
       // settles: sheet, then try 3's field stays, takes the insert and its caret doesn't move.
       // unconfirmed: sheet, then try 3's field stays and its caret goes somewhere that says nothing.
       // pane: 55/126's shape. The field activates, the Keyboard pane right after, the field is
       //   taken back while it settles; try 2's field stays and gets the ordinary insert.
       // before: the pane activates during the recording; try 1's field stays with a caret that says
       //   nothing: the ordinary unverified answer, as without any other client.
-      for variant in ["brief", "sheet", "after", "settles", "unconfirmed", "pane", "before"] {
+      for variant in ["brief", "trial162", "elsewhere", "unreadable", "behind", "nestedSettle", "nestedWrite", "nestedResume",
+                      "sheet", "settles", "unconfirmed", "pane", "before"] {
         reset()
         let before = logText().components(separatedBy: noticed).count
+        let writtenBefore = logText().components(separatedBy: "written at deactivation").count
         let host = "test.editor"
         IMKTestEnvironment.target = (101, host)
         IMKTestEnvironment.currentSource = Self.abcID
@@ -1854,10 +1877,12 @@ extension SquirrelDictationBridge {
         field.selection = NSRange(location: 4, length: 0)
         field.rect = NSRect(x: 40, y: 120, width: 1, height: 18)
         field.advanceOnInsert = true
-        if ["settles", "unconfirmed", "before"].contains(variant) { field.advanceOnInsert = false }
-        if variant == "unconfirmed" || variant == "before" {
+        if ["trial162", "elsewhere", "settles", "unconfirmed", "before"].contains(variant) { field.advanceOnInsert = false }
+        if ["elsewhere", "unconfirmed", "before"].contains(variant) {
           field.onInsert = { [unowned field] _, _ in field.selection = NSRange(location: 0, length: 0) }
         }
+        if variant == "unreadable" { field.selection = .empty }
+        if variant == "behind" { field.document = "abcd" }
         let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
         let otherField = IMKTextInput()
         otherField.bundle = variant == "pane" || variant == "before"
@@ -1868,6 +1893,29 @@ extension SquirrelDictationBridge {
         func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
           RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in work() }, forMode: .common)
         }
+        // The deactivation's caret read waits for the app, which runs the event loop meanwhile.
+        var deactivating = false, spun = false
+        func takeBack() {
+          deactivating = true
+          ctrl.deactivateServer(field)
+          deactivating = false
+        }
+        if variant.hasPrefix("nested") {
+          field.hook = { [unowned field] op in
+            guard op == "selected", deactivating, !spun else { return }
+            spun = true
+            if variant == "nestedSettle" {
+              let until = Date().addingTimeInterval(0.06)
+              while Date() < until { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002)) }
+            } else if let callback = bridge.activationCallback {
+              // What a settle that came due during the read would run next: the ordinary path.
+              bridge.clearActivationWait()
+              callback(ctrl)
+            }
+            if variant == "nestedResume" { field.selection = .empty }
+          }
+        }
+        defer { field.hook = nil }
         let id = UUID()
         precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: host, switchBack: true)).ok)
         if variant == "before" {
@@ -1880,9 +1928,12 @@ extension SquirrelDictationBridge {
           if source.hasPrefix(Self.momongaPrefix) {
             selections += 1
             switch (variant, selections) {
-            case ("brief", 1):
+            case ("brief", _), ("trial162", _), ("elsewhere", _), ("unreadable", _):
               later(0.003) { ctrl.activateServer(field); ctrl.deactivateServer(field) }
-            case ("after", 1):
+            case ("nestedSettle", 1), ("nestedWrite", 1), ("nestedResume", 1):
+              later(0.003) { ctrl.activateServer(field) }
+              later(0.010) { takeBack() }
+            case ("behind", _):
               later(0.003) { ctrl.activateServer(field) }
               later(0.008) { ctrl.deactivateServer(field) }
               later(0.014) { other.activateServer(otherField) }
@@ -1918,10 +1969,28 @@ extension SquirrelDictationBridge {
         while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         let noticedCount = logText().components(separatedBy: noticed).count - before
         precondition(otherField.inserts.isEmpty, "\(variant): written into the other client")
-        precondition(noticedCount == (variant == "brief" || variant == "before" ? 0 : 1), "\(variant): \(noticedCount) notices")
+        let quiet = ["brief", "trial162", "elsewhere", "unreadable", "behind", "before"].contains(variant) || variant.hasPrefix("nested")
+        precondition(noticedCount == (quiet ? 0 : 1), "\(variant): \(noticedCount) notices")
         switch variant {
-        case "brief", "sheet", "after":
-          // No try holds the field: never ok, nothing written, the card shows the text.
+        case "brief", "behind", "nestedSettle", "nestedWrite":
+          // Written at the deactivation and confirmed there; the tries stop.
+          precondition(result.ok && result.reason == "inserted" && field.inserts == ["固定短句"] && selections == 1,
+                       "\(variant): \(result) \(field.inserts), \(selections) selections")
+          let writtenThere = logText().components(separatedBy: "written at deactivation").count - writtenBefore
+          precondition(writtenThere == 1, "\(variant): \(writtenThere) writes at a deactivation")
+          if variant.hasPrefix("nested") { precondition(spun, "\(variant): the read never ran nested events") }
+        case "nestedResume":
+          // Nothing written anywhere; the ordinary path answered: never ok, the card shows the text.
+          precondition(!result.ok && field.inserts.isEmpty && spun, "\(variant): \(result) \(field.inserts)")
+          precondition(logText().components(separatedBy: "written at deactivation").count == writtenBefore, "\(variant): written at the deactivation")
+          if variant == "behind" { precondition(field.document == "abcd固定短句", "\(variant): \(field.document ?? "-")") }
+        case "trial162", "elsewhere":
+          // Written once and not confirmed: the card that can't confirm, with the text; the tries stop.
+          let detail = variant == "trial162" ? "deactivation_caret_unchanged" : "deactivation_unverified"
+          precondition(!result.ok && result.reason == "insert_unconfirmed" && result.reasonDetail == detail
+                       && field.inserts == ["固定短句"] && selections == 1, "\(variant): \(result) \(field.inserts), \(selections) selections")
+        case "unreadable", "sheet":
+          // No try holds the field and nothing is written: never ok, the card shows the text.
           precondition(!result.ok && result.reasonDetail == "activation_tries" && field.inserts.isEmpty,
                        "\(variant): \(result) \(field.inserts)")
         case "settles":
@@ -1939,6 +2008,13 @@ extension SquirrelDictationBridge {
                        "\(variant): \(result) \(field.inserts), \(selections) selections")
         }
         precondition(bridge.session == nil, "\(variant): session left")
+        // After a write of any outcome, nothing of this dictation is written again.
+        let written = field.inserts.count
+        ctrl.activateServer(field)
+        ctrl.deactivateServer(field)
+        ctrl.activateServer(field)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        precondition(field.inserts.count == written, "\(variant): written again")
       }
     }
 
