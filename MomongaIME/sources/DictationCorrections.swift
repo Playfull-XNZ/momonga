@@ -53,14 +53,17 @@ final class DictationCorrections {
     serial &+= 1
     let mark = serial
     followed = Followed(owner: owner, client: owner.dictationClientIdentity, text: text, start: start, serial: mark)
-    DispatchQueue.main.asyncAfter(deadline: .now() + quiet) { [weak self] in
-      guard let self, self.followed?.serial == mark, let o = self.followed?.owner, !o.hasActiveComposition,
-            o.dictationClientIdentity == self.followed?.client else { return }
-      // Read before writing: the call runs the event loop, and a deactivation inside it uses
-      // `followed` too. Assigning it directly holds that access during the call and crashes.
-      let length = o.dictationDocumentLength
-      guard self.followed?.serial == mark else { return }
-      self.followed?.length = length
+    DispatchQueue.main.asyncAfter(deadline: .now() + quiet) {
+      // Never while the dictation's commit waits for its answer (V2.1-PAL-54).
+      SquirrelDictationBridge.afterCommitReply { [weak self] in
+        guard let self, self.followed?.serial == mark, let o = self.followed?.owner, !o.hasActiveComposition,
+              o.dictationClientIdentity == self.followed?.client else { return }
+        // Read before writing: the call runs the event loop, and a deactivation inside it uses
+        // `followed` too. Assigning it directly holds that access during the call and crashes.
+        let length = o.dictationDocumentLength
+        guard self.followed?.serial == mark else { return }
+        self.followed?.length = length
+      }
     }
     scheduleEnd(mark, after: window)
   }

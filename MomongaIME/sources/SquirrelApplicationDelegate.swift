@@ -879,3 +879,14 @@ extension NSApplication {
     self.delegate as! SquirrelApplicationDelegate
   }
 }
+
+extension SquirrelDictationBridge {
+  /// `afterCommitReply` through the running bridge; without one, on the next turn of the main queue.
+  static func afterCommitReply(_ work: @escaping () -> Void) {
+    if let bridge = NSApp.squirrelAppDelegate.dictationBridge {
+      bridge.afterCommitReply(work)
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
+  }
+}

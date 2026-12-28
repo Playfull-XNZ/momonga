@@ -487,3 +487,106 @@ extension SquirrelInputController {
     print("Typing record random: \(commits.count) commits, \(events.count) lines, picks match the text")
   }
 }
+
+extension SquirrelInputController {
+  /// V2.1-PAL-54: from a dictation's write until its commit has its answer, nothing optional reads the
+  /// field: not the typing record (developer edition), not the corrections (every edition). RM42: in
+  /// 飞书 one such read held the reply back. They read once the answer is out, and still learn.
+  @MainActor static func checkReadsWaitForReply(_ app: SquirrelApplicationDelegate) throws {
+    let root = SquirrelApp.userDir.appending(components: "developer-reply", "Developer")
+    try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try Data("{\"typing\": true, \"logs\": true}".utf8).write(to: root.appending(component: "recording.json"))
+    DeveloperFiles.shared = DeveloperFiles(root: root)
+    TypingRecorder.shared = TypingRecorder(files: DeveloperFiles.shared!)
+    let savedContext = TextBeforeCursor.shared
+    TextBeforeCursor.shared = TextBeforeCursor()
+    let saved = app.dictationBridge
+    let bridge = SquirrelDictationBridge()
+    app.dictationBridge = bridge
+    defer {
+      bridge.stop(); app.dictationBridge = saved
+      DeveloperFiles.shared = nil; TypingRecorder.shared = nil; TextBeforeCursor.shared = savedContext
+    }
+    bridge.start()
+    var pair = [Int32](repeating: -1, count: 2)
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    let socket = try IMKSocket(pair[0])
+    defer { close(pair[1]) }
+    IMKTestEnvironment.currentSource = "app.momonga.inputmethod.Momonga.Hans"
+    IMKTestEnvironment.target = (101, "com.example.editor")
+    let field = IMKTextInput()
+    field.bundle = "com.example.editor"
+    field.reportsMarked = true
+    field.selection = NSRange(location: 3, length: 0)
+    field.documentLength = 3
+    let ctrl = SquirrelInputController(server: nil, delegate: nil, client: field)!
+    ctrl.activateServer(field)
+    defer { field.hook = nil; ctrl.deactivateServer(field) }
+    var dictating = true, written = false, replied = false, early: [String] = [], late = 0
+    var writtenAt = 0.0, repliedAt = 0.0
+    // Like 飞书: the caret moves only after the app has handled the write, so the answer waits for the
+    // bridge's second read (0.15 s later). The corrections' read (0.05 s) and anything put on the next
+    // turn would fall inside that wait.
+    field.readback = { _ in nil }
+    field.hook = { operation in
+      guard dictating else { return }
+      if operation == "insert" {
+        written = true
+        writtenAt = ProcessInfo.processInfo.systemUptime
+        let caret = field.selection
+        field.selection = NSRange(location: caret.location - field.inserts.last!.utf16.count, length: 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+          field.selection = caret
+          field.documentLength = caret.location
+        }
+      }
+      guard written, operation == "length" || operation == "readback" else { return }
+      if replied { late += 1 } else if operation == "length" { early.append(operation) }
+    }
+    func send(_ request: IMKRequest) -> IMKReply {
+      var result: IMKReply?
+      bridge.testInjectRequest(request, socket: socket) {
+        result = $0
+        if request.operation == .commit { replied = true; repliedAt = ProcessInfo.processInfo.systemUptime }
+      }
+      let end = Date().addingTimeInterval(1.5)
+      while result == nil && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+      return result!
+    }
+    // Two dictations: the second one also reads the first back.
+    let heard = ["你好", "我们去公丁"]
+    var start = 0
+    for (n, text) in heard.enumerated() {
+      written = false; replied = false; late = 0
+      start = field.selection.location
+      let id = UUID()
+      precondition(send(IMKRequest(operation: .prepare, session: id, pid: 101, bundle: "com.example.editor", switchNow: true)).ok)
+      _ = send(IMKRequest(operation: .preview, session: id, text: text))
+      let r = send(IMKRequest(operation: .commit, session: id, text: text))
+      precondition(r.ok && field.inserts.last == text, "\(r)")
+      // The answer waited for the second read, as in 飞书; otherwise this checks nothing.
+      precondition(repliedAt - writtenAt > 0.1, "dictation \(n): answered \(repliedAt - writtenAt) s after the write")
+      RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+      // Before the answer no length read; after it, the record's and the corrections' (and for the
+      // second, the record's read-back of the first).
+      precondition(early.isEmpty && late >= (n == 0 ? 2 : 4), "dictation \(n): early \(early), late \(late)")
+    }
+    // The corrections still learn: the person selects 丁 with the mouse and types over it. Only a
+    // read of the field shows that (our own memory follows Backspace from the end), and it needs
+    // the length the corrections read after the answer.
+    dictating = false
+    TextBeforeCursor.shared!.clicked()
+    sharedRimeAPI.set_option(ctrl.session, "ascii_mode", false)
+    for l in "yuan" { precondition(ctrl.key(String(l))) }
+    precondition(ctrl.key(" ", code: UInt16(kVK_Space)))
+    let typed = field.inserts.last!
+    precondition(typed.count == 1 && typed != "丁", typed)
+    field.readback = { range in range.location == start ? String(("我们去公" + typed).prefix(range.length)) : nil }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    let pieces = TextBeforeCursor.shared!.corrections.take()
+    precondition(pieces.count == 1 && pieces[0].heard == "丁" && pieces[0].typed == typed, "\(pieces)")
+    DeveloperFiles.shared?.flush(wait: true)
+    print("Typing record and corrections wait for the commit's answer, and still learn, passed")
+  }
+}

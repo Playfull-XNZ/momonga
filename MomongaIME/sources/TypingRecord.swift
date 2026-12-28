@@ -392,7 +392,11 @@ final class TypingRecorder {
   func dictated(_ owner: SquirrelInputController, text: String, start: Int?) {
     guard files.typing else { return }
     take(owner)
-    readBackDictation()
+    // The earlier dictation is read back once this one's commit has its answer (V2.1-PAL-54).
+    if let earlier = dictation {
+      dictation = nil
+      afterReply { [weak self] in self?.readBack(earlier) }
+    }
     finishEdit()
     var event = TypingEvent("dictation")
     event.app = app
@@ -401,9 +405,9 @@ final class TypingRecorder {
     remember([(text, "")], source: "dictation")
     if let start {
       // The document length just after the insert tells how much later typing grows it.
-      // Ask for it once the insert has finished, like the bridge's own read-back.
+      // Ask for it once the insert has finished and the commit has its answer (V2.1-PAL-54).
       dictation = Dictation(owner: owner, app: app, text: text, start: start, length: NSNotFound)
-      DispatchQueue.main.async { [weak self] in
+      afterReply { [weak self] in
         guard let self, self.dictation?.text == text, let o = self.dictation?.owner, !o.hasActiveComposition else { return }
         // Read before writing: the call runs the event loop, and a deactivation inside it uses
         // `dictation` too. Assigning it directly holds that access during the call and crashes.
@@ -419,6 +423,11 @@ final class TypingRecorder {
   }
 
   // MARK: Internals
+
+  /// Reads into the app wait until a dictation commit has its answer (V2.1-PAL-54).
+  private func afterReply(_ work: @escaping () -> Void) {
+    SquirrelDictationBridge.afterCommitReply(work)
+  }
 
   private var shownTexts: [String] { shownPage ?? shownItems.map(\.text) }
 
@@ -541,6 +550,10 @@ final class TypingRecorder {
   private func readBackDictation() {
     guard let d = dictation else { return }
     dictation = nil
+    readBack(d)
+  }
+
+  private func readBack(_ d: Dictation) {
     guard let owner = d.owner, !owner.hasActiveComposition, owner === self.owner else { return }
     let length = owner.dictationDocumentLength
     guard length != NSNotFound, d.length != NSNotFound else { return }

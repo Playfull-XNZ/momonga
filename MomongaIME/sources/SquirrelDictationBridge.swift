@@ -499,6 +499,18 @@ final class SquirrelDictationBridge {
   /// V2.1-PAL-52, developer log only: whether a dictation is committing, for the client-call lines.
   var isCommitting: Bool { session?.committing == true }
 
+  /// V2.1-PAL-54: work that reads the field after a dictation's write, such as the typing record's
+  /// or the corrections', waits until the commit has its answer. A read into the app while it handles the write holds the
+  /// answer back (飞书, RM42). Without a commit waiting, it runs on the next turn of the main queue.
+  private var afterReply: [() -> Void] = []
+  func afterCommitReply(_ work: @escaping () -> Void) {
+    guard session?.committing == true else {
+      DispatchQueue.main.async(execute: work)
+      return
+    }
+    afterReply.append(work)
+  }
+
   /// V2.1-PAL-52, developer log only: from the commit until its session ends, a 10 ms beat on the main
   /// thread. A gap over 40 ms means this process did not get back to its run loop, whatever held it. A
   /// beat inside a nested run loop (an answer awaited from another process) is counted apart.
@@ -746,6 +758,12 @@ final class SquirrelDictationBridge {
       ctrl.clearDictationMarkedText()
     }
     if !deferRestore, pendingRestore === s { restorePendingSource() }
+    // After the reply the caller sends next (V2.1-PAL-54).
+    if !afterReply.isEmpty {
+      let work = afterReply
+      afterReply = []
+      DispatchQueue.main.async { work.forEach { $0() } }
+    }
   }
 
   private func restorePendingSource() {
