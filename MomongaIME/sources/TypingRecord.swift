@@ -61,6 +61,10 @@ final class TypingRecorder {
   private var barKeyStart: TimeInterval?
   private var barParts: [(name: String, seconds: TimeInterval)] = []
   private var drawingBar = false
+  /// From the key event to `keyStart`, when the event's time is usable; and the same for the
+  /// key the bar is drawn for. Only the "each key" and "each bar" lines use them.
+  private var keyWaited: TimeInterval?
+  private var barKeyWaited: TimeInterval?
   private var english = 0
 
   // Text that just went in, and what has been deleted from its end since.
@@ -80,6 +84,12 @@ final class TypingRecorder {
   init(files: DeveloperFiles) { self.files = files }
 
   private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+  /// V2.1-DEV-1: `defaults write app.momonga.inputmethod.Momonga LogEveryKey -bool true` gives
+  /// every key and every bar drawn a line in the log ("each key", "each bar"), not only the slow
+  /// ones, to measure typing latency. Off by default, no setting in the app. Read only here, so
+  /// the public build, which never creates a recorder, ignores it.
+  static var logsEveryKey: Bool { UserDefaults.standard.bool(forKey: "LogEveryKey") }
 
   private var secureLogged = false
 
@@ -123,6 +133,8 @@ final class TypingRecorder {
     take(owner)
     let now = Self.now
     keyStart = now
+    let waited = now - event.timestamp
+    keyWaited = event.timestamp > 0 && waited >= 0 && waited < 10 ? waited : nil
     parts.removeAll(keepingCapacity: true)
     if recentAt > 0, now - recentAt > editWindow { finishEdit() }
     let modifiers = event.modifierFlags.intersection([.command, .option, .control])
@@ -170,6 +182,9 @@ final class TypingRecorder {
     key = nil
     let ms = Self.now - keyStart
     if ms > 0.05 { DeveloperLog.log("key", Self.slowKey(ms, parts, first: startedAt >= keyStart)) }
+    if DeveloperLog.enabled, Self.logsEveryKey {
+      DeveloperLog.log("key", Self.eachLine("key", ms, waited: keyWaited, parts, first: startedAt >= keyStart))
+    }
     if active || composing { slowest = max(slowest, ms) }
     guard !handled, !active else { return }
     if kind == .backspace, !recent.isEmpty {
@@ -199,7 +214,7 @@ final class TypingRecorder {
   }
 
   func barRequested() {
-    if key != nil && barKeyStart == nil { barKeyStart = keyStart }
+    if key != nil && barKeyStart == nil { barKeyStart = keyStart; barKeyWaited = keyWaited }
   }
 
   static func drawingBar(_ body: () -> Void) {
@@ -212,6 +227,26 @@ final class TypingRecorder {
     recorder.barKeyStart = nil
     let total = now - start
     if total > 0.05 { DeveloperLog.log("key", slowBar(total, recorder.barParts)) }
+    if DeveloperLog.enabled, logsEveryKey {
+      DeveloperLog.log("key", eachLine("bar", total, waited: recorder.barKeyWaited, recorder.barParts))
+    }
+  }
+
+  /// V2.1-DEV-1: "each key 7.4 ms, waited 0.3, first: mark 0.2, rime 5.1" and "each bar 12.6 ms,
+  /// waited 0.3: caret 0.4, frame 2.1". The time counts from when the key's handling began, as in
+  /// the slow lines; "waited" is from the key event to then (left out when the event has no usable
+  /// time), so key event to bar drawn = bar + waited. Tenths of a millisecond; parts with the same
+  /// name are added up, parts under 0.1 ms left out.
+  static func eachLine(_ what: String, _ total: TimeInterval, waited: TimeInterval?,
+                       _ parts: [(name: String, seconds: TimeInterval)], first: Bool = false) -> String {
+    func ms(_ seconds: TimeInterval) -> String { String(format: "%.1f", seconds * 1000) }
+    var sums: [(String, TimeInterval)] = []
+    for (name, seconds) in parts {
+      if let i = sums.firstIndex(where: { $0.0 == name }) { sums[i].1 += seconds } else { sums.append((name, seconds)) }
+    }
+    let steps = sums.filter { $0.1 >= 0.0001 }.map { "\($0.0) \(ms($0.1))" }
+    return "each \(what) \(ms(total)) ms" + (waited.map { ", waited \(ms($0))" } ?? "") + (first ? ", first" : "")
+      + (steps.isEmpty ? "" : ": " + steps.joined(separator: ", "))
   }
 
   static func slowBar(_ total: TimeInterval, _ parts: [(name: String, seconds: TimeInterval)]) -> String {

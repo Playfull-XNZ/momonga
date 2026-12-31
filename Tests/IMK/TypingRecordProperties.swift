@@ -349,7 +349,32 @@ extension SquirrelInputController {
     precondition(bar.last?.range(of: #"caret [6-9]\d"#, options: .regularExpression) != nil, "\(bar)")
     precondition(bar.last?.range(of: #"(frame|order) [2-9]\d"#, options: .regularExpression) != nil, "\(bar)")
 
-    // The public build: a switch that says yes changes nothing.
+    // V2.1-DEV-1: LogEveryKey (off by default) gives every key and every bar drawn a line in
+    // tenths of a millisecond, fast ones too; the slow lines stay as they are. "waited" is from the
+    // key event to the start of its handling, when the event's time is usable.
+    precondition(!lines.contains { $0.contains(" each ") }, "LogEveryKey is off by default: \(lines)")
+    UserDefaults.standard.set(true, forKey: "LogEveryKey")
+    defer { UserDefaults.standard.removeObject(forKey: "LogEveryKey") }
+    rec = Recording("each-key")
+    (f, c) = field()
+    type(c, "xu")
+    panel.runPendingBar()
+    let late = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                timestamp: ProcessInfo.processInfo.systemUptime - 0.02, windowNumber: 0, context: nil,
+                                characters: "e", charactersIgnoringModifiers: "e", isARepeat: false, keyCode: 0)!
+    precondition(c.handle(late, client: f))
+    panel.runPendingBar()
+    let each = rec.logText().split(separator: "\n")
+    let keyLines = each.filter { $0.contains(" key each key ") }, barLines = each.filter { $0.contains(" key each bar ") }
+    let keyForm = #" key each key \d+\.\d ms(, waited \d+\.\d)?(, first)?(: |$)"#, barForm = #" key each bar \d+\.\d ms(, waited \d+\.\d)?(: |$)"#
+    precondition(keyLines.count == 3 && keyLines.allSatisfy { $0.range(of: keyForm, options: .regularExpression) != nil }, "\(each)")
+    precondition(keyLines[0].contains(", first") && !keyLines[1].contains(", first"), "\(keyLines)")
+    precondition(keyLines[2].range(of: #", waited (2\d|[3-9]\d|\d{3,})\.\d"#, options: .regularExpression) != nil, "\(keyLines)")
+    precondition(barLines.count == 2 && barLines.allSatisfy { $0.range(of: barForm, options: .regularExpression) != nil }, "\(each)")
+    precondition(barLines[1].contains(", waited "), "\(barLines)")
+    precondition(!each.contains { $0.contains(" slow ") }, "\(each)")
+
+    // The public build: a switch that says yes changes nothing, LogEveryKey included.
     rec = Recording("public")
     DeveloperFiles.shared = nil
     TypingRecorder.shared = nil
