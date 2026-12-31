@@ -8,11 +8,14 @@ fw="$(cd "${MOMONGA_STAGE:-dist/stage}/Momonga.app/Contents/Frameworks" && pwd -
 optimization=-Onone
 if [[ ${1:-} == --continuous-input ]]; then
   optimization=-Osize
-  bash Tests/Dictionary/prepare-pinyin.sh "$work"
-  # 长句增强 is its language model on Apple silicon, as the app installs it; the filter's report is
-  # on, as in the developer edition, for the checks that read it.
+  bash Tests/Dictionary/prepare-pinyin.sh "$work" base with-model momonga_ice ice-with-model
+  # 长句增强 is its language model on Apple silicon, as the app installs it, with 万象 and with 雾凇
+  # (V2.1-ICE-8); the filter's report is on, as in the developer edition, for the checks that read it.
   if [[ -d "$work/with-model/lm_rerank" ]]; then
     echo '  lm_rerank/report: true' >> "$work/with-model/wanxiang.custom.yaml"
+  fi
+  if [[ -d "$work/ice-with-model/lm_rerank" ]]; then
+    echo '  lm_rerank/report: true' >> "$work/ice-with-model/momonga_ice.custom.yaml"
   fi
 fi
 src=MomongaIME/sources
@@ -37,7 +40,7 @@ cd "$work"
 if [[ ${1:-} == --continuous-input ]]; then
   mkdir "$work/dictation"
   (cd "$work/dictation"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" "$work/test" "$PWD" --dictation)
-  for scheme in base with-model momonga_ice; do
+  for scheme in base with-model momonga_ice ice-with-model; do
     cp -R "$fw/../SharedSupport" "$scheme/shared"
     echo "Continuous input: $scheme"
     (cd "$scheme"; HOME="$PWD" CFFIXED_USER_HOME="$PWD" TMPDIR="$PWD/" "$work/test" "$PWD" "$scheme")

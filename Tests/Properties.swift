@@ -102,6 +102,21 @@ enum Properties {
               precondition(on != nested && again == on && other != on && off == nested, "\(nested)")
               precondition(on.contains(nl + indent + "'engine/filters/@before 00': lm_rerank_filter  # Momonga" + nl)
                 && on.contains("lm_rerank/report: true") == report, on)
+              // V2.1-ICE-1: 雾凇's lines also name its character table, 万象's never do: its file is
+              // what it was before 雾凇 had them. Going from one to the other adds or takes only that line.
+              let wanxiangOn = try PinyinScheme.configuringLanguageModel(in: nested, installed: true, characters: nil, report: report)
+              let iceOn = try PinyinScheme.configuringLanguageModel(in: nested, installed: true,
+                                                                   characters: PinyinScheme.ice.languageModelCharacters, report: report)
+              let iceAgain = try PinyinScheme.configuringLanguageModel(in: iceOn, installed: true,
+                                                                      characters: PinyinScheme.ice.languageModelCharacters, report: report)
+              let back = try PinyinScheme.configuringLanguageModel(in: iceOn, installed: true, characters: nil, report: report)
+              let fromWanxiang = try PinyinScheme.configuringLanguageModel(in: wanxiangOn, installed: true,
+                                                                          characters: PinyinScheme.ice.languageModelCharacters, report: report)
+              let iceOff = try PinyinScheme.configuringLanguageModel(in: iceOn, installed: false, characters: PinyinScheme.ice.languageModelCharacters)
+              let table = nl + indent + "lm_rerank/characters: momonga_ice/cn_dicts/8105.dict.yaml  # Momonga" + nl
+              precondition(wanxiangOn == on && !on.contains("lm_rerank/characters") && iceOn.contains(table), iceOn)
+              precondition(iceAgain == iceOn && back == on && fromWanxiang == iceOn && iceOff == nested, iceOn)
+              precondition(iceOn.replacingOccurrences(of: table, with: nl) == on, iceOn)
             }
           }
         }
@@ -585,7 +600,10 @@ enum Properties {
     for target in PinyinScheme.allCases {
       let other: PinyinScheme = target == .wanxiang ? .ice : .wanxiang
       let dir = root.appendingPathComponent("remove-" + target.id)
-      let kept = ["personal.dict.yaml", target.id + ".custom.yaml", "custom_phrase.dict.yaml",
+      // V2.1-ICE-2: 长句增强 is one setting for both 词库, so either 词库 goes without its model, its
+      // status or the other's lines.
+      let model = [LanguageModel.statusPath] + LanguageModel.Form.allCases.flatMap(LanguageModel.files).map(\.path)
+      let kept = ["personal.dict.yaml", target.id + ".custom.yaml", other.id + ".custom.yaml", "custom_phrase.dict.yaml",
                   "lua/data/predict.userdb.txt", "lua/data/test.userdb/000001.log", "lua/wanxiang/local.notes",
                   "momonga_ice/cn_dicts/Custom_words.txt", "opencc/wanxiang/Custom_local.txt",
                   "default.yaml", "version.txt", "wanxiang.extra.dict.yaml", "lua/data/extra.txt",
@@ -593,16 +611,17 @@ enum Properties {
                   "opencc/wanxiang_extra.json", "build/" + target.id + "_extra.schema.yaml",
                   "build/" + other.id + ".schema.yaml", other.id + ".schema.yaml"]
         // 2.0's grammar is only deleted where Momonga knows it installed it (`retireGrammar`).
-        + (target == .wanxiang ? [WanxiangInstall.grammarName] : [])
+        + (target == .wanxiang ? [WanxiangInstall.grammarName] : []) + model
       let managed = [target.id + ".schema.yaml", target.id + ".dict.yaml", "build/" + target.id + ".schema.yaml",
                      "build/" + target.id + ".table.bin"]
-        + (target == .wanxiang ? ["dicts/zi.dict.yaml", LanguageModel.statusPath]
-                                   + LanguageModel.Form.allCases.flatMap(LanguageModel.files).map(\.path)
-                               : ["build/momonga_ice_en.table.bin"])
+        + (target == .wanxiang ? ["dicts/zi.dict.yaml"] : ["build/momonga_ice_en.table.bin", IcePinyin.characterTable])
+      // The other 词库's file with 长句增强's lines, as Momonga writes them.
+      let lines = try other.configuringLanguageModel(in: "patch:\n  menu/page_size: 7\n", installed: true)
+      func contents(_ name: String) -> Data { Data((name == other.id + ".custom.yaml" ? lines : name).utf8) }
       for name in kept + managed {
         let file = dir.appendingPathComponent(name)
         try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(name.utf8).write(to: file)
+        try contents(name).write(to: file)
       }
       let config = dir.appendingPathComponent("build/default.yaml")
       let single = "schema_list:\n    - schema: \(other.id)\n"
@@ -621,7 +640,7 @@ enum Properties {
         precondition(WanxiangInstall.installedVersion(at: dir).isEmpty)
         for file in kept {
           let bytes = try Data(contentsOf: dir.appendingPathComponent(file))
-          precondition(bytes == Data(file.utf8), file)
+          precondition(bytes == contents(file), file)
         }
         for file in managed { precondition(!fm.fileExists(atPath: dir.appendingPathComponent(file).path)) }
       }

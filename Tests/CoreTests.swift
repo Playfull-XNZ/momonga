@@ -542,6 +542,7 @@ enum CoreTests {
     try await verifyNewInstall(home)
     try await verifyCorrection(home)
     try await verifyPinyinLayout(home)
+    try await verifyIceLanguageModel(home)
     try await verifyPersonalReadings(home)
     try await verifyImportedWords(home)
     try verifySquirrel(home)
@@ -1699,6 +1700,149 @@ unrelated:
     let restored = manager.loadSnapshot()
     precondition(reset == .applied && list() == nil && !restored.enableCorrection && restored.fuzzyPinyin.isEmpty)
     print("拼音容错: off by default, rules first in the one list, earlier schemas rebuilt once passed")
+  }
+
+  // V2.1-ICE-1: 长句增强 with 雾凇, one setting for both 词库. Its lines go into the file of each 词库 that
+  // is there, only while a form of the model is installed; 雾凇's also name its character table,
+  // 万象's never do. Turning it on again changes nothing, off takes out exactly those lines, and a
+  // model batch with 雾凇 alone writes no file of 万象's. Switching between the 词库 keeps one copy
+  // of the lines in each file. Removing 万象 while 雾凇 is in use leaves the model's files, the
+  // plugin's status and 雾凇's lines. 恢复默认 and an imported backup follow the model's files.
+  private static func verifyIceLanguageModel(_ home: URL) async throws {
+    let fm = FileManager.default
+    let local = home.appendingPathComponent("ice-model")
+    let rime = local.appendingPathComponent("Library/Rime")
+    try fm.createDirectory(at: rime.appendingPathComponent("build"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: local.appendingPathComponent("Library/Input Methods"),
+                              withDestinationURL: home.appendingPathComponent("Library/Input Methods"))
+    func url(_ path: String) -> URL { rime.appendingPathComponent(path) }
+    func write(_ path: String, _ text: String) throws {
+      try fm.createDirectory(at: url(path).deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(text.utf8).write(to: url(path))
+    }
+    func text(_ path: String) -> String? { try? String(contentsOf: url(path), encoding: .utf8) }
+    func count(_ path: String, _ key: String) -> Int { (text(path) ?? "").components(separatedBy: key).count - 1 }
+    func sparse(_ target: URL, _ size: Int64) throws {
+      try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+      precondition(fm.createFile(atPath: target.path, contents: nil))
+      let handle = try FileHandle(forWritingTo: target)
+      try handle.truncate(atOffset: UInt64(size))
+      try handle.close()
+    }
+    let manager = RimeConfigManager(home: local, request: { true })
+    // A batch as the app runs one: the model's files of `form`, the 词库 `selection` chooses.
+    func batch(model form: LanguageModel.Form? = nil, selection: PinyinScheme? = nil) throws {
+      let stage = local.appendingPathComponent("stage-" + UUID().uuidString)
+      try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+      var install = WanxiangInstall(root: rime, stage: stage)
+      install.selection = selection
+      if let form {
+        for file in LanguageModel.files(form) {
+          let source = stage.appendingPathComponent(UUID().uuidString)
+          try sparse(source, file.size)
+          install.files[file.path] = source
+        }
+        install.modelForm = form
+      }
+      var undo = WanxiangInstall.Rollback()
+      _ = try install.commit(&undo, manager: manager)
+    }
+    // What the input method deploys.
+    func activate(_ scheme: PinyinScheme) throws {
+      try write("build/default.yaml", "schema_list:\n  - schema: \(scheme.id)\n")
+      try write("build/\(scheme.id).schema.yaml", "schema:\n  schema_id: \(scheme.id)\n")
+    }
+    let ice = PinyinScheme.ice.customFile, wanxiang = PinyinScheme.wanxiang.customFile
+    let on = LanguageModel.available
+    // The lines, in this order, right after `patch:`. Nothing on Intel.
+    func lines(_ scheme: PinyinScheme) -> String {
+      guard on else { return "" }
+      let keys = ["'engine/filters/@before 00': lm_rerank_filter", "lm_rerank/model: lm_rerank/gpt2.gguf"]
+        + (scheme == .ice ? ["lm_rerank/characters: momonga_ice/cn_dicts/8105.dict.yaml"] : [])
+        + (Edition.current == .developer ? ["lm_rerank/report: true"] : [])
+      return keys.map { "  \($0)  # Momonga\n" }.joined()
+    }
+    precondition(PinyinScheme.wanxiang.languageModelCharacters == nil)
+    precondition(IcePinyin.ownedPaths.contains(IcePinyin.characterTable))
+    for (path, contents) in ["momonga_ice.schema.yaml": "schema:\n  schema_id: momonga_ice\n",
+                             "momonga_ice.dict.yaml": "---\nname: momonga_ice\n...\n",
+                             "personal.dict.yaml": PersonalDictionary.empty,
+                             IcePinyin.characterTable: "---\nname: 8105\n...\n"] {
+      try write(path, contents)
+    }
+    try activate(.ice)
+    let own = "patch:\n  menu/page_size: 7\n", withLines = "patch:\n" + lines(.ice) + "  menu/page_size: 7\n"
+    try write(ice, own)
+
+    // 雾凇 alone, either form.
+    for form in LanguageModel.Form.allCases {
+      try batch(model: form)
+      precondition(text(ice) == withLines, text(ice) ?? "")
+      try batch(model: form)
+      precondition(text(ice) == withLines && text(wanxiang) == nil, text(ice) ?? "")
+      try WanxiangInstall.removeBoost(at: rime)
+      precondition(text(ice) == own && LanguageModel.installed(at: rime).isEmpty && !fm.fileExists(atPath: url("lm_rerank").path))
+    }
+    // Without a file of its own yet, 雾凇 gets one with the lines, and an empty patch when they go.
+    try fm.removeItem(at: url(ice))
+    try batch(model: .cpu)
+    precondition(text(ice) == (on ? "patch:\n" + lines(.ice) : nil), text(ice) ?? "")
+    try WanxiangInstall.removeBoost(at: rime)
+    precondition(text(ice) == (on ? "patch: {}\n" : nil), text(ice) ?? "")
+    try write(ice, own)
+
+    // With 万象 there too: its own lines in its own file, as before, without a table.
+    try write("wanxiang.schema.yaml", "schema:\n  schema_id: wanxiang\n")
+    try write("wanxiang.dict.yaml", "---\nname: wanxiang\nimport_tables:\n  - personal\n...\n")
+    try write(wanxiang, "patch:\n  switches/@3/reset: 1\n")
+    try batch(model: .cpu)
+    precondition(text(ice) == withLines && (text(wanxiang) ?? "").contains(lines(.wanxiang)), text(wanxiang) ?? "")
+    precondition(count(wanxiang, "lm_rerank_filter") == (on ? 1 : 0) && count(wanxiang, "lm_rerank/characters") == 0)
+    // Switching back and forth: one copy of the lines in each file, the table only in 雾凇's.
+    for target in [PinyinScheme.wanxiang, .ice, .wanxiang, .ice, .wanxiang, .ice] {
+      try batch(selection: target)
+      try activate(target)
+      precondition(PinyinScheme.selectedInPatch(text("default.custom.yaml") ?? "") == target)
+      for scheme in PinyinScheme.allCases {
+        precondition(count(scheme.customFile, "lm_rerank_filter") == (on ? 1 : 0), text(scheme.customFile) ?? "")
+        precondition(count(scheme.customFile, "lm_rerank/model") == (on ? 1 : 0))
+        precondition(count(scheme.customFile, "lm_rerank/characters") == (on && scheme == .ice ? 1 : 0))
+      }
+    }
+    precondition(text(ice) == withLines)
+
+    // Removing 万象 while 雾凇 is in use.
+    try write(LanguageModel.statusPath, "running cpu\n")
+    let iceBefore = text(ice), modelBefore = LanguageModel.installed(at: rime)
+    try WanxiangInstall.removeInactiveScheme(.wanxiang, at: rime)
+    precondition(!fm.fileExists(atPath: url("wanxiang.schema.yaml").path) && modelBefore == [.cpu])
+    precondition(LanguageModel.installed(at: rime) == modelBefore && text(LanguageModel.statusPath) == "running cpu\n")
+    precondition(text(ice) == iceBefore)
+
+    // 恢复默认: the lines once while the model is here, none once its files are gone.
+    try fm.createDirectory(at: manager.settingsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try JSONEncoder().encode(AppSettings()).write(to: manager.settingsFile)
+    let defaults = manager.inputDefaults(for: .scheme(.ice))
+    let kept = await manager.save(defaults, resetting: .all)
+    precondition(kept == .applied && count(ice, "lm_rerank_filter") == (on ? 1 : 0) && count(ice, "lm_rerank/characters") == (on ? 1 : 0), text(ice) ?? "")
+    try WanxiangInstall.removeModel(except: nil, at: rime)
+    let gone = await manager.save(defaults, resetting: .all)
+    precondition(gone == .applied && count(ice, "lm_rerank") == 0, text(ice) ?? "")
+
+    // An imported backup: lines from a Mac with the model go where it isn't, and come where it is.
+    try write(ice, own)
+    try batch(model: .cpu)
+    let withModel = local.appendingPathComponent("with-model.zip"), withoutModel = local.appendingPathComponent("without-model.zip")
+    _ = try manager.exportBackup(to: withModel).get()
+    try WanxiangInstall.removeBoost(at: rime)
+    _ = try manager.exportBackup(to: withoutModel).get()
+    _ = try await manager.restoreBackup(manager.previewBackup(from: withModel, current: AppSettings())).get()
+    precondition(text(ice) == own, text(ice) ?? "")
+    try batch(model: .cpu)
+    try write(ice, own)
+    _ = try await manager.restoreBackup(manager.previewBackup(from: withoutModel, current: AppSettings())).get()
+    precondition(text(ice) == withLines, text(ice) ?? "")
+    print("长句增强 with 雾凇: its lines and table in 雾凇's file, off, switching, 万象 removed, 恢复默认 and backups passed")
   }
 
   // 拼音方式 and 繁体字: one setting each for both 词库, written to 万象's and 雾凇's files, full

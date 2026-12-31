@@ -630,8 +630,14 @@ final class RimeConfigManager: Sendable {
         edits.append(("switches/@3/reset", (resetAllSchemes || snap.emojiEnabled) ? "1" : "0"))
       }
       edits += traditionalEdit(values, key: TraditionalCharacters.iceKey)
+      var patched = try RimePatchText.applying(edits, to: iceText)
+      if resetAllSchemes {
+        // 长句增强's patch stays while its model's files are here, as in 万象's file.
+        let model = LanguageModel.available && !LanguageModel.installed(at: rimeDir).isEmpty
+        if let text = try? PinyinScheme.ice.configuringLanguageModel(in: patched, installed: model) { patched = text }
+      }
       if !edits.isEmpty || (iceTarget && hasIceCustom) {
-        result[iceCustomURL] = Data(try RimePatchText.applying(edits, to: iceText).utf8)
+        result[iceCustomURL] = Data(patched.utf8)
       }
     }
 

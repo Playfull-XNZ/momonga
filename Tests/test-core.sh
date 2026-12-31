@@ -79,6 +79,11 @@ if grep -rnE '"[^"]*(语法模型|Better Long Sentences|Grammar Model|Grammar mo
   echo "Call it 长句增强 / Long Sentence Boost, and remove it only in 输入 › 高级" >&2
   exit 1
 fi
+# V2.1-ICE-4: 长句增强 is one setting for both 词库, so its row turns it on for the 词库 in use.
+if grep -n 'includeGrammar: true' Momonga/Sources/UI/Pages/InputMethodPage.swift | grep -v 'updater\.boostScheme'; then
+  echo "长句增强's row turns it on for the 词库 in use (updater.boostScheme), never by choosing one" >&2
+  exit 1
+fi
 # V2-W18-5: 联想建议 ranks with a grammar, which 长句增强 no longer has, so 输入 › 高级 doesn't show it.
 if grep -nE '"[^"]*(联想建议|Predictive Suggestions)' Momonga/Sources/UI/Pages/InputMethodPage.swift; then
   echo "联想建议 needs a grammar, and 长句增强 has none" >&2

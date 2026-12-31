@@ -26,6 +26,7 @@ enum UIProperties {
     await microphoneNotifications()
     await diagnosticFeedback()
     await languageSwitch()
+    await iceBoostSection()
     await keyLinks()
     renderedControls()
     sidebarLabels()
@@ -711,6 +712,149 @@ enum UIProperties {
         let stale = switched[language]!.intersection(old)
         precondition(stale.isEmpty, "\(page) kept \(stale.sorted()) after switching to \(language.rawValue)")
       }
+    }
+  }
+
+  /// V2.1-ICE-4: 长句增强 is one setting for both 词库. With 雾凇 in use, 输入 › 高级 has 雾凇's section
+  /// with 长句增强's row, off (with what it downloads) and on, in Chinese and English, light and dark,
+  /// with the texts 万象's row has and none of 万象's own rows. With 万象 its row is where it was,
+  /// and the built-in pinyin has none.
+  @MainActor private static func iceBoostSection() async {
+    print("UI: 长句增强 with 雾凇")
+    let saved = L10n.shared.isEnglish ? AppLanguage.en : .zhHans
+    let keychain = KeychainStore.testRead, install = RimeConfigManager.testInstallState
+    let microphone = AudioRecorder.testAuthorization, microphones = AudioRecorder.testInputDevices
+    let locales = AppleSpeechModelManager.testLocales
+    KeychainStore.testRead = { _ in .notFound }
+    RimeConfigManager.testInstallState = .ready
+    AudioRecorder.testAuthorization = .authorized
+    AudioRecorder.testInputDevices = []
+    AppleSpeechModelManager.testLocales = (installed: ["zh_cn"], supported: ["zh_cn", "en_us"])
+    let enhanced = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+    _ = NSApp.perform(enhanced, with: NSNumber(value: true), with: "AXEnhancedUserInterface" as NSString)
+    let fm = FileManager.default
+    // The shared manager's Rime folder, in this test's home: the 词库 in use as the input method
+    // deployed it, its files as stand-ins, the model's files of their sizes.
+    let rime = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Rime", isDirectory: true)
+    let wanxiangFiles = ["wanxiang.schema.yaml", "wanxiang.dict.yaml"] + WanxiangInstall.tables.map { "dicts/" + $0 }
+    var written: [String] = []
+    func write(_ path: String, _ text: String) {
+      let url = rime.appendingPathComponent(path)
+      try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      precondition(fm.createFile(atPath: url.path, contents: Data(text.utf8)))
+      if !written.contains(path) { written.append(path) }
+    }
+    func deploy(_ scheme: PinyinScheme?) {
+      for id in ["wanxiang", "momonga_ice"] { try? fm.removeItem(at: rime.appendingPathComponent("build/\(id).schema.yaml")) }
+      if let scheme {
+        write("build/default.yaml", "schema_list:\n  - schema: \(scheme.id)\n")
+        write("build/\(scheme.id).schema.yaml", "schema:\n  schema_id: \(scheme.id)\n")
+      } else {
+        write("build/default.yaml", "schema_list:\n  - schema: luna_pinyin_simp\n")
+      }
+      WanxiangUpdateManager.shared.refreshLocalInfo()
+      precondition(WanxiangUpdateManager.shared.activeScheme == scheme)
+    }
+    func model(_ on: Bool) throws {
+      try? fm.removeItem(at: rime.appendingPathComponent(LanguageModel.folder, isDirectory: true))
+      if on {
+        for file in LanguageModel.neuralEngineFiles {
+          let url = rime.appendingPathComponent(file.path)
+          try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+          precondition(fm.createFile(atPath: url.path, contents: nil))
+          let handle = try FileHandle(forWritingTo: url)
+          try handle.truncate(atOffset: UInt64(file.size))
+          try handle.close()
+        }
+        try Data("running neural-engine\n".utf8).write(to: rime.appendingPathComponent(LanguageModel.statusPath))
+      }
+      WanxiangUpdateManager.shared.refreshLanguageModel()
+    }
+    defer {
+      for path in written { try? fm.removeItem(at: rime.appendingPathComponent(path)) }
+      for dir in ["build", "dicts", "momonga_ice/cn_dicts", "momonga_ice/en_dicts", "momonga_ice", "opencc", LanguageModel.folder] {
+        _ = rmdir(rime.appendingPathComponent(dir).path)
+      }
+      try? fm.removeItem(at: rime.appendingPathComponent(LanguageModel.folder, isDirectory: true))
+      WanxiangUpdateManager.shared.refreshLocalInfo()
+      WanxiangUpdateManager.shared.refreshLanguageModel()
+      _ = NSApp.perform(enhanced, with: NSNumber(value: false), with: "AXEnhancedUserInterface" as NSString)
+      KeychainStore.testRead = keychain
+      RimeConfigManager.testInstallState = install
+      AudioRecorder.testAuthorization = microphone
+      AudioRecorder.testInputDevices = microphones
+      AppleSpeechModelManager.testLocales = locales
+      L10n.shared.apply(preference: saved)
+    }
+    for path in IcePinyin.ownedPaths + ["personal.dict.yaml"] { write(path, "# stand-in\n") }
+    for path in wanxiangFiles { write(path, "---\nname: stand-in\n...\n") }
+    let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: home) }
+    let coordinator = DictationCoordinator(testRimeConfig: RimeConfigManager(home: home, request: {
+      preconditionFailure("Showing 输入 never deploys")
+    }))
+    coordinator.settings.hasCompletedOnboarding = true
+    coordinator.micAuthStatus = .authorized
+
+    func strings(_ element: Any, depth: Int = 0) -> Set<String> {
+      guard depth < 80, let node = element as? NSObject else { return [] }
+      func call(_ name: String) -> Any? {
+        let selector = NSSelectorFromString(name)
+        return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+      }
+      var found = Set(["accessibilityLabel", "accessibilityTitle", "accessibilityValue"]
+        .compactMap { call($0) as? String }.filter { !$0.isEmpty })
+      for child in call("accessibilityChildren") as? [Any] ?? [] { found.formUnion(strings(child, depth: depth + 1)) }
+      return found
+    }
+    // 输入 with every section open, in a window tall enough for all of it.
+    func shown(dark: Bool) async -> Set<String> {
+      let nav = NavigationModel()
+      nav.selection = .input
+      let root = StudioRootView(coordinator: coordinator, nav: nav)
+        .environment(\.expandAllSections, true)
+        .environment(\._accessibilityReduceMotion, true)
+        .defaultAppStorage(TestDefaults.standard)
+      let size = NSSize(width: 980, height: 4000)
+      let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                            backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      let host = NSHostingView(rootView: root)
+      host.sizingOptions = []
+      host.frame = NSRect(origin: .zero, size: size)
+      window.contentView = host
+      host.layoutSubtreeIfNeeded()
+      try? await Task.sleep(for: .milliseconds(250))
+      host.layoutSubtreeIfNeeded()
+      let texts = strings(host)
+      window.contentView = nil
+      window.close()
+      return texts
+    }
+    do {
+      for scheme: PinyinScheme? in [.ice, .wanxiang, nil] {
+        deploy(scheme)
+        for on in [false, true] {
+          try model(on)
+          for language in [AppLanguage.zhHans, .en] {
+            L10n.shared.apply(preference: language)
+            let updater = WanxiangUpdateManager.shared
+            let title = InputMethodPage.boostTitle(available: LanguageModel.available, wanted: updater.wantedForm, on: updater.boostOn)
+            let rows = [L("长句增强", "Long Sentence Boost"), title]
+            let wanxiangRows = [L("上下文调序", "Context-Aware Order"), L("` 输入间隔号", "` Types a Middle Dot (·)")]
+            for dark in [false, true] {
+              let texts = await shown(dark: dark)
+              let label = "\(scheme?.id ?? "built-in") \(on ? "on" : "off") \(language.rawValue) \(dark ? "dark" : "light")"
+              precondition(rows.allSatisfy(texts.contains) == (scheme != nil), "\(label): \(texts.sorted())")
+              precondition(wanxiangRows.allSatisfy(texts.contains) == (scheme == .wanxiang), "\(label): \(texts.sorted())")
+              if !on && LanguageModel.available { precondition(title.contains("MB"), title) }
+            }
+          }
+        }
+      }
+    } catch {
+      preconditionFailure("Model stand-ins: \(error)")
     }
   }
 
@@ -1919,11 +2063,19 @@ enum UIProperties {
       precondition((notice.button == nil) == (notice == .intel))
       if case .intel = notice {} else { precondition(notice.text.contains(notice == .cpuInstead(bytes: gguf) ? "116 MB" : "132 MB")) }
     }
-    for scheme in PinyinScheme.allCases {
-      for grammar in [false, true] {
-        let message = GeneralPage.uninstallMessage(scheme, grammar: grammar)
-        precondition(message.contains(scheme.title))
-        precondition(message.contains(L("长句增强", "Long Sentence Boost")) == (scheme == .wanxiang && grammar))
+    // V2.1-ICE-2: removing a 词库 leaves 长句增强, the other 词库's too, so the alert says what it said
+    // without it, word for word, in either language.
+    let english = L10n.shared.isEnglish
+    defer { L10n.shared.apply(preference: english ? .en : .zhHans) }
+    for language in [AppLanguage.zhHans, .en] {
+      L10n.shared.apply(preference: language)
+      for scheme in PinyinScheme.allCases {
+        let message = GeneralPage.uninstallMessage(scheme)
+        let expected = language == .en
+          ? "Removes \(scheme.title) and its dictionaries. The dictionary you use, your personal dictionary and word rankings stay."
+          : "将移除\(scheme.title)和它的词库。正在使用的词库、个人词典和选词习惯会保留。"
+        precondition(message == expected, message)
+        precondition(!message.contains(language == .en ? "Long Sentence Boost" : "长句增强"), message)
       }
     }
   }

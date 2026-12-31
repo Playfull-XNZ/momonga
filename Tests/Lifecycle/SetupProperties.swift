@@ -719,7 +719,60 @@ enum SetupProperties {
       precondition(Set(offline.kept) == (LanguageModel.available ? [cancel ? "gpt2.gguf" : "gpt2-ane-v1.zip"] : []), "\(offline.kept)")
     }
     try await boostAfterUpdate(home)
+    try await iceBoost(home)
     print("Setup: cancellation failures visible, grammar retry independent of the scheme")
+  }
+
+  /// V2.1-ICE-3: 长句增强 is one setting for both 词库. Turned on with 雾凇 chosen, its model downloads
+  /// after 雾凇 is in, and 雾凇 stays in use; the CPU's form, asked for on 雾凇, doesn't switch to
+  /// 万象; the model's update (damaged files) is in the update list with 雾凇 in use.
+  private static func iceBoost(_ home: URL) async throws {
+    let fm = FileManager.default
+    let root = home.appendingPathComponent("ice-boost")
+    let offline = WanxiangUpdateManager.OfflineUpdates()
+    offline.startsWithWanxiang = false
+    offline.neuralEngine = true
+    let manager = WanxiangUpdateManager(root: root, offline: offline)
+    await manager.useScheme(.ice, includeGrammar: true)?.value
+    precondition(manager.activeScheme == .ice && manager.boostScheme == .ice && manager.pendingScheme == nil)
+    precondition(!manager.pendingGrammar && !manager.wanxiangInstalled)
+    precondition(offline.kept == (LanguageModel.available ? ["gpt2-ane-v1.zip"] : []), "\(offline.kept)")
+    // Damaged files: the update is listed, and the row's download stays with 雾凇.
+    guard LanguageModel.available else { return }
+    for file in LanguageModel.neuralEngineFiles {
+      let url = root.appendingPathComponent(file.path)
+      try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      precondition(fm.createFile(atPath: url.path, contents: nil))
+      let handle = try FileHandle(forWritingTo: url)
+      try handle.truncate(atOffset: UInt64(file.size))
+      try handle.close()
+    }
+    try Data("failed neural-engine damaged\n".utf8).write(to: root.appendingPathComponent(LanguageModel.statusPath))
+    manager.refreshLanguageModel()
+    precondition(manager.modelUpdate == .neuralEngine && manager.availableUpdateKinds.contains(.wanxiangGrammar))
+    precondition(!manager.availableUpdateKinds.contains(.wanxiangSchema) && !manager.availableUpdateKinds.contains(.wanxiangDicts))
+    try Data("failed neural-engine unsupported\nno Neural Engine in Core ML's devices\n".utf8)
+      .write(to: root.appendingPathComponent(LanguageModel.statusPath))
+    manager.refreshLanguageModel()
+    precondition(manager.neuralEngineUnsupported)
+    offline.kept = []
+    await manager.useCPUModel()?.value
+    precondition(manager.activeScheme == .ice && !manager.wanxiangInstalled && offline.kept == ["gpt2.gguf"], "\(offline.kept)")
+    manager.forgetBoost()
+    // V2.1-ICE-2: removing 万象 leaves 长句增强 as it was: waiting for its model,
+    // what was downloaded of it, and the choice of the CPU's form, also for the app's next start.
+    let removed = home.appendingPathComponent("ice-boost-removed")
+    let part = removed.appendingPathComponent("GrammarDownloads/gpt2.gguf")
+    try fm.createDirectory(at: part.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("part".utf8).write(to: part)
+    try Data(#"{"boostWanted": true, "cpuModel": true}"#.utf8).write(to: removed.appendingPathComponent("meta.json"))
+    let remover = WanxiangUpdateManager(root: removed, offline: WanxiangUpdateManager.OfflineUpdates())
+    precondition(remover.boostWanted && remover.cpuChosen)
+    remover.forgetRemoved(.wanxiang)
+    let reopened = WanxiangUpdateManager(root: removed, offline: WanxiangUpdateManager.OfflineUpdates())
+    precondition(remover.boostWanted && remover.cpuChosen)
+    precondition(reopened.boostWanted && reopened.cpuChosen && fm.fileExists(atPath: part.path))
+    print("长句增强 with 雾凇: turned on after 雾凇, its update listed, the CPU's form without switching, kept when 万象 goes")
   }
   /// From 2.0: the grammar Momonga installed goes at the first start, off in 万象's patch first, and
   /// 长句增强 stays on asking for the model this Mac wants, in its row and the update list, without

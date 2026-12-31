@@ -306,6 +306,11 @@ extension RimeConfigManager {
               // A backup from before Momonga's filter lists it; `commit` writes the filter with it.
               reconciled = (try? RimeDefaults.listingFilter(in: reconciled)) ?? reconciled
               files[self.rimeDir.appendingPathComponent(name)] = Data(reconciled.utf8)
+            } else if name == PinyinScheme.ice.customFile, let raw = try? String(contentsOf: src, encoding: .utf8) {
+              // 长句增强's patch follows the model's files on this Mac, as in 万象's file.
+              let hasModel = LanguageModel.available && !LanguageModel.installed(at: self.rimeDir).isEmpty
+              let reconciled = (try? PinyinScheme.ice.configuringLanguageModel(in: raw, installed: hasModel)) ?? raw
+              files[self.rimeDir.appendingPathComponent(name)] = Data(reconciled.utf8)
             } else if name == "luna_pinyin_simp.custom.yaml", let raw = try? String(contentsOf: src, encoding: .utf8) {
               files[self.rimeDir.appendingPathComponent(name)] = Data(((try? RimeDefaults.listingFilter(in: raw)) ?? raw).utf8)
             } else {

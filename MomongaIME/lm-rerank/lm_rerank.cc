@@ -25,8 +25,9 @@
 //     adds. librime itself keeps one sentence: more in the menu would hide words with the same text
 //     and take its four places for guesses (拼音容错).
 //   - Then the model writes a sentence of its own over the syllables of librime's sentence (after
-//     Nova's nova_lm_filter): at each syllable it tries every character with that reading in 万象's
-//     character table (dicts/zi.dict.yaml; readings under 0.5% of a character's use left out), and
+//     Nova's nova_lm_filter): at each syllable it tries every character with that reading in the
+//     scheme's character table (万象's dicts/zi.dict.yaml, or lm_rerank/characters: 雾凇's 8105;
+//     readings under 0.5% of a character's use left out), and
 //     keeps the 20 best (8 on the CPU) by log p + 0.5 * ln P(reading | character). The best of the
 //     last ones takes the chosen sentence's place when it beats that one's log p by more than 1. It
 //     competes only when it covers every syllable, and it isn't written when librime's sentence is a
@@ -118,8 +119,10 @@
 // conversion undone; an emoji stays) starts every sentence, so a pick needs no new context.
 //
 // Schema options: lm_rerank/model, the gguf, next to which Core ML's form goes too (relative paths
-// are in the user folder; default lm_rerank/gpt2.gguf); lm_rerank/sentences, how many the second
-// translator makes (default 5; 0: no second translator); and lm_rerank/report, which puts what the
+// are in the user folder; default lm_rerank/gpt2.gguf); lm_rerank/characters, the character table
+// (relative paths are in the user folder too; default 万象's dicts/zi.dict.yaml, 雾凇 names its 8105);
+// lm_rerank/sentences, how many the second translator makes (default 5; 0: no second translator);
+// and lm_rerank/report, which puts what the
 // filter did for the last key into the property lm_rerank: "ms=<time> items=<sentences>
 // done=<scored> moved=<1 when the model put another sentence first> … learned=<the person's words
 // in librime's sentence> beam=<the written sentence: off, time (behind), full (the tree had to
@@ -240,7 +243,7 @@ constexpr size_t kAneBeamWidth = 20;
 constexpr double kReadingWeight = 0.5;
 constexpr double kBeamMargin = 1.0;
 constexpr double kRareShare = 0.005;
-constexpr char kCharacterTable[] = "dicts/zi.dict.yaml";
+constexpr char kCharacterTable[] = "dicts/zi.dict.yaml";  // 万象's; lm_rerank/characters names another
 constexpr char kTermsFile[] = "personal.dict.yaml";  // the 个人词典
 constexpr size_t kTermsBytes = 1 << 20;               // of it read at most
 // nova-model release v1, gpt2.gguf.
@@ -417,7 +420,7 @@ struct Model {
   std::unordered_map<char32_t, int> vocab;
   int cls = -1, unk = -1;
   // Syllable without tones -> its characters in the table's order (by code point). Empty without
-  // 万象's character table: then the model only picks.
+  // the character table: then the model only picks.
   std::unordered_map<string, vector<Reading>> readings;
   // By the backend: the tree's size (LM_RERANK_CELLS for tests; at most what the backend holds), the
   // most nodes of a call and the written sentence's width.
@@ -597,7 +600,8 @@ static void write_status(const string& dir, const string& status, const string& 
   if (!ok || rename(temporary.c_str(), (dir + "/status").c_str()) != 0) unlink(temporary.c_str());
 }
 
-// 万象's character table: for every character, each reading as the keys type it and its share of the
+// The character table (万象's, or the one lm_rerank/characters names: 雾凇's 8105 has the same
+// columns): for every character, each reading as the keys type it and its share of the
 // character's weight over all its readings (a weight of 0 counts as 1), as G1's readings.py (after
 // Nova's rare_readings.py) wrote the table the written sentence was measured with, shares rounded to
 // six digits like there. Kept: Han characters the model knows, readings with a share of 0.5% or more.
@@ -934,10 +938,11 @@ class LmRerankFilter : public rime::Filter {
  public:
   explicit LmRerankFilter(const rime::Ticket& ticket) : Filter(ticket) {
     if (name_space_ == "filter") name_space_ = "lm_rerank";
-    string model = "lm_rerank/gpt2.gguf";
+    string model = "lm_rerank/gpt2.gguf", characters = kCharacterTable;
     int sentences = kSentences;
     if (auto* config = engine_->schema() ? engine_->schema()->config() : nullptr) {
       config->GetString(name_space_ + "/model", &model);
+      config->GetString(name_space_ + "/characters", &characters);
       config->GetInt(name_space_ + "/sentences", &sentences);
       config->GetBool(name_space_ + "/report", &report_);
       if (sentences > 0) {
@@ -964,7 +969,8 @@ class LmRerankFilter : public rime::Filter {
     auto user = rime::Service::instance().deployer().user_data_dir;
     if (!model.empty() && model[0] != '/') model = (user / model).string();
     path_ = model;
-    table_ = (user / kCharacterTable).string();
+    if (characters.empty()) characters = kCharacterTable;
+    table_ = characters[0] == '/' ? characters : (user / characters).string();
     terms_ = personal_terms((user / kTermsFile).string());
     sync_ = getenv("LM_RERANK_SYNC") != nullptr;
     if (const char* e = getenv("LM_RERANK_BUDGET_MS")) budget_ms_ = atof(e);

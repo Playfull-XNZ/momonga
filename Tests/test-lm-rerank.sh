@@ -494,6 +494,28 @@ unwritten="$(LM_RERANK_BUDGET_MS=100000 probe unwritten jintiantianqihenhao)"
 expect "Without the table" "$(menu "$unwritten" jintiantianqihenhao)" "$first_today"
 [[ "$(report "$unwritten" jintiantianqihenhao)" == *" unscored" ]] || { echo "Written without the table" >&2; exit 1; }
 echo "Written: 今天天气很好 before 金田田七很好; nothing where librime's is better, without characters or without the table"
+# V2.1-ICE-5: lm_rerank/characters names another table, as 雾凇's patch names its 8105.dict.yaml: in
+# the Rime folder or by its full path, the same table writes the same sentence, and a name with no
+# file writes nothing, though 万象's is there.
+written named
+mkdir -p "$work/named/user/momonga_ice/cn_dicts"
+mv "$work/named/user/dicts/zi.dict.yaml" "$work/named/user/momonga_ice/cn_dicts/8105.dict.yaml"
+echo '  lm_rerank/characters: momonga_ice/cn_dicts/8105.dict.yaml' >> "$work/named/user/lmtest.custom.yaml"
+written named-full
+mv "$work/named-full/user/dicts/zi.dict.yaml" "$work/named-full/table.yaml"
+echo "  lm_rerank/characters: $work/named-full/table.yaml" >> "$work/named-full/user/lmtest.custom.yaml"
+written named-missing
+echo '  lm_rerank/characters: momonga_ice/cn_dicts/8105.dict.yaml' >> "$work/named-missing/user/lmtest.custom.yaml"
+for name in named named-full; do
+  named="$(LM_RERANK_BUDGET_MS=100000 probe "$name" jintiantianqihenhao)"
+  expect "Written from $name" "$(menu "$named" jintiantianqihenhao)" "今天天气很好 $first_today"
+  [[ "$(report "$named" jintiantianqihenhao)" == *" beam=won "* ]] ||
+    { echo "Not written from $name: $(report "$named" jintiantianqihenhao)" >&2; exit 1; }
+done
+named="$(LM_RERANK_BUDGET_MS=100000 probe named-missing jintiantianqihenhao)"
+expect "Named table missing" "$(menu "$named" jintiantianqihenhao)" "$first_today"
+[[ "$(report "$named" jintiantianqihenhao)" == *" unscored" ]] || { echo "Written without the named table" >&2; exit 1; }
+echo "Named table: the same sentence from it in the Rime folder or by its full path, none when it is missing"
 # V2-N3-21: a written sentence with the text of a candidate already above librime's, here the
 # person's own phrase, moves nothing. It went in front of librime's too, and the menu had the text twice.
 written written-phrase

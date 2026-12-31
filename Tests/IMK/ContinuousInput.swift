@@ -61,6 +61,8 @@ extension SquirrelInputController {
 
 extension SquirrelInputController {
   @MainActor static func continuousInput(_ panel: SquirrelPanel, scheme: String) {
+    // 雾凇, without 长句增强 or with it (V2.1-ICE-8).
+    let ice = scheme == "momonga_ice" || scheme == "ice-with-model"
     let field = IMKTextInput()
     field.rect = NSRect(x: 150, y: 390, width: 1, height: 18)
     let c = make(field)
@@ -115,12 +117,12 @@ extension SquirrelInputController {
         if delay > 0 { RunLoop.main.run(until: Date().addingTimeInterval(delay)) }
         let band = prefix.count < 16 ? "1-16" : prefix.count < 64 ? "17-64" : "65+"
         key(String(letter), event: (delay > 0 ? "paced." : "burst.") + band)
-        precondition(c.schemaId == (scheme == "momonga_ice" ? "momonga_ice" : "wanxiang"))
+        precondition(c.schemaId == (ice ? "momonga_ice" : "wanxiang"))
         if raw() == prefix {
           print("Limit: \(scheme), \(parts) syllables, \(prefix.count) letters, \(c.preedit)")
           // The pinned Wanxiang Lua processor counts candidate segments, not typed syllables.
           let segments = c.preedit.components(separatedBy: "〔").first!.split { $0 == " " || $0 == "'" }
-          precondition(scheme != "momonga_ice" && parts >= 38 && segments.count == 40)
+          precondition(!ice && parts >= 38 && segments.count == 40)
           precondition(c.preedit.contains("已超最大输入长度") && segments.joined() == prefix)
           check(prefix)
           key("\u{1b}", kVK_Escape, event: "cancel")
@@ -264,7 +266,7 @@ extension SquirrelInputController {
     clientResults.append([field.marks, field.inserts])
     sharedRimeAPI.set_option(c.session, "ascii_mode", false)
     select("shijie", "世界")
-    if scheme == "momonga_ice" {
+    if ice {
       select("compu", "computer", number: 3)
       select("iPhone", "iPhone")
       select("email", "email")
@@ -329,7 +331,7 @@ extension SquirrelInputController {
       committed(expected)
     }
     var keyCases = 0
-    if scheme == "momonga_ice" {
+    if ice {
       begin("v1")
       let third = c.gridRows.first?.items.dropFirst(2).first?.text
       print("Rime keys: \(scheme) v1 → \(raw()) \(c.gridRows.first?.items.prefix(3).map(\.text) ?? [])")
@@ -386,7 +388,7 @@ extension SquirrelInputController {
 
     print("AppKit client: \(scheme) \(editor.string)")
     c.deactivateServer(field)
-    let extraIceCases = scheme == "momonga_ice" ? 11 : 0
+    let extraIceCases = ice ? 11 : 0
     precondition(clientResults.count == 14 + 9 * CandidateAppearance.Glass.allCases.count + extraIceCases + keyCases)
     for suffix in [".x", ".u", ".commit", ".commit.insert"] {
       let group = samples.filter { $0.key.hasSuffix(suffix) }.flatMap(\.value)
@@ -404,11 +406,14 @@ extension SquirrelInputController {
     }
     measureTypingRecord(panel, scheme: scheme)
     measureTextBeforeCursor(panel, scheme: scheme)
-    if scheme != "momonga_ice" { checkTraditionalContext(panel) }
+    checkTraditionalContext(panel, schema: ice ? "momonga_ice" : "wanxiang")
     if scheme == "base" { checkSimplifiedDictionary() }
-    if scheme == "with-model", FileManager.default.fileExists(atPath: SquirrelApp.userDir.appendingPathComponent("lm_rerank/gpt2.gguf").path) {
-      checkLanguageModelContext(panel)
-      checkLanguageModelTime(panel)
+    if ["with-model", "ice-with-model"].contains(scheme),
+       FileManager.default.fileExists(atPath: SquirrelApp.userDir.appendingPathComponent("lm_rerank/gpt2.gguf").path) {
+      // 雾凇 has 今天天气很好 as one word: a sentence there instead.
+      let letters = ice ? "tamenzaigongsijiaban" : "jintiantianqihenhao"
+      checkLanguageModelContext(panel, letters: letters)
+      checkLanguageModelTime(panel, letters: letters)
     }
   }
 }

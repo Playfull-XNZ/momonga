@@ -326,6 +326,13 @@ struct InputMethodPage: View {
         }
         .disabled(settingsLocked)
       }
+    } else if updater.activeScheme == .ice {
+      FormSection(L("雾凇", "Wusong")) {
+        Card {
+          grammarRow
+        }
+        .disabled(settingsLocked)
+      }
     }
 
     VStack(alignment: .leading, spacing: 10) {
@@ -362,7 +369,8 @@ struct InputMethodPage: View {
     }
   }
 
-  /// 长句增强, 万象's language model: on while its files are here, while it waits for the model an
+  /// 长句增强, a language model for the 词库 in use, one setting for 万象 and 雾凇 (the row is in the
+  /// section of the one in use): on while its files are here, while it waits for the model an
   /// update needs, and while it downloads. Off cancels a download that waits (while one runs, every
   /// setting is locked), or removes the files after asking. This is the only place it is removed, like the local dictation model in its own row;
   /// 管理组件 on 通用 lists only the unused 词库. Where it isn't available it stays off and says why.
@@ -478,7 +486,7 @@ struct InputMethodPage: View {
     grammarError = nil
     switch notice {
     case .intel: break
-    case .newModel, .damaged: updater.useScheme(.wanxiang, includeGrammar: true)
+    case .newModel, .damaged: updater.useScheme(updater.boostScheme, includeGrammar: true)
     case .cpuInstead: updater.useCPUModel()
     }
   }
@@ -486,9 +494,9 @@ struct InputMethodPage: View {
   private func setGrammar(_ on: Bool) {
     grammarError = nil
     if on {
-      updater.useScheme(.wanxiang, includeGrammar: true)
-    } else if updater.pendingScheme == .wanxiang {
-      updater.cancelSetup(.wanxiang)
+      updater.useScheme(updater.boostScheme, includeGrammar: true)
+    } else if let pending = updater.pendingScheme, pending == updater.boostScheme {
+      updater.cancelSetup(pending)
     } else if updater.pendingGrammar {
       updater.cancelPendingGrammar()
       // Only waiting for a model: off is off.

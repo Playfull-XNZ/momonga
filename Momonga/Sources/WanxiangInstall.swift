@@ -255,10 +255,11 @@ struct WanxiangInstall: Sendable {
       }
       try edit("default.custom.yaml", transform: selection.selecting)
     }
-    if hasSchema || modelForm != nil || selection == .wanxiang {
-      // The grammar stays off. The model's patch goes with its files: those this batch brings, or
-      // a form already in place.
-      let model = LanguageModel.available && (modelForm != nil || !LanguageModel.installed(at: root).isEmpty)
+    // The grammar stays off. 长句增强's patch goes with the model's files: those this batch brings, or a
+    // form already in place. It is one setting for both 词库, each with its lines in its own file.
+    let model = LanguageModel.available && (modelForm != nil || !LanguageModel.installed(at: root).isEmpty)
+    // A model batch writes 万象's file only where 万象 is: with 雾凇 alone there is none.
+    if hasSchema || selection == .wanxiang || (modelForm != nil && exists("wanxiang.schema.yaml")) {
       let schemaURL = root.appendingPathComponent("wanxiang.schema.yaml")
       let schema = (try? String(contentsOf: entries["wanxiang.schema.yaml"] ?? schemaURL, encoding: .utf8)) ?? ""
       let algebraURL = root.appendingPathComponent(WanxiangAlgebra.fileName)
@@ -273,6 +274,9 @@ struct WanxiangInstall: Sendable {
         // Spelling rules follow the release's own, which can move them, and keep the choices made.
         return try PinyinSpelling.recomposingWanxiang(text, algebra: algebra)
       }
+    }
+    if exists(PinyinScheme.ice.id + ".schema.yaml") && (installingIce || selection == .ice || modelForm != nil) {
+      try edit(PinyinScheme.ice.customFile) { try PinyinScheme.ice.configuringLanguageModel(in: $0, installed: model) }
     }
     // A file that lists Momonga's filter goes with the filter, or librime-lua empties every menu.
     let listing = ["wanxiang.custom.yaml", "momonga_ice.schema.yaml"].contains { path in
@@ -357,18 +361,24 @@ struct WanxiangInstall: Sendable {
     }
   }
 
-  /// Turns 长句增强 off: takes its lines out of `wanxiang.custom.yaml` first, so a YAML error never
-  /// leaves a patch without its files, then removes both forms of the language model, the
-  /// plugin's status, and 2.0's grammar when Momonga installed it (`grammar`). Nothing else.
+  /// Turns 长句增强 off: takes its lines out of `wanxiang.custom.yaml` and `momonga_ice.custom.yaml`
+  /// first, so a YAML error never leaves a patch without its files, then removes both forms of the
+  /// language model, the plugin's status, and 2.0's grammar when Momonga installed it (`grammar`).
+  /// Nothing else.
   static func removeBoost(at root: URL, grammar: Bool = false) throws {
     try RimeDirectoryLock.withLock(at: root) {
+      let fm = FileManager.default
       let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
       try ensureRegularOrMissing(customURL)
-      if FileManager.default.fileExists(atPath: customURL.path)
-          || FileManager.default.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
-        try patchCustom(at: root) {
+      if fm.fileExists(atPath: customURL.path) || fm.fileExists(atPath: root.appendingPathComponent("wanxiang.schema.yaml").path) {
+        try patchCustom("wanxiang.custom.yaml", at: root) {
           try PinyinScheme.configuringLanguageModel(in: PinyinScheme.configuringGrammar(in: $0, installed: false), installed: false)
         }
+      }
+      let iceCustom = root.appendingPathComponent(PinyinScheme.ice.customFile)
+      if fm.fileExists(atPath: iceCustom.path) {
+        try ensureRegularOrMissing(iceCustom)
+        try patchCustom(PinyinScheme.ice.customFile, at: root) { try PinyinScheme.ice.configuringLanguageModel(in: $0, installed: false) }
       }
       try removeModel(except: nil, at: root)
       if grammar { try unlinkRegular(grammarName, in: root) }
@@ -382,7 +392,7 @@ struct WanxiangInstall: Sendable {
       let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
       try ensureRegularOrMissing(customURL)
       if FileManager.default.fileExists(atPath: customURL.path) {
-        try patchCustom(at: root) { try PinyinScheme.configuringGrammar(in: $0, installed: false) }
+        try patchCustom("wanxiang.custom.yaml", at: root) { try PinyinScheme.configuringGrammar(in: $0, installed: false) }
       }
       try unlinkRegular(grammarName, in: root)
     }
@@ -441,11 +451,11 @@ struct WanxiangInstall: Sendable {
     if unlink(url.path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
   }
 
-  /// Rewrites `wanxiang.custom.yaml` when `transform` changes it, newer than before by librime's
+  /// Rewrites a 词库's file (`name`) when `transform` changes it, newer than before by librime's
   /// one-second clock.
-  private static func patchCustom(at root: URL, _ transform: (String) throws -> String) throws {
+  private static func patchCustom(_ name: String, at root: URL, _ transform: (String) throws -> String) throws {
     let fm = FileManager.default
-    let customURL = root.appendingPathComponent("wanxiang.custom.yaml")
+    let customURL = root.appendingPathComponent(name)
     let existed = fm.fileExists(atPath: customURL.path)
     let before = existed ? try String(contentsOf: customURL, encoding: .utf8) : ""
     let after = try transform(before)
@@ -504,9 +514,7 @@ struct WanxiangInstall: Sendable {
         if regularDirectory(root.appendingPathComponent("lua")) { _ = rmdir(root.appendingPathComponent("lua").path) }
       case .wanxiang:
         try removeFilter(unlessListedIn: ["momonga_ice.schema.yaml", "luna_pinyin_simp.custom.yaml"])
-        // 长句增强's language model, either form, and what the plugin said about it.
-        for file in LanguageModel.Form.allCases.flatMap(LanguageModel.files) { try removeFile(file.path) }
-        try removeFile(LanguageModel.statusPath)
+        // 长句增强's language model stays: 雾凇, the 词库 in use, has it too.
         try removeFile(versionFile)
         try removeFile(wordsFile)
         for path in coreFiles { try removeFile(path) }
@@ -530,7 +538,7 @@ struct WanxiangInstall: Sendable {
       // rmdir never removes a file, symlink or nonempty directory. Leave custom files intact.
       let dirs = scheme == .ice
         ? ["momonga_ice/cn_dicts", "momonga_ice/en_dicts", "momonga_ice", "opencc"]
-        : ["dicts", "lua/wanxiang", "lua/data", "lua", "opencc/wanxiang", "opencc"] + modelFolders
+        : ["dicts", "lua/wanxiang", "lua/data", "lua", "opencc/wanxiang", "opencc"]
       for dir in dirs {
         let url = root.appendingPathComponent(dir)
         if regularDirectory(url.deletingLastPathComponent()) { _ = rmdir(url.path) }

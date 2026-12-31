@@ -31,6 +31,10 @@ enum IcePinyin {
 
   static var ownedPaths: [String] { Array(manifest.values) }
 
+  /// The table of single characters and their readings, as upstream ships it. 长句增强's model writes
+  /// sentences from it (`PinyinScheme.languageModelCharacters`).
+  static var characterTable: String { manifest["cn_dicts/8105.dict.yaml"]! }
+
   static func isInstalled(at root: URL) -> Bool {
     (Array(manifest.values) + ["personal.dict.yaml"]).allSatisfy { path in
       guard let values = try? root.appendingPathComponent(path).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }

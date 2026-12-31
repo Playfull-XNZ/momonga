@@ -39,6 +39,16 @@ static int open_session(const char *schema) {
   return 1;
 }
 
+// A candidate's text, with a tab or line break in it written as \t or \n so that each input stays one
+// line of four fields (雾凇 lists a tab for "ta", after "tab").
+static void print_text(const char *text) {
+  for (const char *c = text; *c; ++c) {
+    if (*c == '\t') fputs("\\t", stdout);
+    else if (*c == '\n') fputs("\\n", stdout);
+    else putchar(*c);
+  }
+}
+
 static int show(const char *argument) {
   char input[1024];
   const char *pick = strchr(argument, '#');
@@ -59,7 +69,8 @@ static int show(const char *argument) {
   printf("%s\t", input);
   int picked = pick && isdigit((unsigned char)pick[1]) ? atoi(pick + 1) : -1;
   for (int i = 0; i < context.menu.num_candidates; ++i) {
-    printf("%s%s", i ? " " : "", context.menu.candidates[i].text);
+    if (i) putchar(' ');
+    print_text(context.menu.candidates[i].text);
     if (pick && !strcmp(context.menu.candidates[i].text, pick + 1)) picked = i;
   }
   api->free_context(&context);

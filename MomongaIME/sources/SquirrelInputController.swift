@@ -1009,7 +1009,7 @@ private extension SquirrelInputController {
 
   /// Hand Rime the text before the cursor before the first letter of a composition reaches it,
   /// from the value at hand, never asking the client, with 繁体 in 简体 for the language model
-  /// (SimplifiedText). Only Wanxiang's reranker reads it.
+  /// (SimplifiedText). Only 长句增强's filter reads it, in 万象 and 雾凇.
   func applyTextBeforeCursor() {
     guard let context = TextBeforeCursor.shared, session != 0 else { return }
     let (version, text) = TypingRecorder.timed("context") { context.forModel(for: self) }
@@ -1021,7 +1021,7 @@ private extension SquirrelInputController {
       var buffer = [CChar](repeating: 0, count: 128)
       if rimeAPI.get_current_schema(session, &buffer, buffer.count) { schema = String(cString: buffer) }
     }
-    if schema == "wanxiang" { rimeAPI.set_property(session, "lm_rerank_context", text) }
+    if schema == "wanxiang" || schema == "momonga_ice" { rimeAPI.set_property(session, "lm_rerank_context", text) }
   }
 
   @discardableResult

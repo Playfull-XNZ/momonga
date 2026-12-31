@@ -342,6 +342,9 @@ final class WanxiangUpdateManager: ObservableObject {
       if hasSchemaUpdate { list.append(.wanxiangSchema) }
       if hasDictsUpdate { list.append(.wanxiangDicts) }
       if modelUpdate != nil { list.append(.wanxiangGrammar) }
+    } else if activeScheme == .ice && modelUpdate != nil {
+      // 长句增强 is one setting for both 词库: 雾凇 needs the model's update as much.
+      list.append(.wanxiangGrammar)
     }
     if hasMomongaAppUpdate { list.append(.momongaApp) }
     return list
@@ -744,7 +747,7 @@ final class WanxiangUpdateManager: ObservableObject {
   @discardableResult
   func useScheme(_ scheme: PinyinScheme, includeGrammar: Bool) -> Task<Void, Never>? {
     if let previous = pendingScheme, previous != scheme, !cancelSetup(previous) { return nil }
-    guard storeSetup(PendingSetup(scheme: scheme, grammar: scheme == .wanxiang && includeGrammar)) else { return nil }
+    guard storeSetup(PendingSetup(scheme: scheme, grammar: includeGrammar)) else { return nil }
     return resumeSetup()
   }
 
@@ -807,13 +810,14 @@ final class WanxiangUpdateManager: ObservableObject {
           packageStates[scheme] = nil
           let cache = archiveCache
           Task { for (kind, asset) in files { await cache.remove(kind, asset: asset) } }
-          guard storeSetup(PendingSetup(grammar: pendingGrammar && scheme == .wanxiang && modelToDownload != nil)) else { return }
+          guard storeSetup(PendingSetup(grammar: pendingGrammar && modelToDownload != nil)) else { return }
           didApplySetup()
         }
         if pendingGrammar, pendingScheme == nil {
-          if activeScheme == .wanxiang && modelToDownload != nil {
+          // Either 词库: 长句增强 is one setting for both.
+          if activeScheme != nil && modelToDownload != nil {
             try await waitUntilReady(waitForCheck: true)
-            guard pendingGrammar, pendingScheme == nil, activeScheme == .wanxiang else { return }
+            guard pendingGrammar, pendingScheme == nil, activeScheme != nil else { return }
             if modelToDownload != nil {
               run([.wanxiangGrammar], silent: false)
               await active?.task.value
@@ -977,7 +981,7 @@ final class WanxiangUpdateManager: ObservableObject {
   /// it and it is still there.
   func uninstallGrammar() async {
     let grammar = meta.grammarAssetUpdatedAt != nil
-    await uninstall(requiresDeploy: { $0 == .wanxiang }, remove: { try WanxiangInstall.removeBoost(at: $0, grammar: grammar) }) { deployed in
+    await uninstall(requiresDeploy: { $0 != nil }, remove: { try WanxiangInstall.removeBoost(at: $0, grammar: grammar) }) { deployed in
       meta.grammarAssetUpdatedAt = nil
       forgetBoost()
       try? FileManager.default.removeItem(at: grammarDownloads)
@@ -990,17 +994,7 @@ final class WanxiangUpdateManager: ObservableObject {
 
   func uninstallInactiveScheme(_ scheme: PinyinScheme) async {
     await uninstall(requiresDeploy: { $0 != nil }, remove: { try WanxiangInstall.removeInactiveScheme(scheme, at: $0) }) { deployed in
-      if scheme == .wanxiang {
-        meta.dictAssetUpdatedAt = nil
-        try? FileManager.default.removeItem(at: grammarDownloads)
-        meta.tableDigests = nil
-        forgetBoost()
-        meta.remoteDicts = nil
-        meta.remoteSchema = nil
-        remoteDicts = nil
-        remoteSchema = nil
-        saveMeta()
-      }
+      forgetRemoved(scheme)
       return deployed
         ? L("已卸载\(scheme.title)", "Uninstalled \(scheme.title)")
         : L("已移除\(scheme.title)。请在“设置 › 输入 › 高级”中选择“重新载入输入法”以生效。", "Removed \(scheme.title). Choose Reload Input Method in Settings › Input › Advanced to apply it.")
@@ -1031,6 +1025,20 @@ final class WanxiangUpdateManager: ObservableObject {
     }
   }
 
+  /// What the app knew about a 词库 it removed: 万象's updates. 长句增强 stays as it was, waiting for its
+  /// model or not, with what was downloaded of it: it is one setting for both 词库, and the one in use
+  /// keeps it (`WanxiangInstall.removeInactiveScheme`).
+  func forgetRemoved(_ scheme: PinyinScheme) {
+    guard scheme == .wanxiang else { return }
+    meta.dictAssetUpdatedAt = nil
+    meta.tableDigests = nil
+    meta.remoteDicts = nil
+    meta.remoteSchema = nil
+    remoteDicts = nil
+    remoteSchema = nil
+    saveMeta()
+  }
+
   /// 长句增强 was on only to wait for its model, and the person turned it off. Also forgets the
   /// choice of the CPU's form, so turning it on again tries Core ML's first.
   func forgetBoost() {
@@ -1048,8 +1056,11 @@ final class WanxiangUpdateManager: ObservableObject {
     meta.cpuModel = true
     cpuChosen = true
     saveMeta()
-    return useScheme(.wanxiang, includeGrammar: true)
+    return useScheme(boostScheme, includeGrammar: true)
   }
+
+  /// The 词库 whose row turns 长句增强 on: the one in use. 长句增强 is one setting for both.
+  var boostScheme: PinyinScheme { activeScheme ?? .wanxiang }
 
   /// 2.0's 长句增强 was 万象's grammar for librime's octagram plugin, which this version has neither of.
   /// At its first start the grammar goes off in 万象's patch and its file goes, where Momonga

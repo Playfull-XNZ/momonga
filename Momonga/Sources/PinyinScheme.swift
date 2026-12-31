@@ -131,21 +131,40 @@ enum PinyinScheme: String, CaseIterable, Identifiable, Sendable, Codable {
   /// (`RimeDefaults.filter`) and puts the language model in front of it. Neither line names the other.
   static let languageModelFilter = "engine/filters/@before 00"
 
-  /// 长句增强's language model on 万象, only while a form of the model and the plugin are there. The
+  /// This 词库's own file, where Momonga writes its settings and 长句增强's lines.
+  var customFile: String { id + ".custom.yaml" }
+
+  /// The character table 长句增强's model writes sentences from, where it isn't 万象's, the plugin's
+  /// default: 雾凇's 8105 table as upstream ships it.
+  var languageModelCharacters: String? {
+    switch self {
+    case .wanxiang: return nil
+    case .ice: return IcePinyin.characterTable
+    }
+  }
+
+  /// 长句增强's lines in this 词库's file (`configuringLanguageModel(in:installed:characters:report:)`).
+  func configuringLanguageModel(in source: String, installed: Bool) throws -> String {
+    try Self.configuringLanguageModel(in: source, installed: installed, characters: languageModelCharacters)
+  }
+
+  /// 长句增强's language model on a 词库, only while a form of the model and the plugin are there. The
   /// plugin finds either form next to `lm_rerank/model` (`LanguageModel`). Its filter comes first,
   /// so it sees librime's menu before anything else changes it, and makes the other sentences
   /// itself: librime's menu stays as it is, and so does Squirrel's or an older Momonga's, which read
   /// this file too and skip a filter they don't have. Momonga's own filter comes right after it and
-  /// has the last word: a deleted word stays off first place, capitals stay first. The developer
-  /// edition also turns on the filter's report, which its typing record keeps.
-  static func configuringLanguageModel(in source: String, installed: Bool,
+  /// has the last word: a deleted word stays off first place, capitals stay first. `characters` is
+  /// the character table the model writes sentences from, where it isn't 万象's (`languageModelCharacters`).
+  /// The developer edition also turns on the filter's report, which its typing record keeps.
+  static func configuringLanguageModel(in source: String, installed: Bool, characters: String? = nil,
                                        report: Bool = Edition.current == .developer) throws -> String {
     let wanted = installed
       ? ["'\(languageModelFilter)': lm_rerank_filter", "lm_rerank/model: \(LanguageModel.configPath)"]
+        + (characters.map { ["lm_rerank/characters: \($0)"] } ?? [])
         + (report ? ["lm_rerank/report: true"] : [])
       : []
     // Test builds asked librime itself for the sentences (the translator lines); those go too.
-    let keys: Set = [languageModelFilter, "lm_rerank/model", "lm_rerank/report",
+    let keys: Set = [languageModelFilter, "lm_rerank/model", "lm_rerank/characters", "lm_rerank/report",
                      "translator/max_sentences", "translator/sentence_cutoff_threshold"]
     var patch = try Patch(source)
     let ours = patch.entries.filter { keys.contains(patch.key($0)) }

@@ -517,8 +517,9 @@ extension SquirrelInputController {
 
 extension SquirrelInputController {
   /// With a real scheme: what following the text before the cursor costs per key, that no key asks
-  /// the client anything, and that Wanxiang gets the text before the first letter of each word.
+  /// the client anything, and that Wanxiang and 雾凇 get the text before the first letter of each word.
   @MainActor static func measureTextBeforeCursor(_ panel: SquirrelPanel, scheme: String) {
+    let model = ["with-model", "ice-with-model"].contains(scheme)
     let saved = TextBeforeCursor.shared
     defer { TextBeforeCursor.shared = saved }
     let doc = FakeDocument("今天我们去公园散步，")
@@ -560,7 +561,7 @@ extension SquirrelInputController {
               precondition(c.key(String(letter)))
               keys[on]!.append(DispatchTime.now().uptimeNanoseconds - start)
               inKey = false
-              if i == 0, let before, c.schemaId == "wanxiang" {
+              if i == 0, let before, ["wanxiang", "momonga_ice"].contains(c.schemaId) {
                 precondition(property() == before, "Rime has \(property()) instead of \(before)")
                 handed += 1
               }
@@ -601,10 +602,10 @@ extension SquirrelInputController {
       let m = measure()
       costs.append(m.cost)
       print("Text before cursor \(scheme): per key median on=\(m.on) off=\(m.off) cost=\(m.cost) us (median of 12 pairs), \(reads) client queries between keys")
-      precondition(scheme == "momonga_ice" ? m.handed == 0 && property().isEmpty : m.handed == 60)
-      if scheme == "with-model" { break }
+      precondition(m.handed == 60)
+      if model { break }
     }
-    let over = scheme != "with-model" && costs.filter({ $0 >= limit }).count >= 2
+    let over = !model && costs.filter({ $0 >= limit }).count >= 2
     if over { print("Following the text before the cursor costs \(costs) us per key, limit \(limit) us") }
     precondition(!over)
     precondition(calls == 0, "\(calls) client queries while a key was handled")
@@ -613,8 +614,9 @@ extension SquirrelInputController {
 
   /// With 长句增强's language model, its report on as in the developer edition: the text before the
   /// cursor reaches the model through the input method. The filter reports how many tokens of
-  /// context it read, one for the start alone.
-  @MainActor static func checkLanguageModelContext(_ panel: SquirrelPanel) {
+  /// context it read, one for the start alone. `letters` spell a sentence in the 词库, not one of
+  /// its words: 雾凇 has 今天天气很好 as one word, which leaves the filter nothing to choose.
+  @MainActor static func checkLanguageModelContext(_ panel: SquirrelPanel, letters: String = "jintiantianqihenhao") {
     let saved = TextBeforeCursor.shared
     defer { TextBeforeCursor.shared = saved }
     TextBeforeCursor.shared = TextBeforeCursor()
@@ -626,7 +628,7 @@ extension SquirrelInputController {
       // The model loads and reads the context in the background, as in the app; until then the
       // filter reports why it didn't choose.
       for _ in 0..<100 {
-        for letter in "jintiantianqihenhao" { precondition(c.key(String(letter))) }
+        for letter in letters { precondition(c.key(String(letter))) }
         var buffer = [CChar](repeating: 0, count: 256)
         let report = sharedRimeAPI.get_property(c.session, "lm_rerank", &buffer, buffer.count - 1) ? String(cString: buffer) : ""
         precondition(c.key("\u{1b}", code: UInt16(kVK_Escape)) && !c.hasActiveComposition)
@@ -658,8 +660,8 @@ extension SquirrelInputController {
   /// were expected to end after its 15 ms, and otherwise only sentences its call had no room for
   /// (12 nodes on the CPU, a sentence's all or none) after nodes ran; the model sits out only after
   /// a key that took it more than 50 ms, and then for a second, which LM_RERANK_SLOW_MS=0 shows on
-  /// any key.
-  @MainActor static func checkLanguageModelTime(_ panel: SquirrelPanel) {
+  /// any key. `letters` as for `checkLanguageModelContext`.
+  @MainActor static func checkLanguageModelTime(_ panel: SquirrelPanel, letters: String = "jintiantianqihenhao") {
     let saved = TextBeforeCursor.shared
     defer { TextBeforeCursor.shared = saved }
     TextBeforeCursor.shared = TextBeforeCursor()
@@ -696,7 +698,7 @@ extension SquirrelInputController {
       awaitRead(c, doc)
       for _ in 0..<100 {
         var read = false
-        for letter in "jintiantianqihenhao" { if context(type(c, letter)) > 1 { read = true } }
+        for letter in letters { if context(type(c, letter)) > 1 { read = true } }
         escape(c)
         if read { return c }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
@@ -759,9 +761,9 @@ extension SquirrelInputController {
     print("Language model brake after the text: sits out the next key, scores again a second later")
   }
 
-  /// With Wanxiang: Rime gets the text before the cursor with 繁体 in 简体 before the first letter,
-  /// while dictation and the app keep the 繁体. 简体 and Japanese go as they are (V2-N3-22).
-  @MainActor static func checkTraditionalContext(_ panel: SquirrelPanel) {
+  /// With Wanxiang or 雾凇 (`schema`): Rime gets the text before the cursor with 繁体 in 简体 before the
+  /// first letter, while dictation and the app keep the 繁体. 简体 and Japanese go as they are (V2-N3-22).
+  @MainActor static func checkTraditionalContext(_ panel: SquirrelPanel, schema: String) {
     let saved = TextBeforeCursor.shared
     defer { TextBeforeCursor.shared = saved }
     TextBeforeCursor.shared = TextBeforeCursor()
@@ -783,7 +785,7 @@ extension SquirrelInputController {
     func pause() { RunLoop.main.run(until: Date().addingTimeInterval(0.07)) }
     pause()
     firstLetter("他说：这个问题我们明天再谈，")
-    precondition(c.schemaId == "wanxiang")
+    precondition(c.schemaId == schema)
     precondition(context.current(for: c).text == "他說：這個問題我們明天再談，" && c.textBeforeCursor == "他說：這個問題我們明天再談，")
     for text in ["这个问题我们明天再谈，俱乐部在大阪，", "日本語を話します。"] {
       doc.left = text; doc.sync(); context.clicked()
@@ -799,7 +801,7 @@ extension SquirrelInputController {
     firstLetter("好的後來")
     pause()
     firstLetter("好的后来")
-    print("Text before cursor for Wanxiang: 繁体 reaches Rime in 简体, dictation keeps it")
+    print("Text before cursor for \(schema): 繁体 reaches Rime in 简体, dictation keeps it")
   }
 }
 

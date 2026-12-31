@@ -136,7 +136,7 @@ struct GeneralPage: View {
       Button(L("取消", "Cancel"), role: .cancel) { confirmUninstallScheme = nil }
     } message: {
       if let scheme = confirmUninstallScheme {
-        Text(Self.uninstallMessage(scheme, grammar: updater.boostOn))
+        Text(Self.uninstallMessage(scheme))
       }
     }
     .alert(L("恢复默认设置？", "Reset All Settings?"), isPresented: $confirmReset) {
@@ -319,13 +319,10 @@ struct GeneralPage: View {
     return result
   }
 
-  /// Removing 万象 also removes 长句增强, which only works with it.
-  static func uninstallMessage(_ scheme: PinyinScheme, grammar: Bool) -> String {
-    scheme == .wanxiang && grammar
-      ? L("将移除\(scheme.title)、它的词库和长句增强。正在使用的词库、个人词典和选词习惯会保留。",
-          "Removes \(scheme.title), its dictionaries and Long Sentence Boost. The dictionary you use, your personal dictionary and word rankings stay.")
-      : L("将移除\(scheme.title)和它的词库。正在使用的词库、个人词典和选词习惯会保留。",
-          "Removes \(scheme.title) and its dictionaries. The dictionary you use, your personal dictionary and word rankings stay.")
+  /// Removing a 词库 leaves 长句增强: it is one setting for both, and the 词库 in use keeps it.
+  static func uninstallMessage(_ scheme: PinyinScheme) -> String {
+    L("将移除\(scheme.title)和它的词库。正在使用的词库、个人词典和选词习惯会保留。",
+      "Removes \(scheme.title) and its dictionaries. The dictionary you use, your personal dictionary and word rankings stay.")
   }
 
   private static func symbol(_ kind: CloudUpdateKind) -> String {

@@ -13,8 +13,10 @@ assets="${MOMONGA_TEST_ASSETS:-$HOME/Library/Caches/app.momonga.tests/pinyin}"
 # with 长句增强. Only the record of a new install then differs, by those files.
 lm="${MOMONGA_TEST_LM:-}"
 export MOMONGA_PREPARE_TOOL="$work/prepare"
-roots=(new-base new-ice new-bundled with-model first-start)
-[[ -z "$lm" ]] || roots=(new-lm new-ice new-bundled with-lm first-start)
+prepare="$PWD/Tests/Dictionary/prepare-pinyin.sh"
+# new-ice-lm: a new install of 雾凇 with 长句增强 turned on from its row (V2.1-ICE-6), in either mode.
+roots=(new-base new-ice new-bundled with-model first-start new-ice-lm)
+[[ -z "$lm" ]] || roots=(new-lm new-ice new-bundled with-lm first-start new-ice-lm)
 MOMONGA_TEST_ASSETS="$assets" bash Tests/Dictionary/prepare-pinyin.sh "$work/new" "${roots[@]}"
 if [[ -n "$lm" ]]; then
   mv "$work/new/new-lm" "$work/new/new-base"
@@ -119,6 +121,23 @@ swiftc -parse-as-library -lz -larchive \
   echo "万象 deployed: $("$work/fuzzy" compiled before-run/user/build/wanxiang.schema.yaml new-base-run/user/build/wanxiang.schema.yaml)"
   rm -rf before-run
 )
+# The language model loads on the key path and scores every sentence wherever it runs below, so the
+# checks see its choices whatever else this Mac is doing. Exported in a subshell.
+model_on() { export LM_RERANK_SYNC=1 LM_RERANK_BUDGET_MS=100000 LM_RERANK_SLOW_MS=100000; }
+# V2.1-ICE-6: 雾凇 with 长句增强 keeps a new install's settings: nine a page, emoji, English, the
+# backslash and backtick, Shift. Without the model (Intel) it is 雾凇 alone.
+(
+  cd "$work/new"
+  mkdir ice-with-model-run ice-with-model-run/log
+  ln -s "$frameworks/../SharedSupport" ice-with-model-run/shared
+  mv new-ice-lm ice-with-model-run/user
+  patch=ice-with-model-run/user/momonga_ice.custom.yaml
+  [[ -f "$patch" ]] || echo 'patch:' > "$patch"
+  cp "$patch" "$patch.new"
+  echo "New install with 长句增强: momonga_ice, model $(ls ice-with-model-run/user/lm_rerank 2>/dev/null || echo missing)"
+  (cd ice-with-model-run && model_on && "$work/defaults" momonga_ice) 2>"$work/log/defaults" ||
+    { cat "$work/log/defaults" >&2; exit 1; }
+)
 
 # V2-N3-9: the pinned librime builds 万象 with 长句增强's language model filter first, Momonga's own
 # filter next, then 万象's, as installed, after turning 长句增强 off (Momonga's then comes first)
@@ -150,6 +169,26 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
   rm -rf "$steps"
 fi
 
+# The model's lines against those without it: the same, or the same but for one candidate the
+# model put earlier, by its own report. Prints the input and that candidate.
+moved() {
+  paste "$1" "$2" | awk -F '\t' '
+    $1 != $5 { print "Different inputs: " $1 " / " $5 > "/dev/stderr"; bad = 1; next }
+    $2 == $6 { next }
+    {
+      n = split($2, m, " "); k = split($6, b, " ")
+      for (i = 1; i <= n && m[i] == b[i]; i++);
+      x = m[i]; mm = ""; bb = ""; c = 0
+      for (j = 1; j <= n; j++) if (m[j] != x) { mm = mm " " m[j]; c++ }
+      for (j = 1; j <= k && c > 0; j++) if (b[j] != x) { bb = bb " " b[j]; c-- }
+      if (mm != bb || $3 !~ / moved=1 /) {
+        printf "%s\n  with the model: %s (%s)\n  without:        %s\n", $1, $2, $3, $6 > "/dev/stderr"
+        bad = 1; next
+      }
+      print $1 "\t" x
+    }
+    END { exit bad }'
+}
 # V2-N3-10: with 长句增强's language model and 拼音容错 on, nihap offered neither 你好 nor 你号. librime
 # made 15 sentences for the model to choose from: one of guessed readings hid the word 你好 of the same
 # text, the filter dropped it with the other extra sentences, and those still took the four places
@@ -190,26 +229,6 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
     menu() { awk -F '\t' -v input="$2" '$1 == input { print $2; exit }' "$1"; }
     first() { menu "$@" | cut -d ' ' -f1; }
     report() { awk -F '\t' -v input="$2" '$1 == input { print $3; exit }' "$1"; }
-    # The model's lines against those without it: the same, or the same but for one candidate the
-    # model put earlier, by its own report. Prints the input and that candidate.
-    moved() {
-      paste "$1" "$2" | awk -F '\t' '
-        $1 != $5 { print "Different inputs: " $1 " / " $5 > "/dev/stderr"; bad = 1; next }
-        $2 == $6 { next }
-        {
-          n = split($2, m, " "); k = split($6, b, " ")
-          for (i = 1; i <= n && m[i] == b[i]; i++);
-          x = m[i]; mm = ""; bb = ""; c = 0
-          for (j = 1; j <= n; j++) if (m[j] != x) { mm = mm " " m[j]; c++ }
-          for (j = 1; j <= k && c > 0; j++) if (b[j] != x) { bb = bb " " b[j]; c-- }
-          if (mm != bb || $3 !~ / moved=1 /) {
-            printf "%s\n  with the model: %s (%s)\n  without:        %s\n", $1, $2, $3, $6 > "/dev/stderr"
-            bad = 1; next
-          }
-          print $1 "\t" x
-        }
-        END { exit bad }'
-    }
     steps=('shishi#实施' 'kandian#看点' 'yuanzhuo#圆桌' 'shiyan#誓言')
     for _ in {1..30}; do steps+=('zai#在'); done
     steps+=(nihap xiexiw jintiantianqihenhao kanduan)
@@ -308,6 +327,91 @@ if [[ -n "$lm" && -d "$work/new/new-base-run/user/lm_rerank" ]]; then
       "(${nones[*]} / ${ones[*]}); ${after[0]} → ${after[19]} MB over 20 redeploys"
     for name in {model,plain}-{off,on} bare learning-{model,plain} own memory{,-none}; do rm -rf "$name-run" "$name.txt"; done
     rm moved-{off,on}.txt bare-off.txt
+  )
+fi
+
+# V2.1-ICE-6: 长句增强 with 雾凇. The pinned librime builds 雾凇 with the language model's filter first,
+# Momonga's own next, then 雾凇's, naming 雾凇's own character table, as installed, after turning
+# 长句增强 off (Momonga's then comes first, and the model's lines and files are gone) and on again, and
+# after 雾凇 is installed again: the app's own steps on one folder, deployed after each with a new
+# install's settings. With the model, each menu is the one with the filter but without the model's
+# file but for one sentence it moved or put in front: four words picked once and 在 30 times, then
+# each input of lm-menu-inputs.txt. Without the file only rule S works, as in 万象, where these
+# inputs show it as often: a reading that splits a syllable into an initial and the next one (走红 for
+# zhong) goes behind the whole readings of the same letters on the first page, as the filter reports.
+schema_filters() {  # FILE: the filters of a schema librime built, on one line
+  awk '/^engine:/ {e = 1; next} e && /^[^ ]/ {e = 0} e && /^  filters:/ {f = 1; next}
+       f && !/^    - / {f = 0} f {sub(/^    - /, ""); gsub(/"/, ""); printf "%s ", $0}' "$1"
+}
+if [[ -d "$work/new/ice-with-model-run/user/lm_rerank" ]]; then
+  read -r -a inputs <<< "$(grep -v '^#' Tests/Dictionary/lm-menu-inputs.txt | tr '\n' ' ')"
+  (
+    cd "$work/new"
+    model_on
+    ice_filters="lm_rerank_filter lua_filter@*momonga_filter simplifier@emoji simplifier@traditionalize uniquifier "
+    built=ice-with-model-run/user/build/momonga_ice.schema.yaml
+    [[ "$(schema_filters "$built")" == "$ice_filters" ]] ||
+      { echo "雾凇's filters as installed: $(schema_filters "$built")" >&2; exit 1; }
+    table="$(awk '/^lm_rerank:/ {l = 1; next} l && /^[^ ]/ {l = 0} l && /^  characters:/ {gsub(/"/, "", $2); print $2}' "$built")"
+    [[ "$table" == momonga_ice/cn_dicts/8105.dict.yaml && -f "ice-with-model-run/user/$table" ]] ||
+      { echo "雾凇's character table: $table" >&2; exit 1; }
+    cp -Rp ice-with-model-run ice-steps-run
+    rm -rf ice-steps-run/log && mkdir ice-steps-run/log
+    stamp=0
+    for step in off on reinstall-ice; do
+      MOMONGA_TEST_ASSETS="$assets" bash "$prepare" "$work/steps" "$step:$work/new/ice-steps-run/user" >/dev/null
+      touch -t "$(printf '2030010500%02d' $stamp)" ice-steps-run/user/momonga_ice.custom.yaml
+      stamp=$((stamp + 1))
+      (cd ice-steps-run && "$work/defaults" momonga_ice) >/dev/null 2>"$work/log/defaults" ||
+        { cat "$work/log/defaults" >&2; exit 1; }
+      wanted="$ice_filters" lines=1
+      [[ $step != off ]] || { wanted="${ice_filters#lm_rerank_filter }"; lines=0; }
+      got="$(schema_filters ice-steps-run/user/build/momonga_ice.schema.yaml)"
+      [[ "$got" == "$wanted" ]] || { printf '%s: %s\nwanted: %s\n' "$step" "$got" "$wanted" >&2; exit 1; }
+      for key in lm_rerank_filter lm_rerank/model lm_rerank/characters; do
+        [[ "$(grep -c "$key" ice-steps-run/user/momonga_ice.custom.yaml)" == "$lines" ]] ||
+          { echo "$step: $key in 雾凇's file" >&2; cat ice-steps-run/user/momonga_ice.custom.yaml >&2; exit 1; }
+      done
+      if [[ $step == off ]]; then [[ ! -e ice-steps-run/user/lm_rerank ]]; else [[ -f ice-steps-run/user/lm_rerank/gpt2.gguf ]]; fi
+      [[ ! -e ice-steps-run/user/wanxiang.custom.yaml ]] || { echo "$step: a file of 万象's" >&2; exit 1; }
+    done
+    if grep -rs "error creating" ice-steps-run/log ice-with-model-run/log; then echo "A component didn't load" >&2; exit 1; fi
+    echo "雾凇's filters: $(cut -d ' ' -f1-3 <<< "$ice_filters")…, with 雾凇's character table;" \
+      "after off without the first, the same on again and installed again"
+    rm -rf ice-steps-run
+    # A copy, NAME: with or without the model's filter line, the filter's report on, 30 a page.
+    copy() {
+      rm -rf "$1-run"
+      cp -Rpc ice-with-model-run "$1-run"
+      rm -rf "$1-run/log" && mkdir "$1-run/log"
+      local patch="$1-run/user/momonga_ice.custom.yaml"
+      { if [[ $2 == with ]]; then cat "$patch"; else grep -v lm_rerank_filter "$patch"; fi
+        printf '  %s\n' 'menu/page_size: 30' 'lm_rerank/report: true'; } > "$1-run/patch"
+      mv "$1-run/patch" "$patch"
+      touch -t 203001030000 "$patch"
+    }
+    steps=('shishi#实施' 'kandian#看点' 'yuanzhuo#圆桌' 'shiyan#誓言')
+    for _ in {1..30}; do steps+=('zai#在'); done
+    steps+=(jintiantianqihenhao)
+    for input in "${inputs[@]}"; do steps+=("!$input"); done
+    for side in with nomodel without; do
+      copy "ice-$side" "${side/nomodel/with}"
+      [[ $side != nomodel ]] || rm "ice-$side-run/user/lm_rerank/gpt2.gguf"
+      (cd "ice-$side-run" && "$work/rerank" momonga_ice "${steps[@]}") > "ice-$side.txt" 2>"$work/log/rerank" ||
+        { cat "$work/log/rerank" >&2; exit 1; }
+    done
+    moved ice-with.txt ice-nomodel.txt > ice-moved.txt
+    (( $(wc -l < ice-moved.txt) >= 5 )) || { echo "The model moved too little in 雾凇:" >&2; cat ice-moved.txt >&2; exit 1; }
+    # Where the menu without the model's file isn't 雾凇's own, the filter moved whole readings up.
+    split="$(paste ice-nomodel.txt ice-without.txt | awk -F '\t' '
+      $1 != $5 { print "Different inputs: " $1 " / " $5 > "/dev/stderr"; bad = 1; next }
+      $2 == $6 { next }
+      $3 !~ / split=[1-9]/ { printf "%s\n  filter: %s (%s)\n  without: %s\n", $1, $2, $3, $6 > "/dev/stderr"; bad = 1; next }
+      { n++ }
+      END { print n + 0; exit bad }')" || exit 1
+    echo "雾凇 with the language model: ${#steps[@]} menus as without its file but for a sentence in front in" \
+      "$(grep -c . ice-moved.txt); without its file as 雾凇's own but for rule S in $split"
+    rm -rf ice-with-run ice-nomodel-run ice-without-run ice-with.txt ice-nomodel.txt ice-without.txt ice-moved.txt
   )
 fi
 
@@ -427,6 +531,48 @@ spell() {
   (cd with-model-run && spell "万象 with 长句增强, 拼音容错 on" wanxiang 'jitituchenghongse-具体日程红色' 'zgr^中国人')
 )
 
+# V2.1-ICE-7: switching 万象 ⇄ 雾凇 with 长句增强 on, as from either 词库's row. In a new install of
+# 万象, 长句增强 is turned on from its row; 雾凇 then installs into that folder and gets its lines
+# there, the model being there. After every switch each 词库's file has one copy of the lines, the
+# table only in 雾凇's and Momonga's own filter once in 万象's, and the 词库 in use builds with the
+# model's filter first, keeps a new install's settings, and types with the model running.
+if [[ -d "$work/new/with-model-run/user/lm_rerank" ]]; then
+  (
+    cd "$work/new"
+    model_on
+    cp -Rpc new-base-run switch-run
+    rm -rf switch-run/log && mkdir switch-run/log
+    [[ -d switch-run/user/lm_rerank ]] ||
+      MOMONGA_TEST_ASSETS="$assets" bash "$prepare" "$work/steps" "on:$work/new/switch-run/user" >/dev/null
+    stamp=0
+    for target in ice wanxiang ice wanxiang ice; do
+      MOMONGA_TEST_ASSETS="$assets" bash "$prepare" "$work/steps" "$target:$work/new/switch-run/user" >/dev/null
+      touch -t "$(printf '2030010600%02d' $stamp)" switch-run/user/default.custom.yaml
+      stamp=$((stamp + 1))
+      schema=momonga_ice first="lm_rerank_filter lua_filter@*momonga_filter simplifier@emoji "
+      [[ $target == ice ]] || { schema=wanxiang first="lm_rerank_filter lua_filter@*momonga_filter lua_filter@*wanxiang."; }
+      (cd switch-run && "$work/defaults" "$schema") >/dev/null 2>"$work/log/defaults" || { cat "$work/log/defaults" >&2; exit 1; }
+      got="$(schema_filters "switch-run/user/build/$schema.schema.yaml")"
+      [[ "$got" == "$first"* ]] || { echo "Switched to $schema: $got" >&2; exit 1; }
+      rm -f switch-run/user/lm_rerank/status
+      (cd switch-run && spell "Switched to $schema with 长句增强" "$schema" 'nihao^你好' 'zhongguo+中国' \
+        'jintiantianqihenhao+今天天气很好')
+      [[ "$(head -1 switch-run/user/lm_rerank/status 2>/dev/null)" == "running cpu" ]] ||
+        { echo "Switched to $schema: the model didn't run" >&2; exit 1; }
+      for file in wanxiang momonga_ice; do
+        patch="switch-run/user/$file.custom.yaml" table=1
+        [[ $file == momonga_ice ]] || table=0
+        [[ "$(grep -c lm_rerank_filter "$patch") $(grep -c lm_rerank/model "$patch") $(grep -c lm_rerank/characters "$patch")" == "1 1 $table" ]] ||
+          { echo "Switched to $schema: $file.custom.yaml" >&2; cat "$patch" >&2; exit 1; }
+      done
+      [[ "$(grep -cxF -e "$capitals" switch-run/user/wanxiang.custom.yaml)" == 1 ]]
+    done
+    if grep -rs "error creating" switch-run/log; then echo "A component didn't load" >&2; exit 1; fi
+    echo "万象 ⇄ 雾凇 with 长句增强: 5 switches, one copy of the lines in each file, the model's filter first, typing with the model"
+    rm -rf switch-run
+  )
+fi
+
 # V2-E1-2: two or more capitals gave English words that start with them: EA offered EAR, EAT
 # and EACH but not EA, Space committed EAR, and jiaogeiEA could give 交给ear. What was typed
 # now comes first, once; lower case and Unicode codes stay as they were.
@@ -441,6 +587,8 @@ spell() {
     'iPhone^iPhone~iPhone' 'iPad^iPad' 'iOS^iOS' 'macOS^macOS' 'Vision^Vision' 'iphone^iPhone' 'niA-niA')
   (cd new-ice-run && spell "雾凇, capitals" momonga_ice 'jiaogeiEA~交给EA' 'EA^EA~EA' 'HR^HR#HR' 'VR^VR' \
     'AI^AI#AI' 'CEO^CEO#CEO' 'ea^ear' 'Ea^Ea' 'iPhone^iPhone~iPhone' 'iOS^iOS' 'Vision^Vision')
+  (cd ice-with-model-run && model_on && spell "雾凇 with 长句增强, capitals" momonga_ice 'jiaogeiEA~交给EA' 'EA^EA~EA' \
+    'HR^HR#HR' 'VR^VR' 'AI^AI#AI' 'CEO^CEO#CEO' 'ea^ear' 'Ea^Ea' 'iPhone^iPhone~iPhone' 'iOS^iOS' 'Vision^Vision')
   (cd new-bundled-run && spell "Built-in pinyin, capitals" luna_pinyin_simp 'jiaogeiEA~交给EA' 'EA~EA' 'AI~AI' 'ea^额啊')
 )
 
@@ -466,6 +614,8 @@ spell() {
   forget "万象 with 长句增强 and 繁体字, delete a learned word" with-model-run wanxiang traditional
   forget "雾凇, delete a learned word" new-ice-run momonga_ice
   forget "雾凇 with 繁体字, delete a learned word" new-ice-run momonga_ice traditional
+  (model_on; forget "雾凇 with 长句增强, delete a learned word" ice-with-model-run momonga_ice)
+  (model_on; forget "雾凇 with 长句增强 and 繁体字, delete a learned word" ice-with-model-run momonga_ice traditional)
   rm -rf forget-run
 )
 
@@ -485,6 +635,7 @@ spell() {
   learned "万象, learned words" new-base-run wanxiang wanxiang
   learned "万象 with 长句增强, learned words" with-model-run wanxiang wanxiang
   learned "雾凇, learned words" new-ice-run momonga_ice momonga_ice
+  (model_on; learned "雾凇 with 长句增强, learned words" ice-with-model-run momonga_ice momonga_ice)
   learned "Built-in pinyin, learned words" new-bundled-run luna_pinyin_simp luna_pinyin
   layout=flypy target=wanxiang learned "万象 in 小鹤双拼, learned words" new-base-run wanxiang wanxiang yigvvgtu uiyj
   [[ -f new-ice-run/user/momonga_ice.custom.yaml ]] || echo 'patch:' > new-ice-run/user/momonga_ice.custom.yaml
@@ -507,16 +658,19 @@ keys() {
     jiajia) echo "拼音加加 nihd vygo xkfwiu mqtj" ;;
   esac
 }
-for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象; do
+for scheme in momonga_ice:ice:new-ice:雾凇 wanxiang:wanxiang:new-base:万象 momonga_ice:ice:ice-with-model:雾凇+长句增强; do
   IFS=: read -r schema target root name <<< "$scheme"
   (
     cd "$work/new/$root-run"
+    # V2.1-ICE-6: with 长句增强 too, its lines kept by every choice.
+    [[ $root != ice-with-model ]] || model_on
     patch="user/$schema.custom.yaml" algebra=user/wanxiang_algebra.yaml
     # The choices Momonga writes, then any extra line.
     apply() {
       cp "$patch.new" "$patch"
       "$work/fuzzy" apply "$target" "$patch" algebra="$algebra" "$@"
       [[ -z "${extra:-}" ]] || echo "$extra" >> "$patch"
+      [[ $root != ice-with-model || "$(grep -c -e lm_rerank_filter -e lm_rerank/model -e lm_rerank/characters "$patch")" == 3 ]] || { echo "长句增强's lines: $*" >&2; cat "$patch" >&2; exit 1; }
       touch -t "$(printf '2030010200%02d' "$stamp")" "$patch"
       stamp=$((stamp + 1))
     }
